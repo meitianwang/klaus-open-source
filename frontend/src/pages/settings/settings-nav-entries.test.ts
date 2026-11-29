@@ -143,3 +143,26 @@ describe('settings nav computer history entry', () => {
     expect(historyEntry!.icon).not.toBe(computerUseEntry?.icon)
   })
 })
+
+describe('settings nav network proxy entry', () => {
+  const networkProxyEntry = NAV_ENTRIES.find(entry => entry.stab === 'networkProxy')
+  const engineWebEntry = NAV_ENTRIES.find(entry => entry.stab === 'engineWeb')
+
+  test('the network proxy tab is a standalone page on every platform', () => {
+    expect(networkProxyEntry).toBeDefined()
+    expect(networkProxyEntry!.kind).toBe('tab')
+    expect(networkProxyEntry!.macOnly).toBeUndefined()
+    expect(networkProxyEntry!.i18n).toBe('network_proxy_settings')
+    expect(networkProxyEntry!.icon).toBe('settings-nav-network-proxy')
+    expect(networkProxyEntry!.icon).not.toBe(engineWebEntry?.icon)
+    for (const isMac of [true, false]) expect(stabs(isMac)).toContain('networkProxy')
+  })
+
+  test('it sits in the System group separate from the Engine Web search tab', () => {
+    const entryIndex = NAV_ENTRIES.indexOf(networkProxyEntry!)
+    const groupBefore = NAV_ENTRIES.slice(0, entryIndex).filter(entry => entry.kind === 'group').pop()
+    expect(groupBefore!.i18n).toBe('settings_group_system')
+    expect(stabs(true).indexOf('networkProxy')).toBeGreaterThan(stabs(true).indexOf('engineWeb'))
+  })
+})
+

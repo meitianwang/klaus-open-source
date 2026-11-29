@@ -19,6 +19,7 @@ import {
   type NetworkProxyUpdatePatch,
 } from '../../../../contracts/network-proxy-settings'
 import { useT } from '../../i18n'
+import { SettingsPage } from './kv'
 import { modelSourceIconHtml, sourceLabel } from './model-shared'
 import { settingsErrorText } from './settings-error-text'
 import { openModelSettings } from './shell'
@@ -100,7 +101,22 @@ export function formatAddressField(host: string, port: number | null): string {
   return `${bracketed}:${port}`
 }
 
-export function NetworkProxySection() {
+export function NetworkProxySettingsTab() {
+  const t = useT()
+  return (
+    <SettingsPage title={t('network_proxy_settings')} subtitle={t('network_proxy_page_desc')}>
+      <NetworkProxySection defaultSourcesExpanded standalone />
+    </SettingsPage>
+  )
+}
+
+export function NetworkProxySection({
+  defaultSourcesExpanded = false,
+  standalone = false,
+}: {
+  defaultSourcesExpanded?: boolean
+  standalone?: boolean
+} = {}) {
   const t = useT()
   const [snapshot, setSnapshot] = useState<NetworkProxySnapshot | null>(null)
   const [loadError, setLoadError] = useState('')
@@ -118,7 +134,7 @@ export function NetworkProxySection() {
   // Collapsible panels
   const [authOpen, setAuthOpen] = useState(false)
   const [bypassOpen, setBypassOpen] = useState(false)
-  const [sourcesExpanded, setSourcesExpanded] = useState(false)
+  const [sourcesExpanded, setSourcesExpanded] = useState(defaultSourcesExpanded)
   const [otherExpanded, setOtherExpanded] = useState(false)
 
   // Probes & diagnostics
@@ -219,11 +235,13 @@ export function NetworkProxySection() {
     [snapshot?.connectedSources],
   )
 
+  const connectionTitle = standalone ? t('network_proxy_connection_section') : t('network_proxy_section_title')
+
   if (!snapshot) {
     if (loadError) {
       return (
         <div className="settings-section">
-          <div className="settings-section-title">{t('network_proxy_section_title')}</div>
+          <div className="settings-section-title">{connectionTitle}</div>
           <div className={proxyStyles.card} role="alert">
             <div className={proxyStyles.row}>
               <div className={proxyStyles['row-copy']}>
@@ -428,7 +446,7 @@ export function NetworkProxySection() {
   return (
     <div className={proxyStyles['section-stack']} id="klaus-network-proxy-root">
       <div className="settings-section">
-        <div className="settings-section-title">{t('network_proxy_section_title')}</div>
+        <div className="settings-section-title">{connectionTitle}</div>
         <div className={proxyStyles.card}>
           <div className={proxyStyles.row}>
             <div className={proxyStyles['row-copy']}>
@@ -1041,7 +1059,7 @@ function ProxyTestResultBanner({
           </span>
         )}
       </div>
-      {result.sources.length > 0 && (
+      {Array.isArray(result.sources) && result.sources.length > 0 && (
         <div className={proxyStyles['test-sources']}>
           {result.sources.map(item => (
             <span key={item.source} className={proxyStyles['source-probe-pill']}>

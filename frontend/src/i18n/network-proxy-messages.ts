@@ -1,7 +1,10 @@
 export const networkProxyEn: Record<string, string> = {
+  network_proxy_settings: 'Network proxy',
+  network_proxy_page_desc: 'Route overseas model sources and selected network features through a local HTTP or SOCKS5 proxy without turning on system-wide TUN mode',
+  network_proxy_connection_section: 'Connection',
   network_proxy_section_title: 'Network proxy',
   network_proxy_mode_label: 'Proxy mode',
-  network_proxy_mode_desc: 'Route overseas model sources and selected web capabilities through a local HTTP or SOCKS5 proxy without turning on system-wide TUN mode',
+  network_proxy_mode_desc: 'Choose how Klaus connects to proxied endpoints',
   network_proxy_mode_system: 'Follow system',
   network_proxy_mode_manual: 'Manual',
   network_proxy_mode_direct: 'Direct',
@@ -68,9 +71,12 @@ export const networkProxyEn: Record<string, string> = {
 }
 
 export const networkProxyZh: Record<string, string> = {
+  network_proxy_settings: '网络代理',
+  network_proxy_page_desc: '无需开启系统全局 TUN，按模型来源与联网能力独立配置 HTTP / SOCKS5 代理，国内模型与内网地址保持直连',
+  network_proxy_connection_section: '代理连接',
   network_proxy_section_title: '网络代理',
   network_proxy_mode_label: '代理模式',
-  network_proxy_mode_desc: '无需开启系统全局 TUN，仅让海外模型与指定联网能力走本机代理，国内模型与内网地址保持直连',
+  network_proxy_mode_desc: '选择代理服务器来源，或切回全部直连',
   network_proxy_mode_system: '跟随系统',
   network_proxy_mode_manual: '手动配置',
   network_proxy_mode_direct: '直连',

@@ -13,6 +13,8 @@ import {
   parsePastedProxyInput,
 } from '../../../../contracts/network-proxy-settings'
 import { I18N } from '../../i18n/messages'
+import { NAV_SETTINGS_TABS } from '../../../../main/services/klaus-control/catalog'
+import { filterNavEntries, NAV_ENTRIES } from './settings-nav-entries'
 import {
   DOMESTIC_AND_DUAL_MODEL_SOURCES,
   buildGroupOverrideMap,
@@ -145,5 +147,10 @@ describe('network proxy contracts and settings helpers', () => {
       expect(typeof zhDict[key]).toBe('string')
       expect(zhDict[key]!.length).toBeGreaterThan(0)
     }
+    expect(NAV_SETTINGS_TABS).toContain('networkProxy')
+    const proxyEntry = NAV_ENTRIES.find(entry => entry.stab === 'networkProxy')!
+    expect(filterNavEntries(NAV_ENTRIES, '代理', key => zhDict[key] ?? key)).toContain(proxyEntry)
+    expect(filterNavEntries(NAV_ENTRIES, 'proxy', key => enDict[key] ?? key)).toContain(proxyEntry)
+    expect(filterNavEntries(NAV_ENTRIES, '代理', key => zhDict[key] ?? key).some(entry => entry.stab === 'engineWeb')).toBe(false)
   })
 })

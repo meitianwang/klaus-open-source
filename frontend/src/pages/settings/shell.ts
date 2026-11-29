@@ -111,6 +111,7 @@ function resetSettingsContent(): HTMLElement | null {
 export function loadSettingsTab(tab: string): void {
   if (tab === 'sandbox' || tab === 'runtime') tab = 'preferences'
   if (tab === 'subscription') tab = 'profile'
+  if (tab === 'proxy') tab = 'networkProxy'
   w().currentSettingsTab = tab
   document.querySelectorAll(`.${styles['settings-nav-item']}`).forEach(btn => {
     const active = (btn as HTMLElement).dataset.stab === tab
@@ -150,6 +151,7 @@ export function loadSettingsTab(tab: string): void {
     case 'multimodal': w().loadMultimodalSettingsTab(content); break
     case 'engineWeb': w().loadEngineWebTab(content); break
     case 'engineMemory': w().loadDreamSettingsTab(content); break
+    case 'networkProxy': w().loadNetworkProxySettingsTab(content); break
     case 'systemAuth': w().loadSystemAuthTab(content); break
     case 'about': w().loadAboutTab(content); break
   }

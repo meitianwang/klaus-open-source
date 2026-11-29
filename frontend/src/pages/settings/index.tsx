@@ -7,6 +7,7 @@ import './shell'
 import { mountSettingsSidebar } from './settings-nav'
 import { mountSettingsTab } from './kv'
 import { DreamSettingsTab, EngineWebTab } from './engine-tabs'
+import { NetworkProxySettingsTab } from './network-proxy-card'
 import { SystemAuthTab } from './misc-tabs'
 import { AboutTab } from './about-tab'
 import { PermissionRulesTab, PreferencesTab } from './prefs-tabs'
@@ -32,6 +33,7 @@ import { MODEL_TIERS, loadGlobalModelTierMappings, normalizeAuthMode } from './m
 Object.assign(window as any, {
   loadEngineWebTab: (container: HTMLElement) => mountSettingsTab(container, <EngineWebTab />),
   loadDreamSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <DreamSettingsTab />),
+  loadNetworkProxySettingsTab: (container: HTMLElement) => mountSettingsTab(container, <NetworkProxySettingsTab />),
   loadSystemAuthTab: (container: HTMLElement) => mountSettingsTab(container, <SystemAuthTab />),
   loadAboutTab: (container: HTMLElement) => mountSettingsTab(container, <AboutTab />),
   loadPreferencesTab: (container: HTMLElement) => mountSettingsTab(container, <PreferencesTab />),

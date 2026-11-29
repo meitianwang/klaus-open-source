@@ -4044,6 +4044,7 @@ export const NAV_SETTINGS_TABS: string[] = [
   "mobile",
   "computerUse",
   "computerHistory",
+  "networkProxy",
   "systemAuth",
   "about"
 ];

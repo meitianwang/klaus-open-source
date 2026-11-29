@@ -64,6 +64,7 @@ import chatsSvg from '@phosphor-icons/core/assets/regular/chats.svg?raw'
 import chatCircleSvg from '@phosphor-icons/core/assets/regular/chat-circle.svg?raw'
 import flowArrowSvg from '@phosphor-icons/core/assets/regular/flow-arrow.svg?raw'
 import arrowsSplitSvg from '@phosphor-icons/core/assets/regular/arrows-split.svg?raw'
+import networkSvg from '@phosphor-icons/core/assets/regular/network.svg?raw'
 import chatCircleTextSvg from '@phosphor-icons/core/assets/regular/chat-circle-text.svg?raw'
 import arrowBendUpLeftSvg from '@phosphor-icons/core/assets/regular/arrow-bend-up-left.svg?raw'
 import chatSvg from '@phosphor-icons/core/assets/regular/chat.svg?raw'
@@ -615,6 +616,7 @@ export const LIBRARY: Record<string, string> = {
   'settings-nav-engine-web': shell(globeSvg),
   'settings-nav-voice-input': shell(microphoneSvg),
   'settings-nav-engine-memory': shell(brainSvg),
+  'settings-nav-network-proxy': shell(networkSvg),
   'settings-nav-system-auth': shell(shieldCheckSvg),
   'settings-nav-about': shell(infoSvg),
   'approval-review-info': shell(infoSvg),
