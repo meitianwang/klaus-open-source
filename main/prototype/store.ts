@@ -102,6 +102,9 @@ export class PrototypeStore {
     if (project.id !== id || project.sessionId !== sessionId) throw new Error('Interface design belongs to another chat.');
     return project;
   }
+  exists(id: unknown, sessionId: string): boolean {
+    try { this.load(id, sessionId); return true; } catch { return false; }
+  }
   list(sessionId: string): PrototypeProject[] {
     return readdirSync(this.root).filter(id => ID.test(id)).flatMap(id => {
       try { return [this.load(id, sessionId)]; } catch { return []; }
@@ -150,7 +153,8 @@ export class PrototypeStore {
       writeAtomic(join(directory, 'project.json'), next as unknown as Data);
     } catch (error) {
       // The previously published generation remains readable when staging fails.
-      if (this.load(id, sessionId).generation !== generation) rmSync(target, { recursive: true, force: true });
+      try { if (this.load(id, sessionId).generation !== generation) rmSync(target, { recursive: true, force: true }); }
+      catch { rmSync(target, { recursive: true, force: true }); }
       throw error;
     }
     // Retention failure must not turn an already published save into a false conflict.

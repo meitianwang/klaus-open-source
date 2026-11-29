@@ -125,27 +125,30 @@ if (notificationProbe) {
         await preparation;
         if (app.isReady()) await startup;
         if (!ownershipFailure) {
-          try { await runtime?.prototype.prepareToClose(); }
-          catch (error) {
-            if (ownershipFailure) throw error;
-            runtime?.prototype.abortClosePreparation();
-            runtime?.videoEditing.abortClosePreparation();
-            quitting = false;
-            console.error('Klaus design save:', error);
-            runtime?.show();
-            dialog.showErrorBox('Klaus could not save the interface design', error instanceof Error ? error.message : String(error));
-            return;
-          }
-          try { await runtime?.videoEditing.prepareToClose(); }
-          catch (error) {
-            if (ownershipFailure) throw error;
-            runtime?.prototype.abortClosePreparation();
-            runtime?.videoEditing.abortClosePreparation();
-            quitting = false;
-            console.error('Klaus video save:', error);
-            runtime?.show();
-            dialog.showErrorBox('Klaus could not close the video editor', error instanceof Error ? error.message : String(error));
-            return;
+          const editors = [
+            { key: 'design', title: 'Klaus could not save the interface design', service: runtime?.prototype },
+            { key: 'video', title: 'Klaus could not close the video editor', service: runtime?.videoEditing },
+            { key: 'ppt', title: 'Klaus could not save the presentation', service: runtime?.ppt },
+            { key: 'design-canvas', title: 'Klaus could not save the design canvas', service: runtime?.design },
+            { key: 'photo-editing', title: 'Klaus could not save the photo workspace', service: runtime?.photoEditing },
+            { key: 'motion-graphics', title: 'Klaus could not close Motion Graphics', service: runtime?.motionGraphics },
+            { key: 'equity-research', title: 'Klaus could not save the equity research workspace', service: runtime?.equityResearch },
+          ];
+          const restoreEditors = (): void => {
+            for (const entry of editors) entry.service?.abortClosePreparation?.();
+          };
+          for (const entry of editors) {
+            if (!entry.service) continue;
+            try { await entry.service.prepareToClose(); }
+            catch (error) {
+              if (ownershipFailure) throw error;
+              restoreEditors();
+              quitting = false;
+              console.error(`Klaus ${entry.key} save:`, error);
+              runtime?.show();
+              dialog.showErrorBox(entry.title, error instanceof Error ? error.message : String(error));
+              return;
+            }
           }
         }
         await runtime?.shutdown();

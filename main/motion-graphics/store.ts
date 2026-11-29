@@ -190,6 +190,15 @@ export class MotionGraphicsStore {
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   }
 
+  exists(id: unknown, sessionId: string): boolean {
+    try {
+      this.load(id, sessionId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   projectJson(project: MotionGraphicsProject): string {
     if (!project.generation) return '';
     const directory = this.directory(project.id);
@@ -334,7 +343,11 @@ export class MotionGraphicsStore {
       writeAtomic(join(target, 'snapshot.json'), next as unknown as Data);
       writeAtomic(join(directory, 'project.json'), next as unknown as Data);
     } catch (error) {
-      if (this.load(id, sessionId).generation !== generation) {
+      try {
+        if (this.load(id, sessionId).generation !== generation) {
+          rmSync(target, { recursive: true, force: true });
+        }
+      } catch {
         rmSync(target, { recursive: true, force: true });
       }
       throw error;

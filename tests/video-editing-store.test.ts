@@ -1,9 +1,11 @@
-import { equal, ok } from 'node:assert/strict';
+import { equal, ok, rejects } from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
   normalizeVideoEditorLanguage,
+  VideoEditingService,
   videoToolMutatesWorkspace,
   videoWorkspaceHasContent,
 } from '../main/video-editing/service';
@@ -110,6 +112,132 @@ h.test('publishes open-panel artifacts on open and mutating video verbs with acc
   equal(videoToolMutatesWorkspace('video_editing_command', { args: ['--help'] }), false);
   equal(videoToolMutatesWorkspace('video_editing_inspect', {}), false);
   equal(videoToolMutatesWorkspace('video_editing_docs', { topic: 'manual' }), false);
+});
+
+h.test('VideoEditingService prepareToClose skips unloaded, crashed, and deleted workspaces while preserving active export refusal', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-video-editing-close-'));
+  const win = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    getContentSize: () => [1280, 800],
+    contentView: { removeChildView: () => {} },
+    webContents: Object.assign(new EventEmitter(), { id: 1, isDestroyed: () => false, getZoomFactor: () => 1 }),
+  });
+  const service = new VideoEditingService({
+    configRoot: root,
+    window: win as any,
+    pluginRoot: () => undefined,
+    registerRenderer: () => {},
+    unregisterRenderer: () => {},
+    emit: () => {},
+    language: () => 'zh',
+  });
+  try {
+    const unloaded = service.store.open('session-a', { title: 'Unloaded Studio' });
+    mkdirSync(unloaded.path, { recursive: true });
+    let prepareCalls = 0;
+    const editors = (service as any).editors as Map<string, any>;
+    editors.set(unloaded.id, {
+      id: unloaded.id,
+      owner: 'session-a',
+      ready: true,
+      queue: Promise.resolve(),
+      lastUsed: Date.now(),
+      waits: new Set(),
+      loading: Promise.resolve(),
+      info: {},
+      version: '1.3.3',
+      view: {
+        getVisible: () => false,
+        setVisible: () => {},
+        webContents: {
+          isDestroyed: () => false,
+          executeJavaScript: async () => ({ ok: false, error: 'The original editor has not loaded a project.' }),
+          session: { protocol: { unhandle: () => {} }, closeAllConnections: async () => {} },
+          close: () => {},
+        },
+      },
+      runtime: {
+        isRunning: () => true,
+        request: async (method: string) => { if (method === 'prepare') prepareCalls += 1; return { ok: true }; },
+        close: async () => {},
+      },
+    });
+
+    const crashed = service.store.open('session-a', { title: 'Crashed Studio' });
+    mkdirSync(crashed.path, { recursive: true });
+    const crashedEntry = {
+      id: crashed.id,
+      owner: 'session-a',
+      ready: true,
+      failure: undefined as string | undefined,
+      queue: Promise.resolve(),
+      lastUsed: Date.now(),
+      waits: new Set(),
+      loading: Promise.resolve(),
+      info: {},
+      version: '1.3.3',
+      view: {
+        getVisible: () => false,
+        setVisible: () => {},
+        webContents: {
+          isDestroyed: () => false,
+          executeJavaScript: async () => { throw new Error('should not execute in crashed view'); },
+          session: { protocol: { unhandle: () => {} }, closeAllConnections: async () => {} },
+          close: () => {},
+        },
+      },
+      runtime: { isRunning: () => false, request: async () => ({ ok: true }), close: async () => {} },
+    };
+    (service as any).fail(crashedEntry, 'The video editor stopped: crashed.');
+    equal(crashedEntry.ready, false);
+    editors.set(crashed.id, crashedEntry);
+
+    const deleted = service.store.open('session-a', { title: 'Deleted On Disk' });
+    rmSync(deleted.path, { recursive: true, force: true });
+    editors.set(deleted.id, {
+      id: deleted.id,
+      owner: 'session-a',
+      ready: true,
+      queue: Promise.resolve(),
+      lastUsed: Date.now(),
+      waits: new Set(),
+      loading: Promise.resolve(),
+      info: {},
+      version: '1.3.3',
+      view: {
+        getVisible: () => false,
+        setVisible: () => {},
+        webContents: {
+          isDestroyed: () => false,
+          executeJavaScript: async () => { throw new Error('should not flush deleted folder'); },
+          session: { protocol: { unhandle: () => {} }, closeAllConnections: async () => {} },
+          close: () => {},
+        },
+      },
+      runtime: { isRunning: () => true, request: async () => { throw new Error('should not prepare deleted folder'); }, close: async () => {} },
+    });
+
+    await service.prepareToClose();
+    equal(prepareCalls, 1);
+    service.abortClosePreparation();
+
+    // Active background export still blocks closing and restores panel visibility.
+    let visible = true;
+    (service as any).activeId = unloaded.id;
+    editors.get(unloaded.id).view.getVisible = () => visible;
+    editors.get(unloaded.id).view.setVisible = (next: boolean) => { visible = next; };
+    editors.get(unloaded.id).view.getBounds = () => ({ x: 0, y: 0, width: 800, height: 600 });
+    editors.get(unloaded.id).view.setBounds = () => {};
+    editors.get(unloaded.id).runtime.request = async () => {
+      throw new Error('A cached export or motion import is running. Finish it or cancel it before closing.');
+    };
+    await rejects(() => service.prepareToClose(), /export or motion import is running/);
+    equal(visible, true);
+
+    await service.dispose(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname, 'video-editing-store-result.json'), 'video-editing-store').then(code => { process.exitCode = code; });

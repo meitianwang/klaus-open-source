@@ -1,9 +1,12 @@
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Data } from '../main/visuals/data';
+import { PhotoEditingService } from '../main/photo-editing/service';
 import { PhotoEditingStore, type PhotoEditingProject } from '../main/photo-editing/store';
+import { PrototypeService } from '../main/prototype/service';
 import { PHOTO_EDITING_TOOL_FIELDS, photoEditingTools } from '../main/photo-editing/tools';
 import { visualArtifact } from '../main/visuals/artifacts';
 import { toolArtifactPaths } from '../main/services/tool-artifact-paths';
@@ -148,6 +151,73 @@ h.test('tool declarations, visual artifact projection and export path extraction
     { structuredContent: { id: 'pw-1', path: '/tmp/hero-preview.png', format: 'png', width: 960, height: 640 } },
   );
   deepEqual(previewed, ['/tmp/hero-preview.png']);
+});
+
+h.test('PrototypeService and PhotoEditingService prepareToClose skip crashed or externally removed workspaces', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-photo-prototype-close-'));
+  const win = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    setMaxListeners: () => {},
+    getMaxListeners: () => 10,
+    getContentSize: () => [1280, 800],
+    contentView: { removeChildView: () => {} },
+    webContents: Object.assign(new EventEmitter(), { id: 1, isDestroyed: () => false, getZoomFactor: () => 1 }),
+  });
+  const prototype = new PrototypeService({
+    configRoot: root,
+    window: win as any,
+    pluginRoot: () => undefined,
+    registerRenderer: () => {},
+    unregisterRenderer: () => {},
+    emit: () => {},
+    language: () => 'zh',
+  });
+  const photo = new PhotoEditingService({
+    configRoot: root,
+    window: win as any,
+    pluginRoot: () => undefined,
+    readRoots: () => [root],
+    writeRoots: () => [root],
+    registerRenderer: () => {},
+    unregisterRenderer: () => {},
+    emit: () => {},
+    language: () => 'zh',
+  });
+  try {
+    const removedDesign = prototype.store.open('session-a', { title: 'Removed Prototype' });
+    rmSync(join(prototype.store.root, removedDesign.id), { recursive: true, force: true });
+    const crashedDesign = prototype.store.open('session-a', { title: 'Crashed Prototype' });
+    const mockPartition = { protocol: { unhandle: () => {} }, closeAllConnections: async () => {}, clearStorageData: async () => {} };
+    const crashedProtoEntry = {
+      id: crashedDesign.id, owner: 'session-a', ready: true, runtimeVersion: '2.0.5', waits: new Set(),
+      loading: Promise.resolve(), queue: Promise.resolve(), lastUsed: Date.now(), partition: mockPartition,
+      view: { getVisible: () => false, setVisible: () => {}, webContents: { isDestroyed: () => false, close: () => {}, executeJavaScript: async () => { throw new Error('crashed'); } } },
+    };
+    (prototype as any).fail(crashedProtoEntry, 'The interface editor stopped: crashed.');
+    equal(crashedProtoEntry.ready, false);
+    (prototype as any).editors.set(crashedDesign.id, crashedProtoEntry);
+    (prototype as any).editors.set(removedDesign.id, {
+      id: removedDesign.id, owner: 'session-a', ready: true, runtimeVersion: '2.0.5', waits: new Set(),
+      loading: Promise.resolve(), queue: Promise.resolve(), lastUsed: Date.now(), partition: mockPartition,
+      view: { getVisible: () => false, setVisible: () => {}, webContents: { isDestroyed: () => false, close: () => {}, executeJavaScript: async () => { throw new Error('removed'); } } },
+    });
+    await prototype.prepareToClose();
+    prototype.abortClosePreparation();
+
+    const removedPhoto = photo.store.open('session-a', { title: 'Removed Photo' });
+    rmSync(join(photo.store.root, removedPhoto.id), { recursive: true, force: true });
+    (photo as any).editors.set(removedPhoto.id, {
+      id: removedPhoto.id, owner: 'session-a', window: win, ready: true, runtimeVersion: '1.0.0', waits: new Set(),
+      loading: Promise.resolve(), queue: Promise.resolve(), lastUsed: Date.now(), partition: mockPartition,
+      view: { getVisible: () => false, setVisible: () => {}, webContents: { isDestroyed: () => false, close: () => {}, executeJavaScript: async () => { throw new Error('removed'); } } },
+    });
+    await photo.prepareToClose();
+    photo.abortClosePreparation();
+  } finally {
+    await prototype.dispose(true);
+    await photo.dispose(true);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname, 'photo-editing-store-result.json'), 'photo-editing-store').then(code => { process.exitCode = code; });

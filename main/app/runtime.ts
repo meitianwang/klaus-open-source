@@ -513,6 +513,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     prepareToQuit: () => prepareUpdate(),
     installationFailedAfterPrepare: (error, staged) => {
       log.write('updater-handoff-failed', String(error));
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!closing) {
+        setImmediate(() => {
+          show();
+          dialog.showErrorBox('Klaus could not finish updating', staged
+            ? `${reason}\n\nThe update is staged and will finish the next time Klaus quits.`
+            : reason);
+        });
+        return;
+      }
       dialog.showErrorBox('Klaus could not finish updating', staged
         ? 'The update is staged, but Klaus could not finish closing all work. Reopen Klaus to finish updating.'
         : 'The update could not start. Reopen Klaus and try again.');
@@ -947,18 +957,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       artifactPaths.forget(id);
       digram.releaseSession(id);
       model3d.releaseSession(id);
-      prototype.releaseSession(id);
-      videoEditing.releaseSession(id);
-      await ppt.releaseSession(id);
-      await design.releaseSession(id);
-      photoEditing.releaseSession(id);
-      motionGraphics.releaseSession(id); equityResearch.releaseSession(id);
+      await prototype.releaseSession(id, { deleted: true });
+      await videoEditing.releaseSession(id, { deleted: true });
+      await ppt.releaseSession(id, { deleted: true });
+      await design.releaseSession(id, { deleted: true });
+      await photoEditing.releaseSession(id, { deleted: true });
+      await motionGraphics.releaseSession(id, { deleted: true });
+      await equityResearch.releaseSession(id, { deleted: true });
       runPreview?.releaseSession(id);
       widgets.releaseSession(id);
       await browserMcp.releaseSession(id);
       await agentTasks?.remove(id);
     },
-    onClosed: async id => { await ppt.releaseSession(id); await design.releaseSession(id); photoEditing.releaseSession(id); motionGraphics.releaseSession(id); equityResearch.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); media.revokeSession(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
+    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); media.revokeSession(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
     browserTurnStarted: (id, turnId) => browserMcp.chrome.turnStarted(id, turnId),
     browserTurnEnded: id => browserMcp.chrome.turnEnded(id),
     onClosing: async (id, engineId, generation) => { state.markModelChanged(id); await Promise.all([mcpRuntime?.retire(id, engineId, generation), computerUse?.releaseSession(id), connectors?.releaseSession(id), mediaGeneration?.releaseSession(id)]); },
@@ -3548,9 +3559,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     if (!closing) {
       prototype.abortClosePreparation();
       videoEditing.abortClosePreparation();
+      ppt.abortClosePreparation();
+      design.abortClosePreparation();
       photoEditing.abortClosePreparation();
       motionGraphics.abortClosePreparation();
       equityResearch.abortClosePreparation();
+      preparingUpdate = false;
+      resumeLedger.unfreeze();
+      resumeLedger.set(state.runningSessions());
       drainPromise = undefined;
     }
     throw error;
@@ -3570,7 +3586,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         () => updater.dispose(),
         () => delivery.close(), () => ipcMain.removeListener(HOST_CHANNELS.deliveryAck, acknowledge),
         () => subscriptions.close(), () => ipcMain.removeListener(HOST_CHANNELS.listenerState, listenerState),
-        () => prototype.dispose(), () => videoEditing.dispose(), () => ppt.dispose(), () => design.dispose(), () => photoEditing.dispose(), () => motionGraphics.dispose(), () => equityResearch.dispose(),
+        () => prototype.dispose(true), () => videoEditing.dispose(true), () => ppt.dispose(true), () => design.dispose(true), () => photoEditing.dispose(true), () => motionGraphics.dispose(true), () => equityResearch.dispose(true),
         () => menuDiagnostics.close(),
         () => nativeContentFind.close(),
         () => Promise.all([...canvasByWindow.values()].map(service => service.dispose())), () => browser.dispose(), () => chat.close(), () => tray?.destroy(), closePreviews,

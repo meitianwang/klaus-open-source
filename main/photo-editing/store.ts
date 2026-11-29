@@ -179,6 +179,15 @@ export class PhotoEditingStore {
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   }
 
+  exists(id: unknown, sessionId: string): boolean {
+    try {
+      this.load(id, sessionId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   bytes(project: PhotoEditingProject, index: number): Buffer {
     const file = project.files[index];
     if (!file || !project.generation) throw new Error('No saved photo-editing document.');
@@ -265,7 +274,11 @@ export class PhotoEditingStore {
       writeAtomic(join(target, 'snapshot.json'), next as unknown as Data);
       writeAtomic(join(directory, 'project.json'), next as unknown as Data);
     } catch (error) {
-      if (this.load(id, sessionId).generation !== generation) {
+      try {
+        if (this.load(id, sessionId).generation !== generation) {
+          rmSync(target, { recursive: true, force: true });
+        }
+      } catch {
         rmSync(target, { recursive: true, force: true });
       }
       throw error;

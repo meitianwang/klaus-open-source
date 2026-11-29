@@ -85,5 +85,19 @@ h.test('freeze before the first running change preserves a recovery snapshot', a
   assertDeepEqual(ids(file), ['old'], 'recovery snapshot survives a shutdown with no live turns');
 });
 
+h.test('unfreeze restores live tracking when an update barrier is cancelled', async () => {
+  const { ledger, file } = fixture();
+  ledger.set(['a']);
+  await ledger.flush();
+  await ledger.freeze();
+  ledger.set(['b']);
+  await ledger.flush();
+  assertDeepEqual(ids(file), ['a'], 'frozen ledger ignores changes during close preparation');
+  ledger.unfreeze();
+  ledger.set(['b']);
+  await ledger.flush();
+  assertDeepEqual(ids(file), ['b'], 'unfrozen ledger resumes tracking live sessions');
+});
+
 void h.finish(join(__dirname, 'resume-ledger-result.json'), 'resume-ledger')
   .then(code => { for (const root of roots) rmSync(root, { recursive: true, force: true }); process.exit(code); });

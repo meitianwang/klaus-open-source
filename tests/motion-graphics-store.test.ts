@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MotionGraphicsService } from '../main/motion-graphics/service';
 import { MotionGraphicsStore, type MotionGraphicsProject } from '../main/motion-graphics/store';
 import { MOTION_GRAPHICS_TOOL_FIELDS, motionGraphicsTools } from '../main/motion-graphics/tools';
 import { visualArtifact } from '../main/visuals/artifacts';
@@ -196,6 +198,53 @@ h.test('tool declarations, visual artifact projection and export path extraction
     { structuredContent: { id: 'mg-1', path: '/tmp/opener-sheet.png', format: 'png', mode: 'contact_sheet', width: 1680, height: 640 } },
   );
   deepEqual(previewed, ['/tmp/opener-sheet.png']);
+});
+
+h.test('MotionGraphicsService prepareToClose skips crashed or externally removed workspaces', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-motion-graphics-close-'));
+  const win = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    setMaxListeners: () => {},
+    getMaxListeners: () => 10,
+    getContentSize: () => [1280, 800],
+    contentView: { removeChildView: () => {} },
+    webContents: Object.assign(new EventEmitter(), { id: 1, isDestroyed: () => false, getZoomFactor: () => 1 }),
+  });
+  const motion = new MotionGraphicsService({
+    configRoot: root,
+    window: win as any,
+    pluginRoot: () => undefined,
+    readRoots: () => [root],
+    writeRoots: () => [root],
+    registerRenderer: () => {},
+    unregisterRenderer: () => {},
+    emit: () => {},
+    language: () => 'zh',
+  });
+  try {
+    const removed = motion.store.open('session-a', { title: 'Removed Motion' });
+    rmSync(join(motion.store.root, removed.id), { recursive: true, force: true });
+    const crashed = motion.store.open('session-a', { title: 'Crashed Motion' });
+    const mockPartition = { protocol: { unhandle: () => {} }, closeAllConnections: async () => {}, clearStorageData: async () => {} };
+    const crashedEntry = {
+      id: crashed.id, owner: 'session-a', window: win, ready: true, runtimeVersion: '1.0.0', waits: new Set(),
+      loading: Promise.resolve(), queue: Promise.resolve(), lastUsed: Date.now(), partition: mockPartition,
+      view: { getVisible: () => false, setVisible: () => {}, webContents: { isDestroyed: () => false, close: () => {}, executeJavaScript: async () => { throw new Error('crashed'); } } },
+    };
+    (motion as any).fail(crashedEntry, 'The motion-graphics studio stopped: crashed.');
+    equal(crashedEntry.ready, false);
+    (motion as any).editors.set(crashed.id, crashedEntry);
+    (motion as any).editors.set(removed.id, {
+      id: removed.id, owner: 'session-a', window: win, ready: true, runtimeVersion: '1.0.0', waits: new Set(),
+      loading: Promise.resolve(), queue: Promise.resolve(), lastUsed: Date.now(), partition: mockPartition,
+      view: { getVisible: () => false, setVisible: () => {}, webContents: { isDestroyed: () => false, close: () => {}, executeJavaScript: async () => { throw new Error('removed'); } } },
+    });
+    await motion.prepareToClose();
+    motion.abortClosePreparation();
+  } finally {
+    await motion.dispose(true);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname, 'motion-graphics-store-result.json'), 'motion-graphics-store').then(code => { process.exitCode = code; });

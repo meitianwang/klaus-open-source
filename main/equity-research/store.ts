@@ -90,4 +90,17 @@ export class EquityResearchStore {
     if (version > 24) rmSync(join(directory, `${version - 24}.json`), { force: true });
     return { ok: true, conflict: false, version, project: next } as const;
   }
+
+  exists(id: unknown, owner: string): boolean {
+    try {
+      this.load(id, owner);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  releaseSession(owner: string): void {
+    this.current.delete(owner);
+  }
 }

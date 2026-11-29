@@ -8,7 +8,7 @@ import { preloadFor } from '../app/windows';
 import type { HandlerContext } from '../ipc/registry';
 import type { Json } from '../ipc/contract';
 import { VisualCapabilityServer } from '../visuals/capability-server';
-import { inside, message, readBounded, record, text, type Data } from '../visuals/data';
+import { inside, message, readBounded, record, text, withCloseTimeout, type Data } from '../visuals/data';
 import { canCaptureNativeViewSnapshot, captureNativeViewSnapshot } from '../utils/native-view-snapshot';
 import { PrototypeStore, type PrototypeProject } from './store';
 import { prototypeTools } from './tools';
@@ -140,6 +140,7 @@ export class PrototypeService {
     });
   }
   private fail(editor: EditorView, error: string): void {
+    editor.ready = false;
     editor.failure = error;
     for (const wait of editor.waits) { clearTimeout(wait.timer); wait.reject(new Error(error)); }
     editor.waits.clear();
@@ -177,12 +178,17 @@ export class PrototypeService {
       await this.waitUntilReady(editor);
       return editor;
     }
+    for (const candidate of [...this.editors.values()]) {
+      if (candidate.view.getVisible()) continue;
+      if (candidate.failure || candidate.view.webContents.isDestroyed() || !this.store.exists(candidate.id, candidate.owner)) {
+        await this.removeEditor(candidate);
+      }
+    }
     if (this.editors.size >= 3) {
       const oldest = [...this.editors.values()].filter(entry => !entry.view.getVisible() && entry.ready && !entry.failure)
         .sort((left, right) => left.lastUsed - right.lastUsed)[0];
       if (!oldest) throw new Error('The design editor cache is busy. Finish opening the current design and retry.');
-      await oldest.queue;
-      await oldest.view.webContents.executeJavaScript('window.klausPrototype.flush()', true);
+      await this.flushOne(oldest);
       if (oldest.view.getVisible()) throw new Error('The design became active while saving. Retry opening the other design.');
       await this.removeEditor(oldest);
     }
@@ -224,7 +230,7 @@ export class PrototypeService {
     const contents = view.webContents;
     this.options.registerRenderer(contents.id, 'prototype');
     const url = `${APP_SCHEME}://${APP_HOST}/prototype/index.html?${new URLSearchParams({ id: project.id })}`;
-    contents.on('will-navigate', (event, destination) => { if (destination !== url) event.preventDefault(); });
+    contents.on('will-navigate', (event, destination) => { if (destination !== url) event.preventDefault(); else entry.ready = false; });
     contents.on('will-redirect', event => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     contents.on('render-process-gone', (_event, details) => this.fail(entry, `The interface editor stopped: ${details.reason}.`));
@@ -237,9 +243,16 @@ export class PrototypeService {
     view.setVisible(false);
     this.options.window.contentView.addChildView(view);
     entry.loading = contents.loadURL(url).catch(error => { this.fail(entry, message(error)); throw error; });
-    await entry.loading;
-    await this.waitUntilReady(entry);
-    return entry;
+    try {
+      await entry.loading;
+      await this.waitUntilReady(entry);
+      return entry;
+    } catch (error) {
+      if (!entry.ready && this.editors.get(project.id) === entry) {
+        await this.removeEditor(entry).catch(cleanup => this.log('prototype-cleanup-error', { id: entry.id, error: message(cleanup) }));
+      }
+      throw error;
+    }
   }
   private async request(project: PrototypeProject, method: string, params: Data = {}): Promise<Data> {
     const editor = await this.editor(project);
@@ -531,28 +544,56 @@ export class PrototypeService {
       default: throw new Error(`Unknown interface design channel: ${context.channel}`);
     }
   }
-  releaseSession(owner: string): void { this.mcp.releaseSession(owner); this.store.releaseSession(owner); }
-  async flush(): Promise<void> {
-    for (const editor of this.editors.values()) {
-      if (!editor.view.webContents.isDestroyed() && editor.ready) {
-        try { await editor.queue; await editor.view.webContents.executeJavaScript('window.klausPrototype.flush()', true); }
-        catch (error) {
-          this.log('prototype-final-save-failed', { id: editor.id, error: message(error) });
-          throw new Error('The interface design still has unsaved edits. Retry saving before closing its editor.');
-        }
-      }
+  async releaseSession(owner: string, options?: { deleted?: boolean }): Promise<void> {
+    this.mcp.releaseSession(owner);
+    this.store.releaseSession(owner);
+    for (const editor of [...this.editors.values()]) {
+      if (editor.owner !== owner) continue;
+      if (!options?.deleted && editor.view.getVisible()) continue;
+      try { await this.flushOne(editor); }
+      catch (error) { this.log('prototype-release-flush-error', { id: editor.id, error: message(error) }); }
+      await this.removeEditor(editor).catch(error => this.log('prototype-release-remove-error', { id: editor.id, error: message(error) }));
     }
   }
-  async dispose(): Promise<void> {
+  private async flushOne(editor: EditorView): Promise<void> {
+    if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure) return;
+    if (!this.store.exists(editor.id, editor.owner)) {
+      this.log('prototype-flush-skipped-missing', { id: editor.id });
+      return;
+    }
+    try {
+      await withCloseTimeout(
+        (async () => {
+          await editor.queue;
+          if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure || !this.store.exists(editor.id, editor.owner)) return;
+          await editor.view.webContents.executeJavaScript('window.klausPrototype?.flush?.()', true);
+        })(),
+        15_000,
+        'The interface design timed out while saving.',
+      );
+    } catch (error) {
+      if (!this.store.exists(editor.id, editor.owner)) return;
+      this.log('prototype-final-save-failed', { id: editor.id, error: message(error) });
+      throw new Error('The interface design still has unsaved edits. Retry saving before closing its editor.');
+    }
+  }
+  async flush(): Promise<void> {
+    for (const editor of this.editors.values()) await this.flushOne(editor);
+  }
+  async dispose(force = false): Promise<void> {
     if (this.closed) return;
-    await this.prepareToClose();
+    if (!force) await this.prepareToClose();
     if (this.closed) return;
     this.closed = true;
-    this.options.window.removeListener('resize', this.resize);
-    this.options.window.webContents.removeListener('zoom-changed', this.resize);
+    if (!this.options.window.isDestroyed()) {
+      this.options.window.removeListener('resize', this.resize);
+      if (!this.options.window.webContents.isDestroyed()) {
+        this.options.window.webContents.removeListener('zoom-changed', this.resize);
+      }
+    }
     for (const request of this.openRequests.values()) { clearTimeout(request.timer); request.resolve({ ok: false, error: 'The design service closed.' }); }
     this.openRequests.clear();
-    for (const editor of this.editors.values()) {
+    for (const editor of [...this.editors.values()]) {
       this.fail(editor, 'The design service closed.');
       await this.removeEditor(editor);
     }

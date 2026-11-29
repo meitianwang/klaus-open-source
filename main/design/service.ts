@@ -9,7 +9,7 @@ import { preloadFor } from '../app/windows';
 import { HOST_CHANNELS } from '../ipc/host-channels';
 import { decodeBinary } from '../ipc/binary';
 import { VisualCapabilityServer } from '../visuals/capability-server';
-import { inside, message, record, text, type Data } from '../visuals/data';
+import { inside, message, record, text, withCloseTimeout, type Data } from '../visuals/data';
 import { canCaptureNativeViewSnapshot, captureNativeViewSnapshot } from '../utils/native-view-snapshot';
 import { DesignStore, designContentType, type DesignDocument, type DesignFile, type DesignValidationRecord } from './store';
 import { DesignRuntime } from './runtime';
@@ -369,9 +369,14 @@ export class DesignService {
     view.setBounds({ x: 0, y: 0, width: 1440, height: 1000 }); view.setVisible(false);
     editor.window.contentView.addChildView(view);
     editor.loading = view.webContents.loadURL(url).catch(error => { editor.failure = message(error); throw error; });
-    await editor.loading;
-    void this.postAuthoringActivity(editor, this.authoringOwners.has(owner));
-    return editor;
+    try {
+      await editor.loading;
+      void this.postAuthoringActivity(editor, this.authoringOwners.has(owner));
+      return editor;
+    } catch (error) {
+      if (this.editors.get(key) === editor) await this.removeEditor(editor).catch(() => {});
+      throw error;
+    }
   }
   setAuthoringActivity(runningOwners: readonly string[]): void {
     this.authoringOwners = new Set(runningOwners);
@@ -675,16 +680,18 @@ export class DesignService {
     }
     throw new Error('Unknown design channel.');
   }
-  async releaseSession(owner: string): Promise<void> {
+  async releaseSession(owner: string, options?: { deleted?: boolean }): Promise<void> {
     this.mcp.releaseSession(owner);
     this.retiring.add(owner);
     try {
       await Promise.allSettled([...(this.operations.get(owner) ?? [])]);
       for (const editor of [...this.editors.values()].filter(item => item.owner === owner)) {
-        await this.flush(editor);
-        await this.removeEditor(editor);
+        if (!options?.deleted && editor.view.getVisible()) continue;
+        try { await this.flush(editor); }
+        catch (error) { this.log('design-release-flush-error', { id: editor.id, error: message(error) }); }
+        await this.removeEditor(editor).catch(error => this.log('design-release-remove-error', { id: editor.id, error: message(error) }));
       }
-      this.runtime.release(owner);
+      if (![...this.editors.values()].some(editor => editor.owner === owner)) this.runtime.release(owner);
     } finally { this.retiring.delete(owner); }
   }
   private async removeEditor(editor: Editor): Promise<void> {
@@ -698,18 +705,34 @@ export class DesignService {
     await editor.partition.closeAllConnections();
   }
   private async flush(editor: Editor): Promise<void> {
-    await editor.loading;
-    if (editor.failure) throw new Error(editor.failure);
-    await this.waitForReport(editor);
-    await editor.view.webContents.executeJavaScript("window.__klausPresentationController?.command('save_now')", true);
+    await withCloseTimeout(editor.loading.catch(() => {}), 10_000, 'The design canvas editor is still loading.').catch(() => {});
+    if (editor.failure || editor.view.webContents.isDestroyed()) return;
+    if (!this.store.exists(editor.owner, editor.id) || this.store.files(editor.owner, editor.id).length === 0) return;
+    const probe = record(await withCloseTimeout(
+      editor.view.webContents.executeJavaScript('({ report: window.__klausPresentationReport ?? null, hasController: Boolean(window.__klausPresentationController) })'),
+      5_000,
+      'The design canvas editor did not respond.',
+    ).catch(() => ({})));
+    if (!probe.report || !probe.hasController) return;
+    await withCloseTimeout(
+      editor.view.webContents.executeJavaScript("window.__klausPresentationController?.command('save_now')", true),
+      10_000,
+      'The design canvas has not finished saving. Its editor and recovery data were kept.',
+    );
     const deadline = Date.now() + 15_000;
     let saved = 0;
     while (Date.now() < deadline && !editor.view.webContents.isDestroyed()) {
-      const report = record(await editor.view.webContents.executeJavaScript('window.__klausPresentationReport ?? null'));
+      if (!this.store.exists(editor.owner, editor.id)) return;
+      const report = record(await withCloseTimeout(
+        editor.view.webContents.executeJavaScript('window.__klausPresentationReport ?? null'),
+        5_000,
+        'The design canvas has not finished saving. Its editor and recovery data were kept.',
+      ));
       saved = report.saved === 'saved' ? saved + 1 : 0;
       if (saved >= 3) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
+    if (editor.view.webContents.isDestroyed() || !this.store.exists(editor.owner, editor.id)) return;
     throw new Error('The design canvas has not finished saving. Its editor and recovery data were kept.');
   }
   async prepareToClose(): Promise<void> {
@@ -719,13 +742,18 @@ export class DesignService {
       for (const editor of this.editors.values()) await this.flush(editor);
     } catch (error) { this.closing = false; throw error; }
   }
+  abortClosePreparation(): void {
+    if (!this.closed) this.closing = false;
+  }
   async dispose(force = false): Promise<void> {
     if (this.closed) return;
     if (!this.closing && !force) await this.prepareToClose();
     this.closed = true;
     for (const window of this.windows.values()) {
-      window.removeListener('resize', this.resize);
-      if (!window.webContents.isDestroyed()) window.webContents.removeListener('zoom-changed', this.resize);
+      if (!window.isDestroyed()) {
+        window.removeListener('resize', this.resize);
+        if (!window.webContents.isDestroyed()) window.webContents.removeListener('zoom-changed', this.resize);
+      }
     }
     this.windows.clear(); this.active.clear(); this.bounds.clear(); this.revisions.clear();
     for (const pending of this.openRequests.values()) { clearTimeout(pending.timer); pending.resolve({ ok: false, error: 'The Design Canvas service closed.' }); }

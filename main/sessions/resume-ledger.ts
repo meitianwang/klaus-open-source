@@ -107,6 +107,11 @@ export class ResumeLedger {
     this.frozen = true;
   }
 
+  /** Restore live tracking when an update or quit barrier is cancelled before shutdown starts. */
+  unfreeze(): void {
+    this.frozen = false;
+  }
+
   /** Synchronous-ish flush: the pending state is on disk when this resolves. */
   flush(): Promise<void> {
     if (this.frozen) return Promise.resolve();

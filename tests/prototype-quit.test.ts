@@ -98,4 +98,42 @@ h.test('a teardown failure after saving retains the existing terminal shutdown b
   assert(run.calls.indexOf('save') < run.calls.indexOf('shutdown'), 'the save barrier precedes destructive teardown');
   assert(!run.calls.includes('save-error') && !run.calls.includes('release-lock'), 'terminal teardown errors cannot reopen partially closed resources');
 });
+h.test('any secondary editor close refusal cancels quit cleanly and restores earlier prepared editors', async () => {
+  for (const failingKey of ['ppt', 'design', 'photoEditing', 'motionGraphics', 'equityResearch'] as const) {
+    const calls: string[] = [];
+    const makeService = (name: string) => ({
+      prepareToClose: async () => {
+        calls.push(`prepare:${name}`);
+        if (name === failingKey) throw new Error(`${name} still busy`);
+      },
+      abortClosePreparation: () => { calls.push(`abort:${name}`); },
+    });
+    const context = createContext({
+      quitting: false, quitReady: false, ownershipFailure: undefined,
+      preparation: Promise.resolve(), startup: Promise.resolve(), process: { connected: false },
+      console: { error: () => { calls.push('error'); } },
+      app: { isReady: () => true, isPackaged: true, exit: (code: number) => { calls.push(`exit:${code}`); }, quit: () => { calls.push('quit'); } },
+      runtime: {
+        prototype: makeService('prototype'),
+        videoEditing: makeService('videoEditing'),
+        ppt: makeService('ppt'),
+        design: makeService('design'),
+        photoEditing: makeService('photoEditing'),
+        motionGraphics: makeService('motionGraphics'),
+        equityResearch: makeService('equityResearch'),
+        shutdown: async () => { calls.push('shutdown'); },
+        show: () => { calls.push('show'); },
+      },
+      guard: { close: async () => { calls.push('release-lock'); } },
+      dialog: { showErrorBox: (title: string, body: string) => { calls.push(`dialog:${title}:${body}`); } },
+    });
+    const handler = runInContext(`${code}\nregisteredQuit`, context) as (event: { preventDefault(): void }) => void;
+    handler({ preventDefault: () => { calls.push('prevent-quit'); } });
+    await waitFor(() => calls.some(item => item.startsWith('dialog:')), 1000, `${failingKey} refusal shows recoverable dialog`);
+    assertEqual(context.quitting, false, `${failingKey} refusal resets quitting`);
+    assertEqual(context.quitReady, false, `${failingKey} refusal keeps quit gate armed`);
+    assert(calls.includes('abort:prototype') && calls.includes('abort:videoEditing') && calls.includes(`abort:${failingKey}`), `${failingKey} refusal aborts all editor preparations`);
+    assert(!calls.includes('shutdown') && !calls.some(item => item.startsWith('exit:')), `${failingKey} refusal never triggers destructive exit`);
+  }
+});
 void h.finish(join(logs, 'quit-result.json'), 'prototype-quit').then(code => { process.exitCode = code; });

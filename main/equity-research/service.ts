@@ -10,7 +10,7 @@ import { preloadFor } from '../app/windows';
 import type { Json } from '../ipc/contract';
 import type { HandlerContext } from '../ipc/registry';
 import { VisualCapabilityServer } from '../visuals/capability-server';
-import { inside, message, readBounded, record, text, type Data } from '../visuals/data';
+import { inside, message, readBounded, record, text, withCloseTimeout, type Data } from '../visuals/data';
 import { canCaptureNativeViewSnapshot, captureNativeViewSnapshot } from '../utils/native-view-snapshot';
 import { EquityResearchStore, type EquityResearchProject } from './store';
 import { EQUITY_RESEARCH_TOOL_FIELDS, equityResearchTools } from './tools';
@@ -73,7 +73,7 @@ export class EquityResearchService {
     this.store = new EquityResearchStore(options.configRoot);
     this.mcp = new VisualCapabilityServer('klaus-equity', equityResearchTools, (owner, name, args) => this.call(owner, name, args), () => this.enabled());
     this.trackWindow(options.window);
-    nativeTheme.on('updated', this.refreshLanguage);
+    nativeTheme?.on?.('updated', this.refreshLanguage);
   }
 
   private enabled(): boolean {
@@ -255,6 +255,7 @@ export class EquityResearchService {
   }
 
   private fail(editor: EditorView, error: string): void {
+    editor.ready = false;
     editor.failure = error;
     for (const wait of editor.waits) {
       clearTimeout(wait.timer);
@@ -323,13 +324,18 @@ export class EquityResearchService {
       await this.waitUntilReady(editor);
       return editor;
     }
+    for (const candidate of [...this.editors.values()]) {
+      if (candidate.view.getVisible()) continue;
+      if (candidate.failure || candidate.view.webContents.isDestroyed() || !this.store.exists(candidate.id, candidate.owner)) {
+        await this.removeEditor(candidate);
+      }
+    }
     if (this.editors.size >= 6) {
       const oldest = [...this.editors.values()]
         .filter(entry => !entry.view.getVisible() && entry.ready && !entry.failure)
         .sort((left, right) => left.lastUsed - right.lastUsed)[0];
       if (!oldest) throw new Error('The equity-research workspace cache is busy. Finish the current operation and retry.');
-      await oldest.queue;
-      if (record(await oldest.view.webContents.executeJavaScript("window.__klausEquityResearchRuntime.invoke('workspace.inspect')")).dirty) throw new Error('Save edits before opening another workspace.');
+      await this.flushEditorView(oldest);
       if (oldest.view.getVisible()) throw new Error('The equity-research studio became active while saving. Retry opening the other workspace.');
       await this.removeEditor(oldest);
     }
@@ -421,6 +427,7 @@ export class EquityResearchService {
     const url = `${APP_SCHEME}://${APP_HOST}/equity-research/index.html?${new URLSearchParams({ id: project.id })}`;
     contents.on('will-navigate', (event, destination) => {
       if (destination !== url) event.preventDefault();
+      else entry.ready = false;
     });
     contents.on('will-redirect', event => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -437,9 +444,16 @@ export class EquityResearchService {
       this.fail(entry, message(error));
       throw error;
     });
-    await entry.loading;
-    await this.waitUntilReady(entry);
-    return entry;
+    try {
+      await entry.loading;
+      await this.waitUntilReady(entry);
+      return entry;
+    } catch (error) {
+      if (!entry.ready && this.editors.get(project.id) === entry) {
+        await this.removeEditor(entry).catch(cleanup => this.log('equity-research-cleanup-error', { id: entry.id, error: message(cleanup) }));
+      }
+      throw error;
+    }
   }
 
   private async request(project: EquityResearchProject, method: string, params: Data = {}): Promise<Data> {
@@ -787,21 +801,57 @@ export class EquityResearchService {
     }
   }
 
-  releaseSession(owner: string): void {
+  async releaseSession(owner: string, options?: { deleted?: boolean }): Promise<void> {
     this.mcp.releaseSession(owner);
-    for (const editor of this.editors.values()) if (editor.owner === owner) void this.removeEditor(editor).catch(error => this.log('equity-research-release', { error: message(error) }));
+    this.store.releaseSession(owner);
+    for (const editor of [...this.editors.values()]) {
+      if (editor.owner !== owner) continue;
+      if (!options?.deleted && editor.view.getVisible()) continue;
+      try { await this.flushEditorView(editor); }
+      catch (error) { this.log('equity-research-release-flush-error', { id: editor.id, error: message(error) }); }
+      await this.removeEditor(editor).catch(error => this.log('equity-research-release', { error: message(error) }));
+    }
   }
 
-  async dispose(): Promise<void> {
+  private async flushEditorView(editor: EditorView): Promise<void> {
+    if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure) return;
+    if (!this.store.exists(editor.id, editor.owner)) {
+      this.log('equity-research-flush-skipped-missing', { id: editor.id });
+      return;
+    }
+    const inspected = record(await withCloseTimeout(
+      (async () => {
+        await editor.queue;
+        if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure || !this.store.exists(editor.id, editor.owner)) {
+          return { dirty: false };
+        }
+        return editor.view.webContents.executeJavaScript("window.__klausEquityResearchRuntime?.invoke ? window.__klausEquityResearchRuntime.invoke('workspace.inspect') : { dirty: false }", true);
+      })(),
+      10_000,
+      'The equity-research workspace timed out while saving.',
+    ));
+    if (!inspected.dirty) return;
+    if (!this.store.exists(editor.id, editor.owner)) return;
+    if (inspected.document && typeof inspected.document === 'object' && Number.isSafeInteger(inspected.version)) {
+      const saved = this.store.saveDocument(editor.id, editor.owner, {
+        expectedVersion: Number(inspected.version),
+        document: record(inspected.document),
+      });
+      if (saved.ok) return;
+    }
+    throw new Error('Save equity research edits before closing.');
+  }
+
+  async dispose(force = false): Promise<void> {
     if (this.closed) return;
-    await this.prepareToClose();
+    if (!force) await this.prepareToClose();
     if (this.closed) return;
     this.closed = true;
-    nativeTheme.removeListener('updated', this.refreshLanguage);
+    nativeTheme?.removeListener?.('updated', this.refreshLanguage);
     for (const { window: win, onResize } of this.trackedWindows.values()) {
       if (!win.isDestroyed()) {
         win.removeListener('resize', onResize);
-        win.webContents.removeListener('zoom-changed', onResize);
+        if (!win.webContents.isDestroyed()) win.webContents.removeListener('zoom-changed', onResize);
       }
     }
     this.trackedWindows.clear();
@@ -847,8 +897,7 @@ export class EquityResearchService {
     this.closePreparation = (async () => {
       await this.allocation;
       for (const editor of this.editors.values()) {
-        await editor.queue;
-        if (editor.ready && !editor.view.webContents.isDestroyed() && record(await editor.view.webContents.executeJavaScript("window.__klausEquityResearchRuntime.invoke('workspace.inspect')")).dirty) throw new Error('Save equity research edits before closing.');
+        await this.flushEditorView(editor);
       }
     })().catch(error => {
       this.abortClosePreparation();

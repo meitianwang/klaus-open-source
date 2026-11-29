@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, net, session, shell, WebContentsView } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { APP_HOST, APP_SCHEME } from '../app/protocol';
@@ -8,7 +8,7 @@ import { preloadFor } from '../app/windows';
 import type { HandlerContext } from '../ipc/registry';
 import type { Json } from '../ipc/contract';
 import { VisualCapabilityServer } from '../visuals/capability-server';
-import { inside, message, readBounded, record, text, type Data } from '../visuals/data';
+import { inside, message, readBounded, record, text, withCloseTimeout, type Data } from '../visuals/data';
 import { canCaptureNativeViewSnapshot, captureNativeViewSnapshot } from '../utils/native-view-snapshot';
 import { VideoEditingStore, type VideoEditingProject } from './store';
 import { VideoEditingRuntime } from './runtime';
@@ -143,6 +143,7 @@ export class VideoEditingService {
     this.editors.get(this.activeId)?.view.setBounds(this.rectangle(this.bounds));
   };
   private fail(editor: Editor, error: string): void {
+    editor.ready = false;
     editor.failure = error;
     for (const wait of editor.waits) { clearTimeout(wait.timer); wait.reject(new Error(error)); }
     editor.waits.clear();
@@ -186,6 +187,13 @@ export class VideoEditingService {
     this.assertEnabled();
     const current = this.editors.get(project.id);
     if (current) { await current.loading; await this.ready(current); return current; }
+    for (const candidate of [...this.editors.values()]) {
+      if (candidate.view.getVisible()) continue;
+      const persisted = this.store.loadIfPresent(candidate.id, candidate.owner);
+      if (candidate.failure || candidate.view.webContents.isDestroyed() || !persisted || !existsSync(persisted.path)) {
+        await this.remove(candidate);
+      }
+    }
     if (this.editors.size >= 3) {
       const oldest = [...this.editors.values()].filter(e => !e.view.getVisible() && e.ready && !e.failure).sort((a, b) => a.lastUsed - b.lastUsed)[0];
       if (!oldest) throw new Error('The video editor cache is busy. Finish opening the current workspace and retry.');
@@ -239,7 +247,7 @@ export class VideoEditingService {
     const contents = view.webContents;
     this.options.registerRenderer(contents.id, 'video-editing');
     const url = `${APP_SCHEME}://${APP_HOST}/video-editing/index.html?${new URLSearchParams({ id: project.id })}`;
-    contents.on('will-navigate', (event, to) => { if (to !== url) event.preventDefault(); });
+    contents.on('will-navigate', (event, to) => { if (to !== url) event.preventDefault(); else editor.ready = false; });
     contents.on('will-redirect', event => {
       // The original Studio exchanges its launch capability for a cookie and redirects its iframe.
       if (event.isMainFrame) event.preventDefault();
@@ -535,17 +543,41 @@ export class VideoEditingService {
       default: throw new Error(`Unknown video editing channel: ${context.channel}`);
     }
   }
-  releaseSession(owner: string): void { this.mcp.releaseSession(owner); this.store.releaseSession(owner); }
+  async releaseSession(owner: string, options?: { deleted?: boolean }): Promise<void> {
+    this.mcp.releaseSession(owner);
+    this.store.releaseSession(owner);
+    for (const editor of [...this.editors.values()]) {
+      if (editor.owner !== owner) continue;
+      if (!options?.deleted && editor.view.getVisible()) continue;
+      try { await this.flushEditor(editor); }
+      catch (error) { this.options.log?.('video-editor-release-flush-error', { id: editor.id, error: message(error) }); }
+      await this.remove(editor).catch(error => this.options.log?.('video-editor-release-remove-error', { id: editor.id, error: message(error) }));
+    }
+  }
   private async flushEditor(editor: Editor): Promise<void> {
-    if (editor.view.webContents.isDestroyed() || !editor.ready) {
-      if (editor.failure) throw new Error(editor.failure);
+    if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure) return;
+    const project = this.store.loadIfPresent(editor.id, editor.owner);
+    if (!project || !existsSync(project.path)) {
+      this.options.log?.('video-editor-flush-skipped-missing', { id: editor.id });
       return;
     }
-    await editor.queue;
-    const value: unknown = await editor.view.webContents.executeJavaScript('window.klausVideo.flush()', true);
+    const value: unknown = await withCloseTimeout(
+      (async () => {
+        await editor.queue;
+        if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure) return { ok: true };
+        return editor.view.webContents.executeJavaScript('window.klausVideo?.flush ? window.klausVideo.flush() : { ok: true }', true);
+      })(),
+      15_000,
+      'The video editor is still busy or has unsaved edits. Finish the current operation before closing.',
+    );
     const reply = record(value);
-    if (reply.ok === false) throw new Error(String(reply.error ?? 'The video still has unsaved edits.'));
-    await editor.runtime.request('prepare');
+    if (reply.ok === false) {
+      const detail = String(reply.error ?? 'The video still has unsaved edits.');
+      // If the Studio frame never mounted a project (or its project was unloaded), there are no in-frame edits to flush.
+      if (!/has not loaded a project/i.test(detail)) throw new Error(detail);
+    }
+    if (!existsSync(project.path) || !editor.runtime.isRunning()) return;
+    await editor.runtime.request('prepare', {}, 10_000);
   }
   prepareToClose(): Promise<void> {
     if (this.closed) return Promise.resolve();
@@ -571,15 +603,20 @@ export class VideoEditingService {
     this.restoreAfterClose?.();
     this.restoreAfterClose = undefined;
   }
-  async dispose(): Promise<void> {
+  async dispose(force = false): Promise<void> {
     if (this.closed) return;
-    await this.prepareToClose();
+    if (!force) await this.prepareToClose();
+    if (this.closed) return;
     this.closed = true;
-    this.options.window.removeListener('resize', this.resize);
-    this.options.window.webContents.removeListener('zoom-changed', this.resize);
+    if (!this.options.window.isDestroyed()) {
+      this.options.window.removeListener('resize', this.resize);
+      if (!this.options.window.webContents.isDestroyed()) {
+        this.options.window.webContents.removeListener('zoom-changed', this.resize);
+      }
+    }
     for (const request of this.openRequests.values()) { clearTimeout(request.timer); request.resolve({ ok: false, error: 'The video service closed.' }); }
     this.openRequests.clear();
-    for (const editor of this.editors.values()) await this.remove(editor);
+    for (const editor of [...this.editors.values()]) await this.remove(editor);
     await this.mcp.shutdown();
   }
 }

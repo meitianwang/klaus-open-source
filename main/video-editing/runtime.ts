@@ -40,6 +40,9 @@ export class VideoEditingRuntime {
     child.once('error', error => ended(error));
     child.once('exit', (code, signal) => ended(new Error(`The video runtime stopped (${code ?? signal}). Its project files were preserved.`)));
   }
+  isRunning(): boolean {
+    return Boolean(this.process && !this.stopped && this.process.exitCode === null);
+  }
   request(method: string, params: Data = {}, timeoutMs = 120_000): Promise<Data> {
     this.start();
     const child = this.process!, id = ++this.nextId;
@@ -55,13 +58,14 @@ export class VideoEditingRuntime {
   async close(): Promise<void> {
     if (this.stopped) return;
     const child = this.process;
-    if (!child) { this.stopped = true; return; }
-    await this.request('close', {}, 30_000);
+    if (!child || child.exitCode !== null) { this.stopped = true; this.process = undefined; return; }
+    try { await this.request('close', {}, 10_000); } catch { /* process exited or stopped responding */ }
     this.stopped = true;
-    child.stdin.end();
-    await new Promise<void>((resolve, reject) => {
+    try { child.stdin.end(); } catch { /* stdin closed */ }
+    await new Promise<void>(resolve => {
       if (child.exitCode !== null) { resolve(); return; }
-      const timer = setTimeout(() => { child.kill(); reject(new Error('The video runtime did not finish shutting down.')); }, 10_000);
+      const timer = setTimeout(() => { try { child.kill(); } catch { /* exited */ } resolve(); }, 5_000);
+      timer.unref?.();
       child.once('exit', () => { clearTimeout(timer); resolve(); });
     });
   }

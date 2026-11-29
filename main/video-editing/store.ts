@@ -103,6 +103,9 @@ export class VideoEditingStore {
     if (data.sessionId !== owner) throw new Error('Video workspace belongs to another chat.');
     return data as unknown as VideoEditingProject;
   }
+  loadIfPresent(id: unknown, owner: string): VideoEditingProject | null {
+    try { return this.load(id, owner); } catch { return null; }
+  }
   list(owner: string): VideoEditingProject[] {
     return readdirSync(this.root).filter(id => ID.test(id)).flatMap(id => {
       try { return [this.load(id, owner)]; } catch { return []; }

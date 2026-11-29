@@ -8,7 +8,7 @@ import { preloadFor } from '../app/windows';
 import type { Json } from '../ipc/contract';
 import type { HandlerContext } from '../ipc/registry';
 import { VisualCapabilityServer } from '../visuals/capability-server';
-import { inside, message, readBounded, record, text, type Data } from '../visuals/data';
+import { inside, message, readBounded, record, text, withCloseTimeout, type Data } from '../visuals/data';
 import { canCaptureNativeViewSnapshot, captureNativeViewSnapshot } from '../utils/native-view-snapshot';
 import { PhotoEditingStore, type PhotoEditingProject } from './store';
 import { PHOTO_EDITING_TOOL_FIELDS, photoEditingTools } from './tools';
@@ -284,6 +284,7 @@ export class PhotoEditingService {
   }
 
   private fail(editor: EditorView, error: string): void {
+    editor.ready = false;
     editor.failure = error;
     for (const wait of editor.waits) {
       clearTimeout(wait.timer);
@@ -352,13 +353,18 @@ export class PhotoEditingService {
       await this.waitUntilReady(editor);
       return editor;
     }
+    for (const candidate of [...this.editors.values()]) {
+      if (candidate.view.getVisible()) continue;
+      if (candidate.failure || candidate.view.webContents.isDestroyed() || !this.store.exists(candidate.id, candidate.owner)) {
+        await this.removeEditor(candidate);
+      }
+    }
     if (this.editors.size >= 3) {
       const oldest = [...this.editors.values()]
         .filter(entry => !entry.view.getVisible() && entry.ready && !entry.failure)
         .sort((left, right) => left.lastUsed - right.lastUsed)[0];
       if (!oldest) throw new Error('The photo-editing workspace cache is busy. Finish the current operation and retry.');
-      await oldest.queue;
-      await oldest.view.webContents.executeJavaScript('window.klausPhotoEditing.flush()', true);
+      await this.flushEditorView(oldest);
       if (oldest.view.getVisible()) throw new Error('The photo editor became active while saving. Retry opening the other workspace.');
       await this.removeEditor(oldest);
     }
@@ -448,6 +454,7 @@ export class PhotoEditingService {
     const url = `${APP_SCHEME}://${APP_HOST}/photo-editing/index.html?${new URLSearchParams({ id: project.id })}`;
     contents.on('will-navigate', (event, destination) => {
       if (destination !== url) event.preventDefault();
+      else entry.ready = false;
     });
     contents.on('will-redirect', event => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -464,9 +471,16 @@ export class PhotoEditingService {
       this.fail(entry, message(error));
       throw error;
     });
-    await entry.loading;
-    await this.waitUntilReady(entry);
-    return entry;
+    try {
+      await entry.loading;
+      await this.waitUntilReady(entry);
+      return entry;
+    } catch (error) {
+      if (!entry.ready && this.editors.get(project.id) === entry) {
+        await this.removeEditor(entry).catch(cleanup => this.log('photo-editing-cleanup-error', { id: entry.id, error: message(cleanup) }));
+      }
+      throw error;
+    }
   }
 
   private async flushEditor(project: PhotoEditingProject): Promise<number> {
@@ -1029,34 +1043,56 @@ export class PhotoEditingService {
     }
   }
 
-  releaseSession(owner: string): void {
+  async releaseSession(owner: string, options?: { deleted?: boolean }): Promise<void> {
     this.mcp.releaseSession(owner);
     this.store.releaseSession(owner);
+    for (const editor of [...this.editors.values()]) {
+      if (editor.owner !== owner) continue;
+      if (!options?.deleted && editor.view.getVisible()) continue;
+      try { await this.flushEditorView(editor); }
+      catch (error) { this.log('photo-editing-release-flush-error', { id: editor.id, error: message(error) }); }
+      await this.removeEditor(editor).catch(error => this.log('photo-editing-release-remove-error', { id: editor.id, error: message(error) }));
+    }
+  }
+
+  private async flushEditorView(editor: EditorView): Promise<void> {
+    if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure) return;
+    if (!this.store.exists(editor.id, editor.owner)) {
+      this.log('photo-editing-flush-skipped-missing', { id: editor.id });
+      return;
+    }
+    try {
+      await withCloseTimeout(
+        (async () => {
+          await editor.queue;
+          if (editor.view.webContents.isDestroyed() || !editor.ready || editor.failure || !this.store.exists(editor.id, editor.owner)) return;
+          await editor.view.webContents.executeJavaScript('window.klausPhotoEditing?.flush?.()', true);
+        })(),
+        15_000,
+        'Photo Editing timed out while saving.',
+      );
+    } catch (error) {
+      if (!this.store.exists(editor.id, editor.owner)) return;
+      this.log('photo-editing-final-save-failed', { id: editor.id, error: message(error) });
+      throw new Error('Photo Editing still has unsaved edits. Retry saving before closing its editor.');
+    }
   }
 
   async flush(): Promise<void> {
     for (const editor of this.editors.values()) {
-      if (!editor.view.webContents.isDestroyed() && editor.ready) {
-        try {
-          await editor.queue;
-          await editor.view.webContents.executeJavaScript('window.klausPhotoEditing.flush()', true);
-        } catch (error) {
-          this.log('photo-editing-final-save-failed', { id: editor.id, error: message(error) });
-          throw new Error('Photo Editing still has unsaved edits. Retry saving before closing its editor.');
-        }
-      }
+      await this.flushEditorView(editor);
     }
   }
 
-  async dispose(): Promise<void> {
+  async dispose(force = false): Promise<void> {
     if (this.closed) return;
-    await this.prepareToClose();
+    if (!force) await this.prepareToClose();
     if (this.closed) return;
     this.closed = true;
     for (const { window: win, onResize } of this.trackedWindows.values()) {
       if (!win.isDestroyed()) {
         win.removeListener('resize', onResize);
-        win.webContents.removeListener('zoom-changed', onResize);
+        if (!win.webContents.isDestroyed()) win.webContents.removeListener('zoom-changed', onResize);
       }
     }
     this.trackedWindows.clear();

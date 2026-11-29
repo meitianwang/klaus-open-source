@@ -371,6 +371,9 @@ export class PptStore {
     }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
   get(owner: string, id: string): PptDocument { return { ...this.manifest(owner, id).document }; }
+  exists(owner: string, id: string): boolean {
+    try { this.get(owner, id); return true; } catch { return false; }
+  }
   files(owner: string, id: string, version?: string): PptFile[] {
     const state = this.manifest(owner, id), snapshot = this.snapshot(this.documentDirectory(owner, id), state, version);
     return Object.entries(snapshot.files).map(([path, value]) => ({ path, ...value })).sort((a, b) => a.path.localeCompare(b.path));
