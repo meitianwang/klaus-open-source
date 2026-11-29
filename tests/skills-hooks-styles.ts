@@ -134,6 +134,14 @@ export function registerSkillsHooksStyleTests(h: Harness, freshRoot: () => strin
       failure = new Error('dependency checker unavailable');
       await assertRejects(() => f.skills.missingDependencies(meta), 'a failed recovery never reports ready');
       assertDeepEqual(await f.skills.missingDependencies({}), { missingBins: [], missingEnv: [], unsupported: false }, 'undeclared requirements need no process probe');
+      await put(join(root, 'skills/with-deps/SKILL.md'), '---\nname: WithDeps\nmetadata: {"klaus":{"requires":{"bins":["ssh","curl"],"env":["ABSENT"]}}}\n---\nbody');
+      await put(join(root, 'skills/plain/SKILL.md'), '---\nname: Plain\n---\nbody');
+      const listed = (await invoke(f.registry, 'skills:list')) as JsonObject[];
+      const byDir = new Map(listed.map(row => [String(row.dirName), row]));
+      assertEqual(byDir.size, 2, 'probe failure on one skill keeps installed list intact');
+      assertEqual(byDir.get('with-deps')?.dependencyStatus, 'missing', 'probe failure degrades to declared missing bins instead of ready');
+      assertDeepEqual(byDir.get('with-deps')?.missingBins, ['ssh', 'curl'], 'declared bins preserved on probe failure');
+      assertEqual(byDir.get('plain')?.dependencyStatus, 'ready', 'skill without declared requirements remains ready');
     } finally { await f.close(); }
   });
   h.test('saved toggle and uninstall results remain truthful when live reload fails', async () => {

@@ -89,6 +89,20 @@ export class SkillService {
     const platforms = strings(nested.os);
     return { missingBins, missingEnv: strings(requires.env).filter(key => environment[key] === undefined), unsupported: Boolean(platforms.length && !platforms.includes(platform)) };
   }
+  /**
+   * Degrade a failed dependency probe to the skill's declared requirements so a
+   * single broken shell probe never wipes out an entire catalog or falsely marks
+   * unverified dependencies as ready.
+   */
+  async inspectDependencies(meta: JsonObject, cwd = this.configRoot): Promise<{ missingBins: string[]; missingEnv: string[]; unsupported: boolean; probeError?: string }> {
+    try {
+      return await this.missingDependencies(meta, cwd);
+    } catch (error) {
+      const metadata = object(meta.metadata), nested = object(metadata.klaus ?? metadata.openclaw ?? metadata.clawdbot ?? metadata), requires = object(nested.requires);
+      const bins = strings(requires.bins), env = strings(requires.env), os = strings(nested.os), platform = this.deps.platform ?? process.platform;
+      return { missingBins: bins, missingEnv: env, unsupported: Boolean(os.length && !os.includes(platform)), probeError: errorMessage(error) };
+    }
+  }
   async list(payload: JsonObject): Promise<Json> {
     this.active();
     const workspace = string(payload.workspaceId).trim();
@@ -120,7 +134,7 @@ export class SkillService {
       if (raw !== undefined) { const parsed = frontmatter(raw); meta = parsed.data; parseError = parsed.error; }
       else parseError = 'Installed skill has no readable SKILL.md';
       const metadata = object(meta.metadata), nested = object(metadata.klaus ?? metadata.openclaw ?? metadata.clawdbot ?? metadata);
-      const dependencies = parseError ? { missingBins: [], missingEnv: [], unsupported: false } : await this.missingDependencies(meta, scope.root); let enabled = true;
+      const dependencies = parseError ? { missingBins: [], missingEnv: [], unsupported: false } : await this.inspectDependencies(meta, scope.root); let enabled = true;
       const pref = preferences.get(name); if (pref !== undefined) try { enabled = object(JSON.parse(pref)).enabled !== false; } catch { enabled = pref !== 'off'; }
       const displayName = (scalar(meta.display_name) ?? scalar(meta['display-name']))?.trim();
       const nameZh = (scalar(meta.name_zh) ?? scalar(meta['name-zh']))?.trim();

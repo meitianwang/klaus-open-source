@@ -129,7 +129,7 @@ export class SkillMarketService {
           ...(displayName ? { displayName } : {}),
           ...(nameZh ? { nameZh } : {}),
           ...(descriptionZh ? { descriptionZh } : {}),
-          ...(parseError ? { dependencyStatus: 'invalid', missingBins: [], missingEnv: [], error: parseError } : dependencies(await this.deps.skills.missingDependencies(meta))),
+          ...(parseError ? { dependencyStatus: 'invalid', missingBins: [], missingEnv: [], error: parseError } : dependencies(await this.deps.skills.inspectDependencies(meta))),
           ...(typeof nested.emoji === 'string' ? { emoji: nested.emoji } : {}),
           ...(meta.tags != null ? { tags: meta.tags } : {}) });
       } catch {
@@ -159,7 +159,7 @@ export class SkillMarketService {
       ...(descriptionEn ? { descriptionEn } : {}), ...(descriptionZh ? { descriptionZh } : {}),
       source: 'market', userInvocable: true, userEnabled: false, installed: installed.includes(slug), dirName: slug, upstreamSlug: slug,
       hasUpdate: installed.includes(slug) && typeof latest === 'string' && Boolean(latest) && Boolean(local) && local !== latest,
-      ...(error ? { dependencyStatus: 'invalid', missingBins: [], missingEnv: [], error } : dependencies(await this.deps.skills.missingDependencies({ metadata }))),
+      ...(error ? { dependencyStatus: 'invalid', missingBins: [], missingEnv: [], error } : dependencies(await this.deps.skills.inspectDependencies({ metadata }))),
       ...(local === undefined ? {} : { version: local }), ...(typeof latest === 'string' ? { latestVersion: latest } : {}),
       // Server-side iconography: the catalog's own icon URL and the skill's
       // self-declared emoji travel with the listing so the client can brand
@@ -286,7 +286,7 @@ export class SkillMarketService {
       const parsed = frontmatter(document);
       if (parsed.error) throw new Error('Invalid SKILL.md frontmatter: ' + parsed.error);
       const meta = parsed.data;
-      const deps = await this.deps.skills.missingDependencies(meta);
+      const deps = await this.deps.skills.inspectDependencies(meta);
       if (deps.unsupported) throw new Error('This skill is not supported on this operating system');
       checkCancelled(signal);
       tracked?.lockCommit();
@@ -306,7 +306,7 @@ export class SkillMarketService {
     if (raw === undefined) return failed('Skill not found', name);
     const parsed = frontmatter(raw);
     if (parsed.error) return failed('Invalid SKILL.md frontmatter: ' + parsed.error, name);
-    const deps = await this.deps.skills.missingDependencies(parsed.data);
+    const deps = await this.deps.skills.inspectDependencies(parsed.data);
     if (deps.unsupported) return failed('This skill is not supported on this operating system', name);
     if (deps.missingBins.length && payload.installMissing !== true && payload.skipDependencyInstall !== true) return { ok: false, name, needsDependencyInstall: true,
       canAutoInstall: false, missingBins: deps.missingBins, missingEnv: deps.missingEnv, installCommands: [], error: 'Missing dependencies: ' + deps.missingBins.join(', ') };
@@ -428,7 +428,7 @@ export class SkillMarketService {
         if (document === undefined) throw new Error('Uploaded skill has no SKILL.md');
         const parsed = frontmatter(document);
         if (parsed.error) throw new Error('Invalid SKILL.md frontmatter: ' + parsed.error);
-        const meta = parsed.data, deps = await this.deps.skills.missingDependencies(meta);
+        const meta = parsed.data, deps = await this.deps.skills.inspectDependencies(meta);
         if (deps.unsupported) throw new Error('This skill is not supported on this operating system');
         await replaceExtensionDirectory(this.configRoot, 'skills/' + slug, source, signal, () => this.record(slug, '', 'upload', false));
         await this.changed(); return { ok: true, name: slug, missingBins: deps.missingBins, missingEnv: deps.missingEnv };

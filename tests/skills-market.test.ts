@@ -104,6 +104,60 @@ void (async () => {
       assert.match(String(object(await f.market.market({})).error), /no items array/);
     } finally { await f.close(); }
   });
+  await h.test('a failed engine dependency probe isolates the affected skill without emptying the market list', async () => {
+    const f = await remote();
+    const probeFailed = new (f.skills.constructor as typeof import('../main/services/extensions/skills').SkillService)({
+      workspaces: f.workspaces,
+      platform: 'win32',
+      request: async method => {
+        if (method === 'engine/checkSkillDependencies') throw new Error('app-server rpc error -32000: The skill dependency probe failed');
+        throw new Error('Unexpected method: ' + method);
+      },
+      onChanged: async () => {},
+      openPreviewWindow: async () => {},
+    });
+    const isolatedMarket = new (f.market.constructor as typeof import('../main/skills-market/service').SkillMarketService)({
+      skills: probeFailed,
+      endpoint: () => ({ baseUrl: f.origin, direct: false, token: 'fixture-token' }),
+      environment: {},
+      onChanged: () => {},
+    });
+    try {
+      f.route((request, response) => {
+        if (request.url?.startsWith('/api/market/download')) {
+          serve(response, zip([{
+            name: 'vps-vpn-setup/SKILL.md',
+            bytes: Buffer.from('---\nname: vps-vpn-setup\nmetadata: {"klaus":{"requires":{"bins":["ssh","curl","python3"]}}}\n---\nbody'),
+          }]));
+          return;
+        }
+        response.end(JSON.stringify({
+          items: [
+            { slug: 'vps-vpn-setup', displayName: 'VPS VPN Setup', metadata: { klaus: { requires: { bins: ['ssh', 'curl', 'python3'] } } } },
+            { slug: 'copywriting', displayName: 'Copywriting' },
+            { slug: 'mac-only', displayName: 'Mac Only', metadata: { klaus: { os: ['darwin'], requires: { bins: ['osascript'] } } } },
+          ],
+          total: 3,
+        }));
+      });
+      const result = object(await isolatedMarket.market({ query: 'vpn' }));
+      const rows = result.items as JsonObject[];
+      assert.equal(result.isRemote, true);
+      assert.equal(rows.length, 3);
+      assert.equal(rows[0]!.dirName, 'vps-vpn-setup');
+      assert.equal(rows[0]!.dependencyStatus, 'missing');
+      assert.deepEqual(rows[0]!.missingBins, ['ssh', 'curl', 'python3']);
+      assert.equal(rows[1]!.dependencyStatus, 'ready');
+      assert.equal(rows[2]!.dependencyStatus, 'unsupported');
+      const installed = object(await isolatedMarket.install({ name: 'vps-vpn-setup', version: '1.0.0' }));
+      assert.equal(installed.ok, true);
+      assert.deepEqual(installed.missingBins, ['ssh', 'curl', 'python3']);
+    } finally {
+      await isolatedMarket.close();
+      await probeFailed.close();
+      await f.close();
+    }
+  });
   await h.test('remote dependency metadata supports objects and legacy JSON without false readiness', async () => {
     const vectors = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/skill-market-metadata-vectors.json'), 'utf8')) as {
       cases: Array<{ slug: string; metadata?: Json; expected: JsonObject }>;
