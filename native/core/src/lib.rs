@@ -442,3 +442,86 @@ impl ShutdownJob {
         }
     }
 }
+
+static FORCED_EXIT_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Arms a one-shot OS watchdog thread that terminates the current process after `delay_ms`
+/// without waiting on V8, libuv, or Chromium static destructors. Returns `Ok(true)` when the
+/// watchdog thread is newly spawned, or `Ok(false)` if a watchdog was already armed earlier.
+pub fn arm_terminate_current_process(delay_ms: u32) -> Result<bool> {
+    if !(1..=120_000).contains(&delay_ms) {
+        return Err(NativeError::new(
+            "INVALID_DEADLINE",
+            "delayMs must be between 1 and 120000",
+        ));
+    }
+    if FORCED_EXIT_ARMED.swap(true, Ordering::AcqRel) {
+        return Ok(false);
+    }
+    std::thread::Builder::new()
+        .name("klaus-exit-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+            terminate_current_process_immediately();
+        })
+        .map_err(|error| {
+            FORCED_EXIT_ARMED.store(false, Ordering::Release);
+            NativeError::new("WATCHDOG_SPAWN_FAILED", error.to_string())
+        })?;
+    Ok(true)
+}
+
+fn terminate_current_process_immediately() -> ! {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+        std::process::abort();
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(0);
+    }
+}
+
+#[cfg(test)]
+mod forced_exit_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_out_of_range_forced_exit_delays_without_arming() {
+        for invalid in [0, 120_001, u32::MAX] {
+            let err = arm_terminate_current_process(invalid).unwrap_err();
+            assert_eq!(err.code, "INVALID_DEADLINE");
+        }
+        assert!(!FORCED_EXIT_ARMED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn forced_exit_watchdog_terminates_parked_child_process() {
+        if std::env::var_os("KLAUS_TEST_FORCED_EXIT_CHILD").is_some() {
+            assert_eq!(arm_terminate_current_process(80), Ok(true));
+            assert_eq!(arm_terminate_current_process(80), Ok(false));
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let started = Instant::now();
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("forced_exit_tests::forced_exit_watchdog_terminates_parked_child_process")
+            .arg("--nocapture")
+            .env("KLAUS_TEST_FORCED_EXIT_CHILD", "1")
+            .status()
+            .expect("spawn child process");
+        assert!(status.success(), "watchdog child exited with {status}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "watchdog took too long: {:?}",
+            started.elapsed()
+        );
+    }
+}

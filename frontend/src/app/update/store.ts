@@ -23,7 +23,7 @@ type Listener = () => void
 interface UpdaterBridge {
   status?: () => Promise<UpdateStatus>
   check?: (args?: { explicit?: boolean; download?: boolean }) => Promise<UpdateStatus>
-  install?: () => Promise<{ ok?: boolean; error?: string }>
+  install?: () => Promise<{ ok?: boolean; error?: string; cancelled?: boolean }>
 }
 interface HostApi {
   updater?: UpdaterBridge
@@ -198,7 +198,7 @@ export async function downloadUpdate(): Promise<UpdateStatus | null> {
  * Ask the host to install. A successful hand-off quits this process, so the
  * pending state is only cleared when the attempt is refused or throws.
  */
-export async function installUpdate(): Promise<{ ok?: boolean; error?: string }> {
+export async function installUpdate(): Promise<{ ok?: boolean; error?: string; cancelled?: boolean }> {
   const api = host()
   if (!api.updater?.install || installRequested) return { ok: false, error: 'update_operation_in_progress' }
   installRequested = true
@@ -208,7 +208,9 @@ export async function installUpdate(): Promise<{ ok?: boolean; error?: string }>
     if (result.ok === false) {
       installRequested = false
       emit()
-      notices().showToast?.(translate(result.error === 'update_install_modified_app' ? 'update_install_modified_app' : 'update_install_failed'), { tone: 'danger' })
+      if (!result.cancelled) {
+        notices().showToast?.(translate(result.error === 'update_install_modified_app' ? 'update_install_modified_app' : 'update_install_failed'), { tone: 'danger' })
+      }
     }
     return result
   } catch (error) {

@@ -586,3 +586,8 @@ pub fn abi_version() -> u32 {
 pub fn process_id() -> u32 {
     std::process::id()
 }
+
+#[napi]
+pub fn arm_terminate_current_process(delay_ms: u32) -> Result<bool> {
+    klaus_native_core::arm_terminate_current_process(delay_ms).map_err(failure)
+}

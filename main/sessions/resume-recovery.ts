@@ -99,8 +99,13 @@ export class ResumeRecovery {
 }
 
 /** Recover the previous snapshot without dropping this process's running turns. */
-export async function runStartupResumeRecovery(ledger: ResumeLedger, deps: ResumeRecoveryDeps): Promise<string[]> {
-  const ids = await ledger.takeStartupIds();
+export async function runStartupResumeRecovery(
+  ledger: ResumeLedger,
+  deps: ResumeRecoveryDeps,
+  extraCandidateIds: readonly string[] = [],
+): Promise<string[]> {
+  const ledgerIds = await ledger.takeStartupIds();
+  const ids = [...new Set([...extraCandidateIds, ...ledgerIds].filter(id => typeof id === 'string' && id.length > 0))];
   if (ids.length === 0) return [];
   deps.log('resume-recovery', `recovering ${ids.length} ledgered session(s)`);
   const recovery = new ResumeRecovery({ ...deps, onResolved: sessionId => ledger.completeRecovery(sessionId) });

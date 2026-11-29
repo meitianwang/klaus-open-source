@@ -54,6 +54,8 @@ async function run() {
     addon = loadNativeAddon(path.resolve(__dirname, '../artifacts', `klaus-native-${process.platform}-${process.arch}.node`));
     assert.equal(addon.abiVersion(), 1);
     assert.equal(addon.processId(), process.pid);
+    assert.equal(typeof addon.armTerminateCurrentProcess, 'function');
+    assert.throws(() => addon.armTerminateCurrentProcess(0), /INVALID_DEADLINE/);
     assert.equal(typeof addon.NativeCredentials, 'function');
     assert.equal(addon.createCredentialFixture, undefined);
     assert.equal(addon.createWhatsAppFixture, undefined);

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ResumeLedger } from '../main/sessions/resume-ledger';
+import { ActiveTurnRecoveryStore, ACTIVE_TURN_MAX_AGE_MS, UPDATE_RESUME_TTL_MS } from '../main/sessions/active-turn-store';
 import { historyHasUnsettledTail, runStartupResumeRecovery } from '../main/sessions/resume-recovery';
 import { Harness } from './harness';
 
@@ -183,6 +184,67 @@ h.test('a settled tail or unopenable thread is skipped without continuing', asyn
     });
     assert.deepEqual(resumed, []);
     assert.deepEqual(continued, []);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+h.test('SQLite active-turn store recovers update snapshots within 15m and crash turns within 24h while pruning stale entries', async () => {
+  const directory = root();
+  try {
+    let clock = 1_000_000;
+    const firstLaunch = new ActiveTurnRecoveryStore(directory, { launchId: 'launch-1', now: () => clock });
+    firstLaunch.syncRunningSessions(['live-a', 'live-b']);
+    firstLaunch.saveForInstall(['live-a']);
+    // Shutdown turn terminations while frozen must not erase the saved update snapshot.
+    firstLaunch.syncRunningSessions([]);
+
+    clock += 5 * 60_000;
+    const secondLaunch = new ActiveTurnRecoveryStore(directory, { launchId: 'launch-2', now: () => clock });
+    const recovered = secondLaunch.takeStartupCandidates();
+    assert.deepEqual(recovered.updateIds, ['live-a']);
+    assert.deepEqual(recovered.allIds, ['live-a']);
+    assert.deepEqual(secondLaunch.takeStartupCandidates().allIds, [], 'consumed once per startup');
+
+    // Simulate an aborted install: clearAfterAbort removes the update snapshot and unfreezes live tracking.
+    secondLaunch.saveForInstall(['aborted-turn']);
+    assert.equal(secondLaunch.clearAfterAbort(['still-running']), true);
+
+    // Simulate an abrupt watchdog kill (TerminateProcess / _exit) with no saveForInstall call.
+    clock += 1_000;
+    const thirdLaunch = new ActiveTurnRecoveryStore(directory, { launchId: 'launch-3', now: () => clock });
+    const afterWatchdog = thirdLaunch.takeStartupCandidates();
+    assert.deepEqual(afterWatchdog.updateIds, []);
+    assert.deepEqual(afterWatchdog.interruptedIds, ['still-running']);
+    assert.deepEqual(afterWatchdog.allIds, ['still-running']);
+
+    // Rows older than 24h and update snapshots older than 15m are discarded on startup.
+    thirdLaunch.saveForInstall(['ancient-turn']);
+    clock += ACTIVE_TURN_MAX_AGE_MS + UPDATE_RESUME_TTL_MS + 5_000;
+    const fourthLaunch = new ActiveTurnRecoveryStore(directory, { launchId: 'launch-4', now: () => clock });
+    assert.deepEqual(fourthLaunch.takeStartupCandidates(), { updateIds: [], interruptedIds: [], allIds: [] });
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+h.test('ResumeLedger discards stale ledger files older than maxAgeMs and seeds SQLite-recovered startup ids', async () => {
+  const directory = root();
+  try {
+    const file = join(directory, 'resume-ledger.json');
+    let clock = Date.now();
+    const writer = new ResumeLedger(file, () => {}, { maxAgeMs: 60_000, now: () => clock });
+    writer.set(['stale-session']);
+    await writer.flush();
+
+    clock += 120_000;
+    const staleReader = new ResumeLedger(file, () => {}, { maxAgeMs: 60_000, now: () => clock });
+    assert.deepEqual(await staleReader.initialize(), []);
+
+    const freshReader = new ResumeLedger(file, () => {}, { maxAgeMs: 60_000, now: () => Date.now() });
+    await freshReader.initialize();
+    await freshReader.seedStartupIds(['sqlite-recovered']);
+    assert.deepEqual(await freshReader.takeStartupIds(), ['sqlite-recovered']);
+    // Until completeRecovery runs, seeded ids stay durable on disk across restarts.
+    assert.deepEqual(await new ResumeLedger(file).load(), ['sqlite-recovered']);
+    await freshReader.completeRecovery('sqlite-recovered');
+    assert.deepEqual(await new ResumeLedger(file).load(), []);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -1,7 +1,7 @@
 import type { App, AutoUpdater } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, statSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -16,6 +16,27 @@ export interface PlatformIdentity {
   teamId?: string;
   publisher?: string;
   windowsAuthenticode?: 'not-configured';
+}
+
+export interface FileIdentitySnapshot {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+
+function defaultStatFile(path: string): FileIdentitySnapshot | null {
+  try {
+    const stat = statSync(path);
+    return {
+      dev: Number(stat.dev),
+      ino: Number(stat.ino),
+      size: Number(stat.size),
+      mtimeMs: Number(stat.mtimeMs),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function assertMacApplicationSignature(details: string, identity: Pick<PlatformIdentity, 'teamId' | 'application'>): void {
@@ -85,14 +106,25 @@ function closeServer(server: Server): Promise<void> {
   return new Promise(resolveClose => { server.close(() => resolveClose()); server.closeAllConnections(); });
 }
 
+interface PreparedUpdateState {
+  digest: string;
+  file: string;
+  fileStat: FileIdentitySnapshot | null;
+  macStaged: boolean;
+}
+
 /** Mac swaps belong to Squirrel.Mac; Windows runs the full, signed per-user NSIS installer. */
 export class PlatformUpdateInstaller implements UpdateInstaller {
   private bridge?: Awaited<ReturnType<typeof serveVerifiedMacUpdate>>;
   private abort?: AbortController;
   private handingOff = false;
+  private prepared?: PreparedUpdateState;
+  private readonly launchExeStat: FileIdentitySnapshot | null;
+  private readonly statFile: (path: string) => FileIdentitySnapshot | null;
+
   constructor(private readonly options: {
     identity: PlatformIdentity;
-    app: Pick<App, 'quit' | 'once'>;
+    app: Pick<App, 'quit' | 'once'> & Partial<Pick<App, 'relaunch'>>;
     autoUpdater: AutoUpdater;
     timeoutMs?: number;
     log: (message: string) => void;
@@ -101,12 +133,125 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
   }, private readonly system: {
     verifySignature: typeof verifyPlatformSignature;
     spawnInstaller: typeof spawn;
+    statFile?: (path: string) => FileIdentitySnapshot | null;
   } = { verifySignature: verifyPlatformSignature, spawnInstaller: spawn }) {
+    this.statFile = system.statFile ?? defaultStatFile;
+    this.launchExeStat = this.statFile(options.identity.executable);
     // Electron exposes no cancel for a native Squirrel check. Keep one error
     // listener until app quit so a late cancellation error cannot be unhandled.
     const logError = (error: Error) => options.log(`Native update error: ${error.message}`);
     options.autoUpdater.on('error', logError);
     options.app.once('quit', () => options.autoUpdater.removeListener('error', logError));
+  }
+
+  clearPrepared(): void {
+    this.prepared = undefined;
+  }
+
+  private executableReplacedOnDisk(): boolean {
+    if (this.options.identity.platform !== 'darwin' || !this.launchExeStat) return false;
+    const current = this.statFile(this.options.identity.executable);
+    if (!current) return false;
+    return current.dev !== this.launchExeStat.dev || current.ino !== this.launchExeStat.ino;
+  }
+
+  private isPreparedFor(update: PendingUpdate): boolean {
+    if (!this.prepared) return false;
+    if (this.prepared.digest !== update.proof.digest || this.prepared.file !== update.file) return false;
+    if (!this.prepared.fileStat) return true;
+    const current = this.statFile(update.file);
+    if (!current) return false;
+    return current.size === this.prepared.fileStat.size
+      && current.mtimeMs === this.prepared.fileStat.mtimeMs
+      && current.ino === this.prepared.fileStat.ino;
+  }
+
+  private async stageMacUpdate(update: PendingUpdate, combined: AbortSignal): Promise<void> {
+    this.bridge = await serveVerifiedMacUpdate(update);
+    const native = this.options.autoUpdater;
+    await new Promise<void>((resolveStaged, reject) => {
+      const onError = (error: Error) => { cleanup(); reject(error); };
+      const onDone = () => { cleanup(); resolveStaged(); };
+      const onAbort = () => { cleanup(); reject(combined.reason); };
+      const cleanup = () => {
+        native.removeListener('error', onError);
+        native.removeListener('update-downloaded', onDone);
+        combined.removeEventListener('abort', onAbort);
+      };
+      native.once('error', onError);
+      native.once('update-downloaded', onDone);
+      combined.addEventListener('abort', onAbort, { once: true });
+      if (combined.aborted) { onAbort(); return; }
+      try {
+        native.setFeedURL({ url: this.bridge!.url });
+        native.checkForUpdates();
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Background preparation executed right after download verification so clicking
+   * "Restart to update" can skip synchronous archive extraction and signature scans.
+   */
+  async prepare(update: PendingUpdate, signal: AbortSignal): Promise<void> {
+    if (this.isPreparedFor(update)) return;
+    if (this.abort || this.handingOff) throw new Error('A platform update is already running');
+    const abort = new AbortController(); this.abort = abort;
+    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(this.options.timeoutMs ?? 5 * 60_000)]);
+    try {
+      const identity = this.options.identity;
+      if (update.proof.release.application !== (identity.application ?? UPDATE_APPLICATION)) {
+        throw new Error('The update belongs to another desktop edition');
+      }
+      const installedTarget = identity.platform === 'darwin'
+        ? resolve(identity.executable, '../../..')
+        : identity.executable;
+      await this.system.verifySignature(installedTarget, identity, combined);
+      combined.throwIfAborted();
+
+      if (identity.platform === 'win32') {
+        if (update.proof.release.artifact.kind !== 'nsis') throw new Error('Windows update is not a full NSIS installer');
+        await this.system.verifySignature(update.file, identity, combined);
+        combined.throwIfAborted();
+        this.prepared = {
+          digest: update.proof.digest,
+          file: update.file,
+          fileStat: this.statFile(update.file),
+          macStaged: false,
+        };
+        return;
+      }
+
+      if (this.executableReplacedOnDisk()) {
+        this.prepared = {
+          digest: update.proof.digest,
+          file: update.file,
+          fileStat: this.statFile(update.file),
+          macStaged: false,
+        };
+        return;
+      }
+
+      await this.stageMacUpdate(update, combined);
+      combined.throwIfAborted();
+      this.prepared = {
+        digest: update.proof.digest,
+        file: update.file,
+        fileStat: this.statFile(update.file),
+        macStaged: true,
+      };
+    } catch (error) {
+      this.prepared = undefined;
+      this.options.log(`Background update preparation failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    } finally {
+      await this.bridge?.close();
+      this.bridge = undefined;
+      if (this.abort === abort) this.abort = undefined;
+    }
   }
 
   async install(update: PendingUpdate, signal: AbortSignal, onPhase?: (phase: UpdateInstallPhase) => void): Promise<void> {
@@ -119,12 +264,31 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
       if (update.proof.release.application !== (identity.application ?? UPDATE_APPLICATION)) {
         throw new Error('The update belongs to another desktop edition');
       }
-      await this.system.verifySignature(identity.platform === 'darwin' ? resolve(identity.executable, '../../..') : identity.executable, identity, combined);
-      combined.throwIfAborted();
+
+      if (identity.platform === 'darwin' && this.executableReplacedOnDisk()) {
+        await this.system.verifySignature(resolve(identity.executable, '../../..'), identity, combined);
+        combined.throwIfAborted();
+        onPhase?.('installing');
+        preparing = true;
+        await this.options.prepareToQuit();
+        combined.throwIfAborted();
+        onPhase?.('restarting');
+        this.handingOff = true;
+        this.quitAfterHandoff(() => {
+          this.options.app.relaunch?.({ execPath: identity.executable });
+          this.options.app.quit();
+        }, false);
+        return;
+      }
+
       if (identity.platform === 'win32') {
         if (update.proof.release.artifact.kind !== 'nsis') throw new Error('Windows update is not a full NSIS installer');
-        await this.system.verifySignature(update.file, identity, combined);
-        combined.throwIfAborted();
+        if (!this.isPreparedFor(update)) {
+          await this.system.verifySignature(identity.executable, identity, combined);
+          combined.throwIfAborted();
+          await this.system.verifySignature(update.file, identity, combined);
+          combined.throwIfAborted();
+        }
         onPhase?.('installing');
         preparing = true;
         await this.options.prepareToQuit();
@@ -142,18 +306,14 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         this.handingOff = true;
         this.quitAfterHandoff(() => this.options.app.quit(), false);
       } else {
-        this.bridge = await serveVerifiedMacUpdate(update);
-        const native = this.options.autoUpdater;
-        await new Promise<void>((resolveStaged, reject) => {
-          const onError = (error: Error) => { cleanup(); reject(error); };
-          const onDone = () => { cleanup(); resolveStaged(); };
-          const onAbort = () => { cleanup(); reject(combined.reason); };
-          const cleanup = () => { native.removeListener('error', onError); native.removeListener('update-downloaded', onDone); combined.removeEventListener('abort', onAbort); };
-          native.once('error', onError); native.once('update-downloaded', onDone); combined.addEventListener('abort', onAbort, { once: true });
-          if (combined.aborted) { onAbort(); return; }
-          try { native.setFeedURL({ url: this.bridge!.url }); native.checkForUpdates(); } catch (error) { cleanup(); reject(error); }
-        });
-        staged = true;
+        if (this.isPreparedFor(update) && this.prepared?.macStaged) {
+          staged = true;
+        } else {
+          await this.system.verifySignature(resolve(identity.executable, '../../..'), identity, combined);
+          combined.throwIfAborted();
+          await this.stageMacUpdate(update, combined);
+          staged = true;
+        }
         onPhase?.('installing');
         preparing = true;
         await this.options.prepareToQuit();
@@ -162,7 +322,7 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         this.handingOff = true;
         // Native update-downloaded means Squirrel accepted the downloaded app's code
         // signature against this app's signing requirement, before a bundle swap.
-        this.quitAfterHandoff(() => native.quitAndInstall(), true);
+        this.quitAfterHandoff(() => this.options.autoUpdater.quitAndInstall(), true);
       }
     } catch (error) {
       this.options.log(`Update installation failed: ${error instanceof Error ? error.message : String(error)}`);

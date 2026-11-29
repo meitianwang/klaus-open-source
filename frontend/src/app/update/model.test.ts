@@ -6,6 +6,7 @@ import {
   noticeFor, parseDismissRecord, remainingTime, settingsActionFor, settingsHintFor, surfacesFor,
   type UpdateStatus,
 } from './model'
+import { applyUpdateStatus, installUpdate, resetUpdateNotices, updateSnapshot } from './store'
 
 function statusFor(entry: {
   state: string; supported?: boolean; version?: string | null; postponed?: boolean
@@ -156,5 +157,38 @@ describe('update notice behaviour beyond the pinned cases', () => {
     expect(remainingTime(Number.NaN, 0, 100)).toEqual({ kind: 'calculating' })
     expect(remainingTime(10, 0, 0)).toEqual({ kind: 'calculating' })
     expect(remainingTime(-5, 0, 100)).toEqual({ kind: 'calculating' })
+  })
+
+  test('cancelling pre-install confirmation clears installRequested without firing an error toast', async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window
+    const toasts: Array<{ message: string; tone?: string }> = []
+    let nextResult: { ok: boolean; cancelled?: boolean; error?: string } = { ok: false, cancelled: true }
+    ;(globalThis as { window?: unknown }).window = {
+      tt: (key: string) => key,
+      showToast: (message: string, options?: { tone?: string }) => { toasts.push({ message, tone: options?.tone }) },
+      klaus: {
+        updater: {
+          install: async () => nextResult,
+        },
+      },
+    }
+    try {
+      resetUpdateNotices()
+      applyUpdateStatus(statusFor({ state: 'downloaded' }))
+      const cancelled = await installUpdate()
+      expect(cancelled).toEqual({ ok: false, cancelled: true })
+      expect(updateSnapshot().installRequested).toBe(false)
+      expect(updateSnapshot().surfaces).toEqual({ banner: true, installingOverlay: false })
+      expect(toasts).toEqual([])
+
+      nextResult = { ok: false, error: 'signature mismatch' }
+      const failed = await installUpdate()
+      expect(failed.ok).toBe(false)
+      expect(toasts).toEqual([{ message: 'update_install_failed', tone: 'danger' }])
+    } finally {
+      resetUpdateNotices()
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+    }
   })
 })

@@ -23,8 +23,18 @@ import { readLastTurnChanges, readLastTurnFromHistory } from '../services/last-t
 import { EngineManager } from '../engine/manager';
 import { SessionService } from '../sessions/service';
 import { createDesktopUpdater } from '../updater/runtime';
+import {
+  armProcessExitWatchdog,
+  DEFAULT_FORCED_EXIT_MS,
+  DEFAULT_UPDATE_DRAIN_DEADLINE_MS,
+  DEFAULT_UPDATE_EDITOR_FLUSH_MS,
+  stopWindowsGitFsMonitors,
+  UpdateQuitState,
+  withShutdownDeadline,
+} from '../updater/quit-state';
 import type { UpdateStatus } from '../updater/service';
 import { UPDATER_AUTO_DOWNLOAD_KEY, isUpdaterAutoDownloadEnabled } from '../../shared/updater-preferences';
+import { ActiveTurnRecoveryStore } from '../sessions/active-turn-store';
 import { ResumeLedger } from '../sessions/resume-ledger';
 import { runStartupResumeRecovery } from '../sessions/resume-recovery';
 import { registerUpdaterHandlers } from '../ipc/handlers/updater';
@@ -300,7 +310,8 @@ export interface DesktopRuntime {
 }
 
 /** Compose one application. The production entry and GUI integration tests share this. */
-export async function createDesktopRuntime(app: App, options: { show?: boolean; tray?: boolean; nativeFixtureAddonPath?: string; engineFixtureBinary?: string; notificationFixture?: { show(notice: DesktopNotice): void; focused?: () => boolean }; windowsProfile?: WindowsProfileResult; sshIdentity?: SshIdentity; externalImportHome?: string; browserImportRoots?: readonly import('../../contracts/browser-import').BrowserSourceRoot[]; browserSecretCipher?: import('../../contracts/browser-credentials').BrowserSecretCipher; externalAuthHomeDir?: string; chooseWorkdir?: () => Promise<string | null>; mcpDeviceBaseUrl?: string; restartAfterWipeLocal?: () => void; chooseSessionExportPath?: (defaultPath: string) => Promise<string | undefined>; chooseSpecExportPath?: (name: string) => Promise<string | undefined>; openMcpAuthorizationUrl?: (url: string) => Promise<void>; voiceFixture?: Pick<VoiceOptions, 'speechCommand' | 'micPermission'>; recordingFixtureCommand?: RecordingCommand; readClipboardFiles?: () => Promise<readonly FileClipboardItem[]>; channelTransports?: Partial<Record<ChannelId, ChannelAdapterFactory>>; wechatPairingFetch?: typeof fetch; whatsappNativeFactory?: WhatsAppNativeFactory; discordTransport?: Omit<DiscordTransportOptions, 'access'> } = {}): Promise<DesktopRuntime> {
+export async function createDesktopRuntime(app: App, options: { show?: boolean; tray?: boolean; quitState?: UpdateQuitState; beforeUpdateHandoff?: () => Promise<void>; nativeFixtureAddonPath?: string; engineFixtureBinary?: string; notificationFixture?: { show(notice: DesktopNotice): void; focused?: () => boolean }; windowsProfile?: WindowsProfileResult; sshIdentity?: SshIdentity; externalImportHome?: string; browserImportRoots?: readonly import('../../contracts/browser-import').BrowserSourceRoot[]; browserSecretCipher?: import('../../contracts/browser-credentials').BrowserSecretCipher; externalAuthHomeDir?: string; chooseWorkdir?: () => Promise<string | null>; mcpDeviceBaseUrl?: string; restartAfterWipeLocal?: () => void; chooseSessionExportPath?: (defaultPath: string) => Promise<string | undefined>; chooseSpecExportPath?: (name: string) => Promise<string | undefined>; openMcpAuthorizationUrl?: (url: string) => Promise<void>; voiceFixture?: Pick<VoiceOptions, 'speechCommand' | 'micPermission'>; recordingFixtureCommand?: RecordingCommand; readClipboardFiles?: () => Promise<readonly FileClipboardItem[]>; channelTransports?: Partial<Record<ChannelId, ChannelAdapterFactory>>; wechatPairingFetch?: typeof fetch; whatsappNativeFactory?: WhatsAppNativeFactory; discordTransport?: Omit<DiscordTransportOptions, 'access'> } = {}): Promise<DesktopRuntime> {
+  const quitState = options.quitState ?? new UpdateQuitState();
   const invokeLease = acquireRuntimeInvoke(ipcMain);
   const early = new StartupResources();
   early.add(() => invokeLease.dispose());
@@ -501,8 +512,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const value = kvGet(UPDATER_AUTO_DOWNLOAD_KEY, configRoot);
     return isUpdaterAutoDownloadEnabled(!isFailure(value) ? value : undefined);
   };
+  let confirmBeforeInstall: ((version: string, signal: AbortSignal) => Promise<boolean>) | undefined;
+  let clearAbortedInstallState: (() => void) | undefined;
   const updater = await createDesktopUpdater({ app, autoUpdater, resourcesRoot: resourceRoot(), configRoot, edition,
     autoDownload: readAutoDownloadUpdates,
+    confirmInstall: (version, signal) => confirmBeforeInstall ? confirmBeforeInstall(version, signal) : Promise.resolve(true),
     emit: status => {
       updaterStatusForMenu[0] = status;
       const menuState = `${status.supported ? '1' : '0'}:${status.state}`;
@@ -515,6 +529,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       log.write('updater-handoff-failed', String(error));
       const reason = error instanceof Error ? error.message : String(error);
       if (!closing) {
+        clearAbortedInstallState?.();
         setImmediate(() => {
           show();
           dialog.showErrorBox('Klaus could not finish updating', staged
@@ -537,12 +552,24 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     skillWatches.delete(id);
     void registration?.dispose().catch(error => log.write('skill-watch-release', String(error)));
   } });
-  // Restart recovery ledger: which sessions had an unsettled turn when the app
-  // last quit (update relaunch, crash, user quit). Written debounced on every
-  // running-turn change and flushed during the quit drain.
+  // Restart recovery: SQLite `active_chat_turns` + `updater.resume_state_v1`
+  // survive abrupt watchdog or crash exits, while `ResumeLedger` tracks pending
+  // continuations until each session's recovered turn is confirmed.
+  const activeTurnStore = new ActiveTurnRecoveryStore(configRoot, {
+    log: message => log.write('active-turn-store', message),
+  });
+  const startupTurnCandidates = activeTurnStore.takeStartupCandidates();
   const resumeLedger = new ResumeLedger(ResumeLedger.path(configRoot), message => log.write('resume-ledger', message));
   await resumeLedger.initialize();
-  state.onTurnRunningChange = () => { resumeLedger.set(state.runningSessions()); powerRuntime?.changed(); };
+  if (startupTurnCandidates.allIds.length > 0) {
+    await resumeLedger.seedStartupIds(startupTurnCandidates.allIds);
+  }
+  state.onTurnRunningChange = () => {
+    const running = state.runningSessions();
+    activeTurnStore.syncRunningSessions(running);
+    resumeLedger.set(running);
+    powerRuntime?.changed();
+  };
   early.add(() => resumeLedger.flush());
   const resourceDirs = [resourceRoot()];
   let sessions: SessionService;
@@ -3412,7 +3439,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         : menuLabels.update.check;
       return {
         label,
-        enabled: status.state !== 'checking' && status.state !== 'downloading',
+        enabled: status.state !== 'checking' && status.state !== 'downloading' && status.state !== 'installing',
         click: () => { void updater.check({ explicit: true }); },
       };
     };
@@ -3571,13 +3598,147 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
     throw error;
   });
+  confirmBeforeInstall = async (version: string, signal: AbortSignal): Promise<boolean> => {
+    if (signal.aborted) return false;
+    const activeLocalSessions = state.runningSessions().filter(id => !id.startsWith('__') && !id.startsWith('channel-'));
+    if (activeLocalSessions.length === 0) return true;
+    const langValue = kvGet('language', configRoot);
+    const isZh = (!isFailure(langValue) && typeof langValue === 'string' ? langValue : edition.defaultLanguage) === 'zh';
+    show();
+    const targetWindow = focusedMainWindow();
+    const count = activeLocalSessions.length;
+    const prompt = isZh
+      ? {
+          type: 'warning' as const,
+          buttons: ['立即更新', '取消'],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true,
+          title: `更新 ${edition.productName}`,
+          message: `立即更新并重启 ${edition.productName}？`,
+          detail: `当前有 ${count} 个正在运行的本地会话将被暂时中断，升级到 v${version} 重启后会自动恢复继续。`,
+        }
+      : {
+          type: 'warning' as const,
+          buttons: ['Update and Restart', 'Cancel'],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true,
+          title: `Update ${edition.productName}`,
+          message: `Update and restart ${edition.productName} now?`,
+          detail: count === 1
+            ? `1 active local session on this computer will be interrupted while installing v${version} and will resume automatically after restart.`
+            : `${count} active local sessions on this computer will be interrupted while installing v${version} and will resume automatically after restart.`,
+        };
+    const response = targetWindow && !targetWindow.isDestroyed()
+      ? await dialog.showMessageBox(targetWindow, prompt)
+      : await dialog.showMessageBox(prompt);
+    return response.response === 0 && !signal.aborted;
+  };
+  clearAbortedInstallState = () => {
+    preparingUpdate = false;
+    quitState.reset();
+    const running = state.runningSessions();
+    activeTurnStore.clearAfterAbort(running);
+    resumeLedger.unfreeze();
+    resumeLedger.set(running);
+  };
+  let updateDrainPromise: Promise<void> | undefined;
   const prepareUpdate = (): Promise<void> => {
     if (shutdownPromise || (closing && !preparingUpdate)) return Promise.reject(new Error('The application is already shutting down'));
-    preparingUpdate = true;
-    // Keep the recovery ledger intact: the drain below interrupts live turns,
-    // and without freezing the ledger those sessions would be erased before the
-    // next startup has a chance to continue them.
-    return resumeLedger.freeze().then(() => drainForQuit());
+    return updateDrainPromise ??= (async () => {
+      preparingUpdate = true;
+      quitState.allowQuitTemporarily({ allowWithoutPrompt: true, skipDrainBeforeQuit: true });
+      const running = state.runningSessions();
+      activeTurnStore.saveForInstall(running);
+      await resumeLedger.freeze();
+
+      const projectRoots = (() => {
+        const roots = object(workspaces.projectsList())?.roots;
+        if (!Array.isArray(roots)) return [];
+        return roots.flatMap(entry => {
+          const path = object(entry)?.path;
+          return typeof path === 'string' && path.trim() ? [path] : [];
+        });
+      })();
+
+      await Promise.allSettled([
+        withShutdownDeadline(
+          () => Promise.allSettled([
+            prototype.prepareToClose(),
+            videoEditing.prepareToClose(),
+            ppt.prepareToClose(),
+            design.prepareToClose(),
+            photoEditing.prepareToClose(),
+            motionGraphics.prepareToClose(),
+            equityResearch.prepareToClose(),
+          ]),
+          DEFAULT_UPDATE_EDITOR_FLUSH_MS,
+          error => log.write('updater-editor-flush', String(error)),
+        ),
+        stopWindowsGitFsMonitors(projectRoots, {
+          log: message => log.write('updater-git-fsmonitor', message),
+        }),
+      ]);
+
+      closing = true;
+      stopResponsivenessMonitor();
+      invokeLease.close();
+      app.removeListener('browser-window-focus', checkPluginUpdates);
+      closeNotifications();
+      shortcuts?.close();
+      quickDelivery.close();
+      petActivity?.close();
+      petComposer?.close();
+      voicePresentation?.close();
+      powerMonitor.removeListener('lock-screen', stopVoiceOnLock);
+      worktrees.close();
+      log.write('updater-fast-drain', 'Releasing engine, database, and native locks for update handoff');
+
+      const drainOutcome = await withShutdownDeadline(async () => {
+        const results = await Promise.allSettled([
+          dynamicTools?.close(),
+          sessions.shutdown(),
+          engine.shutdownAll(),
+          native.shutdown(),
+          credentials.close(1_500),
+          mobile?.close(),
+          mcpRuntime?.close(),
+          browserMcp?.shutdown(),
+          ssh.shutdown(),
+          computerUse?.shutdown(),
+          pip?.shutdown(),
+          digram?.shutdown(),
+          model3d?.shutdown(),
+          cronRuntime?.close(),
+          channels.close(),
+          channelTurns.close(),
+          petActivityStore.flush(),
+          desktopPet?.shutdown(),
+        ]);
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            log.write('updater-fast-drain-error', String(result.reason));
+          }
+        }
+      }, DEFAULT_UPDATE_DRAIN_DEADLINE_MS, error => log.write('updater-fast-drain-error', String(error)));
+
+      if (!drainOutcome.completed) {
+        log.write('updater-fast-drain', `Core shutdown hit ${DEFAULT_UPDATE_DRAIN_DEADLINE_MS}ms ceiling; proceeding to update handoff`);
+      }
+      await options.beforeUpdateHandoff?.();
+      armProcessExitWatchdog(DEFAULT_FORCED_EXIT_MS, {
+        nativeArm: delayMs => native.addon.armTerminateCurrentProcess?.(delayMs) ?? false,
+        fallbackExit: code => app.exit(code),
+        log: message => log.write('updater-watchdog', message),
+      });
+    })().catch(error => {
+      if (!closing) {
+        clearAbortedInstallState?.();
+        updateDrainPromise = undefined;
+      }
+      throw error;
+    });
   };
   const shutdown = (): Promise<void> => shutdownPromise ??= (async () => {
     const errors: unknown[] = [];
@@ -3640,21 +3801,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     .catch(error => { log.write('cron', `automation metadata backfill failed: ${String(error)}`); });
   cronRuntime.start();
   updater.start();
-  // Restart recovery: a few seconds in, continue the sessions the ledger says
-  // were mid-turn when the app last quit (update relaunch, crash, user quit).
-  // Opening the thread resumes it; an unsettled tail turn is continued, which
-  // walks the engine's durable queue — and the recovered turn rebuilds its own
-  // background processes and subagents through normal tools.
-  const resumeRecoveryTimer = setTimeout(() => {
+  // Restart recovery: as soon as the main window and host services are ready,
+  // continue the sessions recorded as mid-turn before the last exit (update
+  // relaunch, forced watchdog exit, crash, or user quit).
+  const resumeRecoveryImmediate = setImmediate(() => {
+    if (closing) return;
     void runStartupResumeRecovery(resumeLedger, {
       history: sessionId => sessions.history(sessionId),
       continueTurn: sessionId => sessions.continueTurn(sessionId),
       isRecoverable: sessionId => !sessionId.startsWith('__') && !sessionId.startsWith('channel-'),
       log: (kind, message) => log.write(kind, message),
     }).then(resumed => { if (resumed.length) log.write('resume-recovery', `auto-continued ${resumed.length} session(s): ${resumed.join(',')}`); });
-  }, 5_000);
-  resumeRecoveryTimer.unref();
-  early.add(() => clearTimeout(resumeRecoveryTimer));
+  });
+  early.add(() => clearImmediate(resumeRecoveryImmediate));
   const systemPathOpener = createSystemPathOpener({
     show,
     folder: directory => {

@@ -45,7 +45,7 @@ const transferring = (percent: number, transferred: number) => ({
 
 let checkCalls: Array<{ explicit?: boolean; download?: boolean } | undefined> = []
 let installCalls = 0
-let resolvePendingInstall: ((value: { ok: boolean; error?: string }) => void) | null = null
+let resolvePendingInstall: ((value: { ok: boolean; error?: string; cancelled?: boolean }) => void) | null = null
 let push: ((status: unknown) => void) | undefined
 let prefListener: ((payload: { key: string }) => void) | undefined
 w.klaus = {
@@ -151,25 +151,43 @@ async function run() {
   await settle()
   check('a different version is a new offer in the sidebar card without a modal', !!surface('update-banner') && !anyModal())
 
-  // Clicking install immediately opens the centered installation modal; refusal retracts it and restores the card.
+  // Clicking install keeps the sidebar card in its disabled preparing state while awaiting pre-install confirmation;
+  // cancelling confirmation restores Restart without an error toast, while refusal reports a readable error.
+  toasts.length = 0
   resolvePendingInstall = () => {}
   action('update-install', '[data-surface="update-banner"] ')!.click()
   await settle()
-  check('clicking install immediately raises the centered installation modal and hides the sidebar card',
-    !!surface('update-installing') && !surface('update-banner'))
-  check('focus lands inside the installation modal', surface('update-installing')?.contains(document.activeElement) === true)
+  check('clicking install disables the ready card in its preparing state without covering the screen before confirmation',
+    !!surface('update-banner') && !surface('update-installing')
+      && action('update-install', '[data-surface="update-banner"] ')?.disabled === true
+      && action('update-install', '[data-surface="update-banner"] ')?.textContent === I18N.en.update_preparing,
+    text('update-banner'))
+  resolvePendingInstall?.({ ok: false, cancelled: true })
+  resolvePendingInstall = null
+  await settle()
+  check('cancelling pre-install confirmation restores the ready card with no error toast',
+    !!surface('update-banner') && !surface('update-installing')
+      && action('update-install', '[data-surface="update-banner"] ')?.disabled === false
+      && action('update-install', '[data-surface="update-banner"] ')?.textContent === I18N.en.update_restart
+      && toasts.length === 0,
+    JSON.stringify(toasts))
+
+  resolvePendingInstall = () => {}
+  action('update-install', '[data-surface="update-banner"] ')!.click()
+  await settle()
   resolvePendingInstall?.({ ok: false, error: 'fixture install refused' })
   resolvePendingInstall = null
   await settle()
-  check('a refused install retracts the modal, reports a readable error, and restores the sidebar card',
+  check('a refused install reports a readable error and restores the sidebar card',
     !surface('update-installing') && !!surface('update-banner') && toasts.some(toast => /could not be installed/i.test(toast.message)),
     JSON.stringify(toasts))
-  check('the install was requested exactly once', installCalls === 1, `calls=${installCalls}`)
+  check('each install click issued one host request', installCalls === 2, `calls=${installCalls}`)
 
-  // Installation owns the centered modal and offers no way out.
+  // Installation owns the centered modal, traps focus, and offers no way out.
   applyUpdateStatus({ ...base, state: 'installing', progress: { percent: 88, bytesPerSecond: 0, transferred: TOTAL, total: TOTAL, installing: true } } as never)
   await settle()
   check('installation raises its centered overlay', !!surface('update-installing'))
+  check('focus lands inside the installation modal', surface('update-installing')?.contains(document.activeElement) === true)
   check('installation offers no postpone or collapse', !action('update-later', '[data-surface="update-installing"] ') && !action('update-minimize', '[data-surface="update-installing"] '))
   const installing = text('update-installing')
   check('installation states the wait and that work is saved', installing.includes('10–30') && /work is saved/i.test(installing), installing.slice(0, 220))

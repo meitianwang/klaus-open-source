@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "reason": "One update lifecycle has two visual surfaces: the persistent sidebar card for available, downloading, and ready offers, and the centered installation overlay once the user starts installing. Available and ready offers stay out of the centered modal area so background checks and downloads never interrupt active work; clicking install raises the centered overlay immediately while verification and installation complete.",
+  "reason": "One update lifecycle has two visual surfaces: the persistent sidebar card for available, downloading, and ready offers, and the centered installation overlay once the host enters installing. Available and ready offers stay out of the centered modal area so background checks, downloads, and pre-install active-session confirmation never cover active work; once installation is confirmed and starts, the centered overlay takes over.",
   "dismissTtlMs": 43200000,
   "downloadBarCeiling": 60,
   "surfaceCases": [
@@ -87,13 +87,13 @@
       }
     },
     {
-      "name": "clicking install raises the centered overlay immediately while verification runs",
+      "name": "clicking install keeps the sidebar card in its preparing state until the host confirms installation",
       "state": "downloaded",
       "postponed": false,
       "installRequested": true,
       "expect": {
-        "banner": false,
-        "installingOverlay": true
+        "banner": true,
+        "installingOverlay": false
       }
     },
     {
@@ -344,5 +344,5 @@
       "expect": "162.3 MB"
     }
   ],
-  "_change": "Keep background update check and transfer failures silent on the settings card so transient network drops (such as waking from sleep before networking reconnects) do not display a persistent error banner unless the user explicitly initiated the check."
+  "_change": "Keep the sidebar card in its disabled preparing state while pre-install active-session confirmation and verification run so cancelling confirmation returns cleanly without flashing a non-dismissible installation modal or error toast; raise the centered installation overlay once the host transitions to installing."
 }

@@ -30,9 +30,13 @@ export interface UpdateStatus {
   explicit: boolean;
   progress: UpdateProgress | null;
 }
-export interface InstallResult { ok: boolean; error?: string; started?: boolean }
+export interface InstallResult { ok: boolean; error?: string; started?: boolean; cancelled?: boolean }
 export interface PendingUpdate { proof: VerifiedRelease; file: string }
 export interface UpdateInstaller {
+  /** Pre-verifies and stages a verified download in the background before announcing readiness. */
+  prepare?(update: PendingUpdate, signal: AbortSignal): Promise<void>;
+  /** Clears any cached staging metadata when the pending download is discarded. */
+  clearPrepared?(): void;
   /** Only called by the explicit install channel, after fresh metadata and file verification. */
   install(update: PendingUpdate, signal: AbortSignal, onPhase?: (phase: UpdateInstallPhase) => void): Promise<void>;
   dispose(): Promise<void>;
@@ -46,8 +50,12 @@ export interface UpdateServiceOptions {
   emit: (status: UpdateStatus) => void;
   /** Read on each check so toggling the preference takes effect without restarting. */
   autoDownload?: () => boolean;
+  /** Optional pre-install gate (for example confirming interruption of active local sessions). */
+  confirmInstall?: (update: PendingUpdate, signal: AbortSignal) => Promise<boolean>;
   fetch?: typeof fetch;
   requestTimeoutMs?: number;
+  /** Short ceiling for the pre-install withdrawal check so offline installs do not stall. */
+  installCheckTimeoutMs?: number;
   downloadTimeoutMs?: number;
   /** Progress push interval; a finished transfer always pushes immediately. */
   progressIntervalMs?: number;
@@ -199,8 +207,8 @@ export class UpdateService {
     finally { reader.releaseLock(); }
     return consume ? Buffer.alloc(0) : Buffer.concat(chunks);
   }
-  private async offer(signal: AbortSignal): Promise<VerifiedRelease | undefined> {
-    const timeout = AbortSignal.timeout(this.options.requestTimeoutMs ?? 30_000);
+  private async offer(signal: AbortSignal, timeoutMs?: number): Promise<VerifiedRelease | undefined> {
+    const timeout = AbortSignal.timeout(timeoutMs ?? this.options.requestTimeoutMs ?? 30_000);
     const bytes = await this.request(this.options.policy!.feedUrl, AbortSignal.any([signal, timeout]), 128 * 1024);
     return bytes ? parseReleaseEnvelope(JSON.parse(bytes.toString('utf8')), this.options.policy!) : undefined;
   }
@@ -226,6 +234,7 @@ export class UpdateService {
   }
   private async clearPending(): Promise<void> {
     this.pending = undefined;
+    this.options.installer.clearPrepared?.();
     const directory = this.directory; this.directory = undefined;
     if (directory) await this.removeDownloadDirectory(directory);
   }
@@ -264,6 +273,7 @@ export class UpdateService {
           // A later timer must not download the same large installer again.
           // Recheck the private cache and preserve the explicit install choice.
           await this.verify(this.pending, controller.signal);
+          await this.options.installer.prepare?.(this.pending, controller.signal);
           if (!silentBackgroundCheck || this.status.state !== 'downloaded' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('downloaded', null, proof.release.version);
           }
@@ -308,6 +318,8 @@ export class UpdateService {
         await this.verify({ proof, file }, controller.signal);
         await chmod(file, 0o400);
         controller.signal.throwIfAborted();
+        await this.options.installer.prepare?.({ proof, file }, controller.signal);
+        controller.signal.throwIfAborted();
         this.pending = { proof, file };
         this.publish('downloaded');
       } catch (error) {
@@ -351,6 +363,7 @@ export class UpdateService {
       this.queuedInstall = undefined;
       this.releaseQueuedSignal?.(); this.releaseQueuedSignal = undefined;
       void this.install().then(result => {
+        if (result.cancelled) return;
         if (!result.ok) this.publish('error', result.error ?? 'update_install_interrupted', this.status.availableVersion, { errorKind: 'install-failed' });
       }).catch(error => {
         const message = error instanceof Error ? error.message : String(error);
@@ -379,11 +392,37 @@ export class UpdateService {
     let result: InstallResult = { ok: false, error: 'update_install_interrupted' };
     this.operation = (async () => {
       try {
+        if (this.options.confirmInstall) {
+          const confirmed = await this.options.confirmInstall(update, controller.signal);
+          if (!confirmed || controller.signal.aborted) {
+            result = { ok: false, cancelled: true };
+            return;
+          }
+        }
         // Installation is always a person's decision, so its notices are explicit.
         this.status = { ...this.status, explicit: true };
-        // A withdrawn feed or reused version must not authorize a cached installer.
-        const fresh = await this.offer(controller.signal);
-        if (!fresh || fresh.digest !== update.proof.digest) throw new Error('Downloaded update is no longer the current signed release');
+        // When reachable, a withdrawn feed or replaced digest blocks cached installation.
+        // When offline or transiently unreachable, allow the already-verified local
+        // package to proceed as long as its signed release envelope has not expired.
+        try {
+          const fresh = await this.offer(controller.signal, this.options.installCheckTimeoutMs ?? 3_000);
+          if (!fresh || fresh.digest !== update.proof.digest) {
+            throw new Error('Downloaded update is no longer the current signed release');
+          }
+        } catch (feedError) {
+          controller.signal.throwIfAborted();
+          const feedMessage = feedError instanceof Error ? feedError.message : String(feedError);
+          if (
+            feedMessage === 'Downloaded update is no longer the current signed release'
+            || classifyUpdateFailure(feedMessage, 'check') === 'check-rejected'
+          ) {
+            throw feedError;
+          }
+          const expiresAt = Date.parse(update.proof.release.expiresAt);
+          if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) {
+            throw new Error('Downloaded update release has expired');
+          }
+        }
         await this.verify(update, controller.signal);
         // Re-verification passed: the bar leaves the download range and the
         // interface can explain that work is saved and a restart is coming.

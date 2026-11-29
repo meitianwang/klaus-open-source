@@ -18,19 +18,27 @@
 // New turns write immediately; removals are debounced and flushed on shutdown.
 // Recovery keeps the previous run's ids separate so a new turn cannot overwrite unfinished
 // recovery; only confirmed continuations and settled turns remove their ids.
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 const SCHEMA_VERSION = 1;
 const FILE_NAME = 'resume-ledger.json';
 /** A non-paginated active catalog is bounded by real usage, but cap the file. */
 const MAX_IDS = 200;
+export const DEFAULT_RESUME_LEDGER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export interface ResumeLedgerSnapshot { version: typeof SCHEMA_VERSION; sessionIds: string[] }
+
+export interface ResumeLedgerOptions {
+  maxAgeMs?: number;
+  now?: () => number;
+}
 
 export class ResumeLedger {
   private readonly pending = new Set<string>();
   private readonly recoveryPending = new Set<string>();
+  private readonly maxAgeMs: number;
+  private readonly now: () => number;
   private write?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private initialized = false;
@@ -38,7 +46,14 @@ export class ResumeLedger {
   private frozen = false;
   private startupIds: string[] = [];
 
-  constructor(private readonly filePath: string, private readonly log: (message: string) => void = () => {}) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly log: (message: string) => void = () => {},
+    options: ResumeLedgerOptions = {},
+  ) {
+    this.maxAgeMs = Math.max(1_000, options.maxAgeMs ?? DEFAULT_RESUME_LEDGER_MAX_AGE_MS);
+    this.now = options.now ?? (() => Date.now());
+  }
 
   static path(configRoot: string): string {
     return join(configRoot, 'electron', FILE_NAME);
@@ -62,6 +77,23 @@ export class ResumeLedger {
     return [...this.startupIds];
   }
 
+  /**
+   * Merges crash- or update-recovered session IDs from SQLite into the startup
+   * recovery queue before `takeStartupIds()` runs so they stay durable until
+   * each session's continuation is confirmed.
+   */
+  async seedStartupIds(extraIds: Iterable<string>): Promise<void> {
+    await this.initialize();
+    let added = false;
+    for (const id of extraIds) {
+      if (!id || this.recoveryPending.has(id) || this.recoveryPending.size >= MAX_IDS) continue;
+      this.recoveryPending.add(id);
+      if (!this.startupIds.includes(id)) this.startupIds.push(id);
+      added = true;
+    }
+    if (added) await this.flush();
+  }
+
   /** Replace only the current process's running turns; unresolved old turns remain. */
   set(sessionIds: Iterable<string>): void {
     if (this.frozen) return;
@@ -81,9 +113,14 @@ export class ResumeLedger {
     await this.flush();
   }
 
-  /** Best-effort read of the previous run's tracked sessions. */
+  /** Best-effort read of the previous run's tracked sessions, discarding stale files. */
   async load(): Promise<string[]> {
     try {
+      const fileStat = await stat(this.filePath);
+      if (this.now() - fileStat.mtimeMs > this.maxAgeMs) {
+        await rm(this.filePath, { force: true }).catch(() => {});
+        return [];
+      }
       const bytes = await readFile(this.filePath, 'utf8');
       const value = JSON.parse(bytes) as ResumeLedgerSnapshot;
       const ids = Array.isArray(value?.sessionIds) ? value.sessionIds : [];

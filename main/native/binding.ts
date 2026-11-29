@@ -153,6 +153,7 @@ export interface NativeAddon {
   permissionGuideVisible?: () => boolean;
   abiVersion(): number;
   processId(): number;
+  armTerminateCurrentProcess?: (delayMs: number) => boolean;
 }
 
 /** Production callers supply the packaged resource path; development passes the checkout artifact. */

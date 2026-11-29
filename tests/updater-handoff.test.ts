@@ -5,8 +5,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { App, AutoUpdater } from 'electron';
-import { PlatformUpdateInstaller } from '../main/updater/platform';
+import { PlatformUpdateInstaller, type FileIdentitySnapshot } from '../main/updater/platform';
 import { parseReleaseEnvelope } from '../main/updater/policy';
+import {
+  armProcessExitWatchdog,
+  stopWindowsGitFsMonitors,
+  UpdateQuitState,
+  withShutdownDeadline,
+} from '../main/updater/quit-state';
 import { Harness } from './harness';
 import { updateFixture } from './updater-fixture';
 
@@ -126,6 +132,138 @@ void (async () => {
       f.allowClose.resolve(); await rejects(f.installer.install(f.update, new AbortController().signal), /installer refused/);
       equal(f.failures.length, 1); equal(f.failures[0]!.staged, false); ok(!f.order.includes('quit'));
     } finally { await f.close(); }
+  });
+  for (const platform of ['darwin', 'win32'] as const) {
+    await h.test(`${platform} background prepare stages once so install hands off immediately without re-staging`, async () => {
+      const f = await fixture(platform);
+      try {
+        await f.installer.prepare(f.update, new AbortController().signal);
+        if (platform === 'darwin') {
+          deepEqual(f.order, ['verify-installed', 'feed', 'stage']);
+          await rejects(fetch(f.feed), 'the loopback feed closes as soon as background staging completes');
+        } else {
+          deepEqual(f.order, ['verify-installed', 'verify-artifact']);
+        }
+        f.order.length = 0;
+        f.allowClose.resolve();
+        await f.installer.install(f.update, new AbortController().signal);
+        await turn();
+        if (platform === 'darwin') {
+          deepEqual(f.order, ['prepare', 'drained', 'quit-and-install']);
+        } else {
+          deepEqual(f.order, ['prepare', 'drained', 'spawn', 'unref', 'quit']);
+        }
+      } finally { await f.close(); }
+    });
+  }
+  await h.test('modifying a pre-staged artifact on disk invalidates prepared state and forces full re-verification', async () => {
+    const f = await fixture('win32');
+    try {
+      await f.installer.prepare(f.update, new AbortController().signal);
+      f.order.length = 0;
+      await writeFile(f.update.file, Buffer.concat([Buffer.from('changed'), Buffer.alloc(16)]));
+      f.allowClose.resolve();
+      await f.installer.install(f.update, new AbortController().signal);
+      await turn();
+      deepEqual(f.order, ['verify-installed', 'verify-artifact', 'prepare', 'drained', 'spawn', 'unref', 'quit']);
+    } finally { await f.close(); }
+  });
+  await h.test('Mac detects an already-replaced bundle executable on disk and relaunches directly after signature check', async () => {
+    const signed = updateFixture(), release = signed.release();
+    const proof = parseReleaseEnvelope(signed.envelope(release), signed.policy);
+    const directory = await mkdtemp(join(tmpdir(), 'klaus-updater-replaced-'));
+    const file = join(directory, 'update.zip');
+    await writeFile(file, signed.artifact);
+    const executable = join(directory, 'Klaus.app/Contents/MacOS/Klaus');
+    let currentIno = 101;
+    const order: string[] = [];
+    let relaunchedExec = '';
+    const native = Object.assign(new EventEmitter(), {
+      setFeedURL: () => { order.push('feed'); },
+      checkForUpdates: () => { order.push('stage'); },
+      quitAndInstall: () => { order.push('quit-and-install'); },
+    }) as unknown as AutoUpdater;
+    const app = Object.assign(new EventEmitter(), {
+      relaunch: (opts?: { execPath?: string }) => { relaunchedExec = opts?.execPath ?? ''; order.push('relaunch'); },
+      quit: () => { order.push('quit'); },
+    }) as unknown as Pick<App, 'quit' | 'once' | 'relaunch'>;
+    const statFile = (target: string): FileIdentitySnapshot | null => {
+      if (target === executable) return { dev: 1, ino: currentIno, size: 1024, mtimeMs: 100 };
+      return { dev: 1, ino: 202, size: signed.artifact.length, mtimeMs: 100 };
+    };
+    const installer = new PlatformUpdateInstaller({
+      identity: { platform: 'darwin', executable, teamId: '5TMKAXN7M6' },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => { order.push('prepare'); },
+      installationFailedAfterPrepare: () => { order.push('failed'); },
+    }, {
+      verifySignature: async () => { order.push('verify-replaced-bundle'); },
+      spawnInstaller: (() => { throw new Error('unexpected spawn'); }) as unknown as typeof spawn,
+      statFile,
+    });
+    try {
+      currentIno = 999; // Simulate /Applications/Klaus.app replaced on disk while running.
+      await installer.install({ proof, file }, new AbortController().signal);
+      await turn();
+      deepEqual(order, ['verify-replaced-bundle', 'prepare', 'relaunch', 'quit']);
+      equal(relaunchedExec, executable);
+    } finally {
+      await installer.dispose();
+      (app as unknown as EventEmitter).emit('quit');
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  await h.test('quit state lease, bounded shutdown deadline, exit watchdog and Windows git fsmonitor cleanup stay fail-open', async () => {
+    let clock = 1_000;
+    const quitState = new UpdateQuitState(() => clock);
+    equal(quitState.shouldAllowWithoutPrompt(), false);
+    quitState.allowQuitTemporarily({ leaseMs: 5_000 });
+    equal(quitState.shouldAllowWithoutPrompt(), true);
+    equal(quitState.shouldSkipDrainBeforeQuit(), true);
+    clock += 5_001;
+    equal(quitState.shouldAllowWithoutPrompt(), false);
+    equal(quitState.shouldSkipDrainBeforeQuit(), false);
+
+    const timedOut = await withShutdownDeadline(() => new Promise<void>(() => {}), 25);
+    deepEqual(timedOut, { completed: false });
+    const caughtErrors: string[] = [];
+    const recovered = await withShutdownDeadline(async () => { throw new Error('subsystem boom'); }, 200, err => caughtErrors.push(String(err)));
+    equal(recovered.completed, true);
+    equal(caughtErrors.length, 1);
+
+    let nativeDelay = 0;
+    const armed = armProcessExitWatchdog(10_000, {
+      nativeArm: delayMs => { nativeDelay = delayMs; return true; },
+      fallbackExit: () => {},
+    });
+    equal(armed.nativeArmed, true);
+    equal(nativeDelay, 10_000);
+
+    const gitCalls: Array<{ cwd: string; args: readonly string[] }> = [];
+    const statusCount = new Map<string, number>();
+    const fsmonitor = await stopWindowsGitFsMonitors(['C:\\repo\\main'], {
+      platform: 'win32',
+      runGit: async (cwd, args) => {
+        gitCalls.push({ cwd, args });
+        if (args[0] === 'worktree') {
+          return { code: 0, stdout: 'worktree C:\\repo\\main\0HEAD abc\0\0worktree C:\\repo\\wt-1\0HEAD def\0' };
+        }
+        if (args[1] === 'status') {
+          const seen = (statusCount.get(cwd) ?? 0) + 1;
+          statusCount.set(cwd, seen);
+          if (cwd.endsWith('wt-1')) return { code: seen === 1 ? 0 : 1, stdout: '' };
+          return { code: 1, stdout: '' };
+        }
+        return { code: 0, stdout: '' };
+      },
+    });
+    equal(fsmonitor.checked, 2);
+    equal(fsmonitor.stopped, 1);
+    deepEqual(fsmonitor.stillListening, []);
+    ok(gitCalls.some(call => call.cwd.endsWith('wt-1') && call.args[1] === 'stop'));
+    deepEqual(await stopWindowsGitFsMonitors(['/repo/main'], { platform: 'darwin' }), { checked: 0, stopped: 0, stillListening: [] });
   });
   process.exitCode = await h.finish(join(__dirname, 'updater-handoff.result.json'), 'updater-handoff');
 })();

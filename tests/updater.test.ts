@@ -450,5 +450,140 @@ void (async () => {
     } finally { await bridge.close(); await rm(directory, { recursive: true, force: true }); }
     await rejects(fetch(bridge.url));
   });
+  await h.test('background preparation runs before downloaded is published and clears when pending cache is retired', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-prepare-'));
+    const events: string[] = [];
+    const base = f.release();
+    const service = new UpdateService({
+      currentVersion: f.policy.currentVersion,
+      cacheRoot: join(directory, 'cache'),
+      policy: f.policy,
+      emit: value => events.push(`status:${value.state}`),
+      fetch: async input => {
+        const url = String(input);
+        if (url === f.policy.feedUrl) return new Response(JSON.stringify(f.envelope(base)), { status: 200 });
+        return new Response(new Uint8Array(f.artifact), { status: 200 });
+      },
+      installer: {
+        prepare: async () => { events.push('installer:prepare'); },
+        clearPrepared: () => { events.push('installer:clearPrepared'); },
+        install: async () => { events.push('installer:install'); },
+        dispose: async () => {},
+      },
+    });
+    try {
+      await service.check();
+      const deadline = Date.now() + 5_000;
+      while (service.snapshot().state !== 'downloaded') {
+        if (Date.now() > deadline) throw new Error(`Expected downloaded, got ${JSON.stringify(service.snapshot())}`);
+        await new Promise(resolveWait => setTimeout(resolveWait, 5));
+      }
+      const prepareIdx = events.indexOf('installer:prepare');
+      const downloadedIdx = events.indexOf('status:downloaded');
+      ok(prepareIdx !== -1 && prepareIdx < downloadedIdx, `prepare must run before downloaded is announced: ${events.join(',')}`);
+      await service.install();
+      ok(events.includes('installer:install'));
+    } finally {
+      await service.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  await h.test('declining pre-install confirmation leaves downloaded cache intact and emits no error', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-confirm-'));
+    const transitions: UpdateStatus[] = [];
+    let allowConfirm = false;
+    let confirmCalls = 0;
+    let installs = 0;
+    const base = f.release();
+    const service = new UpdateService({
+      currentVersion: f.policy.currentVersion,
+      cacheRoot: join(directory, 'cache'),
+      policy: f.policy,
+      confirmInstall: async () => { confirmCalls++; return allowConfirm; },
+      emit: value => transitions.push(value),
+      fetch: async input => {
+        const url = String(input);
+        if (url === f.policy.feedUrl) return new Response(JSON.stringify(f.envelope(base)), { status: 200 });
+        return new Response(new Uint8Array(f.artifact), { status: 200 });
+      },
+      installer: { install: async () => { installs++; }, dispose: async () => {} },
+    });
+    try {
+      await service.check();
+      const deadline = Date.now() + 5_000;
+      while (service.snapshot().state !== 'downloaded') {
+        if (Date.now() > deadline) throw new Error('download timed out');
+        await new Promise(resolveWait => setTimeout(resolveWait, 5));
+      }
+      const beforeCancel = transitions.length;
+      deepEqual(await service.install(), { ok: false, cancelled: true });
+      equal(confirmCalls, 1);
+      equal(installs, 0);
+      equal(service.snapshot().state, 'downloaded');
+      equal(transitions.length, beforeCancel, 'cancelling confirmation emits no status churn or error');
+
+      // Model-queued requestInstall also respects confirmation cancellation without publishing an error.
+      equal(service.requestInstall().accepted, true);
+      await new Promise(resolveWait => setTimeout(resolveWait, 20));
+      equal(confirmCalls, 2);
+      equal(service.snapshot().state, 'downloaded');
+
+      // Once confirmed, the preserved download installs without re-downloading.
+      allowConfirm = true;
+      deepEqual(await service.install(), { ok: true, started: true });
+      equal(installs, 1);
+    } finally {
+      await service.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  await h.test('offline installation proceeds when the cached release is verified and unexpired, and rejects expired caches', async () => {
+    for (const expired of [false, true]) {
+      const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-offline-install-'));
+      let offline = false;
+      let installs = 0;
+      let nowMs = Date.now();
+      const base = f.release();
+      const service = new UpdateService({
+        currentVersion: f.policy.currentVersion,
+        cacheRoot: join(directory, 'cache'),
+        policy: f.policy,
+        installCheckTimeoutMs: 100,
+        now: () => nowMs,
+        emit: () => {},
+        fetch: async input => {
+          const url = String(input);
+          if (url === f.policy.feedUrl) {
+            if (offline) throw new TypeError('fetch failed');
+            return new Response(JSON.stringify(f.envelope(base)), { status: 200 });
+          }
+          return new Response(new Uint8Array(f.artifact), { status: 200 });
+        },
+        installer: { install: async () => { installs++; }, dispose: async () => {} },
+      });
+      try {
+        await service.check();
+        const deadline = Date.now() + 5_000;
+        while (service.snapshot().state !== 'downloaded') {
+          if (Date.now() > deadline) throw new Error('download timed out');
+          await new Promise(resolveWait => setTimeout(resolveWait, 5));
+        }
+        offline = true;
+        if (expired) nowMs = Date.parse(base.expiresAt) + 1_000;
+        const outcome = await service.install();
+        if (!expired) {
+          deepEqual(outcome, { ok: true, started: true });
+          equal(installs, 1);
+        } else {
+          equal(outcome.ok, false);
+          ok(/expired/i.test(outcome.error ?? ''));
+          equal(installs, 0);
+        }
+      } finally {
+        await service.dispose();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'updater.result.json'), 'updater');
 })();

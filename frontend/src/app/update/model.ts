@@ -136,8 +136,9 @@ export interface SurfaceInput {
    */
   dismissed: boolean
   /**
-   * The person clicked install and the hand-off is verifying before the host
-   * enters `installing`. Raising the overlay immediately avoids dead clicks.
+   * The person clicked install and the host is running pre-install confirmation
+   * and verification before entering `installing`. The card stays visible in
+   * its disabled preparing state until the host confirms installation.
    */
   installRequested?: boolean
 }
@@ -150,9 +151,10 @@ export function surfacesFor({ status, dismissed, installRequested }: SurfaceInpu
   const available = state === 'available' && Boolean(status?.availableVersion)
   const transferring = state === 'downloading'
   const ready = state === 'downloaded' && Boolean(status?.availableVersion)
-  // Clicking install opens the centered installation hand-off immediately while
-  // the host re-verifies the release; downloading and ready stay in the card.
-  if (installRequested === true && ready) return { banner: false, installingOverlay: true }
+  // While pre-install confirmation or verification is pending, keep the sidebar
+  // card visible in its disabled preparing state; only a confirmed `installing`
+  // push from the host raises the non-dismissible installation overlay.
+  if (installRequested === true && ready) return { banner: true, installingOverlay: false }
   if (transferring) return { banner: true, installingOverlay: false }
   return {
     banner: (available || ready) && !dismissed,

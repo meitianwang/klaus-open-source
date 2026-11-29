@@ -8,6 +8,7 @@ import { nativeAddonPath } from './paths';
 import { registerAppScheme } from './app/protocol';
 import { describeStartupFailure } from './app/startup-failure';
 import { createDesktopRuntime, type DesktopRuntime } from './app/runtime';
+import { UpdateQuitState, withShutdownDeadline } from './updater/quit-state';
 import { prepareWindowsProfile, type WindowsProfileResult } from './app/windows-profile';
 import { ensureSettingsBackup } from './app/settings-backup';
 import { instanceIdentity } from './app/instance-identity';
@@ -28,6 +29,7 @@ registerAppScheme();
 let runtime: DesktopRuntime | undefined;
 let quitReady = false;
 let quitting = false;
+const quitState = new UpdateQuitState();
 let preparation: Promise<unknown> | undefined;
 let startup: Promise<void> | undefined;
 let ownershipFailure: Error | undefined;
@@ -120,11 +122,22 @@ if (notificationProbe) {
     if (quitting) return;
     quitting = true;
     void (async () => {
+      if (quitState.shouldSkipDrainBeforeQuit()) {
+        await withShutdownDeadline(async () => {
+          await preparation;
+          if (app.isReady()) await startup;
+          await runtime?.prepareUpdate();
+        }, 6_000, error => console.error('Klaus update shutdown:', error));
+        await withShutdownDeadline(() => guard.close(), 2_000, error => console.error('Klaus update instance shutdown:', error));
+        quitReady = true;
+        app.quit();
+        return;
+      }
       let failed = false;
       try {
         await preparation;
         if (app.isReady()) await startup;
-        if (!ownershipFailure) {
+        if (!ownershipFailure && !quitState.shouldAllowWithoutPrompt()) {
           const editors = [
             { key: 'design', title: 'Klaus could not save the interface design', service: runtime?.prototype },
             { key: 'video', title: 'Klaus could not close the video editor', service: runtime?.videoEditing },
@@ -162,7 +175,7 @@ if (notificationProbe) {
         try { await guard.close(); } catch (error) { failed = true; console.error('Klaus instance shutdown:', error); }
       }
       quitReady = true;
-      if (failed || ownershipFailure) app.exit(1); else app.quit();
+      if ((failed || ownershipFailure) && !quitState.shouldAllowWithoutPrompt()) app.exit(1); else app.quit();
     })();
   });
   try {
@@ -182,7 +195,14 @@ if (notificationProbe) {
     // Reclaim only this edition's protocol so another installation cannot
     // receive its friend invitations or session activation links.
     if (app.isPackaged) app.setAsDefaultProtocolClient(edition.protocol);
-    runtime = await createDesktopRuntime(app, { windowsProfile });
+    runtime = await createDesktopRuntime(app, {
+      windowsProfile,
+      quitState,
+      beforeUpdateHandoff: async () => {
+        await withShutdownDeadline(() => guard.close(), 2_000, error => console.error('Klaus update instance shutdown:', error));
+        quitReady = true;
+      },
+    });
     if (!quitting) for (const url of deepLinks.splice(0)) runtime.openDeepLink(url);
     if (!quitting && openPaths.length) runtime.openSystemPaths(openPaths.splice(0));
     if (app.isPackaged && !quitting) {
