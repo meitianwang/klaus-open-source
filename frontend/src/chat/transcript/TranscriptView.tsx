@@ -2885,6 +2885,27 @@ export function providerErrorText(raw: string, kind: string | undefined, t: (key
   if (code === 'image_preprocessing_failed' || /\bimage[ _]preprocessing[ _]failed\b/i.test(raw)) {
     return t('provider_image_preprocessing_failed')
   }
+  if (
+    code === 'MALFORMED_FUNCTION_CALL'
+    || code === 'FINISH_REASON_MALFORMED_FUNCTION_CALL'
+    || /^(?:Gemini generation stopped with |OpenAI Chat stream terminated with [^\n]*\b)(?:FINISH_REASON_)?MALFORMED_FUNCTION_CALL\b/i.test(raw)
+  ) {
+    return t('provider_malformed_function_call')
+  }
+  if (
+    code === 'UNEXPECTED_TOOL_CALL'
+    || code === 'FINISH_REASON_UNEXPECTED_TOOL_CALL'
+    || /^(?:Gemini generation stopped with |OpenAI Chat stream terminated with [^\n]*\b)(?:FINISH_REASON_)?UNEXPECTED_TOOL_CALL\b/i.test(raw)
+  ) {
+    return t('provider_unexpected_tool_call')
+  }
+  if (
+    code === 'MALFORMED_RESPONSE'
+    || code === 'FINISH_REASON_MALFORMED_RESPONSE'
+    || /^(?:Gemini generation stopped with |OpenAI Chat stream terminated with [^\n]*\b)(?:FINISH_REASON_)?MALFORMED_RESPONSE\b/i.test(raw)
+  ) {
+    return t('provider_malformed_response')
+  }
   // A billing refusal does not establish that the account's credit pool is empty.
   if (kind === 'quota' && ((details?.status ?? details?.providerError?.status) === 402
     || (details?.providerCode ?? details?.providerError?.code) === '402'

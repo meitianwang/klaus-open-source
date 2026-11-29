@@ -196,3 +196,38 @@ for (const language of ['en', 'zh'] as const) {
     }
   })
 }
+
+for (const language of ['en', 'zh'] as const) {
+  test(`malformed tool-call and response finish reasons localize without leaking raw diagnostics in ${language}`, () => {
+    const translate = (key: string) => I18N[language][key]
+    const rawSavedMalformed = 'Gemini generation stopped with MALFORMED_FUNCTION_CALL: Malformed function call: thought   call:default_api:bash{command: git status}'
+    for (const kind of ['overloaded', 'unknown', undefined]) {
+      const text = providerErrorText(rawSavedMalformed, kind, translate)
+      expect(text).toBe(translate('provider_malformed_function_call'))
+      const notice = renderErrorNoticeHtml(text)
+      expect(notice).toContain(translate('provider_malformed_function_call'))
+      expect(notice).not.toContain('MALFORMED_FUNCTION_CALL')
+      expect(notice).not.toContain('default_api:bash')
+    }
+    expect(providerErrorText('stream stopped', 'overloaded', translate, {
+      message: 'stream stopped',
+      kind: 'overloaded',
+      providerCode: 'FINISH_REASON_MALFORMED_FUNCTION_CALL',
+    })).toBe(translate('provider_malformed_function_call'))
+    expect(providerErrorText(
+      'OpenAI Chat stream terminated with finish_reason=error (MALFORMED_FUNCTION_CALL)',
+      'overloaded',
+      translate,
+    )).toBe(translate('provider_malformed_function_call'))
+    expect(providerErrorText(
+      'Gemini generation stopped with UNEXPECTED_TOOL_CALL: undeclared tool',
+      'overloaded',
+      translate,
+    )).toBe(translate('provider_unexpected_tool_call'))
+    expect(providerErrorText(
+      'Gemini generation stopped with MALFORMED_RESPONSE: corrupt payload',
+      'overloaded',
+      translate,
+    )).toBe(translate('provider_malformed_response'))
+  })
+}
