@@ -6,7 +6,7 @@ import { errorMessage, object, string, type JsonObject, type EngineRequest } fro
 import { downloadExtension, extractExtensionZip, fetchExtensionText, PendingAcquisitions, replaceExtensionDirectory, SavedExtensionError } from './acquisition';
 import { atomicDocument, managedPath, optionalDocument } from './file-store';
 import type { SkillMarketEndpoint } from '../../skills-market/service';
-import { pluginIconDataUrl } from './plugin-icons';
+import { pluginIconDataUrl, pluginIconUrl } from './plugin-icons';
 
 export const OFFICIAL_MARKETPLACE = 'klaus-official';
 export type OfficialPackageStage = 'downloading' | 'verifying' | 'extracting';
@@ -36,6 +36,7 @@ interface OfficialPluginItem {
   description?: string;
   category?: string;
   author?: { name?: string };
+  iconUrl?: string;
   iconDataUrl?: string;
   readme?: string;
   releaseNotes?: string;
@@ -202,7 +203,7 @@ export class OfficialPluginsService {
   private async fetchCatalog(base: string, signal: AbortSignal, endpoint: NonNullable<SkillMarketEndpoint>): Promise<OfficialPluginCatalog | undefined> {
     let raw: string;
     try {
-      raw = await fetchExtensionText(base + 'catalog', signal, { fetch: this.deps.fetch, token: endpoint.token, timeoutMs: this.deps.requestTimeoutMs ?? 10_000, maxBytes: 4 * 1024 * 1024 });
+      raw = await fetchExtensionText(base + 'catalog?icons=url', signal, { fetch: this.deps.fetch, token: endpoint.token, timeoutMs: this.deps.requestTimeoutMs ?? 10_000, maxBytes: 4 * 1024 * 1024 });
     } catch (error) {
       if (errorMessage(error).includes('HTTP 404')) return undefined;
       throw error;
@@ -250,6 +251,7 @@ export class OfficialPluginsService {
         author: item.author && typeof item.author === 'object' && !Array.isArray(item.author)
           ? { name: typeof object(item.author).name === 'string' ? string(object(item.author).name) : undefined }
           : undefined,
+        iconUrl: pluginIconUrl(item.iconUrl),
         iconDataUrl: pluginIconDataUrl(item.iconDataUrl),
         ...Object.fromEntries(['readme', 'releaseNotes', 'homepage', 'compatibility'].flatMap(field =>
           typeof item[field] === 'string' && item[field].length <= 64 * 1024 ? [[field, item[field]]] : [])),
@@ -283,6 +285,7 @@ export class OfficialPluginsService {
         author: { name: item.author?.name ?? 'Klaus' },
         category: item.category ?? 'other',
         source: './plugins/' + item.name,
+        ...(item.iconUrl ? { iconUrl: item.iconUrl } : {}),
         ...(item.iconDataUrl ? { iconDataUrl: item.iconDataUrl } : {}),
         ...Object.fromEntries(['readme', 'releaseNotes', 'homepage', 'compatibility'].flatMap(field =>
           typeof item[field as keyof OfficialPluginItem] === 'string' ? [[field, item[field as keyof OfficialPluginItem]]] : [])),

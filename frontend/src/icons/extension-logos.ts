@@ -30,7 +30,7 @@ const CONNECTOR_LOGOS = new Map<string, string>([
 const key = (value: unknown): string => String(value ?? '').trim().toLowerCase()
 
 /** Package artwork updates with its marketplace; older packages keep shipped fallbacks. */
-export function getPluginLogoSrc(plugin: { id?: unknown; iconDataUrl?: unknown } | null | undefined): string {
+export function getPluginLogoSrc(plugin: { id?: unknown; iconUrl?: unknown; iconDataUrl?: unknown } | null | undefined): string {
   const icon = plugin?.iconDataUrl;
   if (typeof icon === 'string' && icon.length <= 4 * Math.ceil(64 * 1024 / 3) + 32
     && /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(icon)) {
@@ -42,6 +42,13 @@ export function getPluginLogoSrc(plugin: { id?: unknown; iconDataUrl?: unknown }
         : bytes.startsWith('GIF87a') || bytes.startsWith('GIF89a') ? 'image/gif' : '';
       if (bytes.length <= 64 * 1024 && btoa(bytes) === encoded && header === `data:${mime};base64`) return icon;
     } catch { /* Malformed artwork uses the ordinary plugin fallback. */ }
+  }
+  const iconUrl = plugin?.iconUrl;
+  if (typeof iconUrl === 'string' && iconUrl.length > 0 && iconUrl.length <= 2048 && !/[\s<>"'\\]/.test(iconUrl)) {
+    try {
+      const parsed = new URL(iconUrl);
+      if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password && !parsed.hash) return parsed.href;
+    } catch { /* Non-HTTPS artwork falls through to shipped fallbacks. */ }
   }
   return PLUGIN_LOGOS.get(key(plugin?.id)) || ''
 }

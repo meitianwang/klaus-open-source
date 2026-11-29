@@ -6,7 +6,7 @@ import { EntryCard, EntryList, EntryToggle, EntryIconButton, StateIconButton } f
 import { ModalPortal } from '../../components/ModalPortal'
 import { BrowserCapabilityModal } from '../mcp/browser-connect'
 import { fillGlyph24Sized } from '../../icons/registry'
-import { pluginCategoryLabel, skillLogoImgHtml } from '../skills/localize'
+import { pluginCategoryLabel, skillRemoteIconHtml } from '../skills/localize'
 import { getPluginLogoSrc } from '../../icons/extension-logos'
 import { resourceReference } from '../../chat/composer/resource-reference'
 import { PluginDetail } from './PluginDetail'
@@ -28,7 +28,7 @@ const pluginCategory = (plugin: PluginItem) => plugin.source === 'builtin' ? 'bu
 const pluginState = (plugin: PluginItem) => !plugin.installed ? 'install' : plugin.enabled ? 'on' : 'off'
 function pluginGlyph(plugin: PluginItem, size = 20): string {
   const logo = getPluginLogoSrc(plugin)
-  if (logo) return skillLogoImgHtml(logo)
+  if (logo) return skillRemoteIconHtml(logo)
   const body = w().KLAUS_GLYPH_LIBRARY[w().getPluginIconName(plugin)] || w().KLAUS_GLYPH_LIBRARY.sparkles
   return fillGlyph24Sized(body, size)
 }

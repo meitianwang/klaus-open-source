@@ -248,7 +248,7 @@ interface CatalogFixture {
 }
 
 /** A market server publishing the per-plugin catalog, not the aggregate. */
-async function catalogServer(plugins: Array<{ name: string; version: string; legacyCompatible?: boolean; iconDataUrl?: string; platformArchive?: Buffer }>): Promise<CatalogFixture> {
+async function catalogServer(plugins: Array<{ name: string; version: string; legacyCompatible?: boolean; iconUrl?: string; iconDataUrl?: string; platformArchive?: Buffer }>): Promise<CatalogFixture> {
   const packages = new Map<string, Buffer>();
   const items = plugins.map(plugin => {
     const bytes = pluginPackage(plugin.name, plugin.version);
@@ -260,16 +260,17 @@ async function catalogServer(plugins: Array<{ name: string; version: string; leg
       packages.set(`packages/${plugin.name}-${platformSha}.zip`, plugin.platformArchive);
       platformPackages = { [`${process.platform}-${process.arch}`]: { packageFile: `packages/${plugin.name}-${platformSha}.zip`, sha256: platformSha } };
     }
-    return { name: plugin.name, version: plugin.version, sha256, packageFile: `packages/${plugin.name}-${sha256}.zip`, legacyCompatible: plugin.legacyCompatible !== false, bytes: bytes.length, ...(plugin.iconDataUrl ? { iconDataUrl: plugin.iconDataUrl } : {}), ...(platformPackages ? { platformPackages } : {}) };
+    return { name: plugin.name, version: plugin.version, sha256, packageFile: `packages/${plugin.name}-${sha256}.zip`, legacyCompatible: plugin.legacyCompatible !== false, bytes: bytes.length, ...(plugin.iconUrl ? { iconUrl: plugin.iconUrl } : {}), ...(plugin.iconDataUrl ? { iconDataUrl: plugin.iconDataUrl } : {}), ...(platformPackages ? { platformPackages } : {}) };
   });
   const revision = digest(Buffer.from(JSON.stringify(items)));
   const catalog = JSON.stringify({ schemaVersion: 1, marketplace: OFFICIAL_MARKETPLACE, revision, count: items.length, items });
   const requests: string[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     const url = request.url ?? '';
+    const pathname = new URL(url, 'http://localhost').pathname;
     requests.push(url);
-    if (url === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
-    const bytes = packages.get(url.replace('/api/market/plugins/', ''));
+    if (pathname === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
+    const bytes = packages.get(pathname.replace('/api/market/plugins/', ''));
     if (bytes) { response.writeHead(200, { 'content-type': 'application/zip' }); response.end(bytes); return; }
     response.writeHead(404); response.end();
   });
@@ -281,17 +282,25 @@ async function catalogServer(plugins: Array<{ name: string; version: string; leg
 await h.test('catalog artwork displays before download and repairs metadata discarded by older clients', async () => {
   const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/plugin-icon-vectors.json'), 'utf8'));
   const root = await mkdtemp(join(tmpdir(), 'klaus-official-icons-'));
-  const fixture = await catalogServer([{ name: 'fixture', version: '1.0.0', iconDataUrl: vector.iconDataUrl }, { name: 'invalid', version: '1.0.0', iconDataUrl: vector.rejectedValues[2] }]);
+  const iconUrl = 'https://example.com/api/market/icons/' + 'a'.repeat(64) + '.png';
+  const fixture = await catalogServer([
+    { name: 'fixture', version: '1.0.0', iconDataUrl: vector.iconDataUrl },
+    { name: 'remote', version: '1.0.0', iconUrl },
+    { name: 'invalid', version: '1.0.0', iconDataUrl: vector.rejectedValues[2], iconUrl: 'http://example.com/insecure.png' },
+  ]);
   const values: Values = { values: { plugins: {}, marketplaces: {} }, version: 'v1' };
   const request = engine(values, []);
   const service = new OfficialPluginsService({ configRoot: root, request, endpoint: () => ({ baseUrl: fixture.origin, direct: false }), onChanged: () => {} });
   try {
     await service.refresh(new AbortController().signal);
+    assert(fixture.requests.some(url => url.endsWith('/catalog?icons=url')), 'requests externalized icon URLs from the catalog');
     const catalog = new PluginCatalog({ request });
     let rows = (await catalog.snapshot()).rows;
     assertEqual(rows.find(row => row.id === 'fixture@klaus-official')?.iconDataUrl, vector.iconDataUrl, 'uninstalled plugin receives artwork without its package');
+    assertEqual(rows.find(row => row.id === 'remote@klaus-official')?.iconUrl, iconUrl, 'uninstalled plugin receives externalized HTTPS iconUrl');
     assertEqual(rows.find(row => row.id === 'invalid@klaus-official')?.iconDataUrl, undefined, 'unsafe optional artwork is discarded');
-    assertEqual(rows.length, 2, 'invalid artwork does not remove a catalog entry');
+    assertEqual(rows.find(row => row.id === 'invalid@klaus-official')?.iconUrl, undefined, 'non-HTTPS iconUrl is discarded');
+    assertEqual(rows.length, 3, 'invalid artwork does not remove a catalog entry');
     const path = join(root, 'plugins/marketplaces/klaus-official/.claude-plugin/marketplace.json');
     const oldManifest = JSON.parse(await readFile(path, 'utf8'));
     delete oldManifest.plugins[0].iconDataUrl;
@@ -333,7 +342,7 @@ await h.test('a catalog server is mirrored without downloading any plugin', asyn
     // The aggregate pointer is never fetched, so a server publishing only a
     // catalog still works and nothing large is transferred.
     assert(fixture.requests.every(url => !url.includes('/latest')), 'the legacy pointer is not requested: ' + fixture.requests.join(','));
-    assertEqual(fixture.requests.filter(url => url.endsWith('/catalog')).length, 1, 'the catalog is fetched once');
+    assertEqual(fixture.requests.filter(url => url.includes('/catalog')).length, 1, 'the catalog is fetched once');
     assertEqual(fixture.requests.filter(url => url.includes('/packages/')).length, 0, 'no plugin package is downloaded during refresh');
 
     const manifest = JSON.parse(await readFile(join(root, 'plugins/marketplaces/klaus-official/.claude-plugin/marketplace.json'), 'utf8'));
@@ -354,7 +363,7 @@ await h.test('a catalog server is mirrored without downloading any plugin', asyn
     // not happen at an unchanged revision is a package download or a re-write of
     // the mirrored manifest.
     const packages = () => fixture.requests.filter(url => url.includes('/packages/')).length;
-    const catalogs = () => fixture.requests.filter(url => url.endsWith('/catalog')).length;
+    const catalogs = () => fixture.requests.filter(url => url.includes('/catalog')).length;
     const packagesBefore = packages(), catalogsBefore = catalogs();
     const manifestBytes = await readFile(join(root, 'plugins/marketplaces/klaus-official/.claude-plugin/marketplace.json'), 'utf8');
     assertEqual(await service.refresh(new AbortController().signal), fixture.revision, 'second refresh');
@@ -400,10 +409,11 @@ await h.test('a package whose bytes do not match the catalog hash is rejected', 
   const catalog = JSON.stringify({ schemaVersion: 1, marketplace: OFFICIAL_MARKETPLACE, revision, count: 1,
     items: [{ name: 'digram', version: '1.0.0', sha256: sha, packageFile: `packages/digram-${sha}.zip` }] });
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-    if (request.url === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
+    const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    if (pathname === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
     // Serve different bytes than the catalog advertised: a truncated or swapped
     // download must never become a plugin the manifest vouches for.
-    if (request.url === `/api/market/plugins/packages/digram-${sha}.zip`) {
+    if (pathname === `/api/market/plugins/packages/digram-${sha}.zip`) {
       response.writeHead(200, { 'content-type': 'application/zip' }); response.end(Buffer.concat([bytes, Buffer.from('extra')])); return;
     }
     response.writeHead(404); response.end();
@@ -436,7 +446,7 @@ await h.test('a catalog naming a path outside its package layout is refused', as
   ];
   for (const [label, catalog, expected] of cases) {
     const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-      if ((request.url ?? '') === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
+      if (new URL(request.url ?? '/', 'http://localhost').pathname === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
       response.writeHead(404); response.end();
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -459,10 +469,11 @@ await h.test('a server publishing no catalog falls back to the aggregate archive
   const sha = 'c'.repeat(64);
   const requests: string[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
     requests.push(request.url ?? '');
-    if (request.url === '/api/market/plugins/catalog') { response.writeHead(404); response.end(); return; }
-    if (request.url === '/api/market/plugins/latest') { response.writeHead(200); response.end(sha); return; }
-    if (request.url === `/api/market/plugins/${sha}.zip`) { response.writeHead(200, { 'content-type': 'application/zip' }); response.end(bytes); return; }
+    if (pathname === '/api/market/plugins/catalog') { response.writeHead(404); response.end(); return; }
+    if (pathname === '/api/market/plugins/latest') { response.writeHead(200); response.end(sha); return; }
+    if (pathname === `/api/market/plugins/${sha}.zip`) { response.writeHead(200, { 'content-type': 'application/zip' }); response.end(bytes); return; }
     response.writeHead(404); response.end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -539,7 +550,7 @@ await h.test('a platform package whose file name escapes the pinned shape is rej
   }];
   const catalog = JSON.stringify({ schemaVersion: 1, marketplace: OFFICIAL_MARKETPLACE, revision: digest(Buffer.from(JSON.stringify(items))), count: 1, items });
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-    if (request.url === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
+    if (new URL(request.url ?? '/', 'http://localhost').pathname === '/api/market/plugins/catalog') { response.writeHead(200, { 'content-type': 'application/json' }); response.end(catalog); return; }
     response.writeHead(404); response.end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

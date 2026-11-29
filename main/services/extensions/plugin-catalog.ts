@@ -4,7 +4,7 @@ import { gt, valid } from 'semver';
 import { IpcHandlerError } from '../../ipc/registry';
 import { errorMessage, object, string, type EngineRequest, type JsonObject } from '../service-types';
 import { directoryNames, managedPath, missing, optionalDocument } from './file-store';
-import { pluginIconDataUrl, readPluginIcon } from './plugin-icons';
+import { pluginIconDataUrl, pluginIconUrl, readPluginIcon } from './plugin-icons';
 
 export interface PluginCatalogDeps { request: EngineRequest; diagnostic?: (message: string) => void }
 export interface Marketplace { name: string; installLocation: string | null; lastUpdated: string | null; entries: JsonObject[] }
@@ -66,6 +66,7 @@ function row(entry: JsonObject, marketplace: string, installed: JsonObject): Jso
     installed: record !== undefined, enabled: record === undefined ? false : object(record).enabled !== false,
     hasLsp: commands.length > 0, lspCommands: commands, lspExtensions: extensions, badges: badges.slice(0, 4),
     ...(author ? { author } : {}), ...detailMetadata(entry),
+    ...(pluginIconUrl(entry.iconUrl) ? { iconUrl: pluginIconUrl(entry.iconUrl) } : {}),
     ...(pluginIconDataUrl(entry.iconDataUrl) ? { iconDataUrl: entry.iconDataUrl } : {}),
     ...(availableVersion ? { version: availableVersion, availableVersion } : {}),
     ...(installedVersion ? { installedVersion } : {}),

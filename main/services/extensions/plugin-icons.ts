@@ -23,6 +23,16 @@ export function pluginIconDataUrl(value: unknown): string | undefined {
   return bytes.length <= PLUGIN_ICON_LIMIT && bytes.toString('base64') === match[2] && imageType(bytes) === match[1] ? value : undefined;
 }
 
+/** Validate an HTTPS marketplace icon URL without credentials or HTML characters. */
+export function pluginIconUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value || value.length > 2048 || /[\s<>"'\\]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && url.hostname && !url.username && !url.password && !url.hash) return url.href;
+  } catch { /* Non-URL or non-HTTPS values are discarded. */ }
+  return undefined;
+}
+
 /** Resolve package-owned artwork without touching the application bundle. */
 export async function readPluginIcon(root: string, manifest: unknown): Promise<string | undefined> {
   const icon = object(object(manifest).interface).icon;

@@ -119,7 +119,10 @@ export async function fetchPluginRows(sessionId: string | null): Promise<PluginR
     .filter((row: any) => row?.installed && row?.enabled)
     .map((row: any) => {
       const name = String(row.name || row.id || '')
-      return { id: String(row.id || name), name, ...(typeof row.iconDataUrl === 'string' ? { iconDataUrl: row.iconDataUrl } : {}) }
+      const iconSource = typeof row.iconDataUrl === 'string' && row.iconDataUrl
+        ? row.iconDataUrl
+        : (typeof row.iconUrl === 'string' ? row.iconUrl : undefined)
+      return { id: String(row.id || name), name, ...(iconSource ? { iconDataUrl: iconSource } : {}) }
     })
     .filter((row: PluginRow) => !!row.name)
   rememberComposerPluginVisuals(rows)

@@ -15,7 +15,7 @@ import { beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 
 let getConnectorLogoSrc: (connectorId: unknown) => string
-let getPluginLogoSrc: (plugin: { id?: unknown; iconDataUrl?: unknown } | null | undefined) => string
+let getPluginLogoSrc: (plugin: { id?: unknown; iconUrl?: unknown; iconDataUrl?: unknown } | null | undefined) => string
 let getAgentLogoSrc: (agentType: unknown) => string
 
 beforeAll(async () => {
@@ -69,5 +69,10 @@ describe('curated extension logos', () => {
       expect(getPluginLogoSrc({ id: 'new-plugin@local', iconDataUrl })).toBe('')
     }
     expect(getPluginLogoSrc({ id: 'new-plugin@local', iconDataUrl: 'data:image/png;base64,' + 'A'.repeat(90_000) })).toBe('')
+    expect(getPluginLogoSrc({ id: 'new-plugin@local', iconUrl: 'https://example.com/api/market/icons/' + 'a'.repeat(64) + '.png' }))
+      .toBe('https://example.com/api/market/icons/' + 'a'.repeat(64) + '.png')
+    expect(getPluginLogoSrc({ id: 'new-plugin@local', iconUrl: 'http://example.com/icon.png' })).toBe('')
+    expect(getPluginLogoSrc({ id: 'new-plugin@local', iconUrl: 'javascript:alert(1)' })).toBe('')
+    expect(getPluginLogoSrc({ id: 'new-plugin@local', iconUrl: '/api/market/icons/relative.png' })).toBe('')
   })
 })

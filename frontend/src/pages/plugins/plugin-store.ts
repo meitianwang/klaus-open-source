@@ -18,6 +18,7 @@ export interface PluginItem {
   category?: string
   author?: string
   homepage?: string
+  iconUrl?: string
   iconDataUrl?: string
   version?: string
   installedVersion?: string
