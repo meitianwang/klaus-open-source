@@ -2,7 +2,11 @@
   "reason": "Device authorization belongs to gateway.qwenwork.cn; the public website returns HTTP 404. The browser entry accepts six device-flow parameters, not the API-only security state (HTTP 400). The host forwards the engine URL unchanged.",
   "authUrl": "https://gateway.qwenwork.cn/device/selectAccounts?challenge=fixture-challenge&challenge_method=S256&nonce=fixture-nonce&machine_id=fixture-machine&client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb&redirect_uri=qwenwork-cn%3A%2F%2F",
   "localImport": {
-    "reason": "Read the current desktop credential using its exact safeStorage identity. When that store is present but unreadable or signed out, return its error without importing a different cached credential.",
+    "reason": "Read the current desktop credential using its platform safeStorage identity (macOS Keychain or Windows Local State DPAPI + AES-256-GCM). When that store is present but unreadable or signed out, return its error without importing a different cached credential.",
+    "authFile": "auth-v2.dat",
+    "macosUserDataRelPath": "Library/Application Support/QwenWorkCN",
+    "windowsUserDataRelPath": "AppData/Roaming/QwenWorkCN",
+    "windowsLocalStateFile": "Local State",
     "keychainService": "QwenWorkCN Safe Storage",
     "keychainAccount": "QwenWorkCN Key",
     "failures": [
