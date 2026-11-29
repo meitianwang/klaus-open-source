@@ -256,6 +256,7 @@ export class Model3DViewport {
   private deferredDocument: SerializedScene | null
   /** The document's active camera, used when a render names none explicitly. */
   private activeCameraName: string | null
+  private skeletonHelper: THREE.SkeletonHelper | null
   private readonly loop: () => void
   private readonly onPointerDown: (event: PointerEvent) => void
   private readonly onPointerMove: (event: PointerEvent) => void
@@ -305,6 +306,7 @@ export class Model3DViewport {
     this.renderQueue = Promise.resolve()
     this.deferredDocument = null
     this.activeCameraName = null
+    this.skeletonHelper = null
     // Bound once, before they are wired to the renderer below.
     this.loop = this.defineLoop()
     this.onPointerDown = this.definePointerDown()
@@ -488,7 +490,8 @@ export class Model3DViewport {
     let any = false
     for (const entry of this.entries.values()) {
       if (entry.kind !== 'MESH' || !entry.object.visible) continue
-      box.expandByObject(entry.object)
+      const precise = entry.object instanceof THREE.SkinnedMesh && ((entry.object.geometry?.getAttribute('position')?.count ?? 0) <= 250000)
+      box.expandByObject(entry.object, precise)
       any = !box.isEmpty()
     }
     if (!any) {
@@ -904,9 +907,48 @@ export class Model3DViewport {
         mesh.material = Array.isArray(mesh.material) ? replacements : replacements[0]
       }
     }
+    this.refreshSkeletonHelper()
+  }
+
+  private refreshSkeletonHelper(): void {
+    if (this.rendering || !this.selected || !this.document) return
+    const entry = this.entries.get(this.selected)
+    if (!entry) return
+    let rootName: string | undefined
+    if (entry.item.skin && this.document.skins?.[entry.item.skin]) {
+      const skin = this.document.skins[entry.item.skin]!
+      const jointSet = new Set(skin.joints)
+      rootName = (skin.skeleton && this.entries.has(skin.skeleton) ? skin.skeleton : undefined)
+        ?? skin.joints.find(j => { const p = this.entries.get(j)?.item.parent; return !p || !jointSet.has(p) })
+    } else if (entry.item.joint) {
+      let cur: string | undefined = entry.name
+      const seen = new Set<string>()
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        const parentName: string | null | undefined = this.entries.get(cur)?.item.parent
+        if (parentName && this.entries.get(parentName)?.item.joint) cur = parentName
+        else break
+      }
+      rootName = cur
+    }
+    const rootObj = rootName ? this.entries.get(rootName)?.object : undefined
+    if (!rootObj) return
+    const helper = new THREE.SkeletonHelper(rootObj)
+    if (helper.bones.length < 2) { helper.dispose(); return }
+    helper.userData.editorHelper = true
+    helper.renderOrder = 999
+    const mat = helper.material
+    for (const m of Array.isArray(mat) ? mat : [mat]) m.depthTest = false
+    this.scene.add(helper)
+    this.skeletonHelper = helper
   }
 
   private clearEmphasis(): void {
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper)
+      this.skeletonHelper.dispose()
+      this.skeletonHelper = null
+    }
     for (const [name, saved] of [...this.highlightMaterials]) {
       for (const [mesh, original] of saved.meshes) mesh.material = original
       for (const material of saved.highlights) material.dispose()
@@ -1123,6 +1165,7 @@ export class Model3DViewport {
 function makeMesh(item: SerializedObject, geometry: THREE.BufferGeometry, material: THREE.Material | THREE.Material[]): THREE.Mesh {
   if (Array.isArray(material) && !geometry.groups.length) geometry.addGroup(0, geometry.index?.count ?? geometry.getAttribute('position').count, 0)
   const mesh = item.skin ? new THREE.SkinnedMesh(geometry, material) : new THREE.Mesh(geometry, material)
+  if (mesh instanceof THREE.SkinnedMesh) mesh.frustumCulled = false
   mesh.name = item.name
   mesh.updateMorphTargets()
   const influences = item.morphInfluences ?? item.morph_influences

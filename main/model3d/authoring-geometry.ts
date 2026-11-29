@@ -1,17 +1,19 @@
-import { BoxGeometry } from 'three/src/geometries/BoxGeometry.js';
-import { BufferGeometry } from 'three/src/core/BufferGeometry.js';
-import { CylinderGeometry } from 'three/src/geometries/CylinderGeometry.js';
-import { Euler } from 'three/src/math/Euler.js';
-import { IcosahedronGeometry } from 'three/src/geometries/IcosahedronGeometry.js';
-import { Matrix3 } from 'three/src/math/Matrix3.js';
-import { Matrix4 } from 'three/src/math/Matrix4.js';
-import { PlaneGeometry } from 'three/src/geometries/PlaneGeometry.js';
-import { Quaternion } from 'three/src/math/Quaternion.js';
-import { ShapeUtils } from 'three/src/extras/ShapeUtils.js';
-import { SphereGeometry } from 'three/src/geometries/SphereGeometry.js';
-import { TorusGeometry } from 'three/src/geometries/TorusGeometry.js';
-import { Vector2 } from 'three/src/math/Vector2.js';
-import { Vector3 } from 'three/src/math/Vector3.js';
+import {
+  BoxGeometry,
+  BufferGeometry,
+  CylinderGeometry,
+  Euler,
+  IcosahedronGeometry,
+  Matrix3,
+  Matrix4,
+  PlaneGeometry,
+  Quaternion,
+  ShapeUtils,
+  SphereGeometry,
+  TorusGeometry,
+  Vector2,
+  Vector3,
+} from 'three';
 import type { PrimitiveKind, Vec3 } from './model';
 import { AUTHORING_LIMITS, boundedInteger, cloneMesh, customMesh, edgeKey, finite, finiteVec, meshNormals, positive, validateAuthoringMesh, type AuthoringMesh } from './authoring-mesh';
 

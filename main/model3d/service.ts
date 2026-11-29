@@ -11,7 +11,7 @@ import { object, string } from '../services/service-types';
 import { Model3DStore } from './store';
 import { GeometryCache, evaluateObject, kernel } from './kernel';
 import { bake } from './physics';
-import { exportDocumentGlb, exportObj, extensionOf, importGltf, importObj, mergeImported, transformGeometry } from './io';
+import { exportDocumentGlb, exportObj, extensionOf, importFbx, importGltf, importObj, mergeImported, transformGeometry } from './io';
 import { model3dTools } from './tools';
 import { worldMatrixOf, matrixToTransform, invertMatrix, multiplyMatrices, quaternionFromEuler } from './scene-math';
 import {
@@ -323,7 +323,7 @@ export class Model3DService {
   private async author(sessionId: string, verb: string, fields: Data): Promise<Json> {
     const { editModelDocument } = await import('./editing');
     const edited = await editModelDocument(this.documentFor(sessionId, fields.id), verb, fields, (doc, target) => this.evaluate(doc, target));
-    this.commit(parseDocument(edited.document));
+    if (!edited.readOnly) this.commit(parseDocument(edited.document));
     return edited.result;
   }
 
@@ -612,13 +612,15 @@ export class Model3DService {
     const path = resolve(string(fields.path));
     const extension = extensionOf(path);
     if (action === 'import') {
-      if (!['.glb', '.gltf', '.obj'].includes(extension)) {
-        throw new Error(`Unsupported import format '${extension}'. Supported: .glb, .gltf, .obj`);
+      if (!['.glb', '.gltf', '.fbx', '.obj'].includes(extension)) {
+        throw new Error(`Unsupported import format '${extension}'. Supported: .glb, .gltf, .fbx, .obj`);
       }
-      const imported = extension === '.obj' ? await importObj(path) : await importGltf(path);
+      const fbxOpts = fields.unit_scale !== undefined ? { unitScale: Number(fields.unit_scale) } : {};
+      const imported = extension === '.obj' ? await importObj(path) : extension === '.fbx' ? await importFbx(path, fbxOpts) : await importGltf(path);
       const created = mergeImported(doc, imported, path);
       this.commit(doc);
-      return { path, created, objects: doc.objects.length };
+      const unitScale = (imported as { unitScale?: number }).unitScale;
+      return { path, created, objects: doc.objects.length, ...(unitScale !== undefined ? { unit_scale: unitScale } : {}) };
     }
     if (action !== 'export') throw new Error(`Unknown io action '${action}'`);
     if (!['.glb', '.gltf', '.obj'].includes(extension)) {

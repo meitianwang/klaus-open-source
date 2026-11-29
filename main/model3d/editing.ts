@@ -3,11 +3,12 @@ import { extname } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { record, type Data } from '../visuals/data';
 import { string } from '../services/service-types';
-import { findObject, parseDocument, safeName, type MeshBlock, type Model3DDocument, type Object3DRecord } from './model';
-import { worldMatrixOf } from './scene-math';
+import { Matrix4, Quaternion, Vector3 } from 'three';
+import { findObject, parseDocument, safeName, type MeshBlock, type Model3DDocument, type Object3DRecord, type Skin3D } from './model';
+import { composeTransform, identityMatrix, invertMatrix, matrixToTransform, multiplyMatrices, worldMatrixOf } from './scene-math';
 import type * as AuthoringModule from './authoring';
 import { createTexture, paintTexture, type TextureStroke } from './texture-edit';
-import { inspectTextureImage } from './io';
+import { decodeTgaToPng, inspectTextureImage } from './io';
 import type { EvaluatedMesh } from './kernel';
 
 let cachedAuthoring: typeof AuthoringModule | undefined;
@@ -60,7 +61,7 @@ function saveMesh(doc:Model3DDocument,target:Object3DRecord,mesh:MeshBlock):void
 }
 
 /** Apply one bounded native authoring operation to a private document copy. */
-export async function editModelDocument(input:Model3DDocument,verb:string,fields:Data,evaluate:Evaluate):Promise<{document:Model3DDocument;result:Json}>{
+export async function editModelDocument(input:Model3DDocument,verb:string,fields:Data,evaluate:Evaluate):Promise<{document:Model3DDocument;result:Json;readOnly?:boolean}>{
   const doc=structuredClone(input);
   if(verb==='model3d_mesh_edit'&&string(fields.action)==='bake_geometry'&&fields.discard_surface_data!==true)throw new Error('Geometry-only baking requires discard_surface_data=true.');
   if(verb==='model3d_texture'){
@@ -73,8 +74,15 @@ export async function editModelDocument(input:Model3DDocument,verb:string,fields
     if(action==='import'){
       const path=required(fields.path,'Texture file'),handle=await open(path,'r');let bytes:Buffer;
       try{const info=await handle.stat();if(!info.isFile()||info.size>24*1024*1024)throw new Error('Texture import needs a regular file of at most 24 MiB.');const buffer=Buffer.alloc(info.size);const result=await handle.read(buffer,0,buffer.length,0);if(result.bytesRead!==buffer.length)throw new Error('Texture file changed during import.');bytes=buffer;}finally{await handle.close();}
-      const mime=extname(path).toLowerCase()==='.png'?'image/png':['.jpg','.jpeg'].includes(extname(path).toLowerCase())?'image/jpeg':null;
-      if(!mime)throw new Error('Texture import supports PNG and JPEG files.');
+      const ext=extname(path).toLowerCase();
+      if(ext==='.tga'){
+        if(doc.textures[name]&&fields.replace!==true)throw new Error('Texture exists; use replace=true to replace it.');
+        const decoded=decodeTgaToPng(bytes);
+        doc.textures[name]={name,mimeType:'image/png',dataBase64:decoded.png.toString('base64'),width:decoded.width,height:decoded.height};
+        return {document:doc,result:{texture:name,bytes:decoded.png.length,width:decoded.width,height:decoded.height}};
+      }
+      const mime=ext==='.png'?'image/png':['.jpg','.jpeg'].includes(ext)?'image/jpeg':null;
+      if(!mime)throw new Error('Texture import supports PNG, JPEG and TGA files.');
       if(mime==='image/png'&&!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw new Error('Invalid PNG signature.');
       if(mime==='image/jpeg'&&!bytes.subarray(0,3).equals(Buffer.from([255,216,255])))throw new Error('Invalid JPEG signature.');
       if(doc.textures[name]&&fields.replace!==true)throw new Error('Texture exists; use replace=true to replace it.');
@@ -87,7 +95,7 @@ export async function editModelDocument(input:Model3DDocument,verb:string,fields
     const painted=paintTexture(source,strokes as TextureStroke[]);doc.textures[name]=painted.texture;
     return {document:doc,result:{texture:name,pixelsChanged:painted.pixelsChanged}};
   }
-  const { sculptMesh, unwrapMesh, evaluateGeometryGraph, createRig, rigFromObjects, bindSkin, meshNormals } = loadAuthoring();
+  const { sculptMesh, unwrapMesh, evaluateGeometryGraph, createRig, rigFromObjects, bindSkin, deformSkinnedMesh, meshNormals } = loadAuthoring();
   if(verb==='model3d_geometry'){
     const name=required(fields.name,'Object name'),definition=record(fields.graph);
     const mesh=evaluateGeometryGraph(definition as unknown as Parameters<typeof evaluateGeometryGraph>[0],name);
@@ -106,8 +114,45 @@ export async function editModelDocument(input:Model3DDocument,verb:string,fields
     return {document:doc,result:{name,vertices:mesh.positions!.length/3,triangles:mesh.indices!.length/3,nodes:Array.isArray(definition.nodes)?definition.nodes.length:0}};
   }
   if(verb==='model3d_rig'){
-    const action=string(fields.action),skinName=required(fields.skin??fields.name,'Skin name');doc.skins??={};
+    const action=string(fields.action);doc.skins??={};
+    if(action==='inspect'){
+      const requestedSkin=string(fields.skin);
+      const filterText=string(fields.filter).toLowerCase();
+      const skinEntries=requestedSkin
+        ?(()=>{const s=doc.skins![requestedSkin];if(!s)throw new Error(`No skin named '${requestedSkin}'.`);return [[requestedSkin,s]] as Array<[string,Skin3D]>;})()
+        :Object.entries(doc.skins);
+      const round6=(v:number):number=>Math.round(v*1e6)/1e6;
+      const skinsReport=skinEntries.map(([sName,s])=>{
+        const boundMeshes=doc.objects.filter(o=>o.type==='MESH'&&o.skin===sName).map(o=>o.name);
+        const refMeshWorld=boundMeshes[0]?worldMatrixOf(doc,boundMeshes[0]):identityMatrix();
+        const jointSet=new Set(s.joints);
+        const childCounts=new Map<string,number>();
+        for(const j of s.joints){const p=findObject(doc,j)?.parent;if(p&&jointSet.has(p))childCounts.set(p,(childCounts.get(p)??0)+1);}
+        const depthOf=(j:string):number=>{let d=0,cur=findObject(doc,j)?.parent;const seen=new Set<string>([j]);while(cur&&jointSet.has(cur)&&!seen.has(cur)){seen.add(cur);d++;cur=findObject(doc,cur)?.parent;}return d;};
+        const joints=s.joints.map((jName,idx)=>{
+          const obj=findObject(doc,jName);
+          const worldMat=obj?worldMatrixOf(doc,jName):identityMatrix();
+          const ibm=s.inverseBindMatrices.slice(idx*16,idx*16+16);
+          const bindWorld=ibm.length===16?multiplyMatrices(refMeshWorld,invertMatrix(ibm)):worldMat;
+          const trs=obj?matrixToTransform(composeTransform(obj.transform)):matrixToTransform(identityMatrix());
+          return {
+            index:idx,
+            name:jName,
+            parent:obj?.parent??null,
+            depth:depthOf(jName),
+            childrenCount:childCounts.get(jName)??0,
+            worldHead:[round6(worldMat[12]!),round6(worldMat[13]!),round6(worldMat[14]!)],
+            bindWorldHead:[round6(bindWorld[12]!),round6(bindWorld[13]!),round6(bindWorld[14]!)],
+            localLocation:[round6(trs.location.x),round6(trs.location.y),round6(trs.location.z)],
+            localQuaternion:(trs.rotationQuaternion??[0,0,0,1]).map(round6),
+          };
+        }).filter(j=>!filterText||j.name.toLowerCase().includes(filterText));
+        return {name:sName,skeleton:s.skeleton??null,boundMeshes,jointCount:s.joints.length,matchedJoints:joints.length,joints};
+      });
+      return {document:doc,readOnly:true,result:{skinCount:Object.keys(doc.skins).length,skins:skinsReport}};
+    }
     if(action==='create'){
+      const skinName=required(fields.skin??fields.name,'Skin name');
       if(doc.skins[skinName])throw new Error(`Skin '${skinName}' already exists.`);
       const bones=(Array.isArray(fields.bones)?fields.bones:[]).map(raw=>{const b=record(raw);const vector=(v:unknown)=>{if(v===undefined)return undefined;const r=numbers(v,'bone vector');if(r.length!==3)throw new Error('A bone vector needs three components.');return {x:r[0]!,y:r[1]!,z:r[2]!};};return {name:required(b.name,'Bone name'),parent:string(b.parent)||undefined,position:vector(b.position),rotationEuler:vector(b.rotation_euler??b.rotationEuler),rotationQuaternion:b.rotation_quaternion===undefined?undefined:numbers(b.rotation_quaternion,'bone quaternion'),scale:vector(b.scale)};});
       const rig=createRig(bones as unknown as Parameters<typeof createRig>[0],skinName);
@@ -115,18 +160,217 @@ export async function editModelDocument(input:Model3DDocument,verb:string,fields
       doc.objects.push(...rig.objects);doc.skins[skinName]=rig.skin;
       return {document:doc,result:{skin:skinName,bones:rig.objects.map(o=>o.name)}};
     }
-    const skin=doc.skins[skinName];if(!skin)throw new Error(`No skin named '${skinName}'.`);
     if(action==='pose'){
+      const explicitSkin=string(fields.skin);
+      const skinKeys=Object.keys(doc.skins);
+      const defaultSkin=explicitSkin?doc.skins[explicitSkin]:skinKeys.length===1?doc.skins[skinKeys[0]!]:undefined;
+      if(explicitSkin&&!defaultSkin)throw new Error(`No skin named '${explicitSkin}'.`);
+      const resolveBoneSkin=(boneName:string):Skin3D=>{
+        if(defaultSkin){if(!defaultSkin.joints.includes(boneName))throw new Error(`'${boneName}' is not a bone of this rig.`);return defaultSkin;}
+        const found=Object.values(doc.skins!).find(s=>s.joints.includes(boneName));
+        if(!found)throw new Error(`'${boneName}' is not a bone of any scene rig.`);
+        return found;
+      };
+      const trsFromMatrix=(m:number[]):Object3DRecord['transform']=>{const trs=matrixToTransform(m);delete trs.matrix;return trs;};
+      const resetJointToBind=(s:Skin3D,jointName:string):void=>{
+        const idx=s.joints.indexOf(jointName);if(idx<0)return;
+        const target=findObject(doc,jointName);if(!target)return;
+        const refMesh=doc.objects.find(o=>o.type==='MESH'&&o.skin===s.name);
+        const meshWorld=refMesh?worldMatrixOf(doc,refMesh.name):identityMatrix();
+        const bindWorld=multiplyMatrices(meshWorld,invertMatrix(s.inverseBindMatrices.slice(idx*16,idx*16+16)));
+        const parentWorld=target.parent?worldMatrixOf(doc,target.parent):identityMatrix();
+        target.transform=trsFromMatrix(multiplyMatrices(invertMatrix(parentWorld),bindWorld));
+      };
+      const touched=new Set<string>();
+      if(fields.reset_to_bind===true){
+        const skinsToReset=defaultSkin?[defaultSkin]:Object.values(doc.skins);
+        if(!skinsToReset.length)throw new Error('Scene contains no rigs to reset.');
+        for(const resetSkin of skinsToReset){
+          const ordered:string[]=[],seen=new Set<string>(),jointSet=new Set(resetSkin.joints);
+          const visit=(j:string):void=>{if(seen.has(j)||!jointSet.has(j))return;const p=findObject(doc,j)?.parent;if(p&&jointSet.has(p))visit(p);seen.add(j);ordered.push(j);};
+          resetSkin.joints.forEach(visit);
+          for(const j of ordered){resetJointToBind(resetSkin,j);touched.add(j);}
+        }
+      }
+      const parseAxisAngle=(raw:unknown,label:string):{axis:Vector3;angleRad:number}=>{
+        const r=record(raw);const ax=numbers(r.axis,`${label}.axis`);
+        if(ax.length!==3||Math.hypot(ax[0]!,ax[1]!,ax[2]!)<1e-12)throw new Error(`${label}.axis must be a nonzero 3D vector.`);
+        const angleRad=r.angle_rad!==undefined?Number(r.angle_rad):r.angle_deg!==undefined?(Number(r.angle_deg)*Math.PI)/180:NaN;
+        if(!Number.isFinite(angleRad))throw new Error(`${label} requires finite angle_deg or angle_rad.`);
+        return {axis:new Vector3(ax[0]!,ax[1]!,ax[2]!).normalize(),angleRad};
+      };
       const poses=(Array.isArray(fields.poses)?fields.poses:[]).map(record);
       for(const pose of poses){
-        const name=required(pose.name,'Bone name');if(!skin.joints.includes(name))throw new Error(`'${name}' is not a bone of this rig.`);
-        const target=findObject(doc,name)!;if(pose.rotation_quaternion!==undefined||pose.rotation_euler!==undefined||pose.location!==undefined)delete target.transform.matrix;
+        const name=required(pose.name,'Bone name');
+        const boneSkin=resolveBoneSkin(name);
+        const target=findObject(doc,name)!;
+        if(pose.reset_to_bind===true)resetJointToBind(boneSkin,name);
+        if(pose.rotation_quaternion!==undefined||pose.rotation_euler!==undefined||pose.location!==undefined||pose.scale!==undefined){
+          if(target.transform.matrix)target.transform=trsFromMatrix(target.transform.matrix);
+        }
         if(pose.rotation_quaternion!==undefined){const q=numbers(pose.rotation_quaternion,'rotation_quaternion');if(q.length!==4||Math.hypot(...q)<1e-8)throw new Error('A bone quaternion needs four nonzero finite components.');const length=Math.hypot(...q);target.transform.rotationQuaternion=q.map(v=>v/length);}
         if(pose.rotation_euler!==undefined){const r=numbers(pose.rotation_euler,'rotation_euler');if(r.length!==3)throw new Error('A bone rotation needs three components.');target.transform.rotationEuler={x:r[0]!,y:r[1]!,z:r[2]!};delete target.transform.rotationQuaternion;}
         if(pose.location!==undefined){const r=numbers(pose.location,'location');if(r.length!==3)throw new Error('A bone position needs three components.');target.transform.location={x:r[0]!,y:r[1]!,z:r[2]!};}
+        if(pose.scale!==undefined){const r=numbers(pose.scale,'scale');if(r.length!==3||r.some(v=>Math.abs(v)<1e-8))throw new Error('A bone scale needs three nonzero finite components.');target.transform.scale={x:r[0]!,y:r[1]!,z:r[2]!};}
+        if(pose.local_axis_angle!==undefined){
+          const {axis,angleRad}=parseAxisAngle(pose.local_axis_angle,'local_axis_angle');
+          const curTrs=matrixToTransform(composeTransform(target.transform));
+          const curQ=new Quaternion(...(curTrs.rotationQuaternion??[0,0,0,1]) as [number,number,number,number]);
+          curQ.multiply(new Quaternion().setFromAxisAngle(axis,angleRad)).normalize();
+          target.transform={location:curTrs.location,rotationEuler:curTrs.rotationEuler,rotationQuaternion:curQ.toArray(),scale:curTrs.scale};
+        }
+        if(pose.world_axis_angle!==undefined){
+          const {axis,angleRad}=parseAxisAngle(pose.world_axis_angle,'world_axis_angle');
+          const curWorld=new Matrix4().fromArray(worldMatrixOf(doc,name));
+          const pivotX=curWorld.elements[12]!,pivotY=curWorld.elements[13]!,pivotZ=curWorld.elements[14]!;
+          curWorld.setPosition(0,0,0);
+          curWorld.premultiply(new Matrix4().makeRotationAxis(axis,angleRad));
+          curWorld.setPosition(pivotX,pivotY,pivotZ);
+          const parentWorld=target.parent?worldMatrixOf(doc,target.parent):identityMatrix();
+          target.transform=trsFromMatrix(multiplyMatrices(invertMatrix(parentWorld),curWorld.toArray()));
+        }
+        if(pose.delta_location!==undefined){
+          const d=numbers(pose.delta_location,'delta_location');if(d.length!==3)throw new Error('delta_location needs three components.');
+          if(target.transform.matrix)target.transform=trsFromMatrix(target.transform.matrix);
+          target.transform.location={x:target.transform.location.x+d[0]!,y:target.transform.location.y+d[1]!,z:target.transform.location.z+d[2]!};
+        }
+        if(pose.world_delta_location!==undefined){
+          const d=numbers(pose.world_delta_location,'world_delta_location');if(d.length!==3)throw new Error('world_delta_location needs three components.');
+          const curWorld=worldMatrixOf(doc,name).slice();
+          curWorld[12]!+=d[0]!;curWorld[13]!+=d[1]!;curWorld[14]!+=d[2]!;
+          const parentWorld=target.parent?worldMatrixOf(doc,target.parent):identityMatrix();
+          target.transform=trsFromMatrix(multiplyMatrices(invertMatrix(parentWorld),curWorld));
+        }
+        touched.add(name);
       }
-      return {document:doc,result:{skin:skinName,posed:poses.map(p=>String(p.name))}};
+      return {document:doc,result:{skin:defaultSkin?.name??null,posed:[...touched]}};
     }
+    if(action==='bake_pose'){
+      const requestedMesh=string(fields.name);
+      const requestedSkin=string(fields.skin);
+      const keepRig=fields.keep_rig===true;
+      const splitByMaterial=fields.split_by_material===true;
+      let targets:Object3DRecord[];
+      if(requestedMesh){
+        const obj=findObject(doc,requestedMesh);
+        if(!obj||obj.type!=='MESH')throw new Error(`No mesh object named '${requestedMesh}'.`);
+        if(!obj.skin)throw new Error(`Mesh '${requestedMesh}' is not bound to a skin.`);
+        targets=[obj];
+      }else if(requestedSkin){
+        if(!doc.skins[requestedSkin])throw new Error(`No skin named '${requestedSkin}'.`);
+        targets=doc.objects.filter(o=>o.type==='MESH'&&o.skin===requestedSkin);
+        if(!targets.length)throw new Error(`No mesh objects are bound to skin '${requestedSkin}'.`);
+      }else{
+        targets=doc.objects.filter(o=>o.type==='MESH'&&Boolean(o.skin));
+        if(!targets.length)throw new Error('No bound mesh objects exist in the scene to bake.');
+      }
+      const bakedNames:string[]=[];
+      const splitCreated:string[]=[];
+      for(const meshObj of targets){
+        const s=doc.skins[meshObj.skin!];if(!s)throw new Error(`Skin '${meshObj.skin}' is missing.`);
+        const rig=rigFromObjects(s,doc.objects);
+        const meshWorld=worldMatrixOf(doc,meshObj.name);
+        const editable=await editableMesh(doc,meshObj,fields,evaluate);
+        const deformed=deformSkinnedMesh(editable,rig,{meshWorldMatrix:meshWorld,morphInfluences:meshObj.morphInfluences,keepSkin:keepRig});
+        delete deformed.morphTargets;
+        delete meshObj.morphInfluences;
+        if(meshObj.animation)delete meshObj.animation.morph_weights;
+        for(const clip of Object.values(doc.clips??{}))clip.tracks=clip.tracks.filter(t=>t.object!==meshObj.name||t.path!=='weights');
+
+        if(keepRig){
+          const newIbms:number[]=[];
+          for(const jName of s.joints)newIbms.push(...multiplyMatrices(invertMatrix(worldMatrixOf(doc,jName)),meshWorld));
+          const sharedSkin=doc.objects.some(o=>o!==meshObj&&o.skin===s.name);
+          if(sharedSkin){
+            const bakedSkinName=safeName(`${s.name}_${meshObj.name}`,s.name,Object.keys(doc.skins));
+            doc.skins[bakedSkinName]={...s,name:bakedSkinName,inverseBindMatrices:newIbms};
+            meshObj.skin=bakedSkinName;
+          }else{
+            s.inverseBindMatrices=newIbms;
+          }
+          saveMesh(doc,meshObj,deformed);
+          bakedNames.push(meshObj.name);
+        }else{
+          delete meshObj.skin;
+          if(splitByMaterial&&deformed.groups&&deformed.groups.length>1){
+            // Split each material group into its own compacted single-material mesh object
+            const groups=[...deformed.groups].filter(g=>g.count>0);
+            let firstAssigned=false;
+            for(const group of groups){
+              const matName=deformed.materials[group.materialIndex];
+              const remap=new Map<number,number>();
+              const subPos:number[]=[],subNrm:number[]=[],subUv0:number[]=[],subUv1:number[]=[],subTan:number[]=[],subCol:number[]=[],subIdx:number[]=[];
+              for(let i=group.start;i<group.start+group.count;i++){
+                const oldV=deformed.indices![i]!;
+                let newV=remap.get(oldV);
+                if(newV===undefined){
+                  newV=subPos.length/3;remap.set(oldV,newV);
+                  subPos.push(deformed.positions![oldV*3]!,deformed.positions![oldV*3+1]!,deformed.positions![oldV*3+2]!);
+                  if(deformed.normals)subNrm.push(deformed.normals[oldV*3]!,deformed.normals[oldV*3+1]!,deformed.normals[oldV*3+2]!);
+                  if(deformed.uvs)subUv0.push(deformed.uvs[oldV*2]!,deformed.uvs[oldV*2+1]!);
+                  if(deformed.uvs1)subUv1.push(deformed.uvs1[oldV*2]!,deformed.uvs1[oldV*2+1]!);
+                  if(deformed.tangents)subTan.push(deformed.tangents[oldV*4]!,deformed.tangents[oldV*4+1]!,deformed.tangents[oldV*4+2]!,deformed.tangents[oldV*4+3]!);
+                  if(deformed.colors)subCol.push(deformed.colors[oldV*4]!,deformed.colors[oldV*4+1]!,deformed.colors[oldV*4+2]!,deformed.colors[oldV*4+3]!);
+                }
+                subIdx.push(newV);
+              }
+              const partSuffix=matName||`Part_${group.materialIndex+1}`;
+              if(!firstAssigned){
+                firstAssigned=true;
+                const partMesh:MeshBlock={
+                  name:deformed.name,primitive:null,primitiveParams:{},positions:subPos,indices:subIdx,
+                  ...(subNrm.length?{normals:subNrm}:{}),...(subUv0.length?{uvs:subUv0}:{}),...(subUv1.length?{uvs1:subUv1}:{}),
+                  ...(subTan.length?{tangents:subTan}:{}),...(subCol.length?{colors:subCol}:{}),
+                  materials:matName?[matName]:[],
+                };
+                saveMesh(doc,meshObj,partMesh);
+                bakedNames.push(meshObj.name);
+              }else{
+                const partObjName=safeName(`${meshObj.name}_${partSuffix}`,meshObj.name,doc.objects.map(o=>o.name));
+                const partMeshName=safeName(partObjName,partObjName,Object.keys(doc.meshes));
+                const partMesh:MeshBlock={
+                  name:partMeshName,primitive:null,primitiveParams:{},positions:subPos,indices:subIdx,
+                  ...(subNrm.length?{normals:subNrm}:{}),...(subUv0.length?{uvs:subUv0}:{}),...(subUv1.length?{uvs1:subUv1}:{}),
+                  ...(subTan.length?{tangents:subTan}:{}),...(subCol.length?{colors:subCol}:{}),
+                  materials:matName?[matName]:[],
+                };
+                validateMesh(partMesh);doc.meshes[partMeshName]=partMesh;
+                doc.objects.push({
+                  name:partObjName,type:'MESH',mesh:partMeshName,
+                  ...(meshObj.parent?{parent:meshObj.parent}:{}),
+                  transform:structuredClone(meshObj.transform),modifiers:[],visible:meshObj.visible,
+                });
+                splitCreated.push(partObjName);
+              }
+            }
+          }else{
+            saveMesh(doc,meshObj,deformed);
+            bakedNames.push(meshObj.name);
+          }
+        }
+      }
+      if(!keepRig&&fields.remove_unused_rig===true){
+        const usedSkins=new Set(doc.objects.map(o=>o.skin).filter((v):v is string=>Boolean(v)));
+        for(const sKey of Object.keys(doc.skins))if(!usedSkins.has(sKey))delete doc.skins[sKey];
+        const activeJoints=new Set(Object.values(doc.skins).flatMap(s=>[...s.joints,...(s.skeleton?[s.skeleton]:[])]));
+        let removed=true;
+        while(removed){
+          removed=false;
+          const parented=new Set(doc.objects.map(o=>o.parent).filter((v):v is string=>Boolean(v)));
+          const before=doc.objects.length;
+          doc.objects=doc.objects.filter(o=>!(o.type==='EMPTY'&&o.joint&&!activeJoints.has(o.name)&&!parented.has(o.name)));
+          if(doc.objects.length<before){
+            removed=true;
+            const live=new Set(doc.objects.map(o=>o.name));
+            for(const clip of Object.values(doc.clips??{}))clip.tracks=clip.tracks.filter(t=>live.has(t.object));
+          }
+        }
+      }
+      const validated=parseDocument(doc);
+      return {document:validated,result:{baked:bakedNames,keepRig,...(splitCreated.length?{splitObjects:splitCreated}:{})}};
+    }
+    const skinName=required(fields.skin??fields.name,'Skin name');
+    const skin=doc.skins[skinName];if(!skin)throw new Error(`No skin named '${skinName}'.`);
     const target=findObject(doc,required(fields.name,'Mesh object'));if(!target)throw new Error('Mesh object does not exist.');
     const mesh=await editableMesh(doc,target,fields,evaluate);
     if(action==='bind'){

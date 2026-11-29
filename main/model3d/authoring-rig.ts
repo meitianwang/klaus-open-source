@@ -1,8 +1,4 @@
-import { Euler } from 'three/src/math/Euler.js';
-import { Matrix3 } from 'three/src/math/Matrix3.js';
-import { Matrix4 } from 'three/src/math/Matrix4.js';
-import { Quaternion } from 'three/src/math/Quaternion.js';
-import { Vector3 } from 'three/src/math/Vector3.js';
+import { Euler, Matrix3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { Object3DRecord, Vec3 } from './model';
 import { boundedInteger, cloneMesh, customMesh, finite, finiteVec, validateAuthoringMesh, type AuthoringMesh } from './authoring-mesh';
 
@@ -38,8 +34,8 @@ function objectMatrix(object: RigObject): Matrix4 {
 
 /** Parent transforms may belong to non-joint scene objects. */
 export function rigFromObjects(skin: RigSkin, objects: readonly RigObject[]): RigBuild {
-  boundedInteger(objects.length, 1, 4096, 'rig scene object count');
-  boundedInteger(skin.joints.length, 1, 256, 'joint count');
+  boundedInteger(objects.length, 1, 10000, 'rig scene object count');
+  boundedInteger(skin.joints.length, 1, 1024, 'joint count');
   if (new Set(skin.joints).size !== skin.joints.length) throw new Error('Skin joint names must be unique');
   if (skin.inverseBindMatrices.length !== skin.joints.length * 16 || !skin.inverseBindMatrices.every(Number.isFinite)) throw new Error('Skin needs one finite inverse bind matrix per joint');
   const byName = new Map<string, RigObject>();
@@ -151,26 +147,71 @@ export function poseRig(rig: RigBuild, poses: readonly RigPose[]): RigBuild {
   return rigFromObjects(rig.skin, objects);
 }
 
+export interface DeformSkinOptions {
+  meshWorldMatrix?: number[];
+  morphInfluences?: readonly number[];
+  keepSkin?: boolean;
+}
+
 /** CPU evaluation for native pose baking and deterministic deformation checks. */
-export function deformSkinnedMesh(input: AuthoringMesh, rig: RigBuild, options: Pick<BindOptions, 'meshWorldMatrix'> = {}): AuthoringMesh {
+export function deformSkinnedMesh(input: AuthoringMesh, rig: RigBuild, options: DeformSkinOptions = {}): AuthoringMesh {
   validateAuthoringMesh(input); if (!input.skinIndices || !input.skinWeights) throw new Error('Pose deformation requires skin indices and weights');
   const validated = rigFromObjects(rig.skin, rig.objects), inverseMesh = options.meshWorldMatrix ? matrixFromArray(options.meshWorldMatrix, 'mesh world matrix').invert() : new Matrix4();
   const matrices = validated.jointWorldMatrices.map((world, i) => inverseMesh.clone().multiply(new Matrix4().fromArray(world)).multiply(new Matrix4().fromArray(validated.skin.inverseBindMatrices.slice(i * 16, i * 16 + 16))));
   const normalMatrices = matrices.map(matrix => new Matrix3().getNormalMatrix(matrix));
-  const mesh = customMesh(cloneMesh(input)), p = new Vector3(), result = new Vector3(), normal = new Vector3(), resultNormal = new Vector3();
+  const linearMatrices = matrices.map(matrix => new Matrix3().setFromMatrix4(matrix));
+  const mesh = customMesh(cloneMesh(input));
+  const p = new Vector3(), result = new Vector3(), normal = new Vector3(), resultNormal = new Vector3(), tangent = new Vector3(), resultTangent = new Vector3();
+  const targets = input.morphTargets ?? [];
+  const influences = options.morphInfluences ?? [];
+
   for (let v = 0; v < mesh.positions!.length / 3; v++) {
-    p.fromArray(input.positions!, v * 3); result.set(0, 0, 0); resultNormal.set(0, 0, 0);
+    p.fromArray(input.positions!, v * 3);
     if (input.normals) normal.fromArray(input.normals, v * 3);
+    for (let m = 0; m < targets.length; m++) {
+      const w = influences[m] ?? 0;
+      if (!w) continue;
+      const tPos = targets[m]!.positions;
+      if (tPos && tPos.length >= (v + 1) * 3) {
+        p.x += tPos[v * 3]! * w; p.y += tPos[v * 3 + 1]! * w; p.z += tPos[v * 3 + 2]! * w;
+      }
+      const tNrm = targets[m]!.normals;
+      if (input.normals && tNrm && tNrm.length >= (v + 1) * 3) {
+        normal.x += tNrm[v * 3]! * w; normal.y += tNrm[v * 3 + 1]! * w; normal.z += tNrm[v * 3 + 2]! * w;
+      }
+    }
+    if (input.normals && normal.lengthSq() > 1e-12) normal.normalize();
+    if (input.tangents) tangent.set(input.tangents[v * 4]!, input.tangents[v * 4 + 1]!, input.tangents[v * 4 + 2]!);
+
+    result.set(0, 0, 0); resultNormal.set(0, 0, 0); resultTangent.set(0, 0, 0);
     for (let i = 0; i < 4; i++) {
       const joint = input.skinIndices[v * 4 + i]!, weight = input.skinWeights[v * 4 + i]!;
       if (joint >= matrices.length) throw new Error('A skin index is outside this rig');
       if (weight === 0) continue;
       result.addScaledVector(p.clone().applyMatrix4(matrices[joint]!), weight);
       if (input.normals) resultNormal.addScaledVector(normal.clone().applyMatrix3(normalMatrices[joint]!), weight);
+      if (input.tangents) resultTangent.addScaledVector(tangent.clone().applyMatrix3(linearMatrices[joint]!), weight);
     }
-    result.toArray(mesh.positions!, v * 3); if (mesh.normals) resultNormal.normalize().toArray(mesh.normals, v * 3);
+    result.toArray(mesh.positions!, v * 3);
+    if (mesh.normals) {
+      if (resultNormal.lengthSq() > 1e-12) resultNormal.normalize();
+      else resultNormal.set(0, 0, 1);
+      resultNormal.toArray(mesh.normals, v * 3);
+    }
+    if (mesh.tangents && input.tangents) {
+      if (resultTangent.lengthSq() > 1e-12) resultTangent.normalize();
+      else resultTangent.set(1, 0, 0);
+      mesh.tangents[v * 4] = resultTangent.x;
+      mesh.tangents[v * 4 + 1] = resultTangent.y;
+      mesh.tangents[v * 4 + 2] = resultTangent.z;
+      mesh.tangents[v * 4 + 3] = input.tangents[v * 4 + 3]!;
+    }
   }
-  delete mesh.skinIndices; delete mesh.skinWeights; delete mesh.tangents;
+  if (!options.keepSkin) {
+    delete mesh.skinIndices;
+    delete mesh.skinWeights;
+    delete mesh.morphTargets;
+  }
   validateAuthoringMesh(mesh); return mesh;
 }
 

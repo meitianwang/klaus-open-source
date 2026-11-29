@@ -1,10 +1,10 @@
 import type { Vec3 } from './model';
-import { Vector3 } from 'three/src/math/Vector3.js';
+import { Vector3 } from 'three';
 import { AUTHORING_LIMITS, boundedInteger, cloneMesh, customMesh, duplicateMeshVertices, edgeKey, finite, finiteVec, meshNormals, positive, validateAuthoringMesh, type AuthoringMesh } from './authoring-mesh';
 
 export { AUTHORING_LIMITS, validateAuthoringMesh, meshNormals, type AuthoringMesh } from './authoring-mesh';
 export { evaluateGeometryGraph, validateGeometryGraph, sweepProfile, type GeometryGraph, type GeometryGraphNode } from './authoring-geometry';
-export { createRig, rigFromObjects, bindSkin, setSkinWeights, poseRig, deformSkinnedMesh, upsertRigKeyframes, sampleRigAnimation, type BoneSpec, type RigBuild, type RigSkin, type RigObject, type RigPose, type BindOptions, type RigAnimationTrack, type RigKeyframe } from './authoring-rig';
+export { createRig, rigFromObjects, bindSkin, setSkinWeights, poseRig, deformSkinnedMesh, upsertRigKeyframes, sampleRigAnimation, type BoneSpec, type RigBuild, type RigSkin, type RigObject, type RigPose, type BindOptions, type DeformSkinOptions, type RigAnimationTrack, type RigKeyframe } from './authoring-rig';
 
 export interface SculptStroke {
   brush: 'draw' | 'inflate' | 'smooth' | 'flatten' | 'crease' | 'grab';

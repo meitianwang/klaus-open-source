@@ -14,6 +14,7 @@ const MAX_TEXTURE_BYTES = 64 * 1024 * 1024;
 const MAX_ACCESSOR_VALUES = 16_000_000;
 const MAX_TOTAL_VALUES = 32_000_000;
 const MAX_RECORDS = 10000;
+const MAX_BUFFER_RECORDS = 65536;
 const SUPPORTED_EXTENSIONS = new Set(['KHR_texture_transform', 'KHR_materials_emissive_strength']);
 
 type GltfRecord = Record<string, any>;
@@ -66,7 +67,8 @@ function assertExtensions(value: GltfRecord, allowed: string[], label: string): 
 function table(json: GltfJson, key: string): GltfRecord[] {
   const values = json[key];
   if (values === undefined) return [];
-  if (!Array.isArray(values) || values.length > MAX_RECORDS) throw new Error(`Invalid or excessive glTF ${key}.`);
+  const cap = key === 'accessors' || key === 'bufferViews' ? MAX_BUFFER_RECORDS : MAX_RECORDS;
+  if (!Array.isArray(values) || values.length > cap) throw new Error(`Invalid or excessive glTF ${key}.`);
   return values.map((value, index) => record(value, `${key}[${index}]`));
 }
 function axisValues(values: number[], width = 3, importing = true, scale = false): number[] {
@@ -255,8 +257,8 @@ function crc32(bytes: Buffer): number {
   for (const value of bytes) crc = CRC_TABLE[(crc ^ value) & 255]! ^ crc >>> 8;
   return (crc ^ 0xffffffff) >>> 0;
 }
-function validateImage(bytes: Buffer, mime: string): { width: number; height: number } {
-  let width = 0, height = 0;
+function validateImage(bytes: Buffer, mime: string, allowBufferViewPadding = false): { width: number; height: number; byteLength: number } {
+  let width = 0, height = 0, cleanLength = bytes.length;
   if (mime === 'image/png') {
     if (bytes.length < 33 || bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || bytes.toString('ascii', 12, 16) !== 'IHDR') throw new Error('Invalid glTF PNG image.');
     width = bytes.readUInt32BE(16); height = bytes.readUInt32BE(20);
@@ -267,7 +269,14 @@ function validateImage(bytes: Buffer, mime: string): { width: number; height: nu
       if (end > bytes.length || crc32(bytes.subarray(offset + 4, offset + 8 + length)) !== bytes.readUInt32BE(offset + 8 + length)) throw new Error('Invalid glTF PNG chunk bounds or checksum.');
       if (kind === 'IHDR' && (offset !== 8 || length !== 13)) throw new Error('Invalid glTF PNG header.');
       if (kind === 'IDAT') data = true;
-      if (kind === 'IEND') { if (length !== 0 || end !== bytes.length) throw new Error('Invalid glTF PNG end chunk.'); ended = true; }
+      if (kind === 'IEND') {
+        const trailing = bytes.length - end;
+        const validZeroPadding = allowBufferViewPadding && trailing <= 3 && bytes.subarray(end).every(b => b === 0);
+        if (length !== 0 || (trailing !== 0 && !validZeroPadding)) throw new Error('Invalid glTF PNG end chunk.');
+        cleanLength = end;
+        ended = true;
+        break;
+      }
       offset = end;
     }
     if (!data || !ended) throw new Error('Incomplete glTF PNG image.');
@@ -291,25 +300,28 @@ function validateImage(bytes: Buffer, mime: string): { width: number; height: nu
     }
   } else throw new Error(`Unsupported glTF image MIME type: ${mime}.`);
   if (!width || !height || width > 16384 || height > 16384 || width * height > 64_000_000) throw new Error('glTF image dimensions are invalid or exceed the pixel limit.');
-  return { width, height };
+  return { width, height, byteLength: cleanLength };
 }
 /** Shared image inspection for bounded local texture imports. */
 export function inspectTextureImage(bytes: Buffer, mimeType: string): { width: number; height: number } {
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error('Texture image exceeds the 32 MiB limit.');
-  return validateImage(bytes, mimeType);
+  const { width, height } = validateImage(bytes, mimeType, false);
+  return { width, height };
 }
 async function importTextures(context: ImportContext, doc: Model3DDocument): Promise<string[]> {
   const images: Array<{ mimeType: Texture3D['mimeType']; dataBase64: string; width: number; height: number }> = []; let total = 0;
   for (const image of table(context.json, 'images')) {
     assertExtensions(image, [], 'image');
     if ((image.uri === undefined) === (image.bufferView === undefined)) throw new Error('glTF image needs exactly one resource source.');
+    const fromBufferView = image.bufferView !== undefined;
     let bytes: Buffer, mime: string | undefined = image.mimeType;
     if (image.uri !== undefined) { const resource = await readUri(image.uri, context, MAX_IMAGE_BYTES); bytes = resource.bytes; mime ??= resource.mime; }
     else bytes = bufferView(context, image.bufferView).bytes;
     if (bytes.length > MAX_IMAGE_BYTES || (total += bytes.length) > MAX_TEXTURE_BYTES) throw new Error('glTF texture image data exceeds its limit.');
     if (!mime) mime = bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' ? 'image/png' : bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg' : undefined;
-    const dimensions = validateImage(bytes, mime ?? 'unknown');
-    images.push({ mimeType: mime as Texture3D['mimeType'], dataBase64: bytes.toString('base64'), ...dimensions });
+    const dimensions = validateImage(bytes, mime ?? 'unknown', fromBufferView);
+    if (dimensions.byteLength < bytes.length) bytes = bytes.subarray(0, dimensions.byteLength);
+    images.push({ mimeType: mime as Texture3D['mimeType'], dataBase64: bytes.toString('base64'), width: dimensions.width, height: dimensions.height });
   }
   return table(context.json, 'textures').map((texture, index) => {
     assertExtensions(texture, [], 'texture');
@@ -959,3 +971,6 @@ export async function verifyGlb(path: string): Promise<{ meshes: number; triangl
   const imported = await importGltf(path);
   return { meshes: imported.length, triangles: imported.reduce((sum, mesh) => sum + mesh.indices.length / 3, 0) };
 }
+
+export { decodeTgaToPng, importFbx, importFbxScene, type FbxImportOptions } from './fbx';
+

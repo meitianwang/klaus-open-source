@@ -315,11 +315,25 @@ function renderInspector(): void {
         return [typeLabel, modifier.enabled ? '' : tt('model3d_disabled')] as [string, string]
       })])
     }
+    const rigRows: Array<[string, string]> = []
+    if (item.skin) {
+      rigRows.push([tt('model3d_skin'), item.skin])
+      const jointCount = document_?.skins?.[item.skin]?.joints?.length
+      if (jointCount) rigRows.push([tt('model3d_bones'), String(jointCount)])
+    }
+    const morphWeights = item.morphInfluences ?? item.morph_influences
+    if (morphWeights?.length) rigRows.push([tt('model3d_anim_morph_weights'), String(morphWeights.length)])
+    if (rigRows.length) sections.push([tt('model3d_rigging'), rigRows])
     const physicsRows: Array<[string, string]> = []
     if (item.rigid_body) physicsRows.push([tt('model3d_rigid_body'), localizeRigidBody(item.rigid_body)])
     if (item.cloth) physicsRows.push([tt('model3d_cloth'), localizeLookup('model3d_cloth_', item.cloth.preset)])
     if (physicsRows.length) sections.push([tt('model3d_physics'), physicsRows])
     if (item.animated?.length) sections.push([tt('model3d_animation'), item.animated.map(path => [localizeAnimatedPath(path), ''])])
+  }
+  if (item.type === 'EMPTY' && item.joint) {
+    const jointRows: Array<[string, string]> = [[tt('model3d_joint'), tt('model3d_yes')]]
+    if (item.parent) jointRows.push([tt('model3d_parent'), item.parent])
+    sections.push([tt('model3d_rigging'), jointRows])
   }
   if (item.type === 'CAMERA' && item.camera) {
     sections.push([tt('model3d_camera'), [[tt('model3d_lens'), `${item.camera.lens} mm`], [tt('model3d_active'), item.camera.active ? tt('model3d_yes') : tt('model3d_no')]]])

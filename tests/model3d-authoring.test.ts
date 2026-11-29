@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { Matrix4 } from 'three/src/math/Matrix4.js';
+import { Matrix4 } from 'three';
 import { bindSkin, createRig, deformSkinnedMesh, evaluateGeometryGraph, meshNormals, poseRig, sampleRigAnimation, sculptMesh, setSkinWeights, unwrapMesh, upsertRigKeyframes, validateGeometryGraph, type AuthoringMesh, type GeometryGraph } from '../main/model3d/authoring';
 import { assert, assertEqual, Harness } from './harness';
 
