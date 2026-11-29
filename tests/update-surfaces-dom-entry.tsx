@@ -247,14 +247,25 @@ async function run() {
   check('a transfer names downloading in the action, not checking', downloadButton.textContent === I18N.en.update_header_downloading, downloadButton.textContent)
   check('the settings explanation agrees with the action', settingsHost.querySelector('[data-hint="downloading"]') !== null)
 
-  applyUpdateStatus({ ...base, state: 'error', error: 'fixture checksum mismatch', errorKind: 'check-rejected' } as never)
+  applyUpdateStatus({ ...base, state: 'error', error: 'fixture background network failure', errorKind: 'check-unavailable', explicit: false } as never)
+  await settle(); renderSettings()
+  const backgroundHint = settingsHost.querySelector('[role="status"]') as HTMLElement
+  const backgroundColor = getComputedStyle(backgroundHint).color
+  check('a background check failure stays silent on settings without danger styling',
+    backgroundHint.dataset.hint === 'action' && backgroundHint.dataset.error === '0' && backgroundHint.textContent === I18N.en.update_action_hint,
+    `${backgroundHint.dataset.hint}/${backgroundHint.dataset.error}: ${backgroundHint.textContent}`)
+
+  applyUpdateStatus({ ...base, state: 'error', error: 'fixture checksum mismatch', errorKind: 'check-rejected', explicit: true } as never)
   await settle(); renderSettings()
   const hint = settingsHost.querySelector('[role="status"]') as HTMLElement
-  check('a rejected offer keeps its own reason', hint.dataset.hint === 'check-rejected' && hint.textContent === I18N.en.update_check_rejected, `${hint.dataset.hint}: ${hint.textContent}`)
-  applyUpdateStatus({ ...base, state: 'error', error: 'fixture network failure', errorKind: 'check-unavailable' } as never)
+  const dangerColor = getComputedStyle(hint).color
+  check('a rejected offer keeps its own reason',
+    hint.dataset.hint === 'check-rejected' && hint.dataset.error === '1' && dangerColor !== backgroundColor && hint.textContent === I18N.en.update_check_rejected,
+    `${hint.dataset.hint} (${dangerColor} vs ${backgroundColor}): ${hint.textContent}`)
+  applyUpdateStatus({ ...base, state: 'error', error: 'fixture network failure', errorKind: 'check-unavailable', explicit: true } as never)
   await settle(); renderSettings()
   check('an unreachable service is not reported as unsupported', (settingsHost.querySelector('[role="status"]') as HTMLElement).textContent === I18N.en.update_check_unavailable)
-  applyUpdateStatus({ ...base, supported: false, state: 'error', error: 'development build', errorKind: 'unsupported' } as never)
+  applyUpdateStatus({ ...base, supported: false, state: 'error', error: 'development build', errorKind: 'unsupported', explicit: false } as never)
   await settle(); renderSettings()
   check('only a genuinely unsupported install says so', (settingsHost.querySelector('[role="status"]') as HTMLElement).textContent === I18N.en.updates_unavailable)
   check('an unsupported install disables both the action and the auto-download switch',

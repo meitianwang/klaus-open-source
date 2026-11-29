@@ -118,6 +118,7 @@ export function AboutTab() {
   const supported = status ? status.supported !== false : true
   const action = settingsActionFor(status, checking, installRequested, downloadRequested)
   const hint = settingsHintFor(status, checkFailed)
+  const errorHint = hint === 'unsupported' || hint === 'check-unavailable' || hint === 'check-rejected' || hint === 'download-failed' || hint === 'install-failed'
   const busy = action === 'checking' || action === 'downloading' || action === 'installing'
 
   const openChangelog = useCallback(() => {
@@ -168,7 +169,7 @@ export function AboutTab() {
         </div>
         <div
           className={styles['about-status']} role="status"
-          data-state={status?.state ?? 'idle'} data-supported={supported ? '1' : '0'} data-hint={hint}
+          data-state={status?.state ?? 'idle'} data-supported={supported ? '1' : '0'} data-hint={hint} data-error={errorHint ? '1' : '0'}
         >
           {hintText}
         </div>

@@ -240,26 +240,38 @@ export class UpdateService {
     const controller = new AbortController(); this.controller = controller;
     const explicit = options.explicit === true;
     const shouldDownload = options.download === true || (this.options.autoDownload ? this.options.autoDownload() : true);
+    const silentBackgroundCheck = !explicit && !options.download;
+    const previous = this.snapshot();
     let checked!: () => void;
     const responseReady = new Promise<void>(resolve => { checked = resolve; });
     this.operation = (async () => {
       let phase: 'check' | 'download' = 'check';
+      let feedReached = false;
       try {
-        const silentAvailableRefresh = !explicit && !shouldDownload && this.status.state === 'available';
         this.status = { ...this.status, explicit };
-        if (!silentAvailableRefresh) this.publish('checking');
+        if (!silentBackgroundCheck) this.publish('checking');
         const proof = await this.offer(controller.signal);
-        if (!proof) { await this.clearPending(); await this.pruneStaleDownloads(); this.publish('idle', null, null); return; }
+        feedReached = true;
+        if (!proof) {
+          await this.clearPending();
+          await this.pruneStaleDownloads();
+          if (!silentBackgroundCheck || this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
+            this.publish('idle', null, null);
+          }
+          return;
+        }
         if (this.pending?.proof.digest === proof.digest) {
           // A later timer must not download the same large installer again.
           // Recheck the private cache and preserve the explicit install choice.
           await this.verify(this.pending, controller.signal);
-          this.publish('downloaded', null, proof.release.version);
+          if (!silentBackgroundCheck || this.status.state !== 'downloaded' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
+            this.publish('downloaded', null, proof.release.version);
+          }
           return;
         }
         await this.clearPending();
         if (!shouldDownload) {
-          if (!silentAvailableRefresh || this.status.availableVersion !== proof.release.version) {
+          if (!silentBackgroundCheck || this.status.state !== 'available' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('available', null, proof.release.version);
           }
           return;
@@ -300,8 +312,25 @@ export class UpdateService {
         this.publish('downloaded');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const errorKind = classifyUpdateFailure(message, phase);
+        if (!feedReached && !explicit && errorKind === 'check-unavailable' && !this.disposed && !controller.signal.aborted) {
+          // A background poll that cannot reach the release feed (for example right
+          // after waking from sleep before networking reconnects) leaves any verified
+          // cache and prior status intact instead of sticking an error on Settings.
+          if (previous.state === 'downloaded' && this.pending) {
+            if (this.status.state !== 'downloaded') this.publish('downloaded', null, previous.availableVersion);
+          } else if (previous.state === 'available' && previous.availableVersion) {
+            if (this.status.state !== 'available') this.publish('available', null, previous.availableVersion);
+          } else if (previous.state === 'error' && previous.explicit) {
+            this.status = { ...previous };
+            if (!silentBackgroundCheck) this.options.emit(this.snapshot());
+          } else if (this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
+            this.publish('idle', null, null);
+          }
+          return;
+        }
         await this.clearPending();
-        this.publish('error', message, this.status.availableVersion, { errorKind: classifyUpdateFailure(message, phase) });
+        this.publish('error', message, this.status.availableVersion, { errorKind });
       } finally { checked(); if (this.controller === controller) this.controller = undefined; }
     })();
     await responseReady;

@@ -221,30 +221,49 @@
     {
       "name": "an unreachable service keeps its own reason",
       "state": "error",
+      "explicit": true,
       "errorKind": "check-unavailable",
       "expect": "check-unavailable"
     },
     {
       "name": "a rejected offer keeps its own reason",
       "state": "error",
+      "explicit": true,
       "errorKind": "check-rejected",
       "expect": "check-rejected"
     },
     {
       "name": "a failed transfer keeps its own reason",
       "state": "error",
+      "explicit": true,
       "errorKind": "download-failed",
       "expect": "download-failed"
     },
     {
       "name": "a failed installation keeps its own reason",
       "state": "error",
+      "explicit": true,
       "errorKind": "install-failed",
       "expect": "install-failed"
     },
     {
+      "name": "a background check failure stays out of settings",
+      "state": "error",
+      "explicit": false,
+      "errorKind": "check-unavailable",
+      "expect": "action"
+    },
+    {
+      "name": "a background transfer failure stays out of settings",
+      "state": "error",
+      "explicit": false,
+      "errorKind": "download-failed",
+      "expect": "action"
+    },
+    {
       "name": "only a genuinely unsupported installation says so",
       "state": "error",
+      "explicit": false,
       "errorKind": "unsupported",
       "expect": "unsupported"
     },
@@ -325,5 +344,5 @@
       "expect": "162.3 MB"
     }
   ],
-  "_change": "Retire the centered download-progress and download-ready dialogs so available, downloading, and downloaded states stay in the bottom-left sidebar card; add the available phase for manual download mode; raise the centered installation overlay only when installation is requested or running."
+  "_change": "Keep background update check and transfer failures silent on the settings card so transient network drops (such as waking from sleep before networking reconnects) do not display a persistent error banner unless the user explicitly initiated the check."
 }

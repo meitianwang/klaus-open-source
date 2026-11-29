@@ -344,6 +344,92 @@ void (async () => {
       deepEqual(await readdir(cacheRoot), ['keep-notes.txt']);
     } finally { await f.close(); }
   });
+  await h.test('background feed outages preserve idle, available and downloaded states while manual checks report check-unavailable', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-offline-'));
+    const transitions: UpdateStatus[] = [];
+    let offlineMode: 'none' | 'throw' | '503' = 'throw';
+    let autoDownload = true;
+    let downloads = 0;
+    const base = f.release();
+    const service = new UpdateService({
+      currentVersion: f.policy.currentVersion,
+      cacheRoot: join(directory, 'cache'),
+      policy: f.policy,
+      autoDownload: () => autoDownload,
+      emit: value => transitions.push(value),
+      fetch: async input => {
+        const url = String(input);
+        if (url === f.policy.feedUrl) {
+          if (offlineMode === 'throw') throw new TypeError('fetch failed');
+          if (offlineMode === '503') return new Response('unavailable', { status: 503 });
+          return new Response(JSON.stringify(f.envelope(base)), { status: 200 });
+        }
+        downloads++;
+        return new Response(new Uint8Array(f.artifact), { status: 200 });
+      },
+      installer: { install: async () => {}, dispose: async () => {} },
+    });
+    try {
+      // Waking from sleep offline on a background cadence must stay idle without blinking checking or error.
+      const first = await service.check();
+      equal(first.state, 'idle');
+      equal(first.error, null);
+      equal(first.errorKind, null);
+      equal(transitions.length, 0);
+
+      offlineMode = '503';
+      const second = await service.check();
+      equal(second.state, 'idle');
+      equal(second.errorKind, null);
+      equal(transitions.length, 0);
+
+      // A manual check against the same unreachable feed surfaces check-unavailable.
+      const manual = await service.check({ explicit: true });
+      equal(manual.state, 'error');
+      equal(manual.errorKind, 'check-unavailable');
+      equal(manual.explicit, true);
+
+      // Once online with autoDownload off, the offer becomes available and survives later offline polls.
+      autoDownload = false;
+      offlineMode = 'none';
+      equal((await service.check()).state, 'available');
+      offlineMode = 'throw';
+      const offlineAvailable = await service.check();
+      equal(offlineAvailable.state, 'available');
+      equal(offlineAvailable.availableVersion, '1.1.0');
+      equal(offlineAvailable.error, null);
+
+      // Once downloaded, a background offline poll keeps the verified installer cache intact.
+      autoDownload = true;
+      offlineMode = 'none';
+      await service.check();
+      const deadline = Date.now() + 5_000;
+      while (service.snapshot().state !== 'downloaded') {
+        if (Date.now() > deadline) throw new Error(`Expected downloaded, got ${JSON.stringify(service.snapshot())}`);
+        await new Promise(resolveWait => setTimeout(resolveWait, 5));
+      }
+      equal(downloads, 1);
+      const cachedBefore = await readdir(join(directory, 'cache'));
+      equal(cachedBefore.filter(name => name.startsWith('download-')).length, 1);
+
+      offlineMode = 'throw';
+      const transitionsBeforeOffline = transitions.length;
+      const offlineDownloaded = await service.check();
+      equal(offlineDownloaded.state, 'downloaded');
+      equal(offlineDownloaded.availableVersion, '1.1.0');
+      equal(offlineDownloaded.error, null);
+      equal(transitions.length, transitionsBeforeOffline);
+      deepEqual(await readdir(join(directory, 'cache')), cachedBefore);
+
+      // Coming back online re-verifies the preserved cache instead of downloading again.
+      offlineMode = 'none';
+      equal((await service.check()).state, 'downloaded');
+      equal(downloads, 1);
+    } finally {
+      await service.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   await h.test('unsigned development instances expose status without networking or installation', async () => {
     let network = 0;
     const service = new UpdateService({ currentVersion: '1.0.0', cacheRoot: 'unused', emit: () => {}, fetch: async () => { network++; throw new Error('unexpected fetch'); }, installer: { install: async () => { throw new Error('unexpected install'); }, dispose: async () => {} } });

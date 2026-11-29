@@ -3402,7 +3402,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return {
         label,
         enabled: status.state !== 'checking' && status.state !== 'downloading',
-        click: () => { void updater.check(); },
+        click: () => { void updater.check({ explicit: true }); },
       };
     };
     // The default File/Edit/View/Window/Help bar only makes sense on macOS, where the

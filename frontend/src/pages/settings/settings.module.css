@@ -1423,7 +1423,7 @@
   line-height: var(--leading-settings-description);
 }
 .about-status[data-supported='0'],
-.about-status[data-state='error'] {
+.about-status[data-error='1'] {
   color: var(--danger);
 }
 .about-card :global(.pref-row) {

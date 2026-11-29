@@ -148,6 +148,8 @@ describe('update notice behaviour beyond the pinned cases', () => {
 
   test('a failed manual check explains itself even before the host reports a phase', () => {
     expect(settingsHintFor(statusFor({ state: 'idle' }), true)).toBe('check-unavailable')
+    expect(settingsHintFor(statusFor({ state: 'error', explicit: false, errorKind: 'check-unavailable' }), false)).toBe('action')
+    expect(settingsHintFor(statusFor({ state: 'error', explicit: true, errorKind: 'check-unavailable' }), false)).toBe('check-unavailable')
   })
 
   test('an unknown speed never produces a negative or infinite estimate', () => {

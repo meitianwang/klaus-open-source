@@ -188,10 +188,13 @@ export function settingsHintFor(status: UpdateStatus | null, checkError: boolean
   const state = status?.state ?? 'idle'
   if (state === 'error' || checkError) {
     const kind = status?.errorKind
+    if (kind === 'unsupported') return 'unsupported'
+    // Background checks and transfers fail silently on the settings card just as
+    // they do in result notices; only a person-initiated attempt surfaces an error.
+    if (!checkError && status?.explicit !== true) return 'action'
     if (kind === 'check-rejected') return 'check-rejected'
     if (kind === 'download-failed') return 'download-failed'
     if (kind === 'install-failed') return 'install-failed'
-    if (kind === 'unsupported') return 'unsupported'
     return 'check-unavailable'
   }
   if (state === 'checking') return 'checking'
