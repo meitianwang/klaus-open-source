@@ -173,6 +173,7 @@ import { DesktopNotifications, type DesktopNotice } from '../services/notificati
 import { StartupResources } from './startup-resources';
 import { configureSystemTrust } from './system-trust';
 import { configureSystemProxy } from './system-proxy';
+import { NetworkProxyService } from '../services/network-proxy';
 import { stageLegacyUiState } from './legacy-ui-state';
 import { parseDeepLink } from './deep-links';
 import { isTrustedAppUrl } from './trusted-origin';
@@ -351,8 +352,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   void configureSystemProxy(process.platform, line => log.write('system-proxy', line))
     .then(result => { if (!result.applied) log.write('system-proxy', 'no system proxy applied'); })
     .catch(error => log.write('system-proxy', error instanceof Error ? error.message : String(error)));
+  let networkProxy: NetworkProxyService | undefined;
   const subscriptionFetch = (url: string, init: RequestInit): Promise<Response> =>
-    session.defaultSession.fetch(url, { ...init, credentials: 'omit' });
+    networkProxy
+      ? networkProxy.subscriptionFetch(url, init)
+      : session.defaultSession.fetch(url, { ...init, credentials: 'omit' });
   const workspaceSkillRoot = join(resourceRoot(), 'workspace-skills');
   const workspaceDependencies = new WorkspaceDependenciesManager({
     rootDir: join(configRoot, 'workspace-runtime'), resourcesDir: join(resourceRoot(), 'workspace-runtime'),
@@ -672,6 +676,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   const modelSourceStatus = async (source: string) => source === 'subscription' ? account.subscriptions.claudeStatus()
     : source === 'codex' ? account.codexStatus() : request(`${source}/status`, {});
+  networkProxy = new NetworkProxyService({
+    configRoot,
+    request: (method, params) => sessions.request(method, object(params) ?? {}),
+    sourceStatus: modelSourceStatus,
+    browserSessions: () => (browser ? [browser.getSession()] : []),
+    log: (kind, detail) => log.write(kind, detail),
+  });
   const configuration = new SessionConfiguration({
     modelSourceStatus,
     state, configRoot, runtimePolicyProjection, request: (method, params) => sessions.request(method, params),
@@ -1227,7 +1238,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
   });
   early.add(() => whatsappPairing.close());
-  channels = registerChannelHandlers(registry, { configRoot, factories: { wechat: wechatAdapter(), whatsapp: whatsappPairing.factory, telegram: telegramAdapter(), wecom: wecomAdapter(), qq: qqAdapter(), dingtalk: dingtalkAdapter(), feishu: feishuAdapter(), discord: discordAdapter({ ...options.discordTransport, access: discordAccess }), ...options.channelTransports },
+  channels = registerChannelHandlers(registry, { configRoot, factories: { wechat: wechatAdapter(), whatsapp: whatsappPairing.factory, telegram: telegramAdapter({ fetch: networkProxy.externalChannelFetch }), wecom: wecomAdapter(), qq: qqAdapter(), dingtalk: dingtalkAdapter(), feishu: feishuAdapter(), discord: discordAdapter({ ...options.discordTransport, access: discordAccess, fetch: options.discordTransport?.fetch ?? networkProxy.externalChannelFetch, wsAgent: options.discordTransport?.wsAgent ?? networkProxy.externalChannelWsAgent }), ...options.channelTransports },
     runTurn: (input, signal) => channelTurns.run(input, signal),
     beforeDisconnect: id => { if (id === 'wechat') wechatPairing.cancel(); if (id === 'whatsapp') whatsappPairing.cancel(); },
     onChanged: () => emit('app:preferences-changed', { key: 'channels' }),
@@ -2080,6 +2091,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const engineSettings = registerSettingsHandlers(registry, {
     configRoot, request,
     workspaceDependencies: workspaceDependencySettings,
+    networkProxy,
     openConfig: async path => { const error = await shell.openPath(path); if (error) throw new Error(error); },
     log: (kind, detail) => log.write(kind, detail),
     sourceStatus: modelSourceStatus,
@@ -2200,6 +2212,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await configuration.markInferenceChanged(undefined, signedOut ? 'signed-out' : 'credential-changed');
       mobile?.notePreferencesChanged('auth_mode');
       setImmediate(() => { if (!closing) void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error))); });
+      setImmediate(() => { if (!closing) void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error))); });
       setImmediate(() => { if (!closing) { void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); } });
     },
     log: (kind, detail) => {
@@ -2212,6 +2225,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     loginWindow: setLoginWindow,
   });
   early.add(() => account.close());
+  void networkProxy.syncToEngine().catch(error => log.write('network-proxy', String(error)));
   composerPredictions = new ComposerPredictions({
     // Only a covered subscription reads remote configuration; every other account
     // runs the prompt this app ships, so neither dependency gates the feature.

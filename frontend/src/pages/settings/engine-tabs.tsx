@@ -11,6 +11,7 @@ import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { MEMORY_FEATURE_MODEL_ROW } from './feature-models-state'
 import { resolveWebSearchSettings } from '../../../../contracts/web-search-settings'
 import { SearchSourceRow } from './search-source-selection'
+import { NetworkProxySection } from './network-proxy-card'
 import { openModelSettings } from './shell'
 export { AUTO_MEMORY_DEFAULT } from './engine-memory-defaults'
 
@@ -108,6 +109,7 @@ export function EngineWebTab() {
   return (
     <SettingsPage title={t('klaus_websearch_title')} subtitle={t('klaus_websearch_desc')}>
       {kvState.error && <div role="alert" className="empty-text sk-empty"><p>{kvState.error}</p><button type="button" className="btn-sm" onClick={kvState.retry}>{t('auth_status_retry')}</button></div>}
+      <NetworkProxySection />
       <div className="settings-section">
         <div className="settings-section-title">{t('klaus_websearch_section_search')}</div>
         <div className={styles['pref-card']}>

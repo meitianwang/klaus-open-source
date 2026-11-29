@@ -10,6 +10,7 @@ import type { WorktreeStorageList, WorktreeStorageSettings, WorktreeStorageSetti
 import type { FastModeState } from '../../shared/model-fast-mode'
 import type { GranularApprovalPolicy, PermissionSelection, PermissionPreset, RuntimeConfigScope, RuntimeConfigSnapshot } from '../../contracts/runtime-settings'
 import type { WorkspaceDependenciesResponse } from '../../contracts/workspace-dependency-settings'
+import type { LocalProxyCandidate, NetworkProxySnapshot, NetworkProxyTestResult, NetworkProxyUpdatePatch, SystemProxyDetection } from '../../contracts/network-proxy-settings'
 // The `window.klaus` surface.
 //
 // One entry per host capability the UI can reach, and nothing else: no business
@@ -1052,6 +1053,14 @@ expose('klaus', {
     },
     webFetchSources: {
       get: (): Promise<{ ok: boolean; availability: Record<string, boolean> }> => call('settings:web-fetch-sources:get'),
+    },
+    networkProxy: {
+      get: (): Promise<NetworkProxySnapshot> => call('settings:network-proxy:get', {}),
+      set: (patch: NetworkProxyUpdatePatch): Promise<NetworkProxySnapshot> => call('settings:network-proxy:set', patch),
+      detectSystem: (): Promise<{ ok: true; system: SystemProxyDetection }> => call('settings:network-proxy:detect-system', {}),
+      scanLocal: (): Promise<{ ok: true; candidates: LocalProxyCandidate[] }> => call('settings:network-proxy:scan-local', {}),
+      test: (candidate?: Partial<NetworkProxyUpdatePatch>): Promise<{ ok: true; result: NetworkProxyTestResult }> =>
+        call('settings:network-proxy:test', candidate ?? {}),
     },
     videoGen: {
       get: (source?: string) =>

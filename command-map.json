@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 802,
+    "invokeDeclared": 807,
     "pushDeclared": 88
   },
   "rows": [
@@ -2674,6 +2674,26 @@
     },
     {
       "channel": "settings:music-selection:set",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:network-proxy:detect-system",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:network-proxy:get",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:network-proxy:scan-local",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:network-proxy:set",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:network-proxy:test",
       "kind": "invoke"
     },
     {

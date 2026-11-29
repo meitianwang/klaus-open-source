@@ -1,3 +1,4 @@
+import type http from 'node:http';
 import WebSocket from 'ws';
 import { SerialMutations, errorMessage, object, string, type JsonObject } from '../service-types';
 import { permitsChannelMessage } from './access-policy';
@@ -11,6 +12,7 @@ import { channelDelay, type ChannelAdapter, type ChannelAdapterContext, type Cha
 export interface DiscordTransportOptions extends DiscordApiOptions {
   access: DiscordAccessService;
   handshakeTimeoutMs?: number; approvalsIntervalMs?: number; backoffMs?: readonly number[]; random?: () => number;
+  wsAgent?: () => http.Agent | undefined;
 }
 const INTENTS = (1 << 12) | (1 << 0) | (1 << 9) | (1 << 15);
 const positive = (value: number | undefined, fallback: number): number => {
@@ -112,8 +114,10 @@ export class DiscordTransport implements ChannelAdapter {
   private connectOnce(raw: string, session: GatewaySession): Promise<SocketOutcome> {
     this.active(); const url = this.gatewayUrl(raw);
     return new Promise(resolve => {
+      const agent = this.options.wsAgent?.();
       const limits: WebSocket.ClientOptions & { maxFragments: number; maxBufferedChunks: number } = {
         perMessageDeflate: false, followRedirects: false, maxPayload: 1024 * 1024, maxFragments: 1024, maxBufferedChunks: 4096, handshakeTimeout: this.handshakeTimeout,
+        ...(agent ? { agent } : {}),
       };
       const socket = new WebSocket(url, limits);
       let outcome: SocketOutcome | undefined, heartbeat: NodeJS.Timeout | undefined, awaitingAck = false, hello = false, ready = false;

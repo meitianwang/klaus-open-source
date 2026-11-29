@@ -73,7 +73,7 @@ export async function assertBrowserSettingsRuntime(runtime: DesktopRuntime, prof
     await waitFor(async () => !page.view.webContents.isLoading(), 5000, 'the reloaded page finishes navigation before annotation');
     await page.cdp.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     await waitFor(() => evaluate('Boolean(document.querySelector("#browser-annotate:not(:disabled)"))'), 5000, 'the native browser annotation entry is enabled');
-    await evaluate(`window.__annotationClicks = 0; window.__annotationToasts = []; document.getElementById('browser-annotate').addEventListener('click', () => window.__annotationClicks++); new MutationObserver(() => { const text = document.getElementById('settings-toast-viewport')?.textContent; if (text) window.__annotationToasts.push(text); }).observe(document.body, {childList:true,subtree:true});`);
+    await evaluate(`window.__annotationClicks = 0; window.__annotationToasts = []; window.__lastBrowserAnnotation = null; if (window.klausComposer?.appendBrowserAnnotation && !window.__wrappedAppendBrowserAnnotation) { const orig = window.klausComposer.appendBrowserAnnotation.bind(window.klausComposer); window.klausComposer.appendBrowserAnnotation = (payload, sessionId) => { window.__lastBrowserAnnotation = payload; return orig(payload, sessionId); }; window.__wrappedAppendBrowserAnnotation = true; } document.getElementById('browser-annotate').addEventListener('click', () => window.__annotationClicks++); new MutationObserver(() => { const text = document.getElementById('settings-toast-viewport')?.textContent; if (text) window.__annotationToasts.push(text); }).observe(document.body, {childList:true,subtree:true});`);
     await click('#browser-annotate');
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-browser-annotation-stage] img")?.naturalWidth)'), 5000, 'the frozen annotation image is ready for selection').catch(async error => {
       writeFileSync(join(logs, 'browser-annotation-failure.png'), (await contents.capturePage()).toPNG());
@@ -91,6 +91,8 @@ export async function assertBrowserSettingsRuntime(runtime: DesktopRuntime, prof
       await evaluate('new Promise(resolve => requestAnimationFrame(resolve))');
     }
     contents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...end });
+    contents.focus();
+    await click('[data-browser-annotation-overlay] textarea');
     await evaluate('document.querySelector("[data-browser-annotation-overlay] textarea").focus()');
     await contents.insertText('Explain this synthetic region.');
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-browser-annotation-overlay] button:last-child:not(:disabled)"))'), 5000, 'the annotation region is selected').catch(async error => {
@@ -99,7 +101,7 @@ export async function assertBrowserSettingsRuntime(runtime: DesktopRuntime, prof
     });
     await click('[data-browser-annotation-overlay] button:last-child');
     try {
-      await waitFor(() => evaluate('!document.querySelector("[data-browser-annotation-overlay]") && document.body.textContent.includes("Explain this synthetic region.")'), 5000, 'the annotation reaches the composer draft without sending');
+      await waitFor(() => evaluate('!document.querySelector("[data-browser-annotation-overlay]") && Boolean(document.querySelector(".kls-inline-quote")?.textContent?.includes("127.0.0.1")) && Boolean(window.__lastBrowserAnnotation?.text?.includes("Explain this synthetic region.") || document.body.textContent.includes("Explain this synthetic region."))'), 5000, 'the annotation reaches the composer draft without sending');
     } catch (error) {
       writeFileSync(join(logs, 'browser-annotation-failure.png'), (await contents.capturePage()).toPNG());
       writeFileSync(join(logs, 'browser-annotation-failure.json'), JSON.stringify(await evaluate('({ clicks: window.__annotationClicks, toasts: window.__annotationToasts, overlay: document.querySelector("[data-browser-annotation-overlay]")?.textContent, note: document.querySelector("[data-browser-annotation-overlay] textarea")?.value, composer: document.querySelector(".ProseMirror")?.textContent, toast: document.querySelector("#toast")?.textContent, text: document.body.innerText.slice(-2500) })'), null, 2));

@@ -2,12 +2,14 @@ import { WINDOWS_SANDBOX_SETTING_KEY } from '../../../contracts/windows-sandbox'
 import type { Json } from '../contract';
 import { SUBSCRIPTION_WEB_SEARCH_SOURCES } from '../../../contracts/web-search-settings';
 import { WORKSPACE_DEPENDENCIES_CHANNELS } from '../../../contracts/workspace-dependency-settings';
+import { NETWORK_PROXY_CHANNELS, type NetworkProxyUpdatePatch } from '../../../contracts/network-proxy-settings';
 import { ChannelRegistry, IpcHandlerError } from '../registry';
 import { configRootFrom } from '../../services/config-root';
 import { EngineSettings, isEngineConfigRow, isRetiredEngineConfigRow, runtimeConfigScope } from '../../services/engine-settings';
 import { decodeApprovalPolicy, type RuntimeConfigScope } from '../../../contracts/runtime-settings';
 import { kvGet, kvSet, kvDel, isFailure } from '../../services/settings';
 import type { WorkspaceDependencySettingsService } from '../../services/workspace-dependency-settings';
+import { NetworkProxyService } from '../../services/network-proxy';
 import { type EngineRequest, type JsonObject, object, string, requiredString } from '../../services/service-types';
 import { MODEL_FEATURE_CHANNELS, registerModelFeatureHandlers } from './model-features';
 import { GLOBAL_MODEL_TIERS_KEY, initializeModelTierMapping, modelReference, setModelTierMapping } from '../../services/model-tier-settings';
@@ -23,6 +25,7 @@ export interface SettingsDeps {
   catalogTimeoutMs?: number;
   log?: (kind: string, detail: string) => void;
   workspaceDependencies?: WorkspaceDependencySettingsService;
+  networkProxy?: NetworkProxyService;
 }
 export const SETTINGS_CHANNELS = [
   'settings:kv:get', 'settings:kv:set', 'settings:models:list',
@@ -31,6 +34,7 @@ export const SETTINGS_CHANNELS = [
   'settings:models:tiers:get', 'settings:models:tiers:set', 'settings:models:tiers:options',
   'settings:web-search-sources:get', 'settings:web-fetch-sources:get',
   ...WORKSPACE_DEPENDENCIES_CHANNELS,
+  ...NETWORK_PROXY_CHANNELS,
   ...MODEL_FEATURE_CHANNELS,
 ] as const;
 
@@ -106,6 +110,24 @@ export function registerSettingsHandlers(registry: ChannelRegistry, deps: Settin
   registry.register('settings:workspace-dependencies:get', async () => ({ ok: true, ...workspaceDependencies().status() }) as unknown as Json, 'settings');
   registry.register('settings:workspace-dependencies:diagnose', async () => ({ ok: true, ...await workspaceDependencies().diagnose() }) as unknown as Json, 'settings');
   registry.register('settings:workspace-dependencies:reinstall', async () => ({ ok: true, ...await workspaceDependencies().reinstall() }) as unknown as Json, 'settings');
+  const networkProxy = deps.networkProxy ?? new NetworkProxyService({
+    configRoot: root,
+    request: deps.request,
+    sourceStatus: deps.sourceStatus,
+    log: deps.log,
+  });
+  registry.register('settings:network-proxy:get', async () => (await networkProxy.getSnapshot()) as unknown as Json, 'settings');
+  registry.register('settings:network-proxy:set', async ctx => {
+    const updated = await networkProxy.updateConfig(object(ctx.args[0]) as unknown as NetworkProxyUpdatePatch);
+    await deps.onSettingsChanged('desktop.networkProxy');
+    return updated as unknown as Json;
+  }, 'settings');
+  registry.register('settings:network-proxy:detect-system', async () => (await networkProxy.detectSystem()) as unknown as Json, 'settings');
+  registry.register('settings:network-proxy:scan-local', async () => (await networkProxy.scanLocal()) as unknown as Json, 'settings');
+  registry.register('settings:network-proxy:test', async ctx => {
+    const candidate = ctx.args[0] !== undefined ? (object(ctx.args[0]) as unknown as Partial<NetworkProxyUpdatePatch>) : undefined;
+    return (await networkProxy.testConnection(candidate)) as unknown as Json;
+  }, 'settings');
   // Read credentials only for the connection hint. Never rediscover product
   // capabilities or use account readiness to filter the subscription catalog.
   registry.register('settings:web-search-sources:get', async () => {

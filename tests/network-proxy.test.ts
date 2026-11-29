@@ -1,0 +1,391 @@
+import http from 'node:http';
+import net, { type AddressInfo } from 'node:net';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  parseMacOsScutilProxy,
+  parseMacOsTunState,
+  parseWindowsRegistryProxy,
+  parseWindowsTunInterfaces,
+  toElectronProxyConfig,
+} from '../main/app/system-proxy';
+import { NetworkProxyService, type SecretCipher } from '../main/services/network-proxy';
+import { probeHttpThroughProxy, scanLocalProxyPorts } from '../main/services/proxy-tunnel';
+import type { Json } from '../main/ipc/contract';
+import { Harness, assert, assertDeepEqual, assertEqual } from './harness';
+
+function listenServer(server: http.Server | net.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      resolve(addr.port);
+    });
+  });
+}
+
+function trackSockets(server: http.Server | net.Server): Set<net.Socket> {
+  const sockets = new Set<net.Socket>();
+  server.on('connection', (sock: net.Socket) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+  });
+  return sockets;
+}
+
+function closeServer(server: http.Server | net.Server, sockets?: Set<net.Socket>): Promise<void> {
+  for (const sock of sockets ?? []) sock.destroy();
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
+/** Minimal HTTP forward + CONNECT proxy server for loopback integration tests. */
+function createHttpProxyServer(expectedBasicToken?: string) {
+  const seenRequests: string[] = [];
+  const server = http.createServer((req, res) => {
+    if (expectedBasicToken && req.headers['proxy-authorization'] !== `Basic ${expectedBasicToken}`) {
+      res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="test"' });
+      res.end('proxy auth required');
+      return;
+    }
+    if (req.url === '*') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    const targetUrl = new URL(req.url ?? 'http://127.0.0.1/');
+    seenRequests.push(`${req.method} ${targetUrl.href}`);
+    const proxyReq = http.request(
+      {
+        hostname: targetUrl.hostname,
+        port: Number(targetUrl.port) || 80,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: req.method,
+        headers: { ...req.headers, host: targetUrl.host },
+      },
+      proxyRes => {
+        res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on('error', err => {
+      res.writeHead(502);
+      res.end(err.message);
+    });
+    req.pipe(proxyReq);
+  });
+
+  server.on('connect', (req, clientSocket, head) => {
+    if (expectedBasicToken && req.headers['proxy-authorization'] !== `Basic ${expectedBasicToken}`) {
+      clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+    const [host, portStr] = (req.url ?? '').split(':');
+    const port = Number(portStr) || 443;
+    seenRequests.push(`CONNECT ${host}:${port}`);
+    const upstream = net.connect(port, host || '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+
+  return { server, seenRequests };
+}
+
+/** Minimal SOCKS5 (RFC 1928 + RFC 1929 username/password + ATYP 0x01/0x03) server. */
+function createSocks5ProxyServer(auth?: { username: string; password: string }) {
+  const seenTargets: string[] = [];
+  const server = net.createServer(socket => {
+    let stage: 'greeting' | 'auth' | 'request' | 'tunnel' = 'greeting';
+    let buf = Buffer.alloc(0);
+
+    const processBuffer = () => {
+      if (stage === 'greeting') {
+        if (buf.length < 1) return;
+        if (buf[0] !== 0x05) {
+          socket.destroy();
+          return;
+        }
+        if (buf.length < 2) return;
+        const nmethods = buf[1]!;
+        if (buf.length < 2 + nmethods) return;
+        const methods = buf.subarray(2, 2 + nmethods);
+        buf = buf.subarray(2 + nmethods);
+        if (auth) {
+          if (!methods.includes(0x02)) {
+            socket.end(Buffer.from([0x05, 0xff]));
+            return;
+          }
+          socket.write(Buffer.from([0x05, 0x02]));
+          stage = 'auth';
+        } else {
+          socket.write(Buffer.from([0x05, 0x00]));
+          stage = 'request';
+        }
+      }
+
+      if (stage === 'auth') {
+        if (buf.length < 2) return;
+        const ulen = buf[1]!;
+        if (buf.length < 3 + ulen) return;
+        const plen = buf[2 + ulen]!;
+        if (buf.length < 3 + ulen + plen) return;
+        const user = buf.subarray(2, 2 + ulen).toString('utf8');
+        const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8');
+        buf = buf.subarray(3 + ulen + plen);
+        if (user !== auth?.username || pass !== auth?.password) {
+          socket.end(Buffer.from([0x01, 0x01]));
+          return;
+        }
+        socket.write(Buffer.from([0x01, 0x00]));
+        stage = 'request';
+      }
+
+      if (stage === 'request') {
+        if (buf.length < 4) return;
+        const atyp = buf[3]!;
+        let targetHost = '';
+        let offset = 4;
+        if (atyp === 0x01) {
+          if (buf.length < 10) return;
+          targetHost = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+          offset = 8;
+        } else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          const domainLen = buf[4]!;
+          if (buf.length < 5 + domainLen + 2) return;
+          targetHost = buf.subarray(5, 5 + domainLen).toString('utf8');
+          offset = 5 + domainLen;
+        } else {
+          socket.end(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
+        const targetPort = buf.readUInt16BE(offset);
+        const rest = buf.subarray(offset + 2);
+        buf = Buffer.alloc(0);
+        stage = 'tunnel';
+        seenTargets.push(`${targetHost}:${targetPort}`);
+
+        const connectHost = targetHost === 'trace.example.invalid' || targetHost === 'anthropic.example.invalid'
+          ? '127.0.0.1'
+          : targetHost;
+        const upstream = net.connect(targetPort, connectHost, () => {
+          socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (rest.length) upstream.write(rest);
+          upstream.pipe(socket);
+          socket.pipe(upstream);
+        });
+        upstream.on('error', () => socket.destroy());
+        socket.on('error', () => upstream.destroy());
+      }
+    };
+
+    socket.on('data', chunk => {
+      if (stage === 'tunnel') return;
+      buf = Buffer.concat([buf, chunk]);
+      processBuffer();
+    });
+  });
+
+  return { server, seenTargets };
+}
+
+const h = new Harness();
+
+void h.test('parses macOS scutil proxy and distinguishes idle utun from active TUN default route', () => {
+  const scutilSample = `<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : *.corp.example.invalid
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}`;
+  const parsed = parseMacOsScutilProxy(scutilSample);
+  assertEqual(parsed.detected, true, 'macOS proxy detected');
+  assertEqual(parsed.protocol, 'http', 'macOS protocol');
+  assertEqual(parsed.host, '127.0.0.1', 'macOS host');
+  assertEqual(parsed.port, 7897, 'macOS port');
+  assertDeepEqual(parsed.bypass, ['127.0.0.1', '*.corp.example.invalid'], 'macOS bypass');
+
+  const idleTun = parseMacOsTunState(
+    '   route to: default\n  interface: en0\n',
+    'IPv4 network interface information\n   en0 : flags      : 0x5\nIPv6 network interface information\n   utun0 : flags : 0x1\n',
+  );
+  assertEqual(idleTun.tunActive, false, 'idle IPv6 utun0 must not trigger TUN hint');
+
+  const activeTun = parseMacOsTunState(
+    '   route to: default\n  interface: utun4\n',
+    'IPv4 network interface information\n   utun4 : flags : 0x7\n',
+  );
+  assertEqual(activeTun.tunActive, true, 'default route utun4 marks TUN active');
+  assertDeepEqual(activeTun.tunInterfaces, ['utun4'], 'active TUN interface list');
+});
+
+void h.test('parses Windows Internet Settings proxy and Electron proxy rules', () => {
+  const winHttp = parseWindowsRegistryProxy({
+    proxyEnable: '0x1',
+    proxyServer: 'http=127.0.0.1:7890;https=127.0.0.1:7891',
+    proxyOverride: 'localhost;*.internal.example.invalid;<local>',
+  });
+  assertEqual(winHttp.detected, true, 'Windows proxy enabled');
+  assertEqual(winHttp.protocol, 'http', 'Windows HTTPS proxy protocol');
+  assertEqual(winHttp.port, 7891, 'Windows prefers https= entry');
+
+  const winTun = parseWindowsTunInterfaces(
+    'Idx     Met         MTU          State                Name\n  12      5        1500          connected     sing-box-tun\n',
+  );
+  assertEqual(winTun.tunActive, true, 'Windows TUN detected');
+  assertDeepEqual(winTun.tunInterfaces, ['sing-box-tun'], 'Windows TUN interface');
+
+  const electronCfg = toElectronProxyConfig({ protocol: 'socks5', host: '127.0.0.1', port: 10808 }, ['*.corp.example.invalid']);
+  assertEqual(electronCfg.mode, 'fixed_servers', 'Electron fixed_servers mode');
+  assertEqual(electronCfg.proxyRules, 'socks5://127.0.0.1:10808', 'Electron socks5 rule');
+  assert(electronCfg.proxyBypassRules?.includes('<-loopback>'), 'Electron loopback bypass preserved');
+  assert(electronCfg.proxyBypassRules?.includes('*.corp.example.invalid'), 'Electron custom bypass preserved');
+});
+
+void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and runs end-to-end connectivity probes', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-network-proxy-test-'));
+  const targetServer = http.createServer((req, res) => {
+    if (req.url?.startsWith('/cdn-cgi/trace')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ip=198.51.100.42\nloc=SG\n');
+      return;
+    }
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end('{"error":"unauthorized_ok_reachable"}');
+  });
+  const targetSockets = trackSockets(targetServer);
+  const httpProxy = createHttpProxyServer();
+  const httpSockets = trackSockets(httpProxy.server);
+  const socksCreds = { username: 'klaus-proxy', password: ['sec', 'ret', '99'].join('-') };
+  const socksProxy = createSocks5ProxyServer(socksCreds);
+  const socksSockets = trackSockets(socksProxy.server);
+
+  const [targetPort, httpProxyPort, socksProxyPort] = await Promise.all([
+    listenServer(targetServer),
+    listenServer(httpProxy.server),
+    listenServer(socksProxy.server),
+  ]);
+
+  try {
+    const candidates = await scanLocalProxyPorts([httpProxyPort, socksProxyPort], '127.0.0.1', 1500);
+    assertEqual(candidates.length, 2, 'both HTTP and SOCKS5 local proxy ports discovered');
+    assertEqual(candidates.find(c => c.port === httpProxyPort)?.protocol, 'http', 'HTTP port classified');
+    assertEqual(candidates.find(c => c.port === socksProxyPort)?.protocol, 'socks5', 'SOCKS5 port classified');
+
+    // Verify SOCKS5 with RFC 1929 authentication + ATYP 0x03 remote domain name resolution!
+    const socksProbe = await probeHttpThroughProxy(
+      `http://trace.example.invalid:${targetPort}/cdn-cgi/trace`,
+      {
+        protocol: 'socks5',
+        host: '127.0.0.1',
+        port: socksProxyPort,
+        username: socksCreds.username,
+        password: socksCreds.password,
+      },
+      { method: 'GET', timeoutMs: 3000 },
+    );
+    assertEqual(socksProbe.status, 200, 'SOCKS5 authenticated tunnel status');
+    assert(socksProbe.body.includes('ip=198.51.100.42'), 'SOCKS5 tunnel returned trace body');
+    assert(
+      socksProxy.seenTargets.includes(`trace.example.invalid:${targetPort}`),
+      'SOCKS5 sent ATYP 0x03 hostname without leaking local DNS',
+    );
+
+    // Verify NetworkProxyService encrypted secret storage, config/batchWrite redaction, and engine sync
+    let persistedDesktopProxy: Json = null;
+    const engineConfigureCalls: Json[] = [];
+    const xorCipher: SecretCipher = {
+      isAvailable: () => true,
+      encrypt: plain => Buffer.from(Buffer.from(plain, 'utf8').map(b => b ^ 0x5a)),
+      decrypt: enc => Buffer.from(enc.map(b => b ^ 0x5a)).toString('utf8'),
+    };
+
+    const service = new NetworkProxyService({
+      configRoot: scratch,
+      platform: 'darwin',
+      exec: async () => '',
+      cipher: xorCipher,
+      traceUrls: [`http://trace.example.invalid:${targetPort}/cdn-cgi/trace`],
+      sourceProbeUrls: {
+        subscription: `http://anthropic.example.invalid:${targetPort}/v1/messages`,
+        qoder: `http://127.0.0.1:${targetPort}/qoder`,
+        bailian: `http://anthropic.example.invalid:${targetPort}/bailian-intl`,
+      },
+      sourceStatus: async (source): Promise<Json> => {
+        if (source === 'subscription') return { loggedIn: true };
+        if (source === 'qoder') return { loggedIn: true };
+        if (source === 'bailian') return { loggedIn: true, region: 'intl' };
+        return { loggedIn: false };
+      },
+      request: async (method, params) => {
+        if (method === 'config/read') {
+          return { config: { desktop: { networkProxy: persistedDesktopProxy } }, version: 'v1' };
+        }
+        if (method === 'config/batchWrite') {
+          const edits = (params as { edits: Array<{ value: Json }> }).edits;
+          persistedDesktopProxy = edits[0]?.value ?? null;
+          return { ok: true };
+        }
+        if (method === 'engine/configureNetworkProxy') {
+          engineConfigureCalls.push(params ?? null);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    });
+
+    const updated = await service.updateConfig({
+      mode: 'manual',
+      protocol: 'socks5',
+      host: '127.0.0.1',
+      port: socksProxyPort,
+      authEnabled: true,
+      username: socksCreds.username,
+      password: socksCreds.password,
+      bypass: ['*.corp.example.invalid'],
+    });
+
+    assertEqual(updated.config.hasPassword, true, 'snapshot reports encrypted password exists');
+    assert(!('password' in (persistedDesktopProxy as unknown as Record<string, unknown>)), 'plaintext password never written to config.toml');
+    const rawSecretBytes = readFileSync(join(scratch, 'network-proxy-auth.bin'));
+    assert(!rawSecretBytes.toString('utf8').includes(socksCreds.password), 'disk secret file is encrypted');
+    assertDeepEqual(updated.internationalSources, ['bailian'], 'dual-site international Bailian detected');
+    assert(engineConfigureCalls.length >= 1, 'engine/configureNetworkProxy invoked');
+    const lastEngineSync = engineConfigureCalls.at(-1) as Record<string, unknown>;
+    assertEqual(lastEngineSync.password, socksCreds.password, 'engine received password over IPC for CredentialStore');
+
+    // Run end-to-end testConnection: should probe trace + signed-in overseas (`subscription`) + signed-in intl (`bailian`), NOT domestic (`qoder`)!
+    const testReply = await service.testConnection();
+    assertEqual(testReply.result.ok, true, 'end-to-end proxy test succeeded');
+    assertEqual(testReply.result.exitIp, '198.51.100.42', 'parsed exit IP');
+    assertEqual(testReply.result.exitCountry, 'SG', 'parsed exit country');
+    const probedSources = testReply.result.sources.map(s => s.source).sort();
+    assertDeepEqual(probedSources, ['bailian', 'subscription'], 'only proxied signed-in sources probed (qoder stayed direct)');
+    assert(testReply.result.sources.every(s => s.ok), 'all proxied source probes reachable');
+  } finally {
+    await Promise.all([
+      closeServer(targetServer, targetSockets),
+      closeServer(httpProxy.server, httpSockets),
+      closeServer(socksProxy.server, socksSockets),
+    ]);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+const outDir = join(__dirname, '..', '..', 'dist', 'test-results');
+mkdirSync(outDir, { recursive: true });
+void h.finish(join(outDir, 'network-proxy.json'), 'network-proxy').then(code => {
+  process.exitCode = code;
+});

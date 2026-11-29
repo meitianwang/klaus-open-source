@@ -353,6 +353,7 @@ export class EngineSettings {
       const entry = modelEntry(payload);
       const current = object((await this.providers())[id]);
       if (!Object.hasOwn(payload, 'realtime') && current.realtime !== undefined) entry.realtime = current.realtime;
+      if (!Object.hasOwn(payload, 'useProxy') && typeof current.useProxy === 'boolean') entry.useProxy = current.useProxy;
       const previousCapabilities = object(current.capabilities), suppliedCapabilities = object(payload.capabilities), capabilities = object(entry.capabilities);
       for (const key of MODEL_METADATA_KEYS) if (!Object.hasOwn(suppliedCapabilities, key) && Object.hasOwn(previousCapabilities, key)) capabilities[key] = previousCapabilities[key]!;
       await this.request('config/batchWrite', { edits: [edit(modelProviderPath(id), entry)] });
@@ -386,6 +387,7 @@ export function modelEntry(payload: JsonObject): JsonObject {
     capabilities: modelCapabilities(payload),
   };
   if (typeof payload.baseUrl === 'string') entry.baseUrl = payload.baseUrl;
+  if (typeof payload.useProxy === 'boolean') entry.useProxy = payload.useProxy;
   if (payload.realtime !== undefined && payload.realtime !== null) {
     const realtime = object(payload.realtime), keys = ['model', 'voice', 'transcriptionModel', 'protocol'];
     if (string(payload.provider) !== 'openai' || !string(realtime.model).trim() || !string(realtime.transcriptionModel).trim() || Object.keys(realtime).some(key => !keys.includes(key))
@@ -450,6 +452,7 @@ export function modelRow(id: string, entry: JsonObject): JsonObject {
     createdAt: integer(entry.createdAt, 0), updatedAt: integer(entry.updatedAt, 0),
   };
   if (typeof entry.baseUrl === 'string') row.baseUrl = entry.baseUrl;
+  if (typeof entry.useProxy === 'boolean') row.useProxy = entry.useProxy;
   if (entry.realtime !== undefined) row.realtime = entry.realtime;
   if (entry.openaiApi === 'responses' || entry.openaiApi === 'chat') row.openaiApi = entry.openaiApi;
   if (entry.authScheme === 'bearer') row.authScheme = 'bearer';

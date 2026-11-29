@@ -13,6 +13,8 @@ import {
 } from './model-shared'
 import { SettingsPage } from './kv'
 import { Loading, SUBSCRIPTION_SOURCES, SubscriptionCardBody } from './subscription-card'
+import { defaultUseProxyForCustomEndpoint } from '../../../../contracts/network-proxy-settings'
+import proxyStyles from './network-proxy-card.module.css'
 import styles from './settings.module.css'
 
 const w = () => window as any
@@ -162,6 +164,11 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   const reasoningRef = useRef(existing?.reasoningEffort || 'none')
   const thinkingRef = useRef<HTMLInputElement>(null)
   const visionRef = useRef<HTMLInputElement>(null)
+  const [useProxyTouched, setUseProxyTouched] = useState<boolean>(() => typeof existing?.useProxy === 'boolean')
+  const [useProxy, setUseProxy] = useState<boolean>(() => {
+    if (typeof existing?.useProxy === 'boolean') return existing.useProxy
+    return defaultUseProxyForCustomEndpoint(existing?.baseUrl)
+  })
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
@@ -205,6 +212,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
         reasoningEffort: reasoningRef.current || 'none',
         supportsThinking: thinkingRef.current?.checked === true,
         supportsVision: visionRef.current?.checked === true,
+        useProxy,
         updatedAt: now,
       })
       if (result?.ok === false || result?.error) throw new Error(result.error || t('settings_failed'))
@@ -223,7 +231,10 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   // 用户只剩 API Key 要填。能力两项走 ref + 重新 bind（下拉靠 bindKey 换值重绑）。
   const applyPreset = (preset: ProviderPreset, nextRegion: string) => {
     const baseUrl = preset.regions?.find(item => item.value === nextRegion)?.baseUrl ?? preset.baseUrl
-    if (baseUrl && baseUrlRef.current) baseUrlRef.current.value = baseUrl
+    if (baseUrl !== undefined && baseUrlRef.current) baseUrlRef.current.value = baseUrl
+    if (!useProxyTouched) {
+      setUseProxy(defaultUseProxyForCustomEndpoint(baseUrl ?? baseUrlRef.current?.value))
+    }
     if (modelRef.current && (preset.singleModel || !modelRef.current.value.trim())) {
       modelRef.current.value = preset.model
     }
@@ -250,6 +261,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
     const nextRegion = preset?.regions?.[0]?.value || ''
     setRegion(nextRegion)
     if (preset) applyPreset(preset, nextRegion)
+    else if (!useProxyTouched) setUseProxy(defaultUseProxyForCustomEndpoint(baseUrlRef.current?.value))
   }
 
   const applyRegionChange = (next: string) => {
@@ -331,7 +343,57 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
                 onChange={(value) => { authSchemeRef.current = value }}
               />
             </div>
-            <div className="form-row"><label>{t('model_field_base_url')}</label><input id="mf-baseurl" defaultValue={existing?.baseUrl ?? ''} ref={baseUrlRef} /></div>
+            <div className="form-row">
+              <label>{t('model_field_base_url')}</label>
+              <input
+                id="mf-baseurl"
+                defaultValue={existing?.baseUrl ?? ''}
+                ref={baseUrlRef}
+                onChange={(event) => {
+                  if (!useProxyTouched) {
+                    setUseProxy(defaultUseProxyForCustomEndpoint(event.target.value))
+                  }
+                }}
+              />
+            </div>
+            <div className="form-row" id="mf-network-row">
+              <div className={proxyStyles['inline-model-network']}>
+                <label>{t('model_field_network')}</label>
+                <div className={proxyStyles.segmented} role="radiogroup" aria-label={t('model_field_network')}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={useProxy}
+                    data-model-use-proxy="true"
+                    className={`${proxyStyles['seg-btn']} ${useProxy ? proxyStyles['seg-btn-active'] : ''}`}
+                    onClick={() => {
+                      setUseProxyTouched(true)
+                      setUseProxy(true)
+                    }}
+                  >
+                    {t('model_network_proxy')}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!useProxy}
+                    data-model-use-proxy="false"
+                    className={`${proxyStyles['seg-btn']} ${!useProxy ? proxyStyles['seg-btn-active'] : ''}`}
+                    onClick={() => {
+                      setUseProxyTouched(true)
+                      setUseProxy(false)
+                    }}
+                  >
+                    {t('model_network_direct')}
+                  </button>
+                </div>
+              </div>
+              {!useProxyTouched && (
+                <div className={proxyStyles['inline-model-hint']}>
+                  {useProxy ? t('model_network_auto_proxy') : t('model_network_auto_direct')}
+                </div>
+              )}
+            </div>
             <div className="form-row">
               <label>{t('model_field_max_tokens')}</label>
               <KlsSelect
@@ -524,6 +586,11 @@ function CustomModelsBody({ reloadSeq, reload, mapping, form, setForm }: { reloa
                 <div className="card-header">
                   <strong>{m.name}</strong>
                   {modelTierBadges(t, mappedModelTiers(mapping, 'custom', m.id))}
+                  <span className={proxyStyles.badge}>
+                    {(typeof m.useProxy === 'boolean' ? m.useProxy : defaultUseProxyForCustomEndpoint(m.baseUrl))
+                      ? t('model_network_proxy')
+                      : t('model_network_direct')}
+                  </span>
                 </div>
                 <div className="card-meta">{`${m.provider || 'anthropic'} / ${m.model} · ${m.maxContextTokens.toLocaleString()} tokens`}</div>
                 <div className="card-actions">

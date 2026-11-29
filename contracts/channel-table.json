@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 802,
+    "registeredInvoke": 807,
     "registeredPush": 88,
     "roles": 15
   },
@@ -781,6 +781,11 @@
         "settings:music-gen:set",
         "settings:music-selection:get",
         "settings:music-selection:set",
+        "settings:network-proxy:detect-system",
+        "settings:network-proxy:get",
+        "settings:network-proxy:scan-local",
+        "settings:network-proxy:set",
+        "settings:network-proxy:test",
         "settings:orchestrator:get",
         "settings:orchestrator:set",
         "settings:output-styles:list",

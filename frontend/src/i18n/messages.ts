@@ -18,6 +18,7 @@ import { voiceChatEn, voiceChatZh } from '../chat/voice-chat/messages'
 import { changesEn, changesZh } from './changes-messages'
 import { deviceStorageEn, deviceStorageZh } from './device-storage-messages'
 import { contextUsageEn, contextUsageZh } from './context-usage-messages'
+import { networkProxyEn, networkProxyZh } from './network-proxy-messages'
 import { model3dEn, model3dZh } from './model3d-messages'
 
 export const I18N: { en: Record<string, string>; zh: Record<string, string> } = {
@@ -36,6 +37,7 @@ export const I18N: { en: Record<string, string>; zh: Record<string, string> } = 
     ...approvalReviewEn,
     ...deviceStorageEn,
     ...contextUsageEn,
+    ...networkProxyEn,
     ...model3dEn,
     pets_settings: 'Pets',
     kb_cmd_toggle_desktop_pet: 'Show or hide Mini',
@@ -3007,7 +3009,7 @@ browser_ext_connected: 'Extension connected',
     klaus_advanced_title: 'Klaus engine settings',
     klaus_advanced_note: 'Advanced controls for the Klaus engine. Leave a field empty to use the engine default. Only applies when the Klaus engine is selected.',
     klaus_websearch_title: 'Web',
-    klaus_websearch_desc: 'Choose your web search provider, set domain filters, and control page fetching',
+    klaus_websearch_desc: 'Configure network proxy routing, web search provider, domain filters, and page fetching',
     klaus_websearch_section_search: 'Search',
     klaus_websearch_section_fetch: 'Page fetching',
     klaus_websearch_enabled: 'Web search',
@@ -4445,6 +4447,7 @@ browser_ext_connected: 'Extension connected',
     ...approvalReviewZh,
     ...deviceStorageZh,
     ...contextUsageZh,
+    ...networkProxyZh,
     ...model3dZh,
     pets_settings: '桌宠',
     kb_cmd_toggle_desktop_pet: '显示或隐藏迷你助手',
@@ -7400,7 +7403,7 @@ browser_ext_connected: '扩展已连接',
     klaus_advanced_title: 'Klaus 引擎设置',
     klaus_advanced_note: 'Klaus 引擎的高级配置。留空则使用引擎默认值。仅在选用 Klaus 引擎时生效。',
     klaus_websearch_title: '联网',
-    klaus_websearch_desc: '选择联网搜索服务，并设置域名过滤与网页抓取规则',
+    klaus_websearch_desc: '配置网络代理与按来源分流、联网搜索服务及网页抓取规则',
     klaus_websearch_section_search: '搜索',
     klaus_websearch_section_fetch: '网页抓取',
     klaus_websearch_enabled: '联网搜索',

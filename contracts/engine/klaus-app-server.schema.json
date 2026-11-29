@@ -6495,6 +6495,73 @@
         }
       }
     },
+    "engine/configureNetworkProxy": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineConfigureNetworkProxyParams",
+        "type": "object",
+        "properties": {
+          "internationalSources": {
+            "description": "Dual-site model sources whose active stored credential targets an international endpoint.",
+            "default": null,
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "password": {
+            "description": "Optional update to the encrypted proxy password (`Some(\"\")` deletes it; `None` leaves stored secret untouched).",
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "systemBypass": {
+            "description": "OS proxy bypass entries observed by the host.",
+            "default": null,
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "systemProxyUrl": {
+            "description": "OS proxy URL observed by the host when mode is `system` (`Some(None)` clears it; `None` keeps previous).",
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineConfigureNetworkProxyResult",
+        "type": "object",
+        "required": [
+          "generation",
+          "hasPassword"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "hasPassword": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
     "config/read": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",

@@ -173,6 +173,11 @@ export class BrowserManager {
     this.lastAgentEnabled = this.isEnabled();
   }
 
+  /** Underlying isolated Electron session for built-in browser tabs. */
+  getSession(): Session {
+    return this.browserSession;
+  }
+
   private bindWindow(): void {
     const options = this.options;
     for (const event of ['resize', 'show', 'hide', 'minimize', 'restore']) {
