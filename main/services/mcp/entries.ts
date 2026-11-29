@@ -28,6 +28,12 @@ const bundledServer = /^@klaus\/mcp-servers\/([a-z0-9-]+\.cjs)$/;
 /** Transport follows its declaration; a URL alone is an invalid stdio entry. */
 export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpServerRuntimeOptions): JsonObject | undefined {
   const entry = object(raw), transport = string(entry.type, 'stdio');
+  let protocol: 'auto' | '2026-07-28' | undefined;
+  if (entry.protocol !== undefined) {
+    if (entry.protocol !== 'auto' && entry.protocol !== '2026-07-28') return undefined;
+    if (transport === 'sse' && entry.protocol === '2026-07-28') return undefined;
+    protocol = entry.protocol;
+  }
   let result: JsonObject;
   if (transport === 'stdio' && typeof entry.command === 'string') {
     const args = Array.isArray(entry.args) ? entry.args.filter((value): value is string => typeof value === 'string') : undefined;
@@ -55,6 +61,7 @@ export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpSer
     const headers = stringRecord(entry.headers); if (headers) result.headers = headers;
     if (Object.hasOwn(entry, 'oauth')) result.oauth = entry.oauth!;
   } else return undefined;
+  if (protocol !== undefined) result.protocol = protocol;
   if (entry.alwaysLoad === true) result.alwaysLoad = true;
   const denied = disabledTools(entry); if (denied.length) result.disabledTools = denied;
   return result;

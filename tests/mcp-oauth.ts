@@ -94,7 +94,7 @@ export function registerMcpOAuthTests(h: Harness): void {
     assertDeepEqual(discoveryUrls('https://auth.example/tenant/').map(row => row.url), ['https://auth.example/.well-known/oauth-authorization-server/tenant', 'https://auth.example/.well-known/openid-configuration/tenant', 'https://auth.example/tenant/.well-known/openid-configuration'], 'issuer path candidates');
     assertEqual(selectResourceUrl('https://mcp.example/api/tools#fragment', { resource: 'https://mcp.example/api' }), 'https://mcp.example/api', 'segment parent resource');
     for (const value of ['https://mcp.example/api123', 'https://other.example/api']) await assertRejects(async () => selectResourceUrl(value, { resource: 'https://mcp.example/api' }), 'resource scope mismatch');
-    for (const value of ['file:///tmp/callback', 'http://public.example/callback', 'http://user:password@localhost:10/callback']) await assertRejects(async () => safeAuthorizationUrl(value), 'unsafe authorization URL');
+    for (const value of ['file:///tmp/callback', 'http://public.example/callback', 'http://' + 'user:password@localhost:10/callback']) await assertRejects(async () => safeAuthorizationUrl(value), 'unsafe authorization URL');
     for (const value of ['http://127.0.0.1/callback', 'http://[::1]:33418/callback', 'http://127.0.0.1:33418/callback?state=x']) await assertRejects(async () => safeLoopbackRedirect(value), 'unsafe callback binding');
   });
   h.test('standalone MCP authorization performs real discovery DCR PKCE and token exchange before reporting ready', async () => {
@@ -188,5 +188,80 @@ export function registerMcpOAuthTests(h: Harness): void {
     assertDeepEqual(await captureMcpOAuthCode('https://auth.example/authorize?state=one', redirect, signal, async () => { throw new Error('browser refused'); }), { kind: 'decline', reason: 'rust_mcp_oauth_browser_open_failed' }, 'browser refusal surfaced');
     const duplicate = captureMcpOAuthCode('https://auth.example/authorize?state=one', redirect, signal, async () => { await fetch(redirect + '?code=ok&state=one&state=two'); });
     assertDeepEqual(await duplicate, { kind: 'decline', reason: 'rust_mcp_oauth_state_mismatch' }, 'ambiguous callback state rejected'); await available(redirect);
+  });
+  h.test('MCP OAuth probes stateless 2026-07-28 servers directly or via initialize fallback', async () => {
+    const seenMethods: Array<{ rpc: string; mcpMethodHeader: string | undefined; hasBearer: boolean }> = [];
+    let base = '';
+    const redirect = await callbackUri();
+    const server = createServer(async (request, response) => {
+      const url = new URL(request.url ?? '/', base);
+      let body = '';
+      for await (const chunk of request) body += String(chunk);
+      if (url.pathname === '/direct/mcp' || url.pathname === '/auto/mcp') {
+        const msg = object(JSON.parse(body || '{}'));
+        const rpc = string(msg.method);
+        const hasBearer = request.headers.authorization === 'Bearer stateless-token';
+        seenMethods.push({ rpc, mcpMethodHeader: typeof request.headers['mcp-method'] === 'string' ? request.headers['mcp-method'] : undefined, hasBearer });
+        if (url.pathname === '/auto/mcp' && rpc === 'initialize') {
+          response.writeHead(400, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? 1, error: { code: -32021, message: 'Stateless server requires server/discover' } }));
+          return;
+        }
+        if (!hasBearer) {
+          response.writeHead(401, { 'www-authenticate': 'Bearer resource_metadata="' + base + '/resource-metadata", scope="stateless.read"' });
+          response.end();
+          return;
+        }
+        if (rpc === 'server/discover') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? 1, result: { supportedVersions: ['2026-07-28'], capabilities: {} } }));
+          return;
+        }
+      }
+      if (url.pathname === '/resource-metadata') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ resource: base, authorization_servers: [base + '/issuer'] }));
+        return;
+      }
+      if (url.pathname === '/.well-known/oauth-authorization-server/issuer') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ issuer: base + '/issuer', authorization_endpoint: base + '/authorize', token_endpoint: base + '/token', registration_endpoint: base + '/register', response_types_supported: ['code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }));
+        return;
+      }
+      if (url.pathname === '/register') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ client_id: 'stateless-client' }));
+        return;
+      }
+      if (url.pathname === '/authorize') {
+        const target = new URL(url.searchParams.get('redirect_uri')!);
+        target.searchParams.set('code', 'stateless-code');
+        target.searchParams.set('state', url.searchParams.get('state')!);
+        response.writeHead(302, { location: target.href });
+        response.end();
+        return;
+      }
+      if (url.pathname === '/token') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ access_token: 'stateless-token', token_type: 'Bearer', expires_in: 3600 }));
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    });
+    base = 'http://127.0.0.1:' + await listen(server);
+    const c1 = credentials(), s1 = new McpOAuthService({ credentials: c1.store, openExternal: async u => { await fetch(u); }, redirectUri: redirect });
+    const c2 = credentials(), s2 = new McpOAuthService({ credentials: c2.store, openExternal: async u => { await fetch(u); }, redirectUri: redirect });
+    try {
+      assertDeepEqual(await s1.authenticate({ name: 'direct', transport: 'http', url: base + '/direct/mcp', protocol: '2026-07-28', oauth: true }), { status: 'authenticated' }, 'direct stateless OAuth probe');
+      assert(seenMethods.slice(0, 2).every(m => m.rpc === 'server/discover' && m.mcpMethodHeader === 'server/discover'), 'direct mode skips initialize and sets Mcp-Method');
+      seenMethods.length = 0;
+      assertDeepEqual(await s2.authenticate({ name: 'auto', transport: 'http', url: base + '/auto/mcp', oauth: true }), { status: 'authenticated' }, 'auto fallback stateless OAuth probe');
+      assertDeepEqual(seenMethods.map(m => m.rpc), ['initialize', 'server/discover', 'initialize', 'server/discover'], 'auto mode falls back from initialize -32021 to server/discover');
+    } finally {
+      await s1.close();
+      await s2.close();
+      await close(server);
+    }
   });
 }

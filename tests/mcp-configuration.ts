@@ -227,4 +227,24 @@ export function registerMcpConfigurationTests(h: Harness, freshRoot: () => strin
       assertEqual(object(failure).code, 'MCP_RELOAD_FAILED', 'removal error code'); assertEqual(object(f.values().mcpServers).saved, undefined, 'actual durable removal is not denied');
     } finally { await f.service.close(); }
   });
+  h.test('MCP server declarations preserve stateless 2026-07-28 protocol on http and stdio while rejecting sse and unknown revisions', async () => {
+    const resolved = resolveServerTables(
+      {
+        httpStateless: { type: 'http', url: 'https://mcp.example/stateless', protocol: '2026-07-28' },
+        stdioAuto: { type: 'stdio', command: 'node', args: ['srv.js'], protocol: 'auto' },
+        sseStateless: { type: 'sse', url: 'https://mcp.example/sse', protocol: '2026-07-28' },
+        unknownRev: { type: 'http', url: 'https://mcp.example/bad', protocol: '2099-01-01' },
+      },
+      {},
+      {},
+    );
+    assertDeepEqual(resolved.servers, [
+      { name: 'httpStateless', transport: 'http', url: 'https://mcp.example/stateless', protocol: '2026-07-28' },
+      { name: 'stdioAuto', transport: 'stdio', command: 'node', args: ['srv.js'], protocol: 'auto' },
+    ], 'supported protocol revisions preserved on http and stdio');
+    assertDeepEqual(resolved.skipped, [
+      { name: 'sseStateless', scope: 'user', reason: 'unsupported-transport:sse' },
+      { name: 'unknownRev', scope: 'user', reason: 'unsupported-transport:http' },
+    ], 'sse stateless and unknown protocol revisions rejected');
+  });
 }

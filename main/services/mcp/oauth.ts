@@ -97,16 +97,41 @@ export class McpOAuthService {
       abort(flow); return { status: response.status, statusText: response.statusText, headers: response.headers, body: Buffer.concat(chunks).toString('utf8') };
     } finally { await reader?.cancel().catch(() => undefined); clearTimeout(timer); flow.signal.removeEventListener('abort', cancel); }
   }
-  private async probe(flow: Flow, bearer?: string): Promise<Probe> {
-    const headers = new Headers(Object.fromEntries(Object.entries(object(flow.config.headers)).filter((pair): pair is [string, string] => typeof pair[1] === 'string')));
-    headers.set('content-type', 'application/json'); headers.set('accept', 'application/json, text/event-stream'); if (bearer) headers.set('authorization', 'Bearer ' + bearer);
-    const reply = await this.http(flow, string(flow.config.url), { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'agent-engine', version: '0.1.0' } } }) }, 'probe');
+  private async probeStateless(flow: Flow, baseHeaders: Headers): Promise<Probe> {
+    const headers = new Headers(baseHeaders); headers.set('Mcp-Method', 'server/discover');
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'agent-engine', version: '0.1.0' }, 'io.modelcontextprotocol/clientCapabilities': {} } } });
+    const reply = await this.http(flow, string(flow.config.url), { method: 'POST', headers, body }, 'probe');
     if ([401, 403].includes(reply.status)) { const header = reply.headers.get('www-authenticate') ?? ''; return { kind: 'unauthorized', metadataUrl: challenge(header, 'resource_metadata'), scope: challenge(header, 'scope') }; }
     if (reply.status < 200 || reply.status >= 300) throw new Error('Streamable HTTP error: Error POSTing to endpoint: ' + reply.body.slice(0, 8192));
     const message = initializeMessage(reply.body, reply.headers.get('content-type')?.includes('text/event-stream') === true);
-    if (!message) throw new Error('Invalid MCP initialize response');
+    if (!message) throw new Error('Invalid MCP discover response');
     if (message.error) throw new Error(string(object(message.error).message) || JSON.stringify(message.error));
-    if (!string(object(message.result).protocolVersion)) throw new Error('Invalid MCP initialize protocol version'); return { kind: 'ready' };
+    if (!strings(object(message.result).supportedVersions).includes('2026-07-28')) throw new Error('Unsupported MCP discover protocol versions');
+    return { kind: 'ready' };
+  }
+  private async probe(flow: Flow, bearer?: string): Promise<Probe> {
+    const headers = new Headers(Object.fromEntries(Object.entries(object(flow.config.headers)).filter((pair): pair is [string, string] => typeof pair[1] === 'string')));
+    headers.set('content-type', 'application/json'); headers.set('accept', 'application/json, text/event-stream'); if (bearer) headers.set('authorization', 'Bearer ' + bearer);
+    const protocol = string(flow.config.protocol);
+    if (protocol === '2026-07-28') {
+      if (string(flow.config.transport) === 'sse') throw new Error("MCP protocol '2026-07-28' is not supported on sse transport");
+      return this.probeStateless(flow, headers);
+    }
+    const reply = await this.http(flow, string(flow.config.url), { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'agent-engine', version: '0.1.0' } } }) }, 'probe');
+    if ([401, 403].includes(reply.status)) { const header = reply.headers.get('www-authenticate') ?? ''; return { kind: 'unauthorized', metadataUrl: challenge(header, 'resource_metadata'), scope: challenge(header, 'scope') }; }
+    const eventStream = reply.headers.get('content-type')?.includes('text/event-stream') === true;
+    const message = initializeMessage(reply.body, eventStream);
+    const canFallbackStateless = string(flow.config.transport) === 'http' && !flow.signal.aborted && ((reply.status >= 400 && reply.status < 500) || isObject(message?.error));
+    let initError: Error | undefined;
+    if (reply.status < 200 || reply.status >= 300) initError = new Error('Streamable HTTP error: Error POSTing to endpoint: ' + reply.body.slice(0, 8192));
+    else if (!message) initError = new Error('Invalid MCP initialize response');
+    else if (message.error) initError = new Error(string(object(message.error).message) || JSON.stringify(message.error));
+    else if (!string(object(message.result).protocolVersion)) initError = new Error('Invalid MCP initialize protocol version');
+    if (!initError) return { kind: 'ready' };
+    if (canFallbackStateless) {
+      try { return await this.probeStateless(flow, headers); } catch { /* Preserve original initialize failure below. */ }
+    }
+    throw initError;
   }
   private async metadataGet(flow: Flow, url: string, acceptJson = false): Promise<HttpReply | undefined> {
     try { return await this.http(flow, url, { headers: { 'MCP-Protocol-Version': '2025-11-25', ...(acceptJson ? { accept: 'application/json' } : {}) } }); }
