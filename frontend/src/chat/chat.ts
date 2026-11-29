@@ -18356,13 +18356,23 @@ function renderUsageWindows(data: { windows?: Array<{ usedPercent: number; reset
   }).join('')
 }
 
-function renderUsageCredits(labelKey: string, credits: { used?: number; total?: number; unit?: string; usedPercent?: number } | null | undefined) {
+function renderUsageCredits(labelKey: string, credits: { used?: number; total?: number; remaining?: number; unit?: string; usedPercent?: number } | null | undefined) {
   if (!credits) return ''
+  const total = typeof credits.total === 'number' && Number.isFinite(credits.total) && credits.total > 0 ? credits.total : undefined
+  const reportedRemaining = typeof credits.remaining === 'number' && Number.isFinite(credits.remaining) && credits.remaining >= 0 ? credits.remaining : undefined
+  const unit = credits.unit ? ` ${credits.unit}` : ''
+  if (total === undefined) {
+    if (reportedRemaining === undefined) return ''
+    const fmtBalance = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 })
+    const value = `${fmtBalance(reportedRemaining)}${unit} ${tt('usage_remaining')}`
+    return `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(tt(labelKey))}</span><span class="usage-row-value">${escapeHtml(value)}</span></div></div>`
+  }
   const fmt = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 })
-  const usedPct = Math.min(100, Math.max(0, Number(credits.usedPercent) || 0))
-  const total = Number(credits.total ?? 0)
-  const remaining = Math.max(0, total - Number(credits.used ?? 0))
-  const value = `${fmt(remaining)} / ${fmt(total)} ${credits.unit ?? ''} · ${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`
+  const remaining = reportedRemaining ?? Math.max(0, total - Number(credits.used ?? 0))
+  const usedPct = Math.min(100, Math.max(0, typeof credits.usedPercent === 'number' && Number.isFinite(credits.usedPercent)
+    ? credits.usedPercent
+    : (total - remaining) / total * 100))
+  const value = `${fmt(remaining)} / ${fmt(total)}${unit} · ${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`
   return renderUsageBarRow(tt(labelKey), value, usedPct)
 }
 
@@ -18446,8 +18456,8 @@ function renderKiroUsageWindows(data: { windows?: Array<{ id?: string; label?: s
       : row.id?.endsWith('-trial') ? 'kiro_usage_trial'
         : row.id?.includes('-prepaid-') ? 'kiro_usage_prepaid' : undefined
     const label = labelKey ? tt(labelKey) : row.label || tt('kiro_usage_bonus')
-    const remaining = typeof row.remaining === 'number' ? format(row.remaining) : undefined
-    const total = typeof row.total === 'number' ? format(row.total) : undefined
+    const remaining = typeof row.remaining === 'number' && Number.isFinite(row.remaining) && row.remaining >= 0 ? format(row.remaining) : undefined
+    const total = typeof row.total === 'number' && Number.isFinite(row.total) && row.total > 0 ? format(row.total) : undefined
     const parts = [remaining !== undefined
       ? `${remaining}${total !== undefined ? ` / ${total}` : ''} ${tt('kiro_usage_unit')} ${tt('usage_remaining')}`
       : total !== undefined ? `${tt('trae_usage_limit')}: ${total} ${tt('kiro_usage_unit')}` : tt('usage_quota_unknown')]
@@ -18599,7 +18609,7 @@ function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: stri
       }
     } else if (mode === 'qoder' || mode === 'qwenwork' || mode === 'workbuddy') {
       body = renderUsageCredits('usage_qoder_personal', data.credits)
-        + renderUsageCredits('usage_qoder_org', (data as { orgCredits?: { used?: number; total?: number; unit?: string; usedPercent?: number } }).orgCredits)
+        + renderUsageCredits('usage_qoder_org', (data as { orgCredits?: { used?: number; total?: number; remaining?: number; unit?: string; usedPercent?: number } }).orgCredits)
       // An enterprise account with no limit reports the plan and no pool: drawing
       // a bar out of a -1 total would be nonsense, and "no usage window" would
       // read as a failure to fetch.

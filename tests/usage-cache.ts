@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { object } from '../main/services/service-types';
-import { antigravityUsageCacheKey, claudeUsageCacheKey, cursorUsage, UsageService, type UsageDeps } from '../main/services/usage';
+import { antigravityUsageCacheKey, claudeUsageCacheKey, cursorUsage, qoderUsage, UsageService, type UsageDeps } from '../main/services/usage';
 import { assert, assertDeepEqual, assertEqual, type Harness } from './harness';
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
@@ -233,6 +233,41 @@ export function registerUsageCacheTests(h: Harness): void {
       assertEqual(row.error, 'Usage request failed (HTTP 500)', 'the transport failure keeps its wording');
       assertEqual(recovers, 0, 'a non-auth failure does not touch the official store');
     } finally { await usage.close(); }
+  });
+
+  h.test('qoderUsage keeps remaining-only balances without fabricating a zero cap or 100% remaining', () => {
+    const personal = qoderUsage({
+      signedIn: true,
+      account: 'personal-user',
+      quota: { userType: 'personal', userQuota: { remaining: 2065.9378, unit: 'credits' } },
+    });
+    assertDeepEqual(personal, {
+      state: 'ok',
+      account: 'personal-user',
+      plan: 'personal',
+      credits: { remaining: 2065.9378, unit: 'credits' },
+    }, 'remaining-only balance omits total, used, and usedPercent');
+
+    const zeroTotalWithBalance = qoderUsage({
+      signedIn: true,
+      account: 'legacy-zero-total',
+      quota: { userType: 'personal', userQuota: { total: 0, used: 0, remaining: 120.5, unit: 'credits' } },
+    });
+    assertDeepEqual(zeroTotalWithBalance.credits, { remaining: 120.5, unit: 'credits' }, 'zero total with a balance projects remaining-only instead of 0/0');
+
+    const zeroAll = qoderUsage({
+      signedIn: true,
+      account: 'zero-user',
+      quota: { userType: 'personal', userQuota: { total: 0, used: 0, remaining: 0, unit: 'credits' } },
+    });
+    assertDeepEqual(zeroAll.credits, { remaining: 0, unit: 'credits' }, 'zero cap and zero remaining does not claim 100% remaining');
+
+    const empty = qoderUsage({
+      signedIn: true,
+      account: 'empty-user',
+      quota: { userType: 'enterprise' },
+    });
+    assertEqual(empty.credits, undefined, 'absent credit pools remain omitted');
   });
 
   h.test('Antigravity usage coalesces concurrent reads, bypasses ok cache on force refresh, and keeps rate-limit cooldowns', async () => {

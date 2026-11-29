@@ -8,7 +8,7 @@ const vectors = JSON.parse(readFileSync(new URL('../../../contracts/vectors/usag
 }
 const source = ts.createSourceFile('chat.ts', readFileSync(new URL('./chat.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
 const code = ts.transpileModule(
-  ['renderUsageBarRow', 'renderUsageWindows', 'renderUsageCredits', 'renderAntigravityUsageWindows', 'renderAntigravityUsageCredits', 'renderTraeUsageCredits', 'usageFormatCountdown', 'usageLocalizedDuration', 'antigravityWindowLabel'].map(name => {
+  ['renderUsageBarRow', 'renderUsageWindows', 'renderUsageCredits', 'renderAntigravityUsageWindows', 'renderAntigravityUsageCredits', 'renderKiroUsageWindows', 'renderTraeUsageCredits', 'usageFormatCountdown', 'usageLocalizedDuration', 'antigravityWindowLabel'].map(name => {
     const node = source.statements.find((statement): statement is ts.FunctionDeclaration =>
       ts.isFunctionDeclaration(statement) && statement.name?.text === name)
     if (!node) throw new Error(`The production usage renderer must be identifiable: ${name}`)
@@ -17,7 +17,7 @@ const code = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText
 
-const renderer = runInNewContext(`${code}\n({ renderUsageBarRow, renderUsageWindows, renderUsageCredits, renderAntigravityUsageWindows, renderAntigravityUsageCredits, renderTraeUsageCredits })`, {
+const renderer = runInNewContext(`${code}\n({ renderUsageBarRow, renderUsageWindows, renderUsageCredits, renderAntigravityUsageWindows, renderAntigravityUsageCredits, renderKiroUsageWindows, renderTraeUsageCredits })`, {
   escapeHtml: (text: string) => text,
   usageWindowLabel: () => 'Weekly window',
   usageFormatTime: (value?: number) => value === undefined ? '' : `date-${value}`,
@@ -27,8 +27,10 @@ const renderer = runInNewContext(`${code}\n({ renderUsageBarRow, renderUsageWind
     usage_window_weekly_limit: 'Weekly limit', usage_window_daily_limit: 'Daily limit',
     usage_window_duration_limit: '{duration} limit', usage_resets_in: 'Resets in {duration}',
     usage_resets_lt_minute: 'Resets in <1m',
+    kiro_usage_monthly: 'Monthly credits', kiro_usage_unit: 'credits',
   } as Record<string, string>)[key] || key,
 }) as {
+  renderKiroUsageWindows(data: { windows?: Array<{ id?: string; label?: string; remaining?: number; total?: number; used?: number; usedPercent?: number; resetsAt?: number }> }): string
   renderTraeUsageCredits(credits: { remaining?: number | string; unlimited?: boolean } | null | undefined): string
   renderUsageBarRow(label: string, value: string, usedPercent: number): string
   renderUsageWindows(data: { windows: Array<{ usedPercent?: number; remaining?: number; disabled?: boolean; description?: string }> }): string
@@ -138,14 +140,30 @@ test('native summary amounts preserve partial totals and exact used values witho
   expect(used).not.toContain('%')
 })
 
-test('ordinary quota windows and credits keep their established missing-value formatting', () => {
+test('ordinary quota windows keep missing-value formatting while remaining-only credits avoid 0/0 bars', () => {
   const ordinary = renderer.renderUsageWindows({ windows: [{ remaining: 42, disabled: true, description: 'restricted' }] })
   expect(ordinary).toContain('100% remaining')
   expectRemainingBar(ordinary, 100, false)
   expect(ordinary).not.toContain('restricted')
-  const credits = renderer.renderUsageCredits('credits', { remaining: 42 })
-  expect(credits).toContain('0 / 0')
-  expect(credits).toContain('100% remaining')
+
+  const decimalBalance = renderer.renderUsageCredits('credits', { remaining: 2065.9378, unit: 'credits' })
+  expect(decimalBalance).toContain('2,065.94 credits remaining')
+  expect(decimalBalance).not.toContain('0 / 0')
+  expect(decimalBalance).not.toContain('%')
+  expect(decimalBalance).not.toContain('usage-bar-fill')
+
+  const plainBalance = renderer.renderUsageCredits('credits', { remaining: 42 })
+  expect(plainBalance).toContain('42 remaining')
+  expect(plainBalance).not.toContain('0 / 0')
+  expect(plainBalance).not.toContain('%')
+  expect(plainBalance).not.toContain('usage-bar-fill')
+
+  const zeroBalance = renderer.renderUsageCredits('credits', { remaining: 0, unit: 'credits' })
+  expect(zeroBalance).toContain('0 credits remaining')
+  expect(zeroBalance).not.toContain('100%')
+  expect(zeroBalance).not.toContain('usage-bar-fill')
+
+  expect(renderer.renderUsageCredits('credits', {})).toBe('')
   expect(renderer.renderAntigravityUsageCredits('credits', { remaining: 42 })).not.toContain('%')
 })
 
@@ -174,3 +192,15 @@ test('shared quota pools render one header per group with a row per window', () 
   expect(html).toContain('usage-bar-fill high')
   expect(html).toContain('usage-bar-fill warn')
 })
+
+test('Kiro zero-total windows omit 0 / 0 while keeping positive totals and bars intact', () => {
+  const zeroPool = renderer.renderKiroUsageWindows({ windows: [{ id: 'credits-monthly', remaining: 0, total: 0 }] })
+  expect(zeroPool).toContain('0 credits remaining')
+  expect(zeroPool).not.toContain('0 / 0')
+  expect(zeroPool).not.toContain('usage-bar-fill')
+
+  const positivePool = renderer.renderKiroUsageWindows({ windows: [{ id: 'credits-monthly', remaining: 47.72, total: 50, usedPercent: 4.56 }] })
+  expect(positivePool).toContain('47.72 / 50 credits remaining')
+  expect(positivePool).toContain('usage-bar-fill')
+})
+

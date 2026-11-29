@@ -85,9 +85,28 @@ export function codexWindows(data: JsonObject): JsonObject[] {
   return windows;
 }
 function credits(value: unknown): JsonObject | undefined {
-  const row = object(value), total = finite(row.total ?? row.cap), used = finite(row.used); if (total === undefined || used === undefined) return undefined;
-  const remaining = finite(row.remaining) ?? Math.max(0, total - used), fraction = finite(row.percentage);
-  return { total, used, remaining, usedPercent: clampPercent(fraction === undefined ? total > 0 ? used / total * 100 : 0 : fraction * 100)!, unit: typeof row.unit === 'string' ? row.unit : 'credits' };
+  const row = object(value);
+  const total = finite(row.total ?? row.cap);
+  const used = finite(row.used);
+  const remaining = finite(row.remaining);
+  const unit = typeof row.unit === 'string' && row.unit.trim() ? row.unit : 'credits';
+  if (total !== undefined && total > 0) {
+    const resolvedUsed = used ?? (remaining !== undefined ? Math.max(0, total - remaining) : undefined);
+    if (resolvedUsed === undefined) return undefined;
+    const resolvedRemaining = remaining ?? Math.max(0, total - resolvedUsed);
+    const fraction = finite(row.percentage);
+    return {
+      total,
+      used: resolvedUsed,
+      remaining: resolvedRemaining,
+      usedPercent: clampPercent(fraction === undefined ? resolvedUsed / total * 100 : fraction * 100)!,
+      unit,
+    };
+  }
+  if (remaining !== undefined && remaining >= 0) {
+    return { remaining, unit };
+  }
+  return undefined;
 }
 export function qoderUsage(value: unknown): JsonObject {
   const answer = object(value); if (answer.signedIn !== true) return { state: 'signed_out' };
