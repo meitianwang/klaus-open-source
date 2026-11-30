@@ -46,6 +46,40 @@ test('button discovery owns a query without inserting a trigger into the draft',
   expect(f.calls.inserted).toEqual([])
 })
 
+test('button file scope preserves the draft, clears filters on exit, and inserts at the synthetic range', async () => {
+  const f = fixture()
+  const category = { kind: 'category', category: 'files', name: 'Project files', path: 'category:files', rel: '', isDir: false } as const
+  f.query(null)
+  f.input.value = 'Review '; f.input.selectionStart = f.input.selectionEnd = 7
+  f.control.replaceRange = (start, end, text) => {
+    f.calls.edits.push([start, end, text]); f.control.revision++
+    f.input.value = f.input.value.slice(0, start) + text + f.input.value.slice(end)
+    f.input.selectionStart = f.input.selectionEnd = start + text.length
+  }
+  f.discovery.open()
+  const typeFilter = async () => {
+    f.input.value += 'diagram'; f.input.selectionStart = f.input.selectionEnd = 14; f.control.revision++
+    await f.discovery.refresh()
+    expect(f.calls.shown.at(-1)).toMatchObject({ activation: 'synthetic', scope: 'files', query: 'diagram' })
+  }
+  await f.discovery.selectMention(category)
+  expect(f.calls.shown.at(-1)).toMatchObject({ activation: 'synthetic', scope: 'files', query: '' })
+  expect(f.input.value).toBe('Review ')
+  expect(f.calls.edits).toEqual([])
+  await typeFilter()
+  f.discovery.exitScope()
+  expect(f.input.value).toBe('Review ')
+  expect(f.calls.shown.at(-1)).toMatchObject({ scope: null, query: '' })
+  await f.discovery.selectMention(category)
+  await typeFilter()
+  expect(f.discovery.keydown({ key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} } as KeyboardEvent)).toBe(true)
+  expect(f.calls.shown.at(-1)).toMatchObject({ scope: null, query: '' })
+  await f.discovery.selectMention(category)
+  await typeFilter()
+  await f.discovery.selectMention({ name: 'diagram.ts', path: '/project/diagram.ts', rel: 'diagram.ts', isDir: false })
+  expect(f.calls.inserted.at(-1)).toEqual([{ kind: 'plugin', name: 'Plugin', value: '[Plugin](plugin:one)' }, { prefix: '@', start: 7, end: 14, query: 'diagram' }])
+})
+
 test('empty prose dismissal suppresses the current typed trigger until a new query is authored', async () => {
   const f = fixture()
   f.query({ prefix: '@', start: 0, end: 15, query: 'unmatched prose' })

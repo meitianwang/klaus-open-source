@@ -19,7 +19,7 @@ import './inline-user-edit.css'
 export interface InlineUserEditRuntime extends InlineMessageEditRuntime {
   commands(sessionId: string): Promise<SlashCommandInfo[]>
   matches(command: SlashCommandInfo, query: string): boolean
-  menuActions(callbacks: Pick<SlashMenuActions, 'onSelectCommand' | 'onSelectMention' | 'onMentionMenuEmpty'>): SlashMenuActions
+  menuActions(callbacks: Pick<SlashMenuActions, 'onSelectCommand' | 'onSelectMention' | 'onMentionMenuEmpty' | 'onExitMentionScope'>): SlashMenuActions
   reference(entry: MentionEntry, sessionId: string): Promise<Omit<ComposerReferenceToken, 'range'> | null>
 }
 let runtime: InlineUserEditRuntime
@@ -70,6 +70,7 @@ export function InlineUserEditor({ editKey }: { editKey: string }) {
     let discovery: ReturnType<typeof createEditorDiscovery> | null = null
     const menuActions = runtime.menuActions({
       onSelectCommand: command => discovery?.selectCommand(command), onSelectMention: (entry, intent) => { void discovery?.selectMention(entry, intent) },
+      onExitMentionScope: () => discovery?.exitScope(),
       onMentionMenuEmpty: () => discovery?.empty(),
     })
     menuActions.contextCommands = async () => (await runtime.commands(state.sessionId)).filter(isSkillCommand)

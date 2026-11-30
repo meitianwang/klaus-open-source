@@ -2703,6 +2703,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     // Viewport coordinates must stay outside clipped composer ancestors.
     document.body.appendChild(menu)
     const api = mountSlashMenu(menu, composerDiscoveryMenuActions({
+      onExitMentionScope: () => sideDiscovery?.exitScope(),
       onMentionMenuEmpty: () => sideDiscovery?.empty(),
       onSelectCommand: command => sideDiscovery?.selectCommand(command),
       onSelectMention: (entry, intent) => { void sideDiscovery?.selectMention(entry, intent) },
@@ -13041,7 +13042,7 @@ function recentConversationMentionRows(sid: string | null): Array<{ id: string; 
 }
 
 // slash/mention 双模式菜单与附件预览区的 React 挂载（渲染面在组件，数据面在本文件）。
-function composerDiscoveryMenuActions(callbacks: Pick<SlashMenuActions, 'onMentionMenuEmpty' | 'onSelectCommand' | 'onSelectMention'> & Pick<Partial<SlashMenuActions>, 'contextActions' | 'contextCommands' | 'contextCatalogScope' | 'onRequestClose'>, sessionId: () => string | null = () => window.currentSessionId): SlashMenuActions {
+function composerDiscoveryMenuActions(callbacks: Pick<SlashMenuActions, 'onMentionMenuEmpty' | 'onSelectCommand' | 'onSelectMention'> & Pick<Partial<SlashMenuActions>, 'contextActions' | 'contextCommands' | 'contextCatalogScope' | 'onRequestClose' | 'onExitMentionScope'>, sessionId: () => string | null = () => window.currentSessionId): SlashMenuActions {
   return {
     manualCompactState: () => ({ sessionId: sessionId(), percent: contextUsageView(ctxPanel.sessions.get(sessionId() || ''))?.percent ?? null }),
     subscribeCommandState: listener => {
@@ -13068,6 +13069,7 @@ function composerDiscoveryMenuActions(callbacks: Pick<SlashMenuActions, 'onMenti
   }
 }
 const slashMenuApi = mountSlashMenu(slashMenu, composerDiscoveryMenuActions({
+  onExitMentionScope: () => setWorkspaceMentionScope(null),
   onMentionMenuEmpty: () => { if (composerMenuMode === 'workspace') hideSlashMenu(true) },
   onSelectCommand: command => selectSlashItem(command),
   onSelectMention: (entry, intent) => selectWorkspaceMentionItem(entry, intent),
@@ -14505,20 +14507,29 @@ function openWorkspaceFileSearchSession(sessionId: string | null, root?: string)
  * reverse, restoring the category level with an empty query.
  */
 function setWorkspaceMentionScope(scope: 'files' | 'folders' | null) {
-  const trigger = workspaceAtTrigger || getWorkspaceAtTrigger()
-  workspaceMentionScope = scope
+  const trigger = getWorkspaceAtTrigger()
+  const wasSynthetic = syntheticMention !== null
   if (trigger) {
-    const value = inputEl.value || ''
-    const cursor = inputEl.selectionStart ?? trigger.end
-    const start = Math.max(0, Math.min(trigger.start, value.length))
-    const end = Math.max(start, Math.min(cursor, value.length))
-    const next = value.slice(0, start) + '@' + value.slice(end)
-    syncComposerTokenRangesAfterInput(value, next)
-    setInputValue(next)
-    try { inputEl.setSelectionRange(start + 1, start + 1) } catch {}
+    const start = trigger.start + (wasSynthetic ? 0 : 1)
+    if (trigger.end > start) {
+      if (mainComposerControl) mainComposerControl.replaceRange(start, trigger.end, '', 'insertReplacementText')
+      else {
+        const value = inputEl.value
+        const next = replaceTextRange(value, start, trigger.end, '')
+        syncComposerTokenRangesAfterInput(value, next)
+        setInputValue(next)
+        inputEl.setSelectionRange(start, start)
+      }
+      if (wasSynthetic) syntheticMention = syntheticContextQuery(inputEl.value, inputEl.selectionStart, inputEl.selectionEnd, composerContextOwner())
+    }
   }
-  inputEl.dispatchEvent(new Event('input'))
+  if (wasSynthetic) {
+    btnComposerPlus?.classList.add('open')
+    btnComposerPlus?.setAttribute('aria-expanded', 'true')
+  }
+  workspaceMentionScope = scope
   inputEl.focus()
+  handleWorkspaceMentionMenu()
 }
 
 function selectWorkspaceMentionItem(entry: MentionEntry, intent: 'insert' | 'complete' = 'insert') {

@@ -60,6 +60,36 @@ async function run() {
   measurements.push({ scenario: 'button-empty-query', state, nameLayout })
   writeFileSync(join(output, 'context-menu.png'), (await window.webContents.capturePage()).toPNG())
   console.log('PASS empty context discovery preserves draft, focus and source groups without a truncated skills section')
+  const fileHeading = '[data-mention-heading="file-categories"]'
+  const fileCategory = '[data-context-key="category:files"]'
+  const folderCategory = '[data-context-key="category:folders"]'
+  const fileRow = '[data-context-key="src/menu.ts"]'
+  const folderRow = '[data-context-key="My Folder"]'
+  const exists = selector => `document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`
+  const clickRow = async selector => {
+    await read(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'})`)
+    await click(selector)
+  }
+  await until([fileHeading, fileCategory, folderCategory].map(exists).join(' && '))
+  const stats = await read('window.contextFixture.catalogStats')
+  assert.equal(stats.fileOpens, 0); assert.equal(stats.fileSearches, 0)
+  await clickRow(fileCategory)
+  await until(['[data-mention-heading="scope-files"]', fileRow, folderRow].map(exists).join(' && '))
+  assert.equal((await snapshot()).value, 'Review ')
+  await clickRow('[data-mention-scope-back]')
+  await until(exists(fileHeading))
+  assert.equal((await snapshot()).value, 'Review ')
+  await clickRow(folderCategory)
+  await until(['[data-mention-heading="scope-folders"]', folderRow].map(exists).join(' && '))
+  assert.deepEqual((await snapshot()).rows.map(row => row.key), ['My Folder'])
+  await clickRow(folderRow)
+  await until('window.contextFixture.main.snapshot().references.length===1')
+  state = await snapshot()
+  assert.equal(state.references[0].kind, 'folder')
+  assert.equal(state.references[0].name, 'My Folder')
+  assert.ok(state.value.startsWith('Review ') && state.value.slice(7).trim() === state.references[0].value)
+  console.log('PASS synthetic file and folder browsing preserves the draft and inserts a folder reference')
+  await text('Review '); await click('#main-plus')
   await window.webContents.insertText('Skill 12')
   await until('window.contextFixture.main.snapshot().rows[0]?.key==="command:skill-12"')
   state = await snapshot(); assert.equal(state.headings.length, 0)

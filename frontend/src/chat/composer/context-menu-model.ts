@@ -40,6 +40,7 @@ export function contextMenuSections(sections: MentionSection[], query: string): 
   const needle = query.trim().toLocaleLowerCase()
   if (!needle) return sections.map(section => {
     const limit = ['conversations', 'files', 'skills'].includes(section.key) ? 0
+      : section.key === 'file-categories' ? 2
       : section.key === 'bots' || section.key === 'recent-conversations' ? 3
       : section.key === 'apps' ? 3 : section.key === 'agents' ? 5 : section.key === 'sites' ? 2 : undefined
     return { ...section, rows: limit === undefined ? section.rows : section.rows.slice(0, limit) }

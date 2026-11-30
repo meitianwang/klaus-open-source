@@ -62,6 +62,7 @@ function mount(owner: string) {
     slashCommandDescription: command => command.description || '', slashCommandDisplayName: command => command.displayName || command.name,
     slashCommandGroupLabel: key => key, commandGroupKey: command => command.kind === 'skill' ? 'skills' : 'shortcuts',
     folderIconSvg: () => '▱', fileIconSvg: () => '▤', pluginIconSvg: () => '◇', deviceIconHtml: () => '▣', categoryIconHtml: () => '▤', conversationIconHtml: () => '○',
+    recentConversations: () => [{ id: 'chat-fixture', title: 'Review menus' }],
     openFileSearchSession: () => {
       catalogStats.fileOpens++
       return { search: async () => { catalogStats.fileSearches++; return files }, close: async () => {} } as any
@@ -72,6 +73,7 @@ function mount(owner: string) {
     },
     contextMcp: async () => { if (failMcp) throw new Error('Unavailable fixture source'); return [{ name: 'Fixture tools' }] },
     contextActions: () => [{ name: 'Add photos and files', path: 'context-action:attach-files', rel: '', kind: 'action', isDir: false, action: () => { attachments++ } }],
+    onExitMentionScope: () => discovery?.exitScope(),
     onMentionMenuEmpty: () => discovery?.empty(), onRequestClose: () => discovery?.hide(true),
     onSelectCommand: command => discovery?.selectCommand(command), onSelectMention: (entry, intent) => { void discovery?.selectMention(entry, intent) },
   }, { wrapper: document.getElementById(`${owner}-surface`)!, input: document.getElementById(`${owner}-card`)!, trigger })!

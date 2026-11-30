@@ -99,12 +99,18 @@ export function createEditorDiscovery(options: {
   const setScope = (next: 'files' | 'folders' | null) => {
     const value = published
     if (!value || !current(value) || value.query.prefix !== '@') { hide(); return }
+    const start = value.query.start + (synthetic ? 0 : 1)
+    if (value.query.end > start) {
+      const wasSynthetic = synthetic !== null
+      control.replaceRange(start, value.query.end, '', 'insertReplacementText')
+      if (wasSynthetic) synthetic = syntheticContextQuery(input.value, input.selectionStart, input.selectionEnd, contextKey(options.context()))
+    }
     scope = next
-    control.replaceRange(value.query.start + 1, value.query.end, '', 'insertReplacementText')
     input.focus()
     void refresh()
   }
   return {
+    exitScope() { if (mode === 'workspace' && scope) setScope(null) },
     open() {
       hide()
       input.focus()

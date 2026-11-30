@@ -45,7 +45,7 @@ async function run() {
   for (const size of [1000, 10000]) {
     await text('')
     await read(`window.contextFixture.setConversationCount(${size});window.contextPerfObserver?.disconnect();window.contextPerf={longTasks:[]};window.contextPerfObserver=new PerformanceObserver(list=>window.contextPerf.longTasks.push(...list.getEntries().map(e=>e.duration)));window.contextPerfObserver.observe({type:'longtask',buffered:false});window.contextPerf.openAt=performance.now();document.getElementById('main-plus').click()`)
-    await until('window.contextFixture.main.snapshot().headings.includes("Skills")')
+    await until('window.contextFixture.main.snapshot().headings.includes("Files") && window.contextFixture.main.snapshot().headings.includes("Conversations")')
     await read('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
     const opening = await read('({ms:performance.now()-window.contextPerf.openAt,count:document.querySelectorAll("[data-context-key^=perf-chat-]").length,total:document.querySelectorAll("[role=option]").length})')
     assert.equal(opening.count, 0)
@@ -53,7 +53,7 @@ async function run() {
     assert.equal(stats.fullListReads, 0); assert.equal(stats.searches.length, vectors.conversationSearch.emptyQueryRequests)
     assert.equal(stats.fileOpens, 0); assert.equal(stats.fileSearches, 0)
     assert.equal(await read('!!document.querySelector("[data-context-search-hint]")'), true)
-    console.log(`PASS empty picker with ${size} conversations performs no catalog or file reads and renders no conversations`)
+    console.log(`PASS empty picker with ${size} conversations performs no catalog or file reads and renders no catalog results`)
     for (const chunk of ['Catalog ', 'conversation']) { await window.webContents.insertText(chunk); await pause() }
     await until(`document.querySelectorAll('[data-context-key^="perf-chat-"]').length===${vectors.queryLimit}`)
     stats = await read('window.contextFixture.catalogStats')

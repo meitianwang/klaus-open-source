@@ -114,6 +114,7 @@ export interface SlashMenuActions {
   recentConversations?(sessionId: string | null): ConversationRow[]
   onRequestClose?(): void
   /** Dismiss a settled empty query that has continued into prose. */
+  onExitMentionScope?(): void
   onMentionMenuEmpty(): void
   onSelectCommand(command: any): void
   onSelectMention(entry: MentionEntry, intent?: 'insert' | 'complete'): void
@@ -400,12 +401,20 @@ function MentionMenu({ request, actions, store }: {
     const recentConversationRows = !normalizedQuery
       ? projectConversationRows(actions.recentConversations?.(sessionId) || [], t, sessionId, botHomeSessionIds)
       : []
+    const canBrowseWorkspaceFiles = Boolean(sessionId || (root && !root.startsWith('ssh://')))
+    const fileCategoryRows: MentionEntry[] = !normalizedQuery && canBrowseWorkspaceFiles ? [
+      { kind: 'category', category: 'files', path: 'category:files', isDir: false,
+        name: t('mention_category_project_files'), rel: t('mention_category_project_files_hint') },
+      { kind: 'category', category: 'folders', path: 'category:folders', isDir: true,
+        name: t('mention_category_project_folders'), rel: t('mention_category_project_folders_hint') },
+    ] : []
     const sourceSections: MentionSection[] = [
       { key: 'context-actions', labelKey: 'composer_add_menu', rows: actions.contextActions?.() || [] },
       remoteSection('bots', 'mention_group_bots', bots, rows => projectBotRows(rows, sessionId, t), '', {
         loading: 'mention_group_bots_loading', error: 'mention_group_bots_error', empty: 'mention_group_empty',
       }),
       { key: 'recent-conversations', labelKey: 'mention_group_conversations', rows: recentConversationRows },
+      { key: 'file-categories', labelKey: 'mention_group_files', rows: fileCategoryRows },
       browserTabMentionSection(browserTabs, t),
       remoteSection('plugins', 'mention_group_plugins', plugins, rows => projectPluginRows(rows, pluginMentionNames), '', {
         loading: 'mention_group_plugins_loading', error: 'mention_group_plugins_error', empty: 'mention_group_empty',
@@ -476,6 +485,11 @@ function MentionMenu({ request, actions, store }: {
 
   return (
     <>
+      {!isCategoryLevel && <div className={`${styles['context-menu-heading']} ${styles['context-menu-heading-scoped']}`} data-mention-heading={`scope-${scope}`}>
+        <span>{t(scope === 'folders' ? 'mention_category_project_folders' : 'mention_category_project_files')}</span>
+        {actions.onExitMentionScope && <button type="button" className={styles['context-menu-back']} data-mention-scope-back
+          onMouseDown={event => event.preventDefault()} onClick={() => actions.onExitMentionScope?.()}>{t('mention_scope_back')}</button>}
+      </div>}
       {rows.map((row, i) => {
         if (row.kind === 'heading') {
           // data-mention-heading is a stable semantic hook; the visual class is
