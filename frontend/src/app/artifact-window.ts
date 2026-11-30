@@ -376,7 +376,56 @@ async function renderHtmlPreview() {
   bodyEl.appendChild(wrap)
 }
 
-function renderDirectPreview(url: string, previewKind: string) {
+async function probeDirectMediaStatus(url: string): Promise<number | null> {
+  if (!url || typeof fetch !== 'function') return null
+  try {
+    const res = await fetch(url, { method: 'HEAD' })
+    return typeof res?.status === 'number' ? res.status : null
+  } catch {
+    return null
+  }
+}
+
+async function handleDirectMediaError(failedUrl: string, previewKind: string, retried: boolean): Promise<void> {
+  if (view !== 'preview') return
+  if (!retried && kind === 'artifact' && typeof klausApi?.artifacts?.fileUrl === 'function') {
+    try {
+      const refreshed = await klausApi.artifacts.fileUrl(sessionId, filePath)
+      if (view !== 'preview') return
+      const errMsg = refreshed && refreshed.ok === false ? refreshed.error : refreshed?.error
+      if (errMsg || !refreshed?.url) {
+        renderMessage(
+          errMsg === 'file not found'
+            ? text('artifacts_file_missing', 'File no longer exists')
+            : `${text('artifacts_load_failed', 'Failed to load file')}${errMsg ? ` (${errMsg})` : ''}`,
+        )
+        return
+      }
+      if (refreshed.url !== failedUrl) {
+        renderDirectPreview(refreshed.url, previewKind, true)
+        return
+      }
+    } catch (err) {
+      if (view !== 'preview') return
+      const detail = err instanceof Error ? err.message : String(err || '')
+      renderMessage(`${text('artifacts_load_failed', 'Failed to load file')}${detail ? ` (${detail})` : ''}`)
+      return
+    }
+  }
+  const status = await probeDirectMediaStatus(failedUrl)
+  if (view !== 'preview') return
+  if (status !== null && (status < 200 || status >= 300)) {
+    renderMessage(
+      status === 404
+        ? text('artifacts_file_missing', 'File no longer exists')
+        : text('artifacts_load_failed', 'Failed to load file'),
+    )
+    return
+  }
+  renderUnsupportedMediaCard()
+}
+
+function renderDirectPreview(url: string, previewKind: string, retried = false) {
   clearMountedOffice()
   bodyEl.classList.remove('is-office-mode')
   markdownToc?.setEnabled(false)
@@ -404,7 +453,7 @@ function renderDirectPreview(url: string, previewKind: string) {
     audio.controls = true
     audio.preload = 'metadata'
     audio.src = url
-    audio.onerror = () => renderUnsupportedMediaCard()
+    audio.onerror = () => { void handleDirectMediaError(url, 'audio', retried) }
     if (/\.ogg$/i.test(filePath)) {
       const probe = document.createElement('video')
       probe.preload = 'metadata'
@@ -414,7 +463,7 @@ function renderDirectPreview(url: string, previewKind: string) {
         const hasVideo = probe.videoWidth > 0
         probe.removeAttribute('src')
         probe.load()
-        if (hasVideo) renderDirectPreview(url, 'video')
+        if (hasVideo) renderDirectPreview(url, 'video', retried)
       }
       probe.onerror = () => { probe.removeAttribute('src') }
     }
@@ -424,7 +473,7 @@ function renderDirectPreview(url: string, previewKind: string) {
     video.controls = true
     video.preload = 'metadata'
     video.src = url
-    video.onerror = () => renderUnsupportedMediaCard()
+    video.onerror = () => { void handleDirectMediaError(url, 'video', retried) }
     el = video
   }
   if (!el) {

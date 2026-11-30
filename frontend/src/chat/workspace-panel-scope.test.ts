@@ -10,12 +10,15 @@ const tree = [{ path, name: 'file.txt', isDir: false }]
 const payload = { root, roots: [root], tree }
 let project: string | null = root, group: string | null = null
 let list = async (_id: string) => payload
+let authorizePreview = async (_id: string, file: string): Promise<{ ok?: boolean; filePath?: string; error?: string }> => ({ ok: true, filePath: file })
+let fileUrl = async (_id: string, file: string): Promise<{ ok?: boolean; url?: string; error?: string }> => ({ ok: true, url: `klaus-media://file/initial-${encodeURIComponent(file)}` })
 let host: HTMLElement
+let fileBody: HTMLElement
 const context = browser as unknown as { currentSessionId: string | null; klaus: unknown }
 let starts = 0
 
 beforeAll(async () => {
-  for (const key of new Set([...Object.getOwnPropertyNames(browser).filter(key => /^(HTML|SVG)/.test(key)), 'window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'HTMLTemplateElement', 'HTMLStyleElement', 'Document', 'DocumentFragment', 'ShadowRoot', 'CustomEvent', 'Event', 'Element', 'Node', 'MutationObserver', 'ResizeObserver', 'customElements', 'CSSStyleSheet', 'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle'])) {
+  for (const key of new Set([...Object.getOwnPropertyNames(browser).filter(key => /^(HTML|SVG|Media)/.test(key)), 'window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'HTMLMediaElement', 'HTMLVideoElement', 'HTMLAudioElement', 'HTMLTemplateElement', 'HTMLStyleElement', 'Document', 'DocumentFragment', 'ShadowRoot', 'CustomEvent', 'Event', 'Element', 'Node', 'MutationObserver', 'ResizeObserver', 'customElements', 'CSSStyleSheet', 'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle'])) {
     globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
     const value = key === 'window' ? browser : Reflect.get(browser, key)
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: typeof value === 'function' && /^[a-z]/.test(key) ? value.bind(browser) : value })
@@ -24,10 +27,12 @@ beforeAll(async () => {
   context.klaus = {
     session: { new: () => { starts++; throw new Error('Unexpected session creation') } },
     workspace: { list: (id: string) => { calls.push(id); return list(id) } },
-    artifacts: { authorizePreview: async (id: string, file: string) => ({ ok: true, filePath: file }),
+    artifacts: { authorizePreview: (id: string, file: string) => authorizePreview(id, file),
+      fileUrl: (id: string, file: string) => fileUrl(id, file),
       read: async (id: string) => { reads.push(id); return { ok: true, content: 'fixture' } } },
   }
   host = document.body.appendChild(document.createElement('div'))
+  fileBody = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'workspace-file-body' }))
   panel = await import('./workspace-panel')
   panel.initWorkspacePanel({
     draftProjectWorkdir: () => project, draftWorkspaceId: () => group,
@@ -41,6 +46,9 @@ beforeEach(() => {
   project = root
   group = null
   list = async () => payload
+  authorizePreview = async (_id, file) => ({ ok: true, filePath: file })
+  fileUrl = async (_id, file) => ({ ok: true, url: `klaus-media://file/initial-${encodeURIComponent(file)}` })
+  fileBody.innerHTML = ''
 })
 
 afterAll(() => {
@@ -100,4 +108,64 @@ test('an unsent submission browses its pending project without creating a conver
   await panel.loadWorkspace(null)
   expect(calls.at(-1)).toBe(`__draft_project__:${pending.workdir}`)
   expect(starts).toBe(0)
+})
+
+test('a stale cached video capability URL refreshes once on media error instead of claiming unsupported codec', async () => {
+  context.currentSessionId = 'media-session-refresh'
+  const videoPath = `${root}/clip.mp4`
+  let grants = 0
+  fileUrl = async () => ({ ok: true, url: `klaus-media://file/token-${++grants}` })
+  await panel.loadWorkspaceFile(videoPath)
+  const initial = fileBody.querySelector('video')
+  expect(initial?.getAttribute('src')).toBe('klaus-media://file/token-1')
+
+  // Simulate switching back to the cached tab after its initial capability token expired.
+  fileBody.innerHTML = ''
+  await panel.loadWorkspaceFile(videoPath)
+  const cached = fileBody.querySelector('video')
+  expect(cached?.getAttribute('src')).toBe('klaus-media://file/token-1')
+  cached?.onerror?.(new Event('error'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const recovered = fileBody.querySelector('video')
+  expect(grants).toBe(2)
+  expect(recovered?.getAttribute('src')).toBe('klaus-media://file/token-2')
+  expect(fileBody.textContent).not.toContain('Built-in playback is not available for .mp4 media')
+})
+
+test('a deleted cached video reports missing file instead of unsupported codec', async () => {
+  context.currentSessionId = 'media-session-missing'
+  const videoPath = `${root}/removed.mp4`
+  fileUrl = async () => ({ ok: true, url: 'klaus-media://file/token-live' })
+  await panel.loadWorkspaceFile(videoPath)
+  const video = fileBody.querySelector('video')
+  expect(video).not.toBeNull()
+
+  authorizePreview = async () => ({ ok: false, error: 'file not found' })
+  video?.onerror?.(new Event('error'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  expect(fileBody.querySelector('video')).toBeNull()
+  expect(fileBody.textContent).toContain('File no longer exists')
+  expect(fileBody.textContent).not.toContain('Built-in playback is not available for .mp4 media')
+})
+
+test('an undecodable media stream with a still-valid capability renders the unsupported codec card without looping', async () => {
+  context.currentSessionId = 'media-session-codec'
+  const videoPath = `${root}/undecodable.mp4`
+  let grants = 0
+  fileUrl = async () => {
+    grants++
+    return { ok: true, url: 'klaus-media://file/token-valid' }
+  }
+  await panel.loadWorkspaceFile(videoPath)
+  const video = fileBody.querySelector('video')
+  expect(video?.getAttribute('src')).toBe('klaus-media://file/token-valid')
+
+  video?.onerror?.(new Event('error'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  expect(grants).toBe(2)
+  expect(fileBody.querySelector('video')).toBeNull()
+  expect(fileBody.textContent).toContain('Built-in playback is not available for .mp4 media')
 })

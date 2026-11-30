@@ -217,7 +217,7 @@ import { registerDocumentHandlers } from '../ipc/handlers/documents';
 import { pathInside, WorkspaceStore } from '../services/workspaces';
 import type { FileService } from '../services/files';
 import { MediaFiles, MEDIA_SCHEME } from '../services/media-files';
-import { createConversationMediaScope } from '../services/media-scope';
+import { createConversationMediaLifecycle, createConversationMediaScope } from '../services/media-scope';
 import { registerGitHandlers } from '../ipc/handlers/git';
 import { registerDeviceProjectHandlers } from '../ipc/handlers/device-projects';
 import { registerWorktreeHandlers } from '../ipc/handlers/worktrees';
@@ -728,7 +728,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const workspaces = new WorkspaceStore({
     configRoot, push, restoreStorageWorkdir,
     isSessionKnown: id => state.liveSession(id) !== undefined,
-    onSessionWorkdirChanged: id => { configuration.markChanged(id); media.revokeSession(id); mobile?.noteSessionMetadata(id); },
+    onSessionWorkdirChanged: id => { configuration.markChanged(id); mediaLifecycle.onSessionWorkdirChanged(id); mobile?.noteSessionMetadata(id); },
     pickDirectory: async () => {
       if (options.chooseWorkdir) return options.chooseWorkdir();
       const result = await dialog.showOpenDialog(window, { properties: ['openDirectory', 'createDirectory'] });
@@ -779,6 +779,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     producedBySession: (path, id) => artifactPaths.has(id, path),
   });
   const media = new MediaFiles(mediaScope);
+  const mediaLifecycle = createConversationMediaLifecycle(media);
   protocol.handle(MEDIA_SCHEME, async request => await remoteDesktop?.mediaResponse(request) ?? media.respond(request));
   early.add(() => { media.close(); protocol.unhandle(MEDIA_SCHEME); });
   const attachments = new AttachmentService(workspaces);
@@ -1003,7 +1004,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await connectors?.releaseSession(id);
       await mediaGeneration?.releaseSession(id);
       events.agentTasks.forget(id);
-      files?.stopWatching(id); media.revokeSession(id); workspaces.forgetSession(id);
+      files?.stopWatching(id); mediaLifecycle.onSessionDeleted(id); workspaces.forgetSession(id);
       artifactPaths.forget(id);
       digram.releaseSession(id);
       model3d.releaseSession(id);
@@ -1019,7 +1020,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await browserMcp.releaseSession(id);
       await agentTasks?.remove(id);
     },
-    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); media.revokeSession(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
+    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); mediaLifecycle.onSessionClosed(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
     browserTurnStarted: (id, turnId) => browserMcp.chrome.turnStarted(id, turnId),
     browserTurnEnded: id => browserMcp.chrome.turnEnded(id),
     onClosing: async (id, engineId, generation) => { state.markModelChanged(id); await Promise.all([mcpRuntime?.retire(id, engineId, generation), computerUse?.releaseSession(id), connectors?.releaseSession(id), mediaGeneration?.releaseSession(id)]); },
@@ -2007,7 +2008,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }
   async function forgetDirectory(path: string): Promise<void> {
       for (const id of await workspaces.detachDirectory(path)) {
-        files!.stopWatching(id); media.revokeSession(id); digram.releaseSession(id); model3d.releaseSession(id); await browserMcp.releaseSession(id);
+        files!.stopWatching(id); mediaLifecycle.onDirectoryDetached(id); digram.releaseSession(id); model3d.releaseSession(id); await browserMcp.releaseSession(id);
       }
   }
   worktreeStorage = new WorktreeStorageService({
@@ -2034,7 +2035,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onRemoved: async path => {
       // Archived chats retain their directory and project bindings for snapshot restoration.
       for (const id of workspaces.sessionsInDirectory(path)) {
-        files!.stopWatching(id); media.revokeSession(id); digram.releaseSession(id); model3d.releaseSession(id); await browserMcp.releaseSession(id);
+        files!.stopWatching(id); mediaLifecycle.onDirectoryDetached(id); digram.releaseSession(id); model3d.releaseSession(id); await browserMcp.releaseSession(id);
       }
       emit('app:preferences-changed', { key: 'worktrees' });
     },

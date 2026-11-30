@@ -1411,7 +1411,83 @@ function renderWorkspaceUnsupportedMediaCard(filePath: string, tab: WorkspaceTab
   workspaceFileBody.appendChild(outer)
 }
 
-function renderWorkspaceFileMedia(url: string, kind: string, filePath: string, tab: WorkspaceTab, reloadMedia: boolean) {
+function workspaceMediaLoadErrorText(errMsg?: string): string {
+  if (errMsg === 'file not found') return tt('artifacts_file_missing')
+  return errMsg ? `${tt('artifacts_load_failed')}: ${errMsg}` : tt('artifacts_load_failed')
+}
+
+async function probeMediaUrlStatus(url: string): Promise<number | null> {
+  if (!url || typeof fetch !== 'function') return null
+  try {
+    const res = await fetch(url, { method: 'HEAD' })
+    return typeof res?.status === 'number' ? res.status : null
+  } catch {
+    return null
+  }
+}
+
+async function handleWorkspaceMediaPlaybackError(
+  failedUrl: string,
+  kind: string,
+  filePath: string,
+  tab: WorkspaceTab,
+  retried: boolean,
+): Promise<void> {
+  if (getActiveWorkspaceTab() !== tab) return
+  const seq = workspaceFileLoadSeq
+  const requestSessionId = tab.ownerSessionId ?? activeWorkspaceScopeId()
+  const isStale = () => seq !== workspaceFileLoadSeq || getActiveWorkspaceTab() !== tab
+  if (!retried && requestSessionId && typeof klausApi()?.artifacts?.fileUrl === 'function') {
+    try {
+      let previewPath = tab.previewPath || filePath
+      if (typeof klausApi()?.artifacts?.authorizePreview === 'function') {
+        const auth = await klausApi().artifacts.authorizePreview(requestSessionId, filePath)
+        if (isStale()) return
+        if (auth?.ok !== true || !auth.filePath) {
+          tab.error = workspaceMediaLoadErrorText(auth?.error)
+          renderWorkspaceFileMessage(tab.error)
+          return
+        }
+        previewPath = auth.filePath
+        tab.previewPath = previewPath
+      }
+      const refreshed = await klausApi().artifacts.fileUrl(requestSessionId, previewPath)
+      if (isStale()) return
+      const errMsg = refreshed && refreshed.ok === false ? refreshed.error : refreshed?.error
+      if (errMsg || !refreshed?.url) {
+        tab.error = workspaceMediaLoadErrorText(errMsg)
+        renderWorkspaceFileMessage(tab.error)
+        return
+      }
+      if (refreshed.url !== failedUrl) {
+        tab.mediaUrl = refreshed.url
+        tab.error = ''
+        renderWorkspaceFileMedia(refreshed.url, tab.directKind || kind, filePath, tab, true, true)
+        return
+      }
+    } catch (err) {
+      if (isStale()) return
+      tab.error = workspaceMediaLoadErrorText((err as Error | null)?.message || String(err))
+      renderWorkspaceFileMessage(tab.error)
+      return
+    }
+  }
+  const status = await probeMediaUrlStatus(failedUrl)
+  if (isStale()) return
+  if (status !== null && (status < 200 || status >= 300)) {
+    tab.error = status === 404 ? tt('artifacts_file_missing') : tt('artifacts_load_failed')
+    renderWorkspaceFileMessage(tab.error)
+    return
+  }
+  if (kind === 'pdf') {
+    tab.error = tt('artifacts_load_failed')
+    renderWorkspaceFileMessage(tab.error)
+    return
+  }
+  renderWorkspaceUnsupportedMediaCard(filePath, tab)
+}
+
+function renderWorkspaceFileMedia(url: string, kind: string, filePath: string, tab: WorkspaceTab, reloadMedia: boolean, retried = false) {
   if (!workspaceFileBody) return
   if (kind === 'unsupported-media') {
     renderWorkspaceUnsupportedMediaCard(filePath, tab)
@@ -1437,15 +1513,23 @@ function renderWorkspaceFileMedia(url: string, kind: string, filePath: string, t
     imageTabViewer = mountImageViewer(wrap, [{ src: url, path: filePath, sessionId: tab?.ownerSessionId ?? activeWorkspaceScopeId() ?? '', name: workspaceBaseName(filePath) }], 0, { state: imageTabZoom(tab), onZoomChange: scale => rememberImageTabZoom(tab, scale) })
     return
   } else if (kind === 'pdf') {
-    el = document.createElement('iframe')
-    el.setAttribute('aria-label', workspaceBaseName(filePath))
-    el.src = url
+    const frame = document.createElement('iframe')
+    frame.setAttribute('aria-label', workspaceBaseName(filePath))
+    frame.src = url
+    if (!retried && !reloadMedia && url.startsWith('klaus-media://')) {
+      void probeMediaUrlStatus(url).then(status => {
+        if (status !== null && (status < 200 || status >= 300) && getActiveWorkspaceTab() === tab && workspaceMountedMedia?.element === frame) {
+          void handleWorkspaceMediaPlaybackError(url, 'pdf', filePath, tab, false)
+        }
+      })
+    }
+    el = frame
   } else if (kind === 'audio') {
     const audio = document.createElement('audio')
     audio.controls = true
     audio.preload = 'metadata'
     audio.src = url
-    audio.onerror = () => { if (getActiveWorkspaceTab() === tab) renderWorkspaceUnsupportedMediaCard(filePath, tab) }
+    audio.onerror = () => { void handleWorkspaceMediaPlaybackError(url, 'audio', filePath, tab, retried) }
     if (/\.ogg$/i.test(filePath)) {
       const probe = document.createElement('video')
       probe.preload = 'metadata'
@@ -1457,7 +1541,7 @@ function renderWorkspaceFileMedia(url: string, kind: string, filePath: string, t
         probe.load()
         if (hasVideo && tab.directKind === 'audio') {
           tab.directKind = 'video'
-          if (getActiveWorkspaceTab() === tab) renderWorkspaceFileMedia(url, 'video', filePath, tab, true)
+          if (getActiveWorkspaceTab() === tab) renderWorkspaceFileMedia(url, 'video', filePath, tab, true, retried)
         }
       }
       probe.onerror = () => { probe.removeAttribute('src') }
@@ -1468,7 +1552,7 @@ function renderWorkspaceFileMedia(url: string, kind: string, filePath: string, t
     video.controls = true
     video.preload = 'metadata'
     video.src = url
-    video.onerror = () => { if (getActiveWorkspaceTab() === tab) renderWorkspaceUnsupportedMediaCard(filePath, tab) }
+    video.onerror = () => { void handleWorkspaceMediaPlaybackError(url, 'video', filePath, tab, retried) }
     el = video
   }
   if (!el) {

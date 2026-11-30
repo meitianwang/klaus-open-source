@@ -54,3 +54,31 @@ export function createConversationMediaScope(deps: ConversationMediaScopeDeps) {
     return !!sessionId && deps.producedBySession(path, sessionId);
   };
 }
+
+export interface ConversationMediaLifecycle {
+  /**
+   * Live engine session unloaded on idle or before rebuilding a stale binding.
+   * Keep conversation media capabilities valid: the conversation still owns its
+   * workspace binding, persisted history, and artifact ledger, and MediaFiles
+   * rechecks createConversationMediaScope on every request.
+   */
+  onSessionClosed: (sessionId: string) => void;
+  /** Conversation permanently deleted; revoke all file and preview capabilities. */
+  onSessionDeleted: (sessionId: string) => void;
+  /** Conversation rebound to another workspace directory; revoke prior capabilities. */
+  onSessionWorkdirChanged: (sessionId: string) => void;
+  /** Workspace or worktree directory detached; revoke capabilities for affected conversations. */
+  onDirectoryDetached: (sessionId: string) => void;
+}
+
+export function createConversationMediaLifecycle(
+  media: { revokeSession: (sessionId: string) => void },
+): ConversationMediaLifecycle {
+  return {
+    onSessionClosed: () => {},
+    onSessionDeleted: sessionId => media.revokeSession(sessionId),
+    onSessionWorkdirChanged: sessionId => media.revokeSession(sessionId),
+    onDirectoryDetached: sessionId => media.revokeSession(sessionId),
+  };
+}
+

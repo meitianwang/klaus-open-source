@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MediaFiles } from '../main/services/media-files';
 import { ImageActions } from '../main/services/image-actions';
+import { SessionArtifactPaths, recordArtifactPathsFromChatEvent } from '../main/services/artifact-paths';
+import { createConversationMediaLifecycle, createConversationMediaScope } from '../main/services/media-scope';
 import { PNG_FIXTURE_BASE64 } from './fixtures/media';
 import { assert, assertDeepEqual, assertEqual, assertRejects, Harness } from './harness';
 
@@ -263,6 +265,63 @@ h.test('actual image bytes determine display and save MIME when the filename suf
     const range = await media.respond(new Request(String(inspected.url), { headers: { Range: 'bytes=4-9' } }));
     assert(Buffer.from(await range.arrayBuffer()).equals(png.subarray(4, 10)), 'MIME probing does not shift range reads');
   } finally { media.close(); }
+});
+
+h.test('closing an idle live session preserves conversation video grants while rebinding or deletion revokes them', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-media-lifecycle-'))); roots.push(root);
+  const configRoot = join(root, 'config'), workspaceA = join(root, 'workspace-a'), workspaceB = join(root, 'workspace-b'), external = join(root, 'movies');
+  await mkdir(configRoot, { recursive: true });
+  await mkdir(workspaceA, { recursive: true });
+  await mkdir(workspaceB, { recursive: true });
+  await mkdir(external, { recursive: true });
+  const workspaceVideo = join(workspaceA, 'demo.mp4'), producedVideo = join(external, 'render.mp4');
+  await writeFile(workspaceVideo, '0123456789abcdef');
+  await writeFile(producedVideo, 'fedcba9876543210');
+
+  let currentWorkdir = workspaceA, deleted = false;
+  const ledger = new SessionArtifactPaths();
+  recordArtifactPathsFromChatEvent(ledger, { type: 'diff_update', sessionId: 'conv-1', changes: [{ path: producedVideo, kind: 'create' }] });
+  const scope = createConversationMediaScope({
+    configRoot,
+    prepareSessionMedia: async id => !deleted && id === 'conv-1',
+    resolveSessionDirectory: () => currentWorkdir,
+    extraRoots: () => [],
+    producedBySession: (path, id) => ledger.has(id, path),
+  });
+  const media = new MediaFiles(scope);
+  const lifecycle = createConversationMediaLifecycle(media);
+  try {
+    const workspaceUrl = await media.grant(workspaceVideo, 'conv-1');
+    const producedUrl = await media.grant(producedVideo, 'conv-1');
+
+    // Retiring the live engine session must keep existing capabilities and range reads working.
+    lifecycle.onSessionClosed('conv-1');
+    const workspaceRange = await media.respond(new Request(workspaceUrl, { headers: { Range: 'bytes=0-3' } }));
+    assertEqual(workspaceRange.status, 206, 'workspace video capability survives idle session close');
+    assertEqual(workspaceRange.headers.get('content-type'), 'video/mp4', 'MP4 content type preserved');
+    assertEqual(await workspaceRange.text(), '0123', 'workspace video bytes stream after idle session close');
+    const producedRange = await media.respond(new Request(producedUrl, { headers: { Range: 'bytes=0-3' } }));
+    assertEqual(producedRange.status, 206, 'produced video capability survives idle session close');
+    assertEqual(await producedRange.text(), 'fedc', 'produced video bytes stream after idle session close');
+
+    // Rebinding the conversation's workspace directory revokes prior capabilities, while produced artifacts can mint a fresh token.
+    currentWorkdir = workspaceB;
+    lifecycle.onSessionWorkdirChanged('conv-1');
+    assertEqual((await media.respond(new Request(workspaceUrl))).status, 404, 'workdir change revokes previous workspace capability');
+    assertEqual((await media.respond(new Request(producedUrl))).status, 404, 'workdir change revokes previous session capability');
+    const remintedProducedUrl = await media.grant(producedVideo, 'conv-1');
+    assert(remintedProducedUrl !== producedUrl, 'reminted token replaces revoked token');
+    assertEqual((await media.respond(new Request(remintedProducedUrl))).status, 200, 'reminted produced video streams cleanly');
+
+    // Deleting the conversation revokes capabilities permanently.
+    deleted = true;
+    ledger.forget('conv-1');
+    lifecycle.onSessionDeleted('conv-1');
+    assertEqual((await media.respond(new Request(remintedProducedUrl))).status, 404, 'conversation deletion revokes capability');
+    await assertRejects(() => media.grant(producedVideo, 'conv-1'), 'deleted conversation cannot mint new capability');
+  } finally {
+    media.close();
+  }
 });
 
 void (async () => {
