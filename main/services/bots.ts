@@ -493,6 +493,48 @@ export class BotsService {
     return this.lookAround.isLookAroundSession(sessionId);
   }
 
+  isBotWorkspacePath(dirPath: string | null | undefined): boolean {
+    if (!dirPath || typeof dirPath !== 'string') return false;
+    const trimmed = dirPath.trim();
+    if (!trimmed) return false;
+    const root = resolve(this.botsRoot());
+    const candidate = resolve(trimmed);
+    return candidate === root || candidate.startsWith(`${root}/`) || candidate.startsWith(`${root}\\`);
+  }
+
+  mobileOverview(): {
+    bots: BotListSnapshot;
+    groups: BotGroupListSnapshot;
+    summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }>;
+  } {
+    const bots = this.list();
+    const groups = this.listGroups();
+    const now = this.deps.now ? this.deps.now() : Date.now();
+    const summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }> = {};
+    for (const bot of bots.bots) {
+      const items = this.listItems(bot.id);
+      let needsYouCount = 0;
+      let activeItemCount = 0;
+      for (const item of items) {
+        if (item.status === 'done' || item.status === 'canceled') continue;
+        activeItemCount += 1;
+        if (item.status === 'needs_you' && !(item.snoozedUntil && item.snoozedUntil > now)) {
+          needsYouCount += 1;
+        }
+      }
+      const upNext = this.lookAround.snapshotForBot(bot);
+      const seenAt = upNext.state.seenAt || 0;
+      let unseenSuggestions = 0;
+      for (const suggestion of upNext.items) {
+        if (suggestion.status === 'open' && suggestion.createdAt > seenAt) {
+          unseenSuggestions += 1;
+        }
+      }
+      summaryByBotId[bot.id] = { needsYouCount, activeItemCount, unseenSuggestions };
+    }
+    return { bots, groups, summaryByBotId };
+  }
+
   private botsRoot(): string {
     return join(this.deps.configRoot, 'bots');
   }

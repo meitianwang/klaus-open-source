@@ -11,8 +11,98 @@ import type { MediaFiles } from '../services/media-files';
 import type { FileService } from '../services/files';
 import type { DigramService } from '../digram/service';
 import type { ComposerPredictions } from '../services/composer-predictions';
+import type { BotsService } from '../services/bots';
 import { mobileDesktopResource, mobileMediaPreview } from '../services/mobile/previews';
+import { badRequest } from '../services/mobile/protocol';
 import { object, string, type JsonObject } from '../services/service-types';
+
+async function executeMobileBotsRequest(bots: BotsService, op: string, payload: JsonObject): Promise<JsonObject> {
+  switch (op) {
+    case 'overview':
+      return bots.mobileOverview() as unknown as JsonObject;
+    case 'create':
+      return await bots.create(payload) as unknown as JsonObject;
+    case 'update':
+      return await bots.update(payload) as unknown as JsonObject;
+    case 'delete': {
+      const snapshot = await bots.delete(payload);
+      return { snapshot } as unknown as JsonObject;
+    }
+    case 'reorder': {
+      const snapshot = bots.reorder(payload);
+      return { snapshot } as unknown as JsonObject;
+    }
+    case 'ensure_home': {
+      const id = string(payload.id) || string(payload.botId);
+      if (!id.trim()) throw badRequest('Bot id is required');
+      return await bots.ensureHomeSession(id.trim()) as unknown as JsonObject;
+    }
+    case 'activity': {
+      const id = string(payload.id) || string(payload.botId);
+      if (!id.trim()) throw badRequest('Bot id is required');
+      const activity = await bots.activity({ id: id.trim() });
+      return { activity } as unknown as JsonObject;
+    }
+    case 'read_memory': {
+      const id = string(payload.id) || string(payload.botId);
+      if (!id.trim()) throw badRequest('Bot id is required');
+      const memory = bots.readMemory({ id: id.trim() });
+      return { memory } as unknown as JsonObject;
+    }
+    case 'write_memory': {
+      const memory = bots.writeMemory(payload);
+      return { memory } as unknown as JsonObject;
+    }
+    case 'item_upsert':
+      return bots.upsertItem(payload) as unknown as JsonObject;
+    case 'item_delete':
+      return bots.deleteItem(payload) as unknown as JsonObject;
+    case 'look_now': {
+      const upNext = await bots.lookNow(payload);
+      return { upNext } as unknown as JsonObject;
+    }
+    case 'look_stop': {
+      const upNext = await bots.stopLook(payload);
+      return { upNext } as unknown as JsonObject;
+    }
+    case 'up_next_seen': {
+      const upNext = bots.markUpNextSeen(payload);
+      return { upNext } as unknown as JsonObject;
+    }
+    case 'suggestion_start':
+      return await bots.startSuggestion(payload) as unknown as JsonObject;
+    case 'suggestion_dismiss': {
+      const upNext = bots.dismissSuggestion(payload);
+      return { upNext } as unknown as JsonObject;
+    }
+    case 'group_room': {
+      const room = bots.getGroupRoom(payload);
+      return { room } as unknown as JsonObject;
+    }
+    case 'group_create':
+      return await bots.createGroup(payload) as unknown as JsonObject;
+    case 'group_update':
+      return await bots.updateGroup(payload) as unknown as JsonObject;
+    case 'group_delete': {
+      const snapshot = await bots.deleteGroup(payload);
+      return { snapshot } as unknown as JsonObject;
+    }
+    case 'group_reorder': {
+      const snapshot = bots.reorderGroups(payload);
+      return { snapshot } as unknown as JsonObject;
+    }
+    case 'group_mark_read': {
+      const snapshot = bots.markGroupRead(payload);
+      return { snapshot } as unknown as JsonObject;
+    }
+    case 'group_send':
+      return await bots.sendGroupMessage(payload) as unknown as JsonObject;
+    case 'group_stop':
+      return await bots.stopGroup(payload) as unknown as JsonObject;
+    default:
+      throw badRequest(`Unsupported Bot operation: ${op}`);
+  }
+}
 
 export function mobileEngineOwner(sessions: SessionService): MobileEngineOwner | undefined {
   const current = sessions.engine();
@@ -36,6 +126,7 @@ export function createMobileRuntime(deps: {
   files?: Pick<FileService, 'inlineVisualizationContent'>;
   digram?: Pick<DigramService, 'store' | 'icon'>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
+  bots?: BotsService;
   deviceStatus?: () => Promise<Record<string, string>>;
   desktopNative?: DesktopNativeTransport;
   unreadChanged?: () => void;
@@ -85,10 +176,20 @@ export function createMobileRuntime(deps: {
     },
     catalogPage: (cursor, context) => withCatalogOwner(context, async () => {
       const page = await deps.sessions.catalogPage({ cursor, limit: 100, signal: context.signal });
-      return { ...page, rows: page.rows.map(object) };
+      const filtered = page.rows.map(object).filter(row => {
+        const id = string(row.id);
+        const role = string(row.botRole);
+        if (role === 'look-around' || role === 'group-member') return false;
+        if (id && deps.bots?.isLookAroundSession(id)) return false;
+        return true;
+      });
+      return { ...page, rows: filtered };
     }),
-    catalogRow: (id, context, priority) => withCatalogOwner(context, () => deps.sessions.catalogRow(id, { signal: context.signal, priority })),
-    catalogVisible: id => deps.sessions.isCatalogVisible(id),
+    catalogRow: (id, context, priority) => withCatalogOwner(context, async () => {
+      if (deps.bots?.isLookAroundSession(id)) return null;
+      return deps.sessions.catalogRow(id, { signal: context.signal, priority });
+    }),
+    catalogVisible: id => deps.sessions.isCatalogVisible(id) && !deps.bots?.isLookAroundSession(id),
     followSession: async (sessionId, { signal, owner, onHistory, priority }) => {
       const current = deps.sessions.engine();
       const assertCurrent = (): void => {
@@ -114,6 +215,10 @@ export function createMobileRuntime(deps: {
       return { document, icons };
     } : undefined,
     composerPredictions: deps.composerPredictions,
+    botsOverview: deps.bots ? () => deps.bots!.mobileOverview() as unknown as JsonObject : undefined,
+    botsRequest: deps.bots
+      ? (op, payload, context) => withCatalogOwner(context, () => executeMobileBotsRequest(deps.bots!, op, payload))
+      : undefined,
     threadRequest: deps.threadTools ? async (name, payload, context) => {
       const current = deps.sessions.engine();
       const assertCurrent = (): void => {

@@ -2505,5 +2505,156 @@ void (async () => {
       await stopSocket(client.socket);
     } finally { await f.close(); }
   });
+  await h.test('bots bridge isolates bot workspaces from projects and serves HTTP, WebSocket, and live push events', async () => {
+    const sampleOverview: JsonObject = {
+      bots: {
+        bots: [{
+          id: 'default',
+          name: 'Klaus Assistant',
+          glyph: 'bot',
+          tone: 'slate',
+          description: 'Coordinates projects.',
+          skills: [],
+          autonomy: 'ask',
+          paused: false,
+          boundChannels: [],
+          disabledConnectors: [],
+          lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+          homeSessionId: 'bot-home-1',
+          createdAt: 1,
+          updatedAt: 2,
+          soulMarkdown: '# Role',
+          botDir: '/tmp/fixture/.klaus/bots/default',
+          memoryPath: '/tmp/fixture/.klaus/bots/default/MEMORY.md',
+        }],
+        order: ['default'],
+        seededDefault: true,
+      },
+      groups: { groups: [], order: [] },
+      summaryByBotId: { default: { needsYouCount: 1, activeItemCount: 2, unseenSuggestions: 0 } },
+    };
+    const recordedOps: Array<{ op: string; payload: JsonObject }> = [];
+    const f = await mobileFixture({
+      botsOverview: () => sampleOverview,
+      botsRequest: async (op, payload): Promise<JsonObject> => {
+        recordedOps.push({ op, payload });
+        if (op === 'overview') return sampleOverview;
+        if (op === 'ensure_home') {
+          return {
+            bot: { id: 'default', homeSessionId: 'bot-home-1' },
+            sessionId: 'bot-home-1',
+          };
+        }
+        if (op === 'activity') {
+          return {
+            activity: {
+              botId: 'default',
+              paused: false,
+              items: [{
+                id: 'item-1',
+                botId: 'default',
+                title: 'Review release',
+                summary: 'Check mobile build',
+                status: 'needs_you',
+                question: 'Proceed with release?',
+                snoozedUntil: null,
+                linkedSessionIds: ['s2'],
+                linkedAutomationIds: [],
+                notes: [],
+                createdAt: 10,
+                updatedAt: 20,
+              }],
+              automations: [],
+              channels: [],
+              connectors: [],
+              channelSessions: [],
+              upNext: { state: { running: false, seenAt: 0 }, items: [] },
+            },
+          };
+        }
+        return { echoedOp: op, payload };
+      },
+    });
+    try {
+      f.sessions.unshift(
+        {
+          id: 'bot-home-1',
+          title: 'Klaus Assistant',
+          workdir: join(f.root, 'bots', 'default'),
+          threadSource: 'bot',
+          botId: 'default',
+          botRole: 'home',
+          updatedAt: 100,
+        },
+        {
+          id: 'bot-group-m1',
+          title: 'Team Room · Dev Bot',
+          workdir: join(f.root, 'bots', 'bot-dev'),
+          threadSource: 'bot',
+          botId: 'bot-dev',
+          botRole: 'group-member',
+          updatedAt: 110,
+        },
+        {
+          id: 'bot-look-1',
+          title: 'Look around',
+          workdir: join(f.root, 'bots', 'default'),
+          threadSource: 'bot',
+          botId: 'default',
+          botRole: 'look-around',
+          updatedAt: 120,
+        },
+      );
+      f.sessions.push({
+        id: 's-worker-1',
+        title: 'Fix mobile layout',
+        workdir: f.root,
+        initiatedByBotId: 'default',
+        updatedAt: 90,
+      });
+      await f.enable();
+
+      const boot = await f.request('GET', '/api/mobile/bootstrap');
+      assert.equal(boot.status, 200);
+      assert.equal(object(boot.body.features).bots, 1);
+      const bootSessionIds = (boot.body.sessions as JsonObject[]).map(row => string(row.id));
+      assert.equal(bootSessionIds.includes('bot-home-1'), true, 'home session remains addressable');
+      assert.equal(bootSessionIds.includes('bot-group-m1'), false, 'group member thread omitted from session list');
+      assert.equal(bootSessionIds.includes('bot-look-1'), false, 'look-around thread omitted from session list');
+      const projectPaths = (boot.body.projects as JsonObject[]).map(row => string(row.workdir));
+      assert.equal(projectPaths.some(p => p.includes('/bots/')), false, 'bot folders never leak into mobile projects');
+      assert.equal(boot.body.activeSessionId, 's1', 'default active fallback skips internal bot home session');
+
+      const httpOverview = await f.request('GET', '/api/mobile/bots');
+      assert.equal(httpOverview.status, 200);
+      assert.equal(httpOverview.body.ok, true);
+      assert.deepEqual(httpOverview.body.summaryByBotId, sampleOverview.summaryByBotId);
+
+      const httpEnsure = await f.request('POST', '/api/mobile/bots/action', { op: 'ensure_home', payload: { id: 'default' } });
+      assert.equal(httpEnsure.status, 200);
+      assert.equal(httpEnsure.body.sessionId, 'bot-home-1');
+      assert.equal(object(httpEnsure.body.session).id, 'bot-home-1');
+
+      const client = await f.connect(); await client.next('hello');
+      client.socket.send(JSON.stringify({ type: 'bots_request', requestId: 'req-bot-act', op: 'activity', payload: { id: 'default' } }));
+      const actResult = await client.next('action_result');
+      assert.equal(actResult.ok, true);
+      assert.equal(actResult.action, 'bots_request');
+      assert.equal(actResult.requestId, 'req-bot-act');
+      const dispatched = (object(object(actResult.result).activity).dispatchedSessions as JsonObject[]).map(row => string(row.id));
+      assert.deepEqual(dispatched, ['s-worker-1', 's2']);
+
+      f.bridge.notifyBotsChanged();
+      const changedFrame = await client.next('bots_changed');
+      assert.deepEqual(changedFrame.summaryByBotId, sampleOverview.summaryByBotId);
+
+      f.bridge.notifyBotGroupEvent({ type: 'room-updated', groupId: 'grp-1', group: { id: 'grp-1', name: 'Core Team' } });
+      const groupFrame = await client.next('bot_group_event');
+      assert.equal(object(groupFrame.event).type, 'room-updated');
+      assert.equal(object(groupFrame.event).groupId, 'grp-1');
+      assert.equal(recordedOps.length >= 2, true);
+      await stopSocket(client.socket);
+    } finally { await f.close(); }
+  });
   process.exitCode = await h.finish(join(__dirname, 'mobile-bridge-result.json'), 'mobile-bridge'); clearTimeout(deadline);
 })().catch(error => { clearTimeout(deadline); process.stderr.write(String(error) + '\n'); process.exitCode = 1; });

@@ -2581,8 +2581,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     channels: () => channels.list(),
     channelContextForSession: id => channelTurns.contextFor(id),
     connectors: connectors?.service,
-    emitChanged: snapshot => emit('bots:changed', snapshot as unknown as Json),
-    emitGroupEvent: event => emit('bot-groups:event', event as unknown as Json),
+    emitChanged: snapshot => {
+      emit('bots:changed', snapshot as unknown as Json);
+      mobile?.notifyBotsChanged();
+    },
+    emitGroupEvent: event => {
+      emit('bot-groups:event', event as unknown as Json);
+      mobile?.notifyBotGroupEvent(object(event as unknown as Json) ?? {});
+    },
     log: message => log.write('bots', message),
   });
   registerBotsHandlers(registry, bots);
@@ -2615,7 +2621,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const owner = mainWindows.get(ownerId);
       return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && (!remoteOrigin || owner.isFocused());
     }),
-    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram, desktopNative: native.remote, composerPredictions, configRoot, relayURL: account.serverUrl,
+    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram, desktopNative: native.remote, composerPredictions, bots, configRoot, relayURL: account.serverUrl,
     hostname: profileScopedDevice ? `${hostname()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),

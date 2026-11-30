@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { isAntigravityHarnessAlias, pickAntigravityModelMetadata } from '../../../shared/antigravity-model-catalog';
 import { isKiroRoutingAlias, pickKiroModelMetadata } from '../../../shared/kiro-model-catalog';
 import { pickFastModeMetadata } from '../../../shared/model-fast-mode';
@@ -10,15 +11,39 @@ import { MOBILE_AUTH_MODES, MOBILE_FEATURES, nonempty, optionText, pathBase, typ
 import { modelOptionsForValue, pickCursorModelMetadata } from '../../../shared/cursor-model-catalog';
 
 const rows = (value: unknown): JsonObject[] => Array.isArray(value) ? value.map(object) : [];
-export function projectRows(sessions: JsonObject[], workspace: JsonObject): JsonObject[] {
+
+export function isBotInternalPath(dirPath: string | null | undefined, configRoot?: string | null): boolean {
+  if (!dirPath || typeof dirPath !== 'string') return false;
+  const trimmed = dirPath.trim();
+  if (!trimmed) return false;
+  if (configRoot && configRoot.trim()) {
+    const botsRoot = resolve(configRoot, 'bots');
+    const resolved = resolve(trimmed);
+    if (resolved === botsRoot || resolved.startsWith(`${botsRoot}/`) || resolved.startsWith(`${botsRoot}\\`)) {
+      return true;
+    }
+  }
+  return /(?:^|[\\/])\.klaus[\\/]bots(?:[\\/]|$)/u.test(trimmed);
+}
+
+export function isBotInternalSessionRow(row: JsonObject, configRoot?: string | null): boolean {
+  if (string(row.threadSource) === 'bot') return true;
+  const role = string(row.botRole);
+  if (role === 'home' || role === 'group-member' || role === 'look-around') return true;
+  const candidatePath = nonempty(row.projectRoot) ?? nonempty(row.workdir);
+  return isBotInternalPath(candidatePath, configRoot);
+}
+
+export function projectRows(sessions: JsonObject[], workspace: JsonObject, configRoot?: string | null): JsonObject[] {
   const projects = new Map<string, JsonObject>();
   const registeredOrder: string[] = [];
   for (const row of rows(workspace.roots)) {
-    const path = nonempty(row.path); if (!path) continue;
+    const path = nonempty(row.path); if (!path || isBotInternalPath(path, configRoot)) continue;
     if (!projects.has(path)) registeredOrder.push(path);
     projects.set(path, { workdir: path, label: optionText(row.label) || pathBase(path), updatedAt: integer(row.updatedAt), conversationCount: integer(row.conversationCount) });
   }
   for (const row of sessions) {
+    if (isBotInternalSessionRow(row, configRoot)) continue;
     // A session belongs to its ORIGIN project, not to the directory it runs in. Worktree sessions
     // carry `projectRoot` (`sessions/service.ts:1828`); keying them by `workdir` gave every worktree
     // its own phantom project on the phone, and made "new chat in project" impossible for the real
@@ -119,13 +144,27 @@ export class MobileProjection {
     private readonly catalogRows?: () => Promise<JsonObject[]>,
     private readonly unread: ReadonlySet<string> = new Set(),
     private readonly awaitingInput: ReadonlySet<string> = new Set(),
+    private readonly configRoot?: string,
   ) {}
-  async sessions(): Promise<JsonObject[]> { return (this.catalogRows ? await this.catalogRows() : rows(await this.call('session:list'))).map(row => ({ ...row, isWorking: this.working.has(string(row.id)) })); }
+  async sessions(): Promise<JsonObject[]> {
+    const rawRows = this.catalogRows ? await this.catalogRows() : rows(await this.call('session:list'));
+    return rawRows
+      .filter(row => {
+        const role = string(row.botRole);
+        return role !== 'look-around' && role !== 'group-member';
+      })
+      .map(row => ({ ...row, isWorking: this.working.has(string(row.id)) }));
+  }
   async workspace(): Promise<JsonObject> { try { return object(await this.call('projects:list')); } catch { return {}; } }
   async workspaceGroups(): Promise<JsonObject[]> {
     try { return rows(object(await this.call('workspaces:list')).workspaces); } catch { return []; }
   }
-  activeFor(sessions: JsonObject[]): string | null { const tracked = this.active(); return sessions.some(row => row.id === tracked) ? tracked! : nonempty(sessions[0]?.id); }
+  activeFor(sessions: JsonObject[]): string | null {
+    const tracked = this.active();
+    if (tracked && sessions.some(row => row.id === tracked)) return tracked;
+    const regular = sessions.find(row => !isBotInternalSessionRow(row, this.configRoot));
+    return nonempty(regular?.id) ?? nonempty(sessions[0]?.id);
+  }
   private async authMode(): Promise<string> {
     let mode: Json; try { mode = await this.call('settings:kv:get', { key: 'auth_mode' }); } catch { mode = null; }
     return MOBILE_AUTH_MODES.includes(string(mode)) ? string(mode) : 'custom';
@@ -138,7 +177,7 @@ export class MobileProjection {
       awaitingInteractionSessionIds: sessions.map(row => string(row.id)).filter(id => id && this.awaiting.has(id)),
       awaitingInputSessionIds: sessions.map(row => string(row.id)).filter(id => id && this.awaitingInput.has(id)),
       unreadSessionIds: sessions.filter(row => row.isWorking !== true).map(row => string(row.id)).filter(id => id && this.unread.has(id)),
-      projects: projectRows(sessions, workspace),
+      projects: projectRows(sessions, workspace, this.configRoot),
       workspaces: projectWorkspaceGroups(sessions, groups, workspace.sidebarOrder),
       ...(Array.isArray(workspace.sidebarOrder) ? { sidebarOrder: stringsOf(workspace.sidebarOrder) } : {}),
       authMode: await this.authMode() };

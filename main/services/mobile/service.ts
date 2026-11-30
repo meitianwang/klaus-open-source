@@ -15,7 +15,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import type { Json } from '../../ipc/contract';
 import { object, SerialMutations, string, type JsonObject } from '../service-types';
 import { modelSource, readSessionModel, THINKING_LEVELS } from '../session-store';
-import { composerMenu, MobileProjection, projectRows } from './projection';
+import { composerMenu, isBotInternalSessionRow, MobileProjection, projectRows } from './projection';
 import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
 import { MobileRelay } from './relay';
 import { DirectDesktopServer } from './direct-server';
@@ -77,6 +77,8 @@ export interface MobileBridgeDeps {
   desktopMediaResponse?: (payload: JsonObject, signal: AbortSignal) => Promise<JsonObject>;
   diagramPreview?: (sessionId: string, id: string) => JsonObject | Promise<JsonObject>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
+  botsOverview?: () => JsonObject;
+  botsRequest?: (op: string, payload: JsonObject, context: MobileCallContext) => Promise<JsonObject>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
 }
@@ -558,7 +560,7 @@ export class MobileBridgeService {
     };
   }
   private projection(call: MobileCall, catalog?: MobileCatalog): MobileProjection {
-    return new MobileProjection(call, () => this.activeSession, this.working, this.awaitingInteraction, catalog ? () => catalog.cached() : undefined, this.unread, this.awaitingInput);
+    return new MobileProjection(call, () => this.activeSession, this.working, this.awaitingInteraction, catalog ? () => catalog.cached() : undefined, this.unread, this.awaitingInput, this.deps.configRoot);
   }
   private catalog(run: Run): MobileCatalog {
     return run.catalog ??= new MobileCatalog({
@@ -719,8 +721,105 @@ export class MobileBridgeService {
       if (!groups.some(group => string(group.id) === workspaceId)) throw new MobileError(403, 'unknown_workspace', 'Workspace conversations can only be created under an existing desktop workspace');
       return;
     }
-    if (!path) return; const projection = this.projection(call), projects = projectRows(await projection.sessions(), await projection.workspace());
+    if (!path) return; const projection = this.projection(call), projects = projectRows(await projection.sessions(), await projection.workspace(), this.deps.configRoot);
     if (!projects.some(row => row.workdir === path)) throw new MobileError(403, 'unknown_project_workdir', 'Project conversations can only be created under an existing mobile project');
+  }
+  private async executeBotsOperation(run: Run, call: MobileCall, owner: MobileEngineOwner, op: string, args: JsonObject, signal: AbortSignal): Promise<JsonObject> {
+    if (!this.deps.botsRequest && !(op === 'overview' && this.deps.botsOverview)) {
+      throw new MobileError(501, 'bots_unavailable', 'Bots are unavailable on this desktop');
+    }
+    if (op === 'overview') {
+      const overview = this.deps.botsOverview
+        ? this.deps.botsOverview()
+        : await this.deps.botsRequest!('overview', {}, { signal, owner });
+      this.assertReadCurrent(run, owner, signal, run.account);
+      const pendingGroupApprovalCounts: Record<string, number> = {};
+      if (Array.isArray(overview.groups)) {
+        for (const rawGroup of overview.groups) {
+          const group = object(rawGroup);
+          const groupId = nonempty(group.id);
+          if (!groupId || !Array.isArray(group.members)) continue;
+          const memberSessions = new Set<string>();
+          for (const rawMember of group.members) {
+            const sid = nonempty(object(rawMember).sessionId);
+            if (sid) memberSessions.add(sid);
+          }
+          if (!memberSessions.size) continue;
+          let count = 0;
+          for (const entry of this.permissions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
+          for (const entry of this.elicitations.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
+          for (const sid of this.questions.values()) if (memberSessions.has(sid)) count++;
+          if (count > 0) pendingGroupApprovalCounts[groupId] = count;
+        }
+      }
+      return { ...overview, pendingGroupApprovalCounts };
+    }
+    const answer = await this.deps.botsRequest!(op, args, { signal, owner });
+    signal.throwIfAborted();
+    if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) {
+      throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
+    }
+    if (op === 'group_room') {
+      const room = object(answer.room ?? answer);
+      const group = object(room.group);
+      const memberInteractions: JsonObject[] = [];
+      if (Array.isArray(group.members)) {
+        for (const rawMember of group.members) {
+          const sid = nonempty(object(rawMember).sessionId);
+          if (!sid) continue;
+          for (const kind of ['permission', 'elicit'] as const) {
+            const cards = await call(kind + ':pending', { sessionId: sid }).catch(() => null);
+            if (Array.isArray(cards)) {
+              for (const card of cards) {
+                const frame = this.pendingFrame(object(card), owner, kind);
+                if (frame) memberInteractions.push(frame);
+              }
+            }
+          }
+          const pendingQuestions = await call('question:pending', { sessionId: sid }).catch(() => null);
+          for (const frame of followQuestions(pendingQuestions, sid, []).interactions) {
+            memberInteractions.push(frame);
+          }
+        }
+      }
+      return { ...answer, memberInteractions };
+    }
+    if (op === 'activity') {
+      const activity = object(answer.activity ?? answer);
+      const targetBotId = string(activity.botId) || string(args.id) || string(args.botId);
+      const linkedIds = new Set<string>();
+      if (Array.isArray(activity.items)) {
+        for (const rawItem of activity.items) {
+          const item = object(rawItem);
+          if (Array.isArray(item.linkedSessionIds)) {
+            for (const sid of item.linkedSessionIds) {
+              if (typeof sid === 'string' && sid.trim()) linkedIds.add(sid.trim());
+            }
+          }
+        }
+      }
+      const allSessions = await this.projection(call, run.catalog).sessions().catch(() => [] as JsonObject[]);
+      const dispatchedSessions = allSessions
+        .filter(row => {
+          const sid = string(row.id);
+          if (!sid || isBotInternalSessionRow(row, this.deps.configRoot)) return false;
+          return (targetBotId && string(row.initiatedByBotId) === targetBotId) || linkedIds.has(sid);
+        })
+        .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+      return { activity: { ...activity, dispatchedSessions } };
+    }
+    if (op === 'ensure_home' || op === 'create' || op === 'suggestion_start') {
+      const sessionId = nonempty(answer.sessionId) ?? nonempty(object(answer.bot).homeSessionId);
+      if (sessionId) {
+        run.catalog?.invalidate(sessionId);
+        const session = await this.knownSessionSummary(call, sessionId).catch(() => null);
+        if (session) return { ...answer, sessionId, session };
+      }
+    }
+    if (op === 'delete') {
+      run.catalog?.invalidate();
+    }
+    return answer;
   }
   private async route(run: Run, call: MobileCall, owner: MobileEngineOwner, method: string, path: string, payload: JsonObject, signal = run.controller.signal, query = new URLSearchParams()): Promise<{ status: number; body: Json }> {
     const projection = this.projection(call), result = (status: number, body: Json): { status: number; body: Json } => ({ status, body });
@@ -749,6 +848,16 @@ export class MobileBridgeService {
       const activity = await call('profile:activity', {});
       this.assertReadCurrent(run, owner, signal, run.account);
       return result(200, { ok: true, activity });
+    }
+    if (method === 'GET' && path === '/api/mobile/bots') {
+      const overview = await this.executeBotsOperation(run, call, owner, 'overview', {}, signal);
+      return result(200, { ok: true, ...overview });
+    }
+    if (method === 'POST' && path === '/api/mobile/bots/action') {
+      const op = required(payload.op, 'op').trim();
+      const args = object(payload.payload);
+      const answer = await this.executeBotsOperation(run, call, owner, op, args, signal);
+      return result(200, { ok: true, ...answer });
     }
     if (method === 'POST' && path === '/api/mobile/model-config') {
       let sourceHint: string | undefined;
@@ -1804,6 +1913,30 @@ export class MobileBridgeService {
       });
       return;
     }
+    if (type === 'bots_request') {
+      const op = required(payload.op, 'op').trim();
+      const args = object(payload.payload);
+      const requestId = nonempty(payload.requestId);
+      const signal = AbortSignal.any([peer.controller.signal, run.controller.signal]);
+      const opCall = this.call(run, owner, signal);
+      this.track(run, (async () => {
+        const answer = await this.executeBotsOperation(run, opCall, owner, op, args, signal);
+        signal.throwIfAborted();
+        if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) {
+          throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
+        }
+        this.sendPeer(peer, {
+          type: 'action_result',
+          action: type,
+          ok: true,
+          ...(requestId ? { requestId } : {}),
+          result: { ok: true, ...answer },
+        });
+      })().catch(error => {
+        if (!signal.aborted) this.socketError(peer, error, { ...payload, type });
+      }));
+      return;
+    }
     if (type === 'composer_prediction_source') {
       const id = required(payload.sessionId, 'sessionId');
       const requestId = nonempty(payload.requestId);
@@ -2693,6 +2826,54 @@ export class MobileBridgeService {
     }
   }
   noteSessionMetadata(id: string): void { this.run?.catalog?.invalidate(id); }
+
+  private readonly pendingGroupDeltas = new Map<string, { timer: NodeJS.Timeout; event: JsonObject }>();
+
+  notifyBotsChanged(): void {
+    const run = this.run;
+    if (!run || run.controller.signal.aborted || !this.deps.botsOverview) return;
+    if (![...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted)) return;
+    try {
+      const overview = this.deps.botsOverview();
+      this.broadcast(run, { type: 'bots_changed', ...overview }, undefined, () => true, true);
+    } catch (error) {
+      this.deps.log?.('bots_broadcast_failed', { message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  notifyBotGroupEvent(event: JsonObject): void {
+    const run = this.run;
+    if (!run || run.controller.signal.aborted) return;
+    if (![...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted)) return;
+    const eventType = string(event.type);
+    const groupId = string(event.groupId);
+    if (eventType === 'turn-delta' && groupId) {
+      const key = `${groupId}:${string(event.turnId)}`;
+      const existing = this.pendingGroupDeltas.get(key);
+      if (existing) {
+        existing.event = event;
+        return;
+      }
+      const timer = setTimeout(() => {
+        const entry = this.pendingGroupDeltas.get(key);
+        this.pendingGroupDeltas.delete(key);
+        if (!entry || this.run !== run || run.controller.signal.aborted) return;
+        this.broadcast(run, { type: 'bot_group_event', event: entry.event }, undefined, () => true, true);
+      }, 60);
+      timer.unref();
+      this.pendingGroupDeltas.set(key, { timer, event });
+      return;
+    }
+    if (groupId) {
+      for (const [key, entry] of this.pendingGroupDeltas) {
+        if (key.startsWith(`${groupId}:`)) {
+          clearTimeout(entry.timer);
+          this.pendingGroupDeltas.delete(key);
+        }
+      }
+    }
+    this.broadcast(run, { type: 'bot_group_event', event }, undefined, () => true, true);
+  }
   /** A desktop answer must close the same card on connected phones. */
   noteRendererResponse(channel: string, args: Json[]): void {
     const kind = channel === 'permission:respond' ? 'permission' : channel === 'elicit:respond' ? 'elicit' : undefined;
