@@ -1284,6 +1284,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   // the hook closes over a holder rather than the instance.
   let officialPluginPackages: { ensureDownloaded: OfficialPluginsService['ensureDownloaded'] } | undefined;
   let pluginUpdateCheck: (() => Record<string, Json>) | undefined;
+  let syncBrowserPluginState: (() => Promise<void>) | undefined;
   const pluginDeps = {
     configRoot,
     request: (method: string, params: Json) => sessions.request(method, object(params) ?? {}),
@@ -1301,11 +1302,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     ensurePackage: (name: string, signal: AbortSignal, onProgress?: Parameters<OfficialPluginsService['ensureDownloaded']>[2]) =>
       officialPluginPackages?.ensureDownloaded(name, signal, onProgress) ?? Promise.resolve(false),
     onProgress: (progress: PluginProgressEvent) => { push('plugins:progress', { ...progress }); },
-    onChanged: async ({ mutation }: { mutation: Record<string, Json> }) => {
+    onChanged: async ({ id, mutation }: { id: string; mutation: Record<string, Json> }) => {
       if (mutation.restartRequired === true || mutation.activationScope === 'endpoint_restart') pluginRestartRequired = true;
       configuration.markChanged();
       emit('app:preferences-changed', { key: 'plugins' });
       await refreshDigramEnabled();
+      if (id === 'browser@builtin') await syncBrowserPluginState?.();
     },
     diagnostic: (message: string) => log.write('plugins', message),
     // One bounded record per failed plugin mutation, addressed by the failure
@@ -1630,7 +1632,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     setPluginEnabled: async enabled => plugins.toggle({ id: 'browser@builtin', enabled }),
     changed: action => {
       configuration.markChanged();
-      if (['set-origin-policy', 'remove-origin-policy', 'set-approval-mode', 'add-origin', 'remove-origin', 'set-enabled', 'set-site-permission'].includes(action ?? '')) {
+      if (['set-origin-policy', 'remove-origin-policy', 'set-approval-mode', 'add-origin', 'remove-origin', 'set-site-permission'].includes(action ?? '')) {
         browserAccess.invalidate();
         browserPermissions.clear();
         browser.refreshPermissions();
@@ -1686,6 +1688,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
   });
   early.add(() => { browserRuntimeAvailable = false; browser.dispose(); });
+  syncBrowserPluginState = async () => {
+    await browserPreferences.refreshEnabled();
+    browserAccess.invalidate();
+    browserPermissions.clear();
+    browser.refreshPermissions();
+    emit('settings:browser-use:changed', browserSnapshot());
+    browser.publish();
+  };
   if (app.isPackaged && options.browserSecretCipher) throw new Error('A packaged application cannot use fixture credential encryption.');
   const browserData = new BrowserDataManagement({ manager: browser, configRoot, resourceDirs, packaged: app.isPackaged, sourceRoots: options.browserImportRoots, fixtureCipher: options.browserSecretCipher,
     windowForOwner: id => mainWindows.get(id),

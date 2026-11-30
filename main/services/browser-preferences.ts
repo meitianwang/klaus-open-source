@@ -128,7 +128,7 @@ export class BrowserPreferences {
     });
   }
 
-  private async refreshEnabled(): Promise<void> {
+  async refreshEnabled(): Promise<void> {
     const answer = object(await this.deps.request('session/installedPlugins', {}));
     const installed = object(answer.installedPlugins ?? answer);
     const record = object(object(installed.plugins)[BROWSER_ID]);
@@ -148,7 +148,6 @@ export class BrowserPreferences {
       if (mutation.ok !== true) throw new IpcHandlerError('PLUGIN_UPDATE_FAILED', String(mutation.error || 'The engine did not persist browser enablement'));
       await this.refreshEnabled();
       if (this.browserEnabled !== enabled) throw new IpcHandlerError('PLUGIN_UPDATE_FAILED', 'The engine did not persist browser enablement');
-      this.deps.changed('set-enabled');
       return { ...mutation, settings: this.get() };
     });
   }

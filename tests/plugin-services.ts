@@ -105,11 +105,17 @@ export function registerPluginServiceTests(h: Harness, freshRoot: () => string):
     assertDeepEqual(calls.sort(), ['session/runtimeCapabilities', 'session/extensionRuntime', 'session/pluginRuntime', 'session/installedPlugins'].sort(), 'exactly four named queries');
   });
   h.test('plugin mutation replies wait for persistence and invalidation and never interpret ACKs as success', async () => {
-    const root = freshRoot(), terminal = deferred(), invalidated = deferred(), calls: unknown[] = []; let entered = false, dirty = false, mode = 'valid';
+    const root = freshRoot(), terminal = deferred(), invalidated = deferred(), calls: unknown[] = [], failureLogs: JsonObject[] = [];
+    let entered = false, dirty = false, mode = 'valid';
     let notice: PluginChange | undefined;
-    const service = new PluginService(deps(root, { requestAcknowledged: async (method, params, field) => {
-      calls.push({ method, params, field }); entered = true; await terminal.promise; return mode === 'valid' ? { persisted: true, restartRequired: false, activationScope: 'next_turn', appliedToCurrentSession: false } : { submissionId: 'ack-only' };
-    }, onChanged: async change => { notice = change; dirty = true; await invalidated.promise; } }));
+    const service = new PluginService(deps(root, {
+      failureLog: info => { failureLogs.push(info); return join(root, 'plugin-failure.log'); },
+      requestAcknowledged: async (method, params, field) => {
+        calls.push({ method, params, field }); entered = true; await terminal.promise;
+        return mode === 'valid' ? { persisted: true, restartRequired: false, activationScope: 'next_turn', appliedToCurrentSession: false } : { submissionId: 'ack-only' };
+      },
+      onChanged: async change => { notice = change; dirty = true; await invalidated.promise; },
+    }));
     try {
       let finished = false; const changing = service.toggle({ id: 'context7@klaus-official', enabled: true }).then(result => { finished = true; return result; });
       await waitFor(() => entered, 1000, 'mutation entered'); assertEqual(dirty, false, 'no invalidation before terminal persistence');
@@ -118,30 +124,62 @@ export function registerPluginServiceTests(h: Harness, freshRoot: () => string):
       const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/plugin-rpc-vectors.json'), 'utf8'));
       assertDeepEqual(notice, { method: vector.requests.toggle.method, id: 'context7@klaus-official', mutation: vector.requests.toggle.result }, 'owner receives the live activation boundary');
       assertDeepEqual(calls[0], { method: vector.requests.toggle.method, params: vector.requests.toggle.params, field: vector.requests.toggle.replyField }, 'committed engine contract');
-      mode = 'ack'; await assertRejects(() => service.uninstall({ id: 'p@local' }), 'missing persisted outcome refused');
+      dirty = false; mode = 'ack';
+      const uninstallReply = object(await service.uninstall({ id: 'p@local' }));
+      assertDeepEqual(uninstallReply, {
+        ok: false, name: 'p@local', error: 'The engine did not persist the plugin change', diagnosticLog: join(root, 'plugin-failure.log'),
+      }, 'missing persisted outcome refused with diagnostic receipt');
+      assertEqual(dirty, false, 'nonpersisted ACK never invalidates');
+      assertEqual(failureLogs.length, 1, 'failure receipt writes one diagnostic record');
+      assertEqual(calls[1] && object(calls[1]).method, 'session/uninstallPlugin', 'uninstall invokes named engine method');
       assertDeepEqual(calls[1], { method: 'session/uninstallPlugin', params: { name: 'p@local', removeFiles: true }, field: 'pluginMutation' }, 'uninstall removes engine-owned copy');
+      const toggleReply = object(await service.toggle({ id: 'p@local', enabled: false }));
+      assertEqual(toggleReply.ok, false, 'nonpersisted toggle ACK refused');
+      assertEqual(dirty, false, 'nonpersisted toggle ACK never invalidates');
       const count = calls.length; await assertRejects(() => service.toggle({ id: 'p@local', enabled: 'true' }), 'boolean validation'); assertEqual(calls.length, count, 'invalid args do not invoke engine');
     } finally { terminal.resolve(); invalidated.resolve(); await service.close(); }
   });
   h.test('browser capability enablement uses the plugin facade and preserves its restart result', async () => {
-    const root = freshRoot(), toggles: boolean[] = [], reads: string[] = []; let enabled = false, legacyChanges = 0;
-    const preferences = new BrowserPreferences({
-      configRoot: root, resourceDirs: [], changed: () => { legacyChanges++; },
-      request: async method => {
-        reads.push(method);
-        if (method === 'session/installedPlugins') return { installedPlugins: { version: 1, plugins: { 'browser@builtin': { enabled } } } };
-        assertEqual(method, 'config/read', 'browser package path remains in engine settings');
-        return { values: { plugins: { 'browser@builtin': { installPath: '/fixture/browser', enabled: false } } } };
+    const root = freshRoot(), toggles: boolean[] = [], reads: string[] = []; let enabled = false, legacyChanges = 0, pluginEvents = 0;
+    let preferences!: BrowserPreferences;
+    const service = new PluginService(deps(root, {
+      requestAcknowledged: async (method, params) => {
+        assertEqual(method, 'session/setInstalledPluginEnabled', 'browser toggle uses named plugin facade');
+        enabled = params.enabled === true;
+        return { persisted: true, restartRequired: true, activationScope: 'endpoint_restart', appliedToCurrentSession: false };
       },
-      setPluginEnabled: async next => { toggles.push(next); enabled = next; return { ok: true, restartRequired: true }; },
-    });
-    const result = object(await preferences.setEnabled(true));
-    assertDeepEqual(toggles, [true], 'browser delegates to the named plugin mutation path');
-    const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/plugin-rpc-vectors.json'), 'utf8'));
-    assert(reads.includes(vector.requests.browserEnablementRead.method), 'browser status reads the engine-owned plugin ledger');
-    assertEqual(result.restartRequired, true, 'endpoint restart requirement reaches the renderer');
-    assertEqual(object(result.settings).enabled, true, 'browser state is refreshed from the persisted engine row');
-    assertEqual(legacyChanges, 0, 'plugin facade owns invalidation and preferences events');
+      onChanged: async change => {
+        if (change.id === 'browser@builtin') {
+          pluginEvents++;
+          await preferences.refreshEnabled();
+        }
+      },
+    }));
+    try {
+      preferences = new BrowserPreferences({
+        configRoot: root, resourceDirs: [], changed: () => { legacyChanges++; },
+        request: async method => {
+          reads.push(method);
+          if (method === 'session/installedPlugins') return { installedPlugins: { version: 1, plugins: { 'browser@builtin': { enabled } } } };
+          assertEqual(method, 'config/read', 'browser package path remains in engine settings');
+          return { values: { plugins: { 'browser@builtin': { installPath: '/fixture/browser', enabled: false } } } };
+        },
+        setPluginEnabled: async next => { toggles.push(next); return service.toggle({ id: 'browser@builtin', enabled: next }); },
+      });
+      const result = object(await preferences.setEnabled(true));
+      assertDeepEqual(toggles, [true], 'browser delegates to the named plugin mutation path');
+      const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/plugin-rpc-vectors.json'), 'utf8'));
+      assert(reads.includes(vector.requests.browserEnablementRead.method), 'browser status reads the engine-owned plugin ledger');
+      assertEqual(result.restartRequired, true, 'endpoint restart requirement reaches the renderer');
+      assertEqual(object(result.settings).enabled, true, 'browser state is refreshed from the persisted engine row');
+      assertEqual(pluginEvents, 1, 'plugin facade notifies browser state once');
+      assertEqual(legacyChanges, 0, 'plugin facade owns invalidation and preferences events');
+      const directToggle = object(await service.toggle({ id: 'browser@builtin', enabled: false }));
+      assertEqual(directToggle.ok, true, 'direct plugin toggle succeeds');
+      assertEqual(preferences.enabled(), false, 'direct plugin toggle refreshes browser enablement through plugin facade');
+      assertEqual(pluginEvents, 2, 'plugin facade notifies direct browser plugin toggle');
+      assertEqual(legacyChanges, 0, 'direct plugin toggle still avoids duplicate legacy change notifications');
+    } finally { await service.close(); }
   });
   h.test('endpoint plugin dirtiness stays visible for cold and newly created sessions until the owner restarts', async () => {
     const root = freshRoot(); let dirty = true;
