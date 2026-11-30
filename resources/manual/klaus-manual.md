@@ -1062,7 +1062,7 @@ Klaus 处理完却没给出回复时，会先被提醒一次；仍然没有，�
 
 ### 官方插件一览
 
-- **设计与制作**：设计画布 `design`、PPT `ppt`、视频剪辑 `video-editing`、原型 `prototype-studio`、图表 `digram`、3D 工作室 `model3d` 1.4.0、图片编辑 `photo-editing`、动态图形 `motion-graphics`、火柴人视频 `stickman-video-director`。
+- **设计与制作**：设计画布 `design`、PPT `ppt`、视频剪辑 `video-editing`、原型 `prototype-studio`、图表 `digram`、3D 工作室 `model3d`、图片编辑 `photo-editing`、动态图形 `motion-graphics`、火柴人视频 `stickman-video-director`。
 - **研究与文档**：投研 `equity-research`、排版 `latex`、Office 文档 `office-bridge`、逆向工程 `reverse-engineering`。
 - **设备与声音**：iPhone 操控 `iphoneuse`、音轨分离 `audio-separator`、音色转换 `voice-clone`。
 
