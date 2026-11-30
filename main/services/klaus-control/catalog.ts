@@ -418,7 +418,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setUltraMode",
         "channel": "session:set-ultra-mode",
-        "args": "{ enabled: boolean, sessionId?: string } — Enable Parallel mode (并行, /parallel or /ultra) for proactive parallel delegation with model-resolved request effort while retaining the saved native choice. Changes one conversation and updates the default for future conversations while leaving other existing conversations unchanged; omit sessionId to change only that default",
+        "args": "{ enabled: boolean, sessionId?: string } — Enable Parallel execution mode (并行, selected in the top-right composer dropdown before first send) for proactive parallel delegation with model-resolved request effort while retaining the saved native choice. Changes one conversation and updates the default for future conversations while leaving other existing conversations unchanged; omit sessionId to change only that default",
         "confirm": false,
         "currentSession": true
       },
@@ -2201,7 +2201,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:image-selection:set",
-        "args": "{ selection: 'codex'|'cursor'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'custom', model?: string } — the optional concrete image model is validated and saved atomically with the source; generation and editing use that same model, and editing requires that model to support references",
+        "args": "{ selection: 'none'|'codex'|'cursor'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'bailian'|'minimax', model?: string } — the optional concrete image model is validated and saved atomically with the source; generation and editing use that same model, and editing requires that model to support references",
         "confirm": false,
         "currentSession": false
       }
@@ -2228,7 +2228,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:video-selection:set",
-        "args": "{ selection: 'minimax'|'workbuddy'|'qwenwork'|'trae'|'custom', model?: string } — an optional concrete model is validated and saved atomically with the source",
+        "args": "{ selection: 'none'|'minimax'|'workbuddy'|'qwenwork'|'trae'|'bailian', model?: string } — an optional concrete model is validated and saved atomically with the source",
         "confirm": false,
         "currentSession": false
       }
@@ -2255,7 +2255,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setConfig",
         "channel": "settings:video-gen:set",
-        "args": "{ source?: string, baseUrl?: string, apiKey?: string, model?: string } — source workbuddy, qwenwork or minimax updates only the supplied source-specific model preference; other sources replace the whole custom row: an omitted field is erased, including apiKey (redacted from agent reads, so leave key edits to the user in settings).",
+        "args": "{ source?: string, baseUrl?: string, apiKey?: string, model?: string } — source workbuddy, qwenwork, minimax or bailian updates only the supplied source-specific model preference; other sources replace the whole custom row: an omitted field is erased, including apiKey (redacted from agent reads, so leave key edits to the user in settings).",
         "confirm": false,
         "currentSession": false
       }
@@ -3232,7 +3232,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "set",
         "channel": "settings:mobile-bridge:set",
-        "args": "{ enabled: boolean }",
+        "args": "{ enabled?: boolean, allowDesktopRemoteExecution?: boolean } — toggle phone remote control and/or same-account desktop remote execution",
         "confirm": false,
         "currentSession": false
       },
