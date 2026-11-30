@@ -17,8 +17,8 @@ import { worldMatrixOf, matrixToTransform, invertMatrix, multiplyMatrices, quate
 import {
   defaultMaterial, documentSummary, emptyDocument, findObject, geometryKey, oneVec, parseDocument,
   safeName, serializeDocument, zeroVec,
-  LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, TONE_MAPPINGS, WEATHER_MODES,
-  type LightingPreset, type MeshBlock, type Model3DDocument, type Modifier3D, type Object3DRecord, type PrimitiveKind, type ToneMappingMode, type Vec3, type WeatherMode,
+  LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, SHADING_MODES, TONE_MAPPINGS, WEATHER_MODES,
+  type LightingPreset, type MeshBlock, type Model3DDocument, type Modifier3D, type Object3DRecord, type PrimitiveKind, type ShadingMode, type ToneMappingMode, type Vec3, type WeatherMode,
 } from './model';
 
 /**
@@ -501,6 +501,58 @@ export class Model3DService {
         const preset = string(fields.lighting_preset);
         if (!(LIGHTING_PRESETS as readonly string[]).includes(preset)) throw new Error(`lighting_preset must be one of: ${LIGHTING_PRESETS.join(', ')}`);
         scene.lightingPreset = preset as LightingPreset;
+      }
+    }
+    if (fields.shading_mode !== undefined) {
+      if (fields.shading_mode === null) delete scene.shadingMode;
+      else {
+        const mode = string(fields.shading_mode);
+        if (!(SHADING_MODES as readonly string[]).includes(mode)) throw new Error(`shading_mode must be one of: ${SHADING_MODES.join(', ')}`);
+        scene.shadingMode = mode as ShadingMode;
+      }
+    }
+    if (fields.toon_steps !== undefined) {
+      if (fields.toon_steps === null) delete scene.toonSteps;
+      else {
+        const val = Number(fields.toon_steps);
+        if (!Number.isFinite(val)) throw new Error('toon_steps must be a finite number.');
+        scene.toonSteps = Math.max(2, Math.min(6, Math.round(val)));
+      }
+    }
+    if (fields.toon_outline !== undefined) {
+      if (fields.toon_outline === null) delete scene.toonOutline;
+      else scene.toonOutline = fields.toon_outline === true;
+    }
+    if (fields.toon_outline_width !== undefined) {
+      if (fields.toon_outline_width === null) delete scene.toonOutlineWidth;
+      else {
+        const val = Number(fields.toon_outline_width);
+        if (!Number.isFinite(val)) throw new Error('toon_outline_width must be a finite number.');
+        scene.toonOutlineWidth = Math.max(0, Math.min(0.05, val));
+      }
+    }
+    if (fields.toon_outline_color !== undefined) {
+      if (fields.toon_outline_color === null) delete scene.toonOutlineColor;
+      else {
+        const col = arrayOfNumbers(fields.toon_outline_color, [0.04, 0.03, 0.06]);
+        if (col.length < 3) throw new Error('toon_outline_color requires 3 RGB numbers.');
+        scene.toonOutlineColor = [Math.max(0, Math.min(1, col[0]!)), Math.max(0, Math.min(1, col[1]!)), Math.max(0, Math.min(1, col[2]!))];
+      }
+    }
+    if (fields.toon_shadow_tint !== undefined) {
+      if (fields.toon_shadow_tint === null) delete scene.toonShadowTint;
+      else {
+        const col = arrayOfNumbers(fields.toon_shadow_tint, [0.58, 0.56, 0.74]);
+        if (col.length < 3) throw new Error('toon_shadow_tint requires 3 RGB numbers.');
+        scene.toonShadowTint = [Math.max(0, Math.min(1, col[0]!)), Math.max(0, Math.min(1, col[1]!)), Math.max(0, Math.min(1, col[2]!))];
+      }
+    }
+    if (fields.toon_rim_strength !== undefined) {
+      if (fields.toon_rim_strength === null) delete scene.toonRimStrength;
+      else {
+        const val = Number(fields.toon_rim_strength);
+        if (!Number.isFinite(val)) throw new Error('toon_rim_strength must be a finite number.');
+        scene.toonRimStrength = Math.max(0, Math.min(2, val));
       }
     }
     if (fields.tone_mapping !== undefined) {

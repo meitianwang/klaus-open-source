@@ -584,6 +584,7 @@ export class Model3DViewport {
     const background = document.scene?.background
     this.scene.background = background?.length && background.length >= 3 ? new THREE.Color().setRGB(background[0], background[1], background[2], THREE.LinearSRGBColorSpace) : null
     this.bindSkins()
+    if (this.environmentFx) this.environmentFx.syncSceneOutlines(this.root)
     this.setFrame(this.frame, this.clip)
     this.refreshEmphasis()
     if (isAnimatedEnvironment(document.scene)) this.startLoop()
@@ -756,6 +757,7 @@ export class Model3DViewport {
     this.applyMeshAppearance(mesh, current)
     this.meshErrors.delete(item.name)
     this.bindSkins()
+    if (this.environmentFx) this.environmentFx.syncMeshOutline(mesh)
     this.applyFrame()
     if (wasSelected) { this.selected = null; this.select(item.name) }
     this.refreshEmphasis()
@@ -1197,6 +1199,7 @@ function disposeObject(object: THREE.Object3D): void {
   object.traverse(child => {
     const mesh = child as THREE.Mesh
     if (!mesh.isMesh) return
+    if (mesh.userData.toonOutline === true) return
     if (mesh instanceof THREE.SkinnedMesh) mesh.skeleton?.dispose()
     // Shared materials belong to the material cache and shared geometries to
     // the geometry_key cache; only what this object created on its own is freed.
@@ -1215,6 +1218,7 @@ function highlightableMeshes(object: THREE.Object3D): THREE.Mesh[] {
   object.traverse(child => {
     const mesh = child as THREE.Mesh
     if (!mesh.isMesh) return
+    if (mesh.userData.toonOutline === true || mesh.userData.environmentFx === true) return
     const material = mesh.material
     if (child.userData.modelName !== object.userData.modelName) return
     if (!material || !(Array.isArray(material) ? material : [material]).some(m => m instanceof THREE.MeshStandardMaterial)) return

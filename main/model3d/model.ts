@@ -39,8 +39,11 @@ export type ModifierType = (typeof MODIFIER_TYPES)[number];
 export type ObjectType = 'MESH' | 'CAMERA' | 'LIGHT' | 'EMPTY';
 export type LightType = 'SUN' | 'POINT' | 'SPOT' | 'AREA';
 
-export const LIGHTING_PRESETS = ['studio', 'contrast_warm_cool', 'rain_night', 'neutral', 'none'] as const;
+export const LIGHTING_PRESETS = ['studio', 'anime_studio', 'contrast_warm_cool', 'rain_night', 'neutral', 'none'] as const;
 export type LightingPreset = (typeof LIGHTING_PRESETS)[number];
+
+export const SHADING_MODES = ['pbr', 'toon', 'toon_hybrid'] as const;
+export type ShadingMode = (typeof SHADING_MODES)[number];
 
 export const TONE_MAPPINGS = ['aces', 'agx', 'neutral'] as const;
 export type ToneMappingMode = (typeof TONE_MAPPINGS)[number];
@@ -176,6 +179,13 @@ export interface SceneSettings {
   currentFrame?: number;
   activeClip?: string;
   lightingPreset?: LightingPreset;
+  shadingMode?: ShadingMode;
+  toonSteps?: number;
+  toonOutline?: boolean;
+  toonOutlineWidth?: number;
+  toonOutlineColor?: number[];
+  toonShadowTint?: number[];
+  toonRimStrength?: number;
   toneMapping?: ToneMappingMode;
   exposure?: number;
   weather?: WeatherMode;
@@ -488,6 +498,13 @@ export function parseDocument(input: unknown): Model3DDocument {
       ...(scene.currentFrame !== undefined ? { currentFrame: boundedInteger(scene.currentFrame, 1, 1_000_000, 'current frame') } : {}),
       ...(typeof scene.activeClip === 'string' ? { activeClip: scene.activeClip } : {}),
       ...((LIGHTING_PRESETS as readonly string[]).includes(string(scene.lightingPreset)) ? { lightingPreset: scene.lightingPreset as LightingPreset } : {}),
+      ...((SHADING_MODES as readonly string[]).includes(string(scene.shadingMode)) ? { shadingMode: scene.shadingMode as ShadingMode } : {}),
+      ...(scene.toonSteps !== undefined ? { toonSteps: Math.max(2, Math.min(6, Math.round(finiteNumber(scene.toonSteps, 3)))) } : {}),
+      ...(typeof scene.toonOutline === 'boolean' ? { toonOutline: scene.toonOutline } : {}),
+      ...(scene.toonOutlineWidth !== undefined ? { toonOutlineWidth: Math.max(0, Math.min(0.05, finiteNumber(scene.toonOutlineWidth, 0.006))) } : {}),
+      ...(Array.isArray(scene.toonOutlineColor) && scene.toonOutlineColor.length >= 3 ? { toonOutlineColor: finiteArray(scene.toonOutlineColor, 'toon outline colour', 3).slice(0, 3).map(v => Math.max(0, Math.min(1, v))) } : {}),
+      ...(Array.isArray(scene.toonShadowTint) && scene.toonShadowTint.length >= 3 ? { toonShadowTint: finiteArray(scene.toonShadowTint, 'toon shadow tint', 3).slice(0, 3).map(v => Math.max(0, Math.min(1, v))) } : {}),
+      ...(scene.toonRimStrength !== undefined ? { toonRimStrength: Math.max(0, Math.min(2, finiteNumber(scene.toonRimStrength, 0.55))) } : {}),
       ...((TONE_MAPPINGS as readonly string[]).includes(string(scene.toneMapping)) ? { toneMapping: scene.toneMapping as ToneMappingMode } : {}),
       ...(scene.exposure !== undefined ? { exposure: Math.max(0.05, Math.min(10, finiteNumber(scene.exposure, 1))) } : {}),
       ...((WEATHER_MODES as readonly string[]).includes(string(scene.weather)) ? { weather: scene.weather as WeatherMode } : {}),

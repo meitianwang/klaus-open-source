@@ -160,4 +160,40 @@ h.test('stale saves and invalid or oversized texture imports leave the live docu
   const hugePath = join(evidence, 'oversized-header.png'); writeFileSync(hugePath, huge); await failUnchanged('model3d_texture', { action: 'import', name: 'Huge', path: hugePath }, /dimensions|pixel limit/i);
 });
 
+h.test('anime_studio lighting and toon cel-shading settings validate and round-trip through .model3d.json', async () => {
+  await call('model3d_scene_settings', {
+    lighting_preset: 'anime_studio',
+    shading_mode: 'toon_hybrid',
+    toon_steps: 4,
+    toon_outline: true,
+    toon_outline_width: 0.007,
+    toon_outline_color: [0.05, 0.04, 0.08],
+    toon_shadow_tint: [0.6, 0.56, 0.78],
+    toon_rim_strength: 0.75,
+  });
+  const doc = read();
+  assertEqual(doc.scene.lightingPreset, 'anime_studio', 'Persisted anime_studio lighting preset');
+  assertEqual(doc.scene.shadingMode, 'toon_hybrid', 'Persisted toon_hybrid shading mode');
+  assertEqual(doc.scene.toonSteps, 4, 'Persisted toon_steps');
+  assertEqual(doc.scene.toonOutline, true, 'Persisted toon_outline');
+  near([doc.scene.toonOutlineWidth!], [0.007], 'Persisted toon_outline_width');
+  near(doc.scene.toonOutlineColor!, [0.05, 0.04, 0.08], 'Persisted toon_outline_color');
+  near(doc.scene.toonShadowTint!, [0.6, 0.56, 0.78], 'Persisted toon_shadow_tint');
+  near([doc.scene.toonRimStrength!], [0.75], 'Persisted toon_rim_strength');
+
+  const docPath = join(evidence, 'anime-toon-settings.model3d.json');
+  await call('model3d_document', { action: 'save', path: docPath });
+  const reloadedOwner = 'reloaded-toon-owner';
+  await call('model3d_scene', { action: 'new' }, reloadedOwner);
+  await call('model3d_document', { action: 'load', path: docPath }, reloadedOwner);
+  const reloaded = read(reloadedOwner);
+  assertEqual(reloaded.scene.lightingPreset, 'anime_studio', 'Reloaded anime_studio preset');
+  assertEqual(reloaded.scene.shadingMode, 'toon_hybrid', 'Reloaded shading mode');
+  assertEqual(reloaded.scene.toonSteps, 4, 'Reloaded toon_steps');
+  assertEqual(reloaded.scene.toonOutline, true, 'Reloaded toon_outline');
+  near(reloaded.scene.toonShadowTint!, [0.6, 0.56, 0.78], 'Reloaded toon_shadow_tint');
+
+  await failUnchanged('model3d_scene_settings', { shading_mode: 'watercolor' }, /shading_mode/i);
+});
+
 void h.finish(join(evidence, 'result.json'), 'model3d-production').then(async code => { await service.shutdown(); process.exitCode = code; });

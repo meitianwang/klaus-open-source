@@ -1,5 +1,5 @@
 import type { Data } from '../visuals/data';
-import { LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, TONE_MAPPINGS, WEATHER_MODES } from './model';
+import { LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, SHADING_MODES, TONE_MAPPINGS, WEATHER_MODES } from './model';
 
 /**
  * The agent-facing 3D tool surface.
@@ -72,10 +72,17 @@ export function model3dTools(): Data[] {
         base_color_texture:{type:['string','null']},metallic_roughness_texture:{type:['string','null']},normal_texture:{type:['string','null']},occlusion_texture:{type:['string','null']},emissive_texture:{type:['string','null']},texture_uv_set:{type:'integer',enum:[0,1]},double_sided:boolean,alpha_mode:{...string,enum:['OPAQUE','MASK','BLEND']},alpha_cutoff:number,
         assign_to: { type: 'array', items: string, description: 'Objects to assign this material to (slot 0).' } },
       mutating, ['name']),
-    spec('model3d_scene_settings', 'Set the render resolution, frame range, fps, background colour, active camera, studio lighting/tone-mapping preset, dynamic rain weather, surface wetness droplets and realtime planar ground reflection.',
+    spec('model3d_scene_settings', 'Set the render resolution, frame range, fps, background colour, active camera, studio lighting/tone-mapping preset, anime/cel toon shading & ink outlines, dynamic rain weather, surface wetness droplets and realtime planar ground reflection.',
       { id, resolution_x: number, resolution_y: number,render_engine:{...string,enum:['raster','pathtrace']},render_samples:number,render_bounces:number,
         frame_start: number, frame_end: number, fps: number, active_camera: string, background: { type: 'array', items: number, minItems: 3, maxItems: 4 },
-        lighting_preset: { type: ['string', 'null'], enum: [...LIGHTING_PRESETS, null], description: 'Studio environment reflection and key/fill/rim rig preset (studio, contrast_warm_cool, rain_night, neutral, none).' },
+        lighting_preset: { type: ['string', 'null'], enum: [...LIGHTING_PRESETS, null], description: 'Studio environment reflection and key/fill/rim rig preset (studio, anime_studio, contrast_warm_cool, rain_night, neutral, none).' },
+        shading_mode: { type: ['string', 'null'], enum: [...SHADING_MODES, null], description: 'Material shading style: pbr (default realistic PBR), toon (stepped anime cel shading with chromatic shadows & rim), or toon_hybrid (cel-shaded skin/cloth/hair while preserving metallic armor highlights).' },
+        toon_steps: { ...number, description: 'Number of cel-shading light steps when shading_mode is toon or toon_hybrid (2 to 6, default 3).' },
+        toon_outline: { type: ['boolean', 'null'], description: 'Enable smooth-normal inverted-hull ink outlines on meshes (defaults to true in toon/toon_hybrid modes, false in pbr).' },
+        toon_outline_width: { ...number, description: 'View-stabilized ink outline extrusion thickness (0 to 0.05, default 0.006).' },
+        toon_outline_color: { type: 'array', items: number, minItems: 3, maxItems: 3, description: 'Linear RGB ink outline colour [r, g, b] (default [0.04, 0.03, 0.06]).' },
+        toon_shadow_tint: { type: 'array', items: number, minItems: 3, maxItems: 3, description: 'Linear RGB chromatic shadow tint [r, g, b] for cel shadow bands (default [0.58, 0.56, 0.74]).' },
+        toon_rim_strength: { ...number, description: 'Fresnel anime rim highlight strength in toon modes (0 to 2, default 0.55).' },
         tone_mapping: { ...string, enum: [...TONE_MAPPINGS], description: 'Tone-mapping curve (aces, agx, neutral).' },
         exposure: { ...number, description: 'Renderer exposure multiplier (0.05 to 10, default 1).' },
         weather: { ...string, enum: [...WEATHER_MODES], description: 'Realtime atmospheric weather state (clear or rain).' },

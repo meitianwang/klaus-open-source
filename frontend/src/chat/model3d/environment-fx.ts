@@ -1,11 +1,19 @@
 import * as THREE from 'three'
 
-export type LightingPreset = 'studio' | 'contrast_warm_cool' | 'rain_night' | 'neutral' | 'none'
+export type LightingPreset = 'studio' | 'anime_studio' | 'contrast_warm_cool' | 'rain_night' | 'neutral' | 'none'
+export type ShadingMode = 'pbr' | 'toon' | 'toon_hybrid'
 export type ToneMappingMode = 'aces' | 'agx' | 'neutral'
 export type WeatherMode = 'clear' | 'rain'
 
 export interface SceneEnvironmentSettings {
   lightingPreset?: LightingPreset
+  shadingMode?: ShadingMode
+  toonSteps?: number
+  toonOutline?: boolean
+  toonOutlineWidth?: number
+  toonOutlineColor?: number[]
+  toonShadowTint?: number[]
+  toonRimStrength?: number
   toneMapping?: ToneMappingMode
   exposure?: number
   weather?: WeatherMode
@@ -38,6 +46,13 @@ const RIG_PRESETS: Record<Exclude<LightingPreset, 'none'>, LightRigColors> = {
     fillColor: 0x9ec2ff, fillIntensity: 0.60, fillPos: [-7.5, 5.5, -5.5],
     rimColor: 0xd6e8ff, rimIntensity: 0.58, rimPos: [-3.5, 6.5, -8.5],
     envIntensity: 0.85,
+  },
+  anime_studio: {
+    sky: 0xf7f9ff, ground: 0x6c6b86, hemiIntensity: 0.88,
+    keyColor: 0xfff7ee, keyIntensity: 1.65, keyPos: [4.2, 7.5, 8.8],
+    fillColor: 0xc2d8ff, fillIntensity: 0.72, fillPos: [-6.8, 4.8, 3.5],
+    rimColor: 0xe4f0ff, rimIntensity: 0.92, rimPos: [-2.8, 6.5, -8.0],
+    envIntensity: 0.62,
   },
   contrast_warm_cool: {
     sky: 0x9bbcff, ground: 0x1e222b, hemiIntensity: 0.42,
@@ -81,6 +96,59 @@ export function isAnimatedEnvironment(settings?: SceneEnvironmentSettings): bool
   return rain || wet
 }
 
+export function resolveEffectiveShadingMode(settings?: SceneEnvironmentSettings): ShadingMode {
+  if (settings?.shadingMode === 'toon' || settings?.shadingMode === 'toon_hybrid') return settings.shadingMode
+  return 'pbr'
+}
+
+export function resolveEffectiveToonOutline(settings?: SceneEnvironmentSettings): boolean {
+  if (typeof settings?.toonOutline === 'boolean') return settings.toonOutline
+  return resolveEffectiveShadingMode(settings) !== 'pbr'
+}
+
+/**
+ * Compute position-welded smooth averaged normals on a BufferGeometry so inverted-hull
+ * toon outlines stay watertight across UV seams and hard-edged bevel splits.
+ */
+export function ensureSmoothOutlineNormals(geometry: THREE.BufferGeometry): void {
+  if (geometry.userData.hasOutlineNormals === true && geometry.getAttribute('aOutlineNormal')) return
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute | undefined
+  if (!pos || pos.count === 0) return
+  let norm = geometry.getAttribute('normal') as THREE.BufferAttribute | undefined
+  if (!norm) {
+    geometry.computeVertexNormals()
+    norm = geometry.getAttribute('normal') as THREE.BufferAttribute | undefined
+  }
+  if (!norm) return
+
+  const count = pos.count
+  const accum = new Map<string, [number, number, number]>()
+  const keys = new Array<string>(count)
+  for (let i = 0; i < count; i++) {
+    const key = `${Math.round(pos.getX(i) * 10000)},${Math.round(pos.getY(i) * 10000)},${Math.round(pos.getZ(i) * 10000)}`
+    keys[i] = key
+    const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i)
+    const entry = accum.get(key)
+    if (entry) {
+      entry[0] += nx
+      entry[1] += ny
+      entry[2] += nz
+    } else {
+      accum.set(key, [nx, ny, nz])
+    }
+  }
+  const smooth = new Float32Array(count * 3)
+  for (let i = 0; i < count; i++) {
+    const entry = accum.get(keys[i]!)!
+    const len = Math.hypot(entry[0], entry[1], entry[2]) || 1
+    smooth[i * 3] = entry[0] / len
+    smooth[i * 3 + 1] = entry[1] / len
+    smooth[i * 3 + 2] = entry[2] / len
+  }
+  geometry.setAttribute('aOutlineNormal', new THREE.BufferAttribute(smooth, 3))
+  geometry.userData.hasOutlineNormals = true
+}
+
 export class ViewportEnvironmentFX {
   // No class-field initializers: keeps safari15 build free of shared `_defineProperty` helpers.
   private readonly renderer: THREE.WebGLRenderer | undefined
@@ -95,6 +163,19 @@ export class ViewportEnvironmentFX {
     uWetAmount: { value: number }
     uWetSlide: { value: number }
   }
+  private readonly toonUniforms: {
+    uToonMode: { value: number }
+    uToonSteps: { value: number }
+    uToonShadowTint: { value: THREE.Color }
+    uToonRimStrength: { value: number }
+  }
+  private readonly outlineUniforms: {
+    uOutlineWidth: { value: number }
+    uOutlineColor: { value: THREE.Color }
+  }
+  private outlineMat: THREE.ShaderMaterial | null
+  private activeShadingMode: ShadingMode
+  private activeToonOutline: boolean
   private groundMesh: THREE.Mesh | null
   private groundMat: THREE.ShaderMaterial | null
   private reflectTarget: THREE.WebGLRenderTarget | null
@@ -116,6 +197,19 @@ export class ViewportEnvironmentFX {
       uWetAmount: { value: 0 },
       uWetSlide: { value: 0 },
     }
+    this.toonUniforms = {
+      uToonMode: { value: 0 },
+      uToonSteps: { value: 3 },
+      uToonShadowTint: { value: new THREE.Color(0.58, 0.56, 0.74) },
+      uToonRimStrength: { value: 0.55 },
+    }
+    this.outlineUniforms = {
+      uOutlineWidth: { value: 0.006 },
+      uOutlineColor: { value: new THREE.Color(0.04, 0.03, 0.06) },
+    }
+    this.outlineMat = null
+    this.activeShadingMode = 'pbr'
+    this.activeToonOutline = false
     this.groundMesh = null
     this.groundMat = null
     this.reflectTarget = null
@@ -186,8 +280,9 @@ export class ViewportEnvironmentFX {
       }
     }
 
-    // 3. Dynamic surface wetness & raindrop shader state
+    // 3. Dynamic surface wetness, raindrop & anime toon shading state
     const prevWetActive = this.wetUniforms.uWetAmount.value > 0.001
+    const prevShadingMode = this.activeShadingMode
     const nextWet = resolveEffectiveWetness(settings)
     const isRain = settings?.weather === 'rain'
     const rainIntensity = isRain
@@ -196,6 +291,41 @@ export class ViewportEnvironmentFX {
     this.wetUniforms.uWetAmount.value = nextWet
     this.wetUniforms.uWetSlide.value = isRain ? 1.0 : 0.0
     this.activeRainIntensity = rainIntensity
+
+    const nextShading = resolveEffectiveShadingMode(settings)
+    this.activeShadingMode = nextShading
+    this.toonUniforms.uToonMode.value = nextShading === 'toon' ? 1.0 : nextShading === 'toon_hybrid' ? 2.0 : 0.0
+    this.toonUniforms.uToonSteps.value = typeof settings?.toonSteps === 'number' && Number.isFinite(settings.toonSteps)
+      ? Math.max(2, Math.min(6, Math.round(settings.toonSteps)))
+      : 3
+    if (Array.isArray(settings?.toonShadowTint) && settings.toonShadowTint.length >= 3) {
+      this.toonUniforms.uToonShadowTint.value.setRGB(
+        settings.toonShadowTint[0]!,
+        settings.toonShadowTint[1]!,
+        settings.toonShadowTint[2]!,
+        THREE.LinearSRGBColorSpace,
+      )
+    } else {
+      this.toonUniforms.uToonShadowTint.value.setRGB(0.58, 0.56, 0.74, THREE.LinearSRGBColorSpace)
+    }
+    this.toonUniforms.uToonRimStrength.value = typeof settings?.toonRimStrength === 'number' && Number.isFinite(settings.toonRimStrength)
+      ? Math.max(0, Math.min(2, settings.toonRimStrength))
+      : 0.55
+
+    this.activeToonOutline = resolveEffectiveToonOutline(settings)
+    this.outlineUniforms.uOutlineWidth.value = typeof settings?.toonOutlineWidth === 'number' && Number.isFinite(settings.toonOutlineWidth)
+      ? Math.max(0, Math.min(0.05, settings.toonOutlineWidth))
+      : 0.006
+    if (Array.isArray(settings?.toonOutlineColor) && settings.toonOutlineColor.length >= 3) {
+      this.outlineUniforms.uOutlineColor.value.setRGB(
+        settings.toonOutlineColor[0]!,
+        settings.toonOutlineColor[1]!,
+        settings.toonOutlineColor[2]!,
+        THREE.LinearSRGBColorSpace,
+      )
+    } else {
+      this.outlineUniforms.uOutlineColor.value.setRGB(0.04, 0.03, 0.06, THREE.LinearSRGBColorSpace)
+    }
 
     // 4. Planar puddle reflection ground & falling rain streaks
     const wantGround = settings?.groundReflection === true
@@ -223,71 +353,218 @@ export class ViewportEnvironmentFX {
     }
 
     const nextWetActive = nextWet > 0.001
-    return prevWetActive !== nextWetActive
+    return prevWetActive !== nextWetActive || prevShadingMode !== nextShading
   }
 
-  /** Attach or remove dynamic surface raindrop/wetness shader hook on a standard PBR material. */
+  /** Attach or remove dynamic surface wetness and/or anime cel-shading hooks on a standard material. */
   syncMaterialShader(material: THREE.MeshStandardMaterial): void {
-    const active = this.wetUniforms.uWetAmount.value > 0.001
-    const tag = active ? 'klaus-wet-surface-v1' : 'standard'
+    const wetActive = this.wetUniforms.uWetAmount.value > 0.001
+    const toonActive = this.activeShadingMode !== 'pbr'
+    const tag = (!wetActive && !toonActive)
+      ? 'standard'
+      : `klaus-fx-w${wetActive ? 1 : 0}-t${toonActive ? 1 : 0}-v2`
     if (material.userData.wetShaderTag === tag) return
     material.userData.wetShaderTag = tag
-    if (!active) {
+    if (tag === 'standard') {
       material.customProgramCacheKey = () => 'standard'
       material.onBeforeCompile = () => {}
       material.needsUpdate = true
       return
     }
-    const uniforms = this.wetUniforms
-    material.customProgramCacheKey = () => 'klaus-wet-surface-v1'
+    const wetUniforms = this.wetUniforms
+    const toonUniforms = this.toonUniforms
+    material.customProgramCacheKey = () => tag
     material.onBeforeCompile = shader => {
-      shader.uniforms.uWetTime = uniforms.uWetTime
-      shader.uniforms.uWetAmount = uniforms.uWetAmount
-      shader.uniforms.uWetSlide = uniforms.uWetSlide
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vKlausWetPos;\nvarying vec3 vKlausWetNorm;')
-        .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvKlausWetPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvKlausWetNorm = normalize(mat3(modelMatrix) * objectNormal);')
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', `#include <common>
-          uniform float uWetTime;
-          uniform float uWetAmount;
-          uniform float uWetSlide;
-          varying vec3 vKlausWetPos;
-          varying vec3 vKlausWetNorm;
-          float klausWetHash(vec2 p) {
-            p = fract(p * vec2(234.34, 435.345));
-            p += dot(p, p + 34.23);
-            return fract(p.x * p.y);
-          }
-          vec3 klausEvalWetDrops(vec3 wp, vec3 wn, float t, float amount, float slide) {
-            vec2 uv = abs(wn.x) > abs(wn.z) ? wp.zy : wp.xy;
-            vec2 g1 = uv * 85.0;
-            vec2 id1 = floor(g1), f1 = fract(g1) - 0.5;
-            float h1 = klausWetHash(id1);
-            vec2 off1 = (vec2(klausWetHash(id1 + 4.1), klausWetHash(id1 + 9.3)) - 0.5) * 0.44;
-            float d1 = length(f1 - off1);
-            float bead = step(0.42, h1) * smoothstep(0.24, 0.04, d1);
+      if (wetActive) {
+        shader.uniforms.uWetTime = wetUniforms.uWetTime
+        shader.uniforms.uWetAmount = wetUniforms.uWetAmount
+        shader.uniforms.uWetSlide = wetUniforms.uWetSlide
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying vec3 vKlausWetPos;\nvarying vec3 vKlausWetNorm;')
+          .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvKlausWetPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvKlausWetNorm = normalize(mat3(modelMatrix) * objectNormal);')
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', `#include <common>
+            uniform float uWetTime;
+            uniform float uWetAmount;
+            uniform float uWetSlide;
+            varying vec3 vKlausWetPos;
+            varying vec3 vKlausWetNorm;
+            float klausWetHash(vec2 p) {
+              p = fract(p * vec2(234.34, 435.345));
+              p += dot(p, p + 34.23);
+              return fract(p.x * p.y);
+            }
+            vec3 klausEvalWetDrops(vec3 wp, vec3 wn, float t, float amount, float slide) {
+              vec2 uv = abs(wn.x) > abs(wn.z) ? wp.zy : wp.xy;
+              vec2 g1 = uv * 85.0;
+              vec2 id1 = floor(g1), f1 = fract(g1) - 0.5;
+              float h1 = klausWetHash(id1);
+              vec2 off1 = (vec2(klausWetHash(id1 + 4.1), klausWetHash(id1 + 9.3)) - 0.5) * 0.44;
+              float d1 = length(f1 - off1);
+              float bead = step(0.42, h1) * smoothstep(0.24, 0.04, d1);
 
-            float animT = t * slide;
-            vec2 g2 = vec2(uv.x * 44.0, uv.y * 13.0 + animT * 0.55);
-            vec2 id2 = floor(g2), f2 = fract(g2) - 0.5;
-            float h2 = klausWetHash(vec2(id2.x, floor(uv.y * 3.0)));
-            vec2 p2 = vec2(f2.x + sin(uv.y * 36.0 + h2 * 6.2) * 0.12, fract(uv.y * 13.0 + animT * 0.55) - 0.5);
-            float d2 = length(p2 * vec2(1.0, 0.52));
-            float streak = step(0.60, h2) * smoothstep(0.22, 0.02, d2) * (1.0 - abs(wn.y) * 0.65) * slide;
+              float animT = t * slide;
+              vec2 g2 = vec2(uv.x * 44.0, uv.y * 13.0 + animT * 0.55);
+              vec2 id2 = floor(g2), f2 = fract(g2) - 0.5;
+              float h2 = klausWetHash(vec2(id2.x, floor(uv.y * 3.0)));
+              vec2 p2 = vec2(f2.x + sin(uv.y * 36.0 + h2 * 6.2) * 0.12, fract(uv.y * 13.0 + animT * 0.55) - 0.5);
+              float d2 = length(p2 * vec2(1.0, 0.52));
+              float streak = step(0.60, h2) * smoothstep(0.22, 0.02, d2) * (1.0 - abs(wn.y) * 0.65) * slide;
 
-            float upCatch = smoothstep(-0.25, 0.85, wn.y);
-            float w = clamp((bead * (0.45 + 0.55 * upCatch) + streak * 0.95) * amount, 0.0, 1.0);
-            vec2 grad = (f1 - off1) * bead * 2.4 + p2 * streak * 2.0;
-            return vec3(grad, w);
-          }`)
-        .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-          vec3 klausWetSample = klausEvalWetDrops(vKlausWetPos, normalize(vKlausWetNorm), uWetTime, uWetAmount, uWetSlide);
-          roughnessFactor = mix(roughnessFactor, 0.045, klausWetSample.z * 0.88);`)
-        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-          normal = normalize(normal + vec3(klausWetSample.x, klausWetSample.y, 0.0) * 0.22 * klausWetSample.z);`)
+              float upCatch = smoothstep(-0.25, 0.85, wn.y);
+              float w = clamp((bead * (0.45 + 0.55 * upCatch) + streak * 0.95) * amount, 0.0, 1.0);
+              vec2 grad = (f1 - off1) * bead * 2.4 + p2 * streak * 2.0;
+              return vec3(grad, w);
+            }`)
+          .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+            vec3 klausWetSample = klausEvalWetDrops(vKlausWetPos, normalize(vKlausWetNorm), uWetTime, uWetAmount, uWetSlide);
+            roughnessFactor = mix(roughnessFactor, 0.045, klausWetSample.z * 0.88);`)
+          .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+            normal = normalize(normal + vec3(klausWetSample.x, klausWetSample.y, 0.0) * 0.22 * klausWetSample.z);`)
+      }
+      if (toonActive) {
+        shader.uniforms.uToonMode = toonUniforms.uToonMode
+        shader.uniforms.uToonSteps = toonUniforms.uToonSteps
+        shader.uniforms.uToonShadowTint = toonUniforms.uToonShadowTint
+        shader.uniforms.uToonRimStrength = toonUniforms.uToonRimStrength
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', `#include <common>
+            uniform float uToonMode;
+            uniform float uToonSteps;
+            uniform vec3 uToonShadowTint;
+            uniform float uToonRimStrength;`)
+          .replace('#include <opaque_fragment>', `
+            if (uToonMode > 0.5) {
+              vec3 klausAlbedo = max(diffuseColor.rgb, vec3(0.004));
+              vec3 klausIllum = totalDiffuse / klausAlbedo;
+              float klausLum = dot(klausIllum, vec3(0.2126, 0.7152, 0.0722));
+              float klausNormLum = clamp(klausLum * 0.82 + 0.08, 0.0, 1.15);
+              float klausSteps = max(uToonSteps, 2.0);
+              float klausScaled = klausNormLum * klausSteps;
+              float klausIdx = floor(klausScaled);
+              float klausFrac = fract(klausScaled);
+              float klausAa = max(fwidth(klausScaled) * 1.2, 0.06);
+              float klausBand = clamp((klausIdx + smoothstep(0.5 - klausAa, 0.5 + klausAa, klausFrac)) / klausSteps, 0.0, 1.0);
+
+              vec3 klausShadowCol = diffuseColor.rgb * uToonShadowTint;
+              vec3 klausLitCol = diffuseColor.rgb * (0.94 + 0.24 * klausBand);
+              vec3 klausCelDiffuse = mix(klausShadowCol, klausLitCol, smoothstep(0.18, 0.72, klausBand));
+
+              float klausSpecLum = dot(totalSpecular, vec3(0.2126, 0.7152, 0.0722));
+              float klausSpecBand = smoothstep(0.18, 0.34, klausSpecLum) * (1.0 - roughnessFactor * 0.65);
+              vec3 klausCelSpec = mix(vec3(1.0), diffuseColor.rgb * 1.35 + 0.25, 0.35) * klausSpecBand * 0.34;
+
+              float klausNdv = clamp(dot(normalize(normal), normalize(geometryViewDir)), 0.0, 1.0);
+              float klausRimMask = smoothstep(0.38, 0.76, pow(1.0 - klausNdv, 2.5)) * smoothstep(0.15, 0.65, klausBand);
+              vec3 klausCelRim = mix(vec3(1.0), diffuseColor.rgb * 1.3 + 0.35, 0.35) * klausRimMask * uToonRimStrength * 0.52;
+
+              vec3 klausCelTotal = klausCelDiffuse + klausCelSpec + klausCelRim + totalEmissiveRadiance;
+              float klausHybridMix = uToonMode > 1.5 ? smoothstep(0.35, 0.82, metalnessFactor) : 0.0;
+              outgoingLight = mix(klausCelTotal, outgoingLight, klausHybridMix);
+            }
+            #include <opaque_fragment>`)
+      }
     }
     material.needsUpdate = true
+  }
+
+  /** Attach or remove smooth-normal inverted-hull ink outline child on a single scene mesh. */
+  syncMeshOutline(mesh: THREE.Mesh): void {
+    const existing = mesh.children.find(child => child.userData.toonOutline === true) as THREE.Mesh | undefined
+    const want = this.activeToonOutline && this.outlineUniforms.uOutlineWidth.value > 0.00001
+    if (!want) {
+      if (existing) existing.removeFromParent()
+      return
+    }
+    const geo = mesh.geometry
+    if (!geo || !geo.getAttribute('position')) return
+    ensureSmoothOutlineNormals(geo)
+    const mat = this.ensureOutlineMaterial()
+    const isSkinned = mesh instanceof THREE.SkinnedMesh
+    if (existing) {
+      const existingSkinned = existing instanceof THREE.SkinnedMesh
+      if (existing.geometry === geo && existingSkinned === isSkinned) {
+        existing.visible = true
+        if (isSkinned && existing instanceof THREE.SkinnedMesh && mesh.skeleton) {
+          existing.bind(mesh.skeleton, mesh.bindMatrix)
+        }
+        return
+      }
+      existing.removeFromParent()
+    }
+    let outlineMesh: THREE.Mesh
+    if (isSkinned) {
+      const skinnedOutline = new THREE.SkinnedMesh(geo, mat)
+      if (mesh.skeleton) skinnedOutline.bind(mesh.skeleton, mesh.bindMatrix)
+      outlineMesh = skinnedOutline
+    } else {
+      outlineMesh = new THREE.Mesh(geo, mat)
+    }
+    outlineMesh.name = `${mesh.name || 'mesh'}__toon_outline`
+    outlineMesh.castShadow = false
+    outlineMesh.receiveShadow = false
+    outlineMesh.frustumCulled = mesh.frustumCulled
+    outlineMesh.userData.environmentFx = true
+    outlineMesh.userData.toonOutline = true
+    outlineMesh.userData.ownsMaterial = false
+    outlineMesh.userData.ownsGeometry = false
+    outlineMesh.raycast = () => {}
+    mesh.add(outlineMesh)
+  }
+
+  /** Synchronize inverted-hull toon outlines across all eligible meshes under a root object. */
+  syncSceneOutlines(root: THREE.Object3D): void {
+    const meshes: THREE.Mesh[] = []
+    root.traverse(obj => {
+      const m = obj as THREE.Mesh
+      if (!m.isMesh) return
+      if (m.userData.toonOutline || m.userData.environmentFx || m.userData.editorHelper) return
+      meshes.push(m)
+    })
+    for (const mesh of meshes) this.syncMeshOutline(mesh)
+  }
+
+  private ensureOutlineMaterial(): THREE.ShaderMaterial {
+    if (this.outlineMat) return this.outlineMat
+    this.outlineMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uOutlineWidth: this.outlineUniforms.uOutlineWidth,
+        uOutlineColor: this.outlineUniforms.uOutlineColor,
+      },
+      vertexShader: `
+        attribute vec3 aOutlineNormal;
+        uniform float uOutlineWidth;
+        #include <common>
+        #include <morphtarget_pars_vertex>
+        #include <skinning_pars_vertex>
+        void main() {
+          #include <skinbase_vertex>
+          vec3 objectNormal = aOutlineNormal;
+          #include <skinnormal_vertex>
+          #include <begin_vertex>
+          #include <morphtarget_vertex>
+          #include <skinning_vertex>
+          vec4 mvPos = modelViewMatrix * vec4(transformed, 1.0);
+          float dist = max(0.35, -mvPos.z);
+          float scaleW = uOutlineWidth * clamp(dist * 0.45, 0.35, 2.2);
+          vec3 viewNorm = normalize(normalMatrix * objectNormal);
+          mvPos.xyz += viewNorm * scaleW;
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uOutlineColor;
+        void main() {
+          gl_FragColor = vec4(uOutlineColor, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: true,
+      depthTest: true,
+    })
+    return this.outlineMat
   }
 
   setTime(seconds: number): void {
@@ -391,6 +668,12 @@ export class ViewportEnvironmentFX {
       addPanel(0x629cff, 5.6, [-6, 5.5, -3.0], [5.4, 2.6])
       addPanel(0x9ee0ff, 6.8, [-2.0, 3.8, -6.5], [4.8, 1.3])
       addPanel(0x2a3342, 1.4, [0, -6.0, 0], [10, 10])
+    } else if (preset === 'anime_studio') {
+      // Soft wraparound anime studio softboxes: bright frontal fill + crisp rim without greasy glare
+      addPanel(0xfffaf2, 4.2, [4.5, 5.0, 6.2], [6.0, 4.2])
+      addPanel(0xdce8ff, 3.4, [-6.0, 4.8, 3.0], [6.4, 3.8])
+      addPanel(0xeef6ff, 4.8, [-2.5, 4.2, -6.5], [5.8, 2.2])
+      addPanel(0x525268, 1.8, [0, -6.0, 0], [10, 10])
     } else if (preset === 'neutral') {
       addPanel(0xffffff, 4.8, [6, 6, 5], [5.0, 3.0])
       addPanel(0xdce8ff, 3.2, [-6, 5, -4], [5.5, 3.2])
@@ -590,6 +873,10 @@ export class ViewportEnvironmentFX {
       this.groundMat?.dispose()
       this.groundMesh = null
       this.groundMat = null
+    }
+    if (this.outlineMat) {
+      this.outlineMat.dispose()
+      this.outlineMat = null
     }
     if (this.rainLines) {
       this.rainLines.removeFromParent()

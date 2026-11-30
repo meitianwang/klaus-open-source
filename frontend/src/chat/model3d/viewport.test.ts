@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import * as THREE from 'three'
-import { ViewportEnvironmentFX, isAnimatedEnvironment, resolveEffectiveWetness } from './environment-fx'
+import {
+  ViewportEnvironmentFX,
+  ensureSmoothOutlineNormals,
+  isAnimatedEnvironment,
+  resolveEffectiveShadingMode,
+  resolveEffectiveToonOutline,
+  resolveEffectiveWetness,
+} from './environment-fx'
 import { Model3DViewport, applyAnimationFrame, applyMaterial, applyTransform, bindSceneSkins, configureTextureSampler, geometryFrom, linkSceneHierarchy, localTransformForWriteback, makeLightObject, sampleAnimationTrack, textureForSlot, type MeshPayload, type SerializedObject, type SerializedScene } from './viewport'
 
 const item = (name: string, changes: Partial<SerializedObject> = {}): SerializedObject => ({ name, type: 'MESH', location: [0, 0, 0], rotation_euler: [0, 0, 0], scale: [1, 1, 1], visible: true, modifiers: [], geometry_key: name, ...changes })
@@ -163,12 +170,67 @@ describe('native 3D PBR lights and animation', () => {
     const mat = new THREE.MeshStandardMaterial()
     fx.applySettings({ lightingPreset: 'contrast_warm_cool', weather: 'rain', rainIntensity: 0.8, surfaceWetness: 0.75 }, false)
     fx.syncMaterialShader(mat)
-    expect(mat.customProgramCacheKey()).toBe('klaus-wet-surface-v1')
+    expect(mat.customProgramCacheKey()).toBe('klaus-fx-w1-t0-v2')
     fx.setTime(2.5)
 
     fx.applySettings({ lightingPreset: 'studio', weather: 'clear', surfaceWetness: 0 }, false)
     fx.syncMaterialShader(mat)
     expect(mat.customProgramCacheKey()).toBe('standard')
+    fx.dispose()
+  })
+
+  test('anime cel/toon shading and smooth-normal inverted-hull ink outlines attach, weld seams, and detach cleanly', () => {
+    expect(resolveEffectiveShadingMode(undefined)).toBe('pbr')
+    expect(resolveEffectiveShadingMode({ shadingMode: 'toon' })).toBe('toon')
+    expect(resolveEffectiveShadingMode({ shadingMode: 'toon_hybrid' })).toBe('toon_hybrid')
+    expect(resolveEffectiveToonOutline(undefined)).toBe(false)
+    expect(resolveEffectiveToonOutline({ shadingMode: 'toon_hybrid' })).toBe(true)
+    expect(resolveEffectiveToonOutline({ shadingMode: 'toon', toonOutline: false })).toBe(false)
+
+    // Seam-split cube corner: two coincident vertices with orthogonal face normals should weld to identical smooth outline normals
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]), 3))
+    geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, -1, 0, 0, -1, 0, 0, -1, 0, 0]), 3))
+    ensureSmoothOutlineNormals(geo)
+    const outNorm = geo.getAttribute('aOutlineNormal') as THREE.BufferAttribute
+    expect(outNorm).toBeDefined()
+    near(outNorm.getX(0), -Math.SQRT1_2)
+    near(outNorm.getZ(0), Math.SQRT1_2)
+    near(outNorm.getX(3), -Math.SQRT1_2)
+    near(outNorm.getZ(3), Math.SQRT1_2)
+
+    const scene = new THREE.Scene()
+    const root = new THREE.Group()
+    const mat = new THREE.MeshStandardMaterial()
+    const mesh = new THREE.Mesh(geo, mat)
+    mesh.name = 'AnimeHead'
+    root.add(mesh)
+    scene.add(root)
+
+    const fx = new ViewportEnvironmentFX(undefined, scene)
+    fx.applySettings({
+      lightingPreset: 'anime_studio',
+      shadingMode: 'toon_hybrid',
+      toonSteps: 3,
+      toonOutline: true,
+      toonOutlineWidth: 0.006,
+      toonShadowTint: [0.62, 0.58, 0.78],
+      toonRimStrength: 0.65,
+    }, false)
+    fx.syncMaterialShader(mat)
+    expect(mat.customProgramCacheKey()).toBe('klaus-fx-w0-t1-v2')
+    fx.syncSceneOutlines(root)
+    const outlineChild = mesh.children.find(c => c.userData.toonOutline === true) as THREE.Mesh | undefined
+    expect(outlineChild).toBeDefined()
+    expect(outlineChild!.userData.environmentFx).toBe(true)
+    expect((outlineChild!.material as THREE.ShaderMaterial).side).toBe(THREE.BackSide)
+
+    // Toggling back to PBR cleanly removes outline child and restores standard shader
+    fx.applySettings({ lightingPreset: 'studio', shadingMode: 'pbr' }, false)
+    fx.syncMaterialShader(mat)
+    fx.syncSceneOutlines(root)
+    expect(mat.customProgramCacheKey()).toBe('standard')
+    expect(mesh.children.some(c => c.userData.toonOutline === true)).toBe(false)
     fx.dispose()
   })
 })
