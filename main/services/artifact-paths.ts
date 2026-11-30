@@ -48,7 +48,8 @@ function resolveCanonicalPath(reported: string, canonicalize: (path: string) => 
  * extension whitelist on every request.
  *
  * Two deliberate limits:
- *   - It never widens a WRITE scope. Only preview and media reads consult it.
+ *   - It is exact-file and per-session: sibling files, other conversations, and
+ *     directory or rename/delete mutations stay out of scope.
  *   - It is in-memory and per-session. Restarting forgets it, which is safe
  *     because history restores tool paths and the file viewer reauthorizes its
  *     selected file before reading it.

@@ -97,14 +97,14 @@ h.test('artifacts:file-url chooses HTML preview scope and keeps ordinary media o
   } finally { service.close(); }
 });
 
-h.test('a page this conversation wrote outside its roots previews, and stays unwritable', async () => {
+h.test('a page this conversation wrote outside its roots previews, edits in place, and keeps media and directory mutations bounded', async () => {
   const f = await fixture(), registry = new ChannelRegistry();
   const workspaces = new WorkspaceStore({ configRoot: join(f.root, 'config'), push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null });
   workspaces.bindSession('s', { workdir: f.workspace });
   const outside = join(f.root, 'downloads');
   await mkdir(outside, { recursive: true });
-  const produced = join(outside, 'cover.png'), page = join(outside, 'report.html'), stranger = join(outside, 'stranger.png');
-  await writeFile(produced, 'bytes'), await writeFile(page, '<h1>Report</h1>'), await writeFile(stranger, 'not mine');
+  const produced = join(outside, 'cover.png'), page = join(outside, 'report.html'), stranger = join(outside, 'stranger.png'), strangerPage = join(outside, 'stranger.html');
+  await writeFile(produced, 'bytes'), await writeFile(page, '<h1>Report</h1>'), await writeFile(stranger, 'not mine'), await writeFile(strangerPage, '<h1>Stranger</h1>');
   // The real ledger, filled the way the event pump fills it: a diff_update naming
   // the file this conversation wrote. Both deliverables sit OUTSIDE the workspace
   // (a ~/Downloads cover, a page under .klaus/), which is exactly the case the
@@ -138,13 +138,16 @@ h.test('a page this conversation wrote outside its roots previews, and stays unw
     assertEqual(html.ok, true, 'a produced page gets an HTML preview capability');
     assertEqual(new URL(String(html.url)).hostname, 'preview', 'HTML still selects the isolated preview');
     assertEqual(await (await media.respond(new Request(String(html.url)))).text(), '<h1>Report</h1>', 'the produced page renders from its own directory scope');
-    // A path this conversation never named stays refused.
+    // A path this conversation never named stays refused for both preview and save.
     assertEqual((await invoke('artifacts:file-url', stranger)).error, 'path outside preview scope', 'an unrecorded neighbour is still out of scope');
-    // The ledger widens PREVIEW only. Writing or renaming through the ledger entry
-    // is refused, so a conversation cannot edit a file outside its workspace here.
-    assertEqual((await invoke('workspace:write', produced, { content: 'tampered' })).error, 'path outside session workspace', 'a produced path stays unwritable');
+    assertEqual((await invoke('workspace:write', strangerPage, { content: 'tampered' })).error, 'path outside preview scope', 'an unrecorded sibling stays unwritable');
+    // Preview-scoped text deliverables can save in place, while preview-only media and tree mutations stay refused.
+    assertEqual((await invoke('workspace:write', produced, { content: 'tampered' })).error, 'file is preview-only', 'a produced media file stays preview-only');
+    assertEqual(await readFile(produced, 'utf8'), 'bytes', 'the refused media write changed nothing');
+    assertEqual((await invoke('workspace:write', page, { content: '<h1>Updated report</h1>' })).ok, true, 'a produced text page saves in place');
+    assertEqual(await readFile(page, 'utf8'), '<h1>Updated report</h1>', 'saved text page lands on disk');
     assertEqual((await invoke('workspace:rename', produced, { newName: 'other.png' })).error, 'path outside session workspace', 'rename stays root-scoped');
-    assertEqual(await readFile(produced, 'utf8'), 'bytes', 'the refused write changed nothing');
+    assertEqual((await invoke('workspace:delete', page)).error, 'path outside session workspace', 'delete stays root-scoped');
   } finally { service.close(); }
 });
 
@@ -189,7 +192,7 @@ h.test('selected external files preview without tool provenance, including after
         assertEqual(grant.ok, true, 'explicit selection authorizes this file');
         const read = await invoke('artifacts:read', String(grant.filePath));
         assertEqual(read.content, file.content, 'selected external bytes load');
-        assertEqual(read.readonly, true, 'external preview does not offer an unsupported save');
+        assertEqual(read.readonly, false, 'selected external text opens editable within the preview size bound');
         if (file.name.endsWith('.html')) {
           const url = await invoke('artifacts:file-url', String(grant.filePath));
           const response = await media.respond(new Request(String(url.url)));
@@ -201,13 +204,18 @@ h.test('selected external files preview without tool provenance, including after
       assertEqual(aliasGrant.filePath, selected, 'the viewer reads the canonical target of a selected alias');
       assertEqual((await invoke('artifacts:read', neighbour)).error, 'path outside preview scope', 'a neighbouring file stays private');
       assertEqual((await invoke('artifacts:read', selected, otherSessionId)).error, 'path outside preview scope', 'another session receives no grant');
-      assertEqual((await invoke('workspace:write', selected, sessionId, 'main', { content: 'changed' })).error, 'path outside session workspace', 'selection grants no write access');
+      assertEqual((await invoke('workspace:write', neighbour, sessionId, 'main', { content: 'changed' })).error, 'path outside preview scope', 'selection grants no write access to unselected neighbours');
+      assertEqual((await invoke('workspace:write', selected, otherSessionId, 'main', { content: 'changed' })).error, 'path outside preview scope', 'another session cannot write the selected external file');
+      assertEqual((await invoke('workspace:write', selected, sessionId, 'main', { content: 'changed' })).ok, true, 'selected external text saves in place within the authorizing session');
+      assertEqual(await readFile(selected, 'utf8'), 'changed', 'in-place save updates the selected external file');
+      assertEqual((await invoke('workspace:write', selected, sessionId, 'main', { content: accessVectors.externalFiles[0]!.content })).ok, true, 'selected external text restores cleanly');
+      assertEqual((await invoke('workspace:rename', selected, sessionId, 'main', { newName: 'renamed.md' })).error, 'path outside session workspace', 'selection grants no rename access');
       assertEqual((await invoke('workspace:list', outside)).error, 'path outside session workspace', 'selection grants no directory access');
       assertEqual((await invoke('workspace:reveal', selected)).ok, true, 'the selected external file can be revealed');
       assertEqual((await invoke('workspace:reveal', neighbour)).error, 'path outside preview scope', 'reveal still refuses an unselected neighbour');
       const editableGrant = await invoke('artifacts:authorize-preview', join(workspaceAlias, 'editable.md'), 'aliased-workspace');
       assertEqual((await invoke('artifacts:read', String(editableGrant.filePath), 'aliased-workspace')).readonly, false, 'a symlinked workspace remains editable');
-      assertEqual(await readFile(selected, 'utf8'), accessVectors.externalFiles[0]!.content, 'external bytes remain unchanged');
+      assertEqual(await readFile(selected, 'utf8'), accessVectors.externalFiles[0]!.content, 'external bytes match expected state');
       if (round === 1) {
         await rm(selected); await symlink(neighbour, selected);
         assertEqual((await invoke('artifacts:read', selected)).error, 'path outside preview scope', 'a recorded path cannot retarget to an unselected neighbour');

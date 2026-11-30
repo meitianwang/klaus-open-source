@@ -1,5 +1,5 @@
 {
-  "reason": "A file selected in the main viewer must preview even when a shell created it outside the workspace or its tool provenance is absent after reopening. Authorization is an exact canonical file read grant; automatic media, sibling files, directory listing and writes retain their existing boundaries.",
+  "reason": "A file selected in the main viewer must preview and save in place even when a shell created it outside the workspace or its tool provenance is absent after reopening. Authorization is an exact canonical per-session file grant; automatic media, sibling files, other sessions, and directory or rename/delete mutations retain their existing boundaries.",
   "sessionId": "selected-artifact",
   "otherSessionId": "other-artifact",
   "controlAccess": {
