@@ -589,7 +589,8 @@ export class DeviceProjectService {
   /** Clone a Git repository into a safe directory on this computer and register it as a project. */
   async clone(payload: JsonObject, assertCurrent?: () => void): Promise<JsonObject> {
     const { url, defaultFolder } = validateSafeCloneUrl(payload.repositoryUrl);
-    const parentRaw = payload.parentDir ? this.path(payload.parentDir) : join(resolve(this.home), 'workspace');
+    const parentInput = payload.parentDir ?? payload.parentPath;
+    const parentRaw = parentInput ? this.path(parentInput) : join(resolve(this.home), 'workspace');
     let parentDir: string;
     try {
       await mkdir(parentRaw, { recursive: true });
@@ -624,7 +625,7 @@ export class DeviceProjectService {
             const canonicalFinal = await this.directory(finalPath);
             this.deps.workspaces.projectsAdd({ path: canonicalFinal, label: basename(canonicalFinal) });
             this.cache.clear();
-            return { ok: true, reusedExisting: true, path: canonicalFinal, gitRoot: existingMeta.gitRoot } as JsonObject;
+            return { ok: true, reusedExisting: true, path: canonicalFinal, workdir: canonicalFinal, gitRoot: existingMeta.gitRoot } as JsonObject;
           }
         }
         throw new IpcHandlerError('DIRECTORY_EXISTS', 'The target directory already exists and is not a matching Git checkout');
@@ -647,7 +648,7 @@ export class DeviceProjectService {
       if (state.error) throw new IpcHandlerError('PROJECT_REGISTRATION_FAILED', 'The cloned repository could not be registered');
       this.cache.clear();
       const meta = await this.metadata(canonicalFinal, this.deadline());
-      return { ok: true, reusedExisting: false, path: canonicalFinal, gitRoot: meta.gitRoot, target: meta } as JsonObject;
+      return { ok: true, reusedExisting: false, path: canonicalFinal, workdir: canonicalFinal, gitRoot: meta.gitRoot, target: meta } as JsonObject;
     });
   }
 }

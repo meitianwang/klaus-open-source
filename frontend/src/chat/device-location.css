@@ -21,8 +21,9 @@
 }
 
 .device-menu {
-  min-width: 268px;
-  max-width: 340px;
+  width: auto;
+  min-width: min(268px, calc(100vw - 16px));
+  max-width: min(340px, calc(100vw - 16px));
 }
 .device-menu-header {
   display: flex;

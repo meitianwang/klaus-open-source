@@ -127,7 +127,7 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
         res.end(JSON.stringify({
           devices: [
             {
-              deviceId: 'host-peer-1',
+              id: 'host-peer-1',
               relayId: 'relay-session-peer-0001',
               name: 'Studio Peer',
               platform: 'darwin',
@@ -272,16 +272,99 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
 
       const cloned = await service.clone({
         repositoryUrl: `http://127.0.0.1:${gitPort}/demo-repo.git`,
-        parentDir: join(homeDir, 'workspace'),
+        parentPath: join(homeDir, 'workspace'),
         folderName: 'cloned-demo',
       });
       assert.equal(cloned.ok, true);
       assert.ok(String(cloned.path).endsWith('cloned-demo'));
+      assert.equal(cloned.workdir, cloned.path);
       assert.equal(readFileSync(join(String(cloned.path), 'README.md'), 'utf8'), '# Demo\n');
       assert.equal(addedProjects.length, 1);
     } finally {
       await new Promise<void>(resolve => gitHttp.close(() => resolve()));
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers cloud devices returned with id (not deviceId) and serves preferCache fast-path with requestId', async () => {
+    const clientDir = mkdtempSync(join(tmpdir(), 'klaus-rd-cloud-id-'));
+    const account = { userId: 'acct-cloud-id', token: 'tok-cloud-id' };
+    let fetchCount = 0;
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        fetchCount += 1;
+        const callerDeviceId = String(req.headers['x-klaus-device-id'] || 'local-laptop-id');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [
+            {
+              id: callerDeviceId,
+              relayId: 'relay-session-local-0001',
+              name: 'Local Laptop',
+              platform: 'macOS',
+              status: 'online',
+              appVersion: '0.7.31',
+              features: { desktopSessions: 1 },
+            },
+            {
+              id: 'studio-peer-id',
+              relayId: 'relay-session-peer-0002',
+              name: 'Studio Peer',
+              platform: 'macOS',
+              status: 'online',
+              appVersion: '0.7.31',
+              features: { desktopSessions: 1 },
+            },
+            {
+              id: 'legacy-workstation-id',
+              relayId: 'relay-session-peer-0003',
+              name: 'Legacy Workstation',
+              platform: 'Windows',
+              status: 'online',
+              appVersion: '0.7.30',
+              features: { threadCommunication: 1 },
+            },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+
+    const client = new RemoteDesktopClient({
+      configRoot: clientDir,
+      serverURL: `http://127.0.0.1:${port}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-laptop-id',
+      prewarmLimit: 0,
+    });
+
+    try {
+      const live = await client.hosts({ requestId: 'req-live-1' });
+      assert.equal(live.cached, false);
+      assert.equal(fetchCount, 1);
+      assert.deepEqual(
+        (live.hosts as any[]).map(h => h.id),
+        ['studio-peer-id', 'legacy-workstation-id'],
+      );
+
+      // Subsequent preferCache read with requestId returns cached SQLite snapshot immediately.
+      const fast = await client.hosts({ requestId: 'req-fast-2', preferCache: true });
+      assert.equal(fast.cached, true);
+      assert.deepEqual(
+        (fast.hosts as any[]).map(h => h.id),
+        ['studio-peer-id', 'legacy-workstation-id'],
+      );
+    } finally {
+      await client.close();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(clientDir, { recursive: true, force: true });
     }
   });
 });

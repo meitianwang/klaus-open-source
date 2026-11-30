@@ -289,7 +289,7 @@ export class RemoteDesktopClient {
       const enabled = this.deps.enabled();
       if (!account?.token || !account.userId) return { accountLinked: false, accountId: null, enabled, hosts: [] };
       if (!enabled) return { accountLinked: true, accountId: account.userId, enabled: false, hosts: [] };
-      if (payload.preferCache === true && !key) {
+      if (payload.preferCache === true && payload.force !== true) {
         const cached = this.cache.readDevices(account.userId);
         if (cached.length > 0) {
           this.refreshHostsInBackground({ ...account });
@@ -856,9 +856,10 @@ export class RemoteDesktopClient {
     if (coalesce) {
       const holder = { userId: account.userId, promise: task };
       this.inFlightDiscovery = holder;
-      void task.finally(() => {
+      const clear = () => {
         if (this.inFlightDiscovery === holder) this.inFlightDiscovery = undefined;
-      });
+      };
+      void task.then(clear, clear);
     }
     return coalesce ? abortable(task, signal) : task;
   }
@@ -903,7 +904,7 @@ export class RemoteDesktopClient {
       const seen = new Set<string>();
       for (const entry of raw.devices) {
         const row = object(entry);
-        const id = string(row.deviceId);
+        const id = string(row.id) || string(row.deviceId);
         if (!identifier(id) || id === localId || seen.has(id)) continue;
         seen.add(id);
         const features = object(row.features);

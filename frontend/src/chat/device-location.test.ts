@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { formatDeviceSubtitle, sortDevicesDeterministically } from './device-location'
+import { formatDeviceSubtitle, sortDevicesDeterministically, supportsRemoteExecution } from './device-location'
 import {
   deviceProjectKey,
   deviceWorkspaceKey,
@@ -52,6 +52,13 @@ describe('device-location presentation and ordering', () => {
       .toBe('离线')
     expect(formatDeviceSubtitle({ id: 'e', name: 'E', status: 'online', features: { desktopSessions: 1, desktopRemoteExecution: false } }, t))
       .toBe('该电脑已关闭跨电脑远程执行权限。')
+    expect(formatDeviceSubtitle({ id: 'f', name: 'F', status: 'online', features: { desktopSessions: 0 } }, t))
+      .toBe('该电脑已关闭跨电脑远程执行权限。')
+    expect(formatDeviceSubtitle({ id: 'g', name: 'G', status: 'online', features: { threadCommunication: 1 } }, t))
+      .toBe('请更新该电脑上的 Klaus 客户端后再发起远程会话。')
+    expect(supportsRemoteExecution({ id: 'a', name: 'A', status: 'online', features: { desktopSessions: 1 } })).toBe(true)
+    expect(supportsRemoteExecution({ id: 'f', name: 'F', status: 'online', features: { desktopSessions: 0 } })).toBe(false)
+    expect(supportsRemoteExecution({ id: 'g', name: 'G', status: 'online', features: { threadCommunication: 1 } })).toBe(false)
   })
 })
 

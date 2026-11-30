@@ -9,7 +9,7 @@
 // Existing SSH connection flow (`ssh-connect.ts`) remains 100% separate and untouched.
 import { icon } from '../icons/registry'
 import { cachedDevices, cachedHostProjects, desktopDevices, type DesktopDevice } from '../../bridge/ipc'
-import { formatDeviceSubtitle, sortDevicesDeterministically } from '../chat/device-location'
+import { formatDeviceSubtitle, sortDevicesDeterministically, supportsRemoteExecution } from '../chat/device-location'
 
 export interface RemoteDeviceConnectResult {
   hostId: string
@@ -122,7 +122,10 @@ function repoNameFromUrl(url: string): string {
         const match = hosts.find(h => h.id === selectedHostId)
         if (match) return match
       }
-      const firstOnline = hosts.find(h => h.status === 'online') || hosts[0]
+      const firstOnline = hosts.find(h => h.status === 'online' && supportsRemoteExecution(h))
+        || hosts.find(h => supportsRemoteExecution(h))
+        || hosts.find(h => h.status === 'online')
+        || hosts[0]
       selectedHostId = firstOnline?.id ?? null
       return firstOnline
     }
@@ -198,6 +201,7 @@ function repoNameFromUrl(url: string): string {
       const cached = active ? cachedHostProjects(active.id) : null
       const projects = Array.isArray(cached?.projects) ? cached!.projects : []
       const isOnline = active?.status === 'online'
+      const isSupported = active ? supportsRemoteExecution(active) : false
 
       body.innerHTML = `
         <div class="rd-section" style="display:flex;flex-direction:column;gap:12px;">
@@ -218,12 +222,16 @@ function repoNameFromUrl(url: string): string {
                   </span>
                   <span class="project-picker-check">${selected ? icon('check', { size: 14 }) : ''}</span>
                 </button>
-                ${!online ? `<button type="button" class="ssh-btn" data-rd-reconnect="${esc(host.id)}" style="padding:4px 10px;font-size:var(--text-caption);">${esc(tt('device_reconnect_action'))}</button>` : ''}
+                ${!online && supportsRemoteExecution(host) ? `<button type="button" class="ssh-btn" data-rd-reconnect="${esc(host.id)}" style="padding:4px 10px;font-size:var(--text-caption);">${esc(tt('device_reconnect_action'))}</button>` : ''}
               </div>`
             }).join('')}
           </div>
 
-          ${active ? `
+          ${active && !isSupported ? `
+            <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:var(--text-small);color:var(--fg-secondary);">
+              ${esc(formatDeviceSubtitle(active, tt))}
+            </div>
+          ` : active ? `
             <div style="display:flex;gap:6px;border-bottom:1px solid var(--border);padding-bottom:8px;">
               <button type="button" class="ssh-btn${activeTab === 'projects' ? ' ssh-btn-primary' : ''}" data-rd-tab="projects" style="padding:4px 10px;font-size:var(--text-caption);">${esc(tt('remote_device_tab_projects'))}</button>
               <button type="button" class="ssh-btn${activeTab === 'browse' ? ' ssh-btn-primary' : ''}" data-rd-tab="browse" style="padding:4px 10px;font-size:var(--text-caption);">${esc(tt('remote_device_tab_browse'))}</button>
@@ -308,7 +316,7 @@ function repoNameFromUrl(url: string): string {
           errorMessage = ''
           render()
           const host = cachedDevices().hosts.find(h => h.id === nextId)
-          if (host?.status === 'online') {
+          if (host?.status === 'online' && supportsRemoteExecution(host)) {
             void loadHostContext(nextId)
             if (activeTab === 'browse') void loadBrowse(nextId, browsePath)
           }
@@ -328,7 +336,7 @@ function repoNameFromUrl(url: string): string {
           activeTab = tab
           errorMessage = ''
           render()
-          if (tab === 'browse' && active && active.status === 'online') {
+          if (tab === 'browse' && active && active.status === 'online' && supportsRemoteExecution(active)) {
             void loadBrowse(active.id, browsePath)
           }
         })
@@ -411,15 +419,16 @@ function repoNameFromUrl(url: string): string {
             folderName,
             ...(localRelativePath ? { relativePath: localRelativePath } : {}),
           })
-          if (!result?.ok || !result?.workdir) {
+          const clonedWorkdir = result?.workdir || result?.path
+          if (!result?.ok || !clonedWorkdir) {
             throw new Error(result?.issue?.message || tt('remote_device_clone_failed'))
           }
           close({
             hostId: active.id,
             hostName: active.name,
-            workdir: result.workdir,
+            workdir: clonedWorkdir,
             workspaceId: null,
-            label: basename(result.workdir),
+            label: basename(clonedWorkdir),
           })
         } catch (err) {
           cloneBusy = false
@@ -439,7 +448,7 @@ function repoNameFromUrl(url: string): string {
       if (settled) return
       const active = currentHost()
       render()
-      if (active?.status === 'online') void loadHostContext(active.id)
+      if (active?.status === 'online' && supportsRemoteExecution(active)) void loadHostContext(active.id)
     })
   })
 }

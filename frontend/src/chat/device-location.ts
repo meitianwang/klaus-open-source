@@ -34,16 +34,16 @@ export type DeviceLocationController = ReturnType<typeof mountDeviceLocation>
 const SEARCH_FILTER_THRESHOLD = 8
 const HOST_PROJECT_MEMORY_PREFIX = 'klaus_device_last_target_v2'
 
-function supportsRemoteExecution(host: DesktopDevice): boolean {
+export function supportsRemoteExecution(host: DesktopDevice): boolean {
   const features = host.features || {}
   if (features.desktopRemoteControl === false || features.desktopRemoteExecution === false) return false
-  return true
+  return features.desktopSessions === 1
 }
 
 function disabledReasonKey(host: DesktopDevice): string | null {
   const features = host.features || {}
-  if (features.desktopRemoteExecution === false) return 'device_execution_disabled'
-  if (features.desktopRemoteControl === false) return 'device_update_required'
+  if (features.desktopRemoteExecution === false || features.desktopSessions === 0) return 'device_execution_disabled'
+  if (features.desktopRemoteControl === false || features.desktopSessions !== 1) return 'device_update_required'
   return null
 }
 
@@ -208,7 +208,11 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     if (!menu) return
     const rect = location.getBoundingClientRect()
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8))
-    const top = Math.max(8, rect.top - menu.offsetHeight - 8)
+    const topAbove = rect.top - menu.offsetHeight - 8
+    const topBelow = rect.bottom + 8
+    const top = topAbove >= 8
+      ? topAbove
+      : Math.min(topBelow, Math.max(8, window.innerHeight - menu.offsetHeight - 8))
     menu.style.left = `${left}px`
     menu.style.top = `${top}px`
   }
@@ -327,7 +331,7 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
         }).join('')}
       </div>
       ${ordered.length === 0 ? `<div class="device-menu-empty" role="status">${escapeHtml(!snapshot.accountLinked ? t('device_signin') : !snapshot.enabled ? t('device_bridge_disabled_hint') : refreshingDiscovery ? t('device_discovering') : t('device_empty'))}</div>` : ''}
-      <div class="project-picker-divider"></div>
+      <div class="project-picker-separator"></div>
       <div class="project-picker-actions">
         <button type="button" class="project-picker-item project-picker-action" data-device-action="connect-modal">
           <span class="project-picker-icon">${rawIconHtml('folder-open')}</span>
@@ -402,7 +406,7 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     claimOverlay(overlayId)
     search = ''
     menu = document.createElement('div')
-    menu.className = 'project-picker device-menu'
+    menu.className = 'project-picker-popover device-menu'
     menu.setAttribute('role', 'dialog')
     menu.setAttribute('aria-label', t('device_work_location'))
     document.body.appendChild(menu)
