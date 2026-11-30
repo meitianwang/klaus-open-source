@@ -4,10 +4,12 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  detectSystemProxy,
   parseMacOsScutilProxy,
   parseMacOsTunState,
   parseWindowsRegistryProxy,
   parseWindowsTunInterfaces,
+  probeLoopbackProxyPort,
   toElectronProxyConfig,
 } from '../main/app/system-proxy';
 import { NetworkProxyService, type SecretCipher } from '../main/services/network-proxy';
@@ -457,6 +459,107 @@ void h.test('system proxy watcher automatically syncs dynamic OS proxy enable an
     assertEqual(syncedUrls.at(-1), null, 'turning off OS proxy automatically clears engine system proxy');
   } finally {
     service.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback, and ignores dead loopback zombie proxies', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-proxy-compat-test-'));
+  const liveProxy = http.createServer((_req, res) => res.end('ok'));
+  const livePort = await listenServer(liveProxy);
+
+  // Allocate and immediately close a port so it is guaranteed ECONNREFUSED on loopback.
+  const deadServer = net.createServer();
+  const deadPort = await listenServer(deadServer);
+  await new Promise<void>(resolve => deadServer.close(() => resolve()));
+
+  try {
+    // 1. Dead zombie loopback entry in scutil --proxy must be ignored instead of breaking connectivity.
+    const zombieDetected = await detectSystemProxy(
+      'darwin',
+      async (_file, args) =>
+        args.includes('--proxy')
+          ? `<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : ${deadPort}\n}\n`
+          : '',
+      { env: {}, probeLoopback: probeLoopbackProxyPort },
+    );
+    assertEqual(zombieDetected.detected, false, 'closed loopback OS proxy port is ignored');
+
+    // 2. Ambient HTTPS_PROXY environment variable is honored when OS system proxy is off.
+    const envDetected = await detectSystemProxy(
+      'darwin',
+      async (_file, args) => (args.includes('--proxy') ? '<dictionary> {\n  HTTPSEnable : 0\n}\n' : ''),
+      {
+        env: { HTTPS_PROXY: `http://127.0.0.1:${livePort}`, NO_PROXY: 'corp.example.invalid' },
+        probeLoopback: probeLoopbackProxyPort,
+      },
+    );
+    assertEqual(envDetected.detected, true, 'live HTTPS_PROXY env fallback is detected on macOS');
+    assertEqual(envDetected.proxyUrl, `http://127.0.0.1:${livePort}`, 'HTTPS_PROXY normalized');
+    assert(envDetected.bypass.includes('corp.example.invalid'), 'NO_PROXY merged');
+
+    // 3. Electron sessions stay on { mode: 'system' } (preserving PAC scripts) when mode='system' has no fixed endpoint,
+    //    and only switch to { mode: 'direct' } when mode='direct' or surface toggle is disabled.
+    const appliedBrowserConfigs: unknown[] = [];
+    const appliedSubConfigs: unknown[] = [];
+    const fakeBrowserSession = {
+      setProxy: async (cfg: unknown) => { appliedBrowserConfigs.push(cfg); },
+    } as unknown as Electron.Session;
+    const fakeSubSession = {
+      setProxy: async (cfg: unknown) => { appliedSubConfigs.push(cfg); },
+    } as unknown as Electron.Session;
+
+    let currentDesktopCfg: Record<string, unknown> = { mode: 'system', browserAndSearch: true };
+    const service = new NetworkProxyService({
+      configRoot: scratch,
+      platform: 'darwin',
+      exec: async (_file, args) =>
+        args.includes('--proxy')
+          ? '<dictionary> {\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://pac.example.invalid/proxy.pac\n}\n'
+          : '',
+      browserSessions: () => [fakeBrowserSession],
+      defaultSession: () => undefined,
+      createPartitionSession: name => (name === 'network-proxy-subscriptions' ? fakeSubSession : undefined),
+      request: async (method, params) => {
+        if (method === 'config/read') {
+          return { config: { desktop: { networkProxy: currentDesktopCfg } }, version: 'v1' };
+        }
+        if (method === 'config/batchWrite') {
+          const edits = (params as { edits?: Array<{ value: Record<string, unknown> }> }).edits ?? [];
+          if (edits[0]?.value) currentDesktopCfg = edits[0].value;
+          return { ok: true, version: 'v2' };
+        }
+        return { generation: 1, hasPassword: false };
+      },
+    });
+
+    await service.syncToEngine();
+    assertDeepEqual(
+      appliedBrowserConfigs.at(-1),
+      { mode: 'system' },
+      'mode=system without fixed host:port preserves Chromium { mode: "system" } for PAC',
+    );
+    assertDeepEqual(
+      appliedSubConfigs.at(-1),
+      { mode: 'system' },
+      'subscription partition also preserves { mode: "system" } for PAC',
+    );
+
+    await service.updateConfig({ browserAndSearch: false });
+    assertDeepEqual(
+      appliedBrowserConfigs.at(-1),
+      { mode: 'direct' },
+      'disabling browserAndSearch explicitly sets { mode: "direct" }',
+    );
+
+    await service.updateConfig({ mode: 'direct', browserAndSearch: true });
+    assertDeepEqual(
+      appliedBrowserConfigs.at(-1),
+      { mode: 'direct' },
+      'mode=direct explicitly sets { mode: "direct" }',
+    );
+  } finally {
+    await new Promise<void>(resolve => liveProxy.close(() => resolve()));
     rmSync(scratch, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,6 @@
 import { session } from 'electron';
 import { execFile } from 'node:child_process';
+import net from 'node:net';
 import {
   BUILTIN_PROXY_BYPASS_RULES,
   normalizeBypassList,
@@ -183,21 +184,122 @@ export function parseWindowsTunInterfaces(netshStdout: string): { tunActive: boo
   return { tunActive: found.length > 0, tunInterfaces: found };
 }
 
+export function isLoopbackProxyHost(host: string): boolean {
+  const clean = host.trim().replace(/^\[|\]$/gu, '').toLowerCase();
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
+}
+
+export function probeLoopbackProxyPort(
+  host: string,
+  port: number,
+  timeoutMs = 250,
+): Promise<boolean> {
+  const clean = host.trim().replace(/^\[|\]$/gu, '');
+  const connectHost = clean.toLowerCase() === 'localhost' ? '127.0.0.1' : clean;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host: connectHost, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function parseAmbientEnvProxy(
+  env: NodeJS.ProcessEnv,
+): Omit<SystemProxyDetection, 'tunActive' | 'tunInterfaces'> {
+  const envUrl =
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    env.ALL_PROXY ||
+    env.all_proxy ||
+    '';
+  const bypass = normalizeBypassList(env.NO_PROXY || env.no_proxy || '');
+  if (envUrl.trim()) {
+    try {
+      const parsed = new URL(envUrl.includes('://') ? envUrl : `http://${envUrl}`);
+      const protocol: NetworkProxyProtocol = parsed.protocol.startsWith('socks') ? 'socks5' : 'http';
+      const port = normalizeProxyPort(parsed.port);
+      if (parsed.hostname && port) {
+        const formattedHost =
+          parsed.hostname.includes(':') && !parsed.hostname.startsWith('[')
+            ? `[${parsed.hostname}]`
+            : parsed.hostname;
+        return {
+          detected: true,
+          protocol,
+          host: parsed.hostname,
+          port,
+          proxyUrl: `${protocol}://${formattedHost}:${port}`,
+          bypass,
+        };
+      }
+    } catch {
+      // Ignore malformed ambient variable.
+    }
+  }
+  return { detected: false, bypass };
+}
+
+export interface DetectSystemProxyOptions {
+  env?: NodeJS.ProcessEnv;
+  probeLoopback?: (host: string, port: number) => Promise<boolean>;
+}
+
 export async function detectSystemProxy(
   platform: NodeJS.Platform = process.platform,
   exec: ExecCommand = defaultExec,
+  options: DetectSystemProxyOptions = {},
 ): Promise<SystemProxyDetection> {
+  const env = options.env ?? process.env;
+  const probe =
+    options.probeLoopback ??
+    (exec === defaultExec ? probeLoopbackProxyPort : async () => true);
+
+  const verifyAlive = async (
+    candidate: Omit<SystemProxyDetection, 'tunActive' | 'tunInterfaces'>,
+  ): Promise<Omit<SystemProxyDetection, 'tunActive' | 'tunInterfaces'>> => {
+    if (
+      candidate.detected &&
+      candidate.host &&
+      candidate.port &&
+      isLoopbackProxyHost(candidate.host)
+    ) {
+      const alive = await probe(candidate.host, candidate.port);
+      if (!alive) {
+        return { detected: false, bypass: candidate.bypass };
+      }
+    }
+    return candidate;
+  };
+
+  let osBase: Omit<SystemProxyDetection, 'tunActive' | 'tunInterfaces'> = {
+    detected: false,
+    bypass: [],
+  };
+  let tun: { tunActive: boolean; tunInterfaces: string[] } = {
+    tunActive: false,
+    tunInterfaces: [],
+  };
+
   if (platform === 'darwin') {
     const [scutilOut, routeOut, nwiOut] = await Promise.all([
       exec('/usr/sbin/scutil', ['--proxy']),
       exec('/sbin/route', ['-n', 'get', 'default']),
       exec('/usr/sbin/scutil', ['--nwi']),
     ]);
-    const base = parseMacOsScutilProxy(scutilOut);
-    const tun = parseMacOsTunState(routeOut, nwiOut);
-    return { ...base, ...tun };
-  }
-  if (platform === 'win32') {
+    osBase = await verifyAlive(parseMacOsScutilProxy(scutilOut));
+    tun = parseMacOsTunState(routeOut, nwiOut);
+  } else if (platform === 'win32') {
     const queryReg = async (name: string): Promise<string> => {
       const stdout = await exec('reg.exe', [
         'query',
@@ -214,52 +316,36 @@ export async function detectSystemProxy(
       queryReg('ProxyOverride'),
       exec('netsh.exe', ['interface', 'ipv4', 'show', 'interfaces']),
     ]);
-    const base = parseWindowsRegistryProxy({ proxyEnable, proxyServer, proxyOverride });
-    const tun = parseWindowsTunInterfaces(netshOut);
-    return { ...base, ...tun };
+    osBase = await verifyAlive(parseWindowsRegistryProxy({ proxyEnable, proxyServer, proxyOverride }));
+    tun = parseWindowsTunInterfaces(netshOut);
   }
-  const envUrl =
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.ALL_PROXY ||
-    process.env.all_proxy ||
-    '';
-  const bypass = normalizeBypassList(process.env.NO_PROXY || process.env.no_proxy || '');
-  if (envUrl.trim()) {
-    try {
-      const parsed = new URL(envUrl.includes('://') ? envUrl : `http://${envUrl}`);
-      const protocol: NetworkProxyProtocol = parsed.protocol.startsWith('socks') ? 'socks5' : 'http';
-      const port = normalizeProxyPort(parsed.port);
-      if (parsed.hostname && port) {
-        return {
-          detected: true,
-          protocol,
-          host: parsed.hostname,
-          port,
-          proxyUrl: `${protocol}://${parsed.hostname}:${port}`,
-          bypass,
-          tunActive: false,
-          tunInterfaces: [],
-        };
-      }
-    } catch {
-      // Ignore malformed ambient variable.
-    }
+
+  if (osBase.detected) {
+    return { ...osBase, ...tun };
   }
-  return { detected: false, bypass, tunActive: false, tunInterfaces: [] };
+
+  // Fall back to ambient HTTPS_PROXY / HTTP_PROXY / ALL_PROXY when no OS system
+  // proxy is active so existing environment-variable workflows keep working.
+  const envBase = await verifyAlive(parseAmbientEnvProxy(env));
+  const mergedBypass = normalizeBypassList([...osBase.bypass, ...envBase.bypass]);
+  if (envBase.detected) {
+    return { ...envBase, bypass: mergedBypass, ...tun };
+  }
+  return { detected: false, bypass: mergedBypass, ...tun };
 }
 
 /**
  * Build an Electron `ProxyConfig` from a resolved proxy endpoint and bypass rules.
+ * When `endpoint` is null, `fallbackMode` controls whether Chromium stays on native
+ * system/PAC resolution (`'system'`) or forces direct connections (`'direct'`).
  */
 export function toElectronProxyConfig(
   endpoint: { protocol: NetworkProxyProtocol; host: string; port: number } | null,
   extraBypass: readonly string[] = [],
+  fallbackMode: 'direct' | 'system' = 'direct',
 ): Electron.ProxyConfig {
   if (!endpoint) {
-    return { mode: 'direct' };
+    return { mode: fallbackMode };
   }
   const formattedHost =
     endpoint.host.includes(':') && !endpoint.host.startsWith('[') ? `[${endpoint.host}]` : endpoint.host;

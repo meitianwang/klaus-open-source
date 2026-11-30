@@ -78,6 +78,8 @@ export interface NetworkProxyServiceDeps {
   sourceStatus?: (source: string) => Promise<Json>;
   platform?: NodeJS.Platform;
   exec?: ExecCommand;
+  env?: NodeJS.ProcessEnv;
+  probeLoopback?: (host: string, port: number) => Promise<boolean>;
   cipher?: SecretCipher;
   traceUrls?: readonly string[];
   sourceProbeUrls?: Record<string, string>;
@@ -316,15 +318,21 @@ export class NetworkProxyService {
 
   private async applyToSession(
     sess: Session | undefined,
+    mode: NetworkProxyConfig['mode'],
     enabled: boolean,
     endpoint: ResolvedProxyEndpoint | null,
     extraBypass: readonly string[],
   ): Promise<void> {
     if (!sess || typeof sess.setProxy !== 'function') return;
-    const active = enabled ? endpoint : null;
+    if (!enabled || mode === 'direct') {
+      await sess.setProxy({ mode: 'direct' });
+      return;
+    }
+    const fallbackMode = mode === 'system' ? 'system' : 'direct';
     const proxyConfig = toElectronProxyConfig(
-      active ? { protocol: active.protocol, host: active.host, port: active.port } : null,
+      endpoint ? { protocol: endpoint.protocol, host: endpoint.host, port: endpoint.port } : null,
       extraBypass,
+      fallbackMode,
     );
     await sess.setProxy(proxyConfig);
   }
@@ -343,7 +351,7 @@ export class NetworkProxyService {
     ];
     await Promise.all(
       browserTargets.map(sess =>
-        this.applyToSession(sess, config.browserAndSearch, endpoint, bypass).catch(err => {
+        this.applyToSession(sess, config.mode, config.browserAndSearch, endpoint, bypass).catch(err => {
           this.deps.log?.('network-proxy', `Browser session proxy update failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ),
@@ -352,8 +360,8 @@ export class NetworkProxyService {
     const subProxied =
       effectiveUseProxyForSource(config, 'subscription', this.cachedInternationalSources) ||
       effectiveUseProxyForSource(config, 'codex', this.cachedInternationalSources);
-    await this.applyToSession(this.getOrCreatePartition('subscription'), subProxied, endpoint, bypass).catch(() => {});
-    await this.applyToSession(this.getOrCreatePartition('channel'), config.channels, endpoint, bypass).catch(() => {});
+    await this.applyToSession(this.getOrCreatePartition('subscription'), config.mode, subProxied, endpoint, bypass).catch(() => {});
+    await this.applyToSession(this.getOrCreatePartition('channel'), config.mode, config.channels, endpoint, bypass).catch(() => {});
   }
 
   /** Fetch helper for overseas subscription OAuth & usage endpoints. */
@@ -385,12 +393,19 @@ export class NetworkProxyService {
     return new ProxyTunnelAgent(endpoint) as unknown as http.Agent;
   };
 
+  private readSystemProxy(): Promise<SystemProxyDetection> {
+    return detectSystemProxy(this.deps.platform, this.deps.exec, {
+      env: this.deps.env ?? (this.deps.exec ? {} : process.env),
+      ...(this.deps.probeLoopback ? { probeLoopback: this.deps.probeLoopback } : {}),
+    });
+  }
+
   startSystemWatcher(intervalMs = 15_000): void {
     if (this.systemWatchTimer) return;
     this.systemWatchTimer = setInterval(() => {
       if (this.pollingSystem || this.cachedConfig.mode !== 'system') return;
       this.pollingSystem = true;
-      void detectSystemProxy(this.deps.platform, this.deps.exec)
+      void this.readSystemProxy()
         .then(async nextSystem => {
           const prevUrl = this.cachedSystem.detected ? (this.cachedSystem.proxyUrl ?? '') : '';
           const nextUrl = nextSystem.detected ? (nextSystem.proxyUrl ?? '') : '';
@@ -448,7 +463,7 @@ export class NetworkProxyService {
   }
 
   async syncToEngine(options: { password?: string; clearPassword?: boolean } = {}): Promise<void> {
-    const system = await detectSystemProxy(this.deps.platform, this.deps.exec);
+    const system = await this.readSystemProxy();
     this.cachedSystem = system;
     const [{ config }, sourceState] = await Promise.all([
       this.readConfigFromEngine(),
@@ -460,7 +475,7 @@ export class NetworkProxyService {
 
   async getSnapshot(): Promise<NetworkProxySnapshot> {
     const [system, { config }, sourceState] = await Promise.all([
-      detectSystemProxy(this.deps.platform, this.deps.exec),
+      this.readSystemProxy(),
       this.readConfigFromEngine(),
       this.inspectSourceStates(),
     ]);
@@ -476,7 +491,7 @@ export class NetworkProxyService {
   }
 
   async detectSystem(): Promise<{ ok: true; system: SystemProxyDetection }> {
-    const system = await detectSystemProxy(this.deps.platform, this.deps.exec);
+    const system = await this.readSystemProxy();
     this.cachedSystem = system;
     if (this.cachedConfig.mode === 'system') {
       await this.syncToEngine();
@@ -564,7 +579,7 @@ export class NetworkProxyService {
 
   async testConnection(candidate?: Partial<NetworkProxyUpdatePatch>): Promise<{ ok: true; result: NetworkProxyTestResult }> {
     const [system, { config: saved }, sourceState] = await Promise.all([
-      detectSystemProxy(this.deps.platform, this.deps.exec),
+      this.readSystemProxy(),
       this.readConfigFromEngine(),
       this.inspectSourceStates(),
     ]);
