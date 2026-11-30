@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ClipboardEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react'
 import {
   ALL_BUILTIN_MODEL_SOURCES,
   BUILTIN_PROXY_BYPASS_RULES,
@@ -101,6 +101,16 @@ export function formatAddressField(host: string, port: number | null): string {
   return `${bracketed}:${port}`
 }
 
+export function resolveModeOnEnable(
+  config: Pick<NetworkProxyConfig, 'port'>,
+  rememberedMode?: 'system' | 'manual' | null,
+): 'system' | 'manual' {
+  if (rememberedMode === 'system' || rememberedMode === 'manual') {
+    return rememberedMode
+  }
+  return config.port !== null ? 'manual' : 'system'
+}
+
 export function NetworkProxySettingsTab() {
   const t = useT()
   return (
@@ -146,6 +156,11 @@ export function NetworkProxySection({
 
   // Custom models tally
   const [customSummary, setCustomSummary] = useState<CustomModelSummary>({ total: 0, proxied: 0, direct: 0 })
+
+  // Remember the last active non-direct mode within this session, and guard auto-scan so it runs once per transition
+  const rememberedActiveModeRef = useRef<'system' | 'manual' | null>(null)
+  const autoScanKeyRef = useRef<string>('')
+  const addressInputRef = useRef<HTMLInputElement | null>(null)
 
   const syncDraftsFromConfig = useCallback((next: NetworkProxySnapshot) => {
     setAddressDraft(formatAddressField(next.config.host, next.config.port))
@@ -205,6 +220,34 @@ export function NetworkProxySection({
   const applyPatch = useCallback(async (patch: NetworkProxyUpdatePatch): Promise<NetworkProxySnapshot | null> => {
     const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
     if (!api?.set) return null
+    let previousSnapshot: NetworkProxySnapshot | null = null
+    setSnapshot(prev => {
+      previousSnapshot = prev
+      if (!prev) return prev
+      const nextOverrides: Record<string, boolean> =
+        patch.sourceOverrides !== undefined
+          ? Object.fromEntries(
+              Object.entries(patch.sourceOverrides).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
+            )
+          : prev.config.sourceOverrides
+      return {
+        ...prev,
+        config: {
+          ...prev.config,
+          ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+          ...(patch.protocol !== undefined ? { protocol: patch.protocol } : {}),
+          ...(patch.host !== undefined ? { host: patch.host } : {}),
+          ...(patch.port !== undefined ? { port: patch.port } : {}),
+          ...(patch.authEnabled !== undefined ? { authEnabled: patch.authEnabled } : {}),
+          ...(patch.username !== undefined ? { username: patch.username } : {}),
+          ...(patch.bypass !== undefined ? { bypass: patch.bypass } : {}),
+          ...(patch.sourceOverrides !== undefined ? { sourceOverrides: nextOverrides } : {}),
+          ...(patch.browserAndSearch !== undefined ? { browserAndSearch: patch.browserAndSearch } : {}),
+          ...(patch.channels !== undefined ? { channels: patch.channels } : {}),
+          ...(patch.terminal !== undefined ? { terminal: patch.terminal } : {}),
+        },
+      }
+    })
     setSaving(true)
     setActionError('')
     try {
@@ -212,6 +255,7 @@ export function NetworkProxySection({
       setSnapshot(updated)
       return updated
     } catch (reason: unknown) {
+      if (previousSnapshot) setSnapshot(previousSnapshot)
       const msg = settingsErrorText('network-proxy-save', reason, 'settings_failed')
       setActionError(msg)
       w().showToast?.(msg)
@@ -220,6 +264,43 @@ export function NetworkProxySection({
       setSaving(false)
     }
   }, [])
+
+  useEffect(() => {
+    const mode = snapshot?.config.mode
+    if (mode === 'system' || mode === 'manual') {
+      rememberedActiveModeRef.current = mode
+    }
+  }, [snapshot?.config.mode])
+
+  const scanLocalPorts = useCallback(async () => {
+    const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
+    if (!api?.scanLocal) return
+    setScanningLocal(true)
+    setActionError('')
+    try {
+      const reply = await api.scanLocal()
+      const candidates: LocalProxyCandidate[] = Array.isArray(reply?.candidates) ? reply.candidates : []
+      setLocalCandidates(candidates)
+    } catch (reason: unknown) {
+      setActionError(settingsErrorText('network-proxy-scan', reason, 'settings_failed'))
+    } finally {
+      setScanningLocal(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!snapshot) return
+    const { config: curCfg, system: curSys } = snapshot
+    if (curCfg.mode === 'system' && !curSys.detected) {
+      const key = `${curCfg.mode}:${curSys.detected ? '1' : '0'}`
+      if (autoScanKeyRef.current !== key) {
+        autoScanKeyRef.current = key
+        void scanLocalPorts()
+      }
+    } else {
+      autoScanKeyRef.current = ''
+    }
+  }, [snapshot, scanLocalPorts])
 
   const internationalSet = useMemo(
     () => new Set<string>(snapshot?.internationalSources ?? []),
@@ -289,6 +370,7 @@ export function NetworkProxySection({
     setAddressError('')
     const nextProtocol = parsed.protocol ?? protocolOverride ?? config.protocol
     setAddressDraft(formatAddressField(parsed.host, parsed.port))
+    setTestResult(null)
     const patch: NetworkProxyUpdatePatch = {
       protocol: nextProtocol,
       host: parsed.host,
@@ -323,8 +405,39 @@ export function NetworkProxySection({
     void applyPatch({ mode: nextMode })
   }
 
+  const handleMasterToggle = (enabled: boolean) => {
+    setTestResult(null)
+    if (!enabled) {
+      void applyPatch({ mode: 'direct' })
+      return
+    }
+    const nextMode = resolveModeOnEnable(config, rememberedActiveModeRef.current)
+    void applyPatch({ mode: nextMode })
+  }
+
+  const switchToManualAndFocus = () => {
+    setTestResult(null)
+    void applyPatch({ mode: 'manual' })
+    requestAnimationFrame(() => {
+      addressInputRef.current?.focus()
+    })
+  }
+
+  const handleUseCandidate = (candidate: LocalProxyCandidate) => {
+    setAddressDraft(formatAddressField(candidate.host, candidate.port))
+    setAddressError('')
+    setTestResult(null)
+    void applyPatch({
+      mode: 'manual',
+      protocol: candidate.protocol,
+      host: candidate.host,
+      port: candidate.port,
+    })
+  }
+
   const handleProtocolChange = (nextProtocol: NetworkProxyProtocol) => {
     if (nextProtocol === config.protocol) return
+    setTestResult(null)
     void applyPatch({ protocol: nextProtocol })
   }
 
@@ -335,8 +448,12 @@ export function NetworkProxySection({
     setActionError('')
     try {
       const reply = await api.detectSystem()
-      if (reply?.system) {
-        setSnapshot(prev => (prev ? { ...prev, system: reply.system } : prev))
+      const nextSystem = reply?.system
+      if (nextSystem) {
+        setSnapshot(prev => (prev ? { ...prev, system: nextSystem } : prev))
+        if (!nextSystem.detected) {
+          await scanLocalPorts()
+        }
       }
     } catch (reason: unknown) {
       setActionError(settingsErrorText('network-proxy-detect', reason, 'settings_failed'))
@@ -346,25 +463,7 @@ export function NetworkProxySection({
   }
 
   const handleScanLocal = async () => {
-    const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
-    if (!api?.scanLocal) return
-    setScanningLocal(true)
-    setActionError('')
-    try {
-      const reply = await api.scanLocal()
-      const candidates: LocalProxyCandidate[] = Array.isArray(reply?.candidates) ? reply.candidates : []
-      setLocalCandidates(candidates)
-      if (!addressDraft.trim() && candidates.length === 1) {
-        const hit = candidates[0]!
-        setAddressDraft(formatAddressField(hit.host, hit.port))
-        setAddressError('')
-        await applyPatch({ protocol: hit.protocol, host: hit.host, port: hit.port })
-      }
-    } catch (reason: unknown) {
-      setActionError(settingsErrorText('network-proxy-scan', reason, 'settings_failed'))
-    } finally {
-      setScanningLocal(false)
-    }
+    await scanLocalPorts()
   }
 
   const handleTestConnection = async () => {
@@ -449,6 +548,14 @@ export function NetworkProxySection({
     void applyPatch({ sourceOverrides: nextOverrides })
   }
 
+  const isEnabled = config.mode !== 'direct'
+  const showEmptySystemHint =
+    config.mode === 'system' &&
+    !system.detected &&
+    !scanningLocal &&
+    localCandidates !== null &&
+    localCandidates.length === 0
+
   return (
     <div className={proxyStyles['section-stack']} id="klaus-network-proxy-root">
       <div className="settings-section">
@@ -456,61 +563,245 @@ export function NetworkProxySection({
         <div className={proxyStyles.card}>
           <div className={proxyStyles.row}>
             <div className={proxyStyles['row-copy']}>
-              <div className={proxyStyles['row-title']}>{t('network_proxy_mode_label')}</div>
-              <div className={proxyStyles['row-desc']}>{t('network_proxy_mode_desc')}</div>
+              <div className={proxyStyles['row-title']} id="klaus-proxy-enable-title">
+                {t('network_proxy_enable_label')}
+              </div>
+              <div className={proxyStyles['row-desc']}>
+                {isEnabled ? t('network_proxy_enable_desc_on') : t('network_proxy_enable_desc_off')}
+              </div>
             </div>
-            <div className={proxyStyles.segmented} role="radiogroup" aria-label={t('network_proxy_mode_label')}>
-              {(['system', 'manual', 'direct'] as const).map(mode => (
-                <button
-                  key={mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={config.mode === mode}
-                  data-proxy-mode={mode}
-                  disabled={saving}
-                  className={`${proxyStyles['seg-btn']} ${config.mode === mode ? proxyStyles['seg-btn-active'] : ''}`}
-                  onClick={() => handleModeChange(mode)}
-                >
-                  {t(`network_proxy_mode_${mode}`)}
-                </button>
-              ))}
-            </div>
+            <label className={settingsStyles['pref-switch']}>
+              <input
+                id="klaus-proxy-enable-switch"
+                data-proxy-enable-switch
+                type="checkbox"
+                aria-labelledby="klaus-proxy-enable-title"
+                checked={isEnabled}
+                onChange={e => handleMasterToggle(e.target.checked)}
+              />
+              <span className={settingsStyles['pref-switch-track']} />
+            </label>
           </div>
 
-          {config.mode === 'system' && (
-            <div className={proxyStyles.panel} data-proxy-system-panel>
-              <div className={proxyStyles['status-line']}>
-                <div className={proxyStyles['status-indicator']}>
-                  <span className={`${proxyStyles.dot} ${system.detected ? proxyStyles['dot-ok'] : ''}`} />
-                  <span>
-                    {system.detected && system.protocol && system.host && system.port
-                      ? t('network_proxy_system_detected')
-                          .replace('{protocol}', system.protocol.toUpperCase())
-                          .replace('{address}', `${system.host}:${system.port}`)
-                      : t('network_proxy_system_none')}
-                  </span>
-                </div>
-                <div className={proxyStyles['row-actions']}>
-                  <button
-                    type="button"
-                    className={proxyStyles['action-btn']}
-                    disabled={detectingSystem}
-                    onClick={() => { void handleDetectSystem() }}
-                  >
-                    {detectingSystem ? t('network_proxy_detecting') : t('network_proxy_redetect')}
-                  </button>
-                  {system.detected && (
+          {isEnabled && (
+            <div
+              className={proxyStyles.panel}
+              data-proxy-address-panel={config.mode}
+            >
+              {config.mode === 'system' && system.detected && (
+                <div className={proxyStyles['status-line']} data-proxy-system-detected>
+                  <div className={proxyStyles['status-indicator']}>
+                    <span className={`${proxyStyles.dot} ${proxyStyles['dot-ok']}`} />
+                    <span>
+                      {t('network_proxy_system_detected')
+                        .replace('{protocol}', (system.protocol ?? 'http').toUpperCase())
+                        .replace('{address}', `${system.host ?? '127.0.0.1'}:${system.port ?? ''}`)}
+                    </span>
+                  </div>
+                  <div className={proxyStyles['row-actions']}>
                     <button
                       type="button"
+                      data-proxy-test-btn
                       className={proxyStyles['action-btn']}
                       disabled={testing}
                       onClick={() => { void handleTestConnection() }}
                     >
                       {testing ? t('network_proxy_testing') : t('network_proxy_test_btn')}
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      data-proxy-use-custom
+                      className={proxyStyles['ghost-btn']}
+                      onClick={switchToManualAndFocus}
+                    >
+                      {t('network_proxy_custom_link')}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
+
+              {config.mode === 'system' && !system.detected && (
+                <>
+                  <div className={proxyStyles['status-line']} data-proxy-system-missing>
+                    <div className={proxyStyles['status-indicator']}>
+                      <span className={`${proxyStyles.dot} ${proxyStyles['dot-warn']}`} />
+                      <span>{t('network_proxy_system_none')}</span>
+                    </div>
+                    <div className={proxyStyles['row-actions']}>
+                      <button
+                        type="button"
+                        data-proxy-redetect-btn
+                        className={showEmptySystemHint ? proxyStyles['action-btn'] : proxyStyles['ghost-btn']}
+                        disabled={detectingSystem || scanningLocal}
+                        onClick={() => { void handleDetectSystem() }}
+                      >
+                        {detectingSystem || scanningLocal ? t('network_proxy_detecting') : t('network_proxy_redetect')}
+                      </button>
+                      <button
+                        type="button"
+                        data-proxy-use-custom
+                        className={proxyStyles['ghost-btn']}
+                        onClick={switchToManualAndFocus}
+                      >
+                        {showEmptySystemHint ? t('network_proxy_fill_address_btn') : t('network_proxy_custom_link')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {localCandidates && localCandidates.length > 0 && (
+                    <div className={proxyStyles['candidate-bar']} data-proxy-candidates>
+                      <span className={proxyStyles['candidate-label']}>
+                        {t('network_proxy_local_found_label')}
+                      </span>
+                      {localCandidates.map(candidate => {
+                        const protoText = candidate.protocol.toUpperCase()
+                        const addrText = `${candidate.host}:${candidate.port}`
+                        return (
+                          <button
+                            key={`${candidate.protocol}:${addrText}`}
+                            type="button"
+                            data-proxy-use-candidate={`${candidate.protocol}:${addrText}`}
+                            aria-label={t('network_proxy_local_use_aria')
+                              .replace('{protocol}', protoText)
+                              .replace('{address}', addrText)}
+                            className={proxyStyles['candidate-chip']}
+                            onClick={() => handleUseCandidate(candidate)}
+                          >
+                            <span>{protoText} {addrText} · {candidate.latencyMs} ms</span>
+                            <span className={proxyStyles['candidate-use']}>{t('network_proxy_local_use_action')}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {showEmptySystemHint && (
+                    <div className={proxyStyles['subtle-hint']} data-proxy-local-empty>
+                      {t('network_proxy_local_empty_hint')}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {config.mode === 'manual' && (
+                <>
+                  <div className={proxyStyles['manual-head']} data-proxy-manual-panel>
+                    <span className={proxyStyles['manual-title']}>{t('network_proxy_custom_title')}</span>
+                    <button
+                      type="button"
+                      data-proxy-back-to-auto
+                      className={proxyStyles['ghost-btn']}
+                      onClick={() => handleModeChange('system')}
+                    >
+                      {t('network_proxy_back_to_auto')}
+                    </button>
+                  </div>
+
+                  <div className={proxyStyles['server-bar']}>
+                    <div className={proxyStyles.segmented} role="radiogroup" aria-label={t('network_proxy_protocol_label')}>
+                      {(['http', 'socks5'] as const).map(proto => (
+                        <button
+                          key={proto}
+                          type="button"
+                          role="radio"
+                          aria-checked={config.protocol === proto}
+                          data-proxy-protocol={proto}
+                          className={`${proxyStyles['seg-btn']} ${config.protocol === proto ? proxyStyles['seg-btn-active'] : ''}`}
+                          onClick={() => handleProtocolChange(proto)}
+                        >
+                          {proto.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      ref={addressInputRef}
+                      id="klaus-proxy-address"
+                      type="text"
+                      className={proxyStyles['address-input']}
+                      placeholder="127.0.0.1:7890"
+                      value={addressDraft}
+                      onChange={e => {
+                        setAddressDraft(e.target.value)
+                        if (addressError) setAddressError('')
+                      }}
+                      onPaste={handleAddressPaste}
+                      onBlur={() => { void commitAddressInput(addressDraft) }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void commitAddressInput(addressDraft)
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      id="klaus-proxy-test-btn"
+                      data-proxy-test-btn
+                      className={proxyStyles['action-btn']}
+                      disabled={testing}
+                      onClick={() => { void handleTestConnection() }}
+                    >
+                      {testing ? t('network_proxy_testing') : t('network_proxy_test_btn')}
+                    </button>
+                    <button
+                      type="button"
+                      id="klaus-proxy-scan-btn"
+                      className={proxyStyles['ghost-btn']}
+                      disabled={scanningLocal}
+                      onClick={() => { void handleScanLocal() }}
+                    >
+                      {scanningLocal ? t('network_proxy_scanning') : t('network_proxy_scan_local_btn')}
+                    </button>
+                  </div>
+
+                  {addressError ? (
+                    <div className={proxyStyles['field-error']} role="alert">{addressError}</div>
+                  ) : !config.port ? (
+                    <div className={proxyStyles['subtle-hint']} data-proxy-manual-empty>
+                      {t('network_proxy_manual_empty_hint')}
+                    </div>
+                  ) : null}
+
+                  {localCandidates !== null && (
+                    <div className={proxyStyles['candidate-bar']} data-proxy-candidates>
+                      <span className={proxyStyles['candidate-label']}>
+                        {localCandidates.length > 0
+                          ? t('network_proxy_candidates_found')
+                          : t('network_proxy_candidates_empty')}
+                      </span>
+                      {localCandidates.map(candidate => {
+                        const active =
+                          config.protocol === candidate.protocol &&
+                          config.host === candidate.host &&
+                          config.port === candidate.port
+                        const protoText = candidate.protocol.toUpperCase()
+                        const addrText = `${candidate.host}:${candidate.port}`
+                        return (
+                          <button
+                            key={`${candidate.protocol}:${addrText}`}
+                            type="button"
+                            data-proxy-use-candidate={`${candidate.protocol}:${addrText}`}
+                            aria-label={t('network_proxy_local_use_aria')
+                              .replace('{protocol}', protoText)
+                              .replace('{address}', addrText)}
+                            className={`${proxyStyles['candidate-chip']} ${active ? proxyStyles['candidate-chip-active'] : ''}`}
+                            onClick={() => handleUseCandidate(candidate)}
+                          >
+                            <span>{protoText} {addrText} · {candidate.latencyMs} ms</span>
+                            {!active && (
+                              <span className={proxyStyles['candidate-use']}>{t('network_proxy_local_use_action')}</span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {testResult && (config.mode === 'manual' || system.detected) && (
+                <ProxyTestResultBanner result={testResult} t={t} />
+              )}
 
               {system.tunActive && (
                 <div className={proxyStyles['tun-banner']} data-proxy-tun-banner>
@@ -521,126 +812,48 @@ export function NetworkProxySection({
                 </div>
               )}
 
-              {testResult && <ProxyTestResultBanner result={testResult} t={t} />}
-            </div>
-          )}
-
-          {config.mode === 'manual' && (
-            <div className={proxyStyles.panel} data-proxy-manual-panel>
-              <div className={proxyStyles['server-bar']}>
-                <div className={proxyStyles.segmented} role="radiogroup" aria-label={t('network_proxy_protocol_label')}>
-                  {(['http', 'socks5'] as const).map(proto => (
-                    <button
-                      key={proto}
-                      type="button"
-                      role="radio"
-                      aria-checked={config.protocol === proto}
-                      data-proxy-protocol={proto}
-                      disabled={saving}
-                      className={`${proxyStyles['seg-btn']} ${config.protocol === proto ? proxyStyles['seg-btn-active'] : ''}`}
-                      onClick={() => handleProtocolChange(proto)}
-                    >
-                      {proto.toUpperCase()}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  id="klaus-proxy-address"
-                  type="text"
-                  className={proxyStyles['address-input']}
-                  placeholder="127.0.0.1:7890"
-                  value={addressDraft}
-                  onChange={e => {
-                    setAddressDraft(e.target.value)
-                    if (addressError) setAddressError('')
-                  }}
-                  onPaste={handleAddressPaste}
-                  onBlur={() => { void commitAddressInput(addressDraft) }}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      void commitAddressInput(addressDraft)
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  id="klaus-proxy-scan-btn"
-                  className={proxyStyles['action-btn']}
-                  disabled={scanningLocal}
-                  onClick={() => { void handleScanLocal() }}
-                >
-                  {scanningLocal ? t('network_proxy_scanning') : t('network_proxy_scan_local_btn')}
-                </button>
-                <button
-                  type="button"
-                  id="klaus-proxy-test-btn"
-                  className={proxyStyles['action-btn']}
-                  disabled={testing}
-                  onClick={() => { void handleTestConnection() }}
-                >
-                  {testing ? t('network_proxy_testing') : t('network_proxy_test_btn')}
-                </button>
-              </div>
-
-              {addressError && <div className={proxyStyles['field-error']} role="alert">{addressError}</div>}
-
-              {localCandidates !== null && (
-                <div className={proxyStyles['candidate-bar']} data-proxy-candidates>
-                  <span className={proxyStyles['candidate-label']}>
-                    {localCandidates.length > 0
-                      ? t('network_proxy_candidates_found')
-                      : t('network_proxy_candidates_empty')}
-                  </span>
-                  {localCandidates.map(candidate => {
-                    const active =
-                      config.protocol === candidate.protocol &&
-                      config.host === candidate.host &&
-                      config.port === candidate.port
-                    return (
-                      <button
-                        key={`${candidate.protocol}:${candidate.host}:${candidate.port}`}
-                        type="button"
-                        className={`${proxyStyles['candidate-chip']} ${active ? proxyStyles['candidate-chip-active'] : ''}`}
-                        onClick={() => {
-                          setAddressDraft(formatAddressField(candidate.host, candidate.port))
-                          setAddressError('')
-                          void applyPatch({
-                            protocol: candidate.protocol,
-                            host: candidate.host,
-                            port: candidate.port,
-                          })
-                        }}
-                      >
-                        <span>{candidate.protocol.toUpperCase()} {candidate.host}:{candidate.port}</span>
-                        <span>· {candidate.latencyMs} ms</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-
-              {testResult && <ProxyTestResultBanner result={testResult} t={t} />}
-
               <div className={proxyStyles['disclosure-group']}>
-                <button
-                  type="button"
-                  className={proxyStyles['disclosure-toggle']}
-                  aria-expanded={authOpen}
-                  data-proxy-auth-disclosure
-                  onClick={() => setAuthOpen(v => !v)}
-                >
-                  <span className={`${proxyStyles['disclosure-chevron']} ${authOpen ? proxyStyles['disclosure-chevron-open'] : ''}`} aria-hidden="true">
-                    <svg viewBox="0 0 12 12" width="12" height="12" fill="none">
-                      <path d="M4.5 2.75L7.75 6L4.5 9.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  </span>
-                  <span>{t('network_proxy_auth_title')}</span>
-                  {(config.authEnabled || hasPassword) && (
-                    <span className={proxyStyles.badge}>{t('network_proxy_auth_configured_badge')}</span>
+                <div className={proxyStyles['disclosure-toggles-row']}>
+                  {config.mode === 'manual' && (
+                    <button
+                      type="button"
+                      className={proxyStyles['disclosure-toggle']}
+                      aria-expanded={authOpen}
+                      data-proxy-auth-disclosure
+                      onClick={() => setAuthOpen(v => !v)}
+                    >
+                      <span className={`${proxyStyles['disclosure-chevron']} ${authOpen ? proxyStyles['disclosure-chevron-open'] : ''}`} aria-hidden="true">
+                        <svg viewBox="0 0 12 12" width="12" height="12" fill="none">
+                          <path d="M4.5 2.75L7.75 6L4.5 9.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </span>
+                      <span>{t('network_proxy_auth_title')}</span>
+                      {(config.authEnabled || hasPassword) && (
+                        <span className={proxyStyles.badge}>{t('network_proxy_auth_configured_badge')}</span>
+                      )}
+                    </button>
                   )}
-                </button>
-                {authOpen && (
+
+                  <button
+                    type="button"
+                    className={proxyStyles['disclosure-toggle']}
+                    aria-expanded={bypassOpen}
+                    data-proxy-bypass-disclosure
+                    onClick={() => setBypassOpen(v => !v)}
+                  >
+                    <span className={`${proxyStyles['disclosure-chevron']} ${bypassOpen ? proxyStyles['disclosure-chevron-open'] : ''}`} aria-hidden="true">
+                      <svg viewBox="0 0 12 12" width="12" height="12" fill="none">
+                        <path d="M4.5 2.75L7.75 6L4.5 9.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </span>
+                    <span>{t('network_proxy_bypass_title')}</span>
+                    {config.bypass.length > 0 && (
+                      <span className={proxyStyles.badge}>+{config.bypass.length}</span>
+                    )}
+                  </button>
+                </div>
+
+                {config.mode === 'manual' && authOpen && (
                   <div className={proxyStyles['disclosure-body']} data-proxy-auth-body>
                     <div className={proxyStyles['status-line']}>
                       <span className={proxyStyles['field-label']}>{t('network_proxy_auth_enable')}</span>
@@ -716,23 +929,6 @@ export function NetworkProxySection({
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  className={proxyStyles['disclosure-toggle']}
-                  aria-expanded={bypassOpen}
-                  data-proxy-bypass-disclosure
-                  onClick={() => setBypassOpen(v => !v)}
-                >
-                  <span className={`${proxyStyles['disclosure-chevron']} ${bypassOpen ? proxyStyles['disclosure-chevron-open'] : ''}`} aria-hidden="true">
-                    <svg viewBox="0 0 12 12" width="12" height="12" fill="none">
-                      <path d="M4.5 2.75L7.75 6L4.5 9.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  </span>
-                  <span>{t('network_proxy_bypass_title')}</span>
-                  {config.bypass.length > 0 && (
-                    <span className={proxyStyles.badge}>+{config.bypass.length}</span>
-                  )}
-                </button>
                 {bypassOpen && (
                   <div className={proxyStyles['disclosure-body']} data-proxy-bypass-body>
                     <div className={proxyStyles['bypass-note']}>
@@ -761,228 +957,228 @@ export function NetworkProxySection({
         </div>
       </div>
 
-      {config.mode !== 'direct' && (
-        <div className="settings-section" data-proxy-scope-section>
-          <div className="settings-section-title">{t('network_proxy_scope_title')}</div>
-          <div className={proxyStyles.card}>
-            {/* 1. Built-in Model Sources */}
-            <div className={proxyStyles.row}>
+      <div className="settings-section" data-proxy-scope-section>
+        <div className="settings-section-title">{t('network_proxy_scope_title')}</div>
+        <div className={proxyStyles.card}>
+          {!isEnabled ? (
+            <div className={proxyStyles.row} data-proxy-scope-disabled>
               <div className={proxyStyles['row-copy']}>
-                <div className={proxyStyles['row-title']}>{t('network_proxy_scope_sources')}</div>
-                <div className={proxyStyles['row-desc']}>
-                  {t('network_proxy_scope_counts')
-                    .replace('{proxied}', String(builtinCounts.proxied))
-                    .replace('{direct}', String(builtinCounts.direct))}
-                </div>
+                <div className={proxyStyles['row-desc']}>{t('network_proxy_scope_disabled_note')}</div>
               </div>
-              <button
-                type="button"
-                data-proxy-adjust-sources
-                aria-expanded={sourcesExpanded}
-                className={proxyStyles['action-btn']}
-                onClick={() => setSourcesExpanded(v => !v)}
-              >
-                {sourcesExpanded ? t('network_proxy_collapse_btn') : t('network_proxy_adjust_btn')}
-              </button>
             </div>
-
-            {sourcesExpanded && (
-              <div className={proxyStyles.panel} data-proxy-sources-panel>
-                <div className={proxyStyles['scope-toolbar']}>
-                  <span className={proxyStyles['scope-hint']}>{t('network_proxy_sources_hint')}</span>
-                  {hasAnyOverride && (
-                    <button
-                      type="button"
-                      data-proxy-reset-sources
-                      className={proxyStyles['ghost-btn']}
-                      disabled={saving}
-                      onClick={() => { void applyPatch({ sourceOverrides: {} }) }}
-                    >
-                      {t('network_proxy_reset_recommended')}
-                    </button>
-                  )}
+          ) : (
+            <>
+              {/* 1. Built-in Model Sources */}
+              <div className={proxyStyles.row}>
+                <div className={proxyStyles['row-copy']}>
+                  <div className={proxyStyles['row-title']}>{t('network_proxy_scope_sources')}</div>
+                  <div className={proxyStyles['row-desc']}>
+                    {t('network_proxy_scope_counts')
+                      .replace('{proxied}', String(builtinCounts.proxied))
+                      .replace('{direct}', String(builtinCounts.direct))}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  data-proxy-adjust-sources
+                  aria-expanded={sourcesExpanded}
+                  className={proxyStyles['action-btn']}
+                  onClick={() => setSourcesExpanded(v => !v)}
+                >
+                  {sourcesExpanded ? t('network_proxy_collapse_btn') : t('network_proxy_adjust_btn')}
+                </button>
+              </div>
 
-                <div className={proxyStyles['source-group']}>
-                  <div className={proxyStyles['source-group-head']}>
-                    <span className={proxyStyles['source-group-title']}>{t('network_proxy_group_overseas')}</span>
-                    <div className={proxyStyles['row-actions']}>
+              {sourcesExpanded && (
+                <div className={proxyStyles.panel} data-proxy-sources-panel>
+                  <div className={proxyStyles['scope-toolbar']}>
+                    <span className={proxyStyles['scope-hint']}>{t('network_proxy_sources_hint')}</span>
+                    {hasAnyOverride && (
                       <button
                         type="button"
+                        data-proxy-reset-sources
                         className={proxyStyles['ghost-btn']}
-                        disabled={saving}
-                        onClick={() => setGroupAll(OVERSEAS_MODEL_SOURCES, true)}
+                        onClick={() => { void applyPatch({ sourceOverrides: {} }) }}
                       >
-                        {t('network_proxy_group_all_proxy')}
+                        {t('network_proxy_reset_recommended')}
                       </button>
-                      <button
-                        type="button"
-                        className={proxyStyles['ghost-btn']}
-                        disabled={saving}
-                        onClick={() => setGroupAll(OVERSEAS_MODEL_SOURCES, false)}
-                      >
-                        {t('network_proxy_group_all_direct')}
-                      </button>
-                    </div>
+                    )}
                   </div>
-                  <div className={proxyStyles['source-grid']}>
-                    {overseasSorted.map(source => (
-                      <SourceRoutingTile
-                        key={source}
-                        source={source}
-                        checked={effectiveUseProxyForSource(config, source, internationalSet)}
-                        connected={connectedSet.has(source)}
-                        international={false}
-                        disabled={saving}
-                        onToggle={() => toggleSourceProxy(source)}
-                        t={t}
-                      />
-                    ))}
-                  </div>
-                </div>
 
-                <div className={proxyStyles['source-group']}>
-                  <div className={proxyStyles['source-group-head']}>
-                    <span className={proxyStyles['source-group-title']}>{t('network_proxy_group_domestic')}</span>
-                    <div className={proxyStyles['row-actions']}>
-                      <button
-                        type="button"
-                        className={proxyStyles['ghost-btn']}
-                        disabled={saving}
-                        onClick={() => setGroupAll(DOMESTIC_AND_DUAL_MODEL_SOURCES, false)}
-                      >
-                        {t('network_proxy_group_all_direct')}
-                      </button>
-                      <button
-                        type="button"
-                        className={proxyStyles['ghost-btn']}
-                        disabled={saving}
-                        onClick={() => setGroupAll(DOMESTIC_AND_DUAL_MODEL_SOURCES, true)}
-                      >
-                        {t('network_proxy_group_all_proxy')}
-                      </button>
+                  <div className={proxyStyles['source-group']}>
+                    <div className={proxyStyles['source-group-head']}>
+                      <span className={proxyStyles['source-group-title']}>{t('network_proxy_group_overseas')}</span>
+                      <div className={proxyStyles['row-actions']}>
+                        <button
+                          type="button"
+                          className={proxyStyles['ghost-btn']}
+                          onClick={() => setGroupAll(OVERSEAS_MODEL_SOURCES, true)}
+                        >
+                          {t('network_proxy_group_all_proxy')}
+                        </button>
+                        <button
+                          type="button"
+                          className={proxyStyles['ghost-btn']}
+                          onClick={() => setGroupAll(OVERSEAS_MODEL_SOURCES, false)}
+                        >
+                          {t('network_proxy_group_all_direct')}
+                        </button>
+                      </div>
+                    </div>
+                    <div className={proxyStyles['source-grid']}>
+                      {overseasSorted.map(source => (
+                        <SourceRoutingTile
+                          key={source}
+                          source={source}
+                          checked={effectiveUseProxyForSource(config, source, internationalSet)}
+                          connected={connectedSet.has(source)}
+                          international={false}
+                          disabled={false}
+                          onToggle={() => toggleSourceProxy(source)}
+                          t={t}
+                        />
+                      ))}
                     </div>
                   </div>
-                  <div className={proxyStyles['source-grid']}>
-                    {domesticSorted.map(source => (
-                      <SourceRoutingTile
-                        key={source}
-                        source={source}
-                        checked={effectiveUseProxyForSource(config, source, internationalSet)}
-                        connected={connectedSet.has(source)}
-                        international={internationalSet.has(source)}
-                        disabled={saving}
-                        onToggle={() => toggleSourceProxy(source)}
-                        t={t}
-                      />
-                    ))}
+
+                  <div className={proxyStyles['source-group']}>
+                    <div className={proxyStyles['source-group-head']}>
+                      <span className={proxyStyles['source-group-title']}>{t('network_proxy_group_domestic')}</span>
+                      <div className={proxyStyles['row-actions']}>
+                        <button
+                          type="button"
+                          className={proxyStyles['ghost-btn']}
+                          onClick={() => setGroupAll(DOMESTIC_AND_DUAL_MODEL_SOURCES, false)}
+                        >
+                          {t('network_proxy_group_all_direct')}
+                        </button>
+                        <button
+                          type="button"
+                          className={proxyStyles['ghost-btn']}
+                          onClick={() => setGroupAll(DOMESTIC_AND_DUAL_MODEL_SOURCES, true)}
+                        >
+                          {t('network_proxy_group_all_proxy')}
+                        </button>
+                      </div>
+                    </div>
+                    <div className={proxyStyles['source-grid']}>
+                      {domesticSorted.map(source => (
+                        <SourceRoutingTile
+                          key={source}
+                          source={source}
+                          checked={effectiveUseProxyForSource(config, source, internationalSet)}
+                          connected={connectedSet.has(source)}
+                          international={internationalSet.has(source)}
+                          disabled={false}
+                          onToggle={() => toggleSourceProxy(source)}
+                          t={t}
+                        />
+                      ))}
+                    </div>
                   </div>
                 </div>
+              )}
+
+              {/* 2. Custom Models */}
+              <div className={proxyStyles.row}>
+                <div className={proxyStyles['row-copy']}>
+                  <div className={proxyStyles['row-title']}>{t('network_proxy_scope_custom')}</div>
+                  <div className={proxyStyles['row-desc']}>
+                    {customSummary.total > 0
+                      ? t('network_proxy_scope_counts')
+                          .replace('{proxied}', String(customSummary.proxied))
+                          .replace('{direct}', String(customSummary.direct))
+                      : t('network_proxy_scope_custom_empty')}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-proxy-manage-custom
+                  className={proxyStyles['action-btn']}
+                  onClick={() => openModelSettings('custom')}
+                >
+                  {t('network_proxy_manage_btn')}
+                </button>
               </div>
-            )}
 
-            {/* 2. Custom Models */}
-            <div className={proxyStyles.row}>
-              <div className={proxyStyles['row-copy']}>
-                <div className={proxyStyles['row-title']}>{t('network_proxy_scope_custom')}</div>
-                <div className={proxyStyles['row-desc']}>
-                  {customSummary.total > 0
-                    ? t('network_proxy_scope_counts')
-                        .replace('{proxied}', String(customSummary.proxied))
-                        .replace('{direct}', String(customSummary.direct))
-                    : t('network_proxy_scope_custom_empty')}
-                </div>
-              </div>
-              <button
-                type="button"
-                data-proxy-manage-custom
-                className={proxyStyles['action-btn']}
-                onClick={() => openModelSettings('custom')}
-              >
-                {t('network_proxy_manage_btn')}
-              </button>
-            </div>
-
-            {/* 3. Other Network Capabilities */}
-            <div className={proxyStyles.row}>
-              <div className={proxyStyles['row-copy']}>
-                <div className={proxyStyles['row-title']}>{t('network_proxy_scope_other')}</div>
-                <div className={proxyStyles['row-desc']}>
-                  {otherEnabledLabels.length > 0
-                    ? t('network_proxy_other_summary_on').replace('{items}', otherEnabledLabels.join(' · '))
-                    : t('network_proxy_other_summary_off')}
-                </div>
-              </div>
-              <button
-                type="button"
-                data-proxy-adjust-other
-                aria-expanded={otherExpanded}
-                className={proxyStyles['action-btn']}
-                onClick={() => setOtherExpanded(v => !v)}
-              >
-                {otherExpanded ? t('network_proxy_collapse_btn') : t('network_proxy_adjust_btn')}
-              </button>
-            </div>
-
-            {otherExpanded && (
-              <div className={proxyStyles.panel} data-proxy-other-panel>
-                <div className={proxyStyles['other-list']}>
-                  <div className={proxyStyles['other-item']}>
-                    <div className={proxyStyles['row-copy']}>
-                      <div className={proxyStyles['row-title']}>{t('network_proxy_other_browser')}</div>
-                      <div className={proxyStyles['row-desc']}>{t('network_proxy_other_browser_desc')}</div>
-                    </div>
-                    <label className={settingsStyles['pref-switch']}>
-                      <input
-                        id="klaus-proxy-scope-browser"
-                        type="checkbox"
-                        checked={config.browserAndSearch}
-                        disabled={saving}
-                        onChange={e => { void applyPatch({ browserAndSearch: e.target.checked }) }}
-                      />
-                      <span className={settingsStyles['pref-switch-track']} />
-                    </label>
-                  </div>
-
-                  <div className={proxyStyles['other-item']}>
-                    <div className={proxyStyles['row-copy']}>
-                      <div className={proxyStyles['row-title']}>{t('network_proxy_other_channels')}</div>
-                      <div className={proxyStyles['row-desc']}>{t('network_proxy_other_channels_desc')}</div>
-                    </div>
-                    <label className={settingsStyles['pref-switch']}>
-                      <input
-                        id="klaus-proxy-scope-channels"
-                        type="checkbox"
-                        checked={config.channels}
-                        disabled={saving}
-                        onChange={e => { void applyPatch({ channels: e.target.checked }) }}
-                      />
-                      <span className={settingsStyles['pref-switch-track']} />
-                    </label>
-                  </div>
-
-                  <div className={proxyStyles['other-item']}>
-                    <div className={proxyStyles['row-copy']}>
-                      <div className={proxyStyles['row-title']}>{t('network_proxy_other_terminal')}</div>
-                      <div className={proxyStyles['row-desc']}>{t('network_proxy_other_terminal_desc')}</div>
-                    </div>
-                    <label className={settingsStyles['pref-switch']}>
-                      <input
-                        id="klaus-proxy-scope-terminal"
-                        type="checkbox"
-                        checked={config.terminal}
-                        disabled={saving}
-                        onChange={e => { void applyPatch({ terminal: e.target.checked }) }}
-                      />
-                      <span className={settingsStyles['pref-switch-track']} />
-                    </label>
+              {/* 3. Other Network Capabilities */}
+              <div className={proxyStyles.row}>
+                <div className={proxyStyles['row-copy']}>
+                  <div className={proxyStyles['row-title']}>{t('network_proxy_scope_other')}</div>
+                  <div className={proxyStyles['row-desc']}>
+                    {otherEnabledLabels.length > 0
+                      ? t('network_proxy_other_summary_on').replace('{items}', otherEnabledLabels.join(' · '))
+                      : t('network_proxy_other_summary_off')}
                   </div>
                 </div>
+                <button
+                  type="button"
+                  data-proxy-adjust-other
+                  aria-expanded={otherExpanded}
+                  className={proxyStyles['action-btn']}
+                  onClick={() => setOtherExpanded(v => !v)}
+                >
+                  {otherExpanded ? t('network_proxy_collapse_btn') : t('network_proxy_adjust_btn')}
+                </button>
               </div>
-            )}
-          </div>
+
+              {otherExpanded && (
+                <div className={proxyStyles.panel} data-proxy-other-panel>
+                  <div className={proxyStyles['other-list']}>
+                    <div className={proxyStyles['other-item']}>
+                      <div className={proxyStyles['row-copy']}>
+                        <div className={proxyStyles['row-title']}>{t('network_proxy_other_browser')}</div>
+                        <div className={proxyStyles['row-desc']}>{t('network_proxy_other_browser_desc')}</div>
+                      </div>
+                      <label className={settingsStyles['pref-switch']}>
+                        <input
+                          id="klaus-proxy-scope-browser"
+                          type="checkbox"
+                          checked={config.browserAndSearch}
+                          onChange={e => { void applyPatch({ browserAndSearch: e.target.checked }) }}
+                        />
+                        <span className={settingsStyles['pref-switch-track']} />
+                      </label>
+                    </div>
+
+                    <div className={proxyStyles['other-item']}>
+                      <div className={proxyStyles['row-copy']}>
+                        <div className={proxyStyles['row-title']}>{t('network_proxy_other_channels')}</div>
+                        <div className={proxyStyles['row-desc']}>{t('network_proxy_other_channels_desc')}</div>
+                      </div>
+                      <label className={settingsStyles['pref-switch']}>
+                        <input
+                          id="klaus-proxy-scope-channels"
+                          type="checkbox"
+                          checked={config.channels}
+                          onChange={e => { void applyPatch({ channels: e.target.checked }) }}
+                        />
+                        <span className={settingsStyles['pref-switch-track']} />
+                      </label>
+                    </div>
+
+                    <div className={proxyStyles['other-item']}>
+                      <div className={proxyStyles['row-copy']}>
+                        <div className={proxyStyles['row-title']}>{t('network_proxy_other_terminal')}</div>
+                        <div className={proxyStyles['row-desc']}>{t('network_proxy_other_terminal_desc')}</div>
+                      </div>
+                      <label className={settingsStyles['pref-switch']}>
+                        <input
+                          id="klaus-proxy-scope-terminal"
+                          type="checkbox"
+                          checked={config.terminal}
+                          onChange={e => { void applyPatch({ terminal: e.target.checked }) }}
+                        />
+                        <span className={settingsStyles['pref-switch-track']} />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
-      )}
+      </div>
     </div>
   )
 }

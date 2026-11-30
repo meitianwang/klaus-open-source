@@ -43,7 +43,7 @@ export const NAV_ENTRIES: NavEntry[] = [
   { kind: 'tab', stab: 'computerHistory', i18n: 'computer_history_title', icon: 'settings-nav-computer-history' },
   { kind: 'tab', stab: 'mobile', i18n: 'mobile_bridge_settings', icon: 'settings-nav-mobile' },
   { kind: 'group', i18n: 'settings_group_system' },
-  { kind: 'tab', stab: 'networkProxy', i18n: 'network_proxy_settings', icon: 'settings-nav-network-proxy', searchKeys: ['network_proxy_mode_label', 'network_proxy_scope_sources', 'network_proxy_protocol_label'] },
+  { kind: 'tab', stab: 'networkProxy', i18n: 'network_proxy_settings', icon: 'settings-nav-network-proxy', searchKeys: ['network_proxy_enable_label', 'network_proxy_scope_sources', 'network_proxy_protocol_label'] },
   { kind: 'tab', stab: 'systemAuth', id: 'nav-system-auth', i18n: 'system_auth', icon: 'settings-nav-system-auth', macOnly: true },
   // About is every platform's home for version + the changelog link + manual
   // update control; the macOS-only About menu row is not, so this entry

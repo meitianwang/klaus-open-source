@@ -98,7 +98,7 @@ export interface NetworkProxyUpdatePatch {
   password?: string;
   clearPassword?: boolean;
   bypass?: string[];
-  sourceOverrides?: Record<string, boolean>;
+  sourceOverrides?: Record<string, boolean | null>;
   browserAndSearch?: boolean;
   channels?: boolean;
   terminal?: boolean;

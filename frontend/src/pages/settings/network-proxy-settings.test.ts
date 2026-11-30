@@ -19,6 +19,7 @@ import {
   DOMESTIC_AND_DUAL_MODEL_SOURCES,
   buildGroupOverrideMap,
   formatAddressField,
+  resolveModeOnEnable,
   sortSourcesConnectedFirst,
   summarizeBuiltinSourcesProxy,
   summarizeCustomModelsProxy,
@@ -129,6 +130,10 @@ describe('network proxy contracts and settings helpers', () => {
     expect(formatAddressField('127.0.0.1', null)).toBe('')
     expect(formatAddressField('127.0.0.1', 7890)).toBe('127.0.0.1:7890')
     expect(formatAddressField('::1', 1080)).toBe('[::1]:1080')
+    expect(resolveModeOnEnable({ port: null }, null)).toBe('system')
+    expect(resolveModeOnEnable({ port: 7897 }, null)).toBe('manual')
+    expect(resolveModeOnEnable({ port: 7897 }, 'system')).toBe('system')
+    expect(resolveModeOnEnable({ port: null }, 'manual')).toBe('manual')
     expect(DEFAULT_NETWORK_PROXY_CONFIG.terminal).toBe(false)
     expect(DEFAULT_NETWORK_PROXY_CONFIG.browserAndSearch).toBe(true)
     expect(DEFAULT_NETWORK_PROXY_CONFIG.channels).toBe(true)

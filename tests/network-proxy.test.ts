@@ -305,8 +305,42 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
       'SOCKS5 sent ATYP 0x03 hostname without leaking local DNS',
     );
 
+    const schemaPath = join(process.cwd(), 'contracts', 'engine', 'klaus-app-server.schema.json');
+    const schema = JSON.parse(readFileSync(schemaPath, 'utf8')) as {
+      requests?: Record<
+        string,
+        {
+          params?: { properties?: Record<string, unknown>; additionalProperties?: boolean };
+          result?: { required?: string[]; properties?: Record<string, unknown> };
+        }
+      >;
+    };
+    const configResultSchema = schema.requests?.['config/read']?.result;
+    const configResultKeys = new Set(Object.keys(configResultSchema?.properties ?? {}));
+    assert(configResultKeys.has('values'), 'ConfigResult schema defines values');
+    assert(!configResultKeys.has('config'), 'ConfigResult schema never uses legacy config key');
+
+    const buildWireConfigResult = (desktopNetworkProxy: Json, version: string): Record<string, Json> => {
+      const reply: Record<string, Json> = {
+        path: join(scratch, 'config.toml'),
+        version,
+        values: { desktop: { networkProxy: desktopNetworkProxy } },
+        resolved: {},
+        sources: {},
+      };
+      for (const reqKey of configResultSchema?.required ?? []) {
+        assert(reqKey in reply, `mock ConfigResult missing required wire field "${reqKey}"`);
+      }
+      for (const key of Object.keys(reply)) {
+        assert(configResultKeys.has(key), `mock ConfigResult returned undeclared wire field "${key}"`);
+      }
+      return reply;
+    };
+
     // Verify NetworkProxyService encrypted secret storage, config/batchWrite redaction, and engine sync
     let persistedDesktopProxy: Json = null;
+    let configVersionSeq = 1;
+    let injectNextWriteConflict = false;
     const engineConfigureCalls: Json[] = [];
     const xorCipher: SecretCipher = {
       isAvailable: () => true,
@@ -333,12 +367,21 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
       },
       request: async (method, params) => {
         if (method === 'config/read') {
-          return { config: { desktop: { networkProxy: persistedDesktopProxy } }, version: 'v1' };
+          return buildWireConfigResult(persistedDesktopProxy, `v${configVersionSeq}`);
         }
         if (method === 'config/batchWrite') {
-          const edits = (params as { edits: Array<{ value: Json }> }).edits;
-          persistedDesktopProxy = edits[0]?.value ?? null;
-          return { ok: true };
+          if (injectNextWriteConflict) {
+            injectNextWriteConflict = false;
+            configVersionSeq += 1;
+            throw new Error('CONFIG_VERSION_CONFLICT: expectedVersion mismatch');
+          }
+          const payload = (params ?? {}) as { expectedVersion?: string; edits: Array<{ value: Json }> };
+          if (payload.expectedVersion && payload.expectedVersion !== `v${configVersionSeq}`) {
+            throw new Error('CONFIG_VERSION_CONFLICT: stale version');
+          }
+          configVersionSeq += 1;
+          persistedDesktopProxy = payload.edits[0]?.value ?? null;
+          return buildWireConfigResult(persistedDesktopProxy, `v${configVersionSeq}`);
         }
         if (method === 'engine/configureNetworkProxy') {
           engineConfigureCalls.push(params ?? null);
@@ -349,10 +392,6 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
       },
     });
 
-    const schemaPath = join(process.cwd(), 'contracts', 'engine', 'klaus-app-server.schema.json');
-    const schema = JSON.parse(readFileSync(schemaPath, 'utf8')) as {
-      requests?: Record<string, { params?: { properties?: Record<string, unknown>; additionalProperties?: boolean } }>;
-    };
     const paramSchema = schema.requests?.['engine/configureNetworkProxy']?.params;
     assert(Boolean(paramSchema?.properties), 'EngineConfigureNetworkProxyParams exists in app-server schema');
     assertEqual(paramSchema?.additionalProperties, false, 'EngineConfigureNetworkProxyParams enforces additionalProperties:false');
@@ -402,6 +441,23 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
     const cleared = await service.updateConfig({ authEnabled: false, username: '', clearPassword: true });
     assertEqual(cleared.config.hasPassword, false, 'password cleared from snapshot');
     assertEqual((engineConfigureCalls.at(-1) as Record<string, unknown>).password, '', 'clearPassword maps to wire password=""');
+
+    // Verify mode switching (`manual` -> `direct` -> `system`) and per-source overrides persist across `getSnapshot()` reads
+    // against real `wire::ConfigResult.values` (and survive a concurrent expectedVersion conflict).
+    injectNextWriteConflict = true;
+    const switchedDirect = await service.updateConfig({ mode: 'direct' });
+    assertEqual(switchedDirect.config.mode, 'direct', 'updateConfig returns mode=direct');
+    const rereadDirect = await service.getSnapshot();
+    assertEqual(rereadDirect.config.mode, 'direct', 'getSnapshot reads mode=direct from ConfigResult.values without snapping back to system');
+
+    await service.updateConfig({ mode: 'system', sourceOverrides: { qoder: true, cursor: false } });
+    const rereadOverrides = await service.getSnapshot();
+    assertEqual(rereadOverrides.config.mode, 'system', 'getSnapshot reads mode=system');
+    assertDeepEqual(rereadOverrides.config.sourceOverrides, { qoder: true, cursor: false }, 'getSnapshot preserves sourceOverrides');
+
+    await service.updateConfig({ sourceOverrides: { qoder: null } });
+    const rereadPartialClear = await service.getSnapshot();
+    assertDeepEqual(rereadPartialClear.config.sourceOverrides, { cursor: false }, 'null entry removes single source override while keeping others');
   } finally {
     await Promise.all([
       closeServer(targetServer, targetSockets),
@@ -429,7 +485,13 @@ void h.test('system proxy watcher automatically syncs dynamic OS proxy enable an
     },
     request: async (method, params) => {
       if (method === 'config/read') {
-        return { config: { desktop: { networkProxy: { mode: 'system' } } }, version: 'v1' };
+        return {
+          path: join(scratch, 'config.toml'),
+          version: 'v1',
+          values: { desktop: { networkProxy: { mode: 'system' } } },
+          resolved: {},
+          sources: {},
+        };
       }
       if (method === 'engine/configureNetworkProxy') {
         syncedUrls.push(((params as Record<string, unknown>)?.systemProxyUrl as string | null) ?? null);
@@ -522,12 +584,24 @@ void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback
       createPartitionSession: name => (name === 'network-proxy-subscriptions' ? fakeSubSession : undefined),
       request: async (method, params) => {
         if (method === 'config/read') {
-          return { config: { desktop: { networkProxy: currentDesktopCfg } }, version: 'v1' };
+          return {
+            path: join(scratch, 'config.toml'),
+            version: 'v1',
+            values: { desktop: { networkProxy: currentDesktopCfg as Json } },
+            resolved: {},
+            sources: {},
+          };
         }
         if (method === 'config/batchWrite') {
           const edits = (params as { edits?: Array<{ value: Record<string, unknown> }> }).edits ?? [];
           if (edits[0]?.value) currentDesktopCfg = edits[0].value;
-          return { ok: true, version: 'v2' };
+          return {
+            path: join(scratch, 'config.toml'),
+            version: 'v2',
+            values: { desktop: { networkProxy: currentDesktopCfg as Json } },
+            resolved: {},
+            sources: {},
+          };
         }
         return { generation: 1, hasPassword: false };
       },

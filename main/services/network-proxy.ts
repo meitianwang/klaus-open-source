@@ -188,8 +188,10 @@ export class NetworkProxyService {
   private async readConfigFromEngine(): Promise<{ config: NetworkProxyConfig; version?: string }> {
     try {
       const reply = object(await this.deps.request('config/read', {}));
-      const rootConfig = object(reply.config);
-      const desktop = object(rootConfig.desktop);
+      // `config/read` and `config/batchWrite` answer with `wire::ConfigResult`,
+      // whose stored TOML map lives under `values` (`reply.values.desktop.networkProxy`).
+      const rootValues = object(reply.values);
+      const desktop = object(rootValues.desktop);
       const normalized = normalizeNetworkProxyConfig(desktop.networkProxy);
       if (this.cachedPassword) normalized.hasPassword = true;
       this.cachedConfig = normalized;
@@ -542,6 +544,22 @@ export class NetworkProxyService {
         passwordForEngine = patch.password;
       }
 
+      let mergedSourceOverrides: Record<string, unknown> = current.sourceOverrides;
+      if (patch.sourceOverrides !== undefined && typeof patch.sourceOverrides === 'object' && !Array.isArray(patch.sourceOverrides)) {
+        const incoming = patch.sourceOverrides as Record<string, boolean | null>;
+        if (Object.values(incoming).some(val => val === null)) {
+          const nextMap: Record<string, boolean> = { ...current.sourceOverrides };
+          for (const [k, v] of Object.entries(incoming)) {
+            const normKey = k.trim().toLowerCase();
+            if (v === null) delete nextMap[normKey];
+            else if (typeof v === 'boolean') nextMap[normKey] = v;
+          }
+          mergedSourceOverrides = nextMap;
+        } else {
+          mergedSourceOverrides = incoming;
+        }
+      }
+
       const nextConfig = normalizeNetworkProxyConfig({
         mode: nextMode,
         protocol: nextProtocol,
@@ -551,29 +569,63 @@ export class NetworkProxyService {
         username: patch.username !== undefined ? String(patch.username).trim() : current.username,
         hasPassword,
         bypass: patch.bypass !== undefined ? normalizeBypassList(patch.bypass) : current.bypass,
-        sourceOverrides: patch.sourceOverrides !== undefined ? patch.sourceOverrides : current.sourceOverrides,
+        sourceOverrides: mergedSourceOverrides,
         browserAndSearch:
           patch.browserAndSearch !== undefined ? Boolean(patch.browserAndSearch) : current.browserAndSearch,
         channels: patch.channels !== undefined ? Boolean(patch.channels) : current.channels,
         terminal: patch.terminal !== undefined ? Boolean(patch.terminal) : current.terminal,
       });
 
-      await this.deps.request('config/batchWrite', {
-        edits: [
-          {
-            keyPath: 'desktop.networkProxy',
-            value: nextConfig as unknown as Json,
-            mergeStrategy: 'replace',
-          },
-        ],
-        ...(version ? { expectedVersion: version } : {}),
-      });
-      this.cachedConfig = nextConfig;
-      await this.syncToEngine({
+      const writeEdits = [
+        {
+          keyPath: 'desktop.networkProxy',
+          value: nextConfig as unknown as Json,
+          mergeStrategy: 'replace',
+        },
+      ];
+      let writeReply: JsonObject;
+      try {
+        writeReply = object(
+          await this.deps.request('config/batchWrite', {
+            edits: writeEdits,
+            ...(version ? { expectedVersion: version } : {}),
+          }),
+        );
+      } catch (err) {
+        const fresh = await this.readConfigFromEngine();
+        writeReply = object(
+          await this.deps.request('config/batchWrite', {
+            edits: writeEdits,
+            ...(fresh.version ? { expectedVersion: fresh.version } : {}),
+          }),
+        );
+      }
+
+      const writtenDesktop = object(object(writeReply.values).desktop);
+      const persisted =
+        writtenDesktop.networkProxy !== undefined
+          ? normalizeNetworkProxyConfig(writtenDesktop.networkProxy)
+          : nextConfig;
+      if (this.cachedPassword || hasPassword) persisted.hasPassword = true;
+      this.cachedConfig = persisted;
+
+      const [system, sourceState] = await Promise.all([
+        this.readSystemProxy(),
+        this.inspectSourceStates(),
+      ]);
+      this.cachedSystem = system;
+      await this.applyHostRuntime(persisted, system);
+      await this.pushEngineRuntime(persisted, system, sourceState.internationalSources, {
         ...(passwordForEngine !== undefined ? { password: passwordForEngine } : {}),
         ...(clearPassword ? { clearPassword: true } : {}),
       });
-      return this.getSnapshot();
+      return {
+        ok: true,
+        config: persisted,
+        system,
+        connectedSources: sourceState.connectedSources,
+        internationalSources: sourceState.internationalSources,
+      };
     });
   }
 
