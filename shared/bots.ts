@@ -922,6 +922,7 @@ export interface BotGroupMember {
   joinedAt: number;
   stoppedThroughSequence?: number;
   lastSeenSequence?: number;
+  lastSeenWaveRound?: number;
 }
 
 export interface BotGroupMemberSnapshot {
@@ -1056,9 +1057,15 @@ export type BotGroupPushEvent =
       error?: string | null;
     };
 
+export function defaultBotGroupReplyMode(botIds: readonly string[]): BotGroupReplyMode {
+  const firstBotId = botIds.map(id => id.trim()).find(Boolean);
+  return firstBotId ? { kind: 'bot', botId: firstBotId } : { kind: 'all' };
+}
+
 export function normalizeBotGroupReplyMode(
   raw: unknown,
   validBotIds?: ReadonlySet<string>,
+  fallback: BotGroupReplyMode = { kind: 'all' },
 ): BotGroupReplyMode {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
@@ -1072,7 +1079,7 @@ export function normalizeBotGroupReplyMode(
       return { kind: 'mentions' };
     }
   }
-  return { kind: 'all' };
+  return fallback;
 }
 
 export function formatDefaultBotGroupName(names: readonly string[], isZh: boolean): string {
@@ -1303,20 +1310,20 @@ export function resolveBotGroupInitialAudience(
   text: string,
   group: Pick<BotGroupRecord, 'members' | 'replyMode'>,
   membersMeta: ReadonlyArray<{ id: string; name: string }>,
-  sequenceSeed = 0,
+  _sequenceSeed = 0,
 ): string[] {
   const memberOrder = group.members.map(m => m.botId);
   const memberSet = new Set(memberOrder);
   const { everyone, mentionedIds } = parseBotGroupMentions(text, membersMeta);
   const validMentioned = mentionedIds.filter(id => memberSet.has(id));
   if (everyone) {
-    return rotateSpeakerOrder(memberOrder, sequenceSeed);
+    return [...memberOrder];
   }
   if (validMentioned.length > 0) {
     return validMentioned;
   }
   if (group.replyMode.kind === 'all') {
-    return rotateSpeakerOrder(memberOrder, sequenceSeed);
+    return [...memberOrder];
   }
   if (group.replyMode.kind === 'bot') {
     return memberSet.has(group.replyMode.botId) ? [group.replyMode.botId] : [];

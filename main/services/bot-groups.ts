@@ -13,6 +13,7 @@ import {
   BOT_GROUP_MEMBER_MAX,
   BOT_GROUP_MEMBER_MIN,
   BOT_GROUP_NAME_MAX_LENGTH,
+  defaultBotGroupReplyMode,
   extractBotGroupReplyHandoffs,
   formatDefaultBotGroupName,
   isBotGlyph,
@@ -21,6 +22,7 @@ import {
   isStreamingPassPrefix,
   normalizeBotGroupReplyMode,
   normalizeBotIdArray,
+  parseBotGroupMentions,
   resolveBotGroupInitialAudience,
   type BotDetail,
   type BotGlyph,
@@ -299,6 +301,9 @@ export class BotGroupsService {
           ...(typeof m?.lastSeenSequence === 'number' && Number.isFinite(m.lastSeenSequence)
             ? { lastSeenSequence: m.lastSeenSequence }
             : {}),
+          ...(typeof m?.lastSeenWaveRound === 'number' && Number.isFinite(m.lastSeenWaveRound)
+            ? { lastSeenWaveRound: m.lastSeenWaveRound }
+            : {}),
         });
       }
       const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0;
@@ -523,7 +528,7 @@ export class BotGroupsService {
     }
     return {
       group: this.summarize(record),
-      messages: page,
+      messages: page.map(m => this.overlayLiveActiveTurns(m)),
       hasEarlier,
     };
   }
@@ -625,13 +630,14 @@ export class BotGroupsService {
     }
 
     const validSet = new Set(requestedIds);
+    const defaultReplyMode = defaultBotGroupReplyMode(requestedIds);
     const record: BotGroupRecord = {
       id: groupId,
       name: effectiveName,
       customName,
       description: typeof input.description === 'string' ? input.description.trim().slice(0, 280) : '',
       members,
-      replyMode: normalizeBotGroupReplyMode(input.replyMode, validSet),
+      replyMode: normalizeBotGroupReplyMode(input.replyMode, validSet, defaultReplyMode),
       createdAt: now,
       updatedAt: now,
       lastMessagePreview: '',
@@ -915,97 +921,121 @@ export class BotGroupsService {
 
     this.enqueueGroupExecution(record.id, async () => {
       if (this.closed) return;
-      const liveRecord = this.readRecord(args.groupId);
-      const liveBot = this.deps.getBot(args.botId);
-      const liveMember = liveRecord?.members.find(m => m.botId === args.botId);
-      if (!liveRecord || !liveBot || !liveMember || liveBot.paused) return;
+      const prepared = await this.withGroupMutationLock(args.groupId, () => {
+        const liveRecord = this.readRecord(args.groupId);
+        const liveBot = this.deps.getBot(args.botId);
+        const liveMember = liveRecord?.members.find(m => m.botId === args.botId);
+        if (!liveRecord || !liveBot || !liveMember || liveBot.paused) return null;
 
-      const messages = this.readMessages(liveRecord.id);
-      const now = this.now();
-      let targetMsg = messages.at(-1);
-      if (!targetMsg) {
-        targetMsg = {
-          id: randomUUID(),
-          groupId: liveRecord.id,
-          sequence: 1,
-          rootSequence: 1,
-          author: { kind: 'bot', botId: liveBot.id, botName: liveBot.name },
-          text: args.workerTitle,
-          createdAt: now,
-          turns: [],
+        const messages = this.readMessages(liveRecord.id);
+        const now = this.now();
+        let targetMsg = messages.at(-1);
+        if (!targetMsg) {
+          targetMsg = {
+            id: randomUUID(),
+            groupId: liveRecord.id,
+            sequence: 1,
+            rootSequence: 1,
+            author: { kind: 'bot', botId: liveBot.id, botName: liveBot.name },
+            text: args.workerTitle,
+            createdAt: now,
+            turns: [],
+          };
+          messages.push(targetMsg);
+        }
+
+        const wakeupRound = Math.max(0, ...targetMsg.turns.map(t => t.round + 1));
+        const wakeupTurn: BotGroupTurnRecord = {
+          turnId: randomUUID(),
+          botId: liveBot.id,
+          botName: liveBot.name,
+          botTone: liveBot.tone,
+          botGlyph: liveBot.glyph,
+          ...(liveBot.avatarDataUrl ? { botAvatarUrl: liveBot.avatarDataUrl } : {}),
+          sessionId: liveMember.sessionId,
+          status: 'streaming',
+          text: '',
+          createdThreadIds: [],
+          round: wakeupRound,
+          startedAt: now,
         };
-        messages.push(targetMsg);
-      }
-
-      const wakeupTurn: BotGroupTurnRecord = {
-        turnId: randomUUID(),
-        botId: liveBot.id,
-        botName: liveBot.name,
-        botTone: liveBot.tone,
-        botGlyph: liveBot.glyph,
-        ...(liveBot.avatarDataUrl ? { botAvatarUrl: liveBot.avatarDataUrl } : {}),
-        sessionId: liveMember.sessionId,
-        status: 'queued',
-        text: '',
-        createdThreadIds: [],
-        round: 0,
-        startedAt: now,
-      };
-      await this.withGroupMutationLock(liveRecord.id, () => {
-        targetMsg!.turns.push(wakeupTurn);
+        const roomHistoryText = this.buildIncrementalRoomHistory(messages, targetMsg.id, wakeupTurn.turnId, liveMember);
+        targetMsg.turns.push(wakeupTurn);
         this.writeMessages(liveRecord.id, messages);
-      });
 
-      const groupSummary = this.summarize(liveRecord);
-      const peers = groupSummary.memberSnapshots.filter(m => m.botId !== liveBot.id);
-      const peerRoster = peers.length > 0
-        ? peers.map(p => `- @${p.name} (${p.botId})${p.description ? `: ${p.description}` : ''}`).join('\n')
-        : '- (No other active Bots in this group)';
-      const roomHistoryText = this.buildIncrementalRoomHistory(messages, targetMsg.id, wakeupTurn.turnId, liveMember);
-      const customPrompt = [
-        `# Group Room Context: "${groupSummary.name}"`,
-        `You are speaking as **${liveBot.name}** inside a shared multi-Bot group room.`,
-        '',
-        '## Peers in This Room',
-        peerRoster,
-        '',
-        ...(roomHistoryText ? [
-          '<quoted_room_history>',
-          roomHistoryText,
-          '</quoted_room_history>',
+        const exec = this.registerActiveTurnExecution({
+          groupId: liveRecord.id,
+          messageId: targetMsg.id,
+          turnId: wakeupTurn.turnId,
+          botId: liveBot.id,
+          sessionId: liveMember.sessionId,
+          rootSequence: targetMsg.rootSequence,
+        });
+
+        const groupSummary = this.summarize(liveRecord);
+        const peers = groupSummary.memberSnapshots.filter(m => m.botId !== liveBot.id);
+        const peerRoster = peers.length > 0
+          ? peers.map(p => `- @${p.name} (${p.botId})${p.description ? `: ${p.description}` : ''}`).join('\n')
+          : '- (No other active Bots in this group)';
+        const customPrompt = [
+          `# Group Room Context: "${groupSummary.name}"`,
+          `You are speaking as **${liveBot.name}** inside a shared multi-Bot group room.`,
           '',
-        ] : []),
-        '## Dispatched Worker Update',
-        `Worker conversation \`${args.workerThreadId}\` ("${args.workerTitle}") that you dispatched from this group room just reported:`,
-        '',
-        args.wakeupMessage,
-        '',
-        '## Instructions',
-        '- Summarize the outcome, changed files, or pending blocker concisely for the owner in plain language. Do NOT reply `(pass)` and do NOT call `send_message_to_thread` back to a completed Worker unless starting genuine follow-up work.',
-        `- Include \`::created-thread{threadId="${args.workerThreadId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`,
-        '- If a peer Bot in this room owns the next stage, mention them explicitly as `@PeerName`.',
-      ].join('\n');
+          '## Peers in This Room',
+          peerRoster,
+          '',
+          ...(roomHistoryText ? [
+            '<quoted_room_history>',
+            roomHistoryText,
+            '</quoted_room_history>',
+            '',
+          ] : []),
+          '## Dispatched Worker Update',
+          `Worker conversation \`${args.workerThreadId}\` ("${args.workerTitle}") that you dispatched from this group room just reported:`,
+          '',
+          args.wakeupMessage,
+          '',
+          '## Instructions',
+          '- Summarize the outcome, changed files, or pending blocker concisely for the owner in plain language. Do NOT reply `(pass)` and do NOT call `send_message_to_thread` back to a completed Worker unless starting genuine follow-up work.',
+          `- Include \`::created-thread{threadId="${args.workerThreadId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`,
+          '- If a peer Bot in this room owns the next stage, mention them explicitly as `@PeerName`.',
+        ].join('\n');
 
-      const outcome = await this.runSingleMemberTurn({
-        record: liveRecord,
-        bot: liveBot,
-        member: liveMember,
-        messages,
-        message: targetMsg,
-        turn: wakeupTurn,
-        totalTurnsInWave: 1,
-        firstSpeakerInOpenRound: true,
-        customPrompt,
+        this.deps.emitGroupEvent({
+          type: 'room-updated',
+          groupId: liveRecord.id,
+          group: groupSummary,
+          message: this.overlayLiveActiveTurns(targetMsg),
+        });
+        this.broadcastGroupsChanged();
+        return { groupId: liveRecord.id, targetMsgId: targetMsg.id, wakeupTurnId: wakeupTurn.turnId, exec, customPrompt };
       });
 
-      await this.withGroupMutationLock(liveRecord.id, () => {
-        const freshRecord = this.readRecord(liveRecord.id);
-        const freshMessages = this.readMessages(liveRecord.id);
-        const freshMsg = freshMessages.find(m => m.id === targetMsg!.id);
-        const freshTurn = freshMsg?.turns.find(t => t.turnId === wakeupTurn.turnId);
+      if (!prepared) return;
+      const outcome = await this.dispatchActiveMemberTurn(prepared.exec, prepared.customPrompt, undefined);
+
+      let queuedFollowupWave = false;
+      await this.withGroupMutationLock(prepared.groupId, () => {
+        const snap = this.collectActiveTurnSnapshot(prepared.exec, true);
+        if (this.activeTurnsBySession.get(prepared.exec.sessionId) === prepared.exec) {
+          this.activeTurnsBySession.delete(prepared.exec.sessionId);
+        }
+
+        const freshRecord = this.readRecord(prepared.groupId);
+        const freshMessages = this.readMessages(prepared.groupId);
+        const freshMsg = freshMessages.find(m => m.id === prepared.targetMsgId);
+        const freshTurn = freshMsg?.turns.find(t => t.turnId === prepared.wakeupTurnId);
         if (!freshRecord || !freshMsg || !freshTurn) return;
 
-        if (outcome.status === 'stopped') {
+        if (snap.rawText || !freshTurn.text) {
+          freshTurn.text = snap.rawText;
+        }
+        freshTurn.createdThreadIds = snap.createdThreadIds;
+        if (snap.activities.length > 0) {
+          freshTurn.activities = snap.activities;
+        }
+
+        if (outcome.status === 'stopped' || freshTurn.status === 'stopped') {
           freshTurn.status = 'stopped';
           freshTurn.finishedAt = this.now();
         } else if (outcome.status === 'error') {
@@ -1016,23 +1046,35 @@ export class BotGroupsService {
           freshTurn.status = 'done';
           freshTurn.finishedAt = this.now();
           const freshMember = freshRecord.members.find(m => m.botId === freshTurn.botId);
-          if (freshMember) freshMember.lastSeenSequence = freshMsg.sequence;
+          if (freshMember) {
+            this.advanceMemberSeenWatermark(freshMember, freshMsg.sequence, freshTurn.round + 1);
+          }
           const preview = cleanReplyDisplayText(freshTurn.text).replace(/\s+/g, ' ').slice(0, 160);
           freshRecord.updatedAt = freshTurn.finishedAt;
           if (preview) {
             freshRecord.lastMessagePreview = preview;
             freshRecord.lastSpeakerName = freshTurn.botName;
           }
-          if (this.shouldIncrementUnread(liveRecord.id)) {
+          if (this.shouldIncrementUnread(prepared.groupId)) {
             freshRecord.unreadCount = (freshRecord.unreadCount || 0) + 1;
           }
+          queuedFollowupWave = this.scheduleTurnHandoffs(freshRecord, freshMsg, freshTurn);
         }
-        this.writeMessages(liveRecord.id, freshMessages);
+        this.writeMessages(prepared.groupId, freshMessages);
         this.writeRecord(freshRecord);
         const finalSummary = this.summarize(freshRecord);
-        this.deps.emitGroupEvent({ type: 'room-updated', groupId: liveRecord.id, group: finalSummary, message: freshMsg });
+        this.deps.emitGroupEvent({
+          type: 'room-updated',
+          groupId: prepared.groupId,
+          group: finalSummary,
+          message: this.overlayLiveActiveTurns(freshMsg),
+        });
         this.broadcastGroupsChanged();
       });
+
+      if (queuedFollowupWave) {
+        await this.executeGroupMessageTurns(prepared.groupId, prepared.targetMsgId);
+      }
     });
     return 'delivered';
   }
@@ -1072,58 +1114,86 @@ export class BotGroupsService {
       ? payload.groupId.trim()
       : (typeof payload.id === 'string' ? payload.id.trim() : '');
     const targetBotId = typeof payload.botId === 'string' && payload.botId.trim() ? payload.botId.trim() : null;
-    const record = this.readRecord(groupId);
-    if (!record) throw new IpcHandlerError('NOT_FOUND', 'Bot group not found');
+    if (!groupId) throw new IpcHandlerError('NOT_FOUND', 'Bot group not found');
 
-    const messages = this.readMessages(groupId);
-    const latestSeq = messages.at(-1)?.sequence ?? 0;
-    const now = this.now();
+    const { summary, toInterrupt } = await this.withGroupMutationLock(groupId, () => {
+      const record = this.readRecord(groupId);
+      if (!record) throw new IpcHandlerError('NOT_FOUND', 'Bot group not found');
 
-    record.members = record.members.map(member => {
-      if (targetBotId && member.botId !== targetBotId) return member;
-      return {
-        ...member,
-        stoppedThroughSequence: Math.max(member.stoppedThroughSequence ?? 0, latestSeq),
-      };
-    });
-    record.revision += 1;
-    this.writeRecord(record);
+      const messages = this.readMessages(groupId);
+      const latestSeq = messages.at(-1)?.sequence ?? 0;
+      const now = this.now();
 
-    let messagesChanged = false;
-    const updatedMessages: BotGroupMessage[] = [];
-    for (const msg of messages) {
-      let msgChanged = false;
-      for (const turn of msg.turns) {
-        if (targetBotId && turn.botId !== targetBotId) continue;
-        if (turn.status === 'queued' || turn.status === 'streaming') {
-          turn.status = 'stopped';
-          turn.finishedAt = now;
-          messagesChanged = true;
-          msgChanged = true;
+      record.members = record.members.map(member => {
+        if (targetBotId && member.botId !== targetBotId) return member;
+        return {
+          ...member,
+          stoppedThroughSequence: Math.max(member.stoppedThroughSequence ?? 0, latestSeq),
+        };
+      });
+      record.revision += 1;
+      this.writeRecord(record);
+
+      const activeToStop: ActiveMemberTurnExecution[] = [];
+      const activeByTurnId = new Map<string, ActiveMemberTurnExecution>();
+      for (const active of this.activeTurnsBySession.values()) {
+        if (active.groupId !== groupId || active.settled) continue;
+        if (targetBotId && active.botId !== targetBotId) continue;
+        activeToStop.push(active);
+        activeByTurnId.set(active.turnId, active);
+        if (this.activeTurnsBySession.get(active.sessionId) === active) {
+          this.activeTurnsBySession.delete(active.sessionId);
         }
       }
-      if (msgChanged) updatedMessages.push(msg);
-    }
-    if (messagesChanged) {
-      this.writeMessages(groupId, messages);
-    }
 
-    const toInterrupt: ActiveMemberTurnExecution[] = [];
-    for (const active of this.activeTurnsBySession.values()) {
-      if (active.groupId !== groupId || active.settled) continue;
-      if (targetBotId && active.botId !== targetBotId) continue;
-      toInterrupt.push(active);
-    }
+      let messagesChanged = false;
+      const updatedMessages: BotGroupMessage[] = [];
+      for (const msg of messages) {
+        let msgChanged = false;
+        for (const turn of msg.turns) {
+          if (targetBotId && turn.botId !== targetBotId) continue;
+          if (turn.status === 'queued' || turn.status === 'streaming') {
+            const active = activeByTurnId.get(turn.turnId);
+            if (active) {
+              const snap = this.collectActiveTurnSnapshot(active, true);
+              if (snap.rawText && !isPassGroupReply(snap.rawText)) {
+                turn.text = snap.rawText;
+              }
+              turn.createdThreadIds = snap.createdThreadIds;
+              if (snap.activities.length > 0) {
+                turn.activities = snap.activities;
+              }
+            }
+            turn.status = 'stopped';
+            turn.finishedAt = now;
+            messagesChanged = true;
+            msgChanged = true;
+          }
+        }
+        if (msgChanged) updatedMessages.push(msg);
+      }
+      if (messagesChanged) {
+        this.writeMessages(groupId, messages);
+      }
+
+      const nextSummary = this.summarize(record);
+      for (const msg of updatedMessages) {
+        this.deps.emitGroupEvent({
+          type: 'room-updated',
+          groupId,
+          group: nextSummary,
+          message: this.overlayLiveActiveTurns(msg),
+        });
+      }
+      this.broadcastGroupsChanged();
+      return { summary: nextSummary, toInterrupt: activeToStop };
+    });
+
     await Promise.all(toInterrupt.map(async active => {
       await this.deps.interrupt(active.sessionId).catch(() => {});
       this.settleTurnExecution(active, { status: 'stopped', error: null });
     }));
 
-    const summary = this.summarize(record);
-    for (const msg of updatedMessages) {
-      this.deps.emitGroupEvent({ type: 'room-updated', groupId, group: summary, message: msg });
-    }
-    this.broadcastGroupsChanged();
     return { group: summary };
   }
 
@@ -1216,12 +1286,13 @@ export class BotGroupsService {
         this.writeMessages(record.id, messages);
         this.writeRecord(record);
         const summary = this.summarize(record, botsMap);
-        this.deps.emitGroupEvent({ type: 'room-updated', groupId: record.id, group: summary, message: existingMsg });
+        const liveExistingMsg = this.overlayLiveActiveTurns(existingMsg);
+        this.deps.emitGroupEvent({ type: 'room-updated', groupId: record.id, group: summary, message: liveExistingMsg });
         this.broadcastGroupsChanged();
         if (queuedAny) {
           this.enqueueGroupExecution(record.id, () => this.executeGroupMessageTurns(record.id, existingMsg.id));
         }
-        return { group: summary, message: existingMsg };
+        return { group: summary, message: liveExistingMsg };
       });
     }
 
@@ -1346,6 +1417,16 @@ export class BotGroupsService {
     this.groupRunQueues.set(groupId, next);
   }
 
+  private advanceMemberSeenWatermark(member: BotGroupMember, sequence: number, waveRound: number): void {
+    const prevSeq = member.lastSeenSequence ?? 0;
+    if (sequence > prevSeq) {
+      member.lastSeenSequence = sequence;
+      member.lastSeenWaveRound = waveRound;
+    } else if (sequence === prevSeq) {
+      member.lastSeenWaveRound = Math.max(member.lastSeenWaveRound ?? 0, waveRound);
+    }
+  }
+
   private buildIncrementalRoomHistory(
     messages: readonly BotGroupMessage[],
     currentMessageId: string,
@@ -1353,14 +1434,17 @@ export class BotGroupsService {
     member: BotGroupMember,
   ): string {
     const sinceSeq = member.lastSeenSequence ?? 0;
+    const sinceWaveRound = typeof member.lastSeenWaveRound === 'number' && Number.isFinite(member.lastSeenWaveRound)
+      ? member.lastSeenWaveRound
+      : Number.POSITIVE_INFINITY;
     const currentMsg = messages.find(m => m.id === currentMessageId);
     const cutoffSeq = currentMsg ? currentMsg.sequence : Number.POSITIVE_INFINITY;
     const lines: string[] = [];
     for (const msg of messages) {
       // Never inject future queued messages into an earlier turn's room history.
       if (msg.sequence > cutoffSeq) break;
-      if (msg.sequence <= sinceSeq && msg.id !== currentMessageId) continue;
-      if (msg.id !== currentMessageId) {
+      if (msg.sequence < sinceSeq && msg.id !== currentMessageId) continue;
+      if (msg.id !== currentMessageId && msg.sequence > sinceSeq) {
         const authorTag = msg.author.kind === 'user' ? '[Owner]' : `[Peer Bot: ${msg.author.botName}]`;
         const attachNote = msg.attachments && msg.attachments.length > 0
           ? ` [Attachments: ${msg.attachments.map(p => basename(p)).join(', ')}]`
@@ -1368,9 +1452,10 @@ export class BotGroupsService {
         lines.push(`${authorTag}${attachNote}: ${msg.text || '(attachment)'}`);
       }
       for (const turn of msg.turns) {
-        if (turn.turnId === currentTurnId) break;
+        if (turn.turnId === currentTurnId) continue;
         if (turn.botId === member.botId) continue;
         if (turn.status !== 'done') continue;
+        if (msg.id !== currentMessageId && msg.sequence === sinceSeq && turn.round < sinceWaveRound) continue;
         const cleaned = cleanReplyDisplayText(turn.text);
         if (!cleaned && turn.createdThreadIds.length === 0) continue;
         const dispatchedNote = turn.createdThreadIds.length > 0
@@ -1404,22 +1489,25 @@ export class BotGroupsService {
     humanMessage: BotGroupMessage;
     turn: BotGroupTurnRecord;
     roomHistoryText: string;
-    totalTurnsInWave: number;
-    firstSpeakerInOpenRound: boolean;
+    peerNamesInWave: string[];
+    isBroadcastWave: boolean;
   }): string {
-    const { group, bot, humanMessage, turn, roomHistoryText, totalTurnsInWave, firstSpeakerInOpenRound } = args;
+    const { group, bot, humanMessage, turn, roomHistoryText, peerNamesInWave, isBroadcastWave } = args;
     const peers = group.memberSnapshots.filter(m => m.botId !== bot.id);
     const peerRoster = peers.length > 0
       ? peers.map(p => `- @${p.name} (${p.botId})${p.description ? `: ${p.description}` : ''}`).join('\n')
       : '- (No other active Bots in this group)';
 
+    const wavePeerList = peerNamesInWave.map(name => `@${name}`).join(', ');
     const passRule = turn.handoffFromBotName
       ? `- @${turn.handoffFromBotName} explicitly handed off to you in this group room. Address your part directly and concisely.`
-      : totalTurnsInWave > 1 && !firstSpeakerInOpenRound
-        ? '- Multiple Bots share this room. If an earlier peer in `<quoted_room_history>` already answered completely OR this request belongs strictly to another specialist\'s domain and you have nothing substantive to add, reply with the exact token `(pass)` and nothing else.'
-        : totalTurnsInWave > 1 && firstSpeakerInOpenRound
-          ? '- You are the first speaker in this room round. Answer directly if this relates to your role or general coordination; if it strictly belongs ONLY to another specialist peer listed below, reply with `(pass)` so that specialist takes the floor.'
-          : '- Answer the owner directly and concisely.';
+      : peerNamesInWave.length > 0 && isBroadcastWave
+        ? `- Multiple Bots in this room receive this message in parallel (${wavePeerList}). Answer directly and concisely if this relates to your specialty, role, or general coordination; if the request belongs strictly to another specialist peer listed above (or was already covered in \`<quoted_room_history>\`) and you have nothing substantive to add, reply with the exact token \`(pass)\` and nothing else.`
+        : peerNamesInWave.length > 0
+          ? `- The owner addressed you alongside ${wavePeerList} in parallel. Focus concisely on your own domain and responsibilities; reply with \`(pass)\` only if you genuinely have nothing relevant to contribute.`
+          : group.replyMode.kind === 'bot' && group.replyMode.botId === bot.id && peers.length > 0
+            ? '- You are the default lead responder for unaddressed messages in this room. Handle the owner\'s request directly, or mention a specialist peer in prose as `@PeerName` when their domain is needed.'
+            : '- Answer the owner directly and concisely.';
 
     const sections: string[] = [
       `# Group Room Context: "${group.name}"`,
@@ -1463,211 +1551,197 @@ export class BotGroupsService {
     return !this.isCurrentlyViewingGroup(groupId);
   }
 
+  private scheduleTurnHandoffs(
+    freshRecord: BotGroupRecord,
+    freshMsg: BotGroupMessage,
+    freshTurn: BotGroupTurnRecord,
+  ): boolean {
+    const nextRound = freshTurn.round + 1;
+    if (nextRound >= BOT_GROUP_MAX_ROUNDS || freshMsg.turns.length >= BOT_GROUP_MAX_MEMBER_TURNS) {
+      return false;
+    }
+    const botsMap = new Map(this.deps.listBots().map(b => [b.id, b]));
+    const membersMeta = freshRecord.members.map(m => ({
+      id: m.botId,
+      name: botsMap.get(m.botId)?.name ?? m.botId,
+    }));
+    const handoffIds = extractBotGroupReplyHandoffs(freshTurn.text, membersMeta, freshTurn.botId);
+    let added = false;
+    for (const targetBotId of handoffIds) {
+      if (freshMsg.turns.length >= BOT_GROUP_MAX_MEMBER_TURNS) break;
+      const targetMember = freshRecord.members.find(m => m.botId === targetBotId);
+      const targetBot = botsMap.get(targetBotId);
+      if (!targetMember || !targetBot || targetBot.paused) continue;
+      if ((targetMember.stoppedThroughSequence ?? 0) >= freshMsg.rootSequence) continue;
+      const alreadyQueuedInWave = freshMsg.turns.some(
+        t => t.botId === targetBotId && (t.status === 'queued' || t.round >= nextRound),
+      );
+      if (alreadyQueuedInWave) continue;
+      freshMsg.turns.push({
+        turnId: randomUUID(),
+        botId: targetBot.id,
+        botName: targetBot.name,
+        botTone: targetBot.tone,
+        botGlyph: targetBot.glyph,
+        ...(targetBot.avatarDataUrl ? { botAvatarUrl: targetBot.avatarDataUrl } : {}),
+        sessionId: targetMember.sessionId,
+        status: 'queued',
+        text: '',
+        createdThreadIds: [],
+        round: nextRound,
+        handoffFromBotId: freshTurn.botId,
+        handoffFromBotName: freshTurn.botName,
+        startedAt: this.now(),
+      });
+      added = true;
+    }
+    return added;
+  }
+
   private async executeGroupMessageTurns(groupId: string, messageId: string): Promise<void> {
     let executedCount = 0;
-    let anyoneAnsweredSubstantively = false;
 
     while (!this.closed && executedCount < BOT_GROUP_MAX_MEMBER_TURNS) {
-      const record = this.readRecord(groupId);
-      if (!record) return;
-      const messages = this.readMessages(groupId);
-      const message = messages.find(m => m.id === messageId);
-      if (!message) return;
+      const wavePlan = await this.withGroupMutationLock(groupId, () => {
+        const record = this.readRecord(groupId);
+        if (!record) return null;
+        const messages = this.readMessages(groupId);
+        const message = messages.find(m => m.id === messageId);
+        if (!message) return null;
 
-      const nextTurn = message.turns.find(t => t.status === 'queued');
-      if (!nextTurn) break;
+        const allQueued = message.turns.filter(t => t.status === 'queued');
+        if (allQueued.length === 0) return null;
 
-      const member = record.members.find(m => m.botId === nextTurn.botId);
-      const bot = this.deps.getBot(nextTurn.botId);
-      const isStopped = !member || (member.stoppedThroughSequence ?? 0) >= message.rootSequence;
+        const waveRound = Math.min(...allQueued.map(t => t.round));
+        const waveTurns = allQueued.filter(t => t.round === waveRound);
+        const now = this.now();
+        const summaryBefore = this.summarize(record);
+        const membersMeta = summaryBefore.memberSnapshots.map(ms => ({ id: ms.botId, name: ms.name }));
+        const parsedMentions = waveRound === 0
+          ? parseBotGroupMentions(message.text, membersMeta)
+          : { everyone: false, mentionedIds: [] as string[] };
+        const isBroadcastWave = waveRound === 0 && (
+          parsedMentions.everyone || (parsedMentions.mentionedIds.length === 0 && record.replyMode.kind === 'all')
+        );
 
-      if (isStopped || !bot) {
-        nextTurn.status = 'stopped';
-        nextTurn.finishedAt = this.now();
-        if (!member) nextTurn.revoked = true;
-        this.writeMessages(groupId, messages);
-        this.deps.emitGroupEvent({
-          type: 'room-updated',
-          groupId,
-          group: this.summarize(record),
-          message,
-        });
-        continue;
-      }
+        let touchedNonRunnable = false;
+        const runnableCandidates: Array<{
+          turn: BotGroupTurnRecord;
+          member: BotGroupMember;
+          bot: BotDetail;
+        }> = [];
 
-      if (bot.paused) {
-        nextTurn.status = 'paused';
-        nextTurn.finishedAt = this.now();
-        this.writeMessages(groupId, messages);
-        this.deps.emitGroupEvent({
-          type: 'room-updated',
-          groupId,
-          group: this.summarize(record),
-          message,
-        });
-        continue;
-      }
+        for (const turn of waveTurns) {
+          const member = record.members.find(m => m.botId === turn.botId);
+          const bot = this.deps.getBot(turn.botId);
+          const isStopped = !member || (member.stoppedThroughSequence ?? 0) >= message.rootSequence;
 
-      executedCount += 1;
-      const round0QueuedOrDone = message.turns.filter(t => t.round === 0).length;
-      const outcome = await this.runSingleMemberTurn({
-        record,
-        bot,
-        member,
-        messages,
-        message,
-        turn: nextTurn,
-        totalTurnsInWave: round0QueuedOrDone,
-        firstSpeakerInOpenRound: !anyoneAnsweredSubstantively && nextTurn.round === 0,
-      });
-
-      await this.withGroupMutationLock(groupId, () => {
-        const freshRecord = this.readRecord(groupId);
-        const freshMessages = this.readMessages(groupId);
-        const freshMsg = freshMessages.find(m => m.id === messageId);
-        const freshTurn = freshMsg?.turns.find(t => t.turnId === nextTurn.turnId);
-        if (!freshRecord || !freshMsg || !freshTurn) return;
-
-        const freshMember = freshRecord.members.find(m => m.botId === freshTurn.botId);
-        const stoppedMidTurn = !freshMember || (freshMember.stoppedThroughSequence ?? 0) >= freshMsg.rootSequence;
-
-        if (stoppedMidTurn || outcome.status === 'stopped') {
-          freshTurn.status = 'stopped';
-          freshTurn.finishedAt = this.now();
-        } else if (outcome.status === 'error') {
-          freshTurn.status = 'error';
-          freshTurn.error = outcome.error || 'Turn failed';
-          freshTurn.finishedAt = this.now();
-        } else if (isPassGroupReply(freshTurn.text) && freshTurn.createdThreadIds.length === 0) {
-          freshTurn.status = 'passed';
-          freshTurn.text = '';
-          freshTurn.finishedAt = this.now();
-          if (freshMember) {
-            freshMember.lastSeenSequence = Math.max(freshMember.lastSeenSequence ?? 0, freshMsg.sequence);
+          if (isStopped || !bot) {
+            turn.status = 'stopped';
+            turn.finishedAt = now;
+            if (!member) turn.revoked = true;
+            touchedNonRunnable = true;
+            continue;
           }
-        } else {
-          freshTurn.status = 'done';
-          freshTurn.finishedAt = this.now();
-          anyoneAnsweredSubstantively = true;
-
-          if (freshMember) {
-            freshMember.lastSeenSequence = Math.max(freshMember.lastSeenSequence ?? 0, freshMsg.sequence);
+          if (bot.paused) {
+            turn.status = 'paused';
+            turn.finishedAt = now;
+            touchedNonRunnable = true;
+            continue;
           }
-          const preview = cleanReplyDisplayText(freshTurn.text).replace(/\s+/g, ' ').slice(0, 160)
-            || (freshTurn.createdThreadIds.length > 0 ? 'Dispatched task conversation' : '');
-          freshRecord.updatedAt = freshTurn.finishedAt;
-          if (preview) {
-            freshRecord.lastMessagePreview = preview;
-            freshRecord.lastSpeakerName = freshTurn.botName;
+          if (executedCount + runnableCandidates.length >= BOT_GROUP_MAX_MEMBER_TURNS) {
+            turn.status = 'stopped';
+            turn.finishedAt = now;
+            touchedNonRunnable = true;
+            continue;
           }
-          if (this.shouldIncrementUnread(groupId)) {
-            freshRecord.unreadCount = (freshRecord.unreadCount || 0) + 1;
-          }
-
-          // Schedule @PeerName handoffs when under round and total-turn ceilings.
-          const nextRound = freshTurn.round + 1;
-          if (nextRound < BOT_GROUP_MAX_ROUNDS && freshMsg.turns.length < BOT_GROUP_MAX_MEMBER_TURNS) {
-            const botsMap = new Map(this.deps.listBots().map(b => [b.id, b]));
-            const membersMeta = freshRecord.members.map(m => ({
-              id: m.botId,
-              name: botsMap.get(m.botId)?.name ?? m.botId,
-            }));
-            const handoffIds = extractBotGroupReplyHandoffs(freshTurn.text, membersMeta, freshTurn.botId);
-            for (const targetBotId of handoffIds) {
-              if (freshMsg.turns.length >= BOT_GROUP_MAX_MEMBER_TURNS) break;
-              const targetMember = freshRecord.members.find(m => m.botId === targetBotId);
-              const targetBot = botsMap.get(targetBotId);
-              if (!targetMember || !targetBot || targetBot.paused) continue;
-              if ((targetMember.stoppedThroughSequence ?? 0) >= freshMsg.rootSequence) continue;
-              const alreadyQueuedInWave = freshMsg.turns.some(
-                t => t.botId === targetBotId && (t.status === 'queued' || t.round >= nextRound),
-              );
-              if (alreadyQueuedInWave) continue;
-              freshMsg.turns.push({
-                turnId: randomUUID(),
-                botId: targetBot.id,
-                botName: targetBot.name,
-                botTone: targetBot.tone,
-                botGlyph: targetBot.glyph,
-                ...(targetBot.avatarDataUrl ? { botAvatarUrl: targetBot.avatarDataUrl } : {}),
-                sessionId: targetMember.sessionId,
-                status: 'queued',
-                text: '',
-                createdThreadIds: [],
-                round: nextRound,
-                handoffFromBotId: freshTurn.botId,
-                handoffFromBotName: freshTurn.botName,
-                startedAt: this.now(),
-              });
-            }
-          }
+          runnableCandidates.push({ turn, member, bot });
         }
 
-        this.writeRecord(freshRecord);
-        this.writeMessages(groupId, freshMessages);
+        const prepared: Array<{
+          exec: ActiveMemberTurnExecution;
+          prompt: string;
+          attachments?: string[];
+        }> = [];
 
-        // Promote group row to top on reply completion when the shared preference is enabled.
-        if (freshTurn.status === 'done') {
-          const promoteEnabled = isSidebarPromoteOnReplyEnabled(this.readKv(SIDEBAR_PROMOTE_ON_REPLY_KEY));
-          if (promoteEnabled) {
-            const currentOrder = this.list().order;
-            if (currentOrder[0] !== groupId) {
-              kvSet(
-                BOT_GROUPS_ORDER_KEY,
-                JSON.stringify([groupId, ...currentOrder.filter(id => id !== groupId)]),
-                this.deps.configRoot,
-              );
-            }
-          }
+        for (const item of runnableCandidates) {
+          const peerNamesInWave = runnableCandidates
+            .filter(other => other.bot.id !== item.bot.id)
+            .map(other => other.bot.name);
+          const roomHistoryText = this.buildIncrementalRoomHistory(
+            messages,
+            message.id,
+            item.turn.turnId,
+            item.member,
+          );
+          const prompt = this.buildMemberTurnPrompt({
+            group: summaryBefore,
+            bot: item.bot,
+            humanMessage: message,
+            turn: item.turn,
+            roomHistoryText,
+            peerNamesInWave,
+            isBroadcastWave,
+          });
+          item.turn.status = 'streaming';
+          item.turn.startedAt = now;
+          const exec = this.registerActiveTurnExecution({
+            groupId: record.id,
+            messageId: message.id,
+            turnId: item.turn.turnId,
+            botId: item.bot.id,
+            sessionId: item.member.sessionId,
+            rootSequence: message.rootSequence,
+          });
+          prepared.push({
+            exec,
+            prompt,
+            ...(message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : {}),
+          });
         }
 
-        const summary = this.summarize(freshRecord);
-        this.deps.emitGroupEvent({ type: 'room-updated', groupId, group: summary, message: freshMsg });
-        this.broadcastGroupsChanged();
+        if (touchedNonRunnable || prepared.length > 0) {
+          this.writeMessages(groupId, messages);
+          const liveSummary = this.summarize(record);
+          this.deps.emitGroupEvent({
+            type: 'room-updated',
+            groupId,
+            group: liveSummary,
+            message: this.overlayLiveActiveTurns(message),
+          });
+          this.broadcastGroupsChanged();
+        }
+
+        return { prepared };
       });
+
+      if (!wavePlan) break;
+      if (wavePlan.prepared.length === 0) continue;
+
+      executedCount += wavePlan.prepared.length;
+      await Promise.all(wavePlan.prepared.map(item => this.runAndSettleWaveMemberTurn(item)));
     }
   }
 
-  private async runSingleMemberTurn(args: {
-    record: BotGroupRecord;
-    bot: BotDetail;
-    member: BotGroupMember;
-    messages: BotGroupMessage[];
-    message: BotGroupMessage;
-    turn: BotGroupTurnRecord;
-    totalTurnsInWave: number;
-    firstSpeakerInOpenRound: boolean;
-    customPrompt?: string;
-  }): Promise<{ status: 'done' | 'stopped' | 'error'; error: string | null }> {
-    const { record, bot, member, messages, message, turn, totalTurnsInWave, firstSpeakerInOpenRound, customPrompt } = args;
-    const summaryBefore = this.summarize(record);
-    const roomHistoryText = this.buildIncrementalRoomHistory(messages, message.id, turn.turnId, member);
-    const prompt = customPrompt ?? this.buildMemberTurnPrompt({
-      group: summaryBefore,
-      bot,
-      humanMessage: message,
-      turn,
-      roomHistoryText,
-      totalTurnsInWave,
-      firstSpeakerInOpenRound,
-    });
-
-    turn.status = 'streaming';
-    turn.startedAt = this.now();
-    this.writeMessages(record.id, messages);
-
+  private registerActiveTurnExecution(args: {
+    groupId: string;
+    messageId: string;
+    turnId: string;
+    botId: string;
+    sessionId: string;
+    rootSequence: number;
+  }): ActiveMemberTurnExecution {
     let resolveTurn!: (outcome: { status: 'done' | 'stopped' | 'error'; error: string | null }) => void;
     const promise = new Promise<{ status: 'done' | 'stopped' | 'error'; error: string | null }>(resolve => {
       resolveTurn = resolve;
     });
-
     const exec: ActiveMemberTurnExecution = {
-      groupId: record.id,
-      messageId: message.id,
-      turnId: turn.turnId,
-      botId: bot.id,
-      sessionId: member.sessionId,
-      rootSequence: message.rootSequence,
+      groupId: args.groupId,
+      messageId: args.messageId,
+      turnId: args.turnId,
+      botId: args.botId,
+      sessionId: args.sessionId,
+      rootSequence: args.rootSequence,
       settled: false,
       waitingUser: false,
       chunksByMessageId: new Map(),
@@ -1676,37 +1750,143 @@ export class BotGroupsService {
       resolve: resolveTurn,
       promise,
     };
-    this.activeTurnsBySession.set(member.sessionId, exec);
+    this.activeTurnsBySession.set(args.sessionId, exec);
+    return exec;
+  }
 
-    const liveSummary = this.summarize(record);
-    this.deps.emitGroupEvent({ type: 'room-updated', groupId: record.id, group: liveSummary, message });
-    this.broadcastGroupsChanged();
-
+  private async dispatchActiveMemberTurn(
+    exec: ActiveMemberTurnExecution,
+    prompt: string,
+    attachments?: string[],
+  ): Promise<{ status: 'done' | 'stopped' | 'error'; error: string | null }> {
     try {
       this.armTurnTimeout(exec);
-
       await this.deps.send(
-        member.sessionId,
+        exec.sessionId,
         prompt,
         {
           origin: 'bot-group',
-          groupId: record.id,
-          messageId: message.id,
-          turnId: turn.turnId,
-          botId: bot.id,
+          groupId: exec.groupId,
+          messageId: exec.messageId,
+          turnId: exec.turnId,
+          botId: exec.botId,
         },
-        message.attachments,
+        attachments,
       );
       return await exec.promise;
     } catch (error) {
       this.settleTurnExecution(exec, { status: 'error', error: errorMessage(error) });
       return await exec.promise;
     } finally {
-      if (exec.timer) clearTimeout(exec.timer);
-      if (this.activeTurnsBySession.get(member.sessionId) === exec) {
-        this.activeTurnsBySession.delete(member.sessionId);
+      if (exec.timer) {
+        clearTimeout(exec.timer);
+        exec.timer = undefined;
       }
     }
+  }
+
+  private async runAndSettleWaveMemberTurn(item: {
+    exec: ActiveMemberTurnExecution;
+    prompt: string;
+    attachments?: string[];
+  }): Promise<void> {
+    const { exec, prompt, attachments } = item;
+    const outcome = await this.dispatchActiveMemberTurn(exec, prompt, attachments);
+
+    await this.withGroupMutationLock(exec.groupId, () => {
+      const snap = this.collectActiveTurnSnapshot(exec, true);
+      if (this.activeTurnsBySession.get(exec.sessionId) === exec) {
+        this.activeTurnsBySession.delete(exec.sessionId);
+      }
+
+      const freshRecord = this.readRecord(exec.groupId);
+      const freshMessages = this.readMessages(exec.groupId);
+      const freshMsg = freshMessages.find(m => m.id === exec.messageId);
+      const freshTurn = freshMsg?.turns.find(t => t.turnId === exec.turnId);
+      if (!freshRecord || !freshMsg || !freshTurn) return;
+
+      const freshMember = freshRecord.members.find(m => m.botId === freshTurn.botId);
+      const stoppedMidTurn = !freshMember
+        || (freshMember.stoppedThroughSequence ?? 0) >= freshMsg.rootSequence
+        || freshTurn.status === 'stopped';
+
+      if (snap.rawText || !freshTurn.text) {
+        freshTurn.text = snap.rawText;
+      }
+      freshTurn.createdThreadIds = snap.createdThreadIds;
+      if (snap.activities.length > 0) {
+        freshTurn.activities = snap.activities;
+      }
+
+      if (stoppedMidTurn || outcome.status === 'stopped') {
+        if (isPassGroupReply(freshTurn.text)) {
+          freshTurn.text = '';
+        }
+        freshTurn.status = 'stopped';
+        freshTurn.finishedAt = freshTurn.finishedAt ?? this.now();
+        if (!freshMember) freshTurn.revoked = true;
+      } else if (outcome.status === 'error') {
+        if (isPassGroupReply(freshTurn.text)) {
+          freshTurn.text = '';
+        }
+        freshTurn.status = 'error';
+        freshTurn.error = outcome.error || 'Turn failed';
+        freshTurn.finishedAt = this.now();
+      } else if (isPassGroupReply(freshTurn.text) && freshTurn.createdThreadIds.length === 0) {
+        freshTurn.status = 'passed';
+        freshTurn.text = '';
+        freshTurn.finishedAt = this.now();
+        if (freshMember) {
+          this.advanceMemberSeenWatermark(freshMember, freshMsg.sequence, freshTurn.round);
+        }
+      } else {
+        freshTurn.status = 'done';
+        freshTurn.finishedAt = this.now();
+
+        if (freshMember) {
+          this.advanceMemberSeenWatermark(freshMember, freshMsg.sequence, freshTurn.round);
+        }
+        const preview = cleanReplyDisplayText(freshTurn.text).replace(/\s+/g, ' ').slice(0, 160)
+          || (freshTurn.createdThreadIds.length > 0 ? 'Dispatched task conversation' : '');
+        freshRecord.updatedAt = freshTurn.finishedAt;
+        if (preview) {
+          freshRecord.lastMessagePreview = preview;
+          freshRecord.lastSpeakerName = freshTurn.botName;
+        }
+        if (this.shouldIncrementUnread(exec.groupId)) {
+          freshRecord.unreadCount = (freshRecord.unreadCount || 0) + 1;
+        }
+
+        this.scheduleTurnHandoffs(freshRecord, freshMsg, freshTurn);
+      }
+
+      this.writeRecord(freshRecord);
+      this.writeMessages(exec.groupId, freshMessages);
+
+      // Promote group row to top on reply completion when the shared preference is enabled.
+      if (freshTurn.status === 'done') {
+        const promoteEnabled = isSidebarPromoteOnReplyEnabled(this.readKv(SIDEBAR_PROMOTE_ON_REPLY_KEY));
+        if (promoteEnabled) {
+          const currentOrder = this.list().order;
+          if (currentOrder[0] !== exec.groupId) {
+            kvSet(
+              BOT_GROUPS_ORDER_KEY,
+              JSON.stringify([exec.groupId, ...currentOrder.filter(id => id !== exec.groupId)]),
+              this.deps.configRoot,
+            );
+          }
+        }
+      }
+
+      const summary = this.summarize(freshRecord);
+      this.deps.emitGroupEvent({
+        type: 'room-updated',
+        groupId: exec.groupId,
+        group: summary,
+        message: this.overlayLiveActiveTurns(freshMsg),
+      });
+      this.broadcastGroupsChanged();
+    });
   }
 
   private armTurnTimeout(active: ActiveMemberTurnExecution): void {
@@ -1800,48 +1980,67 @@ export class BotGroupsService {
         active.chunksByMessageId.set(msgKey, ev.text);
         this.flushStreamingTurnText(active);
       } else if (kind === 'done') {
-        this.flushStreamingTurnText(active, true);
         this.settleTurnExecution(active, { status: 'done', error: null });
       } else if (kind === 'interrupted') {
-        this.flushStreamingTurnText(active, true);
         this.settleTurnExecution(active, { status: 'stopped', error: null });
       } else if ((kind === 'api_error' && ev?.terminal !== false) || kind === 'auth_required' || kind === 'error') {
         const err = string(ev?.error) || string(ev?.message) || string(ev?.reason) || 'Member turn failed';
-        this.flushStreamingTurnText(active, true);
         this.settleTurnExecution(active, { status: 'error', error: err });
       }
     }
   }
 
-  private flushStreamingTurnText(active: ActiveMemberTurnExecution, persistToDisk = false): void {
+  private collectActiveTurnSnapshot(
+    active: ActiveMemberTurnExecution,
+    finalClean = false,
+  ): {
+    rawText: string;
+    displayText: string;
+    createdThreadIds: string[];
+    activities: BotGroupTurnActivity[];
+  } {
     const joined = active.orderedMessageIds
       .map(id => active.chunksByMessageId.get(id) ?? '')
       .filter(Boolean)
       .join('\n\n');
     const createdThreadIds = extractCreatedThreadIds(joined);
-    const displayPreview = (persistToDisk ? isPassGroupReply(joined) : isStreamingPassPrefix(joined))
+    const displayText = (finalClean ? isPassGroupReply(joined) : isStreamingPassPrefix(joined))
       ? ''
       : cleanReplyDisplayText(joined);
-    const activitiesSnapshot = active.activities.map(a => ({ ...a }));
+    const activities = active.activities.map(a =>
+      finalClean && a.status === 'running'
+        ? { ...a, status: 'done' as const, finishedAt: this.now() }
+        : { ...a },
+    );
+    return {
+      rawText: joined,
+      displayText,
+      createdThreadIds,
+      activities,
+    };
+  }
 
-    if (persistToDisk || createdThreadIds.length > 0) {
-      const messages = this.readMessages(active.groupId);
-      const msg = messages.find(m => m.id === active.messageId);
-      const turn = msg?.turns.find(t => t.turnId === active.turnId);
-      if (turn) {
-        turn.text = joined;
-        turn.createdThreadIds = createdThreadIds;
-        if (activitiesSnapshot.length > 0) {
-          turn.activities = activitiesSnapshot.map(a =>
-            persistToDisk && a.status === 'running'
-              ? { ...a, status: 'done' as const, finishedAt: this.now() }
-              : a,
-          );
-        }
-        this.writeMessages(active.groupId, messages);
-      }
+  private overlayLiveActiveTurns(message: BotGroupMessage): BotGroupMessage {
+    let patched: BotGroupTurnRecord[] | null = null;
+    for (let i = 0; i < message.turns.length; i++) {
+      const turn = message.turns[i]!;
+      if (turn.status !== 'streaming') continue;
+      const active = this.activeTurnsBySession.get(turn.sessionId);
+      if (!active || active.turnId !== turn.turnId) continue;
+      const snap = this.collectActiveTurnSnapshot(active, false);
+      if (!patched) patched = message.turns.slice();
+      patched[i] = {
+        ...turn,
+        text: snap.displayText,
+        createdThreadIds: snap.createdThreadIds,
+        ...(snap.activities.length > 0 ? { activities: snap.activities } : {}),
+      };
     }
+    return patched ? { ...message, turns: patched } : message;
+  }
 
+  private flushStreamingTurnText(active: ActiveMemberTurnExecution): void {
+    const snap = this.collectActiveTurnSnapshot(active, false);
     this.deps.emitGroupEvent({
       type: 'turn-delta',
       groupId: active.groupId,
@@ -1849,9 +2048,9 @@ export class BotGroupsService {
       turnId: active.turnId,
       botId: active.botId,
       status: 'streaming',
-      text: displayPreview,
-      createdThreadIds,
-      ...(activitiesSnapshot.length > 0 ? { activities: activitiesSnapshot } : {}),
+      text: snap.displayText,
+      createdThreadIds: snap.createdThreadIds,
+      ...(snap.activities.length > 0 ? { activities: snap.activities } : {}),
     });
   }
 

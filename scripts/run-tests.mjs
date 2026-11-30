@@ -15,7 +15,7 @@ const suites = [
   'workspace-dependencies', 'workspace-dependency-tools', 'workspace-dependency-settings', 'workspace-skills',
   'skill-watcher', 'skill-reload-live',
   'git-diff', 'git-review-actions', 'last-turn-changes', 'browser-tab-mention', 'site-open', 'end-resource-open', 'chrome-tab-mentions', 'chrome-relay', 'chrome-setup',
-  'team-collaboration', 'bots',
+  'team-collaboration', 'bots', 'bot-groups-concurrency',
   'feature-gates', 'desktop-edition', 'desktop-regional-profile',
   'resume-recovery',
   'mobile-transport', 'mobile-load-diagnostics', 'mobile-predictions',
@@ -47,7 +47,7 @@ for (const suite of selected.length ? selected : suites) {
     if (built.error) throw built.error;
     if (built.status !== 0) process.exit(built.status ?? 1);
   }
-  const nodeTest = suite === 'menu-diagnostics' || suite === 'native-content-find' || suite === 'browser-file-upload' || suite === 'browser-file-upload-extension' || suite === 'browser-debugger-session' || ['workspace-dependencies', 'workspace-dependency-tools', 'workspace-dependency-settings', 'workspace-skills', 'worktree-storage', 'google-workspace-mcp', 'remote-desktop-v2'].includes(suite) || suite === 'mobile-push' || suite === 'team-collaboration' || suite === 'bots' || suite === 'run-preview' || suite === 'widgets' || suite === 'inline-visualization-dom' || suite === 'inline-visualization-wheel' || suite === 'visual-artifact-card-dom' || suite === 'ui-screenshot-delivery' || suite === 'chrome-tab-mentions';
+  const nodeTest = suite === 'menu-diagnostics' || suite === 'native-content-find' || suite === 'browser-file-upload' || suite === 'browser-file-upload-extension' || suite === 'browser-debugger-session' || ['workspace-dependencies', 'workspace-dependency-tools', 'workspace-dependency-settings', 'workspace-skills', 'worktree-storage', 'google-workspace-mcp', 'remote-desktop-v2'].includes(suite) || suite === 'mobile-push' || suite === 'team-collaboration' || suite === 'bots' || suite === 'bot-groups-concurrency' || suite === 'run-preview' || suite === 'widgets' || suite === 'inline-visualization-dom' || suite === 'inline-visualization-wheel' || suite === 'visual-artifact-card-dom' || suite === 'ui-screenshot-delivery' || suite === 'chrome-tab-mentions';
   const result = await new Promise((resolveResult, reject) => {
     // node:test owns its worker exit status; the legacy guard would force every
     // passing worker to exit 1. Both runners still require a complete report below.

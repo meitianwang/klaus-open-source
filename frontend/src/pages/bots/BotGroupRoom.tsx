@@ -72,7 +72,7 @@ export function BotGroupCreateView() {
     snap.bots.slice(0, Math.min(3, snap.bots.length)).map(b => b.id),
   )
   const [name, setName] = useState('')
-  const [replyModeKind, setReplyModeKind] = useState<'all' | 'mentions' | 'bot'>('all')
+  const [replyModeKind, setReplyModeKind] = useState<'all' | 'mentions' | 'bot'>('bot')
   const [leadBotId, setLeadBotId] = useState<string>(() => snap.bots[0]?.id ?? '')
   const [submitting, setSubmitting] = useState(false)
 
@@ -105,10 +105,11 @@ export function BotGroupCreateView() {
     if (submitting || selectedBotIds.length < BOT_GROUP_MEMBER_MIN) return
     setSubmitting(true)
     try {
+      const effectiveLeadBotId = selectedBotIds.includes(leadBotId) ? leadBotId : (selectedBotIds[0] ?? '')
       const replyMode: BotGroupReplyMode = replyModeKind === 'mentions'
         ? { kind: 'mentions' }
-        : replyModeKind === 'bot' && selectedBotIds.includes(leadBotId)
-          ? { kind: 'bot', botId: leadBotId }
+        : replyModeKind === 'bot' && effectiveLeadBotId
+          ? { kind: 'bot', botId: effectiveLeadBotId }
           : { kind: 'all' }
       await createBotGroupAndOpen({
         botIds: selectedBotIds,
@@ -203,26 +204,12 @@ export function BotGroupCreateView() {
           <div className={styles.field}>
             <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
             <div className={styles.groupRoutingStack}>
-              <button
-                type="button"
-                className={`${styles.autonomyOption}${replyModeKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
-                onClick={() => setReplyModeKind('all')}
-              >
-                <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
-                <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
-              </button>
-
-              <button
-                type="button"
-                className={`${styles.autonomyOption}${replyModeKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
-                onClick={() => setReplyModeKind('mentions')}
-              >
-                <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
-                <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
-              </button>
-
               {selectedBots.length > 0 && (
-                <div className={`${styles.autonomyOption}${replyModeKind === 'bot' ? ` ${styles.autonomyOptionActive}` : ''}`}>
+                <div
+                  data-reply-mode-option="bot"
+                  data-reply-mode-active={replyModeKind === 'bot' ? 'true' : 'false'}
+                  className={`${styles.autonomyOption}${replyModeKind === 'bot' ? ` ${styles.autonomyOptionActive}` : ''}`}
+                >
                   <div
                     role="button"
                     tabIndex={0}
@@ -265,6 +252,28 @@ export function BotGroupCreateView() {
                   </span>
                 </div>
               )}
+
+              <button
+                type="button"
+                data-reply-mode-option="all"
+                data-reply-mode-active={replyModeKind === 'all' ? 'true' : 'false'}
+                className={`${styles.autonomyOption}${replyModeKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
+                onClick={() => setReplyModeKind('all')}
+              >
+                <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
+                <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
+              </button>
+
+              <button
+                type="button"
+                data-reply-mode-option="mentions"
+                data-reply-mode-active={replyModeKind === 'mentions' ? 'true' : 'false'}
+                className={`${styles.autonomyOption}${replyModeKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
+                onClick={() => setReplyModeKind('mentions')}
+              >
+                <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
+                <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
+              </button>
             </div>
           </div>
 

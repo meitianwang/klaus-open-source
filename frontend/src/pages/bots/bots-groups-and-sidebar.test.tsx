@@ -898,3 +898,178 @@ test('group room renders tool activity trail, retry & resume actions, per-group 
   setBotGroupDraft('grp-alpha', { text: '', attachments: [] })
   setBotGroupDraft('grp-beta', { text: '', attachments: [] })
 })
+
+test('BotGroupCreateView defaults to first Bot as lead responder and BotGroupRoomStage renders concurrent streaming bubbles while hiding passed turns', async () => {
+  syncBotsRailSection('bots')
+  applyBotsSnapshot({
+    seededDefault: true,
+    order: ['default', 'bot-video', 'bot-ops'],
+    bots: [
+      {
+        id: 'default',
+        name: '默认 Bot',
+        glyph: 'bot',
+        tone: 'cobalt',
+        description: '日常统筹主理',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'home-default',
+        botDir: '/tmp/bots/default',
+        memoryPath: '/tmp/bots/default/MEMORY.md',
+        soulMarkdown: '',
+        createdAt: 1,
+        updatedAt: 10,
+      },
+      {
+        id: 'bot-video',
+        name: '视频剪辑 Bot',
+        glyph: 'video',
+        tone: 'ember',
+        description: '剪辑与字幕',
+        skills: [],
+        autonomy: 'auto',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'home-video',
+        botDir: '/tmp/bots/video',
+        memoryPath: '/tmp/bots/video/MEMORY.md',
+        soulMarkdown: '',
+        createdAt: 2,
+        updatedAt: 20,
+      },
+      {
+        id: 'bot-ops',
+        name: '运维 Bot',
+        glyph: 'ops',
+        tone: 'moss',
+        description: '部署监控',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'home-ops',
+        botDir: '/tmp/bots/ops',
+        memoryPath: '/tmp/bots/ops/MEMORY.md',
+        soulMarkdown: '',
+        createdAt: 3,
+        updatedAt: 30,
+      },
+    ],
+  })
+
+  const createHtml = renderToStaticMarkup(<BotGroupCreateView />)
+  const leadIdx = createHtml.indexOf('data-reply-mode-option="bot"')
+  const allIdx = createHtml.indexOf('data-reply-mode-option="all"')
+  const mentionsIdx = createHtml.indexOf('data-reply-mode-option="mentions"')
+  expect(leadIdx).toBeGreaterThan(-1)
+  expect(allIdx).toBeGreaterThan(leadIdx)
+  expect(mentionsIdx).toBeGreaterThan(allIdx)
+  expect(createHtml).toContain('data-reply-mode-option="bot" data-reply-mode-active="true"')
+  expect(createHtml).toContain('data-reply-mode-option="all" data-reply-mode-active="false"')
+  expect(createHtml).toContain('默认主接待：默认 Bot')
+
+  applyBotGroupsSnapshot({
+    order: ['grp-wave'],
+    groups: [
+      {
+        id: 'grp-wave',
+        name: '并发协作群',
+        customName: true,
+        description: '',
+        members: [
+          { botId: 'default', sessionId: 'gw-1', joinedAt: 1 },
+          { botId: 'bot-video', sessionId: 'gw-2', joinedAt: 1 },
+          { botId: 'bot-ops', sessionId: 'gw-3', joinedAt: 1 },
+        ],
+        replyMode: { kind: 'bot', botId: 'default' },
+        createdAt: 10,
+        updatedAt: 90,
+        lastMessagePreview: '',
+        lastSpeakerName: null,
+        unreadCount: 0,
+        revision: 1,
+        workingBotIds: ['default', 'bot-video'],
+        memberSnapshots: [
+          { botId: 'default', name: '默认 Bot', tone: 'cobalt', glyph: 'bot', description: '', paused: false },
+          { botId: 'bot-video', name: '视频剪辑 Bot', tone: 'ember', glyph: 'video', description: '', paused: false },
+          { botId: 'bot-ops', name: '运维 Bot', tone: 'moss', glyph: 'ops', description: '', paused: false },
+        ],
+      },
+    ],
+  })
+  await openBotGroupRoom('grp-wave')
+  handleBotGroupPushEvent({
+    type: 'room-updated',
+    groupId: 'grp-wave',
+    group: getBotsState().groups[0]!,
+    message: {
+      id: 'msg-wave-1',
+      groupId: 'grp-wave',
+      sequence: 1,
+      rootSequence: 1,
+      author: { kind: 'user' },
+      text: '@所有人 同步一下各自手头的工作',
+      createdAt: 500,
+      turns: [
+        {
+          turnId: 'tw-1',
+          botId: 'default',
+          botName: '默认 Bot',
+          botTone: 'cobalt',
+          botGlyph: 'bot',
+          sessionId: 'gw-1',
+          round: 0,
+          status: 'streaming',
+          text: '正在汇总本周产品排期…',
+          createdThreadIds: [],
+          startedAt: 500,
+        },
+        {
+          turnId: 'tw-2',
+          botId: 'bot-video',
+          botName: '视频剪辑 Bot',
+          botTone: 'ember',
+          botGlyph: 'video',
+          sessionId: 'gw-2',
+          round: 0,
+          status: 'streaming',
+          text: '(pa',
+          createdThreadIds: [],
+          startedAt: 500,
+        },
+        {
+          turnId: 'tw-3',
+          botId: 'bot-ops',
+          botName: '运维 Bot',
+          botTone: 'moss',
+          botGlyph: 'ops',
+          sessionId: 'gw-3',
+          round: 0,
+          status: 'passed',
+          text: '',
+          createdThreadIds: [],
+          startedAt: 500,
+          finishedAt: 501,
+        },
+      ],
+    },
+  })
+
+  const roomHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  // Both active Wave-0 Bots render simultaneously, `(pa` partial pass prefix is hidden behind thinking state,
+  // and settled `passed` turn renders nothing at all!
+  expect(roomHtml).toContain('data-group-turn-id="tw-1"')
+  expect(roomHtml).toContain('正在汇总本周产品排期…')
+  expect(roomHtml).toContain('data-group-turn-id="tw-2"')
+  expect(roomHtml).not.toContain('(pa')
+  expect(roomHtml).not.toContain('data-group-turn-id="tw-3"')
+})
+

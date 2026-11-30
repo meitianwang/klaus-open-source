@@ -1532,22 +1532,6 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
         <div className={styles.field}>
           <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
           <div className={styles.autonomyStack}>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${replyKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setReplyKind('all')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
-            </button>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${replyKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setReplyKind('mentions')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
-            </button>
             {selectedBots.length > 0 && (
               <div className={`${styles.autonomyOption}${replyKind === 'bot' ? ` ${styles.autonomyOptionActive}` : ''}`}>
                 <div
@@ -1592,6 +1576,22 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
                 </span>
               </div>
             )}
+            <button
+              type="button"
+              className={`${styles.autonomyOption}${replyKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
+              onClick={() => setReplyKind('all')}
+            >
+              <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
+              <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
+            </button>
+            <button
+              type="button"
+              className={`${styles.autonomyOption}${replyKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
+              onClick={() => setReplyKind('mentions')}
+            >
+              <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
+              <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
+            </button>
           </div>
         </div>
 
