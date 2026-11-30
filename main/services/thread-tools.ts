@@ -576,7 +576,12 @@ function readResultAction(threadId: string, hostId?: string): JsonObject {
 }
 
 /** Delivery stays nonblocking so a coordinator can start all recipients before collecting results. */
-function deliveryFollowUp(threadId: string, hostId: string): JsonObject {
+function deliveryFollowUp(threadId: string, hostId: string, coordinatorBotCaller = false): JsonObject {
+  if (coordinatorBotCaller && hostId === 'local') {
+    return {
+      notice: 'Follow-up delivered to the Worker conversation. Do NOT call wait_threads or poll in a loop — confirm to the user and end your turn now; the host automatically wakes this Bot when the Worker completes, errors, or needs user input.',
+    };
+  }
   const target: JsonObject = { threadId, hostId };
   return {
     notice: 'Delivery is not completion. If your task depends on a reply, wait for every outstanding chat and read its completed result. A final response in the recipient chat is not automatically sent back. Wait text is only a preview.',
@@ -647,7 +652,7 @@ export class ThreadToolsService {
         } else result = await this.mutateThread(args, context, check, creation ?? undefined);
         check();
         if (args.tool === 'send_message_to_thread' && result.ok === true) {
-          result.followUp = deliveryFollowUp(args.threadId, hostId);
+          result.followUp = deliveryFollowUp(args.threadId, hostId, Boolean(botCaller));
         }
         return toolText(JSON.stringify(result));
       }
@@ -1404,12 +1409,15 @@ export class ThreadToolsService {
    */
   private async wait(args: WaitArguments, context: ThreadToolContext, signal: AbortSignal, check: () => void): Promise<JsonObject> {
     const caller = context.sessionId;
+    const isCoordinatorBotCaller = Boolean(caller && this.deps.botAttribution?.(caller));
+    const requestedTimeoutMs = args.timeoutMs;
+    const effectiveTimeoutMs = isCoordinatorBotCaller ? 0 : requestedTimeoutMs;
     const addressed = args.targets.some(target => target.hostId !== undefined);
     const waitSignals = this.deps.wait;
     const interrupted = new AbortController(), deadline = new AbortController();
     let wasInterrupted = false;
     const unsubscribe = addressed && waitSignals ? waitSignals.onInput(caller, () => { wasInterrupted = true; interrupted.abort(); }) : () => {};
-    const timer = addressed && args.timeoutMs > 0 ? setTimeout(() => deadline.abort(new Error('The remote wait timed out.')), args.timeoutMs) : undefined;
+    const timer = addressed && effectiveTimeoutMs > 0 ? setTimeout(() => deadline.abort(new Error('The remote wait timed out.')), effectiveTimeoutMs) : undefined;
     const waitSignal = AbortSignal.any([signal, interrupted.signal]);
     const requestSignal = AbortSignal.any([waitSignal, deadline.signal]);
     try {
@@ -1435,7 +1443,7 @@ export class ThreadToolsService {
       // the busy-loop this tool's own contract says to refuse rather than fake, so
       // refuse it. An immediate snapshot needs no signals and still works: it is one
       // pass over the targets and returns.
-      if (!waitSignals && args.timeoutMs > 0) {
+      if (!waitSignals && effectiveTimeoutMs > 0) {
         throw new Error('wait_threads cannot block in this host: the wake signals are not wired. Pass timeoutMs: 0 for an immediate snapshot, or poll read_thread.');
       }
       const coordinator = new ThreadWaitCoordinator({
@@ -1455,7 +1463,7 @@ export class ThreadToolsService {
       });
       const outcome = await coordinator.wait({
         targets: [...addresses].map(([threadId, target]) => ({ threadId, ...(target.afterCursor === undefined ? {} : { afterCursor: target.afterCursor }) })),
-        timeoutMs: args.timeoutMs, signal: waitSignal, callerId: caller,
+        timeoutMs: effectiveTimeoutMs, signal: waitSignal, callerId: caller,
       });
       check();
       if (wasInterrupted || outcome.endReason === 'interrupted') return { message: 'Wait interrupted by new input.', timedOut: false };
@@ -1475,6 +1483,10 @@ export class ThreadToolsService {
       result.polls = (result.polls as JsonObject[]).map(poll => poll.changed === true && object(poll.wake).reason === 'turnCompleted'
         ? { ...poll, readResult: { ...readResultAction(string(poll.threadId), typeof poll.hostId === 'string' ? poll.hostId : undefined), expectedTurnId: poll.turnId ?? null } }
         : poll);
+      if (isCoordinatorBotCaller && requestedTimeoutMs > 0) {
+        result.coordinatorNonBlockingSnapshot = true;
+        result.note = 'Returned an immediate snapshot (timeoutMs clamped to 0 for Bot coordinator responsiveness). Do not poll or wait in a loop — report or confirm the dispatched task now and end your turn; the host automatically wakes this Bot when the Worker completes, errors, or needs user input.';
+      }
       return result;
     } catch (error) {
       check(); if (wasInterrupted) return { message: 'Wait interrupted by new input.', timedOut: false };

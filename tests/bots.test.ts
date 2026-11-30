@@ -259,8 +259,11 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     assert.equal((manageRes as { success?: boolean }).success, true);
     const itemsAfterTool = service.listItems(opsBot.id);
     assert.ok(itemsAfterTool.some(i => i.title === 'Approve staging deploy' && i.status === 'needs_you'));
+    // Static developer instructions remain free of volatile items; live items arrive via turn reminders.
     const promptNote = service.contextNoteForSession(opsBot.homeSessionId!) ?? '';
-    assert.match(promptNote, /Approve staging deploy/);
+    assert.doesNotMatch(promptNote, /Approve staging deploy/);
+    const turnNote = service.turnRoutingContextForSession('Status check', {}, opsBot.homeSessionId!);
+    assert.match(turnNote, /Approve staging deploy/);
 
     // 5. Failed scheduled runs raise a `needs_you` item; succeeded runs resolve it.
     service.onAutomationRunSettled(opsBot.id, {
@@ -1363,12 +1366,43 @@ test('Coordinator PreToolUse command hook physically blocks external project rea
     assert.equal(runHook('read', { path: join(escapeLink, 'src', 'index.ts') })?.decision, 'block');
     rmSync(escapeLink, { force: true });
 
-    // Pure evaluator also allows benign relative Bot-folder shell commands.
-    const allowLocalLs = evaluateCoordinatorToolGuard(
-      { toolName: 'bash', toolInput: { command: 'ls -la memory' }, cwd: bot.botDir },
-      { botDir: bot.botDir, writableRoots: [], readOnlyRoots: [], projectRoots: [repoPath] },
-    );
-    assert.equal(allowLocalLs.decision, 'allow');
+    // 5. All coordinator shell, sub-agent, workflow, REPL, blocking-wait, worktree, and notebook tools are unconditionally blocked.
+    for (const [blockedTool, blockedArgs] of [
+      ['bash', { command: 'ls -la memory' }],
+      ['exec_command', { cmd: 'ls -la' }],
+      ['write_stdin', { chars: 'pwd\n' }],
+      ['task', { description: '探索代码', prompt: 'Find files', model: 'low', subagent_type: 'Explore' }],
+      ['spawn_agent', { description: '子任务', prompt: 'Check build', model: 'low' }],
+      ['workflow', { script: 'export const meta = {}' }],
+      ['orchestrate_execution', { prompt: 'Run stage' }],
+      ['REPL', { code: 'await read({ path: "src/index.ts" })' }],
+      ['TeamCreate', { name: 'team-a' }],
+      ['SendMessage', { to: 'peer', message: 'hi', summary: 'hi' }],
+      ['WaitForTeammates', {}],
+      ['TaskOutput', { task_id: 'bg-1' }],
+      ['TaskStop', { task_id: 'bg-1' }],
+      ['sleep', { seconds: 30 }],
+      ['Yield', {}],
+      ['EnterWorktree', {}],
+      ['ExitWorktree', { action: 'keep', discard_changes: false }],
+      ['notebook_edit', { notebook_path: join(bot.botDir, 'demo.ipynb'), new_source: 'x=1' }],
+    ] as const) {
+      const hookRes = runHook(blockedTool, blockedArgs as Record<string, unknown>);
+      assert.equal(hookRes?.decision, 'block', `expected subprocess hook to block ${blockedTool}`);
+      const evalRes = evaluateCoordinatorToolGuard(
+        { toolName: blockedTool, toolInput: blockedArgs as Record<string, unknown>, cwd: bot.botDir },
+        { botDir: bot.botDir, writableRoots: [], readOnlyRoots: [], projectRoots: [repoPath] },
+      );
+      assert.equal(evalRes.decision, 'block', `expected evaluator to block ${blockedTool}`);
+    }
+
+    // Group-member coordinator sessions also receive the physical PreToolUse command hook.
+    const { bot: peerBot } = await bots.create({ name: 'Peer Guard Bot', tone: 'forest', glyph: 'terminal' });
+    const { group } = await bots.createGroup({ name: 'Guard Room', botIds: [bot.id, peerBot.id] });
+    const roomDetail = bots.getGroupRoom({ id: group.id });
+    assert.ok(roomDetail.group.id);
+    bots.registerCoordinatorSession('group-member-guard-1', bot.id);
+    assert.equal(bots.coordinatorCommandHooksForSession('group-member-guard-1').length, 1);
 
     await bots.close();
   });
@@ -1861,5 +1895,246 @@ test('BotGroupsService & BotsService align in-place turn retry, strict sequence 
     assert.equal(bots.listGroups().groups.length, 0);
 
     await bots.close();
+  });
+});
+
+test('Coordinator prompt prefix stays byte-identical across Worker/item/memory/profile mutations, recovers deltas after compaction, and clamps coordinator wait_threads to 0ms', async () => {
+  await withTempEnv(async configRoot => {
+    const repoPath = join(configRoot, 'workspace', 'service-api');
+    mkdirSync(repoPath, { recursive: true });
+    let seq = 0;
+    const contextChangedSessions: string[] = [];
+    const permissionUpdates: Array<{ sessionId: string; mode: string }> = [];
+    const connectorRefreshes: Array<string | undefined> = [];
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const workerRunningBySession = new Map<string, boolean>();
+
+    let botsRef!: BotsService;
+    const sessionsMock = {
+      async request(_method: 'engine/readThread', params: Record<string, unknown>) {
+        const tid = String(params.threadId ?? '');
+        const running = workerRunningBySession.get(tid) ?? false;
+        return {
+          thread: { id: tid, status: { type: running ? 'active' : 'idle' } },
+          page: { order: 'newest_first', limit: Number(params.limit ?? 1), nextCursor: null, hasMore: false },
+          turns: [
+            {
+              id: 'turn-live-1',
+              status: running ? 'inProgress' : 'completed',
+              items: [],
+            },
+          ],
+        };
+      },
+      async listSessions() {
+        return [...workerRunningBySession.entries()].map(([id, running]) => ({
+          id,
+          title: `Session ${id}`,
+          archived: false,
+          working: running,
+          updatedAt: Date.now(),
+        }));
+      },
+      async listArchivedSessions() {
+        return [];
+      },
+      async newSession(opts?: Record<string, unknown>) {
+        const id = `coord-sess-${++seq}`;
+        workerRunningBySession.set(id, true);
+        return { id, title: typeof opts?.title === 'string' ? opts.title : id, createdAt: Date.now(), updatedAt: Date.now() };
+      },
+      async forkSession() {
+        return { id: `fork-${++seq}` };
+      },
+      async rename() { return null; },
+      async setPinned() { return { ok: true }; },
+      async setArchived() { return { ok: true }; },
+      async directory() { return configRoot; },
+      async retireSession() { return null; },
+      async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+        deliveries.push({ targetId, request });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      },
+    };
+
+    botsRef = new BotsService({
+      configRoot,
+      sessions: sessionsMock,
+      onSessionContextChanged: sid => contextChangedSessions.push(sid ?? '*'),
+      onSessionPermissionChanged: (sessionId, mode) => { permissionUpdates.push({ sessionId, mode }); },
+      onBotConnectorsChanged: sid => { connectorRefreshes.push(sid); },
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => botsRef.isInternalThread(id),
+      projectRoots: () => [repoPath],
+      projects: async () => [{ path: repoPath, isGitRepository: true }],
+      botAttribution: callerId => botsRef.attributionForCaller(callerId),
+      onBotThreadDispatched: (botId, info) => botsRef.recordDispatchedThread(botId, info),
+      onBotThreadFollowUp: (botId, info) => botsRef.recordWorkerFollowUp(botId, info),
+      wait: {
+        // Wire real wait signals that NEVER fire during the test: a blocking wait would hang!
+        onChange: () => () => {},
+        onInput: () => () => {},
+      },
+    });
+
+    const { bot } = await botsRef.create({
+      name: 'Prefix Cache Bot',
+      description: 'Initial summary',
+      soulMarkdown: 'Keep responses crisp.',
+      skills: ['code-review-and-clean'],
+      autonomy: 'ask',
+    });
+    const { sessionId: homeSessionId } = await botsRef.ensureHomeSession(bot.id);
+    contextChangedSessions.length = 0;
+
+    // Capture initial frozen developerInstructions header.
+    const frozenHeader0 = botsRef.contextNoteForSession(homeSessionId);
+    assert.ok(frozenHeader0.includes('Prefix Cache Bot'));
+    assert.doesNotMatch(frozenHeader0, /### Dispatched Worker Conversations/);
+    assert.doesNotMatch(frozenHeader0, /### Active Tracked Items/);
+
+    // Turn 1 with zero mutations emits empty delta reminder.
+    assert.equal(botsRef.turnRoutingContextForSession('Hello there', {}, homeSessionId), '');
+
+    // Dispatch a Worker, add a tracked item, edit SOUL.md + MEMORY.md + topic file, update autonomy & skills, and create a peer Bot.
+    const projectsRes = await threadTools.execute(
+      'list_projects',
+      {},
+      { sessionId: homeSessionId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const projectId = (JSON.parse(projectsRes.contentItems[0]!.text) as { projects: Array<{ projectId: string }> }).projects[0]!.projectId;
+
+    const createdRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Optimize query planner',
+        prompt: 'Benchmark and optimize SQL planner joins.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeSessionId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerId = (JSON.parse(createdRes.contentItems[0]!.text) as { threadId: string }).threadId;
+
+    botsRef.upsertItem({
+      botId: bot.id,
+      title: 'Confirm benchmark dataset',
+      status: 'needs_you',
+      question: 'Use synthetic 10M rows or staging sample?',
+    });
+    botsRef.writeMemory({
+      id: bot.id,
+      soulMarkdown: 'Keep responses crisp and cite benchmark numbers.',
+      memoryMarkdown: '- Always compare p95 latency before and after.\n',
+    });
+    mkdirSync(join(bot.botDir, 'memory'), { recursive: true });
+    writeFileSync(join(bot.botDir, 'memory', 'perf-notes.md'), '# Perf Notes\nTarget p95 < 40ms.\n', 'utf8');
+    await botsRef.update({
+      id: bot.id,
+      name: 'Perf Coordinator Bot',
+      description: 'Updated performance coordinator',
+      skills: ['code-review-and-clean', 'deep-research'],
+      autonomy: 'auto',
+    });
+    await botsRef.create({ name: 'Docs Peer Bot', description: 'Handles changelog docs' });
+
+    // Crucial invariant 1: ZERO session-invalidating onSessionContextChanged calls, and developerInstructions stays 100% byte-identical!
+    assert.equal(contextChangedSessions.length, 0);
+    assert.equal(permissionUpdates.length, 1);
+    assert.equal(permissionUpdates[0]?.mode, 'bypassPermissions');
+    assert.equal(connectorRefreshes.length, 0);
+    assert.equal(botsRef.contextNoteForSession(homeSessionId), frozenHeader0);
+
+    // Crucial invariant 2: Next turn receives all changed dimensions incrementally, and an unchanged follow-up delegated wakeup receives empty delta!
+    const deltaTurn2 = botsRef.turnRoutingContextForSession('Any updates?', {}, homeSessionId);
+    assert.match(deltaTurn2, /Perf Coordinator Bot/);
+    assert.match(deltaTurn2, /cite benchmark numbers/);
+    assert.match(deltaTurn2, /Always compare p95 latency/);
+    assert.match(deltaTurn2, /memory\/perf-notes\.md/);
+    assert.match(deltaTurn2, /deep-research/);
+    assert.match(deltaTurn2, /Autonomy preference updated/);
+    assert.match(deltaTurn2, /Confirm benchmark dataset/);
+    assert.match(deltaTurn2, new RegExp(workerId));
+    assert.match(deltaTurn2, /Docs Peer Bot/);
+
+    assert.equal(
+      botsRef.turnRoutingContextForSession('<klaus-delegation><source-thread-id>x</source-thread-id><input>ping</input></klaus-delegation>', { delegatedTurn: true }, homeSessionId),
+      '',
+    );
+
+    // Crucial invariant 3: Context compaction (`compact_boundary`) preserves frozen header while re-delivering full live state relative to Turn-1 baseline on the next turn!
+    botsRef.observeChatEvents([
+      { type: 'compact_boundary', sessionId: homeSessionId, summaryText: 'Compacted 60 turns', trigger: 'auto' },
+    ]);
+    assert.equal(botsRef.contextNoteForSession(homeSessionId), frozenHeader0);
+    const postCompactionDelta = botsRef.turnRoutingContextForSession(
+      '<klaus-delegation><source-thread-id>x</source-thread-id><input>Worker finished</input></klaus-delegation>',
+      { delegatedTurn: true },
+      homeSessionId,
+    );
+    assert.match(postCompactionDelta, /Perf Coordinator Bot/);
+    assert.match(postCompactionDelta, /Always compare p95 latency/);
+    assert.match(postCompactionDelta, /memory\/perf-notes\.md/);
+    assert.match(postCompactionDelta, /Confirm benchmark dataset/);
+    assert.match(postCompactionDelta, new RegExp(workerId));
+    // Subsequent turn without further changes goes right back to empty string!
+    assert.equal(
+      botsRef.turnRoutingContextForSession(
+        '<klaus-delegation><source-thread-id>x</source-thread-id><input>Another ping</input></klaus-delegation>',
+        { delegatedTurn: true },
+        homeSessionId,
+      ),
+      '',
+    );
+
+    // Crucial invariant 4: Coordinator `send_message_to_thread` omits blocking wait suggestion, and `wait_threads` with timeoutMs=120000 clamps to 0ms!
+    const followUpRaw = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerId, prompt: 'Also check index selectivity.' },
+      { sessionId: homeSessionId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const parsedFollowUp = JSON.parse(followUpRaw.contentItems[0]!.text) as {
+      ok: boolean;
+      followUp?: { notice?: string; wait?: unknown };
+    };
+    assert.equal(parsedFollowUp.ok, true);
+    assert.equal(parsedFollowUp.followUp?.wait, undefined);
+    assert.match(parsedFollowUp.followUp?.notice ?? '', /Do NOT call wait_threads/);
+
+    const startedAt = Date.now();
+    const waitRaw = await threadTools.execute(
+      'wait_threads',
+      { targets: [{ threadId: workerId }], timeoutMs: 120_000 },
+      { sessionId: homeSessionId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const elapsedMs = Date.now();
+    assert.ok(elapsedMs - startedAt < 1_000, `expected non-blocking coordinator wait_threads (<1000ms), took ${elapsedMs - startedAt}ms`);
+    const parsedWait = JSON.parse(waitRaw.contentItems[0]!.text) as {
+      timedOut: boolean;
+      coordinatorNonBlockingSnapshot?: boolean;
+      note?: string;
+      polls: Array<{ threadId: string; status: string }>;
+    };
+    assert.equal(parsedWait.timedOut, true);
+    assert.equal(parsedWait.coordinatorNonBlockingSnapshot, true);
+    assert.match(parsedWait.note ?? '', /timeoutMs clamped to 0/);
+    assert.equal(parsedWait.polls[0]?.threadId, workerId);
+
+    // Non-Bot regular callers retain blocking semantics (aborting after 45ms proves it actually waited instead of clamping to 0ms).
+    const regularAbort = new AbortController();
+    setTimeout(() => regularAbort.abort(new Error('caller cancelled')), 45);
+    const regStart = Date.now();
+    const regRes = await threadTools.execute(
+      'wait_threads',
+      { targets: [{ threadId: workerId }], timeoutMs: 5_000 },
+      { sessionId: 'ordinary-non-bot-caller', unattended: false, signal: regularAbort.signal, assertCurrent() {} },
+    ) as { success?: boolean; coordinatorNonBlockingSnapshot?: boolean };
+    assert.equal(regRes.success, false);
+    assert.ok(Date.now() - regStart >= 30, 'non-Bot caller still blocks until signal/timeout');
+
+    await botsRef.close();
   });
 });

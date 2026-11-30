@@ -55,6 +55,28 @@ export interface BotLiveContextSnapshot {
   soulMarkdown: string;
   memoryMarkdown: string;
   topicFiles: Record<string, string>;
+  description?: string;
+  skills?: readonly string[];
+  autonomy?: 'ask' | 'auto';
+  peersBlock?: string;
+  itemsBlock?: string;
+  workersBlock?: string;
+}
+
+function cloneLiveContextSnapshot(snapshot: BotLiveContextSnapshot): BotLiveContextSnapshot {
+  return {
+    botId: snapshot.botId,
+    botName: snapshot.botName,
+    soulMarkdown: snapshot.soulMarkdown,
+    memoryMarkdown: snapshot.memoryMarkdown,
+    topicFiles: { ...snapshot.topicFiles },
+    description: snapshot.description ?? '',
+    skills: snapshot.skills ? [...snapshot.skills] : [],
+    autonomy: snapshot.autonomy ?? 'ask',
+    peersBlock: snapshot.peersBlock ?? '',
+    itemsBlock: snapshot.itemsBlock ?? '',
+    workersBlock: snapshot.workersBlock ?? '',
+  };
 }
 
 export function readBotTopicMemoryFiles(botDir: string): Record<string, string> {
@@ -155,16 +177,42 @@ export function buildBotLiveContextUpdateReminder(
 
   const nameChanged = previous.botName.trim() !== current.botName.trim();
   const soulChanged = previous.soulMarkdown.trim() !== current.soulMarkdown.trim();
+  const prevDesc = (previous.description ?? '').trim();
+  const currDesc = (current.description ?? '').trim();
+  const descChanged = prevDesc !== currDesc;
+
   if (nameChanged || soulChanged) {
     const header = nameChanged
-      ? `Your Bot display name is now "${current.botName}" and your standing SOUL.md instructions were updated outside this turn. Follow the updated persona and standing instructions below (subordinate to the user's explicit request):`
-      : 'Your standing SOUL.md persona and instructions were updated outside this turn. Follow the updated instructions below instead of earlier standing persona instructions (subordinate to the user\'s explicit request):';
+      ? `Your Bot display name is now "${current.botName}"${descChanged ? ` (summary: ${currDesc || 'none'})` : ''} and your standing SOUL.md instructions were updated outside this turn. Follow the updated persona and standing instructions below (subordinate to the user's explicit request):`
+      : `Your standing SOUL.md persona and instructions were updated outside this turn${descChanged ? ` (summary: ${currDesc || 'none'})` : ''}. Follow the updated instructions below instead of earlier standing persona instructions (subordinate to the user's explicit request):`;
     blocks.push([
       header,
       '<updated-bot-instructions>',
       current.soulMarkdown.trim() || '(empty — follow default coordinator behavior)',
       '</updated-bot-instructions>',
     ].join('\n'));
+  } else if (descChanged) {
+    blocks.push(`Your Bot role summary was updated to: ${currDesc || '(empty)'}.`);
+  }
+
+  const prevSkills = (previous.skills ?? []).join('\u0000');
+  const currSkillsList = [...(current.skills ?? [])];
+  if (prevSkills !== currSkillsList.join('\u0000')) {
+    blocks.push(
+      currSkillsList.length > 0
+        ? `Preferred skills for your role were updated: ${currSkillsList.map(skill => `\`${skill}\``).join(', ')}. Load a skill with \`skill\` when a task calls for it.`
+        : 'Preferred role skills list was cleared; load available skills only when relevant.',
+    );
+  }
+
+  const prevAutonomy = previous.autonomy ?? 'ask';
+  const currAutonomy = current.autonomy ?? 'ask';
+  if (prevAutonomy !== currAutonomy) {
+    blocks.push(
+      currAutonomy === 'auto'
+        ? 'Autonomy preference updated: act directly within authorized workspace boundaries and report concise outcomes.'
+        : 'Autonomy preference updated: confirm with the user before destructive, irreversible, or externally visible actions.',
+    );
   }
 
   if (previous.memoryMarkdown.trim() !== current.memoryMarkdown.trim()) {
@@ -223,43 +271,138 @@ export function buildBotLiveContextUpdateReminder(
     ].join('\n'));
   }
 
+  const prevItems = (previous.itemsBlock ?? '').trim();
+  const currItems = (current.itemsBlock ?? '').trim();
+  if (prevItems !== currItems) {
+    blocks.push(
+      currItems || '### Active Tracked Items (`bot_manage_item`)\n(All previously open tracked items are now resolved or cleared.)',
+    );
+  }
+
+  const prevWorkers = (previous.workersBlock ?? '').trim();
+  const currWorkers = (current.workersBlock ?? '').trim();
+  if (prevWorkers !== currWorkers) {
+    blocks.push(
+      currWorkers || '### Dispatched Worker Conversations\n(No active or bound Worker conversations remain for this Bot.)',
+    );
+  }
+
+  const prevPeers = (previous.peersBlock ?? '').trim();
+  const currPeers = (current.peersBlock ?? '').trim();
+  if (prevPeers !== currPeers) {
+    blocks.push(
+      currPeers || '### Peer Bots on This Computer\n(No other peer Bots currently exist on this computer.)',
+    );
+  }
+
   if (blocks.length === 0) return '';
   return `<system-reminder>\n${blocks.join('\n\n')}\n</system-reminder>`;
 }
 
 export class BotSessionLiveContextTracker {
-  private readonly baselineBySession = new Map<string, BotLiveContextSnapshot>();
+  private readonly headerBaselineBySession = new Map<string, BotLiveContextSnapshot>();
+  private readonly lastDeliveredBySession = new Map<string, BotLiveContextSnapshot>();
+  private readonly frozenHeaderBySession = new Map<string, { botId: string; header: string }>();
+
+  getFrozenHeader(sessionId: string | null | undefined, botId: string): string | null {
+    if (!sessionId || !botId) return null;
+    const existing = this.frozenHeaderBySession.get(sessionId);
+    if (!existing || existing.botId !== botId) return null;
+    return existing.header;
+  }
+
+  recordSessionHeader(
+    sessionId: string,
+    headerSnapshot: BotLiveContextSnapshot,
+    frozenHeader: string,
+  ): void {
+    if (!sessionId) return;
+    const existingFrozen = this.frozenHeaderBySession.get(sessionId);
+    if (existingFrozen && existingFrozen.botId === headerSnapshot.botId) {
+      return;
+    }
+    const headerBaseline: BotLiveContextSnapshot = {
+      ...cloneLiveContextSnapshot(headerSnapshot),
+      // Operational board items and Worker statuses stay out of frozen system
+      // headers to keep the prompt prefix cache intact; an empty header baseline
+      // ensures any pre-existing open items or Workers are delivered once on Turn 1.
+      itemsBlock: '',
+      workersBlock: '',
+    };
+    this.frozenHeaderBySession.set(sessionId, {
+      botId: headerSnapshot.botId,
+      header: frozenHeader,
+    });
+    this.headerBaselineBySession.set(sessionId, headerBaseline);
+    const existingDelivered = this.lastDeliveredBySession.get(sessionId);
+    if (!existingDelivered || existingDelivered.botId !== headerSnapshot.botId) {
+      this.lastDeliveredBySession.set(sessionId, cloneLiveContextSnapshot(headerBaseline));
+    }
+  }
 
   recordBaseline(sessionId: string, snapshot: BotLiveContextSnapshot): void {
     if (!sessionId) return;
-    this.baselineBySession.set(sessionId, {
-      botId: snapshot.botId,
-      botName: snapshot.botName,
-      soulMarkdown: snapshot.soulMarkdown,
-      memoryMarkdown: snapshot.memoryMarkdown,
-      topicFiles: { ...snapshot.topicFiles },
-    });
+    const cloned = cloneLiveContextSnapshot(snapshot);
+    this.headerBaselineBySession.set(sessionId, cloned);
+    this.lastDeliveredBySession.set(sessionId, cloneLiveContextSnapshot(cloned));
+  }
+
+  /**
+   * When engine context compaction summarizes earlier messages, prior `<system-reminder>`
+   * deltas in message history are folded away while `developerInstructions` keeps its
+   * Turn-1 `headerBaseline`. Resetting `lastDelivered` to `headerBaseline` makes the
+   * next turn automatically re-emit all live changes relative to the frozen header.
+   */
+  noteSessionCompacted(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    const headerBaseline = this.headerBaselineBySession.get(sessionId);
+    if (!headerBaseline) return;
+    this.lastDeliveredBySession.set(sessionId, cloneLiveContextSnapshot(headerBaseline));
+  }
+
+  acknowledgeWorkersBlock(sessionId: string | null | undefined, workersBlock: string): void {
+    if (!sessionId) return;
+    const delivered = this.lastDeliveredBySession.get(sessionId);
+    if (delivered) {
+      delivered.workersBlock = workersBlock;
+    }
   }
 
   consumeDeltaReminder(sessionId: string, current: BotLiveContextSnapshot): string {
     if (!sessionId) return '';
-    const previous = this.baselineBySession.get(sessionId);
-    this.recordBaseline(sessionId, current);
+    const previous = this.lastDeliveredBySession.get(sessionId) ?? this.headerBaselineBySession.get(sessionId);
+    const currentClone = cloneLiveContextSnapshot(current);
+    this.lastDeliveredBySession.set(sessionId, currentClone);
+    if (!this.headerBaselineBySession.has(sessionId)) {
+      this.headerBaselineBySession.set(sessionId, cloneLiveContextSnapshot(currentClone));
+    }
     if (!previous || previous.botId !== current.botId) {
       return '';
     }
-    return buildBotLiveContextUpdateReminder(previous, current);
+    return buildBotLiveContextUpdateReminder(previous, currentClone);
   }
 
   forgetSession(sessionId: string | null | undefined): void {
     if (!sessionId) return;
-    this.baselineBySession.delete(sessionId);
+    this.headerBaselineBySession.delete(sessionId);
+    this.lastDeliveredBySession.delete(sessionId);
+    this.frozenHeaderBySession.delete(sessionId);
   }
 
   forgetBot(botId: string): void {
-    for (const [sid, snap] of this.baselineBySession.entries()) {
+    for (const [sid, snap] of this.headerBaselineBySession.entries()) {
       if (snap.botId === botId) {
-        this.baselineBySession.delete(sid);
+        this.headerBaselineBySession.delete(sid);
+      }
+    }
+    for (const [sid, snap] of this.lastDeliveredBySession.entries()) {
+      if (snap.botId === botId) {
+        this.lastDeliveredBySession.delete(sid);
+      }
+    }
+    for (const [sid, entry] of this.frozenHeaderBySession.entries()) {
+      if (entry.botId === botId) {
+        this.frozenHeaderBySession.delete(sid);
       }
     }
   }

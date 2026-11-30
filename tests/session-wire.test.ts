@@ -5296,6 +5296,59 @@ h.test('delegated binary attachments remain visible through idle delivery and ap
   } finally { await service.shutdown(); }
 });
 
+h.test('delegated wakeup and mid-turn steer append incremental Bot context only to model input while keeping UI frames and external friend messages clean', async () => {
+  const root = byoRoot();
+  const seenCalls: Array<{ text: string; delegatedTurn?: boolean; sessionId?: string }> = [];
+  let nextDelta = '<system-reminder>\n## Bot Live Update\n- Active item: Deploy v1\n</system-reminder>';
+  const client = new FakeClient()
+    .reply('engine/readSessionSummary', { session: { id: 'thread' } })
+    .replySubmit('start-if-idle', 'delegated-turn-1')
+    .replySubmit('steer');
+  const { service, state, pushed } = serviceWith(client, root, undefined, {
+    botTurnContext: (text, opts, sessionId) => {
+      seenCalls.push({ text, delegatedTurn: opts.delegatedTurn === true, sessionId });
+      const out = nextDelta;
+      nextDelta = '';
+      return out;
+    },
+  });
+  const displayText = 'Worker finished migration';
+  const envelopeText = encodeDelegationEnvelope(displayText, 'worker-1');
+  await service.client();
+  state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:fixture' });
+  try {
+    // 1. Idle wakeup appends Bot delta to model input, keeps UI frame text clean, and sets delegatedTurn=true.
+    assertEqual((await service.deliverDelegation('thread', { text: envelopeText, displayText })).ok, true, 'idle delegation admitted');
+    assertEqual(seenCalls.length, 1, 'botTurnContext consulted once on idle wakeup');
+    assertEqual(seenCalls[0]?.delegatedTurn, true, 'delegatedTurn flag passed');
+    assertEqual(seenCalls[0]?.sessionId, 'thread', 'target sessionId passed');
+    const startInput = String(rowAt(client.sentSubmit('start-if-idle'), 0, 'idle wakeup').input);
+    assert(startInput.includes(envelopeText) && startInput.includes('## Bot Live Update'), 'model input receives incremental Bot reminder');
+    const liveFrame = object(pushed.find(event => object(event)?.type === 'user_message'));
+    const liveFrameContent = String(object(object(liveFrame?.message)?.message)?.content ?? '');
+    assert(!liveFrameContent.includes('## Bot Live Update'), 'UI user_message frame excludes internal reminder');
+
+    // 2. Running steer wakeup appends Bot delta to steer input while keeping follow_up_status clean.
+    nextDelta = '<system-reminder>\n## Bot Live Update\n- Memory updated\n</system-reminder>';
+    state.markTurnRunning('thread', 'active-turn');
+    assertEqual((await service.deliverDelegation('thread', { text: envelopeText, displayText })).ok, true, 'steer delegation admitted');
+    assertEqual(seenCalls.length, 2, 'botTurnContext consulted on mid-turn steer');
+    const steer = rowAt(client.sentSubmit('steer'), 0, 'steer wakeup');
+    assert(String(steer.input).includes('Memory updated'), 'steer input receives incremental Bot reminder');
+    client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: steer.submissionId, steered: { applied: true } } } });
+    const applied = pushed.find(event => object(event)?.type === 'follow_up_status' && object(event)?.state === 'applied');
+    assert(!String(object(applied)?.text ?? '').includes('Memory updated'), 'follow_up_status UI text excludes internal reminder');
+
+    // 3. External friend messages never invoke local Bot coordinator delta injection.
+    state.clearTurnRunning('thread');
+    nextDelta = '<system-reminder>SHOULD_NOT_APPEAR</system-reminder>';
+    assertEqual((await service.deliverDelegation('thread', { text: 'Friend envelope', displayText: 'Hi', external: true })).ok, true, 'external friend delivery admitted');
+    assertEqual(seenCalls.length, 2, 'external friend delivery skips botTurnContext');
+  } finally {
+    await service.shutdown();
+  }
+});
+
 h.test('hosted messaging pushes the display snapshot with the admitted user frame', async () => {
   const root = byoRoot(), client = new FakeClient();
   const { service, state, pushed } = serviceWith(client, root);

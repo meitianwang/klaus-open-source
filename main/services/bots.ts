@@ -536,9 +536,6 @@ export class BotsService {
         const formatted = memoryMarkdown.endsWith('\n') || !memoryMarkdown ? memoryMarkdown : `${memoryMarkdown}\n`;
         atomicWriteUtf8(this.localMemoryPath(bot.botDir), formatted);
         atomicWriteUtf8(this.engineProjectMemoryPath(bot.botDir), formatted);
-        for (const sid of this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId)) {
-          this.deps.onSessionContextChanged?.(sid);
-        }
       },
       collectRecentActivityContext: (bot, sinceMs) => this.collectRecentBotActivityForTidyUp(bot, sinceMs),
       newSession: options => deps.sessions.newSession(options),
@@ -1103,7 +1100,10 @@ export class BotsService {
 
     if (options?.forgetWork && existing.homeSessionId) {
       unboundWorkerThreadId = this.workerLifecycle.clearActiveWorkerForOrigin(existing.id, existing.homeSessionId);
-      this.deps.onSessionContextChanged?.(existing.homeSessionId);
+      this.liveContext.acknowledgeWorkersBlock(
+        existing.homeSessionId,
+        this.buildWorkersContextBlock(existing.id, existing.homeSessionId),
+      );
       this.notifyChanged();
     }
 
@@ -1222,7 +1222,6 @@ export class BotsService {
         boundChannels: nextChannels,
         updatedAt: Date.now(),
       });
-      if (other.homeSessionId) this.deps.onSessionContextChanged?.(other.homeSessionId);
     }
   }
 
@@ -1368,13 +1367,13 @@ export class BotsService {
 
     const affectedSessions = this.allCoordinatorSessionsForBot(existing.id, existing.homeSessionId);
     const autonomyChanged = record.autonomy !== existing.autonomy;
+    const disabledConnectorsChanged = JSON.stringify(record.disabledConnectors) !== JSON.stringify(existing.disabledConnectors);
     const targetPermMode: 'default' | 'bypassPermissions' = record.autonomy === 'auto' ? 'bypassPermissions' : 'default';
     for (const sid of affectedSessions) {
-      this.deps.onSessionContextChanged?.(sid);
       if (autonomyChanged && this.deps.onSessionPermissionChanged) {
         await Promise.resolve(this.deps.onSessionPermissionChanged(sid, targetPermMode)).catch(() => {});
       }
-      if (input.disabledConnectors !== undefined) {
+      if (disabledConnectorsChanged) {
         await this.deps.onBotConnectorsChanged?.(sid);
       }
     }
@@ -1525,9 +1524,6 @@ export class BotsService {
       const text = payload.soulMarkdown.slice(0, MAX_SOUL_CHARS).replace(/\r\n/g, '\n');
       atomicWriteUtf8(this.soulPath(bot.id), `${text.trimEnd()}\n`);
     }
-    for (const sid of this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId)) {
-      this.deps.onSessionContextChanged?.(sid);
-    }
     this.notifyChanged();
     return this.readMemory({ id: bot.id });
   }
@@ -1543,7 +1539,6 @@ export class BotsService {
         const existingEngine = existsSync(engineFile) ? readFileSync(engineFile, 'utf8') : '';
         if (existingEngine !== text) {
           atomicWriteUtf8(engineFile, text);
-          this.deps.onSessionContextChanged?.(sessionId);
         }
       } catch {
         // Ignore transient write races.
@@ -1647,7 +1642,6 @@ export class BotsService {
       ...current.filter(item => item.id !== updatedItem.id),
     ].slice(0, MAX_ITEMS_PER_BOT);
     this.saveItems(bot.id, nextList);
-    if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
     this.notifyChanged();
     return { item: updatedItem, items: this.listItems(bot.id) };
   }
@@ -1660,7 +1654,6 @@ export class BotsService {
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     const next = this.listItems(bot.id).filter(item => item.id !== itemId);
     this.saveItems(bot.id, next);
-    if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
     this.notifyChanged();
     return { items: next };
   }
@@ -1695,10 +1688,7 @@ export class BotsService {
 
     const items = this.listItems(bot.id);
     if (items.some(item => item.linkedSessionIds.includes(info.threadId))) {
-      if (originSessionId && originSessionId !== bot.homeSessionId) {
-        this.deps.onSessionContextChanged?.(originSessionId);
-      }
-      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+      this.notifyChanged();
       return;
     }
     const projectTag = info.workdir ? basename(info.workdir) : '';
@@ -1711,9 +1701,6 @@ export class BotsService {
       note: projectTag ? `Dispatched conversation in ${projectTag}` : 'Dispatched task conversation',
       noteRole: 'system',
     });
-    if (originSessionId && originSessionId !== bot.homeSessionId) {
-      this.deps.onSessionContextChanged?.(originSessionId);
-    }
   }
 
   recordWorkerFollowUp(botId: string, info: { callerSessionId: string; threadId: string; prompt: string }): void {
@@ -1742,20 +1729,132 @@ export class BotsService {
         noteRole: 'system',
       });
     } else {
-      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
-      if (info.callerSessionId !== bot.homeSessionId) this.deps.onSessionContextChanged?.(info.callerSessionId);
       this.notifyChanged();
     }
   }
 
-  private captureLiveContextSnapshot(bot: BotDetail): BotLiveContextSnapshot {
+  private buildPeersContextBlock(botId: string): string {
+    const peers = this.list().bots.filter(peer => peer.id !== botId).slice(0, 40);
+    if (peers.length === 0) return '';
+    return [
+      '### Peer Bots on This Computer',
+      'Every Bot is a flat peer — there is no hierarchy. You can hand off a focused request to one specialist peer with `send_message_to_bot`:',
+      ...peers.map(peer => `- \`${peer.id}\` (${peer.name})${peer.paused ? ' [paused]' : ''}${peer.description ? `: ${peer.description}` : ''}`),
+      'Ask the user before fanning out to multiple peer Bots at once. When receiving a status-only FYI from a peer Bot, do not send an automatic acknowledgment loop.',
+    ].join('\n');
+  }
+
+  private buildActiveItemsContextBlock(botId: string): string {
+    const activeItems = this.listItems(botId)
+      .filter(item => item.status !== 'done' && item.status !== 'canceled')
+      .slice(0, 16);
+    if (activeItems.length === 0) return '';
+    return [
+      '### Active Tracked Items (`bot_manage_item`)',
+      ...activeItems.map(item => {
+        const latestNote = item.notes[item.notes.length - 1];
+        const noteSuffix = latestNote ? ` — latest (${latestNote.role}): ${latestNote.text.slice(0, 160)}` : '';
+        const qSuffix = item.question ? ` [question: ${item.question}]` : '';
+        return `- [${item.status}] \`${item.id}\` ${item.title}${qSuffix}${noteSuffix}`;
+      }),
+    ].join('\n');
+  }
+
+  private buildWorkersContextBlock(botId: string, originSessionId?: string): string {
+    const allWorkers = this.workerLifecycle.listWorkers(botId);
+    const forgottenThreadIds = new Set(
+      originSessionId
+        ? allWorkers
+            .filter(w => (w.forgottenOrigins ?? []).includes(originSessionId))
+            .map(w => w.threadId)
+        : [],
+    );
+    const trackedWorkers = allWorkers
+      .filter(w => !forgottenThreadIds.has(w.threadId))
+      .slice(0, 8);
+    if (trackedWorkers.length > 0) {
+      return [
+        '### Dispatched Worker Conversations',
+        ...trackedWorkers.map(w => {
+          const repo = w.workdir ? ` [${basename(w.workdir)}]` : '';
+          const summary = w.pendingQuestion
+            ? ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`
+            : w.lastSummary
+              ? ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`
+              : '';
+          return `- \`${w.threadId}\` "${w.title}" (${w.status}${repo})${summary}`;
+        }),
+      ].join('\n');
+    }
+    const digests = (this.workerDigestsByBot.get(botId) ?? [])
+      .filter(d => !forgottenThreadIds.has(d.sessionId));
+    if (digests.length === 0) return '';
+    return [
+      '### Recent Dispatched Conversation Updates',
+      ...digests.slice(0, 6).map(d => `- \`${d.sessionId}\` (${d.title}): ${d.outcome} — ${d.detail}`),
+    ].join('\n');
+  }
+
+  private captureLiveContextSnapshot(bot: BotDetail, originSessionId?: string): BotLiveContextSnapshot {
     return {
       botId: bot.id,
       botName: bot.name,
+      description: bot.description,
+      skills: [...bot.skills],
+      autonomy: bot.autonomy,
       soulMarkdown: bot.soulMarkdown,
       memoryMarkdown: this.readUnifiedMemoryMarkdown(bot),
       topicFiles: readBotTopicMemoryFiles(bot.botDir),
+      peersBlock: this.buildPeersContextBlock(bot.id),
+      itemsBlock: this.buildActiveItemsContextBlock(bot.id),
+      workersBlock: this.buildWorkersContextBlock(bot.id, originSessionId),
     };
+  }
+
+  private ensureSessionHeaderBaseline(rendererId: string, bot: BotDetail): string {
+    const cached = this.liveContext.getFrozenHeader(rendererId, bot.id);
+    if (cached !== null) return cached;
+
+    const liveSnapshot = this.captureLiveContextSnapshot(bot, rendererId);
+    const skillsLine = bot.skills.length
+      ? `Preferred skills for your role: ${bot.skills.map(skill => `\`${skill}\``).join(', ')}. Load a skill with \`skill\` when a task calls for it.`
+      : '';
+    const autonomyLine = bot.autonomy === 'auto'
+      ? 'Autonomy preference: act directly within authorized workspace boundaries and report concise outcomes.'
+      : 'Autonomy preference: confirm with the user before destructive, irreversible, or externally visible actions.';
+
+    const memoryText = liveSnapshot.memoryMarkdown.trim().slice(0, 12_000);
+    const memoryBlock = memoryText
+      ? `<bot-memory path="${bot.memoryPath}">\n${memoryText}\n</bot-memory>`
+      : '';
+    const topicIndexBlock = formatTopicMemoryDirectoryIndex(liveSnapshot.topicFiles);
+    const topicMemoryBlock = [topicIndexBlock, this.readExtraMemoryFilesSummary(bot.botDir)]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const frozenHeader = [
+      `## Bot Coordinator Profile: ${bot.name} (\`${bot.id}\`)`,
+      bot.description ? `Summary: ${bot.description}` : '',
+      `Your Bot home folder is \`${bot.botDir}\` (contains \`SOUL.md\`, \`MEMORY.md\`, \`memory/\`, and \`items.json\`).`,
+      [
+        '### Coordinator Operating Contract (Highest Priority)',
+        '- **Stay lightweight and responsive**: You are a coordinator Bot, NOT an inline repository Worker. Only read or edit files inside your own Bot home folder (`SOUL.md`, `MEMORY.md`, `memory/*`). Shell execution (`bash`/`exec_command`), in-process sub-agents (`task`/`workflow`/`REPL`), and external repository file reads/edits are physically disabled in this coordinator conversation — NEVER attempt to inspect, search, debug, build, or modify external project repositories inline.',
+        '- **Dispatch or forward, then finish immediately**:',
+        '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on an active or recent Worker conversation, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
+        '  2. For a new repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job, call `list_projects` (when needed) and dispatch a dedicated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
+        `- **Automatic Worker wakeups**: When a \`${DELEGATION_TAG_OPEN}\` message arrives from one of your dispatched Workers reporting completion, an error, or a pending confirmation/question, summarize the result, key changes, or required user action clearly and concisely for the user. Include \`::created-thread{threadId="<source-thread-id>"}\` on its own line when the user needs to jump to that Worker (for example to approve a permission or answer a prompt), and **do NOT** send a thank-you or acknowledgment back to a completed Worker via \`send_message_to_thread\`.`,
+        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`), or call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
+      ].join('\n'),
+      bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
+      memoryBlock,
+      topicMemoryBlock,
+      skillsLine,
+      autonomyLine,
+      liveSnapshot.peersBlock ?? '',
+    ].filter(Boolean).join('\n\n');
+
+    this.liveContext.recordSessionHeader(rendererId, liveSnapshot, frozenHeader);
+    return frozenHeader;
   }
 
   private async collectRecentBotActivityForTidyUp(
@@ -1817,11 +1916,16 @@ export class BotsService {
     const bot = this.coordinatorBotForSession(sessionId);
     if (!bot) return '';
 
+    this.ensureSessionHeaderBaseline(sessionId, bot);
     const liveDeltaReminder = this.liveContext.consumeDeltaReminder(
       sessionId,
-      this.captureLiveContextSnapshot(bot),
+      this.captureLiveContextSnapshot(bot, sessionId),
     );
-    if (metadata.botWorkerWakeup === true || text.trimStart().startsWith(DELEGATION_TAG_OPEN)) {
+    if (
+      metadata.botWorkerWakeup === true
+      || metadata.delegatedTurn === true
+      || text.trimStart().startsWith(DELEGATION_TAG_OPEN)
+    ) {
       return liveDeltaReminder;
     }
     const routingNote = this.workerLifecycle.buildFollowUpRoutingNote(sessionId, bot.id);
@@ -1873,6 +1977,10 @@ export class BotsService {
         continue;
       }
 
+      if (type === 'compact_boundary') {
+        this.liveContext.noteSessionCompacted(sessionId);
+      }
+
       if (
         type === 'permission_resolved'
         || type === 'elicit_resolved'
@@ -1919,10 +2027,6 @@ export class BotsService {
         });
       } else {
         this.notifyChanged();
-      }
-      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
-      if (worker.originSessionId && worker.originSessionId !== bot.homeSessionId) {
-        this.deps.onSessionContextChanged?.(worker.originSessionId);
       }
     }
   }
@@ -1976,10 +2080,6 @@ export class BotsService {
         });
       }
     } else {
-      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
-      if (worker.originSessionId && worker.originSessionId !== bot.homeSessionId) {
-        this.deps.onSessionContextChanged?.(worker.originSessionId);
-      }
       this.notifyChanged();
     }
 
@@ -2118,7 +2218,6 @@ export class BotsService {
         return;
       }
     }
-    if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
     this.notifyChanged();
   }
 
@@ -2401,93 +2500,7 @@ export class BotsService {
     if (!rendererId || this.isTidyUpSession(rendererId)) return '';
     const bot = this.coordinatorBotForSession(rendererId);
     if (!bot) return '';
-    const liveSnapshot = this.captureLiveContextSnapshot(bot);
-    this.liveContext.recordBaseline(rendererId, liveSnapshot);
-    const peers = this.list().bots.filter(peer => peer.id !== bot.id).slice(0, 40);
-    const peerLines = peers.length
-      ? [
-          '### Peer Bots on This Computer',
-          'Every Bot is a flat peer — there is no hierarchy. You can hand off a focused request to one specialist peer with `send_message_to_bot`:',
-          ...peers.map(peer => `- \`${peer.id}\` (${peer.name})${peer.paused ? ' [paused]' : ''}${peer.description ? `: ${peer.description}` : ''}`),
-          'Ask the user before fanning out to multiple peer Bots at once. When receiving a status-only FYI from a peer Bot, do not send an automatic acknowledgment loop.',
-        ].join('\n')
-      : '';
-    const skillsLine = bot.skills.length
-      ? `Preferred skills for your role: ${bot.skills.map(skill => `\`${skill}\``).join(', ')}. Load a skill with \`skill\` when a task calls for it.`
-      : '';
-    const autonomyLine = bot.autonomy === 'auto'
-      ? 'Autonomy preference: act directly within authorized workspace boundaries and report concise outcomes.'
-      : 'Autonomy preference: confirm with the user before destructive, irreversible, or externally visible actions.';
-
-    const memoryText = liveSnapshot.memoryMarkdown.trim().slice(0, 12_000);
-    const memoryBlock = memoryText
-      ? `<bot-memory path="${bot.memoryPath}">\n${memoryText}\n</bot-memory>`
-      : '';
-    const topicIndexBlock = formatTopicMemoryDirectoryIndex(liveSnapshot.topicFiles);
-    const topicMemoryBlock = [topicIndexBlock, this.readExtraMemoryFilesSummary(bot.botDir)]
-      .filter(Boolean)
-      .join('\n\n');
-
-    const activeItems = this.listItems(bot.id).filter(item => item.status !== 'done' && item.status !== 'canceled').slice(0, 16);
-    const itemsBlock = activeItems.length
-      ? [
-          '### Active Tracked Items (`bot_manage_item`)',
-          ...activeItems.map(item => {
-            const latestNote = item.notes[item.notes.length - 1];
-            const noteSuffix = latestNote ? ` — latest (${latestNote.role}): ${latestNote.text.slice(0, 160)}` : '';
-            const qSuffix = item.question ? ` [question: ${item.question}]` : '';
-            return `- [${item.status}] \`${item.id}\` ${item.title}${qSuffix}${noteSuffix}`;
-          }),
-        ].join('\n')
-      : '';
-
-    const trackedWorkers = this.workerLifecycle.listWorkers(bot.id).slice(0, 8);
-    const workersBlock = trackedWorkers.length
-      ? [
-          '### Dispatched Worker Conversations',
-          ...trackedWorkers.map(w => {
-            const repo = w.workdir ? ` [${basename(w.workdir)}]` : '';
-            const summary = w.pendingQuestion
-              ? ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`
-              : w.lastSummary
-                ? ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`
-                : '';
-            return `- \`${w.threadId}\` "${w.title}" (${w.status}${repo})${summary}`;
-          }),
-        ].join('\n')
-      : '';
-
-    const digests = this.workerDigestsByBot.get(bot.id) ?? [];
-    const digestsBlock = !workersBlock && digests.length
-      ? [
-          '### Recent Dispatched Conversation Updates',
-          ...digests.slice(0, 6).map(d => `- \`${d.sessionId}\` (${d.title}): ${d.outcome} — ${d.detail}`),
-        ].join('\n')
-      : '';
-
-    return [
-      `## Bot Coordinator Profile: ${bot.name} (\`${bot.id}\`)`,
-      bot.description ? `Summary: ${bot.description}` : '',
-      `Your Bot home folder is \`${bot.botDir}\` (contains \`SOUL.md\`, \`MEMORY.md\`, \`memory/\`, and \`items.json\`).`,
-      [
-        '### Coordinator Operating Contract (Highest Priority)',
-        '- **Stay lightweight and responsive**: You are a coordinator Bot, NOT an inline repository Worker. Only read or edit files inside your own Bot home folder (`SOUL.md`, `MEMORY.md`, `memory/*`). **NEVER** use `read`, `grep`, `glob`, `ls`, `edit`, `write`, `apply_patch`, `bash`, or `task` subagents to inspect, search, debug, build, or modify external project repositories inline in this conversation — even to "quickly check one file" or answer a codebase question.',
-        '- **Dispatch or forward, then finish immediately**:',
-        '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on an active or recent Worker conversation, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
-        '  2. For a new repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job, call `list_projects` (when needed) and dispatch a dedicated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. Never block with `wait_threads` after dispatching or forwarding.',
-        `- **Automatic Worker wakeups**: When a \`${DELEGATION_TAG_OPEN}\` message arrives from one of your dispatched Workers reporting completion, an error, or a pending confirmation/question, summarize the result, key changes, or required user action clearly and concisely for the user. Include \`::created-thread{threadId="<source-thread-id>"}\` on its own line when the user needs to jump to that Worker (for example to approve a permission or answer a prompt), and **do NOT** send a thank-you or acknowledgment back to a completed Worker via \`send_message_to_thread\`.`,
-        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`), or call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items.',
-      ].join('\n'),
-      bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
-      memoryBlock,
-      topicMemoryBlock,
-      skillsLine,
-      autonomyLine,
-      workersBlock,
-      itemsBlock,
-      digestsBlock,
-      peerLines,
-    ].filter(Boolean).join('\n\n');
+    return this.ensureSessionHeaderBaseline(rendererId, bot);
   }
 
   botReferenceContextBlock(references: readonly BotReference[], callerSessionId: string): string {
@@ -2506,9 +2519,11 @@ export class BotsService {
         continue;
       }
       const desc = target.description ? ` (${target.description})` : '';
-      const replyHint = target.homeSessionId
-        ? ` If you need its completed reply, use wait_threads and read_thread with threadId "${target.homeSessionId}".`
-        : '';
+      const replyHint = callerBot
+        ? ' Do not block waiting after sending; end your turn once the handoff is sent.'
+        : (target.homeSessionId
+          ? ` If you need its completed reply, use wait_threads and read_thread with threadId "${target.homeSessionId}".`
+          : '');
       lines.push(
         `- "${target.name}" (klaus:bot/${target.id}): peer Bot on this computer${desc}. `
         + `Use send_message_to_bot with botId "${target.id}" to hand off work or message it.${replyHint}`,
@@ -2556,7 +2571,10 @@ export class BotsService {
     }
     if (action === 'forget_work') {
       const unboundWorkerThreadId = this.workerLifecycle.clearActiveWorkerForOrigin(bot.id, callerSessionId);
-      this.deps.onSessionContextChanged?.(callerSessionId);
+      this.liveContext.acknowledgeWorkersBlock(
+        callerSessionId,
+        this.buildWorkersContextBlock(bot.id, callerSessionId),
+      );
       this.notifyChanged();
       return toolText(JSON.stringify({ ok: true, botId: bot.id, unboundWorkerThreadId }));
     }

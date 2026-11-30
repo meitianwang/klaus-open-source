@@ -5,12 +5,25 @@ import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import type { JsonObject } from './service-types';
 
 export const BOT_COORDINATOR_GUARD_MATCHER = [
-  'read', 'write', 'edit', 'multi_edit', 'apply_patch', 'glob', 'grep', 'ls', 'file_search', 'bash', 'notebook_edit',
-  'Read', 'Write', 'Edit', 'MultiEdit', 'ApplyPatch', 'Glob', 'Grep', 'LS', 'FileSearch', 'Bash', 'NotebookEdit',
+  // Scoped filesystem inspection & Bot-folder editing tools
+  'read', 'write', 'edit', 'multi_edit', 'apply_patch', 'glob', 'grep', 'ls', 'file_search',
+  'Read', 'Write', 'Edit', 'MultiEdit', 'ApplyPatch', 'Glob', 'Grep', 'LS', 'FileSearch',
+  // Unconditionally blocked shell & interactive terminal tools
+  'bash', 'Bash', 'exec_command', 'ExecCommand', 'write_stdin', 'WriteStdin',
+  // Unconditionally blocked in-process sub-agent, workflow, orchestration, swarm & REPL tools
+  'task', 'Task', 'spawn_agent', 'SpawnAgent', 'workflow', 'Workflow',
+  'orchestrate_execution', 'OrchestrateExecution', 'REPL', 'repl',
+  'TeamCreate', 'team_create', 'TeamDelete', 'team_delete',
+  'WaitForTeammates', 'wait_for_teammates', 'SendMessage', 'send_message',
+  'ListPeers', 'list_peers', 'TaskOutput', 'task_output', 'TaskStop', 'task_stop',
+  // Unconditionally blocked blocking-wait, worktree-switching & notebook mutation tools
+  'sleep', 'Sleep', 'Yield', 'yield',
+  'EnterWorktree', 'enter_worktree', 'ExitWorktree', 'exit_worktree',
+  'notebook_edit', 'NotebookEdit',
 ].join('|');
 
 const GUARD_SCRIPT_FILENAME = '.coordinator-guard.cjs';
-const GUARD_SCRIPT_VERSION = 'v2';
+const GUARD_SCRIPT_VERSION = 'v3';
 
 export interface CoordinatorGuardPolicy {
   botDir: string;
@@ -31,6 +44,65 @@ export interface CoordinatorGuardInput {
 export type CoordinatorGuardOutcome =
   | { decision: 'allow' }
   | { decision: 'block'; reason: string };
+
+const SHELL_EXECUTION_TOOLS = new Set([
+  'bash',
+  'exec_command',
+  'execcommand',
+  'write_stdin',
+  'writestdin',
+]);
+
+const IN_PROCESS_DELEGATION_TOOLS = new Set([
+  'task',
+  'spawn_agent',
+  'spawnagent',
+  'workflow',
+  'orchestrate_execution',
+  'orchestrateexecution',
+  'repl',
+  'teamcreate',
+  'team_create',
+  'teamdelete',
+  'team_delete',
+  'waitforteammates',
+  'wait_for_teammates',
+  'sendmessage',
+  'send_message',
+  'listpeers',
+  'list_peers',
+  'taskoutput',
+  'task_output',
+  'taskstop',
+  'task_stop',
+]);
+
+const BLOCKING_OR_REPO_MUTATION_TOOLS = new Set([
+  'sleep',
+  'yield',
+  'enterworktree',
+  'enter_worktree',
+  'exitworktree',
+  'exit_worktree',
+  'notebook_edit',
+  'notebookedit',
+]);
+
+const READ_ONLY_FS_TOOLS = new Set([
+  'read',
+  'glob',
+  'grep',
+  'ls',
+  'file_search',
+  'filesearch',
+]);
+
+const SINGLE_PATH_WRITE_TOOLS = new Set([
+  'write',
+  'edit',
+  'multi_edit',
+  'multiedit',
+]);
 
 function canonicalizePath(targetPath: string): string {
   const abs = resolve(targetPath);
@@ -99,33 +171,36 @@ function extractApplyPatchPaths(patchText: string): string[] {
   return out;
 }
 
-function isSystemExecutablePrefix(canonicalTarget: string, home: string): boolean {
-  const systemPrefixes = [
-    '/usr',
-    '/bin',
-    '/sbin',
-    '/lib',
-    '/opt/homebrew',
-    '/usr/local',
-    '/System',
-    '/Library',
-    '/etc',
-    '/dev',
-    join(home, '.nvm'),
-    join(home, '.cargo'),
-    join(home, '.rustup'),
-    join(home, '.bun'),
-    join(home, '.local'),
-    join(home, '.pyenv'),
-  ];
-  return systemPrefixes.some(prefix => isWithinRoot(canonicalTarget, canonicalizePath(prefix)));
-}
-
-function buildBlockReason(botDir: string, offendingTarget: string): string {
+function buildPathBlockReason(botDir: string, offendingTarget: string): string {
   return (
     `Coordinator boundary: This Bot coordinator conversation only accesses its own Bot folder (${botDir}). `
     + `Do not inspect or modify external project paths ("${offendingTarget}") inline — call list_projects and create_thread `
     + `(or send_message_to_thread for an active Worker) so repository work runs in a dedicated Worker conversation.`
+  );
+}
+
+function buildShellBlockReason(botDir: string, toolLabel: string): string {
+  return (
+    `Coordinator boundary: Shell execution ("${toolLabel}") is disabled in this Bot coordinator conversation so it stays fast and responsive. `
+    + `Use read/edit/write for your own Bot files (${botDir}), or call list_projects and create_thread `
+    + `(or send_message_to_thread for an active Worker) to run commands, builds, git operations, or tests in a dedicated Worker conversation.`
+  );
+}
+
+function buildInProcessDelegationBlockReason(toolLabel: string): string {
+  return (
+    `Coordinator boundary: In-process sub-agents, workflows, and REPL loops ("${toolLabel}") are disabled in this Bot coordinator conversation. `
+    + `Dispatch repository exploration, research, or implementation asynchronously via create_thread `
+    + `(using environment: { type: "worktree" } for Git code changes or "local" for read-only questions), `
+    + `or forward follow-ups to an active Worker via send_message_to_thread, then end your turn immediately.`
+  );
+}
+
+function buildBlockingOrMutationBlockReason(toolLabel: string): string {
+  return (
+    `Coordinator boundary: "${toolLabel}" is disabled in this Bot coordinator conversation. `
+    + `Never block waiting in the coordinator or mutate worktrees/notebooks inline — dispatch work via create_thread `
+    + `(with environment: { type: "worktree" } when repository isolation is needed) and end your turn immediately.`
   );
 }
 
@@ -136,107 +211,70 @@ export function evaluateCoordinatorToolGuard(
   const rawToolSource = typeof input.toolName === 'string' && input.toolName
     ? input.toolName
     : (typeof input.tool_name === 'string' ? input.tool_name : '');
-  const rawTool = rawToolSource.trim().toLowerCase();
+  const trimmedTool = rawToolSource.trim();
+  const rawTool = trimmedTool.toLowerCase();
   if (!rawTool) return { decision: 'allow' };
+
+  if (SHELL_EXECUTION_TOOLS.has(rawTool)) {
+    return { decision: 'block', reason: buildShellBlockReason(policy.botDir, trimmedTool) };
+  }
+
+  if (IN_PROCESS_DELEGATION_TOOLS.has(rawTool)) {
+    return { decision: 'block', reason: buildInProcessDelegationBlockReason(trimmedTool) };
+  }
+
+  if (BLOCKING_OR_REPO_MUTATION_TOOLS.has(rawTool)) {
+    return { decision: 'block', reason: buildBlockingOrMutationBlockReason(trimmedTool) };
+  }
 
   const home = homedir();
   const baseCwd = typeof input.cwd === 'string' && input.cwd.trim()
     ? resolve(input.cwd.trim())
     : resolve(policy.botDir);
+
   const scratchRoot = join(tmpdir(), 'klaus-bot-scratch');
-  const writableRoots = [
-    policy.botDir,
-    ...policy.writableRoots,
-    scratchRoot,
-  ].filter(Boolean);
-  const readOnlyRoots = [
-    ...writableRoots,
-    ...policy.readOnlyRoots,
-  ].filter(Boolean);
+  const writableRoots = [policy.botDir, ...policy.writableRoots, scratchRoot].filter(Boolean);
+  const readOnlyRoots = [...writableRoots, ...policy.readOnlyRoots].filter(Boolean);
 
   const rawArgs = input.toolInput ?? input.tool_input;
-  const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs))
+  const args: Record<string, unknown> = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
     ? rawArgs
     : {};
 
-  const readOnlyTools = new Set(['read', 'glob', 'grep', 'ls', 'file_search', 'filesearch']);
-  const singlePathWriteTools = new Set(['write', 'edit', 'multi_edit', 'multiedit', 'notebook_edit', 'notebookedit']);
-
-  if (readOnlyTools.has(rawTool)) {
+  if (READ_ONLY_FS_TOOLS.has(rawTool)) {
     const rawTarget = typeof args.path === 'string' && args.path.trim()
       ? args.path.trim()
       : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
     const target = rawTarget ? resolveAgainstCwd(rawTarget, baseCwd, home) : baseCwd;
     if (!isWithinAnyRoot(target, readOnlyRoots)) {
-      return { decision: 'block', reason: buildBlockReason(policy.botDir, rawTarget || target) };
+      return { decision: 'block', reason: buildPathBlockReason(policy.botDir, rawTarget || target) };
     }
     return { decision: 'allow' };
   }
 
-  if (singlePathWriteTools.has(rawTool)) {
-    const rawTarget = typeof args.notebook_path === 'string' && args.notebook_path.trim()
-      ? args.notebook_path.trim()
-      : (typeof args.path === 'string' && args.path.trim()
-        ? args.path.trim()
-        : (typeof args.file_path === 'string' ? args.file_path.trim() : ''));
-    if (!rawTarget) return { decision: 'allow' };
-    const target = resolveAgainstCwd(rawTarget, baseCwd, home);
+  if (SINGLE_PATH_WRITE_TOOLS.has(rawTool)) {
+    const rawTarget = typeof args.path === 'string' && args.path.trim()
+      ? args.path.trim()
+      : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
+    const target = rawTarget ? resolveAgainstCwd(rawTarget, baseCwd, home) : baseCwd;
     if (!isWithinAnyRoot(target, writableRoots)) {
-      return { decision: 'block', reason: buildBlockReason(policy.botDir, rawTarget) };
+      return { decision: 'block', reason: buildPathBlockReason(policy.botDir, rawTarget || target) };
     }
     return { decision: 'allow' };
   }
 
   if (rawTool === 'apply_patch' || rawTool === 'applypatch') {
     const patchText = typeof args.patch === 'string' ? args.patch : '';
+    if (!patchText.trim()) return { decision: 'allow' };
     const targets = extractApplyPatchPaths(patchText);
+    if (targets.length === 0) {
+      return { decision: 'block', reason: buildPathBlockReason(policy.botDir, 'unrecognized patch header') };
+    }
     for (const rawTarget of targets) {
       const resolved = resolveAgainstCwd(rawTarget, baseCwd, home);
       if (!isWithinAnyRoot(resolved, writableRoots)) {
-        return { decision: 'block', reason: buildBlockReason(policy.botDir, rawTarget) };
+        return { decision: 'block', reason: buildPathBlockReason(policy.botDir, rawTarget) };
       }
-    }
-    return { decision: 'allow' };
-  }
-
-  if (rawTool === 'bash') {
-    if (typeof args.cwd === 'string' && args.cwd.trim()) {
-      const explicitCwd = resolveAgainstCwd(args.cwd.trim(), baseCwd, home);
-      if (!isWithinAnyRoot(explicitCwd, writableRoots)) {
-        return { decision: 'block', reason: buildBlockReason(policy.botDir, args.cwd.trim()) };
-      }
-    }
-    const command = typeof args.command === 'string' ? args.command : '';
-    if (!command.trim()) return { decision: 'allow' };
-
-    if (/(?:^|[;&|()\s])cd\s+\.\.(?:[\\/\s;&|)]|$)/.test(command)) {
-      return { decision: 'block', reason: buildBlockReason(policy.botDir, '..') };
-    }
-
-    for (const projectRoot of policy.projectRoots ?? []) {
-      const trimmedRoot = projectRoot.trim().replace(/[\\/]+$/, '');
-      if (!trimmedRoot) continue;
-      if (command.includes(trimmedRoot)) {
-        return { decision: 'block', reason: buildBlockReason(policy.botDir, trimmedRoot) };
-      }
-      if (trimmedRoot.startsWith(home)) {
-        const tildeForm = `~${trimmedRoot.slice(home.length)}`;
-        if (tildeForm.length > 2 && command.includes(tildeForm)) {
-          return { decision: 'block', reason: buildBlockReason(policy.botDir, tildeForm) };
-        }
-      }
-    }
-
-    const tokenRegex = /(?:^|[\s"'=:(])((?:~\/|\/|[A-Za-z]:[\\/])[^\s"';&|<>()`$]+)/g;
-    let match: RegExpExecArray | null;
-    while ((match = tokenRegex.exec(command)) !== null) {
-      const rawToken = match[1]?.replace(/[,:;]+$/, '') ?? '';
-      if (!rawToken || rawToken === '/' || rawToken.startsWith('//')) continue;
-      const resolvedToken = resolveAgainstCwd(rawToken, baseCwd, home);
-      const canonicalToken = canonicalizePath(resolvedToken);
-      if (isSystemExecutablePrefix(canonicalToken, home)) continue;
-      if (isWithinAnyRoot(canonicalToken, readOnlyRoots)) continue;
-      return { decision: 'block', reason: buildBlockReason(policy.botDir, rawToken) };
     }
     return { decision: 'allow' };
   }
@@ -254,6 +292,25 @@ const STANDALONE_GUARD_SCRIPT_SOURCE = `// ${GUARD_SCRIPT_VERSION} — Auto-gene
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+const SHELL_EXECUTION_TOOLS = new Set([
+  'bash', 'exec_command', 'execcommand', 'write_stdin', 'writestdin',
+]);
+
+const IN_PROCESS_DELEGATION_TOOLS = new Set([
+  'task', 'spawn_agent', 'spawnagent', 'workflow', 'orchestrate_execution', 'orchestrateexecution',
+  'repl', 'teamcreate', 'team_create', 'teamdelete', 'team_delete',
+  'waitforteammates', 'wait_for_teammates', 'sendmessage', 'send_message',
+  'listpeers', 'list_peers', 'taskoutput', 'task_output', 'taskstop', 'task_stop',
+]);
+
+const BLOCKING_OR_REPO_MUTATION_TOOLS = new Set([
+  'sleep', 'yield', 'enterworktree', 'enter_worktree', 'exitworktree', 'exit_worktree',
+  'notebook_edit', 'notebookedit',
+]);
+
+const READ_ONLY_FS_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'file_search', 'filesearch']);
+const SINGLE_PATH_WRITE_TOOLS = new Set(['write', 'edit', 'multi_edit', 'multiedit']);
 
 function canonicalizePath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -302,15 +359,6 @@ function resolveAgainstCwd(rawPath, baseCwd, home) {
   return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
 }
 
-function isSystemExecutablePrefix(canonicalTarget, home) {
-  const prefixes = [
-    '/usr', '/bin', '/sbin', '/lib', '/opt/homebrew', '/usr/local', '/System', '/Library', '/etc', '/dev',
-    path.join(home, '.nvm'), path.join(home, '.cargo'), path.join(home, '.rustup'),
-    path.join(home, '.bun'), path.join(home, '.local'), path.join(home, '.pyenv'),
-  ];
-  return prefixes.some(p => isWithinRoot(canonicalTarget, canonicalizePath(p)));
-}
-
 function parseJsonArrayEnv(key) {
   try {
     const parsed = JSON.parse(process.env[key] || '[]');
@@ -320,12 +368,17 @@ function parseJsonArrayEnv(key) {
   }
 }
 
-function block(botDir, offendingTarget) {
-  process.stdout.write(JSON.stringify({
-    decision: 'block',
-    reason: 'Coordinator boundary: This Bot coordinator conversation only accesses its own Bot folder (' + botDir + '). Do not inspect or modify external project paths ("' + offendingTarget + '") inline — call list_projects and create_thread (or send_message_to_thread for an active Worker) so repository work runs in a dedicated Worker conversation.',
-  }));
+function emitBlock(reason) {
+  process.stdout.write(JSON.stringify({ decision: 'block', reason }));
   process.exit(0);
+}
+
+function blockPath(botDir, offendingTarget) {
+  emitBlock(
+    'Coordinator boundary: This Bot coordinator conversation only accesses its own Bot folder (' + botDir + '). '
+    + 'Do not inspect or modify external project paths ("' + offendingTarget + '") inline — call list_projects and create_thread '
+    + '(or send_message_to_thread for an active Worker) so repository work runs in a dedicated Worker conversation.'
+  );
 }
 
 let rawStdin = '';
@@ -337,79 +390,76 @@ process.stdin.on('end', () => {
     const rawToolSource = typeof input.tool_name === 'string' && input.tool_name
       ? input.tool_name
       : (typeof input.toolName === 'string' ? input.toolName : '');
-    const rawTool = rawToolSource.trim().toLowerCase();
+    const trimmedTool = rawToolSource.trim();
+    const rawTool = trimmedTool.toLowerCase();
     if (!rawTool) process.exit(0);
     const botDir = process.env.KLAUS_BOT_DIR || input.cwd || process.cwd();
+
+    if (SHELL_EXECUTION_TOOLS.has(rawTool)) {
+      emitBlock(
+        'Coordinator boundary: Shell execution ("' + trimmedTool + '") is disabled in this Bot coordinator conversation so it stays fast and responsive. '
+        + 'Use read/edit/write for your own Bot files (' + botDir + '), or call list_projects and create_thread '
+        + '(or send_message_to_thread for an active Worker) to run commands, builds, git operations, or tests in a dedicated Worker conversation.'
+      );
+    }
+
+    if (IN_PROCESS_DELEGATION_TOOLS.has(rawTool)) {
+      emitBlock(
+        'Coordinator boundary: In-process sub-agents, workflows, and REPL loops ("' + trimmedTool + '") are disabled in this Bot coordinator conversation. '
+        + 'Dispatch repository exploration, research, or implementation asynchronously via create_thread '
+        + '(using environment: { type: "worktree" } for Git code changes or "local" for read-only questions), '
+        + 'or forward follow-ups to an active Worker via send_message_to_thread, then end your turn immediately.'
+      );
+    }
+
+    if (BLOCKING_OR_REPO_MUTATION_TOOLS.has(rawTool)) {
+      emitBlock(
+        'Coordinator boundary: "' + trimmedTool + '" is disabled in this Bot coordinator conversation. '
+        + 'Never block waiting in the coordinator or mutate worktrees/notebooks inline — dispatch work via create_thread '
+        + '(with environment: { type: "worktree" } when repository isolation is needed) and end your turn immediately.'
+      );
+    }
+
     const home = os.homedir();
     const baseCwd = typeof input.cwd === 'string' && input.cwd.trim() ? path.resolve(input.cwd.trim()) : path.resolve(botDir);
     const scratchRoot = path.join(os.tmpdir(), 'klaus-bot-scratch');
     const writableRoots = [botDir, ...parseJsonArrayEnv('KLAUS_BOT_WRITABLE_ROOTS'), scratchRoot].filter(Boolean);
     const readOnlyRoots = [...writableRoots, ...parseJsonArrayEnv('KLAUS_BOT_READONLY_ROOTS')].filter(Boolean);
-    const projectRoots = parseJsonArrayEnv('KLAUS_BOT_PROJECT_ROOTS');
     const rawArgs = input.tool_input || input.toolInput;
     const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) ? rawArgs : {};
 
-    const readOnlyTools = new Set(['read', 'glob', 'grep', 'ls', 'file_search', 'filesearch']);
-    const writeTools = new Set(['write', 'edit', 'multi_edit', 'multiedit', 'notebook_edit', 'notebookedit']);
-
-    if (readOnlyTools.has(rawTool)) {
+    if (READ_ONLY_FS_TOOLS.has(rawTool)) {
       const rawTarget = typeof args.path === 'string' && args.path.trim()
         ? args.path.trim()
         : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
       const target = rawTarget ? resolveAgainstCwd(rawTarget, baseCwd, home) : baseCwd;
-      if (!isWithinAnyRoot(target, readOnlyRoots)) block(botDir, rawTarget || target);
+      if (!isWithinAnyRoot(target, readOnlyRoots)) blockPath(botDir, rawTarget || target);
       process.exit(0);
     }
 
-    if (writeTools.has(rawTool)) {
-      const rawTarget = typeof args.notebook_path === 'string' && args.notebook_path.trim()
-        ? args.notebook_path.trim()
-        : (typeof args.path === 'string' && args.path.trim() ? args.path.trim() : (typeof args.file_path === 'string' ? args.file_path.trim() : ''));
-      if (rawTarget) {
-        const target = resolveAgainstCwd(rawTarget, baseCwd, home);
-        if (!isWithinAnyRoot(target, writableRoots)) block(botDir, rawTarget);
-      }
+    if (SINGLE_PATH_WRITE_TOOLS.has(rawTool)) {
+      const rawTarget = typeof args.path === 'string' && args.path.trim()
+        ? args.path.trim()
+        : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
+      const target = rawTarget ? resolveAgainstCwd(rawTarget, baseCwd, home) : baseCwd;
+      if (!isWithinAnyRoot(target, writableRoots)) blockPath(botDir, rawTarget || target);
       process.exit(0);
     }
 
     if (rawTool === 'apply_patch' || rawTool === 'applypatch') {
       const patchText = typeof args.patch === 'string' ? args.patch : '';
+      if (!patchText.trim()) process.exit(0);
+      const targets = [];
       for (const line of patchText.split(/\\r?\\n/)) {
         const m = /^\\*\\*\\*\\s+(?:(?:Add|Update|Delete)\\s+File|Move\\s+to):\\s*(.+)$/.exec(line.trim());
-        if (m && m[1]) {
-          const resolved = resolveAgainstCwd(m[1].trim(), baseCwd, home);
-          if (!isWithinAnyRoot(resolved, writableRoots)) block(botDir, m[1].trim());
-        }
+        if (m && m[1]) targets.push(m[1].trim());
+      }
+      if (targets.length === 0) blockPath(botDir, 'unrecognized patch header');
+      for (const rawTarget of targets) {
+        const resolved = resolveAgainstCwd(rawTarget, baseCwd, home);
+        if (!isWithinAnyRoot(resolved, writableRoots)) blockPath(botDir, rawTarget);
       }
       process.exit(0);
-    }
-
-    if (rawTool === 'bash') {
-      if (typeof args.cwd === 'string' && args.cwd.trim()) {
-        const explicitCwd = resolveAgainstCwd(args.cwd.trim(), baseCwd, home);
-        if (!isWithinAnyRoot(explicitCwd, writableRoots)) block(botDir, args.cwd.trim());
-      }
-      const command = typeof args.command === 'string' ? args.command : '';
-      if (/(?:^|[;&|()\\s])cd\\s+\\.\\.(?:[\\\\/\\s;&|)]|$)/.test(command)) block(botDir, '..');
-      for (const root of projectRoots) {
-        const trimmed = root.trim().replace(/[\\\\/]+$/, '');
-        if (!trimmed) continue;
-        if (command.includes(trimmed)) block(botDir, trimmed);
-        if (trimmed.startsWith(home)) {
-          const tilde = '~' + trimmed.slice(home.length);
-          if (tilde.length > 2 && command.includes(tilde)) block(botDir, tilde);
-        }
-      }
-      const tokenRegex = /(?:^|[\\s"'=:(])((?:~\\/|\\/|[A-Za-z]:[\\\\/])[^\\s"';&|<>()\`$]+)/g;
-      let match;
-      while ((match = tokenRegex.exec(command)) !== null) {
-        const rawToken = (match[1] || '').replace(/[,:;]+$/, '');
-        if (!rawToken || rawToken === '/' || rawToken.startsWith('//')) continue;
-        const canonicalToken = canonicalizePath(resolveAgainstCwd(rawToken, baseCwd, home));
-        if (isSystemExecutablePrefix(canonicalToken, home)) continue;
-        if (isWithinAnyRoot(canonicalToken, readOnlyRoots)) continue;
-        block(botDir, rawToken);
-      }
     }
   } catch {
     // Degrade gracefully on malformed stdin.

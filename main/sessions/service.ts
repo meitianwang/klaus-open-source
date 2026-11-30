@@ -5239,7 +5239,11 @@ export class SessionService {
     try {
       const engineId = await this.resolveLiveSession(targetId);
       const client = await this.client();
-      const input = await this.materializeMessageInput(targetId, text, inlineMedia);
+      const botTurnContext = request.external !== true && this.deps.botTurnContext
+        ? await Promise.resolve(this.deps.botTurnContext(text, { ...(deliveryMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
+        : '';
+      const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
+      const input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
       // The `delegation-` prefix tags this turn's identity, mirroring `channel-`
       // (IM turns) and `steer-` (follow-ups). A client-supplied submissionId
       // becomes the engine's turn id verbatim, so a delegated turn is then
@@ -5285,7 +5289,13 @@ export class SessionService {
     const { engineId, client } = binding;
     this.requireTurnAuthorization(targetId);
     let input: Json;
-    try { input = await this.materializeMessageInput(targetId, text, inlineMedia); }
+    try {
+      const botTurnContext = displayMetadata?.externalFriendMessage !== true && this.deps.botTurnContext
+        ? await Promise.resolve(this.deps.botTurnContext(text, { ...(displayMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
+        : '';
+      const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
+      input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
+    }
     catch (error) { return { ok: false, error: sessionFailureMessage(error) }; }
     const messageId = stableMessageId ?? randomMessageId();
     return this.directories.run(async () => this.resourceRoots(targetId), async () => {
