@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseReleaseEnvelope, updateUrl, type UpdatePolicy, type VerifiedRelease } from './policy';
 import { verifyMinisignFile } from './minisign';
@@ -78,6 +78,10 @@ export function classifyUpdateFailure(message: string, phase: 'check' | 'downloa
   // a rejected offer, not an unreachable service.
   const rejected = /signature|envelope|metadata|mismatch|expired|lifetime|proof|incomplete|newer compatible|not accepted|size limit|filename|Unsupported installed/i;
   return rejected.test(message) ? 'check-rejected' : 'check-unavailable';
+}
+
+function isArtifactTrustFailure(message: string): boolean {
+  return /signature|Authenticode|signed by|another desktop edition|checksum|corrupt|tamper|not a regular file|size mismatch|grew during verification|Squirrel\.Mac accepts only/i.test(message);
 }
 
 /** Exactly one operation owns the status, its download and its abort controller. */
@@ -212,6 +216,16 @@ export class UpdateService {
     const bytes = await this.request(this.options.policy!.feedUrl, AbortSignal.any([signal, timeout]), 128 * 1024);
     return bytes ? parseReleaseEnvelope(JSON.parse(bytes.toString('utf8')), this.options.policy!) : undefined;
   }
+  private artifactFileName(proof: VerifiedRelease): string {
+    return proof.release.artifact.kind === 'mac-zip' ? 'update.zip' : 'update.exe';
+  }
+  private async writeEnvelopeMetadata(directory: string, proof: VerifiedRelease): Promise<void> {
+    const metadataPath = join(directory, 'envelope.json');
+    await chmod(metadataPath, 0o600).catch(() => {});
+    await rm(metadataPath, { force: true }).catch(() => {});
+    await writeFile(metadataPath, JSON.stringify({ payload: proof.payload, signature: proof.signature }), { mode: 0o400 });
+    await chmod(metadataPath, 0o400).catch(() => {});
+  }
   private async removeDownloadDirectory(directory: string): Promise<void> {
     await chmod(directory, 0o700).catch(() => {});
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
@@ -231,6 +245,81 @@ export class UpdateService {
       if (entry.isSymbolicLink()) { await rm(target, { force: true }).catch(() => {}); continue; }
       if (entry.isDirectory()) await this.removeDownloadDirectory(target);
     }
+  }
+  private async adoptDiskCache(proof: VerifiedRelease, signal: AbortSignal): Promise<boolean> {
+    const root = await lstat(this.options.cacheRoot).catch(() => undefined);
+    if (!root || !root.isDirectory() || root.isSymbolicLink()) return false;
+    await chmod(this.options.cacheRoot, 0o700).catch(() => {});
+    const entries = await readdir(this.options.cacheRoot, { withFileTypes: true }).catch(() => []);
+    const expectedName = this.artifactFileName(proof);
+    for (const entry of entries) {
+      signal.throwIfAborted();
+      if (!entry.name.startsWith('download-') || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const candidateDir = join(this.options.cacheRoot, entry.name);
+      const dirStat = await lstat(candidateDir).catch(() => undefined);
+      if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+      const file = join(candidateDir, expectedName);
+      const fileStat = await lstat(file).catch(() => undefined);
+      if (!fileStat || !fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.size !== proof.release.artifact.size) continue;
+      try {
+        await chmod(candidateDir, 0o700).catch(() => {});
+        await this.verify({ proof, file }, signal);
+        await chmod(file, 0o400).catch(() => {});
+        await this.writeEnvelopeMetadata(candidateDir, proof);
+        await this.options.installer.prepare?.({ proof, file }, signal);
+      } catch {
+        signal.throwIfAborted();
+        continue;
+      }
+      this.directory = candidateDir;
+      this.pending = { proof, file };
+      await this.pruneStaleDownloads();
+      return true;
+    }
+    return false;
+  }
+  private async adoptOfflineDiskCache(signal: AbortSignal): Promise<PendingUpdate | undefined> {
+    const policy = this.options.policy;
+    if (!policy) return undefined;
+    const root = await lstat(this.options.cacheRoot).catch(() => undefined);
+    if (!root || !root.isDirectory() || root.isSymbolicLink()) return undefined;
+    const entries = await readdir(this.options.cacheRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      signal.throwIfAborted();
+      if (!entry.name.startsWith('download-') || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const candidateDir = join(this.options.cacheRoot, entry.name);
+      const metadataPath = join(candidateDir, 'envelope.json');
+      const metaStat = await lstat(metadataPath).catch(() => undefined);
+      if (!metaStat || !metaStat.isFile() || metaStat.isSymbolicLink() || metaStat.size <= 0 || metaStat.size > 128 * 1024) continue;
+      let proof: VerifiedRelease;
+      try {
+        const raw = await readFile(metadataPath, 'utf8');
+        proof = parseReleaseEnvelope(JSON.parse(raw), policy, this.now());
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/newer compatible version|expired/i.test(message)) {
+          await this.removeDownloadDirectory(candidateDir);
+        }
+        continue;
+      }
+      const file = join(candidateDir, this.artifactFileName(proof));
+      const fileStat = await lstat(file).catch(() => undefined);
+      if (!fileStat || !fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.size !== proof.release.artifact.size) continue;
+      const adopted: PendingUpdate = { proof, file };
+      try {
+        await this.verify(adopted, signal);
+        await chmod(file, 0o400).catch(() => {});
+        await this.options.installer.prepare?.(adopted, signal);
+      } catch {
+        signal.throwIfAborted();
+        continue;
+      }
+      this.directory = candidateDir;
+      this.pending = adopted;
+      await this.pruneStaleDownloads();
+      return adopted;
+    }
+    return undefined;
   }
   private async clearPending(): Promise<void> {
     this.pending = undefined;
@@ -256,6 +345,7 @@ export class UpdateService {
     this.operation = (async () => {
       let phase: 'check' | 'download' = 'check';
       let feedReached = false;
+      let activeDownloadDir: string | undefined;
       try {
         this.status = { ...this.status, explicit };
         if (!silentBackgroundCheck) this.publish('checking');
@@ -272,14 +362,30 @@ export class UpdateService {
         if (this.pending?.proof.digest === proof.digest) {
           // A later timer must not download the same large installer again.
           // Recheck the private cache and preserve the explicit install choice.
-          await this.verify(this.pending, controller.signal);
-          await this.options.installer.prepare?.(this.pending, controller.signal);
+          try {
+            await this.verify(this.pending, controller.signal);
+            await this.options.installer.prepare?.(this.pending, controller.signal);
+            if (!silentBackgroundCheck || this.status.state !== 'downloaded' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
+              this.publish('downloaded', null, proof.release.version);
+            }
+            return;
+          } catch (error) {
+            controller.signal.throwIfAborted();
+            const message = error instanceof Error ? error.message : String(error);
+            if (isArtifactTrustFailure(message) && !(error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT')) {
+              throw error;
+            }
+            await this.clearPending();
+          }
+        }
+        if (this.pending) await this.clearPending();
+        if (await this.adoptDiskCache(proof, controller.signal)) {
           if (!silentBackgroundCheck || this.status.state !== 'downloaded' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('downloaded', null, proof.release.version);
           }
           return;
         }
-        await this.clearPending();
+        await this.pruneStaleDownloads();
         if (!shouldDownload) {
           if (!silentBackgroundCheck || this.status.state !== 'available' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('available', null, proof.release.version);
@@ -300,8 +406,8 @@ export class UpdateService {
         if (!root.isDirectory() || root.isSymbolicLink()) throw new Error('Update cache must be a private directory');
         await chmod(this.options.cacheRoot, 0o700);
         await this.pruneStaleDownloads();
-        this.directory = await mkdtemp(join(this.options.cacheRoot, 'download-'));
-        const file = join(this.directory, proof.release.artifact.kind === 'mac-zip' ? 'update.zip' : 'update.exe');
+        activeDownloadDir = await mkdtemp(join(this.options.cacheRoot, 'download-'));
+        const file = join(activeDownloadDir, this.artifactFileName(proof));
         const handle = await open(file, 'wx', 0o600);
         try {
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.options.downloadTimeoutMs ?? 20 * 60_000)]);
@@ -317,31 +423,54 @@ export class UpdateService {
         controller.signal.throwIfAborted();
         await this.verify({ proof, file }, controller.signal);
         await chmod(file, 0o400);
+        await this.writeEnvelopeMetadata(activeDownloadDir, proof);
+        const completedDir = activeDownloadDir;
+        activeDownloadDir = undefined;
+        this.directory = completedDir;
+        this.pending = { proof, file };
         controller.signal.throwIfAborted();
         await this.options.installer.prepare?.({ proof, file }, controller.signal);
         controller.signal.throwIfAborted();
-        this.pending = { proof, file };
-        this.publish('downloaded');
+        this.publish('downloaded', null, proof.release.version);
       } catch (error) {
+        if (activeDownloadDir) {
+          await this.removeDownloadDirectory(activeDownloadDir);
+          activeDownloadDir = undefined;
+        }
         const message = error instanceof Error ? error.message : String(error);
         const errorKind = classifyUpdateFailure(message, phase);
-        if (!feedReached && !explicit && errorKind === 'check-unavailable' && !this.disposed && !controller.signal.aborted) {
-          // A background poll that cannot reach the release feed (for example right
-          // after waking from sleep before networking reconnects) leaves any verified
-          // cache and prior status intact instead of sticking an error on Settings.
-          if (previous.state === 'downloaded' && this.pending) {
-            if (this.status.state !== 'downloaded') this.publish('downloaded', null, previous.availableVersion);
-          } else if (previous.state === 'available' && previous.availableVersion) {
-            if (this.status.state !== 'available') this.publish('available', null, previous.availableVersion);
-          } else if (previous.state === 'error' && previous.explicit) {
-            this.status = { ...previous };
-            if (!silentBackgroundCheck) this.options.emit(this.snapshot());
-          } else if (this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
-            this.publish('idle', null, null);
+        if (!feedReached && errorKind === 'check-unavailable') {
+          if (!explicit && !this.disposed && !controller.signal.aborted) {
+            // A background poll that cannot reach the release feed (for example right
+            // after waking from sleep before networking reconnects) leaves any verified
+            // cache and prior status intact instead of sticking an error on Settings.
+            if (!this.pending) {
+              const adopted = await this.adoptOfflineDiskCache(controller.signal).catch(() => undefined);
+              if (adopted) {
+                this.publish('downloaded', null, adopted.proof.release.version);
+                return;
+              }
+            }
+            if (previous.state === 'downloaded' && this.pending) {
+              if (this.status.state !== 'downloaded') this.publish('downloaded', null, previous.availableVersion);
+            } else if (this.pending) {
+              this.publish('downloaded', null, this.pending.proof.release.version);
+            } else if (previous.state === 'available' && previous.availableVersion) {
+              if (this.status.state !== 'available') this.publish('available', null, previous.availableVersion);
+            } else if (previous.state === 'error' && previous.explicit) {
+              this.status = { ...previous };
+              if (!silentBackgroundCheck) this.options.emit(this.snapshot());
+            } else if (this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
+              this.publish('idle', null, null);
+            }
+            return;
           }
+          this.publish('error', message, this.status.availableVersion, { errorKind });
           return;
         }
-        await this.clearPending();
+        if (!controller.signal.aborted || !this.pending || isArtifactTrustFailure(message) || errorKind === 'check-rejected') {
+          await this.clearPending();
+        }
         this.publish('error', message, this.status.availableVersion, { errorKind });
       } finally { checked(); if (this.controller === controller) this.controller = undefined; }
     })();
@@ -391,6 +520,7 @@ export class UpdateService {
     const total = update.proof.release.artifact.size;
     let result: InstallResult = { ok: false, error: 'update_install_interrupted' };
     this.operation = (async () => {
+      let invalidateCache = false;
       try {
         if (this.options.confirmInstall) {
           const confirmed = await this.options.confirmInstall(update, controller.signal);
@@ -407,6 +537,7 @@ export class UpdateService {
         try {
           const fresh = await this.offer(controller.signal, this.options.installCheckTimeoutMs ?? 3_000);
           if (!fresh || fresh.digest !== update.proof.digest) {
+            invalidateCache = true;
             throw new Error('Downloaded update is no longer the current signed release');
           }
         } catch (feedError) {
@@ -416,14 +547,21 @@ export class UpdateService {
             feedMessage === 'Downloaded update is no longer the current signed release'
             || classifyUpdateFailure(feedMessage, 'check') === 'check-rejected'
           ) {
+            invalidateCache = true;
             throw feedError;
           }
           const expiresAt = Date.parse(update.proof.release.expiresAt);
           if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) {
+            invalidateCache = true;
             throw new Error('Downloaded update release has expired');
           }
         }
-        await this.verify(update, controller.signal);
+        try {
+          await this.verify(update, controller.signal);
+        } catch (verifyError) {
+          if (!controller.signal.aborted) invalidateCache = true;
+          throw verifyError;
+        }
         // Re-verification passed: the bar leaves the download range and the
         // interface can explain that work is saved and a restart is coming.
         this.publishInstallPhase('preparing', total);
@@ -434,7 +572,9 @@ export class UpdateService {
         result = { ok: true, started: true };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        await this.clearPending();
+        if (invalidateCache || isArtifactTrustFailure(message)) {
+          await this.clearPending();
+        }
         this.publish('error', message, this.status.availableVersion, { errorKind: 'install-failed' });
         result = { ok: false, error: message };
       } finally { if (this.controller === controller) this.controller = undefined; }
@@ -447,7 +587,7 @@ export class UpdateService {
     this.clearQueuedInstall();
     this.controller?.abort(new Error('Update operation cancelled'));
     await this.operation;
-    if (!this.handingOff) await this.clearPending();
+    if (!this.handingOff && !this.pending) await this.clearPending();
   }
   async dispose(): Promise<void> {
     if (this.disposed) return;

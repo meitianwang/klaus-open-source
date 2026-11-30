@@ -14,10 +14,25 @@ import { updateFixture } from './updater-fixture';
 import { DynamicTools } from '../main/sessions/dynamic-tools';
 
 const h = new Harness();
+async function cleanDirectory(directory: string): Promise<void> {
+  const cacheRoot = join(directory, 'cache');
+  const entries = await readdir(cacheRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const sub = join(cacheRoot, entry.name);
+    await chmod(sub, 0o700).catch(() => {});
+    const inner = await readdir(sub, { withFileTypes: true }).catch(() => []);
+    for (const file of inner) {
+      if (!file.isSymbolicLink()) await chmod(join(sub, file.name), 0o600).catch(() => {});
+    }
+  }
+  await rm(directory, { recursive: true, force: true });
+}
 async function setup(options: { slow?: boolean; badBytes?: boolean; redirect?: boolean; installError?: string; timeout?: number; autoDownload?: () => boolean; prepare?: () => Promise<void> } = {}) {
   const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-service-'));
   const transitions: UpdateStatus[] = [], installs: PendingUpdate[] = [];
   let current = f.release(), withdrawn = false, checks = 0, downloaded = 0, response: ServerResponse | undefined;
+  let currentInstallError = options.installError;
   const server = createServer((req, res) => {
     if (req.url === '/feed') { checks++; if (withdrawn) { res.writeHead(204).end(); return; } res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(f.envelope(current))); return; }
     if (req.url === '/update.zip') {
@@ -33,12 +48,12 @@ async function setup(options: { slow?: boolean; badBytes?: boolean; redirect?: b
   const origin = `http://127.0.0.1:${address.port}`;
   current.artifact.url = `${origin}/update.zip`;
   const policy = { ...f.policy, feedUrl: `${origin}/feed`, fixtureOrigin: origin };
-  const service = new UpdateService({ currentVersion: policy.currentVersion, cacheRoot: join(directory, 'cache'), policy, downloadTimeoutMs: options.timeout ?? 5_000, autoDownload: options.autoDownload, emit: value => transitions.push(value), installer: { install: async update => { installs.push(update); await options.prepare?.(); if (options.installError) throw new Error(options.installError); }, dispose: async () => {} } });
+  const service = new UpdateService({ currentVersion: policy.currentVersion, cacheRoot: join(directory, 'cache'), policy, downloadTimeoutMs: options.timeout ?? 5_000, autoDownload: options.autoDownload, emit: value => transitions.push(value), installer: { install: async update => { installs.push(update); await options.prepare?.(); if (currentInstallError) throw new Error(currentInstallError); }, dispose: async () => {} } });
   const wait = async (state: UpdateStatus['state']) => {
     const deadline = Date.now() + 5_000;
     while (service.snapshot().state !== state) { if (Date.now() > deadline) throw new Error(`Expected ${state}, got ${JSON.stringify(service.snapshot())}`); await new Promise(resolveWait => setTimeout(resolveWait, 5)); }
   };
-  return { f, service, transitions, installs, directory, wait, policy, get current() { return current; }, set current(value) { current = value; }, get checks() { return checks; }, get downloaded() { return downloaded; }, withdraw: () => { withdrawn = true; }, close: async () => { await service.dispose(); response?.destroy(); await new Promise<void>(resolveClose => { server.close(() => resolveClose()); server.closeAllConnections(); }); await rm(directory, { recursive: true, force: true }); } };
+  return { f, service, transitions, installs, directory, wait, policy, setInstallError: (next?: string) => { currentInstallError = next; }, get current() { return current; }, set current(value) { current = value; }, get checks() { return checks; }, get downloaded() { return downloaded; }, withdraw: () => { withdrawn = true; }, close: async () => { await service.dispose(); response?.destroy(); await new Promise<void>(resolveClose => { server.close(() => resolveClose()); server.closeAllConnections(); }); await cleanDirectory(directory); } };
 }
 
 void (async () => {
@@ -200,12 +215,16 @@ void (async () => {
       equal(f.service.snapshot().state, 'downloaded');
     } finally { await f.close(); }
   });
-  await h.test('a failed accepted update publishes its actual later error and clears the owned cache', async () => {
+  await h.test('a failed accepted update publishes its actual later error while keeping a verified cache for retry', async () => {
     const f = await setup({ installError: 'fixture native installation failure' });
     try {
       await f.service.check(); await f.wait('downloaded'); equal(f.service.requestInstall().accepted, true);
       await f.wait('error'); equal(f.service.snapshot().error, 'fixture native installation failure');
-      deepEqual(await readdir(join(f.directory, 'cache')), []);
+      equal((await readdir(join(f.directory, 'cache'))).filter(name => name.startsWith('download-')).length, 1, 'runtime handoff error preserves the verified artifact');
+      f.setInstallError(undefined);
+      deepEqual(await f.service.install(), { ok: true, started: true });
+      equal(f.downloaded, 1, 'retrying installation reuses the verified cache without downloading twice');
+      equal(f.installs.length, 2);
     } finally { await f.close(); }
   });
   await h.test('concurrent timer and renderer checks share one whole download operation', async () => {
@@ -259,10 +278,15 @@ void (async () => {
       equal((await f.service.install()).ok, false); equal(f.installs.length, 0); ok(/checksum/.test(f.service.snapshot().error ?? ''));
     } finally { await f.close(); }
   });
-  await h.test('platform rejection remains an error with the available version and no installation claim', async () => {
+  await h.test('platform rejection remains an error with the available version and clears an untrusted cache', async () => {
     const f = await setup({ installError: 'Invalid Authenticode signature' });
-    try { await f.service.check(); await f.wait('downloaded'); deepEqual(await f.service.install(), { ok: false, error: 'Invalid Authenticode signature' }); equal(f.service.snapshot().state, 'error'); equal(f.service.snapshot().availableVersion, '1.1.0'); }
-    finally { await f.close(); }
+    try {
+      await f.service.check(); await f.wait('downloaded');
+      deepEqual(await f.service.install(), { ok: false, error: 'Invalid Authenticode signature' });
+      equal(f.service.snapshot().state, 'error');
+      equal(f.service.snapshot().availableVersion, '1.1.0');
+      deepEqual(await readdir(join(f.directory, 'cache')), []);
+    } finally { await f.close(); }
   });
   await h.test('fresh check retires a withdrawn banner and ordinary shutdown does not install', async () => {
     const f = await setup();
@@ -581,8 +605,89 @@ void (async () => {
         }
       } finally {
         await service.dispose();
-        await rm(directory, { recursive: true, force: true });
+        await cleanDirectory(directory);
       }
+    }
+  });
+  await h.test('verified downloads survive normal shutdown and are adopted across online, offline, and post-upgrade restarts without re-downloading', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-persist-'));
+    const cacheRoot = join(directory, 'cache');
+    const base = f.release();
+    let offline = false;
+    let downloads = 0;
+    let prepares = 0;
+    let installs = 0;
+    const makeService = (currentVersion = f.policy.currentVersion) => new UpdateService({
+      currentVersion,
+      cacheRoot,
+      policy: { ...f.policy, currentVersion },
+      installCheckTimeoutMs: 100,
+      emit: () => {},
+      fetch: async input => {
+        const url = String(input);
+        if (url === f.policy.feedUrl) {
+          if (offline) throw new TypeError('fetch failed');
+          return new Response(JSON.stringify(f.envelope(base)), { status: 200 });
+        }
+        downloads++;
+        return new Response(new Uint8Array(f.artifact), { status: 200 });
+      },
+      installer: {
+        prepare: async () => { prepares++; },
+        install: async () => { installs++; },
+        dispose: async () => {},
+      },
+    });
+    try {
+      // Session 1: downloads once, then exits normally without installing.
+      const first = makeService();
+      await first.check();
+      const deadline = Date.now() + 5_000;
+      while (first.snapshot().state !== 'downloaded') {
+        if (Date.now() > deadline) throw new Error('download timed out');
+        await new Promise(resolveWait => setTimeout(resolveWait, 5));
+      }
+      equal(downloads, 1);
+      equal(prepares, 1);
+      await first.dispose();
+      const preserved = (await readdir(cacheRoot)).filter(name => name.startsWith('download-'));
+      equal(preserved.length, 1, 'ordinary shutdown preserves the completed verified cache on disk');
+
+      // Session 2 (online): adopts and prepares the disk cache with zero artifact downloads.
+      // Even a manual offline check afterwards keeps the verified cache intact.
+      const second = makeService();
+      const onlineRecovered = await second.check();
+      equal(onlineRecovered.state, 'downloaded');
+      equal(onlineRecovered.availableVersion, '1.1.0');
+      equal(downloads, 1, 'online startup reuses the verified disk cache instead of downloading again');
+      equal(prepares, 2);
+
+      offline = true;
+      const manualOffline = await second.check({ explicit: true });
+      equal(manualOffline.state, 'error');
+      equal(manualOffline.errorKind, 'check-unavailable');
+      await second.dispose();
+      equal((await readdir(cacheRoot)).filter(name => name.startsWith('download-')).length, 1, 'manual check-unavailable does not delete the verified disk cache');
+
+      // Session 3 (offline cold start): adopts signed envelope.json + update.zip offline and installs.
+      const third = makeService();
+      const offlineRecovered = await third.check();
+      equal(offlineRecovered.state, 'downloaded');
+      equal(offlineRecovered.availableVersion, '1.1.0');
+      equal(downloads, 1);
+      equal(prepares, 3);
+      deepEqual(await third.install(), { ok: true, started: true });
+      equal(installs, 1);
+      await third.dispose();
+
+      // Session 4 (offline after upgrading to 1.1.0): prunes the already-installed 1.1.0 cache automatically.
+      const upgraded = makeService('1.1.0');
+      const afterUpgrade = await upgraded.check();
+      equal(afterUpgrade.state, 'idle');
+      deepEqual(await readdir(cacheRoot), []);
+      await upgraded.dispose();
+    } finally {
+      await cleanDirectory(directory);
     }
   });
   process.exitCode = await h.finish(join(__dirname, 'updater.result.json'), 'updater');
