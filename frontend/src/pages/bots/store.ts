@@ -15,7 +15,9 @@ import type {
   BotItem,
   BotItemUpsertInput,
   BotListSnapshot,
+  BotMemorySnapshot,
   BotTemplateId,
+  BotTidyUpState,
   BotTone,
   BotUpdateInput,
   BotUpNextSnapshot,
@@ -442,6 +444,52 @@ export async function markBotUpNextSeen(botId: string): Promise<void> {
   applyUpNextForBot(botId, upNext)
 }
 
+function applyTidyUpForBot(botId: string, tidyUp: BotTidyUpState | undefined): void {
+  if (!tidyUp) return
+  const existing = state.activityByBotId[botId]
+  if (!existing) {
+    void refreshBotActivity(botId)
+    return
+  }
+  state = {
+    ...state,
+    activityByBotId: {
+      ...state.activityByBotId,
+      [botId]: {
+        ...existing,
+        tidyUp,
+      },
+    },
+  }
+  emit()
+}
+
+export async function triggerBotMemoryTidyNow(botId: string): Promise<BotMemorySnapshot | null> {
+  if (!win()?.klaus?.bots?.writeMemory) return null
+  const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-now' })
+  applyTidyUpForBot(botId, mem.tidyUp)
+  return mem
+}
+
+export async function stopBotMemoryTidyRun(botId: string): Promise<BotMemorySnapshot | null> {
+  if (!win()?.klaus?.bots?.writeMemory) return null
+  const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-stop' })
+  applyTidyUpForBot(botId, mem.tidyUp)
+  return mem
+}
+
+export function findLinkedItemForDispatchedSession(
+  threadId: string,
+  s: BotsClientState = state,
+): BotItem | null {
+  if (!threadId) return null
+  for (const act of Object.values(s.activityByBotId)) {
+    const found = act.items.find(item => item.linkedSessionIds.includes(threadId))
+    if (found) return found
+  }
+  return null
+}
+
 export function syncBotPanelSurfaceState(mode: string, open: boolean): void {
   if (state.panelMode === mode && state.panelOpen === open) return
   state = { ...state, panelMode: mode, panelOpen: open }
@@ -506,14 +554,26 @@ export function findBotByHomeSessionId(sessionId: string | null | undefined): Bo
   return state.bots.find(bot => bot.homeSessionId === sessionId) ?? null
 }
 
+export function isInternalBotMemberOrLookSession(
+  sessionId: string | null | undefined,
+  session?: { botRole?: string | null; hostMetadata?: Record<string, unknown> | null } | null,
+  s: BotsClientState = state,
+): boolean {
+  if (!sessionId) return false
+  const role = session?.botRole ?? session?.hostMetadata?.botRole
+  if (role === 'group-member' || role === 'look-around' || role === 'tidy-up') return true
+  return s.groups.some(g => g.members.some(m => m.sessionId === sessionId))
+}
+
 export function isBotHomeSession(
   sessionId: string | null | undefined,
-  session?: { threadSource?: string | null; workdir?: string | null } | null,
+  session?: { threadSource?: string | null; botRole?: string | null; hostMetadata?: Record<string, unknown> | null; workdir?: string | null } | null,
 ): boolean {
   if (parseBotGroupScopeId(sessionId)) return true
-  if (session?.threadSource === 'bot') return true
+  if (session?.threadSource === 'bot' || session?.hostMetadata?.threadSource === 'bot') return true
   if (session?.threadSource === 'automation' || session?.threadSource === 'channel') return false
   if (sessionId && state.bots.some(bot => bot.homeSessionId === sessionId)) return true
+  if (isInternalBotMemberOrLookSession(sessionId, session)) return true
   const workdir = typeof session?.workdir === 'string' && session.workdir.trim()
     ? session.workdir.trim().replace(/[\\/]+$/, '')
     : null
@@ -640,6 +700,19 @@ export async function openBotHomeChat(
   if (sessionId) {
     win()?.klausOpenBotChatSession?.(sessionId, preferredTab)
   }
+}
+
+export async function resetBotHomeChat(botId: string): Promise<string | null> {
+  if (!botId || !win()?.klaus?.bots?.ensureHomeSession) return null
+  const ensured = await win().klaus.bots.ensureHomeSession({ id: botId, reset: true })
+  await refreshBotsList()
+  void refreshBotActivity(botId)
+  if (ensured.sessionId) {
+    win()?.klausHideBotGroupRoomSurface?.()
+    win()?.klausBeginBotHomeNavigation?.(ensured.sessionId)
+    win()?.klausOpenBotChatSession?.(ensured.sessionId)
+  }
+  return ensured.sessionId ?? null
 }
 
 export async function openBotGroupRoom(

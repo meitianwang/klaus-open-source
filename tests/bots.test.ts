@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { BotsService } from '../main/services/bots';
+import {
+  BOT_MANAGE_ITEM_TOOL_SPEC,
+  BotsService,
+  withBotToolsGate,
+} from '../main/services/bots';
+import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
+import { validateTidyUpDraft } from '../main/services/bot-memory-tidy-up';
 import { BotLookAroundService } from '../main/services/bot-look-around';
 import { BotGroupsService } from '../main/services/bot-groups';
 import { ChannelTurns } from '../main/services/channels/turns';
+import {
+  botThreadCoordinationDirective,
+  hostCapabilityDirectives,
+  threadCoordinationDirective,
+} from '../main/services/session-init';
+import { THREAD_TOOL_SPECS, ThreadToolsService } from '../main/services/thread-tools';
+import { parseDelegationEnvelope } from '../contracts/thread-delegation';
 import { kvSet } from '../main/services/settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../shared/sidebar-preferences';
 import {
@@ -214,12 +228,16 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     assert.equal(service.isConnectorAllowedForSession(devBot.homeSessionId!, 'apple_calendar'), true);
     assert.equal(service.isConnectorAllowedForSession('regular-chat-1', 'apple_calendar'), true);
 
-    // 3. Worker chat events transition tracked work items on terminal error and completion.
+    // 3. Worker chat events transition tracked work items on terminal error and completion, waking the coordinator on armed failure.
     service.observeChatEvents([
       { sessionId: 'dispatched-ops-1', type: 'api_error', terminal: true, error: 'SSH gateway timed out' },
     ]);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(service.listItems(opsBot.id)[0]?.status, 'needs_you');
     assert.match(service.listItems(opsBot.id)[0]?.question ?? '', /SSH gateway timed out/);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.targetId, opsBot.homeSessionId);
+    deliveries.length = 0;
 
     service.upsertItem({ botId: opsBot.id, id: tracked!.id, status: 'working' });
     service.observeChatEvents([
@@ -909,6 +927,736 @@ test('BotsService persists custom Bot avatars as isolated image files, validates
     assert.equal(geoLandscape.drawWidth, 264);
     assert.equal(geoLandscape.clampedOffset.x, 66);
     assert.equal(geoLandscape.clampedOffset.y, 0);
+
+    await bots.close();
+  });
+});
+
+test('Bot coordinator tools and capability directives override thread tool guidance only for coordinator Bots', async () => {
+  const combined = [...THREAD_TOOL_SPECS, BOT_MANAGE_ITEM_TOOL_SPEC];
+
+  const ordinaryTools = withBotToolsGate(combined, true, false, false);
+  const ordinaryCreate = ordinaryTools.find(t => (t as { name?: string }).name === 'create_thread') as { description: string };
+  const ordinarySend = ordinaryTools.find(t => (t as { name?: string }).name === 'send_message_to_thread') as { description: string };
+  assert.match(ordinaryCreate.description, /Create a separate task only when the user explicitly asks/);
+  assert.match(ordinarySend.description, /only when the user explicitly authorizes/);
+  assert.equal(hostCapabilityDirectives(ordinaryTools), threadCoordinationDirective());
+
+  const coordinatorTools = withBotToolsGate(combined, true, true, false);
+  const coordCreate = coordinatorTools.find(t => (t as { name?: string }).name === 'create_thread') as { description: string };
+  const coordSend = coordinatorTools.find(t => (t as { name?: string }).name === 'send_message_to_thread') as { description: string };
+  assert.match(coordCreate.description, /Dispatch a dedicated Worker conversation/);
+  assert.match(coordCreate.description, /end your turn immediately without calling wait_threads/);
+  assert.match(coordSend.description, /authorized to forward owner follow-ups on the same task/);
+  assert.equal(hostCapabilityDirectives(coordinatorTools), botThreadCoordinationDirective());
+
+  // Ensure canonical THREAD_TOOL_SPECS remain untouched in place.
+  const canonicalCreate = THREAD_TOOL_SPECS.find(t => (t as { name?: string }).name === 'create_thread') as { description: string };
+  assert.match(canonicalCreate.description, /Create a separate task only when the user explicitly asks/);
+});
+
+test('BotsService tracks dispatched Workers across restarts, injects follow-up routing, and auto-wakes Bot on completion, blockers, and errors', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const repoPath = join(configRoot, 'repo-alpha');
+    mkdirSync(repoPath, { recursive: true });
+
+    const createHarness = () => {
+      let botsRef!: BotsService;
+      const sessionsMock = {
+        async request() {
+          return { turns: [], hasMore: false };
+        },
+        async listSessions() {
+          return [];
+        },
+        async listArchivedSessions() {
+          return [];
+        },
+        async newSession(options: Record<string, unknown>) {
+          return { id: `session-${++seq}`, ...options };
+        },
+        async forkSession() {
+          return { id: `fork-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async setPinned() {
+          return { ok: true };
+        },
+        async setArchived() {
+          return { ok: true };
+        },
+        async directory() {
+          return configRoot;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+          deliveries.push({ targetId, request });
+          return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+        },
+      };
+
+      botsRef = new BotsService({
+        configRoot,
+        sessions: sessionsMock,
+      });
+
+      const threadTools = new ThreadToolsService({
+        sessions: sessionsMock,
+        isPrivateThread: () => false,
+        projectRoots: () => [repoPath],
+        projects: async () => [{ path: repoPath, isGitRepository: false }],
+        botAttribution: callerId => botsRef.attributionForCaller(callerId),
+        onBotThreadDispatched: (botId, info) => botsRef.recordDispatchedThread(botId, info),
+        onBotThreadFollowUp: (botId, info) => botsRef.recordWorkerFollowUp(botId, info),
+      });
+
+      return { bots: botsRef, threadTools };
+    };
+
+    const { bots, threadTools } = createHarness();
+    const { bot } = await bots.create({
+      name: 'Coordinator Bot',
+      tone: 'cobalt',
+      glyph: 'code',
+    });
+    const homeSessionId = bot.homeSessionId!;
+    assert.ok(homeSessionId);
+
+    const contextNoteBefore = bots.contextNoteForSession(homeSessionId);
+    assert.match(contextNoteBefore, /Coordinator Operating Contract/);
+    assert.match(contextNoteBefore, /NEVER.*external project repositories inline/);
+
+    // 1. Discover project via list_projects, then dispatch Worker via create_thread.
+    const projectsRaw = await threadTools.execute(
+      'list_projects',
+      {},
+      {
+        sessionId: homeSessionId,
+        unattended: false,
+        signal: new AbortController().signal,
+        assertCurrent() {},
+      },
+    ) as { contentItems: Array<{ text: string }> };
+    const listedProjects = JSON.parse(projectsRaw.contentItems[0]!.text) as { projects: Array<{ projectId: string }> };
+    const projectId = listedProjects.projects[0]!.projectId;
+
+    const createdRaw = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Refactor native select dropdowns',
+        prompt: 'Replace native <select> elements in settings forms with custom menu pickers.',
+        target: {
+          type: 'project',
+          projectId,
+          environment: { type: 'local' },
+        },
+      },
+      {
+        sessionId: homeSessionId,
+        unattended: false,
+        signal: new AbortController().signal,
+        assertCurrent() {},
+      },
+    ) as { contentItems: Array<{ text: string }> };
+    const created = JSON.parse(createdRaw.contentItems[0]!.text) as { ok: boolean; threadId: string };
+    assert.equal(created.ok, true);
+    const workerId = created.threadId;
+    deliveries.length = 0; // Clear initial Worker prompt delivery.
+
+    assert.equal(existsSync(join(bot.botDir, 'workers.json')), true);
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'working');
+
+    // 2. Follow-up routing context injects active Worker ID for human messages, never for delegated wakeups.
+    const routingNote = bots.turnRoutingContextForSession('Why is there still a native select?', {}, homeSessionId);
+    assert.match(routingNote, new RegExp(workerId));
+    assert.match(routingNote, /send_message_to_thread/);
+    assert.equal(
+      bots.turnRoutingContextForSession('<klaus-delegation><source-thread-id>w</source-thread-id><input>done</input></klaus-delegation>', {}, homeSessionId),
+      '',
+    );
+
+    // 3. Blocker event marks item `needs_you`, wakes coordinator once (deduplicated by requestId), and keeps wakeup armed.
+    bots.observePushChannel('permission:request', {
+      sessionId: workerId,
+      requestId: 'req-perm-1',
+      toolName: 'bash',
+      toolInput: { command: 'npm run verify:dropdowns' },
+    });
+    bots.observePushChannel('permission:request', {
+      sessionId: workerId,
+      requestId: 'req-perm-1',
+      toolName: 'bash',
+      toolInput: { command: 'npm run verify:dropdowns' },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'needs_you');
+    assert.match(bots.listItems(bot.id)[0]?.question ?? '', /npm run verify:dropdowns/);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.targetId, homeSessionId);
+    const blockerEnvelope = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.equal(blockerEnvelope?.sourceThreadId, workerId);
+    assert.match(blockerEnvelope?.input ?? '', /npm run verify:dropdowns/);
+    deliveries.length = 0;
+
+    // 4. Streaming commentary + final_answer + done picks final_answer, strips directives, wakes coordinator once, and disarms.
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-1', messageId: 'm-comment', phase: 'commentary', text: 'Checking files first...' },
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-1', messageId: 'm-final', phase: 'final_answer', text: 'Replaced 4 native selects with SelectMenu.\n::created-thread{threadId="nested-ignore"}\nAll tests green.' },
+      { type: 'done', sessionId: workerId, turnId: 'turn-1' },
+      { type: 'done', sessionId: workerId, turnId: 'turn-1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'done');
+    assert.equal(deliveries.length, 1);
+    const doneEnvelope = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.equal(doneEnvelope?.sourceThreadId, workerId);
+    assert.match(doneEnvelope?.input ?? '', /Replaced 4 native selects with SelectMenu/);
+    assert.doesNotMatch(doneEnvelope?.input ?? '', /Checking files first/);
+    assert.doesNotMatch(doneEnvelope?.input ?? '', /::created-thread/);
+    deliveries.length = 0;
+
+    // Manual user turn inside Chats while disarmed does NOT spam unsolicited Bot wakeups.
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-manual', messageId: 'm-2', phase: 'final_answer', text: 'Direct chat tweak.' },
+      { type: 'done', sessionId: workerId, turnId: 'turn-manual' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 0);
+
+    // 5. Forwarding follow-up via send_message_to_thread re-arms wakeup and survives cold service restart.
+    await threadTools.execute(
+      'send_message_to_thread',
+      {
+        threadId: workerId,
+        prompt: 'Also check keyboard navigation on the new dropdown.',
+      },
+      {
+        sessionId: homeSessionId,
+        unattended: false,
+        signal: new AbortController().signal,
+        assertCurrent() {},
+      },
+    );
+    deliveries.length = 0;
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'working');
+    await bots.close();
+
+    // Cold reload from persisted workers.json + simulate ENGINE_DISCONNECTED (non-terminal api_error + turnId-less done).
+    const reloaded = createHarness().bots;
+    reloaded.observeChatEvents([
+      { type: 'api_error', sessionId: workerId, code: 'ENGINE_DISCONNECTED', error: 'Engine process exited unexpectedly' },
+      { type: 'done', sessionId: workerId },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(reloaded.listItems(bot.id)[0]?.status, 'needs_you');
+    assert.equal(deliveries.length, 1);
+    const failEnvelope = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.match(failEnvelope?.input ?? '', /Engine process exited unexpectedly/);
+    await reloaded.close();
+  });
+});
+
+test('BotsService routes Worker completion wakeups back to outbound messaging channels and multi-Bot group rooms', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const channelOutbound: Array<{ binding: Record<string, unknown>; content: string }> = [];
+    const groupEvents: BotGroupPushEvent[] = [];
+    const sentGroupTurns: Array<{ sessionId: string; prompt: string }> = [];
+    let activeChannelBinding: Record<string, unknown> | undefined = {
+      channelId: 'feishu-dev',
+      chatId: 'oc_room_42',
+    };
+
+    let bots!: BotsService;
+    bots = new BotsService({
+      configRoot,
+      channelContextForSession: id => (id === 'channel-session-1' ? activeChannelBinding as Record<string, string> : undefined),
+      deliverChannelMessage: async (binding, content) => {
+        channelOutbound.push({ binding, content });
+      },
+      emitGroupEvent: event => groupEvents.push(event),
+      sessions: {
+        async newSession() {
+          return { id: `session-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation(targetId, request) {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async send(sessionId, prompt) {
+          sentGroupTurns.push({ sessionId, prompt });
+          setImmediate(() => {
+            bots.observeChatEvents([
+              {
+                type: 'text_delta',
+                sessionId,
+                messageId: `msg-${++seq}`,
+                phase: 'final_answer',
+                text: prompt.includes('Dispatched Worker Update')
+                  ? 'Dropdown migration finished cleanly and passed checks.\n::created-thread{threadId="worker-group-1"}'
+                  : 'Dispatched Worker for dropdown refactor.\n::created-thread{threadId="worker-group-1"}',
+              },
+              { type: 'done', sessionId },
+            ]);
+          });
+          return null;
+        },
+        async interrupt() {
+          return null;
+        },
+      },
+    });
+
+    const { bot: devBot } = await bots.create({ name: 'Dev Bot', tone: 'cobalt', glyph: 'code' });
+    const { bot: qaBot } = await bots.create({ name: 'QA Bot', tone: 'emerald', glyph: 'terminal' });
+
+    // --- Part A: Messaging Channel wakeup forwarding after inbound turn context expired ---
+    bots.registerCoordinatorSession('channel-session-1', devBot.id);
+    bots.recordDispatchedThread(devBot.id, {
+      callerSessionId: 'channel-session-1',
+      threadId: 'worker-chan-1',
+      title: 'Fix channel webhook retry',
+      prompt: 'Fix retry backoff in webhook sender.',
+    });
+    // Simulate ChannelTurns.run() finally block clearing live turn context before Worker finishes!
+    activeChannelBinding = undefined;
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'worker-chan-1', turnId: 't-c1', messageId: 'm-c1', phase: 'final_answer', text: 'Webhook retry fixed.' },
+      { type: 'done', sessionId: 'worker-chan-1', turnId: 't-c1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.at(-1)?.targetId, 'channel-session-1');
+
+    // Simulate coordinator session finishing its wakeup summary turn -> forwards clean text to IM channel!
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'channel-session-1', turnId: 't-wake', messageId: 'm-wake', phase: 'final_answer', text: 'Webhook retry fix is live.\n::created-thread{threadId="worker-chan-1"}' },
+      { type: 'done', sessionId: 'channel-session-1', turnId: 't-wake' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(channelOutbound.length, 1);
+    assert.deepEqual(channelOutbound[0]?.binding, { channelId: 'feishu-dev', chatId: 'oc_room_42' });
+    assert.equal(channelOutbound[0]?.content, 'Webhook retry fix is live.');
+
+    // --- Part B: Multi-Bot Group Room wakeup turn ---
+    const { group } = await bots.createGroup({
+      name: 'Frontend Squad',
+      botIds: [devBot.id, qaBot.id],
+    });
+    await bots.sendGroupMessage({
+      groupId: group.id,
+      text: `@${devBot.name} refactor the native dropdowns`,
+    });
+    const initialDetail = bots.getGroupRoom({ id: group.id });
+    const devMemberSessionId = initialDetail.messages.at(-1)!.turns.find(t => t.botId === devBot.id)!.sessionId;
+
+    bots.recordDispatchedThread(devBot.id, {
+      callerSessionId: devMemberSessionId,
+      threadId: 'worker-group-1',
+      title: 'Dropdown refactor',
+      prompt: 'Refactor native dropdowns in frontend.',
+    });
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'worker-group-1', turnId: 't-g1', messageId: 'm-g1', phase: 'final_answer', text: 'All 4 dropdowns migrated.' },
+      { type: 'done', sessionId: 'worker-group-1', turnId: 't-g1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const updatedDetail = bots.getGroupRoom({ id: group.id });
+    const lastMessage = updatedDetail.messages.at(-1)!;
+    assert.equal(lastMessage.turns.length, 2);
+    assert.equal(lastMessage.turns[1]?.botId, devBot.id);
+    assert.equal(lastMessage.turns[1]?.status, 'done');
+    assert.match(lastMessage.turns[1]?.text ?? '', /Dropdown migration finished cleanly/);
+    assert.deepEqual(lastMessage.turns[1]?.createdThreadIds, ['worker-group-1']);
+
+    await bots.close();
+  });
+});
+
+test('Coordinator PreToolUse command hook physically blocks external project reads, edits, patches, symlinks, and shell commands while allowing Bot home files and read-only uploads', async () => {
+  await withTempEnv(async configRoot => {
+    const repoPath = join(configRoot, 'external-project-repo');
+    mkdirSync(join(repoPath, 'src'), { recursive: true });
+    writeFileSync(join(repoPath, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+    mkdirSync(join(configRoot, 'uploads'), { recursive: true });
+    const uploadedImg = join(configRoot, 'uploads', 'diagram.png');
+    writeFileSync(uploadedImg, 'fake-png', 'utf8');
+
+    let seq = 0;
+    const bots = new BotsService({
+      configRoot,
+      projectRoots: () => [repoPath],
+      sessions: {
+        async newSession() { return { id: `coord-sess-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+
+    const { bot } = await bots.create({ name: 'Guard Bot', tone: 'cobalt', glyph: 'code' });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+    // Non-coordinator sessions get zero coordinator hooks; coordinator session gets PreToolUse command hook.
+    assert.equal(bots.coordinatorCommandHooksForSession('ordinary-worker-session').length, 0);
+    const hooks = bots.coordinatorCommandHooksForSession(homeId);
+    assert.equal(hooks.length, 1);
+    const hook = hooks[0] as { event: string; matcher?: string; command: string; timeoutMs: number; isAsync: boolean };
+    assert.equal(hook.event, 'PreToolUse');
+    assert.equal(hook.isAsync, false);
+
+    const runHook = (toolName: string, toolInput: Record<string, unknown>, cwd = bot.botDir) => {
+      const res = spawnSync('/bin/sh', ['-c', hook.command], {
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          session_id: homeId,
+          cwd,
+          tool_name: toolName,
+          tool_input: toolInput,
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, `hook exited non-zero: ${res.stderr}`);
+      const trimmed = (res.stdout || '').trim();
+      return trimmed ? (JSON.parse(trimmed) as { decision: string; reason: string }) : null;
+    };
+
+    // 1. Reading and writing inside the Bot's own folder (`SOUL.md`, `MEMORY.md`, `memory/notes.md`) is allowed.
+    assert.equal(runHook('read', { path: 'MEMORY.md' }), null);
+    assert.equal(runHook('write', { path: join(bot.botDir, 'memory', 'notes.md'), content: '# Notes\n' }), null);
+    assert.equal(runHook('grep', { pattern: 'goal', path: bot.botDir }), null);
+
+    // 2. User-attached upload files are readable, but writing to uploads is blocked.
+    assert.equal(runHook('read', { path: uploadedImg }), null);
+    const writeUpload = runHook('write', { path: uploadedImg, content: 'overwrite' });
+    assert.equal(writeUpload?.decision, 'block');
+
+    // 3. Reading, searching, editing, patching, or running bash in external project repositories is physically blocked.
+    assert.equal(runHook('read', { path: join(repoPath, 'src', 'index.ts') })?.decision, 'block');
+    assert.equal(runHook('grep', { pattern: 'export', path: repoPath })?.decision, 'block');
+    assert.equal(runHook('apply_patch', { patch: `*** Begin Patch\n*** Update File: ${join(repoPath, 'src', 'index.ts')}\n*** End Patch` })?.decision, 'block');
+    assert.equal(runHook('bash', { command: 'rg export', cwd: repoPath })?.decision, 'block');
+    assert.equal(runHook('bash', { command: `cat "${join(repoPath, 'src', 'index.ts')}"` })?.decision, 'block');
+    assert.equal(runHook('bash', { command: 'cd ../.. && ls -la' })?.decision, 'block');
+
+    // 4. Symlink inside Bot folder pointing outside to external repository is canonicalized and blocked.
+    const escapeLink = join(bot.botDir, 'sneaky-repo-link');
+    symlinkSync(repoPath, escapeLink);
+    assert.equal(runHook('read', { path: join(escapeLink, 'src', 'index.ts') })?.decision, 'block');
+    rmSync(escapeLink, { force: true });
+
+    // Pure evaluator also allows benign relative Bot-folder shell commands.
+    const allowLocalLs = evaluateCoordinatorToolGuard(
+      { toolName: 'bash', toolInput: { command: 'ls -la memory' }, cwd: bot.botDir },
+      { botDir: bot.botDir, writableRoots: [], readOnlyRoots: [], projectRoots: [repoPath] },
+    );
+    assert.equal(allowLocalLs.decision, 'allow');
+
+    await bots.close();
+  });
+});
+
+test('Worker lifecycle auto-clears needs_you on approval resolution, holds wakeups while paused, tracks usage-limit waiting & reset time, and supports forget_work + fresh home chat reset', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    let nowMs = new Date(2026, 10, 30, 14, 0, 0).getTime();
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const interruptedIds: string[] = [];
+
+    const bots = new BotsService({
+      configRoot,
+      now: () => nowMs,
+      sessions: {
+        async newSession() { return { id: `home-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async interrupt(id) { interruptedIds.push(id); return null; },
+        async deliverDelegation(targetId, request) {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const { bot } = await bots.create({ name: 'Lifecycle Bot', tone: 'cobalt', glyph: 'code' });
+    const { sessionId: homeSession1 } = await bots.ensureHomeSession(bot.id);
+
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: homeSession1,
+      threadId: 'worker-alpha',
+      title: 'Migrate billing service',
+      workdir: '/tmp/billing-repo',
+      prompt: 'Migrate billing endpoints.',
+    });
+
+    // 1. Two concurrent blockers (`permission:request` + `question:request`) -> resolving the first keeps `needs_you`, resolving the second immediately restores `working`!
+    bots.observePushChannel('permission:request', {
+      sessionId: 'worker-alpha',
+      requestId: 'perm-a1',
+      toolName: 'bash',
+      toolInput: { command: 'npm test' },
+    });
+    bots.observePushChannel('question:request', {
+      sessionId: 'worker-alpha',
+      requestId: 'q-a2',
+      questions: [{ question: 'Keep v1 webhook compatibility?' }],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'needs_you');
+    assert.equal(deliveries.length, 2);
+    deliveries.length = 0;
+
+    bots.observePushChannel('permission:resolved', {
+      sessionId: 'worker-alpha',
+      requestId: 'perm-a1',
+    });
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'needs_you');
+
+    bots.observePushChannel('question:resolved', {
+      sessionId: 'worker-alpha',
+      requestId: 'q-a2',
+    });
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'working');
+    assert.equal(bots.listItems(bot.id)[0]?.question, null);
+    assert.equal(deliveries.length, 0);
+
+    // 2. Rate-limit / usage-limit terminal `api_error` puts Worker & BotItem into `waiting` with reset time, wakes coordinator once, and auto-recovers to `working` on resume!
+    const resetAtMs = nowMs + 45 * 60 * 1000; // 14:45 local
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: 'worker-alpha',
+        kind: 'rate_limit',
+        resetAt: resetAtMs,
+        error: '429 usage quota reached for current window',
+      },
+      { type: 'done', sessionId: 'worker-alpha', turnId: 'turn-rl-1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const waitingItem = bots.listItems(bot.id)[0]!;
+    assert.equal(waitingItem.status, 'waiting');
+    assert.match(waitingItem.summary, /14:45/);
+    assert.equal(deliveries.length, 1);
+    const rlWake = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.match(rlWake?.input ?? '', /14:45/);
+    deliveries.length = 0;
+
+    // Worker resumes streaming after window resets -> automatically flips back to `working`!
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'worker-alpha', turnId: 'turn-rl-2', messageId: 'm-resume', phase: 'commentary', text: 'Resuming migration...' },
+    ]);
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'working');
+
+    // 3. Pausing Bot holds Worker completion wakeup in `workers.json` while updating board item immediately; resuming Bot replays held wakeup!
+    await bots.update({ id: bot.id, paused: true });
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'worker-alpha', turnId: 'turn-rl-2', messageId: 'm-done', phase: 'final_answer', text: 'Billing service migration complete.' },
+      { type: 'done', sessionId: 'worker-alpha', turnId: 'turn-rl-2' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.listItems(bot.id)[0]?.status, 'done');
+    assert.equal(deliveries.length, 0);
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 1);
+
+    await bots.update({ id: bot.id, paused: false });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+    assert.match(parseDelegationEnvelope(deliveries[0]!.request.text)?.input ?? '', /Billing service migration complete/);
+    deliveries.length = 0;
+
+    // 4. `bot_manage_item({ action: "forget_work" })` unbinds the active Worker for the current conversation; `ensureHomeSession({ reset: true })` starts a fresh Home Chat!
+    assert.match(bots.turnRoutingContextForSession('One more tweak', {}, homeSession1), /worker-alpha/);
+    const forgetRes = await bots.executeManageItemTool(
+      { action: 'forget_work' },
+      homeSession1,
+      () => {},
+    );
+    assert.match(JSON.stringify(forgetRes), /worker-alpha/);
+    assert.equal(bots.turnRoutingContextForSession('Switch to unrelated topic', {}, homeSession1), '');
+
+    const resetRes = await bots.ensureHomeSession(bot.id, { reset: true });
+    assert.equal(resetRes.previousSessionId, homeSession1);
+    assert.notEqual(resetRes.sessionId, homeSession1);
+    assert.ok(interruptedIds.includes(homeSession1));
+    assert.equal(bots.get(bot.id)?.homeSessionId, resetRes.sessionId);
+
+    await bots.close();
+  });
+});
+
+test('Live incremental persona/memory sync emits turn-boundary deltas and Nightly Memory Tidy-Up consolidates MEMORY.md, files topic details, archives retired notes, and scrubs secrets', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    // Monday 2026-11-30 02:50 local -> advance to 03:05 local for overnight slot
+    let nowMs = new Date(2026, 10, 30, 2, 50, 0).getTime();
+    const createdSessions: Array<{ id: string; hostMetadata?: Record<string, unknown> }> = [];
+    const retiredSessionIds: string[] = [];
+    let historyMessages: Array<{ role: string; text: string; timestamp: number }> = [];
+    let tidyModelOutput = '';
+
+    let bots!: BotsService;
+    bots = new BotsService({
+      configRoot,
+      now: () => nowMs,
+      sessions: {
+        async newSession(opts) {
+          const id = `sess-tidy-${++seq}`;
+          createdSessions.push({ id, hostMetadata: opts.hostMetadata });
+          return { id };
+        },
+        async rename() { return null; },
+        async retireSession(id) {
+          retiredSessionIds.push(id);
+          return null;
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async readStoredHistory() {
+          return { messages: historyMessages };
+        },
+        async send(sessionId) {
+          setImmediate(() => {
+            bots.observeChatEvents([
+              { type: 'text_delta', sessionId, messageId: `m-${seq}`, phase: 'final_answer', text: tidyModelOutput },
+              { type: 'done', sessionId },
+            ]);
+          });
+          return null;
+        },
+      },
+    });
+
+    const { bot } = await bots.create({
+      name: 'Memory Bot',
+      tone: 'moss',
+      glyph: 'spark',
+      soulMarkdown: 'Speak concisely and verify facts.',
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+    await bots.writeMemory({
+      id: bot.id,
+      memoryMarkdown: [
+        '# Index',
+        '- Prefer pnpm for frontend packages.',
+        '- Old staging host: staging-v1.internal.example (deprecated).',
+      ].join('\n'),
+    });
+
+    // 1. Live incremental sync: initial contextNoteForSession records baseline -> no delta reminder until files/profile actually change!
+    const initNote = bots.contextNoteForSession(homeId);
+    assert.match(initNote, /Speak concisely and verify facts/);
+    assert.equal(bots.turnRoutingContextForSession('Hello', {}, homeId), '');
+
+    // Mutate Bot name, SOUL.md, MEMORY.md, and add a new `memory/deploy-checklist.md` while session is already open!
+    await bots.update({
+      id: bot.id,
+      name: 'Release Memory Bot',
+      soulMarkdown: 'Speak concisely, verify facts, and always cite test logs.',
+    });
+    mkdirSync(join(bot.botDir, 'memory'), { recursive: true });
+    writeFileSync(join(bot.botDir, 'memory', 'deploy-checklist.md'), '# Deploy Checklist\n- Verify canary health before full rollout.\n', 'utf8');
+    await bots.writeMemory({
+      id: bot.id,
+      memoryMarkdown: [
+        '# Index',
+        '- Prefer pnpm for frontend packages.',
+        '- Canary rollout precedes full production traffic.',
+      ].join('\n'),
+    });
+
+    const deltaReminder = bots.turnRoutingContextForSession('What is our rollout rule?', {}, homeId);
+    assert.match(deltaReminder, /standing SOUL\.md instructions were updated/);
+    assert.match(deltaReminder, /Release Memory Bot/);
+    assert.match(deltaReminder, /always cite test logs/);
+    assert.match(deltaReminder, /\+ - Canary rollout precedes full production traffic\./);
+    assert.match(deltaReminder, /- - Old staging host: staging-v1\.internal\.example \(deprecated\)\./);
+    assert.match(deltaReminder, /memory\/deploy-checklist\.md/);
+
+    // Subsequent turn with no further edits consumes zero extra tokens!
+    assert.equal(bots.turnRoutingContextForSession('Got it, thanks', {}, homeId), '');
+
+    // 2. Safety guard rejects destructive >40% line wipe when nothing was filed into topics.
+    const unsafeDraft = validateTidyUpDraft({
+      beforeMemoryMarkdown: Array.from({ length: 10 }, (_, i) => `- Fact line ${i + 1}`).join('\n'),
+      draft: {
+        memoryMarkdown: '- Fact line 1\n',
+        topics: new Map(),
+        archivedLines: [],
+      },
+      now: nowMs,
+    });
+    assert.equal(unsafeDraft.ok, false);
+
+    // 3. Quiet night at 03:05 with zero new activity skips spawning a model session and records slot checked.
+    nowMs = new Date(2026, 10, 30, 3, 5, 0).getTime();
+    const sessionsBeforeQuietTick = createdSessions.length;
+    await bots.memoryTidyUp.tick();
+    assert.equal(createdSessions.length, sessionsBeforeQuietTick);
+
+    // 4. Manual tidy-up (`action: 'tidy-now'`) consolidates MEMORY.md, files details into `memory/<slug>.md`, appends retired notes to `memory/archive.md`, scrubs secret tokens, and retires the temporary session!
+    const syntheticApiKey = ['sk', 'syntheticExampleKey0123456789abcdef'].join('-');
+    historyMessages = [
+      {
+        role: 'user',
+        text: `Remember our release gate uses staging-v2 and token ${syntheticApiKey} should never be stored.`,
+        timestamp: nowMs + 1000,
+      },
+    ];
+    tidyModelOutput = [
+      'BEGIN MEMORY.md',
+      '# Index',
+      '- Prefer pnpm for frontend packages.',
+      `- Release gate runs on staging-v2 (\`memory/release-gate.md\`), token ${syntheticApiKey}.`,
+      'END MEMORY.md',
+      '',
+      'BEGIN memory/release-gate.md',
+      '# Release Gate',
+      '- Run smoke suite on staging-v2 before tagging.',
+      '- Never leak Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc123456.',
+      'END memory/release-gate.md',
+      '',
+      'BEGIN ARCHIVED',
+      '- Old staging host: staging-v1.internal.example (deprecated).',
+      'END ARCHIVED',
+    ].join('\n');
+
+    const afterTidy = await bots.writeMemory({ id: bot.id, action: 'tidy-now' });
+    assert.match(afterTidy.memoryMarkdown, /staging-v2/);
+    assert.ok(!afterTidy.memoryMarkdown.includes(syntheticApiKey));
+    assert.match(afterTidy.memoryMarkdown, /\[REDACTED\]/);
+    assert.deepEqual(afterTidy.tidyUp?.lastSummary?.filedTopics, ['release-gate']);
+
+    const topicOnDisk = readFileSync(join(bot.botDir, 'memory', 'release-gate.md'), 'utf8');
+    assert.match(topicOnDisk, /staging-v2/);
+    assert.doesNotMatch(topicOnDisk, /eyJhbGciOi/);
+
+    const archiveOnDisk = readFileSync(join(bot.botDir, 'memory', 'archive.md'), 'utf8');
+    assert.match(archiveOnDisk, /staging-v1\.internal\.example/);
+
+    const tidySess = createdSessions.at(-1)!;
+    assert.equal(tidySess.hostMetadata?.botRole, 'tidy-up');
+    assert.ok(retiredSessionIds.includes(tidySess.id));
 
     await bots.close();
   });

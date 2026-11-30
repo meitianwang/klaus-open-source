@@ -9,6 +9,7 @@ import { DropdownSelect } from '../../components/DropdownSelect'
 import { BotAppearancePicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar, BotNeutralOptionAvatar } from './BotAvatar'
 import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
+import { BotInlineDispatchedCard, renderBotCreatedThreadListHtml } from './BotsPage'
 import { BotRightPanel } from './BotRightPanel'
 import {
   applyBotGroupsSnapshot,
@@ -17,10 +18,15 @@ import {
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
+  isInternalBotMemberOrLookSession,
   openBotGroupRoom,
+  openBotHomeChat,
   parseBotGroupScopeId,
+  resetBotHomeChat,
   syncBotPanelSurfaceState,
+  syncBotSessionsProjection,
   syncBotsRailSection,
+  triggerBotMemoryTidyNow,
 } from './store'
 import {
   BotsSecondaryPane,
@@ -516,6 +522,174 @@ test('DropdownSelect renders custom Klaus dropdown with Bot avatars and pages/bo
     join(botsDir, '..', '..', 'chat', 'spec-document-panel.ts'),
   ]) {
     expect(readFileSync(relPath, 'utf8')).not.toMatch(/<select\b/)
+  }
+})
+
+test('fresh Home Chat reset, rate-limit waiting cards, Nightly Memory Tidy-Up panel, tidy-up internal session filter, and zero hover tooltips hold across pages/bots', async () => {
+  const ensureCalls: Array<{ id: string; reset?: boolean; forgetWork?: boolean }> = []
+  const writeMemoryCalls: Array<Record<string, unknown>> = []
+  const openedSessions: string[] = []
+
+  const win = window as any
+  const prevKlaus = win.klaus
+  const prevOpen = win.klausOpenBotChatSession
+  win.klausOpenBotChatSession = (sid: string) => { openedSessions.push(sid) }
+  win.klaus = {
+    ...prevKlaus,
+    bots: {
+      ...(prevKlaus?.bots ?? {}),
+      list: async () => getBotsState(),
+      ensureHomeSession: async (args: { id: string; reset?: boolean; forgetWork?: boolean }) => {
+        ensureCalls.push(args)
+        return {
+          bot: getBotsState().bots[0],
+          sessionId: args.reset ? 'bot-home-fresh-2' : 'bot-home-default',
+          previousSessionId: 'bot-home-default',
+        }
+      },
+      readMemory: async () => ({
+        botId: 'default',
+        soulMarkdown: '',
+        memoryMarkdown: '# Index\n- Initial note\n',
+        soulPath: '/tmp/SOUL.md',
+        memoryPath: '/tmp/MEMORY.md',
+      }),
+      writeMemory: async (args: Record<string, unknown>) => {
+        writeMemoryCalls.push(args)
+        return {
+          botId: 'default',
+          soulMarkdown: '',
+          memoryMarkdown: '# Index\n- Consolidated note\n',
+          soulPath: '/tmp/SOUL.md',
+          memoryPath: '/tmp/MEMORY.md',
+          tidyUp: {
+            running: false,
+            lastTidiedAt: Date.now(),
+            nextAt: null,
+            error: null,
+            lastSummary: {
+              at: Date.now(),
+              addedCount: 1,
+              archivedCount: 0,
+              filedTopics: ['release-gate.md'],
+            },
+          },
+        }
+      },
+      activity: async () => ({
+        botId: 'default',
+        paused: false,
+        items: [
+          {
+            id: 'item-rl-1',
+            botId: 'default',
+            title: '重构结算服务',
+            summary: '额度或速率受限（预计 15:30 恢复）',
+            status: 'waiting' as const,
+            question: null,
+            snoozedUntil: null,
+            linkedSessionIds: ['worker-rl-1'],
+            linkedAutomationIds: [],
+            notes: [],
+            createdAt: 10,
+            updatedAt: 99,
+          },
+        ],
+        automations: [],
+        channels: [],
+        connectors: [],
+        channelSessions: [],
+        upNext: {
+          items: [],
+          state: { running: false, seenAt: 0, nextAt: null, error: null },
+        },
+        tidyUp: {
+          running: false,
+          lastTidiedAt: Date.now() - 120_000,
+          nextAt: null,
+          error: null,
+          lastSummary: {
+            at: Date.now() - 120_000,
+            addedCount: 3,
+            archivedCount: 1,
+            filedTopics: [],
+          },
+        },
+      }),
+    },
+  }
+
+  try {
+    await openBotHomeChat('default')
+    const freshSid = await resetBotHomeChat('default')
+    expect(freshSid).toBe('bot-home-fresh-2')
+    expect(ensureCalls.some(c => c.id === 'default' && c.reset === true)).toBe(true)
+    expect(openedSessions).toContain('bot-home-fresh-2')
+
+    // Internal session filter treats `botRole: 'tidy-up'` as internal.
+    expect(isInternalBotMemberOrLookSession('temp-tidy-1', { botRole: 'tidy-up' })).toBe(true)
+
+    // Rate-limited Worker (`status: 'waiting'`) shows `等待中` + reset clock on inline card, static HTML card, and right-panel Chats directory!
+    syncBotSessionsProjection({
+      dispatched: [
+        {
+          id: 'worker-rl-1',
+          botId: 'default',
+          botName: '开发 Bot',
+          botTone: 'cobalt',
+          botGlyph: 'code',
+          title: '重构结算服务',
+          projectName: 'klaus',
+          workdir: '/workspace/klaus',
+          gitBranch: 'feat/billing',
+          isWorktree: true,
+          updatedAt: Date.now(),
+          working: false,
+          waiting: false,
+          waitingKind: null,
+          unread: false,
+        },
+      ],
+      homeStatus: {},
+      currentSessionId: 'bot-home-default',
+    })
+
+    const inlineHtml = renderToStaticMarkup(<BotInlineDispatchedCard threadId="worker-rl-1" botSessionId="bot-home-default" />)
+    expect(inlineHtml).toContain('等待中')
+    expect(inlineHtml).toContain('额度或速率受限（预计 15:30 恢复）')
+
+    const staticListHtml = renderBotCreatedThreadListHtml(['worker-rl-1'])
+    expect(staticListHtml).toContain('等待中')
+    expect(staticListHtml).toContain('额度或速率受限（预计 15:30 恢复）')
+
+    syncBotPanelSurfaceState('bot-chats', true)
+    const chatsPanelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(chatsPanelHtml).toContain('等待中')
+    expect(chatsPanelHtml).toContain('额度或速率受限（预计 15:30 恢复）')
+
+    // Persona & Memory tab renders Nightly Memory Tidy-Up section with custom DropdownSelect + Tidy Now trigger.
+    syncBotPanelSurfaceState('bot-persona', true)
+    const personaPanelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(personaPanelHtml).toContain('夜间记忆自动整理')
+    expect(personaPanelHtml).toContain('id="bots-tidy-cadence-trigger"')
+    expect(personaPanelHtml).toContain('立即整理')
+    expect(personaPanelHtml).toContain('+3 / -1 行')
+
+    const tidySnapshot = await triggerBotMemoryTidyNow('default')
+    expect(writeMemoryCalls.some(c => c.id === 'default' && c.action === 'tidy-now')).toBe(true)
+    expect(tidySnapshot?.memoryMarkdown).toContain('Consolidated note')
+
+    // Frontend Interaction Policy: zero `title=` or `data-klaus-tip` hover tooltips in `pages/bots/*.tsx`.
+    const botsDir = fileURLToPath(new URL('.', import.meta.url))
+    for (const file of readdirSync(botsDir).filter(f => f.endsWith('.tsx') && !f.endsWith('.test.tsx'))) {
+      const src = readFileSync(join(botsDir, file), 'utf8')
+      expect(src).not.toMatch(/\bdata-klaus-tip=/)
+      expect(src).not.toMatch(/<(?:button|span|div|label|a)\b[^>]*\btitle=/)
+    }
+  } finally {
+    win.klaus = prevKlaus
+    win.klausOpenBotChatSession = prevOpen
+    syncBotSessionsProjection({ dispatched: [], homeStatus: {}, currentSessionId: null })
   }
 })
 

@@ -2,8 +2,8 @@
   width: 100%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-start;
+  gap: 8px;
   min-width: 0;
   pointer-events: none;
 }
@@ -16,6 +16,44 @@
   min-width: 0;
   pointer-events: auto;
   -webkit-app-region: no-drag;
+}
+
+.headerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+
+.headerNewChatBtn {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.headerNewChatBtn:hover:not(:disabled) {
+  border-color: var(--input-border);
+  color: var(--fg);
+  background: var(--hover-bg, var(--bg));
+}
+
+.headerNewChatBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .headerName {

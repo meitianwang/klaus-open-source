@@ -6,7 +6,7 @@ import type { BotReference } from '../../shared/composer-reference-scan';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
-import { encodeDelegationEnvelope } from '../../contracts/thread-delegation';
+import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope } from '../../contracts/thread-delegation';
 import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { cronToolScheduleLabel, toolText } from './cron-tools';
 import { object, string, type JsonObject } from './service-types';
@@ -15,6 +15,7 @@ import {
   BOT_ITEM_STATUSES,
   BOT_TEMPLATES,
   DEFAULT_BOT_LOOK_AROUND,
+  DEFAULT_BOT_TIDY_UP,
   MAX_BOT_AVATAR_BYTES,
   botAvatarMimeForFilename,
   isBotAutonomy,
@@ -25,8 +26,10 @@ import {
   normalizeBotIdArray,
   normalizeBotLookAround,
   normalizeBotSkills,
+  normalizeBotTidyUp,
   parseBotAvatarDataUrl,
   patchBotLookAround,
+  patchBotTidyUp,
   projectMemorySlugForPath,
   type BotActivitySnapshot,
   type BotAutomationRunInfo,
@@ -52,13 +55,32 @@ import {
   type BotRecord,
   type BotSuggestion,
   type BotSystemConnectorSummary,
+  type BotTidyUpState,
   type BotTone,
   type BotUpdateInput,
   type BotUpNextSnapshot,
 } from '../../shared/bots';
-import type { RuntimePolicy } from '../../contracts/runtime-settings';
+import { presetRuntimePolicy, type RuntimePolicy } from '../../contracts/runtime-settings';
+import {
+  buildCoordinatorPreToolCommandHook,
+  ensureCoordinatorGuardScript,
+} from './bot-coordinator-guard';
 import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC, BotLookAroundService } from './bot-look-around';
+import {
+  BotMemoryTidyUpService,
+  BotSessionLiveContextTracker,
+  formatTopicMemoryDirectoryIndex,
+  readBotTopicMemoryFiles,
+  scrubSecretsFromText,
+  type BotLiveContextSnapshot,
+} from './bot-memory-tidy-up';
 import { BotGroupsService } from './bot-groups';
+import {
+  applyBotCoordinatorThreadToolOverrides,
+  BotWorkerLifecycleStore,
+  type WorkerStatusChangeSignal,
+  type WorkerWakeupSignal,
+} from './bot-worker-lifecycle';
 
 const BOTS_SEEDED_KEY = 'bots.seeded_default';
 const BOTS_ORDER_KEY = 'bots.sidebar_order';
@@ -99,14 +121,14 @@ export const BOT_MANAGE_ITEM_TOOL_SPEC: JsonObject = {
   type: 'function',
   name: 'bot_manage_item',
   readOnly: false,
-  description: 'List, create, or update tracked coordination items on this Bot\'s board. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user a blocking question (`status: "needs_you"` with `question`), or mark finished items `done`.',
+  description: 'List, create, or update tracked coordination items on this Bot\'s board, or unbind the current conversation\'s active Worker (`action: "forget_work"`) when the user drops the current task and switches topics. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user a blocking question (`status: "needs_you"` with `question`), or mark finished items `done`.',
   inputSchema: {
     type: 'object',
     properties: {
       action: {
         type: 'string',
-        enum: ['list', 'upsert', 'delete'],
-        description: 'Board action to perform.',
+        enum: ['list', 'upsert', 'delete', 'forget_work'],
+        description: 'Board or routing action to perform (`forget_work` unbinds the active Worker for this conversation).',
       },
       id: {
         type: 'string',
@@ -165,15 +187,18 @@ export function withBotToolsGate(
   isCoordinatorBot = true,
   isLookAroundSession = false,
 ): Json[] {
-  return definitions.filter(spec => {
-    const name = String(object(spec)?.name ?? '');
-    if (!BOT_TOOL_NAMES.has(name)) return true;
-    if (!enabled) return false;
-    if (name === 'bot_suggest_next_step') return isLookAroundSession;
-    if (isLookAroundSession) return false;
-    if (name === 'bot_manage_item' && !isCoordinatorBot) return false;
-    return true;
-  });
+  const applyCoordinatorOverrides = enabled && isCoordinatorBot && !isLookAroundSession;
+  return definitions
+    .filter(spec => {
+      const name = String(object(spec)?.name ?? '');
+      if (!BOT_TOOL_NAMES.has(name)) return true;
+      if (!enabled) return false;
+      if (name === 'bot_suggest_next_step') return isLookAroundSession;
+      if (isLookAroundSession) return false;
+      if (name === 'bot_manage_item' && !isCoordinatorBot) return false;
+      return true;
+    })
+    .map(spec => (applyCoordinatorOverrides ? applyBotCoordinatorThreadToolOverrides(spec) : spec));
 }
 
 export interface BotsServiceDeps {
@@ -193,11 +218,14 @@ export interface BotsServiceDeps {
     setArchived?(id: string, archived: boolean): Promise<Json>;
     send?(id: string, prompt: string, displayMetadata?: JsonObject, mediaPaths?: string[]): Promise<unknown>;
     interrupt?(id: string): Promise<unknown>;
+    readStoredHistory?(id: string): Promise<Json>;
+    isSessionWorking?(id: string): boolean;
   };
   bindSessionWorkdir?: (sessionId: string, workdir: string) => void;
   onHomeSessionCreated?: (row: JsonObject) => void;
   onSessionContextChanged?: (sessionId?: string) => void;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
+  projectRoots?: () => string[];
   projectsSummary?: () => Promise<string> | string;
   cronStore?: {
     listTasks(): JsonObject[];
@@ -208,6 +236,7 @@ export interface BotsServiceDeps {
   };
   channels?: () => JsonObject[];
   channelContextForSession?: (sessionId: string) => JsonObject | undefined;
+  deliverChannelMessage?: (binding: JsonObject, content: string) => Promise<void>;
   connectors?: {
     list(): Promise<JsonObject[]>;
     toggle(payload: JsonObject): Promise<JsonObject>;
@@ -225,11 +254,12 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
       description: '日常任务接待与跨项目会话调度入口，可随时改名、定制职责或新建更多专门 Bot。',
       soulMarkdown: [
         '# 职责说明',
-        '你是用户的常驻协作 Bot，负责日常问答接待，以及按需求在任意代码项目或普通会话中派发、跟进具体工作。',
+        '你是用户的常驻协调 Bot，负责轻量对话接待，并在需要时派发或调度专门任务会话（Worker）去具体项目里干活。',
         '',
         '## 协作与派单约定',
-        '- 简单问题直接回答，保持当前常驻对话轻快响应。',
-        '- 遇到耗时开发、视频制作、多文件修改或跨项目任务时，调用 `list_projects` 查看项目并用 `create_thread` 创建专门会话执行（代码仓库并行改动优先选 `worktree`），把任务卡发在回复里后立即结束本轮，无需轮询等待。',
+        '- 保持当前常驻会话极速响应：不要在当前协调会话里直接翻查、搜索或修改外部项目仓库文件。',
+        '- 遇到代码开发、缺陷排查、代码库问答、媒体制作或多步任务时，调用 `list_projects` 查看项目并用 `create_thread` 创建专门任务会话执行（Git 仓库改代码优先选 `worktree`，只读查问题可选 `local`），在回复里单独一行附上 `::created-thread{threadId="..."}` 任务卡后立即结束本轮，宿主会在任务完成、出错或需要确认时自动回传唤醒你汇报。',
+        '- 用户针对当前任务补充追问、确认或调整方向时，直接用 `send_message_to_thread` 转发给对应任务会话并立即结束本轮。',
         '- 多步或跨项目事项可用 `bot_manage_item` 记录在右侧事项账本；需要用户拍板时标为 `needs_you`。',
         '- 当有其他专职同僚 Bot（如剪辑、运维、调研）更适合某项工作时，可用 `send_message_to_bot` 请对方协助。',
       ].join('\n'),
@@ -240,11 +270,12 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
     description: 'Everyday intake and cross-project task router. Rename, customize, or add specialist Bots anytime.',
     soulMarkdown: [
       '# Role',
-      'You are a persistent peer Bot that handles quick requests directly and coordinates project or regular conversations across this computer.',
+      'You are a persistent coordinator Bot that keeps this conversation fast and dispatches or steers dedicated Worker conversations across projects.',
       '',
       '## Coordination Rules',
-      '- Keep this home conversation fast and concise.',
-      '- For multi-step repository work, media production, or parallel tasks, inspect saved folders via `list_projects`, dispatch a dedicated conversation via `create_thread` (prefer `worktree` for parallel Git changes), emit `::created-thread{threadId="..."}`, and finish your turn immediately without polling.',
+      '- Keep this coordinator conversation responsive: never read, search, or edit external project repositories inline here.',
+      '- For repository work (coding, bug fixes, codebase investigation/Q&A), media production, or multi-step tasks, inspect saved folders via `list_projects`, dispatch a dedicated Worker via `create_thread` (prefer `worktree` for Git code changes, `local` for read-only questions), emit `::created-thread{threadId="..."}`, and finish your turn immediately — the host automatically wakes you when the Worker completes, fails, or needs input.',
+      '- Forward user follow-ups, clarifications, or answers on an active task directly to that Worker via `send_message_to_thread` and end your turn immediately.',
       '- Track multi-step items on your board with `bot_manage_item` and mark genuine user blockers as `needs_you`.',
       '- When a specialist peer Bot is a better fit for part of a request, hand off that slice with `send_message_to_bot`.',
     ].join('\n'),
@@ -406,10 +437,19 @@ export class BotsService {
   private readonly workerDigestsByBot = new Map<string, WorkerDigestEntry[]>();
   private readonly boundHomeWorkdirs = new Set<string>();
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
+  private readonly guardScriptPath: string;
+  readonly liveContext = new BotSessionLiveContextTracker();
+  readonly workerLifecycle: BotWorkerLifecycleStore;
   readonly lookAround: BotLookAroundService;
+  readonly memoryTidyUp: BotMemoryTidyUpService;
   readonly groups: BotGroupsService;
 
   constructor(private readonly deps: BotsServiceDeps) {
+    this.guardScriptPath = ensureCoordinatorGuardScript(this.botsRoot());
+    this.workerLifecycle = new BotWorkerLifecycleStore(
+      botId => this.botDir(botId),
+      deps.now,
+    );
     this.lookAround = new BotLookAroundService({
       configRoot: deps.configRoot,
       listBots: () => this.list().bots,
@@ -476,21 +516,106 @@ export class BotsService {
       log: deps.log,
       now: deps.now,
     });
+
+    this.memoryTidyUp = new BotMemoryTidyUpService({
+      configRoot: deps.configRoot,
+      now: deps.now,
+      listBots: () => this.list().bots,
+      getBot: id => this.get(id),
+      isBotBusy: bot => {
+        if (!deps.sessions.isSessionWorking) return false;
+        const sids = this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId);
+        return sids.some(sid => deps.sessions.isSessionWorking!(sid));
+      },
+      readBotMemoryMarkdown: bot => this.readUnifiedMemoryMarkdown(bot),
+      writeConsolidatedBotMemory: (bot, memoryMarkdown) => {
+        const formatted = memoryMarkdown.endsWith('\n') || !memoryMarkdown ? memoryMarkdown : `${memoryMarkdown}\n`;
+        atomicWriteUtf8(this.localMemoryPath(bot.botDir), formatted);
+        atomicWriteUtf8(this.engineProjectMemoryPath(bot.botDir), formatted);
+        for (const sid of this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId)) {
+          this.deps.onSessionContextChanged?.(sid);
+        }
+      },
+      collectRecentActivityContext: (bot, sinceMs) => this.collectRecentBotActivityForTidyUp(bot, sinceMs),
+      newSession: options => deps.sessions.newSession(options),
+      send: async (id, prompt, displayMetadata) => {
+        if (!deps.sessions.send) throw new Error('Session send capability unavailable');
+        return deps.sessions.send(id, prompt, displayMetadata);
+      },
+      interrupt: async id => {
+        if (!deps.sessions.interrupt) return;
+        await deps.sessions.interrupt(id);
+      },
+      retireSession: async id => {
+        if (deps.sessions.retireSession) {
+          await deps.sessions.retireSession(id);
+        }
+      },
+      emitChanged: () => this.notifyChanged(),
+      log: deps.log,
+    });
+
+    try {
+      this.workerLifecycle.hydrateBots(this.readAllRecordsRaw().map(record => record.id));
+    } catch {
+      // Ignore corrupt or uninitialized bot directories during startup hydration.
+    }
   }
 
   startBackgroundServices(): void {
     this.lookAround.start();
+    this.memoryTidyUp.start();
   }
 
   async close(): Promise<void> {
     await Promise.all([
       this.lookAround.close().catch(() => {}),
+      this.memoryTidyUp.close().catch(() => {}),
       this.groups.close().catch(() => {}),
     ]);
   }
 
   isLookAroundSession(sessionId: string | null | undefined): boolean {
     return this.lookAround.isLookAroundSession(sessionId);
+  }
+
+  isTidyUpSession(sessionId: string | null | undefined): boolean {
+    return this.memoryTidyUp.isTidyUpSession(sessionId);
+  }
+
+  /**
+   * True when `sessionId` is an internal Bot coordinator, group-member, look-around,
+   * or memory-tidy session that should be omitted from `list_threads` and blocked
+   * as a direct `send_message_to_thread` / `read_thread` / `fork_thread` target.
+   */
+  isInternalThread(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    if (this.lookAround.isLookAroundSession(sessionId)) return true;
+    if (this.memoryTidyUp.isTidyUpSession(sessionId)) return true;
+    if (this.groups.isGroupMemberSession(sessionId)) return true;
+    return this.readAllRecordsRaw().some(bot => bot.homeSessionId === sessionId);
+  }
+
+  coordinatorCommandHooksForSession(rendererId: string | null | undefined): JsonObject[] {
+    if (!rendererId) return [];
+    if (this.isLookAroundSession(rendererId) || this.isTidyUpSession(rendererId)) return [];
+    const bot = this.coordinatorBotForSession(rendererId);
+    if (!bot) return [];
+    const engineMemDir = resolve(this.engineProjectMemoryPath(bot.botDir), '..');
+    const visDir = join(this.deps.configRoot, 'visualizations', rendererId);
+    const uploadsDir = join(this.deps.configRoot, 'uploads');
+    const artifactsDir = join(this.deps.configRoot, 'artifacts');
+    return [
+      buildCoordinatorPreToolCommandHook({
+        guardScriptPath: this.guardScriptPath,
+        policy: {
+          botDir: bot.botDir,
+          writableRoots: [engineMemDir, visDir],
+          readOnlyRoots: [uploadsDir, artifactsDir],
+          projectRoots: this.deps.projectRoots?.() ?? [],
+        },
+      }),
+    ];
   }
 
   isBotWorkspacePath(dirPath: string | null | undefined): boolean {
@@ -533,6 +658,22 @@ export class BotsService {
       summaryByBotId[bot.id] = { needsYouCount, activeItemCount, unseenSuggestions };
     }
     return { bots, groups, summaryByBotId };
+  }
+
+  private allCoordinatorSessionsForBot(botId: string, homeSessionId?: string | null): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    if (homeSessionId) {
+      seen.add(homeSessionId);
+      out.push(homeSessionId);
+    }
+    for (const sid of this.groups.memberSessionIdsForBot(botId)) {
+      if (sid && !seen.has(sid)) {
+        seen.add(sid);
+        out.push(sid);
+      }
+    }
+    return out;
   }
 
   private botsRoot(): string {
@@ -615,6 +756,7 @@ export class BotsService {
       boundChannels: [],
       disabledConnectors: [],
       lookAround: { ...DEFAULT_BOT_LOOK_AROUND, since: now },
+      tidyUp: { ...DEFAULT_BOT_TIDY_UP, since: now },
       homeSessionId: null,
       createdAt: now,
       updatedAt: now,
@@ -647,6 +789,7 @@ export class BotsService {
       boundChannels: detail.boundChannels,
       disabledConnectors: detail.disabledConnectors,
       lookAround: detail.lookAround,
+      tidyUp: normalizeBotTidyUp(detail.tidyUp),
       homeSessionId: detail.homeSessionId,
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
@@ -757,6 +900,7 @@ export class BotsService {
       const boundChannels = normalizeBotIdArray(raw.boundChannels, 16);
       const disabledConnectors = normalizeBotIdArray(raw.disabledConnectors, 32);
       const lookAround = normalizeBotLookAround(raw.lookAround);
+      const tidyUp = normalizeBotTidyUp(raw.tidyUp);
       const homeSessionId = typeof raw.homeSessionId === 'string' && raw.homeSessionId.trim() ? raw.homeSessionId.trim() : null;
       const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0;
       const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt;
@@ -778,6 +922,7 @@ export class BotsService {
         boundChannels,
         disabledConnectors,
         lookAround,
+        tidyUp,
         homeSessionId,
         createdAt,
         updatedAt,
@@ -877,7 +1022,7 @@ export class BotsService {
   }
 
   isConnectorAllowedForSession(sessionId: string, connectorId: string): boolean {
-    const ownerId = this.workerOwnerBySession.get(sessionId)?.botId;
+    const ownerId = this.workerLifecycle.ownerForWorker(sessionId)?.botId ?? this.workerOwnerBySession.get(sessionId)?.botId;
     const bot = this.coordinatorBotForSession(sessionId) ?? (ownerId ? this.get(ownerId) : null);
     if (!bot) return true;
     return !bot.disabledConnectors.includes(connectorId);
@@ -937,9 +1082,45 @@ export class BotsService {
     };
   }
 
-  async ensureHomeSession(botId: string): Promise<{ bot: BotDetail; sessionId: string }> {
-    const existing = this.get(botId);
+  async ensureHomeSession(
+    botId: string,
+    options?: { reset?: boolean; forgetWork?: boolean },
+  ): Promise<{
+    bot: BotDetail;
+    sessionId: string;
+    previousSessionId?: string | null;
+    unboundWorkerThreadId?: string | null;
+  }> {
+    let existing = this.get(botId);
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
+
+    let previousSessionId: string | null = null;
+    let unboundWorkerThreadId: string | null = null;
+
+    if (options?.forgetWork && existing.homeSessionId) {
+      unboundWorkerThreadId = this.workerLifecycle.clearActiveWorkerForOrigin(existing.id, existing.homeSessionId);
+      this.deps.onSessionContextChanged?.(existing.homeSessionId);
+      this.notifyChanged();
+    }
+
+    if (options?.reset) {
+      previousSessionId = existing.homeSessionId;
+      if (previousSessionId) {
+        await this.deps.sessions.interrupt?.(previousSessionId).catch(() => {});
+        const cleared = this.workerLifecycle.clearActiveWorkerForOrigin(existing.id, previousSessionId);
+        if (!unboundWorkerThreadId && cleared) unboundWorkerThreadId = cleared;
+        this.liveContext.forgetSession(previousSessionId);
+        this.coordinatorSessionToBot.delete(previousSessionId);
+        this.boundHomeWorkdirs.delete(previousSessionId);
+        this.writeBotFiles({
+          ...this.toPlainRecord(existing),
+          homeSessionId: null,
+          updatedAt: (this.deps.now ?? Date.now)(),
+        });
+        existing = this.get(botId) ?? { ...existing, homeSessionId: null };
+      }
+    }
+
     if (existing.homeSessionId) {
       let reusable = true;
       if (this.deps.sessions.threadRow) {
@@ -960,14 +1141,24 @@ export class BotsService {
           this.boundHomeWorkdirs.add(existing.homeSessionId);
           this.deps.bindSessionWorkdir?.(existing.homeSessionId, existing.botDir);
         }
-        return { bot: existing, sessionId: existing.homeSessionId };
+        return {
+          bot: existing,
+          sessionId: existing.homeSessionId,
+          ...(options?.reset ? { previousSessionId } : {}),
+          ...(options?.forgetWork || unboundWorkerThreadId ? { unboundWorkerThreadId } : {}),
+        };
       }
     }
     const inflight = this.homeSessionCreations.get(botId);
     if (inflight) {
       const sessionId = await inflight;
       const refreshed = this.get(botId) ?? { ...existing, homeSessionId: sessionId };
-      return { bot: refreshed, sessionId };
+      return {
+        bot: refreshed,
+        sessionId,
+        ...(options?.reset ? { previousSessionId } : {}),
+        ...(options?.forgetWork || unboundWorkerThreadId ? { unboundWorkerThreadId } : {}),
+      };
     }
     const createPromise = (async (): Promise<string> => {
       const current = this.get(botId);
@@ -976,6 +1167,7 @@ export class BotsService {
       const created = object(await this.deps.sessions.newSession({
         localWorkdir: current.botDir,
         title: current.name,
+        ...(current.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),
         hostMetadata: {
           threadSource: 'bot',
           botId: current.id,
@@ -986,24 +1178,29 @@ export class BotsService {
       if (!sessionId) throw new IpcHandlerError('SESSION_START_FAILED', 'Failed to create Bot conversation');
       this.boundHomeWorkdirs.add(sessionId);
       this.deps.bindSessionWorkdir?.(sessionId, current.botDir);
+      if (created) this.deps.onHomeSessionCreated?.(created);
       this.lookAround.armBot(botId);
       const latest = this.get(botId);
       if (latest) {
         this.writeBotFiles({
           ...this.toPlainRecord(latest),
           homeSessionId: sessionId,
-          updatedAt: Date.now(),
+          updatedAt: (this.deps.now ?? Date.now)(),
         });
       }
       this.notifyChanged();
-      if (created) this.deps.onHomeSessionCreated?.(created);
       return sessionId;
     })();
     this.homeSessionCreations.set(botId, createPromise);
     try {
       const sessionId = await createPromise;
       const updated = this.get(botId) ?? { ...existing, homeSessionId: sessionId };
-      return { bot: updated, sessionId };
+      return {
+        bot: updated,
+        sessionId,
+        ...(options?.reset ? { previousSessionId } : {}),
+        ...(options?.forgetWork || unboundWorkerThreadId ? { unboundWorkerThreadId } : {}),
+      };
     } finally {
       this.homeSessionCreations.delete(botId);
     }
@@ -1068,6 +1265,7 @@ export class BotsService {
       boundChannels,
       disabledConnectors,
       lookAround: patchBotLookAround({ ...DEFAULT_BOT_LOOK_AROUND, since: now }, input.lookAround, now),
+      tidyUp: patchBotTidyUp({ ...DEFAULT_BOT_TIDY_UP, since: now }, input.tidyUp, now),
       homeSessionId: null,
       createdAt: now,
       updatedAt: now,
@@ -1121,6 +1319,9 @@ export class BotsService {
     const nextLookAround = input.lookAround !== undefined
       ? patchBotLookAround(existing.lookAround, input.lookAround, now)
       : existing.lookAround;
+    const nextTidyUp = input.tidyUp !== undefined
+      ? patchBotTidyUp(existing.tidyUp, input.tidyUp, now)
+      : normalizeBotTidyUp(existing.tidyUp);
     const nextGlyph = isBotGlyph(input.glyph) ? input.glyph : existing.glyph;
     const nextTone = isBotTone(input.tone) ? input.tone : existing.tone;
     const nextDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 280) : existing.description;
@@ -1138,6 +1339,7 @@ export class BotsService {
       boundChannels: nextBoundChannels,
       disabledConnectors: nextDisabledConnectors,
       lookAround: nextLookAround,
+      tidyUp: nextTidyUp,
       homeSessionId: existing.homeSessionId,
       createdAt: existing.createdAt,
       updatedAt: now,
@@ -1148,7 +1350,10 @@ export class BotsService {
     this.writeBotFiles(record, nextSoul);
 
     if (nextPaused && !existing.paused) {
-      await this.lookAround.stopLook(existing.id).catch(() => {});
+      await Promise.all([
+        this.lookAround.stopLook(existing.id).catch(() => {}),
+        this.memoryTidyUp.stopTidy(existing.id).catch(() => {}),
+      ]);
     }
 
     if (nextName !== existing.name && existing.homeSessionId) {
@@ -1157,16 +1362,20 @@ export class BotsService {
       });
     }
 
-    if (existing.homeSessionId) {
-      this.deps.onSessionContextChanged?.(existing.homeSessionId);
+    const affectedSessions = this.allCoordinatorSessionsForBot(existing.id, existing.homeSessionId);
+    for (const sid of affectedSessions) {
+      this.deps.onSessionContextChanged?.(sid);
       if (input.disabledConnectors !== undefined) {
-        await this.deps.onBotConnectorsChanged?.(existing.homeSessionId);
+        await this.deps.onBotConnectorsChanged?.(sid);
       }
     }
 
     const updated = this.get(botId)!;
     const snapshot = this.list();
     this.notifyChanged(snapshot);
+    if (existing.paused && !nextPaused) {
+      this.flushHeldWakeupsForBot(updated);
+    }
     if (
       nextName !== existing.name
       || nextGlyph !== existing.glyph
@@ -1188,6 +1397,9 @@ export class BotsService {
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
     this.lookAround.deleteBotState(botId);
+    this.memoryTidyUp.deleteBotState(botId);
+    this.liveContext.forgetBot(botId);
+    this.workerLifecycle.forgetBot(botId);
     this.avatarDataCache.delete(botId);
     await this.groups.removeBotFromAllGroups(botId);
 
@@ -1274,14 +1486,26 @@ export class BotsService {
       memoryMarkdown,
       soulPath: this.soulPath(bot.id),
       memoryPath: bot.memoryPath,
+      tidyUp: this.memoryTidyUp.snapshotForBot(bot),
     };
   }
 
-  writeMemory(raw: Json): BotMemorySnapshot {
+  async writeMemory(raw: Json): Promise<BotMemorySnapshot> {
     const payload = object(raw) ?? {};
     const botId = typeof payload.id === 'string' ? payload.id.trim() : '';
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
+
+    const action = typeof payload.action === 'string' ? payload.action.trim() : '';
+    if (action === 'tidy-now') {
+      await this.memoryTidyUp.tidyNow(bot.id);
+      return this.readMemory({ id: bot.id });
+    }
+    if (action === 'tidy-stop') {
+      await this.memoryTidyUp.stopTidy(bot.id);
+      return this.readMemory({ id: bot.id });
+    }
+
     if (typeof payload.memoryMarkdown === 'string') {
       const text = payload.memoryMarkdown.slice(0, MAX_MEMORY_CHARS).replace(/\r\n/g, '\n');
       const formatted = text.endsWith('\n') || !text ? text : `${text}\n`;
@@ -1292,7 +1516,9 @@ export class BotsService {
       const text = payload.soulMarkdown.slice(0, MAX_SOUL_CHARS).replace(/\r\n/g, '\n');
       atomicWriteUtf8(this.soulPath(bot.id), `${text.trimEnd()}\n`);
     }
-    if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+    for (const sid of this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId)) {
+      this.deps.onSessionContextChanged?.(sid);
+    }
     this.notifyChanged();
     return this.readMemory({ id: bot.id });
   }
@@ -1430,16 +1656,42 @@ export class BotsService {
     return { items: next };
   }
 
-  recordDispatchedThread(botId: string, info: { threadId: string; title?: string; workdir?: string; prompt: string }): void {
+  recordDispatchedThread(
+    botId: string,
+    info: { callerSessionId?: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean },
+  ): void {
     const bot = this.get(botId);
     if (!bot || !info.threadId) return;
     const derivedTitle = (typeof info.title === 'string' && info.title.trim())
       ? info.title.trim().slice(0, 160)
       : info.prompt.trim().split('\n')[0]!.slice(0, 120) || info.threadId;
+    const originSessionId = (typeof info.callerSessionId === 'string' && info.callerSessionId.trim())
+      ? info.callerSessionId.trim()
+      : (bot.homeSessionId ?? '');
     this.workerOwnerBySession.set(info.threadId, { botId: bot.id, title: derivedTitle });
 
+    if (originSessionId && info.deliveredOk !== false) {
+      const originGroupId = this.groups.groupForMemberSession(originSessionId);
+      const originChannelBinding = this.deps.channelContextForSession?.(originSessionId) ?? null;
+      this.workerLifecycle.recordDispatch({
+        botId: bot.id,
+        callerSessionId: originSessionId,
+        originGroupId,
+        originChannelBinding,
+        threadId: info.threadId,
+        title: derivedTitle,
+        workdir: info.workdir,
+      });
+    }
+
     const items = this.listItems(bot.id);
-    if (items.some(item => item.linkedSessionIds.includes(info.threadId))) return;
+    if (items.some(item => item.linkedSessionIds.includes(info.threadId))) {
+      if (originSessionId && originSessionId !== bot.homeSessionId) {
+        this.deps.onSessionContextChanged?.(originSessionId);
+      }
+      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+      return;
+    }
     const projectTag = info.workdir ? basename(info.workdir) : '';
     this.upsertItem({
       botId: bot.id,
@@ -1450,12 +1702,146 @@ export class BotsService {
       note: projectTag ? `Dispatched conversation in ${projectTag}` : 'Dispatched task conversation',
       noteRole: 'system',
     });
+    if (originSessionId && originSessionId !== bot.homeSessionId) {
+      this.deps.onSessionContextChanged?.(originSessionId);
+    }
+  }
+
+  recordWorkerFollowUp(botId: string, info: { callerSessionId: string; threadId: string; prompt: string }): void {
+    const bot = this.get(botId);
+    if (!bot || !info.threadId || !info.callerSessionId) return;
+    const originGroupId = this.groups.groupForMemberSession(info.callerSessionId);
+    const originChannelBinding = this.deps.channelContextForSession?.(info.callerSessionId) ?? null;
+    const existingItem = this.listItems(bot.id).find(item => item.linkedSessionIds.includes(info.threadId));
+    const tracked = this.workerLifecycle.recordFollowUp({
+      botId: bot.id,
+      callerSessionId: info.callerSessionId,
+      originGroupId,
+      originChannelBinding,
+      threadId: info.threadId,
+      fallbackTitle: existingItem?.title ?? this.workerOwnerBySession.get(info.threadId)?.title,
+    });
+    if (!tracked) return;
+    this.workerOwnerBySession.set(info.threadId, { botId: bot.id, title: tracked.title });
+    if (existingItem && (existingItem.status === 'done' || existingItem.status === 'needs_you' || existingItem.status === 'waiting')) {
+      this.upsertItem({
+        botId: bot.id,
+        id: existingItem.id,
+        status: 'working',
+        question: null,
+        note: `Forwarded follow-up: ${info.prompt.trim().slice(0, 180)}`,
+        noteRole: 'system',
+      });
+    } else {
+      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+      if (info.callerSessionId !== bot.homeSessionId) this.deps.onSessionContextChanged?.(info.callerSessionId);
+      this.notifyChanged();
+    }
+  }
+
+  private captureLiveContextSnapshot(bot: BotDetail): BotLiveContextSnapshot {
+    return {
+      botId: bot.id,
+      botName: bot.name,
+      soulMarkdown: bot.soulMarkdown,
+      memoryMarkdown: this.readUnifiedMemoryMarkdown(bot),
+      topicFiles: readBotTopicMemoryFiles(bot.botDir),
+    };
+  }
+
+  private async collectRecentBotActivityForTidyUp(
+    bot: BotDetail,
+    sinceMs: number,
+  ): Promise<{ hasActivity: boolean; text: string }> {
+    const sections: string[] = [];
+    let hasActivity = false;
+
+    if (bot.homeSessionId && this.deps.sessions.readStoredHistory) {
+      try {
+        const rawHistory = await this.deps.sessions.readStoredHistory(bot.homeSessionId);
+        const messages = Array.isArray(object(rawHistory)?.messages)
+          ? (object(rawHistory)!.messages as Json[])
+          : [];
+        const lines: string[] = [];
+        for (const rawMsg of messages.slice(-40)) {
+          const msg = object(rawMsg);
+          const role = string(msg?.role).trim();
+          if (role !== 'user' && role !== 'assistant') continue;
+          const ts = Number(msg?.timestamp ?? msg?.createdAt ?? 0);
+          if (sinceMs > 0 && Number.isFinite(ts) && ts > 0 && ts <= sinceMs) continue;
+          const rawText = typeof msg?.text === 'string'
+            ? msg.text
+            : (typeof msg?.content === 'string' ? msg.content : '');
+          const cleaned = scrubSecretsFromText(rawText.replace(/\s+/g, ' ').trim());
+          if (!cleaned || cleaned.startsWith('<system-reminder>') || cleaned.startsWith(DELEGATION_TAG_OPEN)) continue;
+          hasActivity = true;
+          lines.push(`${role === 'user' ? 'Owner' : 'Bot'}: ${cleaned.slice(0, 600)}`);
+        }
+        if (lines.length > 0) {
+          sections.push(`### Home Conversation\n${lines.slice(-24).join('\n')}`);
+        }
+      } catch {
+        // Stored history may not exist yet for a newly created session.
+      }
+    }
+
+    const recentWorkers = this.workerLifecycle.listWorkers(bot.id)
+      .filter(w => w.updatedAt > sinceMs && w.lastSummary)
+      .slice(0, 12);
+    if (recentWorkers.length > 0) {
+      hasActivity = true;
+      sections.push([
+        '### Completed & Updated Worker Conversations',
+        ...recentWorkers.map(w => `- [${w.status}] "${w.title}": ${scrubSecretsFromText((w.lastSummary ?? '').slice(0, 320))}`),
+      ].join('\n'));
+    }
+
+    return {
+      hasActivity,
+      text: sections.join('\n\n').slice(0, 24_000),
+    };
+  }
+
+  turnRoutingContextForSession(text: string, metadata: Record<string, Json>, sessionId: string): string {
+    if (!sessionId || this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId)) return '';
+    if (metadata.externalFriendMessage === true || typeof metadata.friendRequestHandoff === 'string') return '';
+    const bot = this.coordinatorBotForSession(sessionId);
+    if (!bot) return '';
+
+    const liveDeltaReminder = this.liveContext.consumeDeltaReminder(
+      sessionId,
+      this.captureLiveContextSnapshot(bot),
+    );
+    if (metadata.botWorkerWakeup === true || text.trimStart().startsWith(DELEGATION_TAG_OPEN)) {
+      return liveDeltaReminder;
+    }
+    const routingNote = this.workerLifecycle.buildFollowUpRoutingNote(sessionId, bot.id);
+    return [liveDeltaReminder, routingNote].filter(Boolean).join('\n\n');
+  }
+
+  observePushChannel(channel: string, value: Json): void {
+    const outcome = this.workerLifecycle.observeWorkerInteractionChannel(channel, value, this.isChineseLocale());
+    if (outcome.statusChange) {
+      this.handleWorkerStatusChange(outcome.statusChange);
+    }
+    if (outcome.wakeup) {
+      this.handleWorkerWakeupSignal(outcome.wakeup);
+    }
   }
 
   observeChatEvents(events: Json[]): void {
     this.lookAround.observeChatEvents(events);
+    this.memoryTidyUp.observeChatEvents(events);
     this.groups.observeChatEvents(events);
+    const isChinese = this.isChineseLocale();
     for (const raw of events) {
+      const channelOutbound = this.workerLifecycle.observeCoordinatorChatEvent(raw);
+      if (channelOutbound && this.deps.deliverChannelMessage) {
+        void this.deps.deliverChannelMessage(channelOutbound.binding, channelOutbound.text).catch(err => {
+          this.deps.log?.(`bot channel wakeup delivery failed: ${String(err)}`);
+        });
+      }
+
       const ev = object(raw);
       const sessionId = typeof ev?.sessionId === 'string' ? ev.sessionId : '';
       const type = typeof ev?.type === 'string' ? ev.type : '';
@@ -1470,45 +1856,195 @@ export class BotsService {
         const homeBot = this.botByHomeSession(sessionId);
         if (homeBot) {
           this.onWorkspaceFileChanged(sessionId);
-          continue;
         }
       }
 
-      const owner = this.workerOwnerBySession.get(sessionId);
-      if (!owner) continue;
-      if (type !== 'done' && !(type === 'api_error' && ev?.terminal === true)) continue;
+      const outcome = this.workerLifecycle.observeWorkerChatEvent(raw, isChinese);
+      if (outcome.statusChange) {
+        this.handleWorkerStatusChange(outcome.statusChange);
+      }
+      if (outcome.wakeup) {
+        this.handleWorkerWakeupSignal(outcome.wakeup);
+      }
+    }
+  }
 
-      const failed = type === 'api_error';
-      const detail = failed
-        ? (typeof ev?.error === 'string' && ev.error.trim() ? ev.error.trim().slice(0, 240) : 'Worker conversation failed')
-        : 'Worker turn completed';
-      const list = this.workerDigestsByBot.get(owner.botId) ?? [];
-      list.unshift({
-        sessionId,
-        title: owner.title,
-        outcome: failed ? 'failed' : 'done',
-        detail,
-        at: Date.now(),
-      });
-      this.workerDigestsByBot.set(owner.botId, list.slice(0, 12));
+  private handleWorkerStatusChange(change: WorkerStatusChangeSignal): void {
+    const { worker, clearedAllPendingRequests } = change;
+    const bot = this.get(worker.botId);
+    if (!bot) return;
 
-      const bot = this.get(owner.botId);
-      if (!bot) continue;
+    if (clearedAllPendingRequests && worker.status === 'working') {
       const items = this.listItems(bot.id);
-      const linked = items.find(item => item.linkedSessionIds.includes(sessionId));
-      if (linked && (linked.status === 'working' || linked.status === 'waiting')) {
+      const linked = items.find(item => item.linkedSessionIds.includes(worker.threadId));
+      if (linked && (linked.status === 'needs_you' || linked.status === 'waiting')) {
         this.upsertItem({
           botId: bot.id,
           id: linked.id,
-          status: failed ? 'needs_you' : 'done',
-          ...(failed ? { question: detail } : {}),
-          note: detail,
+          status: 'working',
+          question: null,
+          snoozedUntil: null,
+        });
+      } else {
+        this.notifyChanged();
+      }
+      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+      if (worker.originSessionId && worker.originSessionId !== bot.homeSessionId) {
+        this.deps.onSessionContextChanged?.(worker.originSessionId);
+      }
+    }
+  }
+
+  private handleWorkerWakeupSignal(signal: WorkerWakeupSignal): void {
+    const { worker, kind, detail, wakeupMessage, shouldWakeCoordinator } = signal;
+    const now = (this.deps.now ?? Date.now)();
+    const list = this.workerDigestsByBot.get(worker.botId) ?? [];
+    list.unshift({
+      sessionId: worker.threadId,
+      title: worker.title,
+      outcome: kind === 'needs_input' || kind === 'usage_limit' ? 'waiting' : kind,
+      detail: detail.slice(0, 240),
+      at: now,
+    });
+    this.workerDigestsByBot.set(worker.botId, list.slice(0, 12));
+
+    const bot = this.get(worker.botId);
+    if (!bot) return;
+
+    const items = this.listItems(bot.id);
+    const linked = items.find(item => item.linkedSessionIds.includes(worker.threadId));
+    if (linked && linked.status !== 'canceled') {
+      if (kind === 'done') {
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          status: 'done',
+          question: null,
+          note: detail.slice(0, 240),
+          noteRole: 'system',
+        });
+      } else if (kind === 'usage_limit') {
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          status: 'waiting',
+          summary: detail.slice(0, 400),
+          question: null,
+          note: detail.slice(0, 240),
           noteRole: 'system',
         });
       } else {
-        if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
-        this.notifyChanged();
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          status: 'needs_you',
+          question: detail.slice(0, 300),
+          note: detail.slice(0, 240),
+          noteRole: 'system',
+        });
       }
+    } else {
+      if (bot.homeSessionId) this.deps.onSessionContextChanged?.(bot.homeSessionId);
+      if (worker.originSessionId && worker.originSessionId !== bot.homeSessionId) {
+        this.deps.onSessionContextChanged?.(worker.originSessionId);
+      }
+      this.notifyChanged();
+    }
+
+    if (!shouldWakeCoordinator) return;
+
+    if (bot.paused) {
+      this.workerLifecycle.holdWakeup(bot.id, {
+        workerThreadId: worker.threadId,
+        workerTitle: worker.title,
+        kind,
+        detail,
+        wakeupMessage,
+        originSessionId: worker.originSessionId,
+        originGroupId: worker.originGroupId,
+        originChannelBinding: worker.originChannelBinding,
+        queuedAt: now,
+      });
+      return;
+    }
+
+    if (worker.originGroupId) {
+      const groupStatus = this.groups.deliverWorkerOutcomeToGroup({
+        groupId: worker.originGroupId,
+        botId: bot.id,
+        workerThreadId: worker.threadId,
+        workerTitle: worker.title,
+        wakeupMessage,
+      });
+      if (groupStatus === 'paused') {
+        this.workerLifecycle.holdWakeup(bot.id, {
+          workerThreadId: worker.threadId,
+          workerTitle: worker.title,
+          kind,
+          detail,
+          wakeupMessage,
+          originSessionId: worker.originSessionId,
+          originGroupId: worker.originGroupId,
+          originChannelBinding: worker.originChannelBinding,
+          queuedAt: now,
+        });
+        return;
+      }
+      if (groupStatus === 'delivered') {
+        return;
+      }
+    }
+
+    void this.deliverWorkerWakeupToCoordinatorSession(bot, worker.originGroupId ? null : worker.originSessionId, worker.originChannelBinding, worker.threadId, wakeupMessage);
+  }
+
+  private flushHeldWakeupsForBot(bot: BotDetail): void {
+    const held = this.workerLifecycle.drainHeldWakeups(bot.id);
+    if (held.length === 0) return;
+    for (const entry of held) {
+      if (entry.originGroupId) {
+        const groupStatus = this.groups.deliverWorkerOutcomeToGroup({
+          groupId: entry.originGroupId,
+          botId: bot.id,
+          workerThreadId: entry.workerThreadId,
+          workerTitle: entry.workerTitle,
+          wakeupMessage: entry.wakeupMessage,
+        });
+        if (groupStatus === 'delivered') continue;
+      }
+      void this.deliverWorkerWakeupToCoordinatorSession(
+        bot,
+        entry.originGroupId ? null : entry.originSessionId,
+        entry.originChannelBinding,
+        entry.workerThreadId,
+        entry.wakeupMessage,
+      );
+    }
+  }
+
+  private async deliverWorkerWakeupToCoordinatorSession(
+    bot: BotDetail,
+    preferredSessionId: string | null,
+    channelBinding: JsonObject | null,
+    workerThreadId: string,
+    wakeupMessage: string,
+  ): Promise<void> {
+    try {
+      const primaryTarget = preferredSessionId?.trim() || bot.homeSessionId || (await this.ensureHomeSession(bot.id)).sessionId;
+      if (!primaryTarget) return;
+      if (channelBinding) {
+        this.workerLifecycle.armPendingChannelWakeup(primaryTarget, channelBinding);
+      }
+      const payload: DelegationDeliveryRequest = {
+        text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
+        displayText: wakeupMessage,
+      };
+      const delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
+      if (!delivered.ok && preferredSessionId && bot.homeSessionId && preferredSessionId !== bot.homeSessionId) {
+        await this.deps.sessions.deliverDelegation(bot.homeSessionId, payload);
+      }
+    } catch (error) {
+      this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);
     }
   }
 
@@ -1723,7 +2259,16 @@ export class BotsService {
       connectors,
       channelSessions: channelSessions.slice(0, 40),
       upNext: this.lookAround.snapshotForBot(bot),
+      tidyUp: this.memoryTidyUp.snapshotForBot(bot),
     };
+  }
+
+  async tidyNow(botId: string): Promise<BotTidyUpState> {
+    return this.memoryTidyUp.tidyNow(botId);
+  }
+
+  async stopTidy(botId: string): Promise<BotTidyUpState> {
+    return this.memoryTidyUp.stopTidy(botId);
   }
 
   async lookNow(raw: Json): Promise<BotUpNextSnapshot> {
@@ -1821,9 +2366,11 @@ export class BotsService {
   }
 
   contextNoteForSession(rendererId: string | undefined): string {
-    if (!rendererId) return '';
+    if (!rendererId || this.isTidyUpSession(rendererId)) return '';
     const bot = this.coordinatorBotForSession(rendererId);
     if (!bot) return '';
+    const liveSnapshot = this.captureLiveContextSnapshot(bot);
+    this.liveContext.recordBaseline(rendererId, liveSnapshot);
     const peers = this.list().bots.filter(peer => peer.id !== bot.id).slice(0, 40);
     const peerLines = peers.length
       ? [
@@ -1840,11 +2387,14 @@ export class BotsService {
       ? 'Autonomy preference: act directly within authorized workspace boundaries and report concise outcomes.'
       : 'Autonomy preference: confirm with the user before destructive, irreversible, or externally visible actions.';
 
-    const memoryText = this.readUnifiedMemoryMarkdown(bot).trim().slice(0, 12_000);
+    const memoryText = liveSnapshot.memoryMarkdown.trim().slice(0, 12_000);
     const memoryBlock = memoryText
       ? `<bot-memory path="${bot.memoryPath}">\n${memoryText}\n</bot-memory>`
       : '';
-    const topicMemoryBlock = this.readExtraMemoryFilesSummary(bot.botDir);
+    const topicIndexBlock = formatTopicMemoryDirectoryIndex(liveSnapshot.topicFiles);
+    const topicMemoryBlock = [topicIndexBlock, this.readExtraMemoryFilesSummary(bot.botDir)]
+      .filter(Boolean)
+      .join('\n\n');
 
     const activeItems = this.listItems(bot.id).filter(item => item.status !== 'done' && item.status !== 'canceled').slice(0, 16);
     const itemsBlock = activeItems.length
@@ -1859,8 +2409,24 @@ export class BotsService {
         ].join('\n')
       : '';
 
+    const trackedWorkers = this.workerLifecycle.listWorkers(bot.id).slice(0, 8);
+    const workersBlock = trackedWorkers.length
+      ? [
+          '### Dispatched Worker Conversations',
+          ...trackedWorkers.map(w => {
+            const repo = w.workdir ? ` [${basename(w.workdir)}]` : '';
+            const summary = w.pendingQuestion
+              ? ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`
+              : w.lastSummary
+                ? ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`
+                : '';
+            return `- \`${w.threadId}\` "${w.title}" (${w.status}${repo})${summary}`;
+          }),
+        ].join('\n')
+      : '';
+
     const digests = this.workerDigestsByBot.get(bot.id) ?? [];
-    const digestsBlock = digests.length
+    const digestsBlock = !workersBlock && digests.length
       ? [
           '### Recent Dispatched Conversation Updates',
           ...digests.slice(0, 6).map(d => `- \`${d.sessionId}\` (${d.title}): ${d.outcome} — ${d.detail}`),
@@ -1871,18 +2437,21 @@ export class BotsService {
       `## Bot Coordinator Profile: ${bot.name} (\`${bot.id}\`)`,
       bot.description ? `Summary: ${bot.description}` : '',
       `Your Bot home folder is \`${bot.botDir}\` (contains \`SOUL.md\`, \`MEMORY.md\`, \`memory/\`, and \`items.json\`).`,
+      [
+        '### Coordinator Operating Contract (Highest Priority)',
+        '- **Stay lightweight and responsive**: You are a coordinator Bot, NOT an inline repository Worker. Only read or edit files inside your own Bot home folder (`SOUL.md`, `MEMORY.md`, `memory/*`). **NEVER** use `read`, `grep`, `glob`, `ls`, `edit`, `write`, `apply_patch`, `bash`, or `task` subagents to inspect, search, debug, build, or modify external project repositories inline in this conversation — even to "quickly check one file" or answer a codebase question.',
+        '- **Dispatch or forward, then finish immediately**:',
+        '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on an active or recent Worker conversation, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
+        '  2. For a new repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job, call `list_projects` (when needed) and dispatch a dedicated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. Never block with `wait_threads` after dispatching or forwarding.',
+        `- **Automatic Worker wakeups**: When a \`${DELEGATION_TAG_OPEN}\` message arrives from one of your dispatched Workers reporting completion, an error, or a pending confirmation/question, summarize the result, key changes, or required user action clearly and concisely for the user. Include \`::created-thread{threadId="<source-thread-id>"}\` on its own line when the user needs to jump to that Worker (for example to approve a permission or answer a prompt), and **do NOT** send a thank-you or acknowledgment back to a completed Worker via \`send_message_to_thread\`.`,
+        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`), or call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items.',
+      ].join('\n'),
       bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
       memoryBlock,
       topicMemoryBlock,
       skillsLine,
       autonomyLine,
-      [
-        '### Cross-Project Task Coordination',
-        '- Keep turns in this coordinator conversation fast, clear, and non-blocking so the user can chat with you anytime.',
-        '- You have unrestricted access to coordinate across all saved projects and regular conversations on this computer: call `list_projects` to inspect available repositories, and use `create_thread` (with a clear `title`; prefer `environment: { type: "worktree" }` for parallel code changes on Git repositories) or `send_message_to_thread` to dispatch substantive coding, media production, or multi-step work.',
-        '- After calling `create_thread`, include `::created-thread{threadId="..."}` on its own line in your response so the user gets an interactive task card that jumps straight to that conversation in Chats, then end your turn without polling.',
-        '- Use `bot_manage_item` to track multi-step items, attach `linkedSessionIds`, or raise genuine blockers (`status: "needs_you"` with `question`) in your right-hand panel.',
-      ].join('\n'),
+      workersBlock,
       itemsBlock,
       digestsBlock,
       peerLines,
@@ -1953,7 +2522,13 @@ export class BotsService {
         return toolText(error instanceof Error ? error.message : String(error), false);
       }
     }
-    return toolText('Unsupported action. Expected list, upsert, or delete.', false);
+    if (action === 'forget_work') {
+      const unboundWorkerThreadId = this.workerLifecycle.clearActiveWorkerForOrigin(bot.id, callerSessionId);
+      this.deps.onSessionContextChanged?.(callerSessionId);
+      this.notifyChanged();
+      return toolText(JSON.stringify({ ok: true, botId: bot.id, unboundWorkerThreadId }));
+    }
+    return toolText('Unsupported action. Expected list, upsert, delete, or forget_work.', false);
   }
 
   async executeSendMessageToBot(rawArgs: Json, callerSessionId: string, check: () => void): Promise<Json> {

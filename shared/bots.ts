@@ -72,6 +72,37 @@ export interface BotItemUpsertInput {
 export const BOT_LOOK_AROUND_CADENCES = ['every-4h', 'every-2h', 'twice-daily', 'mornings'] as const;
 export type BotLookAroundCadence = typeof BOT_LOOK_AROUND_CADENCES[number];
 
+export const BOT_TIDY_UP_CADENCES = ['night', 'week'] as const;
+export type BotTidyUpCadence = typeof BOT_TIDY_UP_CADENCES[number];
+
+export interface BotTidyUpConfig {
+  on: boolean;
+  every: BotTidyUpCadence;
+  since?: number;
+}
+
+export type BotTidyUpPatch = Partial<Omit<BotTidyUpConfig, 'since'>>;
+
+export const DEFAULT_BOT_TIDY_UP: BotTidyUpConfig = {
+  on: true,
+  every: 'night',
+};
+
+export interface BotTidyUpSummary {
+  at: number;
+  addedCount: number;
+  archivedCount: number;
+  filedTopics: string[];
+}
+
+export interface BotTidyUpState {
+  running: boolean;
+  lastTidiedAt?: number;
+  nextAt?: number | null;
+  error?: string | null;
+  lastSummary?: BotTidyUpSummary | null;
+}
+
 export const BOT_LOOK_AROUND_HOURS: Record<BotLookAroundCadence, readonly number[]> = {
   'every-4h': [8, 12, 16, 20],
   'every-2h': [8, 10, 12, 14, 16, 18, 20],
@@ -149,6 +180,7 @@ export interface BotRecord {
   boundChannels: string[];
   disabledConnectors: string[];
   lookAround: BotLookAroundConfig;
+  tidyUp?: BotTidyUpConfig;
   homeSessionId: string | null;
   createdAt: number;
   updatedAt: number;
@@ -180,6 +212,7 @@ export interface BotCreateInput {
   boundChannels?: string[];
   disabledConnectors?: string[];
   lookAround?: BotLookAroundPatch;
+  tidyUp?: BotTidyUpPatch;
   templateId?: BotTemplateId;
 }
 
@@ -197,6 +230,7 @@ export interface BotUpdateInput {
   boundChannels?: string[];
   disabledConnectors?: string[];
   lookAround?: BotLookAroundPatch;
+  tidyUp?: BotTidyUpPatch;
 }
 
 export interface BotMemorySnapshot {
@@ -205,6 +239,7 @@ export interface BotMemorySnapshot {
   memoryMarkdown: string;
   soulPath: string;
   memoryPath: string;
+  tidyUp?: BotTidyUpState;
 }
 
 export interface BotAutomationRunInfo {
@@ -272,6 +307,7 @@ export interface BotActivitySnapshot {
   connectors: BotSystemConnectorSummary[];
   channelSessions: BotChannelSessionSummary[];
   upNext?: BotUpNextSnapshot;
+  tidyUp?: BotTidyUpState;
 }
 
 export interface BotTemplateDefinition {
@@ -744,6 +780,106 @@ export function computeNextLookAroundSlot(
       }
       return slotMs;
     }
+  }
+  return null;
+}
+
+export const BOT_TIDY_UP_HOUR = 3;
+export const BOT_TIDY_UP_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const BOT_TIDY_UP_WEEKLY_SPAN_MS = 6.5 * 24 * 60 * 60 * 1000;
+
+export function isBotTidyUpCadence(value: unknown): value is BotTidyUpCadence {
+  return typeof value === 'string' && (BOT_TIDY_UP_CADENCES as readonly string[]).includes(value);
+}
+
+export function normalizeBotTidyUp(raw: unknown): BotTidyUpConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_BOT_TIDY_UP };
+  }
+  const obj = raw as Record<string, unknown>;
+  const on = typeof obj.on === 'boolean' ? obj.on : DEFAULT_BOT_TIDY_UP.on;
+  const every = isBotTidyUpCadence(obj.every) ? obj.every : DEFAULT_BOT_TIDY_UP.every;
+  const since = typeof obj.since === 'number' && Number.isFinite(obj.since) && obj.since > 0
+    ? Math.floor(obj.since)
+    : undefined;
+  return {
+    on,
+    every,
+    ...(since !== undefined ? { since } : {}),
+  };
+}
+
+export function patchBotTidyUp(
+  current: BotTidyUpConfig | undefined,
+  patch: BotTidyUpPatch | undefined,
+  now = Date.now(),
+): BotTidyUpConfig {
+  const base = normalizeBotTidyUp(current);
+  if (!patch) return base;
+  const nextOn = typeof patch.on === 'boolean' ? patch.on : base.on;
+  const nextEvery = isBotTidyUpCadence(patch.every) ? patch.every : base.every;
+  const turnedOn = nextOn && !base.on;
+  const nextSince = turnedOn ? Math.floor(now) : base.since;
+  return {
+    on: nextOn,
+    every: nextEvery,
+    ...(nextSince !== undefined ? { since: nextSince } : {}),
+  };
+}
+
+/**
+ * Compute the overnight memory tidy-up slot (03:00 local time) that is due at
+ * `now`, including catch-up if the host woke up later in the day.
+ */
+export function computeDueTidyUpSlot(
+  config: BotTidyUpConfig | undefined,
+  now: number,
+  lastTidiedAt?: number,
+): number | null {
+  const normalized = normalizeBotTidyUp(config);
+  if (!normalized.on) return null;
+  const d = new Date(now);
+  const todaySlot = new Date(d.getFullYear(), d.getMonth(), d.getDate(), BOT_TIDY_UP_HOUR, 0, 0, 0).getTime();
+  const candidateSlot = todaySlot <= now
+    ? todaySlot
+    : new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1, BOT_TIDY_UP_HOUR, 0, 0, 0).getTime();
+
+  if (normalized.since !== undefined && candidateSlot < normalized.since) return null;
+  if (lastTidiedAt !== undefined && Number.isFinite(lastTidiedAt) && lastTidiedAt > 0) {
+    if (lastTidiedAt >= candidateSlot) return null;
+    if (now - lastTidiedAt < BOT_TIDY_UP_COOLDOWN_MS) return null;
+    if (normalized.every === 'week' && candidateSlot - lastTidiedAt < BOT_TIDY_UP_WEEKLY_SPAN_MS) {
+      return null;
+    }
+  }
+  return candidateSlot;
+}
+
+export function computeNextTidyUpSlot(
+  config: BotTidyUpConfig | undefined,
+  now: number,
+  lastTidiedAt?: number,
+): number | null {
+  const normalized = normalizeBotTidyUp(config);
+  if (!normalized.on) return null;
+  const baseDate = new Date(now);
+  for (let dayOffset = 0; dayOffset <= 10; dayOffset++) {
+    const slotMs = new Date(
+      baseDate.getFullYear(),
+      baseDate.getMonth(),
+      baseDate.getDate() + dayOffset,
+      BOT_TIDY_UP_HOUR,
+      0,
+      0,
+      0,
+    ).getTime();
+    if (slotMs <= now) continue;
+    if (normalized.since !== undefined && slotMs < normalized.since) continue;
+    if (lastTidiedAt !== undefined && Number.isFinite(lastTidiedAt) && lastTidiedAt > 0) {
+      if (slotMs - lastTidiedAt < BOT_TIDY_UP_COOLDOWN_MS) continue;
+      if (normalized.every === 'week' && slotMs - lastTidiedAt < BOT_TIDY_UP_WEEKLY_SPAN_MS) continue;
+    }
+    return slotMs;
   }
   return null;
 }

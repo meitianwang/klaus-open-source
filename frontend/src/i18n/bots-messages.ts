@@ -222,6 +222,20 @@ export const botsEn: Record<string, string> = {
   bots_look_weekdays_only: 'Weekdays only (skip weekends)',
   bots_look_focus_label: 'Check-in focus (optional)',
   bots_look_focus_placeholder: 'e.g. Watch unfinished PR reviews, failing builds, or release blockers',
+  // Header fresh chat & nightly memory tidy-up
+  bots_header_new_chat: 'New chat',
+  bots_tidy_settings_title: 'Nightly Memory Tidy-Up',
+  bots_tidy_settings_desc: 'Consolidates MEMORY.md overnight at 03:00 on days with new activity, moves long details into memory/ topic files, and archives superseded notes.',
+  bots_tidy_enable_label: 'Automatic nightly tidy-up',
+  bots_tidy_cadence_label: 'Tidy cadence',
+  bots_tidy_cadence_night: 'Every night with new activity (03:00)',
+  bots_tidy_cadence_week: 'Once a week (Sunday 03:00)',
+  bots_tidy_run_now: 'Tidy now',
+  bots_tidy_running: 'Tidying memory…',
+  bots_tidy_stop: 'Stop',
+  bots_tidy_last_run: 'Last tidied {time}',
+  bots_tidy_next_slot: 'Next slot: {time}',
+  bots_tidy_summary_stats: '+{added} / -{removed} lines',
 }
 
 export const botsZh: Record<string, string> = {
@@ -448,4 +462,18 @@ export const botsZh: Record<string, string> = {
   bots_look_weekdays_only: '仅工作日巡检（周末休息）',
   bots_look_focus_label: '重点关注方向（选填）',
   bots_look_focus_placeholder: '例如：重点留意未收尾的项目改动、待跟进阻塞项或近期排期',
+  // 顶部新对话与夜间记忆自动整理
+  bots_header_new_chat: '新对话',
+  bots_tidy_settings_title: '夜间记忆自动整理',
+  bots_tidy_settings_desc: '有新进展的夜晚在 03:00 安静整合 MEMORY.md，将长篇细节归档到 memory/ 专题文件，过期旧记录移入 archive.md。',
+  bots_tidy_enable_label: '启用夜间自动整理',
+  bots_tidy_cadence_label: '整理频率',
+  bots_tidy_cadence_night: '每晚（当天有新进展时 03:00）',
+  bots_tidy_cadence_week: '每周一次（周日 03:00）',
+  bots_tidy_run_now: '立即整理',
+  bots_tidy_running: '正在整理记忆…',
+  bots_tidy_stop: '停止',
+  bots_tidy_last_run: '{time}整理过',
+  bots_tidy_next_slot: '下次窗口：{time}',
+  bots_tidy_summary_stats: '+{added} / -{removed} 行',
 }

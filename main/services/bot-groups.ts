@@ -703,6 +703,160 @@ export class BotGroupsService {
     }
   }
 
+  memberSessionIdsForBot(botId: string): string[] {
+    if (!botId) return [];
+    const out: string[] = [];
+    for (const record of this.readAllRecordsRaw()) {
+      for (const member of record.members) {
+        if (member.botId === botId && member.sessionId) {
+          out.push(member.sessionId);
+        }
+      }
+    }
+    return out;
+  }
+
+  groupForMemberSession(sessionId: string | null | undefined): string | null {
+    if (!sessionId) return null;
+    for (const record of this.readAllRecordsRaw()) {
+      if (record.members.some(m => m.sessionId === sessionId)) {
+        return record.id;
+      }
+    }
+    return null;
+  }
+
+  deliverWorkerOutcomeToGroup(args: {
+    groupId: string;
+    botId: string;
+    workerThreadId: string;
+    workerTitle: string;
+    wakeupMessage: string;
+  }): 'delivered' | 'paused' | 'missing' {
+    const record = this.readRecord(args.groupId);
+    if (!record) return 'missing';
+    const member = record.members.find(m => m.botId === args.botId);
+    const bot = this.deps.getBot(args.botId);
+    if (!member || !bot) return 'missing';
+    if (bot.paused) return 'paused';
+
+    this.enqueueGroupExecution(record.id, async () => {
+      if (this.closed) return;
+      const liveRecord = this.readRecord(args.groupId);
+      const liveBot = this.deps.getBot(args.botId);
+      const liveMember = liveRecord?.members.find(m => m.botId === args.botId);
+      if (!liveRecord || !liveBot || !liveMember || liveBot.paused) return;
+
+      const messages = this.readMessages(liveRecord.id);
+      const now = this.now();
+      let targetMsg = messages.at(-1);
+      if (!targetMsg) {
+        targetMsg = {
+          id: randomUUID(),
+          groupId: liveRecord.id,
+          sequence: 1,
+          rootSequence: 1,
+          author: { kind: 'bot', botId: liveBot.id, botName: liveBot.name },
+          text: args.workerTitle,
+          createdAt: now,
+          turns: [],
+        };
+        messages.push(targetMsg);
+      }
+
+      const wakeupTurn: BotGroupTurnRecord = {
+        turnId: randomUUID(),
+        botId: liveBot.id,
+        botName: liveBot.name,
+        botTone: liveBot.tone,
+        botGlyph: liveBot.glyph,
+        sessionId: liveMember.sessionId,
+        status: 'queued',
+        text: '',
+        createdThreadIds: [],
+        round: 0,
+        startedAt: now,
+      };
+      targetMsg.turns.push(wakeupTurn);
+      this.writeMessages(liveRecord.id, messages);
+
+      const groupSummary = this.summarize(liveRecord);
+      const peers = groupSummary.memberSnapshots.filter(m => m.botId !== liveBot.id);
+      const peerRoster = peers.length > 0
+        ? peers.map(p => `- @${p.name} (${p.botId})${p.description ? `: ${p.description}` : ''}`).join('\n')
+        : '- (No other active Bots in this group)';
+      const roomHistoryText = this.buildIncrementalRoomHistory(messages, targetMsg.id, wakeupTurn.turnId, liveMember);
+      const customPrompt = [
+        `# Group Room Context: "${groupSummary.name}"`,
+        `You are speaking as **${liveBot.name}** inside a shared multi-Bot group room.`,
+        '',
+        '## Peers in This Room',
+        peerRoster,
+        '',
+        ...(roomHistoryText ? [
+          '<quoted_room_history>',
+          roomHistoryText,
+          '</quoted_room_history>',
+          '',
+        ] : []),
+        '## Dispatched Worker Update',
+        `Worker conversation \`${args.workerThreadId}\` ("${args.workerTitle}") that you dispatched from this group room just reported:`,
+        '',
+        args.wakeupMessage,
+        '',
+        '## Instructions',
+        '- Summarize the outcome, changed files, or pending blocker concisely for the owner in plain language. Do NOT reply `(pass)` and do NOT call `send_message_to_thread` back to a completed Worker unless starting genuine follow-up work.',
+        `- Include \`::created-thread{threadId="${args.workerThreadId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`,
+        '- If a peer Bot in this room owns the next stage, mention them explicitly as `@PeerName`.',
+      ].join('\n');
+
+      const outcome = await this.runSingleMemberTurn({
+        record: liveRecord,
+        bot: liveBot,
+        member: liveMember,
+        messages,
+        message: targetMsg,
+        turn: wakeupTurn,
+        totalTurnsInWave: 1,
+        firstSpeakerInOpenRound: true,
+        customPrompt,
+      });
+
+      const freshRecord = this.readRecord(liveRecord.id);
+      const freshMessages = this.readMessages(liveRecord.id);
+      const freshMsg = freshMessages.find(m => m.id === targetMsg!.id);
+      const freshTurn = freshMsg?.turns.find(t => t.turnId === wakeupTurn.turnId);
+      if (!freshRecord || !freshMsg || !freshTurn) return;
+
+      if (outcome.status === 'stopped') {
+        freshTurn.status = 'stopped';
+        freshTurn.finishedAt = this.now();
+      } else if (outcome.status === 'error') {
+        freshTurn.status = 'error';
+        freshTurn.error = outcome.error || 'Turn failed';
+        freshTurn.finishedAt = this.now();
+      } else {
+        freshTurn.status = 'done';
+        freshTurn.finishedAt = this.now();
+        const freshMember = freshRecord.members.find(m => m.botId === freshTurn.botId);
+        if (freshMember) freshMember.lastSeenSequence = freshMsg.sequence;
+        const preview = cleanReplyDisplayText(freshTurn.text).replace(/\s+/g, ' ').slice(0, 160);
+        freshRecord.updatedAt = freshTurn.finishedAt;
+        if (preview) {
+          freshRecord.lastMessagePreview = preview;
+          freshRecord.lastSpeakerName = freshTurn.botName;
+        }
+        freshRecord.unreadCount = (freshRecord.unreadCount || 0) + 1;
+      }
+      this.writeMessages(liveRecord.id, freshMessages);
+      this.writeRecord(freshRecord);
+      const finalSummary = this.summarize(freshRecord);
+      this.deps.emitGroupEvent({ type: 'room-updated', groupId: liveRecord.id, group: finalSummary, message: freshMsg });
+      this.broadcastGroupsChanged();
+    });
+    return 'delivered';
+  }
+
   private async retireMemberFromGroup(groupId: string, member: BotGroupMember): Promise<void> {
     const active = this.activeTurnsBySession.get(member.sessionId);
     if (active && !active.settled) {
@@ -1172,11 +1326,12 @@ export class BotGroupsService {
     turn: BotGroupTurnRecord;
     totalTurnsInWave: number;
     firstSpeakerInOpenRound: boolean;
+    customPrompt?: string;
   }): Promise<{ status: 'done' | 'stopped' | 'error'; error: string | null }> {
     const { record, bot, member, messages, message, turn, totalTurnsInWave, firstSpeakerInOpenRound } = args;
     const summaryBefore = this.summarize(record);
     const roomHistoryText = this.buildIncrementalRoomHistory(messages, message.id, turn.turnId, member);
-    const prompt = this.buildMemberTurnPrompt({
+    const prompt = args.customPrompt ?? this.buildMemberTurnPrompt({
       group: summaryBefore,
       bot,
       humanMessage: message,

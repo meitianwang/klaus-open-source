@@ -65,6 +65,7 @@ export interface ThreadToolsDeps {
     directory(rendererId: string): Promise<string>;
   };
   isPrivateThread(threadId: string): boolean;
+  isHiddenTargetThread?(threadId: string): boolean;
   /**
    * Facts about THIS computer for `list_hosts`: its platform and app version.
    * Injected rather than read from `process` so a test can pin the entry, and so
@@ -116,7 +117,9 @@ export interface ThreadToolsDeps {
   /** Optional Bot attribution stamped on conversations created from a Bot home chat. */
   botAttribution?(callerSessionId: string): { botId: string; botName: string; botTone: string; botGlyph: string } | null;
   /** Optional notification when a Bot creates a new task conversation. */
-  onBotThreadDispatched?(botId: string, info: { threadId: string; title?: string; workdir?: string; prompt: string }): void;
+  onBotThreadDispatched?(botId: string, info: { callerSessionId: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean }): void;
+  /** Optional notification when a Bot forwards a follow-up to a local conversation. */
+  onBotThreadFollowUp?(botId: string, info: { callerSessionId: string; threadId: string; prompt: string }): void;
 }
 
 const integer = (minimum: number, maximum: number, fallback: number): JsonObject => ({ type: 'integer', minimum, maximum, default: fallback });
@@ -1121,7 +1124,7 @@ export class ThreadToolsService {
   }
 
   private assertReadable(id: string): void {
-    if (this.deps.isPrivateThread(id)) throw new Error('The conversation was not found.');
+    if (this.deps.isPrivateThread(id) || this.deps.isHiddenTargetThread?.(id)) throw new Error('The conversation was not found.');
   }
 
   /**
@@ -1158,6 +1161,14 @@ export class ThreadToolsService {
         if (!delivered.ok) {
           if (delivered.unconfirmed || delivered.removed) return { ...delivered, threadId: args.threadId, delivered: delivered.removed ? 'removed' : 'unconfirmed' };
           throw new Error(delivered.error);
+        }
+        const attribution = this.deps.botAttribution?.(caller);
+        if (attribution) {
+          this.deps.onBotThreadFollowUp?.(attribution.botId, {
+            callerSessionId: caller,
+            threadId: args.threadId,
+            prompt: args.prompt,
+          });
         }
         return { ok: true, threadId: args.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started',
           overridesApplied: delivered.overridesApplied, archived: delivered.archived,
@@ -1277,10 +1288,12 @@ export class ThreadToolsService {
     });
     if (attribution) {
       this.deps.onBotThreadDispatched?.(attribution.botId, {
+        callerSessionId: context.sessionId,
         threadId,
         ...(args.title === undefined ? {} : { title: args.title }),
         ...(workdir === undefined ? {} : { workdir }),
         prompt: args.prompt,
+        deliveredOk: delivered.ok,
       });
     }
     return { ok: delivered.ok, threadId, hostId: 'local', kind: 'klaus',
@@ -1477,7 +1490,7 @@ export class ThreadToolsService {
     for (const value of values) {
       const row = object(value), id = row.id;
       if (typeof id !== 'string' || !id || id.length > 512) throw new Error('The engine returned an invalid conversation list.');
-      if (this.deps.isPrivateThread(id) || row.deleted === true || (row.archived === true) !== archived || seen.has(id)) continue;
+      if (this.deps.isPrivateThread(id) || this.deps.isHiddenTargetThread?.(id) || row.deleted === true || (row.archived === true) !== archived || seen.has(id)) continue;
       seen.add(id); result.push(row);
     }
     return result;

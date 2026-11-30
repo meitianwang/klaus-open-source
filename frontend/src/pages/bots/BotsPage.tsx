@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import { useState } from 'react'
+import { Icon } from '../../components/Icon'
 import { t as tGlobal, useT } from '../../i18n'
 import {
   BOT_TEMPLATES,
@@ -21,6 +22,7 @@ import {
   findBotByHomeSessionId,
   findBotById,
   findBotGroupById,
+  findLinkedItemForDispatchedSession,
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
@@ -30,6 +32,7 @@ import {
   refreshBotActivity,
   refreshBotGroupsList,
   refreshBotsList,
+  resetBotHomeChat,
   returnFromBotsCreateOverlay,
   setBotSettingsOpenInPanel,
   syncBotPanelSurfaceState,
@@ -42,7 +45,9 @@ function currentLocaleKind(): 'zh' | 'en' {
 }
 
 function BotHeaderBar() {
+  const t = useT()
   const snap = useBotsState()
+  const [resetting, setResetting] = useState(false)
   if (snap.railSection !== 'bots') return null
   if (snap.subMode === 'create' || snap.subMode === 'create-group') return null
   if (snap.subMode === 'group') {
@@ -61,11 +66,33 @@ function BotHeaderBar() {
   const activeBot = findBotByHomeSessionId(currentId) ?? findBotById(snap.activeBotId) ?? snap.bots[0] ?? null
   if (!activeBot) return null
 
+  const handleResetChat = async () => {
+    if (resetting) return
+    setResetting(true)
+    try {
+      await resetBotHomeChat(activeBot.id)
+    } finally {
+      setResetting(false)
+    }
+  }
+
   return (
     <div className={styles.headerBar}>
       <div className={styles.headerIdentity}>
         <BotAvatar tone={activeBot.tone} glyph={activeBot.glyph} avatarUrl={activeBot.avatarDataUrl} size={22} />
         <span className={styles.headerName}>{activeBot.name}</span>
+      </div>
+      <div className={styles.headerActions}>
+        <button
+          type="button"
+          className={styles.headerNewChatBtn}
+          data-bot-new-chat={activeBot.id}
+          disabled={resetting}
+          onClick={() => void handleResetChat()}
+        >
+          <Icon name="plus" size={12} />
+          <span>{t('bots_header_new_chat')}</span>
+        </button>
       </div>
     </div>
   )
@@ -285,15 +312,19 @@ export function BotInlineDispatchedCard({
   const snap = useBotsState()
   const ownerBot = findBotByHomeSessionId(botSessionId) ?? findBotById(snap.activeBotId)
   const item = snap.dispatchedSessions.find(row => row.id === threadId)
+  const linkedItem = findLinkedItemForDispatchedSession(threadId, snap)
+  const isRateWaiting = !item?.waiting && linkedItem?.status === 'waiting'
 
   const title = item?.title || t('bots_card_enter_session')
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
   const statusLabel = item?.waiting
     ? t('bots_card_status_waiting')
-    : item?.working
-      ? t('bots_card_status_working')
-      : t('bots_card_status_done')
-  const statusCls = item?.waiting
+    : isRateWaiting
+      ? t('bots_item_status_waiting')
+      : item?.working
+        ? t('bots_card_status_working')
+        : t('bots_card_status_done')
+  const statusCls = item?.waiting || isRateWaiting
     ? styles.statusWaiting
     : item?.working
       ? styles.statusWorking
@@ -309,6 +340,7 @@ export function BotInlineDispatchedCard({
         <div className={styles.taskSubline}>
           <span>{projectLabel}</span>
           {item?.gitBranch && <span>· {item.gitBranch}</span>}
+          {isRateWaiting && linkedItem?.summary && <span>· {linkedItem.summary}</span>}
         </div>
       </div>
       <div className={styles.taskActions}>
@@ -352,6 +384,7 @@ export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): st
   const snap = getBotsState()
   return threadIds.map(threadId => {
     const item = snap.dispatchedSessions.find(d => d.id === threadId) ?? null
+    const linkedItem = findLinkedItemForDispatchedSession(threadId, snap)
     const known = (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(threadId) : null) || null
     const rawTitle = (item?.title || (typeof known?.title === 'string' ? known.title.trim() : '') || '').trim()
     const title = rawTitle || tGlobal('chat_activity_created_thread_label')
@@ -359,18 +392,21 @@ export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): st
     const projectLabel = projectName || tGlobal('bots_card_regular_chat')
     const gitBranch = item?.gitBranch || (typeof known?.gitBranch === 'string' && known.gitBranch.trim() ? known.gitBranch.trim() : null)
     const waiting = Boolean(item?.waiting)
+    const isRateWaiting = !waiting && linkedItem?.status === 'waiting'
     const working = Boolean(item?.working ?? known?.isWorking)
     const statusLabel = waiting
       ? tGlobal('bots_card_status_waiting')
-      : working
-        ? tGlobal('bots_card_status_working')
-        : tGlobal('bots_card_status_done')
-    const statusCls = waiting
+      : isRateWaiting
+        ? tGlobal('bots_item_status_waiting')
+        : working
+          ? tGlobal('bots_card_status_working')
+          : tGlobal('bots_card_status_done')
+    const statusCls = waiting || isRateWaiting
       ? styles.statusWaiting
       : working
         ? styles.statusWorking
         : styles.statusDone
-    const enterLabel = working && !waiting ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
+    const enterLabel = working && !waiting && !isRateWaiting ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
     return `<div class="${styles.inlineTaskCard}" data-bot-dispatched-thread-id="${escapeBotCardHtml(threadId)}">`
       + `<div class="${styles.taskMain}">`
       + `<div class="${styles.taskTitleLine}">`
@@ -380,6 +416,7 @@ export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): st
       + `<div class="${styles.taskSubline}">`
       + `<span>${escapeBotCardHtml(projectLabel)}</span>`
       + (gitBranch ? `<span>· ${escapeBotCardHtml(gitBranch)}</span>` : '')
+      + (isRateWaiting && linkedItem?.summary ? `<span>· ${escapeBotCardHtml(linkedItem.summary)}</span>` : '')
       + `</div>`
       + `</div>`
       + `<div class="${styles.taskActions}">`

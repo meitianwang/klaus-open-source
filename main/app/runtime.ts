@@ -423,6 +423,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     mobile?.acceptDesktopPush(channel, [value]);
     notifications?.input(channel, value);
     petActivity?.input(channel, value);
+    bots?.observePushChannel(channel, value);
     if (mobile && channel === 'app:preferences-changed') mobile.notePreferencesChanged(string(object(value)?.key));
     if (mobile && channel === 'permission:request') {
       const owner = mobileEngineOwner(sessions); if (owner) mobile.publishPermissionRequest(object(value) ?? {}, owner);
@@ -874,6 +875,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     conversationContext: async (references, currentSessionId) => conversationContextBlock(references, currentSessionId),
     botContext: (references, currentSessionId) => bots ? bots.botReferenceContextBlock(references, currentSessionId) : '',
+    botTurnContext: (text, metadata, sessionId) => bots ? bots.turnRoutingContextForSession(text, metadata, sessionId) : '',
     friendContext: (text, metadata, sessionId) => friends ? friends.composerContext(text, metadata, sessionId) : Promise.resolve(''),
     friendDispatch: (text, metadata, sessionId) => friends ? friends.dispatchComposer(text, metadata, sessionId) : Promise.resolve(false),
     friendAccountId: () => communicationAccount()?.userId,
@@ -889,6 +891,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // and it is why ThreadToolsService ALSO guards at execution time.
       const isBotCoordinator = Boolean(rendererId && bots?.coordinatorBotForSession(rendererId));
       const isBotLookAround = Boolean(rendererId && bots?.isLookAroundSession(rendererId));
+      const isBotTidyUp = Boolean(rendererId && bots?.isTidyUpSession(rendererId));
+      if (isBotTidyUp) return [];
       const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator) && !isBotLookAround);
       // The summary text has exactly one consumer: the pet surface on screen.
       // While that surface is hidden the tool stays out of the session, so no
@@ -923,6 +927,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       !workspaces.remoteBinding(rendererId) ? workspaceDependencyNote() : '',
       bots?.contextNoteForSession(rendererId) ?? '',
     ].filter(Boolean).join('\n\n'),
+    sessionCommandHooks: rendererId => bots?.coordinatorCommandHooksForSession(rendererId) ?? [],
     spawnOptions: () => ({
       command: engineExecutable,
       args: [], env: desktopEngineEnvironment(configRoot),
@@ -1130,9 +1135,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;
   const threadTools = new ThreadToolsService({
-    sessions, isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
+    sessions,
+    isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
+    isHiddenTargetThread: id => Boolean(bots?.isInternalThread(id)),
     botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
+    onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info),
     remote: {
       discover: signal => {
         if (!remoteThreads) throw new IpcHandlerError('APP_STARTING', 'Remote chat communication is starting');
@@ -2558,12 +2566,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         { frame: true },
       ),
       interrupt: id => sessions.interrupt(id, undefined, 'system'),
+      readStoredHistory: id => sessions.storedHistory(id),
+      isSessionWorking: id => state.isWorking(id),
     },
     bindSessionWorkdir: (sessionId, workdir) => {
       void workspaces.setWorkdir({ sessionId, workdir }).catch(() => {});
     },
     onHomeSessionCreated: row => {
       chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id ?? ''), title: String(row.title ?? '') }]);
+    },
+    projectRoots: () => {
+      const roots = object(workspaces.projectsList())?.roots;
+      const rows = Array.isArray(roots) ? roots : [];
+      return rows.flatMap(entry => {
+        const path = typeof object(entry)?.path === 'string' ? object(entry)!.path as string : '';
+        return path.trim() ? [path.trim()] : [];
+      });
     },
     projectsSummary: () => {
       const roots = object(workspaces.projectsList())?.roots;
@@ -2586,6 +2604,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     cronRuntime,
     channels: () => channels.list(),
     channelContextForSession: id => channelTurns.contextFor(id),
+    deliverChannelMessage: async (binding, content) => {
+      await channels.deliverToBinding(binding, content);
+    },
     connectors: connectors?.service,
     emitChanged: snapshot => {
       emit('bots:changed', snapshot as unknown as Json);

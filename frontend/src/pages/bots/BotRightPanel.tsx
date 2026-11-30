@@ -5,7 +5,9 @@ import { useT } from '../../i18n'
 import {
   BOT_GROUP_MEMBER_MIN,
   BOT_LOOK_AROUND_CADENCES,
+  BOT_TIDY_UP_CADENCES,
   DEFAULT_BOT_LOOK_AROUND,
+  DEFAULT_BOT_TIDY_UP,
   type BotActivitySnapshot,
   type BotAutonomy,
   type BotDetail,
@@ -16,6 +18,7 @@ import {
   type BotItemStatus,
   type BotLookAroundCadence,
   type BotMemorySnapshot,
+  type BotTidyUpCadence,
   type BotTone,
   type BotUpNextSnapshot,
 } from '../../../../shared/bots'
@@ -32,12 +35,15 @@ import {
   findBotByHomeSessionId,
   findBotById,
   findBotGroupById,
+  findLinkedItemForDispatchedSession,
   jumpFromBotToSession,
   markBotUpNextSeen,
   refreshBotActivity,
   stopBotGroupExecution,
   stopBotLookRun,
+  stopBotMemoryTidyRun,
   triggerBotLookNow,
+  triggerBotMemoryTidyNow,
   updateBotGroupProfile,
   updateBotProfile,
   upsertBotItem,
@@ -187,9 +193,16 @@ function cadenceLabelKey(every: BotLookAroundCadence): string {
   }
 }
 
+function tidyCadenceLabelKey(every: BotTidyUpCadence): string {
+  return every === 'week' ? 'bots_tidy_cadence_week' : 'bots_tidy_cadence_night'
+}
+
 function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const t = useT()
+  const locale = currentLocaleKind()
+  const snap = useBotsState()
   const initialLook = bot.lookAround ?? DEFAULT_BOT_LOOK_AROUND
+  const initialTidy = bot.tidyUp ?? DEFAULT_BOT_TIDY_UP
   const [name, setName] = useState(bot.name)
   const [description, setDescription] = useState(bot.description)
   const [tone, setTone] = useState<BotTone>(bot.tone)
@@ -203,13 +216,20 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [lookEvery, setLookEvery] = useState<BotLookAroundCadence>(initialLook.every)
   const [lookWeekdaysOnly, setLookWeekdaysOnly] = useState<boolean>(Boolean(initialLook.weekdaysOnly))
   const [lookFocus, setLookFocus] = useState<string>(initialLook.focus ?? '')
+  const [tidyOn, setTidyOn] = useState<boolean>(Boolean(initialTidy.on))
+  const [tidyEvery, setTidyEvery] = useState<BotTidyUpCadence>(initialTidy.every)
+  const [tidyBusy, setTidyBusy] = useState(false)
   const [memoryMarkdown, setMemoryMarkdown] = useState('')
   const [saving, setSaving] = useState(false)
   const [savedFlash, setSavedFlash] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
+  const liveTidyState = snap.activityByBotId[bot.id]?.tidyUp
+  const tidyRunning = tidyBusy || Boolean(liveTidyState?.running)
+
   useEffect(() => {
     const nextLook = bot.lookAround ?? DEFAULT_BOT_LOOK_AROUND
+    const nextTidy = bot.tidyUp ?? DEFAULT_BOT_TIDY_UP
     setName(bot.name)
     setDescription(bot.description)
     setTone(bot.tone)
@@ -222,7 +242,10 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     setLookEvery(nextLook.every)
     setLookWeekdaysOnly(Boolean(nextLook.weekdaysOnly))
     setLookFocus(nextLook.focus ?? '')
+    setTidyOn(Boolean(nextTidy.on))
+    setTidyEvery(nextTidy.every)
     setConfirmDelete(false)
+    setSavedFlash(false)
     let cancelled = false
     window.klaus?.bots?.readMemory({ id: bot.id }).then((mem: BotMemorySnapshot) => {
       if (!cancelled) setMemoryMarkdown(mem.memoryMarkdown)
@@ -263,6 +286,10 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
           every: lookEvery,
           weekdaysOnly: lookWeekdaysOnly,
           focus: lookFocus.trim(),
+        },
+        tidyUp: {
+          on: tidyOn,
+          every: tidyEvery,
         },
       })
       if (window.klaus?.bots?.writeMemory) {
@@ -440,6 +467,83 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
             placeholder={t('bots_settings_memory_placeholder')}
             onChange={e => setMemoryMarkdown(e.target.value)}
           />
+        </div>
+
+        <div className={styles.lookSettingsCard} data-bot-tidy-card={bot.id}>
+          <div className={styles.lookSettingsHead}>
+            <div>
+              <div className={styles.label}>{t('bots_tidy_settings_title')}</div>
+              <div className={styles.hint}>{t('bots_tidy_settings_desc')}</div>
+            </div>
+            <label className={styles.lookSwitchWrap}>
+              <input
+                type="checkbox"
+                checked={tidyOn}
+                aria-label={t('bots_tidy_enable_label')}
+                onChange={e => setTidyOn(e.target.checked)}
+              />
+              <span>{t('bots_tidy_enable_label')}</span>
+            </label>
+          </div>
+
+          {tidyOn && (
+            <div className={styles.lookSettingsFields}>
+              <div className={styles.field}>
+                <label id="bots-tidy-cadence-label" className={styles.label} htmlFor="bots-tidy-cadence-trigger">{t('bots_tidy_cadence_label')}</label>
+                <DropdownSelect
+                  triggerId="bots-tidy-cadence-trigger"
+                  ariaLabelledBy="bots-tidy-cadence-label"
+                  block
+                  value={tidyEvery}
+                  items={BOT_TIDY_UP_CADENCES.map(cad => ({
+                    value: cad,
+                    label: t(tidyCadenceLabelKey(cad)),
+                  }))}
+                  onChange={val => setTidyEvery(val as BotTidyUpCadence)}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className={styles.needsYouFoot}>
+            <button
+              type="button"
+              className={styles.panelSubtleBtn}
+              data-bot-tidy-action={tidyRunning ? 'stop' : 'run'}
+              onClick={() => {
+                if (tidyRunning) {
+                  void stopBotMemoryTidyRun(bot.id).finally(() => setTidyBusy(false))
+                  return
+                }
+                setTidyBusy(true)
+                void triggerBotMemoryTidyNow(bot.id)
+                  .then(mem => {
+                    if (mem?.memoryMarkdown !== undefined) setMemoryMarkdown(mem.memoryMarkdown)
+                  })
+                  .catch(() => {})
+                  .finally(() => setTidyBusy(false))
+              }}
+            >
+              {tidyRunning ? t('bots_tidy_stop') : t('bots_tidy_run_now')}
+            </button>
+            {tidyRunning && (
+              <span className={styles.panelMetaTime}>{t('bots_tidy_running')}</span>
+            )}
+            {!tidyRunning && liveTidyState?.lastTidiedAt ? (
+              <span className={styles.panelMetaTime}>
+                {t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))}
+                {liveTidyState.lastSummary
+                  ? ` · ${t('bots_tidy_summary_stats')
+                      .replace('{added}', String(liveTidyState.lastSummary.addedCount))
+                      .replace('{removed}', String(liveTidyState.lastSummary.archivedCount))}`
+                  : ''}
+              </span>
+            ) : !tidyRunning && tidyOn && liveTidyState?.nextAt ? (
+              <span className={styles.panelMetaTime}>
+                {t('bots_tidy_next_slot').replace('{time}', formatSlotTime(liveTidyState.nextAt, locale))}
+              </span>
+            ) : null}
+          </div>
         </div>
 
         <div className={styles.field}>
@@ -1183,12 +1287,16 @@ function BotChatsTabContent({
               <div className={styles.chatGroupTitle}>{groupName}</div>
               <div className={styles.panelStackTight}>
                 {rows.map(row => {
+                  const linkedItem = findLinkedItemForDispatchedSession(row.id)
+                  const isRateWaiting = !row.waiting && linkedItem?.status === 'waiting'
                   const statusLabel = row.waiting
                     ? t('bots_card_status_waiting')
-                    : row.working
-                      ? t('bots_card_status_working')
-                      : t('bots_card_status_done')
-                  const statusCls = row.waiting
+                    : isRateWaiting
+                      ? t('bots_item_status_waiting')
+                      : row.working
+                        ? t('bots_card_status_working')
+                        : t('bots_card_status_done')
+                  const statusCls = row.waiting || isRateWaiting
                     ? styles.statusWaiting
                     : row.working
                       ? styles.statusWorking
@@ -1205,6 +1313,7 @@ function BotChatsTabContent({
                         <span className={styles.chatDirectoryMeta}>
                           {showBotOwner ? `${row.botName} · ` : ''}
                           {row.gitBranch ? `${row.gitBranch} · ` : ''}
+                          {isRateWaiting && linkedItem?.summary ? `${linkedItem.summary} · ` : ''}
                           {formatRelativeShort(row.updatedAt, locale)}
                         </span>
                       </div>

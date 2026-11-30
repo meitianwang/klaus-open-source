@@ -317,6 +317,19 @@ export function threadCoordinationDirective(): string {
 }
 
 
+/** Coordination guidance for Bot coordinator sessions, where Worker dispatch and follow-up forwarding are proactive and non-blocking. */
+export function botThreadCoordinationDirective(): string {
+  return `### Thread Coordination (Bot Coordinator)
+- Treat "task", "thread", "chat", "worker", and "conversation" as synonyms when referring to Klaus chats. Use "chat" or "task" naturally in replies.
+- Use \`list_projects\` to discover saved project repositories and \`create_thread\` to dispatch dedicated Worker conversations proactively for repository work (coding, bug fixes, codebase investigation or Q&A, review, verification), media production, or multi-step work — do NOT wait for the user to ask for "a new chat", and do NOT use subagents or read/edit external repositories inline in this coordinator chat.
+- When \`isGitRepository\` is true, prefer \`environment: { type: "worktree" }\` for code changes so parallel Workers never collide on the main checkout; use \`environment: { type: "local" }\` for read-only codebase questions or when the user explicitly asks to work in the main checkout.
+- Pass local file paths in \`attachments\` on \`create_thread\` or \`send_message_to_thread\` whenever the user attached screenshots, PDFs, media, or documents relevant to that Worker.
+- After a successful \`create_thread\`, emit \`::created-thread{threadId="..."}\` on its own line in your response using the returned \`threadId\`, then **end your turn immediately**. Never block your turn with \`wait_threads\` after dispatching or forwarding — the host automatically wakes this Bot conversation when a dispatched Worker completes, encounters an error, or waits for user approval/input.
+- When the user sends a follow-up, clarification, answer, or course-correction related to an active or recent Worker bound to this conversation, forward it directly via \`send_message_to_thread\` without asking for redundant confirmation first, then end your turn promptly. Only ask first before redirecting a Worker in a way that discards substantial in-progress work.
+- Reserve \`wait_threads\` (with \`timeoutMs: 0\`) and \`read_thread\` for explicit live status checks requested by the user or when inspecting deeper logs beyond an automatic Worker summary. Keep \`hostId\` together with \`threadId\` when addressing conversations on another computer.`;
+}
+
+
 /** Scheduling guidance names only tools available to local scheduled tasks. */
 export function automationDirective(): string {
   return `### Automations
@@ -346,8 +359,11 @@ export function computerHistoryDirective(): string {
 /** Keep host capability guidance coupled to the tools in this session. */
 export function hostCapabilityDirectives(tools: Json[]): string {
   const names = new Set(tools.map(tool => string(object(tool).name)));
+  const isBotCoordinator = names.has('bot_manage_item');
   return [
-    names.has('wait_threads') && names.has('create_thread') ? threadCoordinationDirective() : '',
+    names.has('wait_threads') && names.has('create_thread')
+      ? (isBotCoordinator ? botThreadCoordinationDirective() : threadCoordinationDirective())
+      : '',
     ['CronCreate', 'CronList', 'CronDelete'].every(name => names.has(name)) ? automationDirective() : '',
     names.has('read_computer_history') ? computerHistoryDirective() : '',
   ].filter(Boolean).join('\n\n');

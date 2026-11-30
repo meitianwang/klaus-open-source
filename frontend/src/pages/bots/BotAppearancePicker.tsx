@@ -358,7 +358,6 @@ export function BotAppearancePicker({
         <button
           type="button"
           className={styles.avatarPreviewTrigger}
-          title={hasActiveCustom ? t('bots_avatar_change') : t('bots_avatar_upload')}
           aria-label={hasActiveCustom ? t('bots_avatar_change') : t('bots_avatar_upload')}
           disabled={disabled}
           onClick={triggerFileDialog}
@@ -440,7 +439,6 @@ export function BotAppearancePicker({
                 type="button"
                 className={`${styles.glyphBtn}${hasActiveCustom ? ` ${styles.glyphBtnActive}` : ''}`}
                 aria-label={t('bots_avatar_custom_badge')}
-                title={t('bots_avatar_custom_badge')}
                 data-bot-avatar-custom-slot="true"
                 disabled={disabled}
                 onClick={handleRestoreStashedAvatar}

@@ -49,7 +49,9 @@ export function registerBotsHandlers(registry: ChannelRegistry, service: BotsSer
     const args = payload(context);
     const id = typeof args?.id === 'string' ? args.id.trim() : '';
     if (!id) throw new IpcHandlerError('INVALID_ARGUMENT', 'Bot id is required');
-    const result = await service.ensureHomeSession(id);
+    const reset = args?.reset === true;
+    const forgetWork = args?.forgetWork === true;
+    const result = await service.ensureHomeSession(id, { reset, forgetWork });
     context.assertCurrent?.();
     return result as unknown as Json;
   }, 'bots');
@@ -61,7 +63,9 @@ export function registerBotsHandlers(registry: ChannelRegistry, service: BotsSer
 
   registry.register('bots:write-memory', async context => {
     assertMainWindow(context);
-    return service.writeMemory(payload(context)) as unknown as Json;
+    const result = await service.writeMemory(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
   }, 'bots');
 
   registry.register('bots:activity', async context => {

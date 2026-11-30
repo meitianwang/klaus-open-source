@@ -748,7 +748,7 @@ export class MobileBridgeService {
           let count = 0;
           for (const entry of this.permissions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
           for (const entry of this.elicitations.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
-          for (const sid of this.questions.values()) if (memberSessions.has(sid)) count++;
+          for (const entry of this.questions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
           if (count > 0) pendingGroupApprovalCounts[groupId] = count;
         }
       }

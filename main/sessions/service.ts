@@ -415,6 +415,7 @@ export interface SessionServiceDeps {
   beginClosing?: (rendererId: string, engineId: string, generation: number) => Promise<() => void>;
   workspaces?: WorkspaceStore;
   dynamicTools?: (configValues?: Record<string, Json>, rendererId?: string) => Json[] | Promise<Json[]>;
+  sessionCommandHooks?: (rendererId?: string) => Json[];
   extensions?: ExtensionDiscovery;
   sessionStyles?: (cwd: string, extraRoots?: string[], configValues?: Record<string, Json>) => Promise<Record<string, Json>>;
   messageInput?: (text: string, media: Json[], mediaInputMimeTypes?: readonly string[]) => Promise<Json>;
@@ -437,6 +438,7 @@ export interface SessionServiceDeps {
   browserTabContext?: (references: BrowserTabMention[], currentSessionId: string) => Promise<string>;
   friendAccountId?: () => string | undefined;
   friendContext?: (text: string, metadata: Record<string, Json>, currentSessionId: string) => Promise<string>;
+  botTurnContext?: (text: string, metadata: Record<string, Json>, currentSessionId: string) => Promise<string> | string;
   friendDispatch?: (text: string, metadata: Record<string, Json>, currentSessionId: string) => Promise<boolean>;
   /**
    * The engine process manager — the SINGLE owner of engine processes (plan §2).
@@ -2018,6 +2020,12 @@ export class SessionService {
       const additions = await this.deps.extensions.sessionExtensions(options.cwd, (this.deps.workspaces?.extraRoots(options.rendererId) ?? []).filter(isAbsolute));
       for (const key of ['agents', 'skills', 'commandHooks']) {
         if (Array.isArray(additions[key])) built.init[key] = [...(Array.isArray(built.init[key]) ? built.init[key] : []), ...additions[key]];
+      }
+    }
+    if (built.ok && !sideTask && this.deps.sessionCommandHooks) {
+      const guardHooks = this.deps.sessionCommandHooks(options.rendererId);
+      if (guardHooks.length > 0) {
+        built.init.commandHooks = [...(Array.isArray(built.init.commandHooks) ? built.init.commandHooks : []), ...guardHooks];
       }
     }
     if (built.ok && !sideTask && this.deps.sessionStyles) {
@@ -4607,7 +4615,11 @@ export class SessionService {
       text = await this.expandBotReferences(rendererId, text);
       text = await this.expandBrowserTabReferences(rendererId, text);
     }
+    const botTurnContext = !friendAuthored && this.deps.botTurnContext
+      ? await Promise.resolve(this.deps.botTurnContext(text, object(payload.displayMetadata) ?? {}, rendererId)).catch(() => '')
+      : '';
     if (friendContext) text += '\n\n' + friendContext;
+    if (botTurnContext) text += '\n\n' + botTurnContext;
     if (payload.media != null && !Array.isArray(payload.media)) throw new IpcHandlerError('BAD_REQUEST', 'media must be an array');
     const media = Array.isArray(payload.media) ? payload.media : [];
     const input = await this.materializeMessageInput(rendererId, text, media);
@@ -5381,9 +5393,14 @@ export class SessionService {
         if (!friendAuthored) {
           expanded = await this.expandDeviceAddresses(expanded);
           expanded = await this.expandConversationReferences(rendererId, expanded);
+          expanded = await this.expandBotReferences(rendererId, expanded);
           expanded = await this.expandBrowserTabReferences(rendererId, expanded);
         }
-        input = await this.materializeMessageInput(rendererId, context ? expanded + '\n\n' + context : expanded, media);
+        const botTurnContext = !friendAuthored && this.deps.botTurnContext
+          ? await Promise.resolve(this.deps.botTurnContext(expanded, metadata ?? {}, rendererId)).catch(() => '')
+          : '';
+        const combinedContext = [context, botTurnContext].filter(Boolean).join('\n\n');
+        input = await this.materializeMessageInput(rendererId, combinedContext ? expanded + '\n\n' + combinedContext : expanded, media);
         if (!friendAuthored) input = withAttachedMediaPaths(input, media);
       }
     }
