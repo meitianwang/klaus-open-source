@@ -11,6 +11,7 @@ import { DeviceProjectService, validateSafeCloneUrl } from '../main/services/dev
 import { DirectDesktopServer, generateDirectTlsMaterial } from '../main/services/mobile/direct-server';
 import { RemoteDesktopClient } from '../main/services/remote-desktop-client';
 import { RemoteDeviceCacheStore } from '../main/services/remote-device-cache';
+import { ensureProfileScopedDeviceSeed, localMachineIdentities, mobileDeviceId } from '../main/services/mobile/settings';
 
 describe('remote-desktop-v2 host transport, SQLite cache, and repository clone', () => {
   it('persists and reads device bootstrap snapshots from SQLite WAL in sub-millisecond time', () => {
@@ -365,6 +366,165 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       await client.close();
       await new Promise<void>(resolve => httpServer.close(() => resolve()));
       rmSync(clientDir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters same-machine isolated profiles bidirectionally and gates sidebar bootstrap on explicit connected_hosts', async () => {
+    const devDir = mkdtempSync(join(tmpdir(), 'klaus-rd-same-machine-dev-'));
+    const prodDir = mkdtempSync(join(tmpdir(), 'klaus-rd-same-machine-prod-'));
+    const account = { userId: 'user-same-mac', token: 'tok-same-mac' };
+    const sharedHardwareUuid = 'HW-UUID-SAME-MAC-9988';
+
+    // Simulate dev profile using a per-profile mobile_bridge.device_seed while sharing the physical machine UUID.
+    ensureProfileScopedDeviceSeed(devDir);
+    const devSeededId = await mobileDeviceId(devDir, account.userId, 'darwin', async () => sharedHardwareUuid);
+    const prodIds = localMachineIdentities(account.userId, 'darwin', sharedHardwareUuid);
+    assert.notEqual(devSeededId, prodIds.machineDeviceId);
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [
+            // Standard installation on the SAME physical Mac
+            {
+              id: prodIds.machineDeviceId,
+              relayId: 'relay-prod-local',
+              name: 'My MacBook Pro (Installed)',
+              platform: 'macOS',
+              status: 'online',
+              features: { desktopSessions: 1 },
+            },
+            // Isolated dev profile on the SAME physical Mac advertising machineFingerprint
+            {
+              id: devSeededId,
+              relayId: 'relay-dev-local',
+              name: 'My MacBook Pro (Dev Preview)',
+              platform: 'macOS',
+              status: 'online',
+              features: { desktopSessions: 1, machineFingerprint: prodIds.machineFingerprint },
+            },
+            // Genuine second computer on the same account
+            {
+              id: 'remote-mac-mini-id',
+              relayId: 'relay-remote-mini',
+              name: 'Office Mac mini',
+              platform: 'macOS',
+              status: 'online',
+              features: { desktopSessions: 1 },
+            },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+
+    const devClient = new RemoteDesktopClient({
+      configRoot: devDir,
+      serverURL: `http://127.0.0.1:${port}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => sharedHardwareUuid,
+      prewarmLimit: 0,
+    });
+    const prodClient = new RemoteDesktopClient({
+      configRoot: prodDir,
+      serverURL: `http://127.0.0.1:${port}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => sharedHardwareUuid,
+      prewarmLimit: 0,
+    });
+
+    try {
+      // 1. Bidirectional physical machine filtering: neither local instance sees the other, both only see Office Mac mini.
+      const fromDev = await devClient.hosts({});
+      assert.deepEqual((fromDev.hosts as any[]).map(h => h.id), ['remote-mac-mini-id']);
+      assert.equal((fromDev.hosts as any[])[0].connected, false);
+
+      const fromProd = await prodClient.hosts({});
+      assert.deepEqual((fromProd.hosts as any[]).map(h => h.id), ['remote-mac-mini-id']);
+      assert.equal((fromProd.hosts as any[])[0].connected, false);
+
+      // 2. Unconnected host data is gated out of cachedBootstrap even if rows exist in SQLite.
+      const cache = new RemoteDeviceCacheStore(prodDir);
+      cache.writeHostProjects(account.userId, 'remote-mac-mini-id', {
+        projects: ['/work/office/repo'],
+        workspaces: [],
+        homeDir: '/work/office',
+      });
+      cache.writeHostSessions(account.userId, 'remote-mac-mini-id', 'session:list', [
+        { id: 's-office-1', title: 'Office Task', updatedAt: 500 },
+      ]);
+      cache.writeSessionHistory(account.userId, 'remote-mac-mini-id', 's-office-1', {
+        items: [{ id: 'm1', role: 'user', text: 'hello office' }],
+        hasMore: false,
+      });
+      cache.close();
+
+      const gatedBootstrap = prodClient.cachedBootstrap();
+      assert.deepEqual(gatedBootstrap.connectedHostIds, []);
+      assert.deepEqual(gatedBootstrap.activeSessions, {});
+      assert.deepEqual(gatedBootstrap.projectsByHost, {});
+
+      // 3. Once connected, cachedBootstrap exposes the device's projects & sessions, and cachedRead serves both hit and found.
+      const markStore = new RemoteDeviceCacheStore(prodDir);
+      markStore.setHostConnected(account.userId, 'remote-mac-mini-id', true);
+      markStore.close();
+
+      const prodRestarted = new RemoteDesktopClient({
+        configRoot: prodDir,
+        serverURL: `http://127.0.0.1:${port}`,
+        account: () => account,
+        enabled: () => true,
+        push: () => {},
+        machineIdentifier: async () => sharedHardwareUuid,
+        prewarmLimit: 0,
+      });
+      try {
+        const connectedSnap = prodRestarted.cachedBootstrap();
+        assert.deepEqual(connectedSnap.connectedHostIds, ['remote-mac-mini-id']);
+        assert.equal((connectedSnap.devices as any[])[0].connected, true);
+        assert.equal(((connectedSnap.activeSessions as any)['remote-mac-mini-id'] as any[])[0].id, 's-office-1');
+        assert.equal((connectedSnap.projectsByHost as any)['remote-mac-mini-id'].homeDir, '/work/office');
+
+        const historyRead = prodRestarted.cachedRead({
+          hostId: 'remote-mac-mini-id',
+          channel: 'session:history-page',
+          args: ['s-office-1', { limit: 60 }],
+        });
+        assert.equal(historyRead.hit, true);
+        assert.equal(historyRead.found, true);
+        assert.equal(((historyRead.value as any).items as any[])[0].text, 'hello office');
+
+        // 4. Explicit forget-disconnect clears connected_hosts and purges cached sessions/projects/history.
+        await prodRestarted.disconnect({ hostId: 'remote-mac-mini-id', forget: true });
+        const afterDisconnect = prodRestarted.cachedBootstrap();
+        assert.deepEqual(afterDisconnect.connectedHostIds, []);
+        assert.deepEqual(afterDisconnect.activeSessions, {});
+        assert.deepEqual(afterDisconnect.projectsByHost, {});
+        const purgedHistory = prodRestarted.cachedRead({
+          hostId: 'remote-mac-mini-id',
+          channel: 'session:history',
+          args: ['s-office-1'],
+        });
+        assert.equal(purgedHistory.hit, false);
+        assert.equal(purgedHistory.found, false);
+      } finally {
+        await prodRestarted.close();
+      }
+    } finally {
+      await devClient.close();
+      await prodClient.close();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(devDir, { recursive: true, force: true });
+      rmSync(prodDir, { recursive: true, force: true });
     }
   });
 });

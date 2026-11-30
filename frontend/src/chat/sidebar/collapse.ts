@@ -72,18 +72,34 @@ export function withProjectExpansion(
 
 // --- section collapse ---
 
-export type SectionsCollapsed = Record<SidebarSectionKey, boolean>
+export type DeviceSectionKey = `device:${string}`
+export type AnySidebarSectionKey = SidebarSectionKey | DeviceSectionKey
+
+export function deviceSectionKey(hostId: string): DeviceSectionKey {
+  return `device:${hostId}`
+}
+
+export function isDeviceSectionKey(key: string): key is DeviceSectionKey {
+  return key.startsWith('device:') && key.length > 'device:'.length
+}
+
+export type SectionsCollapsed = Record<SidebarSectionKey, boolean> & Partial<Record<DeviceSectionKey, boolean>>
 
 export function parseSectionsCollapsed(raw: unknown): SectionsCollapsed {
   const source = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out = {} as SectionsCollapsed
   for (const key of SIDEBAR_SECTION_KEYS) out[key] = source[key] === true
+  for (const [key, value] of Object.entries(source)) {
+    if (isDeviceSectionKey(key) && typeof value === 'boolean') {
+      out[key] = value
+    }
+  }
   return out
 }
 
 export function isSectionCollapsed(
   state: Readonly<SectionsCollapsed> | null | undefined,
-  key: SidebarSectionKey,
+  key: AnySidebarSectionKey,
 ): boolean {
   return !!state && state[key] === true
 }
@@ -108,7 +124,7 @@ export function seedSectionsFromLegacy(
 
 export function withSectionCollapsed(
   state: Readonly<SectionsCollapsed>,
-  key: SidebarSectionKey,
+  key: AnySidebarSectionKey,
   collapsed: boolean,
 ): SectionsCollapsed {
   return { ...state, [key]: collapsed }

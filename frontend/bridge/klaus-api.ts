@@ -79,6 +79,9 @@ import {
   initializeRemoteDesktopBridge,
   post,
   subscribe,
+  syncRemoteDeviceDisconnected,
+  syncRemoteDeviceReconnected,
+  syncRemoteDeviceReconnecting,
   expose,
   localFilePath,
   type Unsubscribe,
@@ -151,8 +154,20 @@ expose('klaus', {
     invoke: (hostId: string | null, channel: string, args: unknown[] = []) => callOnDevice(hostId, channel, ...args),
     rawInvoke: (payload: { hostId: string; channel: string; args?: unknown[] }) => call('remote-desktop:invoke', payload),
     cancel: (requestId: string, hostId?: string) => call('remote-desktop:cancel', { requestId, ...(hostId ? { hostId } : {}) }),
-    reconnect: (hostId: string) => call('remote-desktop:reconnect', { hostId }),
-    disconnect: (hostId: string) => call('remote-desktop:disconnect', { hostId }),
+    reconnect: async (hostId: string, options?: { connect?: boolean }) => {
+      syncRemoteDeviceReconnecting(hostId, options)
+      const reply = await call('remote-desktop:reconnect', {
+        hostId,
+        ...(options?.connect !== undefined ? { connect: options.connect } : {}),
+      })
+      syncRemoteDeviceReconnected(options)
+      return reply
+    },
+    disconnect: (hostId: string, options?: { forget?: boolean }) => {
+      const forget = options?.forget !== false
+      syncRemoteDeviceDisconnected(hostId, forget)
+      return call('remote-desktop:disconnect', { hostId, forget })
+    },
     uploadPath: (hostId: string, path: string) => call('remote-desktop:upload-path', { hostId, path }),
     remoteResource: (payload: { path: string; sessionId?: string | null; offset?: number; length?: number }) =>
       call('artifacts:remote-resource', payload),

@@ -28,7 +28,7 @@ const ENTITY_CHANNELS = new Set([
 const RECORD_ARRAYS = new Set(['sessions', 'workspaces', 'requests', 'pending', 'approvals', 'elicitations', 'messages', 'agentNotifications'])
 const RECORD_OBJECTS = new Set(['session', 'child', 'parent', 'request', 'approval', 'elicitation', 'question'])
 const identityChannel = (channel: string) =>
-  /^(session:|chat:|permission:|elicit:|question:|agents:|goal:|tasks:|side-task:|terminal:|workspaces:|workspace:|diff:|artifacts:|engine:|spec:|run-preview:|background-process:|digram:|model3d:|device-projects:|usage:)/.test(channel)
+  /^(session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|tasks:|side-task:|terminal:|workspaces:|workspace:|diff:|artifacts:|engine:|spec:|run-preview:|background-process:|digram:|model3d:|device-projects:|usage:)/.test(channel)
 const requestEntityChannel = (channel: string) =>
   channel.startsWith('terminal:') || ['workspaces:save', 'workspaces:delete', 'side-task:touch', 'side-task:close'].includes(channel)
 
@@ -50,11 +50,15 @@ export function mapDeviceIdentities(value: unknown, hostId: string, direction: '
     const out: Record<string, unknown> = { ...(input as Record<string, unknown>) }
     for (const [key, item] of Object.entries(out)) {
       if ((ID_FIELDS.has(key) || key === 'id' && entityId) && typeof item === 'string' && item) out[key] = identity(item)
+      if (typed?.channel === 'session:runtime-state' && (key === 'sessionIds' || key === 'unavailableSessionIds') && Array.isArray(item)) {
+        out[key] = item.map(entry => (typeof entry === 'string' && entry ? identity(entry) : entry))
+        continue
+      }
       // Requests have one typed envelope. Their contents and user-selected data
       // must not gain routing semantics merely by containing an identity key.
       if (typed?.kind === 'request' && !(typed.channel === 'agents:save-tasks' && key === 'tasks')) continue
       const containerChannel = typed?.channel || ''
-      const structuredSessions = !typed || /^(session:|agents:|permission:|elicit:|question:)/.test(containerChannel) || typed.kind === 'event' && containerChannel === 'chat:event:batch'
+      const structuredSessions = !typed || /^(session:|agents:|permission:|elicit:|question:|planning-input:|plan:)/.test(containerChannel) || typed.kind === 'event' && containerChannel === 'chat:event:batch'
       const structuredGroups = /^(workspaces:|device-projects:)/.test(containerChannel)
       if (typed?.kind === 'event' && typed.channel === 'chat:event:batch' && (input as any).type === 'agent_progress' && key === 'event') out[key] = record(item)
       else if (typed?.kind === 'response' && (typed.channel === 'device-projects:register-target' || typed.channel === 'device-projects:clone') && key === 'target') out[key] = record(item)

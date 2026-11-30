@@ -35,6 +35,12 @@ export function clearRemoteDeviceRegistries(): void {
   deviceWorkspaceRegistries.clear()
 }
 
+export function evictRemoteHostRegistry(hostId: string): void {
+  if (!hostId) return
+  deviceProjectRegistries.delete(hostId)
+  deviceWorkspaceRegistries.delete(hostId)
+}
+
 export function hasRemoteHostProjectRegistry(hostId: string): boolean {
   return deviceProjectRegistries.has(hostId)
 }
@@ -82,7 +88,7 @@ export function hostProjectRegistry(
         hostId,
         cached.workspaces
           .map((w: { id?: string; name?: string; roots?: Array<string | { path?: string }> }) => ({
-            id: String(w?.id || ''),
+            id: parseDeviceIdentity(w?.id)?.id ?? String(w?.id || ''),
             name: String(w?.name || ''),
             roots: Array.isArray(w?.roots)
               ? w.roots.map((r: string | { path?: string }) => typeof r === 'string' ? r : r?.path).filter((r): r is string => !!r)
@@ -123,7 +129,7 @@ export async function refreshRemoteHostProjects(
         hostId,
         wsRes.workspaces
           .map((w: { id?: string; name?: string; roots?: string[] }) => ({
-            id: String(w?.id || ''),
+            id: parseDeviceIdentity(w?.id)?.id ?? String(w?.id || ''),
             name: String(w?.name || ''),
             roots: Array.isArray(w?.roots) ? w.roots.filter((r: unknown): r is string => typeof r === 'string') : [],
           }))

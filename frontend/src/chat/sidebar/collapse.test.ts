@@ -4,6 +4,7 @@ import {
   PROJECT_THREAD_PAGE_STEP,
   PROJECT_THREAD_PREVIEW_LIMIT,
   SIDEBAR_SECTION_KEYS,
+  deviceSectionKey,
   hasMoreProjectThreads,
   isProjectOpen,
   isSectionCollapsed,
@@ -67,6 +68,16 @@ describe('section collapse', () => {
     const next = withSectionCollapsed(base, 'recent', true)
     expect(isSectionCollapsed(next, 'recent')).toBe(true)
     expect(isSectionCollapsed(base, 'recent')).toBe(false)
+  })
+
+  test('connected device section keys persist independently alongside built-in sections', () => {
+    const devKey = deviceSectionKey('office-mac')
+    expect(devKey).toBe('device:office-mac')
+    const parsed = parseSectionsCollapsed({ projects: false, [devKey]: true, 'device:': true, bogus: true })
+    expect(isSectionCollapsed(parsed, devKey)).toBe(true)
+    expect(isSectionCollapsed(parsed, deviceSectionKey('other-mac'))).toBe(false)
+    const unfolded = withSectionCollapsed(parsed, devKey, false)
+    expect(isSectionCollapsed(unfolded, devKey)).toBe(false)
   })
 })
 

@@ -68,6 +68,16 @@ export const remoteDeviceEn: Record<string, string> = {
   remote_device_clone_failed: 'Failed to clone repository on the remote computer.',
   mobile_bridge_desktop_exec_title: 'Allow other computers on this account to run sessions here',
   mobile_bridge_desktop_exec_desc: 'When enabled, your other signed-in Klaus computers can start and manage agent sessions natively on this computer.',
+  local_projects: 'Local projects',
+  device_connected_badge: 'Connected',
+  device_connect_action: 'Connect',
+  device_disconnect_action: 'Disconnect',
+  device_disconnect_confirm: 'Disconnect from "{device}"? Cached projects and conversations will be removed from this sidebar without deleting anything on that computer.',
+  device_section_new_chat: 'New chat on {device}',
+  device_section_add_project: 'Add project on {device}',
+  device_section_more: '{device} options',
+  device_section_empty_add: 'Add remote project folder',
+  device_section_offline_hint: 'Offline · cached chats available',
 }
 
 export const remoteDeviceZh: Record<string, string> = {
@@ -140,4 +150,14 @@ export const remoteDeviceZh: Record<string, string> = {
   remote_device_clone_failed: '在远程电脑上克隆仓库失败。',
   mobile_bridge_desktop_exec_title: '允许此账号下的其他电脑在此设备上运行会话',
   mobile_bridge_desktop_exec_desc: '开启后，登录同一 Klaus 账号的其他电脑可直接在此设备上发起并管理 Agent 会话。',
+  local_projects: '本机项目',
+  device_connected_badge: '已连接',
+  device_connect_action: '连接',
+  device_disconnect_action: '断开连接',
+  device_disconnect_confirm: '断开与「{device}」的连接？将从本机侧边栏移除该设备的项目与会话缓存，不会删除远程电脑上的实际数据。',
+  device_section_new_chat: '在 {device} 上新建会话',
+  device_section_add_project: '在 {device} 上添加项目',
+  device_section_more: '{device} 设备菜单',
+  device_section_empty_add: '添加远程项目文件夹',
+  device_section_offline_hint: '设备离线 · 可浏览已缓存会话',
 }

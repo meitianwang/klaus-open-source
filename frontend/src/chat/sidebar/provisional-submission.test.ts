@@ -31,7 +31,7 @@ import {
   withProjectExpansion,
   withSectionCollapsed,
 } from './collapse'
-import { reconcileOrder } from './project-order'
+import { projectWorkdirComparisonKey, reconcileOrder } from './project-order'
 import { sortSectionRows } from './sort'
 import { chatFunctionFixture } from '../test-support/chat-function-fixture'
 
@@ -178,6 +178,10 @@ function createSidebarSendHarness(options: {
     withProjectExpansion,
     withSectionCollapsed,
     reconcileOrder,
+    projectWorkdirComparisonKey,
+    resolveCanonicalProjectRoot: (w: string | null) => w,
+    isBotHomeSession: () => false,
+    getDraftDevice: () => null,
     sortSectionRows,
     normalizeProjectWorkdir: (w: string | null | undefined) => (w ? String(w).replace(/\/+$/, '') : null),
     basenameOf: (p: string) => p.split('/').filter(Boolean).pop() || p,

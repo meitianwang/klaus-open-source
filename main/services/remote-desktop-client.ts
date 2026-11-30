@@ -35,7 +35,7 @@ import {
 } from '../../contracts/desktop-remote-policy';
 import { DesktopResponseChunks, DESKTOP_RESPONSE_CHUNK_TYPE } from './mobile/desktop-wire';
 import { DIRECT_DESKTOP_WS_PATH } from './mobile/direct-server';
-import { mobileDeviceId, readMobileMachineIdentifier, relayURL } from './mobile/settings';
+import { isSamePhysicalMachinePeer, localMachineIdentities, mobileDeviceId, readMobileMachineIdentifier, relayURL } from './mobile/settings';
 import { responseText, socketBytes, stopSocket } from './mobile/transport';
 import type { MobileAccount } from './mobile/protocol';
 import { RemoteDeviceCacheStore, type CachedRemoteDeviceRow } from './remote-device-cache';
@@ -211,15 +211,35 @@ export class RemoteDesktopClient {
     this.accountWatch.unref();
   }
 
-  private overlayHostState(row: CachedRemoteDeviceRow): JsonObject {
+  private overlayHostState(row: CachedRemoteDeviceRow, connectedSet?: ReadonlySet<string>): JsonObject {
     const live = this.connections.get(row.id);
     const { relayId: _relayId, ...publicRow } = row as Host;
     return {
       ...publicRow,
+      connected: connectedSet ? connectedSet.has(row.id) : false,
       status: live?.ready ? 'online' : (live?.status ?? row.status),
       routeKind: live?.ready ? live.routeKind : (row.routeKind ?? null),
       rttMs: live?.ready ? live.rttMs : (row.rttMs ?? null),
     };
+  }
+
+  private pushDevicesChanged(account: MobileAccount): void {
+    if (!sameAccount(account, this.deps.account()) || !this.deps.enabled()) return;
+    const connectedSet = this.cache.readConnectedHosts(account.userId);
+    const source = this.knownHosts.size > 0
+      ? [...this.knownHosts.values()]
+      : this.cache.readDevices(account.userId);
+    this.deps.push('remote-desktop:devices-changed', {
+      accountId: account.userId,
+      hosts: source.map(row => this.overlayHostState(row, connectedSet)),
+    });
+  }
+
+  private ensureHostConnected(account: MobileAccount, hostId: string): void {
+    const connected = this.cache.readConnectedHosts(account.userId);
+    if (connected.has(hostId)) return;
+    this.cache.setHostConnected(account.userId, hostId, true);
+    this.pushDevicesChanged(account);
   }
 
   cachedBootstrap(): JsonObject {
@@ -227,14 +247,26 @@ export class RemoteDesktopClient {
     const account = this.deps.account();
     const enabled = this.deps.enabled();
     if (!account?.token || !account.userId) {
-      return { accountLinked: false, accountId: null, enabled, devices: [], activeSessions: {}, archivedSessions: {}, projectsByHost: {} };
+      return { accountLinked: false, accountId: null, enabled, connectedHostIds: [], devices: [], activeSessions: {}, archivedSessions: {}, projectsByHost: {} };
     }
     const snapshot = this.cache.readBootstrapSnapshot(account.userId);
+    const connectedSet = this.cache.readConnectedHosts(account.userId);
     const devices = Array.isArray(snapshot.devices)
-      ? (snapshot.devices as CachedRemoteDeviceRow[]).map(row => this.overlayHostState(row))
+      ? (snapshot.devices as CachedRemoteDeviceRow[]).map(row => this.overlayHostState(row, connectedSet))
       : [];
+    const filterByConnected = <T>(record: Record<string, T>): Record<string, T> => {
+      const filtered: Record<string, T> = {};
+      for (const [hostId, value] of Object.entries(record)) {
+        if (connectedSet.has(hostId)) filtered[hostId] = value;
+      }
+      return filtered;
+    };
     return {
       ...snapshot,
+      connectedHostIds: [...connectedSet],
+      activeSessions: filterByConnected((snapshot.activeSessions as Record<string, Json[]>) ?? {}),
+      archivedSessions: filterByConnected((snapshot.archivedSessions as Record<string, Json[]>) ?? {}),
+      projectsByHost: filterByConnected((snapshot.projectsByHost as Record<string, JsonObject>) ?? {}),
       accountLinked: true,
       accountId: account.userId,
       enabled,
@@ -247,29 +279,39 @@ export class RemoteDesktopClient {
     const account = this.deps.account();
     const hostId = string(payload.hostId);
     const channel = string(payload.channel);
-    if (!account?.userId || !identifier(hostId)) return { hit: false, value: null };
-    if (channel === 'session:history') {
-      const sessionId = string(object(payload.args).sessionId || payload.sessionId);
-      const value = sessionId ? this.cache.readSessionHistory(account.userId, hostId, sessionId) : null;
-      return { hit: value !== null, value };
+    if (!account?.userId || !identifier(hostId)) return { hit: false, found: false, value: null };
+    if (channel === 'session:history' || channel === 'session:history-page') {
+      const rawArgs = payload.args;
+      const argSessionId = Array.isArray(rawArgs)
+        ? string(typeof rawArgs[0] === 'string' ? rawArgs[0] : object(rawArgs[0]).sessionId)
+        : string(object(rawArgs).sessionId);
+      const sessionId = argSessionId || string(payload.sessionId);
+      const record = sessionId ? this.cache.readSessionHistoryRecord(account.userId, hostId, sessionId) : null;
+      return { hit: record !== null, found: record !== null, value: record?.value ?? null, updatedAt: record?.updatedAt ?? 0 };
     }
     if (channel === 'projects:list' || channel === 'workspaces:list') {
       const snapshot = this.cache.readHostProjects(account.userId, hostId);
-      if (!snapshot) return { hit: false, value: null };
+      if (!snapshot) return { hit: false, found: false, value: null };
       return {
         hit: true,
+        found: true,
+        updatedAt: snapshot.updatedAt,
         value: channel === 'projects:list'
           ? { roots: snapshot.projects, homeDir: snapshot.homeDir }
           : { workspaces: snapshot.workspaces },
       };
     }
     if (channel === 'git:branches' || channel === 'worktree:status') {
-      const workdir = string(object(payload.args).workdir || payload.workdir);
+      const rawArgs = payload.args;
+      const argWorkdir = Array.isArray(rawArgs)
+        ? string(typeof rawArgs[0] === 'string' ? rawArgs[0] : object(rawArgs[0]).workdir)
+        : string(object(rawArgs).workdir);
+      const workdir = argWorkdir || string(payload.workdir);
       const snapshot = workdir ? this.cache.readHostGitState(account.userId, hostId, workdir) : null;
       const value = channel === 'git:branches' ? snapshot?.branches ?? null : snapshot?.worktree ?? null;
-      return { hit: value !== null, value };
+      return { hit: value !== null, found: value !== null, value, updatedAt: snapshot?.updatedAt ?? 0 };
     }
-    return { hit: false, value: null };
+    return { hit: false, found: false, value: null };
   }
 
   async hosts(payload: JsonObject = {}): Promise<JsonObject> {
@@ -292,23 +334,25 @@ export class RemoteDesktopClient {
       if (payload.preferCache === true && payload.force !== true) {
         const cached = this.cache.readDevices(account.userId);
         if (cached.length > 0) {
+          const connectedSet = this.cache.readConnectedHosts(account.userId);
           this.refreshHostsInBackground({ ...account });
           return {
             accountLinked: true,
             accountId: account.userId,
             enabled: true,
             cached: true,
-            hosts: cached.map(row => this.overlayHostState(row)),
+            hosts: cached.map(row => this.overlayHostState(row, connectedSet)),
           };
         }
       }
       const rows = await this.discover({ ...account }, controller.signal, !key);
+      const connectedSet = this.cache.readConnectedHosts(account.userId);
       return {
         accountLinked: true,
         accountId: account.userId,
         enabled: true,
         cached: false,
-        hosts: rows.map(row => this.overlayHostState(row)),
+        hosts: rows.map(row => this.overlayHostState(row, connectedSet)),
       };
     } finally {
       if (key && this.admissions.get(key) === controller) this.admissions.delete(key);
@@ -320,20 +364,24 @@ export class RemoteDesktopClient {
       this.discover(account, this.stopped.signal, true)
         .then(rows => {
           if (!sameAccount(account, this.deps.account()) || !this.deps.enabled()) return;
+          const connectedSet = this.cache.readConnectedHosts(account.userId);
           this.deps.push('remote-desktop:devices-changed', {
             accountId: account.userId,
-            hosts: rows.map(row => this.overlayHostState(row)),
+            hosts: rows.map(row => this.overlayHostState(row, connectedSet)),
           });
         })
         .catch(() => {}),
     );
   }
 
+  /** Only computers explicitly connected on this machine maintain background peer links. */
   private prewarmEligibleHosts(account: MobileAccount, rows: readonly Host[]): void {
     const limit = this.deps.prewarmLimit ?? 3;
     if (limit <= 0 || this.stopped.signal.aborted || !this.deps.enabled()) return;
+    const connectedSet = this.cache.readConnectedHosts(account.userId);
+    if (connectedSet.size === 0) return;
     const candidates = rows.filter(
-      host => host.status === 'online' && host.features.desktopSessions === 1 && !this.connections.has(host.id),
+      host => connectedSet.has(host.id) && host.status === 'online' && host.features.desktopSessions === 1 && !this.connections.has(host.id),
     );
     let started = this.connections.size;
     for (const host of candidates) {
@@ -384,6 +432,9 @@ export class RemoteDesktopClient {
     const account = this.requireAccount();
     const hostId = string(payload.hostId);
     if (hostId && !identifier(hostId)) throw fail('invalid_remote_request', 'The computer identifier is invalid.');
+    if (hostId && payload.connect !== false) {
+      this.ensureHostConnected(account, hostId);
+    }
     const targets = hostId ? [hostId] : [...this.connections.keys()];
     for (const id of targets) {
       const existing = this.connections.get(id);
@@ -480,6 +531,14 @@ export class RemoteDesktopClient {
       try {
         const account = this.requireAccount();
         admission.signal.throwIfAborted();
+        if (
+          channel === 'session:new'
+          || channel === 'device-projects:add'
+          || channel === 'device-projects:register-target'
+          || channel === 'device-projects:clone'
+        ) {
+          this.ensureHostConnected(account, hostId);
+        }
         let connection = this.connections.get(hostId);
         if (!connection) {
           let host = this.knownHosts.get(hostId);
@@ -627,6 +686,16 @@ export class RemoteDesktopClient {
     if (channel === 'session:history' && value && typeof value === 'object') {
       const sessionId = string(object(args[0]).sessionId);
       if (sessionId) this.cache.writeSessionHistory(userId, hostId, sessionId, value);
+      return;
+    }
+    if (channel === 'session:history-page' && value && typeof value === 'object') {
+      const argObj = object(args[0]);
+      const sessionId = string(argObj.sessionId);
+      const cursor = string(argObj.cursor);
+      const itemsView = string(argObj.itemsView);
+      if (sessionId && !cursor && (!itemsView || itemsView === 'full')) {
+        this.cache.writeSessionHistory(userId, hostId, sessionId, value);
+      }
       return;
     }
     if (channel === 'projects:list' && value && typeof value === 'object') {
@@ -786,10 +855,19 @@ export class RemoteDesktopClient {
     return channel.startsWith('terminal:') || channel.startsWith('engine:workspaceFileSearch');
   }
 
-  disconnect(hostId?: string): JsonObject {
+  disconnect(input?: string | { hostId?: string; forget?: boolean }): JsonObject {
+    const hostId = typeof input === 'string' ? input : string(input?.hostId) || undefined;
+    const forget = typeof input === 'object' && input !== null && Boolean(hostId) && input.forget !== false;
     for (const connection of [...this.connections.values()]) {
       if (!hostId || connection.hostId === hostId) {
         this.retire(connection, fail('remote_disconnected', 'The remote desktop connection was closed.'));
+      }
+    }
+    if (forget && hostId) {
+      const account = this.deps.account();
+      if (account?.userId) {
+        this.cache.clearHostData(account.userId, hostId);
+        this.pushDevicesChanged(account);
       }
     }
     return { ok: true };
@@ -874,10 +952,13 @@ export class RemoteDesktopClient {
     watcher.unref();
     try {
       const platform = this.deps.platform ?? process.platform;
+      const readMachine = this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform));
       const localId = await abortable(
-        mobileDeviceId(this.deps.configRoot, account.userId, platform, this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform))),
+        mobileDeviceId(this.deps.configRoot, account.userId, platform, readMachine),
         combined,
       );
+      const machineId = await abortable(readMachine().catch(() => undefined), combined);
+      const localMachine = localMachineIdentities(account.userId, platform, machineId);
       combined.throwIfAborted();
       this.checkAccount(account);
       const response = await abortable((this.deps.fetch ?? fetch)(this.serverURL + '/api/mobile/devices', {
@@ -905,9 +986,10 @@ export class RemoteDesktopClient {
       for (const entry of raw.devices) {
         const row = object(entry);
         const id = string(row.id) || string(row.deviceId);
-        if (!identifier(id) || id === localId || seen.has(id)) continue;
-        seen.add(id);
+        if (!identifier(id) || seen.has(id)) continue;
         const features = object(row.features);
+        if (isSamePhysicalMachinePeer(id, features, localId, localMachine)) continue;
+        seen.add(id);
         if (!desktopRemoteJson(features)) continue;
         const name = typeof row.name === 'string' ? row.name : '';
         const relayId = typeof row.relayId === 'string' ? row.relayId : '';

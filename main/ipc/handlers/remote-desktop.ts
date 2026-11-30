@@ -21,5 +21,11 @@ export function registerRemoteDesktopHandlers(registry: ChannelRegistry, client:
   registry.register('remote-desktop:cancel', context => client.cancel(object(context.args[0])), 'remote-desktop');
   registry.register('remote-desktop:reconnect', context => client.reconnect(object(context.args[0])), 'remote-desktop');
   registry.register('remote-desktop:upload-path', context => client.uploadPath(object(context.args[0])), 'remote-desktop');
-  registry.register('remote-desktop:disconnect', context => client.disconnect(string(object(context.args[0]).hostId) || undefined), 'remote-desktop');
+  registry.register('remote-desktop:disconnect', context => {
+    const arg = context.args[0];
+    if (typeof arg === 'string') return client.disconnect({ hostId: arg, forget: true });
+    const payload = object(arg);
+    const hostId = string(payload.hostId);
+    return client.disconnect(hostId ? { hostId, forget: payload.forget !== false } : undefined);
+  }, 'remote-desktop');
 }

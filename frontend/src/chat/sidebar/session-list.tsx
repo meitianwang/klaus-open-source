@@ -8,7 +8,7 @@ import { useLayoutEffect, useRef } from 'react'
 import { rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { escapeHtml } from '../transcript/factories'
-import type { CollapsedBadge, SidebarSectionKey } from './collapse'
+import type { AnySidebarSectionKey, CollapsedBadge, DeviceSectionKey } from './collapse'
 import type { SidebarSortMode } from './sort'
 import { MarqueeText } from './marquee-text'
 import { InlineRenameInput, useInlineRenameForRow } from './inline-rename'
@@ -96,11 +96,25 @@ export interface ProjectsSectionSpec extends SidebarSectionSpec<ProjectRowSpec> 
   reorderPending?: boolean
 }
 
+export interface RemoteDeviceSectionSpec {
+  hostId: string
+  sectionKey: DeviceSectionKey
+  name: string
+  status: string
+  collapsed: boolean
+  collapsedBadge: CollapsedBadge
+  pinnedRows: SessionRowSpec[]
+  projectRows: ProjectRowSpec[]
+  recentRows: SessionRowSpec[]
+}
+
 export interface SidebarSnapshot {
   pinned: SidebarSectionSpec<SessionRowSpec>
   channels: SidebarSectionSpec<SessionRowSpec>
   projects: ProjectsSectionSpec
   recent: SidebarSectionSpec<SessionRowSpec>
+  /** Connected remote computers rendered as independent foldable device sections. */
+  remoteDevices?: RemoteDeviceSectionSpec[]
   /** Active ordering; drives the sort action's aria-label so
    *  React re-renders own every attribute on the button. */
   sortMode: SidebarSortMode
@@ -118,8 +132,12 @@ export interface SidebarActions {
   /** Reveal ten more threads in a group (5 shown first, then +10 per press;
    *  there is no "show less" inside a project group). */
   showMoreThreads(key: string): void
-  toggleSection(section: SidebarSectionKey): void
+  toggleSection(section: AnySidebarSectionKey): void
   addProjectFromSection(): void
+  addRemoteProject?(hostId: string): void
+  newRemoteDeviceChat?(hostId: string): void
+  reconnectRemoteDevice?(hostId: string): void
+  deviceSectionMenu?(hostId: string, anchor: HTMLElement | null, point: { x: number; y: number } | null): void
   projectCloseFinished(key: string): void
   /** Commit a dragged Projects-section order. `keys` is the section's complete
    *  top-to-bottom key list, not an index pair: the host stores that list, and it
@@ -346,12 +364,13 @@ function collapsedBadgeHtml(badge: CollapsedBadge): string {
  *  The prop is named `label`, not `title`, because a `title=` attribute on a
  *  sidebar surface would be a tooltip and the tooltip-policy guard is
  *  deliberately strict about that (AGENTS.md). */
-function SectionHeader({ label, sectionKey, collapsed, badge, actions, trailing }: {
+function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, trailing }: {
   label: string
-  sectionKey: SidebarSectionKey
+  sectionKey: AnySidebarSectionKey
   collapsed: boolean
   badge: CollapsedBadge
   actions: SidebarActions
+  leading?: React.ReactNode
   trailing?: React.ReactNode
 }) {
   return (
@@ -363,6 +382,7 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, trailing 
         aria-expanded={collapsed ? 'false' : 'true'}
         onClick={() => actions.toggleSection(sectionKey)}
       >
+        {leading}
         <span className={styles['sidebar-section-label']}>{label}</span>
         <span
           aria-hidden="true"
@@ -380,7 +400,7 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, trailing 
 
 function SessionSection({ label, sectionKey, section, actions, trailing }: {
   label: string
-  sectionKey: SidebarSectionKey
+  sectionKey: AnySidebarSectionKey
   section: SidebarSectionSpec<SessionRowSpec>
   actions: SidebarActions
   trailing?: React.ReactNode
@@ -718,9 +738,116 @@ function sidebarLabel(key: string, fallback: string) {
   return value && value !== key ? value : fallback
 }
 
+function RemoteDeviceSection({ device, actions }: { device: RemoteDeviceSectionSpec; actions: SidebarActions }) {
+  const isOnline = device.status === 'online'
+  const isReconnecting = device.status === 'reconnecting'
+  const dotCls = isOnline ? ' is-online' : isReconnecting ? ' is-reconnecting' : ''
+  const hasAnyItems = device.pinnedRows.length > 0 || device.projectRows.length > 0 || device.recentRows.length > 0
+  return (
+    <section
+      className={`${styles['sidebar-task-section']} ${styles['sidebar-device-section']}`}
+      data-remote-device-section={device.hostId}
+      data-remote-device-status={device.status}
+    >
+      <SectionHeader
+        label={device.name}
+        sectionKey={device.sectionKey}
+        collapsed={device.collapsed}
+        badge={device.collapsed ? device.collapsedBadge : null}
+        actions={actions}
+        leading={(
+          <>
+            <span
+              aria-hidden="true"
+              className={styles['sidebar-device-lead-icon']}
+              dangerouslySetInnerHTML={{ __html: rawIconHtml('run-mode-local') }}
+            />
+            <span aria-hidden="true" className={styles['sidebar-device-dot'] + dotCls} />
+          </>
+        )}
+        trailing={(
+          <>
+            <button
+              type="button"
+              className={styles['sidebar-section-action'] + (!hasAnyItems ? ` ${styles['sidebar-section-action-visible']}` : '')}
+              aria-label={sidebarLabel('device_section_add_project', '在 {device} 上添加项目').replace('{device}', device.name)}
+              onClick={(e) => { e.stopPropagation(); actions.addRemoteProject?.(device.hostId) }}
+              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
+            />
+            <button
+              type="button"
+              className={styles['sidebar-section-action']}
+              aria-haspopup="menu"
+              aria-label={sidebarLabel('device_section_more', '{device} 设备菜单').replace('{device}', device.name)}
+              onClick={(e) => { e.stopPropagation(); actions.deviceSectionMenu?.(device.hostId, e.currentTarget, null) }}
+              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-more') }}
+            />
+          </>
+        )}
+      />
+      {device.collapsed ? null : (
+        <div className={styles['sidebar-task-section-body']}>
+          {!isOnline ? (
+            <div className={styles['sidebar-device-offline-bar']}>
+              <span className={styles['sidebar-device-offline-text']}>
+                {isReconnecting
+                  ? sidebarLabel('device_reconnecting', '正在重连…')
+                  : sidebarLabel('device_section_offline_hint', '设备离线 · 可浏览已缓存会话')}
+              </span>
+              <button
+                type="button"
+                className={styles['sidebar-device-reconnect-btn']}
+                disabled={isReconnecting}
+                onClick={() => actions.reconnectRemoteDevice?.(device.hostId)}
+              >
+                {isReconnecting
+                  ? sidebarLabel('device_reconnecting_short', '重连中')
+                  : sidebarLabel('device_reconnect_action', '重新连接')}
+              </button>
+            </div>
+          ) : null}
+          {device.pinnedRows.length > 0 ? (
+            <div className={styles['sidebar-device-sublist']}>
+              {device.pinnedRows.map(row => <SessionRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
+            </div>
+          ) : null}
+          {device.projectRows.length > 0 ? (
+            <div className={styles['project-sb-body']} role="list" data-project-reorder="off">
+              {device.projectRows.map(project => <ProjectRow project={project} actions={actions} key={project.key} />)}
+            </div>
+          ) : null}
+          {device.recentRows.length > 0 ? (
+            <div className={styles['sidebar-device-sublist']}>
+              {device.recentRows.map(row => <SessionRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
+            </div>
+          ) : null}
+          {!hasAnyItems ? (
+            <button
+              type="button"
+              className={styles['project-empty-add']}
+              onClick={() => actions.addRemoteProject?.(device.hostId)}
+            >
+              <span
+                className={styles['project-empty-add-icon']}
+                aria-hidden="true"
+                dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
+              />
+              <span>{sidebarLabel('device_section_empty_add', '添加远程项目文件夹')}</span>
+            </button>
+          ) : null}
+        </div>
+      )}
+    </section>
+  )
+}
+
 export function SidebarRoot({ store, actions }: { store: Store; actions: SidebarActions }) {
   const snapshot = useStore(store, state => state.snapshot)
   if (!snapshot) return null
+  const remoteDevices = snapshot.remoteDevices ?? []
+  const projectsHeading = remoteDevices.length > 0
+    ? sidebarLabel('local_projects', '本机项目')
+    : sidebarLabel('projects', '项目')
   return (
     <div className={styles['unified-sidebar']}>
       <SessionSection
@@ -737,7 +864,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
       />
       <section className={styles['sidebar-task-section']}>
         <SectionHeader
-          label={sidebarLabel('projects', '项目')}
+          label={projectsHeading}
           sectionKey="projects"
           collapsed={snapshot.projects.collapsed}
           badge={snapshot.projects.rows.length > 0 ? snapshot.projects.collapsedBadge : null}
@@ -804,6 +931,9 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
           />
         )}
       />
+      {remoteDevices.map(device => (
+        <RemoteDeviceSection device={device} actions={actions} key={device.sectionKey} />
+      ))}
     </div>
   )
 }

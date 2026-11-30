@@ -25,7 +25,10 @@ const LABELS: Record<string, string> = {
   pinned_chats: 'Pinned',
   im_sessions: 'Channels',
   projects: 'Projects',
+  local_projects: 'Local projects',
   recent_chats: 'Recent',
+  device_section_offline_hint: 'Offline · cached chats available',
+  device_reconnect_action: 'Reconnect',
   project_threads_show_more: 'Show more',
   sidebar_badge_working: 'Working',
   sidebar_badge_attention: 'Needs attention',
@@ -596,5 +599,88 @@ describe('session row pin and archive actions', () => {
     expect(source).toContain('.project-thread-item:focus-within .session-row-actions')
     expect(source).not.toMatch(/\.session-item:global\(\.active\)\s+\.session-row-actions/)
     expect(source).not.toMatch(/\.project-thread-item:global\(\.active\)\s+\.session-row-actions/)
+  })
+})
+
+describe('connected remote device sections', () => {
+  test('renders Projects when no remote device is connected, and switches to Local projects + independent foldable device sections when connected', () => {
+    const localOnly = render(snapshot({
+      projects: { rows: [project('/work/local-app', { name: 'local-app' })], collapsed: false, collapsedBadge: null },
+    }))
+    expect(localOnly).toContain('>Projects<')
+    expect(localOnly).not.toContain('data-remote-device-section=')
+
+    const withRemote = render(snapshot({
+      projects: { rows: [project('/work/local-app', { name: 'local-app' })], collapsed: false, collapsedBadge: null },
+      remoteDevices: [
+        {
+          hostId: 'mac-studio',
+          sectionKey: 'device:mac-studio',
+          name: 'Office Mac Studio',
+          status: 'online',
+          collapsed: false,
+          collapsedBadge: null,
+          pinnedRows: [row('device:mac-studio:p1', { title: 'Remote Pinned', pinned: true })],
+          projectRows: [project('device:mac-studio:/Users/me/engine', {
+            name: 'engine',
+            workdir: '/Users/me/engine',
+            expanded: true,
+            threads: { rows: [row('device:mac-studio:t1', { title: 'Fix remote build' })], more: false },
+          })],
+          recentRows: [row('device:mac-studio:r1', { title: 'Quick remote check' })],
+        },
+        {
+          hostId: 'win-box',
+          sectionKey: 'device:win-box',
+          name: 'Home Windows',
+          status: 'offline',
+          collapsed: true,
+          collapsedBadge: 'loading',
+          pinnedRows: [],
+          projectRows: [],
+          recentRows: [row('device:win-box:r2', { title: 'Hidden while folded' })],
+        },
+      ],
+    }))
+
+    expect(withRemote).toContain('>Local projects<')
+    expect(withRemote).toContain('data-remote-device-section="mac-studio"')
+    expect(withRemote).toContain('data-section-toggle="device:mac-studio"')
+    expect(withRemote).toContain('>Office Mac Studio<')
+    expect(withRemote).toContain('>engine<')
+    expect(withRemote).not.toContain('engine · Office Mac Studio')
+    expect(withRemote).toContain('Remote Pinned')
+    expect(withRemote).toContain('Fix remote build')
+    expect(withRemote).toContain('Quick remote check')
+
+    // Folded second device hides its rows and surfaces its collapsed aggregate badge.
+    expect(withRemote).toContain('data-remote-device-section="win-box"')
+    expect(withRemote).not.toContain('Hidden while folded')
+
+    // Strict sidebar tooltip invariant: zero title= or data-klaus-tip outside pin/archive row buttons.
+    const withoutRowActions = withRemote.replace(/<button[^>]*data-session-action="(?:pin|archive)"[^>]*>[\s\S]*?<\/button>/g, '')
+    expect(withRemote).not.toMatch(/\stitle="/)
+    expect(withoutRowActions).not.toContain('data-klaus-tip')
+  })
+
+  test('renders inline offline notice and reconnect button when an expanded connected computer is offline', () => {
+    const html = render(snapshot({
+      remoteDevices: [
+        {
+          hostId: 'mac-mini',
+          sectionKey: 'device:mac-mini',
+          name: 'Studio Mini',
+          status: 'offline',
+          collapsed: false,
+          collapsedBadge: null,
+          pinnedRows: [],
+          projectRows: [],
+          recentRows: [row('device:mac-mini:r1', { title: 'Cached conversation' })],
+        },
+      ],
+    }))
+    expect(html).toContain('Offline · cached chats available')
+    expect(html).toContain('Reconnect')
+    expect(html).toContain('Cached conversation')
   })
 })

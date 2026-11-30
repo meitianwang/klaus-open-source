@@ -1,3 +1,4 @@
+import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { canonicalQuestionMap } from '../../../contracts/user-questions'
 import type { DelegationEnvelope } from '../../../contracts/thread-delegation'
 import { forgetApprovalReviewSession, replaceApprovalReviewHistory, type DeniedApprovalReview } from './approval-review-state'
@@ -2960,12 +2961,20 @@ export function loadSessionHistory(sessionId: string, options: {
         // They never create the rollout that saved paging requires.
         result = await api.session.history(sessionId)
       } else if (typeof api.session.historyPage === 'function') {
-        const first = await loadFirstPaint(api, sessionId)
-        if (!currentRead()) return
-        nextSaved = commitSavedSnapshot(readSaved, first.reply, generation, !!options.reconcile)
-        firstPaint = first
-        result = { ...first.reply, messages: savedRows(nextSaved) }
-        first.pagination = savedPagination(nextSaved)
+        try {
+          const first = await loadFirstPaint(api, sessionId)
+          if (!currentRead()) return
+          nextSaved = commitSavedSnapshot(readSaved, first.reply, generation, !!options.reconcile)
+          firstPaint = first
+          result = { ...first.reply, messages: savedRows(nextSaved) }
+          first.pagination = savedPagination(nextSaved)
+        } catch (error) {
+          // Older remote computers or offline history snapshots recorded via
+          // `session:history` may not expose `session:history-page`; fall back
+          // to whole-transcript read so remote conversations still open cleanly.
+          if (!parseDeviceIdentity(sessionId)) throw error
+          result = await api.session.history(sessionId)
+        }
       } else {
         // A bridge without the paged channels (test doubles, or a host older
         // than the renderer) still serves the transcript through the whole

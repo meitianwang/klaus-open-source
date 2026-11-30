@@ -54,6 +54,10 @@ function repoNameFromUrl(url: string): string {
     let cloneBusy = false
     let localRepoUrl: string | null = null
     let localRelativePath = ''
+    const initiallyConnectedHostIds = new Set(
+      cachedDevices().hosts.filter(h => h.connected === true).map(h => h.id),
+    )
+    const temporarilyProbedHosts = new Set<string>()
 
     const overlay = document.createElement('div')
     overlay.className = 'kls-modal-overlay'
@@ -83,6 +87,14 @@ function repoNameFromUrl(url: string): string {
       window.removeEventListener('klaus:device-status', onExternalUpdate)
       window.removeEventListener('klaus:devices-changed', onExternalUpdate)
       overlay.remove()
+      if (result?.hostId) {
+        void remoteApi.reconnect?.(result.hostId)?.catch?.(() => {})
+      }
+      for (const probedHostId of temporarilyProbedHosts) {
+        if (probedHostId !== result?.hostId && !initiallyConnectedHostIds.has(probedHostId)) {
+          void remoteApi.disconnect?.(probedHostId, { forget: false })?.catch?.(() => {})
+        }
+      }
       resolve(result)
     }
 
@@ -131,6 +143,7 @@ function repoNameFromUrl(url: string): string {
     }
 
     async function loadHostContext(hostId: string): Promise<void> {
+      if (!initiallyConnectedHostIds.has(hostId)) temporarilyProbedHosts.add(hostId)
       contextLoading = true
       errorMessage = ''
       render()
@@ -151,6 +164,7 @@ function repoNameFromUrl(url: string): string {
     }
 
     async function loadBrowse(hostId: string, targetPath: string): Promise<void> {
+      if (!initiallyConnectedHostIds.has(hostId)) temporarilyProbedHosts.add(hostId)
       const seq = ++browseSeq
       browseLoading = true
       errorMessage = ''

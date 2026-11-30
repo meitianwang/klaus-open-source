@@ -2,12 +2,14 @@
 export const DESKTOP_REMOTE_PROTOCOL_VERSION = 1;
 
 export const DESKTOP_REMOTE_CHANNELS = [
-  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:fork',
+  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:fork',
   'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',
   'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace',
   'session:file-changes', 'session:background-processes', 'session:background-process-output', 'session:stop-background-process',
   'session:get-main-model', 'session:set-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:set-thinking-level', 'session:get-fast-mode', 'session:set-fast-mode',
+  'session:get-ultra-mode', 'session:set-ultra-mode', 'session:get-orchestration-mode', 'session:set-orchestration-mode',
+  'session:get-collaboration-mode', 'session:set-collaboration-mode',
   'session:get-permission-mode', 'session:set-permission-mode', 'session:get-spec-mode', 'session:set-spec-mode',
   'chat:send', 'chat:upload', 'chat:upload-path', 'chat:interrupt', 'chat:continue', 'chat:follow-up',
   'chat:edit-message', 'chat:edit-prepare', 'chat:edit-queued', 'chat:rewind-from',
@@ -16,11 +18,14 @@ export const DESKTOP_REMOTE_CHANNELS = [
   'chat:client-queue-reorder', 'chat:client-queue-restore', 'chat:client-queue-resume', 'chat:client-queue-snapshot',
   'chat:side-question', 'chat:side-question:cancel', 'chat:undo-turn-files', 'chat:undo-turn-files-preview',
   'permission:pending', 'permission:respond', 'elicit:pending', 'elicit:respond', 'question:pending', 'question:answer',
+  'planning-input:pending', 'planning-input:answer',
+  'plan:get', 'plan:read-document', 'plan:save-document', 'plan:accept', 'plan:feedback', 'plan:cancel',
   'agents:snapshot', 'agents:history', 'agents:background-summaries', 'agents:teammate-messages', 'agents:save-tasks', 'agents:load-tasks',
   'tasks:list', 'side-task:list', 'side-task:create', 'side-task:touch', 'side-task:close',
   'spec:capabilities', 'spec:read-doc', 'spec:save-doc', 'spec:open-doc',
-  'goal:get', 'goal:set', 'goal:clear', 'engine:contextStats', 'engine:compactSession', 'engine:slashCommands',
-  'projects:list', 'projects:add', 'projects:remove', 'projects:resolve-root', 'projects:set-active',
+  'goal:get', 'goal:set', 'goal:clear', 'goal:prepare-objective', 'goal:read-objective', 'goal:discard-prepared-objective',
+  'engine:contextStats', 'engine:compactSession', 'engine:slashCommands',
+  'projects:list', 'projects:add', 'projects:remove', 'projects:resolve-root', 'projects:set-active', 'projects:reorder',
   'workspaces:list', 'workspaces:save', 'workspaces:delete',
   'device-projects:context', 'device-projects:browse', 'device-projects:add',
   'device-projects:validate', 'device-projects:register-target', 'device-projects:clone',
@@ -53,6 +58,7 @@ export const DESKTOP_REMOTE_CHANNELS = [
 
 export const DESKTOP_REMOTE_EVENTS = [
   'chat:event:batch', 'session:updated', 'permission:request', 'elicit:request', 'question:requested', 'question:resolved',
+  'planning-input:requested', 'planning-input:resolved', 'plan:updated',
   'engine:status', 'engine:process-crashed', 'goal:updated', 'background-process:changed',
   'terminal:data', 'terminal:exit', 'run-preview:changed', 'digram:changed', 'digram:render-request',
   'model3d:changed', 'model3d:render-request',

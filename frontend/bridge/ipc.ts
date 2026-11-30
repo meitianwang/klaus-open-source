@@ -19,6 +19,7 @@ export interface DesktopDevice {
   id: string
   name: string
   status: string
+  connected?: boolean
   features: Record<string, unknown>
   platform?: string | null
   appVersion?: string | null
@@ -66,16 +67,21 @@ export const catalogSnapshot = (channel: CatalogChannel) => {
   const snapshot = sessionCatalog.snapshot(channel)
   return {
     ...snapshot,
-    rows: snapshot.rows.map(row => {
-      const device = knownDevices.find(item => item.id === row.hostId)
-      return {
-        ...row,
-        hostName: device?.name || row.hostName || row.hostId,
-        hostStatus: device?.status || 'unknown',
-        ...(device?.routeKind ? { hostRouteKind: device.routeKind } : {}),
-        ...(device?.catalogError ? { catalogError: device.catalogError } : {}),
-      }
-    }),
+    rows: snapshot.rows
+      .filter(row => {
+        const device = knownDevices.find(item => item.id === row.hostId)
+        return device ? device.connected === true : true
+      })
+      .map(row => {
+        const device = knownDevices.find(item => item.id === row.hostId)
+        return {
+          ...row,
+          hostName: device?.name || row.hostName || row.hostId,
+          hostStatus: device?.status || 'unknown',
+          ...(device?.routeKind ? { hostRouteKind: device.routeKind } : {}),
+          ...(device?.catalogError ? { catalogError: device.catalogError } : {}),
+        }
+      }),
   }
 }
 
@@ -183,6 +189,41 @@ export function currentDevice(): string | null {
   return (window as any).currentSessionId ? parseDeviceIdentity((window as any).currentSessionId)?.hostId ?? null : draftDevice
 }
 
+export function syncRemoteDeviceReconnecting(hostId: string, options?: { connect?: boolean }): void {
+  initializeRemoteDesktopBridge()
+  const device = knownDevices.find(item => item.id === hostId)
+  if (device && options?.connect !== false && !device.connected) {
+    device.connected = true
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('klaus:devices-changed', { detail: cachedDevices() }))
+    }
+  }
+}
+
+export function syncRemoteDeviceReconnected(options?: { connect?: boolean }): void {
+  if (options?.connect !== false) {
+    sessionCatalog.refresh('session:list', true)
+    sessionCatalog.refresh('session:list-archived', true)
+  }
+}
+
+export function syncRemoteDeviceDisconnected(hostId: string, forget = true): void {
+  initializeRemoteDesktopBridge()
+  if (forget && hostId) {
+    const device = knownDevices.find(item => item.id === hostId)
+    if (device) {
+      device.connected = false
+      delete device.catalogError
+    }
+    cachedProjectsByHost.delete(hostId)
+    sessionCatalog.evictHost(hostId)
+    if (draftDevice === hostId) draftDevice = null
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('klaus:devices-changed', { detail: cachedDevices() }))
+    }
+  }
+}
+
 export async function desktopDevices(options: { signal?: AbortSignal; preferCache?: boolean } = {}): Promise<{ accountLinked: boolean; enabled: boolean; accountId: string | null; hosts: DesktopDevice[] }> {
   initializeRemoteDesktopBridge()
   const result = await discoverDevicesRead(options.signal, options.preferCache === true)
@@ -191,6 +232,12 @@ export async function desktopDevices(options: { signal?: AbortSignal; preferCach
   remoteBridgeEnabledState = result?.enabled !== false
   applyAccountTransition(nextAccountId)
   knownDevices = mergeKnownDevices(result?.hosts)
+  for (const device of knownDevices) {
+    if (!device.connected) {
+      cachedProjectsByHost.delete(device.id)
+      sessionCatalog.evictHost(device.id)
+    }
+  }
   return {
     accountLinked: accountLinkedState,
     enabled: remoteBridgeEnabledState,
@@ -265,18 +312,37 @@ export async function callOnDevice(hostId: string | null, channel: string, ...ar
   try {
     const result = await callLocal('remote-desktop:invoke', { hostId, channel, args: nativeArgs })
     const mapped = remoteResult(channel, result, hostId)
+    if (
+      channel === 'session:new'
+      || channel === 'device-projects:add'
+      || channel === 'device-projects:register-target'
+      || channel === 'device-projects:clone'
+    ) {
+      const device = knownDevices.find(item => item.id === hostId)
+      if (device && !device.connected) {
+        device.connected = true
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('klaus:devices-changed', { detail: cachedDevices() }))
+        }
+      }
+    }
     if (channel === 'session:new' && mapped?.id) sessionCatalog.upsertSession('session:list', hostId, mapped)
     return mapped
   } catch (error) {
-    if (channel === 'session:history' && typeof nativeArgs?.[0]?.sessionId === 'string') {
+    if (
+      (channel === 'session:history' || (channel === 'session:history-page' && !nativeArgs?.[0]?.cursor))
+      && typeof nativeArgs?.[0]?.sessionId === 'string'
+    ) {
       const cached = await callLocal('remote-desktop:cached-read', {
         hostId,
-        channel: 'session:history',
+        channel,
         sessionId: nativeArgs[0].sessionId,
       }).catch(() => null)
-      if (cached?.found && cached.value && typeof cached.value === 'object') {
-        const mapped = remoteResult(channel, cached.value, hostId)
-        return { ...mapped, cachedOffline: true, cachedUpdatedAt: cached.updatedAt }
+      if ((cached?.hit || cached?.found) && cached.value && typeof cached.value === 'object') {
+        if (channel === 'session:history' || Array.isArray(cached.value.turns) || cached.value.page) {
+          const mapped = remoteResult(channel, cached.value, hostId)
+          return { ...mapped, cachedOffline: true, cachedUpdatedAt: cached.updatedAt }
+        }
       }
     }
     throw error
@@ -323,8 +389,11 @@ function startRemoteEvents(): void {
       window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: state }))
     }
     if (state.status === 'online') {
-      sessionCatalog.refresh('session:list', true)
-      sessionCatalog.refresh('session:list-archived', true)
+      const connected = knownDevices.find(row => row.id === state.hostId)?.connected
+      if (connected !== false) {
+        sessionCatalog.refresh('session:list', true)
+        sessionCatalog.refresh('session:list-archived', true)
+      }
     }
   })
   void listenIpcChannel('remote-desktop:devices-changed', (event: any) => {
@@ -336,11 +405,69 @@ function startRemoteEvents(): void {
     applyAccountTransition(nextAccountId)
     if (Array.isArray(payload.hosts)) {
       knownDevices = mergeKnownDevices(payload.hosts)
+      for (const device of knownDevices) {
+        if (!device.connected) {
+          cachedProjectsByHost.delete(device.id)
+          sessionCatalog.evictHost(device.id)
+        }
+      }
     }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('klaus:devices-changed', { detail: cachedDevices() }))
     }
   })
+}
+
+async function allDeviceSessionRuntimeState(input: unknown): Promise<{ sessions: any[]; unavailableSessionIds: string[] }> {
+  const rawIds = Array.isArray((input as any)?.sessionIds) ? ((input as any).sessionIds as string[]) : undefined
+  if (!rawIds) {
+    const localReply = await callLocal('session:runtime-state', input)
+    const connectedHosts = knownDevices.filter(device => device.connected && device.status === 'online')
+    if (connectedHosts.length === 0) return localReply
+    const remoteReplies = await Promise.all(
+      connectedHosts.map(device =>
+        callOnDevice(device.id, 'session:runtime-state', {}).catch(() => ({ sessions: [], unavailableSessionIds: [] })),
+      ),
+    )
+    return {
+      sessions: [
+        ...(Array.isArray(localReply?.sessions) ? localReply.sessions : []),
+        ...remoteReplies.flatMap(reply => (Array.isArray(reply?.sessions) ? reply.sessions : [])),
+      ],
+      unavailableSessionIds: [
+        ...(Array.isArray(localReply?.unavailableSessionIds) ? localReply.unavailableSessionIds : []),
+        ...remoteReplies.flatMap(reply => (Array.isArray(reply?.unavailableSessionIds) ? reply.unavailableSessionIds : [])),
+      ],
+    }
+  }
+  const localIds: string[] = []
+  const byHost = new Map<string, string[]>()
+  for (const id of rawIds) {
+    if (typeof id !== 'string' || !id) continue
+    const parsed = parseDeviceIdentity(id)
+    if (!parsed) {
+      localIds.push(id)
+      continue
+    }
+    const bucket = byHost.get(parsed.hostId) ?? []
+    bucket.push(id)
+    byHost.set(parsed.hostId, bucket)
+  }
+  const tasks: Array<Promise<{ sessions: any[]; unavailableSessionIds: string[] }>> = []
+  if (localIds.length > 0) {
+    tasks.push(callLocal('session:runtime-state', { sessionIds: localIds }))
+  }
+  for (const [hostId, hostSessionIds] of byHost.entries()) {
+    tasks.push(
+      callOnDevice(hostId, 'session:runtime-state', { sessionIds: hostSessionIds })
+        .catch(() => ({ sessions: [], unavailableSessionIds: hostSessionIds })),
+    )
+  }
+  const replies = await Promise.all(tasks)
+  return {
+    sessions: replies.flatMap(reply => (Array.isArray(reply?.sessions) ? reply.sessions : [])),
+    unavailableSessionIds: replies.flatMap(reply => (Array.isArray(reply?.unavailableSessionIds) ? reply.unavailableSessionIds : [])),
+  }
 }
 
 async function allDeviceSessions(channel: CatalogChannel): Promise<any[]> {
@@ -351,14 +478,16 @@ async function allDeviceSessions(channel: CatalogChannel): Promise<any[]> {
 }
 
 const REMOTE_READ_CHANNELS = new Set<string>([
-  'session:list', 'session:list-archived', 'session:history', 'session:get-workdir', 'session:get-resolved-workdir',
+  'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items',
+  'session:get-workdir', 'session:get-resolved-workdir',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
-  'session:get-thinking-level', 'session:get-ultra-mode', 'session:get-orchestration-mode',
+  'session:get-thinking-level', 'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',
   'session:get-fast-mode', 'session:get-spec-mode', 'session:get-permission-mode', 'session:runtime-state',
   'projects:list', 'projects:resolve-root', 'workspaces:list',
   'device-projects:context', 'device-projects:browse', 'device-projects:validate',
   'git:branches', 'git:status', 'worktree:status',
   'agents:snapshot', 'agents:history', 'permission:pending', 'elicit:pending', 'question:pending',
+  'planning-input:pending', 'plan:get',
   'spec:read-doc', 'spec:capabilities',
 ])
 
@@ -448,6 +577,7 @@ const MISS_IS_UNDEFINED = new Set(['settings:kv:get'])
 /** Invoke a host channel and resolve with its result. */
 export function call(channel: string, ...args: unknown[]): Promise<any> {
   if (channel === 'session:list' || channel === 'session:list-archived') return allDeviceSessions(channel)
+  if (channel === 'session:runtime-state') return allDeviceSessionRuntimeState(args[0])
   if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || ['worktree:list', 'worktree:configure', 'worktree:storage-delete'].includes(channel)) {
     return callLocal(channel, ...args)
   }
@@ -459,7 +589,7 @@ export function call(channel: string, ...args: unknown[]): Promise<any> {
     ? clientRequestDevices.get(requestId)! : target.explicit ? target.hostId : localTerminal ? null : currentDevice()
   if (hostId && channel === 'chat:upload-path') return callLocal('remote-desktop:upload-path', { hostId, path: (args[0] as any)?.path })
   if (hostId && remoteChannels.has(channel)) return callOnDevice(hostId, channel, ...args)
-  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|spec:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
+  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|spec:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
     return Promise.reject(unavailableAction(channel))
   }
   return callLocal(channel, ...args)

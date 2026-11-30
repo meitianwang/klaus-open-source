@@ -60,6 +60,8 @@ interface AccountDevice {
   lastSeenAt: number | null
   appVersion: string | null
   isCurrent: boolean
+  desktopCapable?: boolean
+  desktopConnected?: boolean
 }
 
 export function MobileBridgeSettingsTab() {
@@ -95,11 +97,38 @@ export function MobileBridgeSettingsTab() {
     setDevicesError(null)
     const api = w().settingsApi.mobileBridge
     if (!api?.devices) { if (publish(current => current)) setDevicesError(t('mobile_bridge_unavailable')); return }
-    const result = await api.devices().catch((err: any) => ({ ok: false, error: err?.message || String(err) }))
+    const [result, remoteSnap] = await Promise.all([
+      api.devices().catch((err: any) => ({ ok: false, error: err?.message || String(err) })),
+      w().klaus?.remoteDesktop?.devices?.({ preferCache: false }).catch(() => null),
+    ])
     if (!result?.ok) { if (publish(current => current)) setDevicesError(t('mobile_bridge_devices_load_failed')); return }
-    if (!publish(Array.isArray(result.devices) ? result.devices : [])) return
+    const remoteById = new Map<string, any>(
+      Array.isArray(remoteSnap?.hosts) ? remoteSnap.hosts.map((host: any) => [String(host.id), host]) : [],
+    )
+    const merged: AccountDevice[] = (Array.isArray(result.devices) ? result.devices : []).map((row: AccountDevice) => {
+      const remoteHost = remoteById.get(row.id)
+      const desktopCapable = Boolean(
+        !row.isCurrent
+        && remoteHost
+        && remoteHost.features?.desktopRemoteControl !== false
+        && remoteHost.features?.desktopRemoteExecution !== false
+        && remoteHost.features?.desktopSessions === 1,
+      )
+      return {
+        ...row,
+        desktopCapable,
+        desktopConnected: Boolean(remoteHost?.connected),
+      }
+    })
+    if (!publish(merged)) return
     setDevicesError(null)
   }, [t, beginDevicesRead])
+
+  useEffect(() => {
+    const onDevicesChanged = () => { void reloadDevices() }
+    window.addEventListener('klaus:devices-changed', onDevicesChanged)
+    return () => window.removeEventListener('klaus:devices-changed', onDevicesChanged)
+  }, [reloadDevices])
 
   useEffect(() => { void Promise.all([reload(), reloadDevices()]) }, [reload, reloadDevices])
   useEffect(() => {
@@ -170,6 +199,40 @@ export function MobileBridgeSettingsTab() {
       await Promise.all([reload(), reloadDevices()])
     } finally {
       setBusy(false)
+    }
+  }
+
+  const toggleDesktopConnection = async (device: AccountDevice) => {
+    if (deviceBusy || device.isCurrent || !device.desktopCapable) return
+    const remoteApi = w().klaus?.remoteDesktop
+    if (!remoteApi) return
+    if (device.desktopConnected) {
+      const confirmed = await w().klausDialog.confirm({
+        title: t('device_disconnect_action'),
+        message: t('device_disconnect_confirm').replace('{device}', device.name),
+        confirmText: t('device_disconnect_action'),
+        danger: true,
+      })
+      if (!confirmed) return
+      setDeviceBusy(device.id)
+      try {
+        await remoteApi.disconnect(device.id)
+        await reloadDevices()
+      } catch (err: any) {
+        w().showToast(err?.message || t('settings_failed'))
+      } finally {
+        setDeviceBusy(null)
+      }
+      return
+    }
+    setDeviceBusy(device.id)
+    try {
+      await remoteApi.reconnect(device.id)
+      await reloadDevices()
+    } catch (err: any) {
+      w().showToast(err?.message || t('device_load_failed'))
+    } finally {
+      setDeviceBusy(null)
     }
   }
 
@@ -345,16 +408,30 @@ export function MobileBridgeSettingsTab() {
                       onClick={() => { setEditingDevice(device.id); setEditName(device.name) }}
                     >{device.name}</button>
                     {device.isCurrent ? <span className={styles['mobile-device-current']}>{t('mobile_bridge_current_device')}</span> : null}
+                    {!device.isCurrent && device.desktopConnected ? <span className={styles['mobile-device-current']}>{t('device_connected_badge')}</span> : null}
                   </div>
                 )}
                 <div className={styles['mobile-device-meta']}>{platformLabel(device.platform)} · {statusLabel(device.status)}</div>
               </div>
               {!device.isCurrent ? (
-                <button
-                  type="button" className={styles['mobile-device-remove']} disabled={deviceBusy === device.id}
-                  aria-label={`${t('mobile_bridge_remove_device')} ${device.name}`}
-                  onClick={() => { void removeDevice(device) }}
-                >{t('mobile_bridge_remove_device')}</button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {device.desktopCapable ? (
+                    <button
+                      type="button"
+                      className={device.desktopConnected ? styles['mobile-device-remove'] : 'btn-sm'}
+                      disabled={deviceBusy === device.id || (!device.desktopConnected && device.status !== 'online')}
+                      aria-label={`${device.desktopConnected ? t('device_disconnect_action') : t('device_connect_action')} ${device.name}`}
+                      onClick={() => { void toggleDesktopConnection(device) }}
+                    >
+                      {device.desktopConnected ? t('device_disconnect_action') : t('device_connect_action')}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button" className={styles['mobile-device-remove']} disabled={deviceBusy === device.id}
+                    aria-label={`${t('mobile_bridge_remove_device')} ${device.name}`}
+                    onClick={() => { void removeDevice(device) }}
+                  >{t('mobile_bridge_remove_device')}</button>
+                </div>
               ) : null}
             </div>
           )) : null}

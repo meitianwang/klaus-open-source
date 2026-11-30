@@ -1,5 +1,5 @@
 export type CatalogChannel = 'session:list' | 'session:list-archived'
-export interface CatalogHost { id: string; status: string; features: Record<string, unknown> }
+export interface CatalogHost { id: string; status: string; connected?: boolean; features: Record<string, unknown> }
 export interface CatalogChange {
   accountId: string | null
   epoch: number
@@ -61,6 +61,16 @@ export class DeviceSessionCatalog {
     this.deps.change({ accountId: this.accountId ?? null, epoch: this.epoch, channel, hostId, rows: next, status: 'updated' })
   }
 
+  evictHost(hostId: string): void {
+    if (!hostId) return
+    for (const channel of ['session:list', 'session:list-archived'] as const) {
+      const cache = this.caches.get(channel)
+      if (!cache?.has(hostId)) continue
+      cache.delete(hostId)
+      this.deps.change({ accountId: this.accountId ?? null, epoch: this.epoch, channel, hostId, rows: [], status: 'updated' })
+    }
+  }
+
   reset(accountId: string | null): void {
     this.accountId = accountId; this.epoch++
     for (const cycle of this.cycles.values()) cycle.controller.abort()
@@ -116,13 +126,15 @@ export class DeviceSessionCatalog {
     if (catalog.accountId !== this.accountId) { this.reset(catalog.accountId); this.refresh(channel); return }
     const cache = this.caches.get(channel) || new Map<string, any[]>()
     this.caches.set(channel, cache)
-    const allowed = new Set(catalog.hosts.map(host => host.id))
-    // Only evict devices removed from the account; offline computers keep their cached conversations visible.
+    const connectedHosts = catalog.hosts.filter(host => host.connected !== false)
+    const allowed = new Set(connectedHosts.map(host => host.id))
+    // Evict devices removed from the account or disconnected on this computer;
+    // connected offline computers keep their cached conversations visible.
     for (const id of cache.keys()) if (!allowed.has(id)) {
       cache.delete(id)
       this.deps.change({ accountId: this.accountId ?? null, epoch: revision, channel, hostId: id, rows: [], status: 'updated' })
     }
-    const available = catalog.hosts.filter(host => host.status === 'online' && host.features.desktopSessions === 1).slice(0, 64)
+    const available = connectedHosts.filter(host => host.status === 'online' && host.features.desktopSessions === 1).slice(0, 64)
     if (!available.length) return
     const start = (this.cursors.get(channel) || 0) % Math.max(1, available.length)
     const hosts = [...available.slice(start), ...available.slice(0, start)]

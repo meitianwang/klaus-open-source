@@ -12,7 +12,7 @@ import {
 } from '../../contracts/desktop-remote'
 import { desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
 import { DeviceSessionCatalog } from './device-session-catalog'
-import { deviceIdentity, parseDeviceIdentity } from './remote-identity'
+import { deviceIdentity, mapDeviceIdentities, parseDeviceIdentity } from './remote-identity'
 import { matchingDeviceTarget } from '../src/chat/device-location-model'
 import { SpecDocumentModel } from '../src/chat/spec-document-model'
 
@@ -105,5 +105,56 @@ describe('DeviceSessionCatalog cold-start seed and account isolation', () => {
     // Account switch clears previous account's remote catalog immediately.
     catalog.setAccount('user-2')
     expect(catalog.snapshot('session:list').rows).toEqual([])
+  })
+
+  it('never polls unconnected computers and evicts a computer immediately upon disconnect', async () => {
+    const polledHosts: string[] = []
+    const catalog = new DeviceSessionCatalog({
+      discover: async () => ({
+        accountId: 'user-1',
+        hosts: [
+          { id: 'unconnected-win', status: 'online', connected: false, features: { desktopSessions: 1 } },
+          { id: 'connected-mac', status: 'online', connected: true, features: { desktopSessions: 1 } },
+        ],
+      }),
+      read: async (hostId) => {
+        polledHosts.push(hostId)
+        return [{ id: `device:${hostId}:s-1`, title: 'Connected Session', updatedAt: 10 }]
+      },
+      change: () => {},
+      status: () => {},
+    })
+
+    catalog.refresh('session:list', true)
+    await catalog.idle()
+
+    expect(polledHosts).toEqual(['connected-mac'])
+    expect(catalog.snapshot('session:list').rows.map(r => r.id)).toEqual(['device:connected-mac:s-1'])
+
+    catalog.evictHost('connected-mac')
+    expect(catalog.snapshot('session:list').rows).toEqual([])
+  })
+
+  it('maps session:runtime-state arrays and planning envelopes across device identities', () => {
+    const runtimeReply = mapDeviceIdentities(
+      { sessionIds: ['s-1', 's-2'], unavailableSessionIds: ['s-3'] },
+      'office-mac',
+      'to-renderer',
+      { channel: 'session:runtime-state', kind: 'response' },
+    )
+    expect(runtimeReply).toEqual({
+      sessionIds: ['device:office-mac:s-1', 'device:office-mac:s-2'],
+      unavailableSessionIds: ['device:office-mac:s-3'],
+    })
+
+    const pendingQuestions = mapDeviceIdentities(
+      { pending: [{ requestId: 'req-1', sessionId: 's-1' }] },
+      'office-mac',
+      'to-renderer',
+      { channel: 'planning-input:pending', kind: 'response' },
+    )
+    expect(pendingQuestions).toEqual({
+      pending: [{ requestId: 'device:office-mac:req-1', sessionId: 'device:office-mac:s-1' }],
+    })
   })
 })

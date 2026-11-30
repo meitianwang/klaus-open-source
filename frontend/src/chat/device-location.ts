@@ -50,17 +50,18 @@ function disabledReasonKey(host: DesktopDevice): string | null {
 export function formatDeviceSubtitle(host: DesktopDevice, t: (key: string) => string): string {
   const disabledKey = disabledReasonKey(host)
   if (disabledKey) return t(disabledKey)
+  const connectedPrefix = host.connected === true ? `${t('device_connected_badge')} · ` : ''
   if (host.status === 'online') {
     const rtt = typeof host.rttMs === 'number' && Number.isFinite(host.rttMs) && host.rttMs >= 0
       ? ` · ${Math.max(1, Math.round(host.rttMs))}ms`
       : ''
-    if (host.routeKind === 'lan') return `${t('device_route_lan')}${rtt}`
-    if (host.routeKind === 'vpn') return `${t('device_route_direct')}${rtt}`
-    if (host.routeKind === 'relay') return `${t('device_route_relay')}${rtt}`
-    return `${t('device_online')}${rtt}`
+    if (host.routeKind === 'lan') return `${connectedPrefix}${t('device_route_lan')}${rtt}`
+    if (host.routeKind === 'vpn') return `${connectedPrefix}${t('device_route_direct')}${rtt}`
+    if (host.routeKind === 'relay') return `${connectedPrefix}${t('device_route_relay')}${rtt}`
+    return `${connectedPrefix}${t('device_online')}${rtt}`
   }
-  if (host.status === 'reconnecting') return t('device_reconnecting')
-  return t('device_offline')
+  if (host.status === 'reconnecting') return `${connectedPrefix}${t('device_reconnecting')}`
+  return `${connectedPrefix}${t('device_offline')}`
 }
 
 export function sortDevicesDeterministically(hosts: readonly DesktopDevice[]): DesktopDevice[] {
@@ -254,10 +255,11 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     hooks.selectImmediate(hostId, initialTarget)
     refresh()
 
-    // Non-blocking background warmup and repository suggestion refinement.
+    // Non-blocking background connection registration, warmup, and repository suggestion refinement.
     if (hostId) {
       void (async () => {
         try {
+          await api()?.reconnect?.(hostId)?.catch?.(() => {})
           if (!localContextCache) {
             const currentLocal = hooks.target()
             localContextCache = await api()?.projectContext?.(null, currentLocal).catch(() => null)

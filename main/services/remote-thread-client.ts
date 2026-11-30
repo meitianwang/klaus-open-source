@@ -4,7 +4,7 @@ import type { JsonObject } from './service-types';
 import { decodeBinary } from '../ipc/binary';
 import { uploadLimit } from './attachments';
 import { MOBILE_ATTACHMENT_LIMIT, MOBILE_BODY_LIMIT, MobileError, type MobileAccount } from './mobile/protocol';
-import { mobileDeviceId, readMobileMachineIdentifier, relayURL } from './mobile/settings';
+import { isSamePhysicalMachinePeer, localMachineIdentities, mobileDeviceId, readMobileMachineIdentifier, relayURL } from './mobile/settings';
 import { responseText } from './mobile/transport';
 
 export type RemoteThreadOperation = 'list_threads' | 'list_archived_threads' | 'read_thread' | 'send_message_to_thread' | 'list_projects' | 'create_thread';
@@ -162,8 +162,10 @@ export class RemoteThreadClient {
 
   private async devices(context: RequestContext): Promise<{ localHostId: string; hosts: DiscoveredHost[] }> {
     const platform = this.deps.platform ?? process.platform;
-    const localHostId = await abortable(mobileDeviceId(this.deps.configRoot, context.account.userId, platform,
-      this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform))), context.signal);
+    const readMachine = this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform));
+    const localHostId = await abortable(mobileDeviceId(this.deps.configRoot, context.account.userId, platform, readMachine), context.signal);
+    const machineId = await abortable(readMachine().catch(() => undefined), context.signal);
+    const localMachine = localMachineIdentities(context.account.userId, platform, machineId);
     context.check();
     const body = await this.cloud(context, localHostId, '/api/mobile/devices', { method: 'GET' }, DISCOVERY_BYTES);
     if (!Array.isArray(body.devices) || body.devices.length > DEVICE_LIMIT) throw invalidResponse();
@@ -172,10 +174,11 @@ export class RemoteThreadClient {
       if (!record(row) || !identifier(row.id, 128) || typeof row.name !== 'string' || !record(row.features ?? {})) throw invalidResponse();
       if (seen.has(row.id)) throw invalidResponse();
       seen.add(row.id);
-      if (row.id === localHostId) continue;
+      const features = (row.features ?? {}) as JsonObject;
+      if (isSamePhysicalMachinePeer(row.id, features, localHostId, localMachine)) continue;
       const name = row.name.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, '').trim().slice(0, 120) || 'Klaus Desktop';
       const status = ['online', 'reconnecting', 'offline'].includes(String(row.status)) ? String(row.status) : 'offline';
-      hosts.push({ id: row.id, name, status, features: (row.features ?? {}) as JsonObject,
+      hosts.push({ id: row.id, name, status, features,
         // All three are optional server-side facts, so an absent or wrong-typed one
         // becomes null rather than failing the whole discovery: a caller can still
         // reach a computer whose version it cannot name.

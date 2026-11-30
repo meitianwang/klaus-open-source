@@ -3,14 +3,17 @@ export type DesktopRemotePolicy = 'read' | 'stream' | 'control' | 'mutation';
 export type DesktopRemotePriority = 'critical' | 'interactive' | 'background';
 
 const reads = new Set([
-  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:get-workdir', 'session:get-resolved-workdir',
+  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state',
+  'session:get-workdir', 'session:get-resolved-workdir',
   'session:file-changes', 'session:background-processes', 'session:background-process-output',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
-  'session:get-thinking-level', 'session:get-fast-mode', 'session:get-permission-mode', 'session:get-spec-mode',
+  'session:get-thinking-level', 'session:get-fast-mode', 'session:get-ultra-mode', 'session:get-orchestration-mode',
+  'session:get-collaboration-mode', 'session:get-permission-mode', 'session:get-spec-mode',
   'chat:queue-snapshot', 'chat:queued-follow-ups', 'chat:client-queue-snapshot', 'chat:undo-turn-files-preview',
-  'permission:pending', 'elicit:pending', 'question:pending', 'agents:snapshot', 'agents:history',
+  'permission:pending', 'elicit:pending', 'question:pending', 'planning-input:pending',
+  'plan:get', 'plan:read-document', 'agents:snapshot', 'agents:history',
   'agents:background-summaries', 'agents:teammate-messages', 'agents:load-tasks', 'tasks:list', 'side-task:list',
-  'goal:get', 'engine:contextStats', 'engine:slashCommands', 'projects:list', 'projects:resolve-root', 'workspaces:list',
+  'goal:get', 'goal:read-objective', 'engine:contextStats', 'engine:slashCommands', 'projects:list', 'projects:resolve-root', 'workspaces:list',
   'device-projects:context', 'device-projects:browse', 'device-projects:validate', 'git:branches', 'git:uncommitted', 'worktree:status',
   'workspace:list', 'workspace:open', 'workspace:get-excludes', 'diff:summary', 'diff:hunks',
   'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url', 'artifacts:widget-url',
@@ -34,6 +37,7 @@ const reads = new Set([
 
 const controls = new Set([
   'chat:interrupt', 'chat:side-question:cancel', 'permission:respond', 'elicit:respond', 'question:answer',
+  'planning-input:answer', 'plan:cancel',
   'session:stop-background-process', 'terminal:kill',
   'engine:workspaceFileSearchSessionStop',
 ]);
@@ -55,6 +59,7 @@ const coalescableReadChannels = new Set([
   'session:list', 'session:list-archived', 'projects:list', 'workspaces:list',
   'git:branches', 'worktree:status', 'device-projects:context', 'device-projects:browse',
   'session:get-main-model-options', 'session:get-custom-main-model-options', 'engine:slashCommands',
+  'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',
   'settings:output-styles:list', 'auth:status',
   'antigravity-auth:status', 'antigravity-auth:models',
   'ark-auth:status', 'ark-auth:models',

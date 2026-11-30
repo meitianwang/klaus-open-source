@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import { withSettingsTransaction } from '../settings';
@@ -91,13 +92,79 @@ export function ensureProfileScopedDeviceSeed(configRoot: string): boolean {
   });
 }
 
+const cachedPlatformMachineId = new Map<NodeJS.Platform, Promise<string | undefined>>();
+
 export async function readMobileMachineIdentifier(platform: NodeJS.Platform): Promise<string | undefined> {
-  if (platform !== 'darwin') return undefined;
-  try {
-    const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { timeout: 5000, maxBuffer: 1024 * 1024 });
-    const value = /"IOPlatformUUID" = "([^"]+)"/u.exec(stdout)?.[1]?.trim();
-    return value && value.length >= 8 && value.length <= 512 ? value : undefined;
-  } catch { return undefined; }
+  const existing = cachedPlatformMachineId.get(platform);
+  if (existing) return existing;
+  const lookup = (async (): Promise<string | undefined> => {
+    try {
+      if (platform === 'darwin') {
+        const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { timeout: 5000, maxBuffer: 1024 * 1024 });
+        const value = /"IOPlatformUUID" = "([^"]+)"/u.exec(stdout)?.[1]?.trim();
+        return value && value.length >= 8 && value.length <= 512 ? value : undefined;
+      }
+      if (platform === 'win32') {
+        const { stdout } = await promisify(execFile)('reg.exe', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { timeout: 5000, maxBuffer: 256 * 1024, windowsHide: true });
+        const value = /MachineGuid\s+REG_SZ\s+([^\r\n]+)/iu.exec(stdout)?.[1]?.trim();
+        return value && value.length >= 8 && value.length <= 512 ? value : undefined;
+      }
+      if (platform === 'linux') {
+        for (const candidate of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+          const raw = await readFile(candidate, 'utf8').catch(() => '');
+          const value = raw.trim();
+          if (value.length >= 8 && value.length <= 512) return value;
+        }
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  cachedPlatformMachineId.set(platform, lookup);
+  return lookup;
+}
+
+export interface LocalMachineIdentities {
+  machineDeviceId: string | null;
+  machineFingerprint: string | null;
+}
+
+/**
+ * Derive account-salted physical machine identifiers so an isolated development profile
+ * (`mobile_bridge.device_seed`) and an installed application on the same computer can
+ * recognize each other without exposing raw hardware identifiers on the wire.
+ */
+export function localMachineIdentities(
+  userId: string,
+  platform: NodeJS.Platform,
+  machineId: string | undefined,
+): LocalMachineIdentities {
+  const normalized = machineId?.trim();
+  if (!userId || !normalized) return { machineDeviceId: null, machineFingerprint: null };
+  const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
+  return {
+    machineDeviceId: hash('klaus-mobile-bridge:v1\0' + userId + '\0machine:' + platform + ':' + normalized),
+    machineFingerprint: hash('klaus-machine-fingerprint:v1\0' + userId + '\0' + platform + ':' + normalized),
+  };
+}
+
+export function isSamePhysicalMachinePeer(
+  peerId: string,
+  peerFeatures: Record<string, unknown> | null | undefined,
+  localId: string,
+  localMachine: LocalMachineIdentities,
+): boolean {
+  if (!peerId || peerId === localId) return true;
+  if (localMachine.machineDeviceId && peerId === localMachine.machineDeviceId) return true;
+  if (
+    localMachine.machineFingerprint
+    && typeof peerFeatures?.machineFingerprint === 'string'
+    && peerFeatures.machineFingerprint === localMachine.machineFingerprint
+  ) {
+    return true;
+  }
+  return false;
 }
 export async function mobileDeviceId(configRoot: string, userId: string, platform: NodeJS.Platform, machine: () => Promise<string | undefined>): Promise<string> {
   if (!userId || userId.trim() !== userId || Buffer.byteLength(userId) > 512) throw new Error('Desktop account identity is invalid.');

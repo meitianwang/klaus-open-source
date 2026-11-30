@@ -6,7 +6,7 @@ import WebSocket from 'ws';
 import type { FriendMessage } from '../../../shared/friends';
 import { object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
-import { mobileDeviceId, readMobileMachineIdentifier, type MobileSettings } from './settings';
+import { localMachineIdentities, mobileDeviceId, readMobileMachineIdentifier, type MobileSettings } from './settings';
 import { responseText, sendSocket, stopSocket } from './transport';
 import { MobilePushOutbox, type MobilePushNotice } from './push';
 import { diagnosticFrame, MobileLoadDiagnostics, type DiagnosticMetadata } from './load-diagnostics';
@@ -78,7 +78,7 @@ export class MobileRelay {
   private everConnected = false;
   private initialPowerTimer?: NodeJS.Timeout;
   private closing?: Promise<void>;
-  private identity?: { account: MobileAccount; deviceId: string };
+  private identity?: { account: MobileAccount; deviceId: string; machineFingerprint: string | null };
   private heartbeating = false;
   private outbox?: MobilePushOutbox;
   /** Server-specified earliest retry time, cleared once it is honoured. */
@@ -437,15 +437,19 @@ export class MobileRelay {
     const account = this.account(); if (!account) { this.stop(); return false; }
     const platform = this.deps.platform ?? process.platform;
     if (!this.identity) {
-      const deviceId = await mobileDeviceId(this.deps.configRoot, account.userId, platform, this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform)));
+      const readMachine = this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform));
+      const deviceId = await mobileDeviceId(this.deps.configRoot, account.userId, platform, readMachine);
+      const machineId = await readMachine().catch(() => undefined);
       const current = this.account();
       if (current?.token !== account.token || current.userId !== account.userId) { this.stop(); return false; }
-      this.identity = { account: { ...account }, deviceId };
+      const { machineFingerprint } = localMachineIdentities(account.userId, platform, machineId);
+      this.identity = { account: { ...account }, deviceId, machineFingerprint };
       this.outbox ??= new MobilePushOutbox(this.deps.configRoot, account.userId, event => this.deps.log?.(event, {}));
       await this.outbox.ready;
     }
     if (!this.live()) return false;
     const deviceId = this.identity.deviceId;
+    const machineFingerprint = this.identity.machineFingerprint;
     const post = async (path: string, body: JsonObject): Promise<number> => {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
       const response = await (this.deps.fetch ?? fetch)(this.config.relayURL + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
@@ -462,6 +466,7 @@ export class MobileRelay {
         friendsMessaging: this.deps.friendMessage ? 3 : 0,
         desktopSessions: this.config.allowDesktopRemoteExecution ? 1 : 0,
         desktopControlSafety: 1,
+        ...(machineFingerprint ? { machineFingerprint } : {}),
         ...(directAd ? { desktopDirect: directAd } : {}),
       } });
     if (!this.deps.friendMessage && status !== 401 && (status < 200 || status >= 300)) status = await post('heartbeat', { deviceId, relayId: this.config.relayId });

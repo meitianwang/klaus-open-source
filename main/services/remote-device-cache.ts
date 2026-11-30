@@ -93,6 +93,12 @@ export class RemoteDeviceCacheStore {
           updated_at INTEGER NOT NULL,
           PRIMARY KEY (user_id, host_id, session_id)
         );
+        CREATE TABLE IF NOT EXISTS connected_hosts (
+          user_id TEXT NOT NULL,
+          host_id TEXT NOT NULL,
+          connected_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, host_id)
+        );
       `);
       this.db = db;
       return db;
@@ -286,31 +292,79 @@ export class RemoteDeviceCacheStore {
     } catch { /* Best-effort cache write. */ }
   }
 
+  readConnectedHosts(userId: string): Set<string> {
+    const db = this.open();
+    if (!db || !userId) return new Set();
+    try {
+      const rows = db.prepare(
+        'SELECT host_id FROM connected_hosts WHERE user_id = ? ORDER BY connected_at ASC, host_id ASC',
+      ).all(userId) as Array<{ host_id: string }>;
+      return new Set(rows.map(row => row.host_id).filter(Boolean));
+    } catch {
+      return new Set();
+    }
+  }
+
+  setHostConnected(userId: string, hostId: string, connected: boolean, now = Date.now()): void {
+    const db = this.open();
+    if (!db || !userId || !hostId) return;
+    try {
+      if (connected) {
+        db.prepare(`
+          INSERT INTO connected_hosts (user_id, host_id, connected_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(user_id, host_id) DO NOTHING
+        `).run(userId, hostId, now);
+      } else {
+        db.prepare('DELETE FROM connected_hosts WHERE user_id = ? AND host_id = ?').run(userId, hostId);
+      }
+    } catch { /* Best-effort persistence. */ }
+  }
+
+  clearHostData(userId: string, hostId: string): void {
+    const db = this.open();
+    if (!db || !userId || !hostId) return;
+    try {
+      for (const table of ['connected_hosts', 'cached_host_projects', 'cached_host_git', 'cached_host_sessions', 'cached_session_histories']) {
+        db.prepare(`DELETE FROM ${table} WHERE user_id = ? AND host_id = ?`).run(userId, hostId);
+      }
+    } catch { /* Best-effort cleanup. */ }
+  }
+
   pruneMissingHosts(userId: string, allowedHostIds: ReadonlySet<string>): void {
     const db = this.open();
     if (!db || !userId) return;
     try {
-      const existing = db.prepare('SELECT DISTINCT host_id FROM cached_host_sessions WHERE user_id = ?').all(userId) as Array<{ host_id: string }>;
-      for (const row of existing) {
-        if (!allowedHostIds.has(row.host_id)) {
-          db.prepare('DELETE FROM cached_host_sessions WHERE user_id = ? AND host_id = ?').run(userId, row.host_id);
+      for (const table of ['connected_hosts', 'cached_host_projects', 'cached_host_git', 'cached_host_sessions', 'cached_session_histories']) {
+        const existing = db.prepare(`SELECT DISTINCT host_id FROM ${table} WHERE user_id = ?`).all(userId) as Array<{ host_id: string }>;
+        for (const row of existing) {
+          if (!allowedHostIds.has(row.host_id)) {
+            db.prepare(`DELETE FROM ${table} WHERE user_id = ? AND host_id = ?`).run(userId, row.host_id);
+          }
         }
       }
     } catch { /* Ignore cleanup failure. */ }
   }
 
-  readSessionHistory(userId: string, hostId: string, sessionId: string): Json | null {
+  readSessionHistoryRecord(userId: string, hostId: string, sessionId: string): { value: Json; updatedAt: number } | null {
     const db = this.open();
     if (!db || !userId || !hostId || !sessionId) return null;
     try {
       const row = db.prepare(
-        'SELECT history_json FROM cached_session_histories WHERE user_id = ? AND host_id = ? AND session_id = ?',
-      ).get(userId, hostId, sessionId) as { history_json?: string } | undefined;
+        'SELECT history_json, updated_at FROM cached_session_histories WHERE user_id = ? AND host_id = ? AND session_id = ?',
+      ).get(userId, hostId, sessionId) as { history_json?: string; updated_at?: number } | undefined;
       if (!row?.history_json) return null;
-      return JSON.parse(row.history_json) as Json;
+      return {
+        value: JSON.parse(row.history_json) as Json,
+        updatedAt: typeof row.updated_at === 'number' ? row.updated_at : 0,
+      };
     } catch {
       return null;
     }
+  }
+
+  readSessionHistory(userId: string, hostId: string, sessionId: string): Json | null {
+    return this.readSessionHistoryRecord(userId, hostId, sessionId)?.value ?? null;
   }
 
   writeSessionHistory(userId: string, hostId: string, sessionId: string, history: Json, now = Date.now()): void {
@@ -340,6 +394,7 @@ export class RemoteDeviceCacheStore {
 
   readBootstrapSnapshot(userId: string): JsonObject {
     const devices = this.readDevices(userId);
+    const connectedHostIds = [...this.readConnectedHosts(userId)];
     const activeSessions = this.readHostSessions(userId, 'session:list');
     const archivedSessions = this.readHostSessions(userId, 'session:list-archived');
     const projectsByHost: Record<string, JsonObject> = {};
@@ -356,6 +411,7 @@ export class RemoteDeviceCacheStore {
     }
     return {
       accountId: userId || null,
+      connectedHostIds,
       devices,
       activeSessions,
       archivedSessions,
@@ -367,7 +423,7 @@ export class RemoteDeviceCacheStore {
     const db = this.open();
     if (!db || !userId) return;
     try {
-      for (const table of ['cached_devices', 'cached_host_projects', 'cached_host_git', 'cached_host_sessions', 'cached_session_histories']) {
+      for (const table of ['connected_hosts', 'cached_devices', 'cached_host_projects', 'cached_host_git', 'cached_host_sessions', 'cached_session_histories']) {
         db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(userId);
       }
     } catch { /* Ignore cleanup error. */ }

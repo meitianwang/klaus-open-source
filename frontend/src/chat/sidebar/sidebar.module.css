@@ -1003,3 +1003,99 @@
   width: 14px;
   height: 14px;
 }
+
+/* ==================== connected remote device sections ==================== */
+
+.sidebar-device-section {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.sidebar-device-lead-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  margin-inline-end: 4px;
+  color: inherit;
+}
+
+.sidebar-device-lead-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.sidebar-device-dot {
+  display: inline-block;
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 5px;
+  border-radius: 50%;
+  background: var(--fg-quaternary);
+}
+
+.sidebar-device-dot:global(.is-online) {
+  background: var(--status-ok, #22c55e);
+}
+
+.sidebar-device-dot:global(.is-reconnecting) {
+  background: var(--warning, #f59e0b);
+}
+
+.sidebar-device-offline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 6px 4px 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  color: var(--fg-tertiary);
+  font-size: var(--text-caption);
+  line-height: 1.35;
+}
+
+.sidebar-device-offline-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-device-reconnect-btn {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xxs);
+  background: var(--bg);
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+
+.sidebar-device-reconnect-btn:hover,
+.sidebar-device-reconnect-btn:focus-visible {
+  outline: none;
+  background: var(--bg-hover);
+  color: var(--fg);
+  box-shadow: none;
+}
+
+.sidebar-device-reconnect-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sidebar-device-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+}
+
