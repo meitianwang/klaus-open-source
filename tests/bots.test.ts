@@ -310,9 +310,10 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
   });
 });
 
-test('ChannelTurns isolates conversations per responder Bot and registers Bot coordinator sessions', async () => {
+test('ChannelTurns routes Bot direct messages to homeSessionId and isolates Bot group conversations', async () => {
   await withTempEnv(async configRoot => {
     const channelRows = new Map<string, { id: string; localWorkdir?: string; hostMetadata?: Record<string, any> }>();
+    const sentPayloads = new Map<string, Record<string, any>>();
     const boundCoordinators: Array<{ sessionId: string; botId: string }> = [];
     let seq = 0;
 
@@ -340,12 +341,16 @@ test('ChannelTurns isolates conversations per responder Bot and registers Bot co
           return row as any;
         },
         async setArchived() { return { ok: true }; },
-        async sendAndWait(id) { return { reply: `handled-by:${id}` }; },
+        async sendAndWait(id, payload) {
+          sentPayloads.set(id, payload as Record<string, any>);
+          return { reply: `handled-by:${id}` };
+        },
       },
       resolveBot: channelId => {
         const found = service.botByBoundChannel(channelId);
         return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
       },
+      ensureBotHomeSession: async botId => (await service.ensureHomeSession(botId)).sessionId,
       onBotSessionBound: (sessionId, botId) => {
         boundCoordinators.push({ sessionId, botId });
         service.registerCoordinatorSession(sessionId, botId);
@@ -353,28 +358,43 @@ test('ChannelTurns isolates conversations per responder Bot and registers Bot co
     });
 
     const controller = new AbortController();
-    const inbound = {
+    const inboundDirect = {
       sessionKey: 'feishu:user-42',
       text: 'Status check',
       channelContext: { channelId: 'feishu', targetId: 'user-42', chatType: 'direct', senderLabel: 'User 42' },
     };
+    const inboundGroup = {
+      sessionKey: 'feishu:group-9',
+      text: 'Team sync',
+      channelContext: { channelId: 'feishu', targetId: 'group-9', chatType: 'group', senderLabel: 'Ops Group' },
+    };
 
     // Default responder (unbound) uses raw sessionKey without Bot coordinator binding.
-    const resDefault = await turns.run(inbound, controller.signal);
+    const resDefault = await turns.run(inboundDirect, controller.signal);
     assert.equal(resDefault.reply, 'handled-by:ch-session-2');
     assert.equal(boundCoordinators.length, 0);
 
-    // Assigning Feishu to Ops Bot routes inbound turns to an Ops Bot conversation and registers coordinator context.
+    // Assigning Feishu to Ops Bot routes direct messages straight into Ops Bot's homeSessionId,
+    // while group conversations keep an isolated channel session attributed to Ops Bot.
     await service.update({ id: opsBot.id, boundChannels: ['feishu'] });
-    const resOps = await turns.run(inbound, controller.signal);
-    assert.equal(resOps.reply, 'handled-by:ch-session-3');
-    assert.equal(channelRows.get(`feishu:user-42#bot:${opsBot.id}`)?.localWorkdir, opsBot.botDir);
-    assert.deepEqual(boundCoordinators, [{ sessionId: 'ch-session-3', botId: opsBot.id }]);
+    const resOpsDirect = await turns.run(inboundDirect, controller.signal);
+    const refreshedOps = service.get(opsBot.id)!;
+    assert.ok(refreshedOps.homeSessionId);
+    assert.equal(resOpsDirect.reply, `handled-by:${refreshedOps.homeSessionId}`);
+    assert.equal(channelRows.has(`feishu:user-42#bot:${opsBot.id}`), false);
+    assert.equal(sentPayloads.get(refreshedOps.homeSessionId!)?.preserveTitle, true);
+    assert.equal(sentPayloads.get(refreshedOps.homeSessionId!)?.displayMetadata?.origin, 'channel');
+    assert.equal(sentPayloads.get(refreshedOps.homeSessionId!)?.displayMetadata?.channelName, 'Feishu');
+    assert.equal(service.coordinatorBotForSession(refreshedOps.homeSessionId)?.id, opsBot.id);
+
+    const resOpsGroup = await turns.run(inboundGroup, controller.signal);
+    assert.equal(resOpsGroup.reply, 'handled-by:ch-session-3');
+    assert.equal(channelRows.get(`feishu:group-9#bot:${opsBot.id}`)?.localWorkdir, opsBot.botDir);
     assert.equal(service.coordinatorBotForSession('ch-session-3')?.id, opsBot.id);
 
     // Unbinding returns future turns to the default conversation without losing either history.
     await service.update({ id: opsBot.id, boundChannels: [] });
-    const resBackToDefault = await turns.run(inbound, controller.signal);
+    const resBackToDefault = await turns.run(inboundDirect, controller.signal);
     assert.equal(resBackToDefault.reply, 'handled-by:ch-session-2');
 
     // @Bot reference expansion supplies send_message_to_bot operating notes and flags paused Bots.

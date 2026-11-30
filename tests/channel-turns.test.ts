@@ -62,4 +62,59 @@ h.test('invalid source identities are rejected before engine discovery', async (
   await assertRejects(() => f.turns.run(input('telegram:forged'), new AbortController().signal), 'cross-platform identity');
   assertEqual(reads, 0, 'no engine work'); await f.turns.close();
 });
+h.test('direct messages on a Bot-bound channel enter the Bot home session and serialize when busy', async () => {
+  const payloads: Array<{ id: string; payload: JsonObject }> = [];
+  let working = true;
+  let settledListener: (() => void) | undefined;
+  const sessions: ChannelTurnsDeps['sessions'] = {
+    channelThread: async () => { throw new Error('direct Bot turn must not look up standalone channel threads'); },
+    newSession: async () => { throw new Error('direct Bot turn must not create standalone channel threads'); },
+    setArchived: async () => ({ ok: true }),
+    canStartHostedTurn: () => !working,
+    sendAndWait: async (id, payload, signal) => {
+      signal?.throwIfAborted();
+      payloads.push({ id, payload: payload as JsonObject });
+      return { reply: `reply:${String(payload.text)}` };
+    },
+  };
+  const turns = new ChannelTurns({
+    sessions,
+    resolveBot: () => ({ id: 'bot-exec', name: 'Exec Bot', tone: 'cobalt', glyph: 'bot', paused: false, botDir: '/tmp/bot-exec' }),
+    ensureBotHomeSession: async () => 'bot-home-1',
+    onTurnSettled: listener => { settledListener = listener; return () => { settledListener = undefined; }; },
+  });
+  const firstPromise = turns.run(
+    { sessionKey: 'wechat:alice', text: 'first dm', channelContext: { channelId: 'wechat', targetId: 'alice', chatType: 'direct' } },
+    new AbortController().signal,
+  );
+  const secondPromise = turns.run(
+    { sessionKey: 'wechat:bob', text: 'second dm', channelContext: { channelId: 'wechat', targetId: 'bob', chatType: 'direct', senderLabel: 'Bob' } },
+    new AbortController().signal,
+  );
+  await waitFor(() => !!settledListener, 1000, 'waits while desktop turn owns Bot home session');
+  assertEqual(payloads.length, 0, 'blocked while working');
+  working = false;
+  settledListener?.();
+  const [r1, r2] = await Promise.all([firstPromise, secondPromise]);
+  assertDeepEqual(r1, { reply: 'reply:first dm' }, 'first DM delivered');
+  assertDeepEqual(r2, { reply: 'reply:second dm' }, 'second DM serialized on same home session');
+  assertEqual(payloads[0]?.id, 'bot-home-1', 'targets Bot home session');
+  assertEqual(payloads[0]?.payload.preserveTitle, true, 'preserves Bot home title');
+  assertDeepEqual(payloads[0]?.payload.displayMetadata, {
+    origin: 'channel',
+    channelId: 'wechat',
+    channelName: 'WeChat',
+    chatType: 'direct',
+    displayText: 'first dm',
+  }, 'stamps channel provenance without raw target id as sender');
+  assertDeepEqual(payloads[1]?.payload.displayMetadata, {
+    origin: 'channel',
+    channelId: 'wechat',
+    channelName: 'WeChat',
+    chatType: 'direct',
+    displayText: 'second dm',
+    senderLabel: 'Bob',
+  }, 'stamps distinct human sender label when present');
+  await turns.close();
+});
 void h.finish(join(__dirname, 'channel-turns-result.json'), 'channel-turns').then(code => { process.exitCode = code; });

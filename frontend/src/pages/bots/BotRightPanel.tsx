@@ -1132,14 +1132,14 @@ function BotChatsTabContent({
     return tasks.filter(row => {
       if (statusFilter === 'active' && !row.working && !row.waiting) return false
       if (statusFilter === 'done' && (row.working || row.waiting)) return false
-      return matchesText([row.title, row.projectName, row.gitBranch, row.botName])
+      return matchesText([row.title, row.channelName, row.projectName, row.gitBranch, row.botName])
     })
   }, [tasks, statusFilter, normalizedQuery])
 
   const groupedDispatched = useMemo(() => {
     const groups = new Map<string, BotDispatchedSessionInfo[]>()
     for (const row of filteredDispatched) {
-      const key = row.projectName || t('bots_card_regular_chat')
+      const key = row.channelName || row.projectName || t('bots_card_regular_chat')
       const list = groups.get(key) ?? []
       list.push(row)
       groups.set(key, list)

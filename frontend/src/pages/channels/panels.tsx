@@ -291,47 +291,70 @@ export function WechatFlow({ configured, state, onClose, onChanged }: {
 
   useEffect(() => {
     if (configured) return
-    let timer: ReturnType<typeof setInterval> | null = null
+    let timer: ReturnType<typeof setTimeout> | null = null
     let alive = true
-    const stop = () => { if (timer) { clearInterval(timer); timer = null } }
+    let settled = false
+    const stop = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+    const finishOnce = (): boolean => {
+      if (!alive || settled) return false
+      settled = true
+      alive = false
+      stop()
+      return true
+    }
+    const pollOnce = async () => {
+      if (!alive || settled) return
+      try {
+        const r = await api().wechatQrPoll()
+        if (!alive || settled) return
+        if (isSavedChannelFailure(r)) {
+          if (!finishOnce()) return
+          showToast(r.error || t('settings_ch_connect_fail'))
+          onClose()
+          onChanged()
+          return
+        }
+        requireOk(r, t('settings_ch_connect_fail'))
+        if (r.status === 'scaned') {
+          setStatus(t('ch_wechat_scanned'))
+        } else if (r.status === 'confirmed') {
+          if (!finishOnce()) return
+          showToast(t('settings_ch_connect_ok'))
+          onClose()
+          onChanged()
+          return
+        } else if (r.status === 'expired') {
+          settled = true
+          stop()
+          setStatus(t('ch_wechat_expired'))
+          return
+        }
+        if (alive && !settled) {
+          timer = setTimeout(() => { void pollOnce() }, 1000)
+        }
+      } catch (error) {
+        settled = true
+        stop()
+        if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
+      }
+    }
     void api().wechatQrStart()
       .then((result: any) => {
-        if (!alive) return
+        if (!alive || settled) return
         requireOk(result, t('settings_ch_connect_fail'))
         setQrSrc(result.qrcodeDataUrl)
         setStatus(t('ch_wechat_waiting'))
-        timer = setInterval(async () => {
-          try {
-            const r = await api().wechatQrPoll()
-            if (!alive) return
-            if (isSavedChannelFailure(r)) {
-              stop()
-              showToast(r.error || t('settings_ch_connect_fail'))
-              onClose()
-              onChanged()
-              return
-            }
-            requireOk(r, t('settings_ch_connect_fail'))
-            if (r.status === 'scaned') setStatus(t('ch_wechat_scanned'))
-            else if (r.status === 'confirmed') {
-              stop()
-              showToast(t('settings_ch_connect_ok'))
-              onClose()
-              onChanged()
-            } else if (r.status === 'expired') {
-              stop()
-              setStatus(t('ch_wechat_expired'))
-            }
-          } catch (error) {
-            stop()
-            if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
-          }
-        }, 3000)
+        timer = setTimeout(() => { void pollOnce() }, 1000)
       })
       .catch((error: unknown) => {
-        if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
+        if (alive && !settled) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
       })
-    return () => { alive = false; stop() }
+    return () => { alive = false; settled = true; stop() }
     // eslint 缺席：依赖刻意只在挂载时启动一次轮询
   }, [configured])
 
@@ -385,13 +408,26 @@ export function WhatsappFlow({ configured, onClose, onChanged }: {
 
   useEffect(() => {
     if (configured) return
-    let timer: ReturnType<typeof setInterval> | null = null
+    let timer: ReturnType<typeof setTimeout> | null = null
     let alive = true
-    const stop = () => { if (timer) { clearInterval(timer); timer = null } }
+    let settled = false
+    const stop = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+    const finishOnce = (): boolean => {
+      if (!alive || settled) return false
+      settled = true
+      alive = false
+      stop()
+      return true
+    }
     const updateQr = (r: any): boolean => {
-      if (!alive) return true
+      if (!alive || settled) return true
       if (r.status === 'connected') {
-        stop()
+        if (!finishOnce()) return true
         showToast(t('settings_ch_connect_ok'))
         onClose()
         onChanged()
@@ -405,27 +441,33 @@ export function WhatsappFlow({ configured, onClose, onChanged }: {
       }
       return false
     }
+    const pollOnce = async () => {
+      if (!alive || settled) return
+      try {
+        const next = await api().whatsappPoll()
+        if (!alive || settled) return
+        requireOk(next, t('settings_ch_connect_fail'))
+        if (updateQr(next)) return
+        if (alive && !settled) {
+          timer = setTimeout(() => { void pollOnce() }, 2000)
+        }
+      } catch (error) {
+        settled = true
+        stop()
+        if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
+      }
+    }
     void api().whatsappStart()
       .then((r: any) => {
-        if (!alive) return
+        if (!alive || settled) return
         requireOk(r, t('settings_ch_connect_fail'))
         if (updateQr(r)) return
-        timer = setInterval(async () => {
-          try {
-            const next = await api().whatsappPoll()
-            if (!alive) return
-            requireOk(next, t('settings_ch_connect_fail'))
-            updateQr(next)
-          } catch (error) {
-            stop()
-            if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
-          }
-        }, 3000)
+        timer = setTimeout(() => { void pollOnce() }, 2000)
       })
       .catch((error: unknown) => {
-        if (alive) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
+        if (alive && !settled) setStatus(errorMessage(error, t('settings_ch_connect_fail')))
       })
-    return () => { alive = false; stop() }
+    return () => { alive = false; settled = true; stop() }
   }, [configured])
 
   if (configured) {

@@ -33,3 +33,35 @@ export function automationMessageLabel(localRender: unknown, scheduledLabel: str
   const taskName = String(source.taskName ?? '').trim()
   return taskName ? `${scheduledLabel} · ${taskName}` : scheduledLabel
 }
+
+/** The display-snapshot fields an external messaging channel stamps onto its user row. */
+export interface ChannelMessageSource {
+  origin: 'channel'
+  channelId?: string
+  channelName?: string
+  chatType?: string
+  senderLabel?: string
+}
+
+export function channelSourceFromLocalRender(localRender: unknown): ChannelMessageSource | null {
+  if (!localRender || typeof localRender !== 'object' || Array.isArray(localRender)) return null
+  const render = localRender as { origin?: unknown }
+  if (render.origin !== 'channel') return null
+  return localRender as ChannelMessageSource
+}
+
+/**
+ * `From WeChat` / `来自 WeChat`, or `From Feishu · Alice` when a distinct human
+ * sender label accompanies the channel snapshot. Null for composer-authored rows.
+ */
+export function channelMessageLabel(localRender: unknown, channelLabelTemplate: string): string | null {
+  const source = channelSourceFromLocalRender(localRender)
+  if (!source) return null
+  const channelName = String(source.channelName || source.channelId || '').trim()
+  if (!channelName) return null
+  const base = channelLabelTemplate.includes('{channel}')
+    ? channelLabelTemplate.replace('{channel}', channelName)
+    : `${channelLabelTemplate} ${channelName}`
+  const sender = String(source.senderLabel ?? '').trim()
+  return sender ? `${base} · ${sender}` : base
+}

@@ -110,7 +110,7 @@ import { normalizeComposerReferences, type ComposerReferenceToken } from '../com
 import { isWorktreeSessionWorkdir } from '../worktree-path'
 import { useDeviceNamesVersion } from '../device-names'
 import { attachFriendFollowUps, friendMessageActionsHtml, friendOutgoingForMessage, friendRequestTarget, friendStatusDisplay, isIncomingFriendRequest, renderFriendCardHtml, renderFriendOutgoingStatusHtml, resolveFriendIdentity } from './friend-presentation'
-import { automationMessageLabel } from './automation-source'
+import { automationMessageLabel, channelMessageLabel, channelSourceFromLocalRender } from './automation-source'
 import { placeFriendReplies } from './friend-reply-placement'
 import { friendsRuntimeSnapshot, subscribeFriendsRuntime } from '../../pages/friends/runtime-state'
 import { friendOutgoingActionPending, friendOutgoingActionsRevision, performFriendOutgoingAction, subscribeFriendOutgoingActions } from '../../pages/friends/outgoing-actions'
@@ -2978,8 +2978,9 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   // The owner's own rows carry their profile avatar on the RIGHT, the mirror
   // of the external sender column; externally delivered rows already show the
   // other party on the left and keep that single column.
+  const isChannel = channelSourceFromLocalRender(msg.localRender) !== null
   const ownerColumn = isFriend ? '' : renderOwnerSenderAvatarHtml()
-  const editable = userBubbleEditable(isFriend ? false : canEdit, running, archived, readOnly)
+  const editable = userBubbleEditable((isFriend || isChannel) ? false : canEdit, running, archived, readOnly)
   const editUuid = typeof msg.uuid === 'string' && isEngineMessageUuid(msg.uuid) ? msg.uuid : ''
   const editHandle = { uuid: editUuid, turnId: turnId || '' }
   const inlineEdit = useInlineUserEdit(sessionId || '', editHandle)
@@ -2994,7 +2995,7 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   // A friend message's reply and handoff are icon buttons in the same bar as its
   // time and copy control, revealed on hover like every other message action.
   const friendActions = isFriend && !readOnly ? friendMessageActionsHtml(msg.localRender, sender, t) : ''
-  const actions = renderMsgActionsHtml({ ts: msg.timestamp, copyText, uuid: isFriend ? undefined : msg.uuid, editTurn: isFriend ? undefined : turnId, kind: 'user', archived, running, readOnly: isFriend || readOnly, canEdit: editable, extraHtml: friendActions, copyTooltip: !!friendActions })
+  const actions = renderMsgActionsHtml({ ts: msg.timestamp, copyText, uuid: (isFriend || isChannel) ? undefined : msg.uuid, editTurn: (isFriend || isChannel) ? undefined : turnId, kind: 'user', archived, running, readOnly: isFriend || readOnly, canEdit: editable, extraHtml: friendActions, copyTooltip: !!friendActions })
 
   const friendIds = [...new Set<string>([
     ...(msg.localRender?.composerReferences || []).filter((ref: any) => ref.kind === 'friend').map((ref: any) => String(ref.id)),
@@ -3009,10 +3010,13 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   // A scheduled run's trigger message is host-authored: the caption names its
   // provenance above the bubble, the same shape as the delegation label row.
   const automationLabel = automationMessageLabel(msg.localRender, t('chat_user_source_automation'))
+  const channelLabel = channelMessageLabel(msg.localRender, t('chat_user_source_channel'))
   const sourceTagHtml = msg.localRender?.delegationKind === 'initial-input'
     ? renderDelegationLabelHtml(msg.text)
     : automationLabel
     ? `<div class="${styles['automation-source-row']}">${rawIconHtml('cron-sb-task')}<span>${escapeHtml(automationLabel)}</span></div>`
+    : channelLabel
+    ? `<div class="${styles['automation-source-row']}" data-channel-source="${escapeHtml(String(msg.localRender?.channelId || ''))}">${rawIconHtml('sb-nav-channels')}<span>${escapeHtml(channelLabel)}</span></div>`
     : ''
   const html = senderColumn + `<div class="${styles['user-row-main']}">` + sourceTagHtml + rowHtml + '</div>' + ownerColumn
   const contentHtml = sourceTagHtml + (built?.html || '')

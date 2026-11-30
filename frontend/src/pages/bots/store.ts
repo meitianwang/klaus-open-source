@@ -48,6 +48,8 @@ export interface BotDispatchedSessionInfo {
   botAvatarUrl?: string | null
   title: string
   projectName: string | null
+  channelId?: string | null
+  channelName?: string | null
   workdir: string | null
   gitBranch: string | null
   isWorktree: boolean

@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
   klaus: { media: { url: (p: string) => p } },
 }
 
-const { automationMessageLabel } = await import('./automation-source')
+const { automationMessageLabel, channelMessageLabel } = await import('./automation-source')
 const { StaticTranscriptView } = await import('./TranscriptView')
 
 function renderUser(localRender: unknown): string {
@@ -38,7 +38,16 @@ describe('the transcript provenance caption', () => {
     const html = renderUser({ origin: 'automation', taskName: 'Daily report', taskId: 'cron-1', runId: 3, triggerType: 'scheduled' })
     expect(html).toContain('Scheduled task · Daily report')
   })
+  test('a channel-originated row carries the channel provenance caption and suppresses inline edit', () => {
+    expect(channelMessageLabel({ origin: 'channel', channelName: 'WeChat' }, '来自 {channel}')).toBe('来自 WeChat')
+    expect(channelMessageLabel({ origin: 'channel', channelName: 'Feishu', senderLabel: 'Alice' }, 'From {channel}')).toBe('From Feishu · Alice')
+    const html = renderUser({ origin: 'channel', channelId: 'wechat', channelName: 'WeChat', chatType: 'direct', displayText: 'Check today tasks' })
+    expect(html).toContain('From WeChat')
+    expect(html).toContain('Check today tasks')
+    expect(html).not.toContain('data-action="edit"')
+  })
   test('a typed row carries no caption', () => {
     expect(renderUser(undefined)).not.toContain('Scheduled task')
+    expect(renderUser(undefined)).not.toContain('From WeChat')
   })
 })

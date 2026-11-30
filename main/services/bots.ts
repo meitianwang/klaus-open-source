@@ -189,10 +189,13 @@ export interface BotsServiceDeps {
     retireSession?(id: string): Promise<unknown>;
     deliverDelegation(targetId: string, request: DelegationDeliveryRequest): Promise<DelegationDeliveryResult>;
     listSessions?(options?: { includeArchived?: boolean }): Promise<Json>;
+    threadRow?(id: string): Promise<{ archived?: boolean } | undefined>;
+    setArchived?(id: string, archived: boolean): Promise<Json>;
     send?(id: string, prompt: string, displayMetadata?: JsonObject, mediaPaths?: string[]): Promise<unknown>;
     interrupt?(id: string): Promise<unknown>;
   };
   bindSessionWorkdir?: (sessionId: string, workdir: string) => void;
+  onHomeSessionCreated?: (row: JsonObject) => void;
   onSessionContextChanged?: (sessionId?: string) => void;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
   projectsSummary?: () => Promise<string> | string;
@@ -896,12 +899,27 @@ export class BotsService {
     const existing = this.get(botId);
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     if (existing.homeSessionId) {
-      this.ensureBotFolderScaffold(existing.botDir);
-      if (!this.boundHomeWorkdirs.has(existing.homeSessionId)) {
-        this.boundHomeWorkdirs.add(existing.homeSessionId);
-        this.deps.bindSessionWorkdir?.(existing.homeSessionId, existing.botDir);
+      let reusable = true;
+      if (this.deps.sessions.threadRow) {
+        try {
+          const row = await this.deps.sessions.threadRow(existing.homeSessionId);
+          if (!row) {
+            reusable = false;
+          } else if (row.archived === true && this.deps.sessions.setArchived) {
+            await this.deps.sessions.setArchived(existing.homeSessionId, false);
+          }
+        } catch {
+          reusable = false;
+        }
       }
-      return { bot: existing, sessionId: existing.homeSessionId };
+      if (reusable) {
+        this.ensureBotFolderScaffold(existing.botDir);
+        if (!this.boundHomeWorkdirs.has(existing.homeSessionId)) {
+          this.boundHomeWorkdirs.add(existing.homeSessionId);
+          this.deps.bindSessionWorkdir?.(existing.homeSessionId, existing.botDir);
+        }
+        return { bot: existing, sessionId: existing.homeSessionId };
+      }
     }
     const inflight = this.homeSessionCreations.get(botId);
     if (inflight) {
@@ -936,6 +954,7 @@ export class BotsService {
         });
       }
       this.notifyChanged();
+      if (created) this.deps.onHomeSessionCreated?.(created);
       return sessionId;
     })();
     this.homeSessionCreations.set(botId, createPromise);

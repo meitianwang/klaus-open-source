@@ -4680,6 +4680,10 @@ export class SessionService {
     return `${text}\n\n${context}`;
   }
 
+  canStartHostedTurn(rendererId: string): boolean {
+    return !this.closing && !this.hostedTurns.has(rendererId) && !this.deps.state.isWorking(rendererId) && !this.startingTurns.has(rendererId);
+  }
+
   /** IM turns use ordinary session admission and provider authorization, with an owned reply waiter. */
   sendAndWait(rendererId: string, payload: Record<string, Json>, signal?: AbortSignal): Promise<{ reply: string | null }> {
     if (this.closing || this.hostedTurns.has(rendererId) || this.deps.state.isWorking(rendererId)) return Promise.reject(new IpcHandlerError('TURN_IN_PROGRESS', 'The conversation already has a turn or is closing'));
@@ -4705,10 +4709,16 @@ export class SessionService {
               // render one human-facing text; a channel envelope must not leak into it.
               const metadata = object(payload.displayMetadata) ?? {};
               const localRender = withInputPresentation(metadata, 'turn');
-              this.pushHostAuthoredTurnFrames(rendererId, submissionId, typeof payload.text === 'string' ? payload.text : '', localRender);
+              this.pushHostAuthoredTurnFrames(
+                rendererId,
+                submissionId,
+                typeof payload.text === 'string' ? payload.text : '',
+                localRender,
+                Array.isArray(payload.media) ? payload.media : [],
+              );
             },
           });
-          this.rememberTitleInput(rendererId, payload);
+          if (payload.preserveTitle !== true) this.rememberTitleInput(rendererId, payload);
         },
         interrupt: async () => {
           this.ensureCurrentClient(client);

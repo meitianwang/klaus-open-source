@@ -1296,7 +1296,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const found = bots?.botByBoundChannel(channelId);
       return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
     },
+    ensureBotHomeSession: async botId => {
+      if (!bots) throw new IpcHandlerError('SERVICE_UNAVAILABLE', 'The Bots service is unavailable');
+      return (await bots.ensureHomeSession(botId)).sessionId;
+    },
     onBotSessionBound: (sessionId, botId) => bots?.registerCoordinatorSession(sessionId, botId),
+    onTurnSettled: listener => threadWaitSignals.onChange(listener),
     pausedReply: botName => {
       const lang = kvGet('language', configRoot);
       return !isFailure(lang) && lang === 'en'
@@ -2533,6 +2538,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       retireSession: id => sessions.deleteSession(id, false),
       deliverDelegation: (targetId, request) => sessions.deliverDelegation(targetId, request),
       listSessions: () => sessions.listSessions() as unknown as Promise<Json>,
+      threadRow: id => sessions.threadRow(id),
+      setArchived: (id, archived) => sessions.setArchived(id, archived),
       send: (id, prompt, displayMetadata, mediaPaths) => sessions.send(
         id,
         {
@@ -2548,6 +2555,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     bindSessionWorkdir: (sessionId, workdir) => {
       void workspaces.setWorkdir({ sessionId, workdir }).catch(() => {});
+    },
+    onHomeSessionCreated: row => {
+      chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id ?? ''), title: String(row.title ?? '') }]);
     },
     projectsSummary: () => {
       const roots = object(workspaces.projectsList())?.roots;

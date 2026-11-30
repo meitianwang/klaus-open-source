@@ -192,14 +192,34 @@ export function runSecondarySidebarSync(ctx: SecondarySidebarSyncContext): void 
   syncBotsProjectionOnly(ctx)
 }
 
+const CHANNEL_DISPLAY_NAMES: Record<string, string> = {
+  wechat: 'WeChat',
+  whatsapp: 'WhatsApp',
+  telegram: 'Telegram',
+  discord: 'Discord',
+  feishu: 'Feishu',
+  dingtalk: 'DingTalk',
+  wecom: 'WeCom',
+  qq: 'QQ',
+}
+
+function channelDisplayName(channelId: string): string {
+  return CHANNEL_DISPLAY_NAMES[channelId] || channelId
+}
+
 export function syncBotsProjectionOnly(ctx: Pick<
   SecondarySidebarSyncContext,
   'sessions' | 'activeSessionId' | 'sidebarSessionWait' | 'isSidebarSessionWorking' | 'isSidebarSessionCompleteUnread' | 'sessionDisplayTitle' | 'isWorktreeSessionWorkdir'
->): void {
+> & Partial<Pick<SecondarySidebarSyncContext, 'detectChannelPrefix' | 'channelSessionUnreadCount'>>): void {
   const botsSnap = getBotsState()
   const botByHome = new Map<string, { id: string; name: string; tone: BotTone; glyph: BotGlyph; avatarDataUrl?: string | null }>()
+  const botByChannel = new Map<string, { id: string; name: string; tone: BotTone; glyph: BotGlyph; avatarDataUrl?: string | null }>()
   for (const b of botsSnap.bots) {
-    if (b.homeSessionId) botByHome.set(b.homeSessionId, { id: b.id, name: b.name, tone: b.tone, glyph: b.glyph, avatarDataUrl: b.avatarDataUrl })
+    const summary = { id: b.id, name: b.name, tone: b.tone, glyph: b.glyph, avatarDataUrl: b.avatarDataUrl }
+    if (b.homeSessionId) botByHome.set(b.homeSessionId, summary)
+    for (const ch of b.boundChannels || []) {
+      if (ch) botByChannel.set(ch, summary)
+    }
   }
   const dispatched: BotDispatchedSessionInfo[] = []
   const homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }> = {}
@@ -215,6 +235,51 @@ export function syncBotsProjectionOnly(ctx: Pick<
         unread,
         updatedAt: s.updatedAt || 0,
       }
+      continue
+    }
+    const rawMetaChannel = s.hostMetadata?.channel
+    const metaChannel = typeof rawMetaChannel === 'object' && rawMetaChannel !== null && !Array.isArray(rawMetaChannel)
+      ? (rawMetaChannel as Record<string, unknown>)
+      : null
+    const detectedChannel = ctx.detectChannelPrefix?.(s.id, s)
+      || (typeof metaChannel?.channelId === 'string' ? metaChannel.channelId : null)
+      || (typeof rawMetaChannel === 'string' ? rawMetaChannel : null)
+    if (s.threadSource === 'channel' || s.hostMetadata?.threadSource === 'channel' || detectedChannel) {
+      const chatType = typeof metaChannel?.chatType === 'string' ? metaChannel.chatType : null
+      // Direct messages on Bot-bound channels run directly in the Bot's home
+      // conversation; only group channel conversations surface as separate items.
+      if (chatType === 'direct' || chatType === 'private') continue
+      const ownerFromChannel = detectedChannel ? botByChannel.get(detectedChannel) : undefined
+      const fallbackBotId = !botsSnap.loaded
+        ? ((typeof metaChannel?.botId === 'string' ? metaChannel.botId : null)
+          || s.initiatedByBotId
+          || (typeof s.hostMetadata?.initiatedByBotId === 'string' ? s.hostMetadata.initiatedByBotId : null))
+        : null
+      const channelBotId = ownerFromChannel?.id || fallbackBotId
+      if (!channelBotId) continue
+      const knownBot = ownerFromChannel || findBotById(channelBotId)
+      const chName = detectedChannel ? channelDisplayName(detectedChannel) : null
+      const channelUnread = (ctx.channelSessionUnreadCount?.(s.id) ?? 0) > 0 || unread
+      dispatched.push({
+        id: s.id,
+        botId: channelBotId,
+        botName: knownBot?.name || s.initiatedByBotName || (typeof s.hostMetadata?.initiatedByBotName === 'string' ? s.hostMetadata.initiatedByBotName : null) || channelBotId,
+        botTone: (knownBot?.tone || s.initiatedByBotTone || s.hostMetadata?.initiatedByBotTone || 'cobalt') as BotTone,
+        botGlyph: (knownBot?.glyph || s.initiatedByBotGlyph || s.hostMetadata?.initiatedByBotGlyph || 'bot') as BotGlyph,
+        botAvatarUrl: knownBot?.avatarDataUrl ?? null,
+        title: ctx.sessionDisplayTitle(s),
+        projectName: chName,
+        channelId: detectedChannel,
+        channelName: chName,
+        workdir: s.workdir || null,
+        gitBranch: null,
+        isWorktree: false,
+        updatedAt: s.updatedAt || 0,
+        working,
+        waiting: wait.count > 0,
+        waitingKind: wait.count > 0 ? wait.kind : null,
+        unread: channelUnread,
+      })
       continue
     }
     const delegatedParent = s.delegatedFrom || s.hostMetadata?.delegatedFrom || null
@@ -242,6 +307,17 @@ export function syncBotsProjectionOnly(ctx: Pick<
       waitingKind: wait.count > 0 ? wait.kind : null,
       unread,
     })
+  }
+  for (const b of botsSnap.bots) {
+    const hid = b.homeSessionId
+    if (!hid || homeStatus[hid]) continue
+    const wait = ctx.sidebarSessionWait(hid)
+    homeStatus[hid] = {
+      working: ctx.isSidebarSessionWorking(hid),
+      waiting: wait.count > 0,
+      unread: ctx.isSidebarSessionCompleteUnread(hid),
+      updatedAt: b.updatedAt || 0,
+    }
   }
   dispatched.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
   syncBotSessionsProjection({

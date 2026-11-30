@@ -7927,6 +7927,8 @@ function syncBotsSidebarSessions() {
   syncBotsProjectionOnly({
     sessions,
     activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
+    detectChannelPrefix,
+    channelSessionUnreadCount,
     sidebarSessionWait,
     isSidebarSessionWorking,
     isSidebarSessionCompleteUnread,
@@ -8287,14 +8289,17 @@ function applySessionTitleUpdate(sessionId: string, title: string) {
   if (!sessionId || !nextTitle) return false
   provisionalClientTitles.delete(sessionId)
   sessionTitleVersions.set(sessionId, (sessionTitleVersions.get(sessionId) || 0) + 1)
+  let found = false
   let changed = false
   sessions = sessions.map((session) => {
     if (session.id !== sessionId) return session
+    found = true
     if (session.title === nextTitle) return session
     changed = true
     return { ...session, title: nextTitle }
   })
-  if (changed) renderSessionList()
+  if (!found) void updateSessionInList()
+  else if (changed) renderSessionList()
   else syncTitlebarSessionTitle()
   return changed
 }
