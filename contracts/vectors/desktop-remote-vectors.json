@@ -1,5 +1,5 @@
 {
-  "reason": "Desktop remote execution dispatches named session capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay, eliminating head-of-line blocking while retaining live renderer events and preventing credential or raw-engine access.",
+  "reason": "Desktop remote execution dispatches headless session and engine-backed workspace, git, search, and PTY capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay without window-owned panel forwarding.",
   "protocolVersion": 1,
   "feature": {
     "desktopSessions": 1
@@ -61,10 +61,51 @@
     "codex-auth:poll",
     "system:restart-app",
     "updater:install",
-    "remote-desktop:invoke"
+    "remote-desktop:invoke",
+    "browser-use:state",
+    "digram:list",
+    "digram:get",
+    "model3d:list",
+    "model3d:get",
+    "canvas:list",
+    "run-preview:state",
+    "artifacts:widget-url",
+    "composer-predictions:source"
+  ],
+  "forbiddenEvents": [
+    "digram:changed",
+    "digram:render-request",
+    "model3d:changed",
+    "model3d:render-request",
+    "run-preview:changed"
+  ],
+  "allowedPanels": [
+    "monitor",
+    "workspace",
+    "diff",
+    "terminal",
+    "side-task",
+    "subagent",
+    "background-process",
+    "planning",
+    "goal",
+    "spec"
+  ],
+  "forbiddenPanels": [
+    "browser",
+    "digram",
+    "model3d",
+    "canvas",
+    "prototype",
+    "video-editing",
+    "ppt",
+    "design",
+    "photo-editing",
+    "motion-graphics",
+    "equity-research"
   ],
   "nativeOwnership": {
-    "identity": "host-minted negative sender id per account-bound desktop client lease",
+    "identity": "engine-scoped owner tag per account-bound desktop client lease",
     "terminalScope": "canonical conversation workspace roots",
     "delivery": "directed ordered replay until native receipt",
     "disconnectLeaseMs": 30000,
@@ -95,7 +136,8 @@
       "readCancellation": 1,
       "nativeReset": 1,
       "concurrentDispatch": 1,
-      "directTransport": 1
+      "directTransport": 1,
+      "appServerWorkspace": 1
     },
     "policies": {
       "read": "Snapshots are recomputed concurrently, coalesced in flight, and bounded by active admission rather than retained as mutation bodies",

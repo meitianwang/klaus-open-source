@@ -129,6 +129,7 @@ export function createMobileRuntime(deps: {
   bots?: BotsService;
   deviceStatus?: () => Promise<Record<string, string>>;
   desktopNative?: DesktopNativeTransport;
+  desktopExecution?: Pick<import('../services/remote-execution-host').RemoteExecutionHost, 'attach' | 'detach' | 'invoke'>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
 }): MobileBridgeService {
@@ -156,7 +157,7 @@ export function createMobileRuntime(deps: {
     hostname: deps.hostname,
     authorizationExpired: deps.authorizationExpired,
     deviceStatus: deps.deviceStatus,
-    desktopNative: deps.desktopNative,
+    desktopNative: deps.desktopExecution ?? deps.desktopNative,
     unreadChanged: deps.unreadChanged,
     isDesktopViewingSession: deps.isDesktopViewingSession,
     log: deps.log,
@@ -248,6 +249,27 @@ export function createMobileRuntime(deps: {
         return result.value;
       });
     },
+    desktopDispatch: deps.desktopExecution ? async (channel, args, { signal, owner, desktopSenderId, desktopClientId }) => {
+      const current = deps.sessions.engine();
+      const assertCurrent = (): void => {
+        signal.throwIfAborted();
+        if (deps.isClosing()) throw new IpcHandlerError('APP_CLOSING', 'The application is shutting down');
+        const latest = deps.sessions.engine();
+        if (!current || current.client.isClosed() || latest?.client !== current.client || latest.generation !== owner.generation || current.client !== owner.engine) {
+          throw new IpcHandlerError('ENGINE_DISCONNECTED', 'The remote desktop request belongs to a previous engine connection');
+        }
+      };
+      assertCurrent();
+      return deps.sessions.withEngineOwner(current!, signal, () =>
+        deps.desktopExecution!.invoke(channel, args, {
+          signal,
+          owner,
+          desktopSenderId,
+          desktopClientId,
+          assertCurrent,
+        }),
+      );
+    } : undefined,
   });
   registerMobileBridgeHandlers(deps.registry, service);
   deps.registry.register('artifacts:remote-resource', async context => {

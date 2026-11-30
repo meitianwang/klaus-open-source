@@ -1091,19 +1091,42 @@ export class RemoteDesktopClient {
     const candidates: Array<Promise<DialedTransport>> = [];
     let relayStarted = false;
     let headStartTimer: NodeJS.Timeout | undefined;
+    let negotiationTail: Promise<void> = Promise.resolve();
+    let winnerChosen = false;
+
+    const acquireNegotiationSlot = async (): Promise<{ allow: boolean; release(won: boolean): void }> => {
+      const prev = negotiationTail;
+      let finishSlot!: () => void;
+      negotiationTail = new Promise<void>(r => { finishSlot = r; });
+      await prev;
+      if (winnerChosen || combined.aborted) {
+        finishSlot();
+        return { allow: false, release: () => {} };
+      }
+      let released = false;
+      return {
+        allow: true,
+        release(won: boolean): void {
+          if (released) return;
+          released = true;
+          if (won) winnerChosen = true;
+          finishSlot();
+        },
+      };
+    };
 
     const startRelay = (): Promise<DialedTransport> | null => {
       if (relayStarted || !host.relayId) return null;
       relayStarted = true;
       const url = new URL(this.serverURL + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-      return this.dialCandidate(connection, url, 'relay', undefined, combined);
+      return this.dialCandidate(connection, url, 'relay', undefined, combined, undefined, acquireNegotiationSlot);
     };
 
     try {
       if (directAd && directAd.endpoints.length > 0) {
         for (const endpoint of directAd.endpoints.slice(0, 4)) {
-          candidates.push(this.dialDirectEndpoint(connection, host.id, endpoint, directAd.certSha256, combined));
+          candidates.push(this.dialDirectEndpoint(connection, host.id, endpoint, directAd.certSha256, combined, acquireNegotiationSlot));
         }
         if (host.relayId) {
           const headStartMs = this.deps.directHeadStartMs ?? DESKTOP_DIRECT_HEAD_START_MS;
@@ -1167,9 +1190,10 @@ export class RemoteDesktopClient {
     endpoint: DesktopDirectEndpoint,
     expectedCertSha256: string,
     signal: AbortSignal,
+    acquireNegotiationSlot?: () => Promise<{ allow: boolean; release(won: boolean): void }>,
   ): Promise<DialedTransport> {
     const url = new URL(`wss://${endpoint.host}:${endpoint.port}${DIRECT_DESKTOP_WS_PATH}`);
-    return this.dialCandidate(connection, url, endpoint.kind, { expectedCertSha256, targetDeviceId }, signal, 3000);
+    return this.dialCandidate(connection, url, endpoint.kind, { expectedCertSha256, targetDeviceId }, signal, 3000, acquireNegotiationSlot);
   }
 
   private dialCandidate(
@@ -1179,6 +1203,7 @@ export class RemoteDesktopClient {
     directSecurity: { expectedCertSha256: string; targetDeviceId: string } | undefined,
     signal: AbortSignal,
     timeoutOverrideMs?: number,
+    acquireNegotiationSlot?: () => Promise<{ allow: boolean; release(won: boolean): void }>,
   ): Promise<DialedTransport> {
     return new Promise<DialedTransport>((resolve, reject) => {
       const startedAt = performance.now();
@@ -1197,10 +1222,13 @@ export class RemoteDesktopClient {
       const responses = new DesktopResponseChunks();
       let settled = false;
       let won = false;
+      let releaseSlot: ((won: boolean) => void) | undefined;
 
       const cleanup = (): void => {
         clearTimeout(negotiation);
         signal.removeEventListener('abort', onAbort);
+        releaseSlot?.(won);
+        releaseSlot = undefined;
       };
       const failDial = (error: Error): void => {
         if (settled) return;
@@ -1222,19 +1250,30 @@ export class RemoteDesktopClient {
           failDial(fail('pinned_certificate_mismatch', 'The direct peer certificate did not match its account registration.'));
           return;
         }
-        try {
-          socket.send(JSON.stringify({
-            type: 'desktop_connect',
-            protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
-            clientId: connection.clientId,
-            nativeEpoch: connection.nativeEpoch,
-            nativeSequence: connection.nativeSequence ?? 0,
-            transportFeatures: DESKTOP_TRANSPORT_FEATURES,
-            resultAcks: [...connection.receipts].map(([requestId, operationSeq]) => ({ requestId, operationSeq })),
-          }));
-        } catch (error) {
-          failDial(error instanceof Error ? error : new Error('Failed to send handshake'));
-        }
+        void (async () => {
+          if (acquireNegotiationSlot) {
+            const slot = await acquireNegotiationSlot();
+            if (!slot.allow || signal.aborted || settled || socket.readyState !== WebSocket.OPEN) {
+              slot.release(false);
+              failDial(new Error('Superseded by winning route'));
+              return;
+            }
+            releaseSlot = slot.release;
+          }
+          try {
+            socket.send(JSON.stringify({
+              type: 'desktop_connect',
+              protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+              clientId: connection.clientId,
+              nativeEpoch: connection.nativeEpoch,
+              nativeSequence: connection.nativeSequence ?? 0,
+              transportFeatures: DESKTOP_TRANSPORT_FEATURES,
+              resultAcks: [...connection.receipts].map(([requestId, operationSeq]) => ({ requestId, operationSeq })),
+            }));
+          } catch (error) {
+            failDial(error instanceof Error ? error : new Error('Failed to send handshake'));
+          }
+        })();
       });
 
       const onInitialMessage = (data: WebSocket.RawData): void => {
@@ -1624,7 +1663,7 @@ export class RemoteDesktopClient {
 
   private localMediaValue(hostId: string, request: string, value: Json): Json {
     const channel = object(JSON.parse(request)).channel;
-    if (!['artifacts:file-url', 'artifacts:inline-visualization-url', 'artifacts:widget-url'].includes(string(channel))) return value;
+    if (!['artifacts:file-url', 'artifacts:inline-visualization-url'].includes(string(channel))) return value;
     const row = object(value);
     if (typeof row.url !== 'string') return value;
     let url: URL;

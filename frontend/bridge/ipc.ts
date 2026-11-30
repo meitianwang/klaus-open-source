@@ -589,7 +589,7 @@ export function call(channel: string, ...args: unknown[]): Promise<any> {
     ? clientRequestDevices.get(requestId)! : target.explicit ? target.hostId : localTerminal ? null : currentDevice()
   if (hostId && channel === 'chat:upload-path') return callLocal('remote-desktop:upload-path', { hostId, path: (args[0] as any)?.path })
   if (hostId && remoteChannels.has(channel)) return callOnDevice(hostId, channel, ...args)
-  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|spec:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
+  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|digram:|model3d:|prototype:|video-editing:|ppt:|design:|photo-editing:|motion-graphics:|equity-research:|composer-predictions:|spec:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
     return Promise.reject(unavailableAction(channel))
   }
   return callLocal(channel, ...args)

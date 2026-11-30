@@ -33,6 +33,7 @@ import { knownKiroAuthErrorText } from '../app/kiro-errors'
 import { knownAntigravityErrorText } from '../app/antigravity-errors'
 import { createUsageSnapshotCache, driveUsageDashboardLoad, rerenderUsageDashboardIfDisplayed, type UsageLoadReason } from './usage-popover-cache'
 import { computeUserSubmenuPosition, readNativeOverlayInsetRight } from './user-submenu-layout'
+import { coerceRemotePanelMode, isRemoteScope } from './remote-surface-capabilities'
 //
 // 渲染域已全部绞杀进同目录的 React 组件树（transcript/composer/sidebar/panels），
 // 本文件是剩余的数据面：会话生命周期、chatEvent 分发、IPC 管线、终端/浏览器/
@@ -3607,7 +3608,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     const selectSidePredictionSession = createPredictionSessionSelector()
     const currentSidePredictionSession = (): PredictionSession | null => {
       const sessionId = sideSurfaceSessionId
-      if (!sideVisible || runtime.root?.hidden || !sessionId || pendingSideDraft || sideDraftScope !== sessionId) return null
+      if (!sideVisible || runtime.root?.hidden || !sessionId || isRemoteScope(sessionId) || pendingSideDraft || sideDraftScope !== sessionId) return null
       if (chatStreamStore.getState?.().engineStatus && chatStreamStore.getState().engineStatus !== 'ok') return null
       const known = findKnownSession(sessionId)
       if (known?.archived || ((known as { sideTaskStatus?: string } | null)?.sideTaskStatus && (known as { sideTaskStatus?: string }).sideTaskStatus !== 'active')) return null
@@ -9309,7 +9310,7 @@ async function switchSession(id: string) {
   // pages (and new manual pages land here) instead of the app-wide "manual" pool
   // — that pool was why one session's browser page showed up in the next.
   renderSessionList()
-  await window.klaus?.browserUse?.setConversation?.(id).catch(() => {})
+  await window.klaus?.browserUse?.setConversation?.(isRemoteScope(id) ? 'manual' : id).catch(() => {})
   if (mySeq !== switchSeq || window.currentSessionId !== id || sessionDeletePending.has(id)) return
   // This conversation just became the one on screen, so anything it can still
   // answer belongs in the composer instead of somewhere up a transcript that may
@@ -21096,7 +21097,7 @@ chatStreamStore.subscribe(state => {
 const selectPredictionSession = createPredictionSessionSelector()
 function currentPredictionSession(): PredictionSession | null {
   const sessionId = window.currentSessionId
-  if (!sessionId || composerSpecEnabled || chatStreamStore.getState().engineStatus !== 'ok' || sessions.find(row => row.id === sessionId)?.role === 'side_task') return null
+  if (!sessionId || isRemoteScope(sessionId) || composerSpecEnabled || chatStreamStore.getState().engineStatus !== 'ok' || sessions.find(row => row.id === sessionId)?.role === 'side_task') return null
   const stream = getSessionStream(sessionId)
   if (stream.running || stream.historyLoadFailed) return null
   return selectPredictionSession(sessionId, stream)
@@ -21104,7 +21105,7 @@ function currentPredictionSession(): PredictionSession | null {
 
 function windowsSandboxContext(cwd: string | null, sessionId: string | null | undefined) {
   const knownTarget = !sessionId || findKnownSession(sessionId) !== null
-  return { cwd, environment: { platform: /^Win/i.test(navigator.platform) ? 'win32' : 'other', local: knownTarget && !isSshProjectWorkdir(cwd) } }
+  return { cwd, environment: { platform: /^Win/i.test(navigator.platform) ? 'win32' : 'other', local: knownTarget && !isRemoteScope(sessionId) && !isSshProjectWorkdir(cwd) } }
 }
 const windowsSandboxComposer = document.getElementById('input-wrapper')
 if (windowsSandboxComposer) mainWindowsSandboxBanner = mountWindowsSandboxBanner(windowsSandboxComposer, () => windowsSandboxContext(selectedProjectWorkdir(), window.currentSessionId))
@@ -21260,9 +21261,11 @@ function normalizePanelMode(mode: string): string {
 }
 function setArtifactsPanelMode(mode: string) {
   let next = normalizePanelMode(mode)
-  if (isBotOnlyPanelMode(next) && !isBotTargetSession(activeBotGroupScope() ?? window.currentSessionId)) {
+  const scopeId = activeBotGroupScope() ?? window.currentSessionId
+  if (isBotOnlyPanelMode(next) && !isBotTargetSession(scopeId)) {
     next = 'monitor'
   }
+  next = coerceRemotePanelMode(scopeId, next, 'monitor')
   const previous = artifactsPanel?.getAttribute('data-mode') || null
   artifactsPanel?.setAttribute('data-mode', next)
   if (next !== 'browser' && (previous === 'browser' || browserRuntimeVisible())) {
@@ -21304,10 +21307,15 @@ function syncArtifactsToggleVisibility() {
   ;(window as any).klausSyncBotPanelMode?.(mode, !collapsed)
   artifactsToggleBtn?.classList.toggle('active', !collapsed && (mode === 'monitor' || mode === 'diff'))
   workspaceToggleBtn?.classList.toggle('active', isWorkspaceMainActive())
-  browserToggleBtn?.classList.toggle('active', !collapsed && mode === 'browser')
+  const remoteScope = isRemoteScope(window.currentSessionId)
+  if (browserToggleBtn) {
+    browserToggleBtn.hidden = remoteScope
+    ;(browserToggleBtn as HTMLButtonElement).disabled = remoteScope
+  }
+  browserToggleBtn?.classList.toggle('active', !remoteScope && !collapsed && mode === 'browser')
   artifactsToggleBtn?.setAttribute('aria-expanded', String(!collapsed && (mode === 'monitor' || mode === 'diff')))
   workspaceToggleBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'workspace'))
-  browserToggleBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'browser'))
+  browserToggleBtn?.setAttribute('aria-expanded', String(!remoteScope && !collapsed && mode === 'browser'))
   const monitorToggleBtn = document.getElementById('monitor-panel-toggle')
   monitorToggleBtn?.classList.toggle('active', !collapsed && mode === 'monitor')
   monitorToggleBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'monitor'))
@@ -21596,9 +21604,10 @@ function adjustArtifactsPanelForSessionSwitch(targetSessionId: string) {
   const saved = targetSessionId ? artifactsStateBySession.get(targetSessionId) : null
   const botTarget = isBotTargetSession(targetSessionId)
   const savedMode = saved?.mode
-  const mode = botTarget
+  const rawMode = botTarget
     ? normalizeBotPanelMode(savedMode)
     : (savedMode && !isBotOnlyPanelMode(savedMode) ? savedMode : 'monitor')
+  const mode = coerceRemotePanelMode(targetSessionId, rawMode, 'monitor')
   const collapsed = saved && (!isBotOnlyPanelMode(savedMode) || botTarget) ? !!saved.collapsed : true
   // The changes / files surfaces have their own activation lifecycle (an .active
   // class plus a content load), so an open one is re-entered through its show

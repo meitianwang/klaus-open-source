@@ -87,6 +87,7 @@ import { DreamService } from '../services/dream';
 import { MemorySnapshotService } from '../services/memory-snapshots';
 import { registerUsageHandlers } from '../ipc/handlers/usage';
 import { createMobileRuntime, mobileEngineOwner } from './mobile-runtime';
+import { RemoteExecutionHost } from '../services/remote-execution-host';
 import { SIDEBAR_UNREAD_SESSIONS_KEY } from '../../shared/sidebar-preferences';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
@@ -2643,6 +2644,38 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     browser.setConversation('manual'); browser.hide();
     return remoteDesktop?.releaseNative();
   }, error => log.write('remote-native-reset', error.message)));
+  const remoteExecution = new RemoteExecutionHost({
+    configRoot,
+    workspaces,
+    headlessRegistry: registry,
+    requestEngine: (method, params, signal) => {
+      const timeoutMs = method === 'command/exec' && typeof params?.timeoutMs === 'number'
+        ? Math.max(30_000, params.timeoutMs + 5_000)
+        : undefined;
+      return sessions.request(
+        method,
+        (params ?? {}) as Record<string, Json>,
+        timeoutMs,
+        signal ? { signal } : undefined,
+      );
+    },
+    engineEvents: engine,
+    push,
+    sideQuestion: (id, question) => sessions.sideQuestion(id, question),
+    readLastTurn: async (id, turnId) => {
+      const cwd = await workspaces.sessionDirectory(id);
+      const liveSessionId = state.liveSession(id);
+      if (!liveSessionId) return readLastTurnFromHistory(id, cwd, (method, params) => sessions.request(method, params), turnId);
+      return readLastTurnChanges(id, cwd, (method, params) => sessions.request(
+        method,
+        method === 'session/fileChanges' ? { ...params, sessionId: liveSessionId } : params,
+      ), turnId);
+    },
+    mediaScope,
+    producedBySession: (path, id) => artifactPaths.has(id, path),
+    log: (kind, detail) => log.write(kind, detail),
+  });
+  early.add(() => remoteExecution.close());
   mobile = createMobileRuntime({ registry, router, sessions, threadTools,
     connectionChanged: () => powerRuntime?.changed(),
     unreadChanged: () => emit('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY }),
@@ -2650,7 +2683,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const owner = mainWindows.get(ownerId);
       return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && (!remoteOrigin || owner.isFocused());
     }),
-    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram, desktopNative: native.remote, composerPredictions, bots, configRoot, relayURL: account.serverUrl,
+    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
+    desktopNative: native.remote, desktopExecution: remoteExecution,
+    composerPredictions, bots, configRoot, relayURL: account.serverUrl,
     hostname: profileScopedDevice ? `${hostname()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),

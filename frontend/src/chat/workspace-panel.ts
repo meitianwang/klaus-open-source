@@ -18,6 +18,7 @@ import type { SourceEditorSnapshot } from './workspace-source-editor'
 import type { MarkdownEditorSnapshot } from './workspace-markdown-editor'
 import { fileIconSvg } from './file-icon'
 import { WorkspaceFileTree } from './workspace-file-tree'
+import { isRemoteScope } from './remote-surface-capabilities'
 import { initializeWorkspaceTreeResize } from './workspace-tree-resize'
 import './workspace-file-tree.css'
 import styles from './workspace-panel.module.css'
@@ -2237,9 +2238,10 @@ function showWorkspaceContextMenu(e: MouseEvent, node: WorkspaceNode, row: HTMLE
   menu.className = 'workspace-context-menu'
   menu.setAttribute('data-file-tree-context-menu-root', 'true')
   menu.setAttribute('role', 'menu')
+  const remoteWorkspace = isRemoteScope(activeWorkspaceScopeId())
   const items = [
-    ['open', tt('workspace_menu_open')],
-    ['reveal', tt('workspace_menu_reveal')],
+    ...(!remoteWorkspace || row.dataset.kind !== 'directory' ? [['open', tt('workspace_menu_open')]] : []),
+    ...(!remoteWorkspace ? [['reveal', tt('workspace_menu_reveal')]] : []),
     ['copy-relative', tt('workspace_menu_copy_relative')],
     ['copy-absolute', tt('workspace_menu_copy_absolute')],
     ['add-chat', tt('workspace_menu_add_to_chat')],

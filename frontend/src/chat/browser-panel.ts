@@ -6,6 +6,7 @@
 // 注入；workspace/artifacts 域拆出后改直接 import。
 import { currentDevice } from '../../bridge/ipc'
 import { parseDeviceIdentity } from '../../bridge/remote-identity'
+import { isRemoteScope } from './remote-surface-capabilities'
 import { tt } from '../app/i18n'
 import { showToast } from '../app/ui-shared'
 import { publishNativeOverlayInset } from './native-editor-panel'
@@ -128,9 +129,17 @@ function deferBrowserShow(request: BrowserShowRequest): void {
   if (!browserDeferredShow || browserDeferredShow.revision <= request.revision) browserDeferredShow = request
 }
 
+function activeBrowserConversationId(): string | null {
+  const win = window as unknown as {
+    getCurrentSessionId?: () => string | null
+    currentSessionId?: string | null
+  }
+  return win.getCurrentSessionId?.() ?? win.currentSessionId ?? null
+}
+
 function browserOpenSurface() {
   return {
-    sessionId: (window as unknown as { currentSessionId?: string }).currentSessionId || null,
+    sessionId: activeBrowserConversationId(),
     generation: browserSessionGeneration,
     visible: !document.hidden && !document.body.classList.contains('non-chat-view')
       && !document.body.classList.contains('settings-open')
@@ -375,6 +384,7 @@ async function performBrowserRuntimeShow(request: BrowserShowRequest): Promise<b
 }
 
 export async function showBrowserPanel(scope?: BrowserUseOpenRequest): Promise<void> {
+  if (isRemoteScope(scope?.sessionId ?? activeBrowserConversationId())) return
   const opening = browserOpenSurface()
   const validScope = browserOpenGuard(scope, browserOpenSurface)
   if (!validScope()) return
@@ -672,6 +682,11 @@ export function initBrowserPanel(injected: BrowserPanelDeps): void {
     browserOverlayEpoch++
     browserOverlayRestore = false
     browserDeferredShow = null
+    if (isRemoteScope(activeBrowserConversationId())) {
+      updateBrowserPanelState(null)
+      void hideBrowserRuntime({ ensureDetached: true })
+      return
+    }
     // setConversation may emit before this event. Re-read its authoritative
     // revision without allowing an older task's response to restore its frame.
     void klausApi()?.browserUse?.state?.().then(state => {

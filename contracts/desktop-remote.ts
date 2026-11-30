@@ -33,12 +33,9 @@ export const DESKTOP_REMOTE_CHANNELS = [
   'worktree:create-from-workdir', 'worktree:status', 'worktree:remove',
   'workspace:list', 'workspace:open', 'workspace:write', 'workspace:rename', 'workspace:delete', 'workspace:get-excludes',
   'diff:summary', 'diff:hunks', 'diff:generateCommitMessage', 'diff:commit',
-  'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url', 'artifacts:widget-url',
-  'digram:list', 'digram:get', 'digram:apply-edit', 'digram:icons', 'digram:history', 'digram:revert', 'digram:render-result',
-  'model3d:list', 'model3d:get', 'model3d:mesh', 'model3d:apply', 'model3d:render-result',
+  'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url',
   'engine:workspaceFileSearch', 'engine:workspaceFileSearchSessionStart', 'engine:workspaceFileSearchSessionQuery', 'engine:workspaceFileSearchSessionStop',
   'terminal:start', 'terminal:write', 'terminal:resize', 'terminal:kill',
-  'run-preview:state', 'run-preview:retry', 'run-preview:open',
   'settings:output-styles:list', 'settings:output-styles:set',
   'auth:status',
   'antigravity-auth:status', 'antigravity-auth:models',
@@ -60,14 +57,42 @@ export const DESKTOP_REMOTE_EVENTS = [
   'chat:event:batch', 'session:updated', 'permission:request', 'elicit:request', 'question:requested', 'question:resolved',
   'planning-input:requested', 'planning-input:resolved', 'plan:updated',
   'engine:status', 'engine:process-crashed', 'goal:updated', 'background-process:changed',
-  'terminal:data', 'terminal:exit', 'run-preview:changed', 'digram:changed', 'digram:render-request',
-  'model3d:changed', 'model3d:render-request',
+  'terminal:data', 'terminal:exit',
+] as const;
+
+export const DESKTOP_REMOTE_PANEL_KINDS = [
+  'monitor',
+  'workspace',
+  'diff',
+  'terminal',
+  'side-task',
+  'subagent',
+  'background-process',
+  'planning',
+  'goal',
+  'spec',
+] as const;
+
+export const DESKTOP_REMOTE_FORBIDDEN_PANEL_KINDS = [
+  'browser',
+  'digram',
+  'model3d',
+  'canvas',
+  'prototype',
+  'video-editing',
+  'ppt',
+  'design',
+  'photo-editing',
+  'motion-graphics',
+  'equity-research',
 ] as const;
 
 const channels: ReadonlySet<string> = new Set(DESKTOP_REMOTE_CHANNELS);
 const events: ReadonlySet<string> = new Set(DESKTOP_REMOTE_EVENTS);
+const remotePanels: ReadonlySet<string> = new Set(DESKTOP_REMOTE_PANEL_KINDS);
 export const desktopRemoteChannelAllowed = (channel: string): boolean => channels.has(channel);
 export const desktopRemoteEventAllowed = (channel: string): boolean => events.has(channel);
+export const desktopRemotePanelAllowed = (kind: string): boolean => remotePanels.has(kind);
 
 export const DESKTOP_REMOTE_FRAME_LIMIT = 28 * 1024 * 1024;
 export const DESKTOP_REMOTE_REQUEST_LIMIT = 64 * 1024 * 1024;

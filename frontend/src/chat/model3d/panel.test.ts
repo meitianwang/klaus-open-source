@@ -175,4 +175,127 @@ describe('model3d panel chrome and localization', () => {
       g.window = previousWindow
     }
   })
+
+  test('does not query diagram or 3D IPC or show error toasts when switching sessions with the work panel collapsed', async () => {
+    const g = globalThis as any
+    const prevWindow = Object.getOwnPropertyDescriptor(g, 'window')
+    const prevDocument = Object.getOwnPropertyDescriptor(g, 'document')
+    try {
+      const listeners = new Map<string, Array<(event: any) => void>>()
+      const toasts: Array<[string, string | undefined]> = []
+      let digramListCalls = 0
+      let model3dGetCalls = 0
+      let currentSession = 'device:office-mac:sess-1'
+
+      let collapsed = true
+      let mode = 'overview'
+      const artifactsPanel = {
+        classList: { contains: (cls: string) => cls === 'collapsed' && collapsed },
+        getAttribute: (attr: string) => (attr === 'data-mode' ? mode : null),
+      }
+      const makeVisibleNode = (panelMode: string) => ({
+        get offsetParent() { return !collapsed && mode === panelMode ? artifactsPanel : null },
+        style: { display: '' },
+        innerHTML: '',
+        hidden: false,
+        textContent: '',
+        setAttribute() {},
+        addEventListener() {},
+        querySelector: () => null,
+        classList: { toggle() {}, contains: () => false },
+        appendChild() {},
+      })
+      const nodes: Record<string, any> = {
+        'artifacts-panel': artifactsPanel,
+        'digram-panel': makeVisibleNode('digram'),
+        'digram-canvas': makeVisibleNode('digram'),
+        'digram-empty': makeVisibleNode('digram'),
+        'digram-doc-select': makeVisibleNode('digram'),
+        'model3d-panel': makeVisibleNode('model3d'),
+        'model3d-empty': makeVisibleNode('model3d'),
+        'model3d-doc-select': makeVisibleNode('model3d'),
+        'model3d-outliner': makeVisibleNode('model3d'),
+        'model3d-inspector': makeVisibleNode('model3d'),
+        'model3d-statusbar': makeVisibleNode('model3d'),
+        'model3d-status-text': makeVisibleNode('model3d'),
+      }
+
+      g.document = {
+        documentElement: { getAttribute: () => 'light' },
+        getElementById: (id: string) => nodes[id] ?? null,
+        createElement: () => makeVisibleNode(''),
+      }
+      g.window = {
+        currentLang: 'zh',
+        addEventListener(type: string, cb: (event: any) => void) {
+          const list = listeners.get(type) ?? []
+          list.push(cb)
+          listeners.set(type, list)
+        },
+        showToast(msg: string, kind?: string) {
+          toasts.push([msg, kind])
+        },
+        klaus: {
+          digram: {
+            list: async () => { digramListCalls++; return { ok: false, error: 'Diagram panel belongs to another window.' } },
+            get: async () => ({ ok: true, document: null }),
+            onChanged() {},
+            onRenderRequest() {},
+          },
+          model3d: {
+            list: async () => ({ documents: [] }),
+            get: async () => { model3dGetCalls++; return { ok: false, error: 'The 3D panel belongs to another window.' } },
+            onChanged() {},
+            onRenderRequest() {},
+          },
+        },
+      }
+
+      const { initDigramPanel } = await import('../digram/panel')
+      const { initModel3DPanel } = await import('./panel')
+      const deps = {
+        currentSessionId: () => currentSession,
+        openArtifactsPanel: (nextMode: string) => { collapsed = false; mode = nextMode },
+        closeArtifactsPanel: () => { collapsed = true },
+        syncTopModeButtons() {},
+        renderSessionList() {},
+      }
+      initDigramPanel(deps)
+      initModel3DPanel(deps)
+
+      for (const cb of listeners.get('klaus:session-change') ?? []) {
+        cb({ detail: { sessionId: currentSession } })
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      expect(digramListCalls).toBe(0)
+      expect(model3dGetCalls).toBe(0)
+      expect(toasts).toEqual([])
+
+      // Remote conversations never query rich-media panels even if the panel is expanded.
+      collapsed = false
+      mode = 'model3d'
+      currentSession = 'device:office-mac:sess-2'
+      for (const cb of listeners.get('klaus:session-change') ?? []) {
+        cb({ detail: { sessionId: currentSession } })
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(model3dGetCalls).toBe(0)
+      expect(digramListCalls).toBe(0)
+
+      // Local conversations fetch once the panel is actually visible.
+      currentSession = 'local-sess-2'
+      for (const cb of listeners.get('klaus:session-change') ?? []) {
+        cb({ detail: { sessionId: currentSession } })
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(model3dGetCalls).toBe(1)
+      expect(digramListCalls).toBe(0)
+    } finally {
+      if (prevWindow) Object.defineProperty(g, 'window', prevWindow)
+      else delete g.window
+      if (prevDocument) Object.defineProperty(g, 'document', prevDocument)
+      else delete g.document
+    }
+  })
 })

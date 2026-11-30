@@ -17,6 +17,7 @@
 // actually built, so a user who never opens the 3D panel never downloads it.
 import type { Model3DViewport, MeshPayload, SerializedScene } from './viewport'
 import { icon } from '../../icons/registry'
+import { isRemoteScope } from '../remote-surface-capabilities'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -79,6 +80,10 @@ const panelEl = () => document.getElementById('model3d-panel')
  * first, or a session switch builds a three.js viewport for a hidden panel.
  */
 function panelVisible(): boolean {
+  const artifacts = document.getElementById('artifacts-panel')
+  if (artifacts && (artifacts.classList.contains('collapsed') || artifacts.getAttribute('data-mode') !== 'model3d')) {
+    return false
+  }
   const panel = panelEl()
   return !!panel && panel.offsetParent !== null
 }
@@ -537,7 +542,11 @@ async function ensureViewport(): Promise<Model3DViewport | undefined> {
         const bridge = api()
         const sessionId = renderSessionId ?? boundSession ?? deps?.currentSessionId()
         if (!bridge || !sessionId) throw new Error(tt('model3d_no_session'))
-        return bridge.mesh(sessionId, name, docId ?? document_?.id)
+        const mesh = await bridge.mesh(sessionId, name, docId ?? document_?.id)
+        if ((mesh as { ok?: boolean; error?: string })?.ok === false) {
+          throw new Error((mesh as { error?: string }).error || tt('model3d_load_failed'))
+        }
+        return mesh
       },
       safeAreaInsets,
       // A drag ends in one write-back; the host publishes the authoritative
@@ -654,6 +663,7 @@ function fitSceneView(): void {
 
 async function activate(sessionId?: string, docId?: string): Promise<void> {
   const target = sessionId || deps?.currentSessionId()
+  if (isRemoteScope(target)) return
   // Reopening after a close must clear the disposed flag, or ensureViewport()
   // would refuse to build the viewport ever again for this page.
   disposedPanel = false
@@ -737,11 +747,11 @@ export function initModel3DPanel(injected: Model3DPanelDeps): void {
     renderOutliner()
     renderInspector()
     setStatus(null)
-    if (sessionId) void loadDocument(sessionId)
+    if (sessionId && !isRemoteScope(sessionId) && panelVisible()) void loadDocument(sessionId)
   })
 
   api()?.onChanged((payload) => {
-    if (payload.sessionId !== deps?.currentSessionId()) return
+    if (isRemoteScope(payload.sessionId) || payload.sessionId !== deps?.currentSessionId() || !panelVisible()) return
     void loadDocument(payload.sessionId, payload.id)
   })
 

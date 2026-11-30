@@ -1,4 +1,5 @@
 import { windowStateKey } from '../../app/window-state'
+import { isRemotePanelAllowed, isRemoteScope } from '../remote-surface-capabilities'
 // Right-panel tab strip: the single owner of #artifacts-tabs（迁自 js/panel-tabs.js）。
 //
 // The panel used to be a mode switch — five hard-coded surfaces where each kind
@@ -523,7 +524,12 @@ function leaveBoundScope(): void {
 function reconcileScopeFixedTabs(scope: ThreadTabScope): void {
   if (scope === boundScope) flushViewToScope()
   const botScope = isBotSession(scope.sessionId)
-  const instances = scope.tabs.filter(tab => !isFixed(tab) && (!botScope || (tab.kind !== 'diff' && tab.kind !== 'side-task')))
+  const remoteScope = isRemoteScope(scope.sessionId)
+  const instances = scope.tabs.filter(tab =>
+    !isFixed(tab)
+    && (!remoteScope || isRemotePanelAllowed(tab.kind))
+    && (!botScope || (tab.kind !== 'diff' && tab.kind !== 'side-task')),
+  )
   if (botScope) {
     const homeBadge = String(w().klausBotAttentionBadge?.(scope.sessionId) || '')
     const fixed = BOT_FIXED_KINDS.map(kind => {
@@ -666,6 +672,7 @@ function syncMaximizeBtn() {
 // ── Registry mutation ─────────────────────────────────────────────────────
 function ensureInScope(scope: ThreadTabScope, kind: string, key = '', patch: Partial<Tab> = {}): Tab | null {
   if (!KINDS[kind]) return null
+  if (isRemoteScope(scope.sessionId) && !isRemotePanelAllowed(kind)) return null
   let tab = findInScope(scope, kind, key)
   if (!tab) {
     tab = {
@@ -755,6 +762,7 @@ function anchorFallbackTab(): Tab | null {
 async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
   if (!tab) return false
   activeScope()
+  if (isRemoteScope(activeSessionId()) && !isRemotePanelAllowed(tab.kind)) return false
   if (tab.kind === 'side-task' && tab.placement === 'left') {
     await w().KlausSideTasks?.activateById?.(tab.key)
     leftActiveId = tab.id
@@ -2037,7 +2045,9 @@ function buildNewItems(): MenuItem[] {
   }
   items.push(
     { kind: 'workspace', label: defaultTitle('workspace', sid), run: () => w().showWorkspaceMainView?.({ openPanel: true }) },
-    { kind: 'browser', label: defaultTitle('browser', sid), run: () => w().klausNewBrowserTab?.() },
+    ...(!isRemoteScope(sid)
+      ? [{ kind: 'browser' as const, label: defaultTitle('browser', sid), run: () => w().klausNewBrowserTab?.() }]
+      : []),
     { kind: 'terminal', label: defaultTitle('terminal', sid), run: () => w().klausNewTerminal?.() },
     { kind: 'diff', label: defaultTitle('diff', sid), run: () => w().klausOpenDiffPanel?.() },
   )

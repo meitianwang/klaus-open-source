@@ -16,9 +16,8 @@ const reads = new Set([
   'goal:get', 'goal:read-objective', 'engine:contextStats', 'engine:slashCommands', 'projects:list', 'projects:resolve-root', 'workspaces:list',
   'device-projects:context', 'device-projects:browse', 'device-projects:validate', 'git:branches', 'git:uncommitted', 'worktree:status',
   'workspace:list', 'workspace:open', 'workspace:get-excludes', 'diff:summary', 'diff:hunks',
-  'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url', 'artifacts:widget-url',
-  'digram:list', 'digram:get', 'digram:icons', 'digram:history', 'model3d:list', 'model3d:get', 'model3d:mesh',
-  'engine:workspaceFileSearch', 'engine:workspaceFileSearchSessionQuery', 'run-preview:state',
+  'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url',
+  'engine:workspaceFileSearch', 'engine:workspaceFileSearchSessionQuery',
   'settings:output-styles:list', 'auth:status',
   'antigravity-auth:status', 'antigravity-auth:models',
   'ark-auth:status', 'ark-auth:models',
@@ -108,6 +107,7 @@ export const DESKTOP_TRANSPORT_FEATURES = {
   nativeReset: 1,
   concurrentDispatch: 1,
   directTransport: 1,
+  appServerWorkspace: 1,
 } as const;
 
 export const DESKTOP_OPERATION_TTL_MS = 10 * 60_000;

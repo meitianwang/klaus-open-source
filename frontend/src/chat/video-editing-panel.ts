@@ -2,6 +2,7 @@
 // presentation and never evaluates the editor runtime or its documents.
 import type { VideoEditingBounds, VideoEditingOpenPayload, VideoEditingPanelApi } from '../../bridge/video-editing-api'
 import { createNativeOverlaySnapshot, publishNativeOverlayInset, type NativeSnapshotHost } from './native-editor-panel'
+import { isRemoteScope } from './remote-surface-capabilities'
 
 type Reply = { ok?: boolean; error?: string }
 export interface VideoEditingPanelEnvironment {
@@ -189,6 +190,7 @@ export function createVideoEditingPanel(env: VideoEditingPanelEnvironment) {
       await hiding
       if (token !== epoch || sessionId !== env.currentSession()) return
     } else if (sessionId !== env.currentSession()) return
+    if (isRemoteScope(sessionId)) return
     const next = pending.get(sessionId)
     if (!next) return
     pending.delete(sessionId)

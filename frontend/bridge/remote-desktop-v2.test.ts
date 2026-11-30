@@ -9,8 +9,9 @@ import {
   DESKTOP_RESUME_PROBE_BUDGET_MS,
   desktopRemoteChannelAllowed,
   desktopRemoteEventAllowed,
+  desktopRemotePanelAllowed,
 } from '../../contracts/desktop-remote'
-import { desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
+import { DESKTOP_TRANSPORT_FEATURES, desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
 import { DeviceSessionCatalog } from './device-session-catalog'
 import { deviceIdentity, mapDeviceIdentities, parseDeviceIdentity } from './remote-identity'
 import { matchingDeviceTarget } from '../src/chat/device-location-model'
@@ -32,6 +33,16 @@ describe('desktop remote contract vectors', () => {
     for (const event of vector.requiredEvents) {
       expect(desktopRemoteEventAllowed(event)).toBe(true)
     }
+    for (const event of vector.forbiddenEvents) {
+      expect(desktopRemoteEventAllowed(event)).toBe(false)
+    }
+    for (const panel of vector.allowedPanels) {
+      expect(desktopRemotePanelAllowed(panel)).toBe(true)
+    }
+    for (const panel of vector.forbiddenPanels) {
+      expect(desktopRemotePanelAllowed(panel)).toBe(false)
+    }
+    expect(DESKTOP_TRANSPORT_FEATURES.appServerWorkspace).toBe(1)
     for (const control of vector.transportRecovery.essentialControls) {
       expect(desktopRemotePriority(control)).toBe('critical')
     }
@@ -65,6 +76,24 @@ describe('desktop remote contract vectors', () => {
     model.register('s-local', '/work/repo/docs/spec.md')
     expect(model.list('device:office-mac:s-1').map(d => d.path)).toEqual(['/work/repo/docs/spec.md'])
     expect(model.list('s-local').map(d => d.path)).toEqual(['/work/repo/docs/spec.md'])
+  })
+
+  it('leaves forbidden rich-panel envelopes opaque instead of rewriting device identities', () => {
+    const diagramReply = mapDeviceIdentities(
+      { ok: true, document: { id: 'arch-1', sessionId: 'sess-7', title: 'Flow', version: 1, pages: [] } },
+      'office-mac',
+      'to-renderer',
+      { channel: 'digram:get', kind: 'response' },
+    )
+    expect(diagramReply.document.sessionId).toBe('sess-7')
+
+    const model3dReply = mapDeviceIdentities(
+      { ok: true, document: { id: 'scene-1', sessionId: 'sess-7', title: 'Scene', version: 1, objects: [] } },
+      'office-mac',
+      'to-renderer',
+      { channel: 'model3d:get', kind: 'response' },
+    )
+    expect(model3dReply.document.sessionId).toBe('sess-7')
   })
 })
 

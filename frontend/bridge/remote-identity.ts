@@ -28,7 +28,7 @@ const ENTITY_CHANNELS = new Set([
 const RECORD_ARRAYS = new Set(['sessions', 'workspaces', 'requests', 'pending', 'approvals', 'elicitations', 'messages', 'agentNotifications'])
 const RECORD_OBJECTS = new Set(['session', 'child', 'parent', 'request', 'approval', 'elicitation', 'question'])
 const identityChannel = (channel: string) =>
-  /^(session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|tasks:|side-task:|terminal:|workspaces:|workspace:|diff:|artifacts:|engine:|spec:|run-preview:|background-process:|digram:|model3d:|device-projects:|usage:)/.test(channel)
+  /^(session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|tasks:|side-task:|terminal:|workspaces:|workspace:|diff:|artifacts:|engine:|spec:|background-process:|device-projects:|usage:)/.test(channel)
 const requestEntityChannel = (channel: string) =>
   channel.startsWith('terminal:') || ['workspaces:save', 'workspaces:delete', 'side-task:touch', 'side-task:close'].includes(channel)
 

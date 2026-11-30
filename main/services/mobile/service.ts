@@ -50,7 +50,7 @@ export interface MobileBridgeDeps {
   friendRevoked?: (friendshipId: string) => Promise<void>;
   friendConnected?: () => void;
   friendDisconnected?: () => void;
-  configRoot: string; relayURL: string; dispatch: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
+  configRoot: string; relayURL: string; dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
   ensureEngineOwner?: (signal: AbortSignal) => Promise<void>;
   account(): MobileAccount | undefined; env?: NodeJS.ProcessEnv; fetch?: typeof fetch; platform?: NodeJS.Platform;
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number;
@@ -2672,9 +2672,10 @@ export class MobileBridgeService {
           if (this.run !== run || current?.token !== run.account?.token || current?.userId !== run.account?.userId || !sameOwner(owner, this.deps.engineOwner())) {
             throw new MobileError(409, 'account_changed', 'Remote desktop ownership changed');
           }
+          const runDesktop = this.deps.desktopDispatch ?? this.deps.dispatch;
           return channel === 'artifacts:remote-resource'
             ? await this.deps.desktopMediaResponse?.(object(args[0]), signal) ?? { status: 501, headers: {}, data: '' }
-            : await this.deps.dispatch(channel, args, { owner, signal, ...(native ? { desktopSenderId: native.senderId } : {}) });
+            : await runDesktop(channel, args, { owner, signal, desktopClientId: clientId, ...(native ? { desktopSenderId: native.senderId } : {}) });
         };
         const value = heavy ? await this.withSubprocessSlot(ledger, priority, signal, execute) : await execute();
         signal.throwIfAborted();

@@ -14,6 +14,7 @@ import { canvasMeasurer, type TextMeasurer } from './measure'
 import { exportScaleFromPercent, rasterize, scaleSvgDimensions, toBase64 } from './export'
 import type { DigramDocument } from './types'
 import { initDigramEditing, type DigramEditingHandle } from './edit'
+import { isRemoteScope } from '../remote-surface-capabilities'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -52,12 +53,22 @@ export interface DigramPanelDeps {
 }
 
 // ---- DOM refs（index.html 静态骨架） ----
+const panelEl = () => document.getElementById('digram-panel')
 const canvasHost = () => document.getElementById('digram-canvas')
 const emptyEl = () => document.getElementById('digram-empty')
 const docSelect = () => document.getElementById('digram-doc-select') as HTMLSelectElement | null
 const zoomLabel = () => document.getElementById('digram-zoom-fit')
 const undoBtn = () => document.getElementById('digram-undo') as HTMLButtonElement | null
 const redoBtn = () => document.getElementById('digram-redo') as HTMLButtonElement | null
+
+function panelVisible(): boolean {
+  const artifacts = document.getElementById('artifacts-panel')
+  if (artifacts && (artifacts.classList.contains('collapsed') || artifacts.getAttribute('data-mode') !== 'digram')) {
+    return false
+  }
+  const host = panelEl() ?? canvasHost()
+  return !!host && host.offsetParent !== null
+}
 
 // ---- 状态 ----
 let deps: DigramPanelDeps | null = null
@@ -234,8 +245,8 @@ async function refreshDocList(sessionId = deps?.currentSessionId() || ''): Promi
   }
   let diagrams: DiagramRow[]
   try {
-    const reply = await bridge.list(sessionId)
-    if (!Array.isArray(reply?.diagrams)) throw new Error(tt('digram_load_failed'))
+    const reply: { diagrams?: DiagramRow[]; error?: string } = await bridge.list(sessionId)
+    if (!Array.isArray(reply?.diagrams)) throw new Error(reply?.error || tt('digram_load_failed'))
     diagrams = reply.diagrams
   } catch (error) {
     if (deps?.currentSessionId() === sessionId) w().showToast?.((error as Error | null)?.message || tt('digram_load_failed'), 'error')
@@ -500,7 +511,7 @@ async function handleRenderRequest(payload: {
 /** Open the current session's Diagram panel, optionally at one exact artifact. */
 async function activate(id?: string, ownerSessionId?: string): Promise<void> {
   const sessionId = deps?.currentSessionId()
-  if (!sessionId || (ownerSessionId && ownerSessionId !== sessionId)) return
+  if (!sessionId || isRemoteScope(sessionId) || (ownerSessionId && ownerSessionId !== sessionId)) return
   const targetId = id || (doc?.sessionId === sessionId ? doc.id : undefined)
   deps?.openArtifactsPanel('digram')
   await loadDoc(sessionId, targetId)
@@ -562,12 +573,17 @@ export function initDigramPanel(injected: DigramPanelDeps): void {
   window.addEventListener('klaus:session-change', (event: Event) => {
     const sessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId || ''
     doc = null
+    const select = docSelect()
+    if (select) {
+      select.innerHTML = ''
+      select.style.display = 'none'
+    }
     paint()
-    void refreshDocList(sessionId)
+    if (sessionId && !isRemoteScope(sessionId) && panelVisible()) void loadDoc(sessionId)
   })
 
   api()?.onChanged((payload) => {
-    if (payload.sessionId !== deps?.currentSessionId()) return
+    if (isRemoteScope(payload.sessionId) || payload.sessionId !== deps?.currentSessionId() || !panelVisible()) return
     if (doc && payload.id === doc.id) void loadDoc(payload.sessionId, doc.id)
     else void refreshDocList(payload.sessionId)
   })

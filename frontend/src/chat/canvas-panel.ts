@@ -6,6 +6,7 @@
 // still making Canvas a normal, closable right-panel tab.
 
 import { createNativeOverlaySnapshot, publishNativeOverlayInset } from './native-editor-panel'
+import { isRemoteScope } from './remote-surface-capabilities'
 
 interface CanvasBounds { x: number; y: number; width: number; height: number }
 interface CanvasOpenPayload { requestId?: string; filePath?: string; displayName?: string; sessionId?: string }
@@ -233,7 +234,7 @@ export function initCanvasPanel() {
     const token = ++sessionChange
     const sessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId || ''
     await w().KlausPanelTabs?.clearCanvases?.()
-    if (token !== sessionChange || sessionId !== currentSession()) return
+    if (isRemoteScope(sessionId) || token !== sessionChange || sessionId !== currentSession()) return
     const pending = pendingBySession.get(sessionId)
     if (!pending) return
     pendingBySession.delete(sessionId)

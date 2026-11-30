@@ -26,7 +26,12 @@ export interface DesktopNativeTransport {
   detach(senderId: number): Promise<void>;
 }
 export interface MobileEngineOwner { engine: object; generation: number }
-export interface MobileCallContext { signal: AbortSignal; owner: MobileEngineOwner; desktopSenderId?: number }
+export interface MobileCallContext {
+  signal: AbortSignal;
+  owner: MobileEngineOwner;
+  desktopSenderId?: number;
+  desktopClientId?: string;
+}
 export type MobileDispatch = (channel: string, args: Json[], context: MobileCallContext) => Promise<Json>;
 export type MobileCall = (channel: string, payload?: Json) => Promise<Json>;
 export interface MobileAccount { token: string; userId: string }

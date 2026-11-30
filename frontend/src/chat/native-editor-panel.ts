@@ -1,6 +1,7 @@
 // Native editor views paint over a renderer-owned rectangle. This controller
 // serializes presentation requests and keeps ownership tied to the current chat.
 export interface NativeEditorBounds { x: number; y: number; width: number; height: number }
+import { isRemoteScope } from './remote-surface-capabilities'
 
 // Native child views composite above every renderer layer, so renderer DOM
 // overlays (toasts, tips) that intersect the panel rectangle disappear behind
@@ -252,6 +253,7 @@ export function createNativeEditorPanel(env: NativeEditorPanelEnvironment, label
       await hiding
       if (token !== epoch || sessionId !== env.currentSession()) return
     } else if (sessionId !== env.currentSession()) return
+    if (isRemoteScope(sessionId)) return
     const next = pending.get(sessionId)
     if (!next) return
     pending.delete(sessionId)
