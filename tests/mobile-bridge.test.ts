@@ -1614,6 +1614,51 @@ void (async () => {
       assert.notEqual(await mobileDeviceId(f.root, 'user-b', 'win32', async () => undefined), expected);
     } finally { await f.close(); }
   });
+  await h.test('profile-scoped device seed self-heals when copied settings overwrite relay and identity rows', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'klaus-mobile-seed-heal-'));
+    try {
+      const machine = () => Promise.resolve('shared-machine-identifier');
+      const store = new MobileSettingsStore(root, 'https://relay.example');
+      assert.equal(ensureProfileScopedDeviceSeed(root), true);
+      const seededDevice = await mobileDeviceId(root, 'user-heal', 'darwin', machine);
+      const seededSettings = store.read();
+      const accountKey = 'desktop_device_identity.account.v1.'
+        + createHash('sha256').update('klaus-device-account-key:v1\0user-heal').digest('hex');
+      const copiedMachineDevice = createHash('sha256').update('klaus-mobile-bridge:v1\0user-heal\0machine:darwin:shared-machine-identifier').digest('hex');
+      withSettingsDb(root, db => {
+        const overwrite = db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+        overwrite.run('mobile_bridge.relay_id', 'copied_production_relay_id');
+        overwrite.run('mobile_bridge.relay_secret', 'copied_production_secret');
+        overwrite.run('mobile_bridge.token', 'copied_production_token');
+        overwrite.run('mobile_bridge.enabled', '1');
+        overwrite.run(accountKey, copiedMachineDevice);
+      });
+      assert.equal(await mobileDeviceId(root, 'user-heal', 'darwin', machine), seededDevice, 'seeded profile repairs overwritten cached device identity');
+      assert.equal(ensureProfileScopedDeviceSeed(root), true);
+      const healed = store.read();
+      assert.notEqual(healed.relayId, 'copied_production_relay_id', 'copied relay bridge is rotated on launch');
+      assert.notEqual(healed.relaySecret, 'copied_production_secret', 'copied relay secret is rotated on launch');
+      assert.notEqual(healed.token, 'copied_production_token', 'copied pairing token is rotated on launch');
+      assert.equal(healed.enabled, false, 'copied enabled flag resets so the isolated profile stays off remote access');
+      assert.equal(await mobileDeviceId(root, 'user-heal', 'darwin', machine), seededDevice, 'existing profile seed stays stable across self-healing');
+      assert.notEqual(healed.relayId, seededSettings.relayId);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await h.test('relay replacement close code 4000 enters conflict cooldown instead of fast retry loop', async () => {
+    const f = await mobileFixture();
+    const relay = new MobileRelay({ ...new MobileSettingsStore(f.root, f.relayURL, {}).read(), localBaseURL: 'http://127.0.0.1:1' }, {
+      configRoot: f.root, account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine', retryDelaysMs: [10], replacedBackoffInitialMs: 800,
+    });
+    try {
+      f.account({ token: 'fixture-account-token', userId: 'fixture-user' });
+      relay.start();
+      await waitFor(() => f.relays.length === 1, 2000, 'Initial relay connection');
+      f.relays[0]!.socket.close(4000, 'desktop replaced');
+      await sleep(250);
+      assert.equal(f.relays.length, 1, 'replacement eviction must hold off instead of reconnecting on the fast retry schedule');
+    } finally { await relay.close(); await f.close(); }
+  });
   await h.test('authenticated malformed and declared oversized HTTP bodies fail before product actions', async () => {
     const f = await mobileFixture(); try {
       await f.enable(); const origin = 'http://127.0.0.1:' + f.status().port;

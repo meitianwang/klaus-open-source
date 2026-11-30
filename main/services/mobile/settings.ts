@@ -62,14 +62,31 @@ export class MobileSettingsStore {
  */
 export function ensureProfileScopedDeviceSeed(configRoot: string): boolean {
   return withSettingsTransaction(configRoot, db => {
-    const existing = (db.prepare('SELECT value FROM settings WHERE key=?').get('mobile_bridge.device_seed') as { value?: string } | undefined)?.value?.trim();
-    if (existing) return true;
-    db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('mobile_bridge.device_seed', randomUUID());
+    const get = (key: string): string => ((db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value?: string } | undefined)?.value ?? '').trim();
+    const put = (key: string, value: string): void => {
+      db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value);
+    };
+    const existingSeed = get('mobile_bridge.device_seed');
+    const currentRelayId = get('mobile_bridge.relay_id');
+    const seededRelayId = get('mobile_bridge.seeded_relay_id');
+    if (existingSeed && seededRelayId && currentRelayId === seededRelayId) {
+      db.prepare('DELETE FROM settings WHERE key=?').run('mobile_bridge.device_id');
+      return true;
+    }
+    const relayCopiedFromAnotherProfile = Boolean(existingSeed && seededRelayId && currentRelayId !== seededRelayId);
+    put('mobile_bridge.device_seed', existingSeed || randomUUID());
     db.prepare("DELETE FROM settings WHERE key LIKE 'desktop_device_identity.account.v1.%'").run();
-    // The relay pins a bridge to the device identity that first claimed it, so the
-    // old bridge would keep rejecting the new identity even after the old desktop
-    // socket is gone. Mint a fresh bridge together with the fresh identity.
-    db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('mobile_bridge.relay_id', randomBytes(18).toString('base64url'));
+    db.prepare('DELETE FROM settings WHERE key=?').run('mobile_bridge.device_id');
+    // The relay pins a bridge to the device identity that first claimed it, so an
+    // inherited or copied bridge would either reject the isolated identity or evict
+    // the installed desktop's live socket with code 4000. Mint fresh bridge credentials
+    // and bind them to `seeded_relay_id` so later settings syncs self-heal on launch.
+    const nextRelayId = randomBytes(18).toString('base64url');
+    put('mobile_bridge.relay_id', nextRelayId);
+    put('mobile_bridge.seeded_relay_id', nextRelayId);
+    put('mobile_bridge.relay_secret', randomBytes(32).toString('base64url'));
+    put('mobile_bridge.token', randomBytes(32).toString('base64url'));
+    if (relayCopiedFromAnotherProfile) put('mobile_bridge.enabled', '0');
     return true;
   });
 }
@@ -86,16 +103,33 @@ export async function mobileDeviceId(configRoot: string, userId: string, platfor
   if (!userId || userId.trim() !== userId || Buffer.byteLength(userId) > 512) throw new Error('Desktop account identity is invalid.');
   const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
   const key = 'desktop_device_identity.account.v1.' + hash('klaus-device-account-key:v1\0' + userId);
-  const read = (entry: string): string | undefined => withSettingsTransaction(configRoot, db => (db.prepare('SELECT value FROM settings WHERE key=?').get(entry) as { value?: string } | undefined)?.value);
-  const existing = read(key); if (existing && /^[0-9a-f]{64}$/u.test(existing)) return existing;
-  let seed = read('mobile_bridge.device_seed')?.trim();
-  const machineId = seed ? undefined : await machine();
+  const seededIdentity = (seedValue: string): string => hash('klaus-mobile-bridge:v1\0' + userId + '\0fallback:' + seedValue);
+  const initial = withSettingsTransaction(configRoot, db => {
+    const seedValue = (db.prepare('SELECT value FROM settings WHERE key=?').get('mobile_bridge.device_seed') as { value?: string } | undefined)?.value?.trim();
+    const stored = (db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value?: string } | undefined)?.value;
+    if (seedValue) {
+      const expected = seededIdentity(seedValue);
+      if (stored !== expected) {
+        db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, expected);
+      }
+      return { resolved: expected, seed: seedValue };
+    }
+    if (stored && /^[0-9a-f]{64}$/u.test(stored)) return { resolved: stored, seed: undefined };
+    return { resolved: undefined, seed: undefined };
+  });
+  if (initial.resolved) return initial.resolved;
+  const machineId = await machine();
   return withSettingsTransaction(configRoot, db => {
+    const getSeed = (db.prepare('SELECT value FROM settings WHERE key=?').get('mobile_bridge.device_seed') as { value?: string } | undefined)?.value?.trim();
+    if (getSeed) {
+      const expected = seededIdentity(getSeed);
+      db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, expected);
+      return expected;
+    }
     const winner = (db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value?: string } | undefined)?.value;
     if (winner && /^[0-9a-f]{64}$/u.test(winner)) return winner;
     if (winner) throw new Error('Desktop device identity is unavailable.');
-    const getSeed = (db.prepare('SELECT value FROM settings WHERE key=?').get('mobile_bridge.device_seed') as { value?: string } | undefined)?.value?.trim();
-    seed = getSeed || seed;
+    let seed = initial.seed;
     if (!seed && !machineId) {
       seed = randomUUID();
       db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('mobile_bridge.device_seed', seed);

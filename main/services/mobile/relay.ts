@@ -21,6 +21,11 @@ const ACCOUNT_READY_RETRY_MS = 1_000;
 const ENROLL_FAST_POLLS = 3;
 /** Extra spread added on top of a server-specified retry deadline. */
 const RETRY_AFTER_JITTER_MS = 30_000;
+/** Close code sent when another desktop socket replaces this bridge slot. */
+const RELAY_CLOSE_DESKTOP_REPLACED = 4000;
+/** Cooldown floor when a duplicate desktop claims the same bridge, avoiding rapid slot ping-pong. */
+const RELAY_REPLACED_BACKOFF_INITIAL_MS = 60_000;
+const RELAY_REPLACED_BACKOFF_CAP_MS = 300_000;
 /** Ceiling on draining writers after the relay is told to stop. */
 const SHUTDOWN_DRAIN_MS = 5_000;
 
@@ -48,6 +53,7 @@ interface RelayDeps {
   friendDisconnected?: () => void;
   configRoot: string; account(): MobileAccount | undefined; fetch?: typeof fetch; platform?: NodeJS.Platform;
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number; accountReadyRetryMs?: number;
+  replacedBackoffInitialMs?: number;
   authorizationExpired?: () => void;
   socketHeartbeatMs?: number; socketPongTimeoutMs?: number;
   directAdvertisement?: () => JsonObject | null;
@@ -158,8 +164,10 @@ export class MobileRelay {
   private async supervise(): Promise<void> {
     let attempt = 0;
     let enrollPolls = 0;
+    let replacedAttempts = 0;
     while (this.live()) {
       let opened = false;
+      let replaced = false;
       // Enrolment and transport failures wait differently: enrolment waits for the
       // account to become ready, a transport failure backs off.
       let phase: 'enroll' | 'connection' = 'enroll';
@@ -168,17 +176,28 @@ export class MobileRelay {
         if (await this.register()) {
           if (!this.heartbeating) { this.heartbeating = true; this.track(this.heartbeat()); }
           phase = 'connection';
-          opened = await this.connection();
+          const outcome = await this.connection();
+          opened = outcome.stable;
+          replaced = outcome.replaced;
         }
         else if (this.live()) this.powerChanged('error');
       } catch { if (this.live()) { this.error = 'Relay registration failed'; this.powerChanged('error'); } }
       if (!this.live()) break;
-      // Only a connection that stayed up for the stability window resets the ladder.
-      if (opened) { attempt = 0; enrollPolls = 0; }
+      // Only a connection that stayed up for the stability window without being evicted resets the ladder.
+      if (opened) { attempt = 0; enrollPolls = 0; replacedAttempts = 0; }
       const server = this.retryAt; this.retryAt = undefined;
       if (server !== undefined) {
         const wait = Math.max(0, server - Date.now()) + Math.floor(Math.random() * RETRY_AFTER_JITTER_MS);
         await delay(wait, undefined, { signal: this.abort.signal }).catch(() => {});
+        continue;
+      }
+      if (replaced) {
+        // Code 4000 means another live desktop claimed the same bridge slot; a fast retry
+        // would only evict that desktop and drop every connected phone in a tight loop.
+        const base = this.deps.replacedBackoffInitialMs ?? RELAY_REPLACED_BACKOFF_INITIAL_MS;
+        const cap = this.deps.replacedBackoffInitialMs !== undefined ? base * 4 : RELAY_REPLACED_BACKOFF_CAP_MS;
+        const wait = Math.min(cap, base * 2 ** Math.min(replacedAttempts++, 4));
+        await delay(wait * (0.75 + Math.random() * 0.25), undefined, { signal: this.abort.signal }).catch(() => {});
         continue;
       }
       if (this.deps.retryDelaysMs?.length) {
@@ -200,9 +219,9 @@ export class MobileRelay {
       await delay(backoff * (0.5 + Math.random() * 0.5), undefined, { signal: this.abort.signal }).catch(() => {});
     }
   }
-  private connection(): Promise<boolean> {
+  private connection(): Promise<{ stable: boolean; replaced: boolean }> {
     return new Promise(resolve => {
-      if (!this.live() || !this.identity) { resolve(false); return; }
+      if (!this.live() || !this.identity) { resolve({ stable: false, replaced: false }); return; }
       const url = new URL(this.config.relayURL + '/api/mobile/relay/' + encodeURIComponent(this.config.relayId) + '/desktop');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(url, { headers: { authorization: 'Bearer ' + this.identity.account.token, 'x-klaus-device-id': this.identity.deviceId }, maxPayload: FRAME_LIMIT, perMessageDeflate: false, followRedirects: false, handshakeTimeout: this.deps.requestTimeoutMs ?? 30_000 });
@@ -249,7 +268,8 @@ export class MobileRelay {
           if (hadFriendTransport) this.connectionEvent('friends_disconnected', this.deps.friendDisconnected);
           for (const local of this.locals.values()) { local.diagnostics.close(); this.trackConnection(stopSocket(local.socket)); } this.locals.clear();
         }
-        resolve(openedAt !== undefined && Date.now() - openedAt >= 60_000);
+        const replaced = code === RELAY_CLOSE_DESKTOP_REPLACED;
+        resolve({ stable: !replaced && openedAt !== undefined && Date.now() - openedAt >= 60_000, replaced });
       });
       if (!this.live()) socket.terminate();
     });
