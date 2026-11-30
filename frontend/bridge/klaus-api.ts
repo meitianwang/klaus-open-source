@@ -1957,7 +1957,7 @@ expose('klaus', {
     updateGroup: (args: BotGroupUpdateInput): Promise<{ group: BotGroupSummary; snapshot: BotGroupListSnapshot }> => call('bots:group-update', args),
     deleteGroup: (args: { id: string }): Promise<BotGroupListSnapshot> => call('bots:group-delete', args),
     reorderGroups: (args: { order: string[] }): Promise<BotGroupListSnapshot> => call('bots:group-reorder', args),
-    markGroupRead: (args: { id: string }): Promise<BotGroupListSnapshot> => call('bots:group-mark-read', args),
+    markGroupRead: (args: { id: string; viewing?: boolean }): Promise<BotGroupListSnapshot> => call('bots:group-mark-read', args),
     sendGroupMessage: (args: BotGroupSendInput): Promise<{ group: BotGroupSummary; message: BotGroupMessage }> => call('bots:group-send', args),
     stopGroup: (args: { groupId: string; botId?: string }): Promise<{ group: BotGroupSummary }> => call('bots:group-stop', args),
   },

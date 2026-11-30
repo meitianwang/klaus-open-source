@@ -232,10 +232,13 @@ import {
   computeTotalBotsAttention,
   getBotsState,
   isBotHomeSession,
+  isInternalBotMemberOrLookSession,
   mountBotsSurfaces,
+  noteBotGroupSurfaceHidden,
   openBotGroupRoom,
   openBotHomeChat,
   pickNextAttentionBotId,
+  pickNextAttentionGroupId,
   syncBotsRailSection,
 } from '../pages/bots'
 import {
@@ -1642,6 +1645,7 @@ function channelSessionUnreadCount(sessionId: string): number {
 }
 
 function markSidebarSessionCompleted(sessionId: string) {
+  if (isInternalBotMemberOrLookSession(sessionId, findKnownSession(sessionId))) return
   if (!sessionId) return
   if (isSessionOpenInChatView(sessionId)) {
     if (typeof sharedChannelUnread === 'function') sharedChannelUnread().noteTurnAborted(sessionId)
@@ -18006,9 +18010,11 @@ function activeBotGroupScope(): string | null {
 
 function clearActiveBotGroupRoomSurface() {
   if (activeBotGroupRoomId) {
-    const prevScope = botGroupScopeId(activeBotGroupRoomId)
+    const prevGroupId = activeBotGroupRoomId
+    const prevScope = botGroupScopeId(prevGroupId)
     saveArtifactsStateFor(prevScope)
     activeBotGroupRoomId = null
+    noteBotGroupSurfaceHidden(prevGroupId)
   }
   document.getElementById('bot-group-room-host')?.classList.remove('active')
 }
@@ -18255,7 +18261,16 @@ function openBotsOverlaySurface() {
   if (typeof window.hideDiffView === 'function') window.hideDiffView()
   if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
   hideAllNonChatViews()
+  if (activeBotGroupRoomId && activeBotGroupRoomId !== groupId) {
+    noteBotGroupSurfaceHidden(activeBotGroupRoomId)
+  }
   activeBotGroupRoomId = groupId
+  const groupSummary = getBotsState().groups.find(g => g.id === groupId)
+  if (groupSummary) {
+    for (const member of groupSummary.members) {
+      if (member.sessionId) void restorePendingPermissions(member.sessionId)
+    }
+  }
   if (preferredMode) {
     artifactsStateBySession.set(nextScope, { mode: preferredMode, collapsed: false })
   }
@@ -18346,10 +18361,14 @@ document.getElementById('btn-rail-bots')?.addEventListener('click', () => {
   const alreadyOnBots = document.getElementById('sidebar')?.getAttribute('data-rail-section') === 'bots'
   setSidebarCollapsedExplicit(false)
   const snap = getBotsState()
-  const attnBotId = pickNextAttentionBotId(alreadyOnBots ? snap.activeBotId : null, snap)
+  const attnGroupId = pickNextAttentionGroupId(alreadyOnBots && snap.subMode === 'group' ? snap.activeGroupId : null, snap)
+  const attnBotId = pickNextAttentionBotId(alreadyOnBots && snap.subMode !== 'group' ? snap.activeBotId : null, snap)
+  if (attnGroupId) {
+    void openBotGroupRoom(attnGroupId)
+    return
+  }
   if (
-    !alreadyOnBots
-    && !attnBotId
+    !attnBotId
     && snap.activeTarget?.kind === 'group'
     && snap.groups.some(g => g.id === (snap.activeTarget?.kind === 'group' ? snap.activeTarget.groupId : ''))
   ) {
@@ -20992,7 +21011,7 @@ function normalizePanelMode(mode: string): string {
 }
 function setArtifactsPanelMode(mode: string) {
   let next = normalizePanelMode(mode)
-  if (isBotOnlyPanelMode(next) && !isBotTargetSession(window.currentSessionId)) {
+  if (isBotOnlyPanelMode(next) && !isBotTargetSession(activeBotGroupScope() ?? window.currentSessionId)) {
     next = 'monitor'
   }
   const previous = artifactsPanel?.getAttribute('data-mode') || null

@@ -2595,6 +2595,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }).slice(0, 25).join('\n');
     },
     onSessionContextChanged: sessionId => configuration.markChanged(sessionId),
+    onSessionPermissionChanged: (sessionId, mode) => composerService.setPermission({ sessionId, mode }),
+    isWindowFocused: () => [...mainWindows.values()].some(owner => !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && owner.isFocused()),
     onBotConnectorsChanged: async sessionId => {
       mcpRevision++;
       const bindings = sessionId ? state.bindings().filter(b => b.rendererId === sessionId) : state.bindings();

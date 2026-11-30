@@ -1436,6 +1436,7 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
     setReplyKind(group.replyMode.kind)
     setLeadBotId(group.replyMode.kind === 'bot' ? group.replyMode.botId : (group.members[0]?.botId ?? ''))
     setConfirmDissolve(false)
+    setSavedFlash(false)
   }, [group.id, group.updatedAt])
 
   const selectedBots = useMemo(

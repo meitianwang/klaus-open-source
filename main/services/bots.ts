@@ -224,6 +224,8 @@ export interface BotsServiceDeps {
   bindSessionWorkdir?: (sessionId: string, workdir: string) => void;
   onHomeSessionCreated?: (row: JsonObject) => void;
   onSessionContextChanged?: (sessionId?: string) => void;
+  onSessionPermissionChanged?: (sessionId: string, mode: 'default' | 'bypassPermissions') => Promise<unknown> | unknown;
+  isWindowFocused?: () => boolean;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
   projectRoots?: () => string[];
   projectsSummary?: () => Promise<string> | string;
@@ -510,8 +512,10 @@ export class BotsService {
         if (!deps.sessions.interrupt) return;
         await deps.sessions.interrupt(id);
       },
+      renameSession: (id, title) => deps.sessions.rename(id, title),
       retireSession: deps.sessions.retireSession ? id => deps.sessions.retireSession!(id) : undefined,
       isChineseLocale: () => this.isChineseLocale(),
+      isWindowFocused: deps.isWindowFocused,
       emitGroupEvent: event => deps.emitGroupEvent?.(event),
       log: deps.log,
       now: deps.now,
@@ -1363,8 +1367,13 @@ export class BotsService {
     }
 
     const affectedSessions = this.allCoordinatorSessionsForBot(existing.id, existing.homeSessionId);
+    const autonomyChanged = record.autonomy !== existing.autonomy;
+    const targetPermMode: 'default' | 'bypassPermissions' = record.autonomy === 'auto' ? 'bypassPermissions' : 'default';
     for (const sid of affectedSessions) {
       this.deps.onSessionContextChanged?.(sid);
+      if (autonomyChanged && this.deps.onSessionPermissionChanged) {
+        await Promise.resolve(this.deps.onSessionPermissionChanged(sid, targetPermMode)).catch(() => {});
+      }
       if (input.disabledConnectors !== undefined) {
         await this.deps.onBotConnectorsChanged?.(sid);
       }
@@ -1819,7 +1828,19 @@ export class BotsService {
     return [liveDeltaReminder, routingNote].filter(Boolean).join('\n\n');
   }
 
+  noteSessionWaitingUser(sessionId: string | null | undefined, waiting: boolean): void {
+    this.groups.noteSessionWaitingUser(sessionId, waiting);
+  }
+
   observePushChannel(channel: string, value: Json): void {
+    if (
+      channel === 'permission:request'
+      || channel === 'elicit:request'
+      || channel === 'question:requested'
+      || channel === 'planning-input:requested'
+    ) {
+      this.noteSessionWaitingUser(string(object(value)?.sessionId), true);
+    }
     const outcome = this.workerLifecycle.observeWorkerInteractionChannel(channel, value, this.isChineseLocale());
     if (outcome.statusChange) {
       this.handleWorkerStatusChange(outcome.statusChange);
@@ -1850,6 +1871,17 @@ export class BotsService {
       if (type === 'workspace:changed') {
         this.onWorkspaceFileChanged(sessionId);
         continue;
+      }
+
+      if (
+        type === 'permission_resolved'
+        || type === 'elicit_resolved'
+        || type === 'permission_cancelled'
+        || type === 'elicit_cancelled'
+        || type === 'interrupted'
+        || type === 'done'
+      ) {
+        this.noteSessionWaitingUser(sessionId, false);
       }
 
       if (type === 'done') {

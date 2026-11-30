@@ -7,7 +7,8 @@
 // 后台会话入队点亮侧栏，前台会话转发 React 审批卡（ingestLiveApproval）。
 import { tt } from '../app/i18n'
 import { escapeHtml } from '../app/ui-shared'
-import { getSessionStream, ingestLiveApproval, ingestAsyncQuestion, ingestAsyncQuestionResolution, markToolAwaitingApproval, reopenAsyncQuestionsForSession, updateAsyncQuestionUi } from './stream-store'
+import { chatStreamStore, getSessionStream, ingestLiveApproval, ingestAsyncQuestion, ingestAsyncQuestionResolution, markToolAwaitingApproval, reopenAsyncQuestionsForSession, updateAsyncQuestionUi } from './stream-store'
+import { bindApprovalPromptsBridge, notifyApprovalPromptsChanged, subscribeSessionApprovalPrompts, type SessionPendingPromptItem } from './approval-prompts-bridge'
 import { retireAsyncQuestion, type AsyncQuestionRequest } from './transcript/async-question-state'
 import { createApprovalRecovery } from './approval-recovery'
 import { getFriendsFeatureEnabled } from '../pages/friends/feature-enabled'
@@ -58,6 +59,68 @@ let deps!: ApprovalsDeps
 // ==================== Approval badge（待处理请求角标） ====================
 // requestId 全局唯一；Map 额外记 sessionId，供会话删除时批量回收，防角标残留。
 const pendingApprovalMeta = new Map<string, string>() // requestId → sessionId('' 未知)
+const pendingApprovalStartedAt = new Map<string, number>()
+export { notifyApprovalPromptsChanged, subscribeSessionApprovalPrompts, type SessionPendingPromptItem }
+
+export function listPendingPromptsForSessions(sessionIds: readonly string[]): SessionPendingPromptItem[] {
+  if (!deps || sessionIds.length === 0) return []
+  const items: SessionPendingPromptItem[] = []
+  const seen = new Set<string>()
+  for (const sid of sessionIds) {
+    if (!sid) continue
+    for (const req of deps.pendingPermissionsBySession.get(sid) || []) {
+      if (!req?.requestId || seen.has(req.requestId)) continue
+      seen.add(req.requestId)
+      const isAsk = req.toolName === 'AskUserQuestion' || Array.isArray(req.toolInput?.questions)
+      items.push({
+        kind: isAsk ? 'ask' : 'permission',
+        req,
+        sessionId: sid,
+        startedAt: pendingApprovalStartedAt.get(req.requestId) ?? Date.now(),
+      })
+    }
+    for (const req of deps.pendingElicitsBySession.get(sid) || []) {
+      if (!req?.requestId || seen.has(req.requestId)) continue
+      seen.add(req.requestId)
+      const isAsk = Array.isArray(req.toolInput?.questions)
+      items.push({
+        kind: isAsk ? 'ask' : 'elicit',
+        req,
+        sessionId: sid,
+        startedAt: pendingApprovalStartedAt.get(req.requestId) ?? Date.now(),
+      })
+    }
+    const stream = getSessionStream(sid)
+    for (const unit of stream.liveUnits) {
+      if (unit.type === 'live-permission' && !unit.resolved && unit.req?.requestId && !seen.has(unit.req.requestId)) {
+        seen.add(unit.req.requestId)
+        items.push({
+          kind: 'permission',
+          req: unit.req as ApprovalRequest,
+          sessionId: sid,
+          startedAt: unit.startedAt || pendingApprovalStartedAt.get(unit.req.requestId) || Date.now(),
+        })
+      } else if (unit.type === 'live-ask' && !unit.resolved && unit.req?.requestId && !seen.has(unit.req.requestId)) {
+        seen.add(unit.req.requestId)
+        items.push({
+          kind: 'ask',
+          req: unit.req as ApprovalRequest,
+          sessionId: sid,
+          startedAt: pendingApprovalStartedAt.get(unit.req.requestId) || Date.now(),
+        })
+      } else if (unit.type === 'live-elicit' && !unit.resolved && unit.req?.requestId && !seen.has(unit.req.requestId)) {
+        seen.add(unit.req.requestId)
+        items.push({
+          kind: 'elicit',
+          req: unit.req as ApprovalRequest,
+          sessionId: sid,
+          startedAt: pendingApprovalStartedAt.get(unit.req.requestId) || Date.now(),
+        })
+      }
+    }
+  }
+  return items
+}
 const permissionRecovery = createApprovalRecovery<ApprovalRequest>({
   read: sessionId => klausApi().permission?.pending?.(sessionId) || Promise.resolve([]),
   contains: request => getSessionStream(request.sessionId || '').liveUnits.some(unit =>
@@ -119,7 +182,9 @@ export function syncApprovalBadge(): void {
 export function trackApprovalRequest(requestId: string | undefined, sessionId: string | undefined): void {
   if (!requestId || pendingApprovalMeta.has(requestId)) return
   pendingApprovalMeta.set(requestId, sessionId || '')
+  if (!pendingApprovalStartedAt.has(requestId)) pendingApprovalStartedAt.set(requestId, Date.now())
   syncApprovalBadge()
+  notifyApprovalPromptsChanged()
 }
 
 export function untrackApprovalRequest(requestId: string | undefined): void {
@@ -127,8 +192,30 @@ export function untrackApprovalRequest(requestId: string | undefined): void {
   openOrchestratorFallbackPrompts.get(requestId)?.dismiss(false)
   permissionRecovery.settle(requestId)
   elicitationRecovery.settle(requestId)
-  if (!pendingApprovalMeta.delete(requestId)) return
-  syncApprovalBadge()
+  const sid = pendingApprovalMeta.get(requestId)
+  pendingApprovalStartedAt.delete(requestId)
+  let removedFromQueue = false
+  if (deps) {
+    const dropFrom = (map: Map<string, ApprovalRequest[]>, targetSid?: string) => {
+      const keys = targetSid ? [targetSid] : [...map.keys()]
+      for (const k of keys) {
+        const list = map.get(k)
+        if (!list) continue
+        const next = list.filter(item => item.requestId !== requestId)
+        if (next.length !== list.length) {
+          removedFromQueue = true
+          if (next.length > 0) map.set(k, next)
+          else map.delete(k)
+        }
+      }
+    }
+    dropFrom(deps.pendingPermissionsBySession, sid || undefined)
+    dropFrom(deps.pendingElicitsBySession, sid || undefined)
+  }
+  const deletedMeta = pendingApprovalMeta.delete(requestId)
+  if (deletedMeta) syncApprovalBadge()
+  if (removedFromQueue) deps?.renderSessionList?.()
+  if (deletedMeta || removedFromQueue) notifyApprovalPromptsChanged()
 }
 
 
@@ -148,10 +235,14 @@ export function untrackApprovalRequestsOfSession(sessionId: string | null): void
       permissionRecovery.settle(reqId)
       elicitationRecovery.settle(reqId)
       pendingApprovalMeta.delete(reqId)
+      pendingApprovalStartedAt.delete(reqId)
       changed = true
     }
   }
-  if (changed) syncApprovalBadge()
+  if (changed) {
+    syncApprovalBadge()
+    notifyApprovalPromptsChanged()
+  }
 }
 
 // ==================== Permission 路由 ====================
@@ -177,6 +268,7 @@ export function showPermissionRequest(req: ApprovalRequest): void {
     // Light up the sidebar so the user knows a background task is waiting.
     if (deps.isCronRunSession(req.sessionId)) deps.markCronRunUnread(req.sessionId)
     deps.renderSessionList()
+    notifyApprovalPromptsChanged()
     return
   }
   if (req.toolName === 'AskUserQuestion') {
@@ -211,6 +303,7 @@ export function showElicitRequest(req: ApprovalRequest): void {
     deps.pendingElicitsBySession.set(req.sessionId, list)
     if (deps.isCronRunSession(req.sessionId)) deps.markCronRunUnread(req.sessionId)
     deps.renderSessionList()
+    notifyApprovalPromptsChanged()
     return
   }
   if (req.metadata?.kind === 'orchestrator_fallback') {
@@ -409,6 +502,10 @@ function showAskUserQuestionRequest(req: ApprovalRequest): void {
 
 export function initApprovals(injected: ApprovalsDeps): void {
   deps = injected
+  bindApprovalPromptsBridge({
+    listForSessions: listPendingPromptsForSessions,
+    subscribeExternal: listener => chatStreamStore.subscribe(listener),
+  })
   // 双轨垫片：React 审批卡（src/chat/transcript/approval-cards.tsx）经 window
   // 复用这些审批基础设施；审批/spec 域迁入组件树时随之收编。
   const w = window as unknown as Record<string, unknown>

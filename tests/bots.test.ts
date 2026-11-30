@@ -1661,3 +1661,205 @@ test('Live incremental persona/memory sync emits turn-boundary deltas and Nightl
     await bots.close();
   });
 });
+
+test('BotGroupsService & BotsService align in-place turn retry, strict sequence cutoff, tool activities, viewing unread state, internal thread isolation, auto autonomy policy, and empty-group cleanup', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const storedSessions: Array<{ id: string; title: string; archived?: boolean; deleted?: boolean }> = [
+      { id: 'public-worker-1', title: 'Public Worker Conversation' },
+    ];
+    const newSessionCalls: Array<{ id: string; runtimePolicyOverride?: unknown; hostMetadata?: Record<string, unknown> }> = [];
+    const permissionUpdates: Array<{ sessionId: string; mode: string }> = [];
+    const renamedSessions: Array<{ sessionId: string; title: string }> = [];
+    const sentPrompts: Array<{ sessionId: string; prompt: string; attachments?: string[] }> = [];
+    const pushedEvents: BotGroupPushEvent[] = [];
+    let responder: (sessionId: string, prompt: string) => void = () => {};
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession(opts) {
+          const id = `sess-${++seq}`;
+          newSessionCalls.push({ id, runtimePolicyOverride: opts.runtimePolicyOverride, hostMetadata: opts.hostMetadata });
+          storedSessions.push({ id, title: opts.title ?? id });
+          return { id };
+        },
+        async rename(sessionId, title) {
+          renamedSessions.push({ sessionId, title });
+          return null;
+        },
+        async retireSession() { return null; },
+        async send(sessionId, prompt, _displayMeta, mediaPaths) {
+          sentPrompts.push({ sessionId, prompt, attachments: mediaPaths });
+          queueMicrotask(() => responder(sessionId, prompt));
+          return { ok: true };
+        },
+        async interrupt() { return { ok: true }; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+      onSessionPermissionChanged: async (sessionId, mode) => {
+        permissionUpdates.push({ sessionId, mode });
+      },
+      isWindowFocused: () => true,
+      emitGroupEvent: ev => pushedEvents.push(ev),
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: {
+        async request() {
+          return { turns: [], hasMore: false };
+        },
+        async listSessions() {
+          return storedSessions.map(s => ({
+            id: s.id,
+            title: s.title,
+            archived: s.archived ?? false,
+            deleted: s.deleted ?? false,
+          }));
+        },
+        async listArchivedSessions() { return []; },
+        async deliverDelegation() { return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false }; },
+        async newSession(options) {
+          const id = `worker-dispatched-${++seq}`;
+          storedSessions.push({ id, title: String(options.title ?? id) });
+          return { id };
+        },
+        async forkSession() { return { id: 'fork-1' }; },
+        async rename() { return null; },
+        async setPinned() { return { ok: true }; },
+        async setArchived() { return { ok: true }; },
+        async directory() { return configRoot; },
+      },
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+    });
+
+    const { bot: autoBot } = await bots.create({
+      name: 'Auto Dev Bot',
+      tone: 'cobalt',
+      glyph: 'code',
+      autonomy: 'auto',
+    });
+    const { bot: askBot } = await bots.create({
+      name: 'Ask Ops Bot',
+      tone: 'moss',
+      glyph: 'ops',
+      autonomy: 'ask',
+    });
+
+    const { group } = await bots.createGroup({
+      botIds: [autoBot.id, askBot.id],
+      replyMode: { kind: 'all' },
+    });
+
+    const autoMemberCall = newSessionCalls.find(c => c.hostMetadata?.botRole === 'group-member' && c.hostMetadata?.botId === autoBot.id);
+    const askMemberCall = newSessionCalls.find(c => c.hostMetadata?.botRole === 'group-member' && c.hostMetadata?.botId === askBot.id);
+    assert.ok(autoMemberCall?.runtimePolicyOverride);
+    assert.equal(askMemberCall?.runtimePolicyOverride, undefined);
+
+    const room0 = bots.getGroupRoom({ id: group.id });
+    const autoMemberSid = room0.group.members.find(m => m.botId === autoBot.id)!.sessionId;
+    const listRes = await threadTools.execute(
+      'list_threads',
+      {},
+      { sessionId: autoMemberSid, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const listedJson = JSON.parse(listRes.contentItems[0]!.text) as { threads: Array<{ id?: string; threadId?: string }> };
+    assert.deepEqual(listedJson.threads.map(t => t.id ?? t.threadId), ['public-worker-1']);
+
+    const directBypassRes = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: autoMemberSid, prompt: 'bypass' },
+      { sessionId: 'public-worker-1', unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(directBypassRes.success, false);
+
+    permissionUpdates.length = 0;
+    await bots.update({ id: askBot.id, autonomy: 'auto', name: 'Renamed Ops Bot' });
+    const askMemberSessionId = room0.group.members.find(m => m.botId === askBot.id)!.sessionId;
+    assert.ok(permissionUpdates.some(u => u.sessionId === askBot.homeSessionId && u.mode === 'bypassPermissions'));
+    assert.ok(permissionUpdates.some(u => u.sessionId === askMemberSessionId && u.mode === 'bypassPermissions'));
+    assert.match(bots.listGroups().groups[0]!.name, /Renamed Ops Bot/);
+    assert.ok(renamedSessions.some(r => r.sessionId === askMemberSessionId));
+
+    responder = sessionId => {
+      if (sessionId === autoMemberSid) {
+        bots.observeChatEvents([
+          { sessionId, type: 'tool_start', toolCallId: 'tc-1', toolName: 'create_thread', args: { title: 'Fix CI' } },
+          { sessionId, type: 'tool_end', toolCallId: 'tc-1', toolName: 'create_thread', isError: true },
+          { sessionId, type: 'api_error', error: 'Transient provider 502' },
+        ]);
+      } else {
+        bots.observeChatEvents([
+          { sessionId, type: 'message_complete', messageId: 'ok-1', text: 'Ops check green.' },
+          { sessionId, type: 'done' },
+        ]);
+      }
+    };
+
+    const sendRes1 = await bots.sendGroupMessage({
+      groupId: group.id,
+      text: 'Check deployment pipeline',
+      attachments: ['/tmp/pipeline-diagram.png'],
+    });
+    bots.markGroupRead({ id: group.id, viewing: false });
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    assert.equal(bots.listGroups().groups[0]!.unreadCount, 1);
+
+    const msgAfterFail = bots.getGroupRoom({ id: group.id }).messages[0]!;
+    const failedAutoTurn = msgAfterFail.turns.find(t => t.botId === autoBot.id)!;
+    assert.equal(failedAutoTurn.status, 'error');
+    assert.equal(failedAutoTurn.activities?.length, 1);
+    assert.match(failedAutoTurn.activities?.[0]?.label ?? '', /Fix CI/);
+    assert.equal(failedAutoTurn.activities?.[0]?.status, 'error');
+
+    responder = sessionId => {
+      bots.observeChatEvents([
+        { sessionId, type: 'message_complete', messageId: 'm2', text: '(pass)' },
+        { sessionId, type: 'done' },
+      ]);
+    };
+    await bots.sendGroupMessage({
+      groupId: group.id,
+      text: 'FUTURE_SEQ2_SECRET_TEXT',
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(bots.getGroupRoom({ id: group.id }).messages.length, 2);
+
+    sentPrompts.length = 0;
+    responder = sessionId => {
+      bots.noteSessionWaitingUser(sessionId, true);
+      bots.noteSessionWaitingUser(sessionId, false);
+      bots.observeChatEvents([
+        { sessionId, type: 'message_complete', messageId: 'retry-ok', text: 'Recovered and dispatched CI fix.' },
+        { sessionId, type: 'done' },
+      ]);
+    };
+
+    await bots.sendGroupMessage({
+      groupId: group.id,
+      text: '',
+      retryMessageId: sendRes1.message.id,
+      retryBotId: autoBot.id,
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    const roomAfterRetry = bots.getGroupRoom({ id: group.id });
+    assert.equal(roomAfterRetry.messages.length, 2);
+    const retriedTurn = roomAfterRetry.messages[0]!.turns.find(t => t.botId === autoBot.id)!;
+    assert.equal(retriedTurn.status, 'done');
+    assert.equal(retriedTurn.text, 'Recovered and dispatched CI fix.');
+    assert.equal(sentPrompts.length, 1);
+    assert.equal(sentPrompts[0]!.prompt.includes('FUTURE_SEQ2_SECRET_TEXT'), false);
+    assert.deepEqual(sentPrompts[0]!.attachments, ['/tmp/pipeline-diagram.png']);
+
+    await bots.delete({ id: autoBot.id });
+    await bots.delete({ id: askBot.id });
+    assert.equal(bots.listGroups().groups.length, 0);
+
+    await bots.close();
+  });
+});

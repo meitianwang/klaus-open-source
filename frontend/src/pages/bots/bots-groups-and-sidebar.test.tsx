@@ -3,7 +3,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { layoutBotGroupFaceCluster } from '../../../../shared/bots'
+import {
+  detectActiveBotGroupMentionQuery,
+  isStreamingPassPrefix,
+  layoutBotGroupFaceCluster,
+  parseBotGroupMentions,
+  previewBotGroupDraftAudience,
+} from '../../../../shared/bots'
+import { bindApprovalPromptsBridge } from '../../chat/approval-prompts-bridge'
 import { icon } from '../../icons/registry'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { BotAppearancePicker } from './BotAppearancePicker'
@@ -15,6 +22,8 @@ import {
   applyBotGroupsSnapshot,
   applyBotsSnapshot,
   botGroupScopeId,
+  computeGroupWaitingCount,
+  getBotGroupDraft,
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
@@ -22,7 +31,9 @@ import {
   openBotGroupRoom,
   openBotHomeChat,
   parseBotGroupScopeId,
+  pickNextAttentionGroupId,
   resetBotHomeChat,
+  setBotGroupDraft,
   syncBotPanelSurfaceState,
   syncBotSessionsProjection,
   syncBotsRailSection,
@@ -693,3 +704,197 @@ test('fresh Home Chat reset, rate-limit waiting cards, Nightly Memory Tidy-Up pa
   }
 })
 
+test('parseBotGroupMentions, detectActiveBotGroupMentionQuery, isStreamingPassPrefix, and previewBotGroupDraftAudience handle CJK adjacency, multi-word Bot names, and streaming pass suppression', () => {
+  const members = [
+    { id: 'default', name: '默认 Bot' },
+    { id: 'dev', name: 'klaus 开发 bot' },
+    { id: 'ops', name: 'OpsBot' },
+  ]
+
+  const parsed = parseBotGroupMentions(
+    '请@默认 Bot看看 user@example.com 和 /pkg/@OpsBot，然后@klaus 开发 bot帮忙排查@OpsBot确认',
+    members,
+  )
+  expect(parsed.everyone).toBe(false)
+  expect(parsed.mentionedIds).toEqual(['default', 'dev', 'ops'])
+
+  const broadcast = parseBotGroupMentions('辛苦＠所有人同步一下状态', members)
+  expect(broadcast.everyone).toBe(true)
+
+  const midMultiWord = '@klaus '
+  expect(detectActiveBotGroupMentionQuery(midMultiWord, midMultiWord.length, members)).toEqual({
+    start: 0,
+    end: midMultiWord.length,
+    query: 'klaus ',
+  })
+  const afterComplete = '@klaus 开发 bot 帮我检查'
+  expect(detectActiveBotGroupMentionQuery(afterComplete, '@klaus 开发 bot '.length, members)).toBeNull()
+  expect(detectActiveBotGroupMentionQuery(afterComplete, afterComplete.length, members)).toBeNull()
+
+  expect(isStreamingPassPrefix('(')).toBe(true)
+  expect(isStreamingPassPrefix('(pa')).toBe(true)
+  expect(isStreamingPassPrefix('[PASS]')).toBe(true)
+  expect(isStreamingPassPrefix('no_rep')).toBe(true)
+  expect(isStreamingPassPrefix('(pass) 补充说明')).toBe(false)
+  expect(isStreamingPassPrefix('正在检查仓库状态')).toBe(false)
+
+  const mentionsGroup = {
+    members: members.map(m => ({ botId: m.id, sessionId: `s-${m.id}`, joinedAt: 1 })),
+    replyMode: { kind: 'mentions' as const },
+  }
+  expect(previewBotGroupDraftAudience('普通发言无点名', mentionsGroup, members)).toEqual({ kind: 'none' })
+  expect(previewBotGroupDraftAudience('交给@klaus 开发 bot跟进', mentionsGroup, members)).toEqual({
+    kind: 'mentioned',
+    botIds: ['dev'],
+  })
+  expect(previewBotGroupDraftAudience('@所有人 集合', mentionsGroup, members)).toEqual({ kind: 'everyone' })
+})
+
+test('group room renders tool activity trail, retry & resume actions, per-group drafts, waiting priority badges, and approval dock header', async () => {
+  syncBotsRailSection('bots')
+  applyBotGroupsSnapshot({
+    order: ['grp-alpha', 'grp-beta'],
+    groups: [
+      {
+        id: 'grp-alpha',
+        name: '核心研发群',
+        customName: true,
+        description: '',
+        members: [
+          { botId: 'default', sessionId: 'ga-s-1', lastSeenSequence: 1, joinedAt: 1 },
+          { botId: 'bot-video', sessionId: 'ga-s-2', lastSeenSequence: 1, joinedAt: 1 },
+        ],
+        replyMode: { kind: 'mentions' },
+        createdAt: 10,
+        updatedAt: 50,
+        lastMessagePreview: '等待确认',
+        lastSpeakerName: '开发 Bot',
+        unreadCount: 0,
+        revision: 2,
+        workingBotIds: ['default'],
+        memberSnapshots: [
+          { botId: 'default', name: '开发 Bot', tone: 'cobalt', glyph: 'code', description: '', paused: false },
+          { botId: 'bot-video', name: '剪辑 Bot', tone: 'ember', glyph: 'video', description: '', paused: true },
+        ],
+      },
+      {
+        id: 'grp-beta',
+        name: '内容制作群',
+        customName: true,
+        description: '',
+        members: [
+          { botId: 'default', sessionId: 'gb-s-1', lastSeenSequence: 0, joinedAt: 1 },
+          { botId: 'bot-ops', sessionId: 'gb-s-2', lastSeenSequence: 0, joinedAt: 1 },
+        ],
+        replyMode: { kind: 'all' },
+        createdAt: 12,
+        updatedAt: 40,
+        lastMessagePreview: '已就绪',
+        lastSpeakerName: '运维 Bot',
+        unreadCount: 3,
+        revision: 1,
+        workingBotIds: [],
+        memberSnapshots: [
+          { botId: 'default', name: '开发 Bot', tone: 'cobalt', glyph: 'code', description: '', paused: false },
+          { botId: 'bot-ops', name: '运维 Bot', tone: 'moss', glyph: 'ops', description: '', paused: false },
+        ],
+      },
+    ],
+  })
+
+  setBotGroupDraft('grp-alpha', { text: '@开发 Bot 检查权限', attachments: [{ path: '/tmp/spec.md', name: 'spec.md' }] })
+  setBotGroupDraft('grp-beta', { text: '另一群的草稿', attachments: [] })
+  expect(getBotGroupDraft('grp-alpha').text).toBe('@开发 Bot 检查权限')
+  expect(getBotGroupDraft('grp-beta').text).toBe('另一群的草稿')
+
+  syncBotSessionsProjection({
+    dispatched: [],
+    homeStatus: {
+      'ga-s-1': { working: true, waiting: true, unread: false, updatedAt: 50 },
+    },
+    currentSessionId: null,
+  })
+  expect(computeGroupWaitingCount(getBotsState().groups[0]!, getBotsState())).toBe(1)
+  expect(pickNextAttentionGroupId(null, getBotsState())).toBe('grp-alpha')
+  expect(pickNextAttentionGroupId('grp-alpha', getBotsState())).toBe('grp-beta')
+
+  bindApprovalPromptsBridge({
+    listForSessions: sids =>
+      sids.includes('ga-s-1')
+        ? [{
+            kind: 'permission',
+            sessionId: 'ga-s-1',
+            startedAt: 1000,
+            req: { requestId: 'perm-1', sessionId: 'ga-s-1', toolName: 'bash', prompt: 'Run test suite' },
+          }]
+        : [],
+  })
+
+  await openBotGroupRoom('grp-alpha')
+  handleBotGroupPushEvent({
+    type: 'room-updated',
+    groupId: 'grp-alpha',
+    group: getBotsState().groups[0]!,
+    message: {
+      id: 'msg-act-1',
+      groupId: 'grp-alpha',
+      sequence: 1,
+      rootSequence: 1,
+      author: { kind: 'user' },
+      text: '@开发 Bot @剪辑 Bot 跑一下构建',
+      attachments: ['/tmp/report.pdf'],
+      createdAt: 300,
+      turns: [
+        {
+          turnId: 'turn-act-dev',
+          botId: 'default',
+          botName: '开发 Bot',
+          botTone: 'cobalt',
+          botGlyph: 'code',
+          sessionId: 'ga-s-1',
+          round: 0,
+          status: 'error',
+          text: '',
+          error: 'Build timed out',
+          createdThreadIds: [],
+          activities: [
+            { id: 'a1', toolName: 'list_projects', label: '查看项目列表', status: 'done', startedAt: 301, finishedAt: 302 },
+            { id: 'a2', toolName: 'bash', label: '执行命令', status: 'error', startedAt: 303, finishedAt: 305 },
+          ],
+          startedAt: 300,
+          finishedAt: 305,
+        },
+        {
+          turnId: 'turn-act-video',
+          botId: 'bot-video',
+          botName: '剪辑 Bot',
+          botTone: 'ember',
+          botGlyph: 'video',
+          sessionId: 'ga-s-2',
+          round: 0,
+          status: 'paused',
+          text: '',
+          createdThreadIds: [],
+          startedAt: 300,
+          finishedAt: 300,
+        },
+      ],
+    },
+  })
+
+  const stageHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(stageHtml).toContain('data-group-approval-dock="grp-alpha"')
+  expect(stageHtml).toContain('@开发 Bot 等你确认')
+  expect(stageHtml).toContain('data-group-turn-activities="2"')
+  expect(stageHtml).toContain('已执行 2 步操作')
+  expect(stageHtml).toContain('data-group-turn-retry="turn-act-dev"')
+  expect(stageHtml).toContain('report.pdf')
+  expect(stageHtml).toContain('spec.md')
+  expect(stageHtml).toContain('data-group-audience-preview="true"')
+  expect(stageHtml).toContain('将由 开发 Bot 接话')
+
+  bindApprovalPromptsBridge(null)
+  syncBotSessionsProjection({ dispatched: [], homeStatus: {}, currentSessionId: null })
+  setBotGroupDraft('grp-alpha', { text: '', attachments: [] })
+  setBotGroupDraft('grp-beta', { text: '', attachments: [] })
+})

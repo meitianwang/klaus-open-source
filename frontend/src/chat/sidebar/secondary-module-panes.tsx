@@ -11,6 +11,7 @@ import { FriendAvatar } from '../../pages/friends/FriendsDialog'
 import { BotAvatar, BotGroupAvatar } from '../../pages/bots/BotAvatar'
 import {
   computeBotMetrics,
+  computeGroupWaitingCount,
   deleteBotGroupRoom,
   deleteBotProfile,
   openBotCreateView,
@@ -1673,6 +1674,7 @@ export function BotsSecondaryPane() {
     }
   }
 
+  const groupsWaitingTotal = snap.groups.reduce((acc, g) => acc + computeGroupWaitingCount(g, snap), 0)
   const groupsRunningCount = snap.groups.filter(g => g.workingBotIds.length > 0).length
   const groupsUnreadTotal = snap.groups.reduce((acc, g) => acc + (g.unreadCount || 0), 0)
 
@@ -1706,9 +1708,11 @@ export function BotsSecondaryPane() {
                 </span>
               </button>
 
-              {sectionsCollapsed.groups && (groupsRunningCount > 0 || groupsUnreadTotal > 0) && (
+              {sectionsCollapsed.groups && (groupsWaitingTotal > 0 || groupsRunningCount > 0 || groupsUnreadTotal > 0) && (
                 <span className={sidebarStyles['sidebar-section-badge']}>
-                  {groupsRunningCount > 0 ? (
+                  {groupsWaitingTotal > 0 ? (
+                    <span className={styles.botAttnPill}>{groupsWaitingTotal}</span>
+                  ) : groupsRunningCount > 0 ? (
                     <span className={styles.botSpinner} aria-hidden="true" />
                   ) : (
                     <span className={styles.botAttnPill}>{groupsUnreadTotal}</span>
@@ -1751,6 +1755,7 @@ export function BotsSecondaryPane() {
                   const isRenaming = renamingTarget?.kind === 'group' && renamingTarget.id === group.id
                   const isDragging = draggingItem?.kind === 'group' && draggingItem.id === group.id
                   const isDropTarget = dropTargetId === `group:${group.id}`
+                  const groupWaiting = computeGroupWaitingCount(group, snap)
                   return (
                     <div
                       key={group.id}
@@ -1783,6 +1788,12 @@ export function BotsSecondaryPane() {
                         className={`${styles.row}${isSelected ? ` ${styles.rowActive}` : ''}`}
                         onClick={() => {
                           if (!isRenaming) void openBotGroupRoom(group.id)
+                        }}
+                        onDoubleClick={e => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setRenameDraft(group.name)
+                          setRenamingTarget({ kind: 'group', id: group.id })
                         }}
                         onContextMenu={e => {
                           e.preventDefault()
@@ -1827,7 +1838,9 @@ export function BotsSecondaryPane() {
                         )}
 
                         {!isRenaming && (
-                          group.workingBotIds.length > 0 ? (
+                          groupWaiting > 0 ? (
+                            <span className={styles.botAttnPill}>{groupWaiting}</span>
+                          ) : group.workingBotIds.length > 0 ? (
                             <span className={styles.botSpinner} aria-hidden="true" />
                           ) : group.unreadCount > 0 ? (
                             <span className={styles.botAttnPill}>{group.unreadCount}</span>

@@ -1,27 +1,41 @@
-import { Component, type ErrorInfo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
+import { listPendingPromptsForSessions, subscribeSessionApprovalPrompts, type SessionPendingPromptItem } from '../../chat/approval-prompts-bridge'
 import { renderMarkdownHtml } from '../../chat/markdown'
 import { useT } from '../../i18n'
 import {
   BOT_GROUP_MEMBER_MIN,
+  detectActiveBotGroupMentionQuery,
   formatDefaultBotGroupName,
+  isStreamingPassPrefix,
+  previewBotGroupDraftAudience,
+  type BotGlyph,
   type BotGroupMessage,
   type BotGroupReplyMode,
   type BotGroupSummary,
+  type BotGroupTurnActivity,
   type BotGroupTurnRecord,
+  type BotTone,
 } from '../../../../shared/bots'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import {
   createBotGroupAndOpen,
   findBotById,
+  getBotGroupDraft,
   jumpFromBotToSession,
   loadBotGroupRoom,
   openBotCreateView,
+  openBotGroupSettingsInPanel,
   returnFromBotsCreateOverlay,
+  retryBotGroupTurn,
   sendBotGroupMessage,
+  setBotGroupDraft,
   stopBotGroupExecution,
+  updateBotGroupProfile,
+  updateBotProfile,
   useBotsState,
+  type BotGroupAttachmentDraft,
 } from './store'
 import styles from './bots.module.css'
 
@@ -29,10 +43,24 @@ function currentLocaleKind(): 'zh' | 'en' {
   return (window as any).currentLang === 'en' ? 'en' : 'zh'
 }
 
-const DIRECTIVE_STRIP_RE = /^::created-thread\{\s*threadId="[^"]+"\s*\}[ \t]*$/gm
+const DIRECTIVE_STRIP_RE = /^[ \t]*::created-thread\{[^}\n]*\bthreadId="[^"]+"[^}\n]*\}[ \t]*$/gm
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp)$/i
 
 function stripThreadDirectives(raw: string): string {
   return (raw || '').replace(DIRECTIVE_STRIP_RE, '').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+function basenameOfPath(filePath: string): string {
+  const parts = (filePath || '').split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || filePath
+}
+
+function resolveAttachmentMediaUrl(filePath: string, sessionId?: string): string {
+  const mediaApi = (window as any)?.klaus?.media
+  if (typeof mediaApi?.url === 'function') {
+    return mediaApi.url(filePath, sessionId)
+  }
+  return ''
 }
 
 export function BotGroupCreateView() {
@@ -141,6 +169,7 @@ export function BotGroupCreateView() {
                     key={bot.id}
                     type="button"
                     aria-pressed={checked}
+                    data-group-member-option={bot.id}
                     className={`${styles.groupMemberOption}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
                     onClick={() => toggleMember(bot.id)}
                   >
@@ -308,22 +337,200 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
   )
 }
 
-function GroupMemberTurnBubble({
-  groupId,
-  turn,
+function GroupTurnActivityTrail({
+  activities,
+  isStreaming,
 }: {
-  groupId: string
-  turn: BotGroupTurnRecord
+  activities?: BotGroupTurnActivity[]
+  isStreaming: boolean
 }) {
   const t = useT()
+  const [expanded, setExpanded] = useState(false)
+  if (!activities || activities.length === 0) return null
+
+  const runningItem = [...activities].reverse().find(a => a.status === 'running')
+  const latestItem = activities[activities.length - 1]
+  const summaryLabel = isStreaming && runningItem
+    ? runningItem.label
+    : t('bots_group_activities_summary').replace('{count}', String(activities.length))
+
+  return (
+    <div className={styles.groupTurnActivities} data-group-turn-activities={activities.length}>
+      <button
+        type="button"
+        className={styles.groupTurnActivityToggle}
+        aria-expanded={expanded ? 'true' : 'false'}
+        onClick={() => setExpanded(v => !v)}
+      >
+        {isStreaming && runningItem ? (
+          <span className={styles.miniSpinRing} aria-hidden="true" />
+        ) : (
+          <span
+            className={latestItem?.status === 'error' ? styles.groupTurnActivityDotErr : styles.groupTurnActivityDotDone}
+            aria-hidden="true"
+          />
+        )}
+        <span>{summaryLabel}</span>
+      </button>
+      {expanded && (
+        <div className={styles.groupTurnActivityList}>
+          {activities.map(act => (
+            <div key={act.id} className={styles.groupTurnActivityItem} data-group-turn-activity-item={act.id}>
+              {act.status === 'running' ? (
+                <span className={styles.miniSpinRing} aria-hidden="true" />
+              ) : (
+                <span
+                  className={act.status === 'error' ? styles.groupTurnActivityDotErr : styles.groupTurnActivityDotDone}
+                  aria-hidden="true"
+                />
+              )}
+              <span>{act.label}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function enhanceGroupMarkdownHtml(html: string, copyLabel: string): string {
+  if (!html || !html.includes('<pre')) return html
+  if (typeof document !== 'undefined') {
+    const host = document.createElement('div')
+    host.innerHTML = html
+    host.querySelectorAll('pre code').forEach(block => {
+      const pre = block.parentElement
+      if (!pre || pre.parentElement?.classList.contains(styles.groupCodeBlock)) return
+      const langClass = [...block.classList].find(c => c.startsWith('language-'))
+      const lang = langClass ? langClass.replace('language-', '') : ''
+      const wrapper = document.createElement('div')
+      wrapper.className = styles.groupCodeBlock
+      pre.replaceWith(wrapper)
+      wrapper.appendChild(pre)
+      if (lang && lang !== 'plaintext') {
+        const badge = document.createElement('span')
+        badge.className = styles.groupCodeLang
+        badge.textContent = lang
+        wrapper.appendChild(badge)
+      }
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'code-copy'
+      btn.setAttribute('data-code-copy-btn', 'true')
+      btn.textContent = copyLabel
+      wrapper.appendChild(btn)
+    })
+    return host.innerHTML
+  }
+  return html.replace(
+    /<pre><code(?:\s+class="([^"]*)")?>([\s\S]*?)<\/code><\/pre>/g,
+    (_full, rawCls: string | undefined, inner: string) => {
+      const langMatch = (rawCls || '').match(/(?:^|\s)language-([^\s"]+)/)
+      const lang = langMatch?.[1] && langMatch[1] !== 'plaintext' ? langMatch[1] : ''
+      const badgeHtml = lang ? `<span class="${styles.groupCodeLang}">${lang}</span>` : ''
+      const clsAttr = rawCls ? ` class="${rawCls}"` : ''
+      return `<div class="${styles.groupCodeBlock}"><pre><code${clsAttr}>${inner}</code></pre>${badgeHtml}<button type="button" class="code-copy" data-code-copy-btn="true">${copyLabel}</button></div>`
+    },
+  )
+}
+
+function handleMarkdownBodyClick(e: React.MouseEvent<HTMLDivElement>): void {
+  const target = e.target as HTMLElement | null
+  if (!target) return
+
+  const copyBtn = target.closest<HTMLButtonElement>('.code-copy, [data-code-copy-btn="true"], [data-copy-code], .code-copy-btn')
+  if (copyBtn) {
+    const codeBlock = copyBtn.closest(`.${styles.groupCodeBlock}`)?.querySelector('code')
+      ?? copyBtn.closest('pre')?.querySelector('code')
+      ?? copyBtn.parentElement?.querySelector('code')
+    const rawCode = codeBlock?.textContent ?? ''
+    if (rawCode && navigator.clipboard?.writeText) {
+      e.preventDefault()
+      const prevLabel = copyBtn.textContent || 'Copy'
+      void navigator.clipboard.writeText(rawCode).then(() => {
+        copyBtn.textContent = currentLocaleKind() === 'zh' ? '已复制' : 'Copied'
+        setTimeout(() => { copyBtn.textContent = prevLabel }, 1600)
+      }).catch(() => {})
+    }
+    return
+  }
+
+  const img = target.closest<HTMLImageElement>('img')
+  if (img && img.src) {
+    e.preventDefault()
+    ;(window as any).openImageLightbox?.(img.src)
+    return
+  }
+
+  const anchor = target.closest<HTMLAnchorElement>('a[href]')
+  if (anchor) {
+    const href = anchor.getAttribute('href') || ''
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault()
+      void (window as any).klaus?.app?.openExternal?.(href)
+    }
+  }
+}
+
+function GroupMemberTurnBubble({
+  groupId,
+  messageId,
+  turn,
+  onMentionBot,
+}: {
+  groupId: string
+  messageId: string
+  turn: BotGroupTurnRecord
+  onMentionBot: (botName: string) => void
+}) {
+  const t = useT()
+  const [copied, setCopied] = useState(false)
+  const [retrying, setRetrying] = useState(false)
   const liveBot = findBotById(turn.botId)
-  const cleanedText = stripThreadDirectives(turn.text)
+  const cleanedText = useMemo(() => {
+    if (turn.status === 'streaming' && isStreamingPassPrefix(turn.text)) return ''
+    return stripThreadDirectives(turn.text)
+  }, [turn.status, turn.text])
+  const copyCodeLabel = t('bots_group_turn_copy')
   const html = useMemo(
-    () => (cleanedText ? renderMarkdownHtml(cleanedText, turn.sessionId || `group-${groupId}`) : ''),
-    [cleanedText, turn.sessionId, groupId],
+    () => (cleanedText ? enhanceGroupMarkdownHtml(renderMarkdownHtml(cleanedText, turn.sessionId || `group-${groupId}`), copyCodeLabel) : ''),
+    [cleanedText, turn.sessionId, groupId, copyCodeLabel],
   )
 
   if (turn.status === 'passed') return null
+
+  const canRetry = turn.status === 'error' || turn.status === 'stopped' || (turn.status === 'paused' && !liveBot?.paused)
+  const canResumeAndRetry = turn.status === 'paused' && Boolean(liveBot?.paused)
+  const speakerName = liveBot?.name ?? turn.botName
+
+  const handleCopy = () => {
+    if (!cleanedText || !navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(cleanedText).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    }).catch(() => {})
+  }
+
+  const handleRetry = async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      await retryBotGroupTurn(groupId, messageId, turn.botId)
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  const handleResumeAndRetry = async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      await updateBotProfile({ id: turn.botId, paused: false })
+      await retryBotGroupTurn(groupId, messageId, turn.botId)
+    } finally {
+      setRetrying(false)
+    }
+  }
 
   return (
     <div className={styles.groupTurnRow} data-group-turn-id={turn.turnId} data-group-bot-id={turn.botId}>
@@ -331,19 +538,19 @@ function GroupMemberTurnBubble({
         <BotAvatar
           tone={liveBot?.tone ?? turn.botTone}
           glyph={liveBot?.glyph ?? turn.botGlyph}
-          avatarUrl={liveBot?.avatarDataUrl}
+          avatarUrl={liveBot?.avatarDataUrl ?? turn.botAvatarUrl}
           size={26}
         />
       </div>
       <div className={styles.groupTurnBodyCol}>
         <div className={styles.groupTurnHeader}>
-          <span className={styles.groupTurnSpeaker}>{turn.botName}</span>
+          <span className={styles.groupTurnSpeaker}>{speakerName}</span>
           {turn.handoffFromBotName && (
             <span className={styles.groupTurnHandoffBadge}>
               {t('bots_group_turn_handoff').replace('{name}', turn.handoffFromBotName)}
             </span>
           )}
-          {turn.status === 'streaming' && (
+          {(turn.status === 'streaming' || turn.status === 'queued') && (
             <button
               type="button"
               className={styles.groupTurnStopMini}
@@ -354,9 +561,15 @@ function GroupMemberTurnBubble({
           )}
         </div>
 
+        <GroupTurnActivityTrail
+          activities={turn.activities}
+          isStreaming={turn.status === 'streaming'}
+        />
+
         {html ? (
           <div
             className={`md ${styles.groupTurnMarkdown}`}
+            onClick={handleMarkdownBodyClick}
             dangerouslySetInnerHTML={{ __html: html }}
           />
         ) : turn.status === 'queued' ? (
@@ -377,8 +590,8 @@ function GroupMemberTurnBubble({
         {turn.status === 'paused' && (
           <div className={styles.groupTurnMutedNote}>{t('bots_group_turn_paused')}</div>
         )}
-        {turn.status === 'error' && turn.error && (
-          <div className={styles.groupTurnErrorNote}>{turn.error}</div>
+        {turn.status === 'error' && (
+          <div className={styles.groupTurnErrorNote}>{turn.error || 'Error'}</div>
         )}
 
         {turn.createdThreadIds.length > 0 && (
@@ -388,6 +601,166 @@ function GroupMemberTurnBubble({
             ))}
           </div>
         )}
+
+        {(turn.status === 'done' || canRetry || canResumeAndRetry) && (
+          <div
+            className={`${styles.groupTurnActionBar}${canRetry || canResumeAndRetry ? ` ${styles.groupTurnActionBarAlways}` : ''}`}
+          >
+            <button
+              type="button"
+              className={styles.groupTurnActionBtn}
+              data-group-turn-mention={turn.botId}
+              onClick={() => onMentionBot(speakerName)}
+            >
+              <span>@{t('bots_group_turn_reply_at')}</span>
+            </button>
+            {cleanedText && (
+              <button
+                type="button"
+                className={styles.groupTurnActionBtn}
+                onClick={handleCopy}
+              >
+                <span>{copied ? t('bots_group_turn_copied') : t('bots_group_turn_copy')}</span>
+              </button>
+            )}
+            {canRetry && (
+              <button
+                type="button"
+                className={styles.groupTurnActionBtn}
+                disabled={retrying}
+                data-group-turn-retry={turn.turnId}
+                onClick={() => void handleRetry()}
+              >
+                <span>{t('bots_group_turn_retry')}</span>
+              </button>
+            )}
+            {canResumeAndRetry && (
+              <button
+                type="button"
+                className={styles.groupTurnActionBtn}
+                disabled={retrying}
+                onClick={() => void handleResumeAndRetry()}
+              >
+                <span>{t('bots_group_turn_resume_bot')}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+type LoadedApprovalCards = typeof import('../../chat/transcript/approval-cards')
+let cachedApprovalCards: LoadedApprovalCards | null = null
+
+function GroupApprovalDock({ group }: { group: BotGroupSummary }) {
+  const t = useT()
+  const memberSessionIds = useMemo(
+    () => group.members.map(m => m.sessionId).filter(Boolean),
+    [group.members],
+  )
+  const snapshotSignatureRef = useRef('')
+  const snapshotCacheRef = useRef<SessionPendingPromptItem[]>([])
+
+  const getPrompts = useCallback((): SessionPendingPromptItem[] => {
+    const items = listPendingPromptsForSessions(memberSessionIds)
+    const sig = items.map(i => `${i.kind}:${i.sessionId}:${i.req.requestId}`).join('|')
+    if (sig === snapshotSignatureRef.current) {
+      return snapshotCacheRef.current
+    }
+    snapshotSignatureRef.current = sig
+    snapshotCacheRef.current = items
+    return items
+  }, [memberSessionIds])
+
+  const prompts = useSyncExternalStore(subscribeSessionApprovalPrompts, getPrompts, getPrompts)
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null)
+  const [cardsMod, setCardsMod] = useState<LoadedApprovalCards | null>(() => cachedApprovalCards)
+
+  useEffect(() => {
+    if (prompts.length === 0 || cardsMod) return
+    let cancelled = false
+    void import('../../chat/transcript/approval-cards').then(mod => {
+      cachedApprovalCards = mod
+      if (!cancelled) setCardsMod(mod)
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [prompts.length, cardsMod])
+
+  if (prompts.length === 0) return null
+
+  const activeItem = prompts.find(p => p.req.requestId === selectedRequestId) ?? prompts[0]!
+  const memberBySession = new Map(
+    group.members.map(m => {
+      const snap = group.memberSnapshots.find(ms => ms.botId === m.botId)
+      const live = findBotById(m.botId)
+      return [
+        m.sessionId,
+        {
+          botId: m.botId,
+          name: live?.name ?? snap?.name ?? m.botId,
+          tone: live?.tone ?? snap?.tone ?? 'cobalt',
+          glyph: live?.glyph ?? snap?.glyph ?? 'bot',
+          avatarUrl: live?.avatarDataUrl ?? snap?.avatarDataUrl ?? null,
+        },
+      ] as const
+    }),
+  )
+  const author = memberBySession.get(activeItem.sessionId)
+
+  return (
+    <div className={styles.groupApprovalDock} data-group-approval-dock={group.id}>
+      <div className={styles.groupApprovalHeader}>
+        {author && (
+          <div className={styles.groupApprovalAuthor}>
+            <BotAvatar tone={author.tone} glyph={author.glyph} avatarUrl={author.avatarUrl} size={18} />
+            <span>{t('bots_group_approval_from').replace('{name}', author.name)}</span>
+          </div>
+        )}
+        {prompts.length > 1 && (
+          <div className={styles.groupApprovalTabs}>
+            {prompts.map((item, idx) => {
+              const itemAuthor = memberBySession.get(item.sessionId)
+              const active = item.req.requestId === activeItem.req.requestId
+              return (
+                <button
+                  key={item.req.requestId}
+                  type="button"
+                  className={`${styles.groupApprovalTab}${active ? ` ${styles.groupApprovalTabActive}` : ''}`}
+                  onClick={() => setSelectedRequestId(item.req.requestId)}
+                >
+                  {itemAuthor ? `${itemAuthor.name} (${idx + 1})` : `#${idx + 1}`}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      <div key={activeItem.req.requestId}>
+        {cardsMod ? (
+          activeItem.kind === 'permission' ? (
+            <cardsMod.PermissionCard
+              req={activeItem.req}
+              startedAt={activeItem.startedAt}
+              resolved={null}
+              sessionId={activeItem.sessionId}
+            />
+          ) : activeItem.kind === 'ask' ? (
+            <cardsMod.AskUserQuestionCard
+              req={activeItem.req}
+              resolved={null}
+              sessionId={activeItem.sessionId}
+            />
+          ) : (
+            <cardsMod.ElicitCard
+              req={activeItem.req}
+              resolved={null}
+              sessionId={activeItem.sessionId}
+            />
+          )
+        ) : null}
       </div>
     </div>
   )
@@ -398,62 +771,110 @@ interface MentionOption {
   insertToken: string
   label: string
   desc: string
-  tone?: BotGroupSummary['memberSnapshots'][number]['tone']
-  glyph?: BotGroupSummary['memberSnapshots'][number]['glyph']
-  avatarDataUrl?: string | null
   isEveryone?: boolean
-}
-
-function detectActiveMentionQuery(value: string, selectionStart: number): { start: number; query: string } | null {
-  const before = value.slice(0, selectionStart)
-  const atIdx = Math.max(before.lastIndexOf('@'), before.lastIndexOf('＠'))
-  if (atIdx < 0) return null
-  if (atIdx > 0 && /[\p{L}\p{N}_-]/u.test(before[atIdx - 1]!)) return null
-  const query = before.slice(atIdx + 1)
-  if (/[\n\r`]/.test(query) || query.length > 32) return null
-  return { start: atIdx, query }
+  tone?: BotTone
+  glyph?: BotGlyph
+  avatarDataUrl?: string | null
 }
 
 function BotGroupRoomStageBody() {
   const t = useT()
   const snap = useBotsState()
-  const group = snap.groups.find(g => g.id === snap.activeGroupId) ?? null
+  const group: BotGroupSummary | null = useMemo(
+    () => (snap.activeGroupId ? snap.groups.find(g => g.id === snap.activeGroupId) ?? null : null),
+    [snap.activeGroupId, snap.groups],
+  )
   const room = group ? snap.roomsByGroupId[group.id] : undefined
+  const messages: BotGroupMessage[] = room?.messages ?? []
 
-  const [draft, setDraft] = useState('')
+  const savedGroupDraft = getBotGroupDraft(group?.id, snap)
+  const draft = savedGroupDraft.text
+  const attachments = savedGroupDraft.attachments
+
   const [sending, setSending] = useState(false)
+  const [uploadingCount, setUploadingCount] = useState(0)
+  const [composerError, setComposerError] = useState<string | null>(null)
+  const [dropActive, setDropActive] = useState(false)
+  const [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [mentionTrigger, setMentionTrigger] = useState<{ start: number; query: string } | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
 
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const stickToBottomRef = useRef(true)
+  const pendingPrependScrollHeightRef = useRef<number | null>(null)
 
-  const messages: BotGroupMessage[] = room?.messages ?? []
+  const updateDraftText = useCallback((nextText: string) => {
+    if (!group) return
+    setBotGroupDraft(group.id, {
+      text: nextText,
+      attachments: getBotGroupDraft(group.id).attachments,
+    })
+  }, [group])
+
+  const updateDraftAttachments = useCallback(
+    (updater: (prev: BotGroupAttachmentDraft[]) => BotGroupAttachmentDraft[]) => {
+      if (!group) return
+      const current = getBotGroupDraft(group.id)
+      setBotGroupDraft(group.id, {
+        text: current.text,
+        attachments: updater(current.attachments),
+      })
+    },
+    [group],
+  )
+
   const isGroupRunning = useMemo(() => {
     if (!group) return false
     if (group.workingBotIds.length > 0) return true
-    return messages.some(m => m.turns.some(turn => turn.status === 'queued' || turn.status === 'streaming'))
+    return messages.some(msg => msg.turns.some(turn => turn.status === 'queued' || turn.status === 'streaming'))
   }, [group, messages])
 
   useEffect(() => {
-    setDraft('')
     setMentionTrigger(null)
+    setComposerError(null)
+    setShowJumpBottom(false)
     stickToBottomRef.current = true
   }, [group?.id])
+
+  // Auto-grow textarea height smoothly with content.
+  useLayoutEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const nextHeight = Math.min(180, Math.max(38, el.scrollHeight))
+    el.style.height = `${nextHeight}px`
+  }, [draft, group?.id])
 
   const lastActivityDigest = useMemo(() => {
     const last = messages[messages.length - 1]
     if (!last) return '0'
-    const turnSig = last.turns.map(tr => `${tr.turnId}:${tr.status}:${tr.text.length}:${tr.createdThreadIds.length}`).join('|')
+    const turnSig = last.turns
+      .map(tr => `${tr.turnId}:${tr.status}:${tr.text.length}:${tr.createdThreadIds.length}:${tr.activities?.length ?? 0}`)
+      .join('|')
     return `${messages.length}:${last.id}:${turnSig}`
   }, [messages])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollRef.current
-    if (!el || !stickToBottomRef.current) return
-    el.scrollTop = el.scrollHeight
-  }, [lastActivityDigest, group?.id])
+    if (!el) return
+    if (pendingPrependScrollHeightRef.current !== null) {
+      const prevHeight = pendingPrependScrollHeightRef.current
+      pendingPrependScrollHeightRef.current = null
+      el.scrollTop += Math.max(0, el.scrollHeight - prevHeight)
+      return
+    }
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [lastActivityDigest, messages.length, group?.id])
+
+  const membersForMention = useMemo(
+    () => (group ? group.memberSnapshots.map(m => ({ id: m.botId, name: m.name, paused: m.paused })) : []),
+    [group],
+  )
 
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (!group || !mentionTrigger) return []
@@ -481,9 +902,61 @@ function BotGroupRoomStageBody() {
     return all.filter(opt =>
       opt.label.toLowerCase().includes(q)
       || opt.key.toLowerCase().includes(q)
-      || (opt.isEveryone && ('everyone'.includes(q) || 'all'.includes(q) || '所有人'.includes(q))),
+      || (opt.isEveryone && ('everyone'.includes(q) || 'all'.includes(q) || '所有人'.includes(q) || '全体'.includes(q))),
     )
   }, [group, mentionTrigger, t])
+
+  const audienceState = useMemo(() => {
+    if (!group) return null
+    const raw = previewBotGroupDraftAudience(draft, group, membersForMention)
+    const rawIds: string[] = raw.kind === 'everyone' || raw.kind === 'all'
+      ? group.memberSnapshots.map(m => m.botId)
+      : raw.kind === 'mentioned'
+        ? raw.botIds
+        : raw.kind === 'bot'
+          ? [raw.botId]
+          : []
+    const targetBotIds = rawIds.filter(id => !group.memberSnapshots.find(m => m.botId === id)?.paused)
+    const pausedBotIds = rawIds.filter(id => Boolean(group.memberSnapshots.find(m => m.botId === id)?.paused))
+    return { kind: raw.kind, targetBotIds, pausedBotIds }
+  }, [draft, group, membersForMention])
+
+  const uploadFiles = useCallback(async (files: FileList | File[]) => {
+    if (!group) return
+    const list = Array.from(files).slice(0, 8)
+    if (list.length === 0) return
+    const chatApi = (window as any)?.klaus?.chat
+    if (!chatApi?.uploadFile && !chatApi?.uploadFilePath) return
+    setUploadingCount(c => c + list.length)
+    setComposerError(null)
+    const fallbackSessionId = group.members[0]?.sessionId
+    try {
+      for (const file of list) {
+        const localPath = typeof chatApi.localFilePath === 'function' ? chatApi.localFilePath(file) : ''
+        let uploaded: any = null
+        if (localPath && typeof chatApi.uploadFilePath === 'function') {
+          uploaded = await chatApi.uploadFilePath(localPath, fallbackSessionId ? { sessionId: fallbackSessionId } : undefined)
+        } else if (typeof chatApi.uploadFile === 'function') {
+          const buf = await file.arrayBuffer()
+          uploaded = await chatApi.uploadFile(file.name || 'attachment', file.type || 'application/octet-stream', buf, fallbackSessionId)
+        }
+        const savedPath = typeof uploaded?.path === 'string' ? uploaded.path : (typeof uploaded === 'string' ? uploaded : '')
+        if (!savedPath) continue
+        const isImg = Boolean(file.type?.startsWith('image/') || IMAGE_EXT_RE.test(savedPath))
+        const previewUrl = isImg ? resolveAttachmentMediaUrl(savedPath, fallbackSessionId) : undefined
+        updateDraftAttachments(prev => {
+          if (prev.some(item => item.path === savedPath)) return prev
+          return [...prev, { path: savedPath, name: file.name || basenameOfPath(savedPath), previewUrl, isImage: isImg }].slice(0, 8)
+        })
+      }
+    } catch (error: any) {
+      setComposerError(
+        t('bots_group_upload_failed').replace('{error}', String(error?.message || error || 'Upload error')),
+      )
+    } finally {
+      setUploadingCount(c => Math.max(0, c - list.length))
+    }
+  }, [group, t, updateDraftAttachments])
 
   if (snap.railSection !== 'bots' || snap.subMode !== 'group' || !group) {
     return null
@@ -495,7 +968,7 @@ function BotGroupRoomStageBody() {
     const caret = input?.selectionStart ?? draft.length
     const nextValue = `${draft.slice(0, mentionTrigger.start)}${opt.insertToken}${draft.slice(caret)}`
     const nextCaret = mentionTrigger.start + opt.insertToken.length
-    setDraft(nextValue)
+    updateDraftText(nextValue)
     setMentionTrigger(null)
     requestAnimationFrame(() => {
       if (textareaRef.current) {
@@ -506,30 +979,106 @@ function BotGroupRoomStageBody() {
   }
 
   const insertMemberChipMention = (memberName: string) => {
-    const prefix = draft && !draft.endsWith(' ') ? `${draft} @${memberName} ` : `${draft}@${memberName} `
-    setDraft(prefix)
+    const prefix = draft && !/\s$/.test(draft) ? `${draft} @${memberName} ` : `${draft}@${memberName} `
+    updateDraftText(prefix)
+    setMentionTrigger(null)
     requestAnimationFrame(() => {
-      textareaRef.current?.focus()
+      if (textareaRef.current) {
+        textareaRef.current.focus()
+        textareaRef.current.setSelectionRange(prefix.length, prefix.length)
+      }
     })
+  }
+
+  const handleLoadEarlier = async () => {
+    if (loadingEarlier || !messages[0]) return
+    setLoadingEarlier(true)
+    if (scrollRef.current) {
+      pendingPrependScrollHeightRef.current = scrollRef.current.scrollHeight
+    }
+    try {
+      await loadBotGroupRoom(group.id, { beforeSequence: messages[0].sequence })
+    } finally {
+      setLoadingEarlier(false)
+    }
+  }
+
+  const handleReplyModeSelect = (val: string) => {
+    let nextReplyMode: BotGroupReplyMode = { kind: 'all' }
+    if (val === 'mentions') {
+      nextReplyMode = { kind: 'mentions' }
+    } else if (val.startsWith('bot:')) {
+      const botId = val.slice(4)
+      if (group.members.some(m => m.botId === botId)) {
+        nextReplyMode = { kind: 'bot', botId }
+      }
+    }
+    void updateBotGroupProfile({ id: group.id, replyMode: nextReplyMode })
   }
 
   const handleSubmit = async () => {
     const trimmed = draft.trim()
-    if (!trimmed || sending) return
+    const attachmentPaths = attachments.map(a => a.path)
+    if ((!trimmed && attachmentPaths.length === 0) || sending || uploadingCount > 0) return
+    const snapshotDraft = { text: draft, attachments: [...attachments] }
     setSending(true)
-    setDraft('')
+    setComposerError(null)
+    setBotGroupDraft(group.id, { text: '', attachments: [] })
     setMentionTrigger(null)
     stickToBottomRef.current = true
+    setShowJumpBottom(false)
     try {
       await sendBotGroupMessage({
         groupId: group.id,
         text: trimmed,
+        ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
       })
+    } catch (error: any) {
+      setBotGroupDraft(group.id, snapshotDraft)
+      setComposerError(
+        t('bots_group_send_failed').replace('{error}', String(error?.message || error || 'Error')),
+      )
     } finally {
       setSending(false)
       requestAnimationFrame(() => textareaRef.current?.focus())
     }
   }
+
+  const currentReplyModeValue = group.replyMode.kind === 'mentions'
+    ? 'mentions'
+    : group.replyMode.kind === 'bot' && group.members.some(m => m.botId === (group.replyMode as { kind: 'bot'; botId: string }).botId)
+      ? `bot:${group.replyMode.botId}`
+      : 'all'
+
+  const replyModeDropdownItems = [
+    { value: 'all', label: t('bots_group_reply_mode_short_all') },
+    { value: 'mentions', label: t('bots_group_reply_mode_short_mentions') },
+    ...group.memberSnapshots.map(ms => ({
+      value: `bot:${ms.botId}`,
+      label: t('bots_group_reply_mode_short_lead').replace('{name}', ms.name),
+      leading: <BotAvatar tone={ms.tone} glyph={ms.glyph} avatarUrl={ms.avatarDataUrl} size={14} />,
+    })),
+  ]
+
+  const audienceHintText = (() => {
+    if (!audienceState) return ''
+    if (audienceState.targetBotIds.length === 0) {
+      if (audienceState.pausedBotIds.length > 0) {
+        return t('bots_group_audience_hint_paused')
+      }
+      return group.replyMode.kind === 'mentions' ? t('bots_group_audience_hint_none') : ''
+    }
+    const names = audienceState.targetBotIds
+      .map((id: string) => group.memberSnapshots.find(m => m.botId === id)?.name ?? id)
+      .join('、')
+    return t('bots_group_audience_hint_targets').replace('{names}', names)
+  })()
+
+  const audienceHintIsWarn = Boolean(
+    audienceState
+    && audienceState.targetBotIds.length === 0
+    && (audienceState.pausedBotIds.length > 0 || (group.replyMode.kind === 'mentions' && draft.trim().length > 0)),
+  )
 
   return (
     <div className={styles.groupStageRoot} data-bot-group-stage={group.id}>
@@ -538,16 +1087,32 @@ function BotGroupRoomStageBody() {
         className={styles.groupMessagesScroll}
         onScroll={e => {
           const el = e.currentTarget
-          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+          stickToBottomRef.current = dist < 72
+          setShowJumpBottom(dist > 140)
         }}
       >
         <div className={styles.groupMessagesColumn}>
+          {group.members.length < BOT_GROUP_MEMBER_MIN && (
+            <div className={styles.groupSingleMemberNotice}>
+              <span>{t('bots_group_single_member_notice')}</span>
+              <button
+                type="button"
+                className={styles.secondaryBtn}
+                onClick={() => openBotGroupSettingsInPanel(group.id)}
+              >
+                {t('bots_group_panel_tab_settings')}
+              </button>
+            </div>
+          )}
+
           {room?.hasEarlier && messages[0] && (
             <div className={styles.groupLoadEarlierWrap}>
               <button
                 type="button"
                 className={styles.secondaryBtn}
-                onClick={() => void loadBotGroupRoom(group.id, { beforeSequence: messages[0]!.sequence })}
+                disabled={loadingEarlier}
+                onClick={() => void handleLoadEarlier()}
               >
                 {t('bots_group_load_earlier')}
               </button>
@@ -579,15 +1144,45 @@ function BotGroupRoomStageBody() {
             messages.map(msg => {
               const visibleTurns = msg.turns.filter(tr => tr.status !== 'passed')
               const allPassed = msg.turns.length > 0 && visibleTurns.length === 0
+              const msgAttachments = msg.attachments ?? []
               return (
                 <div key={msg.id} className={styles.groupExchangeBlock} data-group-message-seq={msg.sequence}>
                   <div className={styles.groupHumanRow}>
-                    <div className={styles.groupHumanBubble}>{msg.text}</div>
+                    <div className={styles.groupHumanStack}>
+                      {msgAttachments.length > 0 && (
+                        <div className={styles.groupHumanAttachmentGrid}>
+                          {msgAttachments.map(attPath => {
+                            const isImg = IMAGE_EXT_RE.test(attPath)
+                            const mediaUrl = isImg ? resolveAttachmentMediaUrl(attPath, group.members[0]?.sessionId) : ''
+                            return isImg && mediaUrl ? (
+                              <img
+                                key={attPath}
+                                src={mediaUrl}
+                                alt={basenameOfPath(attPath)}
+                                className={styles.groupHumanAttachmentImg}
+                                onClick={() => (window as any).openImageLightbox?.(mediaUrl)}
+                              />
+                            ) : (
+                              <span key={attPath} className={styles.groupHumanAttachmentChip}>
+                                <span>{basenameOfPath(attPath)}</span>
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )}
+                      {msg.text && <div className={styles.groupHumanBubble}>{msg.text}</div>}
+                    </div>
                   </div>
                   {visibleTurns.length > 0 && (
                     <div className={styles.groupTurnsStack}>
                       {visibleTurns.map(turn => (
-                        <GroupMemberTurnBubble key={turn.turnId} groupId={group.id} turn={turn} />
+                        <GroupMemberTurnBubble
+                          key={turn.turnId}
+                          groupId={group.id}
+                          messageId={msg.id}
+                          turn={turn}
+                          onMentionBot={insertMemberChipMention}
+                        />
                       ))}
                     </div>
                   )}
@@ -601,8 +1196,42 @@ function BotGroupRoomStageBody() {
         </div>
       </div>
 
+      {showJumpBottom && (
+        <div className={styles.groupScrollBottomWrap}>
+          <button
+            type="button"
+            className={styles.groupScrollBottomBtn}
+            onClick={() => {
+              stickToBottomRef.current = true
+              setShowJumpBottom(false)
+              if (scrollRef.current) {
+                scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+              }
+            }}
+          >
+            <span>↓</span>
+            <span>{t('bots_group_scroll_bottom')}</span>
+          </button>
+        </div>
+      )}
+
       <div className={styles.groupComposerWrap}>
         <div className={styles.groupComposerInner}>
+          <GroupApprovalDock group={group} />
+
+          {composerError && (
+            <div className={styles.groupComposerErrorBanner} role="alert">
+              <span>{composerError}</span>
+              <button
+                type="button"
+                className={styles.groupComposerErrorDismiss}
+                onClick={() => setComposerError(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           {mentionOptions.length > 0 && (
             <div className={styles.groupMentionPopover} role="listbox">
               {mentionOptions.map((opt, idx) => (
@@ -620,7 +1249,7 @@ function BotGroupRoomStageBody() {
                   {opt.isEveryone ? (
                     <BotGroupAvatar members={group.memberSnapshots} size={20} />
                   ) : (
-                    <BotAvatar tone={opt.tone} glyph={opt.glyph} avatarUrl={opt.avatarDataUrl} size={20} />
+                    <BotAvatar tone={opt.tone ?? 'cobalt'} glyph={opt.glyph ?? 'bot'} avatarUrl={opt.avatarDataUrl} size={20} />
                   )}
                   <span className={styles.groupMentionName}>{opt.label}</span>
                   {opt.desc && <span className={styles.groupMentionDesc}>{opt.desc}</span>}
@@ -629,19 +1258,84 @@ function BotGroupRoomStageBody() {
             </div>
           )}
 
-          <div className={styles.groupComposerBox}>
+          <div
+            className={`${styles.groupComposerBox}${dropActive ? ` ${styles.groupComposerBoxDropActive}` : ''}`}
+            onDragOver={e => {
+              if (e.dataTransfer?.types?.includes('Files')) {
+                e.preventDefault()
+                setDropActive(true)
+              }
+            }}
+            onDragLeave={e => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDropActive(false)
+              }
+            }}
+            onDrop={e => {
+              setDropActive(false)
+              if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+                e.preventDefault()
+                void uploadFiles(e.dataTransfer.files)
+              }
+            }}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={e => {
+                if (e.target.files && e.target.files.length > 0) {
+                  void uploadFiles(e.target.files)
+                  e.target.value = ''
+                }
+              }}
+            />
+
+            {attachments.length > 0 && (
+              <div className={styles.groupComposerAttachments}>
+                {attachments.map(att => (
+                  <div key={att.path} className={styles.groupComposerAttachmentCard}>
+                    {att.isImage && att.previewUrl && (
+                      <img src={att.previewUrl} alt={att.name} className={styles.groupComposerAttachmentThumb} />
+                    )}
+                    <span className={styles.groupComposerAttachmentName}>{att.name}</span>
+                    <button
+                      type="button"
+                      className={styles.groupComposerAttachmentRemove}
+                      aria-label={t('bots_group_remove_attachment')}
+                      onClick={() => updateDraftAttachments(prev => prev.filter(item => item.path !== att.path))}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <textarea
               ref={textareaRef}
               rows={1}
               className={styles.groupComposerTextarea}
               value={draft}
               placeholder={t('bots_group_composer_placeholder').replace('{name}', group.name)}
+              onPaste={e => {
+                const items = Array.from(e.clipboardData?.items ?? [])
+                const fileObjs = items
+                  .filter(item => item.kind === 'file')
+                  .map(item => item.getAsFile())
+                  .filter((f): f is File => Boolean(f))
+                if (fileObjs.length > 0) {
+                  e.preventDefault()
+                  void uploadFiles(fileObjs)
+                }
+              }}
               onChange={e => {
                 const val = e.target.value
                 const caret = e.target.selectionStart ?? val.length
-                setDraft(val)
-                const trig = detectActiveMentionQuery(val, caret)
-                setMentionTrigger(trig)
+                updateDraftText(val)
+                const trig = detectActiveBotGroupMentionQuery(val, caret, membersForMention)
+                setMentionTrigger(trig ? { start: trig.start, query: trig.query } : null)
                 setMentionIndex(0)
               }}
               onKeyDown={e => {
@@ -679,17 +1373,39 @@ function BotGroupRoomStageBody() {
             />
 
             <div className={styles.groupComposerFooter}>
-              <div className={styles.groupComposerMembersHint}>
-                {group.memberSnapshots.map(m => (
-                  <button
-                    key={m.botId}
-                    type="button"
-                    className={styles.groupQuickAtBtn}
-                    onClick={() => insertMemberChipMention(m.name)}
+              <div className={styles.groupComposerLeftControls}>
+                <button
+                  type="button"
+                  className={styles.groupAttachBtn}
+                  disabled={uploadingCount > 0}
+                  aria-label={t('bots_group_attach')}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {uploadingCount > 0 ? (
+                    <span className={styles.miniSpinRing} aria-hidden="true" />
+                  ) : (
+                    <Icon name="plus" size={14} />
+                  )}
+                </button>
+
+                <DropdownSelect
+                  triggerId={`group-composer-reply-mode-${group.id}`}
+                  size="xs"
+                  align="start"
+                  value={currentReplyModeValue}
+                  ariaLabel={t('bots_group_reply_mode_label')}
+                  items={replyModeDropdownItems}
+                  onChange={handleReplyModeSelect}
+                />
+
+                {audienceHintText && (
+                  <span
+                    className={`${styles.groupAudiencePreview}${audienceHintIsWarn ? ` ${styles.groupAudiencePreviewWarn}` : ''}`}
+                    data-group-audience-preview="true"
                   >
-                    @{m.name}
-                  </button>
-                ))}
+                    {audienceHintText}
+                  </span>
+                )}
               </div>
 
               <div className={styles.groupComposerActions}>
@@ -706,7 +1422,7 @@ function BotGroupRoomStageBody() {
                 <button
                   type="button"
                   className={styles.groupSendBtn}
-                  disabled={!draft.trim() || sending}
+                  disabled={(!draft.trim() && attachments.length === 0) || sending || uploadingCount > 0 || audienceHintIsWarn}
                   aria-label={t('bots_group_send')}
                   onClick={() => void handleSubmit()}
                 >

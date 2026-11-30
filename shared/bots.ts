@@ -968,16 +968,27 @@ export type BotGroupTurnStatus =
   | 'stopped'
   | 'error';
 
+export interface BotGroupTurnActivity {
+  id: string;
+  toolName: string;
+  label: string;
+  status: 'running' | 'done' | 'error';
+  startedAt: number;
+  finishedAt?: number | null;
+}
+
 export interface BotGroupTurnRecord {
   turnId: string;
   botId: string;
   botName: string;
   botTone: BotTone;
   botGlyph: BotGlyph;
+  botAvatarUrl?: string | null;
   sessionId: string;
   status: BotGroupTurnStatus;
   text: string;
   createdThreadIds: string[];
+  activities?: BotGroupTurnActivity[];
   error?: string | null;
   round: number;
   handoffFromBotId?: string | null;
@@ -1025,6 +1036,8 @@ export interface BotGroupSendInput {
   messageId?: string;
   text: string;
   attachments?: string[];
+  retryMessageId?: string;
+  retryBotId?: string;
 }
 
 export type BotGroupPushEvent =
@@ -1039,6 +1052,7 @@ export type BotGroupPushEvent =
       status: BotGroupTurnStatus;
       text: string;
       createdThreadIds: string[];
+      activities?: BotGroupTurnActivity[];
       error?: string | null;
     };
 
@@ -1093,17 +1107,25 @@ export function stripUnaddressedCodeAndQuotes(text: string): string {
     .replace(/^[ \t]*>.*$/gmu, m => ' '.repeat(m.length));
 }
 
-const GROUP_BROADCAST_TOKENS = ['@everyone', '@all', '@所有人', '@全体成员', '@全员'] as const;
-const MENTION_BOUNDARY_AFTER = /^(?:$|[\s,.:;!?，。！？：；、)\]）】}>])/u;
-const REPLY_MENTION_BOUNDARY_AFTER = /^(?![\p{L}\p{N}_-])/u;
+export const BOT_GROUP_BROADCAST_KEYWORDS = ['everyone', 'all', '所有人', '全体成员', '全员'] as const;
+const ASCII_IDENTIFIER_CHAR_RE = /^[A-Za-z0-9_-]$/;
+const EMAIL_OR_PATH_BEFORE_AT_RE = /[A-Za-z0-9_./@-]|＠$/;
+
+function hasValidMentionTail(nameOrKeyword: string, tail: string): boolean {
+  if (!tail) return true;
+  const lastChar = nameOrKeyword.slice(-1);
+  if (ASCII_IDENTIFIER_CHAR_RE.test(lastChar)) {
+    return !ASCII_IDENTIFIER_CHAR_RE.test(tail[0] ?? '');
+  }
+  return true;
+}
 
 export function parseBotGroupMentions(
   text: string,
   members: ReadonlyArray<{ id: string; name: string }>,
-  options?: { replyModeBoundary?: boolean },
+  _options?: { replyModeBoundary?: boolean },
 ): { everyone: boolean; mentionedIds: string[] } {
   const scrubbed = stripUnaddressedCodeAndQuotes(text);
-  const boundaryAfter = options?.replyModeBoundary ? REPLY_MENTION_BOUNDARY_AFTER : MENTION_BOUNDARY_AFTER;
   const sortedMembers = [...members]
     .filter(m => m.id && m.name.trim())
     .sort((a, b) => b.name.trim().length - a.name.trim().length);
@@ -1112,18 +1134,22 @@ export function parseBotGroupMentions(
   const mentionedIds: string[] = [];
   const seen = new Set<string>();
 
-  const mentionStartRe = /(^|[^\p{L}\p{N}_.@])@/gu;
-  let lastConsumedEnd = 0;
-  for (const match of scrubbed.matchAll(mentionStartRe)) {
-    const atIndex = (match.index ?? 0) + match[1]!.length;
+  const atRe = /[@＠]/gu;
+  let lastConsumedEnd = -1;
+  for (const match of scrubbed.matchAll(atRe)) {
+    const atIndex = match.index ?? 0;
     if (atIndex < lastConsumedEnd) continue;
-    const rest = scrubbed.slice(atIndex);
+    if (atIndex > 0 && atIndex !== lastConsumedEnd) {
+      const prevChar = scrubbed[atIndex - 1] ?? '';
+      if (EMAIL_OR_PATH_BEFORE_AT_RE.test(prevChar)) continue;
+    }
+    const afterAt = scrubbed.slice(atIndex + 1);
 
     let matchedBroadcastLen = 0;
-    for (const token of GROUP_BROADCAST_TOKENS) {
-      if (rest.slice(0, token.length).toLocaleLowerCase() === token.toLocaleLowerCase()) {
-        if (boundaryAfter.test(rest.slice(token.length)) || token === '@所有人' || token === '@全体成员' || token === '@全员') {
-          matchedBroadcastLen = Math.max(matchedBroadcastLen, token.length);
+    for (const kw of BOT_GROUP_BROADCAST_KEYWORDS) {
+      if (afterAt.slice(0, kw.length).toLocaleLowerCase() === kw.toLocaleLowerCase()) {
+        if (hasValidMentionTail(kw, afterAt.slice(kw.length))) {
+          matchedBroadcastLen = Math.max(matchedBroadcastLen, 1 + kw.length);
         }
       }
     }
@@ -1131,11 +1157,10 @@ export function parseBotGroupMentions(
     let matchedMember: { id: string; len: number } | null = null;
     for (const member of sortedMembers) {
       const cleanName = member.name.trim();
-      const candidate = rest.slice(1, 1 + cleanName.length);
+      const candidate = afterAt.slice(0, cleanName.length);
       if (candidate.toLocaleLowerCase() !== cleanName.toLocaleLowerCase()) continue;
-      const tail = rest.slice(1 + cleanName.length);
-      const endsWithCjk = /[\p{Script=Han}]/u.test(cleanName.slice(-1));
-      if (boundaryAfter.test(tail) || endsWithCjk) {
+      const tail = afterAt.slice(cleanName.length);
+      if (hasValidMentionTail(cleanName, tail)) {
         matchedMember = { id: member.id, len: 1 + cleanName.length };
         break;
       }
@@ -1156,6 +1181,55 @@ export function parseBotGroupMentions(
   return { everyone, mentionedIds };
 }
 
+export function detectActiveBotGroupMentionQuery(
+  text: string,
+  caretOffset: number,
+  members: ReadonlyArray<{ id: string; name: string }>,
+): { start: number; end: number; query: string } | null {
+  const safeOffset = Math.max(0, Math.min(text.length, caretOffset));
+  const before = text.slice(0, safeOffset);
+  let atIdx = -1;
+  for (let i = before.length - 1; i >= 0; i--) {
+    const ch = before[i]!;
+    if (ch === '\n' || ch === '\r') break;
+    if (ch === '@' || ch === '＠') {
+      const prev = i > 0 ? before[i - 1]! : '';
+      if (!prev || !EMAIL_OR_PATH_BEFORE_AT_RE.test(prev)) {
+        atIdx = i;
+      }
+      break;
+    }
+  }
+  if (atIdx < 0) return null;
+  const rawQuery = before.slice(atIdx + 1);
+  if (rawQuery.length > 48 || /[@＠\r\n]/.test(rawQuery)) return null;
+
+  const qLower = rawQuery.toLocaleLowerCase();
+  const candidateTokens = [
+    ...members.map(m => m.name.trim()).filter(Boolean),
+    ...BOT_GROUP_BROADCAST_KEYWORDS,
+  ];
+
+  // Close the autocomplete popup immediately once the user has completed a token followed by whitespace
+  // and no longer candidate starts with that extended prefix.
+  for (const token of candidateTokens) {
+    const tLower = token.toLocaleLowerCase();
+    if (qLower.startsWith(`${tLower} `) || qLower.startsWith(`${tLower}\t`)) {
+      const hasLongerPrefix = candidateTokens.some(
+        other => other.toLocaleLowerCase() !== tLower && other.toLocaleLowerCase().startsWith(qLower),
+      );
+      if (!hasLongerPrefix) return null;
+    }
+  }
+
+  if (/\s/.test(rawQuery)) {
+    const anyStartsWith = candidateTokens.some(token => token.toLocaleLowerCase().startsWith(qLower));
+    if (!anyStartsWith) return null;
+  }
+
+  return { start: atIdx, end: safeOffset, query: rawQuery };
+}
+
 export function extractBotGroupReplyHandoffs(
   replyText: string,
   members: ReadonlyArray<{ id: string; name: string }>,
@@ -1165,10 +1239,58 @@ export function extractBotGroupReplyHandoffs(
   return mentionedIds.filter(id => id !== speakerBotId);
 }
 
+const CANONICAL_PASS_TOKENS = ['(pass)', '[pass]', '<pass/>', '<pass>', 'pass', 'no_reply'] as const;
+
 export function isPassGroupReply(text: string): boolean {
   const trimmed = (text || '').trim();
   if (!trimmed) return true;
-  return /^\(\s*pass\s*\)$/i.test(trimmed) || /^\[\s*pass\s*\]$/i.test(trimmed) || /^<pass\s*\/?>$/i.test(trimmed);
+  return (
+    /^\(\s*pass\s*\)$/i.test(trimmed)
+    || /^\[\s*pass\s*\]$/i.test(trimmed)
+    || /^<pass\s*\/?>$/i.test(trimmed)
+    || /^pass$/i.test(trimmed)
+    || /^no_reply$/i.test(trimmed)
+  );
+}
+
+/**
+ * Returns true while a streaming reply still matches only a growing prefix of a silent
+ * pass token (for example `[` -> `[PA` -> `[PASS]`), preventing raw pass fragments from
+ * flashing in the UI before turn completion.
+ */
+export function isStreamingPassPrefix(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return true;
+  if (isPassGroupReply(trimmed)) return true;
+  if (trimmed.length > 14) return false;
+  const lower = trimmed.toLowerCase();
+  if (CANONICAL_PASS_TOKENS.some(tok => tok.startsWith(lower))) return true;
+  if (/^[\(\[<]\s*(?:p(?:a(?:s(?:s)?)?)?)?\s*$/i.test(trimmed)) return true;
+  return false;
+}
+
+export type BotGroupDraftAudiencePreview =
+  | { kind: 'everyone' }
+  | { kind: 'mentioned'; botIds: string[] }
+  | { kind: 'all' }
+  | { kind: 'bot'; botId: string }
+  | { kind: 'none' };
+
+export function previewBotGroupDraftAudience(
+  draft: string,
+  group: Pick<BotGroupRecord, 'members' | 'replyMode'>,
+  membersMeta: ReadonlyArray<{ id: string; name: string }>,
+): BotGroupDraftAudiencePreview {
+  const memberSet = new Set(group.members.map(m => m.botId));
+  const { everyone, mentionedIds } = parseBotGroupMentions(draft, membersMeta);
+  const validMentioned = mentionedIds.filter(id => memberSet.has(id));
+  if (everyone) return { kind: 'everyone' };
+  if (validMentioned.length > 0) return { kind: 'mentioned', botIds: validMentioned };
+  if (group.replyMode.kind === 'all') return { kind: 'all' };
+  if (group.replyMode.kind === 'bot' && memberSet.has(group.replyMode.botId)) {
+    return { kind: 'bot', botId: group.replyMode.botId };
+  }
+  return { kind: 'none' };
 }
 
 export function rotateSpeakerOrder(ids: readonly string[], seed: number): string[] {

@@ -62,6 +62,18 @@ export interface BotDispatchedSessionInfo {
   unread: boolean
 }
 
+export interface BotGroupAttachmentDraft {
+  path: string
+  name: string
+  previewUrl?: string
+  isImage?: boolean
+}
+
+export interface BotGroupComposerDraft {
+  text: string
+  attachments: BotGroupAttachmentDraft[]
+}
+
 export interface BotsClientState {
   loaded: boolean
   bots: BotDetail[]
@@ -73,6 +85,7 @@ export interface BotsClientState {
   activeGroupId: string | null
   activeTarget: BotActiveTarget | null
   roomsByGroupId: Record<string, BotGroupRoomDetail>
+  draftsByGroupId: Record<string, BotGroupComposerDraft>
   subMode: BotViewSubMode
   createTemplateId: BotTemplateId | null
   dispatchedSessions: BotDispatchedSessionInfo[]
@@ -95,6 +108,7 @@ let state: BotsClientState = {
   activeGroupId: null,
   activeTarget: null,
   roomsByGroupId: {},
+  draftsByGroupId: {},
   subMode: 'chat',
   createTemplateId: null,
   dispatchedSessions: [],
@@ -253,7 +267,7 @@ export function handleBotGroupPushEvent(event: BotGroupPushEvent): void {
       },
     }
     if (viewingThisGroup && event.group.unreadCount > 0 && win()?.klaus?.bots?.markGroupRead) {
-      void win().klaus.bots.markGroupRead({ id: event.groupId }).catch(() => {})
+      void win().klaus.bots.markGroupRead({ id: event.groupId, viewing: true }).catch(() => {})
     }
     emit()
     notifyBadgesAndStrip()
@@ -273,6 +287,7 @@ export function handleBotGroupPushEvent(event: BotGroupPushEvent): void {
             status: event.status,
             text: event.text,
             createdThreadIds: event.createdThreadIds,
+            ...(event.activities ? { activities: event.activities } : {}),
             ...(event.error ? { error: event.error } : {}),
           }
         }),
@@ -636,6 +651,16 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   }
 }
 
+export function computeGroupWaitingCount(group: BotGroupSummary, s: BotsClientState = state): number {
+  let memberSessionWaiting = 0
+  for (const member of group.members) {
+    if (s.homeSessionStatusById[member.sessionId]?.waiting) {
+      memberSessionWaiting += 1
+    }
+  }
+  return memberSessionWaiting
+}
+
 export function computeTotalBotsAttention(s: BotsClientState = state): { waitingTotal: number; unreadTotal: number } {
   let waitingTotal = 0
   let unreadTotal = 0
@@ -645,7 +670,9 @@ export function computeTotalBotsAttention(s: BotsClientState = state): { waiting
     if (m.waitingCount === 0 && (m.unreadCount > 0 || m.unseenSuggestions > 0)) unreadTotal += 1
   }
   for (const group of s.groups) {
-    if (group.unreadCount > 0) unreadTotal += 1
+    const groupWait = computeGroupWaitingCount(group, s)
+    waitingTotal += groupWait
+    if (groupWait === 0 && group.unreadCount > 0) unreadTotal += 1
   }
   return { waitingTotal, unreadTotal }
 }
@@ -655,7 +682,7 @@ export function attentionBadgeForSession(sessionId: string | null | undefined, s
   if (groupId) {
     const group = s.groups.find(g => g.id === groupId)
     if (!group) return ''
-    let waiting = 0
+    let waiting = computeGroupWaitingCount(group, s)
     for (const member of group.members) {
       const bot = s.bots.find(b => b.id === member.botId)
       if (bot) waiting += computeBotMetrics(bot, s).waitingCount
@@ -845,6 +872,68 @@ export async function deleteBotGroupRoom(groupId: string): Promise<void> {
       openBotCreateView('dev')
     }
   }
+}
+
+export function pickNextAttentionGroupId(excludeGroupId?: string | null, s: BotsClientState = state): string | null {
+  const waiting = s.groups.filter(g => computeGroupWaitingCount(g, s) > 0)
+  const otherWaiting = excludeGroupId ? waiting.find(g => g.id !== excludeGroupId) : undefined
+  if (otherWaiting) return otherWaiting.id
+  if (!excludeGroupId && waiting[0]) return waiting[0].id
+  const unread = s.groups.filter(g => g.unreadCount > 0)
+  const otherUnread = excludeGroupId ? unread.find(g => g.id !== excludeGroupId) : undefined
+  if (otherUnread) return otherUnread.id
+  if (!excludeGroupId && unread[0]) return unread[0].id
+  return waiting[0]?.id ?? unread[0]?.id ?? null
+}
+
+export function noteBotGroupSurfaceHidden(groupId: string | null | undefined): void {
+  if (!groupId) return
+  if (win()?.klaus?.bots?.markGroupRead) {
+    void win().klaus.bots.markGroupRead({ id: groupId, viewing: false }).catch(() => {})
+  }
+  if (state.subMode === 'group' && state.activeGroupId === groupId) {
+    state = { ...state, subMode: 'chat' }
+    emit()
+  }
+}
+
+export function getBotGroupDraft(groupId: string | null | undefined, s: BotsClientState = state): BotGroupComposerDraft {
+  if (!groupId) return { text: '', attachments: [] }
+  return s.draftsByGroupId[groupId] ?? { text: '', attachments: [] }
+}
+
+export function setBotGroupDraft(groupId: string, draft: BotGroupComposerDraft): void {
+  if (!groupId) return
+  const trimmedEmpty = !draft.text && draft.attachments.length === 0
+  if (trimmedEmpty && !state.draftsByGroupId[groupId]) return
+  const nextDrafts = { ...state.draftsByGroupId }
+  if (trimmedEmpty) delete nextDrafts[groupId]
+  else nextDrafts[groupId] = draft
+  state = { ...state, draftsByGroupId: nextDrafts }
+  emit()
+}
+
+export async function retryBotGroupTurn(
+  groupId: string,
+  messageId: string,
+  botId?: string,
+): Promise<BotGroupMessage | null> {
+  if (!groupId || !messageId || !win()?.klaus?.bots?.sendGroupMessage) return null
+  const result = await win().klaus.bots.sendGroupMessage({
+    groupId,
+    retryMessageId: messageId,
+    ...(botId ? { retryBotId: botId } : {}),
+  })
+  if (result?.message) {
+    handleBotGroupPushEvent({
+      type: 'room-updated',
+      groupId,
+      group: result.group,
+      message: result.message,
+    })
+    return result.message
+  }
+  return null
 }
 
 export async function reorderBotGroupsList(order: string[]): Promise<void> {
