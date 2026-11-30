@@ -13,9 +13,13 @@ const RAIL_TOOLTIP_IDS = [
   'browser-panel-toggle',
   'btn-diff',
   'terminal-toggle',
+  'bot-rail-home',
+  'bot-rail-chats',
+  'bot-rail-persona',
 ]
 const PRIMARY_RAIL_TOOLTIP_IDS = [
   'btn-rail-chats',
+  'btn-rail-bots',
   'btn-team-collaboration',
   'btn-extensions',
   'btn-channels',

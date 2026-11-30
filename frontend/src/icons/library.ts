@@ -641,6 +641,9 @@ export const LIBRARY: Record<string, string> = {
   'rail-browser': shell(compassSvg),
   'rail-diff': shell(gitDiffSvg),
   'rail-terminal': shell(terminalWindowSvg),
+  'rail-bot-home': shell(lightbulbSvg),
+  'rail-bot-chats': shell(chatsSvg),
+  'rail-bot-persona': shell(clipboardTextSvg),
   // 主侧栏导航（尺寸由 .sidebar-nav-item svg 控）
   'sb-nav-team-collaboration': shell(usersThreeSvg),
   'tc-team': shell(usersThreeSvg),
@@ -676,6 +679,7 @@ export const LIBRARY: Record<string, string> = {
   'tc-graph': shell(graphSvg),
   'tc-chat': shell(chatCircleSvg),
   'sb-rail-chats': shell(chatCircleTextSvg),
+  'sb-rail-bots': `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="1.75" x2="8" y2="3.75"/><circle cx="8" cy="1.4" r="0.7" fill="currentColor" stroke="none"/><rect x="2.5" y="3.75" width="11" height="9.25" rx="2.75"/><circle cx="6" cy="8" r="0.95" fill="currentColor" stroke="none"/><circle cx="10" cy="8" r="0.95" fill="currentColor" stroke="none"/><path d="M6.25 10.55h3.5"/></svg>`,
   'sb-nav-new-chat': shell(notePencilSvg),
   // Sidebar header controls (priority threads + sort menu): the activity
   // view toggle (bell = "needs attention") and the sort entry (arrows-down-up

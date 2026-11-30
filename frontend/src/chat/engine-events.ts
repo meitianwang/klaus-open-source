@@ -379,7 +379,15 @@ export interface SessionInfo {
   role?: string
   parentSessionId?: string | null
   forkedFrom?: { sessionId: string; threadId: string; title?: string } | null
-  threadSource?: 'automation' | string | null
+  threadSource?: 'automation' | 'bot' | string | null
+  botId?: string | null
+  botRole?: string | null
+  delegatedFrom?: string | null
+  gitBranch?: string | null
+  initiatedByBotId?: string | null
+  initiatedByBotName?: string | null
+  initiatedByBotTone?: string | null
+  initiatedByBotGlyph?: string | null
   goalPursuitEligible?: boolean
   /** The friendship a friend task conversation belongs to; the sidebar files
    *  the conversation under that friend's folder. Absent for ordinary chats. */
@@ -387,6 +395,12 @@ export interface SessionInfo {
   hostMetadata?: {
     delegatedFrom?: string
     threadSource?: string
+    botId?: string
+    botRole?: string
+    initiatedByBotId?: string
+    initiatedByBotName?: string
+    initiatedByBotTone?: string
+    initiatedByBotGlyph?: string
     friendTask?: { taskId: string; mode: 'manual' | 'auto-edit' | 'scoped-auto' }
     channel?: { channelId?: string; sourceSessionKey?: string; accountId?: string; targetId?: string; chatType?: string }
   }

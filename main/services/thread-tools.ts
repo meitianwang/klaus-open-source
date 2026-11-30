@@ -113,6 +113,10 @@ export interface ThreadToolsDeps {
    * be worse than refusing: the switch would look like it did nothing.
    */
   enabled?(): boolean;
+  /** Optional Bot attribution stamped on conversations created from a Bot home chat. */
+  botAttribution?(callerSessionId: string): { botId: string; botName: string; botTone: string; botGlyph: string } | null;
+  /** Optional notification when a Bot creates a new task conversation. */
+  onBotThreadDispatched?(botId: string, info: { threadId: string; title?: string; workdir?: string; prompt: string }): void;
 }
 
 const integer = (minimum: number, maximum: number, fallback: number): JsonObject => ({ type: 'integer', minimum, maximum, default: fallback });
@@ -590,14 +594,15 @@ export class ThreadToolsService {
 
   execute(name: ThreadToolName, input: Json, context: ThreadToolContext): Promise<Json> {
     if (this.closing.signal.aborted) return Promise.resolve(toolText('Conversation tools are closed.', false));
-    if (this.deps.enabled?.() === false) {
+    const botCaller = this.deps.botAttribution?.(context.sessionId) ?? null;
+    if (this.deps.enabled?.() === false && !botCaller) {
       return Promise.resolve(toolText('Conversation tools are disabled for this app. The user turned thread_tools off, so no conversation can be listed, read or written until they turn it back on.', false));
     }
     if (this.pending.size >= 16) return Promise.resolve(toolText('Conversation tools have too many pending reads.', false));
     const signal = AbortSignal.any([context.signal, this.closing.signal]);
     const check = (): void => {
       signal.throwIfAborted(); context.assertCurrent();
-      if (this.deps.enabled?.() === false) throw new Error('Conversation tools are disabled for this app.');
+      if (this.deps.enabled?.() === false && !this.deps.botAttribution?.(context.sessionId)) throw new Error('Conversation tools are disabled for this app.');
       if (!context.sessionId || this.deps.isPrivateThread(context.sessionId)) throw new Error('The conversation was not found.');
     };
     const work = Promise.resolve().then(async (): Promise<Json> => {
@@ -1241,11 +1246,20 @@ export class ThreadToolsService {
         throw new Error('Unknown projectId. Call list_projects to find available projects.');
       }
     }
+    const attribution = this.deps.botAttribution?.(context.sessionId) ?? null;
     const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),
       ...(args.title === undefined ? {} : { title: args.title }),
       ...(projectRoot === undefined ? {} : { projectRoot }),
-      hostMetadata: { delegatedFrom: context.sessionId },
+      hostMetadata: {
+        delegatedFrom: context.sessionId,
+        ...(attribution ? {
+          initiatedByBotId: attribution.botId,
+          initiatedByBotName: attribution.botName,
+          initiatedByBotTone: attribution.botTone,
+          initiatedByBotGlyph: attribution.botGlyph,
+        } : {}),
+      },
     }));
     check();
     const threadId = string(row.id);
@@ -1261,6 +1275,14 @@ export class ThreadToolsService {
       ...(args.model === undefined ? {} : { model: args.model }),
       ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
     });
+    if (attribution) {
+      this.deps.onBotThreadDispatched?.(attribution.botId, {
+        threadId,
+        ...(args.title === undefined ? {} : { title: args.title }),
+        ...(workdir === undefined ? {} : { workdir }),
+        prompt: args.prompt,
+      });
+    }
     return { ok: delivered.ok, threadId, hostId: 'local', kind: 'klaus',
       title: args.title ?? null, delivered: delivered.ok ? (delivered.route === 'steer' ? 'steered' : 'started') : null,
       ...(delivered.ok ? {} : { error: delivered.error }) };

@@ -47,14 +47,15 @@ describe('scheduled-task page host contracts', () => {
       workdir: '/tmp/proj',
     })).toEqual({
       enabled: false, description: 'context', thinking: 'high',
-      model: 'codex:fixture', workdir: '/tmp/proj', workspaceId: null,
+      model: 'codex:fixture', workdir: '/tmp/proj', workspaceId: null, botId: null,
       executionMode: 'default', permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only',
     })
     expect(retainedCronTaskFields({ id: 'task-1', enabled: false, description: 'context', thinking: 'high' })).toEqual({
       enabled: false, description: 'context', thinking: 'high',
-      model: null, workdir: null, workspaceId: null, executionMode: 'default', permissionPreset: 'bypassPermissions',
+      model: null, workdir: null, workspaceId: null, botId: null, executionMode: 'default', permissionPreset: 'bypassPermissions',
       notificationPolicy: 'failed_runs_only',
     })
+    expect(retainedCronTaskFields({ id: 'task-bot', botId: 'bot-ops' })).toMatchObject({ botId: 'bot-ops' })
     expect(retainedCronTaskFields(null)).toEqual({
       enabled: true, executionMode: 'default', permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only',
     })

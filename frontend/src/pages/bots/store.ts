@@ -1,0 +1,856 @@
+import { useSyncExternalStore } from 'react'
+import type {
+  BotActivitySnapshot,
+  BotCreateInput,
+  BotDetail,
+  BotGlyph,
+  BotGroupCreateInput,
+  BotGroupListSnapshot,
+  BotGroupMessage,
+  BotGroupPushEvent,
+  BotGroupRoomDetail,
+  BotGroupSendInput,
+  BotGroupSummary,
+  BotGroupUpdateInput,
+  BotItem,
+  BotItemUpsertInput,
+  BotListSnapshot,
+  BotTemplateId,
+  BotTone,
+  BotUpdateInput,
+  BotUpNextSnapshot,
+} from '../../../../shared/bots'
+
+export type BotViewSubMode = 'chat' | 'group' | 'tasks' | 'settings' | 'create' | 'create-group'
+export type BotPanelTabMode = 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace'
+export type BotActiveTarget =
+  | { kind: 'bot'; botId: string }
+  | { kind: 'group'; groupId: string }
+
+export const BOT_GROUP_SCOPE_PREFIX = 'bot-group:'
+
+export function botGroupScopeId(groupId: string): string {
+  return `${BOT_GROUP_SCOPE_PREFIX}${groupId}`
+}
+
+export function parseBotGroupScopeId(scopeId: string | null | undefined): string | null {
+  if (typeof scopeId !== 'string' || !scopeId.startsWith(BOT_GROUP_SCOPE_PREFIX)) return null
+  const id = scopeId.slice(BOT_GROUP_SCOPE_PREFIX.length).trim()
+  return id || null
+}
+
+export interface BotDispatchedSessionInfo {
+  id: string
+  botId: string
+  botName: string
+  botTone: BotTone
+  botGlyph: BotGlyph
+  title: string
+  projectName: string | null
+  workdir: string | null
+  gitBranch: string | null
+  isWorktree: boolean
+  updatedAt: number
+  working: boolean
+  waiting: boolean
+  waitingKind: 'approval' | 'input' | null
+  unread: boolean
+}
+
+export interface BotsClientState {
+  loaded: boolean
+  bots: BotDetail[]
+  order: string[]
+  groupsLoaded: boolean
+  groups: BotGroupSummary[]
+  groupOrder: string[]
+  activeBotId: string | null
+  activeGroupId: string | null
+  activeTarget: BotActiveTarget | null
+  roomsByGroupId: Record<string, BotGroupRoomDetail>
+  subMode: BotViewSubMode
+  createTemplateId: BotTemplateId | null
+  dispatchedSessions: BotDispatchedSessionInfo[]
+  homeSessionStatusById: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
+  activityByBotId: Record<string, BotActivitySnapshot>
+  panelMode: string
+  panelOpen: boolean
+  settingsOpenInPanel: boolean
+  railSection: string
+}
+
+let state: BotsClientState = {
+  loaded: false,
+  bots: [],
+  order: [],
+  groupsLoaded: false,
+  groups: [],
+  groupOrder: [],
+  activeBotId: null,
+  activeGroupId: null,
+  activeTarget: null,
+  roomsByGroupId: {},
+  subMode: 'chat',
+  createTemplateId: null,
+  dispatchedSessions: [],
+  homeSessionStatusById: {},
+  activityByBotId: {},
+  panelMode: 'bot-home',
+  panelOpen: false,
+  settingsOpenInPanel: false,
+  railSection: 'chats',
+}
+
+const listeners = new Set<() => void>()
+
+function win(): any {
+  return typeof window !== 'undefined' ? window : undefined
+}
+
+function emit(): void {
+  for (const listener of listeners) listener()
+}
+
+export function subscribeBotsState(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+export function getBotsState(): BotsClientState {
+  return state
+}
+
+export function useBotsState(): BotsClientState {
+  return useSyncExternalStore(subscribeBotsState, getBotsState, getBotsState)
+}
+
+function notifyBadgesAndStrip(): void {
+  win()?.klausSyncBotsBadges?.()
+  win()?.KlausPanelTabs?.syncBotScope?.()
+}
+
+export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
+  const nextActive = state.activeBotId && snapshot.bots.some(b => b.id === state.activeBotId)
+    ? state.activeBotId
+    : (snapshot.bots[0]?.id ?? null)
+  const validIds = new Set(snapshot.bots.map(b => b.id))
+  const nextActivity: Record<string, BotActivitySnapshot> = {}
+  for (const [id, act] of Object.entries(state.activityByBotId)) {
+    if (validIds.has(id)) nextActivity[id] = act
+  }
+  const nextTarget: BotActiveTarget | null = state.activeTarget?.kind === 'group'
+    ? state.activeTarget
+    : nextActive
+      ? { kind: 'bot', botId: nextActive }
+      : null
+  state = {
+    ...state,
+    loaded: true,
+    bots: snapshot.bots,
+    order: snapshot.order,
+    activeBotId: nextActive,
+    activeTarget: nextTarget,
+    activityByBotId: nextActivity,
+    ...(snapshot.bots.length === 0 && state.subMode !== 'create' ? { subMode: 'create' as const } : {}),
+  }
+  emit()
+  notifyBadgesAndStrip()
+  if (nextActive) void refreshBotActivity(nextActive)
+}
+
+export function applyBotGroupsSnapshot(snapshot: BotGroupListSnapshot): void {
+  const validIds = new Set(snapshot.groups.map(g => g.id))
+  const nextRooms: Record<string, BotGroupRoomDetail> = {}
+  for (const [gid, room] of Object.entries(state.roomsByGroupId)) {
+    if (!validIds.has(gid)) continue
+    const summary = snapshot.groups.find(g => g.id === gid)
+    nextRooms[gid] = summary ? { ...room, group: summary } : room
+  }
+  const activeStillExists = Boolean(state.activeGroupId && validIds.has(state.activeGroupId))
+  const nextActiveGroupId = activeStillExists ? state.activeGroupId : (snapshot.groups[0]?.id ?? null)
+  const lostActiveGroup = state.subMode === 'group' && !activeStillExists
+  state = {
+    ...state,
+    groupsLoaded: true,
+    groups: snapshot.groups,
+    groupOrder: snapshot.order,
+    activeGroupId: nextActiveGroupId,
+    roomsByGroupId: nextRooms,
+    ...(lostActiveGroup
+      ? {
+          subMode: 'chat' as const,
+          activeTarget: state.activeBotId ? { kind: 'bot', botId: state.activeBotId } : null,
+        }
+      : {}),
+  }
+  emit()
+  notifyBadgesAndStrip()
+}
+
+export function handleBotGroupPushEvent(event: BotGroupPushEvent): void {
+  if (!event || typeof event !== 'object') return
+  if (event.type === 'groups-changed') {
+    applyBotGroupsSnapshot(event.snapshot)
+    return
+  }
+  if (event.type === 'room-updated') {
+    const existingRoom = state.roomsByGroupId[event.groupId]
+    const nextGroups = state.groups.some(g => g.id === event.groupId)
+      ? state.groups.map(g => (g.id === event.groupId ? event.group : g))
+      : [event.group, ...state.groups]
+    let nextMessages = existingRoom?.messages ?? []
+    if (event.message) {
+      const idx = nextMessages.findIndex(m => m.id === event.message!.id)
+      nextMessages = idx >= 0
+        ? nextMessages.map((m, i) => (i === idx ? event.message! : m))
+        : [...nextMessages, event.message].sort((a, b) => a.sequence - b.sequence)
+    }
+    const viewingThisGroup = state.railSection === 'bots'
+      && state.subMode === 'group'
+      && state.activeGroupId === event.groupId
+    state = {
+      ...state,
+      groups: nextGroups,
+      roomsByGroupId: {
+        ...state.roomsByGroupId,
+        [event.groupId]: {
+          group: viewingThisGroup ? { ...event.group, unreadCount: 0 } : event.group,
+          messages: nextMessages,
+          hasEarlier: existingRoom?.hasEarlier ?? false,
+        },
+      },
+    }
+    if (viewingThisGroup && event.group.unreadCount > 0 && win()?.klaus?.bots?.markGroupRead) {
+      void win().klaus.bots.markGroupRead({ id: event.groupId }).catch(() => {})
+    }
+    emit()
+    notifyBadgesAndStrip()
+    return
+  }
+  if (event.type === 'turn-delta') {
+    const existingRoom = state.roomsByGroupId[event.groupId]
+    if (!existingRoom) return
+    const nextMessages = existingRoom.messages.map(msg => {
+      if (msg.id !== event.messageId) return msg
+      return {
+        ...msg,
+        turns: msg.turns.map(turn => {
+          if (turn.turnId !== event.turnId) return turn
+          return {
+            ...turn,
+            status: event.status,
+            text: event.text,
+            createdThreadIds: event.createdThreadIds,
+            ...(event.error ? { error: event.error } : {}),
+          }
+        }),
+      }
+    })
+    state = {
+      ...state,
+      roomsByGroupId: {
+        ...state.roomsByGroupId,
+        [event.groupId]: {
+          ...existingRoom,
+          messages: nextMessages,
+        },
+      },
+    }
+    emit()
+  }
+}
+
+let loadInflight: Promise<BotListSnapshot | null> | null = null
+
+export async function refreshBotsList(): Promise<BotListSnapshot | null> {
+  if (!win()?.klaus?.bots?.list) return null
+  if (loadInflight) return loadInflight
+  loadInflight = win().klaus.bots.list()
+    .then((snapshot: BotListSnapshot) => {
+      applyBotsSnapshot(snapshot)
+      return snapshot
+    })
+    .catch(() => null)
+    .finally(() => {
+      loadInflight = null
+    })
+  return loadInflight
+}
+
+let groupsInflight: Promise<BotGroupListSnapshot | null> | null = null
+
+export async function refreshBotGroupsList(): Promise<BotGroupListSnapshot | null> {
+  if (!win()?.klaus?.bots?.listGroups) return null
+  if (groupsInflight) return groupsInflight
+  groupsInflight = win().klaus.bots.listGroups()
+    .then((snapshot: BotGroupListSnapshot) => {
+      applyBotGroupsSnapshot(snapshot)
+      return snapshot
+    })
+    .catch(() => null)
+    .finally(() => {
+      groupsInflight = null
+    })
+  return groupsInflight
+}
+
+export async function loadBotGroupRoom(
+  groupId: string,
+  options?: { beforeSequence?: number },
+): Promise<BotGroupRoomDetail | null> {
+  if (!groupId || !win()?.klaus?.bots?.groupRoom) return null
+  try {
+    const detail: BotGroupRoomDetail = await win().klaus.bots.groupRoom({
+      id: groupId,
+      ...(options?.beforeSequence !== undefined ? { beforeSequence: options.beforeSequence } : {}),
+    })
+    const prev = state.roomsByGroupId[groupId]
+    const mergedMessages = options?.beforeSequence !== undefined && prev
+      ? [...detail.messages, ...prev.messages.filter(m => !detail.messages.some(d => d.id === m.id))]
+          .sort((a, b) => a.sequence - b.sequence)
+      : detail.messages
+    state = {
+      ...state,
+      groups: state.groups.map(g => (g.id === groupId ? detail.group : g)),
+      roomsByGroupId: {
+        ...state.roomsByGroupId,
+        [groupId]: {
+          group: detail.group,
+          messages: mergedMessages,
+          hasEarlier: detail.hasEarlier,
+        },
+      },
+    }
+    emit()
+    notifyBadgesAndStrip()
+    return state.roomsByGroupId[groupId]!
+  } catch {
+    return null
+  }
+}
+
+const activityInflight = new Map<string, Promise<BotActivitySnapshot | null>>()
+
+export async function refreshBotActivity(botId: string | null | undefined): Promise<BotActivitySnapshot | null> {
+  if (!botId || !win()?.klaus?.bots?.activity) return null
+  const existing = activityInflight.get(botId)
+  if (existing) return existing
+  const promise = win().klaus.bots.activity({ id: botId })
+    .then((activity: BotActivitySnapshot) => {
+      if (!activity || !state.bots.some(b => b.id === botId)) return null
+      state = {
+        ...state,
+        activityByBotId: {
+          ...state.activityByBotId,
+          [botId]: activity,
+        },
+      }
+      emit()
+      notifyBadgesAndStrip()
+      return activity
+    })
+    .catch(() => null)
+    .finally(() => {
+      activityInflight.delete(botId)
+    })
+  activityInflight.set(botId, promise)
+  return promise
+}
+
+export async function refreshAllBotsActivity(): Promise<void> {
+  await Promise.all(state.bots.map(bot => refreshBotActivity(bot.id)))
+}
+
+function applyUpNextForBot(botId: string, upNext: BotUpNextSnapshot): void {
+  const existing = state.activityByBotId[botId]
+  if (!existing) {
+    void refreshBotActivity(botId)
+    return
+  }
+  state = {
+    ...state,
+    activityByBotId: {
+      ...state.activityByBotId,
+      [botId]: {
+        ...existing,
+        upNext,
+      },
+    },
+  }
+  emit()
+  notifyBadgesAndStrip()
+}
+
+export async function triggerBotLookNow(botId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.lookNow) return
+  const upNext = await win().klaus.bots.lookNow({ botId })
+  applyUpNextForBot(botId, upNext)
+}
+
+export async function stopBotLookRun(botId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.stopLook) return
+  const upNext = await win().klaus.bots.stopLook({ botId })
+  applyUpNextForBot(botId, upNext)
+}
+
+export async function dismissBotSuggestion(botId: string, suggestionId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.dismissSuggestion) return
+  const upNext = await win().klaus.bots.dismissSuggestion({ botId, suggestionId })
+  applyUpNextForBot(botId, upNext)
+}
+
+export async function acceptBotSuggestion(botId: string, suggestionId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.startSuggestion) return
+  const res = await win().klaus.bots.startSuggestion({ botId, suggestionId, sendImmediately: true })
+  applyUpNextForBot(botId, res.upNext)
+  await openBotHomeChat(botId)
+}
+
+export async function markBotUpNextSeen(botId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.markUpNextSeen) return
+  const upNext = await win().klaus.bots.markUpNextSeen({ botId })
+  applyUpNextForBot(botId, upNext)
+}
+
+export function syncBotPanelSurfaceState(mode: string, open: boolean): void {
+  if (state.panelMode === mode && state.panelOpen === open) return
+  state = { ...state, panelMode: mode, panelOpen: open }
+  emit()
+}
+
+export function setBotSettingsOpenInPanel(open: boolean): void {
+  if (state.settingsOpenInPanel === open) return
+  state = { ...state, settingsOpenInPanel: open }
+  emit()
+}
+
+export function syncBotsRailSection(section: string): void {
+  if (state.railSection === section) return
+  state = { ...state, railSection: section }
+  emit()
+  if (section === 'bots') {
+    void refreshAllBotsActivity()
+    void refreshBotGroupsList()
+  }
+}
+
+export function syncBotSessionsProjection(input: {
+  dispatched: BotDispatchedSessionInfo[]
+  homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
+  currentSessionId: string | null
+}): void {
+  const matchedBot = input.currentSessionId && state.subMode !== 'group'
+    ? state.bots.find(b => b.homeSessionId === input.currentSessionId)
+    : null
+  const botSwitched = Boolean(matchedBot && state.activeBotId !== matchedBot.id)
+  state = {
+    ...state,
+    dispatchedSessions: input.dispatched,
+    homeSessionStatusById: input.homeStatus,
+    ...(botSwitched && matchedBot
+      ? {
+          activeBotId: matchedBot.id,
+          activeTarget: { kind: 'bot', botId: matchedBot.id },
+          settingsOpenInPanel: false,
+        }
+      : {}),
+  }
+  emit()
+  if (botSwitched && matchedBot) {
+    void refreshBotActivity(matchedBot.id)
+  }
+}
+
+export function findBotById(botId: string | null | undefined): BotDetail | null {
+  if (!botId) return null
+  return state.bots.find(bot => bot.id === botId) ?? null
+}
+
+export function findBotGroupById(groupId: string | null | undefined): BotGroupSummary | null {
+  if (!groupId) return null
+  return state.groups.find(g => g.id === groupId) ?? null
+}
+
+export function findBotByHomeSessionId(sessionId: string | null | undefined): BotDetail | null {
+  if (!sessionId) return null
+  return state.bots.find(bot => bot.homeSessionId === sessionId) ?? null
+}
+
+export function isBotHomeSession(
+  sessionId: string | null | undefined,
+  session?: { threadSource?: string | null; workdir?: string | null } | null,
+): boolean {
+  if (parseBotGroupScopeId(sessionId)) return true
+  if (session?.threadSource === 'bot') return true
+  if (session?.threadSource === 'automation' || session?.threadSource === 'channel') return false
+  if (sessionId && state.bots.some(bot => bot.homeSessionId === sessionId)) return true
+  const workdir = typeof session?.workdir === 'string' && session.workdir.trim()
+    ? session.workdir.trim().replace(/[\\/]+$/, '')
+    : null
+  if (workdir && state.bots.some(bot => bot.botDir && bot.botDir.replace(/[\\/]+$/, '') === workdir)) {
+    return true
+  }
+  return false
+}
+
+export function activeNeedsYouItems(botId: string, s: BotsClientState = state, now = Date.now()): BotItem[] {
+  const items = s.activityByBotId[botId]?.items ?? []
+  return items.filter(item => item.status === 'needs_you' && (!item.snoozedUntil || item.snoozedUntil <= now))
+}
+
+export function unseenSuggestionsCount(botId: string, s: BotsClientState = state): number {
+  const upNext = s.activityByBotId[botId]?.upNext
+  if (!upNext) return 0
+  const seenAt = upNext.state.seenAt || 0
+  return upNext.items.filter(item => item.status === 'open' && item.createdAt > seenAt).length
+}
+
+export interface BotAggregateMetrics {
+  waitingCount: number
+  workingCount: number
+  unreadCount: number
+  unseenSuggestions: number
+  totalTasks: number
+  latestActivityAt: number
+}
+
+export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): BotAggregateMetrics {
+  const tasks = s.dispatchedSessions.filter(item => item.botId === bot.id)
+  const home = bot.homeSessionId ? s.homeSessionStatusById[bot.homeSessionId] : undefined
+  const needsYou = activeNeedsYouItems(bot.id, s)
+  const coveredSessions = new Set<string>()
+  for (const item of needsYou) {
+    for (const sid of item.linkedSessionIds) coveredSessions.add(sid)
+  }
+  const extraWaitingTasks = tasks.filter(t => t.waiting && !coveredSessions.has(t.id)).length
+  const waitingCount = needsYou.length + extraWaitingTasks + (home?.waiting ? 1 : 0)
+  const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a => a.running).length
+  const lookRunning = s.activityByBotId[bot.id]?.upNext?.state.running ? 1 : 0
+  const workingCount = tasks.filter(t => t.working && !t.waiting).length + (home?.working && !home?.waiting ? 1 : 0) + runningAutos + lookRunning
+  const unreadCount = (home?.unread ? 1 : 0) + tasks.filter(t => t.unread && !t.waiting).length
+  const unseenSuggestions = unseenSuggestionsCount(bot.id, s)
+  let latestActivityAt = Math.max(bot.updatedAt || 0, home?.updatedAt || 0)
+  for (const t of tasks) {
+    if (t.updatedAt > latestActivityAt) latestActivityAt = t.updatedAt
+  }
+  for (const item of s.activityByBotId[bot.id]?.items ?? []) {
+    if (item.updatedAt > latestActivityAt) latestActivityAt = item.updatedAt
+  }
+  return {
+    waitingCount,
+    workingCount,
+    unreadCount,
+    unseenSuggestions,
+    totalTasks: tasks.length,
+    latestActivityAt,
+  }
+}
+
+export function computeTotalBotsAttention(s: BotsClientState = state): { waitingTotal: number; unreadTotal: number } {
+  let waitingTotal = 0
+  let unreadTotal = 0
+  for (const bot of s.bots) {
+    const m = computeBotMetrics(bot, s)
+    waitingTotal += m.waitingCount
+    if (m.waitingCount === 0 && (m.unreadCount > 0 || m.unseenSuggestions > 0)) unreadTotal += 1
+  }
+  for (const group of s.groups) {
+    if (group.unreadCount > 0) unreadTotal += 1
+  }
+  return { waitingTotal, unreadTotal }
+}
+
+export function attentionBadgeForSession(sessionId: string | null | undefined, s: BotsClientState = state): string {
+  const groupId = parseBotGroupScopeId(sessionId)
+  if (groupId) {
+    const group = s.groups.find(g => g.id === groupId)
+    if (!group) return ''
+    let waiting = 0
+    for (const member of group.members) {
+      const bot = s.bots.find(b => b.id === member.botId)
+      if (bot) waiting += computeBotMetrics(bot, s).waitingCount
+    }
+    return waiting > 0 ? String(waiting) : ''
+  }
+  const bot = findBotByHomeSessionId(sessionId)
+  if (!bot) return ''
+  const metrics = computeBotMetrics(bot, s)
+  return metrics.waitingCount > 0 ? String(metrics.waitingCount) : ''
+}
+
+export async function openBotHomeChat(
+  botId: string,
+  options?: { panelTab?: BotPanelTabMode; openSettings?: boolean },
+): Promise<void> {
+  if (!state.loaded) await refreshBotsList()
+  const target = state.bots.find(b => b.id === botId) ?? state.bots[0] ?? null
+  if (!target) {
+    openBotCreateView()
+    return
+  }
+  const preferredTab = options?.panelTab ?? (options?.openSettings ? 'bot-persona' : undefined)
+  state = {
+    ...state,
+    activeBotId: target.id,
+    activeTarget: { kind: 'bot', botId: target.id },
+    subMode: 'chat',
+    settingsOpenInPanel: false,
+    railSection: 'bots',
+  }
+  emit()
+  win()?.klausHideBotGroupRoomSurface?.()
+  win()?.klausBeginBotHomeNavigation?.(target.homeSessionId ?? null)
+  let sessionId = target.homeSessionId
+  if (!sessionId && win()?.klaus?.bots?.ensureHomeSession) {
+    const ensured = await win().klaus.bots.ensureHomeSession({ id: target.id })
+    sessionId = ensured.sessionId
+    await refreshBotsList()
+  }
+  void refreshBotActivity(target.id)
+  if (sessionId) {
+    win()?.klausOpenBotChatSession?.(sessionId, preferredTab)
+  }
+}
+
+export async function openBotGroupRoom(
+  groupId: string,
+  options?: { panelTab?: BotPanelTabMode },
+): Promise<void> {
+  if (!state.groupsLoaded) await refreshBotGroupsList()
+  const group = state.groups.find(g => g.id === groupId) ?? state.groups[0] ?? null
+  if (!group) {
+    openBotGroupCreateView()
+    return
+  }
+  state = {
+    ...state,
+    activeGroupId: group.id,
+    activeTarget: { kind: 'group', groupId: group.id },
+    subMode: 'group',
+    settingsOpenInPanel: false,
+    railSection: 'bots',
+    groups: state.groups.map(g => (g.id === group.id ? { ...g, unreadCount: 0 } : g)),
+  }
+  emit()
+  win()?.klausOpenBotGroupRoomSurface?.(group.id, options?.panelTab)
+  notifyBadgesAndStrip()
+  await loadBotGroupRoom(group.id)
+  for (const member of group.members) {
+    void refreshBotActivity(member.botId)
+  }
+}
+
+export function openBotSettingsInPanel(botId?: string): void {
+  const targetId = botId ?? state.activeBotId ?? state.bots[0]?.id
+  if (!targetId) return
+  void openBotHomeChat(targetId, { panelTab: 'bot-persona' })
+}
+
+export function openBotGroupSettingsInPanel(groupId?: string): void {
+  const targetId = groupId ?? state.activeGroupId ?? state.groups[0]?.id
+  if (!targetId) return
+  void openBotGroupRoom(targetId, { panelTab: 'bot-persona' })
+}
+
+export function openBotOverlaySubMode(
+  subMode: Exclude<BotViewSubMode, 'chat' | 'group'>,
+  options?: { botId?: string; templateId?: BotTemplateId | null },
+): void {
+  if (subMode === 'settings') {
+    openBotSettingsInPanel(options?.botId)
+    return
+  }
+  if (subMode === 'tasks') {
+    const targetId = options?.botId ?? state.activeBotId ?? state.bots[0]?.id
+    if (targetId) void openBotHomeChat(targetId, { panelTab: 'bot-chats' })
+    return
+  }
+  state = {
+    ...state,
+    ...(options?.botId ? { activeBotId: options.botId } : {}),
+    subMode,
+    createTemplateId: options?.templateId ?? (subMode === 'create' ? 'dev' : null),
+  }
+  emit()
+  win()?.klausHideBotGroupRoomSurface?.()
+  win()?.klausOpenBotsOverlayView?.()
+}
+
+export function openBotCreateView(templateId: BotTemplateId | null = 'dev'): void {
+  openBotOverlaySubMode('create', { templateId })
+}
+
+export function openBotGroupCreateView(): void {
+  openBotOverlaySubMode('create-group')
+}
+
+export function returnFromBotsCreateOverlay(): void {
+  if (state.activeTarget?.kind === 'group' && state.activeGroupId && state.groups.some(g => g.id === state.activeGroupId)) {
+    void openBotGroupRoom(state.activeGroupId)
+    return
+  }
+  const botId = state.activeBotId ?? state.bots[0]?.id
+  if (botId) {
+    void openBotHomeChat(botId)
+  }
+}
+
+export function pickNextAttentionBotId(excludeBotId?: string | null, s: BotsClientState = state): string | null {
+  const waiting = s.bots.filter(b => computeBotMetrics(b, s).waitingCount > 0)
+  const otherWaiting = excludeBotId ? waiting.find(b => b.id !== excludeBotId) : undefined
+  if (otherWaiting) return otherWaiting.id
+  if (waiting[0]) return waiting[0].id
+  const unread = s.bots.filter(b => computeBotMetrics(b, s).unreadCount > 0)
+  const otherUnread = excludeBotId ? unread.find(b => b.id !== excludeBotId) : undefined
+  return otherUnread?.id ?? unread[0]?.id ?? null
+}
+
+export async function createBotAndOpen(input: BotCreateInput): Promise<BotDetail | null> {
+  if (!win()?.klaus?.bots?.create) return null
+  const created = await win().klaus.bots.create(input)
+  applyBotsSnapshot(created.snapshot)
+  await openBotHomeChat(created.bot.id)
+  return created.bot
+}
+
+export async function createBotGroupAndOpen(input: BotGroupCreateInput): Promise<BotGroupSummary | null> {
+  if (!win()?.klaus?.bots?.createGroup) return null
+  const created = await win().klaus.bots.createGroup(input)
+  applyBotGroupsSnapshot(created.snapshot)
+  await openBotGroupRoom(created.group.id)
+  return created.group
+}
+
+export async function updateBotGroupProfile(input: BotGroupUpdateInput): Promise<BotGroupSummary | null> {
+  if (!win()?.klaus?.bots?.updateGroup) return null
+  const updated = await win().klaus.bots.updateGroup(input)
+  applyBotGroupsSnapshot(updated.snapshot)
+  return updated.group
+}
+
+export async function deleteBotGroupRoom(groupId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.deleteGroup) return
+  const wasActive = state.subMode === 'group' && state.activeGroupId === groupId
+  const snapshot = await win().klaus.bots.deleteGroup({ id: groupId })
+  applyBotGroupsSnapshot(snapshot)
+  if (wasActive) {
+    if (snapshot.groups.length > 0) {
+      await openBotGroupRoom(snapshot.groups[0]!.id)
+    } else if (state.bots.length > 0) {
+      await openBotHomeChat(state.activeBotId ?? state.bots[0]!.id)
+    } else {
+      openBotCreateView('dev')
+    }
+  }
+}
+
+export async function reorderBotGroupsList(order: string[]): Promise<void> {
+  if (!win()?.klaus?.bots?.reorderGroups) return
+  const snapshot = await win().klaus.bots.reorderGroups({ order })
+  applyBotGroupsSnapshot(snapshot)
+}
+
+export async function sendBotGroupMessage(input: BotGroupSendInput): Promise<BotGroupMessage | null> {
+  if (!win()?.klaus?.bots?.sendGroupMessage) return null
+  const res = await win().klaus.bots.sendGroupMessage(input)
+  handleBotGroupPushEvent({
+    type: 'room-updated',
+    groupId: input.groupId,
+    group: res.group,
+    message: res.message,
+  })
+  return res.message
+}
+
+export async function stopBotGroupExecution(groupId: string, botId?: string): Promise<void> {
+  if (!win()?.klaus?.bots?.stopGroup) return
+  const res = await win().klaus.bots.stopGroup({ groupId, ...(botId ? { botId } : {}) })
+  handleBotGroupPushEvent({
+    type: 'room-updated',
+    groupId,
+    group: res.group,
+  })
+}
+
+export async function updateBotProfile(input: BotUpdateInput): Promise<BotDetail | null> {
+  if (!win()?.klaus?.bots?.update) return null
+  const updated = await win().klaus.bots.update(input)
+  applyBotsSnapshot(updated.snapshot)
+  await refreshBotActivity(updated.bot.id)
+  return updated.bot
+}
+
+export async function deleteBotProfile(botId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.delete) return
+  const snapshot = await win().klaus.bots.delete({ id: botId })
+  applyBotsSnapshot(snapshot)
+  await refreshBotGroupsList()
+  if (snapshot.bots.length > 0) {
+    await openBotHomeChat(snapshot.bots[0]!.id)
+  } else {
+    openBotCreateView('dev')
+  }
+}
+
+export async function reorderBotsList(order: string[]): Promise<void> {
+  if (!win()?.klaus?.bots?.reorder) return
+  const snapshot = await win().klaus.bots.reorder({ order })
+  applyBotsSnapshot(snapshot)
+}
+
+export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem | null> {
+  if (!win()?.klaus?.bots?.upsertItem) return null
+  const res = await win().klaus.bots.upsertItem(input)
+  const existing = state.activityByBotId[input.botId]
+  if (existing) {
+    state = {
+      ...state,
+      activityByBotId: {
+        ...state.activityByBotId,
+        [input.botId]: { ...existing, items: res.items },
+      },
+    }
+    emit()
+    notifyBadgesAndStrip()
+  } else {
+    void refreshBotActivity(input.botId)
+  }
+  return res.item
+}
+
+export async function deleteBotItem(botId: string, itemId: string): Promise<void> {
+  if (!win()?.klaus?.bots?.deleteItem) return
+  const res = await win().klaus.bots.deleteItem({ botId, id: itemId })
+  const existing = state.activityByBotId[botId]
+  if (existing) {
+    state = {
+      ...state,
+      activityByBotId: {
+        ...state.activityByBotId,
+        [botId]: { ...existing, items: res.items },
+      },
+    }
+    emit()
+    notifyBadgesAndStrip()
+  }
+}
+
+export async function toggleBotSystemConnector(botId: string, connectorId: string, enabled: boolean): Promise<void> {
+  if (!win()?.klaus?.bots?.setConnector) return
+  const res = await win().klaus.bots.setConnector({ botId, connectorId, enabled })
+  const nextBots = state.bots.map(b => (b.id === res.bot.id ? res.bot : b))
+  state = {
+    ...state,
+    bots: nextBots,
+    activityByBotId: {
+      ...state.activityByBotId,
+      [botId]: res.activity,
+    },
+  }
+  emit()
+  notifyBadgesAndStrip()
+}
+
+export function jumpFromBotToSession(sessionId: string, _botId?: string | null): void {
+  win()?.klausJumpToChatSessionFromBot?.(sessionId)
+}

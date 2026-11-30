@@ -12,6 +12,7 @@
 import { parseBrowserTabMention, type BrowserTabMention } from './browser-tab-mention'
 
 const CONVERSATION_LINK_RE = /\[([^\]\n]{1,200})\]\(klaus:conversation\/([A-Za-z0-9_-]{1,128})\)/g
+const BOT_LINK_RE = /\[((?:\\.|[^\]\\\n]){1,200})\]\(klaus:bot\/([a-z0-9][a-z0-9_-]{0,62})\)/g
 const BROWSER_TAB_LINK_RE = /\[([^\]\n]*)\]\((plugin:\/\/browser@klaus-bundled\?[^\s<>)]*)\)/g
 const RESOURCE_LINK_RE = /\[((?:\\.|[^\]\\\n]){1,400})\]\(klaus:(skill|plugin|mcp|file|folder)\/([^\s<>?)]{1,4096})(?:\?path=([^\s<>)]{1,16384}))?\)/g
 
@@ -33,8 +34,18 @@ export interface ConversationReference {
   id: string
 }
 
+export interface BotReference {
+  name: string
+  id: string
+}
+
+export function botReferenceValue(name: string, id: string): string {
+  const label = name.replace(/[\r\n]+/g, ' ').replace(/([\\\[\]])/g, '\\$1')
+  return `[${label}](klaus:bot/${id})`
+}
+
 export interface ScannedReferenceToken {
-  kind: 'conversation' | 'browser-tab' | ResourceReferenceKind
+  kind: 'conversation' | 'bot' | 'browser-tab' | ResourceReferenceKind
   name: string
   value: string
   range: { start: number; end: number }
@@ -51,6 +62,18 @@ export function conversationReferencesIn(text: string): ConversationReference[] 
     const id = match[2]!
     if (seen.some(row => row.id === id)) continue
     seen.push({ title: match[1]!, id })
+  }
+  return seen
+}
+
+/** The distinct Bots a request text links, in first-seen order. */
+export function botReferencesIn(text: string): BotReference[] {
+  const seen: BotReference[] = []
+  BOT_LINK_RE.lastIndex = 0
+  for (const match of String(text || '').matchAll(BOT_LINK_RE)) {
+    const id = match[2]!
+    if (seen.some(row => row.id === id)) continue
+    seen.push({ name: match[1]!.replace(/\\([\\\[\]])/g, '$1'), id })
   }
   return seen
 }
@@ -87,6 +110,17 @@ export function scannableReferenceTokens(text: string): ScannedReferenceToken[] 
     tokens.push({
       kind: 'conversation',
       name: match[1]!,
+      value,
+      range: { start: match.index, end: match.index + value.length },
+      id: match[2]!,
+    })
+  }
+  BOT_LINK_RE.lastIndex = 0
+  for (const match of source.matchAll(BOT_LINK_RE)) {
+    const value = match[0]!
+    tokens.push({
+      kind: 'bot',
+      name: match[1]!.replace(/\\([\\\[\]])/g, '$1'),
       value,
       range: { start: match.index, end: match.index + value.length },
       id: match[2]!,

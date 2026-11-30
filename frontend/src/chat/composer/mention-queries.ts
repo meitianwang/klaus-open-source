@@ -1,5 +1,6 @@
 import { rememberComposerPluginVisuals, referenceCapabilityTile } from './capability-chip-visuals'
 import type { FriendSummary } from '../../../../shared/friends'
+import type { BotGlyph, BotRecord, BotTone } from '../../../../shared/bots'
 import type { MentionEntry } from './slash-menu'
 import { queryClient } from '../../app/query-client'
 import { friendDisplayName } from '../../pages/friends/display-name'
@@ -46,6 +47,7 @@ export interface FileHitRow { rel: string; name: string; isDir: boolean }
 // --- Query keys ---
 
 export const MENTION_PLUGINS_KEY = 'mention-plugins'
+export const MENTION_BOTS_KEY = 'mention-bots'
 export const MENTION_FRIENDS_KEY = 'mention-friends'
 export const MENTION_DEVICES_KEY = 'mention-devices'
 export const MENTION_CONVERSATIONS_KEY = 'mention-conversations'
@@ -53,6 +55,7 @@ export const MENTION_BROWSER_TABS_KEY = 'mention-browser-tabs'
 
 /** Plugins are listed per session (project-scoped skills differ), so the key carries it. */
 export const pluginsQueryKey = (sessionId: string | null): readonly unknown[] => [MENTION_PLUGINS_KEY, sessionId]
+export const botsQueryKey = (): readonly unknown[] => [MENTION_BOTS_KEY]
 export const friendsQueryKey = (): readonly unknown[] => [MENTION_FRIENDS_KEY]
 export const devicesQueryKey = (): readonly unknown[] => [MENTION_DEVICES_KEY]
 export const conversationsQueryKey = (query: string): readonly unknown[] => [MENTION_CONVERSATIONS_KEY, query.trim()]
@@ -98,6 +101,7 @@ export function subscribeBrowserTabMentionChanges(api: any, sessionId: string | 
 
 /** Conversation titles appear the moment a chat is created; keep this short. */
 export const CONVERSATIONS_STALE_MS = 5_000
+export const BOTS_STALE_MS = 5_000
 /** Device online/offline drifts on its own (the settings island polls it), so keep this short too. */
 export const FRIENDS_STALE_MS = 5_000
 export const DEVICES_STALE_MS = 5_000
@@ -127,6 +131,15 @@ export async function fetchPluginRows(sessionId: string | null): Promise<PluginR
     .filter((row: PluginRow) => !!row.name)
   rememberComposerPluginVisuals(rows)
   return rows
+}
+
+/** Peer Bots configured on this computer. An absent API yields no rows, not an error. */
+export async function fetchBotRows(): Promise<BotRecord[]> {
+  const api = klaus()?.bots
+  if (!api?.list) return []
+  const snapshot = await api.list()
+  return (Array.isArray(snapshot?.bots) ? snapshot.bots : [])
+    .filter((row: BotRecord) => !!row?.id && !!row?.name)
 }
 
 /** Friend requests are management-only; mention choices are accepted relationships. */
@@ -225,6 +238,22 @@ function deviceStatusLabel(status: string, t: Translate): string {
   return t('mobile_bridge_device_offline')
 }
 
+export function projectBotRows(rows: BotRecord[], currentSessionId: string | null, t: Translate): MentionEntry[] {
+  return rows
+    .filter(row => !currentSessionId || row.homeSessionId !== currentSessionId)
+    .map((row): MentionEntry => ({
+      name: row.name,
+      path: `bot:${row.id}`,
+      botId: row.id,
+      botTone: row.tone as BotTone,
+      botGlyph: row.glyph as BotGlyph,
+      rel: [row.paused ? t('bots_panel_status_paused') : '', row.description].filter(Boolean).join(' · '),
+      isDir: false,
+      kind: 'bot' as const,
+      aliases: [row.id],
+    }))
+}
+
 export function projectFriendRows(rows: FriendSummary[], t: Translate): MentionEntry[] {
   return rows.map(row => ({
     name: friendDisplayName(row),
@@ -255,15 +284,22 @@ export function projectDeviceRows(rows: DeviceRow[], t: Translate): MentionEntry
   }))
 }
 
-export function projectConversationRows(rows: ConversationRow[], t: Translate): MentionEntry[] {
-  return rows.map((row): MentionEntry => ({
-    name: row.title,
-    path: row.id,
-    rel: t('mention_conversation_detail'),
-    isDir: false,
-    conversationId: row.id,
-    kind: 'conversation' as const,
-  }))
+export function projectConversationRows(
+  rows: ConversationRow[],
+  t: Translate,
+  currentSessionId?: string | null,
+  excludedSessionIds?: ReadonlySet<string>,
+): MentionEntry[] {
+  return rows
+    .filter(row => (!currentSessionId || row.id !== currentSessionId) && !excludedSessionIds?.has(row.id))
+    .map((row): MentionEntry => ({
+      name: row.title,
+      path: row.id,
+      rel: t('mention_conversation_detail'),
+      isDir: false,
+      conversationId: row.id,
+      kind: 'conversation' as const,
+    }))
 }
 
 export function projectBrowserTabRows(rows: BrowserTabMention[]): MentionEntry[] {

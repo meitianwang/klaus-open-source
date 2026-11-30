@@ -2,6 +2,7 @@
 
 export type PrimaryRailSection =
   | 'chats'
+  | 'bots'
   | 'teamCollaboration'
   | 'extensions'
   | 'channels'
@@ -12,11 +13,14 @@ export type PrimaryRailSection =
 
 export type ExtensionSubView = 'mcp' | 'skills' | 'plugins' | 'slashCommands' | 'agents'
 
-export type SessionModuleOwner = 'chats' | 'channels' | 'friends' | 'cron'
+export type SessionModuleOwner = 'chats' | 'bots' | 'channels' | 'friends' | 'cron'
 
 export interface SessionOwnerProbe {
   id?: string | null
   threadSource?: string | null
+  botId?: string | null
+  botRole?: string | null
+  initiatedByBotId?: string | null
   friendGroupId?: string | null
   automation?: { taskId?: string | null } | null
   hostMetadata?: Record<string, unknown> | null
@@ -27,6 +31,7 @@ export function classifySessionModuleOwner(session: SessionOwnerProbe | null | u
   if (isChannel) return 'channels'
   if (!session) return 'chats'
   const meta = session.hostMetadata ?? session.host_metadata
+  if (session.threadSource === 'bot' || meta?.threadSource === 'bot') return 'bots'
   if (session.friendGroupId || session.threadSource === 'friend' || meta?.threadSource === 'friend'
     || meta?.friendTask || meta?.friend || meta?.friendPeerName) return 'friends'
   if (session.threadSource === 'automation' || session.automation?.taskId
@@ -60,7 +65,8 @@ export function resolvePrimaryRailSection(
   if (settingsOpen) return 'settings'
   if (isExtensionSubView(nonChatView)) return 'extensions'
   if (
-    nonChatView === 'teamCollaboration'
+    nonChatView === 'bots'
+    || nonChatView === 'teamCollaboration'
     || nonChatView === 'channels'
     || nonChatView === 'cron'
     || nonChatView === 'memory'
@@ -69,6 +75,7 @@ export function resolvePrimaryRailSection(
     return nonChatView
   }
   if (sessionOwner === true || sessionOwner === 'channels') return 'channels'
+  if (sessionOwner === 'bots') return 'bots'
   if (sessionOwner === 'friends') return 'friends'
   if (sessionOwner === 'cron') return 'cron'
   return 'chats'
@@ -76,6 +83,7 @@ export function resolvePrimaryRailSection(
 
 const RAIL_SECTION_TITLE_KEYS: Record<PrimaryRailSection, string> = {
   chats: 'sidebar_section_chats',
+  bots: 'bots',
   teamCollaboration: 'tc_nav',
   extensions: 'extensions',
   channels: 'channels',

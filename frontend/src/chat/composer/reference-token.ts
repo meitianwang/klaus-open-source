@@ -1,10 +1,10 @@
 import { isConnectorIdentity, safeChipImageSrc } from './capability-chip-visuals'
 import { FRIEND_ID_PATTERN, friendMentionValue } from '../../../../shared/friends'
 import type { BrowserTabMention } from '../../../../shared/browser-tab-mention'
-import { scannableReferenceTokens } from '../../../../shared/composer-reference-scan'
+import { botReferenceValue, scannableReferenceTokens } from '../../../../shared/composer-reference-scan'
 import { browserTabReference, normalizeBrowserTabMention } from './browser-tab-reference'
 
-export type ComposerReferenceKind = 'skill' | 'mcp' | 'agent' | 'plugin' | 'device' | 'conversation' | 'browser-tab' | 'friend' | 'file' | 'folder'
+export type ComposerReferenceKind = 'skill' | 'mcp' | 'agent' | 'plugin' | 'device' | 'conversation' | 'bot' | 'browser-tab' | 'friend' | 'file' | 'folder'
 
 export interface ComposerReferenceToken {
   kind: ComposerReferenceKind
@@ -33,7 +33,7 @@ const CONFIGURED_AGENT_RE = /(^|\s)(@agent-([A-Za-z0-9_:.@-]+))(?=\s|$)/g
 function validReference(text: string, value: unknown): ComposerReferenceToken | null {
   if (!value || typeof value !== 'object') return null
   const candidate = value as Partial<ComposerReferenceToken>
-  const kind = candidate.kind === 'skill' || candidate.kind === 'mcp' || candidate.kind === 'agent' || candidate.kind === 'plugin' || candidate.kind === 'device' || candidate.kind === 'conversation' || candidate.kind === 'browser-tab' || candidate.kind === 'friend' || candidate.kind === 'file' || candidate.kind === 'folder' ? candidate.kind : null
+  const kind = candidate.kind === 'skill' || candidate.kind === 'mcp' || candidate.kind === 'agent' || candidate.kind === 'plugin' || candidate.kind === 'device' || candidate.kind === 'conversation' || candidate.kind === 'bot' || candidate.kind === 'browser-tab' || candidate.kind === 'friend' || candidate.kind === 'file' || candidate.kind === 'folder' ? candidate.kind : null
   const name = typeof candidate.name === 'string' ? candidate.name.trim() : ''
   const tokenValue = typeof candidate.value === 'string' ? candidate.value : ''
   const range = candidate.range
@@ -42,6 +42,7 @@ function validReference(text: string, value: unknown): ComposerReferenceToken | 
   if (range.start < 0 || range.end <= range.start || range.end > text.length) return null
   if (text.slice(range.start, range.end) !== tokenValue) return null
   if (kind === 'friend' && (typeof candidate.id !== 'string' || !FRIEND_ID_PATTERN.test(candidate.id) || tokenValue !== friendMentionValue(candidate.id))) return null
+  if (kind === 'bot' && (typeof candidate.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.id) || tokenValue !== botReferenceValue(name, candidate.id))) return null
   const browserTab = kind === 'browser-tab' ? normalizeBrowserTabMention(candidate.browserTab) : null
   if (kind === 'browser-tab' && (!browserTab || browserTabReference(browserTab).value !== tokenValue)) return null
   return {

@@ -12,6 +12,8 @@ import { useStore } from 'zustand'
 import { QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { escapeHtml } from '../transcript/factories'
+import { BotAvatar } from '../../pages/bots/BotAvatar'
+import type { BotGlyph, BotTone } from '../../../../shared/bots'
 import { FriendAvatar } from '../../pages/friends/FriendsDialog'
 import { useFriendsFeatureEnabled } from '../../pages/friends/feature-enabled'
 import { pluginMentionNames } from '../../pages/skills/localize'
@@ -20,12 +22,13 @@ import { useT } from '../../i18n'
 import { queryClient } from '../../app/query-client'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
 import {
+  botsQueryKey, BOTS_STALE_MS, fetchBotRows, projectBotRows,
   conversationsQueryKey, CONVERSATIONS_STALE_MS, CONVERSATION_QUERY_DEBOUNCE_MS,
   devicesQueryKey, DEVICES_STALE_MS, friendsQueryKey, FRIENDS_STALE_MS, fetchFriendRows, projectFriendRows,
   fetchConversationRows, fetchDeviceRows, fetchPluginRows, browserTabsQueryOptions, subscribeBrowserTabMentionChanges, MENTION_BROWSER_TABS_KEY,
   pluginsQueryKey, PLUGINS_STALE_MS,
   projectConversationRows, projectDeviceRows, projectFileRows, projectPluginRows,
-  type FileHitRow,
+  type ConversationRow, type FileHitRow,
 } from './mention-queries'
 import { WorkspaceFileSearchSession } from './workspace-file-search-session'
 import {
@@ -53,6 +56,10 @@ export interface MentionEntry {
   deviceId?: string
   /** Friend mentions address the accepted relationship, resolved by the host. */
   friendId?: string
+  /** Peer Bot mentions address a local Bot coordinator by id. */
+  botId?: string
+  botTone?: BotTone
+  botGlyph?: BotGlyph
   /** Conversation mentions carry the local session id the chip addresses. */
   conversationId?: string
   browserTab?: BrowserTabMention
@@ -61,7 +68,7 @@ export interface MentionEntry {
   /** Category rows enter a search level instead of inserting a mention. */
   category?: 'files' | 'folders'
   /** Non-file mention entries insert plain text instead of attaching a path. */
-  kind?: 'plugin' | 'device' | 'conversation' | 'category' | 'browser-tab' | 'friend' | 'mcp' | 'command' | 'action' | 'agent'
+  kind?: 'plugin' | 'device' | 'conversation' | 'bot' | 'category' | 'browser-tab' | 'friend' | 'mcp' | 'command' | 'action' | 'agent'
   command?: any
   action?: () => void
   icon?: string
@@ -104,6 +111,7 @@ export interface SlashMenuActions {
   contextCatalogScope?: string
   contextMcp?(sessionId: string | null, root?: string): Promise<ComposerMcpVisual[]>
   contextActions?(): MentionEntry[]
+  recentConversations?(sessionId: string | null): ConversationRow[]
   onRequestClose?(): void
   /** Dismiss a settled empty query that has continued into prose. */
   onMentionMenuEmpty(): void
@@ -291,6 +299,18 @@ function MentionMenu({ request, actions, store }: {
     staleTime: PLUGINS_STALE_MS,
     enabled: isCategoryLevel,
   })
+  const bots = useQuery({
+    queryKey: botsQueryKey(),
+    queryFn: fetchBotRows,
+    staleTime: BOTS_STALE_MS,
+    enabled: isCategoryLevel,
+  })
+  useEffect(() => {
+    const unsubscribe = window.klaus?.on?.botsChanged?.(() => {
+      void queryClient.invalidateQueries({ queryKey: botsQueryKey() })
+    })
+    return () => unsubscribe?.()
+  }, [])
   const devices = useQuery({
     queryKey: devicesQueryKey(),
     queryFn: () => fetchDeviceRows(),
@@ -374,8 +394,19 @@ function MentionMenu({ request, actions, store }: {
       ],
       icon: actions.commandIconSvg(command),
     }))
+    const botHomeSessionIds = new Set(
+      (bots.data || []).map(item => item.homeSessionId).filter((id): id is string => typeof id === 'string' && id.length > 0),
+    )
+    const recentConversationRows = !normalizedQuery
+      ? projectConversationRows(actions.recentConversations?.(sessionId) || [], t, sessionId, botHomeSessionIds)
+      : []
     const sourceSections: MentionSection[] = [
       { key: 'context-actions', labelKey: 'composer_add_menu', rows: actions.contextActions?.() || [] },
+      remoteSection('bots', 'mention_group_bots', bots, rows => projectBotRows(rows, sessionId, t), '', {
+        loading: 'mention_group_bots_loading', error: 'mention_group_bots_error', empty: 'mention_group_empty',
+      }),
+      { key: 'recent-conversations', labelKey: 'mention_group_conversations', rows: recentConversationRows },
+      browserTabMentionSection(browserTabs, t),
       remoteSection('plugins', 'mention_group_plugins', plugins, rows => projectPluginRows(rows, pluginMentionNames), '', {
         loading: 'mention_group_plugins_loading', error: 'mention_group_plugins_error', empty: 'mention_group_empty',
       }),
@@ -389,7 +420,6 @@ function MentionMenu({ request, actions, store }: {
         isDir: false, kind: 'agent' as const, aliases: [agent.agentType!], icon: rawIconHtml('sb-nav-agents'),
       })), ...(agents.isError ? { state: { kind: 'error' as const, labelKey: 'composer_load_failed' } }
         : !agents.data && agents.isFetching ? { state: { kind: 'loading' as const, labelKey: 'loading' } } : {}) },
-      browserTabMentionSection(browserTabs, t),
       remoteSection('devices', 'mention_group_devices', devices, (rows) => projectDeviceRows(rows, t), '', {
         loading: 'mention_group_devices_loading', error: 'mention_group_devices_error', empty: 'mention_group_empty',
       }),
@@ -399,7 +429,7 @@ function MentionMenu({ request, actions, store }: {
       { key: 'commands', labelKey: 'composer_slash_commands', rows: commandRows.filter(row => actions.commandGroupKey(row.command) !== 'skills'),
         ...(commands.isError ? { state: { kind: 'error' as const, labelKey: 'composer_load_failed' } }
           : !commands.data && commands.isFetching ? { state: { kind: 'loading' as const, labelKey: 'loading' } } : {}) },
-      remoteSection('conversations', 'mention_group_conversations', { data: conversationData, isFetching: conversationsPending, isError: conversationsFailed }, rows => projectConversationRows(rows, t), '', {
+      remoteSection('conversations', 'mention_group_conversations', { data: conversationData, isFetching: conversationsPending, isError: conversationsFailed }, rows => projectConversationRows(rows, t, sessionId, botHomeSessionIds), '', {
         loading: 'mention_group_conversations_loading', error: 'mention_group_conversations_error', empty: 'mention_group_empty',
       }),
       { key: 'skills', labelKey: 'skills', rows: commandRows.filter(row => actions.commandGroupKey(row.command) === 'skills') },
@@ -408,7 +438,8 @@ function MentionMenu({ request, actions, store }: {
       }),
     ]
     return contextMenuSections(sourceSections, query)
-  }, [isCategoryLevel, scope, sessionId, root, query, friendsFeatureEnabled,
+  }, [isCategoryLevel, scope, sessionId, root, query, normalizedQuery, friendsFeatureEnabled,
+    bots.data, bots.isFetching, bots.isError,
     plugins.data, plugins.isFetching, plugins.isError, devices.data, devices.isFetching, devices.isError,
     friends.data, friends.isFetching, friends.isError, conversationData, conversationsPending, conversationsFailed,
     browserTabs.data, browserTabs.isFetching, browserTabs.isError, files.data, files.isFetching, files.isError,
@@ -488,6 +519,23 @@ function MentionMenu({ request, actions, store }: {
             <span className={styles['mention-menu-main']}>
               <span className={styles['mention-menu-name']}>{entry.name}</span>
               <span className={styles['mention-menu-path']}>{entry.rel}</span>
+            </span>
+          </button>
+        }
+        if (entry.kind === 'bot') {
+          return <button
+            type="button" key={`i-${row.sectionKey}-${entry.path}`} role="option"
+            data-context-key={entry.path}
+            className={`${styles['slash-menu-item']} workspace-mention-menu-item kls-select-item ${styles['mention-browser-tab']}` + (selectableIndex === activeIdx ? ' active' : '')}
+            aria-selected={selectableIndex === activeIdx ? 'true' : 'false'}
+            onMouseDown={event => event.preventDefault()}
+            onMouseMove={() => hover(selectableIndex)}
+            onClick={() => selectMention(entry)}
+          >
+            <span className={styles['mention-menu-icon']}><BotAvatar tone={entry.botTone ?? 'slate'} glyph={entry.botGlyph ?? 'bot'} size={18} /></span>
+            <span className={styles['mention-menu-main']}>
+              <span className={styles['mention-menu-name']}>{entry.name}</span>
+              {entry.rel && <span className={styles['mention-menu-path']}>{entry.rel}</span>}
             </span>
           </button>
         }

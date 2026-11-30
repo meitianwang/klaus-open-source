@@ -39,6 +39,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, openSync, readSync, readdirSync } from 'node:fs';
 import { persistentSessionIdentity, scratchDirectory, removeScratchDirectory, removeSessionSidecars } from './cleanup';
 import { conversationReferencesIn } from '../services/conversation-mention';
+import { botReferencesIn, type BotReference } from '../../shared/composer-reference-scan';
 import { deviceAddressesIn } from '../services/device-mention';
 import { browserTabReferencesIn, type BrowserTabMention } from '../../shared/browser-tab-mention';
 import { isNativeMediaSource } from '../../shared/media-input';
@@ -396,6 +397,8 @@ export interface SessionServiceDeps {
   browserTurnEnded?: (rendererId: string, turnId: string) => void;
   runtimePolicyProjection?: RuntimePolicyProjection;
   productContextNote?: (rendererId: string) => string;
+  resolveBotHomeSession?: (sessionId: string, cwd?: string | null) => { botId: string } | null;
+  onReplyCompleted?: (rendererId: string, completedAt: number, promoted: boolean) => void;
   providers?: Omit<SessionProviderDeps, 'request' | 'configRoot'>;
   onDeleted?: (rendererId: string, options?: { preserveFriendScope: boolean }) => void | Promise<void>;
   beforeRemoveWorkspace?: (path: string) => Promise<() => void>;
@@ -430,6 +433,7 @@ export interface SessionServiceDeps {
    * the request into the operating note (read it, message it) the model needs.
    */
   conversationContext?: (references: Array<{ title: string; id: string }>, currentSessionId: string) => Promise<string>;
+  botContext?: (references: BotReference[], currentSessionId: string) => Promise<string> | string;
   browserTabContext?: (references: BrowserTabMention[], currentSessionId: string) => Promise<string>;
   friendAccountId?: () => string | undefined;
   friendContext?: (text: string, metadata: Record<string, Json>, currentSessionId: string) => Promise<string>;
@@ -1848,11 +1852,13 @@ export class SessionService {
     const key = `${generation}\0${id}\0${turnId}`;
     if (turnId && this.completedRecency.has(key)) return;
     try {
-      const promoted = recordCompletedSessionReply(id, (this.deps.recencyClock ?? Date.now)(), this.configRoot);
+      const completedAt = (this.deps.recencyClock ?? Date.now)();
+      const promoted = recordCompletedSessionReply(id, completedAt, this.configRoot);
       if (turnId) {
         this.completedRecency.add(key);
         if (this.completedRecency.size > 2048) this.completedRecency.delete(this.completedRecency.values().next().value!);
       }
+      this.deps.onReplyCompleted?.(id, completedAt, promoted);
       if (!promoted) return;
       // A queued continuation may already be running. Its predecessor still completed,
       // so refresh the durable list before the terminal event reaches other observers.
@@ -4152,7 +4158,7 @@ export class SessionService {
   private decorateSessionRows(rows: Json[]): Json[] {
     if (!rows.length) return [];
     return withSettingsTransaction(this.configRoot, db => {
-      const projected = projectSessionRows(rows, this.deps.state);
+      const projected = projectSessionRows(rows, this.deps.state, this.deps.resolveBotHomeSession);
       // A friend conversation is filed under its friendship, keyed by the
       // friendship id rather than by any display name or directory label: names
       // repeat and change, the friendship row does not. The scopes are read on
@@ -4598,6 +4604,7 @@ export class SessionService {
       if (this.deps.extensions) text = await this.deps.extensions.expandSlashCommand(await this.directory(rendererId), text) ?? text;
       text = await this.expandDeviceAddresses(text);
       text = await this.expandConversationReferences(rendererId, text);
+      text = await this.expandBotReferences(rendererId, text);
       text = await this.expandBrowserTabReferences(rendererId, text);
     }
     if (friendContext) text += '\n\n' + friendContext;
@@ -4661,6 +4668,14 @@ export class SessionService {
     const references = conversationReferencesIn(text)
     if (references.length === 0 || !this.deps.conversationContext) return text;
     const context = await this.deps.conversationContext(references, rendererId).catch(() => '');
+    if (!context) return text;
+    return `${text}\n\n${context}`;
+  }
+
+  private async expandBotReferences(rendererId: string, text: string): Promise<string> {
+    const references = botReferencesIn(text);
+    if (references.length === 0 || !this.deps.botContext) return text;
+    const context = await Promise.resolve(this.deps.botContext(references, rendererId)).catch(() => '');
     if (!context) return text;
     return `${text}\n\n${context}`;
   }
@@ -5898,7 +5913,11 @@ function delegationTurnOptions(request: DelegationDeliveryRequest, displayMetada
  *
  * Page validation happens before projection so incomplete snapshots cannot erase the sidebar.
  */
-function projectSessionRows(rows: Json[], state: HostState): Json[] {
+function projectSessionRows(
+  rows: Json[],
+  state: HostState,
+  resolveBotHomeSession?: (sessionId: string, cwd?: string | null) => { botId: string } | null,
+): Json[] {
   const out: Json[] = [];
   for (const row of rows) {
     if (row === null || typeof row !== 'object' || Array.isArray(row)) continue;
@@ -5921,6 +5940,25 @@ function projectSessionRows(rows: Json[], state: HostState): Json[] {
     if (metadata.threadSource === 'automation') {
       projected.threadSource = 'automation';
       if (object(metadata.automation)) projected.automation = metadata.automation!;
+    } else if (metadata.threadSource === 'channel') {
+      projected.threadSource = 'channel';
+      if (object(metadata.channel)) projected.channel = metadata.channel!;
+    } else {
+      const rowCwd = typeof record.cwd === 'string' ? record.cwd : (typeof record.workdir === 'string' ? record.workdir : null);
+      const matchedBotHome = resolveBotHomeSession?.(id, rowCwd) ?? null;
+      if (metadata.threadSource === 'bot' || matchedBotHome) {
+        projected.threadSource = 'bot';
+        const resolvedBotId = typeof metadata.botId === 'string' && metadata.botId ? metadata.botId : matchedBotHome?.botId;
+        if (resolvedBotId) projected.botId = resolvedBotId;
+        projected.botRole = typeof metadata.botRole === 'string' && metadata.botRole ? metadata.botRole : 'home';
+      }
+    }
+    if (typeof metadata.delegatedFrom === 'string' && metadata.delegatedFrom) projected.delegatedFrom = metadata.delegatedFrom;
+    if (typeof metadata.initiatedByBotId === 'string' && metadata.initiatedByBotId) {
+      projected.initiatedByBotId = metadata.initiatedByBotId;
+      if (typeof metadata.initiatedByBotName === 'string' && metadata.initiatedByBotName) projected.initiatedByBotName = metadata.initiatedByBotName;
+      if (typeof metadata.initiatedByBotTone === 'string' && metadata.initiatedByBotTone) projected.initiatedByBotTone = metadata.initiatedByBotTone;
+      if (typeof metadata.initiatedByBotGlyph === 'string' && metadata.initiatedByBotGlyph) projected.initiatedByBotGlyph = metadata.initiatedByBotGlyph;
     }
     out.push(projected);
   }

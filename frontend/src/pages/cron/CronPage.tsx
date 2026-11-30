@@ -15,6 +15,7 @@ import {
 } from './data'
 import type { CronRun, CronStatus, CronTask } from './data'
 import { CronTaskFormModal } from './form'
+import { refreshBotsList, useBotsState } from '../bots/store'
 import {
   CRON_SIDEBAR_ACTION_EVENT,
   CRON_SIDEBAR_SELECT_EMPTY_EVENT,
@@ -75,6 +76,10 @@ function CardMenu({ state, onClose, onAct }: {
 
 export function CronPage() {
   const t = useT()
+  const botsSnap = useBotsState()
+  useEffect(() => {
+    if (!botsSnap.loaded) void refreshBotsList()
+  }, [botsSnap.loaded])
   const [tasksData, setTasksData] = useState<TasksData>({ tasks: [], status: { nextRuns: {}, running: [] }, lastRunByTask: new Map() })
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'paused'>('all')
   const [search, setSearch] = useState('')
@@ -401,12 +406,19 @@ export function CronPage() {
     return t(preset === 'default' ? 'perm_manual' : preset === 'auto' ? 'perm_auto' : 'perm_bypass')
   }
 
+  const botNameOf = (task: CronTask): string | null => {
+    const rawId = task.botId?.trim()
+    if (!rawId) return null
+    return botsSnap.bots.find(bot => bot.id === rawId)?.name ?? rawId
+  }
+
   const renderTaskRow = (task: CronTask) => {
     const title = task.name || task.id
     const running = status.running.includes(task.id)
     const next = task.enabled ? (status.nextRuns[task.id] ?? null) : null
     const last = lastRunByTask.get(task.id)
     const failed = !!last && effectiveCronRunStatus(last) === 'failed'
+    const assignedBotName = botNameOf(task)
 
     // Row anatomy: title + schedule summary, status line
     // (Next run … / In progress / Paused / Last run failed), kebab menu.
@@ -431,6 +443,12 @@ export function CronPage() {
           <div className={styles['cron-row-schedule']}>{humanizeSchedule(task.schedule)}</div>
           <div className={styles['cron-row-meta']}>
             {statusLine}
+            {assignedBotName && (
+              <>
+                <span className={styles['cron-row-sep']}>·</span>
+                <span>{`Bot: ${assignedBotName}`}</span>
+              </>
+            )}
             {failed && !running && (
               <>
                 <span className={styles['cron-row-sep']}>·</span>
@@ -458,6 +476,8 @@ export function CronPage() {
     const next = task.enabled ? (status.nextRuns[task.id] ?? null) : null
     const last = lastRunByTask.get(task.id)
     const meta: string[] = [humanizeSchedule(task.schedule) || t('cron_custom_schedule')]
+    const assignedBotName = botNameOf(task)
+    if (assignedBotName) meta.push(`Bot: ${assignedBotName}`)
     meta.push(executionLabel(task), executionModeLabel(task), permissionLabel(task))
     if (task.channelBinding) meta.push(channelLabelOf(task.channelBinding.channelId))
     return (

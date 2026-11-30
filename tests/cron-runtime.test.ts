@@ -152,9 +152,11 @@ h.test('task location and permission fields are persisted and validated', async 
     id: 'project', name: 'project', description: null, schedule: '* * * * *', prompt: 'Task', enabled: true,
     thinking: null, deleteAfterRun: false, timezone: null, channelBinding: null,
     createdBy: 'manual', notificationPolicy: 'failed_runs_only', model: null, workdir: '/tmp/project',
-    workspaceId: null, permissionPreset: 'auto', executionMode: 'default', createdAt: f.store.getTask('project')!.createdAt,
+    workspaceId: null, permissionPreset: 'auto', executionMode: 'default', botId: null, createdAt: f.store.getTask('project')!.createdAt,
     updatedAt: f.store.getTask('project')!.updatedAt,
   }, 'project location and permission persist');
+  f.add('bot-owned', { botId: 'dev-bot', permissionPreset: 'auto' });
+  assertEqual(f.store.getTask('bot-owned')?.botId, 'dev-bot', 'bot ownership persists');
   assertEqual(f.store.getTask('workspace')?.workspaceId, 'workspace-1', 'workspace identity persists');
   assertEqual(f.store.getTask('workspace')?.workdir, null, 'workspace task stores no project directory');
   assertEqual(f.store.getTask('workspace')?.permissionPreset, 'default', 'explicit default preset persists');

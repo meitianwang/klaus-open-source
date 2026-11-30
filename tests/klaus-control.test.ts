@@ -294,7 +294,9 @@ void (async () => {
       // on `project`, three renderer-guided target/clone exclusions), `spec:capabilities`
       // for remote Spec editor negotiation, and `artifacts:remote-resource` for ranged
       // remote media streaming.
-      assert.equal(channels.size, 823);
+      // 835 adds the twelve `bots:*` owner Bot directory, memory inspector, sidebar order, item ledger, connector scoping, and activity snapshot channels.
+      // 849 adds the five `bots:up-next:*` proactive daytime look-around channels and nine `bots:groups:*` multi-Bot group room channels, all owner-UI transports in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 849);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

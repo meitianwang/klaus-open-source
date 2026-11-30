@@ -17,15 +17,24 @@ const IDENTITIES_KEY = 'klaus.panelTabs.draftIdentities.v1'
 const DRAFT_TABS_KEY = 'klaus.panelTabs.draftTabs.v1'
 const BINDINGS_KEY = 'klaus.panelTabs.clientBindings.v1'
 
-function createScopeFixture(initialSession: string | null, sharedStorage?: Map<string, string>) {
+function createScopeFixture(
+  initialSession: string | null,
+  sharedStorage?: Map<string, string>,
+  options?: { botSessions?: Set<string>; botBadges?: Map<string, string> },
+) {
   let session = initialSession
-  let mode = 'monitor'
+  let mode = options?.botSessions?.has(initialSession ?? '') ? 'bot-home' : 'monitor'
   const storage = sharedStorage ?? new Map<string, string>()
   const window: any = {
     dispatchEvent() { return true },
     addEventListener() {},
     getCurrentSessionId: () => session,
     klausOpenMonitorPanel: () => { mode = 'monitor' },
+    klausOpenBotPanelTab: (nextMode: string) => { mode = nextMode },
+    klausOpenCanvasPanel: async () => { mode = 'canvas'; return true },
+    klausCloseCanvasPanel: async () => true,
+    klausIsBotHomeSession: (id?: string | null) => Boolean(id && options?.botSessions?.has(id)),
+    klausBotAttentionBadge: (id?: string | null) => (id && options?.botBadges?.get(id)) || '',
   }
   const imports: Record<string, unknown> = {
     react: {}, 'react/jsx-runtime': {}, 'react-dom': {}, 'react-dom/client': {}, zustand: {},
@@ -223,3 +232,41 @@ test('scopes beyond the retention window fall back to their checkpoints', () => 
   f.setSession('chat-0')
   expect(f.tabIds()).toEqual(['monitor', 'browser:restored:https://chat0.example'])
 })
+
+test('Bot home sessions pin three exclusive tabs, allow optional workspace inspection, and isolate from regular chats', async () => {
+  const botSessions = new Set(['bot-home-1'])
+  const botBadges = new Map<string, string>([['bot-home-1', '2']])
+  const f = createScopeFixture('bot-home-1', undefined, { botSessions, botBadges })
+
+  expect(f.tabIds()).toEqual(['bot-home', 'bot-chats', 'bot-persona'])
+  expect(f.snapshot().activeId).toBe('bot-home')
+  expect(f.snapshot().tabs.find((tab: any) => tab.id === 'bot-home')?.badge).toBe('2')
+
+  // Transient instance tabs append after the three fixed tabs and fall back to bot-home on close.
+  f.actions.syncTerminals(1)
+  f.actions.onModeChanged('terminal')
+  expect(f.tabIds()).toEqual(['bot-home', 'bot-chats', 'bot-persona', 'terminal'])
+  expect(f.snapshot().activeId).toBe('terminal')
+
+  f.actions.syncTerminals(0)
+  await Promise.resolve()
+  expect(f.tabIds()).toEqual(['bot-home', 'bot-chats', 'bot-persona'])
+  expect(f.snapshot().activeId).toBe('bot-home')
+
+  // Switching to bot-persona highlights the fixed persona tab; updating attention refreshes bot-home badge in place.
+  f.actions.onModeChanged('bot-persona')
+  expect(f.tabIds()).toEqual(['bot-home', 'bot-chats', 'bot-persona'])
+  expect(f.snapshot().activeId).toBe('bot-persona')
+
+  botBadges.set('bot-home-1', '')
+  f.actions.syncBotScope()
+  expect(f.snapshot().tabs.find((tab: any) => tab.id === 'bot-home')?.badge).toBe('')
+  expect(f.snapshot().activeId).toBe('bot-persona')
+
+  // Navigating to a regular project chat restores the standard single-Monitor strip.
+  f.actions.beginSessionSwitch('bot-home-1', 'project-chat-1')
+  f.setSession('project-chat-1')
+  f.actions.onModeChanged('monitor')
+  expect(f.tabIds()).toEqual(['monitor'])
+})
+

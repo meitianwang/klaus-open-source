@@ -32,6 +32,7 @@ export interface CronTask {
   deleteAfterRun?: boolean
   timezone?: string
   executionMode?: CronExecutionMode | null
+  botId?: string | null
   channelBinding?: CronChannelBinding | null
   createdBy?: string
   /** Notification gating: 'failed_runs_only' (default) | 'all_runs'. */
@@ -104,7 +105,7 @@ export function cronDeleteSucceeded(result: unknown): boolean {
   return payload.ok === true || payload.deleted === true
 }
 
-export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask, 'enabled' | 'description' | 'thinking' | 'model' | 'workdir' | 'workspaceId' | 'permissionPreset' | 'notificationPolicy' | 'executionMode'> {
+export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask, 'enabled' | 'description' | 'thinking' | 'model' | 'workdir' | 'workspaceId' | 'permissionPreset' | 'notificationPolicy' | 'executionMode' | 'botId'> {
   if (!existing) return { enabled: true, executionMode: cronExecutionMode(undefined), permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only' }
   return {
     executionMode: cronExecutionMode(existing?.executionMode),
@@ -114,6 +115,7 @@ export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask
     model: existing.model ?? null,
     workdir: existing.workdir ?? null,
     workspaceId: existing.workspaceId ?? null,
+    botId: existing.botId?.trim() || null,
     permissionPreset: cronPermissionPreset(existing.permissionPreset),
     notificationPolicy: existing.notificationPolicy === 'all_runs' ? 'all_runs' : 'failed_runs_only',
   }

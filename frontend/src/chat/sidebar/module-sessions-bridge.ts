@@ -1,0 +1,251 @@
+import type { SessionInfo } from '../engine-events'
+import type { SessionWaitingKind } from './attention'
+import { classifySessionModuleOwner } from './rail-navigation'
+import {
+  CHANNELS_SIDEBAR_SESSIONS_EVENT,
+  CRON_SIDEBAR_SESSIONS_EVENT,
+  FRIENDS_SIDEBAR_SESSIONS_EVENT,
+  formatCronSessionTitle,
+  type ChannelSessionItem,
+  type ChannelSessionsSnapshot,
+  type CronSessionItem,
+  type CronSessionsSnapshot,
+  type FriendConversationItem,
+  type FriendGroupItem,
+  type FriendSidebarSessionsSnapshot,
+} from './secondary-module-panes'
+import {
+  findBotById,
+  getBotsState,
+  syncBotSessionsProjection,
+  type BotDispatchedSessionInfo,
+} from '../../pages/bots'
+import type { BotGlyph, BotTone } from '../../../../shared/bots'
+
+export interface SecondarySidebarSyncContext {
+  sessions: SessionInfo[]
+  activeSessionId: string | null
+  currentNonChatView: string | null
+  friendsEnabled: boolean
+  friendDirectory: Array<{
+    id: string
+    userId?: string
+    name: string
+    avatarUrl?: string | null
+    online?: boolean
+    peerAllowsAgentTasks?: boolean
+  }>
+  cronTasks: Array<{
+    id: string
+    name?: string | null
+    schedule: string
+    prompt?: string
+    enabled: boolean
+    deleteAfterRun?: boolean
+  }>
+  reconcileChannels?: () => void
+  detectChannelPrefix: (id: string, session: SessionInfo) => string | null
+  channelSessionUnreadCount: (id: string) => number
+  isSidebarSessionWorking: (id: string) => boolean
+  isSidebarSessionCompleteUnread: (id: string) => boolean
+  sidebarSessionWait: (id: string) => { count: number; kind: SessionWaitingKind | null; snooze: unknown }
+  sessionDisplayTitle: (session: SessionInfo) => string
+  isSidebarFriendSessionVisible: (session: SessionInfo) => boolean
+  friendWantReply: (id: string) => boolean
+  friendUnreadCount: (id: string) => number
+  friendGroupThreadTitle: (title: string, friendshipId: string, metadata?: Record<string, unknown>) => string
+  friendGroupAttentionCount: (friendshipId: string) => number
+  isWorktreeSessionWorkdir: (workdir?: string | null) => boolean
+}
+
+export function runSecondarySidebarSync(ctx: SecondarySidebarSyncContext): void {
+  ctx.reconcileChannels?.()
+  const sessionsByChannel: Record<string, ChannelSessionItem[]> = {}
+  for (const session of ctx.sessions) {
+    if (session.archived) continue
+    const channelId = ctx.detectChannelPrefix(session.id, session)
+    if (!channelId) continue
+    const bucket = sessionsByChannel[channelId] || (sessionsByChannel[channelId] = [])
+    const unreadCount = ctx.channelSessionUnreadCount(session.id)
+    bucket.push({
+      id: session.id,
+      channelId,
+      title: ctx.sessionDisplayTitle(session),
+      updatedAt: session.updatedAt || 0,
+      unread: unreadCount > 0,
+      unreadCount,
+      working: ctx.isSidebarSessionWorking(session.id),
+      waitingInput: ctx.sidebarSessionWait(session.id).count > 0,
+    })
+  }
+  for (const list of Object.values(sessionsByChannel)) {
+    list.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+  const channelPayload: ChannelSessionsSnapshot = {
+    sessionsByChannel,
+    activeSessionId: ctx.activeSessionId,
+    inSetupView: ctx.currentNonChatView === 'channels',
+  }
+  ;(window as unknown as { __klausChannelSidebarSessions?: ChannelSessionsSnapshot }).__klausChannelSidebarSessions = channelPayload
+  window.dispatchEvent(new CustomEvent(CHANNELS_SIDEBAR_SESSIONS_EVENT, { detail: channelPayload }))
+
+  if (!ctx.friendsEnabled) {
+    const emptyFriends: FriendSidebarSessionsSnapshot = {
+      groups: [],
+      activeSessionId: ctx.activeSessionId,
+      inManagementView: ctx.currentNonChatView === 'friends',
+    }
+    ;(window as unknown as { __klausFriendSidebarSessions?: FriendSidebarSessionsSnapshot }).__klausFriendSidebarSessions = emptyFriends
+    window.dispatchEvent(new CustomEvent(FRIENDS_SIDEBAR_SESSIONS_EVENT, { detail: emptyFriends }))
+  } else {
+    const sessionsByFriend = new Map<string, FriendConversationItem[]>()
+    for (const session of ctx.sessions) {
+      if (session.archived) continue
+      const friendshipId = session.friendGroupId
+      if (!friendshipId) continue
+      if (!ctx.isSidebarFriendSessionVisible(session)) continue
+      let bucket = sessionsByFriend.get(friendshipId)
+      if (!bucket) {
+        bucket = []
+        sessionsByFriend.set(friendshipId, bucket)
+      }
+      const wait = ctx.sidebarSessionWait(session.id)
+      const waitingInput = wait.count > 0 && wait.snooze === null
+      const awaitingReply = ctx.friendWantReply(session.id)
+      const unread = ctx.isSidebarSessionCompleteUnread(session.id) || ctx.friendUnreadCount(session.id) > 0
+      bucket.push({
+        id: session.id,
+        friendshipId,
+        title: ctx.friendGroupThreadTitle(ctx.sessionDisplayTitle(session), friendshipId, session.hostMetadata),
+        updatedAt: session.updatedAt || 0,
+        unread,
+        working: ctx.isSidebarSessionWorking(session.id),
+        waitingInput,
+        awaitingReply,
+      })
+    }
+    const groups: FriendGroupItem[] = ctx.friendDirectory.map(friend => {
+      const list = (sessionsByFriend.get(friend.id) || []).sort((a, b) => b.updatedAt - a.updatedAt)
+      const updatedAt = list.length > 0 ? list[0]!.updatedAt : 0
+      return {
+        id: friend.id,
+        name: friend.name,
+        avatarUrl: friend.avatarUrl ?? undefined,
+        online: Boolean(friend.online),
+        peerAllowsAgentTasks: Boolean(friend.peerAllowsAgentTasks),
+        attentionCount: ctx.friendGroupAttentionCount(friend.id),
+        updatedAt,
+        sessions: list,
+      }
+    })
+    const friendPayload: FriendSidebarSessionsSnapshot = {
+      groups,
+      activeSessionId: ctx.activeSessionId,
+      inManagementView: ctx.currentNonChatView === 'friends',
+    }
+    ;(window as unknown as { __klausFriendSidebarSessions?: FriendSidebarSessionsSnapshot }).__klausFriendSidebarSessions = friendPayload
+    window.dispatchEvent(new CustomEvent(FRIENDS_SIDEBAR_SESSIONS_EVENT, { detail: friendPayload }))
+  }
+
+  const knownTasks = new Map(ctx.cronTasks.map(task => [task.id, task]))
+  const sessionsByTask: Record<string, CronSessionItem[]> = {}
+  const orphanSessions: CronSessionItem[] = []
+  for (const session of ctx.sessions) {
+    if (session.archived) continue
+    if (classifySessionModuleOwner(session, !!ctx.detectChannelPrefix(session.id, session)) !== 'cron') continue
+    const metadata = session.hostMetadata ?? (session as unknown as { host_metadata?: Record<string, unknown> }).host_metadata
+    const metaAutomation = (metadata && 'automation' in metadata ? metadata.automation : null) as { taskId?: string; taskName?: string } | null
+    const rawTaskId = session.automation?.taskId ?? metaAutomation?.taskId
+    const taskId = typeof rawTaskId === 'string' && rawTaskId ? rawTaskId : ''
+    const task = taskId ? knownTasks.get(taskId) : undefined
+    const taskName = task?.name || session.automation?.taskName || metaAutomation?.taskName || taskId
+    const wait = ctx.sidebarSessionWait(session.id)
+    const item: CronSessionItem = {
+      id: session.id,
+      taskId,
+      title: formatCronSessionTitle(ctx.sessionDisplayTitle(session), taskName, session.createdAt || session.updatedAt),
+      updatedAt: session.updatedAt,
+      unread: ctx.isSidebarSessionCompleteUnread(session.id),
+      working: ctx.isSidebarSessionWorking(session.id),
+      waitingInput: wait.count > 0,
+    }
+    if (taskId && knownTasks.has(taskId)) {
+      ;(sessionsByTask[taskId] ||= []).push(item)
+    } else {
+      orphanSessions.push(item)
+    }
+  }
+  for (const list of Object.values(sessionsByTask)) {
+    list.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+  orphanSessions.sort((a, b) => b.updatedAt - a.updatedAt)
+  const cronPayload: CronSessionsSnapshot = {
+    tasks: ctx.cronTasks.map(task => ({ id: task.id, name: task.name ?? undefined, schedule: task.schedule, prompt: task.prompt ?? '', enabled: task.enabled, deleteAfterRun: task.deleteAfterRun })),
+    sessionsByTask,
+    orphanSessions,
+    activeSessionId: ctx.activeSessionId,
+    inSetupView: ctx.currentNonChatView === 'cron',
+  }
+  ;(window as unknown as { __klausCronSidebarSessions?: CronSessionsSnapshot }).__klausCronSidebarSessions = cronPayload
+  window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SESSIONS_EVENT, { detail: cronPayload }))
+
+  syncBotsProjectionOnly(ctx)
+}
+
+export function syncBotsProjectionOnly(ctx: Pick<
+  SecondarySidebarSyncContext,
+  'sessions' | 'activeSessionId' | 'sidebarSessionWait' | 'isSidebarSessionWorking' | 'isSidebarSessionCompleteUnread' | 'sessionDisplayTitle' | 'isWorktreeSessionWorkdir'
+>): void {
+  const botsSnap = getBotsState()
+  const botByHome = new Map<string, { id: string; name: string; tone: BotTone; glyph: BotGlyph }>()
+  for (const b of botsSnap.bots) {
+    if (b.homeSessionId) botByHome.set(b.homeSessionId, { id: b.id, name: b.name, tone: b.tone, glyph: b.glyph })
+  }
+  const dispatched: BotDispatchedSessionInfo[] = []
+  const homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }> = {}
+  for (const s of ctx.sessions) {
+    if (s.archived) continue
+    const wait = ctx.sidebarSessionWait(s.id)
+    const working = ctx.isSidebarSessionWorking(s.id)
+    const unread = ctx.isSidebarSessionCompleteUnread(s.id)
+    if (s.threadSource === 'bot' || s.hostMetadata?.threadSource === 'bot' || botByHome.has(s.id)) {
+      homeStatus[s.id] = {
+        working,
+        waiting: wait.count > 0,
+        unread,
+        updatedAt: s.updatedAt || 0,
+      }
+      continue
+    }
+    const delegatedParent = s.delegatedFrom || s.hostMetadata?.delegatedFrom || null
+    const parentBot = delegatedParent ? botByHome.get(delegatedParent) : undefined
+    const botId = s.initiatedByBotId || s.hostMetadata?.initiatedByBotId || parentBot?.id || null
+    if (!botId) continue
+    const knownBot = findBotById(botId)
+    const projRoot = s.projectRoot || (s.workdir && !ctx.isWorktreeSessionWorkdir(s.workdir) ? s.workdir : null)
+    const projName = projRoot ? projRoot.split(/[\\/]/).filter(Boolean).pop() || null : null
+    dispatched.push({
+      id: s.id,
+      botId,
+      botName: knownBot?.name || s.initiatedByBotName || s.hostMetadata?.initiatedByBotName || parentBot?.name || botId,
+      botTone: (knownBot?.tone || s.initiatedByBotTone || s.hostMetadata?.initiatedByBotTone || parentBot?.tone || 'cobalt') as BotTone,
+      botGlyph: (knownBot?.glyph || s.initiatedByBotGlyph || s.hostMetadata?.initiatedByBotGlyph || parentBot?.glyph || 'bot') as BotGlyph,
+      title: ctx.sessionDisplayTitle(s),
+      projectName: projName,
+      workdir: s.workdir || null,
+      gitBranch: s.gitBranch || null,
+      isWorktree: ctx.isWorktreeSessionWorkdir(s.workdir),
+      updatedAt: s.updatedAt || 0,
+      working,
+      waiting: wait.count > 0,
+      waitingKind: wait.count > 0 ? wait.kind : null,
+      unread,
+    })
+  }
+  dispatched.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  syncBotSessionsProjection({
+    dispatched,
+    homeStatus,
+    currentSessionId: ctx.activeSessionId,
+  })
+}

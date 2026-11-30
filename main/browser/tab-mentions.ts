@@ -49,7 +49,9 @@ export class BrowserTabMentionService {
     const rows = this.iabTabs(sessionId);
     if (this.chrome?.isEnabled()) {
       const discovery = await this.chrome.discover().catch(error => ({ browsers: [], candidatePipeCount: 0, failures: [message(error)] }));
-      errors.push(...discovery.failures.map(failure => ({ browserId: 'chrome', code: 'external_browser_unavailable', message: String(failure) })));
+      if (!discovery.browsers.length) {
+        errors.push(...discovery.failures.map(failure => ({ browserId: 'chrome', code: 'external_browser_unavailable', message: String(failure) })));
+      }
       const providers = await Promise.allSettled(discovery.browsers.map(async browser => this.externalTabs(browser.id, chromeBrowserName(browser), query)));
       providers.forEach((provider, index) => {
         if (provider.status === 'fulfilled') rows.push(...provider.value);

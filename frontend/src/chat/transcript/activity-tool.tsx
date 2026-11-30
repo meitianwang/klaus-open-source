@@ -18,6 +18,7 @@ import { mediaGenerationLabel } from './media-generation-activity'
 import { genericActivityLabel, semanticActivityLabel, unwrapIndirectToolCall } from './activity-semantic'
 import { ImageActivityDetails, ScheduleActivityDetails, WebActivitySources } from './activity-rich-details'
 import { FriendActivityDetails } from './activity-friend'
+import { BotInlineDispatchedCard } from '../../pages/bots/BotsPage'
 
 import { activityToolPresentation, activityToolDisplayName, activityShellResult, activityInputText, activityToolIconName, advisorActivityLabel, isAdvisorToolName, isDynamicActivityPresentation, type ActivityToolData, type ActivityToolProps, type ActivityToolPresentation, type ActivityToolState, type ActivityShellResult } from './activity-tool-model'
 import { DELEGATION_TAG_OPEN, findEmbeddedDelegationEnvelopes, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
@@ -492,8 +493,13 @@ function ToolCardBody({ tool, result, presentation, open, onToggle, locale, expa
     // A successful chat-creation result carries the identity needed for navigation.
     // Render its normal card even when the assistant omitted a separate task link.
     const createdThreadId = createdThreadCardId(tool)
-    if (createdThreadId !== null) return <RawHtml className={styles.activityTool} html={renderCreatedThreadCardHtml(createdThreadId)}
-      data-created-thread-tool-row data-tool-call-id={tool.toolCallId} data-tool-state={tool.state} />
+    if (createdThreadId !== null) {
+      if (typeof window !== 'undefined' && (window as any).klausIsBotHomeSession?.(tool.sessionId) === true) {
+        return <BotInlineDispatchedCard threadId={createdThreadId} botSessionId={tool.sessionId} />
+      }
+      return <RawHtml className={styles.activityTool} html={renderCreatedThreadCardHtml(createdThreadId)}
+        data-created-thread-tool-row data-tool-call-id={tool.toolCallId} data-tool-state={tool.state} />
+    }
     if (isCompactActivityTool(tool.toolName, presentation.args) && !isChatListActivityTool(tool.toolName, presentation.args)) return <ChatActivity tool={{ toolName: tool.toolName, args: presentation.args, state: tool.state, toolCallId: tool.toolCallId }} />
   }
   return <OrdinaryToolCard tool={tool} result={result} presentation={presentation} open={open}

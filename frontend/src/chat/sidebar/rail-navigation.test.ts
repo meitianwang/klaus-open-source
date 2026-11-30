@@ -54,6 +54,8 @@ describe('two-level primary rail navigation', () => {
     expect(resolvePrimaryRailSection('memory', false)).toBe('memory')
     expect(resolvePrimaryRailSection('teamCollaboration', false)).toBe('teamCollaboration')
     expect(resolvePrimaryRailSection('friends', false)).toBe('friends')
+    expect(resolvePrimaryRailSection('bots', false)).toBe('bots')
+    expect(resolvePrimaryRailSection(null, false, 'bots')).toBe('bots')
   })
 
   test('classifies native and metadata-backed module sessions', () => {
@@ -63,6 +65,11 @@ describe('two-level primary rail navigation', () => {
     expect(classifySessionModuleOwner({ host_metadata: { friendTask: {} } })).toBe('friends')
     expect(classifySessionModuleOwner({ hostMetadata: { automation: {} } })).toBe('cron')
     expect(classifySessionModuleOwner({ threadSource: 'automation' })).toBe('cron')
+    expect(classifySessionModuleOwner({ threadSource: 'bot' })).toBe('bots')
+    expect(classifySessionModuleOwner({ hostMetadata: { threadSource: 'bot' } })).toBe('bots')
+    // Sessions dispatched by a peer Bot into projects or regular chats stay in Chats.
+    expect(classifySessionModuleOwner({ initiatedByBotId: 'dev-bot' })).toBe('chats')
+    expect(classifySessionModuleOwner({ hostMetadata: { initiatedByBotId: 'dev-bot' } })).toBe('chats')
   })
 
   test('picks the latest unread candidate without mutating the input', () => {
@@ -77,7 +84,7 @@ describe('two-level primary rail navigation', () => {
 
   test('rail clicks activate inactive sections and only jump to unread in the active section', () => {
     const unreadCandidates = [{ id: 'old', updatedAt: 1 }, { id: 'new', updatedAt: 2 }]
-    for (const clicked of ['chats', 'channels', 'cron', 'friends', 'settings', 'memory', 'extensions', 'teamCollaboration'] as const) {
+    for (const clicked of ['chats', 'bots', 'channels', 'cron', 'friends', 'settings', 'memory', 'extensions', 'teamCollaboration'] as const) {
       for (const sidebarCollapsed of [true, false]) {
         const base = { clicked, sidebarCollapsed }
         const result = { nextCollapsed: false, targetSection: clicked }
@@ -110,6 +117,7 @@ describe('two-level primary rail navigation', () => {
   test('maps every rail section to a translated topbar title key in both locales', () => {
     const sections: PrimaryRailSection[] = [
       'chats',
+      'bots',
       'extensions',
       'cron',
       'channels',
@@ -187,7 +195,7 @@ describe('two-level primary rail navigation', () => {
     const html = readFileSync(resolve(here, '../../../index.html'), 'utf8')
     expect(html).toContain('id="sidebar-top-title"')
     expect(html).not.toContain('id="menu-settings"')
-    for (const module of ['chats', 'channels', 'cron', 'friends']) {
+    for (const module of ['chats', 'bots', 'channels', 'cron', 'friends']) {
       const badge = html.match(new RegExp(`<span\\b[^>]*id="rail-${module}-badge"[^>]*>`))?.[0]
       expect(badge).toContain('primary-rail-badge')
       expect(badge).toContain('hidden')
@@ -203,7 +211,7 @@ describe('two-level primary rail navigation', () => {
     expect(cronSection).not.toContain('styles.rowMeta')
     expect(cronSection).not.toContain('styles.countBadge')
 
-    const friendsSection = panesSrc.slice(panesSrc.indexOf('function FriendsSecondaryPane'), panesSrc.indexOf('function SecondaryModulePanes'))
+    const friendsSection = panesSrc.slice(panesSrc.indexOf('function FriendsSecondaryPane'), panesSrc.indexOf('function formatBotSidebarTime'))
     const friendsScroll = friendsSection.slice(friendsSection.indexOf('<div className={styles.scroll}>'))
     expect(friendsScroll).not.toContain('styles.countBadge')
 
@@ -288,3 +296,100 @@ test('extracts multiple memory links with their shared note and rejects invalid 
     { path: 'agent-memory/b.md', title: 'B', hook: 'Shared note' },
   ])
 })
+
+test('bot home sessions stay owned by bots module while dispatched sessions jump to chats with return context', async () => {
+  const {
+    applyBotsSnapshot,
+    getBotsState,
+    isBotHomeSession,
+    jumpFromBotToSession,
+    openBotHomeChat,
+    renderBotCreatedThreadListHtml,
+  } = await import('../../pages/bots')
+
+  applyBotsSnapshot({
+    seededDefault: true,
+    order: ['default', 'bot-video'],
+    bots: [
+      {
+        id: 'default',
+        name: '默认 Bot',
+        glyph: 'bot',
+        tone: 'cobalt',
+        description: '通用入口',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'home-default',
+        createdAt: 1,
+        updatedAt: 1,
+        soulMarkdown: '',
+        botDir: '/tmp/bots/default',
+        memoryPath: '/tmp/bots/default/MEMORY.md',
+      },
+      {
+        id: 'bot-video',
+        name: '视频剪辑 Bot',
+        glyph: 'video',
+        tone: 'ember',
+        description: '短视频分镜与剪辑',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'home-video',
+        createdAt: 2,
+        updatedAt: 2,
+        soulMarkdown: '',
+        botDir: '/tmp/bots/bot-video',
+        memoryPath: '/tmp/bots/bot-video/MEMORY.md',
+      },
+    ],
+  })
+
+  // Home sessions match by homeSessionId, botDir, or threadSource, never regular project, automation, or channel sessions.
+  expect(isBotHomeSession('home-video', null)).toBe(true)
+  expect(isBotHomeSession('other-id', { workdir: '/tmp/bots/default' })).toBe(true)
+  expect(isBotHomeSession('other-id', { threadSource: 'bot' })).toBe(true)
+  expect(isBotHomeSession('cron-run-1', { threadSource: 'automation', workdir: '/tmp/bots/default' })).toBe(false)
+  expect(isBotHomeSession('ch-msg-1', { threadSource: 'channel', workdir: '/tmp/bots/default' })).toBe(false)
+  expect(isBotHomeSession('task-103', { workdir: '/tmp/workspace/klaus' })).toBe(false)
+
+  let begunSessionId: string | null = 'unset'
+  let openedSessionId: string | null = null
+  let jumpedSessionId: string | null = null
+  const prevWin = (globalThis as any).window
+  ;(globalThis as any).window = {
+    ...(prevWin || {}),
+    currentLang: 'zh',
+    klausBeginBotHomeNavigation: (id: string | null) => { begunSessionId = id },
+    klausOpenBotChatSession: (id: string) => { openedSessionId = id },
+    klausJumpToChatSessionFromBot: (id: string) => { jumpedSessionId = id },
+    getKnownSessionInfo: (id: string) => id === 'task-103'
+      ? { id: 'task-103', title: '新版桌面端多 Bot 演示分镜稿', workdir: '/tmp/docs/钉钉文档', isWorking: false }
+      : null,
+  }
+  try {
+    await openBotHomeChat('bot-video')
+    expect(begunSessionId).toBe('home-video')
+    expect(openedSessionId).toBe('home-video')
+    expect(getBotsState().railSection).toBe('bots')
+    expect(resolvePrimaryRailSection(null, false, classifySessionModuleOwner({ threadSource: 'bot' }))).toBe('bots')
+
+    const cardHtml = renderBotCreatedThreadListHtml(['task-103'])
+    expect(cardHtml).toContain('新版桌面端多 Bot 演示分镜稿')
+    expect(cardHtml).toContain('钉钉文档')
+    expect(cardHtml).toContain('data-created-thread-id="task-103"')
+
+    jumpFromBotToSession('task-103', 'bot-video')
+    expect(jumpedSessionId).toBe('task-103')
+  } finally {
+    ;(globalThis as any).window = prevWin
+  }
+})
+

@@ -66,6 +66,9 @@ export async function openSubmittedReference(sessionId: string, reference: Compo
     case 'conversation':
       if (reference.id) await host().klausSwitchSession?.(reference.id)
       break
+    case 'bot':
+      if (reference.id) await host().klausOpenBotHomeById?.(reference.id)
+      break
     case 'file':
       await openSubmittedFile(sessionId, reference.path || reference.rel || '', reference.name)
       break

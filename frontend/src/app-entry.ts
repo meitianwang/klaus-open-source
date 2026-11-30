@@ -26,6 +26,7 @@ import './pages/agents'
 import './pages/cron'
 import './pages/memory'
 import './pages/friends'
+import './pages/bots'
 import './pages/profile'
 import './pages/diff'
 // Vendor globals retain their original position in the module sequence.

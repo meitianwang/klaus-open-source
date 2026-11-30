@@ -42,6 +42,11 @@ describe('sidebar header controls (priority threads + sort menu)', () => {
     // Both states: attention recolor + pressed background.
     expect(styles).toContain('.titlebar-activity-btn.is-attention')
     expect(styles).toContain(".titlebar-activity-btn[aria-pressed='true']")
+    // `.artifacts-toggle-btn` is shared by `#titlebar-activity` and `#titlebar-search`;
+    // setting `position: relative` on `.artifacts-toggle-btn` later in the cascade
+    // overrides `position: absolute` and pulls both buttons over the session title.
+    expect(styles).not.toMatch(/\.artifacts-toggle-btn\s*\{[^}]*position:\s*relative/)
+    expect(styles).toMatch(/#artifacts-panel-toggle\s*\{\s*position:\s*relative;/)
   })
 
   test('the toggle cycles three aria-labels: open, needs attention, turn off', () => {

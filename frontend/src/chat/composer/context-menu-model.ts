@@ -28,7 +28,7 @@ function matchScore(entry: MentionEntry, query: string): number {
 
 function sourcePriority(section: string, entry: MentionEntry, query: string): number {
   const prefix = [entry.name, ...(entry.aliases || [])].some(value => value.toLocaleLowerCase().startsWith(query))
-  if (prefix && section === 'plugins') return 0
+  if (prefix && (section === 'bots' || section === 'plugins')) return 0
   if (prefix && section === 'apps') return 1
   if (entry.kind === 'action') return 2
   if (['files', 'conversations', 'browser-tabs'].includes(section)) return 3
@@ -40,6 +40,7 @@ export function contextMenuSections(sections: MentionSection[], query: string): 
   const needle = query.trim().toLocaleLowerCase()
   if (!needle) return sections.map(section => {
     const limit = ['conversations', 'files', 'skills'].includes(section.key) ? 0
+      : section.key === 'bots' || section.key === 'recent-conversations' ? 3
       : section.key === 'apps' ? 3 : section.key === 'agents' ? 5 : section.key === 'sites' ? 2 : undefined
     return { ...section, rows: limit === undefined ? section.rows : section.rows.slice(0, limit) }
   })

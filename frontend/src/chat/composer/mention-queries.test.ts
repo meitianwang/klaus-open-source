@@ -1,20 +1,26 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
 import {
+  botsQueryKey,
   conversationsQueryKey,
   devicesQueryKey,
+  fetchBotRows,
   fetchConversationRows,
   fetchDeviceRows,
   fetchPluginRows,
+  MENTION_BOTS_KEY,
   MENTION_CONVERSATIONS_KEY,
   MENTION_DEVICES_KEY,
   MENTION_PLUGINS_KEY,
   pluginsQueryKey,
+  projectBotRows,
   projectConversationRows,
   projectDeviceRows,
   projectFileRows,
   projectPluginRows,
 } from './mention-queries'
+import { botReferenceValue, botReferencesIn } from '../../../../shared/composer-reference-scan'
+import { normalizeComposerReferences } from './reference-token'
 
 // A stub translator that echoes the key, so the assertions check WHICH key a
 // projection resolves (the render-time contract) rather than a fixed language.
@@ -168,6 +174,44 @@ describe('mention projections resolve labels at render time from the caller t', 
     expect(projected[0]).toEqual({ name: 'app.ts', path: 'src/app.ts', rel: 'src/app.ts', isDir: false })
     expect(projected[1].path).toBe('/extra/root/notes.md')
   })
+
+  test('bot mention rows exclude the active Bot home session, surface peer Bots, and round-trip reference tokens', async () => {
+    setKlaus({
+      bots: {
+        list: async () => ({
+          bots: [
+            { id: 'bot-dev', name: '项目开发 Bot', glyph: 'code', tone: 'cobalt', description: '开发任务', skills: [], autonomy: 'ask', paused: false, boundChannels: [], disabledConnectors: [], homeSessionId: 'home-dev', createdAt: 1, updatedAt: 1 },
+            { id: 'bot-video', name: '视频剪辑 Bot', glyph: 'video', tone: 'ember', description: '口播剪辑', skills: [], autonomy: 'auto', paused: true, boundChannels: [], disabledConnectors: [], homeSessionId: 'home-video', createdAt: 2, updatedAt: 2 },
+          ],
+          order: ['bot-dev', 'bot-video'],
+        }),
+      },
+    })
+    const rows = await fetchBotRows()
+    expect(rows).toHaveLength(2)
+
+    const fromDevSession = projectBotRows(rows, 'home-dev', echoT)
+    expect(fromDevSession).toHaveLength(1)
+    expect(fromDevSession[0].botId).toBe('bot-video')
+    expect(fromDevSession[0].rel).toBe('bots_panel_status_paused · 口播剪辑')
+
+    const fromRegularChat = projectBotRows(rows, 'regular-chat-1', echoT)
+    expect(fromRegularChat.map(r => r.botId)).toEqual(['bot-dev', 'bot-video'])
+
+    const tokenText = `请交给 ${botReferenceValue('视频剪辑 Bot', 'bot-video')} 处理`
+    expect(botReferencesIn(tokenText)).toEqual([{ name: '视频剪辑 Bot', id: 'bot-video' }])
+    const scanned = normalizeComposerReferences(tokenText, null)
+    expect(scanned).toHaveLength(1)
+    expect(scanned[0]).toMatchObject({ kind: 'bot', name: '视频剪辑 Bot', id: 'bot-video' })
+
+    const convProjected = projectConversationRows(
+      [{ id: 'home-dev', title: '你是谁' }, { id: 'current-chat', title: 'Current' }, { id: 'real-chat', title: '打包产物对比' }],
+      echoT,
+      'current-chat',
+      new Set(['home-dev', 'home-video']),
+    )
+    expect(convProjected.map(c => c.conversationId)).toEqual(['real-chat'])
+  })
 })
 
 describe('mention query keys', () => {
@@ -175,6 +219,7 @@ describe('mention query keys', () => {
     // This is the structural guarantee against the per-keystroke request storm:
     // the query text is not in these keys, so it cannot change them.
     expect(pluginsQueryKey('s1')).toEqual([MENTION_PLUGINS_KEY, 's1'])
+    expect(botsQueryKey()).toEqual([MENTION_BOTS_KEY])
     expect(devicesQueryKey()).toEqual([MENTION_DEVICES_KEY])
     expect(conversationsQueryKey(' match ')).toEqual([MENTION_CONVERSATIONS_KEY, 'match'])
     expect(conversationsQueryKey('one')).not.toEqual(conversationsQueryKey('two'))

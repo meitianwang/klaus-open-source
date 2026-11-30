@@ -72,6 +72,9 @@ const maximizeBtn = document.getElementById('artifacts-maximize-toggle')
 // whole truth about them — so they are created from the mode instead.
 const KINDS: Record<string, { fixed: boolean; mode: string; labelKey: string; persist: boolean; owned?: boolean }> = {
   monitor: { fixed: true, mode: 'monitor', labelKey: 'monitor_title', persist: false },
+  'bot-home': { fixed: true, mode: 'bot-home', labelKey: 'bots_panel_tab_home', persist: false },
+  'bot-chats': { fixed: true, mode: 'bot-chats', labelKey: 'bots_panel_tab_chats', persist: false },
+  'bot-persona': { fixed: true, mode: 'bot-persona', labelKey: 'bots_panel_tab_persona', persist: false },
   workspace: { fixed: false, mode: 'workspace', labelKey: 'files_view_nav', persist: true },
   diff: { fixed: false, mode: 'diff', labelKey: 'diff_view_title', persist: true },
   browser: { fixed: false, mode: 'browser', labelKey: 'browser_settings', persist: true, owned: true },
@@ -110,6 +113,9 @@ const NATIVE_RESUME_HOOK: Record<string, string> = {
 
 const ICONS: Record<string, string> = {
   monitor: icon('monitor'),
+  'bot-home': icon('plan'),
+  'bot-chats': icon('side-task'),
+  'bot-persona': icon('spec'),
   workspace: icon('workspace'),
   browser: icon('browser'),
   digram: icon('digram'),
@@ -208,7 +214,14 @@ const panelOpen = () => !!artifactsPanel
   && !artifactsPanel.classList.contains('collapsed')
 const currentMode = () => artifactsPanel?.getAttribute('data-mode') || 'monitor'
 
-function defaultTitle(kind: string) {
+function isBotGroupScope(sessionId: string | null = activeSessionId()): boolean {
+  return typeof sessionId === 'string' && sessionId.startsWith('bot-group:')
+}
+
+function defaultTitle(kind: string, sessionId: string | null = activeSessionId()) {
+  if (kind === 'bot-persona' && isBotGroupScope(sessionId)) {
+    return tt('bots_group_panel_tab_settings')
+  }
   const key = KINDS[kind]?.labelKey
   return key ? tt(key) : kind
 }
@@ -353,6 +366,8 @@ function scopeKeyForSession(sessionId: string | null): string {
 }
 
 function rawWindowSessionId(): string | null {
+  const groupScope = w().klausActiveBotGroupScopeId?.()
+  if (typeof groupScope === 'string' && groupScope) return groupScope
   const fn = w().getCurrentSessionId
   if (typeof fn === 'function') return fn() || null
   if (typeof w().currentSessionId === 'string' && w().currentSessionId) return w().currentSessionId
@@ -371,26 +386,50 @@ function activeSessionId(): string | null {
   return switchedSessionId
 }
 
-function createScope(key: string, sessionId: string | null): ThreadTabScope {
-  const monitorTab: Tab = {
-    id: 'monitor',
-    kind: 'monitor',
+const BOT_FIXED_KINDS = ['bot-home', 'bot-chats', 'bot-persona'] as const
+const BOT_FIXED_KIND_SET = new Set<string>(BOT_FIXED_KINDS)
+
+function isBotSession(sessionId: string | null = activeSessionId()): boolean {
+  return Boolean(sessionId && w().klausIsBotHomeSession?.(sessionId))
+}
+
+function kindForMode(mode: string, botScope = isBotSession()): string {
+  if (botScope) {
+    if (mode === 'bot-home' || mode === 'bot-chats' || mode === 'bot-persona') return mode
+    if (mode === 'monitor') return 'bot-home'
+  }
+  const found = Object.keys(KINDS).find(name => !BOT_FIXED_KIND_SET.has(name) && KINDS[name].mode === mode)
+  return found || (botScope ? 'bot-home' : 'monitor')
+}
+
+function makeFixedTab(kind: string, badge = '', sessionId: string | null = activeSessionId()): Tab {
+  return {
+    id: kind,
+    kind,
     key: '',
-    title: defaultTitle('monitor'),
-    badge: '',
+    title: defaultTitle(kind, sessionId),
+    badge,
     url: '',
     pending: false,
     running: false,
     unread: false,
     placement: 'right',
   }
+}
+
+function createScope(key: string, sessionId: string | null): ThreadTabScope {
+  const botScope = isBotSession(sessionId)
+  const initialTabs = botScope
+    ? BOT_FIXED_KINDS.map(kind => makeFixedTab(kind, kind === 'bot-home' ? String(w().klausBotAttentionBadge?.(sessionId) || '') : '', sessionId))
+    : [makeFixedTab('monitor', '', sessionId)]
+  const initialActive = botScope ? 'bot-home' : 'monitor'
   return {
     key,
     sessionId,
-    tabs: [monitorTab],
-    activeId: 'monitor',
+    tabs: initialTabs,
+    activeId: initialActive,
     leftActiveId: null,
-    mru: ['monitor'],
+    mru: [initialActive],
     hydrated: false,
     lastStoredRaw: null,
     disconnectToken: Symbol(),
@@ -481,9 +520,48 @@ function leaveBoundScope(): void {
   }
 }
 
+function reconcileScopeFixedTabs(scope: ThreadTabScope): void {
+  if (scope === boundScope) flushViewToScope()
+  const botScope = isBotSession(scope.sessionId)
+  const instances = scope.tabs.filter(tab => !isFixed(tab) && (!botScope || (tab.kind !== 'diff' && tab.kind !== 'side-task')))
+  if (botScope) {
+    const homeBadge = String(w().klausBotAttentionBadge?.(scope.sessionId) || '')
+    const fixed = BOT_FIXED_KINDS.map(kind => {
+      const tab = scope.tabs.find(item => item.id === kind)
+      const nextBadge = kind === 'bot-home' ? homeBadge : ''
+      if (tab) {
+        tab.title = defaultTitle(kind, scope.sessionId)
+        tab.badge = nextBadge
+        return tab
+      }
+      return makeFixedTab(kind, nextBadge, scope.sessionId)
+    })
+    scope.tabs.splice(0, scope.tabs.length, ...fixed, ...instances)
+    if (!scope.activeId || scope.activeId === 'monitor' || !scope.tabs.some(tab => tab.id === scope.activeId)) {
+      scope.activeId = 'bot-home'
+    }
+    if (!scope.mru.includes('bot-home')) scope.mru.push('bot-home')
+    const filteredMru = scope.mru.filter(id => scope.tabs.some(tab => tab.id === id))
+    scope.mru.splice(0, scope.mru.length, ...filteredMru)
+  } else {
+    const tab = scope.tabs.find(item => item.id === 'monitor')
+    if (tab) tab.title = defaultTitle('monitor')
+    const monitor = tab ?? makeFixedTab('monitor')
+    scope.tabs.splice(0, scope.tabs.length, monitor, ...instances)
+    if (!scope.activeId || !scope.tabs.some(tab => tab.id === scope.activeId)) {
+      scope.activeId = 'monitor'
+    }
+    if (!scope.mru.includes('monitor')) scope.mru.push('monitor')
+    const filteredMru = scope.mru.filter(id => scope.tabs.some(tab => tab.id === id))
+    scope.mru.splice(0, scope.mru.length, ...filteredMru)
+  }
+  if (scope === boundScope) refreshViewFromScope(scope)
+}
+
 function bindScope(scope: ThreadTabScope): void {
   if (boundScope === scope) return
   leaveBoundScope()
+  reconcileScopeFixedTabs(scope)
   boundScope = scope
   refreshViewFromScope(scope)
 }
@@ -532,6 +610,7 @@ interface StripSnapshot {
   leftActiveId: string | null
   panelOpen: boolean
   maximized: boolean
+  isBotScope: boolean
   lang: number
 }
 
@@ -541,6 +620,7 @@ const store = createStore<StripSnapshot>(() => ({
   leftActiveId: null,
   panelOpen: false,
   maximized,
+  isBotScope: false,
   lang: 0,
 })) as StoreApi<StripSnapshot>
 
@@ -549,7 +629,8 @@ const store = createStore<StripSnapshot>(() => ({
 let pendingPublish = false
 
 function publish() {
-  activeScope()
+  const scope = activeScope()
+  reconcileScopeFixedTabs(scope)
   window.dispatchEvent(new CustomEvent('klaus:panel-tabs-change'))
   if (draggingId) {
     pendingPublish = true
@@ -565,6 +646,7 @@ function publish() {
     leftActiveId,
     panelOpen: open,
     maximized,
+    isBotScope: isBotSession(scope.sessionId),
     lang: langTick,
   }, true)
   // Maximize only means anything while the panel is open, so the body flag is
@@ -662,6 +744,10 @@ function mostRecentTab(excludeId: string) {
   return null
 }
 
+function anchorFallbackTab(): Tab | null {
+  return find(isBotSession() ? 'bot-home' : 'monitor', '')
+}
+
 // ── Activation ────────────────────────────────────────────────────────────
 // Route a user click to the surface owner. Every path funnels through the same
 // window hooks the rail buttons use, so a tab click and a rail click cannot
@@ -679,6 +765,11 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
   switch (tab.kind) {
     case 'monitor':
       w().klausOpenMonitorPanel?.()
+      break
+    case 'bot-home':
+    case 'bot-chats':
+    case 'bot-persona':
+      w().klausOpenBotPanelTab?.(tab.kind)
       break
     case 'workspace':
       w().showWorkspaceMainView?.({ openPanel: true })
@@ -789,7 +880,7 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
           forgetMru(tab.id)
           void reconcileNativeEditorTabs(tab.kind, sessionId, token)
           if (currentMode() === mode || activeId === tab.id) {
-            await activateTab(mostRecentTab(tab.id) || find('monitor', ''))
+            await activateTab(mostRecentTab(tab.id) || anchorFallbackTab())
           }
         }
         return false
@@ -910,7 +1001,7 @@ async function closeTab(tab: Tab | null) {
   // Activating the fallback also re-opens the panel, so closing a tab can never
   // shut the whole surface — the summary is always there to land on.
   if (wasActive || !activeId) {
-    await activateTab(mostRecentTab(tab.id) || find('monitor', ''))
+    await activateTab(mostRecentTab(tab.id) || anchorFallbackTab())
     return
   }
   publish()
@@ -1224,7 +1315,7 @@ async function reconcileNativeEditorTabs(kind: string, sessionId: string, token:
   saveFor(sessionId)
   const mode = KINDS[kind]?.mode
   if (removedActiveId || (mode && currentMode() === mode && !nativeEditorCandidate(kind))) {
-    await activateTab(mostRecentTab(removedActiveId || '') || find('monitor', ''))
+    await activateTab(mostRecentTab(removedActiveId || '') || anchorFallbackTab())
     return
   }
   publish()
@@ -1365,7 +1456,7 @@ function beginSessionSwitch(previousSessionId: string | null, nextSessionId: str
   switchedAtWindowSessionId = rawWindowSessionId()
   const scope = getOrCreateScope(nextSessionId)
   publish()
-  if (!nextSessionId) return
+  if (!nextSessionId || isBotGroupScope(nextSessionId)) return
   for (const kind of restoredNativeKinds(scope)) {
     void reconcileNativeEditorTabs(kind, nextSessionId, token)
   }
@@ -1439,7 +1530,7 @@ function syncTerminals(count = 0) {
   // The last shell dying takes the surface with it, so focus is owed a
   // landing spot — the same fallback a manual tab close uses.
   if (wasActive && closingTabId !== tab.id) {
-    void activateTab(mostRecentTab(tab.id) || find('monitor', ''))
+    void activateTab(mostRecentTab(tab.id) || anchorFallbackTab())
     return
   }
   publish()
@@ -1476,6 +1567,7 @@ function syncBrowserTabs(list: Array<{ id: string; url?: string; title?: string 
 // Side tasks publish their independent lifecycle and attention state.
 function syncSideTasks(list: Array<{ id: string; title?: string; badge?: string; running?: boolean; unread?: boolean; placement?: 'left' | 'right' }> = [], activeSideId: string | null = null, leftSideId: string | null = null) {
   activeScope()
+  if (isBotSession() && currentMode() !== 'side-chat') return
   leftActiveId = leftSideId ? descriptorId('side-task', leftSideId) : null
   const live = new Set(list.map(item => item.id))
   for (let i = tabs.length - 1; i >= 0; i--) {
@@ -1511,7 +1603,7 @@ async function moveSideTask(tab: Tab, placement: 'left' | 'right') {
     leftActiveId = tab.id
     if (activeId === tab.id) {
       activeId = null
-      await activateTab(mostRecentTab(tab.id) || find('monitor', ''))
+      await activateTab(mostRecentTab(tab.id) || anchorFallbackTab())
     }
   } else {
     if (leftActiveId === tab.id) leftActiveId = null
@@ -1609,7 +1701,7 @@ async function openGoal({ sessionId, goalId }: { sessionId: string; goalId: stri
 function closeGoal() {
   activeScope()
   for (const tab of [...tabs]) if (tab.kind === 'goal') { w().klausCloseGoalPanel?.(); remove('goal', tab.key) }
-  if (currentMode() === 'goal') void activateTab(find('monitor', ''))
+  if (currentMode() === 'goal') void activateTab(anchorFallbackTab())
 }
 
 async function closeSpec(path: string) {
@@ -1814,7 +1906,7 @@ function clearSubagents() {
 // Called by chat.js whenever the panel mode changes, so the strip follows the
 // panel even when something other than a tab click moved it.
 function onModeChanged(mode: string) {
-  const kind = Object.keys(KINDS).find(name => KINDS[name].mode === mode) || 'monitor'
+  const kind = kindForMode(mode)
   if (KINDS[kind].fixed) {
     ensure(kind, '')
     setActiveId(descriptorId(kind, ''))
@@ -1925,16 +2017,29 @@ function buildMoreItems(): MenuItem[] {
 // belong in it. Side tasks fork the main task, so they need a user message
 // first — the row appears with the same timing as its side-rail entry.
 function buildNewItems(): MenuItem[] {
+  const sid = activeSessionId()
+  if (isBotGroupScope(sid)) {
+    return [
+      { kind: 'browser', label: defaultTitle('browser', sid), run: () => w().klausNewBrowserTab?.() },
+    ]
+  }
+  if (isBotSession(sid)) {
+    return [
+      { kind: 'workspace', label: defaultTitle('workspace', sid), run: () => w().showWorkspaceMainView?.({ openPanel: true }) },
+      { kind: 'browser', label: defaultTitle('browser', sid), run: () => w().klausNewBrowserTab?.() },
+      { kind: 'terminal', label: defaultTitle('terminal', sid), run: () => w().klausNewTerminal?.() },
+    ]
+  }
   const side = w().KlausSideTasks
   const items: MenuItem[] = []
   if (side?.canCreate?.()) {
-    items.push({ kind: 'side-task', label: defaultTitle('side-task'), run: () => side?.create?.() })
+    items.push({ kind: 'side-task', label: defaultTitle('side-task', sid), run: () => side?.create?.() })
   }
   items.push(
-    { kind: 'workspace', label: defaultTitle('workspace'), run: () => w().showWorkspaceMainView?.({ openPanel: true }) },
-    { kind: 'browser', label: defaultTitle('browser'), run: () => w().klausNewBrowserTab?.() },
-    { kind: 'terminal', label: defaultTitle('terminal'), run: () => w().klausNewTerminal?.() },
-    { kind: 'diff', label: defaultTitle('diff'), run: () => w().klausOpenDiffPanel?.() },
+    { kind: 'workspace', label: defaultTitle('workspace', sid), run: () => w().showWorkspaceMainView?.({ openPanel: true }) },
+    { kind: 'browser', label: defaultTitle('browser', sid), run: () => w().klausNewBrowserTab?.() },
+    { kind: 'terminal', label: defaultTitle('terminal', sid), run: () => w().klausNewTerminal?.() },
+    { kind: 'diff', label: defaultTitle('diff', sid), run: () => w().klausOpenDiffPanel?.() },
   )
   return items
 }
@@ -2384,6 +2489,7 @@ function PanelTabsStrip() {
         id="artifacts-new-tab"
         className={`${styles['artifacts-tab']} ${styles['artifacts-tab-new']}`}
         type="button"
+        hidden={snap.isBotScope}
         data-i18n-aria-label="artifacts_new_tab"
         aria-label={tt('artifacts_new_tab')}
         aria-haspopup="menu"
@@ -2502,4 +2608,5 @@ if (maximized) applyMaximized()
   clearMotionGraphics,
   clearEquityResearches,
   onModeChanged,
+  syncBotScope: publish,
 }

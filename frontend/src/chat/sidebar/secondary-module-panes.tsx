@@ -8,10 +8,30 @@ import { MEMORY_DREAM_EVENT, getSelectedMemoryFile, normalizeMemorySelectionKey,
 import '../../pages/team-collaboration/i18n'
 import { COLLABORATION_REFRESH, allPages, request as collaborationRequest, useCollaborationRoute, type CollaborationProject } from '../../pages/team-collaboration/data'
 import { FriendAvatar } from '../../pages/friends/FriendsDialog'
+import { BotAvatar, BotGroupAvatar } from '../../pages/bots/BotAvatar'
+import {
+  computeBotMetrics,
+  deleteBotGroupRoom,
+  deleteBotProfile,
+  openBotCreateView,
+  openBotGroupCreateView,
+  openBotGroupRoom,
+  openBotGroupSettingsInPanel,
+  openBotHomeChat,
+  openBotOverlaySubMode,
+  refreshBotGroupsList,
+  refreshBotsList,
+  reorderBotGroupsList,
+  reorderBotsList,
+  updateBotGroupProfile,
+  updateBotProfile,
+  useBotsState,
+} from '../../pages/bots/store'
 import { friendDisplayName } from '../../pages/friends/display-name'
 import { startGuestSignin } from './guest-signin'
 import { InlineRenameInput, useInlineRenameForRow } from './inline-rename'
 import type { PrimaryRailSection } from './rail-navigation'
+import sidebarStyles from './sidebar.module.css'
 import styles from './secondary-module-panes.module.css'
 
 export const RAIL_SECTION_CHANGE_EVENT = 'klaus:rail-section-change'
@@ -30,7 +50,7 @@ export const FRIENDS_SIDEBAR_ACTION_EVENT = 'klaus:friends-sidebar-action'
 export const FRIENDS_SIDEBAR_SESSIONS_EVENT = 'klaus:friends-sidebar-sessions'
 export const SIDEBAR_REVEAL_SESSION_EVENT = 'klaus:sidebar-reveal-session'
 export interface PendingSidebarReveal {
-  module: 'chats' | 'channels' | 'friends' | 'cron'
+  module: 'chats' | 'bots' | 'channels' | 'friends' | 'cron'
   sessionId: string
 }
 
@@ -1486,6 +1506,673 @@ function FriendsSecondaryPane() {
   )
 }
 
+function formatBotSidebarTime(ts: number): string {
+  if (!ts || !Number.isFinite(ts)) return ''
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
+  if (sec < 60) return 'now'
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m`
+  const hr = Math.floor(min / 60)
+  if (hr < 24) return `${hr}h`
+  return `${Math.floor(hr / 24)}d`
+}
+
+const BOTS_SIDEBAR_SECTIONS_KEY = 'klaus_bots_sidebar_sections_v1'
+
+export interface BotsSidebarSectionsCollapseState {
+  groups: boolean
+  bots: boolean
+}
+
+export function parseBotsSidebarSectionsCollapse(raw: unknown): BotsSidebarSectionsCollapseState {
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { return { groups: false, bots: false } }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { groups: false, bots: false }
+  const obj = raw as Record<string, unknown>
+  return {
+    groups: obj.groups === true,
+    bots: obj.bots === true,
+  }
+}
+
+export function BotsSecondaryPane() {
+  const t = useT()
+  const snap = useBotsState()
+  const [sectionsCollapsed, setSectionsCollapsed] = useState<BotsSidebarSectionsCollapseState>(() => {
+    try {
+      return parseBotsSidebarSectionsCollapse(localStorage.getItem(BOTS_SIDEBAR_SECTIONS_KEY))
+    } catch {
+      return { groups: false, bots: false }
+    }
+  })
+  const [draggingItem, setDraggingItem] = useState<{ kind: 'bot' | 'group'; id: string } | null>(null)
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null)
+  const [renamingTarget, setRenamingTarget] = useState<{ kind: 'bot' | 'group'; id: string } | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [contextMenu, setContextMenu] = useState<
+    | { kind: 'bot'; botId: string; x: number; y: number }
+    | { kind: 'group'; groupId: string; x: number; y: number }
+    | null
+  >(null)
+  const [hintDismissed, setHintDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('klaus_bots_starter_hint_dismissed') === '1'
+    } catch {
+      return false
+    }
+  })
+
+  const persistCollapsed = (next: BotsSidebarSectionsCollapseState) => {
+    setSectionsCollapsed(next)
+    try {
+      localStorage.setItem(BOTS_SIDEBAR_SECTIONS_KEY, JSON.stringify(next))
+    } catch {
+      // Ignore storage errors in private contexts.
+    }
+  }
+
+  const toggleSection = (key: 'groups' | 'bots') => {
+    persistCollapsed({
+      ...sectionsCollapsed,
+      [key]: !sectionsCollapsed[key],
+    })
+  }
+
+  useEffect(() => {
+    if (!snap.loaded) void refreshBotsList()
+    if (!snap.groupsLoaded) void refreshBotGroupsList()
+  }, [snap.loaded, snap.groupsLoaded])
+
+  // Auto-reveal the section containing the newly opened group or Bot conversation.
+  useEffect(() => {
+    if (snap.subMode === 'group' && snap.activeGroupId && sectionsCollapsed.groups) {
+      persistCollapsed({ ...sectionsCollapsed, groups: false })
+    } else if (snap.subMode === 'chat' && snap.activeBotId && sectionsCollapsed.bots) {
+      persistCollapsed({ ...sectionsCollapsed, bots: false })
+    }
+  }, [snap.subMode, snap.activeGroupId, snap.activeBotId])
+
+  useEffect(() => {
+    if (!contextMenu) return
+    const close = () => setContextMenu(null)
+    window.addEventListener('click', close)
+    window.addEventListener('blur', close)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('blur', close)
+    }
+  }, [contextMenu])
+
+  const commitRename = async () => {
+    const target = renamingTarget
+    const trimmed = renameDraft.trim()
+    setRenamingTarget(null)
+    if (!target || !trimmed) return
+    if (target.kind === 'group') {
+      await updateBotGroupProfile({ id: target.id, name: trimmed })
+    } else {
+      await updateBotProfile({ id: target.id, name: trimmed })
+    }
+  }
+
+  const moveBotByOffset = (botId: string, delta: -1 | 1) => {
+    const ids = snap.bots.map(item => item.id)
+    const idx = ids.indexOf(botId)
+    const targetIdx = idx + delta
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return
+    const next = [...ids]
+    const [moved] = next.splice(idx, 1)
+    next.splice(targetIdx, 0, moved)
+    void reorderBotsList(next)
+  }
+
+  const moveGroupByOffset = (groupId: string, delta: -1 | 1) => {
+    const ids = snap.groups.map(item => item.id)
+    const idx = ids.indexOf(groupId)
+    const targetIdx = idx + delta
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return
+    const next = [...ids]
+    const [moved] = next.splice(idx, 1)
+    next.splice(targetIdx, 0, moved)
+    void reorderBotGroupsList(next)
+  }
+
+  const handleDropOn = (kind: 'bot' | 'group', targetId: string) => {
+    const source = draggingItem
+    setDraggingItem(null)
+    setDropTargetId(null)
+    if (!source || source.kind !== kind || source.id === targetId) return
+    if (kind === 'group') {
+      const ids = snap.groups.map(item => item.id)
+      const from = ids.indexOf(source.id)
+      const to = ids.indexOf(targetId)
+      if (from < 0 || to < 0) return
+      const next = [...ids]
+      const [moved] = next.splice(from, 1)
+      next.splice(to, 0, moved)
+      void reorderBotGroupsList(next)
+      return
+    }
+    const ids = snap.bots.map(item => item.id)
+    const from = ids.indexOf(source.id)
+    const to = ids.indexOf(targetId)
+    if (from < 0 || to < 0) return
+    const next = [...ids]
+    const [moved] = next.splice(from, 1)
+    next.splice(to, 0, moved)
+    void reorderBotsList(next)
+  }
+
+  const dismissStarterHint = () => {
+    setHintDismissed(true)
+    try {
+      localStorage.setItem('klaus_bots_starter_hint_dismissed', '1')
+    } catch {
+      // Ignore storage errors in private contexts.
+    }
+  }
+
+  const groupsRunningCount = snap.groups.filter(g => g.workingBotIds.length > 0).length
+  const groupsUnreadTotal = snap.groups.reduce((acc, g) => acc + (g.unreadCount || 0), 0)
+
+  let botsWaitingTotal = 0
+  let botsWorkingTotal = 0
+  let botsUnreadTotal = 0
+  for (const bot of snap.bots) {
+    const m = computeBotMetrics(bot, snap)
+    botsWaitingTotal += m.waitingCount
+    botsWorkingTotal += m.workingCount
+    if (m.unreadCount > 0 || m.unseenSuggestions > 0) botsUnreadTotal += 1
+  }
+
+  return (
+    <div className={styles.pane} data-bots-secondary-pane="true">
+      <div className={styles.scroll}>
+        <div className={sidebarStyles['unified-sidebar']}>
+          {/* Section 1: Collapsible Multi-Bot Groups (above all regular Bots) */}
+          <section className={sidebarStyles['sidebar-task-section']} data-bots-section="groups">
+            <div className={sidebarStyles['sidebar-section-head']}>
+              <button
+                type="button"
+                className={sidebarStyles['sidebar-section-toggle'] + (sectionsCollapsed.groups ? ' is-collapsed' : '')}
+                data-section-toggle="groups"
+                aria-expanded={sectionsCollapsed.groups ? 'false' : 'true'}
+                onClick={() => toggleSection('groups')}
+              >
+                <span className={sidebarStyles['sidebar-section-label']}>{t('bots_section_groups')}</span>
+                <span aria-hidden="true" className={sidebarStyles['sidebar-section-chevron']}>
+                  <Icon name="chat-sidebar-chevron" />
+                </span>
+              </button>
+
+              {sectionsCollapsed.groups && (groupsRunningCount > 0 || groupsUnreadTotal > 0) && (
+                <span className={sidebarStyles['sidebar-section-badge']}>
+                  {groupsRunningCount > 0 ? (
+                    <span className={styles.botSpinner} aria-hidden="true" />
+                  ) : (
+                    <span className={styles.botAttnPill}>{groupsUnreadTotal}</span>
+                  )}
+                </span>
+              )}
+
+              <button
+                type="button"
+                className={
+                  sidebarStyles['sidebar-section-action']
+                  + (snap.groups.length === 0 ? ` ${sidebarStyles['sidebar-section-action-visible']}` : '')
+                }
+                aria-label={t('bots_group_new')}
+                data-action-new-bot-group="true"
+                onClick={e => {
+                  e.stopPropagation()
+                  openBotGroupCreateView()
+                }}
+              >
+                <Icon name="plus" />
+              </button>
+            </div>
+
+            {!sectionsCollapsed.groups && (
+              snap.groups.length === 0 ? (
+                <button
+                  type="button"
+                  className={sidebarStyles['project-empty-add']}
+                  onClick={() => openBotGroupCreateView()}
+                >
+                  <span className={sidebarStyles['project-empty-add-icon']} aria-hidden="true">
+                    <Icon name="plus" />
+                  </span>
+                  <span>{t('bots_group_empty_cta')}</span>
+                </button>
+              ) : (
+                snap.groups.map(group => {
+                  const isSelected = snap.subMode === 'group' && snap.activeGroupId === group.id
+                  const isRenaming = renamingTarget?.kind === 'group' && renamingTarget.id === group.id
+                  const isDragging = draggingItem?.kind === 'group' && draggingItem.id === group.id
+                  const isDropTarget = dropTargetId === `group:${group.id}`
+                  return (
+                    <div
+                      key={group.id}
+                      className={`${styles.botRowWrap}${isDragging ? ` ${styles.botRowDragging}` : ''}${isDropTarget ? ` ${styles.botRowDropTarget}` : ''}`}
+                      draggable={!isRenaming}
+                      onDragStart={e => {
+                        setDraggingItem({ kind: 'group', id: group.id })
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onDragOver={e => {
+                        if (!draggingItem || draggingItem.kind !== 'group' || draggingItem.id === group.id) return
+                        e.preventDefault()
+                        setDropTargetId(`group:${group.id}`)
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetId === `group:${group.id}`) setDropTargetId(null)
+                      }}
+                      onDrop={e => {
+                        e.preventDefault()
+                        handleDropOn('group', group.id)
+                      }}
+                      onDragEnd={() => {
+                        setDraggingItem(null)
+                        setDropTargetId(null)
+                      }}
+                    >
+                      <button
+                        type="button"
+                        data-bot-group-id={group.id}
+                        className={`${styles.row}${isSelected ? ` ${styles.rowActive}` : ''}`}
+                        onClick={() => {
+                          if (!isRenaming) void openBotGroupRoom(group.id)
+                        }}
+                        onContextMenu={e => {
+                          e.preventDefault()
+                          setContextMenu({ kind: 'group', groupId: group.id, x: e.clientX, y: e.clientY })
+                        }}
+                      >
+                        <BotGroupAvatar members={group.memberSnapshots} size={22} />
+                        {isRenaming ? (
+                          <input
+                            type="text"
+                            className={styles.rowLabel}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              border: '1px solid var(--accent)',
+                              borderRadius: '4px',
+                              padding: '1px 6px',
+                              background: 'var(--bg)',
+                              color: 'var(--fg)',
+                              font: 'inherit',
+                              outline: 'none',
+                            }}
+                            autoFocus
+                            value={renameDraft}
+                            onClick={e => e.stopPropagation()}
+                            onChange={e => setRenameDraft(e.target.value)}
+                            onBlur={() => void commitRename()}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void commitRename()
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                setRenamingTarget(null)
+                              }
+                            }}
+                          />
+                        ) : (
+                          <span className={styles.rowStack}>
+                            <span className={styles.rowLabel}>{group.name}</span>
+                          </span>
+                        )}
+
+                        {!isRenaming && (
+                          group.workingBotIds.length > 0 ? (
+                            <span className={styles.botSpinner} aria-hidden="true" />
+                          ) : group.unreadCount > 0 ? (
+                            <span className={styles.botAttnPill}>{group.unreadCount}</span>
+                          ) : group.updatedAt > 0 ? (
+                            <span className={styles.botTime}>
+                              {formatBotSidebarTime(group.updatedAt)}
+                            </span>
+                          ) : null
+                        )}
+                      </button>
+                    </div>
+                  )
+                })
+              )
+            )}
+          </section>
+
+          {/* Section 2: Collapsible Individual Bots */}
+          <section className={sidebarStyles['sidebar-task-section']} data-bots-section="bots">
+            <div className={sidebarStyles['sidebar-section-head']}>
+              <button
+                type="button"
+                className={sidebarStyles['sidebar-section-toggle'] + (sectionsCollapsed.bots ? ' is-collapsed' : '')}
+                data-section-toggle="bots"
+                aria-expanded={sectionsCollapsed.bots ? 'false' : 'true'}
+                onClick={() => toggleSection('bots')}
+              >
+                <span className={sidebarStyles['sidebar-section-label']}>{t('bots_section_bots')}</span>
+                <span aria-hidden="true" className={sidebarStyles['sidebar-section-chevron']}>
+                  <Icon name="chat-sidebar-chevron" />
+                </span>
+              </button>
+
+              {sectionsCollapsed.bots && (botsWaitingTotal > 0 || botsWorkingTotal > 0 || botsUnreadTotal > 0) && (
+                <span className={sidebarStyles['sidebar-section-badge']}>
+                  {botsWaitingTotal > 0 ? (
+                    <span className={styles.botAttnPill}>{botsWaitingTotal}</span>
+                  ) : botsWorkingTotal > 0 ? (
+                    <span className={styles.botSpinner} aria-hidden="true" />
+                  ) : (
+                    <span className={`${styles.dot} ${styles.dotAttn}`} aria-hidden="true" />
+                  )}
+                </span>
+              )}
+
+              <button
+                type="button"
+                className={
+                  sidebarStyles['sidebar-section-action']
+                  + (snap.bots.length === 0 ? ` ${sidebarStyles['sidebar-section-action-visible']}` : '')
+                }
+                aria-label={t('bots_new')}
+                data-action-new-bot="true"
+                onClick={e => {
+                  e.stopPropagation()
+                  openBotCreateView('dev')
+                }}
+              >
+                <Icon name="plus" />
+              </button>
+            </div>
+
+            {!sectionsCollapsed.bots && (
+              snap.bots.length === 0 ? (
+                <div className={styles.empty}>{t('bots_empty_sidebar')}</div>
+              ) : (
+                snap.bots.map(bot => {
+                  const metrics = computeBotMetrics(bot, snap)
+                  const isSelected = snap.subMode === 'chat' && snap.activeBotId === bot.id
+                  const isRenaming = renamingTarget?.kind === 'bot' && renamingTarget.id === bot.id
+                  const isDragging = draggingItem?.kind === 'bot' && draggingItem.id === bot.id
+                  const isDropTarget = dropTargetId === `bot:${bot.id}`
+                  return (
+                    <div
+                      key={bot.id}
+                      className={`${styles.botRowWrap}${isDragging ? ` ${styles.botRowDragging}` : ''}${isDropTarget ? ` ${styles.botRowDropTarget}` : ''}`}
+                      draggable={!isRenaming}
+                      onDragStart={e => {
+                        setDraggingItem({ kind: 'bot', id: bot.id })
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onDragOver={e => {
+                        if (!draggingItem || draggingItem.kind !== 'bot' || draggingItem.id === bot.id) return
+                        e.preventDefault()
+                        setDropTargetId(`bot:${bot.id}`)
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetId === `bot:${bot.id}`) setDropTargetId(null)
+                      }}
+                      onDrop={e => {
+                        e.preventDefault()
+                        handleDropOn('bot', bot.id)
+                      }}
+                      onDragEnd={() => {
+                        setDraggingItem(null)
+                        setDropTargetId(null)
+                      }}
+                    >
+                      <button
+                        type="button"
+                        data-bot-id={bot.id}
+                        className={`${styles.row}${isSelected ? ` ${styles.rowActive}` : ''}`}
+                        onClick={() => {
+                          if (!isRenaming) void openBotHomeChat(bot.id)
+                        }}
+                        onContextMenu={e => {
+                          e.preventDefault()
+                          setContextMenu({ kind: 'bot', botId: bot.id, x: e.clientX, y: e.clientY })
+                        }}
+                      >
+                        <BotAvatar tone={bot.tone} glyph={bot.glyph} size={22} />
+                        {isRenaming ? (
+                          <input
+                            type="text"
+                            className={styles.rowLabel}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              border: '1px solid var(--accent)',
+                              borderRadius: '4px',
+                              padding: '1px 6px',
+                              background: 'var(--bg)',
+                              color: 'var(--fg)',
+                              font: 'inherit',
+                              outline: 'none',
+                            }}
+                            autoFocus
+                            value={renameDraft}
+                            onClick={e => e.stopPropagation()}
+                            onChange={e => setRenameDraft(e.target.value)}
+                            onBlur={() => void commitRename()}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void commitRename()
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                setRenamingTarget(null)
+                              }
+                            }}
+                          />
+                        ) : (
+                          <span className={styles.rowStack}>
+                            <span className={styles.rowLabel}>{bot.name}</span>
+                          </span>
+                        )}
+
+                        {!isRenaming && (
+                          metrics.waitingCount > 0 ? (
+                            <span className={styles.botAttnPill}>{metrics.waitingCount}</span>
+                          ) : bot.paused ? (
+                            <span className={styles.botTime}>{t('bots_panel_status_paused')}</span>
+                          ) : metrics.workingCount > 0 ? (
+                            <span className={styles.botSpinner} aria-hidden="true" />
+                          ) : (metrics.unreadCount > 0 || metrics.unseenSuggestions > 0) ? (
+                            <span className={`${styles.dot} ${styles.dotAttn}`} aria-hidden="true" />
+                          ) : metrics.latestActivityAt > 0 ? (
+                            <span className={styles.botTime}>{formatBotSidebarTime(metrics.latestActivityAt)}</span>
+                          ) : null
+                        )}
+                      </button>
+                    </div>
+                  )
+                })
+              )
+            )}
+          </section>
+        </div>
+
+        {!sectionsCollapsed.bots && snap.bots.length === 1 && snap.groups.length === 0 && !hintDismissed && (
+          <div className={styles.botHintCard}>
+            <div className={styles.botHintHead}>
+              <span>{t('bots_starter_hint_title')}</span>
+              <button
+                type="button"
+                className={styles.botHintClose}
+                aria-label={t('bots_create_cancel')}
+                onClick={dismissStarterHint}
+              >
+                ×
+              </button>
+            </div>
+            <p className={styles.botHintBody}>{t('bots_starter_hint_body')}</p>
+            <button
+              type="button"
+              className={styles.botHintBtn}
+              onClick={() => openBotCreateView('video')}
+            >
+              {t('bots_starter_hint_action')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {contextMenu?.kind === 'group' && (() => {
+        const targetGroup = snap.groups.find(item => item.id === contextMenu.groupId)
+        if (!targetGroup) return null
+        const idx = snap.groups.findIndex(item => item.id === targetGroup.id)
+        return (
+          <div
+            className={styles.botContextMenu}
+            style={{ left: `${Math.min(contextMenu.x, 220)}px`, top: `${contextMenu.y}px` }}
+            onClick={e => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                setRenameDraft(targetGroup.name)
+                setRenamingTarget({ kind: 'group', id: targetGroup.id })
+              }}
+            >
+              {t('bots_rename')}
+            </button>
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                openBotGroupSettingsInPanel(targetGroup.id)
+              }}
+            >
+              {t('bots_group_manage')}
+            </button>
+            {idx > 0 && (
+              <button
+                type="button"
+                className={styles.botContextItem}
+                onClick={() => {
+                  setContextMenu(null)
+                  moveGroupByOffset(targetGroup.id, -1)
+                }}
+              >
+                {t('bots_move_up')}
+              </button>
+            )}
+            {idx < snap.groups.length - 1 && (
+              <button
+                type="button"
+                className={styles.botContextItem}
+                onClick={() => {
+                  setContextMenu(null)
+                  moveGroupByOffset(targetGroup.id, 1)
+                }}
+              >
+                {t('bots_move_down')}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${styles.botContextItem} ${styles.botContextDanger}`}
+              onClick={() => {
+                setContextMenu(null)
+                void deleteBotGroupRoom(targetGroup.id)
+              }}
+            >
+              {t('bots_group_dissolve')}
+            </button>
+          </div>
+        )
+      })()}
+
+      {contextMenu?.kind === 'bot' && (() => {
+        const targetBot = snap.bots.find(item => item.id === contextMenu.botId)
+        if (!targetBot) return null
+        const idx = snap.bots.findIndex(item => item.id === targetBot.id)
+        return (
+          <div
+            className={styles.botContextMenu}
+            style={{ left: `${Math.min(contextMenu.x, 220)}px`, top: `${contextMenu.y}px` }}
+            onClick={e => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                setRenameDraft(targetBot.name)
+                setRenamingTarget({ kind: 'bot', id: targetBot.id })
+              }}
+            >
+              {t('bots_rename')}
+            </button>
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                void updateBotProfile({ id: targetBot.id, paused: !targetBot.paused })
+              }}
+            >
+              {targetBot.paused ? t('bots_panel_resume') : t('bots_panel_pause')}
+            </button>
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                openBotOverlaySubMode('settings', { botId: targetBot.id })
+              }}
+            >
+              {t('bots_tab_settings')}
+            </button>
+            {idx > 0 && (
+              <button
+                type="button"
+                className={styles.botContextItem}
+                onClick={() => {
+                  setContextMenu(null)
+                  moveBotByOffset(targetBot.id, -1)
+                }}
+              >
+                {t('bots_move_up')}
+              </button>
+            )}
+            {idx < snap.bots.length - 1 && (
+              <button
+                type="button"
+                className={styles.botContextItem}
+                onClick={() => {
+                  setContextMenu(null)
+                  moveBotByOffset(targetBot.id, 1)
+                }}
+              >
+                {t('bots_move_down')}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${styles.botContextItem} ${styles.botContextDanger}`}
+              onClick={() => {
+                setContextMenu(null)
+                void deleteBotProfile(targetBot.id)
+              }}
+            >
+              {t('bots_settings_delete_btn')}
+            </button>
+          </div>
+        )
+      })()}
+    </div>
+  )
+}
+
 function SecondaryModulePanes() {
   const [section, setSection] = useState<PrimaryRailSection>(() => {
     const attr = document.getElementById('sidebar')?.getAttribute('data-rail-section') as PrimaryRailSection | null
@@ -1524,6 +2211,7 @@ function SecondaryModulePanes() {
     }
   }, [])
 
+  if (section === 'bots') return <BotsSecondaryPane />
   if (section === 'cron') return <CronSecondaryPane />
   if (section === 'channels') return <ChannelsSecondaryPane />
   if (section === 'memory') return <MemorySecondaryPane />

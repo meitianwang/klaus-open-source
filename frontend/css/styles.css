@@ -665,7 +665,39 @@ body:has(#slash-commands-view.active) .titlebar-session-title,
 body:has(#agents-view.active) .titlebar-session-title,
 body:has(#channels-view.active) .titlebar-session-title,
 body:has(#cron-view.active) .titlebar-session-title,
+body:has(#bots-view.active) .titlebar-session-title,
+body:has(#sidebar[data-rail-section="bots"]) .titlebar-session-title,
 body:has(#memory-view.active) .titlebar-session-title {
+  display: none;
+}
+
+.bot-header-host {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-width) + 16px);
+  right: 52px;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  z-index: 302;
+  transition: left var(--sidebar-transition), right var(--sidebar-transition);
+}
+.bot-header-host:empty {
+  display: none;
+}
+body.sidebar-collapsed .bot-header-host {
+  left: 160px;
+}
+.platform-win32 body.sidebar-collapsed .bot-header-host,
+.platform-darwin.window-fullscreen body.sidebar-collapsed .bot-header-host {
+  left: calc(var(--primary-rail-width) + var(--sidebar-gutter) + 40px);
+}
+body.artifacts-open .bot-header-host {
+  right: calc(var(--artifacts-panel-width) + 16px);
+}
+body.settings-open .bot-header-host,
+body.artifacts-maximized .bot-header-host {
   display: none;
 }
 
@@ -873,6 +905,7 @@ body.sidebar-collapsed .sidebar-toggle .sidebar-toggle-icon-collapsed { display:
 #sidebar[data-rail-section="chats"] .sidebar-pane-chats,
 #sidebar[data-rail-section="extensions"] .sidebar-pane-extensions,
 #sidebar[data-rail-section="settings"] .sidebar-pane-settings,
+#sidebar[data-rail-section="bots"] .sidebar-pane-modules,
 #sidebar[data-rail-section="cron"] .sidebar-pane-modules,
 #sidebar[data-rail-section="channels"] .sidebar-pane-modules,
 #sidebar[data-rail-section="memory"] .sidebar-pane-modules,
@@ -992,7 +1025,9 @@ body.sidebar-collapsed .sidebar-toggle .sidebar-toggle-icon-collapsed { display:
 }
 body.sidebar-collapsed .titlebar-activity-btn,
 body.non-chat-view .titlebar-activity-btn,
-body.settings-open .titlebar-activity-btn {
+body.settings-open .titlebar-activity-btn,
+body[data-rail-section]:not([data-rail-section="chats"]) .titlebar-activity-btn,
+body:has(#sidebar[data-rail-section]:not([data-rail-section="chats"])) .titlebar-activity-btn {
   display: none;
 }
 .titlebar-activity-btn[aria-pressed='true'] {
@@ -4127,6 +4162,8 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 .slash-pill.is-device-reference { --slash-chip-color: #527f7a; }
 .slash-token.is-conversation-reference,
 .slash-pill.is-conversation-reference { --slash-chip-color: #5f7394; }
+.slash-token.is-bot-reference,
+.slash-pill.is-bot-reference { --slash-chip-color: #4c648f; }
 .slash-token.is-friend-reference,
 .slash-pill.is-friend-reference { --slash-chip-color: #527f7a; }
 [data-theme="dark"] .slash-token.is-shortcuts-command,
@@ -4145,6 +4182,8 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 [data-theme="dark"] .slash-pill.is-device-reference { --slash-chip-color: #8bbdb8; }
 [data-theme="dark"] .slash-token.is-conversation-reference,
 [data-theme="dark"] .slash-pill.is-conversation-reference { --slash-chip-color: #90a7c5; }
+[data-theme="dark"] .slash-token.is-bot-reference,
+[data-theme="dark"] .slash-pill.is-bot-reference { --slash-chip-color: #9bb2d8; }
 [data-theme="dark"] .slash-token.is-friend-reference,
 [data-theme="dark"] .slash-pill.is-friend-reference { --slash-chip-color: #8bbdb8; }
 .slash-token-icon {
@@ -5093,7 +5132,7 @@ body.sidebar-collapsed #settings-view {
    Atmospheric base mirrors #memory-view: faint accent-tinted ellipse from
    top-right giving the page tonal depth without introducing new palette.
    Same recipe as memory so all "ambient pages" sit in the same key. */
-#mcp-view, #skills-view, #plugins-view, #slash-commands-view, #agents-view, #channels-view, #friends-view {
+#mcp-view, #skills-view, #plugins-view, #slash-commands-view, #agents-view, #channels-view, #friends-view, #bots-view {
   display: none;
   position: absolute;
   inset: 0;
@@ -5113,10 +5152,26 @@ body.sidebar-collapsed #settings-view {
   background-attachment: fixed;
   z-index: 100;
 }
-#mcp-view.active, #skills-view.active, #plugins-view.active, #slash-commands-view.active, #agents-view.active, #channels-view.active, #friends-view.active { display: block; }
-#mcp-view-content, #skills-view-content, #plugins-view-content, #slash-commands-view-content, #agents-view-content { max-width: 1040px; margin: 0 auto; }
+#mcp-view.active, #skills-view.active, #plugins-view.active, #slash-commands-view.active, #agents-view.active, #channels-view.active, #friends-view.active, #bots-view.active { display: block; }
+#mcp-view-content, #skills-view-content, #plugins-view-content, #slash-commands-view-content, #agents-view-content, #bots-view-content { max-width: 1040px; margin: 0 auto; }
 #friends-view-content { max-width: 1040px; margin: 0 auto; }
 #diff-view-content { max-width: none; margin: 0 auto; }
+
+.bot-group-room-host {
+  display: none;
+  position: absolute;
+  inset: 0;
+  padding-top: var(--titlebar-height, 46px);
+  box-sizing: border-box;
+  z-index: 95;
+  background: var(--bg);
+  flex-direction: column;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+.bot-group-room-host.active {
+  display: flex;
+}
 
 /* Diff & workspace surfaces live inside the artifacts panel body (wide
    modes, like the browser). Base display none; each shows only when the
@@ -9358,6 +9413,33 @@ body.settings-open .side-rail,
 body.non-chat-view .side-rail {
   display: none;
 }
+body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"])) .side-rail .side-rail-bot-btn {
+  display: none;
+}
+body[data-rail-section="bots"] .side-rail .side-rail-btn:not(.side-rail-bot-btn),
+body:has(#sidebar[data-rail-section="bots"]) .side-rail .side-rail-btn:not(.side-rail-bot-btn) {
+  display: none !important;
+}
+#artifacts-panel-toggle {
+  position: relative;
+}
+.artifacts-toggle-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3.5px;
+  border-radius: 999px;
+  background: var(--status-busy);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: var(--weight-semibold);
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .artifacts-maximize-toggle .artifacts-maximize-icon {
   width: 18px;
   height: 18px;
@@ -9986,14 +10068,28 @@ body.artifacts-maximized.maximized-composer-eligible .artifacts-panel:not(.colla
 }
 .artifacts-panel[data-mode="motion-graphics"] .artifacts-section { display: none; }
 .artifacts-panel[data-mode="equity-research"] .artifacts-section { display: none; }
+.artifacts-panel:is([data-mode="bot-home"], [data-mode="bot-chats"], [data-mode="bot-persona"]) .artifacts-section { display: none; }
 .artifacts-panel:not([data-mode="motion-graphics"]) #motion-graphics-panel { display: none; }
 .artifacts-panel:not([data-mode="equity-research"]) #equity-research-panel { display: none; }
+.artifacts-panel:not([data-mode="bot-home"]):not([data-mode="bot-chats"]):not([data-mode="bot-persona"]) #bot-right-panel,
+body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"])) #bot-right-panel { display: none; }
 .artifacts-panel[data-mode="motion-graphics"] .artifacts-body,
-.artifacts-panel[data-mode="equity-research"] .artifacts-body {
+.artifacts-panel[data-mode="equity-research"] .artifacts-body,
+.artifacts-panel:is([data-mode="bot-home"], [data-mode="bot-chats"], [data-mode="bot-persona"]) .artifacts-body {
   padding: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+.bot-right-panel,
+.bot-right-panel-host {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .canvas-panel,
 .canvas-panel-host,

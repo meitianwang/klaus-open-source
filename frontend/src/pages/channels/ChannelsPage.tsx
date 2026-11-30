@@ -14,6 +14,7 @@ import { writeClipboardText } from '../../clipboard'
 import { isChannelConfigured, isSavedChannelFailure, type ChannelPresentationState } from './channel-state'
 import { finishAfterMinimumDuration } from './refresh-timing'
 import { CHANNELS_SIDEBAR_SELECT_EMPTY_EVENT, CHANNELS_SIDEBAR_SYNC_EVENT } from '../../chat/sidebar/secondary-module-panes'
+import { refreshBotsList, updateBotProfile, useBotsState } from '../bots/store'
 
 interface ChannelInput { 0: string; 1: string; 2: string; 3: string; 4?: string }
 interface GuideStep {
@@ -136,11 +137,16 @@ export function bindChannelsSearchInput(): void {
 
 export function ChannelsPage() {
   const t = useT()
+  const botsSnap = useBotsState()
   const [channels, setChannels] = useState<ChannelState[] | null>(null)
   const [loadError, setLoadError] = useState('')
   const [modalId, setModalId] = useState<string | null>(null)
   const [emptyChannelId, setEmptyChannelId] = useState<string | null>(null)
   const [, setTick] = useState(0)
+
+  useEffect(() => {
+    if (!botsSnap.loaded) void refreshBotsList()
+  }, [botsSnap.loaded])
 
   const reload = useCallback(async () => {
     setLoadError('')
@@ -235,6 +241,7 @@ export function ChannelsPage() {
         <div className={styles['ch-grid']}>
           {defs.map(ch => {
             const configured = isChannelConfigured(stateMap.get(ch.id), ch.inputs.map(input => input[1]))
+            const responderBot = botsSnap.bots.find(bot => bot.boundChannels.includes(ch.id)) ?? null
             return (
               <div className={styles['ch-card']} data-ch-id={ch.id} key={ch.id}>
                 <div className={styles['ch-card-head']}>
@@ -250,6 +257,11 @@ export function ChannelsPage() {
                   </button>
                 </div>
                 <div className={styles['ch-card-desc']}>{ch.desc || ''}</div>
+                {responderBot && (
+                  <div className={styles['ch-card-responder']}>
+                    {t('ch_responder_badge').replace('{name}', responderBot.name)}
+                  </div>
+                )}
               </div>
             )
           })}
@@ -265,6 +277,64 @@ export function ChannelsPage() {
           onChanged={() => { reload() }}
         />
       )}
+    </div>
+  )
+}
+
+function ChannelResponderField({ channelId }: { channelId: string }) {
+  const t = useT()
+  const botsSnap = useBotsState()
+  const [savingResponder, setSavingResponder] = useState(false)
+
+  useEffect(() => {
+    if (!botsSnap.loaded) void refreshBotsList()
+  }, [botsSnap.loaded])
+
+  if (botsSnap.bots.length === 0) return null
+
+  const currentBot = botsSnap.bots.find(bot => bot.boundChannels.includes(channelId)) ?? null
+  const handleChange = async (nextBotId: string) => {
+    if (savingResponder) return
+    setSavingResponder(true)
+    try {
+      if (nextBotId) {
+        const nextBot = botsSnap.bots.find(bot => bot.id === nextBotId)
+        if (nextBot) {
+          await updateBotProfile({
+            id: nextBot.id,
+            boundChannels: Array.from(new Set([...nextBot.boundChannels, channelId])),
+          })
+        }
+      } else if (currentBot) {
+        await updateBotProfile({
+          id: currentBot.id,
+          boundChannels: currentBot.boundChannels.filter(item => item !== channelId),
+        })
+      }
+      showToast(t('saved'))
+    } catch (error) {
+      showToast(errorMessage(error, t('settings_failed')))
+    } finally {
+      setSavingResponder(false)
+    }
+  }
+
+  return (
+    <div className={styles['ch-responder-section']}>
+      <label className="kls-field-label" htmlFor={`ch-responder-${channelId}`}>{t('ch_responder_label')}</label>
+      <select
+        id={`ch-responder-${channelId}`}
+        className="kls-input"
+        value={currentBot?.id ?? ''}
+        disabled={savingResponder}
+        onChange={e => { void handleChange(e.target.value) }}
+      >
+        <option value="">{t('ch_responder_default')}</option>
+        {botsSnap.bots.map(bot => (
+          <option key={bot.id} value={bot.id}>{bot.name}</option>
+        ))}
+      </select>
+      <p className={styles['ch-responder-hint']}>{t('ch_responder_hint')}</p>
     </div>
   )
 }
@@ -327,14 +397,19 @@ function ChannelModal({ id, onClose, onChanged }: { id: string; onClose: () => v
             </div>
           ) : loadingState ? (
             <div dangerouslySetInnerHTML={{ __html: (window as any).klsLoading.render() }} />
-          ) : ch.flow === 'wechat-qr' ? (
-            <WechatFlow configured={configured} state={state} onClose={onClose} onChanged={onChanged} />
-          ) : ch.flow === 'whatsapp-qr' ? (
-            <WhatsappFlow configured={configured} onClose={onClose} onChanged={onChanged} />
-          ) : configured ? (
-            <ConnectedPanel ch={ch} state={state} onClose={onClose} onChanged={onChanged} />
           ) : (
-            <ConnectForm ch={ch} state={state} onClose={onClose} onChanged={onChanged} />
+            <>
+              <ChannelResponderField channelId={id} />
+              {ch.flow === 'wechat-qr' ? (
+                <WechatFlow configured={configured} state={state} onClose={onClose} onChanged={onChanged} />
+              ) : ch.flow === 'whatsapp-qr' ? (
+                <WhatsappFlow configured={configured} onClose={onClose} onChanged={onChanged} />
+              ) : configured ? (
+                <ConnectedPanel ch={ch} state={state} onClose={onClose} onChanged={onChanged} />
+              ) : (
+                <ConnectForm ch={ch} state={state} onClose={onClose} onChanged={onChanged} />
+              )}
+            </>
           )}
         </div>
       </div>

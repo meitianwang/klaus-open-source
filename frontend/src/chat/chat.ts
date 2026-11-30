@@ -1,4 +1,5 @@
 import { loadComposerMcpCatalog, rememberComposerMcpVisuals, rememberComposerSkillVisuals, renderCapabilityMiniTileHtml } from './composer/capability-chip-visuals'
+import { botReferenceValue } from '../../../shared/composer-reference-scan'
 import { attachPanelQuoteToolbar } from './panel-quote-toolbar'
 import { friendDispatchAttempts } from './composer/friend-dispatch-attempt'
 import { subscribePredictionRefresh } from './composer/prediction-refresh'
@@ -216,23 +217,27 @@ import {
   type SessionModuleOwner,
 } from './sidebar/rail-navigation'
 import {
-  CHANNELS_SIDEBAR_SESSIONS_EVENT,
-  CRON_SIDEBAR_SESSIONS_EVENT,
-  FRIENDS_SIDEBAR_SESSIONS_EVENT,
   FRIENDS_SIDEBAR_SYNC_EVENT,
   RAIL_SECTION_CHANGE_EVENT,
   SIDEBAR_REVEAL_SESSION_EVENT,
   type PendingSidebarReveal,
-  formatCronSessionTitle,
-  type ChannelSessionItem,
-  type ChannelSessionsSnapshot,
-  type CronSessionItem,
-  type CronSessionsSnapshot,
-  type FriendConversationItem,
   type FriendDirectorySyncItem,
-  type FriendGroupItem,
-  type FriendSidebarSessionsSnapshot,
 } from './sidebar/secondary-module-panes'
+import {
+  runSecondarySidebarSync,
+  syncBotsProjectionOnly,
+} from './sidebar/module-sessions-bridge'
+import {
+  botGroupScopeId,
+  computeTotalBotsAttention,
+  getBotsState,
+  isBotHomeSession,
+  mountBotsSurfaces,
+  openBotGroupRoom,
+  openBotHomeChat,
+  pickNextAttentionBotId,
+  syncBotsRailSection,
+} from '../pages/bots'
 import {
   getActiveInlineRename,
   cancelInlineRename,
@@ -2218,6 +2223,10 @@ async function resolveEditorMentionReference(entry: MentionEntry, sessionId: str
     if (entry.kind === 'conversation' && entry.conversationId) return {
       kind: 'conversation', name: entry.name, id: entry.conversationId,
       value: `[${entry.name.replace(/([\\\[\]])/g, '\\$1')}](klaus:conversation/${encodeURIComponent(entry.conversationId)})`,
+    }
+    if (entry.kind === 'bot' && entry.botId) return {
+      kind: 'bot', name: entry.name, id: entry.botId,
+      value: botReferenceValue(entry.name, entry.botId),
     }
     if (entry.kind) return null
     if (!sessionId) throw new Error(tt('composer_load_failed'))
@@ -5255,6 +5264,7 @@ function workspaceConversationSessions(id: string) {
     const targetId = remoteWs ? remoteWs.workspaceId : id
     if (sessionHost !== targetHost) return false
     return (session.workspaceId ?? null) === targetId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
+      && !isBotHomeSession(session.id, session)
       && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats')
   })
 }
@@ -5384,6 +5394,7 @@ function projectRowsFromSessions() {
   for (const root of projectRoots) pushProject(root)
   for (const session of sessions) {
     if (parseDeviceIdentity(session.id)) continue
+    if (isBotHomeSession(session.id, session)) continue
     const owner = typeof classifySessionModuleOwner === 'function'
       ? classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session))
       : (detectChannelPrefix(session.id, session) || session.friendGroupId || session.threadSource === 'friend' || session.threadSource === 'automation' || session.automation?.taskId ? 'other' : 'chats')
@@ -5492,6 +5503,7 @@ function newChatTargetFromCurrentSelection(): { workdir: string | null; workspac
 
 function projectlessConversationSessions() {
   return groupedLocalSessions().filter((session) => !normalizeProjectWorkdir(session.workdir) && !session.workspaceId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
+    && !isBotHomeSession(session.id, session)
     && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats'))
 }
 
@@ -5851,7 +5863,7 @@ function isSidebarSessionWaiting(sessionId: string) {
  *  collapsed project group — a folded group must still report that something in
  *  it is running. */
 function sectionSessionIdsForBadge(section: SidebarSectionKey): string[] {
-  const isChatOwned = (s: SessionInfo) => typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId)
+  const isChatOwned = (s: SessionInfo) => !isBotHomeSession(s.id, s) && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
   if (section === 'pinned') return partitions.pinned.filter(isChatOwned).map(s => s.id)
   if (section === 'channels') return partitions.channels.map(s => s.id)
@@ -7423,7 +7435,7 @@ function buildSidebarSnapshot() {
     sortMode,
     sortMenuOpen: sidebarSortMenuOpen,
     pinned: {
-      rows: sortSessionRows(partitions.pinned.filter(s => typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId)).map(sidebarSessionRowSpec), sortMode),
+      rows: sortSessionRows(partitions.pinned.filter(s => !isBotHomeSession(s.id, s) && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))).map(sidebarSessionRowSpec), sortMode),
       collapsed: isSidebarSectionCollapsed('pinned'),
       collapsedBadge: isSidebarSectionCollapsed('pinned') ? sectionCollapsedBadge('pinned') : null,
     },
@@ -7910,154 +7922,52 @@ function renderSessionList() {
   if (sidebarActivityOpen) renderSidebarActivityView()
 }
 
-function syncChannelSidebarSessions() {
-  if (typeof sharedChannelUnread === 'function') {
-    sharedChannelUnread().reconcileKnownSessions(id => knownChannelVerdict(id))
-  }
-  const sessionsByChannel: Record<string, ChannelSessionItem[]> = {}
-  for (const session of sessions) {
-    if (session.archived) continue
-    const channelId = detectChannelPrefix(session.id, session)
-    if (!channelId) continue
-    const bucket = sessionsByChannel[channelId] || (sessionsByChannel[channelId] = [])
-    const unreadCount = channelSessionUnreadCount(session.id)
-    bucket.push({
-      id: session.id,
-      channelId,
-      title: sessionDisplayTitle(session),
-      updatedAt: session.updatedAt || 0,
-      unread: unreadCount > 0,
-      unreadCount,
-      working: isSidebarSessionWorking(session.id),
-      waitingInput: sidebarSessionWait(session.id).count > 0,
-    })
-  }
-  for (const list of Object.values(sessionsByChannel)) {
-    list.sort((a, b) => b.updatedAt - a.updatedAt)
-  }
-  const payload: ChannelSessionsSnapshot = {
-    sessionsByChannel,
+function syncBotsSidebarSessions() {
+  if (typeof syncBotsProjectionOnly !== 'function') return
+  syncBotsProjectionOnly({
+    sessions,
     activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
-    inSetupView: currentNonChatView === 'channels',
-  }
-  ;(window as unknown as { __klausChannelSidebarSessions?: ChannelSessionsSnapshot }).__klausChannelSidebarSessions = payload
-  window.dispatchEvent(new CustomEvent(CHANNELS_SIDEBAR_SESSIONS_EVENT, { detail: payload }))
-}
-
-function syncFriendSidebarSessions() {
-  if (!getFriendsFeatureEnabled()) {
-    const emptyPayload: FriendSidebarSessionsSnapshot = {
-      groups: [],
-      activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
-      inManagementView: currentNonChatView === 'friends',
-    }
-    ;(window as unknown as { __klausFriendSidebarSessions?: FriendSidebarSessionsSnapshot }).__klausFriendSidebarSessions = emptyPayload
-    window.dispatchEvent(new CustomEvent(FRIENDS_SIDEBAR_SESSIONS_EVENT, { detail: emptyPayload }))
-    return
-  }
-
-  const sessionsByFriend = new Map<string, FriendConversationItem[]>()
-  for (const session of sessions) {
-    if (session.archived) continue
-    const friendshipId = session.friendGroupId
-    if (!friendshipId) continue
-    if (!isSidebarFriendSessionVisible(session)) continue
-    let bucket = sessionsByFriend.get(friendshipId)
-    if (!bucket) {
-      bucket = []
-      sessionsByFriend.set(friendshipId, bucket)
-    }
-    const wait = sidebarSessionWait(session.id)
-    const waitingInput = wait.count > 0 && wait.snooze === null
-    const awaitingReply = sharedFriendUnread().wantReplyOf(session.id)
-    const unread = isSidebarSessionCompleteUnread(session.id) || sharedFriendUnread().countOf(session.id) > 0
-    bucket.push({
-      id: session.id,
-      friendshipId,
-      title: friendGroupThreadTitle(sessionDisplayTitle(session), friendshipId, session.hostMetadata),
-      updatedAt: session.updatedAt || 0,
-      unread,
-      working: isSidebarSessionWorking(session.id),
-      waitingInput,
-      awaitingReply,
-    })
-  }
-
-  const groups: FriendGroupItem[] = friendDirectory.map(friend => {
-    const list = (sessionsByFriend.get(friend.id) || []).sort((a, b) => b.updatedAt - a.updatedAt)
-    const updatedAt = list.length > 0 ? list[0]!.updatedAt : 0
-    return {
-      id: friend.id,
-      name: friend.name,
-      avatarUrl: friend.avatarUrl,
-      online: friend.online,
-      peerAllowsAgentTasks: friend.peerAllowsAgentTasks,
-      attentionCount: friendGroupAttentionCount(friend.id),
-      updatedAt,
-      sessions: list,
-    }
+    sidebarSessionWait,
+    isSidebarSessionWorking,
+    isSidebarSessionCompleteUnread,
+    sessionDisplayTitle,
+    isWorktreeSessionWorkdir,
   })
-
-  const payload: FriendSidebarSessionsSnapshot = {
-    groups,
-    activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
-    inManagementView: currentNonChatView === 'friends',
-  }
-  ;(window as unknown as { __klausFriendSidebarSessions?: FriendSidebarSessionsSnapshot }).__klausFriendSidebarSessions = payload
-  window.dispatchEvent(new CustomEvent(FRIENDS_SIDEBAR_SESSIONS_EVENT, { detail: payload }))
-}
-
-function syncCronSidebarSessions() {
-  const knownTasks = new Map(cronTasks.map(task => [task.id, task]))
-  const sessionsByTask: Record<string, CronSessionItem[]> = {}
-  const orphanSessions: CronSessionItem[] = []
-
-  for (const session of sessions) {
-    if (session.archived) continue
-    if (classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) !== 'cron') continue
-    const metadata = session.hostMetadata ?? (session as unknown as { host_metadata?: Record<string, unknown> }).host_metadata
-    const metaAutomation = (metadata && 'automation' in metadata ? metadata.automation : null) as { taskId?: string; taskName?: string } | null
-    const rawTaskId = session.automation?.taskId ?? metaAutomation?.taskId
-    const taskId = typeof rawTaskId === 'string' && rawTaskId ? rawTaskId : ''
-    const task = taskId ? knownTasks.get(taskId) : undefined
-    const taskName = task?.name || session.automation?.taskName || metaAutomation?.taskName || taskId
-    const wait = sidebarSessionWait(session.id)
-    const item: CronSessionItem = {
-      id: session.id,
-      taskId,
-      title: formatCronSessionTitle(sessionDisplayTitle(session), taskName, session.createdAt || session.updatedAt),
-      updatedAt: session.updatedAt,
-      unread: isSidebarSessionCompleteUnread(session.id),
-      working: isSidebarSessionWorking(session.id),
-      waitingInput: wait.count > 0,
-    }
-    if (taskId && knownTasks.has(taskId)) {
-      ;(sessionsByTask[taskId] ||= []).push(item)
-    } else {
-      orphanSessions.push(item)
-    }
-  }
-
-  for (const list of Object.values(sessionsByTask)) {
-    list.sort((a, b) => b.updatedAt - a.updatedAt)
-  }
-  orphanSessions.sort((a, b) => b.updatedAt - a.updatedAt)
-
-  const payload: CronSessionsSnapshot = {
-    tasks: cronTasks.map(task => ({ id: task.id, name: task.name ?? undefined, schedule: task.schedule, prompt: task.prompt, enabled: task.enabled, deleteAfterRun: task.deleteAfterRun })),
-    sessionsByTask,
-    orphanSessions,
-    activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
-    inSetupView: currentNonChatView === 'cron',
-  }
-  ;(window as unknown as { __klausCronSidebarSessions?: CronSessionsSnapshot }).__klausCronSidebarSessions = payload
-  window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SESSIONS_EVENT, { detail: payload }))
 }
 
 function syncSecondarySidebarModulePanes() {
-  syncChannelSidebarSessions()
-  syncFriendSidebarSessions()
-  syncCronSidebarSessions()
+  if (typeof runSecondarySidebarSync !== 'function') return
+  runSecondarySidebarSync({
+    sessions,
+    activeSessionId: (typeof effectiveRailSessionId === 'function' ? effectiveRailSessionId() : null) ?? window.currentSessionId ?? null,
+    currentNonChatView,
+    friendsEnabled: getFriendsFeatureEnabled(),
+    friendDirectory,
+    cronTasks,
+    reconcileChannels: typeof sharedChannelUnread === 'function' ? () => sharedChannelUnread().reconcileKnownSessions(id => knownChannelVerdict(id)) : undefined,
+    detectChannelPrefix,
+    channelSessionUnreadCount,
+    isSidebarSessionWorking,
+    isSidebarSessionCompleteUnread,
+    sidebarSessionWait,
+    sessionDisplayTitle,
+    isSidebarFriendSessionVisible,
+    friendWantReply: id => sharedFriendUnread().wantReplyOf(id),
+    friendUnreadCount: id => sharedFriendUnread().countOf(id),
+    friendGroupThreadTitle,
+    friendGroupAttentionCount,
+    isWorktreeSessionWorkdir,
+  })
+}
+
+function syncFriendSidebarSessions() {
+  syncSecondarySidebarModulePanes()
+}
+function syncChannelSidebarSessions() {
+  syncSecondarySidebarModulePanes()
+}
+function syncCronSidebarSessions() {
+  syncSecondarySidebarModulePanes()
 }
 
 window.addEventListener(FRIENDS_SIDEBAR_SYNC_EVENT, (event) => {
@@ -8129,7 +8039,7 @@ function attentionSectionsOf(rows: SessionRowSpec[]): Array<{ key: 'waiting' | '
  *  global attention list is projected from the whole thread store the same way; the pinned,
  *  channel and un-pinned local partitions are disjoint and cover `sessions`. */
 function allSidebarRowSpecs(): SessionRowSpec[] {
-  const isChatOwned = (s: SessionInfo) => typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId)
+  const isChatOwned = (s: SessionInfo) => !isBotHomeSession(s.id, s) && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
   const rows: SessionRowSpec[] = []
   for (const session of partitions.pinned) {
@@ -8242,8 +8152,9 @@ function syncSidebarToolbar() {
   const ownerOf = (s: SessionInfo): SessionModuleOwner => typeof classifySessionModuleOwner === 'function'
     ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s))
     : detectChannelPrefix(s.id, s) ? 'channels'
-      : s.friendGroupId || s.threadSource === 'friend' ? 'friends'
-        : s.threadSource === 'automation' || s.automation?.taskId ? 'cron' : 'chats'
+      : s.threadSource === 'bot' ? 'bots'
+        : s.friendGroupId || s.threadSource === 'friend' ? 'friends'
+          : s.threadSource === 'automation' || s.automation?.taskId ? 'cron' : 'chats'
   const paintRailBadge = (id: string, total: number, hasWaiting: boolean) => {
     const el = document.getElementById(id)
     if (!el) return
@@ -8254,12 +8165,18 @@ function syncSidebarToolbar() {
   const activeSessions = sessions.filter(s => !s.archived)
   const attentionFor = (module: SessionModuleOwner) => {
     const owned = activeSessions.filter(s => ownerOf(s) === module)
-    const waiting = owned.filter(s => isSidebarSessionWaiting(s.id)).length
-    const unread = owned.filter(s => !isSidebarSessionWaiting(s.id) && isSidebarSessionCompleteUnread(s.id)).length
+    const isBotInitiated = (s: SessionInfo) => Boolean(s.initiatedByBotId || s.hostMetadata?.initiatedByBotId)
+    const waiting = owned.filter(s => isSidebarSessionWaiting(s.id) && (module !== 'chats' || !isBotInitiated(s))).length
+    const unread = owned.filter(s => !isSidebarSessionWaiting(s.id) && isSidebarSessionCompleteUnread(s.id) && (module !== 'chats' || !isBotInitiated(s))).length
     paintRailBadge(`rail-${module}-badge`, waiting + unread, waiting > 0)
     return waiting + unread > 0
   }
   const needsAttention = attentionFor('chats')
+  if (typeof syncBotsSidebarSessions === 'function') syncBotsSidebarSessions()
+  if (typeof computeTotalBotsAttention === 'function') {
+    const { waitingTotal, unreadTotal } = computeTotalBotsAttention()
+    paintRailBadge('rail-bots-badge', waitingTotal + unreadTotal, waitingTotal > 0)
+  }
   let channelWaiting = false
   let channelTotal = 0
   for (const s of activeSessions.filter(s => ownerOf(s) === 'channels')) {
@@ -8422,9 +8339,9 @@ function syncTitlebarSessionTitle() {
     document.activeElement.blur()
   }
   const title = titlebarSessionTitle()
-  const existingBtn = titlebarSessionTitleEl.querySelector<HTMLButtonElement>(':scope > button.titlebar-session-title-btn')
   if (title) {
-    if (existingBtn && existingBtn.textContent === title && !titlebarSessionTitleEl.hasAttribute('aria-hidden')) {
+    const existingBtn = titlebarSessionTitleEl.querySelector<HTMLButtonElement>(':scope > button.titlebar-session-title-btn')
+    if (existingBtn && titlebarSessionTitleEl.childElementCount === 1 && existingBtn.textContent === title && !titlebarSessionTitleEl.hasAttribute('aria-hidden')) {
       return
     }
     const btn = document.createElement('button')
@@ -8856,6 +8773,7 @@ function sessionProjectKey(session: SessionInfo): string | null {
   if (session.workspaceId) return null
   if (session.friendGroupId) return null
   if (session.threadSource === 'automation' || session.automation?.taskId) return null
+  if (isBotHomeSession(session.id, session)) return null
   if (typeof classifySessionModuleOwner === 'function' && classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) !== 'chats') return null
   const remote = parseDeviceIdentity(session.id)
   if (remote) {
@@ -9076,6 +8994,7 @@ async function switchSession(id: string) {
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
   window.hideFriendsView?.()
+  clearActiveBotGroupRoomSurface()
   if (document.getElementById('settings-view')?.classList.contains('active')) toggleSettings()
   hideBtwPanel()
   switchingTargetSessionId = id
@@ -9201,7 +9120,7 @@ async function switchSession(id: string) {
   updateGoalIndicator()
   syncTerminalPanelForCurrentSession()
   const targetSession = findKnownSession(id)
-  if (classifySessionModuleOwner(targetSession, !!detectChannelPrefix(id, targetSession)) === 'chats') {
+  if (!isBotHomeSession(id, targetSession) && classifySessionModuleOwner(targetSession, !!detectChannelPrefix(id, targetSession)) === 'chats') {
     if (targetSession && !isPinnedSession(targetSession)) {
       const projectKey = targetSession.workspaceId
         ? workspaceContainerKey(targetSession.workspaceId)
@@ -9332,6 +9251,7 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
   window.hideFriendsView?.()
+  clearActiveBotGroupRoomSurface()
   if (window.currentSessionId && !options.discardLeavingDraft) {
     saveArtifactsStateFor(window.currentSessionId)
   }
@@ -13075,6 +12995,40 @@ function selectSlashItem(command: SlashCommandInfo) {
   focusComposerInputAfterSlashInsert()
 }
 
+function recentConversationMentionRows(sid: string | null): Array<{ id: string; title: string }> {
+  const out: Array<{ id: string; title: string }> = []
+  const seen = new Set<string>()
+  if (sid) seen.add(sid)
+  const botsState = getBotsState()
+  for (const bot of botsState.bots) {
+    if (bot.homeSessionId) seen.add(bot.homeSessionId)
+  }
+  const activeBot = sid ? botsState.bots.find(b => b.homeSessionId === sid) : null
+  if (activeBot) {
+    const dispatched = botsState.dispatchedSessions
+      .filter(d => d.botId === activeBot.id && d.title?.trim() && !seen.has(d.id))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    for (const item of dispatched) {
+      seen.add(item.id)
+      out.push({ id: item.id, title: item.title.trim() })
+      if (out.length >= 3) return out
+    }
+  }
+  const regular = regularLocalSessions()
+    .filter(s => !s.archived
+      && !seen.has(s.id)
+      && !isBotHomeSession(s.id, s)
+      && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
+      && typeof s.title === 'string' && s.title.trim().length > 0)
+    .sort((a, b) => ((b as any).recencyAt ?? b.updatedAt ?? 0) - ((a as any).recencyAt ?? a.updatedAt ?? 0))
+  for (const s of regular) {
+    seen.add(s.id)
+    out.push({ id: s.id, title: s.title!.trim() })
+    if (out.length >= 3) break
+  }
+  return out
+}
+
 // slash/mention 双模式菜单与附件预览区的 React 挂载（渲染面在组件，数据面在本文件）。
 function composerDiscoveryMenuActions(callbacks: Pick<SlashMenuActions, 'onMentionMenuEmpty' | 'onSelectCommand' | 'onSelectMention'> & Pick<Partial<SlashMenuActions>, 'contextActions' | 'contextCommands' | 'contextCatalogScope' | 'onRequestClose'>, sessionId: () => string | null = () => window.currentSessionId): SlashMenuActions {
   return {
@@ -13098,6 +13052,7 @@ function composerDiscoveryMenuActions(callbacks: Pick<SlashMenuActions, 'onMenti
     openFileSearchSession: (sessionId, root) => openWorkspaceFileSearchSession(sessionId, root),
     contextCommands: (id, root) => loadScopedSlashCommands(id, root, { strict: true }),
     contextMcp: loadComposerContextMcp,
+    recentConversations: sid => recentConversationMentionRows(sid),
     ...callbacks,
   }
 }
@@ -14657,6 +14612,24 @@ function selectWorkspaceMentionItem(entry: MentionEntry, intent: 'insert' | 'com
         // host can lift it straight out of the request.
         value: `@device-${entry.deviceId}`,
         id: entry.deviceId,
+      }, { start, end })
+    }
+    hideSlashMenu()
+    inputEl.dispatchEvent(new Event('input'))
+    inputEl.focus()
+    return
+  }
+  if (entry.kind === 'bot' && entry.botId) {
+    if (trigger) {
+      const value = inputEl.value || ''
+      const cursor = trigger.end
+      const start = Math.max(0, Math.min(trigger.start, value.length))
+      const end = Math.max(start, Math.min(cursor, value.length))
+      insertComposerReferenceToken({
+        kind: 'bot',
+        name: entry.name,
+        value: botReferenceValue(entry.name, entry.botId),
+        id: entry.botId,
       }, { start, end })
     }
     hideSlashMenu()
@@ -18016,13 +17989,37 @@ btnSend.addEventListener('click', () => {
     send()
   }
 })
+let pendingBotHomeNavigation = false
+let pendingBotHomeSessionId: string | null = null
+let activeBotGroupRoomId: string | null = null
+
+function activeBotGroupScope(): string | null {
+  return activeBotGroupRoomId ? botGroupScopeId(activeBotGroupRoomId) : null
+}
+
+function clearActiveBotGroupRoomSurface() {
+  if (activeBotGroupRoomId) {
+    const prevScope = botGroupScopeId(activeBotGroupRoomId)
+    saveArtifactsStateFor(prevScope)
+    activeBotGroupRoomId = null
+  }
+  document.getElementById('bot-group-room-host')?.classList.remove('active')
+}
+
+function clearPendingBotHomeNavigation() {
+  pendingBotHomeNavigation = false
+  pendingBotHomeSessionId = null
+}
+
 function effectiveRailSessionId(): string | null {
-  return switchingTargetSessionId ?? window.currentSessionId ?? null
+  return activeBotGroupScope() ?? pendingBotHomeSessionId ?? switchingTargetSessionId ?? window.currentSessionId ?? null
 }
 
 function detectSessionModuleOwner(sessionId: string | null | undefined): SessionModuleOwner {
+  if (pendingBotHomeNavigation || activeBotGroupRoomId) return 'bots'
   if (!sessionId) return 'chats'
   const known = findKnownSession(sessionId)
+  if (isBotHomeSession(sessionId, known)) return 'bots'
   const owner = classifySessionModuleOwner(known, !!detectChannelPrefix(sessionId, known))
   if (owner === 'friends' && (!getFriendsFeatureEnabled() || !known?.friendGroupId || !isSidebarFriendSessionVisible(known))) return 'chats'
   return owner
@@ -18099,6 +18096,7 @@ function syncPrimaryRailState() {
   )
   const sidebar = document.getElementById('sidebar')
   sidebar?.setAttribute('data-rail-section', section)
+  document.body.setAttribute('data-rail-section', section)
   const topTitleEl = document.getElementById('sidebar-top-title')
   if (topTitleEl) {
     const titleKey = railSectionTitleKey(section)
@@ -18116,6 +18114,7 @@ function syncPrimaryRailState() {
   document.getElementById('extensions-children')?.classList.toggle('open', section === 'extensions')
   document.getElementById('btn-rail-settings')?.setAttribute('aria-expanded', settingsOpen && !sidebarCollapsed ? 'true' : 'false')
   if (section !== 'chats') closeSidebarActivityView()
+  if (typeof syncBotsRailSection === 'function') syncBotsRailSection(section)
   window.dispatchEvent(new CustomEvent(RAIL_SECTION_CHANGE_EVENT, { detail: { section } }))
 }
 
@@ -18140,6 +18139,8 @@ function hideAllNonChatViews() {
   if (typeof window.hideAgentsView === 'function') window.hideAgentsView()
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
+  if (typeof (window as any).hideBotsView === 'function') (window as any).hideBotsView()
+  clearActiveBotGroupRoomSurface()
   window.hideFriendsView?.()
   ;(window as any).klsPageViews?.get('team-collaboration')?.hide()
 }
@@ -18158,11 +18159,13 @@ function returnToConversationsView() {
 // 给对应入口加 .active、其它脱掉，并触发 session 列表重渲让会话条目按
 // 新状态决定要不要画 active。diff/workspace 是会话级详情页，不走这个全局状态。
 function setCurrentNonChatView(view: string | null) {
+  if (view !== null && view !== 'bots') clearPendingBotHomeNavigation()
   if (isExtensionSubView(view)) lastExtensionSubView = view
   document.body.classList.toggle('non-chat-view', view !== null)
   if (view !== 'profile') (window as any).hideProfileView?.()
   document.getElementById('sidebar-profile')?.setAttribute('aria-current', view === 'profile' ? 'page' : 'false')
   if (view !== 'friends') window.hideFriendsView?.()
+  if (view !== 'bots') (window as any).hideBotsView?.()
   if (view !== 'teamCollaboration') (window as any).klsPageViews?.get('team-collaboration')?.hide()
   if (currentNonChatView === view) {
     syncSecondarySidebarModulePanes()
@@ -18170,7 +18173,7 @@ function setCurrentNonChatView(view: string | null) {
     return
   }
   currentNonChatView = view
-  const map = { cron: 'btn-cron', memory: 'btn-memory', friends: 'btn-friends', mcp: 'btn-mcp', skills: 'btn-skills', plugins: 'btn-plugins', slashCommands: 'btn-slash-commands', agents: 'btn-agents', channels: 'btn-channels', teamCollaboration: 'btn-team-collaboration' }
+  const map = { bots: 'btn-rail-bots', cron: 'btn-cron', memory: 'btn-memory', friends: 'btn-friends', mcp: 'btn-mcp', skills: 'btn-skills', plugins: 'btn-plugins', slashCommands: 'btn-slash-commands', agents: 'btn-agents', channels: 'btn-channels', teamCollaboration: 'btn-team-collaboration' }
   for (const [k, id] of Object.entries(map)) {
     document.getElementById(id)?.classList.toggle('active', view === k)
   }
@@ -18194,25 +18197,164 @@ window.addEventListener('klaus:settings-visibility-change', (event) => {
 })
 
 btnNewChat.addEventListener('click', () => {
+  clearPendingBotHomeNavigation()
   const target = newChatTargetFromCurrentSelection()
   returnToConversationsView()
   newChat(target)
 })
 
 document.getElementById('btn-rail-chats')?.addEventListener('click', () => {
+  const prevOwner = detectSessionModuleOwner(window.currentSessionId)
+  clearPendingBotHomeNavigation()
   const decision = decidePrimaryRailClick({ clicked: 'chats', currentSection: currentPrimaryRailSection(), sidebarCollapsed, openChatSessionId: activeOpenChatSessionId(), unreadCandidates: unreadCandidatesForRailModule('chats') })
   if (decision.kind === 'jump-unread' && decision.unreadSessionId) {
     jumpToModuleUnreadSession('chats', decision.unreadSessionId)
     return
   }
-  const prevOwner = detectSessionModuleOwner(window.currentSessionId)
   returnToConversationsView()
   if (prevOwner !== 'chats') {
-    const nextRegular = regularLocalSessions().filter(s => !s.archived && classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats')[0]
+    const nextRegular = regularLocalSessions().filter(s => !s.archived && !isBotHomeSession(s.id, s) && classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats')[0]
     if (nextRegular) void switchSession(nextRegular.id)
     else enterNewChatState()
   }
   setSidebarCollapsedExplicit(false)
+})
+
+function openBotsOverlaySurface() {
+  clearPendingBotHomeNavigation()
+  if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
+  hideAllNonChatViews()
+  ;(window as any).showBotsView?.()
+  setCurrentNonChatView('bots')
+  setSidebarCollapsedExplicit(false)
+  hideArtifactsPanelForNonChatView()
+}
+;(window as any).klausOpenBotsOverlayView = openBotsOverlaySurface
+;(window as any).klausHideBotGroupRoomSurface = () => {
+  clearActiveBotGroupRoomSurface()
+}
+;(window as any).klausOpenBotGroupRoomSurface = (
+  groupId: string,
+  preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona',
+) => {
+  if (!groupId) return
+  clearPendingBotHomeNavigation()
+  const prevScopeOrSession = activeBotGroupScope() ?? window.currentSessionId ?? null
+  const nextScope = botGroupScopeId(groupId)
+  if (prevScopeOrSession && prevScopeOrSession !== nextScope) {
+    saveArtifactsStateFor(prevScopeOrSession)
+  }
+  if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
+  if (typeof window.hideDiffView === 'function') window.hideDiffView()
+  if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
+  hideAllNonChatViews()
+  activeBotGroupRoomId = groupId
+  if (preferredMode) {
+    artifactsStateBySession.set(nextScope, { mode: preferredMode, collapsed: false })
+  }
+  mountBotsSurfaces()
+  document.getElementById('bot-group-room-host')?.classList.add('active')
+  setCurrentNonChatView(null)
+  setSidebarCollapsedExplicit(false)
+  window.KlausPanelTabs?.beginSessionSwitch?.(prevScopeOrSession, nextScope)
+  if (preferredMode) {
+    ;(window as any).klausOpenBotPanelTab?.(preferredMode, { preserveSettings: true })
+  } else {
+    restoreArtifactsPanelForChatView()
+  }
+  syncPrimaryRailState()
+  syncSecondarySidebarModulePanes()
+  syncTitlebarSessionTitle()
+  syncArtifactsToggleVisibility()
+}
+;(window as any).klausBeginBotHomeNavigation = (sessionId: string | null) => {
+  clearActiveBotGroupRoomSurface()
+  pendingBotHomeNavigation = true
+  pendingBotHomeSessionId = sessionId
+  returnToConversationsView()
+  setSidebarCollapsedExplicit(false)
+}
+;(window as any).klausSyncBotsBadges = () => {
+  syncPrimaryRailState()
+  syncSecondarySidebarModulePanes()
+  syncSidebarToolbar()
+  renderSessionList()
+  syncTitlebarSessionTitle()
+  syncArtifactsToggleVisibility()
+}
+;(window as any).klausOpenBotWorkspaceFile = (filePath: string) => {
+  if (!filePath) return
+  ;(window as any).klausCloseBotInlineSettings?.()
+  void openWorkspaceFilePath(filePath)
+}
+;(window as any).klausOpenChannelsModule = () => {
+  document.getElementById('btn-channels')?.click()
+}
+;(window as any).klausOpenBotChatSession = (sessionId: string, preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace') => {
+  pendingBotHomeNavigation = true
+  pendingBotHomeSessionId = sessionId
+  if (preferredMode) {
+    artifactsStateBySession.set(sessionId, { mode: preferredMode, collapsed: false })
+  }
+  returnToConversationsView()
+  setSidebarCollapsedExplicit(false)
+  void switchSession(sessionId).finally(() => {
+    clearPendingBotHomeNavigation()
+    if (window.currentSessionId === sessionId) {
+      if (preferredMode === 'workspace') {
+        showWorkspaceMainView({ openPanel: true })
+      } else if (preferredMode) {
+        ;(window as any).klausOpenBotPanelTab?.(preferredMode, { preserveSettings: true })
+      }
+    }
+    syncPrimaryRailState()
+    syncSecondarySidebarModulePanes()
+    syncTitlebarSessionTitle()
+  })
+}
+;(window as any).klausJumpToChatSessionFromBot = (sessionId: string) => {
+  clearPendingBotHomeNavigation()
+  returnToConversationsView()
+  setSidebarCollapsedExplicit(false)
+  const target = sessions.find(s => s.id === sessionId)
+  const rawOwner = detectSessionModuleOwner(sessionId)
+  const targetModule: SessionModuleOwner = rawOwner === 'bots' ? 'chats' : rawOwner
+  if (targetModule === 'chats') {
+    if (target && isPinnedSession(target)) setSidebarSectionCollapsed('pinned', false)
+    else if (target && sessionProjectKey(target)) revealProjectInSidebar('projects', sessionProjectKey(target))
+    else if (target && !target.workspaceId) setSidebarSectionCollapsed('recent', false)
+  }
+  const reveal = () => window.dispatchEvent(new CustomEvent(SIDEBAR_REVEAL_SESSION_EVENT, { detail: { module: targetModule, sessionId } }))
+  ;(window as unknown as { __klausPendingSidebarReveal?: PendingSidebarReveal | null }).__klausPendingSidebarReveal = { module: targetModule, sessionId }
+  reveal()
+  void switchSession(sessionId).finally(() => {
+    syncPrimaryRailState()
+    syncTitlebarSessionTitle()
+    reveal()
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollSidebarSessionRowIntoView(sessionId))
+  })
+}
+
+document.getElementById('btn-rail-bots')?.addEventListener('click', () => {
+  const alreadyOnBots = document.getElementById('sidebar')?.getAttribute('data-rail-section') === 'bots'
+  setSidebarCollapsedExplicit(false)
+  const snap = getBotsState()
+  const attnBotId = pickNextAttentionBotId(alreadyOnBots ? snap.activeBotId : null, snap)
+  if (
+    !alreadyOnBots
+    && !attnBotId
+    && snap.activeTarget?.kind === 'group'
+    && snap.groups.some(g => g.id === (snap.activeTarget?.kind === 'group' ? snap.activeTarget.groupId : ''))
+  ) {
+    void openBotGroupRoom(snap.activeTarget.groupId)
+    return
+  }
+  pendingBotHomeNavigation = true
+  const targetBotId = (alreadyOnBots ? attnBotId : null) ?? snap.activeBotId ?? attnBotId ?? snap.bots[0]?.id ?? 'default'
+  void openBotHomeChat(targetBotId, attnBotId && targetBotId === attnBotId ? { panelTab: 'bot-home' } : undefined).catch(() => {
+    clearPendingBotHomeNavigation()
+    openBotsOverlaySurface()
+  })
 })
 
 document.getElementById('btn-rail-settings')?.addEventListener('click', () => {
@@ -20818,19 +20960,25 @@ initEquityResearchPanel()
 // this list out, and each of them silently coerced any mode it had not been
 // taught to 'monitor' — so adding a surface meant remembering all three or
 // watching the new tab open on the summary instead.
-const PANEL_MODES = new Set(['monitor', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
+const PANEL_MODES = new Set(['monitor', 'bot-home', 'bot-chats', 'bot-persona', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
-const TRANSIENT_PANEL_MODES = new Set(['browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
+const TRANSIENT_PANEL_MODES = new Set(['bot-home', 'bot-chats', 'bot-persona', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
+function isBotOnlyPanelMode(mode: string | null | undefined): boolean {
+  return mode === 'bot-home' || mode === 'bot-chats' || mode === 'bot-persona'
+}
 function normalizePanelMode(mode: string): string {
   return PANEL_MODES.has(mode) ? mode : 'monitor'
 }
 function setArtifactsPanelMode(mode: string) {
-  const next = normalizePanelMode(mode)
+  let next = normalizePanelMode(mode)
+  if (isBotOnlyPanelMode(next) && !isBotTargetSession(window.currentSessionId)) {
+    next = 'monitor'
+  }
   const previous = artifactsPanel?.getAttribute('data-mode') || null
   artifactsPanel?.setAttribute('data-mode', next)
   if (next !== 'browser' && (previous === 'browser' || browserRuntimeVisible())) {
@@ -20864,6 +21012,12 @@ function syncArtifactsToggleVisibility() {
   if (!collapsed) clampPanelWidthsToViewport()
   if (artifactsToggleBtn) artifactsToggleBtn.style.display = collapsed ? '' : 'none'
   if (artifactsToggleBtnInner) artifactsToggleBtnInner.style.display = collapsed ? 'none' : ''
+  const toggleBadge = document.getElementById('artifacts-panel-toggle-badge')
+  if (toggleBadge) {
+    toggleBadge.textContent = ''
+    toggleBadge.hidden = true
+  }
+  ;(window as any).klausSyncBotPanelMode?.(mode, !collapsed)
   artifactsToggleBtn?.classList.toggle('active', !collapsed && (mode === 'monitor' || mode === 'diff'))
   workspaceToggleBtn?.classList.toggle('active', isWorkspaceMainActive())
   browserToggleBtn?.classList.toggle('active', !collapsed && mode === 'browser')
@@ -20873,6 +21027,15 @@ function syncArtifactsToggleVisibility() {
   const monitorToggleBtn = document.getElementById('monitor-panel-toggle')
   monitorToggleBtn?.classList.toggle('active', !collapsed && mode === 'monitor')
   monitorToggleBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'monitor'))
+  const botHomeRailBtn = document.getElementById('bot-rail-home')
+  botHomeRailBtn?.classList.toggle('active', !collapsed && mode === 'bot-home')
+  botHomeRailBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-home'))
+  const botChatsRailBtn = document.getElementById('bot-rail-chats')
+  botChatsRailBtn?.classList.toggle('active', !collapsed && mode === 'bot-chats')
+  botChatsRailBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-chats'))
+  const botPersonaRailBtn = document.getElementById('bot-rail-persona')
+  botPersonaRailBtn?.classList.toggle('active', !collapsed && mode === 'bot-persona')
+  botPersonaRailBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-persona'))
   // The strip re-renders from the registry: active state depends on panel
   // open-state as well as mode, and maximize only applies while open.
   window.KlausPanelTabs?.render?.()
@@ -20941,7 +21104,13 @@ function closeArtifactsPanel() {
   }
   if (mode === 'workspace' && isWorkspaceMainActive()) {
     hideWorkspaceMainView()
-    restoreArtifactsPanelForChatView()
+    if (isBotHomeSession(window.currentSessionId)) {
+      artifactsPanel.classList.add('collapsed')
+      if (window.currentSessionId) artifactsStateBySession.set(window.currentSessionId, { mode: 'workspace', collapsed: true })
+      syncArtifactsToggleVisibility()
+    } else {
+      restoreArtifactsPanelForChatView()
+    }
     syncTopModeButtons()
     renderSessionList()
     return
@@ -20986,6 +21155,20 @@ window.klausOpenMonitorPanel = () => {
   syncTopModeButtons()
   renderSessionList()
 }
+;(window as any).klausOpenBotPanelTab = (
+  mode: 'bot-home' | 'bot-chats' | 'bot-persona',
+  opts?: { preserveSettings?: boolean },
+) => {
+  if (!opts?.preserveSettings) {
+    ;(window as any).klausCloseBotInlineSettings?.()
+  }
+  if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
+  openArtifactsPanel(mode)
+  const scopeId = activeBotGroupScope() ?? window.currentSessionId
+  if (scopeId) artifactsStateBySession.set(scopeId, { mode, collapsed: false })
+  syncTopModeButtons()
+  renderSessionList()
+}
 window.klausOpenDiffPanel = () => {
   const diffActive = typeof window.isDiffViewActive === 'function'
     ? window.isDiffViewActive()
@@ -20997,6 +21180,17 @@ window.klausOpenDiffPanel = () => {
 }
 window.klausCloseDiffPanel = () => window.dispatchEvent(new CustomEvent('klaus:diff-close'))
 artifactsToggleBtn?.addEventListener('click', () => {
+  const botScopeId = activeBotGroupScope() ?? window.currentSessionId
+  if (isBotHomeSession(botScopeId)) {
+    const savedMode = (botScopeId && artifactsStateBySession.get(botScopeId)?.mode) || 'bot-home'
+    const botMode = savedMode === 'bot-home' || savedMode === 'bot-chats' || savedMode === 'bot-persona' || savedMode === 'workspace' ? savedMode : 'bot-home'
+    if (artifactsPanel?.classList.contains('collapsed') && botMode === 'workspace' && !activeBotGroupRoomId) {
+      showWorkspaceMainView({ openPanel: true })
+    } else {
+      toggleArtifactsPanel(botMode === 'workspace' && activeBotGroupRoomId ? 'bot-home' : botMode)
+    }
+    return
+  }
   const diffActive = typeof window.isDiffViewActive === 'function'
     ? window.isDiffViewActive()
     : document.getElementById('diff-view')?.classList.contains('active')
@@ -21005,6 +21199,15 @@ artifactsToggleBtn?.addEventListener('click', () => {
 // Side-rail monitor entry — same open path as the panel's Monitor tab.
 document.getElementById('monitor-panel-toggle')?.addEventListener('click', () => {
   window.klausOpenMonitorPanel!()
+})
+document.getElementById('bot-rail-home')?.addEventListener('click', () => {
+  ;(window as any).klausOpenBotPanelTab?.('bot-home')
+})
+document.getElementById('bot-rail-chats')?.addEventListener('click', () => {
+  ;(window as any).klausOpenBotPanelTab?.('bot-chats')
+})
+document.getElementById('bot-rail-persona')?.addEventListener('click', () => {
+  ;(window as any).klausOpenBotPanelTab?.('bot-persona')
 })
 workspaceToggleBtn?.addEventListener('click', () => {
   if (isWorkspaceMainActive()) {
@@ -21051,8 +21254,24 @@ function hideArtifactsPanelForNonChatView() {
   artifactsPanel.classList.add('collapsed')
   syncArtifactsToggleVisibility()
 }
+function isBotTargetSession(sessionId: string | null | undefined): boolean {
+  return Boolean(sessionId && (isBotHomeSession(sessionId) || (pendingBotHomeNavigation && pendingBotHomeSessionId === sessionId)))
+}
+function normalizeBotPanelMode(mode: string | null | undefined): string {
+  return mode === 'bot-home' || mode === 'bot-chats' || mode === 'bot-persona' || mode === 'workspace' ? mode : 'bot-home'
+}
 function restoreArtifactsPanelForChatView() {
   if (!artifactsPanel) return
+  const targetId = activeBotGroupScope() ?? pendingBotHomeSessionId ?? window.currentSessionId ?? null
+  if (isBotTargetSession(targetId)) {
+    const saved = targetId ? artifactsStateBySession.get(targetId) : null
+    const collapsed = saved ? !!saved.collapsed : true
+    const mode = normalizeBotPanelMode(saved?.mode)
+    setArtifactsPanelMode((mode === 'workspace' && (collapsed || activeBotGroupRoomId)) ? 'bot-home' : mode)
+    artifactsPanel.classList.toggle('collapsed', collapsed)
+    syncArtifactsToggleVisibility()
+    return
+  }
   setArtifactsPanelMode('monitor')
   artifactsPanel.classList.toggle('collapsed', !chatMonitorExpanded)
   syncArtifactsToggleVisibility()
@@ -21065,6 +21284,8 @@ const artifactsStateBySession = new Map()  // sessionId -> {mode, collapsed}
 function saveArtifactsStateFor(sessionId: string) {
   if (!sessionId || !artifactsPanel) return
   const mode = artifactsPanel.getAttribute('data-mode') || 'monitor'
+  const botTarget = isBotTargetSession(sessionId)
+  const fallback = botTarget ? 'bot-home' : 'monitor'
   artifactsStateBySession.set(sessionId, {
     // A sub-agent surface is not restorable: the switch closes that session's
     // sub-agent tabs, so remembering the mode would bring the panel back on an
@@ -21072,7 +21293,7 @@ function saveArtifactsStateFor(sessionId: string) {
     // Native editor surfaces persist their tabs with the owning chat, so
     // their mode restores like any other surface and re-activates the parked
     // document instead of stranding the panel on an empty body.
-    mode: mode === 'subagent' || mode === 'background-process' || mode === 'spec' || mode === 'canvas' || mode === 'planning' || mode === 'goal' ? 'monitor' : mode,
+    mode: mode === 'subagent' || mode === 'background-process' || mode === 'spec' || mode === 'canvas' || mode === 'planning' || mode === 'goal' || (!botTarget && isBotOnlyPanelMode(mode)) ? fallback : mode,
     collapsed: artifactsPanel.classList.contains('collapsed'),
   })
 }
@@ -21089,8 +21310,12 @@ function adjustArtifactsPanelForSessionSwitch(targetSessionId: string) {
   if (window.isDiffViewActive?.()) window.deactivateDiffView?.()
   if (isWorkspaceMainActive()) hideWorkspaceMainView()
   const saved = targetSessionId ? artifactsStateBySession.get(targetSessionId) : null
-  const mode = saved?.mode || 'monitor'
-  const collapsed = saved ? !!saved.collapsed : true
+  const botTarget = isBotTargetSession(targetSessionId)
+  const savedMode = saved?.mode
+  const mode = botTarget
+    ? normalizeBotPanelMode(savedMode)
+    : (savedMode && !isBotOnlyPanelMode(savedMode) ? savedMode : 'monitor')
+  const collapsed = saved && (!isBotOnlyPanelMode(savedMode) || botTarget) ? !!saved.collapsed : true
   // The changes / files surfaces have their own activation lifecycle (an .active
   // class plus a content load), so an open one is re-entered through its show
   // path — setting the panel mode alone would show the tab with an empty body.
@@ -21102,14 +21327,19 @@ function adjustArtifactsPanelForSessionSwitch(targetSessionId: string) {
   setArtifactsPanelMode(mode)
   artifactsPanel.classList.toggle('collapsed', collapsed)
   syncArtifactsToggleVisibility()
-  if (!collapsed && (mode === 'monitor' || mode === 'workspace')) loadWorkspace(targetSessionId)
+  if (!collapsed && (mode === 'monitor' || mode === 'workspace' || botTarget)) loadWorkspace(targetSessionId)
 }
 
 function prepareArtifactsPanelLayoutForSessionSwitch(targetSessionId: string) {
   if (!artifactsPanel) return
   const saved = artifactsStateBySession.get(targetSessionId)
+  const botTarget = isBotTargetSession(targetSessionId)
+  const collapsed = saved && (!isBotOnlyPanelMode(saved.mode) || botTarget) ? !!saved.collapsed : true
+  if (!botTarget && isBotOnlyPanelMode(artifactsPanel.getAttribute('data-mode'))) {
+    setArtifactsPanelMode('monitor')
+  }
   artifactsPanel.setAttribute('data-session-switch-layout', '')
-  artifactsPanel.classList.toggle('collapsed', saved ? !!saved.collapsed : true)
+  artifactsPanel.classList.toggle('collapsed', collapsed)
   syncArtifactsToggleVisibility()
   // Commit the restored width without animating the new transcript through
   // intermediate line wraps. Manual panel toggles keep their transition.

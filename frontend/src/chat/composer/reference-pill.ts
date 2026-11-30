@@ -23,6 +23,7 @@ function legacyReferenceClass(reference: Pick<ComposerReferenceToken, 'kind'>) {
   if (reference.kind === 'plugin') return 'is-plugin-reference'
   if (reference.kind === 'device') return 'is-device-reference'
   if (reference.kind === 'conversation') return 'is-conversation-reference'
+  if (reference.kind === 'bot') return 'is-bot-reference'
   if (reference.kind === 'friend') return 'is-friend-reference'
   return 'is-agent-reference'
 }
@@ -40,6 +41,7 @@ export function composerReferenceIconSvg(reference: ComposerReferenceToken, clas
   if (reference.kind === 'browser-tab') return browserTabIconHtml(reference.browserTab?.faviconUrl, className)
   if (reference.kind === 'device') return `<span class="${className}">${klausIcon('run-mode-local')}</span>`
   if (reference.kind === 'conversation') return `<span class="${className}">${klausIcon('chat-bubble')}</span>`
+  if (reference.kind === 'bot') return `<span class="${className}">${klausIcon('sb-rail-bots')}</span>`
   if (reference.kind === 'friend') {
     const { name, avatarUrl } = friendReferenceIdentity(reference)
     return `<span class="${className} friend-reference-avatar" aria-hidden="true">${escapeHtml(name.slice(0, 1))}${avatarUrl ? `<img src="${escapeHtml(avatarUrl)}" alt="" referrerpolicy="no-referrer" data-media-figure data-media-thumb>` : ''}</span>`
@@ -80,7 +82,7 @@ export function renderComposerReferencePillHtml(reference: ComposerReferenceToke
   const icon = composerReferenceIconSvg(reference, 'slash-pill-icon')
   const name = composerReferenceLabel(reference)
   const marker = reference.kind === 'friend' ? `<small class="friend-identity-tag">${escapeHtml(t('friend_identity_tag'))}</small>` : ''
-  const actionable = submittedActions && ['skill', 'plugin', 'conversation', 'file', 'folder'].includes(reference.kind)
+  const actionable = submittedActions && ['skill', 'plugin', 'conversation', 'bot', 'file', 'folder'].includes(reference.kind)
     && (reference.kind === 'skill' ? !!reference.skillPath && reference.skillPreview === true : reference.kind === 'file' || reference.kind === 'folder' ? !!(reference.path || reference.rel) : !!reference.id)
   const tag = actionable ? 'button' : 'span'
   const action = actionable ? ` type="button" data-submitted-reference-kind="${reference.kind}" data-submitted-reference="${escapeHtml(JSON.stringify(reference))}"` : ''

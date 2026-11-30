@@ -43,6 +43,7 @@ import { intlLocale, useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
+import { findBotByHomeSessionId, jumpFromBotToSession, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
@@ -722,7 +723,14 @@ function handleTranscriptClick(event: React.MouseEvent): void {
     // inventory and give these cards stricter rules than their siblings for no
     // user-visible benefit.
     const id = threadNav.dataset.createdThreadId || ''
-    if (id) void w().klausSwitchSession?.(id)
+    if (id) {
+      const ownerBot = findBotByHomeSessionId(w().currentSessionId)
+      if (ownerBot) {
+        jumpFromBotToSession(id, ownerBot.id)
+      } else {
+        void w().klausSwitchSession?.(id)
+      }
+    }
     return
   }
   // 代码块复制（postProcess 结构）
@@ -821,7 +829,7 @@ function postProcessHtml(html: string): string {
  * the host projected with the message.
  */
 
-function inlineVisPostProcess(html: string): string {
+function inlineVisPostProcess(html: string, sessionId?: string): string {
   const host = document.createElement('div')
   host.innerHTML = html
   host.querySelectorAll('pre code').forEach(block => {
@@ -843,7 +851,7 @@ function inlineVisPostProcess(html: string): string {
     btn.textContent = w().tt?.('copy') || 'Copy'
     wrapper.appendChild(btn)
   })
-  const cardsHtml = renderCreatedThreadCards(host)
+  const cardsHtml = renderCreatedThreadCards(host, sessionId)
   if (cardsHtml) host.insertAdjacentHTML('beforeend', cardsHtml)
   return host.innerHTML
 }
@@ -899,7 +907,7 @@ export function postProcessHtmlForTests(paragraphs: readonly string[]): string {
  *
  * Returns '' when nothing parsed, so the caller appends nothing.
  */
-function renderCreatedThreadCards(host: HTMLElement): string {
+function renderCreatedThreadCards(host: HTMLElement, sessionId?: string): string {
   const threadIds: string[] = []
   for (const paragraph of [...host.querySelectorAll('p')]) {
     // `textContent`, never `innerHTML`: entities such as `&quot;` must come back
@@ -915,7 +923,8 @@ function renderCreatedThreadCards(host: HTMLElement): string {
     for (const directive of directives) threadIds.push(directive!.threadId)
     paragraph.remove()
   }
-  return renderCreatedThreadListHtml(threadIds)
+  const ownerBot = findBotByHomeSessionId(sessionId ?? w().currentSessionId)
+  return ownerBot ? renderBotCreatedThreadListHtml(threadIds) : renderCreatedThreadListHtml(threadIds)
 }
 
 // ==================== user 消息 HTML（appendUserMsg 的纯构造版） ====================
@@ -3876,7 +3885,8 @@ export function FinalAssistantBubble({ text, actionsHtml = '', suppressImagePath
   // twice; the card is that file's presentation. Copying keeps the full reply.
   const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), sessionWorkdirOf(sessionId)), [source, present, sessionId])
   const epoch = useContext(MediaCacheEpochContext)
-  const html = stampLocalMediaHtml(inlineVisPostProcess(useAsyncMarkdownHtml(display, sessionId, `history:${turnId}`, false)), combineMediaCacheKey(epoch, mediaScopeKey || turnId))
+  useBotsState()
+  const html = stampLocalMediaHtml(inlineVisPostProcess(useAsyncMarkdownHtml(display, sessionId, `history:${turnId}`, false), sessionId), combineMediaCacheKey(epoch, mediaScopeKey || turnId))
   // 操作栏必须是 group 直接子节点（:scope > .msg-actions 查询与旧结构对齐），
   // 故 group 内容整体由工厂拼接。data-md 存原始 markdown 供复制。
   return (
@@ -4441,11 +4451,12 @@ export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAlia
   const { projected, present } = useTurnEndResources(sessionId, isLastText && !unit.streaming && !unitProps.readOnly ? endResourceTurn : null, source)
   const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), sessionWorkdirOf(sessionId)), [source, present, sessionId])
   const epoch = useContext(MediaCacheEpochContext)
+  useBotsState()
   const markdown = stampLocalMediaHtml(useAsyncMarkdownHtml(display, unitProps.sessionId || sessionId, unit.key, unit.streaming),
     combineMediaCacheKey(epoch, isLastText && unit.turnId ? unit.turnId : unit.key))
   const html = unit.streaming
     ? `${stripInlineVisLines(markdown)}<span class="streaming-dots"><span></span><span></span><span></span></span>`
-    : inlineVisPostProcess(markdown)
+    : inlineVisPostProcess(markdown, unitProps.sessionId || sessionId)
   const actionsHtml = unit.turnTail && !unit.streaming
     ? renderMsgActionsHtml({
         ts: unit.turnTail.ts, copyText: source, uuid: unit.messageId, turnId: unit.turnId, kind: 'assistant',

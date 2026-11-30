@@ -19,6 +19,8 @@ export function createConnectorsRuntime(registry: ChannelRegistry, deps: {
   guardInteraction(sessionId: string, signal: AbortSignal): Promise<void>;
   /** A connector question died without a user answer; the card must close. */
   onElicitationCancelled?(sessionId: string, requestId: string): void;
+  /** Optional per-session connector filter (for example, per-Bot connector scoping). */
+  isAllowedForSession?(sessionId: string, connectorId: string): boolean;
   onChanged(): Promise<void>; log(kind: string, detail: string): void;
 }) {
   let closed = false, shutdownFlight: Promise<void> | undefined;
@@ -36,7 +38,10 @@ export function createConnectorsRuntime(registry: ChannelRegistry, deps: {
       log: (event, detail) => deps.log('connector-mcp', JSON.stringify({ connector: id, event, ...detail })),
       call: async (name, args, context) => {
         const assertCurrent = (): void => {
-          context.assertCurrent(); if (!enabled(id) || disabled(id).has(name)) throw new Error('This connector tool is disabled');
+          context.assertCurrent();
+          if (!enabled(id) || disabled(id).has(name) || (deps.isAllowedForSession && !deps.isAllowedForSession(context.sessionId, id))) {
+            throw new Error('This connector tool is disabled');
+          }
         };
         assertCurrent(); const directory = await deps.directory(context.sessionId); assertCurrent();
         return macos.call(id, name, args, { ...context, assertCurrent, ...(isAbsolute(directory) ? { workdir: directory } : {}) });
@@ -73,7 +78,8 @@ export function createConnectorsRuntime(registry: ChannelRegistry, deps: {
     service,
     async hostCapabilities(id: string): Promise<Record<string, Json>> {
       if (closed) throw new Error('The connector runtime is closed');
-      const selected = (await service.enabledConnectors()).filter(entry => servers.has(entry.id));
+      const selected = (await service.enabledConnectors()).filter(entry => servers.has(entry.id)
+        && (deps.isAllowedForSession ? deps.isAllowedForSession(id, entry.id) : true));
       if (!selected.length) { await releaseSession(id); return { mcpServers: [], runtimeCapabilityRoots: [] }; }
       if (owners.get(id)?.retiring) await releaseSession(id);
       if (!owners.has(id)) { macos.attachSession(id); owners.set(id, { retiring: false }); }

@@ -8,6 +8,7 @@ import type { ReactNode, RefObject } from 'react'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { AUTH_MODE_ORDER, sourceLabel } from '../settings/model-shared'
+import { refreshBotsList, useBotsState } from '../bots/store'
 import {
   buildCronChannelSelectState, CRON_EXECUTION_MODES, cronExecutionMode, resolveCronChannelBindingSelection, selectedCronChannelId,
   channelLabelOf, compileSchedule, cronExecutionValue, cronPermissionPreset, fmtDate, pad2,
@@ -40,7 +41,7 @@ export function positionPopup(anchor: HTMLElement, popup: HTMLElement): void {
   })
 }
 
-type PopupId = 'freq' | 'weekday' | 'monthday' | 'date' | 'time' | 'tz' | 'source' | 'model' | 'thinking' | 'location' | 'permission' | 'executionMode' | 'channel' | null
+type PopupId = 'freq' | 'weekday' | 'monthday' | 'date' | 'time' | 'tz' | 'source' | 'model' | 'thinking' | 'bot' | 'location' | 'permission' | 'executionMode' | 'channel' | null
 
 // ---- Custom dropdown (button + floating panel) ----
 // Preferred over a native <select> so the open panel matches Klaus styling
@@ -274,6 +275,21 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
   const selectedChannel = selectedCronChannelId(channelSelection, existing?.channelBinding)
   const qqWarning = selectedChannel === 'qqbot' || selectedChannel === 'qq'
   const [executionMode, setExecutionMode] = useState<CronExecutionMode>(() => cronExecutionMode(existing?.executionMode))
+  const botsSnap = useBotsState()
+  const [botIdValue, setBotIdValue] = useState<string>(() => existing?.botId?.trim() || '')
+  useEffect(() => {
+    if (!botsSnap.loaded) void refreshBotsList()
+  }, [botsSnap.loaded])
+  const botItems = (() => {
+    const base = [
+      { value: '', label: t('cron_form_bot_none') },
+      ...botsSnap.bots.map(bot => ({ value: bot.id, label: bot.name })),
+    ]
+    if (botIdValue && !base.some(item => item.value === botIdValue)) {
+      base.splice(1, 0, { value: botIdValue, label: botIdValue })
+    }
+    return base
+  })()
 
   // ---- Execution location: an ordinary session, one project, or every folder in a workspace. ----
   const [locationItems, setLocationItems] = useState<Array<{ value: string; label: string }>>([
@@ -546,6 +562,7 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
         channelBinding,
         ...(!editingId ? { createdBy: 'ui' } : {}),
         executionMode,
+        botId: botIdValue || null,
         model: model || null,
         workdir: target.kind === 'project' ? target.root : null,
         workspaceId: target.kind === 'workspace' ? target.id : null,
@@ -734,6 +751,19 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
 
             <p className={styles['cron-form-hint']} id="cron-form-schedule-hint" hidden={freq !== 'custom'}>{t('cron_form_schedule_hint')}</p>
           </div>
+
+          {(botsSnap.bots.length > 0 || !!botIdValue) && (
+            <div className={styles['cron-form-row']}>
+              <label>{t('cron_form_bot_label')}</label>
+              <CronDd
+                id="cron-form-bot" cls={styles['cron-dd-permission']} value={botIdValue}
+                items={botItems}
+                open={openPopup === 'bot'} onToggle={() => togglePopup('bot')}
+                onPick={(value) => { setBotIdValue(value); setOpenPopup(null) }}
+              />
+              <p className={styles['cron-form-hint']}>{t('cron_form_bot_hint')}</p>
+            </div>
+          )}
 
           <div className={styles['cron-form-row']}>
             <label>{t('cron_form_project')}</label>

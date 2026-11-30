@@ -115,6 +115,9 @@ import { acquireRuntimeInvoke } from '../ipc/runtime-dispatcher';
 import { FriendsService, FRIEND_TOOL_SPECS, FRIEND_TASK_ONLY_TOOL_NAMES, FRIEND_OWNER_WAIT_MS, withFriendToolsGate } from '../services/friends';
 import { friendSessionScope, forgetFriendSession, friendsEnabled } from '../services/friend-session-scope';
 import { registerFriendsHandlers } from '../ipc/handlers/friends';
+import { BOT_MANAGE_ITEM_TOOL_SPEC, BotsService, SEND_MESSAGE_TO_BOT_TOOL_SPEC, withBotToolsGate } from '../services/bots';
+import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC } from '../services/bot-look-around';
+import { registerBotsHandlers } from '../ipc/handlers/bots';
 import { registerSessionHandlers } from '../ipc/handlers/sessions';
 import { registerSessionQueryHandlers } from '../ipc/handlers/session-queries';
 import { registerAgentTaskHandlers } from '../ipc/handlers/agent-tasks';
@@ -473,6 +476,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let connectors: ReturnType<typeof createConnectorsRuntime> | undefined;
   let dynamicTools: DynamicTools | undefined;
   let friends: FriendsService | undefined;
+  let bots: BotsService | undefined;
   let dream: DreamService | undefined;
   let memorySnapshots: MemorySnapshotService | undefined;
   const cronStore = new CronStore(configRoot);
@@ -504,6 +508,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     petComposer?.observeChat(events);
     cronRuntime?.observeChat(events);
     dream?.observeChat(events);
+    bots?.observeChatEvents(events);
     if (mobile) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of events) mobile.publishEngineEvent(object(event) ?? {}, owner); }
     computerUse?.observe(events);
     try { pip?.observe(events); } catch (error) { log.write('pip-events', String(error)); }
@@ -868,9 +873,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return deviceContextBlock(addresses, discovered);
     },
     conversationContext: async (references, currentSessionId) => conversationContextBlock(references, currentSessionId),
+    botContext: (references, currentSessionId) => bots ? bots.botReferenceContextBlock(references, currentSessionId) : '',
     friendContext: (text, metadata, sessionId) => friends ? friends.composerContext(text, metadata, sessionId) : Promise.resolve(''),
     friendDispatch: (text, metadata, sessionId) => friends ? friends.dispatchComposer(text, metadata, sessionId) : Promise.resolve(false),
     friendAccountId: () => communicationAccount()?.userId,
+    resolveBotHomeSession: (sessionId, cwd) => bots ? bots.resolveHomeSession(sessionId, cwd) : null,
+    onReplyCompleted: (sessionId, completedAt) => { bots?.onSessionReplyCompleted(sessionId, completedAt); },
     browserTabContext: (references, currentSessionId) => new BrowserTabMentionService(browserMcp.manager, browserMcp.chrome).context(references, currentSessionId),
     dynamicTools: async (configValues, rendererId) => {
       const definitions = dynamicTools?.definitions() ?? [];
@@ -879,7 +887,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // conversations keep the specs they were given — that is what the
       // preference's own "applies the next time the feature runs" wording means,
       // and it is why ThreadToolsService ALSO guards at execution time.
-      const filtered = withThreadToolsGate(definitions, threadToolsEnabled(configRoot));
+      const isBotCoordinator = Boolean(rendererId && bots?.coordinatorBotForSession(rendererId));
+      const isBotLookAround = Boolean(rendererId && bots?.isLookAroundSession(rendererId));
+      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator) && !isBotLookAround);
       // The summary text has exactly one consumer: the pet surface on screen.
       // While that surface is hidden the tool stays out of the session, so no
       // call can be produced for a display nobody sees. Read per session init,
@@ -901,10 +911,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         : scoped.filter(spec => !FRIEND_TASK_ONLY_TOOL_NAMES.has(string(object(spec)?.name)));
       const historyAllowed = remoteScoped === null && !isFriendTask
         && Boolean(computerHistory ? computerHistory.getSettings().enabled : false);
-      return withComputerHistoryToolGate(withFriendToolsGate(friendScoped, friendsEnabled(configRoot)), historyAllowed);
+      const botAllowed = remoteScoped === null && !isFriendTask;
+      return withBotToolsGate(
+        withComputerHistoryToolGate(withFriendToolsGate(friendScoped, friendsEnabled(configRoot)), historyAllowed),
+        botAllowed,
+        isBotCoordinator,
+        isBotLookAround,
+      );
     },
     productContextNote: rendererId => [productContextNote(), runningSummaryContextNote(runningSummaryAvailable(desktopPet?.snapshot())),
       !workspaces.remoteBinding(rendererId) ? workspaceDependencyNote() : '',
+      bots?.contextNoteForSession(rendererId) ?? '',
     ].filter(Boolean).join('\n\n'),
     spawnOptions: () => ({
       command: engineExecutable,
@@ -1092,10 +1109,30 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         : undefined;
     return executeReadComputerHistory(computerHistory, args, { forbiddenReason });
   });
+  dynamicTools.register(SEND_MESSAGE_TO_BOT_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeSendMessageToBot(args, context.sessionId, () => context.assertCurrent());
+  });
+  dynamicTools.register(BOT_MANAGE_ITEM_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeManageItemTool(args, context.sessionId, () => context.assertCurrent());
+  });
+  dynamicTools.register(BOT_SUGGEST_NEXT_STEP_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeSuggestTool(args, context.sessionId, () => context.assertCurrent());
+  });
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;
   const threadTools = new ThreadToolsService({
     sessions, isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
+    botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
+    onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     remote: {
       discover: signal => {
         if (!remoteThreads) throw new IpcHandlerError('APP_STARTING', 'Remote chat communication is starting');
@@ -1193,12 +1230,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onChanged: () => { powerRuntime?.changed(); emit('app:preferences-changed', { key: 'cron' }); },
     log: message => log.write('cron', message),
   };
-  for (const spec of CRON_TOOL_SPECS) dynamicTools.register(spec, args => {
+  for (const spec of CRON_TOOL_SPECS) dynamicTools.register(spec, (args, engineId, signal) => {
+    const callerSessionId = state.bindings().find(binding => binding.engineId === engineId)?.rendererId;
+    signal.throwIfAborted();
+    const callerBot = callerSessionId ? bots?.coordinatorBotForSession(callerSessionId) : null;
     const name = String(object(spec)?.name);
     if (name === 'CronDelete') return executeCronTool(cronStore, name, args, async id =>
       (await deleteCronTaskWithSessions(cronStore, id, 'tool', cronCleanup)).deleted);
-    const result = executeCronTool(cronStore, name, args);
+    const result = executeCronTool(cronStore, name, args, undefined, callerBot ? { botId: callerBot.id } : undefined);
     emit('app:preferences-changed', { key: 'cron' });
+    if (callerBot) bots?.notifyChanged();
     return result;
   });
   early.add(() => dynamicTools?.close());
@@ -1206,6 +1247,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     store: cronStore, newSession: options => {
       const automation = object(options.hostMetadata?.automation) ?? {};
       const model = string(automation.model), thinking = string(automation.thinking);
+      const ownerBotId = string(options.hostMetadata?.botCoordinatorId || automation.botId);
       return sessions.newSession({
         ...options,
         orchestrationModeOverride: options.orchestrationModeOverride,
@@ -1213,6 +1255,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         ...(typeof options.workdir === 'string' && options.workdir ? { workdir: options.workdir } : {}),
         ...(model ? { modelOverride: model } : {}),
         ...(thinking ? { thinkingOverride: thinking } : {}),
+      }).then(created => {
+        const id = string(object(created)?.id);
+        if (id && ownerBotId) bots?.registerCoordinatorSession(id, ownerBotId);
+        return created;
       });
     },
     send: (id, prompt, displayMetadata) => sessions.send(id, { text: prompt, ...(displayMetadata ? { displayMetadata } : {}) }, undefined, undefined, { frame: true }), interrupt: id => sessions.interrupt(id, undefined, 'system'),
@@ -1220,6 +1266,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     finished: id => configuration.markChanged(id),
     notifyOutcome: value => notifications?.cronOutcome(value),
     deliver: async (binding, text) => { if (!await channels.deliverToBinding(object(binding) ?? {}, text)) throw new Error('The messaging channel did not confirm scheduled delivery'); },
+    resolveBot: botId => {
+      const found = bots?.get(botId);
+      return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
+    },
+    onBotRunSettled: (botId, outcome) => bots?.onAutomationRunSettled(botId, outcome),
     push, log: message => log.write('cron', message),
   });
   early.add(() => cronRuntime?.close());
@@ -1241,6 +1292,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(() => discordAccess.close());
   const channelTurns = new ChannelTurns({ sessions,
     changed: row => { chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id), title: String(row.title ?? '') }]); },
+    resolveBot: channelId => {
+      const found = bots?.botByBoundChannel(channelId);
+      return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
+    },
+    onBotSessionBound: (sessionId, botId) => bots?.registerCoordinatorSession(sessionId, botId),
+    pausedReply: botName => {
+      const lang = kvGet('language', configRoot);
+      return !isFailure(lang) && lang === 'en'
+        ? `[${botName}] Automatic responses are currently paused.`
+        : `[${botName}] 当前已暂停自动响应。`;
+    },
   });
   early.add(() => channelTurns.close());
   const whatsappPairing = registerWhatsAppPairingHandlers(registry, {
@@ -1830,6 +1892,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (status?.recording === true || status?.state === 'approving' || status?.state === 'starting') throw new Error('App interactions are paused while the user records a demonstration');
     },
     onElicitationCancelled: (sessionId, requestId) => events.cancelHostQuestion(sessionId, requestId),
+    isAllowedForSession: (sessionId, connectorId) => bots ? bots.isConnectorAllowedForSession(sessionId, connectorId) : true,
     onChanged: async () => {
       mcpRevision++;
       await refreshBoundHostCapabilities('connectors', state.bindings());
@@ -2462,6 +2525,58 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   registerFriendsHandlers(registry, friends);
   early.add(() => friends?.close());
+  bots = new BotsService({
+    configRoot,
+    sessions: {
+      newSession: options => sessions.newSession(options),
+      rename: (id, title) => sessions.rename(id, title),
+      retireSession: id => sessions.deleteSession(id, false),
+      deliverDelegation: (targetId, request) => sessions.deliverDelegation(targetId, request),
+      listSessions: () => sessions.listSessions() as unknown as Promise<Json>,
+      send: (id, prompt, displayMetadata, mediaPaths) => sessions.send(
+        id,
+        {
+          text: prompt,
+          ...(displayMetadata ? { displayMetadata } : {}),
+          ...(mediaPaths && mediaPaths.length > 0 ? { mediaPaths } : {}),
+        },
+        undefined,
+        undefined,
+        { frame: true },
+      ),
+      interrupt: id => sessions.interrupt(id, undefined, 'system'),
+    },
+    bindSessionWorkdir: (sessionId, workdir) => {
+      void workspaces.setWorkdir({ sessionId, workdir }).catch(() => {});
+    },
+    projectsSummary: () => {
+      const roots = object(workspaces.projectsList())?.roots;
+      const rows = Array.isArray(roots) ? roots : [];
+      return rows.flatMap(entry => {
+        const row = object(entry);
+        const path = typeof row?.path === 'string' ? row.path.trim() : '';
+        const label = typeof row?.label === 'string' && row.label.trim() ? row.label.trim() : '';
+        if (!path) return [];
+        return [`- ${label ? `${label}: ` : ''}\`${path}\``];
+      }).slice(0, 25).join('\n');
+    },
+    onSessionContextChanged: sessionId => configuration.markChanged(sessionId),
+    onBotConnectorsChanged: async sessionId => {
+      mcpRevision++;
+      const bindings = sessionId ? state.bindings().filter(b => b.rendererId === sessionId) : state.bindings();
+      if (bindings.length > 0) await refreshBoundHostCapabilities('connectors', bindings);
+    },
+    cronStore,
+    cronRuntime,
+    channels: () => channels.list(),
+    channelContextForSession: id => channelTurns.contextFor(id),
+    connectors: connectors?.service,
+    emitChanged: snapshot => emit('bots:changed', snapshot as unknown as Json),
+    emitGroupEvent: event => emit('bot-groups:event', event as unknown as Json),
+    log: message => log.write('bots', message),
+  });
+  registerBotsHandlers(registry, bots);
+  early.add(() => bots?.close());
   remoteThreads = new RemoteThreadClient({ configRoot, serverURL: account.serverUrl, account: communicationAccount,
     enabled: () => threadToolsEnabled(configRoot) && communicationSettings.read().enabled,
     authorizationExpired: communicationAuthorizationExpired,
@@ -3876,6 +3991,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     .then(() => undefined)
     .catch(error => { log.write('cron', `automation metadata backfill failed: ${String(error)}`); });
   cronRuntime.start();
+  bots?.startBackgroundServices();
   updater.start();
   // Restart recovery: as soon as the main window and host services are ready,
   // continue the sessions recorded as mid-turn before the last exit (update

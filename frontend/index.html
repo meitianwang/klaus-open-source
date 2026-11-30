@@ -137,6 +137,7 @@
         <span data-kls-icon="titlebar-search"></span>
       </button>
       <div id="titlebar-session-title" class="titlebar-session-title" aria-hidden="true"></div>
+      <div id="bot-header-host" class="bot-header-host"></div>
       <div class="titlebar-right header-right">
         <!-- 折叠统计 pill + 引擎状态角标 — React 岛（src/chat/status-bar.tsx），
              订阅 stream store 渲染。 -->
@@ -144,6 +145,7 @@
         <span id="status-host" style="display:contents"></span>
         <button id="artifacts-panel-toggle" class="artifacts-toggle-btn" data-i18n-aria-label="artifacts_toggle" aria-label="Toggle artifacts panel">
           <span data-kls-icon="titlebar-panel-toggle"></span>
+          <span id="artifacts-panel-toggle-badge" class="artifacts-toggle-badge" hidden aria-hidden="true"></span>
         </button>
       </div>
     </div>
@@ -180,6 +182,15 @@
       <button id="terminal-toggle" class="artifacts-toggle-btn side-rail-btn terminal-header-btn" data-klaus-tooltips="on" data-klaus-tip-placement="left" data-i18n-title="terminal_toggle" title="Terminal" data-i18n-aria-label="terminal_toggle" aria-label="Terminal" aria-controls="terminal-panel" aria-expanded="false">
         <span data-kls-icon="rail-terminal"></span>
       </button>
+      <button id="bot-rail-home" class="artifacts-toggle-btn side-rail-btn side-rail-bot-btn" type="button" data-klaus-tooltips="on" data-klaus-tip-placement="left" data-i18n-title="bots_panel_tab_home" title="Items" data-i18n-aria-label="bots_panel_tab_home" aria-label="Items" aria-controls="artifacts-panel" aria-expanded="false">
+        <span data-kls-icon="rail-bot-home"></span>
+      </button>
+      <button id="bot-rail-chats" class="artifacts-toggle-btn side-rail-btn side-rail-bot-btn" type="button" data-klaus-tooltips="on" data-klaus-tip-placement="left" data-i18n-title="bots_panel_tab_chats" title="Chats" data-i18n-aria-label="bots_panel_tab_chats" aria-label="Chats" aria-controls="artifacts-panel" aria-expanded="false">
+        <span data-kls-icon="rail-bot-chats"></span>
+      </button>
+      <button id="bot-rail-persona" class="artifacts-toggle-btn side-rail-btn side-rail-bot-btn" type="button" data-klaus-tooltips="on" data-klaus-tip-placement="left" data-i18n-title="bots_panel_tab_persona" title="Persona & Memory" data-i18n-aria-label="bots_panel_tab_persona" aria-label="Persona & Memory" aria-controls="artifacts-panel" aria-expanded="false">
+        <span data-kls-icon="rail-bot-persona"></span>
+      </button>
     </div>
 
     <!-- Sidebar -->
@@ -196,6 +207,10 @@
             <button type="button" class="primary-rail-btn active" id="btn-rail-chats" data-rail="chats" data-klaus-tooltips="on" data-klaus-tip-placement="right" data-i18n-title="sidebar_section_chats" title="Conversations" data-i18n-aria-label="sidebar_section_chats" aria-label="Conversations" aria-current="page">
               <span data-kls-icon="sb-rail-chats"></span>
               <span class="primary-rail-badge" id="rail-chats-badge" hidden aria-hidden="true"></span>
+            </button>
+            <button type="button" class="primary-rail-btn" id="btn-rail-bots" data-rail="bots" data-klaus-tooltips="on" data-klaus-tip-placement="right" data-i18n-title="bots" title="Bots" data-i18n-aria-label="bots" aria-label="Bots">
+              <span data-kls-icon="sb-rail-bots"></span>
+              <span class="primary-rail-badge" id="rail-bots-badge" hidden aria-hidden="true"></span>
             </button>
             <!-- Server-gated entry: hidden until the host resolves the
                  teamCollaboration feature gate for this account
@@ -603,6 +618,10 @@
       <div id="memory-view">
         <div id="memory-view-content"></div>
       </div>
+      <div id="bot-group-room-host" class="bot-group-room-host"></div>
+      <div id="bots-view">
+        <div id="bots-view-content"></div>
+      </div>
 
 
     </div>
@@ -881,6 +900,9 @@
         </section>
         <section id="equity-research-panel" class="equity-research-panel" data-i18n-aria-label="equity_research_title" aria-label="Equity Research">
           <div id="equity-research-panel-host" class="equity-research-panel-host"></div>
+        </section>
+        <section id="bot-right-panel" class="bot-right-panel" aria-label="Bot panel">
+          <div id="bot-right-panel-host" class="bot-right-panel-host"></div>
         </section>
         <!-- Diagram surface (data-mode="digram"): the digram plugin's own
              render panel. The agent (or a hand-written .digram.json) produces a

@@ -28,7 +28,7 @@ export interface CronRuntimeDeps {
   store: CronStore;
   newSession(options: { title: string; runtimePolicyOverride: import('../../contracts/runtime-settings').RuntimePolicy; hostMetadata: JsonObject;
     orchestrationModeOverride?: boolean; ultraModeOverride?: boolean;
-    workdir?: string | null; projectRoot?: string | null; workspaceId?: string | null }): Promise<Json>;
+    localWorkdir?: string; workdir?: string | null; projectRoot?: string | null; workspaceId?: string | null }): Promise<Json>;
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
   rendererId(engineId: string): string | undefined;
@@ -37,6 +37,8 @@ export interface CronRuntimeDeps {
   deliver?(binding: Json, text: string): Promise<void>;
   finished?(sessionId: string): void;
   notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string }): void;
+  resolveBot?(botId: string): { id: string; name: string; tone: string; glyph: string; paused: boolean; botDir: string } | null;
+  onBotRunSettled?(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void;
   now?: () => number;
 }
 
@@ -71,6 +73,8 @@ export class CronRuntime {
     this.lastTick = now;
     for (const task of this.deps.store.listTasks()) {
       if (task.enabled !== true || this.running.has(string(task.id))) continue;
+      const botId = typeof task.botId === 'string' && task.botId.trim() ? task.botId.trim() : null;
+      if (botId && this.deps.resolveBot?.(botId)?.paused === true) continue;
       const next = nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, Math.max(from, Number(task.createdAt) || from));
       if (next !== null && next <= now) this.execute(task, 'scheduled');
     }
@@ -141,14 +145,25 @@ export class CronRuntime {
       }
       const orchestrationModeOverride = executionMode === 'orchestrate';
       const ultraModeOverride = executionMode === 'parallel';
+      const rawBotId = typeof entry.task.botId === 'string' && entry.task.botId.trim() ? entry.task.botId.trim() : null;
+      const ownerBot = rawBotId ? (this.deps.resolveBot?.(rawBotId) ?? null) : null;
       const row = object(await this.deps.newSession({ title: taskName, runtimePolicyOverride: presetRuntimePolicy(permissionPreset),
         orchestrationModeOverride, ultraModeOverride,
-        ...(workspaceId ? { workspaceId } : workdir ? { workdir, projectRoot: workdir } : {}),
-        hostMetadata: { threadSource: 'automation', automation: {
-          taskId, taskName, runId: entry.runId, triggerType: entry.trigger, executionMode,
-          ...(typeof entry.task.thinking === 'string' && entry.task.thinking ? { thinking: entry.task.thinking } : {}),
-          ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}),
-        } } }));
+        ...(workspaceId ? { workspaceId } : workdir ? { workdir, projectRoot: workdir } : ownerBot ? { localWorkdir: ownerBot.botDir } : {}),
+        hostMetadata: { threadSource: 'automation',
+          ...(ownerBot ? {
+            initiatedByBotId: ownerBot.id,
+            initiatedByBotName: ownerBot.name,
+            initiatedByBotTone: ownerBot.tone,
+            initiatedByBotGlyph: ownerBot.glyph,
+            botCoordinatorId: ownerBot.id,
+          } : {}),
+          automation: {
+            taskId, taskName, runId: entry.runId, triggerType: entry.trigger, executionMode,
+            ...(ownerBot ? { botId: ownerBot.id } : rawBotId ? { botId: rawBotId } : {}),
+            ...(typeof entry.task.thinking === 'string' && entry.task.thinking ? { thinking: entry.task.thinking } : {}),
+            ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}),
+          } } }));
       if (!string(row.id)) throw new Error('The scheduler did not receive a session identity');
       entry.sessionId = string(row.id); entry.bound = true;
       this.deps.store.bindSession(entry.runId, entry.sessionId);
@@ -181,6 +196,16 @@ export class CronRuntime {
         const text = result.status === 'failed' ? `Scheduled task ${taskName} failed: ${result.error}` : entry.reply.trim();
         if (text && this.deps.deliver) await this.deps.deliver(entry.task.channelBinding, text);
         else if (text) this.deps.log(`run ${entry.runId}: messaging channel delivery is unavailable`);
+      }
+      const rawBotId = typeof entry.task.botId === 'string' && entry.task.botId.trim() ? entry.task.botId.trim() : null;
+      if (rawBotId) {
+        this.deps.onBotRunSettled?.(rawBotId, {
+          taskId,
+          taskName,
+          sessionId: entry.sessionId,
+          status: result.status,
+          error: result.error,
+        });
       }
     } finally {
       this.running.delete(taskId);

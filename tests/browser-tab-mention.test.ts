@@ -136,6 +136,22 @@ h.test('specific discovery failures are not diluted by a generic disconnected no
   assert.equal(listed.errors[0]?.message, 'klaus-stale.sock: connect ECONNREFUSED');
 });
 
+h.test('stale leftover socket failures do not attach an error banner when a live Chrome instance responds', async () => {
+  const chrome = {
+    isEnabled: () => true,
+    discover: async () => ({
+      browsers: [{ id: 'chrome:profile-live', info: { name: 'Chrome' } }],
+      candidatePipeCount: 2,
+      failures: ['klaus-orphan.sock: Chrome getInfo timed out.'],
+    }),
+    mentionTabs: async () => [{ id: 21, title: 'Live Tab', url: 'https://example.com/live', lastOpened: new Date(20).toISOString() }],
+  } as unknown as ChromeBrowserService;
+  const listed = await new BrowserTabMentionService(manager, chrome).list('session-B', '');
+  assert.equal(listed.errors.length, 0);
+  assert.equal(listed.tabs.length, 1);
+  assert.equal(listed.tabs[0]?.title, 'Live Tab');
+});
+
 h.test('a connected Chrome with no matching tab is an empty result, not a connection failure', async () => {
   const chrome = {
     isEnabled: () => true,

@@ -33,4 +33,11 @@ describe('sidebar surface', () => {
     expect(cssBlock('body:not(.artifacts-open):not(.settings-open):not(.non-chat-view) #main {'))
       .toContain('margin-right: var(--side-rail-width);')
   })
+
+  test('scopes collapsed right-rail entries between regular chats and Bot view', () => {
+    expect(cssBlock('body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"])) .side-rail .side-rail-bot-btn {'))
+      .toContain('display: none;')
+    expect(STYLES_CSS).toContain('body[data-rail-section="bots"] .side-rail .side-rail-btn:not(.side-rail-bot-btn)')
+    expect(STYLES_CSS).not.toContain('body[data-rail-section="bots"] .side-rail,')
+  })
 })

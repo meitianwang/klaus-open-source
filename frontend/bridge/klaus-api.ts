@@ -28,6 +28,26 @@ import { addQueuedWithReceipt } from './queue-addition'
 import type { PetMainCapture } from '../../contracts/desktop-pet-appshot'
 import './webview-integration.js'
 import type { FriendsSnapshot, FriendProfile, FriendsRuntimeSnapshot, FriendAppsSnapshot, FriendTaskGrant, FriendCard, FriendMessageIntent, FriendOnReply } from '../../shared/friends'
+import type {
+  BotActivitySnapshot,
+  BotCreateInput,
+  BotDetail,
+  BotGroupCreateInput,
+  BotGroupListSnapshot,
+  BotGroupMessage,
+  BotGroupPushEvent,
+  BotGroupRoomDetail,
+  BotGroupSendInput,
+  BotGroupSummary,
+  BotGroupUpdateInput,
+  BotItem,
+  BotItemUpsertInput,
+  BotListSnapshot,
+  BotMemorySnapshot,
+  BotSuggestion,
+  BotUpdateInput,
+  BotUpNextSnapshot,
+} from '../../shared/bots'
 import type { BrowserTabMention } from '../../shared/browser-tab-mention'
 import type { SessionMentionPage, SessionMentionRequest } from '../../shared/session-mentions'
 import type { SiteOpenRequest, SiteOpenResult, SiteOpenTargets } from '../../contracts/browser-sites'
@@ -1913,6 +1933,35 @@ expose('klaus', {
     shareQrCard: (): Promise<{ shared: boolean }> => call('friends:share-qr-card'),
   },
 
+  bots: {
+    list: (): Promise<BotListSnapshot> => call('bots:list'),
+    create: (args: BotCreateInput): Promise<{ bot: BotDetail; snapshot: BotListSnapshot }> => call('bots:create', args),
+    update: (args: BotUpdateInput): Promise<{ bot: BotDetail; snapshot: BotListSnapshot }> => call('bots:update', args),
+    delete: (args: { id: string }): Promise<BotListSnapshot> => call('bots:delete', args),
+    reorder: (args: { order: string[] }): Promise<BotListSnapshot> => call('bots:reorder', args),
+    ensureHomeSession: (args: { id: string }): Promise<{ bot: BotDetail; sessionId: string }> => call('bots:ensure-home-session', args),
+    readMemory: (args: { id: string }): Promise<BotMemorySnapshot> => call('bots:read-memory', args),
+    writeMemory: (args: { id: string; memoryMarkdown?: string; soulMarkdown?: string }): Promise<BotMemorySnapshot> => call('bots:write-memory', args),
+    activity: (args: { id: string }): Promise<BotActivitySnapshot> => call('bots:activity', args),
+    upsertItem: (args: BotItemUpsertInput): Promise<{ item: BotItem; items: BotItem[] }> => call('bots:item-upsert', args),
+    deleteItem: (args: { botId: string; id: string }): Promise<{ items: BotItem[] }> => call('bots:item-delete', args),
+    setConnector: (args: { botId: string; connectorId: string; enabled: boolean }): Promise<{ bot: BotDetail; activity: BotActivitySnapshot }> => call('bots:set-connector', args),
+    lookNow: (args: { botId: string }): Promise<BotUpNextSnapshot> => call('bots:look-now', args),
+    stopLook: (args: { botId: string }): Promise<BotUpNextSnapshot> => call('bots:look-stop', args),
+    startSuggestion: (args: { botId: string; suggestionId: string; sendImmediately?: boolean }): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }> => call('bots:suggestion-start', args),
+    dismissSuggestion: (args: { botId: string; suggestionId: string }): Promise<BotUpNextSnapshot> => call('bots:suggestion-dismiss', args),
+    markUpNextSeen: (args: { botId: string }): Promise<BotUpNextSnapshot> => call('bots:up-next-seen', args),
+    listGroups: (): Promise<BotGroupListSnapshot> => call('bots:group-list'),
+    groupRoom: (args: { id: string; beforeSequence?: number; limit?: number }): Promise<BotGroupRoomDetail> => call('bots:group-room', args),
+    createGroup: (args: BotGroupCreateInput): Promise<{ group: BotGroupSummary; snapshot: BotGroupListSnapshot }> => call('bots:group-create', args),
+    updateGroup: (args: BotGroupUpdateInput): Promise<{ group: BotGroupSummary; snapshot: BotGroupListSnapshot }> => call('bots:group-update', args),
+    deleteGroup: (args: { id: string }): Promise<BotGroupListSnapshot> => call('bots:group-delete', args),
+    reorderGroups: (args: { order: string[] }): Promise<BotGroupListSnapshot> => call('bots:group-reorder', args),
+    markGroupRead: (args: { id: string }): Promise<BotGroupListSnapshot> => call('bots:group-mark-read', args),
+    sendGroupMessage: (args: BotGroupSendInput): Promise<{ group: BotGroupSummary; message: BotGroupMessage }> => call('bots:group-send', args),
+    stopGroup: (args: { groupId: string; botId?: string }): Promise<{ group: BotGroupSummary }> => call('bots:group-stop', args),
+  },
+
   // Dream / autoMemory — feeds the sidebar 「记忆」 view (current dream card,
   // history list with infinite scroll, memory file browser).
   dream: {
@@ -2085,6 +2134,8 @@ expose('klaus', {
     backgroundProcessChanged: (cb: (payload: BackgroundProcessChangedPush) => void): Unsubscribe =>
       subscribe('background-process:changed', (payload: BackgroundProcessChangedPush) => cb(payload)),
     friendsChanged: (cb: () => void): Unsubscribe => subscribe('friends:changed', () => cb()),
+    botsChanged: (cb: (snapshot: BotListSnapshot) => void): Unsubscribe => subscribe('bots:changed', (snapshot: BotListSnapshot) => cb(snapshot)),
+    botGroupsEvent: (cb: (event: BotGroupPushEvent) => void): Unsubscribe => subscribe('bot-groups:event', (event: BotGroupPushEvent) => cb(event)),
     dreamEvent: (cb: (snap: any) => void): Unsubscribe =>
       subscribe('dream:event', (snap: any) => cb(snap)),
     terminalData: (cb: (payload: { id: string; data: string }) => void | Promise<void>): Unsubscribe =>

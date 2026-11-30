@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 823,
-    "pushDeclared": 91
+    "invokeDeclared": 849,
+    "pushDeclared": 93
   },
   "rows": [
     {
@@ -250,6 +250,110 @@
     },
     {
       "channel": "bailian-auth:status",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:activity",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:create",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:delete",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:ensure-home-session",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-create",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-delete",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-list",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-mark-read",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-reorder",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-room",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-send",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-stop",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:group-update",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:item-delete",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:item-upsert",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:list",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:look-now",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:look-stop",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:read-memory",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:reorder",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:set-connector",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:suggestion-dismiss",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:suggestion-start",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:up-next-seen",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:update",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:write-memory",
       "kind": "invoke"
     },
     {
@@ -3310,6 +3414,14 @@
     },
     {
       "channel": "background-process:changed",
+      "kind": "push"
+    },
+    {
+      "channel": "bot-groups:event",
+      "kind": "push"
+    },
+    {
+      "channel": "bots:changed",
       "kind": "push"
     },
     {

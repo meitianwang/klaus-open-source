@@ -168,12 +168,15 @@ export function cronToolResultText(result: JsonObject): string {
   return string(item.text);
 }
 
-export function executeCronTool(store: CronStore, name: string, input: unknown): JsonObject;
-export function executeCronTool(store: CronStore, name: string, input: unknown, deleteTask: (id: string) => Promise<boolean>): JsonObject | Promise<JsonObject>;
-export function executeCronTool(store: CronStore, name: string, input: unknown, deleteTask?: (id: string) => Promise<boolean>): JsonObject | Promise<JsonObject> {
+export function executeCronTool(store: CronStore, name: 'CronDelete', input: unknown, deleteTask: (id: string) => Promise<boolean>, context?: { botId?: string | null }): JsonObject | Promise<JsonObject>;
+export function executeCronTool(store: CronStore, name: string, input: unknown, deleteTask?: undefined, context?: { botId?: string | null }): JsonObject;
+export function executeCronTool(store: CronStore, name: string, input: unknown, deleteTask?: (id: string) => Promise<boolean>, context?: { botId?: string | null }): JsonObject | Promise<JsonObject>;
+export function executeCronTool(store: CronStore, name: string, input: unknown, deleteTask?: (id: string) => Promise<boolean>, context?: { botId?: string | null }): JsonObject | Promise<JsonObject> {
   if (name === 'CronList') {
     let tasks: JsonObject[];
-    try { tasks = store.toolTasks().filter(task => task.enabled); }
+    try {
+      tasks = store.toolTasks().filter(task => task.enabled && (!context?.botId || !task.botId || task.botId === context.botId));
+    }
     catch { return toolText('当前没有已排程的定时任务。'); }
     if (!tasks.length) return toolText('当前没有已排程的定时任务。');
     const lines = tasks.map(task => {
@@ -221,6 +224,7 @@ export function executeCronTool(store: CronStore, name: string, input: unknown, 
     const recurring = args.recurring !== false, id = newTaskId();
     store.upsertTask({ id, userId: 'desktop', name: string(args.name) || [...prompt].slice(0, 40).join(''), schedule, prompt,
       ...(workdir ? { workdir } : {}), ...(workspaceId ? { workspaceId } : {}), permissionPreset, executionMode,
+      ...(context?.botId ? { botId: context.botId } : {}),
       enabled: true, deleteAfterRun: !recurring, createdBy: 'klaus_chat', createdAt: Date.now() });
     const human = cronToolScheduleLabel(schedule);
     return toolText(recurring
