@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import * as THREE from 'three'
+import { ViewportEnvironmentFX, isAnimatedEnvironment, resolveEffectiveWetness } from './environment-fx'
 import { Model3DViewport, applyAnimationFrame, applyMaterial, applyTransform, bindSceneSkins, configureTextureSampler, geometryFrom, linkSceneHierarchy, localTransformForWriteback, makeLightObject, sampleAnimationTrack, textureForSlot, type MeshPayload, type SerializedObject, type SerializedScene } from './viewport'
 
 const item = (name: string, changes: Partial<SerializedObject> = {}): SerializedObject => ({ name, type: 'MESH', location: [0, 0, 0], rotation_euler: [0, 0, 0], scale: [1, 1, 1], visible: true, modifiers: [], geometry_key: name, ...changes })
@@ -139,5 +140,35 @@ describe('native 3D PBR lights and animation', () => {
     const document: SerializedScene = { objects: [item('mesh', { animation: { location: [{ frame: 1, value: [0, 0, 0] }, { frame: 11, value: [2, 0, 0] }] }, morphInfluences: [0] }), item('joint', { type: 'EMPTY', joint: true })], materials: [], scene: { frameStart: 1, fps: 10 }, clips: { Motion: { name: 'Motion', tracks: [{ object: 'joint', path: 'rotation', times: [0, 1], values: [0, 0, 0, 1, 0, 0, 1, 0], interpolation: 'LINEAR' }, { object: 'mesh', path: 'weights', times: [0, 1], values: [0, 1], interpolation: 'LINEAR' }] } } }
     applyAnimationFrame(objects, document, 6, 'Motion'); near(mesh.position.x, 1); near(joint.quaternion.z, Math.SQRT1_2); near(mesh.morphTargetInfluences![0], 0.5)
     applyAnimationFrame(objects, document, 1, 'Motion'); near(mesh.position.x, 0); near(mesh.morphTargetInfluences![0], 0); near(joint.quaternion.z, 0)
+  })
+
+  test('warm/cool lighting rigs, dynamic surface wetness shader hooks and weather helpers switch cleanly without WebGL leaks', () => {
+    expect(resolveEffectiveWetness(undefined)).toBe(0)
+    near(resolveEffectiveWetness({ weather: 'rain', rainIntensity: 0.5 }), 0.34)
+    near(resolveEffectiveWetness({ weather: 'rain', rainIntensity: 0.9, surfaceWetness: 0.8 }), 0.8)
+    expect(isAnimatedEnvironment({ weather: 'clear', surfaceWetness: 0.7 })).toBe(false)
+    expect(isAnimatedEnvironment({ weather: 'rain', rainIntensity: 0.75 })).toBe(true)
+
+    const scene = new THREE.Scene()
+    const fx = new ViewportEnvironmentFX(undefined, scene)
+    expect(fx.defaultLights.length).toBe(4)
+
+    // Default studio rig activates when no explicit lights exist; hides when explicit lights exist without preset override.
+    fx.applySettings(undefined, false)
+    expect(fx.defaultLights.every(light => light.visible)).toBe(true)
+    fx.applySettings(undefined, true)
+    expect(fx.defaultLights.every(light => !light.visible)).toBe(true)
+
+    // Warm/cool contrast + wet rain shader hook attaches and detaches cleanly.
+    const mat = new THREE.MeshStandardMaterial()
+    fx.applySettings({ lightingPreset: 'contrast_warm_cool', weather: 'rain', rainIntensity: 0.8, surfaceWetness: 0.75 }, false)
+    fx.syncMaterialShader(mat)
+    expect(mat.customProgramCacheKey()).toBe('klaus-wet-surface-v1')
+    fx.setTime(2.5)
+
+    fx.applySettings({ lightingPreset: 'studio', weather: 'clear', surfaceWetness: 0 }, false)
+    fx.syncMaterialShader(mat)
+    expect(mat.customProgramCacheKey()).toBe('standard')
+    fx.dispose()
   })
 })

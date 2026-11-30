@@ -22,6 +22,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { TransformControls } from 'three/addons/controls/TransformControls.js'
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js'
+import { ViewportEnvironmentFX, isAnimatedEnvironment, type SceneEnvironmentSettings } from './environment-fx'
 
 export interface SerializedObject {
   name: string
@@ -92,7 +93,7 @@ export interface SerializedScene {
   version?: number
   objects: SerializedObject[]
   materials: SerializedMaterial[]
-  scene?: { resolutionX?: number; resolutionY?: number; activeCamera?: string; fps?: number; frameStart?: number; frameEnd?: number; currentFrame?: number; activeClip?: string; background?: number[] }
+  scene?: ({ resolutionX?: number; resolutionY?: number; activeCamera?: string; fps?: number; frameStart?: number; frameEnd?: number; currentFrame?: number; activeClip?: string; background?: number[] } & SceneEnvironmentSettings)
   textures?: Record<string, SerializedTexture>
   skins?: Record<string, SerializedSkin>
   clips?: Record<string, SerializedClip>
@@ -247,6 +248,7 @@ export class Model3DViewport {
   private sceneRevision: number
   private document: SerializedScene | null
   private defaultLights: THREE.Light[]
+  private environmentFx: ViewportEnvironmentFX | undefined
   private playing: boolean
   private frame: number
   private clip: string | null
@@ -347,15 +349,8 @@ export class Model3DViewport {
     // adding it to the SCENE, not the root — it must stay flat on the document XY.
     this.scene.add(this.grid)
 
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x404040, 0.55)
-    this.scene.add(hemi)
-    const key = new THREE.DirectionalLight(0xffffff, 1.1)
-    key.position.set(6, 10, 8)
-    this.scene.add(key)
-    const fill = new THREE.DirectionalLight(0xbfd4ff, 0.35)
-    fill.position.set(-7, 4, -6)
-    this.scene.add(fill)
-    this.defaultLights = [hemi, key, fill]
+    this.environmentFx = new ViewportEnvironmentFX(this.renderer, this.scene)
+    this.defaultLights = this.environmentFx.defaultLights
 
     this.transform = new TransformControls(this.camera, this.renderer.domElement)
     this.transform.setSize(0.8)
@@ -476,6 +471,10 @@ export class Model3DViewport {
       }
       this.lastFrameTime = now
       this.orbit.update()
+      if (this.environmentFx) {
+        if (isAnimatedEnvironment(this.document?.scene)) this.environmentFx.setTime(now * 0.001)
+        this.environmentFx.renderPrePass(this.camera)
+      }
       // Damping keeps changing the camera after input ends, so render every frame
       // rather than only on a dirty flag; a panel this size is cheap.
       this.renderer.render(this.scene, this.camera)
@@ -562,7 +561,14 @@ export class Model3DViewport {
     // Record the render camera BEFORE syncing objects, so it is current even if
     // the object sync below throws part-way.
     this.activeCameraName = typeof document.scene?.activeCamera === 'string' ? document.scene.activeCamera : null
+    const hasExplicitLights = (document.objects ?? []).some(item => item.type === 'LIGHT' && item.visible !== false)
+    if (this.environmentFx) this.environmentFx.applySettings(document.scene, hasExplicitLights)
+    else for (const light of this.defaultLights) light.visible = !hasExplicitLights
     this.syncMaterials(document.materials ?? [], document.textures ?? {})
+    if (this.environmentFx) {
+      this.environmentFx.syncMaterialShader(EMPTY_MATERIAL)
+      for (const material of this.materials.values()) this.environmentFx.syncMaterialShader(material)
+    }
     const seen = new Set<string>()
     for (const item of document.objects ?? []) {
       seen.add(item.name)
@@ -575,12 +581,12 @@ export class Model3DViewport {
       this.removeEntry(name)
     }
     linkSceneHierarchy(new Map([...this.entries].map(([name, entry]) => [name, entry.object])), document.objects, this.root)
-    for (const light of this.defaultLights) light.visible = !document.objects.some(item => item.type === 'LIGHT' && item.visible !== false)
     const background = document.scene?.background
     this.scene.background = background?.length && background.length >= 3 ? new THREE.Color().setRGB(background[0], background[1], background[2], THREE.LinearSRGBColorSpace) : null
     this.bindSkins()
     this.setFrame(this.frame, this.clip)
     this.refreshEmphasis()
+    if (isAnimatedEnvironment(document.scene)) this.startLoop()
   }
 
   private syncMaterials(list: SerializedMaterial[], textures: Record<string, SerializedTexture>): void {
@@ -902,7 +908,7 @@ export class Model3DViewport {
         const originals = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
         const replacements = originals.map(material => {
           if (!(material instanceof THREE.MeshStandardMaterial)) return material
-          const clone = material.clone(); clone.emissive.setHex(color); clone.emissiveIntensity = Math.max(clone.emissiveIntensity, 0.3); highlights.push(clone); return clone
+          const clone = material.clone(); delete clone.userData.wetShaderTag; this.environmentFx?.syncMaterialShader(clone); clone.emissive.setHex(color); clone.emissiveIntensity = Math.max(clone.emissiveIntensity, 0.3); highlights.push(clone); return clone
         })
         mesh.material = Array.isArray(mesh.material) ? replacements : replacements[0]
       }
@@ -1097,7 +1103,15 @@ export class Model3DViewport {
       if (options.engine === 'pathtrace') {
         const { renderPathTraced } = await import('./pathtrace')
         await renderPathTraced(this.renderer, this.scene, camera, { samples: options.samples ?? 32, bounces: options.bounces ?? 4 })
-      } else this.renderer.render(this.scene, camera)
+      } else {
+        if (this.environmentFx) {
+          const fps = Math.max(1, this.document?.scene?.fps ?? 24)
+          const renderFrame = options.frame ?? this.document?.scene?.currentFrame ?? this.frame
+          this.environmentFx.setTime(Math.max(0, (renderFrame - 1) / fps))
+          this.environmentFx.renderPrePass(camera)
+        }
+        this.renderer.render(this.scene, camera)
+      }
       const canvas = this.renderer.domElement
       const dataUrl = canvas.toDataURL(options.format === 'jpg' ? 'image/jpeg' : 'image/png', 0.95)
       const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
@@ -1152,6 +1166,7 @@ export class Model3DViewport {
     this.highlightMaterials.clear()
     for (const item of this.disposables) { try { item.dispose() } catch { /* already gone */ } }
     this.disposables.clear()
+    this.environmentFx?.dispose()
     this.grid.dispose()
     this.renderer.dispose()
     // A WebGL context is a scarce browser resource; leaving it attached to a

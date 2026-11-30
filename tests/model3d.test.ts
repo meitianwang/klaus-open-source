@@ -618,6 +618,67 @@ h.test('desktop package manifest declares three as a runtime dependency so packa
   assertEqual(Boolean(pkg.devDependencies?.three), false, 'three is not left only in devDependencies');
 });
 
+h.test('scene lighting presets, tone mapping, dynamic rain weather, surface wetness and planar ground reflection round-trip cleanly', async () => {
+  const fresh = 'sess-env-fx';
+  const created = toolValue(await service.execute(fresh, 'model3d_scene', { action: 'new', title: 'Wet Prop Stage' }));
+  const docId = String(created.id);
+
+  const updated = toolValue(await service.execute(fresh, 'model3d_scene_settings', {
+    id: docId,
+    lighting_preset: 'rain_night',
+    tone_mapping: 'agx',
+    exposure: 1.18,
+    weather: 'rain',
+    rain_intensity: 0.78,
+    surface_wetness: 0.72,
+    ground_reflection: true,
+    puddle_coverage: 0.64,
+  }));
+  const scene = record(updated.scene);
+  assertEqual(scene.lightingPreset, 'rain_night', 'lighting preset persisted');
+  assertEqual(scene.toneMapping, 'agx', 'tone mapping persisted');
+  assertEqual(scene.exposure, 1.18, 'exposure persisted');
+  assertEqual(scene.weather, 'rain', 'weather mode persisted');
+  assertEqual(scene.rainIntensity, 0.78, 'rain intensity persisted');
+  assertEqual(scene.surfaceWetness, 0.72, 'surface wetness persisted');
+  assertEqual(scene.groundReflection, true, 'ground reflection persisted');
+  assertEqual(scene.puddleCoverage, 0.64, 'puddle coverage persisted');
+
+  // Panel apply ops support scene_settings and parseDocument preserves all fields.
+  const viaPanel = record(await invoke('model3d:apply', {
+    sessionId: fresh,
+    id: docId,
+    ops: [{ type: 'scene_settings', lighting_preset: 'contrast_warm_cool', exposure: 25, puddle_coverage: -0.5 }],
+  }));
+  assertEqual(viaPanel.ok, true, 'panel scene_settings op succeeded');
+  const panelScene = record(record(viaPanel.document).scene);
+  assertEqual(panelScene.lightingPreset, 'contrast_warm_cool', 'panel updated lighting preset');
+  assertEqual(panelScene.exposure, 10, 'exposure clamped to upper bound 10');
+  assertEqual(panelScene.puddleCoverage, 0, 'puddle coverage clamped to lower bound 0');
+
+  // Invalid enum values are rejected cleanly without mutating the document.
+  const badPreset = await service.execute(fresh, 'model3d_scene_settings', { id: docId, lighting_preset: 'neon_cyberpunk' });
+  assertEqual(badPreset.isError, true, 'invalid lighting_preset is rejected');
+  const badWeather = await service.execute(fresh, 'model3d_scene_settings', { id: docId, weather: 'blizzard' });
+  assertEqual(badWeather.isError, true, 'invalid weather mode is rejected');
+
+  // Null clears optional overrides cleanly.
+  const cleared = toolValue(await service.execute(fresh, 'model3d_scene_settings', {
+    id: docId,
+    lighting_preset: null,
+    weather: null,
+    surface_wetness: null,
+    ground_reflection: null,
+  }));
+  const clearedScene = record(cleared.scene);
+  assertEqual(clearedScene.lightingPreset, undefined, 'null clears lightingPreset');
+  assertEqual(clearedScene.weather, undefined, 'null clears weather');
+  assertEqual(clearedScene.surfaceWetness, undefined, 'null clears surfaceWetness');
+  assertEqual(clearedScene.groundReflection, undefined, 'null clears groundReflection');
+
+  service.releaseSession(fresh);
+});
+
 void h.finish(join(__dirname, 'model3d-result.json'), 'model3d').then(async code => {
   await service.shutdown();
   rmSync(root, { recursive: true, force: true });

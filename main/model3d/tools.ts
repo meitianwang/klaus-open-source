@@ -1,5 +1,5 @@
 import type { Data } from '../visuals/data';
-import { MODIFIER_TYPES, PRIMITIVES } from './model';
+import { LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, TONE_MAPPINGS, WEATHER_MODES } from './model';
 
 /**
  * The agent-facing 3D tool surface.
@@ -72,9 +72,17 @@ export function model3dTools(): Data[] {
         base_color_texture:{type:['string','null']},metallic_roughness_texture:{type:['string','null']},normal_texture:{type:['string','null']},occlusion_texture:{type:['string','null']},emissive_texture:{type:['string','null']},texture_uv_set:{type:'integer',enum:[0,1]},double_sided:boolean,alpha_mode:{...string,enum:['OPAQUE','MASK','BLEND']},alpha_cutoff:number,
         assign_to: { type: 'array', items: string, description: 'Objects to assign this material to (slot 0).' } },
       mutating, ['name']),
-    spec('model3d_scene_settings', 'Set the render resolution, frame range, fps, background colour and active camera.',
+    spec('model3d_scene_settings', 'Set the render resolution, frame range, fps, background colour, active camera, studio lighting/tone-mapping preset, dynamic rain weather, surface wetness droplets and realtime planar ground reflection.',
       { id, resolution_x: number, resolution_y: number,render_engine:{...string,enum:['raster','pathtrace']},render_samples:number,render_bounces:number,
-        frame_start: number, frame_end: number, fps: number, active_camera: string, background: { type: 'array', items: number, minItems: 3, maxItems: 4 } },
+        frame_start: number, frame_end: number, fps: number, active_camera: string, background: { type: 'array', items: number, minItems: 3, maxItems: 4 },
+        lighting_preset: { type: ['string', 'null'], enum: [...LIGHTING_PRESETS, null], description: 'Studio environment reflection and key/fill/rim rig preset (studio, contrast_warm_cool, rain_night, neutral, none).' },
+        tone_mapping: { ...string, enum: [...TONE_MAPPINGS], description: 'Tone-mapping curve (aces, agx, neutral).' },
+        exposure: { ...number, description: 'Renderer exposure multiplier (0.05 to 10, default 1).' },
+        weather: { ...string, enum: [...WEATHER_MODES], description: 'Realtime atmospheric weather state (clear or rain).' },
+        rain_intensity: { ...number, description: 'Falling rain streaks and puddle ripple intensity (0 to 1).' },
+        surface_wetness: { ...number, description: 'Dynamic surface water micro-droplets, streaks and specular sheen (0 to 1).' },
+        ground_reflection: { ...boolean, description: 'Enable realtime puddle-masked planar reflection ground plane at Z=0.' },
+        puddle_coverage: { ...number, description: 'Reflective wet puddle basin coverage on the Z=0 ground plane (0 to 1).' } },
       mutating),
     spec('model3d_render', 'Render the active camera to an image in the task workspace. Raster is immediate; local path tracing progressively samples PBR light transport. Requires the desktop renderer and a camera; no external application or generation service.',
       { id, format: { ...string, enum: ['PNG', 'JPEG'], description: 'Default PNG.' },engine:{...string,enum:['raster','pathtrace']},samples:number,bounces:number,frame:number,clip:string },

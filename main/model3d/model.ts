@@ -39,6 +39,15 @@ export type ModifierType = (typeof MODIFIER_TYPES)[number];
 export type ObjectType = 'MESH' | 'CAMERA' | 'LIGHT' | 'EMPTY';
 export type LightType = 'SUN' | 'POINT' | 'SPOT' | 'AREA';
 
+export const LIGHTING_PRESETS = ['studio', 'contrast_warm_cool', 'rain_night', 'neutral', 'none'] as const;
+export type LightingPreset = (typeof LIGHTING_PRESETS)[number];
+
+export const TONE_MAPPINGS = ['aces', 'agx', 'neutral'] as const;
+export type ToneMappingMode = (typeof TONE_MAPPINGS)[number];
+
+export const WEATHER_MODES = ['clear', 'rain'] as const;
+export type WeatherMode = (typeof WEATHER_MODES)[number];
+
 export interface Vec3 { x: number; y: number; z: number }
 
 export interface TextureSlot3D {
@@ -166,6 +175,14 @@ export interface SceneSettings {
   renderBounces?: number;
   currentFrame?: number;
   activeClip?: string;
+  lightingPreset?: LightingPreset;
+  toneMapping?: ToneMappingMode;
+  exposure?: number;
+  weather?: WeatherMode;
+  rainIntensity?: number;
+  surfaceWetness?: number;
+  groundReflection?: boolean;
+  puddleCoverage?: number;
 }
 
 /** The whole document. One per task; the host owns the only copy. */
@@ -470,6 +487,14 @@ export function parseDocument(input: unknown): Model3DDocument {
       ...(scene.renderBounces !== undefined ? { renderBounces: boundedInteger(scene.renderBounces, 1, 32, 'render bounces') } : {}),
       ...(scene.currentFrame !== undefined ? { currentFrame: boundedInteger(scene.currentFrame, 1, 1_000_000, 'current frame') } : {}),
       ...(typeof scene.activeClip === 'string' ? { activeClip: scene.activeClip } : {}),
+      ...((LIGHTING_PRESETS as readonly string[]).includes(string(scene.lightingPreset)) ? { lightingPreset: scene.lightingPreset as LightingPreset } : {}),
+      ...((TONE_MAPPINGS as readonly string[]).includes(string(scene.toneMapping)) ? { toneMapping: scene.toneMapping as ToneMappingMode } : {}),
+      ...(scene.exposure !== undefined ? { exposure: Math.max(0.05, Math.min(10, finiteNumber(scene.exposure, 1))) } : {}),
+      ...((WEATHER_MODES as readonly string[]).includes(string(scene.weather)) ? { weather: scene.weather as WeatherMode } : {}),
+      ...(scene.rainIntensity !== undefined ? { rainIntensity: Math.max(0, Math.min(1, finiteNumber(scene.rainIntensity, 0.65))) } : {}),
+      ...(scene.surfaceWetness !== undefined ? { surfaceWetness: Math.max(0, Math.min(1, finiteNumber(scene.surfaceWetness, 0))) } : {}),
+      ...(typeof scene.groundReflection === 'boolean' ? { groundReflection: scene.groundReflection } : {}),
+      ...(scene.puddleCoverage !== undefined ? { puddleCoverage: Math.max(0, Math.min(1, finiteNumber(scene.puddleCoverage, 0.55))) } : {}),
     };
     if (doc.scene.fps <= 0 || doc.scene.fps > 240) throw new Error('Scene frame rate must be within (0, 240].');
   }

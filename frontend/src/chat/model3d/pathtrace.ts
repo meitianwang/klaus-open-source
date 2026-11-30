@@ -17,7 +17,7 @@ export async function renderPathTraced(renderer: THREE.WebGLRenderer, scene: THR
   const snapshot = clone(scene) as THREE.Scene
   const editorObjects: THREE.Object3D[] = []
   snapshot.traverse(object => {
-    if (object.userData.editorHelper || object.type === 'GridHelper' || object.type === 'TransformControlsRoot') editorObjects.push(object)
+    if (object.userData.editorHelper || object.userData.environmentFx || object.type === 'GridHelper' || object.type === 'TransformControlsRoot') editorObjects.push(object)
   })
   for (const object of editorObjects) object.removeFromParent()
   const materials = new Set<THREE.Material>()

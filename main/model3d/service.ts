@@ -17,8 +17,8 @@ import { worldMatrixOf, matrixToTransform, invertMatrix, multiplyMatrices, quate
 import {
   defaultMaterial, documentSummary, emptyDocument, findObject, geometryKey, oneVec, parseDocument,
   safeName, serializeDocument, zeroVec,
-  MODIFIER_TYPES, PRIMITIVES,
-  type MeshBlock, type Model3DDocument, type Modifier3D, type Object3DRecord, type PrimitiveKind, type Vec3,
+  LIGHTING_PRESETS, MODIFIER_TYPES, PRIMITIVES, TONE_MAPPINGS, WEATHER_MODES,
+  type LightingPreset, type MeshBlock, type Model3DDocument, type Modifier3D, type Object3DRecord, type PrimitiveKind, type ToneMappingMode, type Vec3, type WeatherMode,
 } from './model';
 
 /**
@@ -479,8 +479,7 @@ export class Model3DService {
     return { material: name, assigned };
   }
 
-  private sceneSettings(sessionId: string, fields: Data): Json {
-    const doc = this.documentFor(sessionId, fields.id);
+  private applySceneFields(doc: Model3DDocument, fields: Data): void {
     const scene = doc.scene;
     if (fields.resolution_x !== undefined) scene.resolutionX = Math.max(1, Math.min(8192, Math.round(Number(fields.resolution_x) || scene.resolutionX)));
     if (fields.resolution_y !== undefined) scene.resolutionY = Math.max(1, Math.min(8192, Math.round(Number(fields.resolution_y) || scene.resolutionY)));
@@ -496,8 +495,73 @@ export class Model3DService {
     if (fields.render_engine !== undefined) { const engine = string(fields.render_engine); if (engine !== 'raster' && engine !== 'pathtrace') throw new Error('render_engine must be raster or pathtrace.'); scene.renderEngine = engine; }
     if (fields.render_samples !== undefined) scene.renderSamples = Math.max(1, Math.min(1024, Math.round(Number(fields.render_samples) || 32)));
     if (fields.render_bounces !== undefined) scene.renderBounces = Math.max(1, Math.min(32, Math.round(Number(fields.render_bounces) || 6)));
+    if (fields.lighting_preset !== undefined) {
+      if (fields.lighting_preset === null) delete scene.lightingPreset;
+      else {
+        const preset = string(fields.lighting_preset);
+        if (!(LIGHTING_PRESETS as readonly string[]).includes(preset)) throw new Error(`lighting_preset must be one of: ${LIGHTING_PRESETS.join(', ')}`);
+        scene.lightingPreset = preset as LightingPreset;
+      }
+    }
+    if (fields.tone_mapping !== undefined) {
+      if (fields.tone_mapping === null) delete scene.toneMapping;
+      else {
+        const tm = string(fields.tone_mapping);
+        if (!(TONE_MAPPINGS as readonly string[]).includes(tm)) throw new Error(`tone_mapping must be one of: ${TONE_MAPPINGS.join(', ')}`);
+        scene.toneMapping = tm as ToneMappingMode;
+      }
+    }
+    if (fields.exposure !== undefined) {
+      if (fields.exposure === null) delete scene.exposure;
+      else {
+        const exp = Number(fields.exposure);
+        if (!Number.isFinite(exp) || exp <= 0) throw new Error('exposure must be a positive finite number.');
+        scene.exposure = Math.max(0.05, Math.min(10, exp));
+      }
+    }
+    if (fields.weather !== undefined) {
+      if (fields.weather === null) delete scene.weather;
+      else {
+        const weather = string(fields.weather);
+        if (!(WEATHER_MODES as readonly string[]).includes(weather)) throw new Error(`weather must be one of: ${WEATHER_MODES.join(', ')}`);
+        scene.weather = weather as WeatherMode;
+      }
+    }
+    if (fields.rain_intensity !== undefined) {
+      if (fields.rain_intensity === null) delete scene.rainIntensity;
+      else {
+        const val = Number(fields.rain_intensity);
+        if (!Number.isFinite(val)) throw new Error('rain_intensity must be a finite number.');
+        scene.rainIntensity = Math.max(0, Math.min(1, val));
+      }
+    }
+    if (fields.surface_wetness !== undefined) {
+      if (fields.surface_wetness === null) delete scene.surfaceWetness;
+      else {
+        const val = Number(fields.surface_wetness);
+        if (!Number.isFinite(val)) throw new Error('surface_wetness must be a finite number.');
+        scene.surfaceWetness = Math.max(0, Math.min(1, val));
+      }
+    }
+    if (fields.ground_reflection !== undefined) {
+      if (fields.ground_reflection === null) delete scene.groundReflection;
+      else scene.groundReflection = fields.ground_reflection === true;
+    }
+    if (fields.puddle_coverage !== undefined) {
+      if (fields.puddle_coverage === null) delete scene.puddleCoverage;
+      else {
+        const val = Number(fields.puddle_coverage);
+        if (!Number.isFinite(val)) throw new Error('puddle_coverage must be a finite number.');
+        scene.puddleCoverage = Math.max(0, Math.min(1, val));
+      }
+    }
+  }
+
+  private sceneSettings(sessionId: string, fields: Data): Json {
+    const doc = this.documentFor(sessionId, fields.id);
+    this.applySceneFields(doc, fields);
     this.commit(doc);
-    return { scene: { ...scene } };
+    return { scene: { ...doc.scene } };
   }
 
   private animate(sessionId: string, fields: Data): Json {
@@ -977,6 +1041,10 @@ export class Model3DService {
           if (doc.scene.activeClip && !doc.clips?.[doc.scene.activeClip]) doc.scene.activeClip = undefined;
           if (doc.scene.activeCamera && !findObject(doc, doc.scene.activeCamera)) doc.scene.activeCamera = undefined;
         });
+      } else if (type === 'scene_settings') {
+        const clone: Model3DDocument = JSON.parse(JSON.stringify(doc));
+        this.applySceneFields(clone, op);
+        staged.push(() => { this.applySceneFields(doc, op); });
       } else {
         throw new Error(`Unsupported panel op: ${type || '(none)'}`);
       }
