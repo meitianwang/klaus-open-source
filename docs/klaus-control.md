@@ -54,7 +54,7 @@ later updater errors, or skip draining unrelated control work.
 
 The catalog currently spans 73 surfaces and accounts for all 807 committed
 renderer invokes through either a named model operation or a deliberate entry in
-`CONTROL_EXCLUSIONS` (including owner-only surfaces such as the desktop companion,
+`CONTROL_EXCLUSIONS` (including owner-only surfaces such as resident Bots, multi-Bot rooms, the desktop companion,
 composer predictions, local computer-history settings, browser password/autofill
 management, and native studio editor panels driven through their own plugin tools).
 These counts move as channels are added or retired, so treat them as indicative:

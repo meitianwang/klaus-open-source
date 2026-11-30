@@ -174,7 +174,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "updater",
-    "about": "Application updates: current state, transfer progress, checking, downloading, and installing. The app checks a few seconds after launch and then every 15 minutes; when `autoDownloadUpdates` (`updater.autoDownload` on Settings → App update, on by default) is enabled, a found update downloads in the background, and when off it stops at `available` until `check` is called with `{ download: true }`. Available, downloading, and downloaded updates stay in the persistent card above the sidebar footer; the centered overlay opens only once installation starts. `check` accepts `{ explicit: true }` for a person-initiated attempt, which is the only kind that shows a result notice. Self-built and development builds report updates as unsupported.",
+    "about": "Application updates: current state, transfer progress, checking, downloading, and installing. The app checks a few seconds after launch and then every 15 minutes; when `autoDownloadUpdates` (`updater.autoDownload` on Settings → App update, on by default) is enabled, a found update downloads in the background, and when off it stops at `available` until `check` is called with `{ download: true }`. Available, downloading, and downloaded updates stay in the persistent card above the sidebar footer; the centered overlay opens only once installation starts. `check` accepts `{ explicit: true }` for a person-initiated attempt, which is the only kind that shows a result notice. Self-built and development builds report updates as unsupported. Verified packages are pre-staged in the background and reusable after restart. Periodic failures silently preserve previous results. Installation bounds its wait for shutdown; separate recovery paths resume sessions after normal exits and unexpected interruption.",
     "reads": [
       {
         "action": "status",
@@ -208,7 +208,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "session",
-    "about": "Conversations: listing, history, archiving, forking, export, per-conversation model, thinking level, Codex Fast mode and independent collaboration mode, and per-conversation working directories. The permission mode is also per conversation (a change becomes the default for new chats); this surface can only read it — the user changes it in the composer's permission dropdown.",
+    "about": "Conversations: listing, history, archiving, forking, export, per-conversation model, thinking level, Codex Fast mode and independent collaboration mode, and per-conversation working directories. The permission mode is also per conversation (a change becomes the default for new chats); this surface can only read it — the user changes it in the composer's permission dropdown. Choose `Default`, `Orchestrate`, or `Parallel` in the top-right composer dropdown beside Run in before the first message. The choice becomes the default for new chats and locks after the first send. `Plan` (`/plan`) and `Goal` (`/goal`) remain toggleable from the `+` menu independently of execution mode and permissions.",
     "reads": [
       {
         "action": "list",
@@ -1610,7 +1610,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "cron",
-    "about": "Scheduled tasks: cron-expression jobs that run unattended. Each run follows the task's saved permission preset; tasks created without one keep the previous unrestricted default. Run history and the scheduler lines in ~/.klaus/electron-host.log (JSON lines with kind 'cron') are how a missed run is diagnosed.",
+    "about": "Scheduled tasks: cron-expression jobs that run unattended. Each run follows the task's saved permission preset; tasks created without one keep the previous unrestricted default. Run history and the scheduler lines in ~/.klaus/electron-host.log (JSON lines with kind 'cron') are how a missed run is diagnosed. Execute as Bot assigns a resident Bot. Deleting a task also removes its historical run sessions.",
     "reads": [
       {
         "action": "list",
@@ -1686,7 +1686,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "channel",
-    "about": "Messaging channels: external IM accounts (Feishu, DingTalk, WeChat, WeCom, QQ, Telegram, Discord, WhatsApp) whose conversations arrive in Klaus. Login flows that need a QR scan are not drivable from here.",
+    "about": "Messaging channels: external IM accounts (Feishu, DingTalk, WeChat, WeCom, QQ, Telegram, Discord, WhatsApp) whose conversations arrive in Klaus. Login flows that need a QR scan are not drivable from here. Each channel can bind a responder Bot.",
     "reads": [
       {
         "action": "list",
@@ -2105,7 +2105,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "model",
-    "about": "Settings → Model Sources manages sign-ins, endpoints and model catalogs, including the custom API-key entries managed here. Settings → Model division & orchestration (modelTiers) holds the shared high/medium/low sub-agent tiers, the Orchestration execution model, and the advisor; Settings → Multimodal Models holds the global image, video, speech and music picks. Tiers are independent of a chat's main model: a tier set to null follows the calling chat's main model, and a configured tier whose model is unavailable falls back to that main model for the call. Saves apply from the next call; running requests keep their captured config. The conversation main model, native thinking level, Parallel mode (/parallel, setUltraMode), Orchestrate mode (/orchestrate, setOrchestrationMode) and supported-source Fast mode are per chat: use session.setMainModel / setThinkingLevel / setUltraMode / setOrchestrationMode / setFastMode. Image, video, speech, music, advisor, orchestrator and auxiliary task picks live on imageSelection, videoSelection, audioSelection, musicSelection, advisor, orchestrator and featureModels.",
+    "about": "Settings → Model Sources manages sign-ins, endpoints and model catalogs, including the custom API-key entries managed here. Settings → Model division & orchestration (modelTiers) holds the shared high/medium/low sub-agent tiers, the Orchestration execution model, and the advisor; Settings → Multimodal Models holds the global image, video, speech and music picks. Tiers are independent of a chat's main model: a tier set to null follows the calling chat's main model, and a configured tier whose model is unavailable falls back to that main model for the call. Saves apply from the next call; running requests keep their captured config. Image, video, speech, music, advisor, orchestrator and auxiliary task picks live on imageSelection, videoSelection, audioSelection, musicSelection, advisor, orchestrator and featureModels. Choose `Default`, `Orchestrate`, or `Parallel` in the top-right composer dropdown beside Run in before the first message. The choice becomes the default for new chats and locks after the first send. `Plan` (`/plan`) and `Goal` (`/goal`) remain toggleable from the `+` menu independently of execution mode and permissions. Control actions remain session.setMainModel, setThinkingLevel, setUltraMode, setOrchestrationMode, and setFastMode.",
     "reads": [
       {
         "action": "list",
@@ -2160,7 +2160,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "imageGen",
-    "about": "The custom image-generation endpoint for generate_image, stored once globally. The backend that actually runs is the global image selection (imageSelection); this row backs only its 'custom' choice, and saving it never changes the selection. Reference images work when the endpoint supports editing. For source workbuddy or qwenwork, this action instead reads or writes one native image model preference shared by generation and editing, validated against that account catalog; native preferences never contain endpoint credentials. An empty row returns a setup notice when the custom selection is in force.",
+    "about": "Settings → Multimodal Models lists connected subscription sources only: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
     "reads": [
       {
         "action": "config",
@@ -2187,7 +2187,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "imageSelection",
-    "about": "The global image backend for generate_image in every chat (Settings → Multimodal Models → image model): a signed-in subscription's own image API (Codex, Cursor, Qoder, QwenWork, WorkBuddy) or the global custom endpoint (imageGen). Independent of the chat's language source. Qoder is text-to-image only. QwenWork and WorkBuddy support declared native editing models and reference images. The set handler rejects a choice whose sign-in or custom API key is missing; a selected source that later fails returns an error with no fallback to another backend.",
+    "about": "Settings → Multimodal Models lists connected subscription sources only: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
     "reads": [
       {
         "action": "selection",
@@ -2214,7 +2214,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "videoSelection",
-    "about": "The single global video backend for generate_video in every chat (Settings → Multimodal Models → video model): WorkBuddy and QwenWork native video services, MiniMax M Plan's own task protocol (spending the same subscription its text turns use; needs an Explore or Build tier) or the global custom OpenAI-compatible endpoint (videoGen). There are no per-source video endpoints. Independent of the language source and of the image backend. The set handler rejects MiniMax without a stored plan key and custom without a stored API key; a selected backend that later fails returns an error with no fallback.",
+    "about": "Settings → Multimodal Models lists connected subscription sources only: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
     "reads": [
       {
         "action": "selection",
@@ -2241,7 +2241,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "videoGen",
-    "about": "The one global custom video endpoint: base URL, API key and model for the OpenAI-compatible /videos route that the `custom` video selection runs. Video endpoints are no longer per model source. For source workbuddy, qwenwork or minimax, model reads and writes use a separate source-specific model preference. Native account choices are validated against their account catalog. MiniMax uses its stored subscription credential and never reads the custom endpoint's model, base URL or key. An unconfigured row returns a setup notice when the custom selection is in force.",
+    "about": "Settings → Multimodal Models lists connected subscription sources only: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
     "reads": [
       {
         "action": "config",
@@ -2472,7 +2472,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "account",
-    "about": "The Klaus account and guest entry: sign-in state, legacy account plan record, profile, plus the provider usage read. The app needs no sign-in, and no model source requires the Klaus account (model access never depends on a Klaus plan); the account is used only for friends, team collaboration, cross-device chats, phone pairing and feedback. Signing out affects only those features and leaves provider credentials and custom API keys in place. `usage` reports the allowance of the model source of the current chat (remaining amount, reset times, plan; Claude lists each stored account and marks the one in use). `wipeLocal` is intentionally NOT reachable from here.",
+    "about": "The Klaus account and guest entry: sign-in state, legacy account plan record, profile, plus the provider usage read. The app needs no sign-in, and no model source requires the Klaus account (model access never depends on a Klaus plan); the account is used only for friends, team collaboration, cross-device chats, phone pairing and feedback. Signing out affects only those features and leaves provider credentials and custom API keys in place. `usage` reports the allowance of the model source of the current chat (remaining amount, reset times, plan; Claude lists each stored account and marks the one in use). `wipeLocal` is intentionally NOT reachable from here. Profile shows a 52-week color-intensity Token heatmap and usage by model and source, synced to mobile.",
     "reads": [
       {
         "action": "status",
@@ -2548,7 +2548,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "claudeAuth",
-    "about": "Claude Code subscription sign-in (provider auth, separate from the Klaus account). The source keeps a queue of several Claude accounts: the head account is active and can be switched explicitly with switchAccount, and when the account in use is rate-limited or out of allowance, the engine moves it to the tail and retries the same request on the next one, erroring only after every account has been tried; authentication failures first try token renewal and then rotate if another account is available. A single account or a queue whose logins all fail needs a new sign-in. Per-account allowance is in account.usage.",
+    "about": "Claude Code subscription sign-in (provider auth, separate from the Klaus account). The source keeps a queue of several Claude accounts: the head account is active and can be switched explicitly with switchAccount, and when the account in use is rate-limited or out of allowance, the engine moves it to the tail and retries the same request on the next one, erroring only after every account has been tried; authentication failures first try token renewal and then rotate if another account is available. A single account or a queue whose logins all fail needs a new sign-in. Per-account allowance is in account.usage. Account rotation isolates session identity and signatures per account.",
     "reads": [
       {
         "action": "status",
@@ -2596,7 +2596,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "codexAuth",
-    "about": "ChatGPT/Codex subscription sign-in: browser device-code login or adopting this computer's Codex login. A signed-in Codex subscription also backs the Codex image backend (imageSelection), the Codex web-search source and message prediction. Codex fast mode is a per-chat toggle set through session.setFastMode.",
+    "about": "ChatGPT/Codex subscription sign-in: browser device-code login or adopting this computer's Codex login. A signed-in Codex subscription also backs the Codex image backend (imageSelection), the Codex web-search source and message prediction. Codex fast mode is a per-chat toggle set through session.setFastMode. Codex also supports voice dictation and gpt-image-2.6-sunburst generation.",
     "reads": [
       {
         "action": "status",
@@ -2988,7 +2988,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "bailianAuth",
-    "about": "Aliyun Bailian Token Plan sign-in: a pasted plan key (no browser login) for the China or international site. The plan key also backs the Bailian speech backend (audioSelection) and the Bailian web-search source. A separate optional Bailian console sign-in (consoleLogin) only unlocks the plan allowance figures in usage.",
+    "about": "Aliyun Bailian Token Plan sign-in: a pasted plan key (no browser login) for the China or international site. The plan key also backs the Bailian speech backend (audioSelection) and the Bailian web-search source. A separate optional Bailian console sign-in (consoleLogin) only unlocks the plan allowance figures in usage. Bailian supports qwen-image-3.0-pro, wan3.0-video, qwen-audio-3.0-asr-flash dictation, speech via audioSelection, and web search.",
     "reads": [
       {
         "action": "status",
@@ -3211,7 +3211,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "mobileBridge",
-    "about": "Remote control (Settings → Remote Control) for computers signed in to the same Klaus account. The 'Allow remote control of this device' switch decides whether this computer accepts phone connections and requires a signed-in account; the device list renames or removes registered computers. The same page has 'keep this computer awake while plugged in' for remote access, which only the user can change here.",
+    "about": "Remote control (Settings → Remote Control) for computers signed in to the same Klaus account. The 'Allow remote control of this device' switch decides whether this computer accepts phone connections and requires a signed-in account; the device list renames or removes registered computers. The same page has 'keep this computer awake while plugged in' for remote access, which only the user can change here. Same-account desktop execution uses allowDesktopRemoteExecution (on by default) and automatically routes over LAN direct, direct link, or cloud relay.",
     "reads": [
       {
         "action": "get",
@@ -3259,7 +3259,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "systemPermission",
-    "about": "macOS privacy permissions (TCC): Full Disk Access, Photos, Accessibility, Automation, Screen Recording, Notifications and Location (the Settings page is macOS-only). Status is probed live, so Accessibility and Screen Recording can only tell 'granted' from 'not granted'. The in-place grant prompt (Photos, Automation, Notifications) is the user's own button on that page; `open` only opens the matching System Settings pane. macOS caches a decision for a running process, so a permission granted in System Settings takes effect only after Klaus restarts.",
+    "about": "macOS privacy permissions (TCC): Full Disk Access, Photos, Accessibility, Automation, Screen Recording, Notifications and Location (the Settings page is macOS-only). Status is probed live, so Accessibility and Screen Recording can only tell 'granted' from 'not granted'. The in-place grant prompt (Photos, Automation, Notifications) is the user's own button on that page; `open` only opens the matching System Settings pane. macOS caches a decision for a running process, so a permission granted in System Settings takes effect only after Klaus restarts. A native frosted overlay guides drag-and-drop authorization for Full Disk Access, Screen Recording, and Accessibility. Status refreshes automatically; Restart Now appears at the bottom when needed.",
     "reads": [
       {
         "action": "check",
@@ -3437,7 +3437,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "ssh",
-    "about": "Remote hosts: the hosts from the user's SSH config and remote working directories. A registered ssh:// project's conversations run commands on the host, and its Files tab reads and edits the remote files; it has no Changes view. Password or passphrase prompts are answered only by the user in the app.",
+    "about": "Remote hosts: the hosts from the user's SSH config and remote working directories. A registered ssh:// project's conversations run commands on the host, and its Files tab reads and edits the remote files; it has no Changes view. Password or passphrase prompts are answered only by the user in the app. SSH is separate from same-account Connect Remote Computer, which uses mobileBridge.",
     "reads": [
       {
         "action": "hosts",
@@ -3502,7 +3502,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "orchestrator",
-    "about": "The orchestration execution model (编排执行模型): chooses which model carries out implementation edits, verification runs, and multi-step Git delivery when a chat enables Orchestration mode, while the chat's selected main model handles read-only planning, stage checks, and final review. Stored once globally in Settings → Model Division & Orchestration (modelTiers); an empty model value reuses the shared Medium sub-agent tier. Because Orchestrate mode is remembered as the default for new chats, turn it off for standalone Q&A (use standard mode), prefer Parallel mode for broad multi-source read-only research so bulk sources stay out of the main context, and use Plan mode first ('Implement with Orchestration') when investigation precedes coding.",
+    "about": "The orchestration execution model (编排执行模型): chooses which model carries out implementation edits, verification runs, and multi-step Git delivery when a chat enables Orchestration mode, while the chat's selected main model handles read-only planning, stage checks, and final review. Stored once globally in Settings → Model Division & Orchestration (modelTiers); an empty model value reuses the shared Medium sub-agent tier. Choose `Default`, `Orchestrate`, or `Parallel` in the top-right composer dropdown beside Run in before the first message. The choice becomes the default for new chats and locks after the first send. `Plan` (`/plan`) and `Goal` (`/goal`) remain toggleable from the `+` menu independently of execution mode and permissions. Select Orchestrate and enable Plan when investigation precedes coding.",
     "reads": [
       {
         "action": "get",
@@ -3599,7 +3599,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "preference",
-    "about": "The user's own settings BY NAME instead of by storage row: appearance, language, notifications, follow-up mode, message predictions, web access, auto-record memory, voice, and the engine values with no settings page (maxToolConcurrency, budgetUsd, checkpoints, threadTools). Other Preferences-page rows live on their own surfaces: launch at login (app.setLoginItem), prevent sleep while running (cron.setKeepAwake), reply style (outputStyle.set), file-tree excludes (workspace.setExcludes). `list` is the catalog — every name, what it accepts, what it is right now, what it does when nobody has set it, and where the user sees it. Use this rather than `setting` for anything it covers: it checks the value before writing, and a value the store cannot parse is not stored at all — the row is dropped and the setting silently falls back to its default, which the user reads as 'nothing happened'.",
+    "about": "The user's own settings BY NAME instead of by storage row: appearance, language, notifications, follow-up mode, message predictions, web access, auto-record memory, voice, and the engine values with no settings page (maxToolConcurrency, budgetUsd, checkpoints, threadTools). Other Preferences-page rows live on their own surfaces: launch at login (app.setLoginItem), prevent sleep while running (cron.setKeepAwake), reply style (outputStyle.set), file-tree excludes (workspace.setExcludes). `list` is the catalog — every name, what it accepts, what it is right now, what it does when nobody has set it, and where the user sees it. Use this rather than `setting` for anything it covers: it checks the value before writing, and a value the store cannot parse is not stored at all — the row is dropped and the setting silently falls back to its default, which the user reads as 'nothing happened'. Preferences include promoteSessionOnReply and autoDownloadUpdates.",
     "reads": [
       {
         "action": "list",
