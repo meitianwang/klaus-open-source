@@ -163,6 +163,18 @@ export class KlausControlService {
         const pref = PREFERENCES.find(pref => pref.row === row);
         if (pref) throw new Error(`Use preference.set { name: ${pref.name}, value } so the value and any protection change are validated.`);
         if (['global_shortcut', 'quick_input_shortcut'].includes(row)) throw new Error('Use quickInput.setShortcut to validate and immediately reapply the accelerator.');
+        if (row === 'desktop.networkProxy') throw new Error('Use networkProxy.set so proxy settings and per-source routing are validated and applied immediately.');
+      }
+    }
+    if (key === 'networkProxy') {
+      if (Object.hasOwn(payload, 'password')) {
+        throw new Error('Enter proxy passwords directly in Settings → System → Network Proxy; use nav.open { view: "settings", tab: "networkProxy" }.');
+      }
+      if (action === 'test' && payload.host !== undefined) {
+        const candidateHost = string(payload.host).trim().toLowerCase();
+        if (candidateHost && !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(candidateHost)) {
+          confirmAgreement('networkProxy.test', args, context);
+        }
       }
     }
     if (!write && key === 'session' && ['list', 'listArchived', 'history'].includes(action)) {

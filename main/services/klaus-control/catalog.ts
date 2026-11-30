@@ -2112,7 +2112,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "upsert",
         "channel": "settings:models:upsert",
-        "args": "{ id: string (the entry's key; reuse it to edit — the write replaces the whole entry, so resend every field from model.list), name: string, provider: 'anthropic'|'openai' (OpenAI Compatible)|'kimi-api'|'deepseek'|'gemini'|'bedrock'|'vertex', baseUrl?: string, apiKey?: string (a new entry needs one; omit on edit to keep the stored key), model: string, openaiApi?: 'chat'|'responses' (openai provider only), authScheme?: 'bearer' (anthropic provider only, for gateways that validate only the Authorization bearer carrier; omit for the native x-api-key header), maxContextTokens?: number (default 200000), thinking?: string, reasoningEffort?: 'none'|'std'|'xhigh'|'max' (declared reasoning tiers), supportsThinking?: boolean (declares extended thinking), supportsVision?: boolean (declares image input), isDefault?: boolean, costInput?: number, costOutput?: number, costCacheRead?: number, costCacheWrite?: number }",
+        "args": "{ id: string (the entry's key; reuse it to edit — the write replaces the whole entry, so resend every field from model.list), name: string, provider: 'anthropic'|'openai' (OpenAI Compatible)|'kimi-api'|'deepseek'|'gemini'|'bedrock'|'vertex', baseUrl?: string, apiKey?: string (a new entry needs one; omit on edit to keep the stored key), model: string, openaiApi?: 'chat'|'responses' (openai provider only), authScheme?: 'bearer' (anthropic provider only, for gateways that validate only the Authorization bearer carrier; omit for the native x-api-key header), maxContextTokens?: number (default 200000), thinking?: string, reasoningEffort?: 'none'|'std'|'xhigh'|'max' (declared reasoning tiers), supportsThinking?: boolean (declares extended thinking), supportsVision?: boolean (declares image input), useProxy?: boolean | null (custom endpoint proxy override: true forces proxy, false forces direct, null or omitted auto-detects from baseUrl), isDefault?: boolean, costInput?: number, costOutput?: number, costCacheRead?: number, costCacheWrite?: number }",
         "confirm": false,
         "currentSession": false
       },
@@ -3264,6 +3264,54 @@ export const CONTROL_SURFACES: ControlSurface[] = [
     ]
   },
   {
+    "key": "networkProxy",
+    "about": "Outbound HTTP and SOCKS5 proxy routing (Settings → System → Network Proxy): connection mode ('system', 'manual', or 'direct'), manual endpoint and optional authentication (`hasPassword` tells whether a password is saved; passwords are OS-encrypted and never returned), per-source routing across all 14 built-in model sources (overseas sources default to proxied; dual-site sources default to direct and switch to proxied on international accounts; domestic sources such as Qoder, QwenWork, TRAE CN and Ark default to direct), scope switches for the in-app browser & web search, external channels (Telegram and Discord only; domestic channels stay direct) and Bash terminal commands, plus custom bypass rules (loopback and private LAN ranges are always bypassed).",
+    "reads": [
+      {
+        "action": "get",
+        "channel": "settings:network-proxy:get",
+        "args": "no arguments — answers { ok, config, system, connectedSources, internationalSources }",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "detectSystem",
+        "channel": "settings:network-proxy:detect-system",
+        "args": "no arguments — detects the OS system proxy, active TUN interfaces, and loopback port liveness",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "scanLocal",
+        "channel": "settings:network-proxy:scan-local",
+        "args": "no arguments — probes common local HTTP and SOCKS5 proxy ports on 127.0.0.1",
+        "confirm": false,
+        "currentSession": false
+      }
+    ],
+    "writes": [
+      {
+        "action": "test",
+        "channel": "settings:network-proxy:test",
+        "args": "{ mode?: 'system'|'manual'|'direct', protocol?: 'http'|'socks5', host?: string, port?: number|null, authEnabled?: boolean, username?: string, bypass?: string[]|string, sourceOverrides?: Record<string, boolean|null> } — omit arguments to test the saved configuration; answers { ok, result: { ok, effectiveProxyUrl, latencyMs?, exitIp?, exitCountry?, error?, sources } }. Testing a non-loopback candidate host requires confirm:true",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "set",
+        "channel": "settings:network-proxy:set",
+        "args": "{ mode?: 'system'|'manual'|'direct', protocol?: 'http'|'socks5', host?: string, port?: number|null, authEnabled?: boolean, username?: string, clearPassword?: boolean, bypass?: string[]|string, sourceOverrides?: Record<string, boolean|null> (pass null for a source key to restore its recommended default), browserAndSearch?: boolean, channels?: boolean, terminal?: boolean } — takes effect immediately; enter proxy passwords directly in Settings → System → Network Proxy",
+        "confirm": true,
+        "currentSession": false
+      }
+    ],
+    "manualHeading": "网络代理",
+    "panel": [
+      "settings",
+      "networkProxy"
+    ]
+  },
+  {
     "key": "externalImport",
     "about": "Importing from other agent clients detected on this machine (claude-code, qoder, codex). Importable item types are SESSIONS, SKILLS, MCP_SERVER_CONFIG and PROJECTS; CONFIG, HOOKS, COMMANDS, SUBAGENTS, AGENTS_MD and PLUGINS are accepted by the wire but always fail with 'no supported conversion'. Import copies; the source client is untouched, and an unchanged session file is skipped on re-import.",
     "reads": [
@@ -3711,11 +3759,6 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "settings:workspace-dependencies:get": "owner shared-runtime configuration; agents use load_workspace_dependencies",
   "settings:workspace-dependencies:diagnose": "owner shared-runtime repair diagnostics; agents use load_workspace_dependencies",
   "settings:workspace-dependencies:reinstall": "owner repair removes shared runtime versions and cached installations",
-  "settings:network-proxy:get": "owner outbound network proxy configuration read",
-  "settings:network-proxy:set": "owner outbound network proxy configuration and credential mutation",
-  "settings:network-proxy:detect-system": "owner operating-system proxy inspection",
-  "settings:network-proxy:scan-local": "owner loopback proxy port scan",
-  "settings:network-proxy:test": "owner outbound proxy connectivity diagnostic",
   "storage:usage": "owner profile-wide storage accounting",
   "storage:refresh": "owner profile-wide storage accounting refresh",
   "storage:review": "owner review issues a cleanup receipt across conversations",

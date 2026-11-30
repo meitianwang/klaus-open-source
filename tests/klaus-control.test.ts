@@ -287,7 +287,7 @@ void (async () => {
       // 791 adds the eight `motion-graphics:*` owner-panel transport channels for Motion Graphics.
       // 794 adds `artifacts:open-default`, `artifacts:write-office`, and `artifacts:save-office-as` for built-in Office/XMind/CSV editing and default-app fallback.
       // 802 adds the eight `equity-research:*` owner-panel invoke channels.
-      // 807 adds the five `settings:network-proxy:*` owner settings channels.
+      // 807 adds the five `settings:network-proxy:*` channels on the `networkProxy` control surface.
       assert.equal(channels.size, 807);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
@@ -335,7 +335,8 @@ void (async () => {
       // Music adds independent selection and native model preference surfaces (68).
       // Each new account source owns its explicit authentication surface.
       // Auxiliary task model picks add `featureModels` (72) beside the advisor.
-      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 72);
+      // Outbound proxy routing and diagnostics add `networkProxy` (73).
+      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 73);
     });
     await h.test('model control cannot grant itself preview access or acquire the owner activity projection', async () => {
       const preview = JSON.parse(await readFile(join(root, 'contracts/vectors/artifact-preview-access-vectors.json'), 'utf8')).controlAccess;
@@ -700,6 +701,20 @@ void (async () => {
       const f = fixture({ manual: async () => { await new Promise<void>(resolve => { complete = resolve; }); return '# Manual'; } });
       const call = f.query('docs', 'outline'); await waitFor(() => !!complete, 1000, 'manual start'); f.stale(); complete();
       assert.equal(object(await call).success, false); assert.equal(object(await f.action('preference', 'set', { name: 'theme', value: 'dark' })).success, false); assert.equal(f.calls.length, 0);
+    });
+    await h.test('networkProxy reads run directly while mutations enforce confirmation and password privacy', async () => {
+      const f = fixture();
+      assert.equal(object(await f.query('networkProxy', 'get')).success, true);
+      assert.equal(object(await f.query('networkProxy', 'detectSystem')).success, true);
+      assert.equal(object(await f.query('networkProxy', 'scanLocal')).success, true);
+      assert.equal(object(await f.action('networkProxy', 'test', {})).success, true, 'saved-config connectivity test runs without confirm');
+      assert.equal(object(await f.action('networkProxy', 'test', { host: '127.0.0.1', port: 7890 })).success, true, 'loopback candidate test runs without confirm');
+      assert.equal(object(await f.action('networkProxy', 'test', { host: 'proxy.example.invalid', port: 8080 })).success, false, 'non-loopback candidate host requires confirm');
+      assert.equal(object(await f.action('networkProxy', 'test', { host: 'proxy.example.invalid', port: 8080 }, true)).success, true, 'non-loopback candidate host runs with confirm');
+      assert.equal(object(await f.action('networkProxy', 'set', { mode: 'manual', host: '127.0.0.1', port: 7890 })).success, false, 'proxy mutation requires confirm');
+      assert.equal(object(await f.action('networkProxy', 'set', { mode: 'manual', host: '127.0.0.1', port: 7890, password: 'secret' }, true)).success, false, 'passwords stay in the settings UI');
+      assert.equal(object(await f.action('networkProxy', 'set', { mode: 'manual', host: '127.0.0.1', port: 7890, sourceOverrides: { qoder: false } }, true)).success, true);
+      assert.equal(object(await f.action('setting', 'set', { key: 'desktop.networkProxy', value: '{}' }, true)).success, false, 'raw setting write cannot bypass networkProxy.set');
     });
   } finally { await Promise.all(services.map(service => service.close())); await rm(directory, { recursive: true, force: true }); }
   process.exitCode = await h.finish(join(__dirname, 'klaus-control-result.json'), 'klaus-control');
