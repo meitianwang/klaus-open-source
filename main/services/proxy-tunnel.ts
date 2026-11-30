@@ -17,7 +17,55 @@ export interface ResolvedProxyEndpoint {
   password?: string;
 }
 
-const PURE_SOCKS_DEFAULT_PORTS = new Set<number>([1080, 10808]);
+const PURE_SOCKS_DEFAULT_PORTS = new Set<number>([1080, 10808, 7891, 6153, 1082]);
+
+function parseIpv6Bytes(address: string): Buffer | null {
+  const clean = address.replace(/^\[|\]$/gu, '').toLowerCase();
+  if (!net.isIPv6(clean)) return null;
+  const [headPart = '', tailPart] = clean.split('::');
+  const parseGroups = (part: string): number[] => {
+    if (!part) return [];
+    const out: number[] = [];
+    for (const token of part.split(':')) {
+      if (token.includes('.')) {
+        const octets = token.split('.').map(n => Number(n));
+        if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return [];
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const head = parseGroups(headPart);
+  const tail = tailPart !== undefined ? parseGroups(tailPart) : [];
+  const missing = tailPart !== undefined ? 8 - (head.length + tail.length) : 0;
+  if (missing < 0 || (tailPart === undefined && head.length !== 8)) return null;
+  const groups = [...head, ...Array<number>(missing).fill(0), ...tail];
+  if (groups.length !== 8) return null;
+  const bytes = Buffer.alloc(16);
+  for (let i = 0; i < 8; i += 1) {
+    bytes.writeUInt16BE(groups[i]! & 0xffff, i * 2);
+  }
+  return bytes;
+}
+
+function extractTargetHost(options: http.ClientRequestArgs): string {
+  if (options.hostname) {
+    return String(options.hostname).replace(/^\[|\]$/gu, '');
+  }
+  const raw = String(options.host || '127.0.0.1').trim();
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx > 1) return raw.slice(1, closeIdx);
+  }
+  const firstColon = raw.indexOf(':');
+  const lastColon = raw.lastIndexOf(':');
+  if (firstColon > 0 && firstColon === lastColon) {
+    return raw.slice(0, firstColon);
+  }
+  return raw;
+}
 
 function basicProxyAuthHeader(username?: string, password?: string): string | undefined {
   if (!username) return undefined;
@@ -178,9 +226,14 @@ async function openSocks5Tunnel(
     if (net.isIPv4(cleanTarget)) {
       addrPart = Buffer.from([0x01, ...cleanTarget.split('.').map(n => Number(n))]);
     } else {
-      const hostBytes = Buffer.from(cleanTarget, 'utf8');
-      if (hostBytes.length > 255) throw new Error('Target hostname too long for SOCKS5');
-      addrPart = Buffer.concat([Buffer.from([0x03, hostBytes.length]), hostBytes]);
+      const ipv6Bytes = parseIpv6Bytes(cleanTarget);
+      if (ipv6Bytes) {
+        addrPart = Buffer.concat([Buffer.from([0x04]), ipv6Bytes]);
+      } else {
+        const hostBytes = Buffer.from(cleanTarget, 'utf8');
+        if (hostBytes.length > 255) throw new Error('Target hostname too long for SOCKS5');
+        addrPart = Buffer.concat([Buffer.from([0x03, hostBytes.length]), hostBytes]);
+      }
     }
     const portPart = Buffer.alloc(2);
     portPart.writeUInt16BE(targetPort, 0);
@@ -273,7 +326,7 @@ export class ProxyTunnelAgent extends http.Agent {
     options: http.ClientRequestArgs,
     callback?: (err: Error | null, stream: Duplex) => void,
   ): Duplex {
-    const rawHost = String(options.hostname || options.host || '127.0.0.1').replace(/:\d+$/u, '');
+    const rawHost = extractTargetHost(options);
     const port = Number(options.port) || this.defaultPort;
     const secure = this.defaultSecure;
     void establishProxySocket(

@@ -58,7 +58,20 @@ export const ALL_BUILTIN_MODEL_SOURCES = [
 export type BuiltinProxyModelSource = (typeof ALL_BUILTIN_MODEL_SOURCES)[number];
 
 /** Common local proxy client ports probed on loopback when scanning this computer. */
-export const COMMON_LOCAL_PROXY_PORTS = [7890, 7897, 10808, 10809, 1080, 8889] as const;
+export const COMMON_LOCAL_PROXY_PORTS = [
+  7890,
+  7897,
+  7891,
+  10808,
+  10809,
+  1080,
+  6152,
+  6153,
+  1087,
+  1082,
+  2080,
+  8889,
+] as const;
 
 export interface NetworkProxyConfig {
   mode: NetworkProxyMode;

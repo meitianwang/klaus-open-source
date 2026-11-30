@@ -381,7 +381,10 @@ export function NetworkProxySection({
       candidatePatch.protocol = parsed.protocol ?? config.protocol
       candidatePatch.host = parsed.host
       candidatePatch.port = parsed.port
-      candidatePatch.authEnabled = config.authEnabled
+      const hasDraftCredentials = Boolean(
+        usernameDraft.trim() && (passwordTouched ? passwordDraft.length > 0 : hasPassword),
+      )
+      candidatePatch.authEnabled = config.authEnabled || hasDraftCredentials
       candidatePatch.username = usernameDraft.trim()
       if (passwordTouched) candidatePatch.password = passwordDraft
     }
@@ -398,9 +401,12 @@ export function NetworkProxySection({
   }
 
   const handleSaveAuth = async () => {
+    const trimmedUser = usernameDraft.trim()
+    const hasEffectivePassword = passwordTouched ? passwordDraft.length > 0 : hasPassword
+    const shouldEnableAuth = Boolean(trimmedUser && hasEffectivePassword) ? true : config.authEnabled
     const patch: NetworkProxyUpdatePatch = {
-      authEnabled: config.authEnabled,
-      username: usernameDraft.trim(),
+      authEnabled: shouldEnableAuth,
+      username: trimmedUser,
     }
     if (passwordTouched) {
       if (passwordDraft) patch.password = passwordDraft
@@ -1048,7 +1054,10 @@ function ProxyTestResultBanner({
       <div className={proxyStyles['test-head']}>
         <span>
           {result.ok
-            ? t('network_proxy_test_ok').replace('{ms}', String(result.latencyMs ?? 0))
+            ? t(result.effectiveProxyUrl ? 'network_proxy_test_ok' : 'network_proxy_test_direct_ok').replace(
+                '{ms}',
+                String(result.latencyMs ?? 0),
+              )
             : `${t('network_proxy_test_failed')}${result.error ? `: ${result.error}` : ''}`}
         </span>
         {result.ok && result.exitIp && (

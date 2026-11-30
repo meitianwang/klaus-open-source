@@ -340,11 +340,26 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
         }
         if (method === 'engine/configureNetworkProxy') {
           engineConfigureCalls.push(params ?? null);
-          return { ok: true };
+          const payload = (params ?? {}) as Record<string, unknown>;
+          return { generation: engineConfigureCalls.length, hasPassword: Boolean(payload.password) };
         }
         return { ok: true };
       },
     });
+
+    const schemaPath = join(process.cwd(), 'contracts', 'engine', 'klaus-app-server.schema.json');
+    const schema = JSON.parse(readFileSync(schemaPath, 'utf8')) as {
+      requests?: Record<string, { params?: { properties?: Record<string, unknown>; additionalProperties?: boolean } }>;
+    };
+    const paramSchema = schema.requests?.['engine/configureNetworkProxy']?.params;
+    assert(Boolean(paramSchema?.properties), 'EngineConfigureNetworkProxyParams exists in app-server schema');
+    assertEqual(paramSchema?.additionalProperties, false, 'EngineConfigureNetworkProxyParams enforces additionalProperties:false');
+    const allowedRpcKeys = new Set(Object.keys(paramSchema?.properties ?? {}));
+    const assertValidRpcParams = (payload: Record<string, unknown>) => {
+      for (const key of Object.keys(payload)) {
+        assert(allowedRpcKeys.has(key), `engine/configureNetworkProxy sent undeclared field "${key}"`);
+      }
+    };
 
     const updated = await service.updateConfig({
       mode: 'manual',
@@ -363,8 +378,12 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
     assert(!rawSecretBytes.toString('utf8').includes(socksCreds.password), 'disk secret file is encrypted');
     assertDeepEqual(updated.internationalSources, ['bailian'], 'dual-site international Bailian detected');
     assert(engineConfigureCalls.length >= 1, 'engine/configureNetworkProxy invoked');
+    for (const call of engineConfigureCalls) {
+      assertValidRpcParams((call ?? {}) as Record<string, unknown>);
+    }
     const lastEngineSync = engineConfigureCalls.at(-1) as Record<string, unknown>;
     assertEqual(lastEngineSync.password, socksCreds.password, 'engine received password over IPC for CredentialStore');
+    assertEqual(lastEngineSync.systemProxyUrl, null, 'absent OS proxy sent as explicit null to clear stale runtime state');
 
     // Run end-to-end testConnection: should probe trace + signed-in overseas (`subscription`) + signed-in intl (`bailian`), NOT domestic (`qoder`)!
     const testReply = await service.testConnection();
@@ -374,12 +393,70 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
     const probedSources = testReply.result.sources.map(s => s.source).sort();
     assertDeepEqual(probedSources, ['bailian', 'subscription'], 'only proxied signed-in sources probed (qoder stayed direct)');
     assert(testReply.result.sources.every(s => s.ok), 'all proxied source probes reachable');
+
+    // Verify engine respawn / boot sync re-hydrates decrypted password, and clearPassword sends password=""
+    await service.syncToEngine();
+    assertEqual((engineConfigureCalls.at(-1) as Record<string, unknown>).password, socksCreds.password, 'respawn sync re-hydrates cached encrypted password');
+    const cleared = await service.updateConfig({ authEnabled: false, username: '', clearPassword: true });
+    assertEqual(cleared.config.hasPassword, false, 'password cleared from snapshot');
+    assertEqual((engineConfigureCalls.at(-1) as Record<string, unknown>).password, '', 'clearPassword maps to wire password=""');
   } finally {
     await Promise.all([
       closeServer(targetServer, targetSockets),
       closeServer(httpProxy.server, httpSockets),
       closeServer(socksProxy.server, socksSockets),
     ]);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+void h.test('system proxy watcher automatically syncs dynamic OS proxy enable and disable transitions', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-proxy-watch-test-'));
+  let osProxyEnabled = false;
+  const syncedUrls: Array<string | null> = [];
+  const service = new NetworkProxyService({
+    configRoot: scratch,
+    platform: 'darwin',
+    exec: async (_file, args) => {
+      if (args.includes('--proxy')) {
+        return osProxyEnabled
+          ? '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n}\n'
+          : '<dictionary> {\n  HTTPSEnable : 0\n}\n';
+      }
+      return '';
+    },
+    request: async (method, params) => {
+      if (method === 'config/read') {
+        return { config: { desktop: { networkProxy: { mode: 'system' } } }, version: 'v1' };
+      }
+      if (method === 'engine/configureNetworkProxy') {
+        syncedUrls.push(((params as Record<string, unknown>)?.systemProxyUrl as string | null) ?? null);
+        return { generation: syncedUrls.length, hasPassword: false };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await service.syncToEngine();
+    assertEqual(syncedUrls.at(-1), null, 'boot without OS proxy sends null');
+    service.startSystemWatcher(25);
+
+    osProxyEnabled = true;
+    const deadline1 = Date.now() + 1500;
+    while (syncedUrls.at(-1) !== 'http://127.0.0.1:7890' && Date.now() < deadline1) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assertEqual(syncedUrls.at(-1), 'http://127.0.0.1:7890', 'turning on OS proxy automatically syncs to engine');
+
+    osProxyEnabled = false;
+    const deadline2 = Date.now() + 1500;
+    while (syncedUrls.at(-1) !== null && Date.now() < deadline2) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assertEqual(syncedUrls.at(-1), null, 'turning off OS proxy automatically clears engine system proxy');
+  } finally {
+    service.close();
     rmSync(scratch, { recursive: true, force: true });
   }
 });

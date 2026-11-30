@@ -934,6 +934,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // timer or a turn boundary.
       emit('engine:status', { status: 'ok' });
       setImmediate(scheduleWorktreeCleanup);
+      setImmediate(() => {
+        if (!closing && account) {
+          void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error)));
+        }
+      });
       if (!pluginRestartRequired) return;
       pluginRestartRequired = false;
       emit('app:preferences-changed', { key: 'plugins' });
@@ -2235,6 +2240,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     loginWindow: setLoginWindow,
   });
   early.add(() => account.close());
+  early.add(() => networkProxy.close());
+  networkProxy.startSystemWatcher();
   void networkProxy.syncToEngine().catch(error => log.write('network-proxy', String(error)));
   composerPredictions = new ComposerPredictions({
     // Only a covered subscription reads remote configuration; every other account

@@ -142,6 +142,8 @@ export class NetworkProxyService {
   private readonly loginAttemptCounts = new Map<string, number>();
   private subscriptionPartition?: Session;
   private channelPartition?: Session;
+  private systemWatchTimer?: NodeJS.Timeout;
+  private pollingSystem = false;
 
   constructor(private readonly deps: NetworkProxyServiceDeps) {
     this.secretPath = join(deps.configRoot, 'network-proxy-auth.bin');
@@ -383,6 +385,68 @@ export class NetworkProxyService {
     return new ProxyTunnelAgent(endpoint) as unknown as http.Agent;
   };
 
+  startSystemWatcher(intervalMs = 15_000): void {
+    if (this.systemWatchTimer) return;
+    this.systemWatchTimer = setInterval(() => {
+      if (this.pollingSystem || this.cachedConfig.mode !== 'system') return;
+      this.pollingSystem = true;
+      void detectSystemProxy(this.deps.platform, this.deps.exec)
+        .then(async nextSystem => {
+          const prevUrl = this.cachedSystem.detected ? (this.cachedSystem.proxyUrl ?? '') : '';
+          const nextUrl = nextSystem.detected ? (nextSystem.proxyUrl ?? '') : '';
+          const bypassChanged = nextSystem.bypass.join('\n') !== this.cachedSystem.bypass.join('\n');
+          const tunChanged = nextSystem.tunActive !== this.cachedSystem.tunActive;
+          if (nextUrl !== prevUrl || bypassChanged || tunChanged) {
+            this.cachedSystem = nextSystem;
+            await this.applyHostRuntime(this.cachedConfig, nextSystem);
+            if (nextUrl !== prevUrl || bypassChanged) {
+              await this.pushEngineRuntime(this.cachedConfig, nextSystem, [...this.cachedInternationalSources]);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.pollingSystem = false;
+        });
+    }, intervalMs);
+    this.systemWatchTimer.unref?.();
+  }
+
+  close(): void {
+    if (this.systemWatchTimer) {
+      clearInterval(this.systemWatchTimer);
+      this.systemWatchTimer = undefined;
+    }
+  }
+
+  private async pushEngineRuntime(
+    config: NetworkProxyConfig,
+    system: SystemProxyDetection,
+    internationalSources: string[],
+    options: { password?: string; clearPassword?: boolean } = {},
+  ): Promise<void> {
+    const rpcParams: JsonObject = {
+      systemProxyUrl: system.detected && system.proxyUrl ? system.proxyUrl : null,
+      systemBypass: system.bypass,
+      internationalSources,
+    };
+    if (options.clearPassword) {
+      rpcParams.password = '';
+    } else if (options.password !== undefined) {
+      rpcParams.password = options.password;
+    } else if (config.authEnabled && this.cachedPassword) {
+      rpcParams.password = this.cachedPassword;
+    }
+    try {
+      await this.deps.request('engine/configureNetworkProxy', rpcParams);
+    } catch (error) {
+      this.deps.log?.(
+        'network-proxy',
+        `Engine proxy sync skipped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   async syncToEngine(options: { password?: string; clearPassword?: boolean } = {}): Promise<void> {
     const system = await detectSystemProxy(this.deps.platform, this.deps.exec);
     this.cachedSystem = system;
@@ -391,18 +455,7 @@ export class NetworkProxyService {
       this.inspectSourceStates(),
     ]);
     await this.applyHostRuntime(config, system);
-    try {
-      await this.deps.request('engine/configureNetworkProxy', {
-        settings: config as unknown as JsonObject,
-        systemProxyUrl: system.detected && system.proxyUrl ? system.proxyUrl : null,
-        systemBypass: system.bypass,
-        internationalSources: sourceState.internationalSources,
-        ...(options.password !== undefined ? { password: options.password } : {}),
-        ...(options.clearPassword ? { clearPassword: true } : {}),
-      });
-    } catch (error) {
-      this.deps.log?.('network-proxy', `Engine proxy sync skipped: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    await this.pushEngineRuntime(config, system, sourceState.internationalSources, options);
   }
 
   async getSnapshot(): Promise<NetworkProxySnapshot> {
