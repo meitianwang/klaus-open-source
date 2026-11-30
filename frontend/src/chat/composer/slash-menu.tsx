@@ -546,7 +546,7 @@ function MentionMenu({ request, actions, store }: {
             onMouseMove={() => hover(selectableIndex)}
             onClick={() => selectMention(entry)}
           >
-            <span className={styles['mention-menu-icon']}><BotAvatar tone={entry.botTone ?? 'slate'} glyph={entry.botGlyph ?? 'bot'} size={18} /></span>
+            <span className={styles['mention-menu-icon']}><BotAvatar tone={entry.botTone ?? 'slate'} glyph={entry.botGlyph ?? 'bot'} avatarUrl={entry.avatarUrl} size={18} /></span>
             <span className={styles['mention-menu-main']}>
               <span className={styles['mention-menu-name']}>{entry.name}</span>
               {entry.rel && <span className={styles['mention-menu-path']}>{entry.rel}</span>}

@@ -180,7 +180,7 @@ describe('mention projections resolve labels at render time from the caller t', 
       bots: {
         list: async () => ({
           bots: [
-            { id: 'bot-dev', name: '项目开发 Bot', glyph: 'code', tone: 'cobalt', description: '开发任务', skills: [], autonomy: 'ask', paused: false, boundChannels: [], disabledConnectors: [], homeSessionId: 'home-dev', createdAt: 1, updatedAt: 1 },
+            { id: 'bot-dev', name: '项目开发 Bot', glyph: 'code', tone: 'cobalt', avatarDataUrl: 'data:image/png;base64,AAAA', description: '开发任务', skills: [], autonomy: 'ask', paused: false, boundChannels: [], disabledConnectors: [], homeSessionId: 'home-dev', createdAt: 1, updatedAt: 1 },
             { id: 'bot-video', name: '视频剪辑 Bot', glyph: 'video', tone: 'ember', description: '口播剪辑', skills: [], autonomy: 'auto', paused: true, boundChannels: [], disabledConnectors: [], homeSessionId: 'home-video', createdAt: 2, updatedAt: 2 },
           ],
           order: ['bot-dev', 'bot-video'],
@@ -193,10 +193,12 @@ describe('mention projections resolve labels at render time from the caller t', 
     const fromDevSession = projectBotRows(rows, 'home-dev', echoT)
     expect(fromDevSession).toHaveLength(1)
     expect(fromDevSession[0].botId).toBe('bot-video')
+    expect(fromDevSession[0].avatarUrl).toBeNull()
     expect(fromDevSession[0].rel).toBe('bots_panel_status_paused · 口播剪辑')
 
     const fromRegularChat = projectBotRows(rows, 'regular-chat-1', echoT)
     expect(fromRegularChat.map(r => r.botId)).toEqual(['bot-dev', 'bot-video'])
+    expect(fromRegularChat.map(r => r.avatarUrl)).toEqual(['data:image/png;base64,AAAA', null])
 
     const tokenText = `请交给 ${botReferenceValue('视频剪辑 Bot', 'bot-video')} 处理`
     expect(botReferencesIn(tokenText)).toEqual([{ name: '视频剪辑 Bot', id: 'bot-video' }])

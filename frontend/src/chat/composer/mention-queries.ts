@@ -1,6 +1,6 @@
 import { rememberComposerPluginVisuals, referenceCapabilityTile } from './capability-chip-visuals'
 import type { FriendSummary } from '../../../../shared/friends'
-import type { BotGlyph, BotRecord, BotTone } from '../../../../shared/bots'
+import type { BotDetail, BotGlyph, BotRecord, BotTone } from '../../../../shared/bots'
 import type { MentionEntry } from './slash-menu'
 import { queryClient } from '../../app/query-client'
 import { friendDisplayName } from '../../pages/friends/display-name'
@@ -133,13 +133,15 @@ export async function fetchPluginRows(sessionId: string | null): Promise<PluginR
   return rows
 }
 
+export type BotMentionRow = BotRecord & Pick<Partial<BotDetail>, 'avatarDataUrl'>
+
 /** Peer Bots configured on this computer. An absent API yields no rows, not an error. */
-export async function fetchBotRows(): Promise<BotRecord[]> {
+export async function fetchBotRows(): Promise<BotMentionRow[]> {
   const api = klaus()?.bots
   if (!api?.list) return []
   const snapshot = await api.list()
   return (Array.isArray(snapshot?.bots) ? snapshot.bots : [])
-    .filter((row: BotRecord) => !!row?.id && !!row?.name)
+    .filter((row: BotMentionRow) => !!row?.id && !!row?.name)
 }
 
 /** Friend requests are management-only; mention choices are accepted relationships. */
@@ -238,7 +240,7 @@ function deviceStatusLabel(status: string, t: Translate): string {
   return t('mobile_bridge_device_offline')
 }
 
-export function projectBotRows(rows: BotRecord[], currentSessionId: string | null, t: Translate): MentionEntry[] {
+export function projectBotRows(rows: BotMentionRow[], currentSessionId: string | null, t: Translate): MentionEntry[] {
   return rows
     .filter(row => !currentSessionId || row.homeSessionId !== currentSessionId)
     .map((row): MentionEntry => ({
@@ -247,6 +249,7 @@ export function projectBotRows(rows: BotRecord[], currentSessionId: string | nul
       botId: row.id,
       botTone: row.tone as BotTone,
       botGlyph: row.glyph as BotGlyph,
+      avatarUrl: row.avatarDataUrl ?? null,
       rel: [row.paused ? t('bots_panel_status_paused') : '', row.description].filter(Boolean).join(' · '),
       isDir: false,
       kind: 'bot' as const,
