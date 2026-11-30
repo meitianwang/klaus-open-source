@@ -1,5 +1,5 @@
 {
-  "reason": "The quota dashboard reads the current conversation's saved source independently of provider startup; drafts use the future default. Each source reads allowance from its provider credentials independently of the Klaus account. Ark console allowance uses independent OAuth STS credentials; allowance reads retain the console connection, and safe permission or renewal failures remain visible without exposing credentials. Cursor quotas use real plan percentages and preserve unavailable allowance states.",
+  "reason": "The quota dashboard reads the current conversation's saved source independently of provider startup; drafts use the future default. Each source reads allowance from its provider credentials independently of the Klaus account. Ark console allowance uses independent OAuth STS credentials; allowance reads retain the console connection, and safe permission or renewal failures remain visible without exposing credentials. Cursor quotas use real plan percentages and preserve unavailable allowance states. Codex quotas skip zero-duration placeholder windows, project daily/weekly/monthly windows, include both primary and secondary additional model windows, and surface individual monthly spend limits.",
   "selections": [
     {
       "sessionId": "existing-qoder",
@@ -247,6 +247,89 @@
         "state": "ok",
         "quotaAvailable": false
       }
+    }
+  ],
+  "codexUsage": [
+    {
+      "name": "zero-duration primary placeholder is skipped so weekly 28% used reports 72% remaining",
+      "payload": {
+        "plan_type": "pro",
+        "rate_limit": {
+          "allowed": true,
+          "limit_reached": false,
+          "primary_window": { "used_percent": 0, "limit_window_seconds": 0, "reset_at": 1765000000 },
+          "secondary_window": { "used_percent": 28, "limit_window_seconds": 604800, "reset_at": 1765500000 }
+        }
+      },
+      "expectedWindows": [
+        { "id": "weekly", "usedPercent": 28, "resetsAt": 1765500000000 }
+      ]
+    },
+    {
+      "name": "additional rate limits project both primary and secondary windows with disambiguation flag",
+      "payload": {
+        "plan_type": "plus",
+        "rate_limit": {
+          "allowed": true,
+          "primary_window": { "used_percent": 10, "limit_window_seconds": 18000, "reset_at": 1765018000 }
+        },
+        "additional_rate_limits": [
+          {
+            "metered_feature": "codex_spark",
+            "limit_name": "GPT-5.3-Codex-Spark",
+            "rate_limit": {
+              "allowed": true,
+              "primary_window": { "used_percent": 0, "limit_window_seconds": 18000, "reset_at": 1765018000 },
+              "secondary_window": { "used_percent": 28, "limit_window_seconds": 604800, "reset_at": 1765500000 }
+            }
+          }
+        ]
+      },
+      "expectedWindows": [
+        { "id": "five_hour", "usedPercent": 10, "resetsAt": 1765018000000 },
+        { "id": "five_hour", "usedPercent": 0, "resetsAt": 1765018000000, "label": "GPT-5.3-Codex-Spark", "qualifyWindow": true },
+        { "id": "weekly", "usedPercent": 28, "resetsAt": 1765500000000, "label": "GPT-5.3-Codex-Spark", "qualifyWindow": true }
+      ]
+    },
+    {
+      "name": "usage-based workspace drops idle placeholder window and surfaces spend_control individual limit",
+      "payload": {
+        "plan_type": "self_serve_business_usage_based",
+        "rate_limit": {
+          "allowed": true,
+          "limit_reached": false,
+          "primary_window": { "used_percent": 0, "limit_window_seconds": 18000, "reset_at": 1765018000 }
+        },
+        "spend_control": {
+          "reached": false,
+          "individual_limit": {
+            "limit": "100.00",
+            "used": "28.00",
+            "remaining": "72.00",
+            "used_percent": 28,
+            "remaining_percent": 72,
+            "reset_at": 1766000000
+          }
+        }
+      },
+      "expectedWindows": [
+        { "id": "month_total", "usedPercent": 28, "resetsAt": 1766000000000 }
+      ]
+    },
+    {
+      "name": "daily and 30-day windows classify into daily_limit and month_total buckets",
+      "payload": {
+        "plan_type": "business",
+        "rate_limit": {
+          "allowed": true,
+          "primary_window": { "used_percent": 15, "limit_window_seconds": 86400, "reset_at": 1765086400 },
+          "secondary_window": { "used_percent": 28, "limit_window_seconds": 2592000, "reset_at": 1767592000 }
+        }
+      },
+      "expectedWindows": [
+        { "id": "daily_limit", "usedPercent": 15, "resetsAt": 1765086400000 },
+        { "id": "month_total", "usedPercent": 28, "resetsAt": 1767592000000 }
+      ]
     }
   ]
 }

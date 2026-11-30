@@ -103,6 +103,29 @@ export function decodeTokenClaims(token: string): JsonObject {
   try { return object(JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'))); }
   catch { return {}; }
 }
+function codexAccountIdentity(tokens: JsonObject, imported: boolean): { accountId: string; email: string } {
+  const access = string(tokens.access_token), idToken = string(tokens.id_token);
+  const accessClaims = decodeTokenClaims(access), idClaims = decodeTokenClaims(idToken);
+  // Workspace switches mint a workspace-scoped access token while keeping the
+  // user's home account on id_token, so explicit account_id and access_token
+  // claims take precedence over id_token claims.
+  const accountId = string(tokens.account_id)
+    || string(object(accessClaims['https://api.openai.com/auth']).chatgpt_account_id)
+    || string(object(idClaims['https://api.openai.com/auth']).chatgpt_account_id)
+    || (!imported ? string(idClaims.sub) || string(accessClaims.sub) : '')
+    || 'codex-account';
+  const email = string(idClaims.email) || string(accessClaims.email);
+  return { accountId, email };
+}
+function codexUserIdentity(input: { accessToken?: string; idToken?: string; email?: string }): string {
+  const idClaims = decodeTokenClaims(input.idToken ?? '');
+  const accessClaims = decodeTokenClaims(input.accessToken ?? '');
+  return string(object(idClaims['https://api.openai.com/auth']).chatgpt_user_id)
+    || string(object(accessClaims['https://api.openai.com/auth']).chatgpt_user_id)
+    || string(idClaims.sub)
+    || string(accessClaims.sub)
+    || (input.email ?? '').trim().toLowerCase();
+}
 function tokenExpiry(tokens: JsonObject, accessToken: string, now = Date.now()): number | null {
   const duration = tokens.expires_in, exp = decodeTokenClaims(accessToken).exp;
   if (typeof duration === 'number' && Number.isSafeInteger(duration) && Number.isSafeInteger(now + duration * 1000)) return now + duration * 1000;
@@ -493,6 +516,8 @@ export class SubscriptionAuthService {
     return this.writes.run(async () => {
       this.check('codex', epoch); signal?.throwIfAborted();
       const initial = this.selectCodexAccount(readJson(this.codexPath())); if (!initial) return undefined;
+      const synced = await this.syncCodexLocal(initial.key, initial.account, epoch);
+      if (synced) return synced;
       const account = initial.account, accountId = string(account.accountId), stored = string(account.accessToken);
       if (!accountId) throw new Error('Codex account has no account ID');
       const expires = typeof account.accessTokenExpiresAt === 'number' ? account.accessTokenExpiresAt : Number(decodeTokenClaims(stored).exp) * 1000;
@@ -500,32 +525,38 @@ export class SubscriptionAuthService {
       const refresh = string(account.refreshToken);
       if (!refresh) {
         // A copied login with no refresh token can never renew itself, but the
-        // official client may still hold a live pair; rereading it costs no
+        // local store may still hold a live pair; rereading it costs no
         // credential and restores the login without user action.
-        if (await this.readoptCodexLocal(epoch)) return this.currentCodexToken();
+        if (await this.readoptCodexLocal(epoch, initial.key)) return this.currentCodexToken();
         throw new Error('Codex login needs renewal; reuse the local login or sign in again');
       }
       const response = await this.http(this.codexUrl() + '/oauth/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'klaus-desktop' },
         body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh, client_id: CODEX_CLIENT_ID, scope: 'openid profile email' }).toString() }, signal);
       this.check('codex', epoch); signal?.throwIfAborted();
       if (!response.ok) {
-        // A rotation-shaped refusal means the official client refreshed first
-        // and invalidated this copy of the refresh token. Its own store then
-        // holds the live pair, so adopt it before reporting a dead login.
-        if ((response.status === 400 || response.status === 401 || response.status === 403) && await this.readoptCodexLocal(epoch)) return this.currentCodexToken();
+        // A rotation-shaped refusal means the local Codex store refreshed first
+        // and invalidated this copy of the refresh token. Its store then holds
+        // the live pair, so adopt it before reporting a dead login.
+        if ((response.status === 400 || response.status === 401 || response.status === 403) && await this.readoptCodexLocal(epoch, initial.key)) return this.currentCodexToken();
         throw new Error(`Codex token refresh failed (HTTP ${response.status}); retry or reuse the local login`);
       }
       const tokens = response.data, accessToken = string(tokens.access_token), idToken = string(tokens.id_token);
       if (!accessToken) throw new Error('Codex token refresh returned no access token');
-      const claims = decodeTokenClaims(idToken || accessToken), nextId = string(object(claims['https://api.openai.com/auth']).chatgpt_account_id) || accountId;
+      const refreshed = codexAccountIdentity(tokens, account.source === 'local');
+      // Preserve a selected workspace account ID across OAuth token refreshes:
+      // refresh responses keep the user's home account on id_token claims rather
+      // than the active workspace stored on accountId.
+      const nextId = string(tokens.account_id) || (accountId && accountId !== 'codex-account' ? accountId : refreshed.accountId);
+      const email = string(account.email) || refreshed.email;
       const store = readJson(this.codexPath()), current = this.selectCodexAccount(store);
       if (!current || current.key !== initial.key || JSON.stringify(current.account) !== JSON.stringify(account)) throw new Error('Codex login changed during refresh; retry with the current login');
       const accounts = object(store.accounts);
       if (nextId !== initial.key && Object.hasOwn(accounts, nextId)) throw new Error('Codex refresh conflicts with another stored account');
       delete accounts[initial.key];
-      accounts[nextId] = { ...account, accountId: nextId, refreshToken: string(tokens.refresh_token) || refresh, accessToken, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(tokens, accessToken), updatedAt: Date.now() };
+      accounts[nextId] = { ...account, accountId: nextId, ...(email ? { email } : {}), refreshToken: string(tokens.refresh_token) || refresh, accessToken, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(tokens, accessToken), updatedAt: Date.now() };
       this.check('codex', epoch); signal?.throwIfAborted();
       writePrivateJson(this.codexPath(), { ...store, accounts, defaultAccountId: nextId });
+      if (nextId !== accountId) await this.deps.onAuthChanged();
       return { accessToken, accountId: nextId };
     });
   }
@@ -577,13 +608,14 @@ export class SubscriptionAuthService {
       this.devices.delete(code); return result;
     } catch (error) { return { ok: false, error: errorMessage(error) }; }
   }
-  /** Write core shared by the login flows and the dead-copy recovery below. */
-  private publishCodex(tokens: JsonObject, epoch: number, imported: boolean): Json {
+  /** Write core shared by the login flows and local credential synchronization. */
+  private publishCodex(tokens: JsonObject, epoch: number, imported: boolean, previousKey?: string): Json {
     this.check('codex', epoch);
-    const access = string(tokens.access_token), idToken = string(tokens.id_token), claims = decodeTokenClaims(idToken || access);
-    const accountId = (imported ? string(tokens.account_id) : '') || string(object(claims['https://api.openai.com/auth']).chatgpt_account_id) || (!imported ? string(claims.sub) : '') || 'codex-account';
-    const email = string(claims.email), store = readJson(this.codexPath()), accounts = object(store.accounts);
-    accounts[accountId] = { accountId, email, refreshToken: string(tokens.refresh_token), accessToken: access, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(imported ? {} : tokens, access), updatedAt: Date.now() };
+    const access = string(tokens.access_token), idToken = string(tokens.id_token);
+    const { accountId, email } = codexAccountIdentity(tokens, imported);
+    const store = readJson(this.codexPath()), accounts = object(store.accounts);
+    if (previousKey && previousKey !== accountId) delete accounts[previousKey];
+    accounts[accountId] = { accountId, email, source: imported ? 'local' : 'device', refreshToken: string(tokens.refresh_token), accessToken: access, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(imported ? {} : tokens, access), updatedAt: Date.now() };
     writePrivateJson(this.codexPath(), { ...store, accounts, defaultAccountId: accountId });
     return { ok: true, account: email || accountId, accountId };
   }
@@ -594,23 +626,63 @@ export class SubscriptionAuthService {
       return published;
     });
   }
+  private localCodexAuthPath(explicit = false): string | undefined {
+    if (this.deps.homeDir) return join(this.deps.homeDir, '.codex', 'auth.json');
+    if (!explicit && process.env.KLAUS_TEST === '1') return undefined;
+    return join(homedir(), '.codex', 'auth.json');
+  }
   /**
-   * Reread the official Codex client's login after this copy of it died. The
-   * official client rotates refresh tokens on its own refresh, which invalidates
-   * every copy Klaus imported earlier; its store is then the only place the live
-   * pair still exists. Only a still-valid access token is adopted, so a dead
-   * official login falls through to the ordinary renewal error. Runs inside an
-   * outer mutation, so it must not enter the write queue again.
+   * Keep imported Codex credentials aligned with workspace switches and token
+   * rotations in `~/.codex/auth.json` even before the 10-day access token expires.
+   * Legacy entries written before `source` was recorded also follow newer tokens
+   * belonging to the same user identity, while explicit device-flow logins keep
+   * their own selected account.
    */
-  private async readoptCodexLocal(epoch: number): Promise<boolean> {
+  private async syncCodexLocal(currentKey: string, account: JsonObject, epoch: number): Promise<{ accessToken: string; accountId: string } | undefined> {
     try {
-      const path = join(this.deps.homeDir ?? homedir(), '.codex', 'auth.json');
-      if (!existsSync(path)) return false;
+      const source = string(account.source);
+      if (source === 'device') return undefined;
+      const path = this.localCodexAuthPath(false);
+      if (!path || !existsSync(path)) return undefined;
+      const tokens = object(object(readJson(path)).tokens);
+      const localAccess = string(tokens.access_token);
+      const localAccessClaims = decodeTokenClaims(localAccess);
+      const localExp = Number(localAccessClaims.exp) * 1000;
+      if (!localAccess || !Number.isFinite(localExp) || localExp <= Date.now() + 60_000) return undefined;
+      const { accountId: localAccountId, email: localEmail } = codexAccountIdentity(tokens, true);
+      const storedAccess = string(account.accessToken), storedAccountId = string(account.accountId);
+      if (localAccess === storedAccess && localAccountId === storedAccountId) return undefined;
+      if (source !== 'local') {
+        const storedIdentity = codexUserIdentity({ accessToken: storedAccess, idToken: string(account.idToken), email: string(account.email) });
+        const localIdentity = codexUserIdentity({ accessToken: localAccess, idToken: string(tokens.id_token), email: localEmail });
+        const sameRefresh = Boolean(string(account.refreshToken)) && string(account.refreshToken) === string(tokens.refresh_token);
+        if (!sameRefresh && (!storedIdentity || storedIdentity !== localIdentity)) return undefined;
+        const storedIat = Number(decodeTokenClaims(storedAccess).iat) || 0, localIat = Number(localAccessClaims.iat) || 0;
+        const storedExp = typeof account.accessTokenExpiresAt === 'number' ? account.accessTokenExpiresAt : Number(decodeTokenClaims(storedAccess).exp) * 1000;
+        const localIsNewer = localIat > storedIat || (!localIat && localExp > storedExp) || !Number.isFinite(storedExp) || storedExp <= Date.now() + 60_000;
+        if (!localIsNewer) return undefined;
+      }
+      this.publishCodex(tokens, epoch, true, currentKey);
+      await this.deps.onAuthChanged();
+      return this.currentCodexToken();
+    } catch { return undefined; }
+  }
+  /**
+   * Reread `~/.codex/auth.json` after this copy of the refresh token died.
+   * Token rotation invalidates earlier copies, leaving `~/.codex/auth.json` as
+   * the only store holding a live pair. Only a still-valid access token is
+   * adopted, so an expired local login falls through to the renewal error. Runs
+   * inside an outer mutation, so it must not enter the write queue again.
+   */
+  private async readoptCodexLocal(epoch: number, previousKey?: string): Promise<boolean> {
+    try {
+      const path = this.localCodexAuthPath(false);
+      if (!path || !existsSync(path)) return false;
       const tokens = object(object(readJson(path)).tokens);
       const access = string(tokens.access_token);
       const exp = Number(decodeTokenClaims(access).exp) * 1000;
       if (!access || !Number.isFinite(exp) || exp <= Date.now() + 60_000) return false;
-      this.publishCodex(tokens, epoch, true);
+      this.publishCodex(tokens, epoch, true, previousKey);
       await this.deps.onAuthChanged();
       return true;
     } catch { return false; }

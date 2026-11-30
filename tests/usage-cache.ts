@@ -1,9 +1,16 @@
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
-import { object } from '../main/services/service-types';
-import { antigravityUsageCacheKey, claudeUsageCacheKey, cursorUsage, qoderUsage, UsageService, type UsageDeps } from '../main/services/usage';
+import { object, type JsonObject } from '../main/services/service-types';
+import { SubscriptionAuthService } from '../main/services/subscription-auth';
+import { antigravityUsageCacheKey, claudeUsageCacheKey, codexWindows, cursorUsage, qoderUsage, UsageService, type UsageDeps } from '../main/services/usage';
 import { assert, assertDeepEqual, assertEqual, type Harness } from './harness';
+
+function testJwt(claims: JsonObject): string {
+  const encode = (value: JsonObject): string => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${encode({ alg: 'none', typ: 'JWT' })}.${encode(claims)}.sig`;
+}
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
@@ -372,6 +379,196 @@ export function registerUsageCacheTests(h: Harness): void {
       assertDeepEqual(provider(await usage.query()), { state: 'ok', quotaAvailable: false }, 'omitted enabled on zero-dollar period stays unavailable');
     } finally {
       await usage.close();
+    }
+  });
+
+  h.test('Codex usage projects contract vectors and fetches usage-based monthly spend allowances', async () => {
+    const vectors = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/usage-source-vectors.json'), 'utf8')) as {
+      codexUsage: Array<{ name: string; payload: JsonObject; expectedWindows: Json[] }>;
+    };
+    assert(vectors.codexUsage.length >= 4, 'codex usage contract vectors are loaded');
+    for (const entry of vectors.codexUsage) {
+      assertDeepEqual(codexWindows(entry.payload), entry.expectedWindows, entry.name);
+    }
+
+    const seenUrls: string[] = [];
+    const seenAccountHeaders: string[] = [];
+    const usage = service({
+      authMode: () => 'codex',
+      codexURL: 'https://chatgpt.com/backend-api/wham/usage',
+      codexAccessToken: async () => ({ accessToken: 'tok-ws', accountId: 'ws-team-42' }),
+      fetch: async (url, init) => {
+        seenUrls.push(url);
+        const headers = new Headers(init.headers);
+        seenAccountHeaders.push(headers.get('ChatGPT-Account-Id') ?? '');
+        if (url.endsWith('/wham/usage')) {
+          return new Response(JSON.stringify({
+            email: 'member@team.example',
+            plan_type: 'self_serve_business_usage_based',
+            rate_limit: {
+              allowed: true,
+              limit_reached: false,
+              primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_at: 1765018000 },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.includes('/accounts/ws-team-42/spend-controls/current-user/monthly-usage')) {
+          return new Response(JSON.stringify({
+            balance_unit: 'credit',
+            current_month_usage: 280,
+            reset_at: 1766000000,
+            effective_monthly_limit: {
+              limit_mode: 'capped',
+              limit_amount: { unit: 'credit', amount: 1000 },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    try {
+      const result = provider(await usage.query());
+      assertDeepEqual(seenAccountHeaders, ['ws-team-42', 'ws-team-42'], 'both usage requests carry the workspace ChatGPT-Account-Id header');
+      assertEqual(seenUrls.length, 2, 'usage-based plans query monthly spend when spend_control is absent');
+      assertDeepEqual(result, {
+        state: 'ok',
+        account: 'member@team.example',
+        plan: 'self_serve_business_usage_based',
+        windows: [{ id: 'month_total', usedPercent: 28, resetsAt: 1766000000000 }],
+      }, 'monthly spend allowance replaces the idle placeholder window');
+    } finally {
+      await usage.close();
+    }
+  });
+
+  h.test('Codex credentials preserve workspace account IDs across refreshes and follow local workspace switches', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'klaus-codex-auth-'));
+    const configRoot = join(temp, 'config');
+    const homeDir = join(temp, 'home');
+    mkdirSync(join(homeDir, '.codex'), { recursive: true });
+    let authChangedCount = 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idToken = testJwt({
+      sub: 'user-123',
+      email: 'dev@team.example',
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-personal', chatgpt_user_id: 'user-123' },
+    });
+    const personalAccess = testJwt({
+      sub: 'user-123',
+      iat: nowSec - 600,
+      exp: nowSec + 3600,
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-personal', chatgpt_user_id: 'user-123' },
+    });
+    writeFileSync(join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+      tokens: {
+        access_token: personalAccess,
+        refresh_token: 'rt-1',
+        id_token: idToken,
+        account_id: 'acct-personal',
+      },
+    }));
+
+    let refreshedAccess = '';
+    const auth = new SubscriptionAuthService({
+      configRoot,
+      homeDir,
+      codexAuthUrl: 'https://auth.example.test',
+      request: async () => ({}),
+      openExternal: async () => {},
+      onAuthChanged: () => { authChangedCount++; },
+      fetch: async url => {
+        assert(url.endsWith('/oauth/token'), 'refresh targets oauth/token');
+        return new Response(JSON.stringify({
+          access_token: refreshedAccess,
+          refresh_token: 'rt-2',
+          // OAuth refresh keeps the personal account on id_token even when a workspace was active.
+          id_token: idToken,
+          expires_in: 7200,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    try {
+      const imported = object(await auth.codexImportLocal());
+      assertEqual(imported.ok, true, 'initial local import succeeds');
+      assertEqual(imported.accountId, 'acct-personal', 'initial import starts on personal account');
+      assertEqual(authChangedCount, 1, 'import notifies auth listeners');
+
+      // User switches to a Team workspace in ~/.codex/auth.json while personalAccess is still unexpired.
+      const workspaceAccess = testJwt({
+        sub: 'user-123',
+        iat: nowSec - 60,
+        exp: nowSec + 7200,
+        'https://api.openai.com/auth': { chatgpt_account_id: 'ws-team', chatgpt_user_id: 'user-123' },
+      });
+      writeFileSync(join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+        tokens: {
+          access_token: workspaceAccess,
+          refresh_token: 'rt-1',
+          id_token: idToken,
+          account_id: 'ws-team',
+        },
+      }));
+
+      const synced = await auth.codexAccessToken();
+      assertDeepEqual(synced, { accessToken: workspaceAccess, accountId: 'ws-team' }, 'workspace switch in ~/.codex/auth.json is adopted immediately');
+      assertEqual(authChangedCount, 2, 'workspace sync notifies auth listeners');
+
+      // Expire both stored and local access tokens so OAuth refresh runs, and verify ws-team is preserved.
+      const expiredWorkspaceAccess = testJwt({
+        sub: 'user-123',
+        iat: nowSec - 8000,
+        exp: nowSec - 120,
+        'https://api.openai.com/auth': { chatgpt_account_id: 'ws-team', chatgpt_user_id: 'user-123' },
+      });
+      writeFileSync(join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+        tokens: {
+          access_token: expiredWorkspaceAccess,
+          refresh_token: 'rt-1',
+          id_token: idToken,
+          account_id: 'ws-team',
+        },
+      }));
+      const storePath = join(configRoot, 'openai-subscription-oauth.json');
+      const storedBeforeRefresh = JSON.parse(readFileSync(storePath, 'utf8')) as { accounts: Record<string, JsonObject>; defaultAccountId: string };
+      storedBeforeRefresh.accounts['ws-team']!.accessToken = expiredWorkspaceAccess;
+      storedBeforeRefresh.accounts['ws-team']!.accessTokenExpiresAt = (nowSec - 120) * 1000;
+      writeFileSync(storePath, JSON.stringify(storedBeforeRefresh));
+
+      refreshedAccess = testJwt({
+        sub: 'user-123',
+        iat: nowSec,
+        exp: nowSec + 7200,
+      });
+      const afterRefresh = await auth.codexAccessToken();
+      assertDeepEqual(afterRefresh, { accessToken: refreshedAccess, accountId: 'ws-team' }, 'token refresh preserves active workspace accountId instead of reverting to id_token personal account');
+
+      // Also verify legacy stored entries without `source` follow newer workspace tokens of the same user.
+      writeFileSync(storePath, JSON.stringify({
+        defaultAccountId: 'acct-personal',
+        accounts: {
+          'acct-personal': {
+            accountId: 'acct-personal',
+            email: 'dev@team.example',
+            refreshToken: 'rt-legacy',
+            accessToken: personalAccess,
+            idToken,
+            accessTokenExpiresAt: (nowSec + 3600) * 1000,
+          },
+        },
+      }));
+      writeFileSync(join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+        tokens: {
+          access_token: workspaceAccess,
+          refresh_token: 'rt-legacy',
+          id_token: idToken,
+          account_id: 'ws-team',
+        },
+      }));
+      const legacySynced = await auth.codexAccessToken();
+      assertDeepEqual(legacySynced, { accessToken: workspaceAccess, accountId: 'ws-team' }, 'legacy entry without source follows newer workspace token for the same user');
+    } finally {
+      await auth.close();
+      rmSync(temp, { recursive: true, force: true });
     }
   });
 }

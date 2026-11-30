@@ -204,3 +204,48 @@ test('Kiro zero-total windows omit 0 / 0 while keeping positive totals and bars 
   expect(positivePool).toContain('usage-bar-fill')
 })
 
+test('usageWindowLabel resolves monthly/daily buckets and disambiguates multi-window model limits', () => {
+  const labelCode = ts.transpileModule(
+    ['usageWindowLabel', 'renderUsageBarRow', 'renderUsageWindows'].map(name => {
+      const node = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(statement) && statement.name?.text === name)
+      if (!node) throw new Error(`Missing production function: ${name}`)
+      return node.getText(source)
+    }).join('\n'),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+
+  const realLabels = runInNewContext(`${labelCode}\n({ usageWindowLabel, renderUsageWindows })`, {
+    escapeHtml: (text: string) => text,
+    usageFormatTime: () => '',
+    tt: (key: string) => ({
+      usage_remaining: 'remaining',
+      usage_resets: 'resets',
+      usage_window_five_hour: '5-hour window',
+      usage_window_weekly: 'Weekly window',
+      usage_window_daily_limit: 'Daily limit',
+      usage_window_month_total: 'Monthly allowance',
+      usage_window_generic: 'Rate window',
+    } as Record<string, string>)[key] || key,
+  }) as {
+    usageWindowLabel(win: { id?: string; label?: string; usedPercent?: number; qualifyWindow?: boolean }): string
+    renderUsageWindows(data: { windows: Array<{ id?: string; label?: string; usedPercent: number; qualifyWindow?: boolean }> }): string
+  }
+
+  expect(realLabels.usageWindowLabel({ id: 'month_total' })).toBe('Monthly allowance')
+  expect(realLabels.usageWindowLabel({ id: 'daily_limit' })).toBe('Daily limit')
+  expect(realLabels.usageWindowLabel({ id: 'five_hour', label: 'GPT-5.3-Codex-Spark' })).toBe('GPT-5.3-Codex-Spark')
+  expect(realLabels.usageWindowLabel({ id: 'five_hour', label: 'GPT-5.3-Codex-Spark', qualifyWindow: true })).toBe('GPT-5.3-Codex-Spark · 5-hour window')
+  expect(realLabels.usageWindowLabel({ id: 'weekly', label: 'GPT-5.3-Codex-Spark', qualifyWindow: true })).toBe('GPT-5.3-Codex-Spark · Weekly window')
+
+  const html = realLabels.renderUsageWindows({
+    windows: [
+      { id: 'five_hour', label: 'GPT-5.3-Codex-Spark', usedPercent: 0, qualifyWindow: true },
+      { id: 'weekly', label: 'GPT-5.3-Codex-Spark', usedPercent: 28, qualifyWindow: true },
+    ],
+  })
+  expect(html).toContain('GPT-5.3-Codex-Spark · 5-hour window')
+  expect(html).toContain('100% remaining')
+  expect(html).toContain('GPT-5.3-Codex-Spark · Weekly window')
+  expect(html).toContain('72% remaining')
+})

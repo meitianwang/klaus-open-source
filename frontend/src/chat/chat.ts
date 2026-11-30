@@ -18848,9 +18848,17 @@ document.getElementById('sidebar-user-settings')?.addEventListener('click', (e) 
 
 // The quota popover follows this conversation's persisted model source.
 // A new-chat draft uses the source selected for the next conversation.
-function usageWindowLabel(win: { label?: string; id?: string; usedPercent?: number }) {
-  // 显式 label（如 Codex 附加限额的模型名）优先于 id 的 i18n 映射。
-  if (win.label) return win.label
+function usageWindowLabel(win: { label?: string; id?: string; usedPercent?: number; qualifyWindow?: boolean }) {
+  // 显式 label（如 Codex 附加限额的模型名）优先于 id 的 i18n 映射；
+  // 同一附加模型同时携带多档周期时追加窗口名区分。
+  if (win.label) {
+    if (win.qualifyWindow && win.id && win.id !== 'window') {
+      const windowKey = `usage_window_${win.id}`
+      const windowLabel = tt(windowKey)
+      if (windowLabel !== windowKey) return `${win.label} · ${windowLabel}`
+    }
+    return win.label
+  }
   const key = `usage_window_${win.id}`
   const label = tt(key)
   if (label !== key) return label
@@ -18918,10 +18926,10 @@ function renderUsageBarRow(label: string, valueText: string, usedPercent: number
     </div>`
 }
 
-function renderUsageWindows(data: { windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string }> }) {
+function renderUsageWindows(data: { windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }> }) {
   const windows = Array.isArray(data.windows) ? data.windows : []
   if (!windows.length) return `<div class="usage-empty">${escapeHtml(tt('usage_no_windows'))}</div>`
-  return windows.map((win: { usedPercent: number; resetsAt?: number; label?: string }) => {
+  return windows.map((win: { usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }) => {
     const usedPct = Math.min(100, Math.max(0, Number(win.usedPercent) || 0))
     // The bar fill is remaining allowance, so the number beside it must say
     // remaining too; mixing the two readings in one row is what confused users.
@@ -19116,7 +19124,7 @@ const USAGE_MODE_PROVIDER_KEYS = {
 }
 const USAGE_PRESET_MODE_NAMES = { deepseek: 'DeepSeek', qwen: 'Qwen' }
 
-function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: string; error?: string; plan?: string; subscriptionState?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string }>; extraUsage?: ExtraCreditUsage; credits?: { used?: number; total?: number; remaining?: number; unlimited?: boolean; unit?: string; usedPercent?: number }; unlimited?: boolean; quotaAvailable?: boolean; expiresAt?: number; resetsAt?: number; models?: Array<{ name?: string; model?: string; provider?: string }>; accounts?: Array<{ id?: string; label?: string; isCurrent?: boolean; state?: string; error?: string; plan?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string }>; extraUsage?: ExtraCreditUsage }> } }) {
+function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: string; error?: string; plan?: string; subscriptionState?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }>; extraUsage?: ExtraCreditUsage; credits?: { used?: number; total?: number; remaining?: number; unlimited?: boolean; unit?: string; usedPercent?: number }; unlimited?: boolean; quotaAvailable?: boolean; expiresAt?: number; resetsAt?: number; models?: Array<{ name?: string; model?: string; provider?: string }>; accounts?: Array<{ id?: string; label?: string; isCurrent?: boolean; state?: string; error?: string; plan?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }>; extraUsage?: ExtraCreditUsage }> } }) {
   const mode = snapshot.mode
   const provider = snapshot.provider || { state: 'error', error: 'empty snapshot' }
   let data = mode === 'cursor' && provider.error ? { ...provider, error: cursorErrorText(provider.error, tt) } : provider

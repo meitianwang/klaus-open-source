@@ -71,16 +71,103 @@ function optionalString(target: JsonObject, key: string, value: unknown): void {
 function windowRow(id: string, used: number, reset: unknown, label?: string): JsonObject {
   const row: JsonObject = { id, usedPercent: used }, resetsAt = epochMs(reset); if (resetsAt !== undefined) row.resetsAt = resetsAt; if (label !== undefined) row.label = label; return row;
 }
-function codexWindow(value: unknown, label?: string): JsonObject | undefined {
-  const row = object(value), used = clampPercent(row.used_percent), seconds = finite(row.limit_window_seconds); if (used === undefined) return undefined;
-  const id = seconds === undefined ? 'window' : seconds <= 6 * 3600 ? 'five_hour' : seconds >= 6 * 86400 ? 'weekly' : 'window';
-  return windowRow(id, used, row.reset_at ?? row.reset_time_ms, label);
+const CODEX_USAGE_BASED_PLANS = new Set([
+  'self_serve_business_usage_based',
+  'enterprise_cbp_usage_based',
+  'enterprise_cbp_automation',
+  'hc_consumption',
+]);
+function codexWindowId(seconds: number | undefined): string {
+  if (seconds === undefined) return 'window';
+  if (seconds <= 6 * 3600) return 'five_hour';
+  if (seconds >= 23 * 3600 && seconds <= 25 * 3600) return 'daily_limit';
+  if (seconds >= 27 * 86400) return 'month_total';
+  if (seconds >= 6 * 86400) return 'weekly';
+  return 'window';
 }
-export function codexWindows(data: JsonObject): JsonObject[] {
+function codexWindow(value: unknown, options?: { label?: string; allowed?: boolean }): JsonObject | undefined {
+  const row = object(value), rawUsed = clampPercent(row.used_percent), seconds = finite(row.limit_window_seconds);
+  // Zero-duration windows are inactive placeholders rather than 5-hour buckets.
+  if (rawUsed === undefined || (seconds !== undefined && seconds <= 0)) return undefined;
+  const used = options?.allowed === true && rawUsed > 99 ? 99 : rawUsed;
+  return windowRow(codexWindowId(seconds), used, row.reset_at ?? row.reset_time_ms ?? row.resets_at, options?.label);
+}
+function codexSpendControlWindow(spendControl: unknown): JsonObject | undefined {
+  const sc = object(spendControl), individual = object(sc.individual_limit);
+  if (!Object.keys(individual).length) return undefined;
+  const rawLimit = individual.limit;
+  if (rawLimit !== undefined && rawLimit !== null) {
+    const numericLimit = Number(rawLimit);
+    if (!Number.isFinite(numericLimit) || numericLimit < 0) return undefined;
+  }
+  const remainingPct = clampPercent(individual.remaining_percent);
+  const rawUsedPct = clampPercent(individual.used_percent);
+  let used = remainingPct !== undefined ? clampPercent(100 - remainingPct) : rawUsedPct;
+  if (used === undefined) {
+    const numericLimit = Number(rawLimit), numericUsed = Number(individual.used);
+    if (Number.isFinite(numericLimit) && numericLimit > 0 && Number.isFinite(numericUsed) && numericUsed >= 0) {
+      used = clampPercent(Math.round((numericUsed * 100) / numericLimit * 100) / 100);
+    }
+  }
+  if (sc.reached === true) used = 100;
+  if (used === undefined) return undefined;
+  return windowRow('month_total', used, individual.reset_at ?? individual.resets_at);
+}
+function codexMonthlySpendWindow(monthlyUsage: JsonObject | undefined): JsonObject | undefined {
+  if (!monthlyUsage) return undefined;
+  const effective = object(monthlyUsage.effective_monthly_limit);
+  if (!Object.keys(effective).length || effective.limit_mode === 'unlimited_platform_max') return undefined;
+  const balanceUnit = string(monthlyUsage.balance_unit) || 'credit';
+  const limitAmount = object(effective.limit_amount);
+  const rawLimit = string(limitAmount.unit) === balanceUnit && limitAmount.amount !== undefined
+    ? Number(limitAmount.amount)
+    : balanceUnit !== 'usd' && effective.limit !== undefined ? Number(effective.limit) : NaN;
+  const rawUsed = Number(monthlyUsage.current_month_usage);
+  if (!Number.isFinite(rawLimit) || rawLimit < 0 || !Number.isFinite(rawUsed) || rawUsed < 0) return undefined;
+  const used = rawLimit === 0 ? 100 : clampPercent(Math.round((rawUsed * 100) / rawLimit * 100) / 100);
+  if (used === undefined) return undefined;
+  return windowRow('month_total', used, monthlyUsage.reset_at ?? effective.reset_at);
+}
+function codexMonthlyUsageUrl(usageUrl: string, accountId: string): string | undefined {
+  if (!accountId || !/\/wham\/usage\/?$/u.test(usageUrl)) return undefined;
+  return usageUrl.replace(/\/wham\/usage\/?$/u, `/accounts/${encodeURIComponent(accountId)}/spend-controls/current-user/monthly-usage?supports_usage_limit_modes=true`);
+}
+export function codexWindows(data: JsonObject, monthlyUsage?: JsonObject): JsonObject[] {
   const windows: JsonObject[] = [], limits = object(data.rate_limit ?? data.rate_limits);
-  for (const source of [limits.primary_window ?? limits.primary, limits.secondary_window ?? limits.secondary]) { const row = codexWindow(source); if (row) windows.push(row); }
+  const planType = string(data.plan_type).toLowerCase(), usageBased = CODEX_USAGE_BASED_PLANS.has(planType);
+  const allowed = typeof limits.allowed === 'boolean' ? limits.allowed : undefined;
+  const coreBlocked = limits.allowed === false || limits.limit_reached === true;
+  const coreRows = [limits.primary_window ?? limits.primary, limits.secondary_window ?? limits.secondary]
+    .map(source => codexWindow(source, { allowed }))
+    .filter((row): row is JsonObject => row !== undefined);
+  if (coreBlocked && coreRows[0] && coreRows.every(row => Number(row.usedPercent) === 0)) {
+    coreRows[0].usedPercent = 100;
+  }
+  const monthlyWindow = codexSpendControlWindow(data.spend_control) ?? codexMonthlySpendWindow(monthlyUsage);
+  if (usageBased && monthlyWindow) {
+    for (const row of coreRows) {
+      if (coreBlocked || Number(row.usedPercent) > 0) windows.push(row);
+    }
+    windows.push(monthlyWindow);
+  } else {
+    windows.push(...coreRows);
+    if (monthlyWindow) windows.push(monthlyWindow);
+  }
   for (const source of Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : []) {
-    const extra = object(source), row = codexWindow(object(extra.rate_limit).primary_window, typeof extra.limit_name === 'string' ? extra.limit_name : undefined); if (row) windows.push(row);
+    const extra = object(source), extraLimit = object(extra.rate_limit);
+    const limitName = typeof extra.limit_name === 'string' && extra.limit_name.trim() ? extra.limit_name.trim() : undefined;
+    const extraAllowed = typeof extraLimit.allowed === 'boolean' ? extraLimit.allowed : undefined;
+    const extraBlocked = extraLimit.allowed === false || extraLimit.limit_reached === true;
+    const extraRows = [extraLimit.primary_window ?? extraLimit.primary, extraLimit.secondary_window ?? extraLimit.secondary]
+      .map(win => codexWindow(win, { label: limitName, allowed: extraAllowed }))
+      .filter((row): row is JsonObject => row !== undefined);
+    if (extraBlocked && extraRows[0] && extraRows.every(row => Number(row.usedPercent) === 0)) {
+      extraRows[0].usedPercent = 100;
+    }
+    if (extraRows.length > 1 && limitName) {
+      for (const row of extraRows) row.qualifyWindow = true;
+    }
+    windows.push(...extraRows);
   }
   return windows;
 }
@@ -822,8 +909,15 @@ export class UsageService {
         case 'codex': {
           const token = await this.deps.codexAccessToken(this.abort.signal); this.abort.signal.throwIfAborted();
           if (!token) { provider = { state: 'signed_out' }; break; }
-          const data = await this.http(this.deps.codexURL || (this.deps.env ?? process.env).KLAUS_USAGE_CODEX_URL || 'https://chatgpt.com/backend-api/wham/usage', { accept: 'application/json', Authorization: 'Bearer ' + token.accessToken, 'ChatGPT-Account-Id': token.accountId });
-          provider = { state: 'ok', windows: codexWindows(data) }; optionalString(provider, 'account', data.email); optionalString(provider, 'plan', data.plan_type); break;
+          const usageUrl = this.deps.codexURL || (this.deps.env ?? process.env).KLAUS_USAGE_CODEX_URL || 'https://chatgpt.com/backend-api/wham/usage';
+          const headers = { accept: 'application/json', Authorization: 'Bearer ' + token.accessToken, 'ChatGPT-Account-Id': token.accountId };
+          const data = await this.http(usageUrl, headers);
+          let monthlyUsage: JsonObject | undefined;
+          if (CODEX_USAGE_BASED_PLANS.has(string(data.plan_type).toLowerCase()) && !codexSpendControlWindow(data.spend_control)) {
+            const monthlyUrl = codexMonthlyUsageUrl(usageUrl, token.accountId);
+            if (monthlyUrl) monthlyUsage = await this.http(monthlyUrl, headers).catch(() => undefined);
+          }
+          provider = { state: 'ok', windows: codexWindows(data, monthlyUsage) }; optionalString(provider, 'account', data.email); optionalString(provider, 'plan', data.plan_type); break;
         }
         case 'qoder': provider = qoderUsage(await this.deps.request('qoder/usage', {}, this.abort.signal)); break;
         case 'cursor': provider = cursorUsage(await this.deps.request('cursor/usage', {}, this.abort.signal)); break;
