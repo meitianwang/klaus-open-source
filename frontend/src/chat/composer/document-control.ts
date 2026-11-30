@@ -14,6 +14,7 @@ import { projectComposerDocument } from './document-projection'
 import { isLargePastedText } from './pasted-text'
 import { composerQueryInDocument, type ComposerQuery } from './composer-query'
 import { codeArrow, codeNewline, indentCode, leaveCode, selectCode } from './code-keys'
+import { selectLogicalLineBoundary, shouldDeferNativeHorizontalKey } from './line-keys'
 import { pastedQuoteIdentities } from './clipboard-identities'
 import { composerTokenClipboardText } from './clipboard-token-text'
 import { normalizeComposerReferences } from './reference-token'
@@ -116,12 +117,22 @@ export function installDocumentControl(root: HTMLElement, resolveTokens: TokenRe
   }
   const keys = { ...baseKeymap }
   delete keys.Enter
+  if (appleKeyboard) {
+    delete keys['Ctrl-a']
+    delete keys['Ctrl-e']
+  }
   const plugins = [history({ depth: 100, newGroupDelay: 500 }), keymap({
     'Mod-z': undo, 'Mod-Shift-z': redo, 'Mod-y': redo,
     'Mod-b': toggleMark(schema.marks.strong), 'Mod-i': toggleMark(schema.marks.em),
     'Mod-`': toggleMark(schema.marks.code), 'Mod-Shift-x': toggleMark(schema.marks.strike),
     'Shift-Enter': softBreak, 'Alt-Enter': paragraphBreak,
-    ...(appleKeyboard ? { 'Ctrl-Enter': chainCommands(exitCode, insertBreak) } : {}),
+    ...(appleKeyboard ? {
+      'Ctrl-Enter': chainCommands(exitCode, insertBreak),
+      'Ctrl-a': selectLogicalLineBoundary(-1),
+      'Ctrl-e': selectLogicalLineBoundary(1),
+      'Shift-Ctrl-a': selectLogicalLineBoundary(-1, true),
+      'Shift-Ctrl-e': selectLogicalLineBoundary(1, true),
+    } : {}),
     'Mod-Enter': leaveCode, 'Mod-a': selectCode, ArrowUp: codeArrow(-1), ArrowDown: codeArrow(1),
     Enter: chainCommands(convertTypedTable, listEnter), Tab: chainCommands(indentCode(false), sinkListItem(schema.nodes.list_item)),
     'Shift-Tab': chainCommands(indentCode(true), liftListItem(schema.nodes.list_item)),
@@ -244,6 +255,28 @@ export function installDocumentControl(root: HTMLElement, resolveTokens: TokenRe
         if (event.isComposing || view.composing || event.keyCode === 229) {
           // The native input method owns this key, including its default action.
           event.stopImmediatePropagation()
+          return true
+        }
+        if (view.editable && shouldDeferNativeHorizontalKey(event, appleKeyboard, view.state)) {
+          const internalView = view as unknown as {
+            domObserver?: { forceFlush?: () => void }
+            input?: {
+              shiftKey?: boolean
+              lastKeyCode?: number
+              lastKeyCodeTime?: number
+              lastSelectionOrigin?: string
+              lastSelectionTime?: number
+            }
+          }
+          internalView.domObserver?.forceFlush?.()
+          if (internalView.input) {
+            const now = Date.now()
+            internalView.input.shiftKey = event.shiftKey
+            internalView.input.lastKeyCode = event.keyCode
+            internalView.input.lastKeyCodeTime = now
+            internalView.input.lastSelectionOrigin = 'key'
+            internalView.input.lastSelectionTime = now
+          }
           return true
         }
         return false
