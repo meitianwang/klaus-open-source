@@ -1989,8 +1989,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   registerMcpDeviceHandlers(registry, mcpDevice);
   early.add(() => mcpDevice.close());
   const externalImport = new ExternalAgentImportService({ home: options.externalImportHome ?? homedir(), appData: process.env.APPDATA,
-    workspaces, request: (method, params) => sessions.request(method, object(params) ?? {}), skills, hooks: hooksStyles, mcp, plugins,
-    onChanged: async () => { configuration.markChanged(); await sessions.reloadPermissionRules(); emit('app:preferences-changed', { key: 'external-agent-import' }); },
+    workspaces, request: (method, params) => sessions.request(method, object(params) ?? {}), skills, hooks: hooksStyles, mcp, plugins, cron: cronStore,
+    onChanged: async () => {
+      configuration.markChanged();
+      await sessions.reloadPermissionRules();
+      powerRuntime?.changed();
+      emit('app:preferences-changed', { key: 'external-agent-import' });
+      emit('app:preferences-changed', { key: 'cron' });
+    },
   });
   registerExternalAgentImportHandlers(registry, externalImport);
   early.add(async () => {

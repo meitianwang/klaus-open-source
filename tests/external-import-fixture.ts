@@ -6,6 +6,7 @@ import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerExternalAgentImportHandlers } from '../main/ipc/handlers/external-agent-import';
 import { ExternalAgentImportService, type ExternalAgentImportDeps } from '../main/external-agent-import/service';
+import { CronStore } from '../main/services/cron-store';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { SkillService } from '../main/services/extensions/skills';
 import { HookStyleService } from '../main/services/extensions/hooks-styles';
@@ -42,9 +43,10 @@ export async function importFixture(extra: Partial<ExternalAgentImportDeps> = {}
   const mcp = new McpConfigurationService({ workspaces, request, onChanged: async () => { changes.push('mcp'); } });
   const plugins = { install: async (params: JsonObject): Promise<Json> => { calls.push({ method: 'plugin-owner/install', params }); return { ok: true }; },
     toggle: async (params: JsonObject): Promise<Json> => { calls.push({ method: 'plugin-owner/toggle', params }); return { ok: true }; } };
-  const service = new ExternalAgentImportService({ home, workspaces, request, skills, hooks: hookService, mcp, plugins, onChanged: () => { changes.push('import'); }, ...extra });
+  const cron = new CronStore(root);
+  const service = new ExternalAgentImportService({ home, workspaces, request, skills, hooks: hookService, mcp, plugins, cron, onChanged: () => { changes.push('import'); }, ...extra });
   const registry = new ChannelRegistry(); registerExternalAgentImportHandlers(registry, service);
-  return { temp, home, ws, root, service, registry, workspaces, calls, values, persisted, changes, request,
+  return { temp, home, ws, root, service, registry, workspaces, cron, calls, values, persisted, changes, request,
     hooks: () => hooks, loseNextImportReply: () => { loseReply = true; }, advanceVersion: () => { version++; },
     beforeWrite: (handler?: () => void) => { beforeWrite = handler; }, afterWrite: (handler?: () => JsonObject) => { afterWrite = handler; },
     invoke: (channel: string, payload?: Json) => registry.lookup(channel)!({ role: 'main', channel, senderId: 1, args: payload === undefined ? [] : [payload] }),

@@ -16,7 +16,10 @@ export interface ExternalImportItem {
   description?: string
   details?: {
     sessions?: Array<{ title?: string; cwd?: string; path?: string }>
+    cronTasks?: Array<{ id?: string; name?: string; schedule?: string; timezone?: string; workdir?: string }>
     projectRoots?: string[]
+    skills?: Array<{ name?: string }>
+    mcpServers?: Array<{ name?: string }>
   }
 }
 
@@ -68,14 +71,15 @@ export function emit(): void {
   for (const fn of listeners) fn()
 }
 
-export function initExternalImportState(detect: any): void {
+export function initExternalImportState(detect: any, options?: { preselectTypes?: string[] }): void {
   const items: ExternalImportItem[] = Array.isArray(detect?.items) ? detect.items : []
   const providers = externalImportProviders({ ...detect, items })
+  const preselect = new Set(options?.preselectTypes?.length ? options.preselectTypes : ['SESSIONS'])
   externalImportState = {
     step: 'provider',
     detect: { ...detect, items },
     selectedProviderIds: new Set(providers.filter(provider => provider.itemCount > 0).map(provider => provider.id)),
-    selectedItemIds: new Set(items.filter(item => SOURCE_IDS.includes(item.providerId || 'claude-code') && item.itemType === 'SESSIONS').map(item => externalImportItemId(item))),
+    selectedItemIds: new Set(items.filter(item => SOURCE_IDS.includes(item.providerId || 'claude-code') && preselect.has(item.itemType || '')).map(item => externalImportItemId(item))),
     pending: false,
     complete: false,
     error: '',
@@ -174,8 +178,10 @@ export interface ExternalImportSummary {
   tools: ExternalImportGroupEntry[]
   projects: ExternalImportGroupEntry[]
   chats: ExternalImportGroupEntry[]
+  cron: ExternalImportGroupEntry[]
   projectCount: number
   chatCount: number
+  cronCount: number
   toolsCount: number
   hasItems: boolean
 }
@@ -185,22 +191,27 @@ export function externalImportSummary(): ExternalImportSummary {
   const tools: ExternalImportGroupEntry[] = []
   const projects: ExternalImportGroupEntry[] = []
   const chats: ExternalImportGroupEntry[] = []
+  const cron: ExternalImportGroupEntry[] = []
   const projectRoots = new Set<string>()
   let chatCount = 0
+  let cronCount = 0
   items.forEach((item) => {
     const withId = { item, id: externalImportItemId(item) }
     if (item.itemType === 'SESSIONS') {
       chats.push(withId)
       const sessions = Array.isArray(item.details?.sessions) ? item.details!.sessions! : []
-      chatCount += sessions.length
-      sessions.forEach(session => { if (session?.cwd) projectRoots.add(session.cwd) })
+      chatCount += sessions.length || 1
     } else if (item.itemType === 'PROJECTS') {
       projects.push(withId)
       const roots = Array.isArray(item.details?.projectRoots) ? item.details!.projectRoots! : []
-      roots.forEach(root => projectRoots.add(root))
+      if (roots.length) roots.forEach(root => projectRoots.add(root))
+      else projectRoots.add(withId.id)
+    } else if (item.itemType === 'CRON_TASKS') {
+      cron.push(withId)
+      const tasks = Array.isArray(item.details?.cronTasks) ? item.details!.cronTasks! : []
+      cronCount += tasks.length || 1
     } else {
       tools.push(withId)
-      if (item.cwd) projectRoots.add(item.cwd)
     }
   })
   return {
@@ -208,10 +219,12 @@ export function externalImportSummary(): ExternalImportSummary {
     tools,
     projects,
     chats,
+    cron,
     projectCount: projectRoots.size,
     chatCount,
+    cronCount,
     toolsCount: tools.length,
-    hasItems: tools.length > 0 || projects.length > 0 || chats.length > 0,
+    hasItems: tools.length > 0 || projects.length > 0 || chats.length > 0 || cron.length > 0,
   }
 }
 
@@ -243,6 +256,13 @@ export function externalImportTooltipText(groupItems: ExternalImportGroupEntry[]
       if (roots.length > 5) labels.push(t('external_import_more_count').replace('{count}', String(roots.length - 5)))
       return
     }
+    if (item.itemType === 'CRON_TASKS') {
+      const tasks = Array.isArray(item.details?.cronTasks) ? item.details!.cronTasks! : []
+      tasks.slice(0, 5).forEach(task => labels.push(task.name || task.schedule))
+      if (tasks.length > 5) labels.push(t('external_import_more_count').replace('{count}', String(tasks.length - 5)))
+      if (!tasks.length) labels.push(externalImportItemLabel(item))
+      return
+    }
     labels.push(externalImportItemLabel(item))
   })
   return labels.filter(Boolean).join(', ')
@@ -260,6 +280,7 @@ function itemTypeLabelMap(): Record<string, string> {
     COMMANDS: t('external_import_item_commands'),
     PROJECTS: t('external_import_item_projects'),
     SESSIONS: t('external_import_item_sessions'),
+    CRON_TASKS: t('external_import_item_cron'),
   }
 }
 
@@ -273,20 +294,66 @@ export function externalImportItemLabel(item: ExternalImportItem): string {
 export function externalImportProjectSettingItems(detect: any): ExternalImportItem[] {
   const items: ExternalImportItem[] = Array.isArray(detect?.items) ? detect.items : []
   const settingTypes = new Set([
-    'CONFIG', 'SKILLS', 'AGENTS_MD', 'PLUGINS',
-    'MCP_SERVER_CONFIG', 'SUBAGENTS', 'HOOKS', 'COMMANDS',
+    'SESSIONS', 'CRON_TASKS', 'SKILLS', 'MCP_SERVER_CONFIG',
+    'CONFIG', 'AGENTS_MD', 'PLUGINS', 'SUBAGENTS', 'HOOKS', 'COMMANDS',
   ])
-  return items.filter(item => settingTypes.has(item?.itemType || ''))
+  const priority: Record<string, number> = { SESSIONS: 0, CRON_TASKS: 1 }
+  return items
+    .filter(item => settingTypes.has(item?.itemType || ''))
+    .sort((a, b) => (priority[a.itemType || ''] ?? 2) - (priority[b.itemType || ''] ?? 2))
 }
 
 export function externalImportItemTypeTitle(item: ExternalImportItem): string {
   const map = itemTypeLabelMap()
   delete (map as any).PROJECTS
-  delete (map as any).SESSIONS
+  if (item?.itemType === 'SESSIONS') {
+    const count = Array.isArray(item.details?.sessions) ? item.details!.sessions!.length : 0
+    return count > 0 ? t('external_import_chats_title').replace('{count}', String(count)) : map.SESSIONS!
+  }
+  if (item?.itemType === 'CRON_TASKS') {
+    const count = Array.isArray(item.details?.cronTasks) ? item.details!.cronTasks!.length : 0
+    return count > 0 ? t('external_import_cron_title').replace('{count}', String(count)) : map.CRON_TASKS!
+  }
   return map[item?.itemType || ''] || item?.itemType || t('external_import_options')
 }
 
+function summarizeNamedPreview(names: Array<string | undefined>, limit = 3): string {
+  const valid = names.map(name => (name || '').trim()).filter(Boolean)
+  if (!valid.length) return ''
+  const head = valid.slice(0, limit).join(', ')
+  return valid.length > limit
+    ? `${head}, ${t('external_import_more_count').replace('{count}', String(valid.length - limit))}`
+    : head
+}
+
+export function externalImportCustomizeItemDetail(item: ExternalImportItem): string {
+  if (item?.itemType === 'SESSIONS') {
+    const sessions = Array.isArray(item.details?.sessions) ? item.details!.sessions! : []
+    return summarizeNamedPreview(sessions.map(row => row.title || row.cwd || row.path)) || (item.description || '')
+  }
+  if (item?.itemType === 'PROJECTS') {
+    const roots = Array.isArray(item.details?.projectRoots) ? item.details!.projectRoots! : []
+    return summarizeNamedPreview(roots) || (item.description || '')
+  }
+  if (item?.itemType === 'CRON_TASKS') {
+    const tasks = Array.isArray(item.details?.cronTasks) ? item.details!.cronTasks! : []
+    return summarizeNamedPreview(tasks.map(row => row.name || row.schedule)) || (item.description || '')
+  }
+  if (item?.itemType === 'SKILLS') {
+    const skills = Array.isArray(item.details?.skills) ? item.details!.skills! : []
+    return summarizeNamedPreview(skills.map(row => row.name)) || (item.description || '')
+  }
+  if (item?.itemType === 'MCP_SERVER_CONFIG') {
+    const servers = Array.isArray(item.details?.mcpServers) ? item.details!.mcpServers! : []
+    return summarizeNamedPreview(servers.map(row => row.name)) || (item.description || '')
+  }
+  return item?.description || ''
+}
+
 export function externalImportProjectItemDescription(item: ExternalImportItem): string {
+  const provider = item?.providerName || externalImportProviderName(item?.providerId || 'claude-code')
+  const detail = externalImportCustomizeItemDetail(item)
+  if (detail && detail !== item?.description) return `${provider} · ${detail}`
   return item?.description || externalImportItemLabel(item)
 }
 
@@ -314,9 +381,9 @@ export function setStep(step: 'provider' | 'items'): void {
   emit()
 }
 
-export function toggleGroup(group: 'tools' | 'projects' | 'chats'): void {
+export function toggleGroup(group: 'tools' | 'projects' | 'chats' | 'cron'): void {
   const summary = externalImportSummary()
-  const groupItems = group === 'tools' ? summary.tools : group === 'projects' ? summary.projects : summary.chats
+  const groupItems = group === 'tools' ? summary.tools : group === 'projects' ? summary.projects : group === 'cron' ? summary.cron : summary.chats
   const state = externalImportGroupState(groupItems)
   groupItems.forEach(({ id }) => {
     if (state === 'on') externalImportState.selectedItemIds.delete(id)

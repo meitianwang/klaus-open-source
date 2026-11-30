@@ -36,7 +36,7 @@ export function skillRoots(provider: ExternalProvider, home: string, cwd?: strin
   const paths: Record<string, string[]> = cwd ? {
     'claude-code': ['.claude/skills'], codex: ['.agents/skills'], qoder: ['.qoder/skills'],
   } : {
-    'claude-code': ['.claude/skills'], codex: ['.agents/skills'], qoder: ['.qoder/skills'],
+    'claude-code': ['.claude/skills'], codex: ['.agents/skills', '.codex/skills'], qoder: ['.qoder/skills'],
   };
   return (paths[provider.id] ?? []).map(path => join(cwd ?? home, path));
 }

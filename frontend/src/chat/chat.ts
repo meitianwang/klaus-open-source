@@ -5027,6 +5027,8 @@ async function init() {
   if (!externalImportRefreshBound) {
     externalImportRefreshBound = true
     window.addEventListener('klaus:external-import-complete', async () => {
+      await refreshProjectWorkspaces({ render: false, refreshWorkdir: false })
+      await refreshCronTasksForSidebar()
       await updateSessionInList({ reorder: true })
     })
   }

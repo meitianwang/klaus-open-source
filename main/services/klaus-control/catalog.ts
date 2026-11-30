@@ -3334,12 +3334,12 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "externalImport",
-    "about": "Importing from other agent clients detected on this machine (claude-code, qoder, codex). Importable item types are SESSIONS, SKILLS, MCP_SERVER_CONFIG and PROJECTS; CONFIG, HOOKS, COMMANDS, SUBAGENTS, AGENTS_MD and PLUGINS are accepted by the wire but always fail with 'no supported conversion'. Import copies; the source client is untouched, and an unchanged session file is skipped on re-import.",
+    "about": "Importing from other agent clients detected on this machine (claude-code, qoder, codex). Importable item types are SESSIONS, CRON_TASKS, SKILLS, MCP_SERVER_CONFIG and PROJECTS; CONFIG, HOOKS, COMMANDS, SUBAGENTS, AGENTS_MD and PLUGINS are accepted by the wire but always fail with 'no supported conversion'. Import copies; the source client is untouched, and an unchanged session or scheduled task is skipped on re-import.",
     "reads": [
       {
         "action": "detect",
         "channel": "external-agent-import:detect",
-        "args": "{ includeHome?: boolean (default true: user-level items and recent sessions), workspaceRoots?: string[] (extra project folders to scan) } — answers ready-made import items ({ providerId, itemType, cwd?, details }); pass the chosen ones to `import` unchanged",
+        "args": "{ includeHome?: boolean (default true: user-level items, scheduled tasks, and recent sessions), workspaceRoots?: string[] (extra project folders to scan for project chats, scheduled tasks, skills, and MCP servers) } — answers ready-made import items ({ providerId, itemType, cwd?, details }); pass the chosen ones to `import` unchanged",
         "confirm": false,
         "currentSession": false
       },
@@ -3355,7 +3355,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "import",
         "channel": "external-agent-import:import",
-        "args": "{ items: [{ providerId: 'claude-code'|'qoder'|'codex', itemType: 'SESSIONS'|'SKILLS'|'MCP_SERVER_CONFIG'|'PROJECTS', cwd?: string (a project root returned by detect or already registered; omit for the user-level scope), details?: { sessions?: [{ path }] (SESSIONS: up to 200 transcript paths from detect), projectRoots?: string[] (PROJECTS) } }] } — at most 1000 items; answers { ok, imported, errors, skipped, projectRoots }",
+        "args": "{ items: [{ providerId: 'claude-code'|'qoder'|'codex', itemType: 'SESSIONS'|'CRON_TASKS'|'SKILLS'|'MCP_SERVER_CONFIG'|'PROJECTS', cwd?: string (a project root returned by detect or already registered; omit for the user-level scope), details?: { sessions?: [{ path }] (SESSIONS: up to 500 transcript paths from detect), cronTasks?: [{ id, name, schedule }] (CRON_TASKS), projectRoots?: string[] (PROJECTS) } }] } — at most 1000 items; answers { ok, imported, errors, skipped, projectRoots }",
         "confirm": false,
         "currentSession": false
       }

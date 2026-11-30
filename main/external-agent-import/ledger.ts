@@ -4,7 +4,7 @@ import { object, string, type JsonObject } from '../services/service-types';
 const LEDGER = 'external_agent_session_imports.json';
 export interface ImportedSessionRecord {
   source_path: string; content_sha256: string; imported_thread_id: string; imported_at: number;
-  source_modified_at?: number; title?: string; engine_import?: boolean;
+  source_modified_at?: number; title?: string; engine_import?: boolean; source_cwd?: string;
 }
 export interface ImportedSourceState { sourceModifiedAtMs?: number; importedAtMs: number }
 const record = (value: unknown): value is JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -20,6 +20,7 @@ export async function loadImportLedger(configRoot: string): Promise<ImportedSess
     ...(Number.isFinite(row.source_modified_at as number) ? { source_modified_at: Number(row.source_modified_at) } : {}),
     ...(typeof row.title === 'string' ? { title: string(row.title) } : {}),
     ...(row.engine_import === true ? { engine_import: true } : {}),
+    ...(typeof row.source_cwd === 'string' && row.source_cwd ? { source_cwd: string(row.source_cwd) } : {}),
   }));
 }
 export async function saveImportLedger(configRoot: string, rows: ImportedSessionRecord[]): Promise<void> {

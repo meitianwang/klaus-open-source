@@ -792,6 +792,7 @@ export const LIBRARY: Record<string, string> = {
   // —— 外部会话导入 ——
   'external-import-external-import-chats': shell(chatsSvg),
   'external-import-external-import-check': shell(checkSvg),
+  'external-import-external-import-cron': shell(clockSvg),
   'external-import-external-import-fallback-provider': shell(codeSvg),
   'external-import-external-import-folder': shell(folderSvg),
   'external-import-external-import-info': shell(infoSvg),

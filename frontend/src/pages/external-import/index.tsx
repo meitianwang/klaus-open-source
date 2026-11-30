@@ -86,7 +86,7 @@ async function maybeShowExternalImportForProject(projectRoot: unknown): Promise<
   }
   const items = externalImportProjectSettingItems(detect)
   if (!items.length) return false
-  initExternalImportState({ ...detect, items })
+  initExternalImportState({ ...detect, items }, { preselectTypes: ['SESSIONS', 'CRON_TASKS'] })
   return new Promise<boolean>(resolve => {
     closeExternalImportProjectDialog()
     const host = document.createElement('div')

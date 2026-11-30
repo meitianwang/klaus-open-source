@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import {
-  dismissOnboarding, externalImportGroupState, externalImportHeaderSourceProviderId,
+  dismissOnboarding, externalImportCustomizeItemDetail, externalImportGroupState, externalImportHeaderSourceProviderId,
   externalImportHasDetectedItems, externalImportItemId, externalImportItemLabel, externalImportItemTypeTitle,
   externalImportProjectItemDescription, externalImportProviderAccent, externalImportProviderLogoSrc,
   externalImportProviders, externalImportRun, externalImportSelectedItems, externalImportState,
@@ -88,7 +88,7 @@ function ProviderRows() {
 }
 
 function OptionRow({ groupKey, state, busy, iconName, title, description, tooltip }: {
-  groupKey: 'tools' | 'projects' | 'chats'
+  groupKey: 'tools' | 'projects' | 'chats' | 'cron'
   state: 'off' | 'on' | 'mixed'
   busy: boolean
   iconName: string
@@ -139,7 +139,7 @@ function OptionRows() {
           tooltip={externalImportTooltipText(summary.tools)}
         />
       )}
-      {summary.projectCount > 0 && (
+      {summary.projects.length > 0 && summary.projectCount > 0 && (
         <OptionRow
           groupKey="projects" state={externalImportGroupState(summary.projects)} busy={busy}
           iconName="external-import-external-import-folder"
@@ -155,6 +155,15 @@ function OptionRows() {
           title={t('external_import_chats_title').replace('{count}', String(summary.chatCount))}
           description={t('external_import_chats_desc')}
           tooltip={externalImportTooltipText(summary.chats)}
+        />
+      )}
+      {summary.cronCount > 0 && (
+        <OptionRow
+          groupKey="cron" state={externalImportGroupState(summary.cron)} busy={busy}
+          iconName="external-import-external-import-cron"
+          title={t('external_import_cron_title').replace('{count}', String(summary.cronCount))}
+          description={t('external_import_cron_desc')}
+          tooltip={externalImportTooltipText(summary.cron)}
         />
       )}
     </>
@@ -225,7 +234,7 @@ function CustomizeModal({ onClose }: { onClose: () => void }) {
                   }}
                 />
                 <span>{externalImportItemLabel(item)}</span>
-                <small>{item.description || ''}</small>
+                <small>{externalImportCustomizeItemDetail(item)}</small>
               </label>
             )
           })}
@@ -335,7 +344,7 @@ function SettingsShell({ children }: { children: React.ReactNode }) {
 
 export function ExternalImportSettingsTab() {
   const t = useT()
-  useSyncExternalStore(subscribe, getVersion)
+  useSyncExternalStore(subscribe, getVersion, getVersion)
   const [phase, setPhase] = useState<SettingsTabPhase>({ kind: 'intro' })
   const [customize, setCustomize] = useState(false)
 
@@ -466,7 +475,7 @@ export function ExternalImportSettingsTab() {
 
 export function ExternalImportProjectDialog({ onFinish }: { onFinish: () => void }) {
   const t = useT()
-  useSyncExternalStore(subscribe, getVersion)
+  useSyncExternalStore(subscribe, getVersion, getVersion)
   const items = externalImportVisibleItems()
   const selectedItems = externalImportSelectedItems()
   const busy = externalImportState.pending || externalImportState.complete
@@ -538,7 +547,7 @@ export function ExternalImportProjectDialog({ onFinish }: { onFinish: () => void
 /** onboarding 覆层容器（导入成功 650ms 后自关）。 */
 export function ExternalImportOnboarding({ onClose }: { onClose: () => void }) {
   const t = useT()
-  useSyncExternalStore(subscribe, getVersion)
+  useSyncExternalStore(subscribe, getVersion, getVersion)
   return (
     <div className={styles['external-import-onboarding-inner']}>
       <ExternalImportFlow

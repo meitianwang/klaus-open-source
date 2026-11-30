@@ -1,8 +1,20 @@
 import { expect, test } from 'bun:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ExternalImportFlow } from './ExternalImport'
-import { externalImportHasDetectedItems, externalImportItemId, externalImportProviders, externalImportState, initExternalImportState, toggleProvider } from './state'
+import { ExternalImportFlow, ExternalImportProjectDialog } from './ExternalImport'
+import {
+  externalImportCustomizeItemDetail,
+  externalImportHasDetectedItems,
+  externalImportItemId,
+  externalImportProjectSettingItems,
+  externalImportProviders,
+  externalImportState,
+  externalImportSummary,
+  initExternalImportState,
+  setStep,
+  toggleGroup,
+  toggleProvider,
+} from './state'
 
 test('external import selects historical chats but requires explicit review of executable and project content', () => {
   const items = ['SESSIONS', 'PROJECTS', 'SKILLS', 'PLUGINS', 'MCP_SERVER_CONFIG', 'CONFIG'].map(itemType => ({ providerId: 'claude-code', itemType }))
@@ -64,3 +76,54 @@ for (const [currentLang, count, empty] of [
     }
   })
 }
+
+test('project dialog and items step include project sessions and scheduled tasks', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { currentLang: 'zh' } })
+  try {
+    const rawItems = [
+      { providerId: 'codex', providerName: 'Codex', itemType: 'PROJECTS', cwd: '/repo/demo', details: { projectRoots: ['/repo/demo'] } },
+      { providerId: 'codex', providerName: 'Codex', itemType: 'SESSIONS', cwd: '/repo/demo', details: { sessions: [{ path: '/a.jsonl.zst', title: '修复迁移问题' }] } },
+      { providerId: 'codex', providerName: 'Codex', itemType: 'CRON_TASKS', cwd: '/repo/demo', details: { cronTasks: [{ id: 'ext-1', name: '每日巡检', schedule: '0 9 * * *' }] } },
+      { providerId: 'claude-code', providerName: 'Claude Code', itemType: 'SKILLS', cwd: '/repo/demo', details: { skills: [{ name: 'release' }] } },
+    ]
+    const projectItems = externalImportProjectSettingItems({ items: rawItems })
+    expect(projectItems.map(i => i.itemType)).toEqual(['SESSIONS', 'CRON_TASKS', 'SKILLS'])
+
+    initExternalImportState({ items: projectItems })
+    const summary = externalImportSummary()
+    expect(summary.chatCount).toBe(1)
+    expect(summary.cronCount).toBe(1)
+    expect(summary.toolsCount).toBe(1)
+    // SESSIONS is preselected while CRON_TASKS and SKILLS start unchecked until toggled.
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[0]))).toBe(true)
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[1]))).toBe(false)
+    toggleGroup('cron')
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[1]))).toBe(true)
+
+    const dialogMarkup = renderToStaticMarkup(createElement(ExternalImportProjectDialog, { onFinish: () => {} }))
+    expect(dialogMarkup).toContain('聊天会话 (1)')
+    expect(dialogMarkup).toContain('定时任务 (1)')
+    expect(dialogMarkup).toContain('每日巡检')
+
+    setStep('items')
+    const flowMarkup = renderToStaticMarkup(createElement(ExternalImportFlow, { mode: 'embedded', onSkip: () => {}, onImported: () => {} }))
+    expect(flowMarkup).toContain('data-external-import-group="cron"')
+    expect(flowMarkup).not.toContain('data-external-import-group="projects"')
+    expect(flowMarkup).toContain('定时任务 (1)')
+    expect(externalImportCustomizeItemDetail(rawItems[0]!)).toBe('/repo/demo')
+    expect(externalImportCustomizeItemDetail(rawItems[1]!)).toBe('修复迁移问题')
+    expect(externalImportCustomizeItemDetail(rawItems[2]!)).toBe('每日巡检')
+    expect(externalImportCustomizeItemDetail(rawItems[3]!)).toBe('release')
+
+    // Project dialog entry preselects both project chats and scheduled tasks while keeping skills optional.
+    initExternalImportState({ items: projectItems }, { preselectTypes: ['SESSIONS', 'CRON_TASKS'] })
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[0]))).toBe(true)
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[1]))).toBe(true)
+    expect(externalImportState.selectedItemIds.has(externalImportItemId(projectItems[2]))).toBe(false)
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+

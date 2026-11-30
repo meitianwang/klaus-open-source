@@ -49,6 +49,7 @@ export async function discoverSkills(provider: ExternalProvider, home: string, c
     catch (error) { skipped.push(provider.name + ' skills: ' + String(error)); continue; }
     for (const folder of (await names(root)).slice(0, 1000)) {
       checkCancelled(signal);
+      if (folder.startsWith('.')) continue;
       if (!validChild(folder)) { skipped.push(provider.name + ' skills/' + folder + ': unsupported name'); continue; }
       try {
         const source = await withinSource(join(root, folder), root);
@@ -67,6 +68,16 @@ export async function discoverSkills(provider: ExternalProvider, home: string, c
         else throw error;
       }
     }
+  }
+  if (!cwd) {
+    const seenNames = new Set<string>(), seenFolders = new Set<string>();
+    const deduped = candidates.filter(skill => {
+      if (seenNames.has(skill.name) || seenFolders.has(skill.folder)) return false;
+      seenNames.add(skill.name);
+      seenFolders.add(skill.folder);
+      return true;
+    });
+    return { skills: deduped.slice(0, 80), skipped: [...new Set(skipped)] };
   }
   const byName = new Map<string, number>(), folders = new Map<string, number>();
   for (const skill of candidates) { byName.set(skill.name, (byName.get(skill.name) ?? 0) + 1); folders.set(skill.folder, (folders.get(skill.folder) ?? 0) + 1); }

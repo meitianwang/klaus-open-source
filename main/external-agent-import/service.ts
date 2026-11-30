@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import type { Json } from '../ipc/contract';
+import type { CronStore } from '../services/cron-store';
 import { checkCancelled } from '../services/download';
 import { EscapedLinkError, PendingAcquisitions, UnreadableSourceError, copyExtensionTree } from '../services/extensions/acquisition';
 import { DirectoryMutations } from '../services/extensions/directory-mutations';
@@ -10,23 +10,25 @@ import type { HookStyleService } from '../services/extensions/hooks-styles';
 import type { SkillService } from '../services/extensions/skills';
 import type { PluginService } from '../services/extensions/plugins';
 import type { McpConfigurationService } from '../services/mcp/configuration';
-import { bindSessionWorkdir } from '../services/session-store';
 import { errorMessage, object, string, type EngineRequest, type JsonObject } from '../services/service-types';
-import type { WorkspaceStore } from '../services/workspaces';
+import { pathInside, type WorkspaceStore } from '../services/workspaces';
 import { ExternalImportCatalog, type CatalogOptions } from './catalog';
+import { loadCodexStoreSnapshot } from './codex-store';
+import { discoverExternalCronTasks } from './cron';
 import { directory, present, unique } from './files';
 import type { ExternalProvider } from './providers';
 import { discoverSkills } from './skills';
 import { loadImportLedger, recordCompletedImport } from './ledger';
 import { readExternalTranscript, importedThreadId, sourceTitles } from './transcripts';
 
-export interface ExternalAgentImportDeps extends Omit<CatalogOptions, 'configRoot'> {
+export interface ExternalAgentImportDeps extends Omit<CatalogOptions, 'configRoot' | 'existingCronTasks'> {
   workspaces: WorkspaceStore;
   request: EngineRequest;
   skills: Pick<SkillService, 'withMutation'>;
   hooks: Pick<HookStyleService, 'withMutation'>;
   mcp: Pick<McpConfigurationService, 'importJson' | 'scopeList' | 'scopeMutate'>;
   plugins: Pick<PluginService, 'install' | 'toggle'>;
+  cron?: Pick<CronStore, 'listTasks' | 'upsertTask'>;
   onChanged: () => void | Promise<void>;
 }
 const record = (value: unknown): value is JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -36,7 +38,12 @@ export class ExternalAgentImportService {
   private readonly pending = new PendingAcquisitions();
   private readonly mutations: DirectoryMutations;
   constructor(private readonly deps: ExternalAgentImportDeps) {
-    this.catalog = new ExternalImportCatalog({ ...deps, configRoot: deps.workspaces.configRoot, knownProjects: () => deps.workspaces.registeredProjectRoots() });
+    this.catalog = new ExternalImportCatalog({
+      ...deps,
+      configRoot: deps.workspaces.configRoot,
+      knownProjects: () => deps.workspaces.registeredProjectRoots(),
+      existingCronTasks: () => deps.cron?.listTasks() ?? [],
+    });
     this.mutations = new DirectoryMutations(deps.workspaces);
   }
   detect(payload: JsonObject): Promise<Json> { return this.pending.run(signal => this.catalog.detect(payload, signal)); }
@@ -82,17 +89,61 @@ export class ExternalAgentImportService {
   status(): Promise<Json> {
     return this.pending.run(async () => { const rows = await loadImportLedger(this.deps.workspaces.configRoot); return { importedSessionCount: rows.length, latestImportedAtMs: rows.length ? Math.max(...rows.map(row => row.imported_at)) * 1000 : null }; });
   }
+  /** Binds previously imported projectless sessions whose source working directory falls under a newly registered project. */
+  private async rebindPreviouslyImportedSessions(registeredProject: string): Promise<number> {
+    const rows = await loadImportLedger(this.deps.workspaces.configRoot);
+    if (!rows.length) return 0;
+    const canonicalProject = await realpath(registeredProject).catch(() => resolve(registeredProject));
+    let rebound = 0;
+    for (const row of rows) {
+      if (row.engine_import !== true || !row.source_cwd) continue;
+      if (this.deps.workspaces.projectAssignment(row.imported_thread_id)) continue;
+      const canonicalSource = await realpath(row.source_cwd).catch(() => resolve(row.source_cwd!));
+      if (!pathInside(canonicalSource, canonicalProject)) continue;
+      if (this.deps.workspaces.assignImportedSessionToProject(row.imported_thread_id, registeredProject)) rebound++;
+    }
+    return rebound;
+  }
   private async sessions(provider: ExternalProvider, details: JsonObject, signal: AbortSignal, projectRoots: Set<string>, saved: (count: number) => void, failed: (error: unknown) => void): Promise<void> {
     const selected = Array.isArray(details.sessions) ? details.sessions : [];
-    if (selected.length > 200) throw new Error('Too many selected external sessions');
-    const titles = await sourceTitles(provider, this.deps.home, signal);
+    if (selected.length > 500) throw new Error('Too many selected external sessions');
+    const codexStore = provider.id === 'codex'
+      ? await loadCodexStoreSnapshot(this.deps.home, this.deps.workspaces.configRoot, this.catalog.providers, signal)
+      : undefined;
+    const titles = await sourceTitles(provider, this.deps.home, signal, codexStore);
+    const ledgerRows = await loadImportLedger(this.deps.workspaces.configRoot);
     for (const row of selected) {
       try {
         checkCancelled(signal); const path = string(object(row).path);
-        const parsed = await readExternalTranscript(provider, path, { ...this.catalog.options, providers: this.catalog.providers, knownProjects: this.deps.workspaces.registeredProjectRoots(), titles }, signal);
-        const hash = createHash('sha256').update(parsed.bytes).digest('hex'), threadId = importedThreadId(parsed.path, hash), rows = await loadImportLedger(this.deps.workspaces.configRoot);
+        const parsed = await readExternalTranscript(
+          provider,
+          path,
+          {
+            ...this.catalog.options,
+            providers: this.catalog.providers,
+            knownProjects: this.deps.workspaces.registeredProjectRoots(),
+            titles,
+            codexStore,
+          },
+          signal,
+        );
+        const hash = parsed.contentSha256, threadId = importedThreadId(parsed.path, hash);
+        const prior = ledgerRows.find(entry => entry.source_path === parsed.path && entry.content_sha256 === hash && entry.engine_import === true && entry.imported_thread_id === threadId);
         // Legacy records prove a past compatibility-file import, not a current engine rollout.
-        if (rows.some(row => row.source_path === parsed.path && row.content_sha256 === hash && row.engine_import === true && row.imported_thread_id === threadId)) continue;
+        if (prior) {
+          if (parsed.project && !this.deps.workspaces.projectAssignment(threadId)) {
+            if (this.deps.workspaces.assignImportedSessionToProject(threadId, parsed.project)) {
+              projectRoots.add(parsed.project);
+              saved(1);
+            }
+          }
+          if (parsed.sourceCwd && !prior.source_cwd) {
+            const updatedEntry = { ...prior, source_cwd: parsed.sourceCwd };
+            await recordCompletedImport(this.deps.workspaces.configRoot, updatedEntry);
+            Object.assign(prior, updatedEntry);
+          }
+          continue;
+        }
         const cwd = parsed.project ?? await managedPath(this.deps.workspaces.configRoot, 'sessions/' + threadId, true);
         if (!parsed.project) await mkdir(cwd, { recursive: true, mode: 0o700 });
         const params: JsonObject = { threadId, cwd, ...(parsed.title ? { title: parsed.title } : {}),
@@ -105,19 +156,90 @@ export class ExternalAgentImportService {
         const reply = await this.deps.workspaces.withDirectoryOperation(async () => [cwd], () => this.request('engine/importExternalSession', params));
         if (reply.threadId !== threadId || reply.persisted !== true || typeof reply.alreadyImported !== 'boolean' || reply.messageCount !== parsed.messages.length) throw new Error('The engine did not confirm external session persistence');
         saved(1);
-        if (parsed.project) { bindSessionWorkdir(threadId, cwd, this.deps.workspaces.configRoot); projectRoots.add(parsed.project); }
-        await recordCompletedImport(this.deps.workspaces.configRoot, { source_path: parsed.path, content_sha256: hash, imported_thread_id: threadId,
-          imported_at: Math.floor((this.deps.now ?? Date.now)() / 1000), source_modified_at: parsed.sourceModifiedAtMs, ...(parsed.title ? { title: parsed.title } : {}), engine_import: true });
+        if (parsed.project) {
+          this.deps.workspaces.assignImportedSessionToProject(threadId, parsed.project);
+          projectRoots.add(parsed.project);
+        }
+        const completedEntry = {
+          source_path: parsed.path,
+          content_sha256: hash,
+          imported_thread_id: threadId,
+          imported_at: Math.floor((this.deps.now ?? Date.now)() / 1000),
+          source_modified_at: parsed.sourceModifiedAtMs,
+          ...(parsed.title ? { title: parsed.title } : {}),
+          ...(parsed.sourceCwd ? { source_cwd: parsed.sourceCwd } : {}),
+          engine_import: true,
+        };
+        await recordCompletedImport(this.deps.workspaces.configRoot, completedEntry);
+        ledgerRows.push(completedEntry);
       } catch (error) { failed(error); if (signal.aborted) break; }
     }
   }
+  private async cronTasks(
+    provider: ExternalProvider,
+    cwd: string | undefined,
+    details: JsonObject,
+    signal: AbortSignal,
+    projectRoots: Set<string>,
+    saved: (count: number) => void,
+    skipped: (message: string) => void,
+  ): Promise<void> {
+    if (!this.deps.cron) throw new Error('Scheduled task storage is unavailable');
+    const now = (this.deps.now ?? Date.now)();
+    const existing = this.deps.cron.listTasks();
+    const codexStore = provider.id === 'codex'
+      ? await loadCodexStoreSnapshot(this.deps.home, this.deps.workspaces.configRoot, this.catalog.providers, signal)
+      : undefined;
+    const discovered = await discoverExternalCronTasks(provider, {
+      home: this.deps.home,
+      configRoot: this.deps.workspaces.configRoot,
+      providers: this.catalog.providers,
+      cwd,
+      now,
+      existingTasks: existing,
+      codexStore,
+    }, signal);
+    for (const message of discovered.skipped) skipped(message);
+
+    const requestedIds = Array.isArray(details.cronTasks) && details.cronTasks.length > 0
+      ? new Set((details.cronTasks as JsonObject[]).map(row => string(row.id)).filter(Boolean))
+      : null;
+    const toSave = requestedIds ? discovered.tasks.filter(task => requestedIds.has(task.id)) : discovered.tasks;
+    let count = 0;
+    for (const task of toSave) {
+      checkCancelled(signal);
+      this.deps.cron.upsertTask({
+        id: task.id,
+        name: task.name,
+        schedule: task.schedule,
+        ...(task.timezone ? { timezone: task.timezone } : {}),
+        prompt: task.prompt,
+        enabled: task.enabled,
+        deleteAfterRun: task.deleteAfterRun,
+        ...(task.workdir ? { workdir: task.workdir } : {}),
+        ...(task.thinking ? { thinking: task.thinking } : {}),
+        notificationPolicy: task.notificationPolicy,
+        createdBy: task.createdBy,
+        ...(task.createdAt ? { createdAt: task.createdAt } : {}),
+      });
+      if (task.workdir) projectRoots.add(task.workdir);
+      count++;
+    }
+    if (count) saved(count);
+  }
   import(payload: JsonObject): Promise<Json> {
     return this.pending.run(signal => this.mutations.run(async () => {
-      const imported: JsonObject = {}, errors: string[] = [], skipped: string[] = [], projectRoots = new Set<string>(); let mcpChanged = false;
+      const imported: JsonObject = {}, errors: string[] = [], skipped: string[] = [], projectRoots = new Set<string>(); let mcpChanged = false, cronChanged = false;
       const add = (type: string, count: number): void => { if (count) Object.defineProperty(imported, type, { value: Number(imported[type] ?? 0) + count, enumerable: true, configurable: true, writable: true }); };
       const items = payload.items;
       if (!Array.isArray(items) || items.length > 1000) return { ok: false, imported, errors: ['An array of at most 1000 import items is required'], skipped, projectRoots: [], changed: false, mcpChanged: false };
-      for (const raw of items) {
+      // Register project folders first so sessions and project-scoped configurations in the same batch bind to them.
+      const orderedItems = [...items].sort((left, right) => {
+        const leftFirst = string(object(left).itemType) === 'PROJECTS' ? 0 : 1;
+        const rightFirst = string(object(right).itemType) === 'PROJECTS' ? 0 : 1;
+        return leftFirst - rightFirst;
+      });
+      for (const raw of orderedItems) {
         const item = object(raw), type = string(item.itemType);
         try {
           checkCancelled(signal); const provider = this.catalog.provider(string(item.providerId)), cwd = await this.cwd(item.cwd), details = object(item.details);
@@ -155,19 +277,39 @@ export class ExternalAgentImportService {
             for (const value of unique(roots.filter((value): value is string => typeof value === 'string'))) {
               const root = await this.cwd(value); if (!root) continue;
               projectRoots.add(root);
-              if (registered.has(root)) continue;
-              const added = object(this.deps.workspaces.projectsAdd({ path: root }));
-              if (added.error) throw new Error(errorMessage(added.error));
-              registered.add(root); add(type, 1);
+              if (!registered.has(root)) {
+                const added = object(this.deps.workspaces.projectsAdd({ path: root }));
+                if (added.error) throw new Error(errorMessage(added.error));
+                registered.add(root); add(type, 1);
+              }
+              const rebound = await this.rebindPreviouslyImportedSessions(root);
+              if (rebound) add('SESSIONS', rebound);
             }
           } else if (type === 'SESSIONS') await this.sessions(provider, details, signal, projectRoots, count => add(type, count), error => errors.push(provider.name + ' session: ' + errorMessage(error)));
-          else throw new Error('Unsupported import item: ' + type);
+          else if (type === 'CRON_TASKS') {
+            await this.cronTasks(provider, cwd, details, signal, projectRoots, count => { add(type, count); cronChanged = true; }, message => skipped.push(message));
+          } else throw new Error('Unsupported import item: ' + type);
         } catch (error) { errors.push(string(item.providerId) + ' ' + type + ': ' + errorMessage(error)); if (signal.aborted) break; }
       }
       const changed = Object.keys(imported).length > 0;
       if (changed) try { await this.deps.onChanged(); } catch (error) { errors.push('Imported content was saved, but reloading failed: ' + errorMessage(error)); }
-      return { ok: !errors.length, imported, errors, skipped, projectRoots: [...projectRoots].sort(), changed, mcpChanged };
-    }, async () => [this.deps.workspaces.configRoot, ...await Promise.all((Array.isArray(payload.items) ? payload.items : []).map(item => this.cwd(object(item).cwd))).then(paths => paths.filter((path): path is string => Boolean(path)))]));
+      return { ok: !errors.length, imported, errors, skipped, projectRoots: [...projectRoots].sort(), changed, mcpChanged, ...(cronChanged ? { cronChanged: true } : {}) };
+    }, async () => {
+      const roots: string[] = [this.deps.workspaces.configRoot];
+      for (const raw of Array.isArray(payload.items) ? payload.items : []) {
+        const entry = object(raw);
+        const resolved = await this.cwd(entry.cwd);
+        if (resolved) roots.push(resolved);
+        if (string(entry.itemType) === 'PROJECTS') {
+          const projectPaths = Array.isArray(object(entry.details).projectRoots) ? object(entry.details).projectRoots as unknown[] : [];
+          for (const candidate of projectPaths) {
+            const projectRoot = await this.cwd(candidate);
+            if (projectRoot) roots.push(projectRoot);
+          }
+        }
+      }
+      return unique(roots);
+    }));
   }
   async close(): Promise<void> { this.pending.abort(); await this.mutations.close(); await this.pending.close(); }
 }

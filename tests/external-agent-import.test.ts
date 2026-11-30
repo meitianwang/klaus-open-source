@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, realpath, rm, symlink, truncate, utimes } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, realpath, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 import type { Json } from '../main/ipc/contract';
+import { convertRruleToCron } from '../main/external-agent-import/cron';
 import { externalProviders } from '../main/external-agent-import/providers';
 import { importedThreadId, readExternalTranscript, sourceProject, titleCandidate } from '../main/external-agent-import/transcripts';
-import { object, type JsonObject } from '../main/services/service-types';
+import { MAX_EXTRACT_BYTES } from '../main/services/extensions/acquisition';
+import { object, string, type JsonObject } from '../main/services/service-types';
 import { kvGet, kvSet } from '../main/services/settings';
 import { Harness } from './harness';
 import { importFixture, materialize, put, scrub, substitute, vectors, type ImportFixture } from './external-import-fixture';
@@ -131,7 +135,7 @@ void (async () => {
     const f = await importFixture(); try {
       await put(join(f.home, '.claude/skills/good/SKILL.md'), 'copied');
       const oversized = join(f.home, '.claude/skills/too-large/SKILL.md');
-      await put(oversized, ''); await truncate(oversized, 512 * 1024 ** 2 + 1);
+      await put(oversized, ''); await truncate(oversized, MAX_EXTRACT_BYTES + 1);
       const result = object(await f.service.import({ items: [item('SKILLS')] }));
       assert.equal(result.ok, true); assert.deepEqual(result.errors, []);
       assert.equal((result.skipped as string[]).length, 1); assert.match(String(result.skipped), /too-large/);
@@ -710,6 +714,562 @@ void (async () => {
       for (const id of removed) assert.match(String(result.errors), new RegExp('Unsupported external provider: ' + id));
       assert.equal(f.calls.length, 0);
       assert.deepEqual(f.workspaces.registeredProjectRoots(), []);
+    } finally { await f.close(); }
+  });
+  await h.test('Codex Guardian review and subagent rollouts are skipped while zstd rollouts and cleaned index titles import', async () => {
+    const f = await importFixture(); try {
+      await f.workspaces.projectsAdd({ path: f.ws });
+      const sessionsDir = join(f.home, '.codex/sessions/2026/11/28');
+      await mkdir(sessionsDir, { recursive: true });
+      const guardianPath = join(sessionsDir, 'rollout-guardian.jsonl.zst');
+      const subagentPath = join(sessionsDir, 'rollout-subagent.jsonl.zst');
+      const mainZstPath = join(sessionsDir, 'rollout-main.jsonl.zst');
+      const dupPlainPath = join(sessionsDir, 'rollout-dup.jsonl');
+      const dupZstPath = join(sessionsDir, 'rollout-dup.jsonl.zst');
+
+      const writeZst = async (target: string, rows: unknown[]) => {
+        await writeFile(target, zstdCompressSync(Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n')));
+      };
+
+      await writeZst(guardianPath, [
+        { type: 'session_meta', payload: { id: 'guardian-1', cwd: f.ws, parent_thread_id: 'main-1', source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review' } },
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Guardian review check' }] } },
+      ]);
+      await writeZst(subagentPath, [
+        { type: 'session_meta', payload: { id: 'sub-1', cwd: f.ws, parent_thread_id: 'main-1', source: { subagent: { thread_spawn: { parent_thread_id: 'main-1' } } }, thread_source: 'subagent' } },
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Delegated subtask' }] } },
+      ]);
+      await writeZst(mainZstPath, [
+        { type: 'session_meta', payload: { id: 'main-1', cwd: f.ws, source: 'vscode', thread_source: 'user', forked_from_id: 'prior-user-thread' } },
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Fix project migration' }] } },
+        { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] } },
+      ]);
+      await put(dupPlainPath, [
+        { type: 'session_meta', payload: { id: 'dup-1', cwd: f.ws, source: 'vscode', thread_source: 'user' } },
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Plain rollout wins' }] } },
+      ].map(row => JSON.stringify(row)).join('\n'));
+      await writeZst(dupZstPath, [
+        { type: 'session_meta', payload: { id: 'dup-1', cwd: f.ws, source: 'vscode', thread_source: 'user' } },
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Compressed duplicate' }] } },
+      ]);
+
+      await put(join(f.home, '.codex/session_index.jsonl'), [
+        { id: 'guardian-1', thread_name: 'Guardian review' },
+        { id: 'main-1', thread_name: '# Files mentioned by the user:\n\n## screenshot.png: /tmp/screenshot.png\n\n## My request:\nReal title after attachment header' },
+      ].map(row => JSON.stringify(row)).join('\n'));
+
+      await mkdir(join(f.home, '.claude/projects/slug/subagents'), { recursive: true });
+      await put(join(f.home, '.claude/projects/slug/subagents/agent-1.jsonl'), transcript(f.ws, 'Claude subagent transcript'));
+
+      const detected = object(await f.service.detect({}));
+      const codexSessions = object((detected.items as JsonObject[]).find(row => row.providerId === 'codex' && row.itemType === 'SESSIONS')?.details).sessions as JsonObject[];
+      assert.deepEqual(codexSessions.map(row => row.path).sort(), [dupPlainPath, mainZstPath].sort());
+      assert.equal(codexSessions.find(row => row.path === mainZstPath)?.title, 'Real title after attachment header');
+      assert(!(detected.items as JsonObject[]).some(row => row.providerId === 'claude-code' && row.itemType === 'SESSIONS'));
+
+      const imported = object(await f.service.import({ items: [(detected.items as JsonObject[]).find(row => row.providerId === 'codex' && row.itemType === 'SESSIONS')!] }));
+      assert.equal(imported.ok, true);
+      assert.equal(object(imported.imported).SESSIONS, 2);
+    } finally { await f.close(); }
+  });
+  await h.test('batch project + session import orders PROJECTS first and rebinds earlier projectless imports without changing activeRoot', async () => {
+    const f = await importFixture(); try {
+      const otherActive = join(f.temp, 'active-project');
+      await mkdir(otherActive, { recursive: true });
+      await f.workspaces.projectsAdd({ path: otherActive });
+      kvSet('workspace.active_root', otherActive, f.root);
+      assert.equal(object(f.workspaces.projectsList()).activeRoot, otherActive);
+
+      const projectA = join(f.temp, 'project-alpha');
+      const projectB = join(f.temp, 'project-beta');
+      await mkdir(projectA, { recursive: true });
+      await mkdir(projectB, { recursive: true });
+
+      const sessionAPath = join(f.home, '.claude/projects/alpha/chat-a.jsonl');
+      const sessionBPath = join(f.home, '.claude/projects/beta/chat-b.jsonl');
+      const oldProjectSessionPath = join(f.home, '.claude/projects/beta/chat-old.jsonl');
+      await put(sessionAPath, transcript(projectA, 'Alpha conversation'));
+      await put(sessionBPath, transcript(projectB, 'Beta recent conversation'));
+      await put(oldProjectSessionPath, [
+        { type: 'user', cwd: projectB, timestamp: '2025-05-01T01:00:00.000Z', uuid: 'u-old', message: { role: 'user', content: 'Older project conversation' } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Older answer' }] } },
+      ].map(row => JSON.stringify(row)).join('\n'));
+      const oldTime = new Date(Date.now() - 90 * 86_400_000);
+      await utimes(oldProjectSessionPath, oldTime, oldTime);
+
+      // Step 1: Import session B BEFORE project B is registered -> projectless import, then register project B -> rebinds session B!
+      const step1 = object(await f.service.import({ items: [item('SESSIONS', { sessions: [{ path: sessionBPath }] }, 'claude-code')] }));
+      assert.equal(step1.ok, true);
+      const hashB = createHash('sha256').update(await readFile(sessionBPath)).digest('hex');
+      const threadIdB = importedThreadId(await realpath(sessionBPath), hashB);
+      assert.equal(f.workspaces.projectAssignment(threadIdB), undefined);
+
+      // Step 2: Scoped project detection on project B discovers the 90-day-old conversation for that project.
+      const projectDetect = object(await f.service.detect({ includeHome: false, workspaceRoots: [projectB] }));
+      const scopedSessionsItem = (projectDetect.items as JsonObject[]).find(row => row.providerId === 'claude-code' && row.itemType === 'SESSIONS' && row.cwd === projectB)!;
+      assert(scopedSessionsItem, 'project-scoped detection finds historical chats for that project');
+      assert.deepEqual((object(scopedSessionsItem.details).sessions as JsonObject[]).map(row => row.path), [oldProjectSessionPath]);
+
+      // Step 3: Import SESSIONS + PROJECTS in reverse order (SESSIONS listed before PROJECTS) for project A and project B.
+      await f.service.detect({ workspaceRoots: [projectA, projectB] });
+      const batch = object(await f.service.import({
+        items: [
+          item('SESSIONS', { sessions: [{ path: sessionAPath }, { path: oldProjectSessionPath }] }, 'claude-code'),
+          item('PROJECTS', { projectRoots: [projectA, projectB] }, 'claude-code'),
+        ],
+      }));
+      assert.equal(batch.ok, true);
+      const hashA = createHash('sha256').update(await readFile(sessionAPath)).digest('hex');
+      const threadIdA = importedThreadId(await realpath(sessionAPath), hashA);
+      assert.equal(f.workspaces.projectAssignment(threadIdA), projectA);
+      assert.equal(f.workspaces.projectAssignment(threadIdB), projectB);
+      assert.equal(kvGet('workspace.active_root', f.root), otherActive);
+      const decorated = f.workspaces.decorateSessionRows([
+        { id: threadIdB, workdir: f.workspaces.resolveSessionDirectory(threadIdB) },
+      ]) as JsonObject[];
+      assert.equal(decorated[0]?.projectRoot, projectB);
+      assert.equal(decorated[0]?.workdir, projectB);
+    } finally { await f.close(); }
+  });
+  await h.test('Codex saved projects and scheduled tasks (SQLite + TOML + Claude JSON) migrate idempotently', async () => {
+    const f = await importFixture(); try {
+      const savedRepo = join(f.temp, 'codex-saved-repo');
+      await mkdir(savedRepo, { recursive: true });
+
+      await mkdir(join(f.home, '.codex/sqlite'), { recursive: true });
+      const stateDb = new DatabaseSync(join(f.home, '.codex/state_5.sqlite'));
+      stateDb.exec('CREATE TABLE project_roots (root_path TEXT PRIMARY KEY)');
+      stateDb.prepare('INSERT INTO project_roots(root_path) VALUES (?), (?)').run(savedRepo, f.home);
+      stateDb.close();
+
+      const codexDb = new DatabaseSync(join(f.home, '.codex/sqlite/codex.db'));
+      codexDb.exec(`CREATE TABLE automations (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
+        cwds TEXT NOT NULL, rrule TEXT, kind TEXT, notification_policy TEXT, reasoning_effort TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`);
+      codexDb.prepare(`INSERT INTO automations VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+        'daily-check', 'Daily Repo Triage', 'Inspect open issues and summarize', 'ACTIVE',
+        JSON.stringify([savedRepo]), 'DTSTART;TZID=Asia/Shanghai:20261101T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30',
+        'cron', 'all_runs', 'high', 1762000000000, 1762000000000,
+      );
+      codexDb.prepare(`INSERT INTO automations VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+        'heartbeat-skip', 'Thread Heartbeat', 'Continue thread', 'ACTIVE',
+        '[]', 'FREQ=HOURLY;INTERVAL=1;BYMINUTE=0', 'heartbeat', 'failed_runs_only', null, 1762000000000, 1762000000000,
+      );
+      codexDb.close();
+
+      await put(join(f.home, '.codex/automations/paused-toml/automation.toml'), [
+        'version = 1',
+        'id = "paused-toml"',
+        'name = "Hourly Digest"',
+        'prompt = "Summarize commits"',
+        'status = "PAUSED"',
+        'rrule = "FREQ=HOURLY;INTERVAL=4;BYMINUTE=15"',
+        'cwds = []',
+        'created_at = 1762000000000',
+        'updated_at = 1762000005000',
+      ].join('\n'));
+
+      await put(join(savedRepo, '.claude/scheduled_tasks.json'), JSON.stringify({
+        tasks: [
+          { id: 'cc-rec', cron: '0 10 * * 1-5', prompt: 'Run project health check\nwith details', createdAt: 1762000000000, recurring: true },
+          { id: 'cc-once', cron: '45 18 15 12 *', prompt: 'One-shot release reminder', createdAt: 1762000000000, recurring: false },
+        ],
+      }));
+
+      // Verify RRULE conversion edge cases directly as well.
+      assert.deepEqual(convertRruleToCron('FREQ=HOURLY;INTERVAL=24;BYMINUTE=0'), { schedule: '0 0 * * *', deleteAfterRun: false });
+      assert.deepEqual(convertRruleToCron('FREQ=MONTHLY;BYMONTHDAY=1,15;BYHOUR=8;BYMINUTE=5;COUNT=1'), { schedule: '5 8 1,15 * *', deleteAfterRun: true });
+
+      const homeDetect = object(await f.service.detect({ workspaceRoots: [savedRepo] }));
+      const items = homeDetect.items as JsonObject[];
+      const codexProjects = items.find(row => row.providerId === 'codex' && row.itemType === 'PROJECTS' && row.cwd === null);
+      assert.deepEqual(object(codexProjects?.details).projectRoots, [savedRepo]);
+
+      const codexGlobalCron = items.find(row => row.providerId === 'codex' && row.itemType === 'CRON_TASKS' && row.cwd === null)!;
+      assert.equal((object(codexGlobalCron.details).cronTasks as JsonObject[]).length, 2);
+
+      const claudeProjectCron = items.find(row => row.providerId === 'claude-code' && row.itemType === 'CRON_TASKS' && row.cwd === savedRepo)!;
+      assert.equal((object(claudeProjectCron.details).cronTasks as JsonObject[]).length, 2);
+
+      const imported = object(await f.service.import({ items: [codexProjects!, codexGlobalCron, claudeProjectCron] }));
+      assert.equal(imported.ok, true);
+      assert.equal(object(imported.imported).CRON_TASKS, 4);
+      assert(Array.isArray(imported.skipped) && (imported.skipped as string[]).some(msg => msg.includes('heartbeat')));
+
+      const storedTasks = f.cron.listTasks();
+      assert.equal(storedTasks.length, 4);
+      const daily = storedTasks.find(row => row.name === 'Daily Repo Triage')!;
+      assert.equal(daily.schedule, '30 9 * * 1,2,3,4,5');
+      assert.equal(daily.timezone, 'Asia/Shanghai');
+      assert.equal(daily.workdir, savedRepo);
+      assert.equal(daily.enabled, true);
+      assert.equal(daily.notificationPolicy, 'all_runs');
+      assert.equal(daily.thinking, 'high');
+
+      const paused = storedTasks.find(row => row.name === 'Hourly Digest')!;
+      assert.equal(paused.schedule, '15 */4 * * *');
+      assert.equal(paused.enabled, false);
+
+      const ccOnce = storedTasks.find(row => row.name === 'One-shot release reminder')!;
+      assert.equal(ccOnce.deleteAfterRun, true);
+      assert.equal(ccOnce.workdir, savedRepo);
+
+      // Re-detecting after import does not re-offer unchanged scheduled tasks.
+      const secondDetect = object(await f.service.detect({ workspaceRoots: [savedRepo] }));
+      assert(!(secondDetect.items as JsonObject[]).some(row => row.itemType === 'CRON_TASKS'));
+    } finally { await f.close(); }
+  });
+  await h.test('Codex state database and global state resolve zstd path drift, worktree assignments, archived threads, and scratch isolation', async () => {
+    const f = await importFixture(); try {
+      const rawRepoMain = join(f.temp, 'repo-main');
+      const rawRepoExtra = join(f.temp, 'repo-extra');
+      const worktreeDir = join(f.home, '.codex/worktrees/8f1a/repo-main');
+      const scratchDir = join(f.home, 'Documents/Codex/scratch-pad');
+      await mkdir(rawRepoMain, { recursive: true });
+      await mkdir(rawRepoExtra, { recursive: true });
+      await mkdir(worktreeDir, { recursive: true });
+      await mkdir(scratchDir, { recursive: true });
+      const repoMain = await realpath(rawRepoMain);
+      const repoExtra = await realpath(rawRepoExtra);
+
+      const zstdcompress = (lines: unknown[]) => zstdCompressSync(Buffer.from(lines.map(row => JSON.stringify(row)).join('\n') + '\n', 'utf-8'));
+      const writeRolloutZst = async (target: string, lines: unknown[], mtimeDate?: Date) => {
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, zstdcompress(lines));
+        if (mtimeDate) await utimes(target, mtimeDate, mtimeDate);
+      };
+
+      const supersededArchivedZst = join(f.home, '.codex/archived_sessions/rollout-2026-09-01T09-59-00-019aaaa1-1111-7111-8111-111111111111.jsonl.zst');
+      const archivedPlainInDb = join(f.home, '.codex/archived_sessions/rollout-2026-09-01T10-00-00-019aaaa1-1111-7111-8111-111111111111_019aaaa9-9999-7999-8999-999999999999.jsonl');
+      const archivedActualZst = archivedPlainInDb + '.zst';
+      const oldDate = new Date(Date.now() - 45 * 86_400_000);
+      await writeRolloutZst(supersededArchivedZst, [
+        { timestamp: oldDate.toISOString(), type: 'session_meta', payload: { id: '019aaaa1-1111-7111-8111-111111111111', cwd: repoMain, source: 'vscode', thread_source: 'user' } },
+        { timestamp: oldDate.toISOString(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Superseded pre-rewind prompt' }] } },
+      ], new Date(oldDate.getTime() - 60_000));
+      await writeRolloutZst(archivedActualZst, [
+        { timestamp: oldDate.toISOString(), type: 'session_meta', payload: { id: '019aaaa1-1111-7111-8111-111111111111', cwd: repoMain, source: 'vscode', thread_source: 'user' } },
+        { timestamp: oldDate.toISOString(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Archived raw prompt' }] } },
+        { timestamp: oldDate.toISOString(), type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Archived reply' }] } },
+      ], oldDate);
+
+      const worktreeRolloutZst = join(f.home, '.codex/sessions/2026/11/28/rollout-2026-11-28T10-00-00-019bbbb2-2222-7222-8222-222222222222.jsonl.zst');
+      await writeRolloutZst(worktreeRolloutZst, [
+        { timestamp: '2026-11-28T10:00:00.000Z', type: 'session_meta', payload: { id: '019bbbb2-2222-7222-8222-222222222222', cwd: worktreeDir, source: 'vscode', thread_source: 'user' } },
+        { timestamp: '2026-11-28T10:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Implement feature in worktree' }] } },
+      ]);
+
+      const scratchRollout = join(f.home, '.codex/sessions/2026/11/29/rollout-2026-11-29T10-00-00-019cccc3-3333-7333-8333-333333333333.jsonl');
+      await put(scratchRollout, [
+        { timestamp: '2026-11-29T10:00:00.000Z', type: 'session_meta', payload: { id: '019cccc3-3333-7333-8333-333333333333', cwd: scratchDir, source: 'vscode', thread_source: 'user' } },
+        { timestamp: '2026-11-29T10:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Quick scratch calculation' }] } },
+      ].map(row => JSON.stringify(row)).join('\n'));
+
+      const deletedRollout = join(f.home, '.codex/sessions/2026/11/29/rollout-2026-11-29T11-00-00-019dddd4-4444-7444-8444-444444444444.jsonl');
+      await put(deletedRollout, [
+        { timestamp: '2026-11-29T11:00:00.000Z', type: 'session_meta', payload: { id: '019dddd4-4444-7444-8444-444444444444', cwd: repoMain, source: 'vscode', thread_source: 'user' } },
+        { timestamp: '2026-11-29T11:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Deleted conversation' }] } },
+      ].map(row => JSON.stringify(row)).join('\n'));
+
+      const emptyDraftRollout = join(f.home, '.codex/sessions/2026/11/29/rollout-2026-11-29T12-00-00-019eeee5-5555-7555-8555-555555555555.jsonl');
+      await put(emptyDraftRollout, JSON.stringify({
+        timestamp: '2026-11-29T12:00:00.000Z', type: 'session_meta', payload: { id: '019eeee5-5555-7555-8555-555555555555', cwd: repoMain, source: 'vscode', thread_source: 'user' },
+      }));
+
+      const spawnedChildRollout = join(f.home, '.codex/sessions/2026/11/29/rollout-2026-11-29T13-00-00-019ffff6-6666-7666-8666-666666666666.jsonl');
+      await put(spawnedChildRollout, [
+        { timestamp: '2026-11-29T13:00:00.000Z', type: 'session_meta', payload: { id: '019ffff6-6666-7666-8666-666666666666', cwd: repoMain, source: 'vscode' } },
+        { timestamp: '2026-11-29T13:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Spawned child thread' }] } },
+      ].map(row => JSON.stringify(row)).join('\n'));
+
+      await mkdir(join(f.home, '.codex/sqlite'), { recursive: true });
+      const stateDb = new DatabaseSync(join(f.home, '.codex/state_5.sqlite'));
+      stateDb.exec(`
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL);
+        CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          source TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0, name TEXT, thread_source TEXT, project_id TEXT, attached_thread_parent_id TEXT
+        );
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL);
+      `);
+      stateDb.prepare('INSERT INTO projects VALUES (?,?,?), (?,?,?), (?,?,?)').run(
+        'proj-root-slash', '/', 0,
+        'proj-main', 'repo-main', 1,
+        'proj-scratch', 'scratch', 2,
+      );
+      stateDb.prepare('INSERT INTO project_roots VALUES (?,?,?), (?,?,?), (?,?,?)').run(
+        'proj-root-slash', 0, '/',
+        'proj-main', 0, repoMain,
+        'proj-scratch', 0, scratchDir,
+      );
+      const oldEpoch = Math.floor(oldDate.getTime() / 1000);
+      stateDb.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        '019aaaa1-1111-7111-8111-111111111111', archivedPlainInDb, oldEpoch, oldEpoch,
+        'vscode', repoMain, 'Raw noisy title', 0, 1, 'Clean SQLite Thread Name', 'user', 'proj-main', null,
+      );
+      stateDb.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        '019bbbb2-2222-7222-8222-222222222222', worktreeRolloutZst, 1764324000, 1764324060,
+        'vscode', worktreeDir, 'Implement feature in worktree', 120, 0, null, 'user', null, null,
+      );
+      stateDb.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        '019cccc3-3333-7333-8333-333333333333', scratchRollout, 1764410400, 1764410460,
+        'vscode', scratchDir, 'Quick scratch calculation', 50, 0, 'Scratch Math', 'user', null, null,
+      );
+      stateDb.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        '019dddd4-4444-7444-8444-444444444444', deletedRollout, 1764414000, 1764414060,
+        'vscode', repoMain, 'Deleted conversation', 10, 0, 'Deleted', 'user', 'proj-main', null,
+      );
+      stateDb.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        '019eeee5-5555-7555-8555-555555555555', emptyDraftRollout, 1764417600, 1764417600,
+        'vscode', repoMain, '', 0, 0, null, 'user', 'proj-main', null,
+      );
+      stateDb.prepare('INSERT INTO thread_spawn_edges VALUES (?,?)').run(
+        '019bbbb2-2222-7222-8222-222222222222', '019ffff6-6666-7666-8666-666666666666',
+      );
+      stateDb.close();
+
+      const globalDb = new DatabaseSync(join(f.home, '.codex/.codex-global-state.sqlite'));
+      globalDb.exec('CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))');
+      const insertSetting = globalDb.prepare("INSERT INTO settings VALUES ('global', ?, ?)");
+      insertSetting.run('local-projects', JSON.stringify({
+        'legacy-extra': { id: 'legacy-extra', name: 'repo-extra', rootPaths: [repoExtra] },
+      }));
+      insertSetting.run('project-order', JSON.stringify(['proj-main', 'legacy-extra']));
+      insertSetting.run('app-server-project-id-by-legacy-project-id-by-host', JSON.stringify({
+        local: { 'legacy-main': 'proj-main' },
+      }));
+      insertSetting.run('thread-project-assignments', JSON.stringify({
+        '019bbbb2-2222-7222-8222-222222222222': { projectKind: 'local', projectId: 'legacy-main' },
+      }));
+      insertSetting.run('projectless-thread-ids', JSON.stringify(['019cccc3-3333-7333-8333-333333333333']));
+      insertSetting.run('thread-titles', JSON.stringify({
+        titles: { '019bbbb2-2222-7222-8222-222222222222': 'Global State Worktree Title' },
+      }));
+      insertSetting.run('codex-writing-block-deleted-thread-v1:019dddd4-4444-7444-8444-444444444444', 'true');
+      globalDb.close();
+
+      const detected = object(await f.service.detect({}));
+      const items = detected.items as JsonObject[];
+      const projectsItem = items.find(row => row.providerId === 'codex' && row.itemType === 'PROJECTS' && row.cwd === null)!;
+      assert.deepEqual(object(projectsItem.details).projectRoots, [repoMain, repoExtra]);
+
+      const sessionsItem = items.find(row => row.providerId === 'codex' && row.itemType === 'SESSIONS' && row.cwd === null)!;
+      const sessions = object(sessionsItem.details).sessions as JsonObject[];
+      assert.equal(sessions.length, 3);
+
+      const byTitle = new Map(sessions.map(row => [string(row.title), row]));
+      assert(byTitle.has('Clean SQLite Thread Name'));
+      assert(byTitle.has('Global State Worktree Title'));
+      assert(byTitle.has('Scratch Math'));
+      // Scratch thread has no sourceCwd so registering any parent directory cannot pull it into a project.
+      assert.equal(byTitle.get('Scratch Math')?.sourceCwd, undefined);
+      // Worktree thread maps cleanly to repoMain instead of ~/.codex/worktrees/...
+      assert.equal(byTitle.get('Global State Worktree Title')?.sourceCwd, repoMain);
+
+      // Import sessions + projects together and confirm 2 bind to repoMain while scratch remains projectless.
+      const imported = object(await f.service.import({ items: [sessionsItem, projectsItem] }));
+      assert.equal(imported.ok, true);
+      assert.equal(object(imported.imported).PROJECTS, 2);
+      assert.equal(object(imported.imported).SESSIONS, 3);
+      const importCalls = f.calls.filter(call => call.method === 'engine/importExternalSession');
+      assert.equal(importCalls.length, 3);
+      const engineByTitle = new Map(importCalls.map(call => [string(object(call.params).title), object(call.params)]));
+      const canonicalRepoMain = await realpath(repoMain);
+      assert.equal(engineByTitle.get('Clean SQLite Thread Name')?.cwd, canonicalRepoMain);
+      assert.equal(engineByTitle.get('Global State Worktree Title')?.cwd, canonicalRepoMain);
+      assert.notEqual(engineByTitle.get('Scratch Math')?.cwd, scratchDir);
+      assert.equal(object(object(engineByTitle.get('Scratch Math')?.hostMetadata).externalImport).projectless, true);
+    } finally { await f.close(); }
+  });
+  await h.test('Codex transcript sanitization, dual skill roots, codex-dev automations, and extended MCP options import cleanly', async () => {
+    const f = await importFixture(); try {
+      const rawRepo = join(f.temp, 'sanitized-repo');
+      await mkdir(rawRepo, { recursive: true });
+      const repo = await realpath(rawRepo);
+      await f.workspaces.projectsAdd({ path: repo });
+
+      const richRollout = join(f.home, '.codex/sessions/2026/11/30/rollout-2026-11-30T09-00-00-01999999-9999-7999-8999-999999999999.jsonl');
+      await put(richRollout, [
+        { timestamp: '2026-11-30T09:00:00.000Z', type: 'session_meta', payload: { id: '01999999-9999-7999-8999-999999999999', cwd: repo, source: 'vscode', thread_source: 'user' } },
+        // Pure injected harness message: must be completely dropped.
+        {
+          timestamp: '2026-11-30T09:00:01.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: '# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nSystem rule body\n</INSTRUCTIONS>' },
+              { type: 'input_text', text: '<environment_context>\n<cwd>/repo</cwd>\n</environment_context>' },
+              { type: 'input_text', text: '<permissions instructions>\nFilesystem sandboxing\n</permissions instructions>' },
+              { type: 'input_text', text: '<external_codex_apps_open_page>\n{"title":"Browser Tab"}\n</external_codex_apps_open_page>' },
+            ],
+          },
+        },
+        // Encrypted internal agent_message mailbox: must NEVER be imported.
+        {
+          timestamp: '2026-11-30T09:00:02.000Z',
+          type: 'response_item',
+          payload: { type: 'agent_message', role: 'user', content: [{ type: 'input_text', text: 'Internal subagent mailbox payload' }] },
+        },
+        // First real user prompt with attachments, referenced chat, and custom plugin:// mention.
+        {
+          timestamp: '2026-11-30T09:00:03.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: [
+                  '# Files mentioned by the user:',
+                  '',
+                  '## error-shot.png: /tmp/error-shot.png',
+                  '',
+                  '## My request:',
+                  '## Referenced chats with Codex:',
+                  '[{"threadId":"t1","title":"Prior Debug Chat"}]',
+                  '',
+                  '## My request:',
+                  'Check [@Computer History](plugin://history@builtin) and fix the layout <image name=[Image #1] path="/tmp/error-shot.png">',
+                ].join('\n'),
+              },
+              { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
+              { type: 'input_text', text: '</image>' },
+            ],
+          },
+        },
+        {
+          timestamp: '2026-11-30T09:00:04.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Which alignment mode do you want?' }] },
+        },
+        // Structured question reply + response annotation + deduplicated goal continuation.
+        {
+          timestamp: '2026-11-30T09:00:05.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '<send_user_message_question_reply>[{"question":"Alignment?","answer":"Centered 720px"}]</send_user_message_question_reply>' }],
+          },
+        },
+        {
+          timestamp: '2026-11-30T09:00:06.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{
+              type: 'input_text',
+              text: '# Response annotations:\n\n<response-annotations>\n[{"text":"padding: 8px","annotation":"change to 12px"}]\n</response-annotations>\n\n## My request:\nApply this tweak',
+            }],
+          },
+        },
+        {
+          timestamp: '2026-11-30T09:00:07.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '<codex_internal_context source="goal">\n<objective>Ship v2 cleanly</objective>\n</codex_internal_context>' }],
+          },
+        },
+        {
+          timestamp: '2026-11-30T09:00:08.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '<codex_internal_context source="goal">\n<objective>Ship v2 cleanly</objective>\n</codex_internal_context>' }],
+          },
+        },
+      ].map(row => JSON.stringify(row)).join('\n'));
+
+      // Skills in both ~/.agents/skills and ~/.codex/skills, plus ~/.codex/skills/.system which must be ignored.
+      await put(join(f.home, '.agents/skills/shared-skill/SKILL.md'), '---\nname: shared-skill\ndescription: Shared workflow\n---\nFrom agents');
+      await put(join(f.home, '.codex/skills/shared-skill/SKILL.md'), '---\nname: shared-skill\ndescription: Duplicate workflow\n---\nDuplicate in codex');
+      await put(join(f.home, '.codex/skills/codex-only-skill/SKILL.md'), '---\nname: codex-only-skill\ndescription: Dedicated workflow\n---\nFrom codex');
+      await put(join(f.home, '.codex/skills/.system/internal-skill/SKILL.md'), '---\nname: internal-skill\ndescription: Hidden workflow\n---\nHidden system skill');
+
+      // MCP config with startup_timeout_sec + disabled_tools + rejected internal env_vars server.
+      await put(join(f.home, '.codex/config.toml'), [
+        '[mcp_servers.playwright]',
+        'command = "npx"',
+        'args = ["@playwright/mcp@latest"]',
+        'startup_timeout_sec = 30',
+        'disabled_tools = ["browser_install"]',
+        '',
+        '[mcp_servers.internal_repl]',
+        'command = "node"',
+        'env_vars = ["PATH"]',
+      ].join('\n'));
+
+      // codex-dev.db automation bound via project_id and another with remote_host skipped.
+      await mkdir(join(f.home, '.codex/sqlite'), { recursive: true });
+      const stateDb = new DatabaseSync(join(f.home, '.codex/state_5.sqlite'));
+      stateDb.exec('CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL); CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);');
+      stateDb.prepare('INSERT INTO projects VALUES (?,?,?)').run('proj-san', 'sanitized-repo', 0);
+      stateDb.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('proj-san', 0, repo);
+      stateDb.close();
+
+      const devDb = new DatabaseSync(join(f.home, '.codex/sqlite/codex-dev.db'));
+      devDb.exec(`CREATE TABLE automations (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
+        cwds TEXT NOT NULL, project_id TEXT, remote_host TEXT, rrule TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`);
+      devDb.prepare('INSERT INTO automations VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+        'dev-auto-1', 'Nightly Lint', 'Run lint checks', 'ACTIVE', '[]', 'proj-san', null,
+        'FREQ=DAILY;BYHOUR=2;BYMINUTE=15', 1764400000000, 1764400000000,
+      );
+      devDb.prepare('INSERT INTO automations VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+        'remote-auto-2', 'Remote Task', 'Run on remote box', 'ACTIVE', '[]', null, 'devbox.example.com',
+        'FREQ=DAILY;BYHOUR=3;BYMINUTE=0', 1764400000000, 1764400000000,
+      );
+      devDb.close();
+
+      const detected = object(await f.service.detect({}));
+      const items = detected.items as JsonObject[];
+      const skillItem = items.find(row => row.providerId === 'codex' && row.itemType === 'SKILLS' && row.cwd === null)!;
+      assert.deepEqual((object(skillItem.details).skills as JsonObject[]).map(s => s.name), ['shared-skill', 'codex-only-skill']);
+
+      const mcpItem = items.find(row => row.providerId === 'codex' && row.itemType === 'MCP_SERVER_CONFIG' && row.cwd === null)!;
+      assert.deepEqual((object(mcpItem.details).mcpServers as JsonObject[]).map(s => s.name), ['playwright']);
+
+      const cronItem = items.find(row => row.providerId === 'codex' && row.itemType === 'CRON_TASKS' && row.cwd === repo)!;
+      assert.equal((object(cronItem.details).cronTasks as JsonObject[])[0]?.name, 'Nightly Lint');
+
+      const sessionsItem = items.find(row => row.providerId === 'codex' && row.itemType === 'SESSIONS' && row.cwd === null)!;
+      const imported = object(await f.service.import({ items: [sessionsItem, skillItem, mcpItem, cronItem] }));
+      assert.equal(imported.ok, true);
+      assert.equal(object(imported.imported).SKILLS, 2);
+      assert.equal(object(imported.imported).MCP_SERVER_CONFIG, 1);
+      assert.equal(object(imported.imported).CRON_TASKS, 1);
+
+      const mcpServers = object(f.values.mcpServers);
+      assert.deepEqual(object(mcpServers.playwright).disabledTools, ['browser_install']);
+      assert.equal(mcpServers.internal_repl, undefined);
+
+      const importCalls = f.calls.filter(call => call.method === 'engine/importExternalSession');
+      assert.equal(importCalls.length, 1);
+      const callParams = object(importCalls[0]!.params);
+      assert.equal(callParams.title, 'Check @Computer History and fix the layout');
+      const msgs = callParams.messages as Array<{ role: string; text: string }>;
+      assert.equal(msgs.length, 5);
+      assert(!msgs.some(m => m.text.includes('INSTRUCTIONS') || m.text.includes('Internal subagent mailbox')));
+      assert.equal(
+        msgs[0]?.text,
+        'Check @Computer History and fix the layout\n\n[Referenced chat: Prior Debug Chat]\n\n[Attachment: error-shot.png]',
+      );
+      assert.equal(msgs[2]?.text, '> Alignment?\nCentered 720px');
+      assert.equal(msgs[3]?.text, '> padding: 8px\nchange to 12px\n\nApply this tweak');
+      assert.equal(msgs[4]?.text, '[Goal] Ship v2 cleanly');
     } finally { await f.close(); }
   });
   process.exitCode = await h.finish(join(__dirname, 'external-agent-import-result.json'), 'external-agent-import');

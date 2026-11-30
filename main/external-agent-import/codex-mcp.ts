@@ -4,8 +4,9 @@ import { object, type JsonObject } from '../services/service-types';
 import { sourceBytes } from './files';
 
 const MAX_CONFIG_BYTES = 8 * 1024 ** 2;
-const STDIO_FIELDS = new Set(['command', 'args', 'env', 'enabled', 'required']);
-const HTTP_FIELDS = new Set(['url', 'http_headers', 'enabled', 'required']);
+const TIMEOUT_FIELDS = ['startup_timeout_sec', 'startup_timeout_ms', 'tool_timeout_sec'] as const;
+const STDIO_FIELDS = new Set(['command', 'args', 'env', 'enabled', 'required', 'disabled_tools', ...TIMEOUT_FIELDS]);
+const HTTP_FIELDS = new Set(['url', 'http_headers', 'enabled', 'required', 'disabled_tools', ...TIMEOUT_FIELDS]);
 
 async function config(path: string, signal: AbortSignal): Promise<JsonObject> {
   const text = new TextDecoder('utf-8', { fatal: true }).decode(await sourceBytes(path, MAX_CONFIG_BYTES, signal));
@@ -30,11 +31,30 @@ function stringMap(value: unknown): JsonObject | undefined {
   return Object.fromEntries(entries);
 }
 
+function validOptionalExtras(entry: JsonObject): { ok: boolean; disabledTools?: string[] } {
+  for (const key of TIMEOUT_FIELDS) {
+    const value = entry[key];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+      return { ok: false };
+    }
+  }
+  if (entry.disabled_tools !== undefined) {
+    if (!Array.isArray(entry.disabled_tools) || entry.disabled_tools.some(tool => typeof tool !== 'string' || !tool.trim())) {
+      return { ok: false };
+    }
+    const tools = entry.disabled_tools.map(tool => (tool as string).trim());
+    return { ok: true, ...(tools.length ? { disabledTools: tools } : {}) };
+  }
+  return { ok: true };
+}
+
 function server(raw: unknown): JsonObject | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const entry = object(raw);
   if (entry.required === true || (entry.required !== undefined && entry.required !== false)) return undefined;
   if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') return undefined;
+  const extras = validOptionalExtras(entry);
+  if (!extras.ok) return undefined;
   const fields = new Set(Object.keys(entry));
   if (typeof entry.command === 'string' && entry.command.trim()) {
     if ([...fields].some(field => !STDIO_FIELDS.has(field))) return undefined;
@@ -42,14 +62,16 @@ function server(raw: unknown): JsonObject | undefined {
     const env = entry.env === undefined ? undefined : stringMap(entry.env);
     if (entry.env !== undefined && !env) return undefined;
     return { command: entry.command, ...(entry.args === undefined ? {} : { args: entry.args }),
-      ...(env === undefined ? {} : { env }), ...(entry.enabled === false ? { enabled: false } : {}) };
+      ...(env === undefined ? {} : { env }), ...(entry.enabled === false ? { enabled: false } : {}),
+      ...(extras.disabledTools ? { disabledTools: extras.disabledTools } : {}) };
   }
   if (typeof entry.url === 'string') {
     if ([...fields].some(field => !HTTP_FIELDS.has(field))) return undefined;
     const headers = entry.http_headers === undefined ? undefined : stringMap(entry.http_headers);
     if (entry.http_headers !== undefined && !headers) return undefined;
     return { type: 'http', url: entry.url, ...(headers === undefined ? {} : { headers }),
-      ...(entry.enabled === false ? { enabled: false } : {}) };
+      ...(entry.enabled === false ? { enabled: false } : {}),
+      ...(extras.disabledTools ? { disabledTools: extras.disabledTools } : {}) };
   }
   return undefined;
 }

@@ -630,6 +630,25 @@ export class WorkspaceStore {
       }
     });
   }
+  /**
+   * Assigns an imported session to a registered project without changing the
+   * user's active project selection.
+   */
+  assignImportedSessionToProject(sessionId: string, projectPath: string): boolean {
+    const normalized = normalizeProjectPath(projectPath);
+    if (!sessionId || !normalized) return false;
+    return withSettingsTransaction(this.configRoot, db => {
+      ensureTables(db);
+      const saved = projectState(db);
+      const assignment = resolveRegisteredProjectPath(saved.roots, normalized);
+      if (!saved.roots.includes(assignment)) return false;
+      const now = Date.now();
+      db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(sessionId, assignment, now);
+      db.prepare('DELETE FROM session_workspaces WHERE session_id = ?').run(sessionId);
+      db.prepare('INSERT INTO session_project_assignments (session_id, project_root, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET project_root = excluded.project_root, updated_at = excluded.updated_at').run(sessionId, assignment, now);
+      return true;
+    });
+  }
   forgetSession(sessionId: string): void {
     withSettingsTransaction(this.configRoot, db => {
       ensureTables(db);
