@@ -189,7 +189,7 @@ function repoNameFromUrl(url: string): string {
           </div>`
         body.querySelector('#rd-open-settings')?.addEventListener('click', () => {
           close(null)
-          ;(window as any).openSettingsModal?.('remote-control')
+          ;(window as any).openSettings?.('mobile')
         })
         body.querySelector('#rd-refresh-hosts')?.addEventListener('click', () => {
           void desktopDevices({ preferCache: false }).then(() => { if (!settled) render() })

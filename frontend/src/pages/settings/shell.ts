@@ -50,6 +50,54 @@ function suspendNativeEditors(): void {
   }
 }
 
+const SETTINGS_TAB_ALIASES: Record<string, string> = {
+  sandbox: 'preferences',
+  runtime: 'preferences',
+  subscription: 'profile',
+  proxy: 'networkProxy',
+  'mobile-bridge': 'mobile',
+  'remote-control': 'mobile',
+}
+
+export const SETTINGS_TAB_IDS = [
+  'profile',
+  'friends',
+  'preferences',
+  'pets',
+  'keyboard',
+  'externalImport',
+  'archivedSessions',
+  'permissions',
+  'hooks',
+  'mobile',
+  'browser',
+  'computerUse',
+  'computerHistory',
+  'voiceInput',
+  'storage',
+  'worktrees',
+  'models',
+  'modelTiers',
+  'multimodal',
+  'engineWeb',
+  'engineMemory',
+  'networkProxy',
+  'systemAuth',
+  'about',
+] as const
+
+const KNOWN_SETTINGS_TABS = new Set<string>(SETTINGS_TAB_IDS)
+
+export function resolveSettingsTab(tab?: string): string {
+  const candidate = tab ? (SETTINGS_TAB_ALIASES[tab] ?? tab) : ''
+  if (KNOWN_SETTINGS_TABS.has(candidate)) return candidate
+  const rawCurrent = typeof window !== 'undefined' ? w().currentSettingsTab : undefined
+  const current = typeof rawCurrent === 'string'
+    ? (SETTINGS_TAB_ALIASES[rawCurrent] ?? rawCurrent)
+    : ''
+  return KNOWN_SETTINGS_TABS.has(current) ? current : 'profile'
+}
+
 export function isSettingsViewActive(): boolean {
   const view = document.getElementById('settings-view')
   return !!view?.classList.contains('active')
@@ -64,7 +112,7 @@ export function openSettings(tab?: string): void {
   const view = document.getElementById('settings-view')
   view?.classList.add('active')
   window.dispatchEvent(new CustomEvent('klaus:settings-visibility-change', { detail: { open: true } }))
-  loadSettingsTab(tab || w().currentSettingsTab)
+  loadSettingsTab(resolveSettingsTab(tab))
   requestAnimationFrame(() => document.querySelector<HTMLElement>(`.${styles['settings-nav-item']}.active`)?.focus())
 }
 
@@ -109,9 +157,7 @@ function resetSettingsContent(): HTMLElement | null {
 }
 
 export function loadSettingsTab(tab: string): void {
-  if (tab === 'sandbox' || tab === 'runtime') tab = 'preferences'
-  if (tab === 'subscription') tab = 'profile'
-  if (tab === 'proxy') tab = 'networkProxy'
+  tab = resolveSettingsTab(tab)
   w().currentSettingsTab = tab
   document.querySelectorAll(`.${styles['settings-nav-item']}`).forEach(btn => {
     const active = (btn as HTMLElement).dataset.stab === tab

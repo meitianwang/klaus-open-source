@@ -183,3 +183,145 @@ test('returning from settings respects another overlay suspension', async () => 
   await f.surface.resume()
   expect(f.visible()).toBe(true)
 })
+
+function tabRoutingFixture(stabs: string[]) {
+  const mounted: Array<{ loader: string; target: unknown }> = []
+  const navButtons = stabs.map(stab => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    return {
+      dataset: { stab },
+      classList: {
+        toggle: (name: string, force?: boolean) => {
+          const next = force === undefined ? !classes.has(name) : force
+          if (next) classes.add(name)
+          else classes.delete(name)
+          return next
+        },
+        contains: (name: string) => classes.has(name),
+      },
+      setAttribute: (k: string, v: string) => { attrs.set(k, v) },
+      removeAttribute: (k: string) => { attrs.delete(k) },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+    }
+  })
+  let contentNode: any = {
+    id: 'settings-content',
+    cloneNode: () => ({ id: 'settings-content', cloneNode: () => contentNode, replaceWith: (n: any) => { contentNode = n } }),
+    replaceWith: (n: any) => { contentNode = n },
+  }
+  const viewClasses = new Set<string>()
+  const mainNode = { dataset: {} as Record<string, string>, scrollTop: 120 }
+  const window: any = new Proxy(
+    {
+      dispatchEvent() {},
+      addEventListener() {},
+      requestIdleCallback() {},
+      klaus: { browserUse: { hide: async () => {} } },
+    },
+    {
+      get(target, prop, receiver) {
+        if (prop in target) return Reflect.get(target, prop, receiver)
+        if (typeof prop === 'string' && prop.startsWith('load') && prop.endsWith('Tab') && prop !== 'loadSettingsTab') {
+          return (node: unknown) => { mounted.push({ loader: prop, target: node }) }
+        }
+        return undefined
+      },
+    },
+  )
+  const exports: any = {}
+  runInNewContext(script, {
+    exports,
+    window,
+    CustomEvent,
+    requestAnimationFrame() {},
+    document: {
+      activeElement: null,
+      body: { classList: { add() {}, remove() {} } },
+      getElementById: (id: string) => {
+        if (id === 'settings-view') {
+          return {
+            classList: {
+              add: (n: string) => viewClasses.add(n),
+              remove: (n: string) => viewClasses.delete(n),
+              contains: (n: string) => viewClasses.has(n),
+            },
+          }
+        }
+        if (id === 'settings-content') return contentNode
+        return null
+      },
+      querySelectorAll: () => navButtons,
+      querySelector: (selector: string) => (selector === '.settings-main' ? mainNode : null),
+    },
+    require: (name: string) => {
+      if (name === '../../i18n') return { t: (key: string) => key }
+      if (name === './kv') return { unmountSettingsTab() {} }
+      if (name === './settings-error-text') return { logHostDiagnostic() {}, settingsErrorText: (_s: string, _d: unknown, key: string) => key }
+      if (name === './settings.module.css') return { default: { 'settings-nav-item': 'settings-nav-item' } }
+      throw Error(`Unexpected import: ${name}`)
+    },
+  })
+  return { exports, window, navButtons, mounted, contentNode: () => contentNode }
+}
+
+test('every sidebar settings entry and host nav target dispatches a real tab loader', async () => {
+  const { NAV_ENTRIES } = await import('./settings-nav-entries')
+  const { NAV_SETTINGS_TABS } = await import('../../../../main/services/klaus-control/catalog')
+  const sidebarTabs = NAV_ENTRIES.filter(entry => entry.kind === 'tab').map(entry => entry.stab!)
+  const f = tabRoutingFixture(sidebarTabs)
+  expect(new Set(f.exports.SETTINGS_TAB_IDS)).toEqual(new Set(sidebarTabs))
+  expect(new Set(f.exports.SETTINGS_TAB_IDS)).toEqual(new Set(NAV_SETTINGS_TABS))
+
+  for (const stab of sidebarTabs) {
+    f.mounted.length = 0
+    f.exports.openSettings(stab)
+    expect(f.window.currentSettingsTab).toBe(stab)
+    expect(f.mounted).toHaveLength(1)
+    expect(f.mounted[0]!.target).toBe(f.contentNode())
+    const activeButtons = f.navButtons.filter(btn => btn.classList.contains('active'))
+    expect(activeButtons.map(btn => btn.dataset.stab)).toEqual([stab])
+    expect(activeButtons[0]!.getAttribute('aria-current')).toBe('page')
+  }
+})
+
+test('remote control aliases route to the mobile settings tab instead of a blank view', async () => {
+  const { NAV_ENTRIES } = await import('./settings-nav-entries')
+  const sidebarTabs = NAV_ENTRIES.filter(entry => entry.kind === 'tab').map(entry => entry.stab!)
+  const f = tabRoutingFixture(sidebarTabs)
+
+  for (const alias of ['mobile', 'mobile-bridge', 'remote-control']) {
+    f.mounted.length = 0
+    f.exports.openSettings(alias)
+    expect(f.window.currentSettingsTab).toBe('mobile')
+    expect(f.mounted.map(entry => entry.loader)).toEqual(['loadMobileBridgeSettingsTab'])
+    const activeButtons = f.navButtons.filter(btn => btn.classList.contains('active'))
+    expect(activeButtons.map(btn => btn.dataset.stab)).toEqual(['mobile'])
+  }
+})
+
+test('unknown tab identifiers fall back to a valid settings tab rather than leaving content empty', async () => {
+  const { NAV_ENTRIES } = await import('./settings-nav-entries')
+  const sidebarTabs = NAV_ENTRIES.filter(entry => entry.kind === 'tab').map(entry => entry.stab!)
+  const f = tabRoutingFixture(sidebarTabs)
+
+  f.exports.openSettings('models')
+  f.mounted.length = 0
+  f.exports.openSettings('nonexistent-tab-id')
+  expect(f.window.currentSettingsTab).toBe('models')
+  expect(f.mounted.map(entry => entry.loader)).toEqual(['loadModelsTab'])
+
+  f.window.currentSettingsTab = 'also-invalid'
+  f.mounted.length = 0
+  f.exports.openSettings('still-invalid')
+  expect(f.window.currentSettingsTab).toBe('profile')
+  expect(f.mounted.map(entry => entry.loader)).toEqual(['loadProfileTab'])
+})
+
+test('remote device settings entry points invoke openSettings with the mobile tab', () => {
+  const chatSource = readFileSync(new URL('../../chat/chat.ts', import.meta.url), 'utf8')
+  const modalSource = readFileSync(new URL('../../app/remote-device-connect.ts', import.meta.url), 'utf8')
+  expect(chatSource).toContain("openRemoteSettings: () => {\n    openSettings('mobile')\n  }")
+  expect(modalSource).not.toContain('openSettingsModal')
+  expect(modalSource).toContain(".openSettings?.('mobile')")
+})

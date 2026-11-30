@@ -15903,7 +15903,7 @@ deviceLocationController = mountDeviceLocation({
     void connectRemoteDeviceFromProjectPicker(hostId)
   },
   openRemoteSettings: () => {
-    window.openSettings?.('mobile-bridge')
+    openSettings('mobile')
   },
   resetAfterAccountChange: () => {
     sessions = retainLocalDeviceSessions(sessions)
