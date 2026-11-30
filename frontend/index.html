@@ -453,6 +453,13 @@
              `hidden` from a React effect and the goal row is added/removed, so a JS
              mirror of that state would race both. -->
         <div id="composer-status-stack" class="composer-status-stack">
+          <div id="device-availability" class="worktree-availability composer-status-row" role="status" hidden>
+            <span id="device-availability-message" class="composer-status-row-title"></span>
+            <span class="device-availability-actions">
+              <button id="device-availability-reconnect" type="button" hidden></button>
+              <button id="device-availability-local" type="button" hidden></button>
+            </span>
+          </div>
           <div id="worktree-availability" class="worktree-availability composer-status-row" role="status" hidden>
             <span id="worktree-availability-message" class="composer-status-row-title"></span>
             <button id="worktree-availability-action" type="button" hidden></button>
@@ -472,6 +479,7 @@
               <span data-kls-icon="workdir-clear"></span>
             </span>
           </button>
+          <button id="device-location-btn" class="composer-branch-btn" type="button" aria-haspopup="dialog" aria-expanded="false"></button>
           <div id="run-mode-select" class="kls-select kls-select--flat" hidden></div>
           <button id="branch-btn" class="composer-branch-btn" type="button" hidden>
             <span data-kls-icon="composer-branch"></span>

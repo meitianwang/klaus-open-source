@@ -1,0 +1,12 @@
+{
+  "reason": "Remote Spec document operations require a live owning conversation, exact plan capabilities or project roots, and a matching content revision. Window presentation and explicit file exports remain local. Named agent document controls supply the calling conversation when no explicit owner is given.",
+  "capabilities": { "scopedRead": true, "scopedWrite": true, "remotePresentation": true },
+  "agentControl": { "readDoc": "calling-session-by-default", "openDoc": "calling-session-by-default" },
+  "reads": [
+    { "name": "own project spec", "sessionId": "owner", "location": "project", "allowed": true },
+    { "name": "other project spec", "sessionId": "owner", "location": "foreignProject", "allowed": false },
+    { "name": "explicit own plan", "sessionId": "owner", "location": "plan", "allowed": true },
+    { "name": "other conversation plan", "sessionId": "owner", "location": "foreignPlan", "allowed": false },
+    { "name": "unknown conversation", "sessionId": "unknown", "location": "project", "allowed": false }
+  ]
+}

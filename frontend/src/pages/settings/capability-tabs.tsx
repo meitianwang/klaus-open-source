@@ -153,6 +153,7 @@ export function MobileBridgeSettingsTab() {
   const accountLinked = cfg.accountLinked === true
   const saveBridgeSettings = api.set
   const lockedComputerUse = cfg.allowLockedComputerUse === true
+  const desktopRemoteExecution = cfg.allowDesktopRemoteExecution !== false
 
   const saveAndReload = async (operation: () => Promise<any>) => {
     if (busy) return
@@ -269,6 +270,20 @@ export function MobileBridgeSettingsTab() {
             }} />
         } />
         {powerError ? <p className="empty-text" role="alert">{powerError}</p> : null}
+      </div>
+
+      <div className={styles['pref-card']} aria-busy={busy}>
+        <CapabilityRow
+          title={t('mobile_bridge_desktop_exec_title')} desc={t('mobile_bridge_desktop_exec_desc')}
+          iconName="run-mode-local"
+          action={
+            <CapabilitySwitch
+              id="mobile-bridge-desktop-exec" checked={desktopRemoteExecution} disabled={busy}
+              ariaLabel={t('mobile_bridge_desktop_exec_title')}
+              onChange={(checked) => { void saveAndReload(() => saveBridgeSettings({ allowDesktopRemoteExecution: checked })) }}
+            />
+          }
+        />
       </div>
 
       <div className={styles['pref-card']} aria-busy={busy}>

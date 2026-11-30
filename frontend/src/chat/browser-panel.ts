@@ -4,6 +4,8 @@
 // 同步，bounds 同步做了幂等防抖（重复应用同一矩形会引发渲染回环）。
 // artifacts 面板编排（open/close/mode）仍在 chat.ts，经 initBrowserPanel(deps)
 // 注入；workspace/artifacts 域拆出后改直接 import。
+import { currentDevice } from '../../bridge/ipc'
+import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { tt } from '../app/i18n'
 import { showToast } from '../app/ui-shared'
 import { publishNativeOverlayInset } from './native-editor-panel'
@@ -323,6 +325,10 @@ async function showBrowserRuntime(scope?: BrowserUseOpenRequest, isCurrent: () =
 
 async function performBrowserRuntimeShow(request: BrowserShowRequest): Promise<boolean> {
   const { scope, isCurrent } = request
+  if (parseDeviceIdentity(scope?.sessionId) || (!scope?.sessionId && currentDevice())) {
+    showToast(tt('device_browser_unavailable'))
+    return false
+  }
   const epoch = browserOverlayEpoch
   let settings: any
   try {

@@ -1,0 +1,499 @@
+import { rawIconHtml } from '../components/Icon'
+import { escapeHtml } from './transcript/factories'
+import {
+  cachedDevices,
+  cachedHostProjects,
+  desktopDevices,
+  getDraftDevice,
+  setDraftDevice,
+  type DesktopDevice,
+} from '../../bridge/ipc'
+import { parseDeviceIdentity } from '../../bridge/remote-identity'
+import { matchingDeviceTarget, type DeviceProjectContext, type DeviceRoot } from './device-location-model'
+import { DeviceDraftRevision } from './device-draft-selection'
+import { claimOverlay, overlayIdForElement, registerOverlay } from '../app/overlay-registry'
+import './device-location.css'
+
+export type DeviceTargetSelection = {
+  workdir: string | null
+  workspaceId: string | null
+}
+
+export interface DeviceLocationHooks {
+  target(): DeviceTargetSelection
+  locked(): boolean
+  error(message: string): void
+  selectImmediate(hostId: string | null, target: DeviceTargetSelection): void
+  openConnectModal(hostId?: string | null): void
+  openRemoteSettings?(): void
+  resetAfterAccountChange?(): void
+}
+
+export type DeviceLocationController = ReturnType<typeof mountDeviceLocation>
+
+const SEARCH_FILTER_THRESHOLD = 8
+const HOST_PROJECT_MEMORY_PREFIX = 'klaus_device_last_target_v2'
+
+function supportsRemoteExecution(host: DesktopDevice): boolean {
+  const features = host.features || {}
+  if (features.desktopRemoteControl === false || features.desktopRemoteExecution === false) return false
+  return true
+}
+
+function disabledReasonKey(host: DesktopDevice): string | null {
+  const features = host.features || {}
+  if (features.desktopRemoteExecution === false) return 'device_execution_disabled'
+  if (features.desktopRemoteControl === false) return 'device_update_required'
+  return null
+}
+
+export function formatDeviceSubtitle(host: DesktopDevice, t: (key: string) => string): string {
+  const disabledKey = disabledReasonKey(host)
+  if (disabledKey) return t(disabledKey)
+  if (host.status === 'online') {
+    const rtt = typeof host.rttMs === 'number' && Number.isFinite(host.rttMs) && host.rttMs >= 0
+      ? ` · ${Math.max(1, Math.round(host.rttMs))}ms`
+      : ''
+    if (host.routeKind === 'lan') return `${t('device_route_lan')}${rtt}`
+    if (host.routeKind === 'vpn') return `${t('device_route_direct')}${rtt}`
+    if (host.routeKind === 'relay') return `${t('device_route_relay')}${rtt}`
+    return `${t('device_online')}${rtt}`
+  }
+  if (host.status === 'reconnecting') return t('device_reconnecting')
+  return t('device_offline')
+}
+
+export function sortDevicesDeterministically(hosts: readonly DesktopDevice[]): DesktopDevice[] {
+  return [...hosts].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+}
+
+export function mountDeviceLocation(hooks: DeviceLocationHooks) {
+  const button = document.getElementById('device-location-btn') as HTMLButtonElement | null
+  if (!button) {
+    return {
+      refresh() {},
+      canCreate: () => true,
+      rememberHostTarget(_hostId: string | null, _target: DeviceTargetSelection) {},
+      savedHostTarget: (_hostId: string) => null as DeviceTargetSelection | null,
+      async ensureOnlineBeforeSend() { return true },
+      draftChanged() {},
+    }
+  }
+  const location = button
+  const availabilityRow = document.getElementById('device-availability') as HTMLElement | null
+  const availabilityMessage = document.getElementById('device-availability-message') as HTMLElement | null
+  const availabilityReconnectBtn = document.getElementById('device-availability-reconnect') as HTMLButtonElement | null
+  const availabilityLocalBtn = document.getElementById('device-availability-local') as HTMLButtonElement | null
+
+  const overlayId = overlayIdForElement(location, 'device-location')
+  const t = (key: string) => (window as any).tt?.(key) || key
+  const api = () => (window as any).klaus?.remoteDesktop
+  const draftRevision = new DeviceDraftRevision()
+
+  let menu: HTMLDivElement | null = null
+  let search = ''
+  let refreshingDiscovery = false
+  const reconnectingHosts = new Set<string>()
+  let discoveryController: AbortController | null = null
+  let localContextCache: DeviceProjectContext | null = null
+
+  function memoryStorageKey(): string {
+    const accountId = cachedDevices().accountId || 'anonymous'
+    return `${HOST_PROJECT_MEMORY_PREFIX}:${accountId}`
+  }
+
+  function readSavedMap(): Record<string, DeviceTargetSelection> {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(memoryStorageKey()) || '{}')
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function savedHostTarget(hostId: string): DeviceTargetSelection | null {
+    const entry = readSavedMap()[hostId]
+    if (!entry || typeof entry !== 'object') return null
+    return {
+      workdir: typeof entry.workdir === 'string' && entry.workdir ? entry.workdir : null,
+      workspaceId: typeof entry.workspaceId === 'string' && entry.workspaceId ? entry.workspaceId : null,
+    }
+  }
+
+  function rememberHostTarget(hostId: string | null, target: DeviceTargetSelection): void {
+    if (!hostId) return
+    try {
+      const map = readSavedMap()
+      map[hostId] = { workdir: target.workdir || null, workspaceId: target.workspaceId || null }
+      const keys = Object.keys(map)
+      while (keys.length > 32) delete map[keys.shift()!]
+      localStorage.setItem(memoryStorageKey(), JSON.stringify(map))
+    } catch {
+      // Storage quota errors do not block an optimistic selection.
+    }
+  }
+
+  function resolveInitialTargetForHost(hostId: string | null): DeviceTargetSelection {
+    if (!hostId) return { workdir: null, workspaceId: null }
+    const remembered = savedHostTarget(hostId)
+    if (remembered && (remembered.workdir || remembered.workspaceId)) return remembered
+    const cached = cachedHostProjects(hostId)
+    if (cached && localContextCache && localContextCache.roots.length > 0) {
+      const remoteCtx: DeviceProjectContext = {
+        roots: [],
+        projects: (cached.projects || []).filter((p: any) => p && typeof p.path === 'string') as DeviceRoot[],
+        workspaces: (cached.workspaces || []).filter((w: any) => w && Array.isArray(w.roots)),
+        homeDir: cached.homeDir,
+      }
+      const matched = matchingDeviceTarget(localContextCache, remoteCtx)
+      if (matched && (matched.workdir || matched.workspaceId)) {
+        return { workdir: matched.workdir, workspaceId: matched.workspaceId }
+      }
+    }
+    if (cached?.projects?.length === 1 && typeof cached.projects[0]?.path === 'string') {
+      return { workdir: cached.projects[0].path, workspaceId: null }
+    }
+    return { workdir: null, workspaceId: null }
+  }
+
+  function selectedState(): { remote: boolean; hostId: string | null; host: DesktopDevice | undefined } {
+    const sessionId = (window as any).currentSessionId as string | null
+    const bound = parseDeviceIdentity(sessionId)
+    const hostId = bound ? bound.hostId : sessionId ? null : getDraftDevice()
+    const host = hostId ? cachedDevices().hosts.find(item => item.id === hostId) : undefined
+    return { remote: Boolean(hostId), hostId, host }
+  }
+
+  function syncAvailabilityBanner(): void {
+    if (!availabilityRow || !availabilityMessage) return
+    const { remote, hostId, host } = selectedState()
+    if (!remote || !hostId) {
+      availabilityRow.hidden = true
+      return
+    }
+    if (host && host.status === 'online') {
+      availabilityRow.hidden = true
+      return
+    }
+    const name = host?.name || hostId
+    const reconnecting = reconnectingHosts.has(hostId) || host?.status === 'reconnecting'
+    availabilityMessage.textContent = (reconnecting ? t('device_banner_reconnecting') : t('device_banner_offline')).replace('{device}', name)
+    if (availabilityReconnectBtn) {
+      availabilityReconnectBtn.hidden = false
+      availabilityReconnectBtn.disabled = reconnecting
+      availabilityReconnectBtn.textContent = reconnecting ? t('device_reconnecting') : t('device_reconnect_action')
+    }
+    if (availabilityLocalBtn) {
+      availabilityLocalBtn.hidden = Boolean((window as any).currentSessionId && !hooks.locked() === false)
+      availabilityLocalBtn.textContent = t('device_switch_local_action')
+    }
+    availabilityRow.hidden = false
+  }
+
+  function refresh(): void {
+    const { remote, hostId, host } = selectedState()
+    const name = remote ? (host?.name || hostId || t('device_this')) : t('device_this')
+    const offlineSuffix = remote && (!host || host.status !== 'online')
+      ? ` · ${t(host?.status === 'reconnecting' || (hostId && reconnectingHosts.has(hostId)) ? 'device_reconnecting_short' : 'device_offline')}`
+      : ''
+    location.innerHTML = `${rawIconHtml('run-mode-local', { cls: 'branch-icon', size: 14 })}<span class="branch-label">${escapeHtml(name + offlineSuffix)}</span>${rawIconHtml('workdir-caret', { cls: 'branch-caret', size: 12 })}`
+    location.classList.toggle('is-offline', Boolean(remote && (!host || host.status !== 'online')))
+    location.disabled = hooks.locked()
+    location.setAttribute('aria-label', t('device_work_location'))
+    syncAvailabilityBanner()
+    if (menu) renderMenu()
+  }
+
+  function positionMenu(): void {
+    if (!menu) return
+    const rect = location.getBoundingClientRect()
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8))
+    const top = Math.max(8, rect.top - menu.offsetHeight - 8)
+    menu.style.left = `${left}px`
+    menu.style.top = `${top}px`
+  }
+
+  function close(): void {
+    discoveryController?.abort()
+    discoveryController = null
+    menu?.remove()
+    menu = null
+    location.setAttribute('aria-expanded', 'false')
+    location.classList.remove('open')
+  }
+
+  registerOverlay(overlayId, () => {
+    if (menu) close()
+  })
+
+  async function triggerReconnect(hostId: string): Promise<void> {
+    if (!hostId || reconnectingHosts.has(hostId)) return
+    reconnectingHosts.add(hostId)
+    refresh()
+    try {
+      await api()?.reconnect?.(hostId)
+      await desktopDevices({ preferCache: false }).catch(() => {})
+    } catch (error) {
+      hooks.error((error as Error)?.message || t('device_load_failed'))
+    } finally {
+      reconnectingHosts.delete(hostId)
+      refresh()
+    }
+  }
+
+  function selectHostOptimistically(hostId: string | null): void {
+    draftRevision.invalidate()
+    const checkCurrent = draftRevision.capture()
+    const initialTarget = hostId ? resolveInitialTargetForHost(hostId) : { workdir: null, workspaceId: null }
+    setDraftDevice(hostId)
+    close()
+    hooks.selectImmediate(hostId, initialTarget)
+    refresh()
+
+    // Non-blocking background warmup and repository suggestion refinement.
+    if (hostId) {
+      void (async () => {
+        try {
+          if (!localContextCache) {
+            const currentLocal = hooks.target()
+            localContextCache = await api()?.projectContext?.(null, currentLocal).catch(() => null)
+          }
+          const remoteCtx = await api()?.projectContext?.(hostId, initialTarget).catch(() => null)
+          if (!checkCurrent() || getDraftDevice() !== hostId || (window as any).currentSessionId) return
+          if (!initialTarget.workdir && !initialTarget.workspaceId && remoteCtx && localContextCache?.roots?.length) {
+            const matched = matchingDeviceTarget(localContextCache, remoteCtx)
+            if (matched && (matched.workdir || matched.workspaceId)) {
+              rememberHostTarget(hostId, { workdir: matched.workdir, workspaceId: matched.workspaceId })
+              hooks.selectImmediate(hostId, { workdir: matched.workdir, workspaceId: matched.workspaceId })
+            }
+          }
+        } catch {
+          // Background warmup failures never revert an optimistic device selection.
+        }
+      })()
+    }
+  }
+
+  function renderMenu(): void {
+    if (!menu) return
+    const snapshot = cachedDevices()
+    const ordered = sortDevicesDeterministically(snapshot.hosts)
+    const showSearch = ordered.length > SEARCH_FILTER_THRESHOLD
+    const query = showSearch ? search.trim().toLowerCase() : ''
+    const filtered = query ? ordered.filter(host => host.name.toLowerCase().includes(query)) : ordered
+    const { remote, hostId: activeHostId } = selectedState()
+
+    const prevInput = menu.querySelector<HTMLInputElement>('input[type="search"]')
+    const hadFocus = prevInput && document.activeElement === prevInput
+    const selectionRange = hadFocus && prevInput ? [prevInput.selectionStart, prevInput.selectionEnd] : null
+
+    menu.innerHTML = `
+      <div class="device-menu-header">
+        <span class="device-menu-title">${escapeHtml(t('device_work_location'))}</span>
+        <button type="button" class="device-menu-refresh-btn" data-device-action="refresh" aria-label="${escapeHtml(t('device_refresh'))}">
+          ${rawIconHtml('refresh', { size: 13 })}
+        </button>
+      </div>
+      ${showSearch ? `<div class="project-picker-search"><span class="project-picker-search-icon">${rawIconHtml('search')}</span><input type="search" placeholder="${escapeHtml(t('device_search'))}" value="${escapeHtml(search)}"></div>` : ''}
+      <div class="project-picker-list device-menu-list">
+        <button type="button" class="project-picker-item device-menu-item${!remote ? ' is-selected' : ''}" data-host-select="">
+          <span class="project-picker-icon">${rawIconHtml('run-mode-local')}</span>
+          <span class="project-picker-label device-menu-copy">
+            <span class="device-menu-name-row"><span>${escapeHtml(t('device_this'))}</span></span>
+            <span class="device-menu-detail">${escapeHtml(t('device_this_detail'))}</span>
+          </span>
+          <span class="project-picker-check">${!remote ? rawIconHtml('chat-project-picker-check') : ''}</span>
+        </button>
+        ${filtered.map(host => {
+          const isSelected = remote && activeHostId === host.id
+          const supported = supportsRemoteExecution(host)
+          const isOffline = host.status !== 'online'
+          const isReconnecting = reconnectingHosts.has(host.id) || host.status === 'reconnecting'
+          const dotCls = host.status === 'online' ? 'is-online' : isReconnecting ? 'is-reconnecting' : ''
+          return `<div class="device-menu-row">
+            <button type="button" class="project-picker-item device-menu-item${isSelected ? ' is-selected' : ''}" data-host-select="${escapeHtml(host.id)}" ${supported ? '' : 'disabled'}>
+              <span class="project-picker-icon">${rawIconHtml('run-mode-local')}</span>
+              <span class="project-picker-label device-menu-copy">
+                <span class="device-menu-name-row">
+                  <span class="device-menu-dot ${dotCls}" aria-hidden="true"></span>
+                  <span>${escapeHtml(host.name)}</span>
+                </span>
+                <span class="device-menu-detail">${escapeHtml(formatDeviceSubtitle(host, t))}</span>
+              </span>
+              <span class="project-picker-check">${isSelected ? rawIconHtml('chat-project-picker-check') : ''}</span>
+            </button>
+            ${supported && isOffline ? `<button type="button" class="device-menu-inline-btn" data-reconnect-host="${escapeHtml(host.id)}" ${isReconnecting ? 'disabled' : ''}>${escapeHtml(isReconnecting ? t('device_reconnecting_short') : t('device_reconnect_action'))}</button>` : ''}
+          </div>`
+        }).join('')}
+      </div>
+      ${ordered.length === 0 ? `<div class="device-menu-empty" role="status">${escapeHtml(!snapshot.accountLinked ? t('device_signin') : !snapshot.enabled ? t('device_bridge_disabled_hint') : refreshingDiscovery ? t('device_discovering') : t('device_empty'))}</div>` : ''}
+      <div class="project-picker-divider"></div>
+      <div class="project-picker-actions">
+        <button type="button" class="project-picker-item project-picker-action" data-device-action="connect-modal">
+          <span class="project-picker-icon">${rawIconHtml('folder-open')}</span>
+          <span class="project-picker-label">${escapeHtml(t('project_connect_remote_device'))}</span>
+        </button>
+        ${(!snapshot.accountLinked || !snapshot.enabled) && hooks.openRemoteSettings ? `<button type="button" class="project-picker-item project-picker-action" data-device-action="settings">
+          <span class="project-picker-icon">${rawIconHtml('arrow-up-right')}</span>
+          <span class="project-picker-label">${escapeHtml(t('device_open_remote_settings'))}</span>
+        </button>` : ''}
+      </div>
+    `
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-host-select]').forEach(row => {
+      row.addEventListener('click', () => {
+        const raw = row.dataset.hostSelect || ''
+        selectHostOptimistically(raw ? raw : null)
+      })
+    })
+    menu.querySelectorAll<HTMLButtonElement>('[data-reconnect-host]').forEach(btn => {
+      btn.addEventListener('click', event => {
+        event.stopPropagation()
+        const id = btn.dataset.reconnectHost
+        if (id) void triggerReconnect(id)
+      })
+    })
+    menu.querySelector('[data-device-action="refresh"]')?.addEventListener('click', () => {
+      void refreshDiscoveryInBackground(false)
+    })
+    menu.querySelector('[data-device-action="connect-modal"]')?.addEventListener('click', () => {
+      const current = selectedState().hostId
+      close()
+      hooks.openConnectModal(current)
+    })
+    menu.querySelector('[data-device-action="settings"]')?.addEventListener('click', () => {
+      close()
+      hooks.openRemoteSettings?.()
+    })
+    const nextInput = menu.querySelector<HTMLInputElement>('input[type="search"]')
+    if (nextInput) {
+      nextInput.addEventListener('input', () => {
+        search = nextInput.value
+        renderMenu()
+      })
+      if (hadFocus) {
+        nextInput.focus()
+        if (selectionRange && selectionRange[0] != null && selectionRange[1] != null) {
+          nextInput.setSelectionRange(selectionRange[0], selectionRange[1])
+        }
+      }
+    }
+    positionMenu()
+  }
+
+  async function refreshDiscoveryInBackground(preferCache: boolean): Promise<void> {
+    discoveryController?.abort()
+    discoveryController = new AbortController()
+    const signal = discoveryController.signal
+    refreshingDiscovery = true
+    if (menu) renderMenu()
+    try {
+      await desktopDevices({ signal, preferCache })
+    } catch {
+      // Cached snapshot remains authoritative if live discovery times out.
+    } finally {
+      if (discoveryController?.signal === signal) refreshingDiscovery = false
+      refresh()
+    }
+  }
+
+  function openMenu(): void {
+    if (hooks.locked()) return
+    claimOverlay(overlayId)
+    search = ''
+    menu = document.createElement('div')
+    menu.className = 'project-picker device-menu'
+    menu.setAttribute('role', 'dialog')
+    menu.setAttribute('aria-label', t('device_work_location'))
+    document.body.appendChild(menu)
+    location.setAttribute('aria-expanded', 'true')
+    location.classList.add('open')
+    // Render synchronously in 0ms from cachedDevices(), then refresh in background.
+    renderMenu()
+    void refreshDiscoveryInBackground(true)
+  }
+
+  location.addEventListener('click', () => {
+    if (menu) close()
+    else openMenu()
+  })
+
+  availabilityReconnectBtn?.addEventListener('click', () => {
+    const { hostId } = selectedState()
+    if (hostId) void triggerReconnect(hostId)
+  })
+  availabilityLocalBtn?.addEventListener('click', () => {
+    selectHostOptimistically(null)
+  })
+
+  document.addEventListener('pointerdown', event => {
+    if (menu && !menu.contains(event.target as Node) && !location.contains(event.target as Node)) {
+      close()
+    }
+  })
+  document.addEventListener('keydown', event => {
+    if (!menu) return
+    if (event.key === 'Escape') {
+      close()
+      location.focus()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || !menu.contains(document.activeElement)) return
+    const items = [...menu.querySelectorAll<HTMLButtonElement>('.device-menu-item:not(:disabled)')]
+    if (!items.length) return
+    event.preventDefault()
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = event.key === 'Home' ? 0
+      : event.key === 'End' ? items.length - 1
+        : event.key === 'ArrowDown' ? (idx + 1) % items.length
+          : idx < 0 ? items.length - 1 : (idx + items.length - 1) % items.length
+    items[next]?.focus()
+  })
+  window.addEventListener('resize', positionMenu)
+  window.addEventListener('klaus:session-change', () => {
+    close()
+    refresh()
+  })
+  window.addEventListener('klaus:device-status', () => refresh())
+  window.addEventListener('klaus:devices-changed', () => refresh())
+  window.addEventListener('klaus:device-bootstrap', () => refresh())
+  window.addEventListener('klaus:device-account', () => {
+    draftRevision.invalidate()
+    localContextCache = null
+    close()
+    setDraftDevice(null)
+    hooks.resetAfterAccountChange?.()
+    refresh()
+  })
+
+  refresh()
+
+  return {
+    refresh,
+    canCreate: () => true,
+    rememberHostTarget,
+    savedHostTarget,
+    async ensureOnlineBeforeSend(): Promise<boolean> {
+      const { remote, hostId, host } = selectedState()
+      if (!remote || !hostId) return true
+      if (host?.status === 'online') {
+        if (!supportsRemoteExecution(host)) throw new Error(t(disabledReasonKey(host) || 'device_update_required'))
+        return true
+      }
+      const latest = await desktopDevices({ preferCache: false }).catch(() => cachedDevices())
+      const refreshed = latest.hosts.find(item => item.id === hostId)
+      refresh()
+      if (refreshed?.status === 'online') {
+        if (!supportsRemoteExecution(refreshed)) throw new Error(t(disabledReasonKey(refreshed) || 'device_update_required'))
+        return true
+      }
+      return false
+    },
+    draftChanged(explicit: boolean, hostId?: string | null) {
+      draftRevision.invalidate()
+      close()
+      if (explicit && hostId !== undefined) setDraftDevice(hostId)
+      refresh()
+    },
+  }
+}

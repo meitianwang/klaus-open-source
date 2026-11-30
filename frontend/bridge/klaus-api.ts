@@ -43,7 +43,26 @@ import type { LocalCollaborationAgent } from '../../main/services/team-collabora
 import { teamIssueDeepLink, type TeamIssueDeepLink } from '../../main/app/deep-links'
 import type { CollaborationUpdate, DesktopCollaborationResponse, DraftOptions, ExecuteOptions, ExecutionReply, IssueDraft, IssueDraftOptions, LocalBinding, ProjectDraft } from '../../main/services/team-collaboration/types'
 import type { KeybindingUpdate, KeymapState } from '../../contracts/keybindings.js'
-import { call, post, subscribe, expose, localFilePath, type Unsubscribe } from './ipc.js'
+import { localSettingsApi } from './local-settings.js'
+import { browserPresentationApi } from './window-presentation.js'
+import { specDocumentApi } from './spec-documents.js'
+import {
+  bootstrapRemoteDesktopCache,
+  cachedDevices,
+  cachedHostProjects,
+  call,
+  callLocal,
+  callOnDevice,
+  callOnDeviceRead,
+  catalogSnapshot,
+  desktopDevices,
+  initializeRemoteDesktopBridge,
+  post,
+  subscribe,
+  expose,
+  localFilePath,
+  type Unsubscribe,
+} from './ipc.js'
 
 async function browserDataReply(pending: Promise<any>): Promise<any> {
   const result = await pending
@@ -75,7 +94,64 @@ import type {
   QueueReorderRequest,
 } from './types.js'
 
+const browserPresentation = browserPresentationApi((channel, ...args) => {
+  if (channel === 'browser-use:hide') return call('browser-use:hide', ...args)
+  if (channel === 'browser-use:set-bounds') return call('browser-use:set-bounds', ...args)
+  if (channel === 'browser-use:set-conversation') return call('browser-use:set-conversation', ...args)
+  return Promise.reject(new Error('Unknown native browser presentation action'))
+})
+const specDocuments = specDocumentApi({
+  currentSessionId: () => (window as any).currentSessionId || null,
+  invoke: (channel, payload) => {
+    if (channel === 'spec:read-doc') return call('spec:read-doc', payload)
+    if (channel === 'spec:open-doc') return call('spec:open-doc', payload)
+    if (channel === 'spec:save-doc') return call('spec:save-doc', payload)
+    if (channel === 'session:set-spec-mode') return call('session:set-spec-mode', payload)
+    return Promise.reject(new Error('Unknown Spec document action'))
+  },
+  capabilities: hostId => hostId ? callOnDeviceRead(hostId, 'spec:capabilities') : call('spec:capabilities'),
+  exportLocal: (name, content) => callLocal('spec:save-doc', { name, content }),
+  present: detail => window.dispatchEvent(new CustomEvent('klaus:spec-document-open', { detail })),
+  unavailable: () => (window as any).tt?.('device_spec_unavailable') || 'Update Klaus on the selected computer to review and edit its Spec documents.',
+  epoch: () => catalogSnapshot('session:list').epoch,
+})
+initializeRemoteDesktopBridge()
+
 expose('klaus', {
+  localSettings: localSettingsApi(callLocal),
+  remoteDesktop: {
+    hosts: (options?: { preferCache?: boolean; signal?: AbortSignal }) => desktopDevices(options),
+    rawHosts: (payload?: { force?: boolean; requestId?: string }) => call('remote-desktop:hosts', payload ?? {}),
+    cachedDevices: () => cachedDevices(),
+    cachedProjects: (hostId: string | null) => cachedHostProjects(hostId),
+    cachedRead: (hostId: string, channel: 'projects' | 'git-context' | 'session:history', payload?: { workdir?: string; sessionId?: string }) =>
+      call('remote-desktop:cached-read', { hostId, channel, ...(payload ?? {}) }),
+    bootstrap: () => bootstrapRemoteDesktopCache(),
+    rawBootstrap: () => call('remote-desktop:bootstrap'),
+    invoke: (hostId: string | null, channel: string, args: unknown[] = []) => callOnDevice(hostId, channel, ...args),
+    rawInvoke: (payload: { hostId: string; channel: string; args?: unknown[] }) => call('remote-desktop:invoke', payload),
+    cancel: (requestId: string, hostId?: string) => call('remote-desktop:cancel', { requestId, ...(hostId ? { hostId } : {}) }),
+    reconnect: (hostId: string) => call('remote-desktop:reconnect', { hostId }),
+    disconnect: (hostId: string) => call('remote-desktop:disconnect', { hostId }),
+    uploadPath: (hostId: string, path: string) => call('remote-desktop:upload-path', { hostId, path }),
+    remoteResource: (payload: { path: string; sessionId?: string | null; offset?: number; length?: number }) =>
+      call('artifacts:remote-resource', payload),
+    projectContext: (hostId: string | null, target: { workdir?: string | null; workspaceId?: string | null } = {}) =>
+      hostId ? callOnDevice(hostId, 'device-projects:context', target) : call('device-projects:context', target),
+    browse: (hostId: string | null, path?: string) =>
+      hostId ? callOnDevice(hostId, 'device-projects:browse', { path }) : call('device-projects:browse', { path }),
+    addProject: (hostId: string | null, path: string, label?: string, create = false) =>
+      hostId ? callOnDevice(hostId, 'device-projects:add', { path, label, create }) : call('device-projects:add', { path, label, create }),
+    cloneProject: (hostId: string | null, payload: { repositoryUrl: string; parentPath?: string; folderName?: string; relativePath?: string }) =>
+      hostId ? callOnDevice(hostId, 'device-projects:clone', payload) : call('device-projects:clone', payload),
+    validateProject: (hostId: string | null, target: { path: string; expected?: { repository: string | null; relativePath: string } }) =>
+      hostId ? callOnDevice(hostId, 'device-projects:validate', target) : call('device-projects:validate', target),
+    registerTarget: (hostId: string | null, target: { roots: Array<{ path: string; expected?: { repository: string | null; relativePath: string } }>; workspace?: { name: string } }) =>
+      hostId ? callOnDevice(hostId, 'device-projects:register-target', target) : call('device-projects:register-target', target),
+    onEvent: (handler: (frame: any) => void) => subscribe('remote-desktop:event', handler),
+    onStatus: (handler: (state: any) => void) => subscribe('remote-desktop:status', handler),
+    onDevicesChanged: (handler: (snapshot: any) => void) => subscribe('remote-desktop:devices-changed', handler),
+  },
   desktopPet: { ...petApi, setMainConversation: (sessionId: string | null): Promise<void> => call('desktop-pet:set-main-conversation', { sessionId }) },
   composerPredictions: {
     source: (sessionId: string): Promise<{ turnId: string | null; reason?: string }> => call('composer:prediction:source', { sessionId }),
@@ -193,10 +269,13 @@ expose('klaus', {
       call('chat:side-question', { sessionId, question, requestId }),
     cancelSideQuestion: (requestId: string) =>
       call('chat:side-question:cancel', { requestId }),
-    uploadFile: (name: string, type: string, buffer: ArrayBuffer) =>
-      call('chat:upload', { name, type, buffer }),
-    uploadFilePath: (path: string, options?: { reference?: boolean }) =>
-      call('chat:upload-path', options?.reference ? { path, reference: true } : { path }),
+    uploadFile: (name: string, type: string, buffer: ArrayBuffer, sessionId?: string) =>
+      call('chat:upload', { name, type, buffer, ...(sessionId ? { sessionId } : {}) }),
+    uploadFilePath: (path: string, optionsOrSessionId?: { reference?: boolean; sessionId?: string } | string) => {
+      const sessionId = typeof optionsOrSessionId === 'string' ? optionsOrSessionId : optionsOrSessionId?.sessionId
+      const reference = typeof optionsOrSessionId === 'object' && optionsOrSessionId?.reference === true
+      return call('chat:upload-path', { path, ...(reference ? { reference: true } : {}), ...(sessionId ? { sessionId } : {}) })
+    },
     localFilePath,
     /** Store a large composer paste as a host-owned text file; returns its reference. */
     pastedTextCreate: (text: string) =>
@@ -422,12 +501,13 @@ expose('klaus', {
       call('session:set-collaboration-mode', { sessionId, mode, expectedRevision }),
     /** Compatibility accessors for saved planning UI state. */
     getSpecMode: (sessionId: string) => call('session:get-spec-mode', { sessionId }),
-    setSpecMode: (sessionId: string, enabled: boolean) => call('session:set-spec-mode', { sessionId, enabled }),
+    setSpecMode: (sessionId: string, enabled: boolean) => specDocuments.setMode(sessionId, enabled),
     /** Open the approved spec document (plans dir / project .klaus/specs only). */
-    openSpecDoc: (path: string) => call('spec:open-doc', { path }),
+    openSpecDoc: (path: string, sessionId?: string | null) => specDocuments.open(path, sessionId),
     /** Read the spec document for the in-app review panel (same path allowlist). */
-    readSpecDoc: (path: string) => call('spec:read-doc', { path }),
-    saveSpecDoc: (name: string, content: string) => call('spec:save-doc', { name, content }),
+    readSpecDoc: (path: string, sessionId?: string | null) => specDocuments.read(path, sessionId),
+    saveSpecDoc: (name: string, content: string) => specDocuments.export(name, content),
+    writeSpecDoc: (sessionId: string, path: string, content: string, revision: string) => specDocuments.write(sessionId, path, content, revision),
   },
 
   planningInput: {
@@ -1208,7 +1288,7 @@ expose('klaus', {
     mobileBridge: {
       get: () => call('settings:mobile-bridge:get'),
       devices: () => call('settings:mobile-bridge:devices'),
-      set: (update: { enabled?: boolean; port?: number; relayUrl?: string; allowLockedComputerUse?: boolean }) =>
+      set: (update: { enabled?: boolean; port?: number; relayUrl?: string; allowLockedComputerUse?: boolean; allowDesktopRemoteExecution?: boolean }) =>
         call('settings:mobile-bridge:set', update),
       removeDevice: (deviceId: string) =>
         call('settings:mobile-bridge:remove-device', { deviceId }),
@@ -1341,9 +1421,9 @@ expose('klaus', {
     state: () => call('browser-use:state'),
     show: (bounds?: { x: number; y: number; width: number; height: number }, scope?: BrowserUseOpenRequest) =>
       call('browser-use:show', { bounds, ...scope }),
-    hide: () => call('browser-use:hide'),
+    hide: () => browserPresentation.hide(),
     setBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
-      call('browser-use:set-bounds', { bounds }),
+      browserPresentation.setBounds(bounds),
     // Retained until the old shell's channel table is retired. The native browser
     // panel does not call viewInput or consume frame events.
     viewAvailable: () => call('browser-use:view-available'),
@@ -1358,7 +1438,7 @@ expose('klaus', {
     // Point the embedded browser at a session's own conversation, so its page
     // set follows the selected session instead of being shared app-wide.
     setConversation: (conversationId: string) =>
-      call('browser-use:set-conversation', { conversationId }),
+      browserPresentation.setConversation(conversationId),
     // A page inside the embedded browser asked for a permission; the host
     // parks the question and the window's own dialog answers it per requestId.
     onPermissionRequest: (cb: (request: { requestId: string; sessionId: string; permission: string; origin: string; pageUrl: string }) => void): Unsubscribe =>
@@ -1407,12 +1487,12 @@ expose('klaus', {
 
   // Integrated terminal
   terminal: {
-    start: (opts?: { id?: string; cwd?: string | null; cols?: number; rows?: number }) =>
+    start: (opts?: { id?: string; sessionId?: string | null; cwd?: string | null; cols?: number; rows?: number }) =>
       call('terminal:start', opts ?? {}),
-    write: (id: string, data: string) => call('terminal:write', { id, data }),
-    resize: (id: string, cols: number, rows: number) =>
-      call('terminal:resize', { id, cols, rows }),
-    kill: (id: string) => call('terminal:kill', { id }),
+    write: (id: string, data: string, sessionId?: string | null) => call('terminal:write', { id, data, ...(sessionId ? { sessionId } : {}) }),
+    resize: (id: string, cols: number, rows: number, sessionId?: string | null) =>
+      call('terminal:resize', { id, cols, rows, ...(sessionId ? { sessionId } : {}) }),
+    kill: (id: string, sessionId?: string | null) => call('terminal:kill', { id, ...(sessionId ? { sessionId } : {}) }),
   },
 
   // Permission response

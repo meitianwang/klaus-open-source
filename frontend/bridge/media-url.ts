@@ -1,10 +1,18 @@
+import { parseDeviceIdentity } from './remote-identity';
+
 /** Builds a local media URL; the protocol rechecks the conversation's file scope on every request. */
 export function localMediaUrl(filePath: string, sessionId?: string, cacheKey?: string): string {
   if (!filePath) return '';
+  const scope = sessionId ?? (window as unknown as { currentSessionId?: string }).currentSessionId ?? '';
+  const device = parseDeviceIdentity(scope);
+  if (device) {
+    const base = `klaus-media://remote-source/${encodeURIComponent(device.hostId)}/${encodeURIComponent(filePath)}?s=${encodeURIComponent(device.id)}`;
+    const token = normalizeMediaCacheToken(cacheKey);
+    return token ? `${base}&v=${encodeURIComponent(token)}` : base;
+  }
   const bytes = new TextEncoder().encode(filePath);
   let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
   const segment = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const scope = sessionId ?? (window as unknown as { currentSessionId?: string }).currentSessionId ?? '';
   const query = scope ? `?s=${encodeURIComponent(scope)}` : '';
   const url = /Windows/i.test(navigator.userAgent) && location.protocol !== 'klaus-app:' ? `http://klaus-media.localhost/${segment}${query}` : `klaus-media://localhost/${segment}${query}`;
   return cacheKey ? appendLocalMediaCacheKey(url, cacheKey) : url;

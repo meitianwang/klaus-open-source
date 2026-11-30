@@ -1,0 +1,126 @@
+/** Named desktop capabilities available to computers on the same Klaus account or direct peer link. */
+export const DESKTOP_REMOTE_PROTOCOL_VERSION = 1;
+
+export const DESKTOP_REMOTE_CHANNELS = [
+  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:fork',
+  'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',
+  'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace',
+  'session:file-changes', 'session:background-processes', 'session:background-process-output', 'session:stop-background-process',
+  'session:get-main-model', 'session:set-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
+  'session:get-thinking-level', 'session:set-thinking-level', 'session:get-fast-mode', 'session:set-fast-mode',
+  'session:get-permission-mode', 'session:set-permission-mode', 'session:get-spec-mode', 'session:set-spec-mode',
+  'chat:send', 'chat:upload', 'chat:upload-path', 'chat:interrupt', 'chat:continue', 'chat:follow-up',
+  'chat:edit-message', 'chat:edit-prepare', 'chat:edit-queued', 'chat:rewind-from',
+  'chat:queue-snapshot', 'chat:queued-follow-ups', 'chat:remove-queued', 'chat:reorder-queued',
+  'chat:client-queue-add', 'chat:client-queue-clear', 'chat:client-queue-deliver', 'chat:client-queue-remove',
+  'chat:client-queue-reorder', 'chat:client-queue-restore', 'chat:client-queue-resume', 'chat:client-queue-snapshot',
+  'chat:side-question', 'chat:side-question:cancel', 'chat:undo-turn-files', 'chat:undo-turn-files-preview',
+  'permission:pending', 'permission:respond', 'elicit:pending', 'elicit:respond', 'question:pending', 'question:answer',
+  'agents:snapshot', 'agents:history', 'agents:background-summaries', 'agents:teammate-messages', 'agents:save-tasks', 'agents:load-tasks',
+  'tasks:list', 'side-task:list', 'side-task:create', 'side-task:touch', 'side-task:close',
+  'spec:capabilities', 'spec:read-doc', 'spec:save-doc', 'spec:open-doc',
+  'goal:get', 'goal:set', 'goal:clear', 'engine:contextStats', 'engine:compactSession', 'engine:slashCommands',
+  'projects:list', 'projects:add', 'projects:remove', 'projects:resolve-root', 'projects:set-active',
+  'workspaces:list', 'workspaces:save', 'workspaces:delete',
+  'device-projects:context', 'device-projects:browse', 'device-projects:add',
+  'device-projects:validate', 'device-projects:register-target', 'device-projects:clone',
+  'git:branches', 'git:uncommitted', 'git:checkout', 'git:commit-paths', 'git:init',
+  'worktree:create-from-workdir', 'worktree:status', 'worktree:remove',
+  'workspace:list', 'workspace:open', 'workspace:write', 'workspace:rename', 'workspace:delete', 'workspace:get-excludes',
+  'diff:summary', 'diff:hunks', 'diff:generateCommitMessage', 'diff:commit',
+  'artifacts:remote-resource', 'artifacts:read', 'artifacts:file-url', 'artifacts:inline-visualization-url', 'artifacts:widget-url',
+  'digram:list', 'digram:get', 'digram:apply-edit', 'digram:icons', 'digram:history', 'digram:revert', 'digram:render-result',
+  'model3d:list', 'model3d:get', 'model3d:mesh', 'model3d:apply', 'model3d:render-result',
+  'engine:workspaceFileSearch', 'engine:workspaceFileSearchSessionStart', 'engine:workspaceFileSearchSessionQuery', 'engine:workspaceFileSearchSessionStop',
+  'terminal:start', 'terminal:write', 'terminal:resize', 'terminal:kill',
+  'run-preview:state', 'run-preview:retry', 'run-preview:open',
+  'settings:output-styles:list', 'settings:output-styles:set',
+  'auth:status',
+  'antigravity-auth:status', 'antigravity-auth:models',
+  'ark-auth:status', 'ark-auth:models',
+  'bailian-auth:status', 'bailian-auth:models',
+  'codex-auth:status', 'codex-auth:models',
+  'cursor-auth:status', 'cursor-auth:models',
+  'kimi-auth:status', 'kimi-auth:models',
+  'kiro-auth:status', 'kiro-auth:models',
+  'minimax-auth:status', 'minimax-auth:models',
+  'qoder-auth:status', 'qoder-auth:models',
+  'qwenwork-auth:status', 'qwenwork-auth:models',
+  'trae-auth:status', 'trae-auth:models',
+  'workbuddy-auth:status', 'workbuddy-auth:models',
+  'zhipu-auth:status', 'zhipu-auth:models',
+] as const;
+
+export const DESKTOP_REMOTE_EVENTS = [
+  'chat:event:batch', 'session:updated', 'permission:request', 'elicit:request', 'question:requested', 'question:resolved',
+  'engine:status', 'engine:process-crashed', 'goal:updated', 'background-process:changed',
+  'terminal:data', 'terminal:exit', 'run-preview:changed', 'digram:changed', 'digram:render-request',
+  'model3d:changed', 'model3d:render-request',
+] as const;
+
+const channels: ReadonlySet<string> = new Set(DESKTOP_REMOTE_CHANNELS);
+const events: ReadonlySet<string> = new Set(DESKTOP_REMOTE_EVENTS);
+export const desktopRemoteChannelAllowed = (channel: string): boolean => channels.has(channel);
+export const desktopRemoteEventAllowed = (channel: string): boolean => events.has(channel);
+
+export const DESKTOP_REMOTE_FRAME_LIMIT = 28 * 1024 * 1024;
+export const DESKTOP_REMOTE_REQUEST_LIMIT = 64 * 1024 * 1024;
+export const DESKTOP_REMOTE_CHUNK_BYTES = 96 * 1024;
+export const DESKTOP_DIRECT_HEAD_START_MS = 500;
+export const DESKTOP_DIRECT_UPGRADE_INTERVAL_MS = 60_000;
+export const DESKTOP_RESUME_PROBE_BUDGET_MS = 8_000;
+
+export type DesktopRouteKind = 'lan' | 'vpn' | 'relay';
+
+export interface DesktopDirectEndpoint {
+  host: string;
+  port: number;
+  kind: 'lan' | 'vpn';
+}
+
+export interface DesktopDirectAdvertisement {
+  port: number;
+  certSha256: string;
+  endpoints: DesktopDirectEndpoint[];
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
+export function parseDesktopDirectAdvertisement(value: unknown): DesktopDirectAdvertisement | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const port = raw.port;
+  const certSha256 = typeof raw.certSha256 === 'string' ? raw.certSha256.trim().toLowerCase() : '';
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 || !SHA256_HEX.test(certSha256)) return null;
+  if (!Array.isArray(raw.endpoints)) return null;
+  const endpoints: DesktopDirectEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.endpoints.slice(0, 16)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const host = typeof item.host === 'string' ? item.host.trim() : '';
+    const epPort = typeof item.port === 'number' && Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535 ? item.port : port;
+    const kind = item.kind === 'vpn' ? 'vpn' : item.kind === 'lan' ? 'lan' : null;
+    if (!host || host.length > 128 || /[\s/?#@\\]/u.test(host) || !kind) continue;
+    const key = `${host}:${epPort}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    endpoints.push({ host, port: epPort, kind });
+  }
+  return endpoints.length ? { port, certSha256, endpoints } : null;
+}
+
+/** Restrict the tree shape as well as its byte size before crossing the host boundary. */
+export function desktopRemoteJson(value: unknown): boolean {
+  let count = 0;
+  const visit = (entry: unknown, depth: number): boolean => {
+    if (++count > 300_000 || depth > 48) return false;
+    if (entry === null || typeof entry === 'string' || typeof entry === 'boolean') return true;
+    if (typeof entry === 'number') return Number.isFinite(entry);
+    if (typeof entry !== 'object' || entry === undefined) return false;
+    if (Array.isArray(entry)) return entry.every(item => visit(item, depth + 1));
+    if (Object.getPrototypeOf(entry) !== Object.prototype && Object.getPrototypeOf(entry) !== null) return false;
+    return Object.entries(entry).every(([key, item]) => key !== '__proto__' && visit(item, depth + 1));
+  };
+  try { return visit(value, 0); } catch { return false; }
+}

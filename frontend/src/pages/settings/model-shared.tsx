@@ -83,6 +83,17 @@ export async function activateModelSource(
   window.dispatchEvent(new Event('klaus:auth-mode-changed'))
 }
 
+/** Settings change only this computer's next-chat model source. */
+export async function activateLocalModelSource(source: string): Promise<void> {
+  const normalized = normalizeAuthMode(source)
+  if (w().klaus?.localSettings?.setModelSource) {
+    await w().klaus.localSettings.setModelSource(normalized)
+    window.dispatchEvent(new Event('klaus:auth-mode-changed'))
+    return
+  }
+  await activateModelSource(normalized, null)
+}
+
 // 模型来源的名字：设置页的档位行、生图「跟随来源」文案用同一份，避免两处各叫一名。
 export function sourceLabel(source: string, translate: (key: string) => string = tGlobal): string {
   if (source === 'subscription') return translate('auth_subscription')

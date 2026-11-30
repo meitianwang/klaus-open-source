@@ -1,7 +1,10 @@
 import { existsSync, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type { BrowserWindow } from 'electron';
+import type { DesktopNativeTransport } from '../services/mobile/protocol';
+import { RemoteNativeOwners } from '../native/remote-owners';
 import { loadNativeAddon } from '../native/binding';
 import { NativeCapabilities } from '../native/service';
 import { registerNativeHandlers } from '../ipc/handlers/native';
@@ -39,11 +42,19 @@ export function createNativeRuntime(window: BrowserWindow, registry: ChannelRegi
   const owners = new Map<number, BrowserWindow>();
   let closing = false;
   let ready: Promise<void> = Promise.resolve();
+  const remoteOwners = new RemoteNativeOwners({
+    attach: id => handlers.attachOwner(id),
+    detach: async id => { const result = await handlers.detachOwner(id); if (!result.complete) deps.log('native-owner-close', 'Remote resources did not finish before the close deadline'); return result; },
+    searchRoots: id => deps.searchRoots ? deps.searchRoots(id) : Promise.resolve({ root: sessionDir(id, deps.configRoot), extraRoots: [] }),
+    canonical: realpath,
+  });
   const handlers = registerNativeHandlers(registry, {
-    capabilities, deliver: deps.deliver,
+    capabilities, deliver: (id, channel, value) => id < -1 ? remoteOwners.deliver(id, channel, value) : deps.deliver(id, channel, value),
     resolveSearchRoots: async (context, payload) => {
       await ready;
-      if (closing || !owners.has(context.senderId) || context.role !== 'main') throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'This window does not own workspace search');
+      if (closing) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'The native runtime is closing');
+      if (context.role === 'mobile' && remoteOwners.owns(context.senderId)) return remoteOwners.searchRoots(context, payload);
+      if (!owners.has(context.senderId) || context.role !== 'main') throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'This window does not own workspace search');
       const id = typeof payload.sessionId === 'string' ? payload.sessionId : '';
       const root = explicitWorkspaceSearchRoot(payload.root, id, context.channel);
       if (root) return { root, extraRoots: [] };
@@ -59,12 +70,14 @@ export function createNativeRuntime(window: BrowserWindow, registry: ChannelRegi
     },
     resolveTerminalOptions: async (context, payload) => {
       await ready;
-      if (closing || !owners.has(context.senderId) || context.role !== 'main') throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'This window does not own a terminal');
+      if (closing) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'The native runtime is closing');
+      const remote = context.role === 'mobile' && remoteOwners.owns(context.senderId);
+      if (!remote && (!owners.has(context.senderId) || context.role !== 'main')) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'This window does not own a terminal');
       const requestedCwd = typeof payload.cwd === 'string' ? payload.cwd : '';
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
-      const bound = sessionId && deps.sessionWorkdir ? deps.sessionWorkdir(sessionId) : null;
+      const bound = !remote && sessionId && deps.sessionWorkdir ? deps.sessionWorkdir(sessionId) : null;
       if (bound?.startsWith('ssh://') || requestedCwd.startsWith('ssh://')) throw new IpcHandlerError('REMOTE_WORKSPACE', 'The terminal runs on this computer; this chat’s workspace is on another machine. Use remote_exec for remote commands.');
-      const cwd = directory(requestedCwd || undefined) ?? homedir();
+      const cwd = remote ? await remoteOwners.terminalDirectory(context, payload) : directory(requestedCwd || undefined) ?? homedir();
       if (cwd.startsWith('ssh://')) throw new IpcHandlerError('REMOTE_WORKSPACE', 'The terminal runs on this computer; this chat’s workspace is on another machine. Use remote_exec for remote commands.');
       const configured = process.env.SHELL;
       const command = process.platform === 'win32' ? process.env.COMSPEC || 'cmd.exe'
@@ -98,6 +111,7 @@ export function createNativeRuntime(window: BrowserWindow, registry: ChannelRegi
     addon,
     addonPath,
     capabilities,
+    remote: remoteOwners as DesktopNativeTransport,
     counts: () => binding.counts(),
     quiesceDirectory: (root: string, deadlineMs?: number) => handlers.quiesceDirectory(root, deadlineMs),
     shutdown: () => { closing = true; return capabilities.shutdown(2500); },

@@ -16,8 +16,12 @@ import type { Json } from '../../ipc/contract';
 import { object, SerialMutations, string, type JsonObject } from '../service-types';
 import { modelSource, readSessionModel, THINKING_LEVELS } from '../session-store';
 import { composerMenu, MobileProjection, projectRows } from './projection';
-import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, thinking, title, workdir, workspaceId, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
+import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
 import { MobileRelay } from './relay';
+import { DirectDesktopServer } from './direct-server';
+import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
+import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
+import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
 import type { MobilePushKind } from './push';
 import { mobileDeviceId, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
@@ -68,6 +72,9 @@ export interface MobileBridgeDeps {
   threadRequest?: (name: RemoteThreadOperation, payload: JsonObject, context: MobileThreadContext) => Promise<JsonObject>;
   mediaPreview?: (sessionId: string, path: string, signal: AbortSignal, options?: { offset?: unknown; length?: unknown }) => Promise<JsonObject>;
   inlineVisualizationPreview?: (sessionId: string, path: string) => Promise<JsonObject>;
+  desktopNative?: DesktopNativeTransport;
+  desktopPeerLeaseMs?: number;
+  desktopMediaResponse?: (payload: JsonObject, signal: AbortSignal) => Promise<JsonObject>;
   diagramPreview?: (sessionId: string, id: string) => JsonObject | Promise<JsonObject>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
   unreadChanged?: () => void;
@@ -76,11 +83,23 @@ export interface MobileBridgeDeps {
 interface TaskFollowState { snapshotting: boolean; revision: number; pending: JsonObject[]; pendingBytes: number; generation: number }
 /** Byte ceiling for one peer's write queue; the envelope count is the primary bound. */
 const SEND_QUEUE_BYTES = 64 * 1024 * 1024;
-interface Peer { socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
+interface DesktopWireJob { nativeEpoch?: string; bytes: number; frames: Iterator<string>; requestId?: string; policy?: DesktopRemotePolicy; priority: number; cancelled: boolean }
+interface DesktopNativeEvent { frame: JsonObject; bytes: number; resolve(): void; reject(error: Error): void }
+interface DesktopNativePeer {
+  clientId: string; epoch: string; senderId: number; controller: AbortController; peer?: Peer; expiry?: NodeJS.Timeout;
+  sequence: number; acked: number; bytes: number; events: Map<number, DesktopNativeEvent>;
+}
+interface DesktopSubprocessQueue {
+  running: number;
+  waiters: Array<{ priority: number; wake: () => void; cancel: () => void }>;
+}
+interface DesktopClient { customRetired: Map<string, { fingerprint: string }>; retired: DesktopRetiredSequences; touchedAt: number; subprocess: DesktopSubprocessQueue }
+interface DesktopRequest { clientId: string; policy: DesktopRemotePolicy; operationSeq?: number; controller?: AbortController; completedRead?: boolean; nativeSenderId?: number; fingerprint: string; owner: MobileEngineOwner; createdAt: number; settled: boolean; result: Promise<JsonObject>; bytes: number }
+interface Peer { admissions: Map<string, AbortController>; wireJobs: DesktopWireJob[]; wirePumping: boolean; desktopFeatures?: JsonObject; desktopNative?: DesktopNativePeer; desktopClientId?: string; desktopOnly?: boolean; desktopChunks: Map<string, { count: number; bytes: number; parts: Map<number, Buffer>; touchedAt: number }>; socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
 interface DraftPromotion { createdAt: number; fingerprint: string; owner: MobileEngineOwner; task?: Promise<JsonObject>; settled: boolean; ownedSessionId?: string; ownedWorktreePath?: string; cleanupFailures?: JsonObject[] }
 interface RecentSend { createdAt: number; requestId: string; fingerprint: string; completion: Promise<JsonObject>; settled: boolean }
 interface PendingMobileMessage { sessionId: string; clientMessageId: string; clientSeq?: number }
-interface Run { server: Server; ws: WebSocketServer; controller: AbortController; sockets: Set<Socket>; peers: Set<Peer>; jobs: Set<Promise<unknown>>; config: MobileSettings; account?: MobileAccount; port: number; relay?: MobileRelay; recent: Map<string, RecentSend>; pendingSendBytes: number; pendingSendCount: number; promotions: Map<string, DraftPromotion>; followUps: MobileFollowUpControls; deliveries: ReliableDeliveryStore; catalog?: MobileCatalog; stateRefresh?: Promise<void>; stateRefreshAgain: boolean; idleSweep?: NodeJS.Timeout; stateIncludeSessions?: boolean; modelRefresh?: Promise<void>; modelRefreshAgain?: boolean; modelRevision?: number; livePredictionOwnerId: number }
+interface Run { nativeResets: Map<string, Promise<void>>; desktopClients: Map<string, DesktopClient>; desktopNativePeers: Map<string, DesktopNativePeer>; desktopInstanceId: string; desktopRequests: Map<string, DesktopRequest>; desktopResultBytes: number; directServer?: DirectDesktopServer; server: Server; ws: WebSocketServer; controller: AbortController; sockets: Set<Socket>; peers: Set<Peer>; jobs: Set<Promise<unknown>>; config: MobileSettings; account?: MobileAccount; port: number; relay?: MobileRelay; recent: Map<string, RecentSend>; pendingSendBytes: number; pendingSendCount: number; promotions: Map<string, DraftPromotion>; followUps: MobileFollowUpControls; deliveries: ReliableDeliveryStore; catalog?: MobileCatalog; stateRefresh?: Promise<void>; stateRefreshAgain: boolean; idleSweep?: NodeJS.Timeout; stateIncludeSessions?: boolean; modelRefresh?: Promise<void>; modelRefreshAgain?: boolean; modelRevision?: number; livePredictionOwnerId: number }
 interface PendingInteraction { owner: MobileEngineOwner; sessionId: string | null; toolName?: string | null; resolving?: boolean }
 type InteractionKind = 'permission' | 'elicit';
 const MAX_UNPROTECTED_FOLLOWS = 64;
@@ -95,6 +114,7 @@ export const MOBILE_DISPATCH_CHANNELS = [
   'session:background-processes', 'session:stop-background-process',
   'auth:status', 'codex-auth:status', 'cursor-auth:status', 'qoder-auth:status', 'qwenwork-auth:status', 'workbuddy-auth:status', 'antigravity-auth:status', 'trae-auth:status', 'kiro-auth:status', 'kimi-auth:status', 'bailian-auth:status', 'minimax-auth:status', 'zhipu-auth:status', 'ark-auth:status', 'settings:models:list', 'usage:subscriptions', 'profile:activity',
   'git:branches', 'git:uncommitted', 'git:checkout', 'git:commit-paths', 'worktree:create-from-workdir', 'worktree:remove',
+  ...DESKTOP_REMOTE_CHANNELS,
 ] as const;
 
 /** Owns only the mobile transport. All product actions use the existing named dispatcher. */
@@ -378,7 +398,11 @@ export class MobileBridgeService {
       baseUrl: base, relayEnabled: true, relayConnected: config.enabled && (relay?.connected ?? false),
       relayUrl: config.relayURL, relayUrlOverride: config.relayOverride, relayId: config.relayId, relayBaseUrl: base,
       relayError: relay?.error ?? null, accountLinked: !!this.deps.account(), token: config.token,
-      allowLockedComputerUse: config.allowLockedComputerUse, features: MOBILE_FEATURES } };
+      allowLockedComputerUse: config.allowLockedComputerUse,
+      allowDesktopRemoteExecution: config.allowDesktopRemoteExecution,
+      directTransportRunning: !!this.run?.directServer?.advertisement(),
+      directEndpoints: (this.run?.directServer?.advertisement()?.endpoints ?? []) as unknown as Json[],
+      features: { ...MOBILE_FEATURES, desktopSessions: config.allowDesktopRemoteExecution ? 1 : 0 } } };
   }
   /** True while the session's current turn was started from the phone. */
   isRemoteOriginSession(sessionId: string): boolean { return this.remoteOriginSessions.has(sessionId); }
@@ -397,7 +421,7 @@ export class MobileBridgeService {
   private async start(config: MobileSettings): Promise<void> {
     const server = createServer(), ws = new WebSocketServer({ noServer: true, maxPayload: MOBILE_BODY_LIMIT, perMessageDeflate: false });
     const account = this.deps.account();
-    const run: Run = { server, ws, controller: new AbortController(), sockets: new Set(), peers: new Set(), jobs: new Set(), config, account: account ? { ...account } : undefined, port: 0, recent: new Map(), pendingSendBytes: 0, pendingSendCount: 0, promotions: new Map(), followUps: new MobileFollowUpControls(this.deps.configRoot), deliveries: new ReliableDeliveryStore(join(this.deps.configRoot, 'mobile-transport-v1.json')), stateRefreshAgain: false, livePredictionOwnerId: this.allocatePredictionOwnerId() };
+    const run: Run = { nativeResets: new Map(), desktopClients: new Map(), desktopNativePeers: new Map(), desktopInstanceId: randomUUID(), desktopRequests: new Map(), desktopResultBytes: 0, server, ws, controller: new AbortController(), sockets: new Set(), peers: new Set(), jobs: new Set(), config, account: account ? { ...account } : undefined, port: 0, recent: new Map(), pendingSendBytes: 0, pendingSendCount: 0, promotions: new Map(), followUps: new MobileFollowUpControls(this.deps.configRoot), deliveries: new ReliableDeliveryStore(join(this.deps.configRoot, 'mobile-transport-v1.json')), stateRefreshAgain: false, livePredictionOwnerId: this.allocatePredictionOwnerId() };
     server.maxConnections = 128;
     server.requestTimeout = this.deps.requestTimeoutMs ?? 30_000; server.headersTimeout = Math.min(server.requestTimeout, 30_000);
     server.on('connection', socket => { run.sockets.add(socket); socket.on('close', () => run.sockets.delete(socket)); });
@@ -418,11 +442,29 @@ export class MobileBridgeService {
       try { await listen(config.port); } catch (error) { if (object(error).code === 'EADDRINUSE' && config.port !== 0) await listen(0); else throw error; }
       this.checkOpen(); const address = server.address(); if (!address || typeof address === 'string') throw new Error('Mobile listener address unavailable');
       run.port = address.port; this.run = run;
-      if (this.deps.account()) { run.relay = new MobileRelay({ ...config, localBaseURL: 'http://127.0.0.1:' + run.port }, this.deps); run.relay.start(); }
+      if (config.enabled && config.allowDesktopRemoteExecution && this.deps.account()) {
+        const directServer = new DirectDesktopServer({
+          configRoot: this.deps.configRoot,
+          enabled: () => !run.controller.signal.aborted && Boolean(config.enabled && config.allowDesktopRemoteExecution),
+          account: this.deps.account,
+          deviceId: () => run.account ? this.currentDeviceId(run.account) : Promise.resolve(undefined),
+          canAcceptSocket: () => !run.controller.signal.aborted && run.peers.size < 64 && Boolean(config.allowDesktopRemoteExecution),
+          onSocket: client => this.peer(run, client, false, true),
+        });
+        await directServer.start().catch(() => {});
+        run.directServer = directServer;
+      }
+      if (this.deps.account()) {
+        run.relay = new MobileRelay(
+          { ...config, localBaseURL: 'http://127.0.0.1:' + run.port },
+          { ...this.deps, directAdvertisement: () => (run.directServer?.advertisement() ?? null) as unknown as JsonObject | null },
+        );
+        run.relay.start();
+      }
       run.idleSweep = setInterval(() => this.sweepIdlePeers(run), MESSAGE_IDLE_SWEEP_INTERVAL_MS);
       run.idleSweep.unref();
       this.deps.connectionChanged?.();
-    } catch (error) { run.controller.abort(); server.close(); ws.close(); for (const socket of run.sockets) socket.destroy(); await run.deliveries.close().catch(() => {}); throw error; }
+    } catch (error) { run.controller.abort(); await run.directServer?.close().catch(() => {}); server.close(); ws.close(); for (const socket of run.sockets) socket.destroy(); await run.deliveries.close().catch(() => {}); throw error; }
   }
   resetDiagnostics(): void {
     for (const peer of this.run?.peers ?? []) peer.diagnostics.reset();
@@ -435,6 +477,8 @@ export class MobileBridgeService {
     if (run.idleSweep) clearInterval(run.idleSweep);
     run.controller.abort();
     void this.deps.composerPredictions?.detachOwner(run.livePredictionOwnerId).catch(() => {});
+    await Promise.allSettled([...run.desktopNativePeers.values()].map(owner => this.closeDesktopNative(run, owner)));
+    await run.directServer?.close().catch(() => {});
     await run.relay?.close(); await run.catalog?.close();
     const peers = [...run.peers].map(peer => {
       void this.deps.composerPredictions?.detachOwner(peer.predictionOwnerId).catch(() => {});
@@ -1405,22 +1449,28 @@ export class MobileBridgeService {
     this.broadcast(run, frame, pending.sessionId ?? undefined, () => true, true);
     if (pending.sessionId) this.taskStreams.publish(pending.sessionId, frame);
   }
-  private peer(run: Run, socket: WebSocket, catalogSync = false): void {
-    const peer: Peer = { socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: false, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
+  private peer(run: Run, socket: WebSocket, catalogSync = false, desktopOnly = false): void {
+    const peer: Peer = { admissions: new Map(), wireJobs: [], wirePumping: false, desktopOnly, desktopChunks: new Map(), socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: desktopOnly, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
       diagnostics: new MobileLoadDiagnostics(event => this.deps.log?.('load_diagnostic', event), undefined,
         { enabled: () => this.deps.diagnosticsEnabled?.() === true }) }; run.peers.add(peer);
     const signal = AbortSignal.any([run.controller.signal, peer.controller.signal]);
-    peer.tail = (async () => {
-      const owner = await this.acquireOwner(signal), call = this.call(run, owner, signal);
-      const projection = this.projection(call, catalogSync ? this.catalog(run) : undefined);
-      this.sendWire(peer, { type: 'hello', ...await projection.bootstrap(catalogSync, true) }); await peer.sendTail;
-      signal.throwIfAborted(); peer.ready = true;
-      for (const payload of peer.outbound) this.sendPeer(peer, payload);
-      peer.outbound = []; peer.outboundBytes = 0;
-      // Connection readiness does not depend on provider catalogs or command discovery.
-      this.scheduleComposer(run, peer);
-    })().catch(error => { peer.ready = true; peer.outbound = []; peer.outboundBytes = 0; this.socketError(peer, error); });
-    this.track(run, peer.tail);
+    if (!desktopOnly) {
+      peer.tail = (async () => {
+        const owner = await this.acquireOwner(signal), call = this.call(run, owner, signal);
+        if (peer.desktopClientId) return;
+        const projection = this.projection(call, catalogSync ? this.catalog(run) : undefined);
+        const hello = await projection.bootstrap(catalogSync, true);
+        if (peer.desktopClientId) return;
+        this.sendWire(peer, { type: 'hello', ...hello }); await peer.sendTail;
+        signal.throwIfAborted(); peer.ready = true;
+        if (peer.desktopClientId) { peer.outbound = []; peer.outboundBytes = 0; return; }
+        for (const payload of peer.outbound) this.sendPeer(peer, payload);
+        peer.outbound = []; peer.outboundBytes = 0;
+        // Connection readiness does not depend on provider catalogs or command discovery.
+        this.scheduleComposer(run, peer);
+      })().catch(error => { peer.ready = true; peer.outbound = []; peer.outboundBytes = 0; if (!peer.desktopClientId) this.socketError(peer, error); });
+      this.track(run, peer.tail);
+    }
     socket.on('message', bytes => {
       if (signal.aborted) return;
       peer.lastActivityAt = Date.now();
@@ -1429,6 +1479,19 @@ export class MobileBridgeService {
         const value: unknown = JSON.parse(buffer.toString());
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MobileError(400, 'invalid_json', 'Invalid JSON');
         payload = object(value);
+        if (payload.type === 'desktop_ping') {
+          this.sendWire(peer, { type: 'desktop_pong', ts: payload.ts ?? Date.now() }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+          return;
+        }
+        if (payload.type === 'desktop_invoke_chunk') {
+          payload = this.desktopChunk(peer, payload); if (!payload) return;
+          size = Buffer.byteLength(JSON.stringify(payload));
+        }
+        if (this.desktopControl(peer, payload)) return;
+        if (payload.type === 'desktop_connect' || payload.type === 'desktop_invoke' || payload.type === 'desktop_disconnect' || peer.desktopClientId || peer.desktopOnly) {
+          this.dispatchDesktopPeerMessage(run, peer, payload, size, signal);
+          return;
+        }
         if (payload.type === 'client_message_chunk') {
           if (!peer.delivery) throw badRequest('Resume the transport before sending fragments');
           if (typeof payload.seq === 'number' && Number.isSafeInteger(payload.seq) && payload.seq > 0
@@ -1445,6 +1508,11 @@ export class MobileBridgeService {
         // fill the business queue while a history snapshot is waiting on disk.
         if (peer.ready && this.socketControl(peer, payload)) return;
       } catch (error) { parseError = error instanceof MobileError ? error : new MobileError(400, 'invalid_json', 'Invalid JSON'); }
+      if (parseError && (peer.desktopClientId || peer.desktopOnly)) {
+        const failure = mobileError(parseError);
+        this.sendWire(peer, { type: 'error', code: failure.code, message: failure.message }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+        return;
+      }
       const diagnostic = peer.diagnostics.begin(payload);
       const queuedAt = diagnostic && peer.diagnostics.enabled() ? performance.now() : undefined;
       peer.queuedBytes += size; peer.queuedMessages++;
@@ -1472,10 +1540,16 @@ export class MobileBridgeService {
       for (const sessionId of followed) this.taskStreams.unfollow(sessionId);
       if (peer.composerRetry) clearTimeout(peer.composerRetry);
       peer.controller.abort(); run.peers.delete(peer);
+      const native = peer.desktopNative;
+      if (native?.peer === peer && !native.controller.signal.aborted) {
+        native.peer = undefined;
+        native.expiry = setTimeout(() => { this.track(run, this.closeDesktopNative(run, native)); }, this.deps.desktopPeerLeaseMs ?? 30_000);
+        native.expiry.unref();
+      }
     });
   }
   private scheduleComposer(run: Run, peer: Peer): void {
-    if (peer.controller.signal.aborted || this.run !== run || peer.composerRefresh) return;
+    if (peer.desktopClientId || peer.desktopOnly || peer.controller.signal.aborted || this.run !== run || peer.composerRefresh) return;
     if (peer.composerRetry) clearTimeout(peer.composerRetry);
     peer.composerRetry = undefined;
     const signal = AbortSignal.any([peer.controller.signal, run.controller.signal]);
@@ -1990,7 +2064,45 @@ export class MobileBridgeService {
     }).finally(() => { peer.sendQueuedMessages--; });
     return peer.sendTail;
   }
-  private sendWire(peer: Peer, payload: JsonObject, limit = MOBILE_BODY_LIMIT): void {
+  private sendWire(peer: Peer, payload: JsonObject, limit = MOBILE_BODY_LIMIT, policy?: DesktopRemotePolicy): void {
+    if (peer.controller.signal.aborted || peer.socket.readyState !== WebSocket.OPEN) return;
+    if (peer.desktopClientId || peer.desktopOnly) {
+      const { text, bytes } = encodedSocketFrame(payload);
+      if (peer.desktopClientId && peer.desktopFeatures?.responseChunks !== 1 && !desktopLegacyFrameSafe(text)) {
+        if (payload.type === 'desktop_result') {
+          this.sendWire(peer, {
+            type: 'desktop_result',
+            requestId: payload.requestId!,
+            operationSeq: payload.operationSeq ?? null,
+            ok: false,
+            error: { code: 'desktop_response_requires_update', message: 'Update the receiving computer to transfer this large response' },
+          }, limit, 'control');
+        } else {
+          peer.socket.close(1009, 'Update this computer to receive segmented desktop events');
+        }
+        return;
+      }
+      if (bytes > limit || peer.sendQueuedMessages >= 1_024 || peer.sendQueuedBytes + bytes > SEND_QUEUE_BYTES) {
+        peer.controller.abort(); peer.socket.close(1013, 'desktop client is not draining'); return;
+      }
+      peer.sendQueuedBytes += bytes; peer.sendQueuedMessages++;
+      const priority = ['desktop_ready', 'desktop_pong', 'desktop_native_ready', 'desktop_native_released'].includes(string(payload.type)) ? 4
+        : policy === 'control' || payload.type === 'desktop_native_event'
+          || (payload.type === 'desktop_event' && ['permission:request', 'elicit:request', 'question:requested'].includes(string(payload.channel))) ? 3
+        : payload.type === 'desktop_result' ? 2
+        : 1;
+      peer.wireJobs.push({
+        nativeEpoch: typeof payload.nativeEpoch === 'string' ? payload.nativeEpoch : undefined,
+        bytes,
+        frames: desktopResponseFrames(text, peer.desktopFeatures?.responseChunks === 1, typeof payload.requestId === 'string' ? payload.requestId : undefined),
+        requestId: typeof payload.requestId === 'string' ? payload.requestId : undefined,
+        policy,
+        priority,
+        cancelled: false,
+      });
+      this.drainDesktopWire(peer);
+      return;
+    }
     // Fast path: with room in the queue the frame is written in call order without
     // deferring to a microtask, so existing write ordering and diagnostics hold.
     if (peer.admissionPending === 0 && !this.queueIsFull(peer, payload, limit)) { this.writeAdmitted(peer, payload, limit); return; }
@@ -2039,9 +2151,497 @@ export class MobileBridgeService {
       peer.capacityWaiters.shift()?.();
     });
   }
+  private drainDesktopWire(peer: Peer): void {
+    if (peer.wirePumping) return;
+    peer.wirePumping = true;
+    const remove = (job: DesktopWireJob): void => {
+      const index = peer.wireJobs.indexOf(job);
+      if (index >= 0) {
+        peer.wireJobs.splice(index, 1);
+        peer.sendQueuedBytes -= job.bytes;
+        peer.sendQueuedMessages--;
+      }
+    };
+    peer.sendTail = peer.sendTail.then(async () => {
+      while (!peer.controller.signal.aborted && peer.socket.readyState === WebSocket.OPEN) {
+        for (const job of [...peer.wireJobs]) if (job.cancelled) remove(job);
+        let job: DesktopWireJob | undefined;
+        for (const candidate of peer.wireJobs) if (!job || candidate.priority > job.priority) job = candidate;
+        if (!job) break;
+        const frame = job.frames.next();
+        if (frame.done) { remove(job); continue; }
+        await new Promise<void>((resolve, reject) => {
+          try { peer.socket.send(frame.value, error => (error ? reject(error) : resolve())); }
+          catch (error) { reject(error); }
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    }).catch(() => {
+      if (!peer.controller.signal.aborted) { peer.controller.abort(); peer.socket.terminate(); }
+    }).finally(() => {
+      peer.wirePumping = false;
+      if (peer.controller.signal.aborted || peer.socket.readyState !== WebSocket.OPEN) {
+        for (const job of [...peer.wireJobs]) remove(job);
+      } else if (peer.wireJobs.length) {
+        this.drainDesktopWire(peer);
+      }
+    });
+  }
+  private desktopControl(peer: Peer, payload: JsonObject): boolean {
+    if (payload.type === 'desktop_native_reset' && peer.desktopClientId && peer.desktopFeatures?.nativeReset === 1) {
+      const run = this.run!, clientId = peer.desktopClientId, native = peer.desktopNative;
+      if (native && payload.nativeEpoch !== undefined && payload.nativeEpoch !== native.epoch) {
+        this.sendWire(peer, { type: 'desktop_native_ready', nativeEpoch: native.epoch, instanceId: run.desktopInstanceId }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+        return true;
+      }
+      if (native) void this.releaseDesktopNative(run, peer, native);
+      const barrier = run.nativeResets.get(clientId) ?? Promise.resolve();
+      this.track(run, barrier.then(() => {
+        if (this.run === run && !peer.desktopNative) {
+          this.sendWire(peer, { type: 'desktop_native_released' }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+        }
+      }));
+      return true;
+    }
+    if (payload.type === 'desktop_cancel' && peer.desktopClientId) {
+      const requestId = payload.requestId;
+      if (typeof requestId !== 'string') throw badRequest('Invalid desktop cancellation');
+      peer.admissions.get(requestId)?.abort(new Error('The remote request was cancelled before admission'));
+      peer.desktopChunks.delete(requestId);
+      for (const job of peer.wireJobs) if (job.requestId === requestId && job.policy === 'read') job.cancelled = true;
+      const entry = this.run?.desktopRequests.get(peer.desktopClientId + ':' + requestId);
+      if (entry?.policy === 'read') entry.controller?.abort(new Error('The remote read was cancelled'));
+      this.deps.log?.('desktop_cancelled', { requestId });
+      return true;
+    }
+    if (payload.type === 'desktop_result_ack' && peer.desktopClientId && peer.desktopFeatures?.resultReceipts === 1) {
+      this.ackDesktopResult(this.run!, peer.desktopClientId, payload);
+      return true;
+    }
+    if (payload.type === 'desktop_disconnect' && peer.desktopClientId) {
+      const run = this.run;
+      if (run?.peers.has(peer) && peer.desktopNative) void this.releaseDesktopNative(run, peer, peer.desktopNative);
+      peer.controller.abort();
+      peer.socket.close(1000, 'desktop disconnected');
+      return true;
+    }
+    if (payload.type === 'desktop_native_ack') {
+      if (!peer.desktopNative || peer.desktopNative.peer !== peer) throw badRequest('No remote native owner');
+      this.ackDesktopNative(peer.desktopNative, payload.sequence);
+      return true;
+    }
+    return false;
+  }
+  private dispatchDesktopPeerMessage(run: Run, peer: Peer, payload: JsonObject, size: number, signal: AbortSignal): void {
+    peer.queuedBytes += size; peer.queuedMessages++;
+    if (peer.queuedBytes > DESKTOP_REMOTE_REQUEST_LIMIT * 2 || peer.queuedMessages > 64) {
+      this.deps.log?.('desktop_peer_queue_full', { bytes: peer.queuedBytes, messages: peer.queuedMessages });
+      peer.controller.abort(); peer.socket.close(1013, 'desktop request queue is full'); return;
+    }
+    const admissionId = payload.type === 'desktop_invoke' && peer.desktopClientId && typeof payload.requestId === 'string'
+      ? payload.requestId
+      : undefined;
+    const admission = admissionId ? peer.admissions.get(admissionId) ?? new AbortController() : undefined;
+    if (admissionId && admission) peer.admissions.set(admissionId, admission);
+    const requestSignal = admission ? AbortSignal.any([signal, admission.signal]) : signal;
+
+    const job = (async () => {
+      requestSignal.throwIfAborted();
+      const type = string(payload.type);
+      if (type === 'desktop_connect') {
+        if (!run.config.allowDesktopRemoteExecution) {
+          throw new MobileError(403, 'remote_desktop_disabled', 'Remote desktop execution is disabled on this computer');
+        }
+        const clientId = required(payload.clientId, 'clientId');
+        if (!/^[A-Za-z0-9_-]{1,128}$/u.test(clientId) || payload.protocolVersion !== DESKTOP_REMOTE_PROTOCOL_VERSION) {
+          throw badRequest('Invalid desktop transport negotiation');
+        }
+        for (const old of run.peers) {
+          if (old !== peer && old.desktopClientId === clientId) {
+            if (old.desktopNative?.peer === old) old.desktopNative.peer = peer;
+            old.controller.abort();
+            old.socket.close(4001, 'replaced by a newer desktop transport');
+          }
+        }
+        peer.desktopClientId = clientId;
+        peer.ready = true;
+        peer.outbound = [];
+        peer.outboundBytes = 0;
+        peer.desktopFeatures = Object.fromEntries(
+          Object.entries(DESKTOP_TRANSPORT_FEATURES).filter(([key, value]) => object(payload.transportFeatures)[key] === value),
+        );
+        const now = Date.now();
+        for (const [id, ledger] of run.desktopClients) {
+          if (now - ledger.touchedAt > 10 * 60_000 && ![...run.peers].some(row => row.desktopClientId === id)) {
+            run.desktopClients.delete(id);
+          }
+        }
+        if (!run.desktopClients.has(clientId)) {
+          if (run.desktopClients.size >= 128) throw new MobileError(429, 'desktop_clients_full', 'Too many recent remote desktop clients');
+          run.desktopClients.set(clientId, {
+            customRetired: new Map(),
+            retired: new DesktopRetiredSequences(),
+            touchedAt: now,
+            subprocess: { running: 0, waiters: [] },
+          });
+        }
+        if (peer.desktopFeatures.resultReceipts === 1 && Array.isArray(payload.resultAcks) && payload.resultAcks.length <= 512) {
+          for (const ack of payload.resultAcks) this.ackDesktopResult(run, clientId, object(ack));
+        }
+        await run.nativeResets.get(clientId);
+        this.attachDesktopNative(run, peer);
+        if (peer.desktopNative && payload.nativeEpoch === peer.desktopNative.epoch && payload.nativeSequence !== undefined) {
+          this.ackDesktopNative(peer.desktopNative, payload.nativeSequence);
+        }
+        if (peer.composerRetry) { clearTimeout(peer.composerRetry); peer.composerRetry = undefined; }
+        const directAd = run.directServer?.advertisement() ?? null;
+        this.sendWire(peer, {
+          type: 'desktop_ready',
+          protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+          instanceId: run.desktopInstanceId,
+          clientId,
+          nativeEpoch: peer.desktopNative?.epoch ?? null,
+          transportFeatures: peer.desktopFeatures,
+          ...(directAd ? { directEndpoints: directAd as unknown as JsonObject } : {}),
+        }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+        if (peer.desktopNative) {
+          for (const event of peer.desktopNative.events.values()) {
+            this.sendWire(peer, event.frame, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+          }
+        }
+        return;
+      }
+      if (type === 'desktop_disconnect' && peer.desktopClientId) {
+        if (peer.desktopNative) await this.releaseDesktopNative(run, peer, peer.desktopNative);
+        peer.socket.close(1000, 'desktop disconnected');
+        return;
+      }
+      if (type === 'desktop_invoke') {
+        if (!peer.desktopClientId) throw badRequest('Negotiate desktop_connect before invoking channels');
+        const channel = string(payload.channel);
+        if (channel.startsWith('terminal:') || channel.startsWith('engine:workspaceFileSearch')) {
+          await run.nativeResets.get(peer.desktopClientId);
+        }
+        requestSignal.throwIfAborted();
+        const owner = await this.acquireOwner(requestSignal);
+        requestSignal.throwIfAborted();
+        this.desktopInvoke(run, peer, owner, payload);
+        return;
+      }
+      throw badRequest('Desktop transports accept only named desktop invocations');
+    })().catch(error => {
+      if (peer.controller.signal.aborted) return;
+      const failure = mobileError(error);
+      const correlation: JsonObject = typeof payload.requestId === 'string' ? { requestId: payload.requestId } : {};
+      this.sendWire(peer, { type: 'error', code: failure.code, message: failure.message, ...correlation }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+    }).finally(() => {
+      peer.queuedBytes -= size; peer.queuedMessages--;
+      if (admissionId && peer.admissions.get(admissionId) === admission) peer.admissions.delete(admissionId);
+    });
+    this.track(run, job);
+  }
+  private desktopChunk(peer: Peer, frame: JsonObject): JsonObject | undefined {
+    const { requestId, index, count, data } = frame;
+    if (!peer.desktopClientId || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(requestId)
+      || !Number.isSafeInteger(index) || !Number.isSafeInteger(count) || Number(count) < 1 || Number(count) > Math.ceil(DESKTOP_REMOTE_REQUEST_LIMIT / DESKTOP_REMOTE_CHUNK_BYTES)
+      || Number(index) < 0 || Number(index) >= Number(count) || typeof data !== 'string' || data.length > Math.ceil(DESKTOP_REMOTE_CHUNK_BYTES / 3) * 4) {
+      throw badRequest('Invalid desktop invocation fragment');
+    }
+    const part = Buffer.from(data, 'base64');
+    if (!part.length || part.toString('base64') !== data) throw badRequest('Invalid desktop invocation fragment encoding');
+    const now = Date.now();
+    for (const [id, row] of peer.desktopChunks) if (now - row.touchedAt > 60_000) peer.desktopChunks.delete(id);
+    let entry = peer.desktopChunks.get(requestId);
+    if (!entry) {
+      if (peer.desktopChunks.size >= 4) throw new MobileError(429, 'desktop_fragments_full', 'Too many unfinished desktop requests');
+      entry = { count: Number(count), bytes: 0, parts: new Map(), touchedAt: now }; peer.desktopChunks.set(requestId, entry);
+    }
+    const previous = entry.parts.get(Number(index));
+    if (entry.count !== Number(count) || (previous && !previous.equals(part))) {
+      peer.desktopChunks.delete(requestId);
+      throw badRequest('Desktop invocation fragments disagree');
+    }
+    if (!previous) { entry.parts.set(Number(index), part); entry.bytes += part.length; }
+    entry.touchedAt = now;
+    if (entry.bytes > DESKTOP_REMOTE_REQUEST_LIMIT || [...peer.desktopChunks.values()].reduce((sum, row) => sum + row.bytes, 0) > DESKTOP_REMOTE_REQUEST_LIMIT * 2) {
+      peer.desktopChunks.delete(requestId);
+      throw new MobileError(413, 'desktop_request_too_large', 'The fragmented desktop request is too large');
+    }
+    if (entry.parts.size !== entry.count) return;
+    peer.desktopChunks.delete(requestId);
+    const encoded = Buffer.concat(Array.from({ length: entry.count }, (_, offset) => entry!.parts.get(offset)!));
+    let value: unknown;
+    try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(encoded)); }
+    catch { throw badRequest('Invalid fragmented desktop invocation'); }
+    const payload = object(value);
+    if (payload.type !== 'desktop_invoke' || payload.requestId !== requestId) {
+      throw badRequest('Desktop fragments must contain their named invocation');
+    }
+    return payload;
+  }
+  private async withSubprocessSlot<T>(ledger: DesktopClient | undefined, priority: DesktopRemotePriority, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    if (!ledger) return work();
+    const queue = ledger.subprocess;
+    const rank = priority === 'critical' ? 0 : priority === 'interactive' ? 1 : 2;
+    if (queue.running >= 4) {
+      await new Promise<void>((resolve, reject) => {
+        const entry = {
+          priority: rank,
+          wake: () => { signal.removeEventListener('abort', onAbort); resolve(); },
+          cancel: () => reject(signal.reason ?? new Error('Subprocess slot cancelled')),
+        };
+        const onAbort = (): void => {
+          const idx = queue.waiters.indexOf(entry);
+          if (idx >= 0) queue.waiters.splice(idx, 1);
+          entry.cancel();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        queue.waiters.push(entry);
+        queue.waiters.sort((a, b) => a.priority - b.priority);
+        if (signal.aborted) onAbort();
+      });
+    }
+    queue.running++;
+    try {
+      return await work();
+    } finally {
+      queue.running--;
+      queue.waiters.shift()?.wake();
+    }
+  }
+  private releaseDesktopNative(run: Run, peer: Peer, native: DesktopNativePeer): Promise<void> {
+    const clientId = native.clientId;
+    peer.desktopNative = undefined;
+    for (const job of peer.wireJobs) if (job.nativeEpoch === native.epoch) job.cancelled = true;
+    const previous = run.nativeResets.get(clientId) ?? Promise.resolve();
+    const releasing = previous.then(() => this.closeDesktopNative(run, native)).finally(() => {
+      if (run.nativeResets.get(clientId) === releasing) run.nativeResets.delete(clientId);
+    });
+    run.nativeResets.set(clientId, releasing); this.track(run, releasing); return releasing;
+  }
+  private attachDesktopNative(run: Run, peer: Peer): void {
+    if (!this.deps.desktopNative || !peer.desktopClientId) return;
+    let native = run.desktopNativePeers.get(peer.desktopClientId);
+    if (!native || native.controller.signal.aborted) {
+      let identity!: DesktopNativePeer;
+      const senderId = this.deps.desktopNative.attach((channel, value) => this.desktopNativeEvent(run, identity, channel, value));
+      native = identity = { clientId: peer.desktopClientId, epoch: randomUUID(), senderId, controller: new AbortController(), sequence: 0, acked: 0, bytes: 0, events: new Map() };
+      run.desktopNativePeers.set(peer.desktopClientId, native);
+    }
+    if (native.expiry) { clearTimeout(native.expiry); native.expiry = undefined; }
+    native.peer = peer; peer.desktopNative = native;
+  }
+  private ackDesktopResult(run: Run, clientId: string, payload: JsonObject): void {
+    const id = payload.requestId, sequence = payload.operationSeq;
+    if (typeof id !== 'string' || typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 1) {
+      throw badRequest('Invalid desktop result receipt');
+    }
+    const key = clientId + ':' + id, entry = run.desktopRequests.get(key);
+    if (!entry || !entry.settled) return;
+    if (entry.operationSeq !== sequence) throw badRequest('Desktop result receipt does not match its operation');
+    run.desktopRequests.delete(key); if (entry.policy !== 'control') run.desktopResultBytes -= entry.bytes;
+    const ledger = run.desktopClients.get(clientId);
+    if (ledger) {
+      ledger.retired.add(sequence); ledger.touchedAt = Date.now();
+      if (desktopOperationSequence(clientId, id) === undefined) ledger.customRetired.set(id, { fingerprint: entry.fingerprint });
+    }
+  }
+  private desktopInvoke(run: Run, peer: Peer, owner: MobileEngineOwner, payload: JsonObject): void {
+    const clientId = peer.desktopClientId, requestId = required(payload.requestId, 'requestId'), channel = required(payload.channel, 'channel');
+    if (!clientId || !/^[A-Za-z0-9_-]{1,128}$/u.test(requestId) || !desktopRemoteChannelAllowed(channel)
+      || !Array.isArray(payload.args) || payload.args.length > 16 || !desktopRemoteJson(payload.args)) {
+      throw badRequest('Invalid remote desktop invocation');
+    }
+    const policy = desktopRemotePolicy(channel, payload.args);
+    const explicitPriority = payload.priority === 'critical' || payload.priority === 'interactive' || payload.priority === 'background'
+      ? payload.priority
+      : undefined;
+    const priority = desktopRemotePriority(channel, payload.args, explicitPriority);
+    const sequenced = peer.desktopFeatures?.resultReceipts === 1;
+    if (policy !== 'read' && (!sequenced || peer.desktopFeatures?.controlPriority !== 1)) {
+      throw new MobileError(409, 'desktop_client_requires_update', 'Update this computer before starting or controlling remote conversations');
+    }
+    const operationSeq = sequenced ? payload.operationSeq : undefined;
+    if (sequenced && (typeof operationSeq !== 'number' || !Number.isSafeInteger(operationSeq) || operationSeq < 1)) {
+      throw badRequest('Invalid desktop operation sequence');
+    }
+    const embedded = desktopOperationSequence(clientId, requestId);
+    if (sequenced && embedded !== undefined && embedded !== operationSeq) throw badRequest('The desktop operation ID and sequence disagree');
+    const args = payload.args as Json[], text = JSON.stringify({ channel, args });
+    if (Buffer.byteLength(text) > DESKTOP_REMOTE_REQUEST_LIMIT) throw new MobileError(413, 'desktop_request_too_large', 'The remote desktop request is too large');
+    const key = clientId + ':' + requestId, fingerprint = createHash('sha256').update(text).digest('hex'), now = Date.now();
+    for (const [id, row] of run.desktopRequests) {
+      if (row.settled && now - row.createdAt > 10 * 60_000 && (row.policy === 'read' || row.operationSeq === undefined)) {
+        run.desktopRequests.delete(id);
+        if (row.policy !== 'control') run.desktopResultBytes -= row.bytes;
+      }
+    }
+    let entry = run.desktopRequests.get(key), ledger = run.desktopClients.get(clientId);
+    if (ledger) ledger.touchedAt = now;
+    if (entry && (entry.fingerprint !== fingerprint || (sequenced && entry.operationSeq !== operationSeq))) {
+      throw new MobileError(409, 'desktop_request_mismatch', 'This remote desktop request ID was already used with different arguments');
+    }
+    if (entry?.nativeSenderId !== undefined && entry.nativeSenderId !== peer.desktopNative?.senderId) {
+      throw new MobileError(409, 'native_owner_replaced', 'The previous terminal or file picker belongs to an expired transport; reopen it before retrying');
+    }
+    if (entry && !sameOwner(entry.owner, owner)) {
+      throw new MobileError(409, 'engine_replaced', 'The previous request belongs to an earlier engine; inspect the conversation before retrying');
+    }
+    const customRetired = sequenced && policy !== 'read' ? ledger?.customRetired.get(requestId) : undefined;
+    if (customRetired) {
+      throw new MobileError(409, customRetired.fingerprint === fingerprint ? 'desktop_operation_confirmed' : 'desktop_request_mismatch', 'This operation was already confirmed and cannot be submitted again');
+    }
+    if (!entry && policy !== 'read' && typeof operationSeq === 'number' && ledger?.retired.has(operationSeq)) {
+      throw new MobileError(409, 'desktop_operation_confirmed', 'This operation was already confirmed; it cannot be executed again');
+    }
+    if (entry?.completedRead) entry = undefined;
+    if (!entry) {
+      if (sequenced && policy !== 'read' && embedded === undefined && (ledger?.customRetired.size ?? 0) >= 4096) {
+        throw new MobileError(429, 'desktop_identity_capacity', 'The assigned operation identity ledger is full');
+      }
+      const records = [...run.desktopRequests.values()].filter(row => row.clientId === clientId);
+      const active = records.filter(row => !row.settled);
+      if (active.filter(row => (row.policy === 'control') === (policy === 'control')).length >= (policy === 'control' ? 16 : 64)) {
+        throw new MobileError(429, 'desktop_requests_full', 'Too many active remote desktop requests');
+      }
+      if (policy !== 'read' && policy !== 'control' && (records.filter(row => row.policy !== 'control' && row.policy !== 'read').length >= (sequenced ? 128 : 512) || run.desktopResultBytes >= 32 * 1024 * 1024)) {
+        throw new MobileError(429, 'desktop_requests_full', 'Resolve the unconfirmed remote operations before starting more work');
+      }
+      if (policy === 'control' && records.filter(row => row.policy === 'control').length >= (sequenced ? 64 : 512)) {
+        throw new MobileError(429, 'desktop_controls_full', 'Too many unconfirmed control operations');
+      }
+      const nativeChannel = channel.startsWith('terminal:') || channel.startsWith('engine:workspaceFileSearch');
+      if (nativeChannel && (!peer.desktopNative || peer.desktopNative.controller.signal.aborted)) {
+        this.attachDesktopNative(run, peer);
+        if (peer.desktopNative) this.sendWire(peer, { type: 'desktop_native_ready', nativeEpoch: peer.desktopNative.epoch, instanceId: run.desktopInstanceId }, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+      }
+      const native = peer.desktopNative;
+      if (nativeChannel && (!native || native.controller.signal.aborted)) throw new MobileError(503, 'native_unavailable', 'Remote native resources are unavailable');
+      const controller = policy === 'read' ? new AbortController() : undefined;
+      const signal = AbortSignal.any([run.controller.signal, ...(nativeChannel ? [native!.controller.signal] : []), ...(controller ? [controller.signal] : [])]);
+      const created: DesktopRequest = {
+        clientId,
+        policy,
+        operationSeq: typeof operationSeq === 'number' ? operationSeq : undefined,
+        controller,
+        ...(nativeChannel ? { nativeSenderId: native!.senderId } : {}),
+        fingerprint,
+        owner,
+        createdAt: now,
+        settled: false,
+        bytes: 0,
+        result: Promise.resolve({}),
+      };
+      const heavy = desktopRemoteSubprocessHeavy(channel);
+      created.result = Promise.resolve().then(async (): Promise<JsonObject> => {
+        const execute = async (): Promise<Json> => {
+          const current = this.deps.account(); signal.throwIfAborted();
+          if (this.run !== run || current?.token !== run.account?.token || current?.userId !== run.account?.userId || !sameOwner(owner, this.deps.engineOwner())) {
+            throw new MobileError(409, 'account_changed', 'Remote desktop ownership changed');
+          }
+          return channel === 'artifacts:remote-resource'
+            ? await this.deps.desktopMediaResponse?.(object(args[0]), signal) ?? { status: 501, headers: {}, data: '' }
+            : await this.deps.dispatch(channel, args, { owner, signal, ...(native ? { desktopSenderId: native.senderId } : {}) });
+        };
+        const value = heavy ? await this.withSubprocessSlot(ledger, priority, signal, execute) : await execute();
+        signal.throwIfAborted();
+        if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) throw new MobileError(409, 'engine_replaced', 'The desktop engine changed during the request');
+        const result = JSON.parse(JSON.stringify({ type: 'desktop_result', requestId, ok: true, value: value ?? null, ...(operationSeq ? { operationSeq } : {}) })) as JsonObject;
+        if (!desktopRemoteJson(result) || Buffer.byteLength(JSON.stringify(result)) > DESKTOP_REMOTE_FRAME_LIMIT) {
+          throw new MobileError(413, 'desktop_response_too_large', 'The remote desktop result is too large');
+        }
+        if (peer.desktopFeatures?.responseChunks !== 1 && !desktopLegacyFrameSafe(JSON.stringify(result))) {
+          throw new MobileError(413, 'desktop_response_requires_update', 'Update the receiving computer to transfer this large response');
+        }
+        return result;
+      }).catch(error => {
+        const failure = mobileError(error);
+        return { type: 'desktop_result', requestId, ...(operationSeq ? { operationSeq } : {}), ok: false, error: { code: failure.code, message: failure.message } };
+      }).then(result => {
+        created.settled = true;
+        if (policy === 'read') {
+          created.completedRead = true; created.result = Promise.resolve({});
+          if (run.desktopRequests.get(key) === created) run.desktopRequests.delete(key);
+          if (typeof operationSeq === 'number') ledger?.retired.add(operationSeq);
+        } else {
+          const bytes = Buffer.byteLength(JSON.stringify(result));
+          const controlBytes = [...run.desktopRequests.values()].filter(row => row.clientId === clientId && row.policy === 'control').reduce((sum, row) => sum + row.bytes, 0);
+          if (policy === 'control' ? controlBytes + bytes > 1024 * 1024 : run.desktopResultBytes + bytes > 32 * 1024 * 1024) {
+            const receipt: JsonObject = {
+              type: 'desktop_result',
+              requestId,
+              ...(operationSeq ? { operationSeq } : {}),
+              ok: false,
+              error: { code: 'desktop_result_not_retained', message: 'The operation completed, but its full result exceeded the recovery cache. Inspect the conversation before starting a fresh operation.' },
+            };
+            created.bytes = Buffer.byteLength(JSON.stringify(receipt));
+            created.result = Promise.resolve(receipt);
+          } else {
+            created.bytes = bytes;
+          }
+          if (policy !== 'control') run.desktopResultBytes += created.bytes;
+        }
+        return result;
+      });
+      entry = created; run.desktopRequests.set(key, created); this.track(run, created.result);
+    }
+    const deliveryPolicy = entry.policy;
+    this.track(run, entry.result.then(result => {
+      if (this.run !== run) return;
+      const target = [...run.peers].find(candidate => candidate.desktopClientId === clientId && !candidate.controller.signal.aborted);
+      if (target) this.sendWire(target, result, DESKTOP_REMOTE_FRAME_LIMIT, deliveryPolicy);
+    }));
+  }
+  private ackDesktopNative(native: DesktopNativePeer, sequence: Json | undefined): void {
+    if (typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0 || sequence > native.sequence) {
+      throw badRequest('Invalid remote native receipt');
+    }
+    if (sequence <= native.acked) return;
+    native.acked = sequence;
+    for (const [id, event] of native.events) {
+      if (id <= sequence) { native.events.delete(id); native.bytes -= event.bytes; event.resolve(); }
+    }
+  }
+  private desktopNativeEvent(run: Run, native: DesktopNativePeer, channel: string, value: Json): Promise<void> {
+    if (this.run !== run || native.controller.signal.aborted || run.controller.signal.aborted || !['terminal:data', 'terminal:exit'].includes(channel)) {
+      return Promise.reject(new Error('Remote native owner is no longer active'));
+    }
+    const sequence = native.sequence + 1;
+    const frame: JsonObject = { type: 'desktop_native_event', nativeEpoch: native.epoch, sequence, channel, args: [value] };
+    const bytes = Buffer.byteLength(JSON.stringify(frame));
+    if (!desktopRemoteJson(frame) || bytes > DESKTOP_REMOTE_FRAME_LIMIT || native.events.size >= 1024 || native.bytes + bytes > 8 * 1024 * 1024) {
+      this.track(run, this.closeDesktopNative(run, native));
+      return Promise.reject(new Error('Remote terminal output exceeded its delivery bound'));
+    }
+    native.sequence = sequence; native.bytes += bytes;
+    const receipt = new Promise<void>((resolve, reject) => native.events.set(sequence, { frame, bytes, resolve, reject }));
+    if (native.peer) this.sendWire(native.peer, frame, DESKTOP_REMOTE_FRAME_LIMIT, 'control');
+    return receipt;
+  }
+  private async closeDesktopNative(run: Run, native: DesktopNativePeer): Promise<void> {
+    if (native.controller.signal.aborted) return;
+    native.controller.abort();
+    if (native.expiry) clearTimeout(native.expiry);
+    if (run.desktopNativePeers.get(native.clientId) === native) run.desktopNativePeers.delete(native.clientId);
+    for (const event of native.events.values()) event.reject(new Error('Remote terminal ownership was revoked'));
+    native.events.clear(); native.bytes = 0;
+    await this.deps.desktopNative?.detach(native.senderId);
+  }
+  /** Forward only renderer-facing event contracts to authenticated desktop peers. */
+  acceptDesktopPush(channel: string, args: Json[]): void {
+    const run = this.run;
+    if (!run || !desktopRemoteEventAllowed(channel) || channel === 'terminal:data' || channel === 'terminal:exit') return;
+    let frame: JsonObject;
+    try { frame = JSON.parse(JSON.stringify({ type: 'desktop_event', channel, args })) as JsonObject; }
+    catch { return; }
+    if (!desktopRemoteJson(frame)) return;
+    for (const peer of run.peers) {
+      if (peer.desktopClientId) this.sendWire(peer, frame, DESKTOP_REMOTE_FRAME_LIMIT);
+    }
+  }
   private broadcast(run: Run, payload: JsonObject, sessionId?: string, include: (peer: Peer) => boolean = () => true, unconditional = false): void {
     if (this.run !== run || run.controller.signal.aborted) return;
-    for (const peer of run.peers) if (include(peer) && (unconditional || !sessionId || (!peer.follows.size && (!peer.subscriptions.size || peer.subscriptions.has(sessionId))))) {
+    for (const peer of run.peers) if (!peer.desktopClientId && !peer.desktopOnly && include(peer) && (unconditional || !sessionId || (!peer.follows.size && (!peer.subscriptions.size || peer.subscriptions.has(sessionId))))) {
       if (peer.ready) this.sendPeer(peer, payload);
       else {
         peer.outboundBytes += Buffer.byteLength(JSON.stringify(payload));

@@ -17,11 +17,16 @@ export const MOBILE_FEATURES: JsonObject = {
   subagentTranscripts: true, mediaPreview: true, filePreview: true, diagramPreview: true,
   sessionWorkMode: true, newChatWorkMode: true, sessionPinArchive: true, sessionExportContent: true, sessionFork: true, usageDashboard: true,
   profileActivity: true, continueGeneration: true, unreadSync: true, composerPredictions: 1,
+  desktopSessions: 1, desktopControlSafety: 1,
 };
 export const MOBILE_ATTACHMENT_LIMIT = 20 * 1024 * 1024;
 export const MOBILE_AUTH_MODES = [...MODEL_SOURCES];
+export interface DesktopNativeTransport {
+  attach(deliver: (channel: string, value: Json) => Promise<void>): number;
+  detach(senderId: number): Promise<void>;
+}
 export interface MobileEngineOwner { engine: object; generation: number }
-export interface MobileCallContext { signal: AbortSignal; owner: MobileEngineOwner }
+export interface MobileCallContext { signal: AbortSignal; owner: MobileEngineOwner; desktopSenderId?: number }
 export type MobileDispatch = (channel: string, args: Json[], context: MobileCallContext) => Promise<Json>;
 export type MobileCall = (channel: string, payload?: Json) => Promise<Json>;
 export interface MobileAccount { token: string; userId: string }

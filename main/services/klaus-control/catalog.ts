@@ -1804,6 +1804,20 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "args": "",
         "confirm": false,
         "currentSession": false
+      },
+      {
+        "action": "context",
+        "channel": "device-projects:context",
+        "args": "{ workdir?: string, workspaceId?: string } — registered project and workspace folders with canonical paths and repository identity; omit both targets to read the catalog",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "browseFolders",
+        "channel": "device-projects:browse",
+        "args": "{ path?: string } — child folders, parent path and truncation state; omit path to start at this computer's home directory",
+        "confirm": false,
+        "currentSession": false
       }
     ],
     "writes": [
@@ -1811,6 +1825,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "action": "add",
         "channel": "projects:add",
         "args": "{ path: string (an absolute local directory, or an ssh://user@host/path workdir from ssh.makeWorkdir), label?: string }",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "addFolder",
+        "channel": "device-projects:add",
+        "args": "{ path: string, label?: string, create?: boolean } — register an existing folder, or create it when create is true; generated session and worktree folders are refused",
         "confirm": false,
         "currentSession": false
       },
@@ -3399,7 +3420,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "channel": "spec:read-doc",
         "args": "{ path: string } — an absolute .md file directly inside ~/.klaus/plans or <project>/.klaus/specs",
         "confirm": false,
-        "currentSession": false
+        "currentSession": true
       }
     ],
     "writes": [
@@ -3408,7 +3429,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "channel": "spec:open-doc",
         "args": "{ path: string } — same shape as readDoc; opens the file in the operating system's default app for Markdown",
         "confirm": false,
-        "currentSession": false
+        "currentSession": true
       }
     ],
     "manualHeading": "计划模式",
@@ -3883,7 +3904,20 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "plan:cancel": "Cancelling an implementation request is the user's decision.",
   "planning-input:pending": "Renderer-only recovery of structured planning questions.",
   "planning-input:answer": "Structured question answers are the user's decision and remain bound to their tool call.",
-  "spec:save-doc": "native save dialog for a user-selected Markdown export",
+  "spec:save-doc": "native save dialog for a user-selected Markdown export, or a revision-checked edit within the active conversation",
+  "spec:capabilities": "renderer negotiation before scoped document review; agents use the existing document actions",
+  "remote-desktop:hosts": "renderer transport discovery for the desktop device selector; account devices remain available through mobileBridge.devices and the named list_hosts tool",
+  "remote-desktop:bootstrap": "renderer cold-start hydration of locally cached remote device and conversation metadata",
+  "remote-desktop:cached-read": "renderer instant read of locally cached remote history or project snapshots",
+  "remote-desktop:invoke": "renderer protocol multiplexing of allowed host channels; agents use named local control operations and named cross-computer thread tools instead of arbitrary channel forwarding",
+  "remote-desktop:cancel": "renderer-owned cancellation of an identified transport read; agents cancel business actions through their named controls",
+  "remote-desktop:reconnect": "renderer-owned transport reconnection request for a remote desktop host",
+  "remote-desktop:disconnect": "renderer-owned desktop connection lifecycle, not removal of a registered account device",
+  "remote-desktop:upload-path": "renderer attachment byte transfer to the selected computer; turn uploads remain transport beside chat:upload-path",
+  "device-projects:validate": "renderer validation of an execution directory and its repository identity before selecting a device",
+  "device-projects:register-target": "renderer atomic registration of a validated device target; agents manage projects and workspaces through the existing named actions",
+  "device-projects:clone": "renderer-guided git clone onto a selected remote computer when opening a repository that does not exist there yet",
+  "artifacts:remote-resource": "ranged media-preview byte transport for remote computer files; agents read files through named artifact operations",
   "permission:respond": "approval is the user's decision",
   "approval-review:approve": "Only the authenticated user can authorize a denied action for another automatic review; models cannot issue this authorization.",
   "permission:pending": "renderer-only recovery of the user's unresolved approval cards",

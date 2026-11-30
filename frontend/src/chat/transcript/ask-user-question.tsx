@@ -278,8 +278,8 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
         const type = typeof file === 'string' ? '' : file.type === 'application/octet-stream' ? '' : file.type
         if (typeof file !== 'string' && attachmentSizeRejection(file.name, file.size, type)) throw new Error(t('file_too_large').replace('{size}', isInlineImage(file.name, type) ? '10 MB' : '45 MB'))
         const result = typeof file === 'string'
-          ? await api().klaus.chat.uploadFilePath(file)
-          : await api().klaus.chat.uploadFile(file.name, file.type, await file.arrayBuffer())
+          ? await api().klaus.chat.uploadFilePath(file, sessionId)
+          : await api().klaus.chat.uploadFile(file.name, file.type, await file.arrayBuffer(), sessionId)
         if (result?.ok === false || !result?.path) {
           const name = typeof file === 'string' ? file : file.name
           throw new Error(result?.error === 'file_too_large' ? t('file_too_large').replace('{size}', isInlineImage(name, type) ? '10 MB' : '45 MB') : result?.error || t('question_attachment_failed'))

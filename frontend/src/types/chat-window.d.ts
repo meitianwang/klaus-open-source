@@ -172,6 +172,7 @@ declare global {
     setComposerText?: AnyFn
     maybeShowExternalImportForProject?: AnyFn
     openSshConnectModal?: AnyFn
+    openRemoteDeviceConnectModal?: AnyFn
     submitSpecAnnotations?: AnyFn
     setAppearanceThemeChoice?: AnyFn
     getSessionGoalSnapshot?: AnyFn

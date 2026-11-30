@@ -18,6 +18,7 @@ export interface PendingComposerSubmission {
   workdir: string | null
   workspaceId: string | null
   projectRoot: string | null
+  hostId?: string | null
   phase: 'preparing' | 'submitting' | 'accepted' | 'failed' | 'unconfirmed' | 'cancelled'
   cancelled: boolean
   goalMode?: boolean

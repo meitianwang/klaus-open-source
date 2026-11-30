@@ -14,6 +14,8 @@ export interface DocumentOptions {
   openPath(path: string): Promise<void>;
   openMemoryWindow(path: string): Promise<void>;
   chooseSpecExportPath(name: string): Promise<string | undefined>;
+  /** Resolve a live session's canonical project roots and explicitly owned plans. */
+  specScope?(sessionId: string): Promise<{ roots: string[]; plans: string[] }>;
 }
 
 /** Bounded readers and explicitly chosen exports; engine memory remains engine-owned. */
@@ -64,20 +66,34 @@ export class DocumentService {
     if (pathInside(actualRoot, config) && pathInside(actual, actualRoot)) return actual;
     throw new Error('path-escape');
   }
-  private async specPath(input: string): Promise<string> {
+  private async specPath(input: string, sessionId?: string): Promise<string> {
     if (!input || input.includes('\0') || !isAbsolute(input) || !input.endsWith('.md')) throw new Error('invalid spec path');
     const target = resolve(input), parent = dirname(target), global = join(this.root, 'plans');
+    const actualGlobal = await realpath(global).catch(() => '');
+    const isGlobal = parent === global || parent === actualGlobal;
     const projectSpecs = basename(parent) === 'specs' && basename(dirname(parent)) === '.klaus';
-    if (parent !== global && !projectSpecs) throw new Error('not a spec document');
+    if (!isGlobal && !projectSpecs) throw new Error('not a spec document');
     let info;
     try { info = await stat(target); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('spec document is missing'); throw error;
     }
     if (!info.isFile()) throw new Error('not a spec document');
     const actual = await realpath(target), actualParent = await realpath(parent);
-    const expectedParent = parent === global ? join(await realpath(this.root), 'plans')
+    const expectedParent = isGlobal ? join(await realpath(this.root), 'plans')
       : join(await realpath(dirname(dirname(parent))), '.klaus', 'specs');
     if (actualParent !== expectedParent || !pathInside(actual, actualParent)) throw new Error('spec path escapes its document directory');
+    if (sessionId) {
+      if (!this.options.specScope) throw new Error('Scoped Spec documents are unavailable on this computer');
+      const scope = await this.options.specScope(sessionId);
+      if (isGlobal) {
+        const plans = await Promise.all(scope.plans.map(path => realpath(path).catch(() => '')));
+        if (!plans.includes(actual)) throw new Error('This plan does not belong to the selected conversation');
+      } else {
+        const roots = await Promise.all(scope.roots.map(path => realpath(path).catch(() => '')));
+        const project = await realpath(dirname(dirname(parent)));
+        if (!roots.some(root => root && pathInside(project, root))) throw new Error('This Spec document is outside the selected conversation');
+      }
+    }
     return actual;
   }
   private async bytes(path: string, limit: number): Promise<{ bytes: Buffer; size: number }> {
@@ -112,23 +128,31 @@ export class DocumentService {
       catch (error) { return { ok: false, error: errorMessage(error) }; }
     });
   }
-  readSpec(payload: JsonObject): Promise<Json> {
+  readSpec(payload: JsonObject, assertCurrent?: () => void): Promise<Json> {
     return this.track(() => this.options.withFiles([string(payload.path)], async (): Promise<Json> => {
       try {
-        const path = await this.specPath(string(payload.path)), { bytes, size } = await this.bytes(path, SPEC_LIMIT + 1);
+        assertCurrent?.();
+        const path = await this.specPath(string(payload.path), string(payload.sessionId) || undefined), { bytes, size } = await this.bytes(path, SPEC_LIMIT + 1);
         if (size > SPEC_LIMIT || bytes.length > SPEC_LIMIT) throw new Error('Spec document exceeds the 8 MiB limit');
-        const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); this.active();
+        const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        if (string(payload.sessionId) && await this.specPath(string(payload.path), string(payload.sessionId)) !== path) throw new Error('The Spec document changed while it was being read');
+        this.active(); assertCurrent?.();
         return { content, revision: createHash('sha256').update(bytes).digest('hex') };
       } catch (error) { return { error: errorMessage(error) }; }
     }));
   }
-  openSpec(payload: JsonObject): Promise<Json> {
+  openSpec(payload: JsonObject, assertCurrent?: () => void, remote = false): Promise<Json> {
+    if (remote) return this.readSpec(payload, assertCurrent).then((result): Json => {
+      const value = result as JsonObject;
+      return value.error ? { ok: false, error: value.error } : { ok: true, path: string(payload.path), ...value };
+    });
     return this.track(() => this.options.withFiles([string(payload.path)], async (): Promise<Json> => {
-      try { const path = await this.specPath(string(payload.path)); this.active(); await this.options.openPath(path); return { ok: true }; }
+      try { const path = await this.specPath(string(payload.path), string(payload.sessionId) || undefined); this.active(); assertCurrent?.(); await this.options.openPath(path); return { ok: true }; }
       catch (error) { return { ok: false, error: errorMessage(error) }; }
     }));
   }
-  saveSpec(payload: JsonObject): Promise<Json> {
+  saveSpec(payload: JsonObject, assertCurrent?: () => void): Promise<Json> {
+    if (payload.path !== undefined || payload.sessionId !== undefined) return this.writeSpec(payload, assertCurrent);
     return this.track(async (): Promise<Json> => {
       try {
         if (typeof payload.content !== 'string') throw new Error('missing Spec content');
@@ -146,6 +170,29 @@ export class DocumentService {
         });
       } catch (error) { return { ok: false, error: errorMessage(error) }; }
     });
+  }
+  /** Scoped edits use a revision, and never invoke a native dialog on another host. */
+  private writeSpec(payload: JsonObject, assertCurrent?: () => void): Promise<Json> {
+    return this.track(() => this.options.withFiles([string(payload.path)], async (): Promise<Json> => {
+      try {
+        if (!string(payload.sessionId) || typeof payload.content !== 'string' || !/^[a-f0-9]{64}$/.test(string(payload.revision))) throw new Error('A conversation, document and current revision are required');
+        if (Buffer.byteLength(payload.content) > SPEC_LIMIT) throw new Error('Spec document exceeds the 8 MiB limit');
+        assertCurrent?.();
+        const path = await this.specPath(string(payload.path), string(payload.sessionId));
+        const current = await this.bytes(path, SPEC_LIMIT + 1);
+        if (createHash('sha256').update(current.bytes).digest('hex') !== payload.revision) throw new Error('The Spec document changed; reload it before saving');
+        const temporary = join(dirname(path), `.klaus-spec-${randomUUID()}.tmp`);
+        try {
+          this.active(); assertCurrent?.();
+          await writeFile(temporary, payload.content, { flag: 'wx', mode: 0o600 });
+          const checked = await this.specPath(string(payload.path), string(payload.sessionId));
+          const latest = await this.bytes(checked, SPEC_LIMIT + 1);
+          if (checked !== path || createHash('sha256').update(latest.bytes).digest('hex') !== payload.revision) throw new Error('The Spec document changed; reload it before saving');
+          this.active(); assertCurrent?.(); await rename(temporary, path);
+        } finally { await rm(temporary, { force: true }); }
+        return { ok: true, path, revision: createHash('sha256').update(payload.content).digest('hex') };
+      } catch (error) { return { ok: false, error: errorMessage(error) }; }
+    }));
   }
   async close(deadlineMs = 5000): Promise<void> {
     this.closed = true; let timer: NodeJS.Timeout | undefined;

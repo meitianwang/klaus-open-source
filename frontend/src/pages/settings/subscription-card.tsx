@@ -6,7 +6,7 @@ import { knownTraeAuthErrorText } from '../../app/trae-errors'
 import { knownKiroAuthErrorText } from '../../app/kiro-errors'
 import { knownAntigravityErrorText } from '../../app/antigravity-errors'
 import { knownEngineSourceProseErrorText } from '../../app/model-source-errors'
-import { activateModelSource, KlsSelect } from './model-shared'
+import { activateLocalModelSource, activateModelSource, KlsSelect } from './model-shared'
 import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
 
@@ -117,7 +117,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'kiro',
     idPrefix: 'kiro-auth',
     label: 'auth_kiro',
-    api: () => w().klaus.kiroAuth,
+    api: () => w().klaus.localSettings?.kiroAuth ?? w().klaus.kiroAuth,
     accountFallback: 'kiro_account_fallback',
     notLoggedIn: 'kiro_not_logged_in',
     loginLabel: 'kiro_login',
@@ -136,7 +136,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'trae',
     idPrefix: 'trae-auth',
     label: 'auth_trae',
-    api: () => w().klaus.traeAuth,
+    api: () => w().klaus.localSettings?.traeAuth ?? w().klaus.traeAuth,
     accountFallback: 'trae_account_fallback',
     notLoggedIn: 'trae_not_logged_in',
     loginLabel: 'trae_login',
@@ -155,7 +155,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'antigravity',
     idPrefix: 'antigravity-auth',
     label: 'auth_antigravity',
-    api: () => w().klaus.antigravityAuth,
+    api: () => w().klaus.localSettings?.antigravityAuth ?? w().klaus.antigravityAuth,
     accountFallback: 'antigravity_account_fallback',
     notLoggedIn: 'antigravity_not_logged_in',
     loginLabel: 'antigravity_login',
@@ -176,7 +176,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'subscription',
     idPrefix: 'auth',
     label: 'auth_subscription',
-    api: () => w().klaus.auth,
+    api: () => w().klaus.localSettings?.auth ?? w().klaus.auth,
     accountFallback: 'sub_account_fallback',
     notLoggedIn: 'sub_card_not_logged_in',
     loginLabel: 'sub_login_btn',
@@ -197,7 +197,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'codex',
     idPrefix: 'codex-auth',
     label: 'auth_codex',
-    api: () => w().klaus.codexAuth,
+    api: () => w().klaus.localSettings?.codexAuth ?? w().klaus.codexAuth,
     accountFallback: 'codex_account_fallback',
     notLoggedIn: 'codex_card_not_logged_in',
     loginLabel: 'codex_login_btn',
@@ -218,7 +218,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'cursor',
     idPrefix: 'cursor-auth',
     label: 'auth_cursor',
-    api: () => w().klaus.cursorAuth,
+    api: () => w().klaus.localSettings?.cursorAuth ?? w().klaus.cursorAuth,
     accountFallback: 'cursor_account_fallback',
     notLoggedIn: 'cursor_card_not_logged_in',
     loginLabel: 'cursor_login_btn',
@@ -237,7 +237,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'qoder',
     idPrefix: 'qoder-auth',
     label: 'auth_qoder',
-    api: () => w().klaus.qoderAuth,
+    api: () => w().klaus.localSettings?.qoderAuth ?? w().klaus.qoderAuth,
     accountFallback: 'qoder_account_fallback',
     notLoggedIn: 'qoder_card_not_logged_in',
     loginLabel: 'qoder_login_btn',
@@ -257,7 +257,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'qwenwork',
     idPrefix: 'qwenwork-auth',
     label: 'auth_qwenwork',
-    api: () => w().klaus.qwenworkAuth,
+    api: () => w().klaus.localSettings?.qwenworkAuth ?? w().klaus.qwenworkAuth,
     accountFallback: 'qwenwork_account_fallback',
     notLoggedIn: 'qwenwork_card_not_logged_in',
     loginLabel: 'qwenwork_login_btn',
@@ -276,7 +276,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'workbuddy',
     idPrefix: 'workbuddy-auth',
     label: 'auth_workbuddy',
-    api: () => w().klaus.workbuddyAuth,
+    api: () => w().klaus.localSettings?.workbuddyAuth ?? w().klaus.workbuddyAuth,
     accountFallback: 'workbuddy_account_fallback',
     notLoggedIn: 'workbuddy_card_not_logged_in',
     loginLabel: 'workbuddy_login_btn',
@@ -297,7 +297,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     mode: 'kimi',
     idPrefix: 'kimi-auth',
     label: 'auth_kimi',
-    api: () => w().klaus.kimiAuth,
+    api: () => w().klaus.localSettings?.kimiAuth ?? w().klaus.kimiAuth,
     accountFallback: 'kimi_account_fallback',
     notLoggedIn: 'kimi_card_not_logged_in',
     loginLabel: 'kimi_login_btn',
@@ -332,7 +332,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     // ambiguous with the Coding Plan preset in the custom-model form, and these are
     // two separate products whose keys are not interchangeable.
     label: 'auth_bailian',
-    api: () => w().klaus.bailianAuth,
+    api: () => w().klaus.localSettings?.bailianAuth ?? w().klaus.bailianAuth,
     accountFallback: 'bailian_account_fallback',
     notLoggedIn: 'bailian_card_not_logged_in',
     // There is no login to open, so this label is never rendered: the card shows the
@@ -388,7 +388,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     // The source label names the plan rather than the vendor, because the vendor
     // also sells a pay-as-you-go API whose keys are not interchangeable with these.
     label: 'auth_minimax',
-    api: () => w().klaus.minimaxAuth,
+    api: () => w().klaus.localSettings?.minimaxAuth ?? w().klaus.minimaxAuth,
     accountFallback: 'minimax_account_fallback',
     notLoggedIn: 'minimax_card_not_logged_in',
     // There is no login to open, so this label is never rendered: the card shows the
@@ -432,7 +432,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     // does: this is the credit-metered Coding Plan, not the platform's pay-as-you-go
     // API, and the two take different keys against different allowances.
     label: 'auth_zhipu',
-    api: () => w().klaus.zhipuAuth,
+    api: () => w().klaus.localSettings?.zhipuAuth ?? w().klaus.zhipuAuth,
     accountFallback: 'zhipu_account_fallback',
     notLoggedIn: 'zhipu_card_not_logged_in',
     // There is no login to open, so this label is never rendered: the card shows the
@@ -482,7 +482,7 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
     // pay-as-you-go API, and the two take different keys against different
     // allowances.
     label: 'auth_ark',
-    api: () => w().klaus.arkAuth,
+    api: () => w().klaus.localSettings?.arkAuth ?? w().klaus.arkAuth,
     accountFallback: 'ark_account_fallback',
     notLoggedIn: 'ark_card_not_logged_in',
     // There is no login to open, so this label is never rendered: the card shows the
@@ -750,7 +750,8 @@ export async function activateSubscriptionMode(mode: string, reload: () => void,
   reload()
   if (options.activateModel !== false) {
     noteCursorSettings(mode, 'model_activation_begin', status)
-    await activateModelSource(mode, sessionId)
+    if (sessionId) await activateModelSource(mode, sessionId)
+    else await activateLocalModelSource(mode)
     noteCursorSettings(mode, 'model_activation_complete', status)
   }
   else window.dispatchEvent(new Event('klaus:auth-mode-changed'))

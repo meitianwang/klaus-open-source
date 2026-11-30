@@ -1,0 +1,55 @@
+{
+  "reason": "Device switching is synchronous from persistent local cache, preserves model and draft state without blocking network round-trips, keeps SSH and remote-device project entries side by side, and uploads attachments lazily on send.",
+  "picker": {
+    "trigger": "selected-device-name",
+    "options": ["this-computer", "account-devices"],
+    "openRender": "synchronous-from-local-cache",
+    "filterThreshold": 8,
+    "offlineDevicesSelectable": true,
+    "disabledOnlyFor": ["unsupported-protocol-version", "remote-execution-disabled"],
+    "selectionCommit": "optimistic-immediate-memory-commit",
+    "attachmentUploadTiming": "on-message-send",
+    "modelPickerResetOnSwitch": false,
+    "dualProjectEntry": ["remote-device", "ssh"]
+  },
+  "selection": {
+    "perHostProjectMemory": "restore-last-workdir-for-host",
+    "repositoryMatching": "non-blocking-recommended-suggestion",
+    "offlineSendGuard": "intercept-before-clear-preserve-draft-and-offer-local-fallback",
+    "accountChange": "revoke-old-device-target-and-isolate-cache-by-user"
+  },
+  "identity": {
+    "host": "office-mac",
+    "session": "session-1",
+    "qualified": "device:office-mac:session-1"
+  },
+  "source": {
+    "roots": [
+      {
+        "path": "/work/klaus/apps/desktop",
+        "gitRoot": "/work/klaus",
+        "repository": "github.com/team/klaus",
+        "relativePath": "apps/desktop"
+      }
+    ],
+    "projects": [],
+    "workspaces": []
+  },
+  "remote": {
+    "roots": [],
+    "projects": [
+      {
+        "path": "C:\\code\\klaus",
+        "gitRoot": "C:\\code\\klaus",
+        "repository": "github.com/team/klaus",
+        "relativePath": ""
+      }
+    ],
+    "workspaces": []
+  },
+  "matched": {
+    "workdir": "C:\\code\\klaus\\apps\\desktop",
+    "workspaceId": null,
+    "roots": ["C:\\code\\klaus\\apps\\desktop"]
+  }
+}

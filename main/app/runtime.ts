@@ -9,7 +9,7 @@ import { AppshotRuntime, appshotCaptureApplication, registerAppshotHandlers } fr
 import { appshotContextText } from '../../contracts/appshot-context';
 import type { PetAppshotContext } from '../../contracts/desktop-pet-composer';
 import { PetActivityStore } from '../pets/activity-store';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -219,6 +219,7 @@ import type { FileService } from '../services/files';
 import { MediaFiles, MEDIA_SCHEME } from '../services/media-files';
 import { createConversationMediaScope } from '../services/media-scope';
 import { registerGitHandlers } from '../ipc/handlers/git';
+import { registerDeviceProjectHandlers } from '../ipc/handlers/device-projects';
 import { registerWorktreeHandlers } from '../ipc/handlers/worktrees';
 import { registerStorageHandlers } from '../ipc/handlers/storage';
 import { WorktreeStorageService } from '../services/worktree-storage';
@@ -280,6 +281,9 @@ import { registerEquityResearchHandlers } from '../ipc/handlers/equity-research'
 import { registerDigramHandlers } from '../ipc/handlers/digram';
 import { isFailure, kvGet, kvSet, kvSnapshot } from '../services/settings';
 import { klausAuthStatus, readStoredAuth } from '../services/auth';
+import { RemoteDesktopClient } from '../services/remote-desktop-client';
+import { registerRemoteDesktopHandlers } from '../ipc/handlers/remote-desktop';
+import { attachRemoteNativeLifecycle } from './remote-native-lifecycle';
 
 export interface DesktopRuntime {
   window: BrowserWindow;
@@ -353,6 +357,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     .then(result => { if (!result.applied) log.write('system-proxy', 'no system proxy applied'); })
     .catch(error => log.write('system-proxy', error instanceof Error ? error.message : String(error)));
   let networkProxy: NetworkProxyService | undefined;
+  let accountReady = false;
   const subscriptionFetch = (url: string, init: RequestInit): Promise<Response> =>
     networkProxy
       ? networkProxy.subscriptionFetch(url, init)
@@ -412,6 +417,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (key === 'power' || key === 'cron' || key === 'cron.keep_awake' || typeof key === 'string' && key.startsWith('power.')) powerRuntime?.changed();
     }
     broadcaster.emit(channel, value);
+    mobile?.acceptDesktopPush(channel, [value]);
     notifications?.input(channel, value);
     petActivity?.input(channel, value);
     if (mobile && channel === 'app:preferences-changed') mobile.notePreferencesChanged(string(object(value)?.key));
@@ -435,6 +441,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
   };
   let mobile: MobileBridgeService | undefined;
+  let remoteDesktop: RemoteDesktopClient | undefined;
   let powerRuntime: ReturnType<typeof createPowerSaveRuntime> | undefined;
   const powerSuppressedConversations = new Set<string>();
   let notifications: DesktopNotifications | undefined;
@@ -503,7 +510,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   const push = (channel: string, value?: Json): void => {
     if (channel === 'chat:event' && value !== undefined) chat.enqueue([value]);
-    else broadcaster.emit(channel, value);
+    else { broadcaster.emit(channel, value); mobile?.acceptDesktopPush(channel, [value ?? null]); }
   };
   early.add(() => chat.close());
   // Menu items live outside the status payload, so the application menu rebuilds
@@ -772,7 +779,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     producedBySession: (path, id) => artifactPaths.has(id, path),
   });
   const media = new MediaFiles(mediaScope);
-  protocol.handle(MEDIA_SCHEME, request => media.respond(request));
+  protocol.handle(MEDIA_SCHEME, async request => await remoteDesktop?.mediaResponse(request) ?? media.respond(request));
   early.add(() => { media.close(); protocol.unhandle(MEDIA_SCHEME); });
   const attachments = new AttachmentService(workspaces);
   early.add(() => attachments.close());
@@ -935,7 +942,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       emit('engine:status', { status: 'ok' });
       setImmediate(scheduleWorktreeCleanup);
       setImmediate(() => {
-        if (!closing && account) {
+        if (!closing && accountReady) {
           void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error)));
         }
       });
@@ -1847,6 +1854,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const documents = registerDocumentHandlers(registry, {
     configRoot, withFiles: (paths, work) => workspaces.withDirectoryOperation(async () => paths, work),
+    specScope: async sessionId => {
+      if (!sessions.canReadSessionMedia(sessionId)) throw new IpcHandlerError('UNKNOWN_SESSION', 'The selected conversation is unavailable');
+      const roots = [workspaces.resolveSessionDirectory(sessionId), ...workspaces.extraRoots(sessionId)];
+      const plans = state.pendingApprovalCards(sessionId).flatMap(card => {
+        const request = object(card) ?? {}, input = object(request.toolInput ?? {}) ?? {};
+        const name = string(request.toolName);
+        return ['create_plan', 'CreatePlan', 'exit_plan_mode', 'ExitPlanMode'].includes(name) && typeof input.planFilePath === 'string' ? [input.planFilePath] : [];
+      });
+      const planRoot = await realpath(join(configRoot, 'plans')).catch(() => '');
+      for (const path of plans) if (planRoot && await realpath(dirname(path)).catch(() => '') === planRoot && path.endsWith('.md')) artifactPaths.record(sessionId, path);
+      return { roots: await Promise.all(roots.map(path => realpath(path).catch(() => path))), plans: artifactPaths.paths(sessionId) };
+    },
     openPath: async path => { const error = await shell.openPath(path); if (error) throw new Error(error); },
     openMemoryWindow: filePath => openPreviewWindow({ kind: 'memory', filePath }),
     chooseSpecExportPath: options.chooseSpecExportPath ?? (async name => {
@@ -1974,6 +1993,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     revealPath: path => shell.showItemInFolder(path), sideQuestion: (id, question) => sessions.sideQuestion(id, question),
   });
   early.add(() => git.close());
+  registerDeviceProjectHandlers(registry, { workspaces });
   async function quiesceResources(path: string): Promise<() => void> {
       const releases: Array<() => void> = [];
       const release = (): void => { for (const unlock of releases.splice(0).reverse()) unlock(); };
@@ -2203,6 +2223,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onAuthChanged: async change => {
       void composerPredictions?.invalidateAll().catch(error => log.write('prediction-auth-cleanup', String(error)));
       teamCollaboration?.refreshAccount();
+      remoteDesktop?.refreshAccount();
       // The server resolves gates per user, so a login/logout changes answers.
       void featureGates?.accountChanged();
       // The guide rides the same payload: a sign-out must not leave the
@@ -2240,6 +2261,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     loginWindow: setLoginWindow,
   });
   early.add(() => account.close());
+  accountReady = true;
   early.add(() => networkProxy.close());
   networkProxy.startSystemWatcher();
   void networkProxy.syncToEngine().catch(error => log.write('network-proxy', String(error)));
@@ -2444,6 +2466,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     authorizationExpired: communicationAuthorizationExpired,
   });
   early.add(() => remoteThreads?.close());
+  remoteDesktop = new RemoteDesktopClient({
+    configRoot,
+    serverURL: account.serverUrl,
+    account: communicationAccount,
+    attachments,
+    enabled: () => communicationSettings.read().enabled,
+    authorizationExpired: communicationAuthorizationExpired,
+    push: (channel, value) => emit(channel, value),
+  });
+  registerRemoteDesktopHandlers(registry, remoteDesktop);
+  early.add(() => remoteDesktop?.close());
+  early.add(attachRemoteNativeLifecycle(window.webContents, () => {
+    if (closing) return;
+    browser.setConversation('manual'); browser.hide();
+    return remoteDesktop?.releaseNative();
+  }, error => log.write('remote-native-reset', error.message)));
   mobile = createMobileRuntime({ registry, router, sessions, threadTools,
     connectionChanged: () => powerRuntime?.changed(),
     unreadChanged: () => emit('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY }),
@@ -2451,7 +2489,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const owner = mainWindows.get(ownerId);
       return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && (!remoteOrigin || owner.isFocused());
     }),
-    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram, composerPredictions, configRoot, relayURL: account.serverUrl,
+    friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram, desktopNative: native.remote, composerPredictions, configRoot, relayURL: account.serverUrl,
     hostname: profileScopedDevice ? `${hostname()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),
@@ -3174,8 +3212,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(() => chatRealtime?.close());
   early.add(() => voicePresentation?.close());
   const stopVoiceOnLock = (): void => { if (chatVoiceOwnerId !== undefined) { const owner = mainWindows.get(chatVoiceOwnerId); if (owner) sendToMainWindow(owner, 'voice:chat:toggle', { action: 'stop' }); void chatRealtime?.release(chatVoiceOwnerId).catch(error => log.write('voice-chat-lock', String(error))); } };
+  const probeRemoteOnResume = (): void => { remoteDesktop?.onSystemResume(); };
   powerMonitor.on('lock-screen', stopVoiceOnLock);
-  early.add(() => { powerMonitor.removeListener('lock-screen', stopVoiceOnLock); });
+  powerMonitor.on('resume', probeRemoteOnResume);
+  early.add(() => { powerMonitor.removeListener('lock-screen', stopVoiceOnLock); powerMonitor.removeListener('resume', probeRemoteOnResume); });
   early.add(async () => { await Promise.allSettled([...petVoiceReleases]); });
   registerPetComposerHandlers(registry, petComposer);
   early.add(() => petComposer?.close());
@@ -3554,6 +3594,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const petClosing = desktopPet?.shutdown();
     voicePresentation?.close();
     powerMonitor.removeListener('lock-screen', stopVoiceOnLock);
+    powerMonitor.removeListener('resume', probeRemoteOnResume);
     const collaborationClosing = teamCollaboration!.close();
     const accountClosing = collaborationClosing.finally(() => usage.close()).finally(() => account.close());
     const quickClosing = quickInput.shutdown();
@@ -3574,6 +3615,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         petActivityStore.flush(),
         mobileClosing,
         remoteThreads?.close(),
+        remoteDesktop?.close(),
         workspaceDependencies.close(),
         control.close().finally(() => threadTools.close()),
         connectors!.shutdown(),
@@ -3723,6 +3765,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       petComposer?.close();
       voicePresentation?.close();
       powerMonitor.removeListener('lock-screen', stopVoiceOnLock);
+      powerMonitor.removeListener('resume', probeRemoteOnResume);
       worktrees.close();
       log.write('updater-fast-drain', 'Releasing engine, database, and native locks for update handoff');
 
@@ -3734,6 +3777,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           native.shutdown(),
           credentials.close(1_500),
           mobile?.close(),
+          remoteDesktop?.close(),
           mcpRuntime?.close(),
           browserMcp?.shutdown(),
           ssh.shutdown(),

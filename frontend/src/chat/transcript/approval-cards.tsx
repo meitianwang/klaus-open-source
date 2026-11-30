@@ -472,7 +472,7 @@ export function PlanReviewCard({ req, resolved, sessionId, startedAt, settledToo
   }, {
     readDocument: async path => {
       if (!w().klaus?.session?.readSpecDoc) throw new Error('Spec reading is unavailable')
-      return w().klaus.session.readSpecDoc(path)
+      return w().klaus.session.readSpecDoc(path, sessionId)
     },
     getGoal: async () => {
       if (!w().klaus?.goal?.get) throw new Error('Goal lookup is unavailable')

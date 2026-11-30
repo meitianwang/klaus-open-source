@@ -358,6 +358,10 @@ export type ChatEvent =
 // session:list / session:new 行投影（engine.rs map_engine_session_row 契约）。
 export interface SessionInfo {
   id: string
+  hostId?: string
+  hostName?: string
+  hostStatus?: string
+  hostRouteKind?: string
   title: string
   createdAt?: number
   updatedAt: number
@@ -512,6 +516,8 @@ export interface SlashCommandInfo {
 // Composer attachment rows. Uploads acquire uploadPath asynchronously; pasted
 // text, quotes, and imported paths use a lightweight File-shaped descriptor.
 export interface PendingFileEntry {
+  uploadHostId?: string | null
+  sourceFile?: File
   source?: import('./selected-text-envelope').QuoteSourceMetadata
   appshotContext?: import('../../../contracts/desktop-pet-composer').PetAppshotContext;
   file: File | { name: string; type: string; size: number }

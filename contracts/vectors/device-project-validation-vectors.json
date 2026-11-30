@@ -1,0 +1,28 @@
+{
+  "reason": "A device target is validated on its owning computer before every registry mutation, repository origin matching is suggested rather than forced, and complete workspace membership is committed atomically.",
+  "expected": { "repository": "github.com/team/repo", "relativePath": "apps/client" },
+  "invalidRelativePaths": ["../escape", "/absolute", "C:\\absolute", "apps/../escape", "apps//client"],
+  "selection": {
+    "checkout": "explicit-selected-checkout",
+    "targetDirectory": "selected-checkout-git-root-plus-expected-relative-path",
+    "wrongRepository": "PROJECT_REPOSITORY_MISMATCH",
+    "missingDerivedValidation": { "target": null, "issue": { "code": "DIRECTORY_MISSING", "path": "normalized-derived-target-path" } },
+    "missingAnchorValidation": "throws-DIRECTORY_MISSING",
+    "directoryCreationWithoutRegistration": { "create": true, "register": false },
+    "missingMember": "DIRECTORY_MISSING",
+    "failureMutatesRegistry": false,
+    "workspaceRootOrder": "preserved",
+    "registryCommit": "one-transaction-after-all-roots-validate"
+  },
+  "discovery": {
+    "selectedErrors": "explicit",
+    "unrelatedErrors": "isolated-with-issues",
+    "incompleteWorkspace": "omitted-whole",
+    "maximumConcurrentInspections": 4,
+    "totalBudgetMs": 10000,
+    "maximumDiscoveredRoots": 512,
+    "warmCacheTtlMs": 60000,
+    "cacheInvalidation": ["registry-change", "repository-config-change", "warm-expiry"],
+    "selectedTargetUsesCache": false
+  }
+}

@@ -124,7 +124,7 @@ export function PreferencesTab() {
           settingsApi.kv.get(followUpModeHelper?.FOLLOW_UP_QUEUE_MODE_KEY || 'follow_up_queue_mode'),
           settingsApi.kv.get(SIDEBAR_PROMOTE_ON_REPLY_KEY),
           settingsApi.outputStyles?.list ? settingsApi.outputStyles.list() : Promise.resolve(null),
-          w().klaus.workspace.getExcludes(),
+          (w().klaus.localSettings?.workspace ?? w().klaus.workspace).getExcludes(),
           settingsApi.kv.get('composer_predictions_enabled'),
           settingsApi.kv.get('klaus.providerTrace'),
         ])
@@ -424,7 +424,7 @@ export function PreferencesTab() {
                 setData(current => current && { ...current, wsExcludes: lines.join('\n') })
                 setBusyKey('workspace-excludes')
                 try {
-                  const res = await w().klaus.workspace.setExcludes(lines)
+                  const res = await (w().klaus.localSettings?.workspace ?? w().klaus.workspace).setExcludes(lines)
                   if (!res?.ok) throw new Error(res?.error || t('settings_failed'))
                   w().showToast(t('workspace_excludes_saved'))
                 } catch (error: any) {

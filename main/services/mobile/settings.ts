@@ -9,6 +9,8 @@ export interface MobileSettings {
   enabled: boolean; port: number; token: string; relayURL: string; relayOverride: string | null; relayId: string; relaySecret: string;
   /** Keep serving remote tasks while the screen is locked. */
   allowLockedComputerUse: boolean;
+  /** Allow signed-in desktop computers on the same account to run tasks on this machine. */
+  allowDesktopRemoteExecution: boolean;
 }
 const prefix = 'mobile_bridge.';
 const normalizeURL = (value: string): string => value.trim().replace(/\/+$/u, '');
@@ -32,6 +34,7 @@ export class MobileSettingsStore {
       if (typeof update?.port === 'number' && Number.isFinite(update.port)) put('port', String(Math.max(0, Math.min(65535, Math.floor(update.port)))));
       if (typeof update?.relayUrl === 'string') { const next = normalizeURL(update.relayUrl); if (next) relayURL(next); put('relay_url', next); }
       if (typeof update?.allowLockedComputerUse === 'boolean') put('allow_locked_computer_use', update.allowLockedComputerUse ? '1' : '0');
+      if (typeof update?.allowDesktopRemoteExecution === 'boolean') put('allow_desktop_remote', update.allowDesktopRemoteExecution ? '1' : '0');
       if (rotate) put('token', randomBytes(32).toString('base64url'));
       const rawPort = get('port'), port = /^\d+$/u.test(rawPort) ? Number(rawPort) : this.defaultPort;
       const rawEnabled = get('enabled').trim().toLowerCase();
@@ -43,7 +46,8 @@ export class MobileSettingsStore {
       const override = normalizeURL(get('relay_url')) || normalizeURL(this.env.KLAUS_MOBILE_RELAY_URL || '');
       return { enabled: rawEnabled ? ['1', 'true'].includes(rawEnabled) : true, port: Number.isSafeInteger(port) && port <= 65535 ? port : this.defaultPort, token: mint('token', 32),
         relayURL: relayURL(override || this.defaultURL), relayOverride: override || null, relayId: mint('relay_id', 18), relaySecret: mint('relay_secret', 32),
-        allowLockedComputerUse: flag('allow_locked_computer_use', false) };
+        allowLockedComputerUse: flag('allow_locked_computer_use', false),
+        allowDesktopRemoteExecution: flag('allow_desktop_remote', true) };
     });
   }
 }

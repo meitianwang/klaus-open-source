@@ -1,0 +1,117 @@
+{
+  "reason": "Desktop remote execution dispatches named session capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay, eliminating head-of-line blocking while retaining live renderer events and preventing credential or raw-engine access.",
+  "protocolVersion": 1,
+  "feature": {
+    "desktopSessions": 1
+  },
+  "requiredChannels": [
+    "session:new",
+    "session:history",
+    "chat:send",
+    "chat:upload",
+    "permission:respond",
+    "elicit:respond",
+    "question:answer",
+    "agents:history",
+    "worktree:create-from-workdir",
+    "device-projects:browse",
+    "device-projects:clone",
+    "artifacts:remote-resource",
+    "engine:workspaceFileSearch",
+    "engine:workspaceFileSearchSessionStart",
+    "engine:workspaceFileSearchSessionQuery",
+    "engine:workspaceFileSearchSessionStop"
+  ],
+  "requiredEvents": [
+    "chat:event:batch",
+    "session:updated",
+    "permission:request",
+    "elicit:request",
+    "question:requested",
+    "question:resolved",
+    "engine:status"
+  ],
+  "forbiddenChannels": [
+    "session:op",
+    "engine:op",
+    "settings:kv:get",
+    "settings:kv:set",
+    "settings:models:list",
+    "klausAuth:status",
+    "klausAuth:logout",
+    "auth:login",
+    "auth:logout",
+    "codex-auth:poll",
+    "system:restart-app",
+    "updater:install",
+    "remote-desktop:invoke"
+  ],
+  "nativeOwnership": {
+    "identity": "host-minted negative sender id per account-bound desktop client lease",
+    "terminalScope": "canonical conversation workspace roots",
+    "delivery": "directed ordered replay until native receipt",
+    "disconnectLeaseMs": 30000,
+    "revoke": "explicit disconnect, logout, account change, lease expiry",
+    "expiredNativeRetry": "reject cached terminal/search results from revoked native owner"
+  },
+  "mediaStreaming": {
+    "reason": "Remote images, PDFs, audio and video preserve full and open-ended range response behavior without retaining entire files in relay mutation receipts",
+    "sourceScope": "Named artifacts:file-url capability with filePath and conversation sessionId",
+    "rangeChunkBytes": 8388608,
+    "readReceipts": "Immutable fingerprints retained; binary results released after delivery; identical read retries can safely execute again",
+    "revocation": "Each range checks the current account and target capability scope"
+  },
+  "routing": {
+    "directHeadStartMs": 500,
+    "directUpgradeIntervalMs": 60000,
+    "resumeProbeBudgetMs": 8000,
+    "directCertPinning": "sha256-raw-x509-der",
+    "subprocessConcurrencyLimit": 4,
+    "foregroundSubprocessRatio": "3:1"
+  },
+  "transportRecovery": {
+    "reason": "Sustained polling and terminal output must not exhaust mutation recovery or block essential controls; timeout must retire unsent work and preserve admitted operation identity",
+    "features": {
+      "resultReceipts": 1,
+      "controlPriority": 1,
+      "responseChunks": 1,
+      "readCancellation": 1,
+      "nativeReset": 1,
+      "concurrentDispatch": 1,
+      "directTransport": 1
+    },
+    "policies": {
+      "read": "Snapshots are recomputed concurrently, coalesced in flight, and bounded by active admission rather than retained as mutation bodies",
+      "stream": "Confirmed writes and resize receipts retire to compact sequence intervals",
+      "control": "Interruptions, approvals, questions and resource stop retain separate admission and byte capacity",
+      "mutation": "Unconfirmed outcomes remain immutable and recoverable until resolved or explicitly abandoned"
+    },
+    "essentialControls": [
+      "chat:interrupt",
+      "permission:respond",
+      "elicit:respond",
+      "question:answer",
+      "terminal:kill"
+    ],
+    "readCancellation": "Explicit cancellation also covers discovery and incomplete source admission",
+    "timeout": "Never submit a removed queued job or remaining fragments; implicit uncertain retry keeps the original operation ID",
+    "confirmation": "Identical deliberate new actions remain new after confirmed success; retired action IDs cannot execute again",
+    "ordering": "Priority control may overtake upload fragments; missing lower sequences remain admissible until confirmed",
+    "legacy": "Legacy peers can read catalogs and relay-safe snapshots; starting or controlling work requires advertised and negotiated safety capabilities. Oversized legacy snapshots fail only their request.",
+    "logicalResponseLimit": 29360128,
+    "responseChunkBytes": 98304,
+    "relayEnvelopeLimit": 37748736,
+    "requiredDeviceFeature": {
+      "desktopControlSafety": 1
+    },
+    "nativeReset": {
+      "reason": "A replaced source renderer cannot retain remote PTYs or file-search resources while ordinary admitted work remains recoverable",
+      "admission": "releaseNative returns local admission; remote disposal is serialized before native reattachment",
+      "epoch": "Old native output and duplicate old-epoch reset frames cannot affect a fresh owner",
+      "ordinaryMutations": "Preserve operation identity across renderer replacement; recover the first unobserved result before a deliberate new action",
+      "legacyFallback": "Disconnect the old native owner and reconnect the same operation client without redispatching ordinary admitted work"
+    },
+    "cancelledOutput": "Explicit read cancellation removes unsent response segments and partial source assemblies; essential replies and native output interleave between bulk frames",
+    "explicitIdentities": "Externally assigned confirmed mutation IDs retain bounded fingerprint tombstones; source-generated IDs retire to compact monotonic sequence intervals"
+  }
+}

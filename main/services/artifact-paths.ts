@@ -220,6 +220,11 @@ export class SessionArtifactPaths {
     return this.bySession.get(sessionId)?.has(resolve(path)) ?? false;
   }
 
+  /** A copy of the exact file capabilities recorded for one conversation. */
+  paths(sessionId: string): string[] {
+    return [...(this.bySession.get(sessionId) ?? [])];
+  }
+
   forget(sessionId: string): void {
     this.bySession.delete(sessionId);
     for (const [key, value] of this.messageText) if (value.sessionId === sessionId) this.messageText.delete(key);
@@ -333,6 +338,11 @@ export function recordArtifactPathsFromHistory(ledger: SessionArtifactPaths, ses
       if (result.is_error === true) continue;
       ledger.recordMany(sessionId, Array.isArray(result.artifactPaths) ? result.artifactPaths : []);
       ledger.record(sessionId, result.path);
+      if (['create_plan', 'CreatePlan', 'exit_plan_mode', 'ExitPlanMode'].includes(String(record.name ?? record.toolName))
+        && result.isError !== true && result.ok !== false && result.status !== 'failed') {
+        const input = object(record.input as Json);
+        ledger.record(sessionId, result.planFilePath ?? input?.planFilePath);
+      }
       for (const item of Array.isArray(result.content) ? result.content : []) {
         const part = object(item);
         if (part && (part.type === 'image' || part.type === 'document')) ledger.record(sessionId, part.path);

@@ -50,6 +50,7 @@ interface RelayDeps {
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number; accountReadyRetryMs?: number;
   authorizationExpired?: () => void;
   socketHeartbeatMs?: number; socketPongTimeoutMs?: number;
+  directAdvertisement?: () => JsonObject | null;
   log?: (event: string, fields: JsonObject) => void;
   diagnosticsEnabled?: () => boolean;
 }
@@ -434,8 +435,15 @@ export class MobileRelay {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
       return response.status;
     };
+    const directAd = this.config.allowDesktopRemoteExecution ? this.deps.directAdvertisement?.() ?? null : null;
     let status = await post('register', { deviceId, name: this.deps.hostname ?? hostname(), platform, relayId: this.config.relayId, relayUrl: this.config.relayURL,
-      features: { ...MOBILE_FEATURES, friendsMessaging: this.deps.friendMessage ? 3 : 0 } });
+      features: {
+        ...MOBILE_FEATURES,
+        friendsMessaging: this.deps.friendMessage ? 3 : 0,
+        desktopSessions: this.config.allowDesktopRemoteExecution ? 1 : 0,
+        desktopControlSafety: 1,
+        ...(directAd ? { desktopDirect: directAd } : {}),
+      } });
     if (!this.deps.friendMessage && status !== 401 && (status < 200 || status >= 300)) status = await post('heartbeat', { deviceId, relayId: this.config.relayId });
     if (status === 401) { this.error = 'Account authorization expired'; this.stop(); this.deps.authorizationExpired?.(); return false; }
     return this.live() && status >= 200 && status < 300;

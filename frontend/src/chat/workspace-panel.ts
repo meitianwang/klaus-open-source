@@ -1733,7 +1733,7 @@ export function hasOpenWorkspaceTabs(sessionId: string | null, paths: readonly s
  *  a citation that names a line must land on it, not on the top of the file. */
 export function openWorkspaceFilePath(path: string, options?: { line?: number }) {
   if (path.endsWith('.canvas.tsx')) {
-    void (window as any).klaus?.canvas?.open?.(path)
+    void (window as any).klaus?.canvas?.open?.(path)?.catch?.((error: Error) => (window as any).showToast?.(error.message))
     return
   }
   workspacePendingLine = options?.line && options.line > 0 ? Math.floor(options.line) : undefined

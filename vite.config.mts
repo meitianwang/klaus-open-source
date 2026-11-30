@@ -270,6 +270,8 @@ export default defineConfig({
             { name: 'office-viewer', test: /frontend[\\/]src[\\/]chat[\\/]workspace-office-viewer\.(?:ts|module\.css)(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'i18n-ext', test: /frontend[\\/]src[\\/]i18n[\\/](?!messages\.ts(?:$|\?))/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'sidebar-modules', test: /frontend[\\/]src[\\/]chat[\\/]sidebar[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            { name: 'transcript-modules', test: /frontend[\\/]src[\\/]chat[\\/]transcript[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            { name: 'remote-device', test: /frontend[\\/]src[\\/](?:app[\\/]remote-device-connect|chat[\\/](?:device-location|device-draft-selection|remote-device-projects))/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'pages', test: /frontend[\\/]src[\\/]pages[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'desktop', test: /frontend\/src\//, maxSize: 400_000 },
           ],

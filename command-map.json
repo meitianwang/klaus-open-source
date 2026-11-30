@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 807,
-    "pushDeclared": 88
+    "invokeDeclared": 823,
+    "pushDeclared": 91
   },
   "rows": [
     {
@@ -178,6 +178,10 @@
     },
     {
       "channel": "artifacts:read",
+      "kind": "invoke"
+    },
+    {
+      "channel": "artifacts:remote-resource",
       "kind": "invoke"
     },
     {
@@ -1014,6 +1018,30 @@
     },
     {
       "channel": "desktop-pet:upgrade-pet",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:add",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:browse",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:clone",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:context",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:register-target",
+      "kind": "invoke"
+    },
+    {
+      "channel": "device-projects:validate",
       "kind": "invoke"
     },
     {
@@ -2049,6 +2077,38 @@
       "kind": "invoke"
     },
     {
+      "channel": "remote-desktop:bootstrap",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:cached-read",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:cancel",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:disconnect",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:hosts",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:invoke",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:reconnect",
+      "kind": "invoke"
+    },
+    {
+      "channel": "remote-desktop:upload-path",
+      "kind": "invoke"
+    },
+    {
       "channel": "run-preview:open",
       "kind": "invoke"
     },
@@ -2841,6 +2901,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "spec:capabilities",
+      "kind": "invoke"
+    },
+    {
       "channel": "spec:open-doc",
       "kind": "invoke"
     },
@@ -3510,6 +3574,18 @@
     },
     {
       "channel": "quick-input:submit",
+      "kind": "push"
+    },
+    {
+      "channel": "remote-desktop:devices-changed",
+      "kind": "push"
+    },
+    {
+      "channel": "remote-desktop:event",
+      "kind": "push"
+    },
+    {
+      "channel": "remote-desktop:status",
       "kind": "push"
     },
     {

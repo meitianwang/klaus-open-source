@@ -243,8 +243,9 @@ export class IpcRouter {
   }
 
   /** The authenticated host transport supplies its own cancellation and ownership checks. */
-  async routeHost(role: string, channel: string, args: Json[], assertCurrent: () => void, signal: AbortSignal): Promise<RouteOutcome> {
-    const caller = { role, senderId: -1, senderFrameIsTop: true }, startedAt = Date.now();
+  async routeHost(role: string, channel: string, args: Json[], assertCurrent: () => void, signal: AbortSignal, hostSenderId = -1): Promise<RouteOutcome> {
+    if (!Number.isSafeInteger(hostSenderId) || hostSenderId >= 0) throw new Error('Invalid host caller identity');
+    const caller = { role, senderId: hostSenderId, senderFrameIsTop: true }, startedAt = Date.now();
     if (!this.hostRoles.get(role)?.has(channel)) return this.refuse(caller, channel, args, startedAt, 'role-not-permitted', ipcError(FORBIDDEN_CHANNEL_CODE, 'This host caller cannot use the channel'));
     const handler = this.registry.lookup(channel);
     if (!handler) return this.refuse(caller, channel, args, startedAt, 'unknown-channel', notMigrated(channel));

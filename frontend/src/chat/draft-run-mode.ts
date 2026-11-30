@@ -1,9 +1,11 @@
 export type DraftRunModeTarget = {
+  hostId?: string | null
   workdir: string | null
   workspaceId: string | null
 }
 
 export type DraftRunMode = {
+  hostId?: string | null
   mode: 'local' | 'worktree'
   baseBranch: string | null
   /** Worktree mode only: carry the main checkout's uncommitted work into the new
@@ -27,6 +29,7 @@ export function shouldRestoreWelcomeRunMode(
     || Object.prototype.hasOwnProperty.call(saved, 'workspaceId')
   if (!hasStoredTarget) return false
 
-  return (saved.workdir ?? null) === target.workdir
+  return (saved.hostId ?? null) === (target.hostId ?? null)
+    && (saved.workdir ?? null) === target.workdir
     && (saved.workspaceId ?? null) === target.workspaceId
 }

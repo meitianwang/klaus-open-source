@@ -5,13 +5,13 @@ import { IpcHandlerError } from '../ipc/registry';
 import { registerMobileBridgeHandlers } from '../ipc/handlers/mobile-bridge';
 import type { SessionService } from '../sessions/service';
 import { MobileBridgeService } from '../services/mobile/service';
-import type { MobileAccount, MobileCallContext, MobileEngineOwner } from '../services/mobile/protocol';
+import type { MobileAccount, MobileCallContext, MobileEngineOwner, DesktopNativeTransport } from '../services/mobile/protocol';
 import type { ThreadToolsService } from '../services/thread-tools';
 import type { MediaFiles } from '../services/media-files';
 import type { FileService } from '../services/files';
 import type { DigramService } from '../digram/service';
 import type { ComposerPredictions } from '../services/composer-predictions';
-import { mobileMediaPreview } from '../services/mobile/previews';
+import { mobileDesktopResource, mobileMediaPreview } from '../services/mobile/previews';
 import { object, string, type JsonObject } from '../services/service-types';
 
 export function mobileEngineOwner(sessions: SessionService): MobileEngineOwner | undefined {
@@ -37,6 +37,7 @@ export function createMobileRuntime(deps: {
   digram?: Pick<DigramService, 'store' | 'icon'>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
   deviceStatus?: () => Promise<Record<string, string>>;
+  desktopNative?: DesktopNativeTransport;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
 }): MobileBridgeService {
@@ -64,6 +65,7 @@ export function createMobileRuntime(deps: {
     hostname: deps.hostname,
     authorizationExpired: deps.authorizationExpired,
     deviceStatus: deps.deviceStatus,
+    desktopNative: deps.desktopNative,
     unreadChanged: deps.unreadChanged,
     isDesktopViewingSession: deps.isDesktopViewingSession,
     log: deps.log,
@@ -100,6 +102,7 @@ export function createMobileRuntime(deps: {
       assertCurrent();
       return deps.sessions.withEngineOwner(current!, signal, () => deps.sessions.followHistory(sessionId, undefined, { priority, source: 'thread', signal }, onHistory));
     },
+    desktopMediaResponse: deps.media ? (payload, signal) => mobileDesktopResource(deps.media!, payload, signal) : undefined,
     mediaPreview: deps.media ? (sessionId, path, signal, options) => mobileMediaPreview(deps.media!, sessionId, path, signal, options) : undefined,
     inlineVisualizationPreview: deps.files ? async (sessionId, path) => object(await deps.files!.inlineVisualizationContent({ sessionId, filePath: path })) : undefined,
     diagramPreview: deps.digram ? async (sessionId, id) => {
@@ -123,7 +126,7 @@ export function createMobileRuntime(deps: {
       assertCurrent();
       return deps.sessions.withEngineOwner(current!, context.signal, () => deps.threadTools!.receiveRemote(name, payload, { ...context, assertCurrent }));
     } : undefined,
-    dispatch: async (channel, args, { signal, owner }) => {
+    dispatch: async (channel, args, { signal, owner, desktopSenderId }) => {
       const current = deps.sessions.engine();
       const assertCurrent = (): void => {
         signal.throwIfAborted();
@@ -135,12 +138,16 @@ export function createMobileRuntime(deps: {
       };
       assertCurrent();
       return deps.sessions.withEngineOwner(current!, signal, async () => {
-        const result = await deps.router.routeHost('mobile', channel, args, assertCurrent, signal);
+        const result = await deps.router.routeHost('mobile', channel, args, assertCurrent, signal, desktopSenderId);
         if (!result.ok) throw new IpcHandlerError(result.error.error.code, result.error.error.message);
         return result.value;
       });
     },
   });
   registerMobileBridgeHandlers(deps.registry, service);
+  deps.registry.register('artifacts:remote-resource', async context => {
+    if (!deps.media) throw new IpcHandlerError('CHANNEL_UNAVAILABLE', 'Media previews are unavailable');
+    return await mobileDesktopResource(deps.media, object(context.args[0]), context.signal ?? new AbortController().signal);
+  }, 'artifacts');
   return service;
 }

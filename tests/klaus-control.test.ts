@@ -288,7 +288,13 @@ void (async () => {
       // 794 adds `artifacts:open-default`, `artifacts:write-office`, and `artifacts:save-office-as` for built-in Office/XMind/CSV editing and default-app fallback.
       // 802 adds the eight `equity-research:*` owner-panel invoke channels.
       // 807 adds the five `settings:network-proxy:*` channels on the `networkProxy` control surface.
-      assert.equal(channels.size, 807);
+      // 823 adds the sixteen remote-computer execution channels: eight `remote-desktop:*`
+      // renderer multiplexing/cache/reconnect transports, six `device-projects:*`
+      // remote folder discovery/validation/registration/clone channels (three exposed
+      // on `project`, three renderer-guided target/clone exclusions), `spec:capabilities`
+      // for remote Spec editor negotiation, and `artifacts:remote-resource` for ranged
+      // remote media streaming.
+      assert.equal(channels.size, 823);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

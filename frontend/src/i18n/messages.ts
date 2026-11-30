@@ -20,6 +20,7 @@ import { deviceStorageEn, deviceStorageZh } from './device-storage-messages'
 import { contextUsageEn, contextUsageZh } from './context-usage-messages'
 import { networkProxyEn, networkProxyZh } from './network-proxy-messages'
 import { model3dEn, model3dZh } from './model3d-messages'
+import { remoteDeviceEn, remoteDeviceZh } from './remote-device-messages'
 
 export const I18N: { en: Record<string, string>; zh: Record<string, string> } = {
   en: {
@@ -38,6 +39,7 @@ export const I18N: { en: Record<string, string>; zh: Record<string, string> } = 
     ...deviceStorageEn,
     ...contextUsageEn,
     ...networkProxyEn,
+    ...remoteDeviceEn,
     ...model3dEn,
     pets_settings: 'Pets',
     kb_cmd_toggle_desktop_pet: 'Show or hide Mini',
@@ -4448,6 +4450,7 @@ browser_ext_connected: 'Extension connected',
     ...deviceStorageZh,
     ...contextUsageZh,
     ...networkProxyZh,
+    ...remoteDeviceZh,
     ...model3dZh,
     pets_settings: '桌宠',
     kb_cmd_toggle_desktop_pet: '显示或隐藏迷你助手',

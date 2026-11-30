@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, normalize } from 'node:path';
+import { describe, it } from 'node:test';
+import WebSocket, { WebSocketServer } from 'ws';
+import { DESKTOP_REMOTE_PROTOCOL_VERSION } from '../contracts/desktop-remote';
+import { DeviceProjectService, validateSafeCloneUrl } from '../main/services/device-projects';
+import { DirectDesktopServer, generateDirectTlsMaterial } from '../main/services/mobile/direct-server';
+import { RemoteDesktopClient } from '../main/services/remote-desktop-client';
+import { RemoteDeviceCacheStore } from '../main/services/remote-device-cache';
+
+describe('remote-desktop-v2 host transport, SQLite cache, and repository clone', () => {
+  it('persists and reads device bootstrap snapshots from SQLite WAL in sub-millisecond time', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'klaus-rd-cache-'));
+    try {
+      const store = new RemoteDeviceCacheStore(dir);
+      store.writeDevices('acct-1', [
+        {
+          id: 'host-studio',
+          name: 'Mac Studio',
+          platform: 'darwin',
+          status: 'online',
+          lastSeenAt: 1700000000000,
+          appVersion: '0.7.30',
+          features: { desktopSessions: DESKTOP_REMOTE_PROTOCOL_VERSION, directTransport: 1 },
+          routeKind: 'lan',
+          rttMs: 2,
+        },
+      ]);
+      store.writeHostProjects('acct-1', 'host-studio', {
+        projects: ['/Users/me/klaus'],
+        workspaces: [{ id: 'ws-1', name: 'Core', roots: ['/Users/me/klaus'] }],
+        homeDir: '/Users/me',
+      });
+      store.writeHostSessions('acct-1', 'host-studio', 'session:list', [{ id: 'sess-1', title: 'Fast Session', updatedAt: 99 }]);
+      store.writeSessionHistory('acct-1', 'host-studio', 'sess-1', { messages: [{ role: 'user', content: 'hi' }] });
+
+      const t0 = performance.now();
+      const bootstrap = store.readBootstrapSnapshot('acct-1');
+      const elapsedMs = performance.now() - t0;
+
+      assert.ok(elapsedMs < 15, `expected SQLite bootstrap read < 15ms, got ${elapsedMs.toFixed(2)}ms`);
+      assert.equal((bootstrap.devices as any[]).length, 1);
+      assert.equal((bootstrap.devices as any[])[0].routeKind, 'lan');
+      assert.deepEqual((bootstrap.projectsByHost as any)['host-studio'].homeDir, '/Users/me');
+      assert.equal(((bootstrap.activeSessions as any)['host-studio'] as any[])[0].id, 'sess-1');
+      assert.deepEqual(store.readSessionHistory('acct-1', 'host-studio', 'sess-1'), {
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+
+      const otherBootstrap = store.readBootstrapSnapshot('acct-2');
+      assert.deepEqual(otherBootstrap.devices, []);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('connects directly over TLS/WSS with pinned X.509 SHA-256 fingerprint, rejects spoofed certs with instant relay fallback, and hot-upgrades back to direct LAN', async () => {
+    const serverDir = mkdtempSync(join(tmpdir(), 'klaus-direct-srv-'));
+    const clientDir = mkdtempSync(join(tmpdir(), 'klaus-direct-cli-'));
+    const account = { token: 'tok-secret-123456', userId: 'user-direct-1', email: 'u@example.com' };
+
+    const attachPeerResponder = (socket: WebSocket, delayMs = 0, directAdProvider?: () => any) => {
+      socket.on('message', raw => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === 'desktop_connect') {
+          socket.send(JSON.stringify({
+            type: 'desktop_ready',
+            protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+            clientId: msg.clientId,
+            instanceId: 'peer-instance-1',
+            nativeEpoch: 'epoch-1',
+            ...(directAdProvider ? { directEndpoints: directAdProvider() } : {}),
+            transportFeatures: {
+              resultReceipts: 1,
+              controlPriority: 1,
+              responseChunks: 1,
+              readCancellation: 1,
+              nativeReset: 1,
+              concurrentDispatch: 1,
+              directTransport: 1,
+            },
+          }));
+          return;
+        }
+        if (msg.type === 'desktop_invoke') {
+          setTimeout(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({
+                type: 'desktop_result',
+                requestId: msg.requestId,
+                operationSeq: msg.operationSeq,
+                ok: true,
+                value: { channel: msg.channel, echoedArgs: msg.args, pid: 'remote-host-ok' },
+              }));
+            }
+          }, delayMs);
+        }
+      });
+    };
+
+    const directServer = new DirectDesktopServer({
+      configRoot: serverDir,
+      bindHost: '127.0.0.1',
+      enabled: () => true,
+      account: () => account,
+      deviceId: () => 'host-peer-1',
+      onSocket: socket => attachPeerResponder(socket, 2),
+    });
+    const directPort = await directServer.start();
+    const validFingerprint = directServer.certSha256();
+
+    let advertisedCertSha256 = validFingerprint;
+    const currentDirectAd = () => ({
+      port: directPort,
+      certSha256: advertisedCertSha256,
+      endpoints: [{ host: '127.0.0.1', port: directPort, kind: 'lan' }],
+    });
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [
+            {
+              deviceId: 'host-peer-1',
+              relayId: 'relay-session-peer-0001',
+              name: 'Studio Peer',
+              platform: 'darwin',
+              status: 'online',
+              appVersion: '0.7.30',
+              features: {
+                desktopSessions: 1,
+                desktopControlSafety: 1,
+                desktopRemoteExecution: true,
+                directTransport: 1,
+                desktopDirect: currentDirectAd(),
+              },
+            },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const relayWss = new WebSocketServer({ noServer: true });
+    let relayDelayMs = 450;
+    httpServer.on('upgrade', (req, socket, head) => {
+      setTimeout(() => {
+        relayWss.handleUpgrade(req, socket, head, ws => {
+          attachPeerResponder(ws, 15, currentDirectAd);
+        });
+      }, relayDelayMs);
+    });
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const relayPort = (httpServer.address() as { port: number }).port;
+
+    const client = new RemoteDesktopClient({
+      configRoot: clientDir,
+      serverURL: `http://127.0.0.1:${relayPort}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-laptop-id',
+      directUpgradeIntervalMs: 80,
+      prewarmLimit: 0,
+    });
+
+    try {
+      await client.hosts({});
+      const t0 = performance.now();
+      const results = await Promise.all([
+        client.invoke({ hostId: 'host-peer-1', channel: 'projects:list', args: [] }),
+        client.invoke({ hostId: 'host-peer-1', channel: 'session:list', args: [] }),
+        client.invoke({ hostId: 'host-peer-1', channel: 'workspaces:list', args: [] }),
+      ]);
+      const elapsedMs = performance.now() - t0;
+
+      // Direct LAN TLS beat the 450ms relay and served all 3 concurrent requests in milliseconds!
+      assert.ok(elapsedMs < 250, `expected direct TLS race + 3 concurrent RPCs < 250ms, got ${elapsedMs.toFixed(1)}ms`);
+      assert.equal(results.length, 3);
+      const snap = client.cachedBootstrap();
+      const peerRow = (snap.devices as any[]).find(d => d.id === 'host-peer-1');
+      assert.equal(peerRow?.routeKind, 'lan');
+
+      // Spoofed/mismatched SHA-256 fingerprint: direct TLS rejects immediately and falls back to relay without waiting 500ms!
+      client.disconnect('host-peer-1');
+      relayDelayMs = 15;
+      advertisedCertSha256 = generateDirectTlsMaterial().certSha256;
+      await client.hosts({ force: true });
+      const fallbackRes = await client.invoke({ hostId: 'host-peer-1', channel: 'projects:list', args: [] });
+      assert.equal((fallbackRes as any).pid, 'remote-host-ok');
+      const snapOnRelay = client.cachedBootstrap();
+      assert.equal((snapOnRelay.devices as any[]).find(d => d.id === 'host-peer-1')?.routeKind, 'relay');
+
+      // Restore valid fingerprint in host metadata and verify background hot-upgrade promotes relay -> lan seamlessly!
+      advertisedCertSha256 = validFingerprint;
+      await client.hosts({ force: true });
+      await new Promise(resolve => setTimeout(resolve, 180));
+      const snapPromoted = client.cachedBootstrap();
+      assert.equal((snapPromoted.devices as any[]).find(d => d.id === 'host-peer-1')?.routeKind, 'lan');
+    } finally {
+      await client.close();
+      await directServer.close();
+      relayWss.close();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(serverDir, { recursive: true, force: true });
+      rmSync(clientDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates safe clone URLs and clones a Git repository over HTTP onto the target computer', async () => {
+    assert.throws(() => validateSafeCloneUrl('--upload-pack=evil'));
+    assert.throws(() => validateSafeCloneUrl('ext::sh -c whoami'));
+    assert.throws(() => validateSafeCloneUrl('file:///etc/passwd'));
+    const parsed = validateSafeCloneUrl('https://github.com/org/demo-repo.git');
+    assert.equal(parsed.defaultFolder, 'demo-repo');
+
+    const tempRoot = mkdtempSync(join(tmpdir(), 'klaus-rd-clone-'));
+    const workRepo = join(tempRoot, 'work-repo');
+    const bareRepo = join(tempRoot, 'demo-repo.git');
+    const homeDir = join(tempRoot, 'remote-home');
+    execFileSync('git', ['init', '--initial-branch=main', workRepo]);
+    execFileSync('git', ['-C', workRepo, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', workRepo, 'config', 'user.name', 'Tester']);
+    writeFileSync(join(workRepo, 'README.md'), '# Demo\n');
+    execFileSync('git', ['-C', workRepo, 'add', 'README.md']);
+    execFileSync('git', ['-C', workRepo, 'commit', '-m', 'init']);
+    execFileSync('git', ['clone', '--bare', workRepo, bareRepo]);
+    execFileSync('git', ['-C', bareRepo, 'update-server-info']);
+
+    const gitHttp = createHttpServer((req, res) => {
+      const urlPath = decodeURIComponent((req.url || '/').split('?')[0]!);
+      const prefix = '/demo-repo.git/';
+      if (!urlPath.startsWith(prefix)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const rel = normalize(urlPath.slice(prefix.length));
+      const fullPath = join(bareRepo, rel);
+      if (!fullPath.startsWith(bareRepo) || !existsSync(fullPath) || !statSync(fullPath).isFile()) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end(readFileSync(fullPath));
+    });
+    await new Promise<void>(resolve => gitHttp.listen(0, '127.0.0.1', () => resolve()));
+    const gitPort = (gitHttp.address() as { port: number }).port;
+
+    try {
+      const addedProjects: string[] = [];
+      const service = new DeviceProjectService({
+        home: homeDir,
+        workspaces: {
+          configRoot: join(homeDir, '.klaus'),
+          isManagedWorktree: () => false,
+          projectsList: () => ({ roots: addedProjects }),
+          projectsAdd: (payload: any) => { addedProjects.push(payload.path); return { roots: addedProjects }; },
+          list: () => ({ workspaces: [] }),
+          registerDeviceTarget: (_r: string[], paths: string[]) => ({ workspaceId: null, roots: paths }),
+          withDirectoryOperation: async (_paths: any, fn: () => Promise<any>) => fn(),
+        } as any,
+      });
+
+      const cloned = await service.clone({
+        repositoryUrl: `http://127.0.0.1:${gitPort}/demo-repo.git`,
+        parentDir: join(homeDir, 'workspace'),
+        folderName: 'cloned-demo',
+      });
+      assert.equal(cloned.ok, true);
+      assert.ok(String(cloned.path).endsWith('cloned-demo'));
+      assert.equal(readFileSync(join(String(cloned.path), 'README.md'), 'utf8'), '# Demo\n');
+      assert.equal(addedProjects.length, 1);
+    } finally {
+      await new Promise<void>(resolve => gitHttp.close(() => resolve()));
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

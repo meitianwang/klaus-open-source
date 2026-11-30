@@ -7,17 +7,18 @@
 import type { Terminal } from '@xterm/xterm'
 import { tt } from '../app/i18n'
 import { icon as klausIcon } from '../icons/registry'
+import { deviceIdentity, parseDeviceIdentity } from '../../bridge/remote-identity'
 import styles from './terminal.module.css'
 
 // ---- window.klaus 最小面（bridge 无导出类型，结构化声明本域用到的通道） ----
 interface TerminalResult { ok?: boolean; error?: string }
-interface TerminalStartResult extends TerminalResult { cwd?: string; shell?: string }
+interface TerminalStartResult extends TerminalResult { id?: string; cwd?: string; shell?: string }
 interface KlausTerminalApi {
   terminal?: {
-    start?: (opts: { id: string; cwd: string | null; cols: number; rows: number }) => Promise<TerminalStartResult>
-    write?: (id: string, data: string) => Promise<TerminalResult>
-    resize?: (id: string, cols: number, rows: number) => Promise<TerminalResult>
-    kill?: (id: string) => Promise<TerminalResult>
+    start?: (opts: { id: string; sessionId: string; cwd: string | null; cols: number; rows: number }) => Promise<TerminalStartResult>
+    write?: (id: string, data: string, sessionId: string) => Promise<TerminalResult>
+    resize?: (id: string, cols: number, rows: number, sessionId: string) => Promise<TerminalResult>
+    kill?: (id: string, sessionId: string) => Promise<TerminalResult>
   }
   session?: {
     getResolvedWorkdir?: (sessionId: string) => Promise<{ workdir?: string | null } | null>
@@ -348,7 +349,7 @@ function reportTerminalTransportFailure(session: TerminalSessionView, key: 'writ
 
 async function writeTerminalInput(session: TerminalSessionView, data: string): Promise<void> {
   try {
-    const result = await klausApi.terminal?.write?.(session.id, data)
+    const result = await klausApi.terminal?.write?.(session.id, data, session.ownerSessionId)
     if (result?.ok === false) reportTerminalTransportFailure(session, 'write', result.error)
   } catch (error) {
     reportTerminalTransportFailure(session, 'write', error)
@@ -357,7 +358,7 @@ async function writeTerminalInput(session: TerminalSessionView, data: string): P
 
 async function resizeTerminalHost(session: TerminalSessionView, cols: number, rows: number): Promise<void> {
   try {
-    const result = await klausApi.terminal?.resize?.(session.id, cols, rows)
+    const result = await klausApi.terminal?.resize?.(session.id, cols, rows, session.ownerSessionId)
     if (result?.ok === false) reportTerminalTransportFailure(session, 'resize', result.error)
   } catch (error) {
     reportTerminalTransportFailure(session, 'resize', error)
@@ -511,14 +512,14 @@ async function closeTerminalSession(id: string): Promise<void> {
   if (!session) return
   if (session.state !== 'exited') {
     try {
-      const result = await klausApi.terminal?.kill?.(id)
+      const result = await klausApi.terminal?.kill?.(id, session.ownerSessionId)
       if (result?.ok === false) throw new Error(result.error || tt('terminal_close_failed'))
     } catch (error) {
       showToast(terminalFailureText('kill', error))
       return
     }
   } else {
-    void klausApi.terminal?.kill?.(id).catch(() => {})
+    void klausApi.terminal?.kill?.(id, session.ownerSessionId).catch(() => {})
   }
   const group = terminalGroups.get(session.ownerSessionId)
   const ids = [...(group?.sessions.keys() || [])]
@@ -554,7 +555,7 @@ export function forgetTerminalGroup(sessionId: string | null): void {
     session.dataDisposable?.dispose?.()
     session.term.dispose()
     session.element.remove()
-    klausApi.terminal?.kill?.(id).catch(() => {})
+    klausApi.terminal?.kill?.(id, session.ownerSessionId).catch(() => {})
   }
   terminalGroups.delete(sessionId)
   if (sessionId === terminalGroupKey()) syncTerminalPanelForCurrentSession()
@@ -583,7 +584,11 @@ async function startTerminalSession(): Promise<void> {
   applyTerminalPanelOpen(true)
   await waitTerminalSurfaceSized()
   const dims = terminalDimensions()
-  const id = newTerminalId()
+  const device = parseDeviceIdentity(ownerSessionId)
+  // Install the final renderer identity before start: a PTY can publish its
+  // first prompt before the start reply arrives.
+  const rawId = newTerminalId()
+  const id = device ? deviceIdentity(device.hostId, rawId) : rawId
   const session = createTerminalSessionView(id, ownerSessionId, dims)
   if (!session) return
   group.sessions.set(id, session)
@@ -591,7 +596,7 @@ async function startTerminalSession(): Promise<void> {
   activateTerminalSession(id)
 
   const cwd = await terminalInitialCwd(ownerSessionId)
-  const result = await klausApi.terminal?.start?.({ id, cwd, cols: dims.cols, rows: dims.rows }).catch((err: unknown): TerminalStartResult => ({ ok: false, error: String(err) }))
+  const result = await klausApi.terminal?.start?.({ id, sessionId: ownerSessionId, cwd, cols: dims.cols, rows: dims.rows }).catch((err: unknown): TerminalStartResult => ({ ok: false, error: String(err) }))
   const current = terminalSessions.get(id)
   if (!current) return
   if (!result?.ok) {
@@ -601,10 +606,11 @@ async function startTerminalSession(): Promise<void> {
     renderTerminalList()
     return
   }
-  current.state = 'running'
+  // A short-lived shell can exit before its start reply crosses the device link.
+  if (current.state !== 'exited') current.state = 'running'
   current.cwd = result.cwd || null
   current.shell = result.shell || null
-  current.title = terminalShortPath(result.cwd)
+  current.title = current.state === 'exited' ? tt('terminal_exited') : terminalShortPath(result.cwd)
   renderTerminalList()
   resizeTerminalNow()
   current.term.focus()

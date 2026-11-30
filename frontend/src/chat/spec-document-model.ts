@@ -71,7 +71,7 @@ function stringField(operation: WriteOperation, keys: string[]): string | undefi
 }
 
 export interface SpecDocumentModelOptions {
-  read(path: string): Promise<{ content?: string; error?: unknown } | undefined>
+  read(path: string, sessionId?: string): Promise<{ content?: string; error?: unknown } | undefined>
   resolvePath?(sessionId: string, path: string): string
   onChange?(): void
   onDiscover?(document: SpecDocument): void
@@ -121,7 +121,7 @@ export class SpecDocumentModel {
     this.readVersions.set(key, request)
     const revision = document.revision
     try {
-      const result = await this.options.read(document.path)
+      const result = await this.options.read(document.path, sessionId)
       if (!result || result.error) throw new Error(String(result?.error || 'Unable to read Spec document'))
       if (!this.isCurrent(key, document, request, revision)) return
       if (this.hasDraft(sessionId, path)) return

@@ -9,7 +9,7 @@ export type { SpecAnnotation, SpecAnnotationHandle } from './spec-document-annot
 
 export interface SpecDocumentPanelOptions {
   root: HTMLElement | null
-  readSpecDoc(path: string): Promise<{ content?: string; error?: unknown } | undefined>
+  readSpecDoc(path: string, sessionId?: string): Promise<{ content?: string; error?: unknown } | undefined>
   resolvePath?(sessionId: string, path: string): string
   knownPaths?(sessionId: string): string[]
   renderMarkdown(text: string, sessionId?: string): string

@@ -271,6 +271,26 @@ import { initApprovals, syncApprovalBadge, trackApprovalRequest, untrackApproval
 import { createQuickInputConsumer } from './quick-input-submission'
 import { shouldRestoreWelcomeRunMode, type DraftRunMode } from './draft-run-mode'
 import { executionModeFlags, resolveSessionExecutionMode, runContextControls, runContextRowVisible, type RunTargetKind, type SessionExecutionMode } from './run-context'
+import { deviceIdentity, parseDeviceIdentity } from '../../bridge/remote-identity'
+import { cachedDevices, callOnDevice, getDraftDevice, initializeRemoteDesktopBridge, setDraftDevice } from '../../bridge/ipc'
+import { mountDeviceLocation, type DeviceLocationController } from './device-location'
+import { DeviceDraftRevision, prepareDeviceDraftFiles, retainLocalDeviceSessions } from './device-draft-selection'
+import {
+  allRemoteHostWorkspaces,
+  clearRemoteDeviceRegistries,
+  deviceDisplayName,
+  deviceProjectKey,
+  deviceWorkspaceKey,
+  hasRemoteHostProjectRegistry,
+  hostProjectRegistry as readHostProjectRegistry,
+  knownRemoteProjectHostIds,
+  parseDeviceProjectKey,
+  parseDeviceWorkspaceKey,
+  refreshRemoteHostProjects as loadRemoteHostProjects,
+  remoteHostWorkspaces,
+  remoteProjectRowsForHost as buildRemoteProjectRowsForHost,
+  setRemoteHostProjectRegistry,
+} from './remote-device-projects'
 import { initAuthScreen, hideBootScreen, showLoginScreen, hideLoginScreen, seedIdentityKv, beginAccountLogin } from './auth-screen'
 import { initGuestSignin, syncGuestSigninUi } from './sidebar/guest-signin'
 import { initFeatureGates, type FeatureGateController } from './sidebar/feature-gate'
@@ -1292,6 +1312,26 @@ let projectLabels: Record<string, string> = {}
 // cwd) with the remaining roots as additional writable roots. Sidebar containers key these by
 // `ws:<id>` so they stay distinct from the bare project at the same primary root.
 let projectWorkspaces: Array<{ id: string; name: string; roots: string[] }> = []
+const deviceSelectionRevision = new DeviceDraftRevision()
+let deviceLocationController: DeviceLocationController | null = null
+initializeRemoteDesktopBridge()
+
+function currentComposerHostId(sessionId: string | null = window.currentSessionId): string | null {
+  if (sessionId) return parseDeviceIdentity(sessionId)?.hostId ?? null
+  return getDraftDevice()
+}
+
+function hostProjectRegistry(hostId: string) {
+  return readHostProjectRegistry(hostId, normalizeProjectWorkdir)
+}
+
+function refreshRemoteHostProjects(hostId: string, options: { render?: boolean; refreshWorkdir?: boolean } = {}) {
+  return loadRemoteHostProjects(hostId, normalizeProjectWorkdir, () => {
+    if (options.render !== false) renderSessionList()
+    if (options.refreshWorkdir !== false) void refreshWorkdirButton()
+    if (projectPickerEl) renderProjectPicker()
+  })
+}
 let projectMenuEl: HTMLElement | null = null
 let projectMenuCloseHandlers: { onMouseDown: (e: MouseEvent) => void; onKeyDown: (e: KeyboardEvent) => void; onResize: () => void } | null = null
 let projectPickerEl: HTMLElement | null = null
@@ -5175,13 +5215,26 @@ function workspaceIdFromKey(key: string | null) {
 function projectStateKey(workdirOrKey: string | null): string | null {
   if (isWorkspaceStateKey(workdirOrKey)) return workdirOrKey
   if (isFriendStateKey(workdirOrKey)) return workdirOrKey
+  const remoteProject = parseDeviceProjectKey(workdirOrKey)
+  if (remoteProject) {
+    const normalized = normalizeProjectWorkdir(remoteProject.workdir)
+    return normalized ? deviceProjectKey(remoteProject.hostId, normalized) : null
+  }
   return normalizeProjectWorkdir(workdirOrKey)
 }
-function workspaceById(id: string | null) {
-  return id ? projectWorkspaces.find((w) => w.id === id) || null : null
+function workspaceById(id: string | null, hostId: string | null = currentComposerHostId()) {
+  if (!id) return null
+  const parsed = parseDeviceWorkspaceKey(workspaceContainerKey(id))
+  if (parsed) {
+    return remoteHostWorkspaces(parsed.hostId).find(w => w.id === parsed.workspaceId) || null
+  }
+  if (hostId) {
+    return remoteHostWorkspaces(hostId).find(w => w.id === id) || null
+  }
+  return projectWorkspaces.find((w) => w.id === id) || null
 }
-function workspacePrimaryRoot(id: string | null) {
-  const ws = workspaceById(id)
+function workspacePrimaryRoot(id: string | null, hostId: string | null = currentComposerHostId()) {
+  const ws = workspaceById(id, hostId)
   return ws && ws.roots.length ? normalizeProjectWorkdir(ws.roots[0]) : null
 }
 // The workspace the current conversation is (or, for a new chat, would be) bound
@@ -5191,12 +5244,19 @@ function currentEditableWorkspaceId(): string | null {
   return pendingNewChatWorkspaceId
 }
 function workspaceConversationSessions(id: string) {
+  const remoteWs = parseDeviceWorkspaceKey(workspaceContainerKey(id))
   // A friend task conversation keeps its workspace binding (the approval chose
   // the execution location) but is filed under its friendship, exactly like a
   // friend conversation with a project target never lists under that project:
   // one conversation, one group.
-  return groupedLocalSessions().filter((session) => (session.workspaceId ?? null) === id && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
-    && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats'))
+  return groupedLocalSessions().filter((session) => {
+    const sessionHost = parseDeviceIdentity(session.id)?.hostId ?? null
+    const targetHost = remoteWs ? remoteWs.hostId : null
+    const targetId = remoteWs ? remoteWs.workspaceId : id
+    if (sessionHost !== targetHost) return false
+    return (session.workspaceId ?? null) === targetId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
+      && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats')
+  })
 }
 
 // ==================== friend groups ====================
@@ -5304,14 +5364,16 @@ function friendGroupAttentionCount(friendshipId: string): number {
 }
 
 function projectRowsFromSessions() {
-  const projects = new Map<string, { workdir: string; name: string; updatedAt: number }>()
+  const projects = new Map<string, { key: string; workdir: string; name: string; hostId: string | null; updatedAt: number }>()
   const pushProject = (workdir: string | null | undefined, session: SessionInfo | null = null) => {
     const normalized = normalizeProjectWorkdir(workdir)
     const key = resolveCanonicalProjectRoot(normalized)
     if (!key) return
     const existing = projects.get(key) || {
+      key,
       workdir: key,
       name: projectLabels[key] || (normalized ? projectLabels[normalized] : undefined) || basenameOf(key) || key,
+      hostId: null,
       updatedAt: 0,
     }
     if (session) {
@@ -5321,6 +5383,7 @@ function projectRowsFromSessions() {
   }
   for (const root of projectRoots) pushProject(root)
   for (const session of sessions) {
+    if (parseDeviceIdentity(session.id)) continue
     const owner = typeof classifySessionModuleOwner === 'function'
       ? classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session))
       : (detectChannelPrefix(session.id, session) || session.friendGroupId || session.threadSource === 'friend' || session.threadSource === 'automation' || session.automation?.taskId ? 'other' : 'chats')
@@ -5338,6 +5401,32 @@ function projectRowsFromSessions() {
     if (br !== undefined) return 1
     return a.name.localeCompare(b.name) || a.workdir.localeCompare(b.workdir)
   })
+}
+
+function remoteProjectRowsForHost(hostId: string, options: { withHostSuffix?: boolean } = {}) {
+  return buildRemoteProjectRowsForHost(
+    hostId,
+    sessions,
+    normalizeProjectWorkdir,
+    projectWorkdirComparisonKey,
+    session => typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats',
+    options,
+  )
+}
+
+function sidebarProjectRowsAllHosts() {
+  const localRows = projectRowsFromSessions()
+  const remoteHostIds = new Set<string>(knownRemoteProjectHostIds())
+  for (const session of sessions) {
+    const remote = parseDeviceIdentity(session.id)
+    if (remote) remoteHostIds.add(remote.hostId)
+  }
+  const draftHost = getDraftDevice()
+  if (draftHost) remoteHostIds.add(draftHost)
+  const remoteRows = [...remoteHostIds]
+    .sort((a, b) => deviceDisplayName(a).localeCompare(deviceDisplayName(b)))
+    .flatMap(hostId => remoteProjectRowsForHost(hostId, { withHostSuffix: true }))
+  return [...localRows, ...remoteRows]
 }
 
 function regularLocalSessions() {
@@ -5407,6 +5496,20 @@ function projectlessConversationSessions() {
 }
 
 function projectConversationSessions(workdir: string | null) {
+  const remoteProject = parseDeviceProjectKey(workdir)
+  if (remoteProject) {
+    const selected = normalizeProjectWorkdir(remoteProject.workdir)
+    if (!selected) return []
+    const selectedKey = projectWorkdirComparisonKey(selected)
+    const expectedKey = deviceProjectKey(remoteProject.hostId, selected)
+    return groupedLocalSessions().filter((session) => {
+      const key = sessionProjectKey(session)
+      if (!key) return false
+      if (key === expectedKey) return true
+      const parsed = parseDeviceProjectKey(key)
+      return !!parsed && parsed.hostId === remoteProject.hostId && projectWorkdirComparisonKey(parsed.workdir) === selectedKey
+    })
+  }
   const selected = resolveCanonicalProjectRoot(normalizeProjectWorkdir(workdir))
   if (!selected) return []
   const selectedKey = projectWorkdirComparisonKey(selected)
@@ -5414,6 +5517,7 @@ function projectConversationSessions(workdir: string | null) {
   // the bare project of its primary root — exclude it here so it is not listed
   // twice. Worktree sessions file under their origin project via membership.
   return groupedLocalSessions().filter((session) => {
+    if (parseDeviceIdentity(session.id)) return false
     const key = sessionProjectKey(session)
     return !!key && projectWorkdirComparisonKey(key) === selectedKey
   })
@@ -5966,7 +6070,7 @@ function showFriendFolderMenu(key: string, anchor: HTMLElement | null, point: { 
   attachSidebarMenuChrome(menu, anchor, point)
 }
 
-function showProjectMenu(project: { workdir: string; name: string }, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
+function showProjectMenu(project: { key?: string; workdir: string; name: string; hostId?: string | null }, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
   closeProjectMenu()
   if (!anchor && !point) return
   const menu = document.createElement('div')
@@ -5985,9 +6089,10 @@ function showProjectMenu(project: { workdir: string; name: string }, anchor: HTM
     menu.appendChild(item)
   }
 
-  addItem(tt('project_menu_new_chat'), async () => startProjectNewChat(project.workdir))
-  // ssh:// 项目没有本地目录可以在 Finder 里展示，隐掉该项；复制路径仍可用（复制规范 ssh:// 地址）。
-  if (!isSshProjectWorkdir(project.workdir)) {
+  const targetKey = project.key || (project.hostId ? deviceProjectKey(project.hostId, project.workdir) : project.workdir)
+  addItem(tt('project_menu_new_chat'), async () => startProjectNewChat(targetKey))
+  // ssh:// 项目与远程设备项目没有本地目录可以在 Finder 里展示，隐掉该项；复制路径仍可用。
+  if (!isSshProjectWorkdir(project.workdir) && !project.hostId) {
     addItem(tt('project_menu_reveal'), async () => {
       await klausApi.artifacts?.reveal?.(project.workdir).catch((err: unknown) => console.warn('[projects] reveal failed:', err))
     })
@@ -6038,7 +6143,11 @@ function positionProjectPicker() {
 function projectPickerItems() {
   const query = projectPickerSearch.trim().toLowerCase()
   const current = currentEditableProjectWorkdir()
-  const items = projectRowsFromSessions()
+  const hostId = currentComposerHostId()
+  const items = hostId ? remoteProjectRowsForHost(hostId) : projectRowsFromSessions()
+  if (hostId && !hasRemoteHostProjectRegistry(hostId)) {
+    void refreshRemoteHostProjects(hostId)
+  }
   if (!query) return items
   return items.filter(project => {
     const name = String(project.name || '').toLowerCase()
@@ -6179,10 +6288,68 @@ async function pickAndRegisterProjectWorkdir() {
 }
 
 async function addProjectFromProjectPicker() {
+  const hostId = currentComposerHostId()
+  if (hostId) {
+    await connectRemoteDeviceFromProjectPicker()
+    return
+  }
   const next = await pickAndRegisterProjectWorkdir()
   if (!next) return
   await setProjectForCurrentNewConversation(next)
   await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
+}
+
+function applyRemoteDeviceSelection(hostId: string | null, target: { workdir?: string | null; workspaceId?: string | null } = {}) {
+  deviceSelectionRevision.invalidate()
+  setDraftDevice(hostId)
+  deviceLocationController?.draftChanged(true, hostId)
+  const nextWorkdir = normalizeProjectWorkdir(target.workdir)
+  const nextWorkspaceId = target.workspaceId || null
+  if (hostId && (nextWorkdir || nextWorkspaceId)) {
+    deviceLocationController?.rememberHostTarget(hostId, { workdir: nextWorkdir, workspaceId: nextWorkspaceId })
+  }
+  if (!window.currentSessionId) {
+    pendingNewChatWorkspaceId = nextWorkspaceId
+    pendingNewChatWorkdir = nextWorkdir
+    pendingNewChatProjectRoot = nextWorkspaceId ? null : nextWorkdir
+    if (!hostId && nextWorkdir) setActiveProjectWorkdir(nextWorkdir, { render: false, refreshWorkdir: false })
+    else setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+  }
+  renderSessionList()
+  void refreshWorkdirButton()
+  syncComposerContextRowVisibility()
+  void refreshComposerPreferences()
+  if (hostId) void refreshRemoteHostProjects(hostId)
+  if (!artifactsPanel?.classList.contains('collapsed')) {
+    void loadWorkspace(window.currentSessionId)
+  }
+}
+
+async function connectRemoteDeviceFromProjectPicker(overrideHostId?: string | null) {
+  const initialHostId = overrideHostId !== undefined ? overrideHostId : currentComposerHostId()
+  const localWorkdir = initialHostId === null ? currentEditableProjectWorkdir() : null
+  const picked = await window.openRemoteDeviceConnectModal?.({ initialHostId, localWorkdir })
+  if (!picked?.hostId) return
+  if (picked.workdir) {
+    const existing = hostProjectRegistry(picked.hostId)
+    const norm = normalizeProjectWorkdir(picked.workdir)
+    if (norm) {
+      setRemoteHostProjectRegistry(picked.hostId, {
+        roots: existing.roots.some(r => projectWorkdirComparisonKey(r) === projectWorkdirComparisonKey(norm))
+          ? existing.roots
+          : [norm, ...existing.roots],
+        labels: picked.label ? { ...existing.labels, [norm]: picked.label } : existing.labels,
+        activeRoot: norm,
+      })
+      void callOnDevice(picked.hostId, 'projects:add', norm, picked.label || undefined)
+        .then(() => refreshRemoteHostProjects(picked.hostId))
+        .catch(() => {})
+    }
+  }
+  if (window.currentSessionId) {
+    enterNewChatState({ workdir: picked.workdir, workspaceId: picked.workspaceId ?? null })
+  }
+  applyRemoteDeviceSelection(picked.hostId, { workdir: picked.workdir, workspaceId: picked.workspaceId ?? null })
 }
 
 // 「连接 SSH」：弹连接弹窗 → 选远程目录 →
@@ -6190,6 +6357,11 @@ async function addProjectFromProjectPicker() {
 async function connectSshFromProjectPicker() {
   const picked = await window.openSshConnectModal?.()
   if (!picked?.workdir) return
+  // SSH sessions execute the agent on this computer over SSH; ensure draft target is local.
+  if (getDraftDevice() !== null) {
+    setDraftDevice(null)
+    deviceLocationController?.draftChanged(true, null)
+  }
   const state = await klausApi.projects?.add?.(picked.workdir, picked.label || undefined)
   if (state?.error) {
     await window.klausDialog.alert(String(state.error))
@@ -6612,7 +6784,9 @@ function renderProjectPicker() {
   // (name or any root path). Shown above the bare-project list, stacked-folder
   // glyph marking them apart.
   const wsQuery = projectPickerSearch.trim().toLowerCase()
-  const wsItems = projectWorkspaces.filter((ws) => !wsQuery
+  const activeHostId = currentComposerHostId()
+  const availableWorkspaces = activeHostId ? remoteHostWorkspaces(activeHostId) : projectWorkspaces
+  const wsItems = availableWorkspaces.filter((ws) => !wsQuery
     || ws.name.toLowerCase().includes(wsQuery)
     || ws.roots.some((root) => root.toLowerCase().includes(wsQuery)))
   const workspaceListHtml = wsItems.length
@@ -6639,9 +6813,13 @@ function renderProjectPicker() {
       <span class="project-picker-icon">${projectAddIconSvg()}</span>
       <span class="project-picker-label">${escapeHtml(tt('project_add_new'))}</span>
     </button>
-    <button type="button" class="project-picker-item project-picker-action" data-project-action="workspace">
+    ${!activeHostId ? `<button type="button" class="project-picker-item project-picker-action" data-project-action="workspace">
       <span class="project-picker-icon">${projectWorkspaceIconSvg()}</span>
       <span class="project-picker-label">${escapeHtml(tt('workspace_set'))}</span>
+    </button>` : ''}
+    <button type="button" class="project-picker-item project-picker-action" data-project-action="remote-device">
+      <span class="project-picker-icon">${klausIcon('run-mode-local')}</span>
+      <span class="project-picker-label">${escapeHtml(tt('project_connect_remote_device'))}</span>
     </button>
     <button type="button" class="project-picker-item project-picker-action" data-project-action="ssh">
       <span class="project-picker-icon">${projectSshIconSvg()}</span>
@@ -6707,6 +6885,15 @@ function renderProjectPicker() {
       await openWorkspaceEditor(null)
     } catch (err) {
       console.warn('[workspaces] editor failed:', err)
+      await window.klausDialog.alert((err as Error | null)?.message || String(err))
+    }
+  })
+  projectPickerEl.querySelector('[data-project-action="remote-device"]')?.addEventListener('click', async () => {
+    closeProjectPicker()
+    try {
+      await connectRemoteDeviceFromProjectPicker()
+    } catch (err) {
+      console.warn('[projects] remote computer connect failed:', err)
       await window.klausDialog.alert((err as Error | null)?.message || String(err))
     }
   })
@@ -6790,11 +6977,13 @@ async function addProjectFromPicker() {
   }
 }
 
-async function removeProject(project: { workdir: string; name: string }) {
+async function removeProject(project: { key?: string; workdir: string; name: string; hostId?: string | null }) {
   const workdir = normalizeProjectWorkdir(project?.workdir)
   if (!workdir) return
+  const remoteHostId = project?.hostId ?? parseDeviceProjectKey(project?.key)?.hostId ?? null
+  const groupKey = remoteHostId ? deviceProjectKey(remoteHostId, workdir) : workdir
   const projectName = project?.name || basenameOf(workdir) || workdir
-  const projectSessions = projectConversationSessions(workdir)
+  const projectSessions = projectConversationSessions(groupKey)
   const count = projectSessions.length
   const ok = await window.klausDialog.confirm({
     title: tt('project_remove_title'),
@@ -6825,6 +7014,29 @@ async function removeProject(project: { workdir: string; name: string }) {
   if (failed.length > 0) {
     syncAfterProjectRemoval(workdir, deletedIds)
     await window.klausDialog.alert(`${tt('project_remove_failed')}: ${failed[0]}`)
+    return
+  }
+
+  if (remoteHostId) {
+    const state = await callOnDevice(remoteHostId, 'projects:remove', workdir)
+      .catch((err: unknown) => ({ error: String(err) })) as { roots?: Array<string | { path?: string }>; labels?: Record<string, string>; error?: string } | null
+    if (state?.error) {
+      syncAfterProjectRemoval(workdir, deletedIds)
+      await window.klausDialog.alert(`${tt('project_remove_failed')}: ${state.error}`)
+      return
+    }
+    const existing = hostProjectRegistry(remoteHostId)
+    setRemoteHostProjectRegistry(remoteHostId, {
+      roots: Array.isArray(state?.roots)
+        ? state.roots.map(r => typeof r === 'string' ? r : r?.path).filter((r): r is string => !!r)
+        : existing.roots.filter(r => normalizeProjectWorkdir(r) !== workdir),
+      labels: state?.labels && typeof state.labels === 'object'
+        ? state.labels
+        : Object.fromEntries(Object.entries(existing.labels).filter(([k]) => normalizeProjectWorkdir(k) !== workdir)),
+      activeRoot: existing.activeRoot === workdir ? null : existing.activeRoot,
+    })
+    forgetProjectThreadListState(groupKey)
+    syncAfterProjectRemoval(workdir, deletedIds)
     return
   }
 
@@ -6869,6 +7081,32 @@ function syncAfterProjectRemoval(workdir: string | null, deletedIds: Set<string>
 }
 
 function startProjectNewChat(workdirOrKey: string | null) {
+  const remoteWs = parseDeviceWorkspaceKey(workdirOrKey)
+  if (remoteWs) {
+    const primary = workspacePrimaryRoot(remoteWs.workspaceId, remoteWs.hostId)
+    if (!primary) return
+    revealProjectInSidebar('projects', workdirOrKey, { draft: true })
+    setDraftDevice(remoteWs.hostId)
+    deviceLocationController?.draftChanged(true, remoteWs.hostId)
+    setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+    enterNewChatState({ workdir: primary, workspaceId: remoteWs.workspaceId })
+    return
+  }
+  const remoteProject = parseDeviceProjectKey(workdirOrKey)
+  if (remoteProject) {
+    const next = normalizeProjectWorkdir(remoteProject.workdir)
+    revealProjectInSidebar('projects', workdirOrKey, { draft: true })
+    setDraftDevice(remoteProject.hostId)
+    deviceLocationController?.draftChanged(true, remoteProject.hostId)
+    setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+    enterNewChatState({ workdir: next })
+    return
+  }
+  // A local project or workspace resets any previously drafted remote computer back to this computer.
+  if (getDraftDevice() !== null) {
+    setDraftDevice(null)
+    deviceLocationController?.draftChanged(true, null)
+  }
   // A workspace container's new-chat starts a workspace-bound chat.
   const workspaceId = workspaceIdFromKey(workdirOrKey)
   if (workspaceId) {
@@ -6993,13 +7231,13 @@ function projectThreadsWindow(key: string, groupSessions: SessionInfo[]) {
 // never collide with the bare project at the same primary root). Rendered above
 // the single-project rows with a stacked-folder glyph.
 function workspaceRowsForSidebar() {
-  return projectWorkspaces.map((ws) => {
+  const localRows = projectWorkspaces.map((ws) => {
     const key = workspaceContainerKey(ws.id)
     const closing = closingProjectThreadLists.has(key)
     const open = isProjectThreadListOpen(key) && !closing
     const justOpened = openingProjectThreadLists.delete(key)
     const wsSessions = (open || closing) ? workspaceConversationSessions(ws.id) : []
-    const primary = workspacePrimaryRoot(ws.id) || ''
+    const primary = workspacePrimaryRoot(ws.id, null) || ''
     return {
       key,
       name: ws.name || primary || ws.id,
@@ -7007,7 +7245,7 @@ function workspaceRowsForSidebar() {
       ssh: false,
       isWorkspace: true,
       workspaceId: ws.id,
-      active: !window.currentSessionId && !visiblePendingSubmissionId && currentEditableWorkspaceId() === ws.id,
+      active: !window.currentSessionId && !visiblePendingSubmissionId && getDraftDevice() === null && currentEditableWorkspaceId() === ws.id,
       expanded: open,
       justOpened,
       closing,
@@ -7017,6 +7255,31 @@ function workspaceRowsForSidebar() {
       threads: (open || closing) && wsSessions.length > 0 ? projectThreadsWindow(key, wsSessions) : null,
     }
   })
+  const remoteRows = allRemoteHostWorkspaces().flatMap(([hostId, list]) => list.map((ws) => {
+    const key = deviceWorkspaceKey(hostId, ws.id)
+    const closing = closingProjectThreadLists.has(key)
+    const open = isProjectThreadListOpen(key) && !closing
+    const justOpened = openingProjectThreadLists.delete(key)
+    const innerId = key.slice(WORKSPACE_KEY_PREFIX.length)
+    const wsSessions = (open || closing) ? workspaceConversationSessions(innerId) : []
+    const primary = workspacePrimaryRoot(ws.id, hostId) || ''
+    const baseName = ws.name || primary || ws.id
+    return {
+      key,
+      name: `${baseName} · ${deviceDisplayName(hostId)}`,
+      workdir: primary,
+      ssh: false,
+      isWorkspace: true,
+      workspaceId: ws.id,
+      active: !window.currentSessionId && !visiblePendingSubmissionId && getDraftDevice() === hostId && currentEditableWorkspaceId() === ws.id,
+      expanded: open,
+      justOpened,
+      closing,
+      collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+      threads: (open || closing) && wsSessions.length > 0 ? projectThreadsWindow(key, wsSessions) : null,
+    }
+  }))
+  return [...localRows, ...remoteRows]
 }
 
 /** Paint the Projects section in the user's dragged order.
@@ -7125,18 +7388,22 @@ async function applyRemoteSidebarProjectOrder() {
 function buildSidebarSnapshot() {
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
   const sortMode = sidebarSortMode
-  const projects = [...workspaceRowsForSidebar(), ...projectRowsFromSessions().map(project => {
-    const key = normalizeProjectWorkdir(project.workdir)!
+  const projects = [...workspaceRowsForSidebar(), ...sidebarProjectRowsAllHosts().map(project => {
+    const key = project.key
     const closing = closingProjectThreadLists.has(key)
     const open = isProjectThreadListOpen(key) && !closing
     const justOpened = openingProjectThreadLists.delete(key)
     const projectSessions = (open || closing) ? projectConversationSessions(key) : []
+    const draftHost = getDraftDevice()
+    const targetKey = draftHost
+      ? (draftProjectWorkdir() ? deviceProjectKey(draftHost, draftProjectWorkdir()!) : null)
+      : (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir())
     return {
       key,
       name: project.name,
       workdir: project.workdir,
-      ssh: isSshProjectWorkdir(key),
-      active: !window.currentSessionId && !visiblePendingSubmissionId && (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir()) === key,
+      ssh: !project.hostId && isSshProjectWorkdir(project.workdir),
+      active: !window.currentSessionId && !visiblePendingSubmissionId && targetKey === key,
       expanded: open,
       justOpened,
       closing,
@@ -7216,9 +7483,11 @@ const sidebarApi = mountSidebar({
     },
     toggleProject: (workdir) => toggleProjectSidebarItem(workdir),
     projectMenu: (key: string, anchor: HTMLElement, point: { x: number; y: number } | null) => {
+      const remoteWs = parseDeviceWorkspaceKey(key)
+      if (remoteWs) return
       const workspaceId = workspaceIdFromKey(key)
       if (workspaceId) {
-        const workspace = workspaceById(workspaceId)
+        const workspace = workspaceById(workspaceId, null)
         if (workspace) openWorkspaceEditor({ id: workspace.id, name: workspace.name, roots: workspace.roots })
         return
       }
@@ -7228,7 +7497,7 @@ const sidebarApi = mountSidebar({
         showFriendFolderMenu(key, anchor, point)
         return
       }
-      const project = projectRowsFromSessions().find((candidate) => normalizeProjectWorkdir(candidate.workdir) === key)
+      const project = sidebarProjectRowsAllHosts().find((candidate) => candidate.key === key || (!candidate.hostId && normalizeProjectWorkdir(candidate.workdir) === key))
       if (project) showProjectMenu(project, anchor, point)
     },
     projectNewChat: (workdir) => { if (!isFriendStateKey(workdir)) startProjectNewChat(workdir) },
@@ -8588,6 +8857,11 @@ function sessionProjectKey(session: SessionInfo): string | null {
   if (session.friendGroupId) return null
   if (session.threadSource === 'automation' || session.automation?.taskId) return null
   if (typeof classifySessionModuleOwner === 'function' && classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) !== 'chats') return null
+  const remote = parseDeviceIdentity(session.id)
+  if (remote) {
+    const remoteRoot = normalizeProjectWorkdir(session.projectRoot) || normalizeProjectWorkdir(session.workdir)
+    return remoteRoot ? deviceProjectKey(remote.hostId, remoteRoot) : null
+  }
   const assigned = normalizeProjectWorkdir(session.projectRoot)
   if (assigned) return assigned
   return projectIdentityForWorkdir(normalizeProjectWorkdir(session.workdir))
@@ -8596,7 +8870,10 @@ function sessionProjectKey(session: SessionInfo): string | null {
 async function revealWorktreeFromMenu(session: SessionInfo) {
   const workdir = normalizeProjectWorkdir(session.workdir)
   if (!workdir) return
-  const res = await klausApi.worktree.reveal(workdir).catch(() => null)
+  const remote = parseDeviceIdentity(session.id)
+  const res = remote
+    ? await callOnDevice(remote.hostId, 'worktree:reveal', workdir).catch(() => null) as { ok?: boolean; error?: string } | null
+    : await klausApi.worktree.reveal(workdir).catch(() => null)
   if (res && res.ok === false) await window.klausDialog.alert(res.error || tt('settings_failed'))
 }
 
@@ -9040,7 +9317,12 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
     saveRunModeForDraft(null)
   }
 
-  // 关掉所有 non-chat overlay（与 switchSession 对齐）
+  const leavingHostId = window.currentSessionId ? (parseDeviceIdentity(window.currentSessionId)?.hostId ?? null) : getDraftDevice()
+  if (leavingHostId && !Object.prototype.hasOwnProperty.call(options, 'workdir') && !Object.prototype.hasOwnProperty.call(options, 'workspaceId')) {
+    // Starting an untargeted new chat from an existing conversation preserves its execution computer.
+    setDraftDevice(leavingHostId)
+    deviceLocationController?.draftChanged(true, leavingHostId)
+  }
   if (typeof window.hideCronView === 'function') window.hideCronView()
   if (typeof window.hideMcpView === 'function') window.hideMcpView()
   if (typeof window.hideSkillsView === 'function') window.hideSkillsView()
@@ -9265,12 +9547,20 @@ async function ensureSession(pending?: PendingComposerSubmission) {
     // The welcome surface carries its run mode locally so selecting a mode never
     // creates a session. Hand it to the session this promotion creates.
     const inheritedWorkMode = welcomeWorkMode
-    const info = await klausApi.session.new({
+    const targetHostId = pending?.hostId !== undefined ? pending.hostId : getDraftDevice()
+    const newSessionPayload = {
       ...(inheritedWorkdir ? { workdir: inheritedWorkdir } : {}),
       ...(inheritedWorkspaceId ? { workspaceId: inheritedWorkspaceId } : {}),
       ...(inheritedProjectRoot ? { projectRoot: inheritedProjectRoot } : {}),
       ...(inheritedWorkMode === 'orchestrate' ? { orchestrationMode: true } : inheritedWorkMode === 'ultra' ? { ultraMode: true } : inheritedWorkMode === 'off' ? { orchestrationMode: false, ultraMode: false } : {}),
-    })
+    }
+    let info: SessionInfo
+    if (targetHostId) {
+      const remoteInfo = await callOnDevice(targetHostId, 'session:new', newSessionPayload) as SessionInfo
+      info = { ...remoteInfo, id: parseDeviceIdentity(remoteInfo.id) ? remoteInfo.id : deviceIdentity(targetHostId, remoteInfo.id) }
+    } else {
+      info = await klausApi.session.new(newSessionPayload)
+    }
     if (inheritedWorkdir && !info.workdir) info.workdir = inheritedWorkdir
     if (inheritedWorkspaceId && !info.workspaceId) info.workspaceId = inheritedWorkspaceId
     if (inheritedProjectRoot && !info.projectRoot) info.projectRoot = inheritedProjectRoot
@@ -9504,8 +9794,12 @@ async function deleteSession(id: string, opts: { skipConfirm?: boolean } = {}) {
         })
       }
       if (removeWorktree && targetWorkdir) {
-        const res = await klausApi.worktree.remove(targetWorkdir)
-          .catch((err: unknown) => ({ ok: false, error: String((err as Error | null)?.message || err) }))
+        const remote = parseDeviceIdentity(id)
+        const res = remote
+          ? await callOnDevice(remote.hostId, 'worktree:remove', targetWorkdir)
+              .catch((err: unknown) => ({ ok: false, error: String((err as Error | null)?.message || err) })) as { ok?: boolean; error?: string }
+          : await klausApi.worktree.remove(targetWorkdir)
+              .catch((err: unknown) => ({ ok: false, error: String((err as Error | null)?.message || err) }))
         if (res?.ok) showToast(tt('worktree_removed'))
         else await window.klausDialog.alert(`${tt('worktree_remove_failed')}：${res?.error || 'unknown'}`)
       }
@@ -12129,8 +12423,72 @@ async function sendMessage(options: ComposerSendOptions = {}) {
     return
   }
   if (goalMode && !composerGoalEligible()) { denyComposerGoalAttempt(); return }
+  const targetHostId = sourceSessionId ? (parseDeviceIdentity(sourceSessionId)?.hostId ?? null) : getDraftDevice()
+  if (targetHostId) {
+    if (!sourceSessionId && deviceLocationController) {
+      let online = false
+      try {
+        online = await deviceLocationController.ensureOnlineBeforeSend()
+      } catch (err) {
+        showToast((err as Error | null)?.message || tt('device_choose_before_send'))
+        return
+      }
+      if (!online) {
+        showToast(tt('device_banner_offline').replace('{device}', deviceDisplayName(targetHostId)))
+        return
+      }
+    } else if (sourceSessionId) {
+      const hostRow = cachedDevices().hosts.find(device => device.id === targetHostId)
+      if (hostRow && hostRow.status !== 'online') {
+        const reconnected = await window.klaus?.remoteDesktop?.reconnect?.(targetHostId).catch(() => null)
+        const refreshed = reconnected?.devices?.find((device: { id: string; status: string }) => device.id === targetHostId)
+        if (!refreshed || refreshed.status !== 'online') {
+          showToast(tt('device_banner_offline').replace('{device}', deviceDisplayName(targetHostId)))
+          return
+        }
+      }
+    }
+    if (!hasUploadInFlight(files) && files.some(file => file.uploadPath && (file.uploadHostId ?? null) !== targetHostId)) {
+      const keepCurrent = deviceSelectionRevision.capture()
+      try {
+        const transferred = await prepareDeviceDraftFiles(
+          files,
+          targetHostId,
+          async entry => {
+            if (entry.sourceFile) {
+              const buffer = await entry.sourceFile.arrayBuffer()
+              return callOnDevice(targetHostId, 'chat:upload', entry.file.name, entry.file.type, buffer)
+            }
+            if (entry.kind === 'pasted-text' && entry.text) {
+              return callOnDevice(targetHostId, 'chat:pasted-text:create', entry.text)
+            }
+            const localPath = typeof entry.sourcePath === 'string' && entry.sourcePath
+              ? entry.sourcePath
+              : (typeof entry.uploadPath === 'string' ? entry.uploadPath : '')
+            if (localPath) {
+              const readRes = await window.klaus?.workspace?.readBinary?.(localPath).catch(() => null) as { bytes?: Uint8Array } | null
+              if (readRes?.bytes) {
+                return callOnDevice(targetHostId, 'chat:upload', entry.file.name, entry.file.type, readRes.bytes.buffer)
+              }
+            }
+            throw new Error('device_attachment_transfer_failed')
+          },
+          keepCurrent,
+        )
+        for (let idx = 0; idx < files.length; idx++) {
+          files[idx].uploadPath = transferred[idx].uploadPath
+          files[idx].uploadHostId = targetHostId
+        }
+      } catch (err) {
+        const code = (err as Error | null)?.message || ''
+        showToast(tt(code === 'device_reattach_files' ? 'device_reattach_files' : 'device_attachment_transfer_failed'))
+        return
+      }
+    }
+  }
   const pending = !runningAtSubmit && !hasUploadInFlight(files)
     ? beginPendingComposerSubmission(draft, files, sentSlashCommand, goalInteractionToken, goalMode) : null
+  if (pending) pending.hostId = targetHostId
   try {
   if (!(await ensureComposerModelConfigured())) return
   if (pending?.cancelled) return
@@ -13032,7 +13390,7 @@ const specDocuments = createSpecDocumentPanel({
     specDocBySession.get(sessionId),
     ...[...specExecutionPaths].filter(([key]) => key.startsWith(`${sessionId}:`)).map(([, path]) => path),
   ].filter((path): path is string => typeof path === 'string' && !!path))],
-  readSpecDoc: path => klausApi.session.readSpecDoc(path),
+  readSpecDoc: (path, sessionId) => klausApi.session.readSpecDoc(path, sessionId || undefined),
   resolvePath: (sessionId, path) => {
     if (/^(?:\/|[A-Za-z]:[\\/])/.test(path)) return path
     const cwd = findKnownSession(sessionId)?.workdir || (sessionId === window.currentSessionId ? selectedProjectWorkdir() : null)
@@ -15536,7 +15894,65 @@ function syncComposerContextRowVisibility() {
   })
   if (!visible && typeof executionModeApi !== 'undefined' && executionModeApi) executionModeApi.close?.()
   if (composerContextRowEl.hidden !== !visible) composerContextRowEl.hidden = !visible
+  deviceLocationController?.refresh()
 }
+
+deviceLocationController = mountDeviceLocation({
+  target: () => ({
+    workdir: currentEditableProjectWorkdir(),
+    workspaceId: currentEditableWorkspaceId(),
+  }),
+  locked: () => !canEditProjectForCurrentConversation(),
+  error: (message: string) => { showToast(message) },
+  openConnectModal: (hostId?: string | null) => {
+    void connectRemoteDeviceFromProjectPicker(hostId)
+  },
+  openRemoteSettings: () => {
+    window.openSettings?.('mobile-bridge')
+  },
+  resetAfterAccountChange: () => {
+    sessions = retainLocalDeviceSessions(sessions)
+    archivedSessions = retainLocalDeviceSessions(archivedSessions)
+    clearRemoteDeviceRegistries()
+    renderSessionList()
+    void refreshWorkdirButton()
+    showToast(tt('device_account_target_reset'))
+  },
+  selectImmediate: (hostId, target) => {
+    applyRemoteDeviceSelection(hostId, {
+      workdir: target.workdir,
+      workspaceId: target.workspaceId ?? null,
+    })
+  },
+})
+
+window.addEventListener('klaus:device-catalog', () => {
+  void updateSessionInList()
+})
+
+const lastKnownHostOnline = new Map<string, string>()
+window.addEventListener('klaus:device-status', (event) => {
+  const detail = (event as CustomEvent<{ hostId?: string; status?: string }>).detail
+  const hostId = detail?.hostId
+  const status = detail?.status
+  if (!hostId || !status) return
+  const prev = lastKnownHostOnline.get(hostId)
+  lastKnownHostOnline.set(hostId, status)
+  if (status === 'online' && prev && prev !== 'online') {
+    void refreshRemoteHostProjects(hostId, { render: true, refreshWorkdir: false })
+    if (window.currentSessionId && parseDeviceIdentity(window.currentSessionId)?.hostId === hostId) {
+      void loadSessionHistory(window.currentSessionId)
+      void restorePendingPermissions(window.currentSessionId)
+    }
+  }
+})
+
+window.addEventListener('klaus:spec-document-open', (event) => {
+  const detail = (event as CustomEvent<{ sessionId?: string; path?: string }>).detail
+  if (detail?.sessionId && detail?.path) {
+    void openSpecPanel({ sessionId: detail.sessionId, path: detail.path })
+  }
+})
 
 // 拉取当前可编辑 workdir 的分支信息并同步模式/分支控件可见性。
 // refreshWorkdirButton 的所有调用点（切会话/选项目/新对话）都会途经这里。
@@ -16051,6 +16467,11 @@ async function buildMainModelItems(source: string) {
 }
 
 async function openCurrentModelSettings(sessionId = window.currentSessionId): Promise<void> {
+  const hostId = currentComposerHostId(sessionId)
+  if (hostId) {
+    showToast(tt('device_model_setup').replace('{device}', deviceDisplayName(hostId)))
+    return
+  }
   try {
     await openComposerModelSettings(sessionId, openModelSettings)
   } catch (error) {
@@ -16060,10 +16481,13 @@ async function openCurrentModelSettings(sessionId = window.currentSessionId): Pr
 }
 
 async function ensureComposerModelConfigured(sessionId = window.currentSessionId): Promise<boolean> {
+  const hostId = currentComposerHostId(sessionId)
   return checkComposerModelConfiguration(sessionId, {
     loadItems: buildMainModelItems,
     cache: composerModelReadinessCache,
-    openSettings: openModelSettings,
+    openSettings: hostId
+      ? () => { showToast(tt('device_model_setup').replace('{device}', deviceDisplayName(hostId))) }
+      : openModelSettings,
     onUnavailable: error => {
       console.warn('[composer] model catalog unavailable:', error)
       showToast(tt(isLikelyNetworkError(error) ? 'model_catalog_unavailable_network' : 'model_catalog_unavailable'))
@@ -16219,14 +16643,18 @@ async function reconcileUnavailableComposerModel(
 async function refreshComposerPreferences() {
   syncComposerInferenceStatus()
   const sessionId = window.currentSessionId
+  const hostId = currentComposerHostId(sessionId)
   const revision = ++composerPreferencesRevision
   try {
     const saved = await klausApi.session.getMainModel(sessionId, { resolve: false }).catch((error: unknown) => {
       console.warn('[composer-preferences] model selection unavailable:', error)
       return null
     })
+    if (revision !== composerPreferencesRevision || sessionId !== window.currentSessionId || hostId !== currentComposerHostId(sessionId)) return
+    // Selecting an offline or still-connecting remote computer must never blank
+    // the model picker into a loading state; keep the existing menu responsive.
+    if (!saved && hostId !== null) return
     const source = saved?.source || ''
-    if (revision !== composerPreferencesRevision || sessionId !== window.currentSessionId) return
     const cachedItems = source ? mainModelCatalogCache.get(source) ?? null : null
     if (catalogNeedsLoading(source, composerPreferencesSnapshot?.source ?? null, cachedItems)) {
       // No usable rows exist for this source yet (first paint, or the provider
@@ -16261,7 +16689,7 @@ async function refreshComposerPreferences() {
       klausApi.session.getUltraMode(sessionId),
       klausApi.session.getOrchestrationMode?.(sessionId).catch(() => ({ enabled: false })) ?? Promise.resolve({ enabled: false }),
     ])
-    if (revision !== composerPreferencesRevision || sessionId !== window.currentSessionId) return
+    if (revision !== composerPreferencesRevision || sessionId !== window.currentSessionId || hostId !== currentComposerHostId(sessionId)) return
     if (resolved && (resolved.source !== saved?.source || resolved.mode !== saved?.mode)) return
     if (catalogItems) composerModelReadinessCache.remember(sessionId, source, catalogItems)
     // A model catalog outage must not reset the independently read permission
@@ -19058,11 +19486,11 @@ function addFiles(files: File[]) {
     if (rejectOversizedAttachment(f.name, f.size, f.type, localPath)) continue
     if (localPath && !isInlineImage(f.name, f.type)) {
       if (!pendingFiles.some(candidate => candidate.uploadPath === localPath)) {
-        pendingFiles.push({ file: f, objectUrl: null, uploadPath: localPath, sourcePath: localPath, uploading: false })
+        pendingFiles.push({ file: f, sourceFile: f, objectUrl: null, uploadPath: localPath, uploadHostId: null, sourcePath: localPath, uploading: false })
       }
       continue
     }
-    const entry: PendingFileEntry = { file: f, objectUrl: null, uploadPath: null, uploading: true }
+    const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, uploadHostId: null, uploading: true }
     if (isInlineImage(f.name, f.type)) entry.objectUrl = URL.createObjectURL(f)
     pendingFiles.push(entry)
     // Upload via IPC — saves to ~/.klaus/uploads/
@@ -19419,9 +19847,11 @@ function removeMainAttachment(entry: PendingFileEntry) {
 }
 
 async function uploadFileEntry(entry: PendingFileEntry) {
+  const uploadHost = currentComposerHostId()
   try {
     const result = await uploadAttachment(entry)
     entry.uploadPath = result.path
+    entry.uploadHostId = uploadHost
     entry.file = { name: result.name || entry.file.name, type: result.type || entry.file.type || '', size: result.size ?? entry.file.size ?? 0 }
     entry.lineCount = result.lineCount ?? null
   } catch (err) {

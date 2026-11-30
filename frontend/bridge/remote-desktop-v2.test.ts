@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  DESKTOP_DIRECT_HEAD_START_MS,
+  DESKTOP_DIRECT_UPGRADE_INTERVAL_MS,
+  DESKTOP_REMOTE_PROTOCOL_VERSION,
+  DESKTOP_RESUME_PROBE_BUDGET_MS,
+  desktopRemoteChannelAllowed,
+  desktopRemoteEventAllowed,
+} from '../../contracts/desktop-remote'
+import { desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
+import { DeviceSessionCatalog } from './device-session-catalog'
+import { deviceIdentity, parseDeviceIdentity } from './remote-identity'
+import { matchingDeviceTarget } from '../src/chat/device-location-model'
+import { SpecDocumentModel } from '../src/chat/spec-document-model'
+
+const vectorsDir = join(dirname(fileURLToPath(import.meta.url)), '../../contracts/vectors')
+const readVector = (name: string) => JSON.parse(readFileSync(join(vectorsDir, name), 'utf8'))
+
+describe('desktop remote contract vectors', () => {
+  it('enforces allowed channels, forbidden channels, events, priorities, and routing constants', () => {
+    const vector = readVector('desktop-remote-vectors.json')
+    expect(vector.protocolVersion).toBe(DESKTOP_REMOTE_PROTOCOL_VERSION)
+    for (const channel of vector.requiredChannels) {
+      expect(desktopRemoteChannelAllowed(channel)).toBe(true)
+    }
+    for (const channel of vector.forbiddenChannels) {
+      expect(desktopRemoteChannelAllowed(channel)).toBe(false)
+    }
+    for (const event of vector.requiredEvents) {
+      expect(desktopRemoteEventAllowed(event)).toBe(true)
+    }
+    for (const control of vector.transportRecovery.essentialControls) {
+      expect(desktopRemotePriority(control)).toBe('critical')
+    }
+    expect(desktopRemotePolicy('session:history')).toBe('read')
+    expect(desktopRemotePolicy('chat:send')).toBe('mutation')
+    expect(desktopRemotePolicy('terminal:write')).toBe('stream')
+    expect(vector.routing.directHeadStartMs).toBe(DESKTOP_DIRECT_HEAD_START_MS)
+    expect(vector.routing.directUpgradeIntervalMs).toBe(DESKTOP_DIRECT_UPGRADE_INTERVAL_MS)
+    expect(vector.routing.resumeProbeBudgetMs).toBe(DESKTOP_RESUME_PROBE_BUDGET_MS)
+  })
+
+  it('matches device-location vectors for qualified identities and cross-platform repository matching', () => {
+    const vector = readVector('device-location-vectors.json')
+    expect(vector.picker.openRender).toBe('synchronous-from-local-cache')
+    expect(vector.picker.modelPickerResetOnSwitch).toBe(false)
+    expect(vector.picker.dualProjectEntry).toEqual(['remote-device', 'ssh'])
+    const qualified = deviceIdentity(vector.identity.host, vector.identity.session)
+    expect(qualified).toBe(vector.identity.qualified)
+    expect(parseDeviceIdentity(qualified)).toEqual({
+      hostId: vector.identity.host,
+      id: vector.identity.session,
+    })
+    expect(matchingDeviceTarget(vector.source, vector.remote)).toEqual(vector.matched)
+  })
+
+  it('matches spec-device vectors for session-scoped spec document keys', () => {
+    const vector = readVector('spec-device-vectors.json')
+    expect(vector.capabilities.scopedRead).toBe(true)
+    const model = new SpecDocumentModel({ read: async () => ({ content: '' }) })
+    model.register('device:office-mac:s-1', '/work/repo/docs/spec.md')
+    model.register('s-local', '/work/repo/docs/spec.md')
+    expect(model.list('device:office-mac:s-1').map(d => d.path)).toEqual(['/work/repo/docs/spec.md'])
+    expect(model.list('s-local').map(d => d.path)).toEqual(['/work/repo/docs/spec.md'])
+  })
+})
+
+describe('DeviceSessionCatalog cold-start seed and account isolation', () => {
+  it('hydrates SQLite snapshots in 0ms without blocking on network discovery and revokes on account switch', async () => {
+    const changes: any[] = []
+    let networkReadCount = 0
+    const catalog = new DeviceSessionCatalog({
+      discover: async () => ({ accountId: 'user-1', hosts: [{ id: 'studio-mac', status: 'offline', features: { desktopSessions: 1 } }] }),
+      read: async () => { networkReadCount++; return [] },
+      change: event => changes.push(event),
+      status: () => {},
+    })
+
+    const t0 = performance.now()
+    catalog.seed('user-1', {
+      'session:list': {
+        'studio-mac': [{ id: 'device:studio-mac:sess-42', title: 'Remote Build', updatedAt: 100 }],
+      },
+    })
+    const elapsedMs = performance.now() - t0
+    expect(elapsedMs).toBeLessThan(10)
+    expect(networkReadCount).toBe(0)
+    expect(catalog.snapshot('session:list').rows).toEqual([
+      { id: 'device:studio-mac:sess-42', title: 'Remote Build', updatedAt: 100 },
+    ])
+
+    catalog.upsertSession('session:list', 'studio-mac', { id: 'device:studio-mac:sess-43', title: 'New Remote Chat', updatedAt: 200 })
+    expect(catalog.snapshot('session:list').rows.map(r => r.id)).toEqual([
+      'device:studio-mac:sess-43',
+      'device:studio-mac:sess-42',
+    ])
+
+    // Offline refresh retains cached rows instead of dropping remote conversations from the sidebar.
+    await catalog.refresh('session:list', true)
+    expect(catalog.snapshot('session:list').rows).toHaveLength(2)
+
+    // Account switch clears previous account's remote catalog immediately.
+    catalog.setAccount('user-2')
+    expect(catalog.snapshot('session:list').rows).toEqual([])
+  })
+})

@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import type { MediaFiles } from '../media-files';
-import type { JsonObject } from '../service-types';
+import { object, string, type JsonObject } from '../service-types';
 import { badRequest, MobileError } from './protocol';
 
 // Base64 and its JSON envelope must fit the relay's ordinary response limit.
@@ -205,5 +205,29 @@ export async function mobileMediaPreview(
       ...(version ? { version } : {}),
       data: buffer.toString('base64'),
     };
+  } finally { await reader?.cancel().catch(() => {}); reader?.releaseLock(); }
+}
+
+/** Serve an existing desktop media capability, including scoped HTML resources. */
+export async function mobileDesktopResource(media: Pick<MediaFiles, 'respond'>, payload: JsonObject, signal: AbortSignal): Promise<JsonObject> {
+  const url = string(payload.url), method = string(payload.method);
+  if (!url.startsWith('klaus-media://') || !['GET', 'HEAD'].includes(method)) throw new MobileError(400, 'invalid_media_request', 'Invalid remote media request');
+  const incoming = object(payload.headers), headers = new Headers();
+  for (const key of ['origin', 'range']) if (typeof incoming[key] === 'string') headers.set(key, incoming[key] as string);
+  signal.throwIfAborted(); const response = await media.respond(new Request(url, { method, headers, signal }));
+  const projected: JsonObject = {};
+  for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-security-policy', 'cache-control', 'x-content-type-options', 'access-control-allow-origin']) {
+    const value = response.headers.get(key); if (value) projected[key] = value;
+  }
+  const reader = response.body?.getReader();
+  try {
+    if (Number(response.headers.get('content-length')) > MOBILE_MEDIA_PREVIEW_LIMIT && method !== 'HEAD') throw new MobileError(413, 'media_too_large', 'Remote media exceeds the 16 MiB per-request limit');
+    const chunks: Uint8Array[] = []; let size = 0;
+    if (reader) while (true) {
+      signal.throwIfAborted(); const next = await reader.read(); if (next.done) break;
+      size += next.value.length; if (size > MOBILE_MEDIA_PREVIEW_LIMIT) throw new MobileError(413, 'media_too_large', 'Remote media exceeds the 16 MiB per-request limit');
+      chunks.push(next.value);
+    }
+    signal.throwIfAborted(); return { status: response.status, headers: projected, data: Buffer.concat(chunks).toString('base64') };
   } finally { await reader?.cancel().catch(() => {}); reader?.releaseLock(); }
 }

@@ -102,7 +102,31 @@ export async function openComposerModelSettings(
   sessionId: string | null | undefined,
   openSettings: (source: string) => void,
 ): Promise<void> {
+  if (await guideRemoteModelSetup(sessionId)) return
   openSettings(await effectiveModelSource(sessionId))
+}
+
+/** Local credentials cannot configure a remote computer's model sources. */
+export async function guideRemoteModelSetup(sessionId?: string | null): Promise<boolean> {
+  const hostId = sessionId ? parseDeviceIdentity(sessionId)?.hostId : getDraftDevice()
+  if (!hostId) return false
+  const app = window as any
+  const visibleSession = app.currentSessionId || null
+  const draft = getDraftDevice()
+  let name = cachedDevices().hosts.find(host => host.id === hostId)?.name || hostId
+  if (name === hostId) {
+    try {
+      const catalog = await app.klaus?.remoteDesktop?.hosts?.({ preferCache: true })
+      name = catalog?.hosts?.find((host: { id: string; name?: string }) => host.id === hostId)?.name || hostId
+    } catch {
+      // Cached identity remains informative when discovery is unreachable.
+    }
+  }
+  if ((app.currentSessionId || null) !== visibleSession || getDraftDevice() !== draft) return true
+  const message = (app.tt?.('device_model_setup') || 'Configure models on {device}. Settings here apply to this computer.').replace('{device}', name)
+  if (app.klausDialog?.alert) await app.klausDialog.alert(message)
+  else app.showToast?.(message)
+  return true
 }
 
 export async function checkComposerModelConfiguration(
@@ -130,7 +154,7 @@ export async function checkComposerModelConfiguration(
     actions.onUnavailable(readiness.error)
     return false
   }
-  actions.openSettings(source)
+  if (!await guideRemoteModelSetup(sessionId)) actions.openSettings(source)
   return false
 }
 
@@ -142,6 +166,8 @@ export function isLikelyNetworkError(error: unknown): boolean {
   return /timed?\s*out|timeout|network|enotfound|econnrefused|econnreset|econnaborted|etimedout|unreachable|fetch failed|socket|dns|proxy|no route|client closed/.test(message)
 }
 import { effectiveModelSource } from '../../pages/settings/model-shared'
+import { cachedDevices, getDraftDevice } from '../../../bridge/ipc'
+import { parseDeviceIdentity } from '../../../bridge/remote-identity'
 import { isAutomaticCursorSelection } from './model-selection-values'
 
 function hasConfiguredModel(items: Array<{ value: string }>): boolean {

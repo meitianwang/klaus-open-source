@@ -819,6 +819,32 @@ export class WorkspaceStore {
     withSettingsTransaction(this.configRoot, db => registerProject(db, path, string(payload.label), { promote: true }));
     return this.projectsList();
   }
+  /** Commit a fully validated device selection without leaving partial project entries. */
+  registerDeviceTarget(projects: string[], paths: string[], workspaceName?: string, assertCurrent?: () => void): { workspaceId: string | null } {
+    const normalized = paths.map(normalizeProjectPath), normalizedProjects = projects.map(normalizeProjectPath);
+    if (!normalized.length || [...normalized, ...normalizedProjects].some(path => !path || path.startsWith('ssh://'))
+      || new Set(normalized).size !== normalized.length) {
+      throw new IpcHandlerError('BAD_REQUEST', 'A device target needs distinct absolute folders');
+    }
+    return withSettingsTransaction(this.configRoot, db => {
+      assertCurrent?.(); migrateMembers(db);
+      const folders = normalized as string[];
+      for (const path of new Set(normalizedProjects as string[])) registerProject(db, path);
+      let workspaceId: string | null = null;
+      if (workspaceName !== undefined) {
+        const saved = groups(db), existing = saved.find(group => group.roots.length === folders.length
+          && group.roots.every((path, index) => path === folders[index]));
+        if (existing) workspaceId = existing.id;
+        else {
+          workspaceId = randomUUID();
+          saved.push({ id: workspaceId, name: workspaceName.trim() || basename(folders[0]!), roots: folders });
+          put(db, 'workspace.groups', JSON.stringify(saved));
+        }
+      }
+      assertCurrent?.();
+      return { workspaceId };
+    });
+  }
   projectsRemove(payload: JsonObject): Json {
     const normalized = normalizeProjectPath(payload.path); if (!normalized) return { error: 'invalid path' };
     withSettingsTransaction(this.configRoot, db => {

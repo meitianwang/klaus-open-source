@@ -9,11 +9,10 @@ import { loadContract, RoleTable, type ChannelContract } from '../main/ipc/contr
 
 const h = new Harness();
 
-// Paths, resolved from dist/tests/ (4 levels up is the repo root).
-const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
+// Paths, resolved from dist/tests/ (2 levels up is the desktop root).
 const DESKTOP = resolve(__dirname, '..', '..');
-const COMMAND_MAP = join(REPO_ROOT, 'apps', 'desktop', 'command-map.json');
-const FRONTEND = join(REPO_ROOT, 'apps', 'desktop', 'frontend');
+const COMMAND_MAP = join(DESKTOP, 'command-map.json');
+const FRONTEND = join(DESKTOP, 'frontend');
 const BRIDGE = join(FRONTEND, 'bridge');
 const GENERATOR = join(DESKTOP, 'scripts', 'derive-channel-contract.mjs');
 
