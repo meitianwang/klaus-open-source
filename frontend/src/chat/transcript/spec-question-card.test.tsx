@@ -137,7 +137,9 @@ test('MCP form and arbitrary JSON-schema elicitations render and extract oneOf, 
   }
   const html = renderToStaticMarkup(<ElicitCard req={{ requestId: 'mcp-complex', type: 'mcp-elicit', serverName: 'other', requestedSchema: complexSchema }} resolved={null} sessionId="session-1" />)
   expect(html).toContain('other')
-  expect(html).toContain('<option value="dev" selected="">Development</option>')
+  expect(html).not.toContain('<select')
+  expect(html).toContain('type="hidden" data-schema-field="env" value="dev"')
+  expect(html).toContain('<span class="kls-select-text">Development</span>')
   expect(html).toContain('data-schema-multiselect="scopes" checked="" value="read"')
   expect(html).toContain('data-schema-json-field="filter"')
 

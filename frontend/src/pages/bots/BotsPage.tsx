@@ -2,16 +2,15 @@ import { createRoot } from 'react-dom/client'
 import { useState } from 'react'
 import { t as tGlobal, useT } from '../../i18n'
 import {
-  BOT_GLYPHS,
   BOT_TEMPLATES,
-  BOT_TONES,
   type BotAutonomy,
   type BotGlyph,
   type BotListSnapshot,
   type BotTemplateId,
   type BotTone,
 } from '../../../../shared/bots'
-import { BotAvatar, BotGroupAvatar, BOT_TONE_COLORS } from './BotAvatar'
+import { BotAppearancePicker } from './BotAppearancePicker'
+import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
 import { BotRightPanel } from './BotRightPanel'
 import {
@@ -65,7 +64,7 @@ function BotHeaderBar() {
   return (
     <div className={styles.headerBar}>
       <div className={styles.headerIdentity}>
-        <BotAvatar tone={activeBot.tone} glyph={activeBot.glyph} size={22} />
+        <BotAvatar tone={activeBot.tone} glyph={activeBot.glyph} avatarUrl={activeBot.avatarDataUrl} size={22} />
         <span className={styles.headerName}>{activeBot.name}</span>
       </div>
     </div>
@@ -87,6 +86,7 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
   const [description, setDescription] = useState(initialCopy.description)
   const [tone, setTone] = useState<BotTone>(defaultTemplate.tone)
   const [glyph, setGlyph] = useState<BotGlyph>(defaultTemplate.glyph)
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null)
   const [soulMarkdown, setSoulMarkdown] = useState(initialCopy.soulMarkdown)
   const [skillsText, setSkillsText] = useState(defaultTemplate.skills.join(', '))
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
@@ -116,6 +116,7 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
         description: description.trim(),
         tone,
         glyph,
+        ...(avatarDataUrl ? { avatarDataUrl } : {}),
         soulMarkdown,
         skills,
         autonomy,
@@ -158,45 +159,28 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
       </div>
 
       <div className={styles.formCard}>
-        <div className={styles.fieldRow}>
-          <div className={styles.field}>
-            <label className={styles.label}>{t('bots_create_name_label')}</label>
-            <input
-              type="text"
-              className={styles.input}
-              value={name}
-              placeholder={t('bots_create_name_placeholder')}
-              onChange={e => setName(e.target.value)}
-            />
-          </div>
-          <div className={styles.field}>
-            <span className={styles.label}>{t('bots_create_color_label')}</span>
-            <div className={styles.paletteBar}>
-              {BOT_TONES.map(item => (
-                <button
-                  key={item}
-                  type="button"
-                  className={`${styles.swatchBtn}${tone === item ? ` ${styles.swatchBtnActive}` : ''}`}
-                  style={{ background: BOT_TONE_COLORS[item].bg, color: BOT_TONE_COLORS[item].fg }}
-                  aria-label={item}
-                  onClick={() => setTone(item)}
-                >
-                  <span style={{ width: 10, height: 10, borderRadius: 99, background: BOT_TONE_COLORS[item].fg }} />
-                </button>
-              ))}
-              {BOT_GLYPHS.map(item => (
-                <button
-                  key={item}
-                  type="button"
-                  className={`${styles.glyphBtn}${glyph === item ? ` ${styles.glyphBtnActive}` : ''}`}
-                  aria-label={item}
-                  onClick={() => setGlyph(item)}
-                >
-                  <BotAvatar tone={tone} glyph={item} size={20} />
-                </button>
-              ))}
-            </div>
-          </div>
+        <div className={styles.field}>
+          <label className={styles.label}>{t('bots_create_name_label')}</label>
+          <input
+            type="text"
+            className={styles.input}
+            value={name}
+            placeholder={t('bots_create_name_placeholder')}
+            onChange={e => setName(e.target.value)}
+          />
+        </div>
+
+        <div className={styles.field}>
+          <span className={styles.label}>{t('bots_create_color_label')}</span>
+          <BotAppearancePicker
+            tone={tone}
+            glyph={glyph}
+            avatarDataUrl={avatarDataUrl}
+            onToneChange={setTone}
+            onGlyphChange={setGlyph}
+            onAvatarChange={setAvatarDataUrl}
+            disabled={submitting}
+          />
         </div>
 
         <div className={styles.field}>

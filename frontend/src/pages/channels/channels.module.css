@@ -34,8 +34,9 @@
 .ch-card-responder {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   margin-top: 8px;
-  padding: 2px 8px;
+  padding: 2px 8px 2px 5px;
   border-radius: 999px;
   background: var(--bg-hover);
   color: var(--fg-secondary);

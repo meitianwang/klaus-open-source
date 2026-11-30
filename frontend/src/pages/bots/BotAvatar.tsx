@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import { useState, type CSSProperties } from 'react'
 import {
   layoutBotGroupFaceCluster,
   type BotGlyph,
@@ -83,17 +83,22 @@ function GlyphSvg({ glyph }: { glyph: BotGlyph }) {
 export function BotAvatar({
   tone = 'slate',
   glyph = 'bot',
+  avatarUrl,
   size = 22,
   className,
 }: {
   tone?: BotTone
   glyph?: BotGlyph
+  avatarUrl?: string | null
   size?: number
   className?: string
 }) {
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null)
   const palette = BOT_TONE_COLORS[tone] ?? BOT_TONE_COLORS.slate
   const radius = Math.max(4, Math.round(size * 0.28))
   const iconSize = Math.max(11, Math.round(size * 0.6))
+  const cleanUrl = typeof avatarUrl === 'string' && avatarUrl.trim() ? avatarUrl.trim() : null
+  const showCustom = Boolean(cleanUrl && brokenUrl !== cleanUrl)
   const style: CSSProperties = {
     width: `${size}px`,
     height: `${size}px`,
@@ -101,18 +106,70 @@ export function BotAvatar({
     background: palette.bg,
     color: palette.fg,
     boxShadow: `inset 0 0 0 1px ${palette.ring}`,
+    outline: showCustom ? '1px solid rgba(15, 23, 42, 0.1)' : undefined,
+    outlineOffset: showCustom ? '-1px' : undefined,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
+    overflow: 'hidden',
   }
   return (
-    <span className={className} style={style} aria-hidden="true">
+    <span className={className} style={style} aria-hidden="true" data-bot-avatar-custom={showCustom ? 'true' : undefined}>
+      {showCustom ? (
+        <img
+          src={cleanUrl!}
+          alt=""
+          draggable={false}
+          onError={() => setBrokenUrl(cleanUrl)}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            display: 'block',
+            borderRadius: 'inherit',
+          }}
+        />
+      ) : (
+        <span style={{ width: `${iconSize}px`, height: `${iconSize}px`, display: 'inline-flex' }}>
+          <GlyphSvg glyph={glyph} />
+        </span>
+      )}
+    </span>
+  )
+}
+
+export function BotNeutralOptionAvatar({ size = 18 }: { size?: number }) {
+  const radius = Math.max(4, Math.round(size * 0.28))
+  const iconSize = Math.max(11, Math.round(size * 0.6))
+  return (
+    <span
+      aria-hidden="true"
+      style={{
+        width: `${size}px`,
+        height: `${size}px`,
+        borderRadius: `${radius}px`,
+        background: 'color-mix(in srgb, var(--fg) 7%, transparent)',
+        color: 'var(--fg-secondary)',
+        boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--fg) 11%, transparent)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}
+    >
       <span style={{ width: `${iconSize}px`, height: `${iconSize}px`, display: 'inline-flex' }}>
-        <GlyphSvg glyph={glyph} />
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3 3.5h10a1.5 1.5 0 0 1 1.5 1.5v5.25a1.5 1.5 0 0 1-1.5 1.5H6.6L3.4 14v-2.25H3A1.5 1.5 0 0 1 1.5 10.25V5A1.5 1.5 0 0 1 3 3.5z" />
+        </svg>
       </span>
     </span>
   )
+}
+
+export type BotGroupAvatarMember = Pick<BotGroupMemberSnapshot, 'tone' | 'glyph'> & {
+  avatarDataUrl?: string | null
+  avatarUrl?: string | null
 }
 
 export function BotGroupAvatar({
@@ -120,10 +177,11 @@ export function BotGroupAvatar({
   size = 22,
   className,
 }: {
-  members: ReadonlyArray<Pick<BotGroupMemberSnapshot, 'tone' | 'glyph'>>
+  members: ReadonlyArray<BotGroupAvatarMember>
   size?: number
   className?: string
 }) {
+  const [brokenSlots, setBrokenSlots] = useState<Record<string, boolean>>({})
   const count = members.length
   if (count === 0) {
     return <BotAvatar tone="slate" glyph="bot" size={size} className={className} />
@@ -149,6 +207,10 @@ export function BotGroupAvatar({
         const palette = BOT_TONE_COLORS[member.tone] ?? BOT_TONE_COLORS.slate
         const tilePx = Math.max(9, Math.round((size * slot.sizePct) / 100))
         const iconPx = Math.max(7, Math.round(tilePx * 0.64))
+        const rawUrl = member.avatarDataUrl ?? member.avatarUrl
+        const cleanUrl = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : null
+        const brokenKey = `${idx}:${cleanUrl ?? ''}`
+        const showCustom = Boolean(cleanUrl && !brokenSlots[brokenKey])
         const tileStyle: CSSProperties = {
           position: 'absolute',
           left: `${slot.leftPct}%`,
@@ -162,12 +224,29 @@ export function BotGroupAvatar({
           display: 'inline-flex',
           alignItems: 'center',
           justifyContent: 'center',
+          overflow: 'hidden',
         }
         return (
-          <span key={idx} style={tileStyle}>
-            <span style={{ width: `${iconPx}px`, height: `${iconPx}px`, display: 'inline-flex' }}>
-              <GlyphSvg glyph={member.glyph} />
-            </span>
+          <span key={idx} style={tileStyle} data-group-slot-custom={showCustom ? 'true' : undefined}>
+            {showCustom ? (
+              <img
+                src={cleanUrl!}
+                alt=""
+                draggable={false}
+                onError={() => setBrokenSlots(prev => ({ ...prev, [brokenKey]: true }))}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  display: 'block',
+                  borderRadius: 'inherit',
+                }}
+              />
+            ) : (
+              <span style={{ width: `${iconPx}px`, height: `${iconPx}px`, display: 'inline-flex' }}>
+                <GlyphSvg glyph={member.glyph} />
+              </span>
+            )}
           </span>
         )
       })}

@@ -433,19 +433,6 @@
   min-width: 0;
 }
 
-.ledgerStatusSelect {
-  height: 22px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xs);
-  background: var(--bg);
-  color: var(--fg-secondary);
-  font-family: var(--font);
-  font-size: 11px;
-  flex-shrink: 0;
-  cursor: pointer;
-}
-
 .ledgerDoneTag {
   padding: 1px 6px;
   border-radius: 999px;
@@ -931,11 +918,222 @@
   font-size: 12.5px;
 }
 
-.paletteBar {
+.hiddenFileInput {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+  pointer-events: none;
+}
+
+.appearanceBox {
+  position: relative;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg) 65%, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.appearanceBoxCompact {
+  padding: 9px 10px;
+  gap: 8px;
+}
+
+.appearanceBoxCompact .appearanceMainRow {
+  gap: 10px;
+}
+
+.appearanceBoxCompact .avatarActionBar {
+  gap: 4px;
+}
+
+.appearanceBoxCompact .avatarUploadBtn {
+  padding: 0 7px;
+  gap: 4px;
+}
+
+.appearanceBoxCompact .avatarSubtleBtn {
+  padding: 0 6px;
+}
+
+.appearanceBoxDragOver {
+  border-color: var(--accent, var(--fg));
+  border-style: dashed;
+  background: color-mix(in srgb, var(--accent, var(--fg)) 6%, var(--bg-elevated));
+}
+
+.appearanceMainRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.avatarPreviewTrigger {
+  position: relative;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 14px;
+  transition: transform 0.12s ease;
+}
+
+.avatarPreviewTrigger:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+}
+
+.avatarPreviewTrigger:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.avatarPreviewTrigger:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.avatarPreviewCorner {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.avatarPreviewTrigger:hover:not(:disabled) .avatarPreviewCorner {
+  color: var(--fg);
+  border-color: var(--fg-tertiary);
+}
+
+.appearanceControlsCol {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.avatarActionBar {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.avatarUploadBtn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.avatarUploadBtn:hover:not(:disabled) {
+  background: var(--bg);
+  border-color: var(--fg-tertiary);
+}
+
+.avatarUploadBtn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.avatarSubtleBtn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.avatarSubtleBtn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border-color: var(--border-subtle);
+}
+
+.avatarSubtleBtnActive {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border-color: var(--border);
+}
+
+.avatarDoneBtn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--fg);
+  background: var(--fg);
+  color: var(--bg-elevated);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.avatarDoneBtn:hover {
+  opacity: 0.9;
+}
+
+.avatarDropHint {
+  font-size: 11.5px;
+  color: var(--fg-tertiary);
+  line-height: 1.35;
+}
+
+.paletteBar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.paletteDivider {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--border);
+  flex-shrink: 0;
 }
 
 .swatchBtn,
@@ -953,10 +1151,105 @@
   cursor: pointer;
 }
 
+.swatchBtn:hover:not(:disabled),
+.glyphBtn:hover:not(:disabled) {
+  border-color: var(--border);
+}
+
 .swatchBtnActive,
 .glyphBtnActive {
   border-color: var(--fg);
   color: var(--fg);
+}
+
+.swatchBtnActive:hover:not(:disabled),
+.glyphBtnActive:hover:not(:disabled) {
+  border-color: var(--fg);
+}
+
+.avatarCropperStrip {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.avatarCropStage {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.14);
+}
+
+.avatarCropStageDragging {
+  cursor: grabbing;
+}
+
+.avatarCropImg {
+  position: absolute;
+  display: block;
+  max-width: none;
+  pointer-events: none;
+  user-select: none;
+}
+
+.avatarCropGridOverlay {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.55);
+}
+
+.avatarCropSide {
+  flex: 1 1 160px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.avatarCropHint {
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  line-height: 1.4;
+}
+
+.avatarZoomRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.avatarZoomScaleLabel {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-tertiary);
+  min-width: 26px;
+}
+
+.avatarZoomSlider {
+  flex: 1 1 auto;
+  min-width: 80px;
+  accent-color: var(--fg);
+  cursor: pointer;
+}
+
+.avatarCropButtons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.avatarErrorMsg {
+  font-size: var(--text-xs);
+  color: var(--status-error, #d92d20);
+  line-height: 1.4;
 }
 
 .autonomyGrid {

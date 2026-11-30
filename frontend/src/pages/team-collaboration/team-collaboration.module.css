@@ -3,9 +3,9 @@
 .page { min-height: 100%; padding: 16px 0 48px; color: var(--fg); font-size: var(--text-body-sm, 13px); }
 .pageInner { max-width: 1040px; margin-inline: auto; padding-inline: 32px; min-width: 0; }
 .page *, .modalOverlay * { box-sizing: border-box; }
-:where(.page, .modal) button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 6px 10px; min-height: 32px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
-:where(.page, .modal) button:hover:not(:disabled) { background: var(--bg-hover, color-mix(in srgb, var(--fg) 6%, var(--bg))); }
-:where(.page, .modal) button:disabled { opacity: .45; cursor: not-allowed; }
+:where(.page, .modal) button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)) { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 6px 10px; min-height: 32px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
+:where(.page, .modal) button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):hover:not(:disabled) { background: var(--bg-hover, color-mix(in srgb, var(--fg) 6%, var(--bg))); }
+:where(.page, .modal) button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):disabled { opacity: .45; cursor: not-allowed; }
 :where(.page, .modal) :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--input-focus); outline-offset: 3px; }
 :where(.page, .modal) :is(input, textarea, select) { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; min-width: 0; }
 .modal textarea { resize: vertical; line-height: 1.5; }
@@ -143,8 +143,8 @@
 .modal .agentComposer textarea { width: 100%; min-height: 68px; border: 0; padding: 0 4px; background: transparent; resize: none; line-height: 18px; }
 .composerTools { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
 .composerTools > span { flex: 1; }
-.composerTools select { max-width: 200px; border: 0; background: transparent; padding: 4px; height: 28px; }
-.composerTools button { min-height: 28px; height: 28px; width: 28px; padding: 4px; border: 0; }
+.composerTools > :global(.kls-select) { max-width: 200px; }
+.composerTools > button { min-height: 28px; height: 28px; width: 28px; padding: 4px; border: 0; }
 .contextAttachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .contextAttachments button { max-width: 100%; min-height: 24px; height: 24px; padding: 0 6px; gap: 4px; border-radius: 5px; font-size: 11px; }
 .contextAttachments button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -167,8 +167,8 @@
 .memberIdentity { flex: 1; min-width: 0; }
 .memberIdentity strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .memberIdentity small { display: block; margin-top: 4px; }
-.memberRow select { max-width: 100px; padding: 6px; }
-.memberRow button { border: 0; background: transparent; font-size: 12px; padding: 5px 0; flex-shrink: 0; white-space: nowrap; }
+.memberRow > :global(.kls-select) { min-width: 100px; flex-shrink: 0; }
+.memberRow > button { border: 0; background: transparent; font-size: 12px; padding: 5px 0; flex-shrink: 0; white-space: nowrap; }
 .textDanger { color: var(--danger, #c85b5b) !important; }
 .dangerButton { background: #b53e45 !important; color: #fff !important; border-color: #b53e45 !important; }
 .confirmInline { border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin: 16px 0; }

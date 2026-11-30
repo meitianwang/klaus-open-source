@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { CollaborationIssueInput, CollaborationMember } from '../../../../contracts/team-collaboration'
 import { ModalPortal } from '../../components/ModalPortal'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { renderMarkdownHtml } from '../../chat/markdown'
 import { ISSUE_PRIORITIES, ISSUE_STATUSES, memberName } from './board-model'
@@ -52,9 +53,9 @@ export function IssueFields({ value, onChange, members, disabled, includeTitle =
     {includeTitle && <><input className={styles.titleInput} aria-label={t('title')} autoFocus maxLength={500} placeholder={t('issueTitle')} value={value.title} disabled={disabled} onChange={event => onChange({ ...value, title: event.target.value })} />
       <MarkdownEditor value={value.description || ''} disabled={disabled} onChange={description => onChange({ ...value, description })} /></>}
     <div className={styles.fieldRow}>
-      <label>{t('status')}<select value={value.status || 'backlog'} disabled={disabled} onChange={event => onChange({ ...value, status: event.target.value as CollaborationIssueInput['status'] })}>{ISSUE_STATUSES.map(status => <option key={status} value={status}>{t(status)}</option>)}</select></label>
-      <label>{t('priority')}<select value={value.priority || 'none'} disabled={disabled} onChange={event => onChange({ ...value, priority: event.target.value as CollaborationIssueInput['priority'] })}>{ISSUE_PRIORITIES.map(priority => <option key={priority} value={priority}>{t(priority)}</option>)}</select></label>
-      <label>{t('assignee')}<select value={value.assigneeMemberId || ''} disabled={disabled} onChange={event => onChange({ ...value, assigneeMemberId: event.target.value || null })}><option value="">{t('unassigned')}</option>{members.map(member => <option key={member.id} value={member.id}>{memberName(member)}{member.kind === 'agent' ? ' · Agent' : ''}</option>)}</select></label>
+      <label>{t('status')}<DropdownSelect block ariaLabel={t('status')} value={value.status || 'backlog'} disabled={disabled} items={ISSUE_STATUSES.map(status => ({ value: status, label: t(status) }))} onChange={next => onChange({ ...value, status: next as CollaborationIssueInput['status'] })} /></label>
+      <label>{t('priority')}<DropdownSelect block ariaLabel={t('priority')} value={value.priority || 'none'} disabled={disabled} items={ISSUE_PRIORITIES.map(priority => ({ value: priority, label: t(priority) }))} onChange={next => onChange({ ...value, priority: next as CollaborationIssueInput['priority'] })} /></label>
+      <label>{t('assignee')}<DropdownSelect block ariaLabel={t('assignee')} value={value.assigneeMemberId || ''} disabled={disabled} items={[{ value: '', label: t('unassigned') }, ...members.map(member => ({ value: member.id, label: `${memberName(member)}${member.kind === 'agent' ? ' · Agent' : ''}` }))]} onChange={next => onChange({ ...value, assigneeMemberId: next || null })} /></label>
       <label>{t('cycle')}<input value={value.cycle || ''} disabled={disabled} maxLength={120} placeholder={t('uncycled')} onChange={event => onChange({ ...value, cycle: event.target.value || null })} /></label>
     </div>
   </div>

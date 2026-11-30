@@ -1,6 +1,7 @@
 // Channels 页的三个复杂子面板：Discord 访问控制、微信/WhatsApp 扫码接入流。
 // 迁自 js/pages/channels.js，类名/文案键逐一对应。
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import styles from './channels.module.css'
 import { isSavedChannelFailure } from './channel-state'
@@ -55,9 +56,13 @@ export function DiscordAccessPanel() {
   const groupAllow = useRef<HTMLInputElement>(null)
   const groupMention = useRef<HTMLInputElement>(null)
   const ackReaction = useRef<HTMLInputElement>(null)
-  const replyMode = useRef<HTMLSelectElement>(null)
+  const [replyModeValue, setReplyModeValue] = useState('first')
   const chunkLimit = useRef<HTMLInputElement>(null)
   const mentionPatterns = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    if (snap) setReplyModeValue(snap.replyToMode || 'first')
+  }, [snap?.replyToMode])
 
   if (!snap) {
     return (
@@ -100,18 +105,20 @@ export function DiscordAccessPanel() {
       <div className={styles['ch-guide']}>
         <div className={styles['ch-guide-title']}>{t('ch_discord_access_title')}</div>
         <div className={styles['ch-form-field']}>
-          <label className="kls-field-label">{t('ch_discord_dm_policy')}</label>
-          <select
-            className="kls-input"
-            id="discord-dm-policy"
-            defaultValue={snap.dmPolicy}
+          <label id="discord-dm-policy-label" className="kls-field-label" htmlFor="discord-dm-policy">{t('ch_discord_dm_policy')}</label>
+          <DropdownSelect
+            triggerId="discord-dm-policy"
+            ariaLabelledBy="discord-dm-policy-label"
+            block
+            value={snap.dmPolicy}
             disabled={Boolean(busy)}
-            onChange={e => { void runAction('dm-policy', () => api().discordSetDmPolicy(e.target.value), t('saved')) }}
-          >
-            <option value="pairing">{t('ch_discord_dm_pairing')}</option>
-            <option value="allowlist">{t('ch_discord_dm_allowlist')}</option>
-            <option value="disabled">{t('ch_discord_dm_disabled')}</option>
-          </select>
+            items={[
+              { value: 'pairing', label: t('ch_discord_dm_pairing') },
+              { value: 'allowlist', label: t('ch_discord_dm_allowlist') },
+              { value: 'disabled', label: t('ch_discord_dm_disabled') },
+            ]}
+            onChange={next => { void runAction('dm-policy', () => api().discordSetDmPolicy(next), t('saved')) }}
+          />
         </div>
 
         <div className={styles['ch-guide-title']}>{t('ch_discord_pending')}</div>
@@ -226,12 +233,20 @@ export function DiscordAccessPanel() {
           <input className="kls-input" id="discord-ack-reaction" ref={ackReaction} defaultValue={snap.ackReaction || ''} placeholder="emoji" />
         </div>
         <div className={styles['ch-form-field']}>
-          <label className="kls-field-label">{t('ch_discord_reply_mode')}</label>
-          <select className="kls-input" id="discord-reply-mode" ref={replyMode} defaultValue={snap.replyToMode || 'first'}>
-            <option value="first">first</option>
-            <option value="all">all</option>
-            <option value="off">off</option>
-          </select>
+          <label id="discord-reply-mode-label" className="kls-field-label" htmlFor="discord-reply-mode">{t('ch_discord_reply_mode')}</label>
+          <DropdownSelect
+            triggerId="discord-reply-mode"
+            ariaLabelledBy="discord-reply-mode-label"
+            block
+            value={replyModeValue}
+            disabled={Boolean(busy)}
+            items={[
+              { value: 'first', label: 'first' },
+              { value: 'all', label: 'all' },
+              { value: 'off', label: 'off' },
+            ]}
+            onChange={setReplyModeValue}
+          />
         </div>
         <div className={styles['ch-form-field']}>
           <label className="kls-field-label">{t('ch_discord_chunk_limit')}</label>
@@ -249,7 +264,7 @@ export function DiscordAccessPanel() {
             onClick={() => {
               void runAction('save-delivery', () => api().discordUpdateDelivery({
                 ackReaction: ackReaction.current?.value || '',
-                replyToMode: replyMode.current?.value || 'first',
+                replyToMode: replyModeValue || 'first',
                 textChunkLimit: chunkLimit.current?.value || '2000',
                 mentionPatterns: mentionPatterns.current?.value || '',
               }), t('saved'))

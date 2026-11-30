@@ -45,6 +45,7 @@ export interface BotDispatchedSessionInfo {
   botName: string
   botTone: BotTone
   botGlyph: BotGlyph
+  botAvatarUrl?: string | null
   title: string
   projectName: string | null
   workdir: string | null
@@ -133,10 +134,35 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
   const nextActive = state.activeBotId && snapshot.bots.some(b => b.id === state.activeBotId)
     ? state.activeBotId
     : (snapshot.bots[0]?.id ?? null)
-  const validIds = new Set(snapshot.bots.map(b => b.id))
+  const botMap = new Map(snapshot.bots.map(b => [b.id, b]))
+  const validIds = new Set(botMap.keys())
   const nextActivity: Record<string, BotActivitySnapshot> = {}
   for (const [id, act] of Object.entries(state.activityByBotId)) {
     if (validIds.has(id)) nextActivity[id] = act
+  }
+  const syncSummaryMembers = (group: BotGroupSummary): BotGroupSummary => ({
+    ...group,
+    memberSnapshots: group.memberSnapshots.map(ms => {
+      const live = botMap.get(ms.botId)
+      if (!live) return ms
+      return {
+        ...ms,
+        name: live.name,
+        tone: live.tone,
+        glyph: live.glyph,
+        avatarDataUrl: live.avatarDataUrl ?? null,
+        description: live.description,
+        paused: live.paused,
+      }
+    }),
+  })
+  const nextGroups = state.groups.map(syncSummaryMembers)
+  const nextRooms: Record<string, BotGroupRoomDetail> = {}
+  for (const [gid, room] of Object.entries(state.roomsByGroupId)) {
+    nextRooms[gid] = {
+      ...room,
+      group: syncSummaryMembers(room.group),
+    }
   }
   const nextTarget: BotActiveTarget | null = state.activeTarget?.kind === 'group'
     ? state.activeTarget
@@ -148,6 +174,8 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
     loaded: true,
     bots: snapshot.bots,
     order: snapshot.order,
+    groups: nextGroups,
+    roomsByGroupId: nextRooms,
     activeBotId: nextActive,
     activeTarget: nextTarget,
     activityByBotId: nextActivity,

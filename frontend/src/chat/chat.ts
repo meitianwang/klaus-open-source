@@ -18380,14 +18380,15 @@ document.getElementById('btn-extensions')?.addEventListener('click', () => {
   }
 })
 
-document.getElementById('btn-team-collaboration')?.addEventListener('click', () => {
+document.getElementById('btn-team-collaboration')?.addEventListener('click', (e) => {
+  void e
   // Server-controlled gate: when teamCollaboration is closed for this account
   // the button is hidden, but programmatic entry (hash-route restore, Issue
   // deep links, agent nav) lands on .click() too — refuse all of them here.
   if (!featureGates?.enabled('teamCollaboration')) return
   if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
   const pages = (window as any).klsPageViews
-  for (const name of ['cron', 'memory', 'friends', 'mcp', 'skills', 'plugins', 'slash-commands', 'agents', 'channels']) pages?.get(name)?.hide()
+  for (const name of ['bots', 'cron', 'memory', 'friends', 'mcp', 'skills', 'plugins', 'slash-commands', 'agents', 'channels']) pages?.get(name)?.hide()
   pages?.get('team-collaboration')?.show()
   setCurrentNonChatView('teamCollaboration')
   setSidebarCollapsedExplicit(false)

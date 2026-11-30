@@ -124,7 +124,7 @@ describe('discussion sources', () => {
     expect(sources).not.toMatch(/fetch\(|XMLHttpRequest/)
     expect(sources).toContain("rel=\"noreferrer noopener\"")
     expect(sources).toContain('sourceUrlHint')
-    expect(sources).toContain("setKind(event.target.value as 'url' | 'markdown')")
+    expect(sources).toContain("setKind(next as 'url' | 'markdown')")
   })
   test('mounts inside the discussion aside beside the member and link panels', () => {
     expect(source('./discussion-detail.tsx')).toContain('<DiscussionSources projectId={project.id} discussionId={discussionId} writable={writable && joined} revision={revision}')

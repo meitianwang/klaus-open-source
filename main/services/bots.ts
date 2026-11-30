@@ -11,22 +11,29 @@ import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../ses
 import { cronToolScheduleLabel, toolText } from './cron-tools';
 import { object, string, type JsonObject } from './service-types';
 import {
+  BOT_AVATAR_FILENAMES,
   BOT_ITEM_STATUSES,
   BOT_TEMPLATES,
   DEFAULT_BOT_LOOK_AROUND,
+  MAX_BOT_AVATAR_BYTES,
+  botAvatarMimeForFilename,
   isBotAutonomy,
   isBotGlyph,
   isBotItemStatus,
   isBotTone,
+  isSafeBotAvatarFilename,
   normalizeBotIdArray,
   normalizeBotLookAround,
   normalizeBotSkills,
+  parseBotAvatarDataUrl,
   patchBotLookAround,
   projectMemorySlugForPath,
   type BotActivitySnapshot,
   type BotAutomationRunInfo,
   type BotAutomationSummary,
   type BotAutonomy,
+  type BotAvatarFilename,
+  type BotAvatarMime,
   type BotChannelSessionSummary,
   type BotChannelSummary,
   type BotCreateInput,
@@ -249,6 +256,65 @@ function atomicWriteUtf8(filePath: string, content: string): void {
   renameSync(tempPath, filePath);
 }
 
+function atomicWriteBytes(filePath: string, content: Buffer): void {
+  const dir = resolve(filePath, '..');
+  mkdirSync(dir, { recursive: true });
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  writeFileSync(tempPath, content);
+  renameSync(tempPath, filePath);
+}
+
+function hasValidImageMagicBytes(bytes: Buffer, mime: BotAvatarMime): boolean {
+  if (mime === 'image/png') {
+    return (
+      bytes.length >= 8
+      && bytes[0] === 0x89
+      && bytes[1] === 0x50
+      && bytes[2] === 0x4e
+      && bytes[3] === 0x47
+      && bytes[4] === 0x0d
+      && bytes[5] === 0x0a
+      && bytes[6] === 0x1a
+      && bytes[7] === 0x0a
+    );
+  }
+  if (mime === 'image/webp') {
+    return (
+      bytes.length >= 12
+      && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (mime === 'image/jpeg') {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mime === 'image/gif') {
+    if (bytes.length < 6) return false;
+    const header = bytes.subarray(0, 6).toString('ascii');
+    return header === 'GIF87a' || header === 'GIF89a';
+  }
+  return false;
+}
+
+function decodeValidatedBotAvatar(rawDataUrl: unknown): {
+  filename: BotAvatarFilename;
+  mime: BotAvatarMime;
+  bytes: Buffer;
+} {
+  const parsed = parseBotAvatarDataUrl(rawDataUrl);
+  if (!parsed) {
+    throw new IpcHandlerError('INVALID_ARGUMENT', 'Invalid Bot avatar image format');
+  }
+  const bytes = Buffer.from(parsed.base64, 'base64');
+  if (bytes.byteLength <= 0 || bytes.byteLength > MAX_BOT_AVATAR_BYTES) {
+    throw new IpcHandlerError('INVALID_ARGUMENT', 'Bot avatar image exceeds maximum size (512 KB)');
+  }
+  if (!hasValidImageMagicBytes(bytes, parsed.mime)) {
+    throw new IpcHandlerError('INVALID_ARGUMENT', 'Invalid Bot avatar image content');
+  }
+  return { filename: parsed.filename, mime: parsed.mime, bytes };
+}
+
 function parseOrder(raw: string | undefined): string[] {
   if (!raw) return [];
   try {
@@ -336,6 +402,7 @@ export class BotsService {
   private readonly coordinatorSessionToBot = new Map<string, string>();
   private readonly workerDigestsByBot = new Map<string, WorkerDigestEntry[]>();
   private readonly boundHomeWorkdirs = new Set<string>();
+  private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
   readonly lookAround: BotLookAroundService;
   readonly groups: BotGroupsService;
 
@@ -527,6 +594,7 @@ export class BotsService {
       name: detail.name,
       glyph: detail.glyph,
       tone: detail.tone,
+      ...(detail.avatarFile ? { avatarFile: detail.avatarFile } : {}),
       description: detail.description,
       skills: detail.skills,
       autonomy: detail.autonomy,
@@ -538,6 +606,94 @@ export class BotsService {
       createdAt: detail.createdAt,
       updatedAt: detail.updatedAt,
     };
+  }
+
+  private writeAvatarFiles(
+    botId: string,
+    decoded: { filename: BotAvatarFilename; mime: BotAvatarMime; bytes: Buffer } | null,
+  ): BotAvatarFilename | null {
+    const dir = this.botDir(botId);
+    this.ensureBotFolderScaffold(dir);
+    if (!decoded) {
+      for (const candidate of BOT_AVATAR_FILENAMES) {
+        rmSync(join(dir, candidate), { force: true });
+      }
+      this.avatarDataCache.delete(botId);
+      return null;
+    }
+    const target = join(dir, decoded.filename);
+    atomicWriteBytes(target, decoded.bytes);
+    for (const candidate of BOT_AVATAR_FILENAMES) {
+      if (candidate !== decoded.filename) {
+        rmSync(join(dir, candidate), { force: true });
+      }
+    }
+    try {
+      const st = statSync(target);
+      this.avatarDataCache.set(botId, {
+        filename: decoded.filename,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        dataUrl: `data:${decoded.mime};base64,${decoded.bytes.toString('base64')}`,
+      });
+    } catch {
+      this.avatarDataCache.delete(botId);
+    }
+    return decoded.filename;
+  }
+
+  private resolveAvatarForDir(
+    botId: string,
+    dir: string,
+    rawAvatarFile: unknown,
+  ): { avatarFile: BotAvatarFilename | null; avatarDataUrl: string | null } {
+    let chosen: BotAvatarFilename | null = null;
+    if (isSafeBotAvatarFilename(rawAvatarFile) && existsSync(join(dir, rawAvatarFile))) {
+      chosen = rawAvatarFile;
+    } else if (rawAvatarFile === undefined) {
+      for (const candidate of BOT_AVATAR_FILENAMES) {
+        if (existsSync(join(dir, candidate))) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    if (!chosen) {
+      this.avatarDataCache.delete(botId);
+      return { avatarFile: null, avatarDataUrl: null };
+    }
+    const fullPath = join(dir, chosen);
+    const mime = botAvatarMimeForFilename(chosen);
+    if (!mime) return { avatarFile: null, avatarDataUrl: null };
+    try {
+      const st = statSync(fullPath);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_BOT_AVATAR_BYTES) {
+        return { avatarFile: null, avatarDataUrl: null };
+      }
+      const cached = this.avatarDataCache.get(botId);
+      if (
+        cached
+        && cached.filename === chosen
+        && cached.mtimeMs === st.mtimeMs
+        && cached.size === st.size
+      ) {
+        return { avatarFile: chosen, avatarDataUrl: cached.dataUrl };
+      }
+      const bytes = readFileSync(fullPath);
+      if (!hasValidImageMagicBytes(bytes, mime)) {
+        return { avatarFile: null, avatarDataUrl: null };
+      }
+      const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`;
+      this.avatarDataCache.set(botId, {
+        filename: chosen,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        dataUrl,
+      });
+      return { avatarFile: chosen, avatarDataUrl: dataUrl };
+    } catch {
+      return { avatarFile: null, avatarDataUrl: null };
+    }
   }
 
   private readRecord(botId: string): BotDetail | null {
@@ -562,11 +718,14 @@ export class BotsService {
       const soulFile = this.soulPath(botId);
       const soulMarkdown = existsSync(soulFile) ? readFileSync(soulFile, 'utf8') : '';
       const dir = this.botDir(botId);
+      const { avatarFile, avatarDataUrl } = this.resolveAvatarForDir(botId, dir, raw.avatarFile);
       return {
         id: botId,
         name,
         glyph,
         tone,
+        ...(avatarFile ? { avatarFile } : {}),
+        avatarDataUrl,
         description,
         skills,
         autonomy,
@@ -827,15 +986,20 @@ export class BotsService {
     const paused = input.paused === true;
     const boundChannels = normalizeBotIdArray(input.boundChannels, 16);
     const disabledConnectors = normalizeBotIdArray(input.disabledConnectors, 32);
+    const decodedAvatar = typeof input.avatarDataUrl === 'string' && input.avatarDataUrl.trim()
+      ? decodeValidatedBotAvatar(input.avatarDataUrl)
+      : null;
 
     const id = `bot-${randomUUID().slice(0, 8)}`;
     const now = Date.now();
     this.releaseChannelsFromOtherBots(boundChannels, id);
+    const avatarFile = decodedAvatar ? this.writeAvatarFiles(id, decodedAvatar) : null;
     const record: BotRecord = {
       id,
       name,
       glyph,
       tone,
+      ...(avatarFile ? { avatarFile } : {}),
       description,
       skills,
       autonomy,
@@ -864,6 +1028,13 @@ export class BotsService {
     const existing = this.get(botId);
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
+    const avatarMutation: 'keep' | 'clear' | { filename: BotAvatarFilename; mime: BotAvatarMime; bytes: Buffer } =
+      input.avatarDataUrl === undefined
+        ? 'keep'
+        : input.avatarDataUrl === null || (typeof input.avatarDataUrl === 'string' && !input.avatarDataUrl.trim())
+          ? 'clear'
+          : decodeValidatedBotAvatar(input.avatarDataUrl);
+
     const nextName = typeof input.name === 'string' && input.name.trim()
       ? input.name.trim().slice(0, 80)
       : existing.name;
@@ -878,18 +1049,28 @@ export class BotsService {
       this.releaseChannelsFromOtherBots(nextBoundChannels, existing.id);
     }
 
+    const nextAvatarFile: BotAvatarFilename | null = avatarMutation === 'keep'
+      ? (existing.avatarFile ?? null)
+      : avatarMutation === 'clear'
+        ? this.writeAvatarFiles(existing.id, null)
+        : this.writeAvatarFiles(existing.id, avatarMutation);
+
     const now = this.deps.now ? this.deps.now() : Date.now();
     const nextPaused = typeof input.paused === 'boolean' ? input.paused : existing.paused;
     const nextLookAround = input.lookAround !== undefined
       ? patchBotLookAround(existing.lookAround, input.lookAround, now)
       : existing.lookAround;
+    const nextGlyph = isBotGlyph(input.glyph) ? input.glyph : existing.glyph;
+    const nextTone = isBotTone(input.tone) ? input.tone : existing.tone;
+    const nextDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 280) : existing.description;
 
     const record: BotRecord = {
       id: existing.id,
       name: nextName,
-      glyph: isBotGlyph(input.glyph) ? input.glyph : existing.glyph,
-      tone: isBotTone(input.tone) ? input.tone : existing.tone,
-      description: typeof input.description === 'string' ? input.description.trim().slice(0, 280) : existing.description,
+      glyph: nextGlyph,
+      tone: nextTone,
+      ...(nextAvatarFile ? { avatarFile: nextAvatarFile } : {}),
+      description: nextDescription,
       skills: input.skills !== undefined ? normalizeBotSkills(input.skills) : existing.skills,
       autonomy: isBotAutonomy(input.autonomy) ? input.autonomy : existing.autonomy,
       paused: nextPaused,
@@ -925,6 +1106,17 @@ export class BotsService {
     const updated = this.get(botId)!;
     const snapshot = this.list();
     this.notifyChanged(snapshot);
+    if (
+      nextName !== existing.name
+      || nextGlyph !== existing.glyph
+      || nextTone !== existing.tone
+      || nextAvatarFile !== (existing.avatarFile ?? null)
+      || avatarMutation !== 'keep'
+      || nextDescription !== existing.description
+      || nextPaused !== existing.paused
+    ) {
+      this.groups.notifyBotProfileChanged(existing.id);
+    }
     return { bot: updated, snapshot };
   }
 
@@ -935,6 +1127,7 @@ export class BotsService {
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
     this.lookAround.deleteBotState(botId);
+    this.avatarDataCache.delete(botId);
     await this.groups.removeBotFromAllGroups(botId);
 
     const currentOrder = parseOrder(this.readKv(BOTS_ORDER_KEY));

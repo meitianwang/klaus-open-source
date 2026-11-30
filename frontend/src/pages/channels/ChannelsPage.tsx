@@ -14,6 +14,8 @@ import { writeClipboardText } from '../../clipboard'
 import { isChannelConfigured, isSavedChannelFailure, type ChannelPresentationState } from './channel-state'
 import { finishAfterMinimumDuration } from './refresh-timing'
 import { CHANNELS_SIDEBAR_SELECT_EMPTY_EVENT, CHANNELS_SIDEBAR_SYNC_EVENT } from '../../chat/sidebar/secondary-module-panes'
+import { DropdownSelect } from '../../components/DropdownSelect'
+import { BotAvatar, BotNeutralOptionAvatar } from '../bots/BotAvatar'
 import { refreshBotsList, updateBotProfile, useBotsState } from '../bots/store'
 
 interface ChannelInput { 0: string; 1: string; 2: string; 3: string; 4?: string }
@@ -259,7 +261,13 @@ export function ChannelsPage() {
                 <div className={styles['ch-card-desc']}>{ch.desc || ''}</div>
                 {responderBot && (
                   <div className={styles['ch-card-responder']}>
-                    {t('ch_responder_badge').replace('{name}', responderBot.name)}
+                    <BotAvatar
+                      tone={responderBot.tone}
+                      glyph={responderBot.glyph}
+                      avatarUrl={responderBot.avatarDataUrl}
+                      size={15}
+                    />
+                    <span>{t('ch_responder_badge').replace('{name}', responderBot.name)}</span>
                   </div>
                 )}
               </div>
@@ -319,21 +327,40 @@ function ChannelResponderField({ channelId }: { channelId: string }) {
     }
   }
 
+  const labelId = `ch-responder-label-${channelId}`
+  const triggerId = `ch-responder-${channelId}`
+  const responderItems = [
+    {
+      value: '',
+      label: t('ch_responder_default'),
+      leading: <BotNeutralOptionAvatar size={18} />,
+    },
+    ...botsSnap.bots.map(bot => ({
+      value: bot.id,
+      label: bot.name,
+      leading: (
+        <BotAvatar
+          tone={bot.tone}
+          glyph={bot.glyph}
+          avatarUrl={bot.avatarDataUrl}
+          size={18}
+        />
+      ),
+    })),
+  ]
+
   return (
     <div className={styles['ch-responder-section']}>
-      <label className="kls-field-label" htmlFor={`ch-responder-${channelId}`}>{t('ch_responder_label')}</label>
-      <select
-        id={`ch-responder-${channelId}`}
-        className="kls-input"
+      <label id={labelId} className="kls-field-label" htmlFor={triggerId}>{t('ch_responder_label')}</label>
+      <DropdownSelect
+        triggerId={triggerId}
+        ariaLabelledBy={labelId}
+        block
         value={currentBot?.id ?? ''}
         disabled={savingResponder}
-        onChange={e => { void handleChange(e.target.value) }}
-      >
-        <option value="">{t('ch_responder_default')}</option>
-        {botsSnap.bots.map(bot => (
-          <option key={bot.id} value={bot.id}>{bot.name}</option>
-        ))}
-      </select>
+        items={responderItems}
+        onChange={nextValue => { void handleChange(nextValue) }}
+      />
       <p className={styles['ch-responder-hint']}>{t('ch_responder_hint')}</p>
     </div>
   )

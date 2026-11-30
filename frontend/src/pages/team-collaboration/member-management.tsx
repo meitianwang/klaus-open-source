@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { writeClipboardText } from '../../clipboard'
 import { canChangeMember, canCreateProjectInvitation, projectMemberRemovalAction, request, useAccountId, useMutation, useResource, type CollaborationMember, type CollaborationProject, type CollaborationRole } from './data'
 import { CoverIcon, ErrorNotice, Loading, MemberAvatar, Modal } from './primitives'
@@ -31,9 +32,18 @@ export function MembersModal({ project, onClose, onChanged, onLeft, onInvite }: 
         const editable = !project.archivedAt && canChangeMember(project, member, members)
         const removalAction = projectMemberRemovalAction(project, member, accountId)
         return <li className={styles.memberRow} key={member.id}><MemberAvatar member={member} /><div className={styles.memberIdentity}><strong>{member.agent?.name || member.user.displayName}</strong>{member.kind === 'agent' && <small>Agent · {member.user.displayName}</small>}</div>
-          <select aria-label={`${member.agent?.name || member.user.displayName} ${t('tc_role')}`} value={member.role} disabled={!editable || busy || member.kind === 'agent'} onChange={event => void mutation.run(() => request({ type: 'project-members.set-role', projectId: project.id, memberId: member.id, role: event.target.value as CollaborationRole }), changed)}>
-            {(['owner', 'admin', 'member'] as const).map(role => <option key={role} value={role} disabled={project.role !== 'owner' && role !== 'member'}>{t(`tc_${role}`)}</option>)}
-          </select>
+          <DropdownSelect
+            size="xs"
+            ariaLabel={`${member.agent?.name || member.user.displayName} ${t('tc_role')}`}
+            value={member.role}
+            disabled={!editable || busy || member.kind === 'agent'}
+            items={(['owner', 'admin', 'member'] as const).map(role => ({
+              value: role,
+              label: t(`tc_${role}`),
+              disabled: project.role !== 'owner' && role !== 'member',
+            }))}
+            onChange={next => void mutation.run(() => request({ type: 'project-members.set-role', projectId: project.id, memberId: member.id, role: next as CollaborationRole }), changed)}
+          />
           {removalAction && <button type="button" className={styles.textDanger} disabled={busy} onClick={() => setRemove(member)}>{t(removalAction === 'leave' ? 'tc_member_leave' : 'tc_member_remove')}</button>}
         </li>
       })}</ul>

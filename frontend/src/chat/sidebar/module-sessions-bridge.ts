@@ -197,9 +197,9 @@ export function syncBotsProjectionOnly(ctx: Pick<
   'sessions' | 'activeSessionId' | 'sidebarSessionWait' | 'isSidebarSessionWorking' | 'isSidebarSessionCompleteUnread' | 'sessionDisplayTitle' | 'isWorktreeSessionWorkdir'
 >): void {
   const botsSnap = getBotsState()
-  const botByHome = new Map<string, { id: string; name: string; tone: BotTone; glyph: BotGlyph }>()
+  const botByHome = new Map<string, { id: string; name: string; tone: BotTone; glyph: BotGlyph; avatarDataUrl?: string | null }>()
   for (const b of botsSnap.bots) {
-    if (b.homeSessionId) botByHome.set(b.homeSessionId, { id: b.id, name: b.name, tone: b.tone, glyph: b.glyph })
+    if (b.homeSessionId) botByHome.set(b.homeSessionId, { id: b.id, name: b.name, tone: b.tone, glyph: b.glyph, avatarDataUrl: b.avatarDataUrl })
   }
   const dispatched: BotDispatchedSessionInfo[] = []
   const homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }> = {}
@@ -230,6 +230,7 @@ export function syncBotsProjectionOnly(ctx: Pick<
       botName: knownBot?.name || s.initiatedByBotName || s.hostMetadata?.initiatedByBotName || parentBot?.name || botId,
       botTone: (knownBot?.tone || s.initiatedByBotTone || s.hostMetadata?.initiatedByBotTone || parentBot?.tone || 'cobalt') as BotTone,
       botGlyph: (knownBot?.glyph || s.initiatedByBotGlyph || s.hostMetadata?.initiatedByBotGlyph || parentBot?.glyph || 'bot') as BotGlyph,
+      botAvatarUrl: knownBot?.avatarDataUrl ?? parentBot?.avatarDataUrl ?? null,
       title: ctx.sessionDisplayTitle(s),
       projectName: projName,
       workdir: s.workdir || null,

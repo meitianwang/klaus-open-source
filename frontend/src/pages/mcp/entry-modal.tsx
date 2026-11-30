@@ -7,8 +7,9 @@
 //
 // 内容区按条目类型不同（安心栏 / 工具明细 / 连接状态 / 凭据表单）是允许的，外壳
 // 不许不同。
-import { Fragment, useEffect, useId, useRef } from 'react'
+import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import styles from './mcp.module.css'
@@ -182,28 +183,43 @@ export function EntryToolsList({ tools, toolCount, toggleServer, onChanged }: {
   onChanged?: () => void
 }) {
   const t = useT()
-  const w = () => window as any
-  const rawName = (name: string): string => {
-    const prefix = toggleServer ? `mcp__${toggleServer}__` : ''
-    return prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name
-  }
+function McpToolModeSelect({
+  toggleServer,
+  toolName,
+  mode,
+  onChanged,
+}: {
+  toggleServer: string
+  toolName: string
+  mode: 'auto' | 'ask' | 'off'
+  onChanged?: () => void
+}) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const [currentMode, setCurrentMode] = useState<'auto' | 'ask' | 'off'>(mode)
+  useEffect(() => {
+    setCurrentMode(mode)
+  }, [mode])
 
-  const onModeChange = async (toolName: string, mode: string, select: HTMLSelectElement, previous: string) => {
+  const w = () => window as any
+  const handleChange = async (nextMode: string) => {
+    const target = nextMode as 'auto' | 'ask' | 'off'
+    const previous = currentMode
     const fullName = `mcp__${toggleServer}__${toolName}`
-    select.disabled = true
+    setCurrentMode(target)
+    setBusy(true)
     const fail = (message?: string) => {
-      select.value = previous
-      select.disabled = false
+      setCurrentMode(previous)
       w().showToast(message || t('settings_failed'))
     }
     let enabledChanged = false
     try {
       // The enabled state lands first because both `auto` and `ask` require the
       // tool to remain visible to the engine.
-      const enabled = await w().klaus.mcp.setToolEnabled(toggleServer, toolName, mode !== 'off')
+      const enabled = await w().klaus.mcp.setToolEnabled(toggleServer, toolName, target !== 'off')
       if (enabled?.ok !== true) throw new Error(enabled?.error || t('settings_failed'))
       enabledChanged = true
-      const rule = mode === 'ask'
+      const rule = target === 'ask'
         ? await w().klaus.settings.permissions.add({ toolName: fullName, behavior: 'ask' })
         : await w().klaus.settings.permissions.delete({ toolName: fullName, behavior: 'ask' })
       if (rule?.ok !== true) throw new Error(rule?.error || t('settings_failed'))
@@ -214,9 +230,28 @@ export function EntryToolsList({ tools, toolCount, toggleServer, onChanged }: {
       }
       fail(error instanceof Error ? error.message : String(error || ''))
     } finally {
-      if (document.contains(select)) select.disabled = false
+      setBusy(false)
     }
   }
+
+  return (
+    <DropdownSelect
+      size="xs"
+      align="end"
+      block
+      className="mcp-tool-mode"
+      value={currentMode}
+      disabled={busy}
+      ariaLabel={t('mcp_tool_approval_title')}
+      items={[
+        { value: 'auto', label: t('mcp_tool_approval_auto') },
+        { value: 'ask', label: t('mcp_tool_approval_ask') },
+        { value: 'off', label: t('mcp_tool_approval_off') },
+      ]}
+      onChange={val => { void handleChange(val) }}
+    />
+  )
+}
 
   return (
     <div className={'mcp-tools-block'}>
@@ -233,22 +268,19 @@ export function EntryToolsList({ tools, toolCount, toggleServer, onChanged }: {
               // 停用优先显示：一个被关掉的工具压根不跑，那么还挂在它上面的 ask
               // 规则不是这一行该说的话。
               const mode = tool.enabled === false ? 'off' : tool.approval === 'ask' ? 'ask' : 'auto'
+              const prefix = toggleServer ? `mcp__${toggleServer}__` : ''
+              const strippedName = prefix && tool.name.startsWith(prefix) ? tool.name.slice(prefix.length) : tool.name
               return (
                 <div className={`${'mcp-tool-item'}${toggleServer && mode === 'off' ? ' ' + 'mcp-tool-item-off' : ''}`} key={tool.name}>
                   <div className={'mcp-tool-name'}>{tool.name}{badge}</div>
                   {tool.description ? <div className={'mcp-tool-desc'}>{tool.description}</div> : null}
                   {toggleServer ? (
-                    <select
-                      className={`kls-select-native ${'mcp-tool-mode'}`} defaultValue={mode}
-                      aria-label={t('mcp_tool_approval_title')}
-                      onChange={e => {
-                        void onModeChange(rawName(tool.name), e.target.value, e.currentTarget, mode)
-                      }}
-                    >
-                      <option value="auto">{t('mcp_tool_approval_auto')}</option>
-                      <option value="ask">{t('mcp_tool_approval_ask')}</option>
-                      <option value="off">{t('mcp_tool_approval_off')}</option>
-                    </select>
+                    <McpToolModeSelect
+                      toggleServer={toggleServer}
+                      toolName={strippedName}
+                      mode={mode}
+                      onChanged={onChanged}
+                    />
                   ) : null}
                 </div>
               )

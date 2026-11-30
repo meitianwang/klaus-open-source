@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CollaborationExecution, CollaborationIssue, CollaborationMember, CollaborationProject } from '../../../../contracts/team-collaboration'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { allPages, boardBridge, boardRequest, errorText, openExecutionChat } from './board-api'
 import { memberName } from './board-model'
 import { useBoardT } from './board-i18n'
@@ -69,7 +70,7 @@ function ExecutionConfirm({ project, issue, discussionId, members, userId, disab
   return <BoardModal title={t('confirmExecution')} onClose={onClose} busy={busy}>
     <div className={styles.modalBody}><BoardError message={error} /><p>{t('executionNotice')}</p>
       <label>{t('localFolder')}<div className={styles.folderRow}><code>{loading ? t('loading') : folder || t('noFolder')}</code><button disabled={busy || loading || disabled} onClick={() => void pick()}>{t('selectFolder')}</button></div></label>
-      <label>{t('agent')}<select value={agentId} disabled={busy || disabled} onChange={event => { setAgentId(event.target.value); changed() }}><option value="">{t('chooseAgent')}</option>{agents.map(member => <option key={member.id} value={member.agentId!}>{memberName(member)}</option>)}</select></label>
+      <label>{t('agent')}<DropdownSelect block ariaLabel={t('agent')} value={agentId} disabled={busy || disabled} items={[{ value: '', label: t('chooseAgent') }, ...agents.map(member => ({ value: member.agentId!, label: memberName(member) }))]} onChange={next => { setAgentId(next); changed() }} /></label>
       {!agents.length && <p>{t('noAgents')}</p>}<label>{t('prompt')}<textarea value={prompt} rows={6} disabled={busy || disabled} onChange={event => { setPrompt(event.target.value); changed() }} /></label>
     </div><footer className={styles.modalFooter}><button disabled={busy} onClick={onClose}>{t('cancel')}</button><button className={styles.primary} disabled={busy || loading || disabled || !folder || !agentId || !prompt.trim()} onClick={() => void execute()}>{busy ? t('saving') : t('approveExecution')}</button></footer>
   </BoardModal>

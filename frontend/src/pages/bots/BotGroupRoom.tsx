@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Component, type ErrorInfo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { renderMarkdownHtml } from '../../chat/markdown'
 import { useT } from '../../i18n'
@@ -13,6 +14,7 @@ import {
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import {
   createBotGroupAndOpen,
+  findBotById,
   jumpFromBotToSession,
   loadBotGroupRoom,
   openBotCreateView,
@@ -142,7 +144,7 @@ export function BotGroupCreateView() {
                     className={`${styles.groupMemberOption}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
                     onClick={() => toggleMember(bot.id)}
                   >
-                    <BotAvatar tone={bot.tone} glyph={bot.glyph} size={26} />
+                    <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={26} />
                     <span className={styles.groupMemberOptionText}>
                       <span className={styles.groupMemberOptionName}>{bot.name}</span>
                       {bot.description && (
@@ -210,20 +212,21 @@ export function BotGroupCreateView() {
                         selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
                       )}
                     </span>
-                    <select
-                      className={styles.ledgerStatusSelect}
+                    <DropdownSelect
+                      size="xs"
+                      align="end"
                       value={selectedBotIds.includes(leadBotId) ? leadBotId : selectedBots[0]!.id}
-                      aria-label={t('bots_group_reply_mode_label')}
-                      onClick={e => e.stopPropagation()}
-                      onChange={e => {
-                        setLeadBotId(e.target.value)
+                      ariaLabel={t('bots_group_reply_mode_label')}
+                      items={selectedBots.map(b => ({
+                        value: b.id,
+                        label: b.name,
+                        leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={14} />,
+                      }))}
+                      onChange={val => {
+                        setLeadBotId(val)
                         setReplyModeKind('bot')
                       }}
-                    >
-                      {selectedBots.map(b => (
-                        <option key={b.id} value={b.id}>{b.name}</option>
-                      ))}
-                    </select>
+                    />
                   </div>
                   <span className={styles.autonomyDesc}>
                     {t('bots_group_reply_lead_desc').replace(
@@ -313,6 +316,7 @@ function GroupMemberTurnBubble({
   turn: BotGroupTurnRecord
 }) {
   const t = useT()
+  const liveBot = findBotById(turn.botId)
   const cleanedText = stripThreadDirectives(turn.text)
   const html = useMemo(
     () => (cleanedText ? renderMarkdownHtml(cleanedText, turn.sessionId || `group-${groupId}`) : ''),
@@ -324,7 +328,12 @@ function GroupMemberTurnBubble({
   return (
     <div className={styles.groupTurnRow} data-group-turn-id={turn.turnId} data-group-bot-id={turn.botId}>
       <div className={styles.groupTurnAvatarCol}>
-        <BotAvatar tone={turn.botTone} glyph={turn.botGlyph} size={26} />
+        <BotAvatar
+          tone={liveBot?.tone ?? turn.botTone}
+          glyph={liveBot?.glyph ?? turn.botGlyph}
+          avatarUrl={liveBot?.avatarDataUrl}
+          size={26}
+        />
       </div>
       <div className={styles.groupTurnBodyCol}>
         <div className={styles.groupTurnHeader}>
@@ -391,6 +400,7 @@ interface MentionOption {
   desc: string
   tone?: BotGroupSummary['memberSnapshots'][number]['tone']
   glyph?: BotGroupSummary['memberSnapshots'][number]['glyph']
+  avatarDataUrl?: string | null
   isEveryone?: boolean
 }
 
@@ -404,7 +414,7 @@ function detectActiveMentionQuery(value: string, selectionStart: number): { star
   return { start: atIdx, query }
 }
 
-export function BotGroupRoomStage() {
+function BotGroupRoomStageBody() {
   const t = useT()
   const snap = useBotsState()
   const group = snap.groups.find(g => g.id === snap.activeGroupId) ?? null
@@ -464,6 +474,7 @@ export function BotGroupRoomStage() {
         desc: m.description || '',
         tone: m.tone,
         glyph: m.glyph,
+        avatarDataUrl: m.avatarDataUrl,
       })),
     ]
     if (!q) return all
@@ -558,7 +569,7 @@ export function BotGroupRoomStage() {
                     className={styles.groupMemberPromptChip}
                     onClick={() => insertMemberChipMention(m.name)}
                   >
-                    <BotAvatar tone={m.tone} glyph={m.glyph} size={18} />
+                    <BotAvatar tone={m.tone} glyph={m.glyph} avatarUrl={m.avatarDataUrl} size={18} />
                     <span>@{m.name}</span>
                   </button>
                 ))}
@@ -609,7 +620,7 @@ export function BotGroupRoomStage() {
                   {opt.isEveryone ? (
                     <BotGroupAvatar members={group.memberSnapshots} size={20} />
                   ) : (
-                    <BotAvatar tone={opt.tone} glyph={opt.glyph} size={20} />
+                    <BotAvatar tone={opt.tone} glyph={opt.glyph} avatarUrl={opt.avatarDataUrl} size={20} />
                   )}
                   <span className={styles.groupMentionName}>{opt.label}</span>
                   {opt.desc && <span className={styles.groupMentionDesc}>{opt.desc}</span>}
@@ -699,7 +710,7 @@ export function BotGroupRoomStage() {
                   aria-label={t('bots_group_send')}
                   onClick={() => void handleSubmit()}
                 >
-                  <Icon name="arrow-up" size={15} />
+                  <Icon name="send-arrow" size={15} />
                 </button>
               </div>
             </div>
@@ -707,5 +718,41 @@ export function BotGroupRoomStage() {
         </div>
       </div>
     </div>
+  )
+}
+
+class GroupStageErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[BotGroupRoomStage]', error, info)
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <div className={styles.groupStageRoot} data-bot-group-error="true">
+          <div className={styles.groupEmptyStage}>
+            <p className={styles.groupTurnErrorNote}>{this.state.error.message}</p>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+export function BotGroupRoomStage() {
+  return (
+    <GroupStageErrorBoundary>
+      <BotGroupRoomStageBody />
+    </GroupStageErrorBoundary>
   )
 }

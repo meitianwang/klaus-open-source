@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
+import { DropdownSelect, StatusDotIndicator } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import {
-  BOT_GLYPHS,
   BOT_GROUP_MEMBER_MIN,
   BOT_LOOK_AROUND_CADENCES,
-  BOT_TONES,
   DEFAULT_BOT_LOOK_AROUND,
   type BotActivitySnapshot,
   type BotAutonomy,
@@ -20,7 +19,8 @@ import {
   type BotTone,
   type BotUpNextSnapshot,
 } from '../../../../shared/bots'
-import { BotAvatar, BotGroupAvatar, BOT_TONE_COLORS } from './BotAvatar'
+import { BotAppearancePicker } from './BotAppearancePicker'
+import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import {
   acceptBotSuggestion,
   activeNeedsYouItems,
@@ -121,7 +121,7 @@ function BotPanelHeader({
   return (
     <div className={styles.panelStickyHeader}>
       <div className={styles.panelHeaderLeft}>
-        <BotAvatar tone={bot.tone} glyph={bot.glyph} size={22} />
+        <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={22} />
         <span className={styles.panelBotName}>{bot.name}</span>
         <span className={`${styles.panelStatusBadge} ${statusCls}`}>{statusLabel}</span>
       </div>
@@ -194,6 +194,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [description, setDescription] = useState(bot.description)
   const [tone, setTone] = useState<BotTone>(bot.tone)
   const [glyph, setGlyph] = useState<BotGlyph>(bot.glyph)
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(bot.avatarDataUrl ?? null)
   const [soulMarkdown, setSoulMarkdown] = useState(bot.soulMarkdown)
   const [autonomy, setAutonomy] = useState<BotAutonomy>(bot.autonomy)
   const [skills, setSkills] = useState<string[]>(bot.skills)
@@ -213,6 +214,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     setDescription(bot.description)
     setTone(bot.tone)
     setGlyph(bot.glyph)
+    setAvatarDataUrl(bot.avatarDataUrl ?? null)
     setSoulMarkdown(bot.soulMarkdown)
     setAutonomy(bot.autonomy)
     setSkills(bot.skills)
@@ -245,12 +247,14 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     if (saving || !name.trim()) return
     setSaving(true)
     try {
+      const initialAvatar = bot.avatarDataUrl ?? null
       await updateBotProfile({
         id: bot.id,
         name: name.trim(),
         description: description.trim(),
         tone,
         glyph,
+        ...(avatarDataUrl !== initialAvatar ? { avatarDataUrl } : {}),
         soulMarkdown,
         autonomy,
         skills,
@@ -295,31 +299,17 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
 
         <div className={styles.field}>
           <span className={styles.label}>{t('bots_create_color_label')}</span>
-          <div className={styles.paletteBar}>
-            {BOT_TONES.map(item => (
-              <button
-                key={item}
-                type="button"
-                className={`${styles.swatchBtn}${tone === item ? ` ${styles.swatchBtnActive}` : ''}`}
-                style={{ background: BOT_TONE_COLORS[item].bg, color: BOT_TONE_COLORS[item].fg }}
-                aria-label={item}
-                onClick={() => setTone(item)}
-              >
-                <span style={{ width: 10, height: 10, borderRadius: 99, background: BOT_TONE_COLORS[item].fg }} />
-              </button>
-            ))}
-            {BOT_GLYPHS.map(item => (
-              <button
-                key={item}
-                type="button"
-                className={`${styles.glyphBtn}${glyph === item ? ` ${styles.glyphBtnActive}` : ''}`}
-                aria-label={item}
-                onClick={() => setGlyph(item)}
-              >
-                <BotAvatar tone={tone} glyph={item} size={18} />
-              </button>
-            ))}
-          </div>
+          <BotAppearancePicker
+            key={bot.id}
+            compact
+            tone={tone}
+            glyph={glyph}
+            avatarDataUrl={avatarDataUrl}
+            onToneChange={setTone}
+            onGlyphChange={setGlyph}
+            onAvatarChange={setAvatarDataUrl}
+            disabled={saving}
+          />
         </div>
 
         <div className={styles.field}>
@@ -394,16 +384,18 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
           {lookOn && (
             <div className={styles.lookSettingsFields}>
               <div className={styles.field}>
-                <label className={styles.label}>{t('bots_look_cadence_label')}</label>
-                <select
-                  className={styles.input}
+                <label id="bots-look-cadence-label" className={styles.label} htmlFor="bots-look-cadence-trigger">{t('bots_look_cadence_label')}</label>
+                <DropdownSelect
+                  triggerId="bots-look-cadence-trigger"
+                  ariaLabelledBy="bots-look-cadence-label"
+                  block
                   value={lookEvery}
-                  onChange={e => setLookEvery(e.target.value as BotLookAroundCadence)}
-                >
-                  {BOT_LOOK_AROUND_CADENCES.map(cad => (
-                    <option key={cad} value={cad}>{t(cadenceLabelKey(cad))}</option>
-                  ))}
-                </select>
+                  items={BOT_LOOK_AROUND_CADENCES.map(cad => ({
+                    value: cad,
+                    label: t(cadenceLabelKey(cad)),
+                  }))}
+                  onChange={val => setLookEvery(val as BotLookAroundCadence)}
+                />
               </div>
 
               <label className={styles.lookCheckboxRow}>
@@ -574,7 +566,7 @@ function NeedsYouCard({
   return (
     <div className={styles.needsYouCard}>
       <div className={styles.needsYouHead}>
-        {showBotOwner && <BotAvatar tone={bot.tone} glyph={bot.glyph} size={16} />}
+        {showBotOwner && <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={16} />}
         <span className={styles.needsYouBadge}>{t('bots_item_status_needs_you')}</span>
         <span className={styles.needsYouTitle}>{item.title}</span>
         {item.updatedAt > 0 && (
@@ -1021,18 +1013,19 @@ function BotItemsTabContent({
               return (
                 <div key={item.id} className={styles.ledgerCard}>
                   <div className={styles.ledgerHead}>
-                    <select
-                      className={styles.ledgerStatusSelect}
+                    <DropdownSelect
+                      size="xs"
                       value={item.status}
-                      aria-label={item.title}
-                      onChange={e => handleStatusChange(item, e.target.value as BotItemStatus)}
-                    >
-                      <option value="working">{t('bots_item_status_working')}</option>
-                      <option value="waiting">{t('bots_item_status_waiting')}</option>
-                      <option value="planned">{t('bots_item_status_planned')}</option>
-                      <option value="needs_you">{t('bots_item_status_needs_you')}</option>
-                      <option value="done">{t('bots_item_status_done')}</option>
-                    </select>
+                      ariaLabel={item.title}
+                      items={[
+                        { value: 'working', label: t('bots_item_status_working'), leading: <StatusDotIndicator color="var(--status-busy)" /> },
+                        { value: 'waiting', label: t('bots_item_status_waiting'), leading: <StatusDotIndicator color="var(--fg-tertiary)" /> },
+                        { value: 'planned', label: t('bots_item_status_planned'), leading: <StatusDotIndicator color="var(--fg-quaternary)" /> },
+                        { value: 'needs_you', label: t('bots_item_status_needs_you'), leading: <StatusDotIndicator color="var(--status-attn)" /> },
+                        { value: 'done', label: t('bots_item_status_done'), leading: <StatusDotIndicator color="var(--status-ok)" /> },
+                      ]}
+                      onChange={val => handleStatusChange(item, val as BotItemStatus)}
+                    />
                     <span className={styles.ledgerTitle}>{item.title}</span>
                     <button
                       type="button"
@@ -1301,7 +1294,7 @@ function BotGroupItemsTabContent({ group }: { group: BotGroupSummary }) {
             {aggregatedActiveItems.map(({ bot, item }) => (
               <div key={`${bot.id}:${item.id}`} className={styles.ledgerCard}>
                 <div className={styles.ledgerHead}>
-                  <BotAvatar tone={bot.tone} glyph={bot.glyph} size={18} />
+                  <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={18} />
                   <span className={styles.ledgerTitle}>{item.title}</span>
                   <span className={styles.ledgerDoneTag}>{bot.name}</span>
                 </div>
@@ -1413,7 +1406,7 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
                   className={`${styles.groupMemberOption}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
                   onClick={() => toggleMember(bot.id)}
                 >
-                  <BotAvatar tone={bot.tone} glyph={bot.glyph} size={22} />
+                  <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={22} />
                   <span className={styles.groupMemberOptionText}>
                     <span className={styles.groupMemberOptionName}>{bot.name}</span>
                   </span>
@@ -1465,20 +1458,21 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
                       selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
                     )}
                   </span>
-                  <select
-                    className={styles.ledgerStatusSelect}
+                  <DropdownSelect
+                    size="xs"
+                    align="end"
                     value={memberIds.includes(leadBotId) ? leadBotId : selectedBots[0]!.id}
-                    aria-label={t('bots_group_reply_mode_label')}
-                    onClick={e => e.stopPropagation()}
-                    onChange={e => {
-                      setLeadBotId(e.target.value)
+                    ariaLabel={t('bots_group_reply_mode_label')}
+                    items={selectedBots.map(b => ({
+                      value: b.id,
+                      label: b.name,
+                      leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={14} />,
+                    }))}
+                    onChange={val => {
+                      setLeadBotId(val)
                       setReplyKind('bot')
                     }}
-                  >
-                    {selectedBots.map(b => (
-                      <option key={b.id} value={b.id}>{b.name}</option>
-                    ))}
-                  </select>
+                  />
                 </div>
                 <span className={styles.autonomyDesc}>
                   {t('bots_group_reply_lead_desc').replace(

@@ -1938,7 +1938,7 @@ export function BotsSecondaryPane() {
                           setContextMenu({ kind: 'bot', botId: bot.id, x: e.clientX, y: e.clientY })
                         }}
                       >
-                        <BotAvatar tone={bot.tone} glyph={bot.glyph} size={22} />
+                        <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={22} />
                         {isRenaming ? (
                           <input
                             type="text"

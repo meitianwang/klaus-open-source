@@ -3,6 +3,7 @@
 // 一张卡，只有内容区按条目类型不同。表单类（手动添加、JSON 导入）不套那张卡。
 import { useEffect, useId, useRef, useState } from 'react'
 import type { RefObject } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT, t as tGlobal } from '../../i18n'
 import { icon, strokeGlyph24 } from '../../icons/registry'
 import { rawIconHtml } from '../../components/Icon'
@@ -621,17 +622,21 @@ function ConnectorRow({ item, status, refresh }: {
     return (
       <div className={styles['connector-tool-item']} {...(tip ? { title: tip } : {})} key={tool.name}>
         <span className={styles['connector-tool-label']}>{label}</span>
-        <select
-          className={`kls-select-native ${styles['connector-tool-mode']}`}
+        <DropdownSelect
+          size="xs"
+          align="end"
+          block
+          className={styles['connector-tool-mode']}
           value={mode}
           disabled={busy}
-          aria-label={t('mcp_tool_approval_title')}
-          onChange={(e) => { void onToolChange(tool, e.target.value) }}
-        >
-          <option value="auto">{t('mcp_tool_approval_auto')}</option>
-          <option value="ask">{t('mcp_tool_approval_ask')}</option>
-          <option value="off">{t('mcp_tool_approval_off')}</option>
-        </select>
+          ariaLabel={t('mcp_tool_approval_title')}
+          items={[
+            { value: 'auto', label: t('mcp_tool_approval_auto') },
+            { value: 'ask', label: t('mcp_tool_approval_ask') },
+            { value: 'off', label: t('mcp_tool_approval_off') },
+          ]}
+          onChange={(val) => { void onToolChange(tool, val) }}
+        />
       </div>
     )
   }

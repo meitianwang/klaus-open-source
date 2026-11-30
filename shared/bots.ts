@@ -15,6 +15,17 @@ export type BotTone = typeof BOT_TONES[number];
 export const BOT_GLYPHS = ['bot', 'code', 'video', 'ops', 'pen', 'radar', 'sparkle'] as const;
 export type BotGlyph = typeof BOT_GLYPHS[number];
 
+export const MAX_BOT_AVATAR_BYTES = 512 * 1024;
+export const BOT_AVATAR_FILENAMES = ['avatar.webp', 'avatar.png', 'avatar.jpg', 'avatar.jpeg', 'avatar.gif'] as const;
+export type BotAvatarFilename = typeof BOT_AVATAR_FILENAMES[number];
+export type BotAvatarMime = 'image/png' | 'image/webp' | 'image/jpeg' | 'image/gif';
+
+export interface ParsedBotAvatarDataUrl {
+  mime: BotAvatarMime;
+  filename: BotAvatarFilename;
+  base64: string;
+}
+
 export type BotAutonomy = 'ask' | 'auto';
 
 export type BotTemplateId = 'dev' | 'video' | 'ops' | 'writing' | 'research' | 'blank';
@@ -130,6 +141,7 @@ export interface BotRecord {
   name: string;
   glyph: BotGlyph;
   tone: BotTone;
+  avatarFile?: BotAvatarFilename | null;
   description: string;
   skills: string[];
   autonomy: BotAutonomy;
@@ -143,6 +155,7 @@ export interface BotRecord {
 }
 
 export interface BotDetail extends BotRecord {
+  avatarDataUrl?: string | null;
   soulMarkdown: string;
   botDir: string;
   memoryPath: string;
@@ -158,6 +171,7 @@ export interface BotCreateInput {
   name: string;
   glyph?: BotGlyph;
   tone?: BotTone;
+  avatarDataUrl?: string | null;
   description?: string;
   soulMarkdown?: string;
   skills?: string[];
@@ -174,6 +188,7 @@ export interface BotUpdateInput {
   name?: string;
   glyph?: BotGlyph;
   tone?: BotTone;
+  avatarDataUrl?: string | null;
   description?: string;
   soulMarkdown?: string;
   skills?: string[];
@@ -484,6 +499,85 @@ export function isBotGlyph(value: unknown): value is BotGlyph {
   return typeof value === 'string' && (BOT_GLYPHS as readonly string[]).includes(value);
 }
 
+export function isSafeBotAvatarFilename(value: unknown): value is BotAvatarFilename {
+  return typeof value === 'string' && (BOT_AVATAR_FILENAMES as readonly string[]).includes(value);
+}
+
+export function botAvatarMimeForFilename(filename: string): BotAvatarMime | null {
+  switch (filename) {
+    case 'avatar.png':
+      return 'image/png';
+    case 'avatar.webp':
+      return 'image/webp';
+    case 'avatar.jpg':
+    case 'avatar.jpeg':
+      return 'image/jpeg';
+    case 'avatar.gif':
+      return 'image/gif';
+    default:
+      return null;
+  }
+}
+
+export function parseBotAvatarDataUrl(raw: unknown): ParsedBotAvatarDataUrl | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /^data:image\/(png|webp|jpeg|jpg|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(trimmed);
+  if (!match) return null;
+  const subtype = match[1]!.toLowerCase();
+  const base64 = match[2]!.replace(/\s+/g, '');
+  if (!base64 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+    return null;
+  }
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  const approxBytes = (base64.length * 3) / 4 - padding;
+  if (approxBytes <= 0 || approxBytes > MAX_BOT_AVATAR_BYTES) {
+    return null;
+  }
+  if (subtype === 'png') return { mime: 'image/png', filename: 'avatar.png', base64 };
+  if (subtype === 'webp') return { mime: 'image/webp', filename: 'avatar.webp', base64 };
+  if (subtype === 'gif') return { mime: 'image/gif', filename: 'avatar.gif', base64 };
+  return { mime: 'image/jpeg', filename: 'avatar.jpg', base64 };
+}
+
+export interface BotAvatarCropGeometry {
+  clampedOffset: { x: number; y: number };
+  stageLeft: number;
+  stageTop: number;
+  drawWidth: number;
+  drawHeight: number;
+}
+
+export function computeBotAvatarCropGeometry(
+  imgWidth: number,
+  imgHeight: number,
+  stagePx: number,
+  zoom: number,
+  offset: { x: number; y: number },
+): BotAvatarCropGeometry {
+  const safeW = Number.isFinite(imgWidth) && imgWidth > 0 ? imgWidth : stagePx;
+  const safeH = Number.isFinite(imgHeight) && imgHeight > 0 ? imgHeight : stagePx;
+  const safeZoom = Number.isFinite(zoom) ? Math.min(3, Math.max(1, zoom)) : 1;
+  const baseScale = Math.max(stagePx / safeW, stagePx / safeH);
+  const scale = baseScale * safeZoom;
+  const drawWidth = safeW * scale;
+  const drawHeight = safeH * scale;
+  const maxX = Math.max(0, (drawWidth - stagePx) / 2);
+  const maxY = Math.max(0, (drawHeight - stagePx) / 2);
+  const rawX = Number.isFinite(offset.x) ? offset.x : 0;
+  const rawY = Number.isFinite(offset.y) ? offset.y : 0;
+  const clampedX = Math.max(-maxX, Math.min(maxX, rawX)) || 0;
+  const clampedY = Math.max(-maxY, Math.min(maxY, rawY)) || 0;
+  return {
+    clampedOffset: { x: clampedX, y: clampedY },
+    stageLeft: (stagePx - drawWidth) / 2 + clampedX,
+    stageTop: (stagePx - drawHeight) / 2 + clampedY,
+    drawWidth,
+    drawHeight,
+  };
+}
+
 export function isBotAutonomy(value: unknown): value is BotAutonomy {
   return value === 'ask' || value === 'auto';
 }
@@ -699,6 +793,7 @@ export interface BotGroupMemberSnapshot {
   name: string;
   tone: BotTone;
   glyph: BotGlyph;
+  avatarDataUrl?: string | null;
   description: string;
   paused: boolean;
 }

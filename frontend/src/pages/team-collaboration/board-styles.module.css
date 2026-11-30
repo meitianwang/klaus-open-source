@@ -8,7 +8,7 @@
 .detailNavigation button { font-size: 11px; min-height: 26px; padding: 4px 7px; }
 .selectionToolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 0 24px 8px; }
 .selectionToolbar > strong { font-size: 12px; font-weight: 500; }
-.selectionToolbar button, .selectionToolbar select { font-size: 11px; min-height: 26px; padding: 4px 7px; }
+.selectionToolbar > button { font-size: 11px; min-height: 26px; padding: 4px 7px; }
 .cardCheckbox { margin: 0; width: 13px; height: 13px; accent-color: var(--board-accent); }
 .selectedCard { border-color: var(--board-accent) !important; box-shadow: 0 0 0 1px var(--board-accent); }
 .issueCard[data-keyboard-picked="true"] { outline: 2px solid var(--board-accent); outline-offset: 3px; opacity: .7; }
@@ -28,9 +28,9 @@
 .savedFilters form { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
 .savedFilters form > input { min-width: 0; flex: 1; }
 .savedFilters .muted { margin-bottom: 0; }
-.headerActions button, .boardRoot button, .detailRoot button, .modal button { font: inherit; color: inherit; display: inline-flex; gap: 6px; align-items: center; justify-content: center; border: 1px solid var(--board-border, var(--border, #e7e7eb)); border-radius: 6px; padding: 6px 10px; background: var(--board-bg, var(--bg, #fff)); cursor: pointer; min-height: 30px; }
-.headerActions button:hover:not(:disabled), .boardRoot button:hover:not(:disabled), .detailRoot button:hover:not(:disabled), .modal button:hover:not(:disabled) { background: var(--board-soft, var(--bg-surface, #f7f7f9)); }
-.headerActions button:disabled, .boardRoot button:disabled, .detailRoot button:disabled, .modal button:disabled { opacity: .45; cursor: not-allowed; }
+.headerActions button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)), .boardRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)), .detailRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)), .modal button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)) { font: inherit; color: inherit; display: inline-flex; gap: 6px; align-items: center; justify-content: center; border: 1px solid var(--board-border, var(--border, #e7e7eb)); border-radius: 6px; padding: 6px 10px; background: var(--board-bg, var(--bg, #fff)); cursor: pointer; min-height: 30px; }
+.headerActions button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):hover:not(:disabled), .boardRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):hover:not(:disabled), .detailRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):hover:not(:disabled), .modal button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):hover:not(:disabled) { background: var(--board-soft, var(--bg-surface, #f7f7f9)); }
+.headerActions button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):disabled, .boardRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):disabled, .detailRoot button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):disabled, .modal button:not(:global(.kls-select-trigger)):not(:global(.kls-select-item)):disabled { opacity: .45; cursor: not-allowed; }
 .headerActions button:focus-visible, .boardRoot button:focus-visible, .detailRoot button:focus-visible, .modal button:focus-visible, .boardRoot summary:focus-visible, .detailRoot summary:focus-visible { outline: 2px solid var(--board-accent, #7056d9); outline-offset: 2px; box-shadow: none; }
 .boardRoot input, .boardRoot select, .detailRoot input, .detailRoot select, .detailRoot textarea, .modal input, .modal select, .modal textarea { font: inherit; color: inherit; border: 1px solid var(--board-border, var(--border, #e7e7eb)); border-radius: 6px; padding: 7px 9px; background: var(--board-bg, var(--bg, #fff)); min-width: 0; }
 .boardRoot input:focus, .boardRoot select:focus, .detailRoot input:focus, .detailRoot select:focus, .detailRoot textarea:focus, .modal input:focus, .modal select:focus, .modal textarea:focus { outline: 2px solid color-mix(in srgb, var(--board-accent, #7056d9) 35%, transparent); outline-offset: 1px; box-shadow: none; }

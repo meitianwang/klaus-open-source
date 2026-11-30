@@ -346,6 +346,7 @@ export class BotGroupsService {
         name: bot?.name ?? m.botId,
         tone: bot?.tone ?? 'slate',
         glyph: bot?.glyph ?? 'bot',
+        ...(bot?.avatarDataUrl ? { avatarDataUrl: bot.avatarDataUrl } : {}),
         description: bot?.description ?? '',
         paused: bot?.paused ?? false,
       };
@@ -690,6 +691,14 @@ export class BotGroupsService {
       changed = true;
     }
     if (changed) {
+      this.broadcastGroupsChanged();
+    }
+  }
+
+  notifyBotProfileChanged(botId: string): void {
+    if (!botId) return;
+    const involved = this.readAllRecordsRaw().some(record => record.members.some(m => m.botId === botId));
+    if (involved) {
       this.broadcastGroupsChanged();
     }
   }

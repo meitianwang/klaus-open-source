@@ -6,6 +6,7 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { useLayoutEffect, useRef, type RefObject } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { t } from '../../i18n'
 import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
@@ -76,12 +77,15 @@ export function PrefSelectRow({ id, label, desc, value, options, onChange }: {
         <div className={styles['pref-row-label']} id={`${id}-label`}>{label}</div>
         <div className={styles['pref-row-desc']} id={`${id}-desc`}>{desc}</div>
       </div>
-      <select
-        id={id} className={styles['browser-settings-select']} aria-labelledby={`${id}-label`} aria-describedby={`${id}-desc`}
-        value={value} onChange={(e) => onChange(e.target.value)}
-      >
-        {options.map(o => <option value={o.value} disabled={o.disabled} key={o.value}>{o.label}</option>)}
-      </select>
+      <DropdownSelect
+        triggerId={id}
+        triggerStyle={{ minWidth: '190px' }}
+        ariaLabelledBy={`${id}-label`}
+        ariaDescribedBy={`${id}-desc`}
+        value={value}
+        items={options}
+        onChange={onChange}
+      />
     </div>
   )
 }

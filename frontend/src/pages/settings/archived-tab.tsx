@@ -2,6 +2,7 @@
 // 搜索/项目筛选/按项目分组、打开（关设置切会话）、取消归档（生命周期控制器
 // 防重入）、全部删除（rendererProductContracts 驱动逐个删 + 失败上浮）。
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { SettingsPage } from './kv'
@@ -229,13 +230,17 @@ export function ArchivedSessionsTab() {
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <label className={styles['archived-settings-project']}>
-          <Raw name="folder" />
-          <select aria-label={t('archived_project_filter')} value={selectedProject} onChange={(e) => setSelectedProject(e.target.value)}>
-            <option value="all">{t('archived_all_projects')}</option>
-            {projects.map(key => <option value={key} key={key}>{projectLabel(key)}</option>)}
-          </select>
-        </label>
+        <DropdownSelect
+          block
+          style={{ width: '220px', flexShrink: 0 }}
+          ariaLabel={t('archived_project_filter')}
+          value={selectedProject}
+          items={[
+            { value: 'all', label: t('archived_all_projects'), leading: <Raw name="folder" /> },
+            ...projects.map(key => ({ value: key, label: projectLabel(key), leading: <Raw name="folder" /> })),
+          ]}
+          onChange={setSelectedProject}
+        />
       </div>
       <div className="archived-settings-body">
         {groups.size ? [...groups.entries()].map(([key, sessions]) => (

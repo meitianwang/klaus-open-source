@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CollaborationDiscussionSource } from '../../../../contracts/team-collaboration'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { boardRequest, errorText } from './board-api'
 import { isAccessDenied } from './board-model'
 import { useBoardT } from './board-i18n'
@@ -48,7 +49,7 @@ export function DiscussionSources({ projectId, discussionId, writable, revision,
     <header className={styles.sectionHeader}><h3>{t('sources')}</h3>{rows.length > 0 && <span className={styles.count}>{rows.length}</span>}<span className={styles.spacer} />{writable && <button type="button" disabled={busy} aria-expanded={adding} onClick={() => setAdding(!adding)}>{t('addSource')}</button>}</header>
     <BoardError message={error} retry={() => { setError(''); void load() }} />
     {adding && <div className={styles.sourceForm}>
-      <label>{t('sourceKind')}<select value={kind} disabled={busy} onChange={event => setKind(event.target.value as 'url' | 'markdown')}><option value="url">{t('sourceKindUrl')}</option><option value="markdown">{t('sourceKindMarkdown')}</option></select></label>
+      <label>{t('sourceKind')}<DropdownSelect block ariaLabel={t('sourceKind')} value={kind} disabled={busy} items={[{ value: 'url', label: t('sourceKindUrl') }, { value: 'markdown', label: t('sourceKindMarkdown') }]} onChange={next => setKind(next as 'url' | 'markdown')} /></label>
       <label>{t('sourceTitle')}<input value={title} maxLength={200} disabled={busy} onChange={event => setTitle(event.target.value)} /></label>
       {kind === 'url'
         ? <label>{t('sourceUrl')}<input value={content} maxLength={32000} placeholder="https://" disabled={busy} onChange={event => setContent(event.target.value)} /><span className={styles.muted}>{t('sourceUrlHint')}</span></label>

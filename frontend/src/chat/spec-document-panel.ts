@@ -67,7 +67,7 @@ export function createSpecDocumentPanel(options: SpecDocumentPanelOptions) {
     root.innerHTML = `
       <div class="spec-document-toolbar">
         <span class="spec-document-icon" aria-hidden="true">${icon('spec')}</span>
-        <select class="spec-document-select"></select>
+        <div class="kls-select kls-select--flat spec-document-select"></div>
         <span class="spec-document-title"></span>
         <div class="spec-document-actions">
           <button type="button" data-spec-action="find">${icon('search')}</button>
@@ -89,7 +89,27 @@ export function createSpecDocumentPanel(options: SpecDocumentPanelOptions) {
       <div class="spec-document-footer" hidden><button type="button" data-spec-action="annotations"></button></div>`
   }
   const element = <T extends HTMLElement>(selector: string) => root?.querySelector<T>(selector) || null
-  const select = element<HTMLSelectElement>('.spec-document-select')
+  const select = element<HTMLElement>('.spec-document-select')
+  const selectHandle = select
+    ? (owner.defaultView as (Window & {
+        klsSelect?: {
+          bind(
+            el: HTMLElement,
+            opts: { onChange?: (value: string) => void },
+          ): {
+            setItems(items: Array<{ value: string; label: string }>): void
+            setValue(value: string): void
+            close(): void
+          } | null
+        }
+      }) | null)?.klsSelect?.bind(select, {
+        onChange: (nextValue: string) => {
+          if (!nextValue) return
+          if (options.onDocumentSelected) options.onDocumentSelected(nextValue, sessionId)
+          else void activate({ sessionId, path: nextValue })
+        },
+      }) ?? null
+    : null
   const title = element('.spec-document-title')
   const host = element('.spec-document-views')
   const status = element('.spec-document-status')
@@ -249,14 +269,12 @@ export function createSpecDocumentPanel(options: SpecDocumentPanelOptions) {
     if (select) {
       const signature = JSON.stringify(documents.map(item => [item.path, item.title]))
       if (select.dataset.signature !== signature) {
-        select.replaceChildren(...documents.map(item => {
-          const option = owner.createElement('option'); option.value = item.path; option.textContent = item.title; return option
-        }))
+        selectHandle?.setItems(documents.map(item => ({ value: item.path, label: item.title })))
         select.dataset.signature = signature
       }
-      select.value = path
+      selectHandle?.setValue(path)
       select.hidden = documents.length < 2
-      select.setAttribute('aria-label', translate('spec_documents'))
+      ;(select.querySelector('.kls-select-trigger') ?? select).setAttribute('aria-label', translate('spec_documents'))
     }
     if (title) { title.textContent = document?.title || 'Spec'; title.hidden = documents.length > 1 }
     if (empty) { empty.hidden = !!document; empty.textContent = translate('spec_document_empty') }
@@ -385,12 +403,6 @@ export function createSpecDocumentPanel(options: SpecDocumentPanelOptions) {
   }
   if (view) view.klausSpecPanelRunFind = runFind
 
-  const onSelect = () => {
-    if (!select?.value) return
-    if (options.onDocumentSelected) options.onDocumentSelected(select.value, sessionId)
-    else void activate({ sessionId, path: select.value })
-  }
-  select?.addEventListener('change', onSelect)
   input?.addEventListener('input', search)
   root?.addEventListener('click', onClick)
   owner.addEventListener('keydown', onKeyDown, true)
@@ -420,7 +432,7 @@ export function createSpecDocumentPanel(options: SpecDocumentPanelOptions) {
       model.dispose()
       views.forEach(view => { view.observer.disconnect(); view.toc.destroy(); view.handle.destroy(); view.host.remove() })
       views.clear()
-      select?.removeEventListener('change', onSelect)
+      selectHandle?.close()
       input?.removeEventListener('input', search)
       root?.removeEventListener('click', onClick)
       owner.removeEventListener('keydown', onKeyDown, true)

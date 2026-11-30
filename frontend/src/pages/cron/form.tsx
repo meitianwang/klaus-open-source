@@ -8,6 +8,7 @@ import type { ReactNode, RefObject } from 'react'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { AUTH_MODE_ORDER, sourceLabel } from '../settings/model-shared'
+import { BotAvatar, BotNeutralOptionAvatar } from '../bots/BotAvatar'
 import { refreshBotsList, useBotsState } from '../bots/store'
 import {
   buildCronChannelSelectState, CRON_EXECUTION_MODES, cronExecutionMode, resolveCronChannelBindingSelection, selectedCronChannelId,
@@ -50,7 +51,7 @@ function CronDd({ id, cls, value, items, hidden, open, onToggle, onPick }: {
   id: string
   cls: string
   value: string
-  items: Array<{ value: string; label: string }>
+  items: Array<{ value: string; label: string; leading?: ReactNode }>
   hidden?: boolean
   open: boolean
   onToggle: () => void
@@ -69,6 +70,9 @@ function CronDd({ id, cls, value, items, hidden, open, onToggle, onPick }: {
   return (
     <div className={`${styles['cron-dd']} ${cls}${open ? ' open' : ''}`} id={id} data-value={value} hidden={hidden} ref={rootRef}>
       <button type="button" className={styles['cron-dd-trigger']} onClick={(e) => { e.stopPropagation(); onToggle() }}>
+        {current?.leading && (
+          <span className={styles['cron-dd-leading']} aria-hidden="true">{current.leading}</span>
+        )}
         <span className="cron-dd-text">{current?.label ?? value}</span>
         <span style={{ display: 'contents' }} dangerouslySetInnerHTML={{ __html: rawIconHtml('cron-dd-caret') }} />
       </button>
@@ -84,7 +88,12 @@ function CronDd({ id, cls, value, items, hidden, open, onToggle, onPick }: {
             className={`${styles['cron-dd-item']}${item.value === value ? ' is-selected' : ''}`}
             data-value={item.value}
             role="option"
-          >{item.label}</button>
+          >
+            {item.leading && (
+              <span className={styles['cron-dd-leading']} aria-hidden="true">{item.leading}</span>
+            )}
+            <span className={styles['cron-dd-item-label']}>{item.label}</span>
+          </button>
         ))}
       </div>
     </div>
@@ -281,12 +290,27 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
     if (!botsSnap.loaded) void refreshBotsList()
   }, [botsSnap.loaded])
   const botItems = (() => {
-    const base = [
-      { value: '', label: t('cron_form_bot_none') },
-      ...botsSnap.bots.map(bot => ({ value: bot.id, label: bot.name })),
+    const base: Array<{ value: string; label: string; leading?: ReactNode }> = [
+      { value: '', label: t('cron_form_bot_none'), leading: <BotNeutralOptionAvatar size={18} /> },
+      ...botsSnap.bots.map(bot => ({
+        value: bot.id,
+        label: bot.name,
+        leading: (
+          <BotAvatar
+            tone={bot.tone}
+            glyph={bot.glyph}
+            avatarUrl={bot.avatarDataUrl}
+            size={18}
+          />
+        ),
+      })),
     ]
     if (botIdValue && !base.some(item => item.value === botIdValue)) {
-      base.splice(1, 0, { value: botIdValue, label: botIdValue })
+      base.splice(1, 0, {
+        value: botIdValue,
+        label: botIdValue,
+        leading: <BotAvatar tone="slate" glyph="bot" size={18} />,
+      })
     }
     return base
   })()

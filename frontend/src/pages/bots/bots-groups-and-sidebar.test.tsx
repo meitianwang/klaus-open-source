@@ -1,7 +1,15 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { layoutBotGroupFaceCluster } from '../../../../shared/bots'
-import { BotGroupAvatar } from './BotAvatar'
+import { icon } from '../../icons/registry'
+import { DropdownSelect } from '../../components/DropdownSelect'
+import { BotAppearancePicker } from './BotAppearancePicker'
+import { BotAvatar, BotGroupAvatar, BotNeutralOptionAvatar } from './BotAvatar'
+import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
+import { BotRightPanel } from './BotRightPanel'
 import {
   applyBotGroupsSnapshot,
   applyBotsSnapshot,
@@ -9,7 +17,10 @@ import {
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
+  openBotGroupRoom,
   parseBotGroupScopeId,
+  syncBotPanelSurfaceState,
+  syncBotsRailSection,
 } from './store'
 import {
   BotsSecondaryPane,
@@ -235,3 +246,276 @@ test('BotGroupAvatar cluster layout, bot-group scope helpers, and streaming push
   expect(updatedTurn?.text).toBe('正在派发构建检查会话…')
   expect(updatedTurn?.createdThreadIds).toEqual(['dispatched-build-1'])
 })
+
+test('BotGroupRoomStage, BotGroupCreateView, and BotRightPanel render complete group chat stage and composer without missing icons', async () => {
+  syncBotsRailSection('bots')
+  applyBotGroupsSnapshot({
+    order: ['grp-empty'],
+    groups: [
+      {
+        id: 'grp-empty',
+        name: '我的工作群',
+        customName: true,
+        description: '',
+        members: [
+          { botId: 'default', sessionId: 'g-s-1', lastSeenSequence: 0, joinedAt: 1 },
+          { botId: 'bot-video', sessionId: 'g-s-2', lastSeenSequence: 0, joinedAt: 1 },
+        ],
+        replyMode: { kind: 'all' },
+        createdAt: 10,
+        updatedAt: 20,
+        lastMessagePreview: '',
+        lastSpeakerName: null,
+        unreadCount: 0,
+        revision: 1,
+        workingBotIds: [],
+        memberSnapshots: [
+          { botId: 'default', name: '开发 Bot', tone: 'cobalt', glyph: 'code', description: '', paused: false },
+          { botId: 'bot-video', name: '剪辑 Bot', tone: 'ember', glyph: 'video', description: '', paused: false },
+        ],
+      },
+    ],
+  })
+
+  await openBotGroupRoom('grp-empty')
+
+  const emptyStageHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(emptyStageHtml).toContain('data-bot-group-stage="grp-empty"')
+  expect(emptyStageHtml).not.toContain('data-bot-group-error=')
+  expect(emptyStageHtml).toContain('在「我的工作群」里开始多 Bot 协作')
+  expect(emptyStageHtml).toContain('@开发 Bot')
+  expect(emptyStageHtml).toContain('@剪辑 Bot')
+  expect(emptyStageHtml).toContain('发消息给 我的工作群')
+  expect(emptyStageHtml).toContain('icon-send')
+
+  handleBotGroupPushEvent({
+    type: 'room-updated',
+    groupId: 'grp-empty',
+    group: getBotsState().groups[0]!,
+    message: {
+      id: 'msg-collab-1',
+      groupId: 'grp-empty',
+      sequence: 1,
+      rootSequence: 1,
+      author: { kind: 'user' },
+      text: '@所有人 汇报当前进展',
+      createdAt: 200,
+      turns: [
+        {
+          turnId: 'turn-dev',
+          botId: 'default',
+          botName: '开发 Bot',
+          botTone: 'cobalt',
+          botGlyph: 'code',
+          sessionId: 'g-s-1',
+          round: 1,
+          status: 'done',
+          text: '已完成核心模块构建。',
+          createdThreadIds: ['thread-dev-1'],
+          startedAt: 201,
+          finishedAt: 205,
+        },
+        {
+          turnId: 'turn-video',
+          botId: 'bot-video',
+          botName: '剪辑 Bot',
+          botTone: 'ember',
+          botGlyph: 'video',
+          sessionId: 'g-s-2',
+          round: 2,
+          handoffFromBotId: 'default',
+          handoffFromBotName: '开发 Bot',
+          status: 'streaming',
+          text: '正在准备演示素材…',
+          createdThreadIds: [],
+          startedAt: 206,
+        },
+      ],
+    },
+  })
+
+  const activeStageHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(activeStageHtml).not.toContain('data-bot-group-error=')
+  expect(activeStageHtml).toContain('@所有人 汇报当前进展')
+  expect(activeStageHtml).toContain('已完成核心模块构建。')
+  expect(activeStageHtml).toContain('由 @开发 Bot 点名接力')
+  expect(activeStageHtml).toContain('data-bot-dispatched-thread-id="thread-dev-1"')
+
+  const createViewHtml = renderToStaticMarkup(<BotGroupCreateView />)
+  expect(createViewHtml).toContain('新建多 Bot 群聊')
+
+  for (const mode of ['bot-home', 'bot-chats', 'bot-persona'] as const) {
+    syncBotPanelSurfaceState(mode, true)
+    const panelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(panelHtml).toContain('我的工作群')
+  }
+})
+
+test('every <Icon name="..."> literal in pages/bots resolves in KlausIcons registry', () => {
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const tsxFiles = readdirSync(dir).filter(f => f.endsWith('.tsx') && !f.endsWith('.test.tsx'))
+  expect(tsxFiles.length).toBeGreaterThanOrEqual(4)
+  for (const file of tsxFiles) {
+    const source = readFileSync(join(dir, file), 'utf8')
+    for (const match of source.matchAll(/<Icon\s+[^>]*name=["']([^"']+)["']/g)) {
+      const iconName = match[1]!
+      expect(() => icon(iconName)).not.toThrow()
+    }
+  }
+})
+
+test('custom Bot avatars render across BotAvatar, BotGroupAvatar, BotAppearancePicker, sidebar, group room, and right panel', async () => {
+  const sampleAvatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+  const singleWithImg = renderToStaticMarkup(<BotAvatar tone="cobalt" glyph="code" avatarUrl={sampleAvatar} size={32} />)
+  expect(singleWithImg).toContain('data-bot-avatar-custom="true"')
+  expect(singleWithImg).toContain(`src="${sampleAvatar}"`)
+
+  const singlePreset = renderToStaticMarkup(<BotAvatar tone="cobalt" glyph="code" size={32} />)
+  expect(singlePreset).not.toContain('data-bot-avatar-custom="true"')
+  expect(singlePreset).toContain('<svg')
+
+  const clusterMixed = renderToStaticMarkup(
+    <BotGroupAvatar
+      size={28}
+      members={[
+        { tone: 'aurora', glyph: 'pen', avatarDataUrl: sampleAvatar },
+        { tone: 'moss', glyph: 'ops' },
+      ]}
+    />,
+  )
+  expect(clusterMixed).toContain('data-group-slot-custom="true"')
+  expect(clusterMixed).toContain(`src="${sampleAvatar}"`)
+  expect(clusterMixed).toContain('<svg')
+
+  const pickerEmptyHtml = renderToStaticMarkup(
+    <BotAppearancePicker
+      tone="cobalt"
+      glyph="code"
+      avatarDataUrl={null}
+      onToneChange={() => {}}
+      onGlyphChange={() => {}}
+      onAvatarChange={() => {}}
+    />,
+  )
+  expect(pickerEmptyHtml).toContain('上传头像')
+  expect(pickerEmptyHtml).toContain('data-bot-avatar-file-input="true"')
+
+  const pickerActiveHtml = renderToStaticMarkup(
+    <BotAppearancePicker
+      tone="aurora"
+      glyph="pen"
+      avatarDataUrl={sampleAvatar}
+      onToneChange={() => {}}
+      onGlyphChange={() => {}}
+      onAvatarChange={() => {}}
+    />,
+  )
+  expect(pickerActiveHtml).toContain('更换图片')
+  expect(pickerActiveHtml).toContain('调整裁切')
+  expect(pickerActiveHtml).toContain('恢复默认图标')
+  expect(pickerActiveHtml).toContain('data-bot-avatar-custom-slot="true"')
+
+  // Propagates live Bot custom avatar into existing group memberSnapshots and sidebar/group bubbles.
+  applyBotsSnapshot({
+    seededDefault: true,
+    order: ['default', 'bot-video'],
+    bots: [
+      {
+        id: 'default',
+        name: '开发 Bot',
+        glyph: 'code',
+        tone: 'cobalt',
+        avatarFile: 'avatar.png',
+        avatarDataUrl: sampleAvatar,
+        description: '代码开发',
+        skills: [],
+        autonomy: 'auto',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'bot-home-default',
+        createdAt: 1,
+        updatedAt: 99,
+        soulMarkdown: '',
+        botDir: '/tmp/default',
+        memoryPath: '/tmp/mem-default',
+      },
+      {
+        id: 'bot-video',
+        name: '剪辑 Bot',
+        glyph: 'video',
+        tone: 'ember',
+        description: '视频剪辑',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'bot-home-video',
+        createdAt: 2,
+        updatedAt: 2,
+        soulMarkdown: '',
+        botDir: '/tmp/video',
+        memoryPath: '/tmp/mem-video',
+      },
+    ],
+  })
+
+  expect(getBotsState().groups[0]?.memberSnapshots[0]?.avatarDataUrl).toBe(sampleAvatar)
+  const sidebarWithAvatarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
+  expect(sidebarWithAvatarHtml).toContain(`src="${sampleAvatar}"`)
+
+  await openBotGroupRoom('grp-empty')
+  const stageWithAvatarHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(stageWithAvatarHtml).toContain(`src="${sampleAvatar}"`)
+})
+
+test('DropdownSelect renders custom Klaus dropdown with Bot avatars and pages/bots + pages/channels avoid native <select>', () => {
+  const sampleAvatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+  const responderHtml = renderToStaticMarkup(
+    <DropdownSelect
+      triggerId="ch-responder-feishu"
+      block
+      value="default"
+      items={[
+        { value: '', label: '默认助手（不指定特定 Bot）', leading: <BotNeutralOptionAvatar size={18} /> },
+        { value: 'default', label: '默认 Bot', leading: <BotAvatar tone="cobalt" glyph="bot" avatarUrl={sampleAvatar} size={18} /> },
+        { value: 'bot-dev', label: 'klaus 开发 bot', leading: <BotAvatar tone="moss" glyph="code" size={18} /> },
+      ]}
+      onChange={() => {}}
+    />,
+  )
+  expect(responderHtml).not.toContain('<select')
+  expect(responderHtml).toContain('class="kls-select kls-select-block"')
+  expect(responderHtml).toContain('id="ch-responder-feishu"')
+  expect(responderHtml).toContain('data-bot-avatar-custom="true"')
+  expect(responderHtml).toContain('默认助手（不指定特定 Bot）')
+  expect(responderHtml).toContain('klaus 开发 bot')
+
+  const botsDir = fileURLToPath(new URL('.', import.meta.url))
+  const pageDirs = [
+    botsDir,
+    join(botsDir, '..', 'channels'),
+    join(botsDir, '..', 'settings'),
+    join(botsDir, '..', 'mcp'),
+    join(botsDir, '..', 'team-collaboration'),
+  ]
+  for (const dir of pageDirs) {
+    const tsxFiles = readdirSync(dir).filter(f => f.endsWith('.tsx') && !f.endsWith('.test.tsx'))
+    expect(tsxFiles.length).toBeGreaterThan(0)
+    for (const file of tsxFiles) {
+      const source = readFileSync(join(dir, file), 'utf8')
+      expect(source).not.toMatch(/<select\b/)
+    }
+  }
+  for (const relPath of [
+    join(botsDir, '..', '..', 'chat', 'transcript', 'approval-cards.tsx'),
+    join(botsDir, '..', '..', 'chat', 'spec-document-panel.ts'),
+  ]) {
+    expect(readFileSync(relPath, 'utf8')).not.toMatch(/<select\b/)
+  }
+})
+

@@ -5153,7 +5153,8 @@ body.sidebar-collapsed #settings-view {
   z-index: 100;
 }
 #mcp-view.active, #skills-view.active, #plugins-view.active, #slash-commands-view.active, #agents-view.active, #channels-view.active, #friends-view.active, #bots-view.active { display: block; }
-#mcp-view-content, #skills-view-content, #plugins-view-content, #slash-commands-view-content, #agents-view-content, #bots-view-content { max-width: 1040px; margin: 0 auto; }
+#mcp-view-content, #skills-view-content, #plugins-view-content, #slash-commands-view-content, #agents-view-content { max-width: 1040px; margin: 0 auto; }
+#bots-view-content { max-width: 1040px; margin: 0 auto; }
 #friends-view-content { max-width: 1040px; margin: 0 auto; }
 #diff-view-content { max-width: none; margin: 0 auto; }
 

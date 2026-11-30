@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { CollaborationMember } from '../../../../contracts/team-collaboration'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { DEFAULT_BOARD_PREFERENCES, FILTER_OPERATOR_KEYS, ISSUE_PRIORITIES, ISSUE_STATUSES, filterOptions, memberName, parseSavedBoardFilters, type BoardPreferences, type FilterField, type FilterOperator, type SavedBoardFilter } from './board-model'
 import { useBoardT } from './board-i18n'
 import { BoardError } from './issue-fields'
@@ -30,7 +31,7 @@ export function IssueFilters({ projectId, userId, prefs, members, onChange }: { 
       const options = field === 'statuses' ? ISSUE_STATUSES.map(value => ({ value, label: t(value) })) : field === 'priorities' ? ISSUE_PRIORITIES.map(value => ({ value, label: t(value) })) : [{ value: 'unassigned', label: t('unassigned') }, ...members.map(member => ({ value: member.id, label: memberName(member) }))]
       const filtered = filterOptions(options, prefs[field], queries[field]), operatorKey = FILTER_OPERATOR_KEYS[field]
       return <fieldset key={field}><legend>{label}</legend>
-        <select aria-label={`${label} · ${t('filterOperator')}`} value={prefs[operatorKey]} onChange={event => onChange({ [operatorKey]: event.target.value as FilterOperator })}><option value="any">{t('includes')}</option><option value="none">{t('excludes')}</option></select>
+        <DropdownSelect size="xs" block style={{ marginBottom: 8 }} ariaLabel={`${label} · ${t('filterOperator')}`} value={prefs[operatorKey]} items={[{ value: 'any', label: t('includes') }, { value: 'none', label: t('excludes') }]} onChange={next => onChange({ [operatorKey]: next as FilterOperator })} />
         <input aria-label={`${label} · ${t('filterSearch')}`} placeholder={t('filterSearch')} value={queries[field]} onChange={event => setQueries(current => ({ ...current, [field]: event.target.value }))} />
         <div className={styles.filterChoices}>{filtered.map(option => <label key={option.value} className={styles.checkbox}><input type="checkbox" checked={(prefs[field] as string[]).includes(option.value)} onChange={event => onChange({ [field]: event.target.checked ? [...prefs[field], option.value] : prefs[field].filter(value => value !== option.value) })} />{option.label}</label>)}{!filtered.length && <p className={styles.muted}>{t('noFilterOptions')}</p>}</div>
       </fieldset>

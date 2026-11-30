@@ -1,6 +1,7 @@
 // Preferences / 权限规则两 tab（迁自 js/settings.js 的 loadPreferencesTab /
 // loadPermissionRulesTab 及 pref* helpers）。类名与旧版逐一对应。
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT, t as tGlobal } from '../../i18n'
 import { PrefToggleRow, SettingsPage, kvSet, useSettingsDraftSync } from './kv'
 import styles from './settings.module.css'
@@ -471,7 +472,7 @@ export function PermissionRulesTab() {
   const [busy, setBusy] = useState(false)
   const toolRef = useRef<HTMLInputElement>(null)
   const argRef = useRef<HTMLInputElement>(null)
-  const behaviorRef = useRef<HTMLSelectElement>(null)
+  const [behaviorValue, setBehaviorValue] = useState<'allow' | 'deny' | 'ask'>('allow')
 
   const refresh = useCallback(async () => {
     const publish = beginRead()
@@ -491,7 +492,7 @@ export function PermissionRulesTab() {
     if (busy) return
     const toolName = toolRef.current?.value.trim()
     const ruleContent = argRef.current?.value.trim()
-    const behavior = behaviorRef.current?.value
+    const behavior = behaviorValue
     if (!toolName) { w().showToast(t('perm_rules_tool_required')); return }
     setBusy(true)
     try {
@@ -576,11 +577,19 @@ export function PermissionRulesTab() {
             aria-label={t('perm_rules_arg_ph')} style={{ flex: 1, minWidth: '120px' }} ref={argRef}
             onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void addRule() } }}
           />
-          <select id="perm-rule-behavior" className={styles['settings-field-input']} aria-label={t('perm_rules_behavior')} style={{ minWidth: '96px' }} ref={behaviorRef}>
-            <option value="allow">{t('perm_rules_allow')}</option>
-            <option value="deny">{t('perm_rules_deny')}</option>
-            <option value="ask">{t('perm_rules_ask')}</option>
-          </select>
+          <DropdownSelect
+            triggerId="perm-rule-behavior"
+            triggerStyle={{ minWidth: '108px' }}
+            ariaLabel={t('perm_rules_behavior')}
+            value={behaviorValue}
+            disabled={busy}
+            items={[
+              { value: 'allow', label: t('perm_rules_allow') },
+              { value: 'deny', label: t('perm_rules_deny') },
+              { value: 'ask', label: t('perm_rules_ask') },
+            ]}
+            onChange={(next) => setBehaviorValue(next as 'allow' | 'deny' | 'ask')}
+          />
           <button type="button" id="perm-rule-add-btn" className="btn-sm btn-primary" disabled={busy} onClick={() => { void addRule() }}>{t('perm_rules_add_btn')}</button>
         </div>
       </div>

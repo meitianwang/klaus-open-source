@@ -9,6 +9,7 @@
 import styles from './transcript.module.css'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
@@ -1020,8 +1021,8 @@ function StructuredElicitCard({ req, resolved, sessionId }: {
       const scalars: Record<string, { value: string; checked?: boolean }> = {}
       card.querySelectorAll('[data-schema-field]').forEach(el => {
         const field = (el as HTMLElement).dataset.schemaField!
-        const inp = el as HTMLInputElement | HTMLSelectElement
-        scalars[field] = { value: inp.value, checked: 'checked' in inp ? inp.checked : undefined }
+        const inp = el as HTMLInputElement
+        scalars[field] = { value: inp.value, checked: inp.type === 'checkbox' || inp.type === 'radio' ? inp.checked : undefined }
       })
       const multiSelects: Record<string, string[]> = {}
       card.querySelectorAll('input[data-schema-multiselect]:checked').forEach(el => {
@@ -1138,13 +1139,17 @@ function StructuredElicitCard({ req, resolved, sessionId }: {
               const initial = schema?.default !== undefined
                 ? String(schema.default)
                 : (isRequired && singleOpts[0] ? String(singleOpts[0].value) : '')
-              return <div key={field} className={`${styles['permission-suggestion']}`}>
-                <label>{label}</label>
-                <select data-schema-field={field} defaultValue={initial} disabled={locked} className="kls-input" style={{ marginLeft: 8 }}>
-                  {!isRequired && schema?.default === undefined ? <option value="">—</option> : null}
-                  {singleOpts.map(opt => <option key={String(opt.value)} value={String(opt.value)}>{opt.label}</option>)}
-                </select>
-              </div>
+              return (
+                <McpSchemaSingleSelectField
+                  key={field}
+                  field={field}
+                  label={label}
+                  initial={initial}
+                  locked={locked}
+                  allowEmpty={!isRequired && schema?.default === undefined}
+                  options={singleOpts.map(opt => ({ value: String(opt.value), label: opt.label }))}
+                />
+              )
             }
             if (type === 'number' || type === 'integer') {
               return <div key={field} className={`${styles['permission-suggestion']}`}>
@@ -1213,6 +1218,43 @@ function StructuredElicitCard({ req, resolved, sessionId }: {
           </>
         )}
       </div>
+    </div>
+  )
+}
+
+function McpSchemaSingleSelectField({
+  field,
+  label,
+  initial,
+  locked,
+  allowEmpty,
+  options,
+}: {
+  field: string
+  label: string
+  initial: string
+  locked: boolean
+  allowEmpty: boolean
+  options: ReadonlyArray<{ value: string; label: string }>
+}) {
+  const [value, setValue] = useState(initial)
+  const items = useMemo(
+    () => (allowEmpty ? [{ value: '', label: '—' }, ...options] : options),
+    [allowEmpty, options],
+  )
+  return (
+    <div className={`${styles['permission-suggestion']}`}>
+      <label>{label}</label>
+      <input type="hidden" data-schema-field={field} value={value} />
+      <DropdownSelect
+        size="xs"
+        style={{ marginLeft: 8 }}
+        value={value}
+        disabled={locked}
+        ariaLabel={label}
+        items={items}
+        onChange={setValue}
+      />
     </div>
   )
 }

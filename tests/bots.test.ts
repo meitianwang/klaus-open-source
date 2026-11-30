@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,6 +11,7 @@ import { kvSet } from '../main/services/settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../shared/sidebar-preferences';
 import {
   BOT_GROUP_MAX_MEMBER_TURNS,
+  computeBotAvatarCropGeometry,
   computeDueLookAroundSlot,
   computeNextLookAroundSlot,
   resolveBotGroupInitialAudience,
@@ -776,5 +777,119 @@ test('BotGroupsService runs isolated member sessions, incremental room quotes, c
   });
 });
 
+test('BotsService persists custom Bot avatars as isolated image files, validates magic bytes, keeps bot.json compact, and propagates avatar changes to Bot groups', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const groupEvents: BotGroupPushEvent[] = [];
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: `avatar-sess-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+      emitGroupEvent: ev => groupEvents.push(ev),
+    });
 
+    // 1x1 transparent PNG
+    const validPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const validPngDataUrl = `data:image/png;base64,${validPngBase64}`;
 
+    // Minimal valid RIFF/WEBP container header + VP8L payload
+    const webpBytes = Buffer.concat([
+      Buffer.from('RIFF', 'ascii'),
+      Buffer.from([0x14, 0x00, 0x00, 0x00]),
+      Buffer.from('WEBP', 'ascii'),
+      Buffer.from('VP8L', 'ascii'),
+      Buffer.from([0x08, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11]),
+    ]);
+    const validWebpDataUrl = `data:image/webp;base64,${webpBytes.toString('base64')}`;
+
+    // Reject spoofed/non-image payloads without creating stray bot folders.
+    await assert.rejects(
+      () => bots.create({ name: 'Spoof Bot', avatarDataUrl: 'data:image/png;base64,QUFBQUFBQUFB' }),
+      /Invalid Bot avatar image content/,
+    );
+    await assert.rejects(
+      () => bots.create({ name: 'Script Bot', avatarDataUrl: 'data:text/html;base64,PHNjcmlwdD4=' }),
+      /Invalid Bot avatar image format/,
+    );
+
+    // Create Bot with custom PNG avatar.
+    const { bot: designBot } = await bots.create({
+      name: 'Design Bot',
+      tone: 'aurora',
+      glyph: 'pen',
+      avatarDataUrl: validPngDataUrl,
+    });
+    const { bot: peerBot } = await bots.create({
+      name: 'Peer Bot',
+      tone: 'cobalt',
+      glyph: 'code',
+    });
+
+    assert.equal(designBot.avatarFile, 'avatar.png');
+    assert.equal(designBot.avatarDataUrl, validPngDataUrl);
+    assert.equal(existsSync(join(designBot.botDir, 'avatar.png')), true);
+
+    // bot.json only stores `avatarFile` filename, never raw base64 data.
+    const rawBotJson = readFileSync(join(designBot.botDir, 'bot.json'), 'utf8');
+    const parsedJson = JSON.parse(rawBotJson) as Record<string, unknown>;
+    assert.equal(parsedJson.avatarFile, 'avatar.png');
+    assert.equal('avatarDataUrl' in parsedJson, false);
+
+    // Group snapshot carries member custom avatarDataUrl.
+    const { group } = await bots.createGroup({
+      name: 'Design Sync',
+      botIds: [designBot.id, peerBot.id],
+    });
+    assert.equal(group.memberSnapshots.find(m => m.botId === designBot.id)?.avatarDataUrl, validPngDataUrl);
+    assert.equal(group.memberSnapshots.find(m => m.botId === peerBot.id)?.avatarDataUrl, undefined);
+
+    // Updating non-avatar fields preserves custom avatar.
+    const { bot: afterDesc } = await bots.update({
+      id: designBot.id,
+      description: 'UI & brand visual specialist',
+    });
+    assert.equal(afterDesc.avatarDataUrl, validPngDataUrl);
+    assert.equal(existsSync(join(designBot.botDir, 'avatar.png')), true);
+
+    // Replacing PNG with WebP removes stale avatar.png and broadcasts updated group snapshot.
+    groupEvents.length = 0;
+    const { bot: afterWebp } = await bots.update({
+      id: designBot.id,
+      avatarDataUrl: validWebpDataUrl,
+    });
+    assert.equal(afterWebp.avatarFile, 'avatar.webp');
+    assert.equal(afterWebp.avatarDataUrl, validWebpDataUrl);
+    assert.equal(existsSync(join(designBot.botDir, 'avatar.webp')), true);
+    assert.equal(existsSync(join(designBot.botDir, 'avatar.png')), false);
+    const groupChangedEv = groupEvents.find(ev => ev.type === 'groups-changed');
+    assert.ok(groupChangedEv && groupChangedEv.type === 'groups-changed');
+    assert.equal(
+      groupChangedEv.snapshot.groups[0]?.memberSnapshots.find(m => m.botId === designBot.id)?.avatarDataUrl,
+      validWebpDataUrl,
+    );
+
+    // Clearing custom avatar (`avatarDataUrl: null`) deletes image file and omits `avatarFile` in bot.json.
+    const { bot: afterClear } = await bots.update({
+      id: designBot.id,
+      avatarDataUrl: null,
+    });
+    assert.equal(afterClear.avatarDataUrl, null);
+    assert.equal(afterClear.avatarFile, undefined);
+    assert.equal(existsSync(join(designBot.botDir, 'avatar.webp')), false);
+    const clearedJson = JSON.parse(readFileSync(join(designBot.botDir, 'bot.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal('avatarFile' in clearedJson, false);
+
+    // Pure crop geometry clamps landscape & zoomed offsets accurately.
+    const geoLandscape = computeBotAvatarCropGeometry(800, 400, 132, 1, { x: 999, y: -999 });
+    assert.equal(geoLandscape.drawHeight, 132);
+    assert.equal(geoLandscape.drawWidth, 264);
+    assert.equal(geoLandscape.clampedOffset.x, 66);
+    assert.equal(geoLandscape.clampedOffset.y, 0);
+
+    await bots.close();
+  });
+});
