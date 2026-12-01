@@ -13,6 +13,22 @@ export function localFilePath(file: File): string {
   return host()?.files?.getPathForFile(file) || ''
 }
 
+const unsupportedRemoteChannelsByHost = new Map<string, Map<string, Error>>()
+const unsupportedRemoteInvocation = 'Invalid remote desktop invocation'
+
+export function isUnsupportedRemoteInvocationError(error: unknown): boolean {
+  const value = error as { message?: unknown; data?: unknown } | null
+  if (String(value?.message ?? error).includes(unsupportedRemoteInvocation)) return true
+  try { return JSON.stringify(value?.data)?.includes(unsupportedRemoteInvocation) ?? false } catch { return false }
+}
+
+function rememberUnsupportedRemoteChannel(hostId: string, channel: string, error: unknown): void {
+  if (!isUnsupportedRemoteInvocationError(error)) return
+  const channels = unsupportedRemoteChannelsByHost.get(hostId) ?? new Map<string, Error>()
+  channels.set(channel, error instanceof Error ? error : new Error(unsupportedRemoteInvocation))
+  unsupportedRemoteChannelsByHost.set(hostId, channels)
+}
+
 const remoteChannels = new Set<string>(DESKTOP_REMOTE_CHANNELS)
 
 export interface DesktopDevice {
@@ -115,6 +131,7 @@ function mergeKnownDevices(rows: unknown): DesktopDevice[] {
 
 function applyAccountTransition(nextAccountId: string | null): void {
   if (deviceAccount !== undefined && deviceAccount !== nextAccountId) {
+    unsupportedRemoteChannelsByHost.clear()
     knownDevices = []
     cachedProjectsByHost.clear()
     sessionCatalog.reset(nextAccountId)
@@ -190,6 +207,7 @@ export function currentDevice(): string | null {
 }
 
 export function syncRemoteDeviceReconnecting(hostId: string, options?: { connect?: boolean }): void {
+  unsupportedRemoteChannelsByHost.delete(hostId)
   initializeRemoteDesktopBridge()
   const device = knownDevices.find(item => item.id === hostId)
   if (device && options?.connect !== false && !device.connected) {
@@ -208,6 +226,7 @@ export function syncRemoteDeviceReconnected(options?: { connect?: boolean }): vo
 }
 
 export function syncRemoteDeviceDisconnected(hostId: string, forget = true): void {
+  unsupportedRemoteChannelsByHost.delete(hostId)
   initializeRemoteDesktopBridge()
   if (forget && hostId) {
     const device = knownDevices.find(item => item.id === hostId)
@@ -310,6 +329,8 @@ export async function callOnDevice(hostId: string | null, channel: string, ...ar
   const nativeArgs = JSON.parse(JSON.stringify(mapDeviceIdentities(encodeBinary(args), hostId, 'to-host', { channel, kind: 'request' })))
   if (channel === 'chat:side-question' && typeof nativeArgs?.[0]?.requestId === 'string') clientRequestDevices.set(nativeArgs[0].requestId, hostId)
   try {
+    const unsupported = unsupportedRemoteChannelsByHost.get(hostId)?.get(channel)
+    if (unsupported) throw unsupported
     const result = await callLocal('remote-desktop:invoke', { hostId, channel, args: nativeArgs })
     const mapped = remoteResult(channel, result, hostId)
     if (
@@ -329,6 +350,7 @@ export async function callOnDevice(hostId: string | null, channel: string, ...ar
     if (channel === 'session:new' && mapped?.id) sessionCatalog.upsertSession('session:list', hostId, mapped)
     return mapped
   } catch (error) {
+    rememberUnsupportedRemoteChannel(hostId, channel, error)
     if (
       (channel === 'session:history' || (channel === 'session:history-page' && !nativeArgs?.[0]?.cursor))
       && typeof nativeArgs?.[0]?.sessionId === 'string'
@@ -379,6 +401,7 @@ function startRemoteEvents(): void {
   void listenIpcChannel('remote-desktop:status', (event: any) => {
     const state = event.payload?.args?.[0]
     if (!state || typeof state.hostId !== 'string') return
+    if (state.status === 'online') unsupportedRemoteChannelsByHost.delete(state.hostId)
     const device = knownDevices.find(row => row.id === state.hostId)
     if (device) {
       device.status = state.status
@@ -497,6 +520,9 @@ export async function callOnDeviceRead(hostId: string | null, channel: string, a
   if (!hostId) return callLocal(channel, ...args)
   if (!remoteChannels.has(channel)) throw unavailableAction(channel)
   options.signal?.throwIfAborted()
+  const unsupported = unsupportedRemoteChannelsByHost.get(hostId)?.get(channel)
+  if (unsupported) throw unsupported
+  startRemoteEvents()
   const requestId = crypto.randomUUID()
   const nativeArgs = JSON.parse(JSON.stringify(mapDeviceIdentities(encodeBinary(args), hostId, 'to-host', { channel, kind: 'request' })))
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -516,6 +542,9 @@ export async function callOnDeviceRead(hostId: string | null, channel: string, a
     const result = await Promise.race([operation, aborted])
     finished = true
     return remoteResult(channel, result, hostId)
+  } catch (error) {
+    rememberUnsupportedRemoteChannel(hostId, channel, error)
+    throw error
   } finally {
     finished = true
     if (timer) clearTimeout(timer)
@@ -578,10 +607,12 @@ const MISS_IS_UNDEFINED = new Set(['settings:kv:get'])
 export function call(channel: string, ...args: unknown[]): Promise<any> {
   if (channel === 'session:list' || channel === 'session:list-archived') return allDeviceSessions(channel)
   if (channel === 'session:runtime-state') return allDeviceSessionRuntimeState(args[0])
+  if (channel.startsWith('projects:') || channel === 'workspaces:list') return callLocal(channel, ...args)
   if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || ['worktree:list', 'worktree:configure', 'worktree:storage-delete'].includes(channel)) {
     return callLocal(channel, ...args)
   }
   const target = requestDevice(args, channel)
+  if (!target.explicit && (channel === 'workspaces:save' || channel === 'workspaces:delete')) return callLocal(channel, ...args)
   const requestId = (args[0] as any)?.requestId
   const localTerminal = channel.startsWith('terminal:') && typeof (args[0] as any)?.id === 'string'
     && !parseDeviceIdentity((args[0] as any).id) && !target.explicit

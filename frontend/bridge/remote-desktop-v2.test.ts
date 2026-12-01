@@ -187,3 +187,74 @@ describe('DeviceSessionCatalog cold-start seed and account isolation', () => {
     })
   })
 })
+
+it('keeps the local registry isolated and retries unsupported calls after reconnect', async () => {
+  const { call, callOnDevice, callOnDeviceRead, setDraftDevice, syncRemoteDeviceReconnecting } = await import('./ipc')
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const calls: any[] = []
+  const listeners = new Map<string, (event: unknown) => void>()
+  const fakeWindow = {
+    currentSessionId: 'device:remote-host:sess-1',
+    dispatchEvent: () => true,
+    __KLAUS_DESKTOP__: {
+      core: { invoke: async (_: string, payload: any) => {
+        calls.push(payload)
+        if (payload.channel === 'remote-desktop:invoke' && payload.args[0].channel === 'planning-input:pending') {
+          throw { message: 'Remote error', details: 'Invalid remote desktop invocation' }
+        }
+        return {}
+      } },
+      event: { listen: (name: string, handler: (event: unknown) => void) => { listeners.set(name, handler) } },
+    },
+  }
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: fakeWindow })
+  try {
+    const localCalls = [
+      ['projects:list'], ['projects:set-active', { path: '/tmp/a' }], ['projects:reorder', { keys: ['/tmp/a'] }],
+      ['workspaces:list'], ['workspaces:save', { name: 'Local', roots: ['/tmp/a'] }], ['workspaces:delete', { id: 'ws-1' }],
+    ] as const
+    for (const sessionId of ['device:remote-host:sess-1', '']) {
+      fakeWindow.currentSessionId = sessionId
+      setDraftDevice(sessionId ? null : 'remote-host')
+      for (const [channel, ...args] of localCalls) await call(channel, ...args)
+    }
+    expect(calls.map(row => row.channel)).toEqual([...localCalls, ...localCalls].map(([channel]) => channel))
+    await call('workspaces:save', { id: 'device:remote-host:ws-1', name: 'Remote', roots: ['/r'] })
+    expect(calls.at(-1)?.args[0]).toMatchObject({ hostId: 'remote-host', channel: 'workspaces:save', args: [{ id: 'ws-1' }] })
+    await callOnDevice('remote-host', 'projects:list')
+    expect(calls.at(-1)?.args[0]).toMatchObject({ hostId: 'remote-host', channel: 'projects:list' })
+
+    const pending = (hostId = 'remote-host') => callOnDevice(hostId, 'planning-input:pending', { sessionId: 'sess-1' }).catch(error => error)
+    const attempts = () => calls.filter(row => row.args[0]?.channel === 'planning-input:pending').length
+    const error = await pending()
+    expect(error).toBeInstanceOf(Error)
+    expect(await pending()).toBe(error)
+    const caught = await callOnDeviceRead('remote-host', 'planning-input:pending', [{ sessionId: 'sess-1' }]).catch(err => err)
+    expect(caught).toBe(error)
+    expect(attempts()).toBe(1)
+    await pending('other-host')
+    expect(attempts()).toBe(2)
+    syncRemoteDeviceReconnecting('remote-host')
+    const readError = await callOnDeviceRead('remote-host', 'planning-input:pending', [{ sessionId: 'sess-1' }]).catch(error => error)
+    expect(await pending()).toBe(readError)
+    expect(attempts()).toBe(3)
+    listeners.get('ipc:remote-desktop:status')!({ payload: { args: [{ hostId: 'remote-host', status: 'online' }] } })
+    await pending()
+    expect(attempts()).toBe(4)
+  } finally {
+    setDraftDevice(null)
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
+it('isolates remote sidebar selection and suppresses only passive planning failures', () => {
+  const source = readFileSync(new URL('../src/chat/chat.ts', import.meta.url), 'utf8')
+  expect(source).toContain('if (parseDeviceProjectKey(workdir) || parseDeviceIdentity(workdir)) workdir = null')
+  expect(source).toContain('!isFriendStateKey(key) && !parseDeviceProjectKey(key)')
+  expect(source).toContain('pendingNewChatWorkdir && !getDraftDevice()')
+  expect(source).toContain('setActiveProjectWorkdir(currentComposerHostId() ? null : next,')
+  expect(source).toMatch(/if \(isUnsupportedRemoteInvocationError\(error\) \|\| parseDeviceIdentity\(sessionId\)\) return\s+if .*planning_questions_load_failed/)
+  expect(source).toMatch(/parseDeviceIdentity\(sessionId\)\) composerSpecEnabled = false\s+else showToast\(tt\('planning_mode_failed'\)\)/)
+  expect(source.slice(source.indexOf('async function toggleComposerSpecEnabled()'))).toContain("} catch { showToast(tt('planning_mode_failed')) }")
+})

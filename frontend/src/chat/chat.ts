@@ -284,7 +284,7 @@ import { createQuickInputConsumer } from './quick-input-submission'
 import { shouldRestoreWelcomeRunMode, type DraftRunMode } from './draft-run-mode'
 import { executionModeFlags, resolveSessionExecutionMode, runContextControls, runContextRowVisible, type RunTargetKind, type SessionExecutionMode } from './run-context'
 import { deviceIdentity, parseDeviceIdentity } from '../../bridge/remote-identity'
-import { cachedDevices, callOnDevice, desktopDevices, getDraftDevice, initializeRemoteDesktopBridge, setDraftDevice } from '../../bridge/ipc'
+import { cachedDevices, callOnDevice, desktopDevices, getDraftDevice, initializeRemoteDesktopBridge, isUnsupportedRemoteInvocationError, setDraftDevice } from '../../bridge/ipc'
 import { mountDeviceLocation, sortDevicesDeterministically, type DeviceLocationController } from './device-location'
 import { DeviceDraftRevision, prepareDeviceDraftFiles, retainLocalDeviceSessions } from './device-draft-selection'
 import {
@@ -2474,7 +2474,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       klausApi.session.getPermissionMode
         ? klausApi.session.getPermissionMode(sessionId).catch(() => null)
         : Promise.resolve(null),
-      klausApi.session.getUltraMode(sessionId),
+      klausApi.session.getUltraMode(sessionId).catch(() => ({ enabled: false })),
     ])
     if (revision !== sideComposerModelRevision || sessionId !== window.klausSideSurfaceSessionId?.()) return
     if (resolved.source !== saved.source || resolved.mode !== saved.mode) return
@@ -5242,6 +5242,7 @@ function resolveCanonicalProjectRoot(workdir: string | null): string | null {
 }
 
 function setActiveProjectWorkdir(workdir: string | null, options: { render?: boolean; refreshWorkdir?: boolean } = {}) {
+  if (parseDeviceProjectKey(workdir) || parseDeviceIdentity(workdir)) workdir = null
   // A managed worktree is never a project identity: activating one selects its
   // origin repository instead of registering the scratch directory.
   const next = resolveCanonicalProjectRoot(projectIdentityForWorkdir(normalizeProjectWorkdir(workdir)))
@@ -6105,7 +6106,7 @@ function toggleProjectSidebarItem(workdirOrKey: string | null) {
   const nextOpen = !currentlyOpen
   // A project row click only changes the visible sidebar selection. The next
   // conversation target changes only through an explicit new-chat entry.
-  if (!isWorkspaceStateKey(key) && !isFriendStateKey(key)) {
+  if (!isWorkspaceStateKey(key) && !isFriendStateKey(key) && !parseDeviceProjectKey(key)) {
     setActiveProjectWorkdir(key, { render: false, refreshWorkdir: false })
   }
   if (!nextOpen) {
@@ -6326,7 +6327,13 @@ function projectPickerItems() {
 }
 
 function revealProjectChoiceInSidebar(workdir: string | null, options: { draft?: boolean } = {}) {
-  const key = resolveCanonicalProjectRoot(normalizeProjectWorkdir(workdir))
+  const hostId = currentComposerHostId()
+  const normalized = normalizeProjectWorkdir(workdir)
+  if (hostId) {
+    revealProjectInSidebar(deviceSectionKey(hostId), normalized ? deviceProjectKey(hostId, normalized) : null, options)
+    return
+  }
+  const key = resolveCanonicalProjectRoot(normalized)
   if (key) {
     revealProjectInSidebar('projects', key, options)
     return
@@ -6367,7 +6374,7 @@ async function setProjectForCurrentNewConversation(workdir: string | null) {
       sessions = sessions.map((s) => s.id === window.currentSessionId ? { ...s, workdir: null, workspaceId: null } : s)
     }
   }
-  setActiveProjectWorkdir(next, { render: false, refreshWorkdir: false })
+  setActiveProjectWorkdir(currentComposerHostId() ? null : next, { render: false, refreshWorkdir: false })
   renderSessionList()
   await refreshWorkdirButton()
 }
@@ -6375,7 +6382,9 @@ async function setProjectForCurrentNewConversation(workdir: string | null) {
 // Open (and reveal) a workspace container in the sidebar, mirroring
 // revealProjectChoiceInSidebar but keyed by the `ws:<id>` container key.
 function revealWorkspaceChoiceInSidebar(workspaceId: string, options: { draft?: boolean } = {}) {
-  revealProjectInSidebar('projects', workspaceContainerKey(workspaceId), options)
+  const hostId = currentComposerHostId()
+  if (hostId) revealProjectInSidebar(deviceSectionKey(hostId), deviceWorkspaceKey(hostId, workspaceId), options)
+  else revealProjectInSidebar('projects', workspaceContainerKey(workspaceId), options)
 }
 
 // Select a WORKSPACE as the run target of the current new chat (or an editable
@@ -6513,7 +6522,7 @@ async function connectRemoteDeviceFromProjectPicker(overrideHostId?: string | nu
         labels: picked.label ? { ...existing.labels, [norm]: picked.label } : existing.labels,
         activeRoot: norm,
       })
-      void callOnDevice(picked.hostId, 'projects:add', norm, picked.label || undefined)
+      void callOnDevice(picked.hostId, 'projects:add', { path: norm, label: picked.label || undefined })
         .then(() => refreshRemoteHostProjects(picked.hostId))
         .catch(() => {})
     }
@@ -7190,7 +7199,7 @@ async function removeProject(project: { key?: string; workdir: string; name: str
   }
 
   if (remoteHostId) {
-    const state = await callOnDevice(remoteHostId, 'projects:remove', workdir)
+    const state = await callOnDevice(remoteHostId, 'projects:remove', { path: workdir })
       .catch((err: unknown) => ({ error: String(err) })) as { roots?: Array<string | { path?: string }>; labels?: Record<string, string>; error?: string } | null
     if (state?.error) {
       syncAfterProjectRemoval(workdir, deletedIds)
@@ -9629,7 +9638,7 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   }
   if (pendingNewChatWorkspaceId) {
     setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
-  } else if (pendingNewChatWorkdir) {
+  } else if (pendingNewChatWorkdir && !getDraftDevice()) {
     setActiveProjectWorkdir(pendingNewChatWorkdir, { render: false, refreshWorkdir: false })
   } else {
     setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
@@ -13900,7 +13909,10 @@ window.addEventListener('klaus:session-change', () => {
   const token = planningQuestionReadToken(sessionId)
   void klausApi.planningInput.pending(sessionId).then((result: PlanningInputRequest[]) => {
     if (reconcilePlanningQuestionRead(sessionId, result, token)) for (const request of result) ingestPlanningQuestion(request)
-  }).catch(() => { if (window.currentSessionId === sessionId && !sessionDeletePending.has(sessionId)) showToast(tt('planning_questions_load_failed')) })
+  }).catch((error: unknown) => {
+    if (isUnsupportedRemoteInvocationError(error) || parseDeviceIdentity(sessionId)) return
+    if (window.currentSessionId === sessionId && !sessionDeletePending.has(sessionId)) showToast(tt('planning_questions_load_failed'))
+  })
 })
 
 function applyPlanningUpdated({ sessionId, planning }: { sessionId: string; planning: PlanningSnapshot }) {
@@ -13978,7 +13990,14 @@ async function toggleComposerGoalEnabled(forceEnable = false): Promise<boolean> 
     try {
       if (!valid()) return rejected()
       const ready = await leavePlanningForGoal({ valid,
-        read: () => klausApi.session.getCollaborationMode(targetSessionId),
+        read: async () => {
+          try { return await klausApi.session.getCollaborationMode(targetSessionId) } catch (error) {
+            if (parseDeviceIdentity(targetSessionId) && isUnsupportedRemoteInvocationError(error)) {
+              return { planning: { mode: 'default' as const, revision: 0, proposedPlan: null } }
+            }
+            throw error
+          }
+        },
         setDefault: () => klausApi.session.setCollaborationMode(targetSessionId, 'default'),
         apply: planning => applyPlanningUpdated({ sessionId: targetSessionId, planning }),
       })
@@ -14302,9 +14321,10 @@ async function refreshComposerSpecEnabled() {
     const result = await klausApi.session.getCollaborationMode(sessionId)
     if (sessionId !== window.currentSessionId || generation !== specModeRevision) return composerSpecEnabled
     applyPlanningUpdated({ sessionId, planning: result.planning })
-  } catch {
+  } catch (error) {
     if (sessionId !== window.currentSessionId || generation !== specModeRevision || sessionDeletePending.has(sessionId)) return composerSpecEnabled
-    showToast(tt('planning_mode_failed'))
+    if (isUnsupportedRemoteInvocationError(error) || parseDeviceIdentity(sessionId)) composerSpecEnabled = false
+    else showToast(tt('planning_mode_failed'))
   }
   updateSpecBadge()
   return composerSpecEnabled
