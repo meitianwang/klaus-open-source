@@ -229,8 +229,11 @@ import {
   syncBotsProjectionOnly,
 } from './sidebar/module-sessions-bridge'
 import {
+  acknowledgeBotHomeSeen,
   botGroupScopeId,
   computeTotalBotsAttention,
+  findBotByHomeSessionId,
+  findBotById,
   getBotsState,
   isBotHomeSession,
   isInternalBotMemberOrLookSession,
@@ -1355,6 +1358,9 @@ let projectPickerReadOnly = false
 // 为 null 时反之，由 setCurrentNonChatView() 集中维护。
 let currentNonChatView: string | null = null
 let lastExtensionSubView: ExtensionSubView = 'mcp'
+let pendingBotHomeNavigation = false
+let pendingBotHomeSessionId: string | null = null
+let activeBotGroupRoomId: string | null = null
 
 function delay(ms: number) {
   return new Promise((resolve: (v?: unknown) => void) => setTimeout(resolve, ms))
@@ -1542,11 +1548,16 @@ function isSidebarSessionWorking(sessionId: string) {
 }
 
 function isSessionOpenInChatView(sessionId: string) {
+  const settingsOpen = typeof document !== 'undefined' && !!document.getElementById('settings-view')?.classList.contains('active')
+  const groupRoomOpen = typeof activeBotGroupRoomId !== 'undefined' && !!activeBotGroupRoomId
   return !!sessionId
     && sessionId === window.currentSessionId
     && !currentNonChatView
+    && !groupRoomOpen
+    && !settingsOpen
     && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
 }
+;(window as any).klausIsSessionOpenInChatView = isSessionOpenInChatView
 
 function isSidebarSessionCompleteUnread(sessionId: string) {
   return !!sessionId && sidebarCompletedSessions.has(sessionId) && !isSidebarSessionWorking(sessionId)
@@ -1646,13 +1657,118 @@ function channelSessionUnreadCount(sessionId: string): number {
   return isSidebarSessionCompleteUnread(sessionId) ? 1 : 0
 }
 
+function resolveDispatchedOwnerBot(sessionId: string): { bot: NonNullable<ReturnType<typeof findBotById>>; isChannel: boolean } | null {
+  if (!sessionId || parseDeviceIdentity(sessionId)) return null
+  const botsSnap = getBotsState()
+  const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
+  if (!known) {
+    const projected = botsSnap.dispatchedSessions.find(item => item.id === sessionId)
+    const bot = projected ? findBotById(projected.botId) : null
+    return bot ? { bot, isChannel: Boolean(projected?.channelId) } : null
+  }
+  if (
+    known.threadSource === 'bot'
+    || known.hostMetadata?.threadSource === 'bot'
+    || botsSnap.bots.some(b => b.homeSessionId === sessionId)
+    || isInternalBotMemberOrLookSession(sessionId, known, botsSnap)
+  ) {
+    return null
+  }
+  const rawMetaChannel = known.hostMetadata?.channel
+  const metaChannel = typeof rawMetaChannel === 'object' && rawMetaChannel !== null && !Array.isArray(rawMetaChannel)
+    ? (rawMetaChannel as Record<string, unknown>)
+    : null
+  const detectedChannel = detectChannelPrefix(sessionId, known)
+    || (typeof metaChannel?.channelId === 'string' ? metaChannel.channelId : null)
+    || (typeof rawMetaChannel === 'string' ? rawMetaChannel : null)
+  if (known.threadSource === 'channel' || known.hostMetadata?.threadSource === 'channel' || detectedChannel) {
+    const chatType = typeof metaChannel?.chatType === 'string' ? metaChannel.chatType : null
+    if (chatType === 'direct' || chatType === 'private') return null
+    const channelOwner = detectedChannel
+      ? botsSnap.bots.find(b => (b.boundChannels || []).includes(detectedChannel)) ?? null
+      : null
+    if (channelOwner) return { bot: channelOwner, isChannel: true }
+    if (!botsSnap.loaded) {
+      const fallbackId = (typeof metaChannel?.botId === 'string' ? metaChannel.botId : null)
+        || known.initiatedByBotId
+        || (typeof known.hostMetadata?.initiatedByBotId === 'string' ? known.hostMetadata.initiatedByBotId : null)
+      const fallbackBot = findBotById(fallbackId)
+      return fallbackBot ? { bot: fallbackBot, isChannel: true } : null
+    }
+    return null
+  }
+  const delegatedParent = known.delegatedFrom || (typeof known.hostMetadata?.delegatedFrom === 'string' ? known.hostMetadata.delegatedFrom : null)
+  const parentBot = delegatedParent ? findBotByHomeSessionId(delegatedParent) : null
+  const botId = known.initiatedByBotId
+    || (typeof known.hostMetadata?.initiatedByBotId === 'string' ? known.hostMetadata.initiatedByBotId : null)
+    || parentBot?.id
+    || null
+  const bot = findBotById(botId)
+  return bot ? { bot, isChannel: false } : null
+}
+
+function markBotOwnedDispatchedSessionsSeen(botId: string, homeSessionId?: string | null) {
+  if (!botId) return
+  if (homeSessionId) markSidebarSessionSeen(homeSessionId, { render: false })
+  for (const s of sessions) {
+    if (!s?.id || parseDeviceIdentity(s.id)) continue
+    const owner = resolveDispatchedOwnerBot(s.id)
+    if (!owner || owner.bot.id !== botId || owner.isChannel) continue
+    if (!isSidebarSessionWorking(s.id) && sidebarSessionWait(s.id).count === 0) {
+      markSidebarSessionSeen(s.id, { render: false })
+    }
+  }
+  for (const item of getBotsState().dispatchedSessions) {
+    if (item.botId !== botId || item.channelId || item.working || item.waiting) continue
+    markSidebarSessionSeen(item.id, { render: false })
+  }
+}
+;(window as any).klausMarkBotSessionsSeen = markBotOwnedDispatchedSessionsSeen
+
+function pruneInternalBotUnreadSessions() {
+  if (sidebarCompletedSessions.size === 0 || typeof isInternalBotMemberOrLookSession !== 'function' || typeof getBotsState !== 'function') return
+  const botsSnap = getBotsState()
+  let changed = false
+  for (const id of [...sidebarCompletedSessions]) {
+    const known = typeof findKnownSession === 'function' ? findKnownSession(id) : null
+    if (isInternalBotMemberOrLookSession(id, known, botsSnap)) {
+      sidebarCompletedSessions.delete(id)
+      changed = true
+    }
+  }
+  if (changed) persistSidebarCompletedSessions()
+}
+
 function markSidebarSessionCompleted(sessionId: string) {
-  if (isInternalBotMemberOrLookSession(sessionId, findKnownSession(sessionId))) return
   if (!sessionId) return
+  if (typeof isInternalBotMemberOrLookSession === 'function') {
+    const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
+    if (isInternalBotMemberOrLookSession(sessionId, known)) return
+  }
   if (isSessionOpenInChatView(sessionId)) {
     if (typeof sharedChannelUnread === 'function') sharedChannelUnread().noteTurnAborted(sessionId)
     const hadChannelUnread = typeof sharedChannelUnread === 'function' && sharedChannelUnread().countOf(sessionId) > 0
     if (sidebarCompletedSessions.has(sessionId) || hadChannelUnread) markSidebarSessionSeen(sessionId)
+    const isRemote = typeof parseDeviceIdentity === 'function' && !!parseDeviceIdentity(sessionId)
+    const openBot = !isRemote && typeof findBotByHomeSessionId === 'function' ? findBotByHomeSessionId(sessionId) : null
+    if (openBot && typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(openBot.id, { notify: true })
+    return
+  }
+  const dispatchedOwner = typeof resolveDispatchedOwnerBot === 'function' ? resolveDispatchedOwnerBot(sessionId) : null
+  if (dispatchedOwner?.bot.homeSessionId && isSessionOpenInChatView(dispatchedOwner.bot.homeSessionId)) {
+    if (!dispatchedOwner.isChannel) {
+      if (sidebarCompletedSessions.has(sessionId)) markSidebarSessionSeen(sessionId)
+      if (typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(dispatchedOwner.bot.id, { notify: true })
+      return
+    }
+    const channelChangedWhileOpen = typeof sharedChannelUnread === 'function'
+      ? sharedChannelUnread().noteTurnCompleted(sessionId, { knownChannel: knownChannelVerdict(sessionId) })
+      : false
+    if (typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(dispatchedOwner.bot.id, { notify: true })
+    if (channelChangedWhileOpen) {
+      renderSessionList()
+      syncSidebarToolbar()
+    }
     return
   }
   const before = sidebarSessionStatusKind(sessionId)
@@ -8130,6 +8246,7 @@ function renderSessionList() {
 }
 
 function syncBotsSidebarSessions() {
+  pruneInternalBotUnreadSessions()
   if (typeof syncBotsProjectionOnly !== 'function') return
   syncBotsProjectionOnly({
     sessions,
@@ -8145,6 +8262,7 @@ function syncBotsSidebarSessions() {
 }
 
 function syncSecondarySidebarModulePanes() {
+  pruneInternalBotUnreadSessions()
   if (typeof runSecondarySidebarSync !== 'function') return
   runSecondarySidebarSync({
     sessions,
@@ -9196,6 +9314,14 @@ async function switchSession(id: string) {
   const turnNavigationLease = turnNavigationController?.suspend('session-switch')
   try {
   const mySeq = ++switchSeq
+  const leavingVisibleBot = (() => {
+    if (typeof activeOpenChatSessionId !== 'function' || typeof findBotByHomeSessionId !== 'function') return null
+    const prevOpenId = activeOpenChatSessionId()
+    const isRemote = typeof parseDeviceIdentity === 'function' && !!parseDeviceIdentity(prevOpenId || '')
+    if (!prevOpenId || prevOpenId === id || isRemote) return null
+    return isSessionOpenInChatView(prevOpenId) ? findBotByHomeSessionId(prevOpenId) : null
+  })()
+  if (leavingVisibleBot && typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(leavingVisibleBot.id)
   // Leaving global full-screen overlays.
   if (typeof window.hideCronView === 'function') window.hideCronView()
   if (typeof window.hideMcpView === 'function') window.hideMcpView()
@@ -9277,6 +9403,10 @@ async function switchSession(id: string) {
   void refreshFriendInbox()
   resetHistoryBrowsing()
   markSidebarSessionSeen(id, { render: false })
+  if (!(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(id)) && typeof findBotByHomeSessionId === 'function') {
+    const enteringBot = findBotByHomeSessionId(id)
+    if (enteringBot && typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(enteringBot.id)
+  }
 
   // Commit the visible conversation before any unrelated host IPC. An existing
   // session whose history has not arrived yet owns the transcript loading
@@ -17021,6 +17151,10 @@ const settleOpenUnreadSession = () => {
   if (sidebarCompletedSessions.has(openId) || hasFriendUnread || hasChannelUnread) {
     markSidebarSessionSeen(openId)
   }
+  if (!parseDeviceIdentity(openId)) {
+    const openBot = findBotByHomeSessionId(openId)
+    if (openBot) acknowledgeBotHomeSeen(openBot.id, { notify: true })
+  }
 }
 window.addEventListener('focus', settleOpenUnreadSession)
 document.addEventListener('visibilitychange', () => {
@@ -18243,9 +18377,6 @@ btnSend.addEventListener('click', () => {
     send()
   }
 })
-let pendingBotHomeNavigation = false
-let pendingBotHomeSessionId: string | null = null
-let activeBotGroupRoomId: string | null = null
 
 function activeBotGroupScope(): string | null {
   return activeBotGroupRoomId ? botGroupScopeId(activeBotGroupRoomId) : null
@@ -18293,7 +18424,7 @@ function currentPrimaryRailSection(): PrimaryRailSection {
 
 function activeOpenChatSessionId(): string | null {
   const settingsOpen = !!document.getElementById('settings-view')?.classList.contains('active')
-  if (settingsOpen || currentNonChatView) return null
+  if (settingsOpen || currentNonChatView || activeBotGroupRoomId) return null
   return window.currentSessionId ?? null
 }
 
@@ -18494,6 +18625,11 @@ function openBotsOverlaySurface() {
   preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona',
 ) => {
   if (!groupId) return
+  const leavingOpenId = activeOpenChatSessionId()
+  if (leavingOpenId && !parseDeviceIdentity(leavingOpenId) && isSessionOpenInChatView(leavingOpenId)) {
+    const leavingBot = findBotByHomeSessionId(leavingOpenId)
+    if (leavingBot) acknowledgeBotHomeSeen(leavingBot.id)
+  }
   clearPendingBotHomeNavigation()
   const prevScopeOrSession = activeBotGroupScope() ?? window.currentSessionId ?? null
   const nextScope = botGroupScopeId(groupId)

@@ -5344,6 +5344,50 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
     nextDelta = '<system-reminder>SHOULD_NOT_APPEAR</system-reminder>';
     assertEqual((await service.deliverDelegation('thread', { text: 'Friend envelope', displayText: 'Hi', external: true })).ok, true, 'external friend delivery admitted');
     assertEqual(seenCalls.length, 2, 'external friend delivery skips botTurnContext');
+
+    // 4. Automatic Bot Worker wakeups (`botWorkerWakeup: true`) activate runtime status without emitting a user_message bubble or follow_up delegation bubble.
+    state.clearTurnRunning('thread');
+    pushed.length = 0;
+    client.replySubmit('start-if-idle', 'delegated-worker-wakeup');
+    assertEqual((await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true })).ok, true, 'idle worker wakeup admitted');
+    assertEqual(pushed.some(event => object(event)?.type === 'session_runtime_status' && object(event)?.status === 'active'), true, 'worker wakeup activates live runtime status');
+    assertEqual(pushed.some(event => object(event)?.type === 'user_message'), false, 'worker wakeup suppresses live user_message bubble');
+
+    pushed.length = 0;
+    client.replySubmit('steer');
+    state.markTurnRunning('thread', 'active-turn-2');
+    assertEqual((await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true })).ok, true, 'steered worker wakeup admitted');
+    const workerSteer = rowAt(client.sentSubmit('steer'), 1, 'worker steer wakeup');
+    client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: workerSteer.submissionId, steered: { applied: true } } } });
+    const workerApplied = pushed.find(event => object(event)?.type === 'follow_up_status' && object(event)?.state === 'applied');
+    assertEqual(object(workerApplied)?.delegation, undefined, 'steered worker wakeup suppresses live-delegation bubble');
+
+    // 5. History projection drops both explicit `botWorkerWakeup` user rows and historical persisted Worker wakeups carrying trailing `<system-reminder>`, while retaining genuine user & peer-delegation rows.
+    const historicalWakeup = `${encodeDelegationEnvelope('任务「扫描本机剪辑工程与成片记录」已完成本轮处理：\n\n### 工程清单\n- demo', 'worker-legacy')}\n\n<system-reminder>\n### Dispatched Worker Conversations\n- demo\n</system-reminder>`;
+    const peerDelegationWithReminder = `${encodeDelegationEnvelope('Please inspect clip timeline.', 'peer-bot-1')}\n\n<system-reminder>\n### Dispatched Worker Conversations\n- demo\n</system-reminder>`;
+    const projected = projectSessionHistory({
+      history: [
+        { type: 'user', uuid: 'u-real', content: [{ type: 'text', text: '看下本机都剪辑过什么' }] },
+        { type: 'assistant', uuid: 'a-1', content: [{ type: 'text', text: '已派发扫描任务。', phase: 'final_answer' }] },
+        { type: 'user', uuid: 'u-legacy-wakeup', content: [{ type: 'text', text: historicalWakeup }], localRender: { displayText: 'raw worker dump' } },
+        { type: 'assistant', uuid: 'a-2', content: [{ type: 'text', text: '扫描已完成，共有 11 个工程。', phase: 'final_answer' }] },
+        { type: 'user', uuid: 'u-tagged-wakeup', content: [{ type: 'text', text: envelopeText }] },
+        { type: 'system', subtype: 'user_display', text: JSON.stringify({ messageUuid: 'u-tagged-wakeup', localRender: { botWorkerWakeup: true } }) },
+        { type: 'user', uuid: 'u-inline-wakeup', content: [{ type: 'text', text: envelopeText }], localRender: { botWorkerWakeup: true } },
+        { type: 'user', uuid: 'u-peer', content: [{ type: 'text', text: peerDelegationWithReminder }], localRender: { displayText: 'Please inspect clip timeline.' } },
+      ],
+      historyTurnIds: {
+        'u-real': 't-1',
+        'a-1': 't-1',
+        'u-legacy-wakeup': 't-2',
+        'a-2': 't-2',
+        'u-tagged-wakeup': 't-3',
+        'u-inline-wakeup': 't-3b',
+        'u-peer': 't-4',
+      },
+    }, 'bot-home') as Record<string, Json>;
+    const projectedUuids = (projected.messages as Array<Record<string, Json>>).map(row => row.uuid);
+    assertDeepEqual(projectedUuids, ['u-real', 'a-1', 'a-2', 'u-peer'], 'history projection filters Worker wakeups while preserving real user, assistant, and peer delegation rows');
   } finally {
     await service.shutdown();
   }

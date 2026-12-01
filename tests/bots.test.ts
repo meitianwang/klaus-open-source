@@ -307,6 +307,9 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     );
     assert.equal((resumedRes as { success?: boolean }).success, true);
     assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.request.displayText, 'Check staging logs please.');
+    assert.equal(parseDelegationEnvelope(deliveries[0]!.request.text)?.input, 'Check staging logs please.');
+    assert.match(deliveries[0]!.request.text, /<system-reminder>[\s\S]*Peer Bot request from/);
 
     // 7. Reply-driven promotion (`sidebar.promote_on_reply`) promotes the replying Bot when on,
     //    and preserves Bot order while still advancing `updatedAt` when off.
@@ -1103,15 +1106,18 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
     assert.match(bots.listItems(bot.id)[0]?.question ?? '', /npm run verify:dropdowns/);
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0]?.targetId, homeSessionId);
+    assert.equal(deliveries[0]?.request.botWorkerWakeup, true);
+    assert.equal(deliveries[0]?.request.displayText, undefined);
     const blockerEnvelope = parseDelegationEnvelope(deliveries[0]!.request.text);
     assert.equal(blockerEnvelope?.sourceThreadId, workerId);
     assert.match(blockerEnvelope?.input ?? '', /npm run verify:dropdowns/);
     deliveries.length = 0;
 
     // 4. Streaming commentary + final_answer + done picks final_answer, strips directives, wakes coordinator once, and disarms.
+    const longTail = `Detailed scan findings:\n${'- item entry with path and timestamp\n'.repeat(60)}Final line intact.`;
     bots.observeChatEvents([
       { type: 'text_delta', sessionId: workerId, turnId: 'turn-1', messageId: 'm-comment', phase: 'commentary', text: 'Checking files first...' },
-      { type: 'text_delta', sessionId: workerId, turnId: 'turn-1', messageId: 'm-final', phase: 'final_answer', text: 'Replaced 4 native selects with SelectMenu.\n::created-thread{threadId="nested-ignore"}\nAll tests green.' },
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-1', messageId: 'm-final', phase: 'final_answer', text: `Replaced 4 native selects with SelectMenu.\n::created-thread{threadId="nested-ignore"}\n${longTail}\nAll tests green.` },
       { type: 'done', sessionId: workerId, turnId: 'turn-1' },
       { type: 'done', sessionId: workerId, turnId: 'turn-1' },
     ]);
@@ -1119,9 +1125,13 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
 
     assert.equal(bots.listItems(bot.id)[0]?.status, 'done');
     assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.request.botWorkerWakeup, true);
+    assert.equal(deliveries[0]?.request.displayText, undefined);
     const doneEnvelope = parseDelegationEnvelope(deliveries[0]!.request.text);
     assert.equal(doneEnvelope?.sourceThreadId, workerId);
     assert.match(doneEnvelope?.input ?? '', /Replaced 4 native selects with SelectMenu/);
+    assert.match(doneEnvelope?.input ?? '', /Final line intact\./);
+    assert.ok((bots.workerLifecycle.ownerForWorker(workerId)?.lastSummary?.length ?? 0) <= 1_200);
     assert.doesNotMatch(doneEnvelope?.input ?? '', /Checking files first/);
     assert.doesNotMatch(doneEnvelope?.input ?? '', /::created-thread/);
     deliveries.length = 0;
@@ -2138,3 +2148,4 @@ test('Coordinator prompt prefix stays byte-identical across Worker/item/memory/p
     await botsRef.close();
   });
 });
+

@@ -2169,7 +2169,7 @@ export class BotsService {
       }
       const payload: DelegationDeliveryRequest = {
         text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
-        displayText: wakeupMessage,
+        botWorkerWakeup: true,
       };
       const delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
       if (!delivered.ok && preferredSessionId && bot.homeSessionId && preferredSessionId !== bot.homeSessionId) {
@@ -2609,12 +2609,12 @@ export class BotsService {
     }
     const { sessionId: targetSessionId } = await this.ensureHomeSession(targetBot.id);
     check();
-    const header = callerBot
-      ? `[Peer Bot request from ${callerBot.name} (${callerBot.id})]\n${prompt}`
-      : prompt;
+    const peerContext = callerBot
+      ? `\n\n<system-reminder>\nPeer Bot request from ${callerBot.name} (botId: ${callerBot.id}).\n</system-reminder>`
+      : '';
     const delivered = await this.deps.sessions.deliverDelegation(targetSessionId, {
-      text: encodeDelegationEnvelope(header, callerSessionId),
-      displayText: header,
+      text: `${encodeDelegationEnvelope(prompt, callerSessionId)}${peerContext}`,
+      displayText: prompt,
     });
     if (!delivered.ok) {
       return toolText(JSON.stringify({ ok: false, botId: targetBot.id, error: delivered.error }), false);

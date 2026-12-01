@@ -17,9 +17,11 @@ import {
 import {
   findBotById,
   getBotsState,
+  isInternalBotMemberOrLookSession,
   syncBotSessionsProjection,
   type BotDispatchedSessionInfo,
 } from '../../pages/bots'
+import { parseDeviceIdentity } from '../../../bridge/remote-identity'
 import type { BotGlyph, BotTone } from '../../../../shared/bots'
 
 export interface SecondarySidebarSyncContext {
@@ -225,14 +227,16 @@ export function syncBotsProjectionOnly(ctx: Pick<
   const homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }> = {}
   for (const s of ctx.sessions) {
     if (s.archived) continue
+    if (parseDeviceIdentity(s.id)) continue
     const wait = ctx.sidebarSessionWait(s.id)
     const working = ctx.isSidebarSessionWorking(s.id)
     const unread = ctx.isSidebarSessionCompleteUnread(s.id)
-    if (s.threadSource === 'bot' || s.hostMetadata?.threadSource === 'bot' || botByHome.has(s.id)) {
+    const internalBotSession = isInternalBotMemberOrLookSession(s.id, s, botsSnap)
+    if (s.threadSource === 'bot' || s.hostMetadata?.threadSource === 'bot' || botByHome.has(s.id) || internalBotSession) {
       homeStatus[s.id] = {
         working,
         waiting: wait.count > 0,
-        unread,
+        unread: internalBotSession ? false : unread,
         updatedAt: s.updatedAt || 0,
       }
       continue
@@ -259,7 +263,9 @@ export function syncBotsProjectionOnly(ctx: Pick<
       if (!channelBotId) continue
       const knownBot = ownerFromChannel || findBotById(channelBotId)
       const chName = detectedChannel ? channelDisplayName(detectedChannel) : null
-      const channelUnread = (ctx.channelSessionUnreadCount?.(s.id) ?? 0) > 0 || unread
+      const rawChannelUnread = ctx.channelSessionUnreadCount?.(s.id) ?? 0
+      const channelUnreadCount = rawChannelUnread > 0 ? rawChannelUnread : (unread ? 1 : 0)
+      const channelUnread = channelUnreadCount > 0
       dispatched.push({
         id: s.id,
         botId: channelBotId,
@@ -279,6 +285,7 @@ export function syncBotsProjectionOnly(ctx: Pick<
         waiting: wait.count > 0,
         waitingKind: wait.count > 0 ? wait.kind : null,
         unread: channelUnread,
+        unreadCount: channelUnreadCount,
       })
       continue
     }
@@ -306,6 +313,7 @@ export function syncBotsProjectionOnly(ctx: Pick<
       waiting: wait.count > 0,
       waitingKind: wait.count > 0 ? wait.kind : null,
       unread,
+      unreadCount: unread ? 1 : 0,
     })
   }
   for (const b of botsSnap.bots) {

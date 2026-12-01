@@ -16,6 +16,7 @@ import { deviceNameForHost, localDeviceId } from '../device-names'
 import { activityToolIconName } from './activity-tool-model'
 import { renderMarkdownHtml } from '../markdown'
 import { delegationDisplayAttachments, parseDelegationEnvelope, type DelegationAttachment } from '../../../../contracts/thread-delegation'
+import { findBotByHomeSessionId } from '../../pages/bots/store'
 import { parseSelectedTextEnvelope, formatQuoteChipLabel, formatQuoteReaderText, quoteSourceIconName } from '../selected-text-envelope'
 import { stripGoalImageReferences } from '../goals/goal-image-references'
 import { formatWorkflowDuration, type GoalCompletionSummary } from './goal-completion'
@@ -942,8 +943,9 @@ export function renderDelegationLabelParsedHtml(sourceHostId?: string | null, so
   const local = !sourceHostId || sourceHostId === 'local' || !!thisHost && sourceHostId === thisHost
   if (local) {
     const source = typeof sourceThreadId === 'string' && sourceThreadId.trim() ? sourceThreadId : ''
+    const sourceBot = source ? findBotByHomeSessionId(source) : null
     const known = source ? (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(source) : null) : null
-    const title = String(known?.title || '').trim()
+    const title = String(sourceBot?.name || known?.title || '').trim()
     const named = title && !/^(?:新对话|New Chat)$/i.test(title)
     const label = named ? tGlobal('delegation_received_named_label').replace('{title}', title)
       : tGlobal('delegation_received_label')

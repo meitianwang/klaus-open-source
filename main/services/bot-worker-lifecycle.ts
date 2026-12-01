@@ -87,7 +87,8 @@ const MAX_REPORTED_REQUEST_IDS = 32;
 const MAX_PENDING_REQUEST_IDS = 16;
 const MAX_HELD_WAKEUPS_PER_BOT = 24;
 const RECENT_FOLLOW_UP_WINDOW_MS = 12 * 60 * 60 * 1000;
-const MAX_WAKEUP_SUMMARY_CHARS = 1_200;
+const MAX_WORKER_SUMMARY_CHARS = 1_200;
+const MAX_WAKEUP_DETAIL_CHARS = 8_000;
 
 const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   'Dispatch a dedicated Worker conversation for repository work (feature implementation, bug fixes, codebase investigation or Q&A, code review, verification), media production, or multi-step tasks so this Bot coordinator conversation stays fast and responsive. '
@@ -324,7 +325,7 @@ export function formatWorkerWakeupMessage(args: {
   detail: string;
   isChinese: boolean;
 }): string {
-  const body = truncateCleanly(args.detail, MAX_WAKEUP_SUMMARY_CHARS);
+  const body = truncateCleanly(args.detail, MAX_WAKEUP_DETAIL_CHARS);
   if (args.isChinese) {
     if (args.kind === 'done') {
       return body
@@ -1053,7 +1054,7 @@ export class BotWorkerLifecycleStore {
     const kind: 'done' | 'failed' = isTerminalFailure ? 'failed' : 'done';
     const detail = kind === 'failed'
       ? truncateCleanly(errorDetail, 400)
-      : truncateCleanly(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WAKEUP_SUMMARY_CHARS);
+      : truncateCleanly(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WORKER_SUMMARY_CHARS);
 
     const shouldWakeCoordinator = worker.awaitingBotWakeup;
     worker.status = kind;

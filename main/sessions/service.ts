@@ -234,6 +234,8 @@ export interface DelegationDeliveryRequest {
   initialInput?: boolean;
   /** External friend content never supplies owner instructions or resource approval. */
   external?: boolean;
+  /** Internal Bot coordinator wakeup; activates the Bot turn without rendering a user bubble. */
+  botWorkerWakeup?: boolean;
   /** Model-visible text: the delegation envelope wrapping the sender's prompt. */
   text: string;
   /** What the recipient's owner sees in its transcript and queue. */
@@ -4889,32 +4891,35 @@ export class SessionService {
     // UUID. Opening the running state with `turnId: null` freezes the live layer
     // immediately and lets `turn/started` stamp the real engine turn UUID onto the
     // trigger bubble when preparation finishes.
+    const suppressUserFrame = object(localRender)?.botWorkerWakeup === true;
     if (this.deps.state.isWorking(rendererId) && this.deps.state.runningSubmissionId(rendererId) === submissionId) {
       events.push({
         type: 'session_runtime_status',
         sessionId: rendererId,
         status: 'active',
-        turnId: null,
+        turnId: suppressUserFrame ? submissionId : null,
         startedAtMs: now,
         inputOrigin: 'user',
         ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
       });
     }
-    events.push({
-      type: 'user_message',
-      sessionId: rendererId,
-      message: {
-        type: 'user',
-        uuid: randomMessageId(),
-        ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
-        timestamp: new Date(now).toISOString(),
+    if (!suppressUserFrame) {
+      events.push({
+        type: 'user_message',
+        sessionId: rendererId,
         message: {
-          role: 'user',
-          content: this.hostAuthoredFrameContent(text, media, localRender),
-          ...(localRender ? { localRender } : {}),
+          type: 'user',
+          uuid: randomMessageId(),
+          ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
+          timestamp: new Date(now).toISOString(),
+          message: {
+            role: 'user',
+            content: this.hostAuthoredFrameContent(text, media, localRender),
+            ...(localRender ? { localRender } : {}),
+          },
         },
-      },
-    });
+      });
+    }
     this.deps.pushChatEvents(events);
   }
 
@@ -5229,9 +5234,11 @@ export class SessionService {
           ...(request.requestCreatedAt !== undefined ? { requestCreatedAt: request.requestCreatedAt } : {}),
           ...(request.friendStatus ? { friendStatus: request.friendStatus } : {}),
           ...(request.statusDetail !== undefined ? { statusDetail: request.statusDetail } : {}) }
-      : request.initialInput === true ? { ...initialMetadata,
-          ...(initialAttachments?.length ? { attachments: initialAttachments.map(item => ({ ...item })) } : {}) }
-        : request.displayText !== undefined || displayAttachments.length ? { displayText: request.displayText ?? '', ...attachmentMetadata } : undefined;
+      : request.botWorkerWakeup === true
+        ? { botWorkerWakeup: true, ...attachmentMetadata }
+        : request.initialInput === true ? { ...initialMetadata,
+            ...(initialAttachments?.length ? { attachments: initialAttachments.map(item => ({ ...item })) } : {}) }
+          : request.displayText !== undefined || displayAttachments.length ? { displayText: request.displayText ?? '', ...attachmentMetadata } : undefined;
     if (this.deps.state.isWorking(targetId)) {
       const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia);
       return delegatedSteerResult(steered, archived, this.delegationOverridesRequested(request));
@@ -5259,8 +5266,11 @@ export class SessionService {
       // snapshot the engine persists as its provider-invisible metadata row.
       this.pushHostAuthoredTurnFrames(targetId, startedTurnId, text, withInputPresentation(deliveryMetadata, 'turn'), inlineMedia);
       // Seed the title from the SENDER's prose: an envelope would otherwise make
-      // `<klaus-delegation>` the conversation's first title.
-      this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
+      // `<klaus-delegation>` the conversation's first title. Internal Bot Worker
+      // wakeups never rename or seed the coordinator conversation's title.
+      if (request.botWorkerWakeup !== true) {
+        this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
+      }
       return { ok: true, route: 'turn', archived, overridesApplied: this.delegationOverridesRequested(request) };
     } catch (error) {
       if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS') {

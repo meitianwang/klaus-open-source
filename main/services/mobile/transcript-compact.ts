@@ -1,4 +1,4 @@
-import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope, extractToolResultDelegations, findEmbeddedDelegationEnvelopes } from '../../../contracts/thread-delegation.js';
+import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope, extractToolResultDelegations, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage } from '../../../contracts/thread-delegation.js';
 import type { Json } from '../../ipc/contract';
 import { object, string, type JsonObject } from '../service-types';
 
@@ -272,6 +272,7 @@ function extractDelegationText(rawText: string, shellEnvelope?: JsonObject | nul
     const envelopes = findEmbeddedDelegationEnvelopes(candidate);
     if (envelopes.length > 0) {
       return envelopes
+        .filter(env => !isBotWorkerWakeupEnvelope(env.parsed))
         .map(env => encodeDelegationEnvelope(env.parsed.input, env.parsed.sourceThreadId, env.parsed.sourceHostId, env.parsed.attachments))
         .join('\n');
     }
@@ -391,6 +392,7 @@ export function compactMobileToolResult(toolName: string, rawResult: unknown, to
 
   const contentBlocks: Json[] = [...retainedMedia];
   for (const env of split?.delegations ?? []) {
+    if (isBotWorkerWakeupEnvelope(env)) continue;
     contentBlocks.push({ type: 'text', text: encodeDelegationEnvelope(env.input, env.sourceThreadId, env.sourceHostId, env.attachments) });
   }
   if (delegationText) {
@@ -482,6 +484,7 @@ export function compactMobileMessage(rawMessage: Json): Json {
     || message.kind === 'compact-file-restore'
     || message.kind === 'file-changes'
     || message.kind === 'diff-update'
+    || (message.role === 'user' && isBotWorkerWakeupMessage(message.text, message.localRender))
   ) return null;
   let changed = false;
   const next: JsonObject = { ...message };

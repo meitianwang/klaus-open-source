@@ -60,6 +60,7 @@ export interface BotDispatchedSessionInfo {
   waiting: boolean
   waitingKind: 'approval' | 'input' | null
   unread: boolean
+  unreadCount?: number
 }
 
 export interface BotGroupAttachmentDraft {
@@ -90,11 +91,52 @@ export interface BotsClientState {
   createTemplateId: BotTemplateId | null
   dispatchedSessions: BotDispatchedSessionInfo[]
   homeSessionStatusById: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
+  ackTaskUnreadByBotId: Record<string, Record<string, number>>
   activityByBotId: Record<string, BotActivitySnapshot>
   panelMode: string
   panelOpen: boolean
   settingsOpenInPanel: boolean
   railSection: string
+}
+
+const BOT_ACK_TASK_UNREAD_STORAGE_KEY = 'klaus_bots_ack_task_unread_v1'
+
+function loadStoredBotAckTaskUnread(): Record<string, Record<string, number>> {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(BOT_ACK_TASK_UNREAD_STORAGE_KEY) : null
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, Record<string, number>> = {}
+    for (const [botId, inner] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue
+      const row: Record<string, number> = {}
+      for (const [taskId, count] of Object.entries(inner as Record<string, unknown>)) {
+        if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+          row[taskId] = Math.floor(count)
+        }
+      }
+      if (Object.keys(row).length > 0) out[botId] = row
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function persistBotAckTaskUnread(next: Record<string, Record<string, number>>): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(BOT_ACK_TASK_UNREAD_STORAGE_KEY, JSON.stringify(next))
+    }
+  } catch {
+    // Ignore storage quota or private mode errors.
+  }
+}
+
+function effectiveTaskUnreadUnits(task: BotDispatchedSessionInfo): number {
+  if (!task.unread || task.waiting || task.working) return 0
+  return typeof task.unreadCount === 'number' && task.unreadCount > 0 ? Math.floor(task.unreadCount) : 1
 }
 
 let state: BotsClientState = {
@@ -113,6 +155,7 @@ let state: BotsClientState = {
   createTemplateId: null,
   dispatchedSessions: [],
   homeSessionStatusById: {},
+  ackTaskUnreadByBotId: loadStoredBotAckTaskUnread(),
   activityByBotId: {},
   panelMode: 'bot-home',
   panelOpen: false,
@@ -158,6 +201,10 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
   for (const [id, act] of Object.entries(state.activityByBotId)) {
     if (validIds.has(id)) nextActivity[id] = act
   }
+  const nextAckUnread: Record<string, Record<string, number>> = {}
+  for (const [id, map] of Object.entries(state.ackTaskUnreadByBotId)) {
+    if (validIds.has(id)) nextAckUnread[id] = map
+  }
   const syncSummaryMembers = (group: BotGroupSummary): BotGroupSummary => ({
     ...group,
     memberSnapshots: group.memberSnapshots.map(ms => {
@@ -196,8 +243,14 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
     roomsByGroupId: nextRooms,
     activeBotId: nextActive,
     activeTarget: nextTarget,
+    ackTaskUnreadByBotId: nextAckUnread,
     activityByBotId: nextActivity,
     ...(snapshot.bots.length === 0 && state.subMode !== 'create' ? { subMode: 'create' as const } : {}),
+  }
+  for (const bot of snapshot.bots) {
+    if (isBotHomeCurrentlyVisible(bot)) {
+      acknowledgeBotHomeSeen(bot.id)
+    }
   }
   emit()
   notifyBadgesAndStrip()
@@ -392,6 +445,10 @@ export async function refreshBotActivity(botId: string | null | undefined): Prom
           [botId]: activity,
         },
       }
+      const liveBot = findBotById(botId)
+      if (isBotHomeCurrentlyVisible(liveBot) && unseenSuggestionsCount(botId, state) > 0) {
+        void markBotUpNextSeen(botId)
+      }
       emit()
       notifyBadgesAndStrip()
       return activity
@@ -424,6 +481,10 @@ function applyUpNextForBot(botId: string, upNext: BotUpNextSnapshot): void {
       },
     },
   }
+  const liveBot = findBotById(botId)
+  if (isBotHomeCurrentlyVisible(liveBot) && unseenSuggestionsCount(botId, state) > 0) {
+    void markBotUpNextSeen(botId)
+  }
   emit()
   notifyBadgesAndStrip()
 }
@@ -454,6 +515,33 @@ export async function acceptBotSuggestion(botId: string, suggestionId: string): 
 }
 
 export async function markBotUpNextSeen(botId: string): Promise<void> {
+  const existing = state.activityByBotId[botId]
+  if (existing?.upNext) {
+    let maxCreatedAt = Math.max(Date.now(), existing.upNext.state.seenAt || 0)
+    for (const item of existing.upNext.items) {
+      if (item.status === 'open' && item.createdAt > maxCreatedAt) maxCreatedAt = item.createdAt
+    }
+    if (maxCreatedAt > (existing.upNext.state.seenAt || 0)) {
+      state = {
+        ...state,
+        activityByBotId: {
+          ...state.activityByBotId,
+          [botId]: {
+            ...existing,
+            upNext: {
+              ...existing.upNext,
+              state: {
+                ...existing.upNext.state,
+                seenAt: maxCreatedAt,
+              },
+            },
+          },
+        },
+      }
+      emit()
+      notifyBadgesAndStrip()
+    }
+  }
   if (!win()?.klaus?.bots?.markUpNextSeen) return
   const upNext = await win().klaus.bots.markUpNextSeen({ botId })
   applyUpNextForBot(botId, upNext)
@@ -527,6 +615,109 @@ export function syncBotsRailSection(section: string): void {
   }
 }
 
+function isBotHomeCurrentlyVisible(bot: BotDetail | null | undefined): boolean {
+  if (!bot?.homeSessionId) return false
+  const checkOpen = win()?.klausIsSessionOpenInChatView
+  if (typeof checkOpen === 'function') {
+    return Boolean(checkOpen(bot.homeSessionId))
+  }
+  return state.railSection === 'bots'
+    && state.subMode === 'chat'
+    && state.activeBotId === bot.id
+    && win()?.currentSessionId === bot.homeSessionId
+}
+
+export function acknowledgeBotHomeSeen(
+  botId: string | null | undefined,
+  options?: { notify?: boolean },
+): boolean {
+  if (!botId) return false
+  const bot = state.bots.find(b => b.id === botId)
+  if (!bot) return false
+  const homeId = bot.homeSessionId ?? null
+  const home = homeId ? state.homeSessionStatusById[homeId] : undefined
+  const prevBotAck = state.ackTaskUnreadByBotId[bot.id] ?? {}
+  let nextBotAck: Record<string, number> | null = null
+  let clearedDispatched = false
+  const nextDispatched = state.dispatchedSessions.map(item => {
+    if (item.botId !== bot.id) return item
+    const units = effectiveTaskUnreadUnits(item)
+    if (units > (prevBotAck[item.id] ?? 0)) {
+      if (!nextBotAck) nextBotAck = { ...prevBotAck }
+      nextBotAck[item.id] = units
+    }
+    if (!item.channelId && item.unread && !item.waiting && !item.working) {
+      clearedDispatched = true
+      return { ...item, unread: false, unreadCount: 0 }
+    }
+    return item
+  })
+  const hadHomeUnread = Boolean(home?.unread)
+  const nextHomeStatus = hadHomeUnread && homeId
+    ? {
+        ...state.homeSessionStatusById,
+        [homeId]: { ...home!, unread: false },
+      }
+    : state.homeSessionStatusById
+  const ackChanged = nextBotAck !== null && JSON.stringify(nextBotAck) !== JSON.stringify(prevBotAck)
+  if (ackChanged || clearedDispatched || hadHomeUnread) {
+    const nextAckAll = { ...state.ackTaskUnreadByBotId }
+    if (nextBotAck && Object.keys(nextBotAck).length > 0) {
+      nextAckAll[bot.id] = nextBotAck
+    } else if (nextBotAck) {
+      delete nextAckAll[bot.id]
+    }
+    if (ackChanged) persistBotAckTaskUnread(nextAckAll)
+    state = {
+      ...state,
+      ackTaskUnreadByBotId: ackChanged ? nextAckAll : state.ackTaskUnreadByBotId,
+      dispatchedSessions: clearedDispatched ? nextDispatched : state.dispatchedSessions,
+      homeSessionStatusById: nextHomeStatus,
+    }
+    emit()
+    if (options?.notify) notifyBadgesAndStrip()
+  }
+  win()?.klausMarkBotSessionsSeen?.(bot.id, homeId)
+  if (unseenSuggestionsCount(bot.id, state) > 0) {
+    void markBotUpNextSeen(bot.id)
+  }
+  return ackChanged || clearedDispatched || hadHomeUnread
+}
+
+function clampAckTaskUnreadForProjection(
+  dispatched: readonly BotDispatchedSessionInfo[],
+  currentAck: Record<string, Record<string, number>>,
+): { next: Record<string, Record<string, number>>; changed: boolean } {
+  if (Object.keys(currentAck).length === 0) return { next: currentAck, changed: false }
+  const unitsByBotAndTask = new Map<string, Map<string, number>>()
+  for (const item of dispatched) {
+    let inner = unitsByBotAndTask.get(item.botId)
+    if (!inner) {
+      inner = new Map()
+      unitsByBotAndTask.set(item.botId, inner)
+    }
+    inner.set(item.id, effectiveTaskUnreadUnits(item))
+  }
+  let changed = false
+  const next: Record<string, Record<string, number>> = {}
+  for (const [botId, botAck] of Object.entries(currentAck)) {
+    const liveTasks = unitsByBotAndTask.get(botId)
+    const nextRow: Record<string, number> = {}
+    for (const [taskId, acked] of Object.entries(botAck)) {
+      const liveUnits = liveTasks?.get(taskId) ?? 0
+      const clamped = Math.min(acked, liveUnits)
+      if (clamped !== acked) changed = true
+      if (clamped > 0) nextRow[taskId] = clamped
+    }
+    if (Object.keys(nextRow).length > 0) {
+      next[botId] = nextRow
+    } else {
+      changed = true
+    }
+  }
+  return changed ? { next, changed: true } : { next: currentAck, changed: false }
+}
+
 export function syncBotSessionsProjection(input: {
   dispatched: BotDispatchedSessionInfo[]
   homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
@@ -536,10 +727,13 @@ export function syncBotSessionsProjection(input: {
     ? state.bots.find(b => b.homeSessionId === input.currentSessionId)
     : null
   const botSwitched = Boolean(matchedBot && state.activeBotId !== matchedBot.id)
+  const clampedAck = clampAckTaskUnreadForProjection(input.dispatched, state.ackTaskUnreadByBotId)
+  if (clampedAck.changed) persistBotAckTaskUnread(clampedAck.next)
   state = {
     ...state,
     dispatchedSessions: input.dispatched,
     homeSessionStatusById: input.homeStatus,
+    ackTaskUnreadByBotId: clampedAck.next,
     ...(botSwitched && matchedBot
       ? {
           activeBotId: matchedBot.id,
@@ -547,6 +741,12 @@ export function syncBotSessionsProjection(input: {
           settingsOpenInPanel: false,
         }
       : {}),
+  }
+  if (matchedBot && isBotHomeCurrentlyVisible(matchedBot)) {
+    const m = computeBotMetrics(matchedBot, state)
+    if (m.unreadCount > 0 || m.unseenSuggestions > 0) {
+      acknowledgeBotHomeSeen(matchedBot.id)
+    }
   }
   emit()
   if (botSwitched && matchedBot) {
@@ -632,7 +832,13 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a => a.running).length
   const lookRunning = s.activityByBotId[bot.id]?.upNext?.state.running ? 1 : 0
   const workingCount = tasks.filter(t => t.working && !t.waiting).length + (home?.working && !home?.waiting ? 1 : 0) + runningAutos + lookRunning
-  const unreadCount = (home?.unread ? 1 : 0) + tasks.filter(t => t.unread && !t.waiting).length
+  const ackMap = s.ackTaskUnreadByBotId[bot.id]
+  const taskUnreadCount = tasks.filter(t => {
+    const units = effectiveTaskUnreadUnits(t)
+    if (units <= 0) return false
+    return units > (ackMap?.[t.id] ?? 0)
+  }).length
+  const unreadCount = (home?.unread ? 1 : 0) + taskUnreadCount
   const unseenSuggestions = unseenSuggestionsCount(bot.id, s)
   let latestActivityAt = Math.max(bot.updatedAt || 0, home?.updatedAt || 0)
   for (const t of tasks) {
@@ -715,6 +921,7 @@ export async function openBotHomeChat(
     railSection: 'bots',
   }
   emit()
+  acknowledgeBotHomeSeen(target.id)
   win()?.klausHideBotGroupRoomSurface?.()
   win()?.klausBeginBotHomeNavigation?.(target.homeSessionId ?? null)
   let sessionId = target.homeSessionId
@@ -722,6 +929,7 @@ export async function openBotHomeChat(
     const ensured = await win().klaus.bots.ensureHomeSession({ id: target.id })
     sessionId = ensured.sessionId
     await refreshBotsList()
+    acknowledgeBotHomeSeen(target.id)
   }
   void refreshBotActivity(target.id)
   if (sessionId) {
@@ -830,7 +1038,10 @@ export function pickNextAttentionBotId(excludeBotId?: string | null, s: BotsClie
   const otherWaiting = excludeBotId ? waiting.find(b => b.id !== excludeBotId) : undefined
   if (otherWaiting) return otherWaiting.id
   if (waiting[0]) return waiting[0].id
-  const unread = s.bots.filter(b => computeBotMetrics(b, s).unreadCount > 0)
+  const unread = s.bots.filter(b => {
+    const m = computeBotMetrics(b, s)
+    return m.unreadCount > 0 || m.unseenSuggestions > 0
+  })
   const otherUnread = excludeBotId ? unread.find(b => b.id !== excludeBotId) : undefined
   return otherUnread?.id ?? unread[0]?.id ?? null
 }

@@ -161,11 +161,19 @@ export function findEmbeddedDelegationEnvelopes(text: string): EmbeddedDelegatio
   let match: RegExpExecArray | null
   while ((match = DELEGATION_RE.exec(text)) !== null) {
     const start = match.index
-    const end = start + match[0].length
+    let end = start + match[0].length
     if (start !== 0 && text[start - 1] !== '\n') continue
+    const attachedReminder = ATTACHED_SYSTEM_REMINDER_RE.exec(text.slice(end))
+    if (attachedReminder) {
+      const candidateEnd = end + attachedReminder[0].length
+      if (candidateEnd === text.length || text[candidateEnd] === '\n' || (text[candidateEnd] === '\r' && text[candidateEnd + 1] === '\n')) {
+        end = candidateEnd
+        DELEGATION_RE.lastIndex = end
+      }
+    }
     if (end !== text.length && text[end] !== '\n' && !(text[end] === '\r' && text[end + 1] === '\n')) continue
     const parsed = parseMatch(match)
-    if (parsed) found.push({ start, end, raw: match[0], parsed })
+    if (parsed) found.push({ start, end, raw: text.slice(start, end), parsed })
   }
   DELEGATION_RE.lastIndex = 0
   const last = found.at(-1)
@@ -175,6 +183,40 @@ export function findEmbeddedDelegationEnvelopes(text: string): EmbeddedDelegatio
   return found.slice(first).map(({ start, raw, parsed }, index) => ({
     before: text.slice(index === 0 ? 0 : found[first + index - 1]!.end, start), raw, parsed,
   }))
+}
+
+const SYSTEM_REMINDER_BLOCK_SOURCE = '<system-reminder>(?:(?!</system-reminder>)[\\s\\S])*?</system-reminder>'
+const TRAILING_SYSTEM_REMINDER_RE = new RegExp(`(?:\\s*${SYSTEM_REMINDER_BLOCK_SOURCE})+\\s*$`, 'u')
+const ATTACHED_SYSTEM_REMINDER_RE = new RegExp(`^(?:(?:\\r?\\n)+[ \\t]*${SYSTEM_REMINDER_BLOCK_SOURCE})+`, 'u')
+
+const WORKER_WAKEUP_INPUT_RE = /^(?:任务「[^\r\n]+」(?:已完成本轮处理(?:：\r?\n\r?\n[\s\S]*|。)|因模型额度或限流暂时挂起等待(?:：\r?\n\r?\n[\s\S]*|恢复。)|执行出错(?:：\r?\n\r?\n[\s\S]*|，请打开该任务查看详情。)|正在等待你的确认(?:或补充信息：\r?\n\r?\n[\s\S]*|，请打开该任务卡片处理。))|Task "[^\r\n]+" (?:completed this turn|is paused waiting for usage or rate limits to reset|encountered an error|is waiting for your confirmation(?: or answer)?)(?::\r?\n\r?\n[\s\S]*|\.))$/u
+
+/** Strip host-injected trailing `<system-reminder>` blocks while preserving surrounding prose checks. */
+export function stripTrailingSystemReminders(text: string): string {
+  if (typeof text !== 'string' || !text.includes('</system-reminder>')) return text
+  return text.replace(TRAILING_SYSTEM_REMINDER_RE, '')
+}
+
+/**
+ * True when a delegation envelope is an automatic Worker-to-Bot coordinator wakeup
+ * (model-only context for the Bot's next summary turn, never a user chat bubble).
+ */
+export function isBotWorkerWakeupEnvelope(envelope: DelegationEnvelope | null | undefined): boolean {
+  return Boolean(envelope && envelope.sourceThreadId && WORKER_WAKEUP_INPUT_RE.test(envelope.input))
+}
+
+/**
+ * True when a user-role message or live frame is an internal Worker wakeup
+ * (tagged explicitly on `localRender.botWorkerWakeup` or matching a persisted wakeup envelope).
+ */
+export function isBotWorkerWakeupMessage(text: unknown, localRender?: unknown): boolean {
+  if (localRender && typeof localRender === 'object' && !Array.isArray(localRender) && (localRender as Record<string, unknown>).botWorkerWakeup === true) {
+    return true
+  }
+  if (typeof text === 'string' && text.includes(DELEGATION_TAG_OPEN)) {
+    return isBotWorkerWakeupEnvelope(parseDelegationEnvelope(text))
+  }
+  return false
 }
 
 /** Separate appended delegation blocks from the tool's own result blocks. */
@@ -202,14 +244,15 @@ export function extractToolResultDelegations<T>(blocks: readonly T[]): { content
 
 export function parseDelegationEnvelope(text: string): DelegationEnvelope | null {
   if (typeof text !== 'string') return null
+  const sourceText = stripTrailingSystemReminders(text)
   DELEGATION_RE.lastIndex = 0
-  const match = DELEGATION_RE.exec(text)
+  const match = DELEGATION_RE.exec(sourceText)
   DELEGATION_RE.lastIndex = 0
   if (!match) return null
   // Reject surrounding content: `<input>` may legitimately contain text, but an
   // envelope glued to other prose is not the shape this tool emits.
-  const before = text.slice(0, match.index).trim()
-  const after = text.slice(match.index + match[0].length).trim()
+  const before = sourceText.slice(0, match.index).trim()
+  const after = sourceText.slice(match.index + match[0].length).trim()
   if (before || after) return null
   return parseMatch(match)
 }

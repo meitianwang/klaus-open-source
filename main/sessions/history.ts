@@ -30,6 +30,7 @@ import { splitDynamicToolMedia } from '../services/tool-media';
 import { toolArtifactPaths } from '../services/tool-artifact-paths';
 import { attachInlineVisFragments } from '../services/inline-vis-read';
 import { presentUserInput } from '../../contracts/steer-marker';
+import { isBotWorkerWakeupMessage } from '../../contracts/thread-delegation';
 import { subagentCommunication } from '../../contracts/subagent-communication';
 import { providerErrorDetails, providerErrorTextWithRequestId } from '../../contracts/provider-error-details';
 import { agentNotificationReceipt } from '../ipc/project';
@@ -552,6 +553,9 @@ function buildHistoryMessages(
             row.contentBlocks = [{ type: 'text', text: displayText }];
           }
         }
+      }
+      if (isBotWorkerWakeupMessage(row.text, row.localRender ?? message.localRender)) {
+        continue;
       }
     }
 

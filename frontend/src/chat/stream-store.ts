@@ -1,6 +1,6 @@
 import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { canonicalQuestionMap } from '../../../contracts/user-questions'
-import type { DelegationEnvelope } from '../../../contracts/thread-delegation'
+import { isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../contracts/thread-delegation'
 import { forgetApprovalReviewSession, replaceApprovalReviewHistory, type DeniedApprovalReview } from './approval-review-state'
 import type { SessionRuntimeSnapshot } from '../../../contracts/session-runtime'
 import { clientMessageId, sameUserMessage } from '../../../contracts/message-identity'
@@ -1511,6 +1511,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       const rawRender = event.message?.message?.localRender
       const localRender = rawRender !== undefined && typeof rawRender === 'object' && !Array.isArray(rawRender)
         ? rawRender as Record<string, unknown> : null
+      if (isBotWorkerWakeupMessage(text, localRender)) break
       const submittedId = clientMessageId(event.message)
       const canonical = { role: 'user' as const, text, contentBlocks, uuid,
         timestamp: typeof event.message?.timestamp === 'number' ? event.message.timestamp
@@ -1940,13 +1941,15 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
     case 'follow_up_status': {
       const messageId = typeof event.messageId === 'string' ? event.messageId : ''
       if (!messageId) break
+      const isWorkerWakeup = event.displayMetadata && typeof event.displayMetadata === 'object' && !Array.isArray(event.displayMetadata)
+        && (event.displayMetadata as Record<string, unknown>).botWorkerWakeup === true
       const key = `follow-up-status-${messageId}`
       patchSession(sessionId, prev => {
         const liveUnits = prev.liveUnits.filter(unit => unit.key !== key)
-        if (event.state === 'pending' || event.state === 'unconfirmed') {
+        if (!isWorkerWakeup && (event.state === 'pending' || event.state === 'unconfirmed')) {
           const text = event.state === 'pending' ? t('follow_up_engine_pending_notice') : t('follow_up_unconfirmed_notice')
           liveUnits.push({ type: 'live-notice', key, text })
-        } else if (event.state === 'failed') {
+        } else if (!isWorkerWakeup && event.state === 'failed') {
           liveUnits.push({ type: 'live-error', key, text: event.error || t('follow_up_failed') })
         }
         return { liveUnits }
@@ -1957,7 +1960,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       // passed (see the live-delegation unit). Human follow-ups carry no
       // delegation payload and stay out of the transcript here.
       const delegation = event.delegation
-      if (event.state !== 'applied' || !delegation || typeof delegation.input !== 'string') break
+      if (isWorkerWakeup || event.state !== 'applied' || !delegation || typeof delegation.input !== 'string' || isBotWorkerWakeupEnvelope(delegation)) break
       patchSession(sessionId, prev => {
         if (prev.liveUnits.some(unit => unit.type === 'live-delegation' && unit.messageId === messageId)) return {}
         return { liveUnits: [...sealTail(prev.liveUnits), { type: 'live-delegation', key: `delegation-${messageId}`, messageId, delegation }] }

@@ -973,7 +973,7 @@ function loadMemoryGroups(refresh = false): Promise<MemoryGroup[]> {
 
 if (typeof window !== 'undefined') {
   setTimeout(() => {
-    if (window.klaus?.memory?.readFile) void loadMemoryGroups()
+    if (typeof window !== 'undefined' && window.klaus?.memory?.readFile) void loadMemoryGroups()
   }, 100)
 }
 

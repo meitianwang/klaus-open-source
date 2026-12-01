@@ -10,8 +10,8 @@ import { describe, expect, test } from 'bun:test'
 
 ;(globalThis as any).window = { addEventListener: () => {}, currentLang: 'en', klaus: { media: { url: (p: string) => p } } }
 
-const { unitsFromMessages, foldUnits, segmentsFromBlocks } = await import('./TranscriptView')
-const { encodeDelegationEnvelope } = await import('../../../../contracts/thread-delegation')
+const { unitsFromMessages, foldUnits, segmentsFromBlocks, editTargetFor } = await import('./TranscriptView')
+const { encodeDelegationEnvelope, parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupMessage } = await import('../../../../contracts/thread-delegation')
 const { deviceNameForHost, ensureDeviceNamesLoaded, requestDeviceName, setDeviceNamesForTest } = await import('../device-names')
 const { renderDelegationLabelHtml, renderDelegationLabelParsedHtml } = await import('./factories')
 
@@ -248,3 +248,90 @@ test('lifts mid-turn attachments into the clean user display snapshot', () => {
   ] })
   expect(lifted[0]?.msg.contentBlocks).toBeUndefined()
 })
+
+describe('Bot coordinator wakeups and trailing system reminders', () => {
+  const REMINDER = '<system-reminder>\n### Dispatched Worker Conversations\n- "扫描本机剪辑工程与成片记录" (threadId: worker-1) — status: done\n</system-reminder>'
+
+  test('trailing host system-reminder blocks do not break envelope parsing while prose after the envelope still rejects', () => {
+    const peerEnvelope = `${encodeDelegationEnvelope('Check staging logs please.', 'bot-home-a')}\n\n${REMINDER}`
+    expect(parseDelegationEnvelope(peerEnvelope)).toEqual({
+      sourceThreadId: 'bot-home-a',
+      input: 'Check staging logs please.',
+    })
+    expect(parseDelegationEnvelope(`${encodeDelegationEnvelope('hi', 'bot-home-a')}\nTrailing human prose`)).toBeNull()
+
+    const embedded = findEmbeddedDelegationEnvelopes(`stdout line\n${peerEnvelope}`)
+    expect(embedded).toHaveLength(1)
+    expect(embedded[0]?.before).toBe('stdout line\n')
+    expect(embedded[0]?.parsed).toEqual({
+      sourceThreadId: 'bot-home-a',
+      input: 'Check staging logs please.',
+    })
+  })
+
+  test('a peer delegation carrying a trailing system-reminder stays a delegation unit instead of falling back to a human user row', () => {
+    const peerWithReminder = `${encodeDelegationEnvelope('Please inspect clip timeline.', 'peer-bot-session')}\n\n${REMINDER}`
+    const units = unitsFromMessages([
+      { role: 'user', uuid: 'u-peer', turnId: 't-peer', text: peerWithReminder, localRender: { displayText: 'Please inspect clip timeline.' } },
+    ])
+    expect(units).toHaveLength(1)
+    expect(units[0]?.type).toBe('delegation')
+    expect(renderDelegationLabelHtml(peerWithReminder)).toContain('data-delegation-source-id="peer-bot-session"')
+  })
+
+  test('automatic Worker wakeups (explicit metadata and historical persisted rollouts) never render as user or delegation bubbles and preserve editTargetFor on the real user turn', () => {
+    const historicalWakeup = `${encodeDelegationEnvelope(
+      '任务「扫描本机剪辑工程与成片记录」已完成本轮处理：\n\n已完成本机常见视频剪辑工程、草稿与成片目录的只读扫描。\n### 工程与录制目录\n- `thv-demo`',
+      'worker-95905a0c',
+    )}\n\n${REMINDER}`
+    expect(isBotWorkerWakeupMessage(historicalWakeup, { displayText: '任务「扫描本机剪辑工程与成片记录」已完成本轮处理：' })).toBe(true)
+
+    const units = unitsFromMessages([
+      { role: 'user', uuid: '11111111-2222-4333-8444-555555555555', turnId: 'turn-user-1', text: '看下本机都剪辑过什么' },
+      replayMessage([
+        { type: 'text', text: '已派发独立任务扫描，完成后同步结果。', phase: 'final_answer' },
+      ], { turnId: 'turn-user-1', isFinalReply: true }),
+      // Historical wakeup without `botWorkerWakeup: true` in `localRender` + trailing `<system-reminder>`
+      { role: 'user', uuid: '22222222-2222-4333-8444-666666666666', turnId: 'delegation-wakeup-1', text: historicalWakeup, localRender: { displayText: 'raw worker markdown dump' } },
+      replayMessage([
+        { type: 'tool_use', id: 'call-read', name: 'read_thread', input: { threadId: 'worker-95905a0c' }, __result: { content: [{ type: 'text', text: '{"ok":true}' }] } },
+        { type: 'text', text: '本机剪辑记录主要集中在 **自动化口播工程** 与 **剪映草稿**。', phase: 'final_answer' },
+      ], { turnId: 'delegation-wakeup-1', isFinalReply: true }),
+    ])
+
+    // Only the real user message exists; zero fake user or delegation unit for the Worker wakeup!
+    expect(units.filter(u => u.type === 'user')).toHaveLength(1)
+    expect(units.filter(u => u.type === 'delegation')).toHaveLength(0)
+    expect(editTargetFor(units, [])).toEqual({
+      uuid: '11111111-2222-4333-8444-555555555555',
+      turnId: 'turn-user-1',
+    })
+
+    const nodes = foldUnits(units, null, { 'turn-user-1': 'completed', 'delegation-wakeup-1': 'completed' }, {})
+    const textNodes = nodes.filter((n): n is Extract<typeof n, { kind: 'unit' }> => n.kind === 'unit' && n.unit.type === 'text')
+    expect(textNodes.map(n => n.unit.segment?.text)).toEqual([
+      '已派发独立任务扫描，完成后同步结果。',
+      '本机剪辑记录主要集中在 **自动化口ᅭ工程**'.replace('ᅭ', '播') + ' 与 **剪映草稿**。',
+    ])
+  })
+
+  test('mid-turn steered Worker wakeups are stripped from both structured and flat tool outputs without lifting a delegation bubble', () => {
+    const steeredWakeup = `${encodeDelegationEnvelope('Task "Build check" completed this turn:\n\nAll 42 checks passed.', 'worker-2')}\n\n${REMINDER}`
+    const structuredUnits = unitsFromMessages([
+      replayMessage([
+        { type: 'tool_use', id: 'call-bash-1', name: 'bash', input: { command: 'ls' }, __result: { content: [{ type: 'text', text: 'file-a.mp4' }, { type: 'text', text: steeredWakeup }] } },
+      ]),
+    ])
+    expect(structuredUnits.filter(u => u.type === 'delegation')).toHaveLength(0)
+    expect(structuredUnits.find(u => u.type === 'tools')?.segment?.tools?.[0]?.output?.text).toBe('file-a.mp4')
+
+    const flatUnits = unitsFromMessages([
+      replayMessage([
+        { type: 'tool_use', id: 'call-bash-2', name: 'bash', input: { command: 'ls' }, __result: `file-a.mp4\n${steeredWakeup}` },
+      ]),
+    ])
+    expect(flatUnits.filter(u => u.type === 'delegation')).toHaveLength(0)
+    expect(flatUnits.find(u => u.type === 'tools')?.segment?.tools?.[0]?.output?.text).toBe('file-a.mp4')
+  })
+})
+

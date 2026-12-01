@@ -43,7 +43,7 @@ import { intlLocale, useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
-import { findBotByHomeSessionId, jumpFromBotToSession, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
+import { findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
@@ -51,7 +51,7 @@ import { renderMarkdownHtml, stripMarkdownImagesForPaths, collectMarkdownImagePa
 import { parseCreatedThreadDirective } from '../../../../contracts/created-thread-directive'
 import { InlineVisualizationHtml, stripInlineVisLines } from './inline-visualization'
 import type { InlineVisFragment } from '../../../../contracts/inline-visualization'
-import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
+import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
 import { hasPendingTurnStart, useChatStream, forgetRewoundTurn, loadSessionHistory, loadOlderHistoryPage, loadTurnHistoryItems, retryHistoryLoad, retainSessionStream, selectSessionStream, selectSubagentParentId, chatStreamStore, setTurnCollapsed, type LiveUnit as StoreLiveUnit, type ToolCardState } from '../stream-store'
 import { transcriptScrollControllerFor, type TranscriptScrollController } from '../transcript-scroll-controller'
 import { VirtualTranscript, latestTurnPhase } from './virtual-transcript'
@@ -216,7 +216,14 @@ export function makeTranscriptClickHandler(
     if (source) {
       event.stopPropagation()
       const sourceId = source.dataset.delegationSourceId
-      if (sourceId) void w().klausSwitchSession?.(sourceId)
+      if (sourceId) {
+        const sourceBot = findBotByHomeSessionId(sourceId)
+        if (sourceBot) {
+          void openBotHomeChat(sourceBot.id)
+        } else {
+          void w().klausSwitchSession?.(sourceId)
+        }
+      }
       return
     }
     // A file citation chip in the reply body: open the cited file in the
@@ -1398,7 +1405,7 @@ export function segmentsFromBlocks(blocks: any[], thinkingDurationMs: number | u
         result.text = JSON.stringify(b.__result.agentCommunication)
       }
       const found = !agent && !hasContent && result ? findEmbeddedDelegationEnvelopes(result.text) : []
-      const delegations = split?.delegations ?? found.map(segment => segment.parsed)
+      const delegations = (split?.delegations ?? found.map(segment => segment.parsed)).filter(env => !isBotWorkerWakeupEnvelope(env))
       if (found.length && result) {
         let rebuilt = ''
         for (const entry of found) rebuilt += entry.before
@@ -1624,6 +1631,7 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
     // rendered once for the enclosing Turn below, never as a detached message.
     if (isInterruptMarkerText(msg.text)) return
     if (msg.role === 'user') {
+      if (isBotWorkerWakeupMessage(msg.text, msg.localRender)) return
       const firstInput = !seenUserInput
       seenUserInput = true
       const text = msg.text

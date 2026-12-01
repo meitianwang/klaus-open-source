@@ -1,5 +1,5 @@
 import { withInputPresentation } from '../../contracts/steer-marker';
-import { parseDelegationEnvelope } from '../../contracts/thread-delegation';
+import { isBotWorkerWakeupEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
 import type { AcknowledgedClient } from '../engine/acknowledged';
 import { submitTurnInput, type TurnInputRequest, type TurnInputAccepted } from '../engine/turn-input';
 import type { ClientEvent } from '../engine/protocol';
@@ -68,10 +68,11 @@ export function followUpStatusEvent(request: Pick<FollowUpRequest, 'sessionId' |
  * the tail of the live stream from it. Human follow-ups (`user` delivery) carry
  * no envelope and get no field.
  */
-export function followUpDelegationPayload(request: Pick<FollowUpRequest, 'delivery' | 'text'>): Json | undefined {
+export function followUpDelegationPayload(request: Pick<FollowUpRequest, 'delivery' | 'text' | 'displayMetadata'>): Json | undefined {
   if (request.delivery !== 'delegation') return undefined;
+  if (object(request.displayMetadata)?.botWorkerWakeup === true) return undefined;
   const envelope = parseDelegationEnvelope(request.text);
-  if (!envelope) return undefined;
+  if (!envelope || isBotWorkerWakeupEnvelope(envelope)) return undefined;
   return { input: envelope.input, sourceThreadId: envelope.sourceThreadId, ...(envelope.sourceHostId ? { sourceHostId: envelope.sourceHostId } : {}), ...(envelope.attachments?.length ? { attachments: envelope.attachments.map(item => ({ ...item })) } : {}) };
 }
 

@@ -21,7 +21,7 @@ import { FriendActivityDetails } from './activity-friend'
 import { BotInlineDispatchedCard } from '../../pages/bots/BotsPage'
 
 import { activityToolPresentation, activityToolDisplayName, activityShellResult, activityInputText, activityToolIconName, advisorActivityLabel, isAdvisorToolName, isDynamicActivityPresentation, type ActivityToolData, type ActivityToolProps, type ActivityToolPresentation, type ActivityToolState, type ActivityShellResult } from './activity-tool-model'
-import { DELEGATION_TAG_OPEN, findEmbeddedDelegationEnvelopes, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
+import { DELEGATION_TAG_OPEN, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupEnvelope, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
 export * from './activity-tool-model'
 
 function copyText(locale: string, english: string, chinese: string): string {
@@ -333,7 +333,7 @@ function splitDelegatedToolOutput(text: string): { output: string; delegations: 
     cursor += segment.before.length + segment.raw.length
   }
   output += text.slice(cursor)
-  return { output: output.replace(/\s+$/, ''), delegations: found.map(segment => segment.parsed) }
+  return { output: output.replace(/\s+$/, ''), delegations: found.map(segment => segment.parsed).filter(env => !isBotWorkerWakeupEnvelope(env)) }
 }
 
 export function delegatedToolOutput(
@@ -469,7 +469,7 @@ export function ActivityToolContent(props: ActivityToolProps & { locale: string;
   const strippedResult = isExec && split ? { ...result, output: split.output } : result
   return <>
     <ToolCardBody {...props} tool={strippedTool} result={strippedResult} presentation={presentation} locale={locale} />
-    {split && !props.suppressDelegations ? <div className={styles.toolDelegationGroup}>
+    {split && split.delegations.length > 0 && !props.suppressDelegations ? <div className={styles.toolDelegationGroup}>
       {split.delegations.map((delegation, index) =>
         <DelegatedToolOutputCard key={index} delegation={delegation} locale={locale} sessionId={tool.sessionId} />)}
     </div> : null}
