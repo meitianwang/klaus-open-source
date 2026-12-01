@@ -971,15 +971,10 @@ test('BotGroupCreateView defaults to first Bot as lead responder and BotGroupRoo
   })
 
   const createHtml = renderToStaticMarkup(<BotGroupCreateView />)
-  const leadIdx = createHtml.indexOf('data-reply-mode-option="bot"')
-  const allIdx = createHtml.indexOf('data-reply-mode-option="all"')
-  const mentionsIdx = createHtml.indexOf('data-reply-mode-option="mentions"')
-  expect(leadIdx).toBeGreaterThan(-1)
-  expect(allIdx).toBeGreaterThan(leadIdx)
-  expect(mentionsIdx).toBeGreaterThan(allIdx)
-  expect(createHtml).toContain('data-reply-mode-option="bot" data-reply-mode-active="true"')
-  expect(createHtml).toContain('data-reply-mode-option="all" data-reply-mode-active="false"')
-  expect(createHtml).toContain('默认主接待：默认 Bot')
+  expect(createHtml).toContain('id="bots-create-group-reply-mode"')
+  expect(createHtml).toContain('id="bots-create-group-lead-bot"')
+  expect(createHtml).toContain('data-active-reply-mode="bot"')
+  expect(createHtml).toContain('指定主接待先接话')
 
   applyBotGroupsSnapshot({
     order: ['grp-wave'],

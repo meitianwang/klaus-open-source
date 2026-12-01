@@ -14,6 +14,7 @@ import { BotAppearancePicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
 import { BotRightPanel } from './BotRightPanel'
+import { FieldInfoButton } from './FieldInfoButton'
 import {
   BotWorkerModelPicker,
   parseBotWorkerModelDraft,
@@ -104,10 +105,20 @@ function BotHeaderBar() {
   )
 }
 
-function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
+function summarizeCreateSoulPreview(markdown: string): string {
+  for (const rawLine of (markdown || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const cleaned = trimmed.replace(/^[-*+]\s+/, '').replace(/^\d+\.\s+/, '').trim()
+    if (cleaned) return cleaned
+  }
+  return ''
+}
+
+export function BotCreateView({ initialTemplateId, hasExistingBots }: {
   initialTemplateId: BotTemplateId | null
   hasExistingBots: boolean
-  activeBotId: string | null
+  activeBotId?: string | null
 }) {
   const t = useT()
   const locale = currentLocaleKind()
@@ -120,8 +131,14 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
   const [tone, setTone] = useState<BotTone>(defaultTemplate.tone)
   const [glyph, setGlyph] = useState<BotGlyph>(defaultTemplate.glyph)
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null)
+  const [appearanceOpen, setAppearanceOpen] = useState(false)
   const [soulMarkdown, setSoulMarkdown] = useState(initialCopy.soulMarkdown)
-  const [skillsText, setSkillsText] = useState(defaultTemplate.skills.join(', '))
+  const [soulExpanded, setSoulExpanded] = useState(false)
+  const [soulTouched, setSoulTouched] = useState(false)
+  const [replacedSoulUndo, setReplacedSoulUndo] = useState<{ templateLabel: string; previousSoul: string } | null>(null)
+  const [skills, setSkills] = useState<string[]>(() => [...defaultTemplate.skills])
+  const [addingSkill, setAddingSkill] = useState(false)
+  const [skillDraft, setSkillDraft] = useState('')
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
   const [submitting, setSubmitting] = useState(false)
@@ -130,14 +147,46 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
     const tpl = BOT_TEMPLATES.find(item => item.id === id)
     if (!tpl) return
     const copy = locale === 'zh' ? tpl.zh : tpl.en
+    if (soulTouched && soulMarkdown.trim() && soulMarkdown.trim() !== copy.soulMarkdown.trim()) {
+      setReplacedSoulUndo({ templateLabel: copy.label, previousSoul: soulMarkdown })
+    } else {
+      setReplacedSoulUndo(null)
+    }
     setSelectedTemplate(id)
     setName(copy.defaultName)
     setDescription(copy.description)
     setTone(tpl.tone)
     setGlyph(tpl.glyph)
     setSoulMarkdown(copy.soulMarkdown)
-    setSkillsText(tpl.skills.join(', '))
+    setSoulTouched(false)
+    setSkills([...tpl.skills])
+    setAddingSkill(false)
+    setSkillDraft('')
     setAutonomy(tpl.autonomy)
+  }
+
+  const commitPendingSkills = (base: readonly string[], rawDraft: string): string[] => {
+    const additions = rawDraft
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+    if (additions.length === 0) return [...base]
+    const merged = [...base]
+    for (const item of additions) {
+      if (!merged.includes(item)) merged.push(item)
+    }
+    return merged
+  }
+
+  const handleAddSkill = () => {
+    const next = commitPendingSkills(skills, skillDraft)
+    setSkills(next)
+    setSkillDraft('')
+    setAddingSkill(false)
+  }
+
+  const handleRemoveSkill = (target: string) => {
+    setSkills(prev => prev.filter(item => item !== target))
   }
 
   const handleSubmit = async () => {
@@ -147,9 +196,9 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
       ;(window as any).showToast?.(t('bots_worker_model_pick_required'))
       return
     }
+    const finalSkills = commitPendingSkills(skills, skillDraft)
     setSubmitting(true)
     try {
-      const skills = skillsText.split(',').map(s => s.trim()).filter(Boolean)
       await createBotAndOpen({
         name: name.trim(),
         description: description.trim(),
@@ -157,7 +206,7 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
         glyph,
         ...(avatarDataUrl ? { avatarDataUrl } : {}),
         soulMarkdown,
-        skills,
+        skills: finalSkills,
         autonomy,
         workerModel: resolvedWorkerModel.value,
         templateId: selectedTemplate,
@@ -169,16 +218,37 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
     }
   }
 
+  const pageHeading = hasExistingBots ? t('bots_create_title') : t('bots_empty_title')
+  const soulPreview = summarizeCreateSoulPreview(soulMarkdown) || t('bots_config_soul_empty')
+
   return (
-    <div className={`${styles.page} ${styles.pageNoSubheader}`}>
+    <div
+      className={`${styles.page} ${styles.pageNoSubheader}`}
+      data-bot-create-page="true"
+      onKeyDown={e => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault()
+          void handleSubmit()
+        }
+      }}
+    >
       <div className={styles.pageHead}>
-        <h1 className={styles.pageTitle}>{hasExistingBots ? t('bots_create_title') : t('bots_empty_title')}</h1>
-        <p className={styles.pageSubtitle}>{hasExistingBots ? t('bots_create_subtitle') : t('bots_empty_desc')}</p>
+        <div className={styles.pageTitleRow}>
+          <h1 className={styles.pageTitle}>{pageHeading}</h1>
+          <FieldInfoButton
+            label={pageHeading}
+            infoKey="create-bot-intro"
+            items={[hasExistingBots ? t('bots_create_subtitle') : t('bots_empty_desc')]}
+          />
+        </div>
+        {!hasExistingBots ? (
+          <p className={styles.pageSubtitle}>{t('bots_create_first_run_hint')}</p>
+        ) : null}
       </div>
 
-      <div>
-        <div className={styles.sectionLabel}>{t('bots_create_templates_label')}</div>
-        <div className={styles.templateGrid}>
+      <section className={styles.configGroup}>
+        <span className={styles.label}>{t('bots_create_templates_label')}</span>
+        <div className={styles.templatePillRow}>
           {BOT_TEMPLATES.map(tpl => {
             const copy = locale === 'zh' ? tpl.zh : tpl.en
             const active = selectedTemplate === tpl.id
@@ -186,124 +256,268 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
               <button
                 key={tpl.id}
                 type="button"
-                className={`${styles.templateCard}${active ? ` ${styles.templateCardActive}` : ''}`}
+                data-bot-template-pill={tpl.id}
+                aria-pressed={active}
+                className={`${styles.templatePill}${active ? ` ${styles.templatePillActive}` : ''}`}
                 onClick={() => applyTemplate(tpl.id)}
               >
-                <span className={styles.templateHead}>
-                  <BotAvatar tone={tpl.tone} glyph={tpl.glyph} size={24} />
-                  <span>{copy.label}</span>
-                </span>
-                <span className={styles.templateDesc}>{copy.description}</span>
+                <BotAvatar tone={tpl.tone} glyph={tpl.glyph} size={18} />
+                <span>{copy.label}</span>
               </button>
             )
           })}
         </div>
-      </div>
+      </section>
 
-      <div className={styles.formCard}>
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_name_label')}</label>
+      <section className={styles.configGroup}>
+        <span className={styles.label}>{t('bots_config_group_identity')}</span>
+        <div className={styles.identityHeroRow}>
+          <button
+            type="button"
+            className={`${styles.identityAvatarBtn}${appearanceOpen ? ` ${styles.identityAvatarBtnOpen}` : ''}`}
+            data-bot-create-appearance-toggle="true"
+            aria-expanded={appearanceOpen}
+            aria-label={t('bots_create_color_label')}
+            disabled={submitting}
+            onClick={() => setAppearanceOpen(prev => !prev)}
+          >
+            <BotAvatar tone={tone} glyph={glyph} avatarUrl={avatarDataUrl} size={26} />
+            <span className={styles.identityAvatarEditBadge} aria-hidden="true">
+              <Icon name="edit" size={10} />
+            </span>
+          </button>
           <input
             type="text"
             className={styles.input}
+            aria-label={t('bots_create_name_label')}
             value={name}
             placeholder={t('bots_create_name_placeholder')}
             onChange={e => setName(e.target.value)}
           />
         </div>
 
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_create_color_label')}</span>
-          <BotAppearancePicker
-            tone={tone}
-            glyph={glyph}
-            avatarDataUrl={avatarDataUrl}
-            onToneChange={setTone}
-            onGlyphChange={setGlyph}
-            onAvatarChange={setAvatarDataUrl}
-            disabled={submitting}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_desc_label')}</label>
-          <input
-            type="text"
-            className={styles.input}
-            value={description}
-            placeholder={t('bots_create_desc_placeholder')}
-            onChange={e => setDescription(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_soul_label')}</label>
-          <textarea
-            className={styles.textarea}
-            value={soulMarkdown}
-            onChange={e => setSoulMarkdown(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_skills_label')}</label>
-          <input
-            type="text"
-            className={styles.input}
-            value={skillsText}
-            placeholder={t('bots_create_skills_placeholder')}
-            onChange={e => setSkillsText(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_create_autonomy_label')}</span>
-          <div className={styles.autonomyGrid}>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${autonomy === 'ask' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setAutonomy('ask')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_autonomy_ask')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_autonomy_ask_desc')}</span>
-            </button>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${autonomy === 'auto' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setAutonomy('auto')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_autonomy_auto')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_autonomy_auto_desc')}</span>
-            </button>
+        {appearanceOpen ? (
+          <div className={styles.appearancePopoverWrap}>
+            <BotAppearancePicker
+              compact
+              tone={tone}
+              glyph={glyph}
+              avatarDataUrl={avatarDataUrl}
+              onToneChange={setTone}
+              onGlyphChange={setGlyph}
+              onAvatarChange={setAvatarDataUrl}
+              disabled={submitting}
+            />
+            <div className={styles.appearanceDoneRow}>
+              <button
+                type="button"
+                className={styles.panelLinkBtn}
+                data-bot-create-appearance-done="true"
+                onClick={() => setAppearanceOpen(false)}
+              >
+                {t('bots_config_done')}
+              </button>
+            </div>
           </div>
-        </div>
+        ) : null}
 
-        <BotWorkerModelPicker
-          idPrefix="bots-create-worker-model"
-          draft={workerModelDraft}
-          onChange={setWorkerModelDraft}
-          disabled={submitting}
+        <input
+          type="text"
+          className={styles.input}
+          aria-label={t('bots_create_desc_label')}
+          value={description}
+          placeholder={t('bots_create_desc_placeholder')}
+          onChange={e => setDescription(e.target.value)}
         />
+      </section>
 
-        <div className={styles.formActions}>
-          {(hasExistingBots || getBotsState().groups.length > 0) && (
-            <button
-              type="button"
-              className={styles.secondaryBtn}
-              onClick={() => returnFromBotsCreateOverlay()}
-            >
-              {t('bots_create_cancel')}
-            </button>
-          )}
+      <section className={styles.configGroup}>
+        <div className={styles.drillCard}>
           <button
             type="button"
-            className={styles.primaryBtn}
-            disabled={submitting || !name.trim()}
-            onClick={() => void handleSubmit()}
+            className={styles.drillRow}
+            data-bot-create-soul-toggle="true"
+            aria-expanded={soulExpanded}
+            onClick={() => setSoulExpanded(prev => !prev)}
           >
-            {t('bots_create_submit')}
+            <div className={styles.drillRowMain}>
+              <div className={styles.drillRowTitleLine}>
+                <span className={styles.drillRowTitle}>{t('bots_config_soul_row')}</span>
+                <span className={styles.drillRowFileBadge}>SOUL.md</span>
+              </div>
+              {!soulExpanded ? (
+                <div className={styles.drillRowPreview}>{soulPreview}</div>
+              ) : null}
+            </div>
+            <span className={styles.drillRowActionHint} aria-hidden="true">
+              {soulExpanded ? <span>{t('bots_create_collapse')}</span> : null}
+              <Icon name={soulExpanded ? 'chevron-down' : 'chevron-right'} size={14} />
+            </span>
+          </button>
+
+          {soulExpanded ? (
+            <div className={styles.inlineSoulEditorWrap}>
+              <textarea
+                className={styles.inlineSoulTextarea}
+                data-bot-create-soul-textarea="true"
+                aria-label={t('bots_create_soul_label')}
+                value={soulMarkdown}
+                onChange={e => {
+                  setSoulMarkdown(e.target.value)
+                  setSoulTouched(true)
+                  setReplacedSoulUndo(null)
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {replacedSoulUndo ? (
+          <div className={styles.soulUndoNotice} data-bot-create-soul-undo-notice="true">
+            <span>
+              {t('bots_create_soul_replaced_notice').replace('{template}', replacedSoulUndo.templateLabel)}
+            </span>
+            <span>·</span>
+            <button
+              type="button"
+              className={styles.soulUndoBtn}
+              onClick={() => {
+                setSoulMarkdown(replacedSoulUndo.previousSoul)
+                setSoulTouched(true)
+                setReplacedSoulUndo(null)
+              }}
+            >
+              {t('bots_create_soul_undo')}
+            </button>
+          </div>
+        ) : null}
+      </section>
+
+      <div className={styles.field}>
+        <div className={styles.labelWithInfo}>
+          <span className={styles.label}>{t('bots_conn_skills_title')}</span>
+          <FieldInfoButton
+            label={t('bots_conn_skills_title')}
+            infoKey="create-bot-skills"
+            items={[t('bots_conn_skills_desc')]}
+          />
+        </div>
+        <div className={styles.panelChipRow}>
+          {skills.map(skill => (
+            <span key={skill} className={styles.skillPill}>
+              <span>{skill}</span>
+              <button
+                type="button"
+                className={styles.skillPillRemove}
+                aria-label={skill}
+                onClick={() => handleRemoveSkill(skill)}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {addingSkill ? (
+            <input
+              type="text"
+              autoFocus
+              className={styles.skillInlineInput}
+              data-bot-create-skill-input="true"
+              value={skillDraft}
+              placeholder={t('bots_conn_skills_placeholder')}
+              onChange={e => setSkillDraft(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  handleAddSkill()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setSkillDraft('')
+                  setAddingSkill(false)
+                }
+              }}
+              onBlur={() => {
+                if (skillDraft.trim()) {
+                  handleAddSkill()
+                } else {
+                  setAddingSkill(false)
+                }
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className={styles.skillAddChip}
+              data-bot-create-skill-add="true"
+              onClick={() => setAddingSkill(true)}
+            >
+              <Icon name="plus" size={11} />
+              <span>{t('bots_skills_add_chip')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className={styles.field}>
+        <div className={styles.labelWithInfo}>
+          <span className={styles.label}>{t('bots_create_autonomy_label')}</span>
+          <FieldInfoButton
+            label={t('bots_create_autonomy_label')}
+            infoKey="create-bot-autonomy"
+            items={[
+              { title: t('bots_autonomy_ask'), body: t('bots_autonomy_ask_desc') },
+              { title: t('bots_autonomy_auto'), body: t('bots_autonomy_auto_desc') },
+            ]}
+          />
+        </div>
+        <div className={styles.segmentedControl} role="radiogroup" aria-label={t('bots_create_autonomy_label')}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={autonomy === 'ask'}
+            className={`${styles.segmentBtn}${autonomy === 'ask' ? ` ${styles.segmentBtnActive}` : ''}`}
+            onClick={() => setAutonomy('ask')}
+          >
+            {t('bots_autonomy_ask')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={autonomy === 'auto'}
+            className={`${styles.segmentBtn}${autonomy === 'auto' ? ` ${styles.segmentBtnActive}` : ''}`}
+            onClick={() => setAutonomy('auto')}
+          >
+            {t('bots_autonomy_auto_short')}
           </button>
         </div>
+      </div>
+
+      <BotWorkerModelPicker
+        idPrefix="bots-create-worker-model"
+        compact
+        compactHintInPopover
+        draft={workerModelDraft}
+        onChange={setWorkerModelDraft}
+        disabled={submitting}
+      />
+
+      <div className={styles.createFooterActions}>
+        {(hasExistingBots || getBotsState().groups.length > 0) && (
+          <button
+            type="button"
+            className={styles.secondaryBtn}
+            onClick={() => returnFromBotsCreateOverlay()}
+          >
+            {t('bots_create_cancel')}
+          </button>
+        )}
+        <button
+          type="button"
+          className={styles.primaryBtn}
+          disabled={submitting || !name.trim()}
+          onClick={() => void handleSubmit()}
+        >
+          {t('bots_create_submit')}
+        </button>
       </div>
     </div>
   )
@@ -316,6 +530,7 @@ function BotsOverlayPage() {
   }
   return (
     <BotCreateView
+      key={snap.createTemplateId ?? 'dev'}
       initialTemplateId={snap.createTemplateId}
       hasExistingBots={snap.bots.length > 0}
       activeBotId={snap.activeBotId}

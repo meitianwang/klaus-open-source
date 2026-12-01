@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { botsEn, botsZh } from '../../i18n/bots-messages'
+import { BotGroupCreateView } from './BotGroupRoom'
+import { BotCreateView } from './BotsPage'
 import { BotRightPanel } from './BotRightPanel'
 import {
   applyBotGroupsSnapshot,
@@ -40,7 +42,11 @@ afterAll(() => {
 
 test('compact configuration i18n keys stay synchronized across English and Chinese dictionaries', () => {
   const keys = Object.keys(botsEn).filter(
-    k => k.startsWith('bots_config_') || k.startsWith('bots_info_') || k.startsWith('bots_group_'),
+    k =>
+      k.startsWith('bots_config_')
+      || k.startsWith('bots_info_')
+      || k.startsWith('bots_group_')
+      || k.startsWith('bots_create_'),
   )
   expect(keys.length).toBeGreaterThanOrEqual(15)
   for (const key of keys) {
@@ -214,4 +220,100 @@ test('Bot and Group configuration panels tuck prose into FieldInfoButton and def
     syncBotPanelSurfaceState('bot-home', true)
     win.klaus = prevKlaus
   }
+})
+
+test('BotCreateView and BotGroupCreateView collapse editors/pickers by default, use compact controls, and preserve explicit submit actions', () => {
+  const win = (globalThis as any).window
+  win.currentLang = 'zh'
+  syncBotsRailSection('bots')
+  applyBotsSnapshot({
+    seededDefault: true,
+    order: ['default', 'bot-dev'],
+    bots: [
+      {
+        id: 'default',
+        name: '默认 Bot',
+        glyph: 'bot',
+        tone: 'slate',
+        description: '日常路由协调',
+        soulMarkdown: '# 默认 Bot\n负责跨项目协调与任务路由。',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        tidyUp: { on: true, every: 'night' },
+        homeSessionId: 'home-default',
+        botDir: '/tmp/bots/default',
+        memoryPath: '/tmp/bots/default/MEMORY.md',
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      {
+        id: 'bot-dev',
+        name: '开发 Bot',
+        glyph: 'code',
+        tone: 'cobalt',
+        description: '代码实现',
+        soulMarkdown: '专注编码。',
+        skills: ['push-code'],
+        autonomy: 'auto',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        tidyUp: { on: false, every: 'night' },
+        homeSessionId: 'home-bot-dev',
+        botDir: '/tmp/bots/dev',
+        memoryPath: '/tmp/bots/dev/MEMORY.md',
+        createdAt: 3,
+        updatedAt: 4,
+      },
+    ],
+  })
+
+  const createBotHtml = renderToStaticMarkup(
+    <BotCreateView initialTemplateId="dev" hasExistingBots />,
+  )
+  // Default state has no inline textarea, no expanded appearance picker, and no multi-line subtitle/descriptions
+  expect(createBotHtml).not.toContain('<textarea')
+  expect(createBotHtml).not.toContain('data-bot-appearance-picker="true"')
+  expect(createBotHtml).not.toContain(botsZh.bots_create_subtitle)
+  expect(createBotHtml).not.toContain(botsZh.bots_autonomy_ask_desc)
+  expect(createBotHtml).not.toContain(botsZh.bots_worker_model_hint_follow)
+  // Compact template pills, avatar toggle, SOUL drill row, skill pills, (i) triggers, and explicit submit button exist
+  expect(createBotHtml).toContain('data-bot-template-pill="dev"')
+  expect(createBotHtml).toContain('data-bot-create-appearance-toggle="true"')
+  expect(createBotHtml).toContain('data-bot-create-soul-toggle="true"')
+  expect(createBotHtml).toContain('data-bot-create-skill-add="true"')
+  expect(createBotHtml).toContain('data-bot-field-info="create-bot-intro"')
+  expect(createBotHtml).toContain('data-bot-field-info="create-bot-skills"')
+  expect(createBotHtml).toContain('data-bot-field-info="create-bot-autonomy"')
+  expect(createBotHtml).toContain('data-bot-field-info="bots-create-worker-model-info"')
+  expect(createBotHtml).toContain(botsZh.bots_create_submit)
+  expect(createBotHtml).toContain(botsZh.bots_create_cancel)
+
+  // First-run empty state keeps a concise 1-line onboarding hint
+  const firstRunHtml = renderToStaticMarkup(
+    <BotCreateView initialTemplateId="dev" hasExistingBots={false} />,
+  )
+  expect(firstRunHtml).toContain(botsZh.bots_create_first_run_hint)
+
+  const createGroupHtml = renderToStaticMarkup(<BotGroupCreateView />)
+  expect(createGroupHtml).not.toContain('data-bot-group-avatar-picker="true"')
+  expect(createGroupHtml).not.toContain(botsZh.bots_group_create_subtitle)
+  expect(createGroupHtml).not.toContain(botsZh.bots_group_reply_all_desc)
+  expect(createGroupHtml).not.toContain(botsZh.bots_group_reply_mentions_desc)
+  // Member rows drop multi-line bot descriptions while keeping compact checkable rows
+  expect(createGroupHtml).toContain('data-group-member-option="default"')
+  expect(createGroupHtml).not.toContain('日常路由协调')
+  expect(createGroupHtml).toContain('id="bots-create-group-name"')
+  expect(createGroupHtml).toContain('data-bot-field-info="create-group-intro"')
+  expect(createGroupHtml).toContain('data-bot-field-info="create-group-members"')
+  expect(createGroupHtml).toContain('data-bot-field-info="create-group-name"')
+  expect(createGroupHtml).toContain('data-bot-field-info="create-group-reply-mode"')
+  expect(createGroupHtml).toContain('id="bots-create-group-reply-mode"')
+  expect(createGroupHtml).toContain('id="bots-create-group-lead-bot"')
+  expect(createGroupHtml).toContain(botsZh.bots_group_create_submit)
 })

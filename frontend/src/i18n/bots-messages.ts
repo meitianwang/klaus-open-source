@@ -285,6 +285,12 @@ export const botsEn: Record<string, string> = {
   bots_group_members_info: 'A group requires at least 2 Bots. Each member keeps its own instructions, memory, and workspace session.',
   bots_group_reply_option_lead: 'Lead responder first',
   bots_group_reply_lead_picker: 'Lead responder',
+  bots_create_first_run_hint: 'Independent instructions and memory, coordinating tasks across any project.',
+  bots_create_group_context: 'Instructions & Skills',
+  bots_create_collapse: 'Collapse',
+  bots_create_soul_replaced_notice: 'Replaced with "{template}" template instructions',
+  bots_create_soul_undo: 'Undo',
+  bots_group_select_min_hint: 'Select at least 2 Bot members to create a group.',
 }
 
 export const botsZh: Record<string, string> = {
@@ -574,4 +580,10 @@ export const botsZh: Record<string, string> = {
   bots_group_members_info: '群聊至少包含 2 位 Bot 成员；每位成员保留各自独立的职责、记忆与工作区上下文。',
   bots_group_reply_option_lead: '指定主接待先接话',
   bots_group_reply_lead_picker: '主接待成员',
+  bots_create_first_run_hint: '拥有独立的职责与记忆，可跨任意项目和普通会话为你协调工作。',
+  bots_create_group_context: '职责与技能',
+  bots_create_collapse: '收起',
+  bots_create_soul_replaced_notice: '已替换为「{template}」模板的职责说明',
+  bots_create_soul_undo: '撤销',
+  bots_group_select_min_hint: '请至少选择 2 位 Bot 成员',
 }

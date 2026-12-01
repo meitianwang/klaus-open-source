@@ -19,6 +19,7 @@ import {
   type BotTone,
 } from '../../../../shared/bots'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
+import { FieldInfoButton } from './FieldInfoButton'
 import {
   createBotGroupAndOpen,
   findBotById,
@@ -101,14 +102,21 @@ export function BotGroupCreateView() {
     ))
   }
 
+  const effectiveLeadBot = useMemo(
+    () => selectedBots.find(b => b.id === leadBotId) ?? selectedBots[0] ?? null,
+    [selectedBots, leadBotId],
+  )
+  const effectiveReplyKind: 'all' | 'mentions' | 'bot' =
+    replyModeKind === 'bot' && !effectiveLeadBot ? 'all' : replyModeKind
+
   const handleSubmit = async () => {
     if (submitting || selectedBotIds.length < BOT_GROUP_MEMBER_MIN) return
     setSubmitting(true)
     try {
-      const effectiveLeadBotId = selectedBotIds.includes(leadBotId) ? leadBotId : (selectedBotIds[0] ?? '')
-      const replyMode: BotGroupReplyMode = replyModeKind === 'mentions'
+      const effectiveLeadBotId = effectiveLeadBot?.id ?? ''
+      const replyMode: BotGroupReplyMode = effectiveReplyKind === 'mentions'
         ? { kind: 'mentions' }
-        : replyModeKind === 'bot' && effectiveLeadBotId
+        : effectiveReplyKind === 'bot' && effectiveLeadBotId
           ? { kind: 'bot', botId: effectiveLeadBotId }
           : { kind: 'all' }
       await createBotGroupAndOpen({
@@ -122,21 +130,31 @@ export function BotGroupCreateView() {
   }
 
   return (
-    <div className={`${styles.page} ${styles.pageNoSubheader}`}>
+    <div
+      className={`${styles.page} ${styles.pageNoSubheader}`}
+      data-bot-group-create-page="true"
+      onKeyDown={e => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault()
+          void handleSubmit()
+        }
+      }}
+    >
       <div className={styles.pageHead}>
-        <div className={styles.groupCreateHeroRow}>
-          <BotGroupAvatar members={selectedBots} size={40} />
-          <div>
-            <h1 className={styles.pageTitle}>{t('bots_group_create_title')}</h1>
-            <p className={styles.pageSubtitle}>{t('bots_group_create_subtitle')}</p>
-          </div>
+        <div className={styles.pageTitleRow}>
+          <h1 className={styles.pageTitle}>{t('bots_group_create_title')}</h1>
+          <FieldInfoButton
+            label={t('bots_group_create_title')}
+            infoKey="create-group-intro"
+            items={[t('bots_group_create_subtitle')]}
+          />
         </div>
       </div>
 
       {snap.bots.length < BOT_GROUP_MEMBER_MIN ? (
-        <div className={styles.formCard}>
+        <>
           <p className={styles.groupNeedTwoNotice}>{t('bots_group_need_two_bots')}</p>
-          <div className={styles.formActions}>
+          <div className={styles.createFooterActions}>
             <button
               type="button"
               className={styles.secondaryBtn}
@@ -152,17 +170,25 @@ export function BotGroupCreateView() {
               {t('bots_new')}
             </button>
           </div>
-        </div>
+        </>
       ) : (
-        <div className={styles.formCard}>
-          <div className={styles.field}>
+        <>
+          <section className={styles.configGroup}>
             <div className={styles.fieldHeadBetween}>
-              <span className={styles.label}>{t('bots_group_members_label')}</span>
+              <div className={styles.labelWithInfo}>
+                <span className={styles.label}>{t('bots_group_members_short')}</span>
+                <FieldInfoButton
+                  label={t('bots_group_members_short')}
+                  infoKey="create-group-members"
+                  items={[t('bots_group_members_info')]}
+                />
+              </div>
               <span className={styles.panelMetaTime}>
                 {t('bots_group_members_selected').replace('{count}', String(selectedBotIds.length))}
               </span>
             </div>
-            <div className={styles.groupMemberPickerGrid}>
+
+            <div className={styles.groupCreateMemberGrid}>
               {snap.bots.map(bot => {
                 const checked = selectedBotIds.includes(bot.id)
                 return (
@@ -171,15 +197,12 @@ export function BotGroupCreateView() {
                     type="button"
                     aria-pressed={checked}
                     data-group-member-option={bot.id}
-                    className={`${styles.groupMemberOption}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
+                    className={`${styles.groupMemberOptionCompact}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
                     onClick={() => toggleMember(bot.id)}
                   >
-                    <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={26} />
+                    <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={22} />
                     <span className={styles.groupMemberOptionText}>
                       <span className={styles.groupMemberOptionName}>{bot.name}</span>
-                      {bot.description && (
-                        <span className={styles.groupMemberOptionDesc}>{bot.description}</span>
-                      )}
                     </span>
                     <span className={`${styles.groupCheckDot}${checked ? ` ${styles.groupCheckDotOn}` : ''}`} aria-hidden="true">
                       {checked ? '✓' : ''}
@@ -188,96 +211,105 @@ export function BotGroupCreateView() {
                 )
               })}
             </div>
-          </div>
 
-          <div className={styles.field}>
-            <label className={styles.label}>{t('bots_group_name_label')}</label>
-            <input
-              type="text"
-              className={styles.input}
-              value={name}
-              placeholder={defaultNamePreview || t('bots_group_name_placeholder')}
-              onChange={e => setName(e.target.value)}
-            />
-          </div>
+            {selectedBotIds.length < BOT_GROUP_MEMBER_MIN ? (
+              <div className={styles.groupMinWarnLine} data-group-min-warn="true">
+                {t('bots_group_select_min_hint')}
+              </div>
+            ) : null}
+          </section>
 
-          <div className={styles.field}>
-            <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
-            <div className={styles.groupRoutingStack}>
-              {selectedBots.length > 0 && (
-                <div
-                  data-reply-mode-option="bot"
-                  data-reply-mode-active={replyModeKind === 'bot' ? 'true' : 'false'}
-                  className={`${styles.autonomyOption}${replyModeKind === 'bot' ? ` ${styles.autonomyOptionActive}` : ''}`}
-                >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    className={styles.groupLeadOptionHead}
-                    onClick={() => setReplyModeKind('bot')}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        setReplyModeKind('bot')
-                      }
-                    }}
-                  >
-                    <span className={styles.autonomyTitle}>
-                      {t('bots_group_reply_lead').replace(
-                        '{name}',
-                        selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
-                      )}
-                    </span>
-                    <DropdownSelect
-                      size="xs"
-                      align="end"
-                      value={selectedBotIds.includes(leadBotId) ? leadBotId : selectedBots[0]!.id}
-                      ariaLabel={t('bots_group_reply_mode_label')}
-                      items={selectedBots.map(b => ({
-                        value: b.id,
-                        label: b.name,
-                        leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={14} />,
-                      }))}
-                      onChange={val => {
-                        setLeadBotId(val)
-                        setReplyModeKind('bot')
-                      }}
-                    />
-                  </div>
-                  <span className={styles.autonomyDesc}>
-                    {t('bots_group_reply_lead_desc').replace(
-                      '{name}',
-                      selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
-                    )}
-                  </span>
-                </div>
-              )}
-
-              <button
-                type="button"
-                data-reply-mode-option="all"
-                data-reply-mode-active={replyModeKind === 'all' ? 'true' : 'false'}
-                className={`${styles.autonomyOption}${replyModeKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
-                onClick={() => setReplyModeKind('all')}
-              >
-                <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
-                <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
-              </button>
-
-              <button
-                type="button"
-                data-reply-mode-option="mentions"
-                data-reply-mode-active={replyModeKind === 'mentions' ? 'true' : 'false'}
-                className={`${styles.autonomyOption}${replyModeKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
-                onClick={() => setReplyModeKind('mentions')}
-              >
-                <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
-                <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
-              </button>
+          <section className={styles.configGroup}>
+            <div className={styles.labelWithInfo}>
+              <label className={styles.label} htmlFor="bots-create-group-name">
+                {t('bots_group_name_short')}
+              </label>
+              <FieldInfoButton
+                label={t('bots_group_name_short')}
+                infoKey="create-group-name"
+                items={[t('bots_group_name_info')]}
+              />
             </div>
-          </div>
 
-          <div className={styles.formActions}>
+            <div className={styles.identityHeroRow}>
+              <span className={styles.identityAvatarStatic} aria-hidden="true">
+                <BotGroupAvatar members={selectedBots} size={26} />
+              </span>
+              <input
+                id="bots-create-group-name"
+                type="text"
+                className={styles.input}
+                value={name}
+                placeholder={defaultNamePreview || t('bots_group_name_placeholder')}
+                onChange={e => setName(e.target.value)}
+              />
+            </div>
+          </section>
+
+          <section className={styles.configGroup}>
+            <div className={styles.labelWithInfo}>
+              <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
+              <FieldInfoButton
+                label={t('bots_group_reply_mode_label')}
+                infoKey="create-group-reply-mode"
+                items={[
+                  {
+                    title: t('bots_group_reply_option_lead'),
+                    body: t('bots_group_reply_lead_desc').replace('{name}', effectiveLeadBot?.name ?? 'Bot'),
+                  },
+                  {
+                    title: t('bots_group_reply_all'),
+                    body: t('bots_group_reply_all_desc'),
+                  },
+                  {
+                    title: t('bots_group_reply_mentions'),
+                    body: t('bots_group_reply_mentions_desc'),
+                  },
+                ]}
+              />
+            </div>
+
+            <div className={styles.groupCreateReplyRow} data-active-reply-mode={effectiveReplyKind}>
+              <div className={styles.groupCreateReplyMain}>
+                <DropdownSelect
+                  triggerId="bots-create-group-reply-mode"
+                  ariaLabel={t('bots_group_reply_mode_label')}
+                  block
+                  value={effectiveReplyKind}
+                  items={[
+                    ...(selectedBots.length > 0
+                      ? [{ value: 'bot', label: t('bots_group_reply_option_lead') }]
+                      : []),
+                    { value: 'all', label: t('bots_group_reply_all') },
+                    { value: 'mentions', label: t('bots_group_reply_mentions') },
+                  ]}
+                  onChange={val => setReplyModeKind(val as 'all' | 'mentions' | 'bot')}
+                />
+              </div>
+
+              {effectiveReplyKind === 'bot' && effectiveLeadBot ? (
+                <div className={styles.groupCreateReplyLead}>
+                  <DropdownSelect
+                    triggerId="bots-create-group-lead-bot"
+                    ariaLabel={t('bots_group_reply_lead_picker')}
+                    block
+                    value={effectiveLeadBot.id}
+                    items={selectedBots.map(b => ({
+                      value: b.id,
+                      label: b.name,
+                      leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={15} />,
+                    }))}
+                    onChange={val => {
+                      setLeadBotId(val)
+                      setReplyModeKind('bot')
+                    }}
+                  />
+                </div>
+              ) : null}
+            </div>
+          </section>
+
+          <div className={styles.createFooterActions}>
             <button
               type="button"
               className={styles.secondaryBtn}
@@ -294,7 +326,7 @@ export function BotGroupCreateView() {
               {t('bots_group_create_submit')}
             </button>
           </div>
-        </div>
+        </>
       )}
     </div>
   )
