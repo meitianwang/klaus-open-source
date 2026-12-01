@@ -10,6 +10,7 @@ import {
   modelSourceIconHtml,
   sourceLabel,
 } from '../settings/model-shared'
+import { FieldInfoButton } from './FieldInfoButton'
 import styles from './bots.module.css'
 
 export interface BotWorkerModelDraft {
@@ -44,12 +45,14 @@ export function BotWorkerModelPicker({
   draft,
   onChange,
   compact = false,
+  compactHintInPopover = false,
   disabled = false,
 }: {
   idPrefix: string
   draft: BotWorkerModelDraft
   onChange: (next: BotWorkerModelDraft) => void
   compact?: boolean
+  compactHintInPopover?: boolean
   disabled?: boolean
 }) {
   const t = useT()
@@ -154,9 +157,22 @@ export function BotWorkerModelPicker({
   const sourceLabelId = `${idPrefix}-source-label`
   const modelLabelId = `${idPrefix}-model-label`
 
+  const hintText = draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow')
+
   return (
     <div className={styles.field} data-bot-worker-model-picker={idPrefix}>
-      <span className={styles.label}>{t('bots_worker_model_label')}</span>
+      {compactHintInPopover ? (
+        <div className={styles.labelWithInfo}>
+          <span className={styles.label}>{t('bots_worker_model_label')}</span>
+          <FieldInfoButton
+            label={t('bots_worker_model_label')}
+            infoKey={`${idPrefix}-info`}
+            items={[hintText]}
+          />
+        </div>
+      ) : (
+        <span className={styles.label}>{t('bots_worker_model_label')}</span>
+      )}
       <div className={compact || !draft.source ? styles.workerModelStack : styles.workerModelGrid}>
         <div className={styles.workerModelSubfield}>
           {draft.source ? (
@@ -201,9 +217,9 @@ export function BotWorkerModelPicker({
         <div className={styles.workerModelWarn} role="status">
           {sourceRow?.reason || t('bots_worker_model_source_unavailable')}
         </div>
-      ) : (
+      ) : compactHintInPopover ? null : (
         <div className={styles.hint}>
-          {draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow')}
+          {hintText}
         </div>
       )}
     </div>

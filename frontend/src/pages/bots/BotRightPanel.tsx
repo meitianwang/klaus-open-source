@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { DropdownSelect, StatusDotIndicator } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
@@ -14,12 +14,14 @@ import {
   type BotGlyph,
   type BotGroupReplyMode,
   type BotGroupSummary,
+  type BotGroupUpdateInput,
   type BotItem,
   type BotItemStatus,
   type BotLookAroundCadence,
   type BotMemorySnapshot,
   type BotTidyUpCadence,
   type BotTone,
+  type BotUpdateInput,
   type BotUpNextSnapshot,
 } from '../../../../shared/bots'
 import { BotAppearancePicker } from './BotAppearancePicker'
@@ -30,13 +32,14 @@ import {
   resolveBotWorkerModelDraft,
   type BotWorkerModelDraft,
 } from './BotWorkerModelPicker'
+import { FieldInfoButton } from './FieldInfoButton'
 import {
   acceptBotSuggestion,
   activeNeedsYouItems,
   computeBotMetrics,
-  deleteBotGroupRoom,
+  confirmAndDeleteBot,
+  confirmAndDissolveBotGroup,
   deleteBotItem,
-  deleteBotProfile,
   dismissBotSuggestion,
   findBotByHomeSessionId,
   findBotById,
@@ -203,10 +206,37 @@ function tidyCadenceLabelKey(every: BotTidyUpCadence): string {
   return every === 'week' ? 'bots_tidy_cadence_week' : 'bots_tidy_cadence_night'
 }
 
+function summarizeSoulPreview(markdown: string): string {
+  const lines = markdown.split(/\r?\n/)
+  let headingFallback = ''
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (/^#+\s+/.test(trimmed)) {
+      if (!headingFallback) headingFallback = trimmed.replace(/^#+\s+/, '').trim()
+      continue
+    }
+    const clean = trimmed.replace(/^(?:[-*+]|\d+\.)\s+/, '').replace(/^>\s+/, '').trim()
+    if (clean) return clean
+  }
+  return headingFallback
+}
+
+function countMemoryEntries(markdown: string): number {
+  const lines = markdown
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !/^#+\s+/.test(line))
+  if (lines.length === 0) return 0
+  const bullets = lines.filter(line => /^(?:[-*+]|\d+\.)\s+\S/.test(line))
+  return bullets.length > 0 ? bullets.length : lines.length
+}
+
 function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const t = useT()
   const locale = currentLocaleKind()
   const snap = useBotsState()
+  const botId = bot.id
   const initialLook = bot.lookAround ?? DEFAULT_BOT_LOOK_AROUND
   const initialTidy = bot.tidyUp ?? DEFAULT_BOT_TIDY_UP
   const [name, setName] = useState(bot.name)
@@ -214,6 +244,8 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [tone, setTone] = useState<BotTone>(bot.tone)
   const [glyph, setGlyph] = useState<BotGlyph>(bot.glyph)
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(bot.avatarDataUrl ?? null)
+  const [appearanceOpen, setAppearanceOpen] = useState(false)
+  const [subview, setSubview] = useState<'main' | 'soul' | 'memory'>('main')
   const [soulMarkdown, setSoulMarkdown] = useState(bot.soulMarkdown)
   const [autonomy, setAutonomy] = useState<BotAutonomy>(bot.autonomy)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() =>
@@ -221,6 +253,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   )
   const [skills, setSkills] = useState<string[]>(bot.skills)
   const [skillDraft, setSkillDraft] = useState('')
+  const [addingSkill, setAddingSkill] = useState(false)
   const [lookOn, setLookOn] = useState<boolean>(Boolean(initialLook.on))
   const [lookEvery, setLookEvery] = useState<BotLookAroundCadence>(initialLook.every)
   const [lookWeekdaysOnly, setLookWeekdaysOnly] = useState<boolean>(Boolean(initialLook.weekdaysOnly))
@@ -229,378 +262,539 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [tidyEvery, setTidyEvery] = useState<BotTidyUpCadence>(initialTidy.every)
   const [tidyBusy, setTidyBusy] = useState(false)
   const [memoryMarkdown, setMemoryMarkdown] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [savedFlash, setSavedFlash] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
 
-  const liveTidyState = snap.activityByBotId[bot.id]?.tidyUp
+  const pendingPatchRef = useRef<Partial<Omit<BotUpdateInput, 'id'>>>({})
+  const patchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const microtaskPendingRef = useRef(false)
+  const pendingMemoryRef = useRef<string | null>(null)
+  const memoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flightRef = useRef<Promise<unknown>>(Promise.resolve())
+  const dirtySeqRef = useRef<Record<string, number>>({})
+  const dirtyFieldsRef = useRef<Set<string>>(new Set())
+  const focusedFieldRef = useRef<string | null>(null)
+  const composingFieldRef = useRef<string | null>(null)
+
+  const liveTidyState = snap.activityByBotId[botId]?.tidyUp
   const tidyRunning = tidyBusy || Boolean(liveTidyState?.running)
 
+  const markDirty = (field: string) => {
+    dirtyFieldsRef.current.add(field)
+    dirtySeqRef.current[field] = (dirtySeqRef.current[field] ?? 0) + 1
+  }
+
+  const flushBotPatch = () => {
+    if (patchTimerRef.current !== null) {
+      clearTimeout(patchTimerRef.current)
+      patchTimerRef.current = null
+    }
+    const patch = pendingPatchRef.current
+    const keys = Object.keys(patch)
+    if (keys.length === 0) return
+    pendingPatchRef.current = {}
+    const seqSnapshot: Record<string, number> = {}
+    for (const key of keys) {
+      seqSnapshot[key] = dirtySeqRef.current[key] ?? 0
+    }
+    flightRef.current = flightRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await updateBotProfile({ id: botId, ...patch })
+        } catch (error: any) {
+          ;(window as any).showToast?.(error?.message || String(error))
+        } finally {
+          for (const key of keys) {
+            if ((dirtySeqRef.current[key] ?? 0) === seqSnapshot[key]) {
+              dirtyFieldsRef.current.delete(key)
+            }
+          }
+          if (patch.lookAround && (dirtySeqRef.current.lookFocus ?? 0) === (seqSnapshot.lookAround ?? -1)) {
+            dirtyFieldsRef.current.delete('lookFocus')
+          }
+        }
+      })
+  }
+
+  const queueBotPatch = (
+    patch: Partial<Omit<BotUpdateInput, 'id'>>,
+    mode: 'immediate' | 'short-debounce' | 'debounce' | 'hold',
+  ) => {
+    pendingPatchRef.current = {
+      ...pendingPatchRef.current,
+      ...patch,
+      ...(patch.lookAround
+        ? { lookAround: { ...pendingPatchRef.current.lookAround, ...patch.lookAround } }
+        : {}),
+      ...(patch.tidyUp
+        ? { tidyUp: { ...pendingPatchRef.current.tidyUp, ...patch.tidyUp } }
+        : {}),
+    }
+    if (mode === 'hold') return
+    if (mode === 'immediate') {
+      if (!microtaskPendingRef.current) {
+        microtaskPendingRef.current = true
+        queueMicrotask(() => {
+          microtaskPendingRef.current = false
+          flushBotPatch()
+        })
+      }
+      return
+    }
+    if (patchTimerRef.current !== null) clearTimeout(patchTimerRef.current)
+    const delay = mode === 'short-debounce' ? 180 : 350
+    patchTimerRef.current = setTimeout(() => {
+      patchTimerRef.current = null
+      flushBotPatch()
+    }, delay)
+  }
+
+  const flushMemory = () => {
+    if (memoryTimerRef.current !== null) {
+      clearTimeout(memoryTimerRef.current)
+      memoryTimerRef.current = null
+    }
+    const nextMem = pendingMemoryRef.current
+    if (nextMem === null) return
+    pendingMemoryRef.current = null
+    const seq = dirtySeqRef.current.memoryMarkdown ?? 0
+    flightRef.current = flightRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (window.klaus?.bots?.writeMemory) {
+            await window.klaus.bots.writeMemory({ id: botId, memoryMarkdown: nextMem })
+          }
+        } catch (error: any) {
+          ;(window as any).showToast?.(error?.message || String(error))
+        } finally {
+          if ((dirtySeqRef.current.memoryMarkdown ?? 0) === seq) {
+            dirtyFieldsRef.current.delete('memoryMarkdown')
+          }
+        }
+      })
+  }
+
+  const queueMemorySave = (nextMem: string, mode: 'debounce' | 'hold') => {
+    pendingMemoryRef.current = nextMem
+    if (mode === 'hold') return
+    if (memoryTimerRef.current !== null) clearTimeout(memoryTimerRef.current)
+    memoryTimerRef.current = setTimeout(() => {
+      memoryTimerRef.current = null
+      flushMemory()
+    }, 350)
+  }
+
   useEffect(() => {
-    const nextLook = bot.lookAround ?? DEFAULT_BOT_LOOK_AROUND
-    const nextTidy = bot.tidyUp ?? DEFAULT_BOT_TIDY_UP
-    setName(bot.name)
-    setDescription(bot.description)
-    setTone(bot.tone)
-    setGlyph(bot.glyph)
-    setAvatarDataUrl(bot.avatarDataUrl ?? null)
-    setSoulMarkdown(bot.soulMarkdown)
-    setAutonomy(bot.autonomy)
-    setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
-    setSkills(bot.skills)
-    setLookOn(Boolean(nextLook.on))
-    setLookEvery(nextLook.every)
-    setLookWeekdaysOnly(Boolean(nextLook.weekdaysOnly))
-    setLookFocus(nextLook.focus ?? '')
-    setTidyOn(Boolean(nextTidy.on))
-    setTidyEvery(nextTidy.every)
-    setConfirmDelete(false)
-    setSavedFlash(false)
+    return () => {
+      flushBotPatch()
+      flushMemory()
+    }
+  }, [])
+
+  useEffect(() => {
     let cancelled = false
-    window.klaus?.bots?.readMemory({ id: bot.id }).then((mem: BotMemorySnapshot) => {
-      if (!cancelled) setMemoryMarkdown(mem.memoryMarkdown)
+    window.klaus?.bots?.readMemory({ id: botId }).then((mem: BotMemorySnapshot) => {
+      if (!cancelled && !dirtyFieldsRef.current.has('memoryMarkdown') && focusedFieldRef.current !== 'memoryMarkdown') {
+        setMemoryMarkdown(mem.memoryMarkdown)
+      }
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [bot.id, bot.updatedAt])
+  }, [botId])
+
+  useEffect(() => {
+    const canSync = (field: string) => !dirtyFieldsRef.current.has(field) && focusedFieldRef.current !== field
+    const nextLook = bot.lookAround ?? DEFAULT_BOT_LOOK_AROUND
+    const nextTidy = bot.tidyUp ?? DEFAULT_BOT_TIDY_UP
+    if (canSync('name')) setName(bot.name)
+    if (canSync('description')) setDescription(bot.description)
+    if (canSync('tone')) setTone(bot.tone)
+    if (canSync('glyph')) setGlyph(bot.glyph)
+    if (canSync('avatarDataUrl')) setAvatarDataUrl(bot.avatarDataUrl ?? null)
+    if (canSync('soulMarkdown')) setSoulMarkdown(bot.soulMarkdown)
+    if (canSync('autonomy')) setAutonomy(bot.autonomy)
+    if (canSync('workerModel')) setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
+    if (canSync('skills')) setSkills(bot.skills)
+    if (canSync('lookAround')) {
+      setLookOn(Boolean(nextLook.on))
+      setLookEvery(nextLook.every)
+      setLookWeekdaysOnly(Boolean(nextLook.weekdaysOnly))
+      if (focusedFieldRef.current !== 'lookFocus') {
+        setLookFocus(nextLook.focus ?? '')
+      }
+    }
+    if (canSync('tidyUp')) {
+      setTidyOn(Boolean(nextTidy.on))
+      setTidyEvery(nextTidy.every)
+    }
+  }, [bot.updatedAt])
 
   const handleAddSkill = () => {
     const nextSkill = skillDraft.trim()
-    if (!nextSkill) return
+    if (!nextSkill) {
+      setAddingSkill(false)
+      return
+    }
     if (!skills.includes(nextSkill)) {
-      setSkills(prev => [...prev, nextSkill])
+      const nextSkills = [...skills, nextSkill]
+      setSkills(nextSkills)
+      markDirty('skills')
+      queueBotPatch({ skills: nextSkills }, 'immediate')
     }
     setSkillDraft('')
+    setAddingSkill(false)
   }
 
   const handleRemoveSkill = (skill: string) => {
-    setSkills(prev => prev.filter(s => s !== skill))
+    const nextSkills = skills.filter(s => s !== skill)
+    setSkills(nextSkills)
+    markDirty('skills')
+    queueBotPatch({ skills: nextSkills }, 'immediate')
   }
 
-  const handleSave = async () => {
-    if (saving || !name.trim()) return
-    const resolvedWorkerModel = resolveBotWorkerModelDraft(workerModelDraft)
-    if (!resolvedWorkerModel.ok) {
-      ;(window as any).showToast?.(t('bots_worker_model_pick_required'))
-      return
-    }
-    setSaving(true)
-    try {
-      const initialAvatar = bot.avatarDataUrl ?? null
-      await updateBotProfile({
-        id: bot.id,
-        name: name.trim(),
-        description: description.trim(),
-        tone,
-        glyph,
-        ...(avatarDataUrl !== initialAvatar ? { avatarDataUrl } : {}),
-        soulMarkdown,
-        autonomy,
-        workerModel: resolvedWorkerModel.value,
-        skills,
-        lookAround: {
-          on: lookOn,
-          every: lookEvery,
-          weekdaysOnly: lookWeekdaysOnly,
-          focus: lookFocus.trim(),
-        },
-        tidyUp: {
-          on: tidyOn,
-          every: tidyEvery,
-        },
-      })
-      if (window.klaus?.bots?.writeMemory) {
-        await window.klaus.bots.writeMemory({ id: bot.id, memoryMarkdown })
-      }
-      setSavedFlash(true)
-      setTimeout(() => setSavedFlash(false), 1800)
-    } catch (error: any) {
-      ;(window as any).showToast?.(error?.message || String(error))
-    } finally {
-      setSaving(false)
-    }
+  const exitSubview = () => {
+    focusedFieldRef.current = null
+    composingFieldRef.current = null
+    flushBotPatch()
+    flushMemory()
+    setSubview('main')
   }
 
-  const handleDelete = async () => {
-    if (!confirmDelete) {
-      setConfirmDelete(true)
-      return
-    }
-    await deleteBotProfile(bot.id)
+  if (subview === 'soul' || subview === 'memory') {
+    const isSoul = subview === 'soul'
+    const fileName = isSoul ? 'SOUL.md' : 'MEMORY.md'
+    const subviewLabel = isSoul ? t('bots_config_soul_row') : t('bots_config_memory_row')
+    return (
+      <div className={styles.subviewRoot} data-bot-subview={subview}>
+        <div className={styles.subviewBar}>
+          <button
+            type="button"
+            className={styles.subviewBackBtn}
+            data-bot-subview-back="true"
+            onClick={exitSubview}
+          >
+            <Icon name="back" size={13} />
+            <span>{t('bots_config_back')}</span>
+          </button>
+          <div className={styles.subviewTitleWrap}>
+            <span className={styles.subviewTitle}>{subviewLabel}</span>
+            {!isSoul ? (
+              <FieldInfoButton
+                label={subviewLabel}
+                infoKey="bot-memory-info"
+                items={[t('bots_settings_memory_desc')]}
+              />
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className={styles.panelLinkBtn}
+            onClick={() => openBotFileInWorkspace(bot, fileName)}
+          >
+            <Icon name="workspace" size={12} />
+            <span>{t('bots_settings_open_file')}</span>
+          </button>
+        </div>
+        <div className={styles.subviewEditorWrap}>
+          {isSoul ? (
+            <textarea
+              className={styles.subviewTextarea}
+              data-bot-subview-textarea="soul"
+              aria-label={t('bots_create_soul_label')}
+              value={soulMarkdown}
+              onFocus={() => { focusedFieldRef.current = 'soulMarkdown' }}
+              onCompositionStart={() => { composingFieldRef.current = 'soulMarkdown' }}
+              onCompositionEnd={e => {
+                composingFieldRef.current = null
+                markDirty('soulMarkdown')
+                queueBotPatch({ soulMarkdown: e.currentTarget.value }, 'debounce')
+              }}
+              onChange={e => {
+                const nextVal = e.target.value
+                setSoulMarkdown(nextVal)
+                markDirty('soulMarkdown')
+                queueBotPatch({ soulMarkdown: nextVal }, composingFieldRef.current === 'soulMarkdown' ? 'hold' : 'debounce')
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null
+                composingFieldRef.current = null
+                flushBotPatch()
+              }}
+            />
+          ) : (
+            <textarea
+              className={styles.subviewTextarea}
+              data-bot-subview-textarea="memory"
+              aria-label={t('bots_settings_memory_label')}
+              value={memoryMarkdown}
+              placeholder={t('bots_settings_memory_placeholder')}
+              onFocus={() => { focusedFieldRef.current = 'memoryMarkdown' }}
+              onCompositionStart={() => { composingFieldRef.current = 'memoryMarkdown' }}
+              onCompositionEnd={e => {
+                composingFieldRef.current = null
+                markDirty('memoryMarkdown')
+                queueMemorySave(e.currentTarget.value, 'debounce')
+              }}
+              onChange={e => {
+                const nextVal = e.target.value
+                setMemoryMarkdown(nextVal)
+                markDirty('memoryMarkdown')
+                queueMemorySave(nextVal, composingFieldRef.current === 'memoryMarkdown' ? 'hold' : 'debounce')
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null
+                composingFieldRef.current = null
+                flushMemory()
+              }}
+            />
+          )}
+        </div>
+      </div>
+    )
   }
+
+  const soulPreview = summarizeSoulPreview(soulMarkdown) || t('bots_config_soul_empty')
+  const memoryEntryCount = countMemoryEntries(memoryMarkdown)
+  const memoryMetaBase = memoryEntryCount > 0
+    ? t('bots_config_memory_count').replace('{count}', String(memoryEntryCount))
+    : t('bots_config_memory_empty')
+  const memoryMetaLine = memoryEntryCount > 0 && liveTidyState?.lastTidiedAt
+    ? `${memoryMetaBase} · ${t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))}`
+    : memoryMetaBase
 
   return (
     <div className={styles.panelScrollBody}>
-      <div className={styles.panelSection}>
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_name_label')}</label>
-          <input
-            type="text"
-            className={styles.input}
-            value={name}
-            placeholder={t('bots_create_name_placeholder')}
-            onChange={e => setName(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_create_color_label')}</span>
-          <BotAppearancePicker
-            key={bot.id}
-            compact
-            tone={tone}
-            glyph={glyph}
-            avatarDataUrl={avatarDataUrl}
-            onToneChange={setTone}
-            onGlyphChange={setGlyph}
-            onAvatarChange={setAvatarDataUrl}
-            disabled={saving}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_create_desc_label')}</label>
-          <input
-            type="text"
-            className={styles.input}
-            value={description}
-            placeholder={t('bots_create_desc_placeholder')}
-            onChange={e => setDescription(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <div className={styles.fieldHeadRow}>
-            <label className={styles.label}>{t('bots_create_soul_label')}</label>
+      <div className={styles.configSections}>
+        <section className={styles.configGroup}>
+          <div className={styles.configGroupHeading}>{t('bots_config_group_identity')}</div>
+          <div className={styles.identityHeroRow}>
             <button
               type="button"
-              className={styles.panelLinkBtn}
-              onClick={() => openBotFileInWorkspace(bot, 'SOUL.md')}
+              className={`${styles.identityAvatarBtn}${appearanceOpen ? ` ${styles.identityAvatarBtnOpen}` : ''}`}
+              data-bot-appearance-toggle="true"
+              aria-expanded={appearanceOpen}
+              aria-label={t('bots_create_color_label')}
+              onClick={() => setAppearanceOpen(prev => !prev)}
             >
-              <Icon name="workspace" size={12} />
-              <span>{t('bots_settings_open_file')}</span>
-            </button>
-          </div>
-          <textarea
-            className={styles.textareaCompact}
-            value={soulMarkdown}
-            onChange={e => setSoulMarkdown(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_create_autonomy_label')}</span>
-          <div className={styles.autonomyStack}>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${autonomy === 'ask' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setAutonomy('ask')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_autonomy_ask')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_autonomy_ask_desc')}</span>
-            </button>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${autonomy === 'auto' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setAutonomy('auto')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_autonomy_auto')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_autonomy_auto_desc')}</span>
-            </button>
-          </div>
-        </div>
-
-        <BotWorkerModelPicker
-          idPrefix="bots-settings-worker-model"
-          compact
-          draft={workerModelDraft}
-          onChange={setWorkerModelDraft}
-          disabled={saving}
-        />
-
-        <div className={styles.lookSettingsCard}>
-          <div className={styles.lookSettingsHead}>
-            <div>
-              <div className={styles.label}>{t('bots_look_settings_title')}</div>
-              <div className={styles.hint}>{t('bots_look_settings_desc')}</div>
-            </div>
-            <label className={styles.lookSwitchWrap}>
-              <input
-                type="checkbox"
-                checked={lookOn}
-                aria-label={t('bots_look_enable_label')}
-                onChange={e => setLookOn(e.target.checked)}
-              />
-              <span>{t('bots_look_enable_label')}</span>
-            </label>
-          </div>
-
-          {lookOn && (
-            <div className={styles.lookSettingsFields}>
-              <div className={styles.field}>
-                <label id="bots-look-cadence-label" className={styles.label} htmlFor="bots-look-cadence-trigger">{t('bots_look_cadence_label')}</label>
-                <DropdownSelect
-                  triggerId="bots-look-cadence-trigger"
-                  ariaLabelledBy="bots-look-cadence-label"
-                  block
-                  value={lookEvery}
-                  items={BOT_LOOK_AROUND_CADENCES.map(cad => ({
-                    value: cad,
-                    label: t(cadenceLabelKey(cad)),
-                  }))}
-                  onChange={val => setLookEvery(val as BotLookAroundCadence)}
-                />
-              </div>
-
-              <label className={styles.lookCheckboxRow}>
-                <input
-                  type="checkbox"
-                  checked={lookWeekdaysOnly}
-                  onChange={e => setLookWeekdaysOnly(e.target.checked)}
-                />
-                <span>{t('bots_look_weekdays_only')}</span>
-              </label>
-
-              <div className={styles.field}>
-                <label className={styles.label}>{t('bots_look_focus_label')}</label>
-                <input
-                  type="text"
-                  className={styles.input}
-                  value={lookFocus}
-                  placeholder={t('bots_look_focus_placeholder')}
-                  onChange={e => setLookFocus(e.target.value)}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className={styles.field}>
-          <div className={styles.fieldHeadRow}>
-            <label className={styles.label}>{t('bots_settings_memory_label')}</label>
-            <button
-              type="button"
-              className={styles.panelLinkBtn}
-              onClick={() => openBotFileInWorkspace(bot, 'MEMORY.md')}
-            >
-              <Icon name="workspace" size={12} />
-              <span>{t('bots_settings_open_file')}</span>
-            </button>
-          </div>
-          <span className={styles.hint}>{t('bots_settings_memory_desc')}</span>
-          <textarea
-            className={styles.textareaCompact}
-            value={memoryMarkdown}
-            placeholder={t('bots_settings_memory_placeholder')}
-            onChange={e => setMemoryMarkdown(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.lookSettingsCard} data-bot-tidy-card={bot.id}>
-          <div className={styles.lookSettingsHead}>
-            <div>
-              <div className={styles.label}>{t('bots_tidy_settings_title')}</div>
-              <div className={styles.hint}>{t('bots_tidy_settings_desc')}</div>
-            </div>
-            <label className={styles.lookSwitchWrap}>
-              <input
-                type="checkbox"
-                checked={tidyOn}
-                aria-label={t('bots_tidy_enable_label')}
-                onChange={e => setTidyOn(e.target.checked)}
-              />
-              <span>{t('bots_tidy_enable_label')}</span>
-            </label>
-          </div>
-
-          {tidyOn && (
-            <div className={styles.lookSettingsFields}>
-              <div className={styles.field}>
-                <label id="bots-tidy-cadence-label" className={styles.label} htmlFor="bots-tidy-cadence-trigger">{t('bots_tidy_cadence_label')}</label>
-                <DropdownSelect
-                  triggerId="bots-tidy-cadence-trigger"
-                  ariaLabelledBy="bots-tidy-cadence-label"
-                  block
-                  value={tidyEvery}
-                  items={BOT_TIDY_UP_CADENCES.map(cad => ({
-                    value: cad,
-                    label: t(tidyCadenceLabelKey(cad)),
-                  }))}
-                  onChange={val => setTidyEvery(val as BotTidyUpCadence)}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className={styles.needsYouFoot}>
-            <button
-              type="button"
-              className={styles.panelSubtleBtn}
-              data-bot-tidy-action={tidyRunning ? 'stop' : 'run'}
-              onClick={() => {
-                if (tidyRunning) {
-                  void stopBotMemoryTidyRun(bot.id).finally(() => setTidyBusy(false))
-                  return
-                }
-                setTidyBusy(true)
-                void triggerBotMemoryTidyNow(bot.id)
-                  .then(mem => {
-                    if (mem?.memoryMarkdown !== undefined) setMemoryMarkdown(mem.memoryMarkdown)
-                  })
-                  .catch(() => {})
-                  .finally(() => setTidyBusy(false))
-              }}
-            >
-              {tidyRunning ? t('bots_tidy_stop') : t('bots_tidy_run_now')}
-            </button>
-            {tidyRunning && (
-              <span className={styles.panelMetaTime}>{t('bots_tidy_running')}</span>
-            )}
-            {!tidyRunning && liveTidyState?.lastTidiedAt ? (
-              <span className={styles.panelMetaTime}>
-                {t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))}
-                {liveTidyState.lastSummary
-                  ? ` · ${t('bots_tidy_summary_stats')
-                      .replace('{added}', String(liveTidyState.lastSummary.addedCount))
-                      .replace('{removed}', String(liveTidyState.lastSummary.archivedCount))}`
-                  : ''}
+              <BotAvatar tone={tone} glyph={glyph} avatarUrl={avatarDataUrl} size={26} />
+              <span className={styles.identityAvatarEditBadge} aria-hidden="true">
+                <Icon name="edit" size={10} />
               </span>
-            ) : !tidyRunning && tidyOn && liveTidyState?.nextAt ? (
-              <span className={styles.panelMetaTime}>
-                {t('bots_tidy_next_slot').replace('{time}', formatSlotTime(liveTidyState.nextAt, locale))}
-              </span>
-            ) : null}
-          </div>
-        </div>
-
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_conn_skills_title')}</span>
-          <span className={styles.hint}>{t('bots_conn_skills_desc')}</span>
-          <div className={styles.inlineReplyRow}>
+            </button>
             <input
               type="text"
-              className={styles.inlineReplyInput}
-              value={skillDraft}
-              placeholder={t('bots_conn_skills_placeholder')}
-              onChange={e => setSkillDraft(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  handleAddSkill()
+              className={styles.input}
+              aria-label={t('bots_create_name_label')}
+              value={name}
+              placeholder={t('bots_create_name_placeholder')}
+              onFocus={() => { focusedFieldRef.current = 'name' }}
+              onCompositionStart={() => { composingFieldRef.current = 'name' }}
+              onCompositionEnd={e => {
+                composingFieldRef.current = null
+                const trimmed = e.currentTarget.value.trim()
+                if (trimmed) {
+                  markDirty('name')
+                  queueBotPatch({ name: trimmed }, 'debounce')
                 }
               }}
+              onChange={e => {
+                const nextVal = e.target.value
+                setName(nextVal)
+                const trimmed = nextVal.trim()
+                if (!trimmed) {
+                  delete pendingPatchRef.current.name
+                  return
+                }
+                markDirty('name')
+                queueBotPatch({ name: trimmed }, composingFieldRef.current === 'name' ? 'hold' : 'debounce')
+              }}
+              onBlur={() => {
+                focusedFieldRef.current = null
+                composingFieldRef.current = null
+                if (!name.trim()) {
+                  delete pendingPatchRef.current.name
+                  dirtyFieldsRef.current.delete('name')
+                  setName(bot.name)
+                  return
+                }
+                flushBotPatch()
+              }}
             />
+          </div>
+
+          {appearanceOpen ? (
+            <div className={styles.appearancePopoverWrap}>
+              <BotAppearancePicker
+                key={bot.id}
+                compact
+                tone={tone}
+                glyph={glyph}
+                avatarDataUrl={avatarDataUrl}
+                onToneChange={nextTone => {
+                  setTone(nextTone)
+                  markDirty('tone')
+                  queueBotPatch({ tone: nextTone }, 'immediate')
+                }}
+                onGlyphChange={nextGlyph => {
+                  setGlyph(nextGlyph)
+                  markDirty('glyph')
+                  queueBotPatch({ glyph: nextGlyph }, 'immediate')
+                }}
+                onAvatarChange={nextAvatar => {
+                  setAvatarDataUrl(nextAvatar)
+                  markDirty('avatarDataUrl')
+                  queueBotPatch({ avatarDataUrl: nextAvatar }, nextAvatar === null ? 'immediate' : 'short-debounce')
+                }}
+              />
+              <div className={styles.appearanceDoneRow}>
+                <button
+                  type="button"
+                  className={styles.panelLinkBtn}
+                  onClick={() => setAppearanceOpen(false)}
+                >
+                  {t('bots_config_done')}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <input
+            type="text"
+            className={styles.input}
+            aria-label={t('bots_create_desc_label')}
+            value={description}
+            placeholder={t('bots_create_desc_placeholder')}
+            onFocus={() => { focusedFieldRef.current = 'description' }}
+            onCompositionStart={() => { composingFieldRef.current = 'description' }}
+            onCompositionEnd={e => {
+              composingFieldRef.current = null
+              markDirty('description')
+              queueBotPatch({ description: e.currentTarget.value.trim() }, 'debounce')
+            }}
+            onChange={e => {
+              const nextVal = e.target.value
+              setDescription(nextVal)
+              markDirty('description')
+              queueBotPatch({ description: nextVal.trim() }, composingFieldRef.current === 'description' ? 'hold' : 'debounce')
+            }}
+            onBlur={() => {
+              focusedFieldRef.current = null
+              composingFieldRef.current = null
+              flushBotPatch()
+            }}
+          />
+        </section>
+
+        <section className={styles.configGroup}>
+          <div className={styles.configGroupHeading}>{t('bots_config_group_behavior')}</div>
+          <div className={styles.field}>
+            <div className={styles.labelWithInfo}>
+              <span className={styles.label}>{t('bots_create_autonomy_label')}</span>
+              <FieldInfoButton
+                label={t('bots_create_autonomy_label')}
+                infoKey="bot-autonomy-info"
+                items={[
+                  { title: t('bots_autonomy_ask'), body: t('bots_autonomy_ask_desc') },
+                  { title: t('bots_autonomy_auto'), body: t('bots_autonomy_auto_desc') },
+                ]}
+              />
+            </div>
+            <div className={styles.segmentedControl} role="radiogroup" aria-label={t('bots_create_autonomy_label')}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={autonomy === 'ask'}
+                className={`${styles.segmentBtn}${autonomy === 'ask' ? ` ${styles.segmentBtnActive}` : ''}`}
+                onClick={() => {
+                  if (autonomy === 'ask') return
+                  setAutonomy('ask')
+                  markDirty('autonomy')
+                  queueBotPatch({ autonomy: 'ask' }, 'immediate')
+                }}
+              >
+                {t('bots_autonomy_ask')}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={autonomy === 'auto'}
+                className={`${styles.segmentBtn}${autonomy === 'auto' ? ` ${styles.segmentBtnActive}` : ''}`}
+                onClick={() => {
+                  if (autonomy === 'auto') return
+                  setAutonomy('auto')
+                  markDirty('autonomy')
+                  queueBotPatch({ autonomy: 'auto' }, 'immediate')
+                }}
+              >
+                {t('bots_autonomy_auto_short')}
+              </button>
+            </div>
+          </div>
+
+          <BotWorkerModelPicker
+            idPrefix="bots-settings-worker-model"
+            compact
+            compactHintInPopover
+            draft={workerModelDraft}
+            onChange={nextDraft => {
+              setWorkerModelDraft(nextDraft)
+              const resolved = resolveBotWorkerModelDraft(nextDraft)
+              if (resolved.ok) {
+                markDirty('workerModel')
+                queueBotPatch({ workerModel: resolved.value }, 'immediate')
+              }
+            }}
+          />
+        </section>
+
+        <section className={styles.configGroup}>
+          <div className={styles.configGroupHeading}>{t('bots_config_group_context')}</div>
+          <div className={styles.drillCard}>
             <button
               type="button"
-              className={styles.panelSubtleBtn}
-              disabled={!skillDraft.trim()}
-              onClick={handleAddSkill}
+              className={styles.drillRow}
+              data-bot-open-subview="soul"
+              onClick={() => setSubview('soul')}
             >
-              {t('bots_conn_skills_add')}
+              <div className={styles.drillRowMain}>
+                <div className={styles.drillRowTitleLine}>
+                  <span className={styles.drillRowTitle}>{t('bots_config_soul_row')}</span>
+                  <span className={styles.drillRowFileBadge}>SOUL.md</span>
+                </div>
+                <div className={styles.drillRowPreview}>{soulPreview}</div>
+              </div>
+              <span className={styles.drillRowChevron} aria-hidden="true">
+                <Icon name="chevron-right" size={14} />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={styles.drillRow}
+              data-bot-open-subview="memory"
+              onClick={() => setSubview('memory')}
+            >
+              <div className={styles.drillRowMain}>
+                <div className={styles.drillRowTitleLine}>
+                  <span className={styles.drillRowTitle}>{t('bots_config_memory_row')}</span>
+                  <span className={styles.drillRowFileBadge}>MEMORY.md</span>
+                </div>
+                <div className={styles.drillRowPreview}>{memoryMetaLine}</div>
+              </div>
+              <span className={styles.drillRowChevron} aria-hidden="true">
+                <Icon name="chevron-right" size={14} />
+              </span>
             </button>
           </div>
-          {skills.length === 0 ? (
-            <div className={styles.panelQuietEmpty}>{t('bots_conn_skills_empty')}</div>
-          ) : (
+
+          <div className={styles.field}>
+            <div className={styles.labelWithInfo}>
+              <span className={styles.label}>{t('bots_conn_skills_title')}</span>
+              <FieldInfoButton
+                label={t('bots_conn_skills_title')}
+                infoKey="bot-skills-info"
+                items={[t('bots_conn_skills_desc')]}
+              />
+            </div>
             <div className={styles.panelChipRow}>
               {skills.map(skill => (
                 <span key={skill} className={styles.skillPill}>
@@ -615,34 +809,242 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                   </button>
                 </span>
               ))}
+              {addingSkill ? (
+                <input
+                  type="text"
+                  autoFocus
+                  className={styles.skillInlineInput}
+                  data-bot-skill-input="true"
+                  value={skillDraft}
+                  placeholder={t('bots_conn_skills_placeholder')}
+                  onChange={e => setSkillDraft(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      handleAddSkill()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setSkillDraft('')
+                      setAddingSkill(false)
+                    }
+                  }}
+                  onBlur={() => {
+                    if (skillDraft.trim()) {
+                      handleAddSkill()
+                    } else {
+                      setAddingSkill(false)
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className={styles.skillAddChip}
+                  data-bot-skill-add-toggle="true"
+                  onClick={() => setAddingSkill(true)}
+                >
+                  <Icon name="plus" size={11} />
+                  <span>{t('bots_skills_add_chip')}</span>
+                </button>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        </section>
 
-        <div className={styles.formActions}>
+        <section className={styles.configGroup}>
+          <div className={styles.configGroupHeading}>{t('bots_config_group_automation')}</div>
+          <div className={styles.compactSwitchCard}>
+            <div className={styles.compactSwitchHead}>
+              <div className={styles.labelWithInfo}>
+                <span className={styles.label}>{t('bots_look_settings_title')}</span>
+                <FieldInfoButton
+                  label={t('bots_look_settings_title')}
+                  infoKey="bot-look-info"
+                  items={[t('bots_look_settings_desc')]}
+                />
+              </div>
+              <label className={styles.pillSwitch}>
+                <input
+                  type="checkbox"
+                  checked={lookOn}
+                  aria-label={t('bots_look_enable_label')}
+                  onChange={e => {
+                    const nextOn = e.target.checked
+                    setLookOn(nextOn)
+                    markDirty('lookAround')
+                    queueBotPatch({ lookAround: { on: nextOn } }, 'immediate')
+                  }}
+                />
+                <span className={styles.pillSwitchTrack} />
+              </label>
+            </div>
+
+            {lookOn && (
+              <div className={styles.lookSettingsFields}>
+                <DropdownSelect
+                  triggerId="bots-look-cadence-trigger"
+                  ariaLabel={t('bots_look_cadence_label')}
+                  block
+                  value={lookEvery}
+                  items={BOT_LOOK_AROUND_CADENCES.map(cad => ({
+                    value: cad,
+                    label: t(cadenceLabelKey(cad)),
+                  }))}
+                  onChange={val => {
+                    const nextCad = val as BotLookAroundCadence
+                    setLookEvery(nextCad)
+                    markDirty('lookAround')
+                    queueBotPatch({ lookAround: { every: nextCad } }, 'immediate')
+                  }}
+                />
+
+                <div className={styles.compactSwitchRow}>
+                  <span className={styles.compactSubLabel}>{t('bots_look_weekdays_short')}</span>
+                  <label className={styles.pillSwitch}>
+                    <input
+                      type="checkbox"
+                      checked={lookWeekdaysOnly}
+                      aria-label={t('bots_look_weekdays_only')}
+                      onChange={e => {
+                        const nextWeekdays = e.target.checked
+                        setLookWeekdaysOnly(nextWeekdays)
+                        markDirty('lookAround')
+                        queueBotPatch({ lookAround: { weekdaysOnly: nextWeekdays } }, 'immediate')
+                      }}
+                    />
+                    <span className={styles.pillSwitchTrack} />
+                  </label>
+                </div>
+
+                <input
+                  type="text"
+                  className={styles.input}
+                  aria-label={t('bots_look_focus_label')}
+                  value={lookFocus}
+                  placeholder={t('bots_look_focus_placeholder')}
+                  onFocus={() => { focusedFieldRef.current = 'lookFocus' }}
+                  onCompositionStart={() => { composingFieldRef.current = 'lookFocus' }}
+                  onCompositionEnd={e => {
+                    composingFieldRef.current = null
+                    markDirty('lookAround')
+                    queueBotPatch({ lookAround: { focus: e.currentTarget.value.trim() } }, 'debounce')
+                  }}
+                  onChange={e => {
+                    const nextVal = e.target.value
+                    setLookFocus(nextVal)
+                    markDirty('lookAround')
+                    queueBotPatch({ lookAround: { focus: nextVal.trim() } }, composingFieldRef.current === 'lookFocus' ? 'hold' : 'debounce')
+                  }}
+                  onBlur={() => {
+                    focusedFieldRef.current = null
+                    composingFieldRef.current = null
+                    flushBotPatch()
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className={styles.compactSwitchCard} data-bot-tidy-card={bot.id}>
+            <div className={styles.compactSwitchHead}>
+              <div className={styles.labelWithInfo}>
+                <span className={styles.label}>{t('bots_tidy_settings_title')}</span>
+                <FieldInfoButton
+                  label={t('bots_tidy_settings_title')}
+                  infoKey="bot-tidy-info"
+                  items={[t('bots_tidy_settings_desc')]}
+                />
+              </div>
+              <label className={styles.pillSwitch}>
+                <input
+                  type="checkbox"
+                  checked={tidyOn}
+                  aria-label={t('bots_tidy_enable_label')}
+                  onChange={e => {
+                    const nextOn = e.target.checked
+                    setTidyOn(nextOn)
+                    markDirty('tidyUp')
+                    queueBotPatch({ tidyUp: { on: nextOn } }, 'immediate')
+                  }}
+                />
+                <span className={styles.pillSwitchTrack} />
+              </label>
+            </div>
+
+            {tidyOn && (
+              <DropdownSelect
+                triggerId="bots-tidy-cadence-trigger"
+                ariaLabel={t('bots_tidy_cadence_label')}
+                block
+                value={tidyEvery}
+                items={BOT_TIDY_UP_CADENCES.map(cad => ({
+                  value: cad,
+                  label: t(tidyCadenceLabelKey(cad)),
+                }))}
+                onChange={val => {
+                  const nextCad = val as BotTidyUpCadence
+                  setTidyEvery(nextCad)
+                  markDirty('tidyUp')
+                  queueBotPatch({ tidyUp: { every: nextCad } }, 'immediate')
+                }}
+              />
+            )}
+
+            <div className={styles.needsYouFoot}>
+              <button
+                type="button"
+                className={styles.panelSubtleBtn}
+                data-bot-tidy-action={tidyRunning ? 'stop' : 'run'}
+                onClick={() => {
+                  if (tidyRunning) {
+                    void stopBotMemoryTidyRun(bot.id).finally(() => setTidyBusy(false))
+                    return
+                  }
+                  setTidyBusy(true)
+                  void triggerBotMemoryTidyNow(bot.id)
+                    .then(mem => {
+                      if (mem?.memoryMarkdown !== undefined && !dirtyFieldsRef.current.has('memoryMarkdown')) {
+                        setMemoryMarkdown(mem.memoryMarkdown)
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => setTidyBusy(false))
+                }}
+              >
+                {tidyRunning ? t('bots_tidy_stop') : t('bots_tidy_run_now')}
+              </button>
+              {tidyRunning && (
+                <span className={styles.panelMetaTime}>{t('bots_tidy_running')}</span>
+              )}
+              {!tidyRunning && liveTidyState?.lastTidiedAt ? (
+                <span className={styles.panelMetaTime}>
+                  {t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))}
+                  {liveTidyState.lastSummary
+                    ? ` · ${t('bots_tidy_summary_stats')
+                        .replace('{added}', String(liveTidyState.lastSummary.addedCount))
+                        .replace('{removed}', String(liveTidyState.lastSummary.archivedCount))}`
+                    : ''}
+                </span>
+              ) : !tidyRunning && tidyOn && liveTidyState?.nextAt ? (
+                <span className={styles.panelMetaTime}>
+                  {t('bots_tidy_next_slot').replace('{time}', formatSlotTime(liveTidyState.nextAt, locale))}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        <div className={styles.panelFooterActions}>
           <button
             type="button"
-            className={styles.primaryBtn}
-            disabled={saving || !name.trim()}
-            onClick={() => void handleSave()}
+            className={styles.dangerBtn}
+            data-bot-delete={bot.id}
+            onClick={() => void confirmAndDeleteBot(bot)}
           >
-            {savedFlash ? t('bots_settings_saved') : t('bots_settings_save')}
+            <Icon name="trash" size={14} />
+            <span>{t('bots_settings_delete_btn')}</span>
           </button>
         </div>
-      </div>
-
-      <div className={styles.dangerCardCompact}>
-        <div>
-          <div className={styles.autonomyTitle}>{t('bots_settings_delete_zone')}</div>
-          <div className={styles.autonomyDesc}>{t('bots_settings_delete_desc')}</div>
-        </div>
-        <button
-          type="button"
-          className={`${styles.dangerBtn}${confirmDelete ? ` ${styles.dangerBtnConfirm}` : ''}`}
-          onClick={() => void handleDelete()}
-        >
-          {confirmDelete ? t('bots_settings_delete_confirm') : t('bots_settings_delete_btn')}
-        </button>
       </div>
     </div>
   )
@@ -1446,205 +1848,326 @@ function BotGroupItemsTabContent({ group }: { group: BotGroupSummary }) {
 function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
   const t = useT()
   const snap = useBotsState()
+  const groupId = group.id
   const [name, setName] = useState(group.name)
   const [memberIds, setMemberIds] = useState<string[]>(() => group.members.map(m => m.botId))
   const [replyKind, setReplyKind] = useState<'all' | 'mentions' | 'bot'>(() => group.replyMode.kind)
   const [leadBotId, setLeadBotId] = useState<string>(() => (
     group.replyMode.kind === 'bot' ? group.replyMode.botId : (group.members[0]?.botId ?? '')
   ))
-  const [saving, setSaving] = useState(false)
-  const [savedFlash, setSavedFlash] = useState(false)
-  const [confirmDissolve, setConfirmDissolve] = useState(false)
+  const [membersExpanded, setMembersExpanded] = useState(false)
+
+  const pendingPatchRef = useRef<Partial<Omit<BotGroupUpdateInput, 'id'>>>({})
+  const patchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const microtaskPendingRef = useRef(false)
+  const flightRef = useRef<Promise<unknown>>(Promise.resolve())
+  const dirtySeqRef = useRef<Record<string, number>>({})
+  const dirtyFieldsRef = useRef<Set<string>>(new Set())
+  const focusedNameRef = useRef(false)
+  const composingNameRef = useRef(false)
+
+  const markDirty = (field: string) => {
+    dirtyFieldsRef.current.add(field)
+    dirtySeqRef.current[field] = (dirtySeqRef.current[field] ?? 0) + 1
+  }
+
+  const flushGroupPatch = () => {
+    if (patchTimerRef.current !== null) {
+      clearTimeout(patchTimerRef.current)
+      patchTimerRef.current = null
+    }
+    const patch = pendingPatchRef.current
+    const keys = Object.keys(patch)
+    if (keys.length === 0) return
+    pendingPatchRef.current = {}
+    const seqSnapshot: Record<string, number> = {}
+    for (const key of keys) {
+      seqSnapshot[key] = dirtySeqRef.current[key] ?? 0
+    }
+    flightRef.current = flightRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const updated = await updateBotGroupProfile({ id: groupId, ...patch })
+          if (updated && patch.name === '' && !focusedNameRef.current) {
+            setName(updated.name)
+          }
+        } catch (error: any) {
+          ;(window as any).showToast?.(error?.message || String(error))
+        } finally {
+          for (const key of keys) {
+            if ((dirtySeqRef.current[key] ?? 0) === seqSnapshot[key]) {
+              dirtyFieldsRef.current.delete(key)
+            }
+          }
+        }
+      })
+  }
+
+  const queueGroupPatch = (
+    patch: Partial<Omit<BotGroupUpdateInput, 'id'>>,
+    mode: 'immediate' | 'short-debounce' | 'debounce' | 'hold',
+  ) => {
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch }
+    if (mode === 'hold') return
+    if (mode === 'immediate') {
+      if (!microtaskPendingRef.current) {
+        microtaskPendingRef.current = true
+        queueMicrotask(() => {
+          microtaskPendingRef.current = false
+          flushGroupPatch()
+        })
+      }
+      return
+    }
+    if (patchTimerRef.current !== null) clearTimeout(patchTimerRef.current)
+    patchTimerRef.current = setTimeout(() => {
+      patchTimerRef.current = null
+      flushGroupPatch()
+    }, mode === 'short-debounce' ? 180 : 350)
+  }
 
   useEffect(() => {
-    setName(group.name)
-    setMemberIds(group.members.map(m => m.botId))
-    setReplyKind(group.replyMode.kind)
-    setLeadBotId(group.replyMode.kind === 'bot' ? group.replyMode.botId : (group.members[0]?.botId ?? ''))
-    setConfirmDissolve(false)
-    setSavedFlash(false)
-  }, [group.id, group.updatedAt])
+    return () => {
+      flushGroupPatch()
+    }
+  }, [])
+
+  useEffect(() => {
+    const canSync = (field: string) => !dirtyFieldsRef.current.has(field)
+    if (canSync('name') && !focusedNameRef.current) setName(group.name)
+    if (canSync('botIds')) setMemberIds(group.members.map(m => m.botId))
+    if (canSync('replyMode')) {
+      setReplyKind(group.replyMode.kind)
+      setLeadBotId(group.replyMode.kind === 'bot' ? group.replyMode.botId : (group.members[0]?.botId ?? ''))
+    }
+  }, [group.updatedAt, group.name])
 
   const selectedBots = useMemo(
     () => memberIds.map(id => snap.bots.find(b => b.id === id)).filter((b): b is BotDetail => Boolean(b)),
     [memberIds, snap.bots],
   )
 
-  const toggleMember = (botId: string) => {
-    setMemberIds(prev => {
-      if (prev.includes(botId)) {
-        if (prev.length <= BOT_GROUP_MEMBER_MIN) return prev
-        return prev.filter(id => id !== botId)
-      }
-      return [...prev, botId]
-    })
+  const buildReplyMode = (
+    kind: 'all' | 'mentions' | 'bot',
+    leadId: string,
+    members: readonly string[],
+  ): BotGroupReplyMode => {
+    if (kind === 'mentions') return { kind: 'mentions' }
+    if (kind === 'bot') {
+      const effectiveLead = members.includes(leadId) ? leadId : (members[0] ?? '')
+      if (effectiveLead) return { kind: 'bot', botId: effectiveLead }
+    }
+    return { kind: 'all' }
   }
 
-  const handleSave = async () => {
-    if (saving || memberIds.length < BOT_GROUP_MEMBER_MIN) return
-    setSaving(true)
-    try {
-      const replyMode: BotGroupReplyMode = replyKind === 'mentions'
-        ? { kind: 'mentions' }
-        : replyKind === 'bot' && memberIds.includes(leadBotId)
-          ? { kind: 'bot', botId: leadBotId }
-          : { kind: 'all' }
-      await updateBotGroupProfile({
-        id: group.id,
-        name: name.trim(),
-        botIds: memberIds,
-        replyMode,
-      })
-      setSavedFlash(true)
-      setTimeout(() => setSavedFlash(false), 1800)
-    } finally {
-      setSaving(false)
+  const toggleMember = (targetBotId: string) => {
+    let nextMembers: string[]
+    if (memberIds.includes(targetBotId)) {
+      if (memberIds.length <= BOT_GROUP_MEMBER_MIN) return
+      nextMembers = memberIds.filter(id => id !== targetBotId)
+    } else {
+      nextMembers = [...memberIds, targetBotId]
     }
+    const nextLead = nextMembers.includes(leadBotId) ? leadBotId : (nextMembers[0] ?? '')
+    const nextReplyMode = buildReplyMode(replyKind, nextLead, nextMembers)
+    setMemberIds(nextMembers)
+    setLeadBotId(nextLead)
+    markDirty('botIds')
+    markDirty('replyMode')
+    queueGroupPatch({ botIds: nextMembers, replyMode: nextReplyMode }, 'immediate')
   }
 
-  const handleDissolve = async () => {
-    if (!confirmDissolve) {
-      setConfirmDissolve(true)
-      return
-    }
-    await deleteBotGroupRoom(group.id)
+  const commitReplySelection = (nextKind: 'all' | 'mentions' | 'bot', nextLead = leadBotId) => {
+    setReplyKind(nextKind)
+    setLeadBotId(nextLead)
+    const nextReplyMode = buildReplyMode(nextKind, nextLead, memberIds)
+    markDirty('replyMode')
+    queueGroupPatch({ replyMode: nextReplyMode }, 'immediate')
   }
+
+  const activeLeadBot = selectedBots.find(b => b.id === leadBotId) ?? selectedBots[0] ?? null
 
   return (
     <div className={styles.panelScrollBody}>
-      <div className={styles.panelSection}>
-        <div className={styles.field}>
-          <label className={styles.label}>{t('bots_group_name_label')}</label>
-          <input
-            type="text"
-            className={styles.input}
-            value={name}
-            placeholder={t('bots_group_name_placeholder')}
-            onChange={e => setName(e.target.value)}
-          />
-        </div>
-
-        <div className={styles.field}>
-          <div className={styles.fieldHeadRow}>
-            <span className={styles.label}>{t('bots_group_members_label')}</span>
-            <span className={styles.panelMetaTime}>
-              {t('bots_group_members_selected').replace('{count}', String(memberIds.length))}
-            </span>
+      <div className={styles.configSections}>
+        <section className={styles.configGroup}>
+          <div className={styles.field}>
+            <div className={styles.labelWithInfo}>
+              <label className={styles.label} htmlFor={`bot-group-name-${group.id}`}>{t('bots_group_name_short')}</label>
+              <FieldInfoButton
+                label={t('bots_group_name_short')}
+                infoKey="group-name-info"
+                items={[t('bots_group_name_info')]}
+              />
+            </div>
+            <input
+              id={`bot-group-name-${group.id}`}
+              type="text"
+              className={styles.input}
+              value={name}
+              placeholder={t('bots_group_name_placeholder')}
+              onFocus={() => { focusedNameRef.current = true }}
+              onCompositionStart={() => { composingNameRef.current = true }}
+              onCompositionEnd={e => {
+                composingNameRef.current = false
+                markDirty('name')
+                queueGroupPatch({ name: e.currentTarget.value.trim() }, 'debounce')
+              }}
+              onChange={e => {
+                const nextVal = e.target.value
+                setName(nextVal)
+                markDirty('name')
+                queueGroupPatch({ name: nextVal.trim() }, composingNameRef.current ? 'hold' : 'debounce')
+              }}
+              onBlur={() => {
+                focusedNameRef.current = false
+                composingNameRef.current = false
+                flushGroupPatch()
+              }}
+            />
           </div>
-          <div className={styles.panelStackTight}>
-            {snap.bots.map(bot => {
-              const checked = memberIds.includes(bot.id)
-              return (
-                <button
-                  key={bot.id}
-                  type="button"
-                  aria-pressed={checked}
-                  className={`${styles.groupMemberOption}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
-                  onClick={() => toggleMember(bot.id)}
-                >
-                  <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={22} />
-                  <span className={styles.groupMemberOptionText}>
-                    <span className={styles.groupMemberOptionName}>{bot.name}</span>
-                  </span>
-                  <span className={`${styles.groupCheckDot}${checked ? ` ${styles.groupCheckDotOn}` : ''}`} aria-hidden="true">
-                    {checked ? '✓' : ''}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        </div>
 
-        <div className={styles.field}>
-          <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
-          <div className={styles.autonomyStack}>
-            {selectedBots.length > 0 && (
-              <div className={`${styles.autonomyOption}${replyKind === 'bot' ? ` ${styles.autonomyOptionActive}` : ''}`}>
-                <div
-                  role="button"
-                  tabIndex={0}
-                  className={styles.groupLeadOptionHead}
-                  onClick={() => setReplyKind('bot')}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setReplyKind('bot')
-                    }
-                  }}
-                >
-                  <span className={styles.autonomyTitle}>
-                    {t('bots_group_reply_lead').replace(
-                      '{name}',
-                      selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
-                    )}
-                  </span>
-                  <DropdownSelect
-                    size="xs"
-                    align="end"
-                    value={memberIds.includes(leadBotId) ? leadBotId : selectedBots[0]!.id}
-                    ariaLabel={t('bots_group_reply_mode_label')}
-                    items={selectedBots.map(b => ({
-                      value: b.id,
-                      label: b.name,
-                      leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={14} />,
-                    }))}
-                    onChange={val => {
-                      setLeadBotId(val)
-                      setReplyKind('bot')
-                    }}
-                  />
-                </div>
-                <span className={styles.autonomyDesc}>
-                  {t('bots_group_reply_lead_desc').replace(
-                    '{name}',
-                    selectedBots.find(b => b.id === leadBotId)?.name ?? selectedBots[0]!.name,
-                  )}
+          <div className={styles.field}>
+            <div className={styles.fieldHeadRow}>
+              <div className={styles.labelWithInfo}>
+                <span className={styles.label}>
+                  {t('bots_group_members_short')} · {t('bots_group_members_selected').replace('{count}', String(memberIds.length))}
                 </span>
+                <FieldInfoButton
+                  label={t('bots_group_members_short')}
+                  infoKey="group-members-info"
+                  items={[t('bots_group_members_info')]}
+                />
+              </div>
+              {membersExpanded ? (
+                <button
+                  type="button"
+                  className={styles.panelLinkBtn}
+                  data-bot-group-members-toggle="true"
+                  aria-expanded="true"
+                  onClick={() => setMembersExpanded(false)}
+                >
+                  {t('bots_config_done')}
+                </button>
+              ) : null}
+            </div>
+
+            {membersExpanded ? (
+              <div className={styles.panelStackTight}>
+                {snap.bots.map(bot => {
+                  const checked = memberIds.includes(bot.id)
+                  const lockedMin = checked && memberIds.length <= BOT_GROUP_MEMBER_MIN
+                  return (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      aria-pressed={checked}
+                      disabled={lockedMin}
+                      className={`${styles.groupMemberOptionCompact}${checked ? ` ${styles.groupMemberOptionActive}` : ''}`}
+                      onClick={() => toggleMember(bot.id)}
+                    >
+                      <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={20} />
+                      <span className={styles.groupMemberOptionText}>
+                        <span className={styles.groupMemberOptionName}>{bot.name}</span>
+                      </span>
+                      <span className={`${styles.groupCheckDot}${checked ? ` ${styles.groupCheckDotOn}` : ''}`} aria-hidden="true">
+                        {checked ? '✓' : ''}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className={styles.configMemberChipRow}>
+                {selectedBots.map(bot => (
+                  <span key={bot.id} className={styles.groupMemberChip}>
+                    <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={18} />
+                    <span className={styles.groupMemberChipName}>{bot.name}</span>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  className={styles.skillAddChip}
+                  data-bot-group-members-toggle="true"
+                  aria-expanded="false"
+                  onClick={() => setMembersExpanded(true)}
+                >
+                  <Icon name="plus" size={11} />
+                  <span>{t('bots_group_members_manage')}</span>
+                </button>
               </div>
             )}
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${replyKind === 'all' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setReplyKind('all')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_group_reply_all')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_group_reply_all_desc')}</span>
-            </button>
-            <button
-              type="button"
-              className={`${styles.autonomyOption}${replyKind === 'mentions' ? ` ${styles.autonomyOptionActive}` : ''}`}
-              onClick={() => setReplyKind('mentions')}
-            >
-              <span className={styles.autonomyTitle}>{t('bots_group_reply_mentions')}</span>
-              <span className={styles.autonomyDesc}>{t('bots_group_reply_mentions_desc')}</span>
-            </button>
           </div>
-        </div>
 
-        <div className={styles.formActions}>
+          <div className={styles.field}>
+            <div className={styles.labelWithInfo}>
+              <span className={styles.label}>{t('bots_group_reply_mode_label')}</span>
+              <FieldInfoButton
+                label={t('bots_group_reply_mode_label')}
+                infoKey="group-reply-mode-info"
+                items={[
+                  {
+                    title: t('bots_group_reply_option_lead'),
+                    body: t('bots_group_reply_lead_desc').replace('{name}', activeLeadBot?.name ?? 'Bot'),
+                  },
+                  {
+                    title: t('bots_group_reply_all'),
+                    body: t('bots_group_reply_all_desc'),
+                  },
+                  {
+                    title: t('bots_group_reply_mentions'),
+                    body: t('bots_group_reply_mentions_desc'),
+                  },
+                ]}
+              />
+            </div>
+
+            <div className={styles.groupReplyRow}>
+              <DropdownSelect
+                triggerId="bots-group-reply-mode-trigger"
+                ariaLabel={t('bots_group_reply_mode_label')}
+                block
+                value={replyKind}
+                items={[
+                  ...(selectedBots.length > 0
+                    ? [{ value: 'bot', label: t('bots_group_reply_option_lead') }]
+                    : []),
+                  { value: 'all', label: t('bots_group_reply_all') },
+                  { value: 'mentions', label: t('bots_group_reply_mentions') },
+                ]}
+                onChange={val => commitReplySelection(val as 'all' | 'mentions' | 'bot')}
+              />
+
+              {replyKind === 'bot' && selectedBots.length > 0 ? (
+                <DropdownSelect
+                  triggerId="bots-group-lead-bot-trigger"
+                  ariaLabel={t('bots_group_reply_lead_picker')}
+                  block
+                  value={memberIds.includes(leadBotId) ? leadBotId : selectedBots[0]!.id}
+                  items={selectedBots.map(b => ({
+                    value: b.id,
+                    label: b.name,
+                    leading: <BotAvatar tone={b.tone} glyph={b.glyph} avatarUrl={b.avatarDataUrl} size={15} />,
+                  }))}
+                  onChange={val => commitReplySelection('bot', val)}
+                />
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        <div className={styles.panelFooterActions}>
           <button
             type="button"
-            className={styles.primaryBtn}
-            disabled={saving || memberIds.length < BOT_GROUP_MEMBER_MIN}
-            onClick={() => void handleSave()}
+            className={styles.dangerBtn}
+            data-bot-group-dissolve={group.id}
+            onClick={() => void confirmAndDissolveBotGroup(group)}
           >
-            {savedFlash ? t('bots_settings_saved') : t('bots_settings_save')}
+            <Icon name="trash" size={14} />
+            <span>{t('bots_group_dissolve')}</span>
           </button>
         </div>
-      </div>
-
-      <div className={styles.dangerCardCompact}>
-        <div>
-          <div className={styles.autonomyTitle}>{t('bots_group_dissolve')}</div>
-          <div className={styles.autonomyDesc}>{t('bots_group_dissolve_desc')}</div>
-        </div>
-        <button
-          type="button"
-          className={`${styles.dangerBtn}${confirmDissolve ? ` ${styles.dangerBtnConfirm}` : ''}`}
-          onClick={() => void handleDissolve()}
-        >
-          {confirmDissolve ? t('bots_group_dissolve_confirm') : t('bots_group_dissolve')}
-        </button>
       </div>
     </div>
   )
@@ -1680,7 +2203,7 @@ export function BotRightPanel() {
       <div className={styles.rightPanelRoot}>
         <BotGroupPanelHeader group={activeGroup} running={running} />
         {snap.panelMode === 'bot-persona' || snap.settingsOpenInPanel ? (
-          <BotGroupSettingsTabContent group={activeGroup} />
+          <BotGroupSettingsTabContent key={activeGroup.id} group={activeGroup} />
         ) : snap.panelMode === 'bot-chats' ? (
           <BotChatsTabContent tasks={groupTasks} showBotOwner />
         ) : (
@@ -1704,7 +2227,7 @@ export function BotRightPanel() {
       />
 
       {snap.panelMode === 'bot-persona' || snap.settingsOpenInPanel ? (
-        <BotPersonaTabContent bot={activeBot} />
+        <BotPersonaTabContent key={activeBot.id} bot={activeBot} />
       ) : snap.panelMode === 'bot-chats' ? (
         <BotChatsTabContent tasks={tasks} />
       ) : (

@@ -24,6 +24,8 @@ import {
   applyBotsSnapshot,
   botGroupScopeId,
   computeGroupWaitingCount,
+  confirmAndDeleteBot,
+  confirmAndDissolveBotGroup,
   getBotGroupDraft,
   getBotsState,
   handleBotGroupPushEvent,
@@ -1074,5 +1076,108 @@ test('BotGroupCreateView defaults to first Bot as lead responder and BotGroupRoo
   expect(roomHtml).toContain('data-group-turn-id="tw-2"')
   expect(roomHtml).not.toContain('(pa')
   expect(roomHtml).not.toContain('data-group-turn-id="tw-3"')
+})
+
+test('Bot delete and group dissolve move consequence copy out of BotRightPanel into klausDialog.confirm', async () => {
+  expect(Object.keys(botsEn).sort()).toEqual(Object.keys(botsZh).sort())
+
+  const win = window as any
+  const prevKlaus = win.klaus
+  const prevDialog = win.klausDialog
+  const prevToast = win.showToast
+  const prevSessionId = win.currentSessionId
+  const prevLang = win.currentLang
+
+  const deletedBots: string[] = []
+  const deletedGroups: string[] = []
+  const toasts: string[] = []
+  const confirmPayloads: Array<Record<string, any>> = []
+  let shouldFailDelete = false
+  let dialogDecision = false
+
+  win.currentLang = 'zh'
+  win.showToast = (msg: string) => { toasts.push(msg) }
+  win.klaus = {
+    ...prevKlaus,
+    bots: {
+      ...(prevKlaus?.bots ?? {}),
+      delete: async ({ id }: { id: string }) => {
+        if (shouldFailDelete) throw new Error('Delete failed on disk')
+        deletedBots.push(id)
+        const remaining = getBotsState().bots.filter(b => b.id !== id)
+        return { seededDefault: true, order: remaining.map(b => b.id), bots: remaining }
+      },
+      deleteGroup: async ({ id }: { id: string }) => {
+        deletedGroups.push(id)
+        const remaining = getBotsState().groups.filter(g => g.id !== id)
+        return { order: remaining.map(g => g.id), groups: remaining }
+      },
+      listGroups: async () => ({ order: getBotsState().groups.map(g => g.id), groups: getBotsState().groups }),
+      ensureHomeSession: async ({ id }: { id: string }) => ({ sessionId: `home-${id}` }),
+    },
+  }
+  win.klausDialog = {
+    confirm: async (opts: Record<string, any>) => {
+      confirmPayloads.push(opts)
+      if (!dialogDecision) return false
+      const ok = await opts.onConfirm?.('', false)
+      return Boolean(ok)
+    },
+  }
+
+  try {
+    await openBotHomeChat('default')
+    win.currentSessionId = 'home-default'
+    syncBotPanelSurfaceState('bot-persona', true)
+    const botConfigHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(botConfigHtml).toContain('data-bot-delete="default"')
+    expect(botConfigHtml).toContain(botsZh.bots_settings_delete_btn)
+    expect(botConfigHtml).not.toContain(botsZh.bots_settings_save)
+    expect(botConfigHtml).not.toContain(botsZh.bots_settings_delete_desc)
+
+    // Cancel keeps the Bot untouched.
+    dialogDecision = false
+    expect(await confirmAndDeleteBot({ id: 'bot-ops', name: '运维 Bot' })).toBe(false)
+    expect(deletedBots).toEqual([])
+    expect(confirmPayloads[0]?.title).toBe('删除「运维 Bot」？')
+    expect(confirmPayloads[0]?.message).toBe(botsZh.bots_settings_delete_desc)
+    expect(confirmPayloads[0]?.confirmText).toBe('删除 Bot')
+    expect(confirmPayloads[0]?.danger).toBe(true)
+
+    // Failure inside onConfirm surfaces toast and keeps dialog unresolved (`false`).
+    dialogDecision = true
+    shouldFailDelete = true
+    expect(await confirmAndDeleteBot({ id: 'bot-ops', name: '运维 Bot' })).toBe(false)
+    expect(toasts).toEqual(['Delete failed on disk'])
+    expect(deletedBots).toEqual([])
+
+    // Confirm deletes once without duplicate invocation.
+    shouldFailDelete = false
+    expect(await confirmAndDeleteBot({ id: 'bot-ops', name: '运维 Bot' })).toBe(true)
+    expect(deletedBots).toEqual(['bot-ops'])
+
+    // Group settings tab also omits inline consequence block and routes dissolve through klausDialog.confirm.
+    await openBotGroupRoom('grp-wave')
+    syncBotPanelSurfaceState('bot-persona', true)
+    const groupConfigHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(groupConfigHtml).toContain('data-bot-group-dissolve="grp-wave"')
+    expect(groupConfigHtml).toContain(botsZh.bots_group_dissolve)
+    expect(groupConfigHtml).not.toContain(botsZh.bots_settings_save)
+    expect(groupConfigHtml).not.toContain(botsZh.bots_group_dissolve_desc)
+
+    confirmPayloads.length = 0
+    expect(await confirmAndDissolveBotGroup({ id: 'grp-wave', name: '并发协作群' })).toBe(true)
+    expect(confirmPayloads[0]?.title).toBe('解散「并发协作群」？')
+    expect(confirmPayloads[0]?.message).toBe(botsZh.bots_group_dissolve_desc)
+    expect(confirmPayloads[0]?.confirmText).toBe('解散群聊')
+    expect(confirmPayloads[0]?.danger).toBe(true)
+    expect(deletedGroups).toEqual(['grp-wave'])
+  } finally {
+    win.klaus = prevKlaus
+    win.klausDialog = prevDialog
+    win.showToast = prevToast
+    win.currentSessionId = prevSessionId
+    win.currentLang = prevLang
+  }
 })
 

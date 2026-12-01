@@ -791,17 +791,6 @@
   gap: 6px;
 }
 
-.dangerCardCompact {
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--status-err, #d93025) 28%, var(--border));
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--status-err, #d93025) 4%, var(--bg-elevated));
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
 /* Overlay page layout (New Bot wizard) */
 .page {
   max-width: 780px;
@@ -1378,6 +1367,15 @@
   gap: 8px;
 }
 
+.panelFooterActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-top: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .primaryBtn {
   height: 30px;
   padding: 0 13px;
@@ -1411,22 +1409,41 @@
 
 .dangerBtn {
   height: 30px;
-  padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--status-err, #d93025) 45%, var(--border));
+  padding: 0 11px 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid color-mix(in srgb, var(--danger, #c9241c) 30%, var(--border));
   border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--status-err, #d93025);
+  background: var(--bg);
+  color: var(--danger, #c9241c);
   font-family: var(--font);
-  font-size: var(--text-xs);
+  font-size: var(--text-body-sm);
   font-weight: var(--weight-medium);
+  line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
-.dangerBtnConfirm {
-  background: var(--status-err, #d93025);
-  color: #fff;
-  border-color: transparent;
+.dangerBtn:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger, #c9241c) 45%, var(--border));
+}
+
+.dangerBtn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--danger, #c9241c) 18%, transparent);
+}
+
+.dangerBtn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--danger, #c9241c) 40%, transparent);
+  outline-offset: 1px;
+}
+
+.dangerBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .taskMain {
@@ -2573,6 +2590,544 @@
 
 .groupCodeBlock:hover :global(.code-copy) {
   opacity: 1;
+}
+
+/* Compact configuration panel, click-only FieldInfoButton & drill-down subviews */
+.labelWithInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fieldInfoBtn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.fieldInfoBtn:hover,
+.fieldInfoBtn:focus-visible,
+.fieldInfoBtnOpen {
+  color: var(--fg-secondary);
+  background: var(--hover-bg, color-mix(in srgb, var(--fg) 7%, transparent));
+  outline: none;
+}
+
+.fieldInfoPopover {
+  position: fixed;
+  z-index: 9500;
+  width: min(276px, calc(100vw - 16px));
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  line-height: 1.55;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+:global([data-theme="dark"]) .fieldInfoPopover {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.fieldInfoItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fieldInfoItemTitle {
+  font-size: 12px;
+  font-weight: var(--weight-semibold);
+  color: var(--fg);
+  line-height: 1.4;
+}
+
+.fieldInfoItemBody {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  line-height: 1.52;
+}
+
+.configSections {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.configSections .input {
+  height: 32px;
+  padding: 0 10px;
+  line-height: 30px;
+}
+
+.configGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.configGroupHeading {
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  color: var(--fg-tertiary);
+  line-height: 1.2;
+}
+
+.identityHeroRow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.identityAvatarBtn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.identityAvatarBtn:hover,
+.identityAvatarBtn:focus-visible,
+.identityAvatarBtnOpen {
+  border-color: var(--input-border, var(--border));
+  background: var(--hover-bg, var(--bg-elevated));
+  outline: none;
+}
+
+.identityAvatarEditBadge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.appearancePopoverWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.appearanceDoneRow {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.segmentedControl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  height: 32px;
+  padding: 2px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg));
+}
+
+.segmentBtn {
+  border: none;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  padding: 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.segmentBtn:hover {
+  color: var(--fg);
+}
+
+.segmentBtnActive {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.drillCard {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.drillRow {
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 11px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font);
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.drillRow + .drillRow {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.drillRow:hover {
+  background: var(--hover-bg, color-mix(in srgb, var(--fg) 4%, transparent));
+}
+
+.drillRowMain {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drillRowTitleLine {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.drillRowTitle {
+  font-size: var(--text-body-sm);
+  font-weight: var(--weight-medium);
+  color: var(--fg);
+}
+
+.drillRowFileBadge {
+  font-size: 10.5px;
+  font-family: var(--font-mono, monospace);
+  color: var(--fg-tertiary);
+}
+
+.drillRowPreview {
+  font-size: 11.5px;
+  color: var(--fg-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drillRowChevron {
+  color: var(--fg-tertiary);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.skillAddChip {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.skillAddChip:hover {
+  border-color: var(--input-border, var(--fg-tertiary));
+  color: var(--fg);
+  background: var(--bg-elevated);
+}
+
+.skillInlineInput {
+  height: 24px;
+  width: 148px;
+  padding: 0 9px;
+  box-sizing: border-box;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.compactSwitchCard {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.compactSwitchHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 20px;
+}
+
+.compactSwitchRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.compactSubLabel {
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.pillSwitch {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 19px;
+  flex-shrink: 0;
+}
+
+.pillSwitch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.pillSwitchTrack {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--fg-quaternary, var(--fg-tertiary)) 48%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--fg-quaternary, var(--fg-tertiary)) 22%, var(--border));
+  border-radius: 999px;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.pillSwitchTrack::before {
+  content: '';
+  position: absolute;
+  width: 15px;
+  height: 15px;
+  left: 1px;
+  top: 1px;
+  background: var(--bg);
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.pillSwitch input:checked + .pillSwitchTrack {
+  background: var(--accent, var(--fg));
+  border-color: var(--accent, var(--fg));
+}
+
+.pillSwitch input:checked + .pillSwitchTrack::before {
+  transform: translateX(15px);
+  background: var(--accent-text, var(--bg));
+}
+
+.pillSwitch input:focus-visible + .pillSwitchTrack {
+  outline: 2px solid color-mix(in srgb, var(--accent, var(--fg)) 35%, transparent);
+  outline-offset: 1px;
+}
+
+.subviewRoot {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.subviewBar {
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.subviewBackBtn {
+  height: 26px;
+  padding: 0 7px 0 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.subviewBackBtn:hover {
+  background: var(--hover-bg, var(--bg-elevated));
+  color: var(--fg);
+}
+
+.subviewTitleWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.subviewTitle {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subviewEditorWrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+}
+
+.subviewTextarea {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 220px;
+  box-sizing: border-box;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: none;
+  outline: none;
+}
+
+.subviewTextarea:focus {
+  border-color: var(--accent);
+}
+
+.configMemberChipRow {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.groupMemberChip {
+  height: 26px;
+  padding: 0 9px 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.groupMemberChipName {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.groupMemberOptionCompact {
+  width: 100%;
+  height: 36px;
+  box-sizing: border-box;
+  text-align: left;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.groupMemberOptionCompact:hover:not(:disabled) {
+  border-color: var(--input-border);
+}
+
+.groupMemberOptionCompact:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.groupReplyRow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { t as tGlobal } from '../../i18n'
 import type {
   BotActivitySnapshot,
   BotCreateInput,
@@ -1085,6 +1086,46 @@ export async function deleteBotGroupRoom(groupId: string): Promise<void> {
   }
 }
 
+let dissolveConfirmOpen = false
+
+export async function confirmAndDissolveBotGroup(group: Pick<BotGroupSummary, 'id' | 'name'>): Promise<boolean> {
+  const w = win()
+  if (dissolveConfirmOpen || typeof w?.klausDialog?.confirm !== 'function') return false
+  dissolveConfirmOpen = true
+  try {
+    const displayName = group.name.trim() || tGlobal('bots_section_groups')
+    let executed = false
+    const confirmed = await w.klausDialog.confirm({
+      title: tGlobal('bots_group_dissolve_title').replace('{name}', displayName),
+      message: tGlobal('bots_group_dissolve_desc'),
+      confirmText: tGlobal('bots_group_dissolve'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await deleteBotGroupRoom(group.id)
+          executed = true
+          return true
+        } catch (error: any) {
+          w?.showToast?.(error?.message || String(error))
+          return false
+        }
+      },
+    })
+    if (!confirmed) return false
+    if (!executed) {
+      try {
+        await deleteBotGroupRoom(group.id)
+      } catch (error: any) {
+        w?.showToast?.(error?.message || String(error))
+        return false
+      }
+    }
+    return true
+  } finally {
+    dissolveConfirmOpen = false
+  }
+}
+
 export function pickNextAttentionGroupId(excludeGroupId?: string | null, s: BotsClientState = state): string | null {
   const waiting = s.groups.filter(g => computeGroupWaitingCount(g, s) > 0)
   const otherWaiting = excludeGroupId ? waiting.find(g => g.id !== excludeGroupId) : undefined
@@ -1192,6 +1233,46 @@ export async function deleteBotProfile(botId: string): Promise<void> {
     await openBotHomeChat(snapshot.bots[0]!.id)
   } else {
     openBotCreateView('dev')
+  }
+}
+
+let deleteBotConfirmOpen = false
+
+export async function confirmAndDeleteBot(bot: Pick<BotDetail, 'id' | 'name'>): Promise<boolean> {
+  const w = win()
+  if (deleteBotConfirmOpen || typeof w?.klausDialog?.confirm !== 'function') return false
+  deleteBotConfirmOpen = true
+  try {
+    const displayName = bot.name.trim() || tGlobal('bots')
+    let executed = false
+    const confirmed = await w.klausDialog.confirm({
+      title: tGlobal('bots_settings_delete_title').replace('{name}', displayName),
+      message: tGlobal('bots_settings_delete_desc'),
+      confirmText: tGlobal('bots_settings_delete_btn'),
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await deleteBotProfile(bot.id)
+          executed = true
+          return true
+        } catch (error: any) {
+          w?.showToast?.(error?.message || String(error))
+          return false
+        }
+      },
+    })
+    if (!confirmed) return false
+    if (!executed) {
+      try {
+        await deleteBotProfile(bot.id)
+      } catch (error: any) {
+        w?.showToast?.(error?.message || String(error))
+        return false
+      }
+    }
+    return true
+  } finally {
+    deleteBotConfirmOpen = false
   }
 }
 

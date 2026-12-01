@@ -12,8 +12,8 @@ import { BotAvatar, BotGroupAvatar } from '../../pages/bots/BotAvatar'
 import {
   computeBotMetrics,
   computeGroupWaitingCount,
-  deleteBotGroupRoom,
-  deleteBotProfile,
+  confirmAndDeleteBot,
+  confirmAndDissolveBotGroup,
   openBotCreateView,
   openBotGroupCreateView,
   openBotGroupRoom,
@@ -2095,7 +2095,7 @@ export function BotsSecondaryPane() {
               className={`${styles.botContextItem} ${styles.botContextDanger}`}
               onClick={() => {
                 setContextMenu(null)
-                void deleteBotGroupRoom(targetGroup.id)
+                void confirmAndDissolveBotGroup(targetGroup)
               }}
             >
               {t('bots_group_dissolve')}
@@ -2174,7 +2174,7 @@ export function BotsSecondaryPane() {
               className={`${styles.botContextItem} ${styles.botContextDanger}`}
               onClick={() => {
                 setContextMenu(null)
-                void deleteBotProfile(targetBot.id)
+                void confirmAndDeleteBot(targetBot)
               }}
             >
               {t('bots_settings_delete_btn')}
