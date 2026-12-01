@@ -11,6 +11,7 @@ import {
   previewBotGroupDraftAudience,
 } from '../../../../shared/bots'
 import { bindApprovalPromptsBridge } from '../../chat/approval-prompts-bridge'
+import { botsEn, botsZh } from '../../i18n/bots-messages'
 import { icon } from '../../icons/registry'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { BotAppearancePicker } from './BotAppearancePicker'
@@ -678,7 +679,9 @@ test('fresh Home Chat reset, rate-limit waiting cards, Nightly Memory Tidy-Up pa
     expect(chatsPanelHtml).toContain('等待中')
     expect(chatsPanelHtml).toContain('额度或速率受限（预计 15:30 恢复）')
 
-    // Persona & Memory tab renders Nightly Memory Tidy-Up section with custom DropdownSelect + Tidy Now trigger.
+    // Configuration tab renders Nightly Memory Tidy-Up section with custom DropdownSelect + Tidy Now trigger.
+    expect(botsZh.bots_panel_tab_persona).toBe('配置')
+    expect(botsEn.bots_panel_tab_persona).toBe('Configuration')
     syncBotPanelSurfaceState('bot-persona', true)
     const personaPanelHtml = renderToStaticMarkup(<BotRightPanel />)
     expect(personaPanelHtml).toContain('夜间记忆自动整理')
