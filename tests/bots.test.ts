@@ -2612,4 +2612,343 @@ test('Worker model selection resolves explicit catalog targets, Bot workerModel 
   });
 });
 
+test('Coordinator routing unsticks same-repo tasks, retains recent completed Workers, surfaces active Chats project sessions, keeps needs_you resolution live, and enforces bounded unattended Bot follow-ups', async () => {
+  await withTempEnv(async configRoot => {
+    let nowMs = new Date(2026, 11, 1, 10, 0, 0).getTime();
+    let seq = 0;
+    const shopRepo = join(configRoot, 'shop-app');
+    const billingRepo = join(configRoot, 'billing-portal');
+    mkdirSync(shopRepo, { recursive: true });
+    mkdirSync(billingRepo, { recursive: true });
+
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const sessionDirs = new Map<string, string>();
+    let externalListedSessions: Array<Record<string, Json>> = [];
+
+    let bots!: BotsService;
+    const sessionsMock = {
+      async request() {
+        throw new Error('unexpected engine/readThread');
+      },
+      async listSessions() {
+        return externalListedSessions;
+      },
+      async listArchivedSessions() {
+        return [];
+      },
+      async newSession(options: Record<string, unknown>) {
+        seq += 1;
+        const id = `sess-route-${seq}`;
+        const workdir = typeof options.workdir === 'string'
+          ? options.workdir
+          : (typeof options.localWorkdir === 'string' ? options.localWorkdir : shopRepo);
+        sessionDirs.set(id, workdir);
+        const title = typeof options.title === 'string' ? options.title : id;
+        return { id, title, workdir };
+      },
+      async forkSession() {
+        throw new Error('unused');
+      },
+      async rename() {
+        return null;
+      },
+      async setPinned() {
+        return {};
+      },
+      async setArchived() {
+        return {};
+      },
+      async directory(id: string) {
+        return sessionDirs.get(id) ?? shopRepo;
+      },
+      async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+        deliveries.push({ targetId, request });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      },
+      isSessionWorking(id: string) {
+        return externalListedSessions.some(row => row.id === id && row.working === true);
+      },
+    };
+
+    bots = new BotsService({
+      configRoot,
+      now: () => nowMs,
+      projectRoots: () => [shopRepo, billingRepo],
+      sessions: sessionsMock,
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      projectRoots: () => [shopRepo, billingRepo],
+      projects: async () => [
+        { path: shopRepo, isGitRepository: true },
+        { path: billingRepo, isGitRepository: true },
+      ],
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+      onBotThreadFollowUp: (botId, info) => bots.recordWorkerFollowUp(botId, info),
+      authorizeBotUnattendedFollowUp: (botId, callerId, targetId) =>
+        bots.authorizeUnattendedWorkerFollowUp(botId, callerId, targetId),
+    });
+
+    const { bot } = await bots.create({ name: 'Router Bot', autonomy: 'auto' });
+    const { bot: otherBot } = await bots.create({ name: 'Other Bot', autonomy: 'ask' });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+    const { sessionId: otherHomeId } = await bots.ensureHomeSession(otherBot.id);
+
+    const projRes = await threadTools.execute(
+      'list_projects',
+      {},
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const projects = (JSON.parse(projRes.contentItems[0]!.text) as { projects: Array<{ projectId: string; path: string }> }).projects;
+    const shopProjectId = projects.find(p => p.path === shopRepo)!.projectId;
+    const billingProjectId = projects.find(p => p.path === billingRepo)!.projectId;
+
+    // --- P0: Unstick same-repository unrelated tasks + retain recent completed Workers in candidates ---
+    const createA = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Adjust CTA button spacing',
+        prompt: 'Set primary CTA horizontal padding to 12px.',
+        target: { type: 'project', projectId: shopProjectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerA = (JSON.parse(createA.contentItems[0]!.text) as { threadId: string }).threadId;
+
+    nowMs += 60_000;
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerA, turnId: 't-a1', messageId: 'm-a1', phase: 'final_answer', text: 'Updated CTA button padding to 12px.' },
+      { type: 'done', sessionId: workerA, turnId: 't-a1' },
+    ]);
+    await new Promise(r => setImmediate(r));
+    deliveries.length = 0;
+
+    nowMs += 60_000;
+    const createB = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Refactor cart discount calculation',
+        prompt: 'Extract tiered discount rules into pure module.',
+        target: { type: 'project', projectId: shopProjectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerB = (JSON.parse(createB.contentItems[0]!.text) as { threadId: string }).threadId;
+    deliveries.length = 0;
+
+    const p0Note = bots.turnRoutingContextForSession('Make the CTA button border radius 8px too', {}, homeId);
+    assert.doesNotMatch(p0Note, /or `shop-app`/);
+    assert.match(p0Note, /Even when targeting the same repository/);
+    assert.match(p0Note, new RegExp(`Current bound Worker for this chat: \`${workerB}\``));
+    assert.match(p0Note, new RegExp(`Recent completed Worker: \`${workerA}\``));
+    assert.match(p0Note, /Updated CTA button padding to 12px/);
+
+    // --- P1: Surface active user `Chats` conversations for referenced project/branch when Bot has no live Worker there ---
+    externalListedSessions = [
+      {
+        id: 'chat-billing-active',
+        title: 'Debug invoice webhook signature',
+        workdir: billingRepo,
+        projectRoot: billingRepo,
+        gitBranch: 'feat/webhook-hmac',
+        working: true,
+        updatedAt: nowMs - 120_000,
+      },
+      {
+        id: 'chat-billing-stale',
+        title: 'Old tax table',
+        workdir: billingRepo,
+        projectRoot: billingRepo,
+        working: false,
+        updatedAt: nowMs - 72 * 3600_000,
+      },
+      {
+        id: otherHomeId,
+        title: 'Other Bot Home',
+        workdir: billingRepo,
+        projectRoot: billingRepo,
+        working: true,
+        updatedAt: nowMs,
+      },
+    ];
+    sessionDirs.set('chat-billing-active', billingRepo);
+
+    const p1Matched = await bots.resolveTurnRoutingContextForSession(
+      'Can you check billing-portal webhook error?',
+      {},
+      homeId,
+    );
+    assert.match(p1Matched, /Existing active conversations in `Chats`/);
+    assert.match(p1Matched, /chat-billing-active/);
+    assert.match(p1Matched, /feat\/webhook-hmac/);
+    assert.doesNotMatch(p1Matched, /chat-billing-stale/);
+    assert.doesNotMatch(p1Matched, new RegExp(otherHomeId));
+
+    // Once this Bot dispatches its own live Worker in `billing-portal`, external `Chats` hint yields to the Bot's own Worker.
+    await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Add billing retry metrics',
+        prompt: 'Add counters for webhook retries.',
+        target: { type: 'project', projectId: billingProjectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    );
+    const p1Suppressed = await bots.resolveTurnRoutingContextForSession(
+      'Check billing-portal status',
+      {},
+      homeId,
+    );
+    assert.doesNotMatch(p1Suppressed, /Existing active conversations in `Chats`/);
+    deliveries.length = 0;
+
+    // --- P2: Keep `needs_you` resolution live across wakeup turns + re-arm Worker wakeup on panel card reply ---
+    const { item: decisionItem } = bots.upsertItem({
+      botId: bot.id,
+      title: 'Confirm rollout window',
+      status: 'needs_you',
+      question: 'Ship tonight at 22:00 or tomorrow morning?',
+    });
+    // Consume live-context delta on a delegated wakeup turn first:
+    bots.turnRoutingContextForSession(
+      '<klaus-delegation><source-thread-id>w</source-thread-id><input>ping</input></klaus-delegation>',
+      { botWorkerWakeup: true },
+      homeId,
+    );
+    // Subsequent human turn in coordinator chat still sees the open `needs_you` item ID and resolution instruction!
+    const p2TurnReminder = bots.turnRoutingContextForSession('Ship tomorrow morning at 10:00', {}, homeId);
+    assert.match(p2TurnReminder, new RegExp(decisionItem.id));
+    assert.match(p2TurnReminder, /Open `needs_you` board items awaiting the user's decision/);
+
+    bots.upsertItem({
+      botId: bot.id,
+      id: decisionItem.id,
+      status: 'done',
+      question: null,
+      note: 'Scheduled for tomorrow 10:00',
+      noteRole: 'user',
+    });
+    const p2ClearedReminder = bots.turnRoutingContextForSession('Thanks', {}, homeId);
+    assert.doesNotMatch(p2ClearedReminder, /Open `needs_you` board items awaiting the user's decision/);
+
+    // Panel inline reply on settled `workerA` (`replyTargetSessionId: workerA`) re-arms `awaitingBotWakeup` and preserves `homeId` wakeup target!
+    const workerAItem = bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(workerA))!;
+    bots.upsertItem({
+      botId: bot.id,
+      id: workerAItem.id,
+      status: 'working',
+      question: null,
+      note: 'Also update hover state contrast',
+      noteRole: 'user',
+      replyTargetSessionId: workerA,
+    });
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.awaitingBotWakeup, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.originSessionId, homeId);
+
+    deliveries.length = 0;
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerA, turnId: 't-a2', messageId: 'm-a2', phase: 'final_answer', text: 'Updated hover contrast.' },
+      { type: 'done', sessionId: workerA, turnId: 't-a2' },
+    ]);
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.targetId, homeId);
+    deliveries.length = 0;
+
+    // --- P3: Scoped unattended scheduled Bot follow-ups (own Worker only, max 1/run & 2 consecutive, pause-gated) ---
+    // 1. Non-Bot unattended caller remains completely blocked:
+    const nonBotCronRes = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Unauthorized cron poke' },
+      { sessionId: 'plain-cron-session', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(nonBotCronRes.success, false);
+    assert.match(nonBotCronRes.contentItems[0]!.text, /scheduled run cannot change another conversation/);
+
+    // 2. Bot-owned scheduled session cannot call `create_thread` or message an unowned thread (`chat-billing-active`):
+    bots.registerCoordinatorSession('bot-cron-run-1', bot.id);
+    const cronCreateRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Unattended spawn attempt',
+        prompt: 'Should be blocked.',
+        target: { type: 'project', projectId: shopProjectId, environment: { type: 'local' } },
+      },
+      { sessionId: 'bot-cron-run-1', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronCreateRes.success, false);
+
+    const cronUnownedTargetRes = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: 'chat-billing-active', prompt: 'Try steering unowned chat' },
+      { sessionId: 'bot-cron-run-1', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronUnownedTargetRes.success, false);
+    assert.match(cronUnownedTargetRes.contentItems[0]!.text, /previously dispatched by the same Bot/);
+
+    // 3. Bot-owned scheduled session CAN follow up on its own Worker (`workerA`), preserving `homeId` as wakeup origin!
+    const cronFollow1 = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'CI lint failed on unused import; please remove it.' },
+      { sessionId: 'bot-cron-run-1', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronFollow1.success, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.originSessionId, homeId);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.unattendedFollowUpCount, 1);
+
+    // Same cron run cannot send a second follow-up to the same Worker:
+    const cronSameRunDup = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Duplicate poke in same run' },
+      { sessionId: 'bot-cron-run-1', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronSameRunDup.success, false);
+    assert.match(cronSameRunDup.contentItems[0]!.text, /already sent a follow-up/);
+
+    // Second cron run succeeds (count = 2), third consecutive cron run hits hard loop cap!
+    bots.registerCoordinatorSession('bot-cron-run-2', bot.id);
+    const cronFollow2 = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Rebase onto latest main and re-run check.' },
+      { sessionId: 'bot-cron-run-2', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean };
+    assert.equal(cronFollow2.success, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.unattendedFollowUpCount, 2);
+
+    bots.registerCoordinatorSession('bot-cron-run-3', bot.id);
+    const cronFollow3Cap = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Third unattended retry should stop.' },
+      { sessionId: 'bot-cron-run-3', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronFollow3Cap.success, false);
+    assert.match(cronFollow3Cap.contentItems[0]!.text, /Automatic scheduled follow-up limit \(2\) reached/);
+
+    // Attended coordinator follow-up resets the unattended counter back to 0; pausing Bot blocks unattended follow-ups:
+    await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Human approved new approach.' },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    );
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.unattendedFollowUpCount, 0);
+
+    await bots.update({ id: bot.id, paused: true });
+    bots.registerCoordinatorSession('bot-cron-run-4', bot.id);
+    const cronWhilePaused = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerA, prompt: 'Should fail while paused.' },
+      { sessionId: 'bot-cron-run-4', unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(cronWhilePaused.success, false);
+    assert.match(cronWhilePaused.contentItems[0]!.text, /paused/);
+
+    await bots.close();
+  });
+});
+
+
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import type { Json } from '../ipc/contract';
 import type { BotReference } from '../../shared/composer-reference-scan';
 import { IpcHandlerError } from '../ipc/registry';
@@ -265,8 +265,8 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
         '',
         '## 协作与派单约定',
         '- 保持当前常驻会话极速响应：不要在当前协调会话里直接翻查、搜索或修改外部项目仓库文件。',
-        '- 遇到代码开发、缺陷排查、代码库问答、媒体制作或多步任务时，调用 `list_projects` 查看项目并用 `create_thread` 创建专门任务会话执行（Git 仓库改代码优先选 `worktree`，只读查问题可选 `local`），在回复里单独一行附上 `::created-thread{threadId="..."}` 任务卡后立即结束本轮，宿主会在任务完成、出错或需要确认时自动回传唤醒你汇报。',
-        '- 用户针对当前任务补充追问、确认或调整方向时，直接用 `send_message_to_thread` 转发给对应任务会话并立即结束本轮。',
+        '- 遇到独立的新代码开发、缺陷排查、代码库问答、媒体制作或多步任务时（哪怕和上一件事在同一个仓库），调用 `list_projects` 查看项目并用 `create_thread` 新建隔离的任务会话执行（Git 仓库改代码优先选 `worktree`，只读查问题可选 `local`）；若用户明确提到「刚才在普通会话里做到一半的某个会话或分支」，先用 `list_threads` 核对已有会话再决定衔接还是新建。派单后在回复里单独一行附上 `::created-thread{threadId="..."}` 任务卡并立即结束本轮，宿主会在任务完成、出错或需要确认时自动回传唤醒你汇报。',
+        '- 仅当用户针对当前在途或近期刚做完的同一项任务补充追问、回答问题或微调范围时，才用 `send_message_to_thread` 转发给对应任务会话并立即结束本轮。',
         '- 多步或跨项目事项可用 `bot_manage_item` 记录在右侧事项账本；需要用户拍板时标为 `needs_you`。',
         '- 当有其他专职同僚 Bot（如剪辑、运维、调研）更适合某项工作时，可用 `send_message_to_bot` 请对方协助。',
       ].join('\n'),
@@ -281,8 +281,8 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
       '',
       '## Coordination Rules',
       '- Keep this coordinator conversation responsive: never read, search, or edit external project repositories inline here.',
-      '- For repository work (coding, bug fixes, codebase investigation/Q&A), media production, or multi-step tasks, inspect saved folders via `list_projects`, dispatch a dedicated Worker via `create_thread` (prefer `worktree` for Git code changes, `local` for read-only questions), emit `::created-thread{threadId="..."}`, and finish your turn immediately — the host automatically wakes you when the Worker completes, fails, or needs input.',
-      '- Forward user follow-ups, clarifications, or answers on an active task directly to that Worker via `send_message_to_thread` and end your turn immediately.',
+      '- For any separate repository task (coding, bug fixes, codebase investigation/Q&A — even in the same repository as an earlier task), media production, or multi-step work, inspect saved folders via `list_projects`, dispatch a fresh isolated Worker via `create_thread` (prefer `worktree` for Git code changes, `local` for read-only questions), emit `::created-thread{threadId="..."}`, and finish your turn immediately — the host automatically wakes you when the Worker completes, fails, or needs input. If the user refers to an in-progress conversation or branch started in `Chats`, check `list_threads` before creating a duplicate.',
+      '- Forward user follow-ups, clarifications, or answers ONLY when continuing that same active or recently completed task via `send_message_to_thread`, then end your turn immediately.',
       '- Track multi-step items on your board with `bot_manage_item` and mark genuine user blockers as `needs_you`.',
       '- When a specialist peer Bot is a better fit for part of a request, hand off that slice with `send_message_to_bot`.',
     ].join('\n'),
@@ -1638,7 +1638,7 @@ export class BotsService {
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
     const current = this.listItems(bot.id);
-    const now = Date.now();
+    const now = (this.deps.now ?? Date.now)();
     const existingId = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : '';
     const existing = existingId ? current.find(item => item.id === existingId) ?? null : null;
 
@@ -1705,6 +1705,28 @@ export class BotsService {
       ...current.filter(item => item.id !== updatedItem.id),
     ].slice(0, MAX_ITEMS_PER_BOT);
     this.saveItems(bot.id, nextList);
+
+    const replyTargetSessionId = typeof payload.replyTargetSessionId === 'string' && payload.replyTargetSessionId.trim()
+      ? payload.replyTargetSessionId.trim()
+      : '';
+    if (
+      replyTargetSessionId
+      && payload.noteRole === 'user'
+      && nextStatus === 'working'
+      && !this.isInternalThread(replyTargetSessionId)
+    ) {
+      const tracked = this.workerLifecycle.recordFollowUp({
+        botId: bot.id,
+        callerSessionId: bot.homeSessionId || replyTargetSessionId,
+        threadId: replyTargetSessionId,
+        fallbackTitle: updatedItem.title,
+        preserveOrigin: true,
+      });
+      if (tracked) {
+        this.workerOwnerBySession.set(replyTargetSessionId, { botId: bot.id, title: tracked.title });
+      }
+    }
+
     this.notifyChanged();
     return { item: updatedItem, items: this.listItems(bot.id) };
   }
@@ -1766,34 +1788,76 @@ export class BotsService {
     });
   }
 
-  recordWorkerFollowUp(botId: string, info: { callerSessionId: string; threadId: string; prompt: string }): void {
+  recordWorkerFollowUp(
+    botId: string,
+    info: {
+      callerSessionId: string;
+      threadId: string;
+      prompt: string;
+      title?: string;
+      workdir?: string | null;
+      unattended?: boolean;
+    },
+  ): void {
     const bot = this.get(botId);
     if (!bot || !info.threadId || !info.callerSessionId) return;
     const originGroupId = this.groups.groupForMemberSession(info.callerSessionId);
     const originChannelBinding = this.deps.channelContextForSession?.(info.callerSessionId) ?? null;
-    const existingItem = this.listItems(bot.id).find(item => item.linkedSessionIds.includes(info.threadId));
+    const matchingItems = this.listItems(bot.id).filter(item => item.linkedSessionIds.includes(info.threadId));
+    const existingItem = matchingItems[0];
     const tracked = this.workerLifecycle.recordFollowUp({
       botId: bot.id,
       callerSessionId: info.callerSessionId,
       originGroupId,
       originChannelBinding,
       threadId: info.threadId,
-      fallbackTitle: existingItem?.title ?? this.workerOwnerBySession.get(info.threadId)?.title,
+      fallbackTitle: existingItem?.title ?? info.title ?? this.workerOwnerBySession.get(info.threadId)?.title,
+      workdir: info.workdir ?? null,
+      preserveOrigin: Boolean(info.unattended),
+      unattended: Boolean(info.unattended),
     });
     if (!tracked) return;
     this.workerOwnerBySession.set(info.threadId, { botId: bot.id, title: tracked.title });
-    if (existingItem && (existingItem.status === 'done' || existingItem.status === 'needs_you' || existingItem.status === 'waiting')) {
-      this.upsertItem({
-        botId: bot.id,
-        id: existingItem.id,
-        status: 'working',
-        question: null,
-        note: `Forwarded follow-up: ${info.prompt.trim().slice(0, 180)}`,
-        noteRole: 'system',
-      });
+    const itemsToReopen = matchingItems.filter(
+      item => item.status === 'done' || item.status === 'needs_you' || item.status === 'waiting',
+    );
+    if (itemsToReopen.length > 0) {
+      const notePrefix = info.unattended ? 'Scheduled follow-up' : 'Forwarded follow-up';
+      for (const item of itemsToReopen) {
+        this.upsertItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'working',
+          question: null,
+          snoozedUntil: null,
+          note: `${notePrefix}: ${info.prompt.trim().slice(0, 180)}`,
+          noteRole: 'system',
+        });
+      }
     } else {
       this.notifyChanged();
     }
+  }
+
+  authorizeUnattendedWorkerFollowUp(
+    botId: string,
+    callerSessionId: string,
+    targetThreadId: string,
+  ): { allowed: boolean; reason?: string } {
+    const bot = this.get(botId);
+    if (!bot) {
+      return { allowed: false, reason: 'Coordinator Bot not found for this scheduled run.' };
+    }
+    if (bot.paused) {
+      return { allowed: false, reason: `Bot "${bot.name}" is paused and cannot send scheduled follow-ups.` };
+    }
+    if (this.coordinatorBotForSession(callerSessionId)?.id !== bot.id) {
+      return { allowed: false, reason: 'Caller conversation is not bound to this Bot.' };
+    }
+    if (!targetThreadId || this.isInternalThread(targetThreadId)) {
+      return { allowed: false, reason: 'Scheduled runs cannot target internal Bot conversations.' };
+    }
+    return this.workerLifecycle.authorizeUnattendedFollowUp(bot.id, callerSessionId, targetThreadId);
   }
 
   private buildPeersContextBlock(botId: string): string {
@@ -1903,10 +1967,10 @@ export class BotsService {
         '### Coordinator Operating Contract (Highest Priority)',
         '- **Stay lightweight and responsive**: You are a coordinator Bot, NOT an inline repository Worker. Only read or edit files inside your own Bot home folder (`SOUL.md`, `MEMORY.md`, `memory/*`). Shell execution (`bash`/`exec_command`), in-process sub-agents (`task`/`workflow`/`REPL`), and external repository file reads/edits are physically disabled in this coordinator conversation — NEVER attempt to inspect, search, debug, build, or modify external project repositories inline.',
         '- **Dispatch or forward, then finish immediately**:',
-        '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on an active or recent Worker conversation, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
-        '  2. For a new repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job, call `list_projects` (when needed) and dispatch a dedicated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
+        '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on the same active or recently completed Worker task, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
+        '  2. For any separate repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job — even in the same repository as an earlier task — call `list_projects` (when needed) and dispatch a fresh isolated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. If the user refers to an in-progress conversation or branch already open in `Chats` that is not in your dispatched Workers, check `list_threads` / `read_thread` before creating a duplicate. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
         `- **Automatic Worker wakeups**: When a \`${DELEGATION_TAG_OPEN}\` message arrives from one of your dispatched Workers reporting completion, an error, or a pending confirmation/question, summarize the result, key changes, or required user action clearly and concisely for the user. Include \`::created-thread{threadId="<source-thread-id>"}\` on its own line when the user needs to jump to that Worker (for example to approve a permission or answer a prompt), and **do NOT** send a thank-you or acknowledgment back to a completed Worker via \`send_message_to_thread\`.`,
-        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`), or call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
+        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`). Whenever the user answers, approves, or cancels an open `needs_you` item in chat without triggering a linked Worker follow-up, update that item immediately via `bot_manage_item` (`status: "working" | "done" | "canceled"`, `question: null`) so resolved cards do not linger. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
       ].join('\n'),
       bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
       memoryBlock,
@@ -1973,7 +2037,166 @@ export class BotsService {
     };
   }
 
-  turnRoutingContextForSession(text: string, metadata: Record<string, Json>, sessionId: string): string {
+  private buildOpenNeedsYouTurnNote(botId: string, now: number): string {
+    const openNeedsYou = this.listItems(botId)
+      .filter(item => item.status === 'needs_you' && !(item.snoozedUntil && item.snoozedUntil > now))
+      .slice(0, 6);
+    if (openNeedsYou.length === 0) return '';
+    return [
+      '<system-reminder>',
+      'Open `needs_you` board items awaiting the user\'s decision:',
+      ...openNeedsYou.map(item => {
+        const prompt = (item.question || item.summary || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+        const linked = item.linkedSessionIds.length > 0
+          ? `, linked Workers: ${item.linkedSessionIds.slice(0, 3).map(id => `\`${id}\``).join(', ')}`
+          : '';
+        return `- \`${item.id}\` — "${item.title}"${prompt ? `: ${prompt}` : ''}${linked}`;
+      }),
+      'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: forward to the linked waiting Worker via `send_message_to_thread` when a Worker is waiting on that answer, OR call `bot_manage_item({ action: "upsert", id: "<itemId>", status: "working" | "done" | "canceled", question: null, note: "<user decision>" })` in this turn so resolved `needs_you` cards are cleared immediately.',
+      '</system-reminder>',
+    ].join('\n');
+  }
+
+  private isPathEqualOrInside(candidate: string, root: string): boolean {
+    if (!candidate || !root) return false;
+    if (candidate.startsWith('ssh://') || root.startsWith('ssh://')) {
+      return candidate === root || candidate.startsWith(`${root.replace(/\/+$/, '')}/`);
+    }
+    const resolvedCandidate = resolve(candidate);
+    const resolvedRoot = resolve(root);
+    return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}${sep}`);
+  }
+
+  private matchesProjectMentionInText(textLower: string, rootPath: string): boolean {
+    const trimmedRoot = rootPath.trim();
+    if (!trimmedRoot) return false;
+    const fullLower = trimmedRoot.toLowerCase();
+    if (fullLower.length >= 3 && textLower.includes(fullLower)) return true;
+    const label = basename(trimmedRoot).trim().toLowerCase();
+    if (label.length < 2) return false;
+    if (/^[a-z0-9]{2,3}$/.test(label)) {
+      const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(textLower);
+    }
+    return textLower.includes(label);
+  }
+
+  private async buildExternalProjectChatsNote(bot: BotDetail, text: string): Promise<string> {
+    if (!this.deps.sessions.listSessions || !text.trim()) return '';
+    const textLower = text.toLowerCase();
+    const now = (this.deps.now ?? Date.now)();
+    const allWorkers = this.workerLifecycle.listWorkers(bot.id);
+    const trackedWorkerIds = new Set(allWorkers.map(w => w.threadId));
+    const liveWorkerWorkdirs = allWorkers
+      .filter(w => (w.status === 'working' || w.status === 'waiting' || w.status === 'needs_input') && w.workdir)
+      .map(w => w.workdir!);
+
+    const configuredRoots = (this.deps.projectRoots?.() ?? [])
+      .map(r => (typeof r === 'string' ? r.trim() : ''))
+      .filter(Boolean);
+    const matchedConfiguredRoots = configuredRoots.filter(
+      root => this.matchesProjectMentionInText(textLower, root)
+        && !liveWorkerWorkdirs.some(workdir => this.isPathEqualOrInside(workdir, root)),
+    );
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const rawSessions = await Promise.race([
+      this.deps.sessions.listSessions({ includeArchived: false }).catch(() => null),
+      new Promise<null>(resolveTimeout => {
+        timeoutHandle = setTimeout(() => resolveTimeout(null), 800);
+        timeoutHandle.unref?.();
+      }),
+    ]);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    if (!rawSessions) return '';
+
+    const rows = Array.isArray(object(rawSessions)?.sessions)
+      ? (object(rawSessions)!.sessions as Json[])
+      : (Array.isArray(rawSessions) ? rawSessions : []);
+    if (rows.length === 0) return '';
+
+    const RECENT_CHAT_WINDOW_MS = 24 * 60 * 60 * 1000;
+    const GENERIC_BRANCHES = new Set(['main', 'master', 'head', 'develop', 'dev', 'trunk']);
+
+    const candidates: Array<{
+      id: string;
+      title: string;
+      projectLabel: string;
+      workdir: string;
+      branch: string | null;
+      working: boolean;
+      recency: number;
+    }> = [];
+
+    for (const rawRow of rows) {
+      const row = object(rawRow);
+      if (!row) continue;
+      const id = string(row.id).trim();
+      if (!id || trackedWorkerIds.has(id) || this.isInternalThread(id)) continue;
+      if (row.threadSource === 'channel' || row.threadSource === 'automation') continue;
+      if (row.friendGroupId || row.botHomeId || row.archived === true) continue;
+
+      const working = Boolean(row.working) || Boolean(this.deps.sessions.isSessionWorking?.(id));
+      const updatedAt = Number(row.recencyAt ?? row.updatedAt ?? row.createdAt ?? 0);
+      if (!working && (!Number.isFinite(updatedAt) || updatedAt <= 0 || now - updatedAt > RECENT_CHAT_WINDOW_MS)) {
+        continue;
+      }
+
+      const rowProjectRoot = string(row.projectRoot).trim();
+      const rowWorkdir = string(row.workdir).trim() || rowProjectRoot;
+      if (!rowWorkdir) continue;
+      if (liveWorkerWorkdirs.some(wDir => this.isPathEqualOrInside(wDir, rowProjectRoot || rowWorkdir) || this.isPathEqualOrInside(rowWorkdir, wDir))) {
+        continue;
+      }
+
+      const branchRaw = string(row.gitBranch).trim();
+      const branchMatched = branchRaw.length >= 3
+        && !GENERIC_BRANCHES.has(branchRaw.toLowerCase())
+        && textLower.includes(branchRaw.toLowerCase());
+      const matchedRoot = matchedConfiguredRoots.find(
+        root => (rowProjectRoot && this.isPathEqualOrInside(rowProjectRoot, root))
+          || this.isPathEqualOrInside(rowWorkdir, root),
+      ) ?? (
+        (rowProjectRoot && this.matchesProjectMentionInText(textLower, rowProjectRoot))
+          ? rowProjectRoot
+          : (this.matchesProjectMentionInText(textLower, rowWorkdir) ? rowWorkdir : '')
+      );
+      if (!matchedRoot && !branchMatched) continue;
+
+      const projectLabel = basename(matchedRoot || rowProjectRoot || rowWorkdir) || rowWorkdir;
+      candidates.push({
+        id,
+        title: string(row.title).trim() || id,
+        projectLabel,
+        workdir: rowWorkdir,
+        branch: branchRaw || null,
+        working,
+        recency: Number.isFinite(updatedAt) ? updatedAt : 0,
+      });
+    }
+
+    if (candidates.length === 0) return '';
+    candidates.sort((a, b) => Number(b.working) - Number(a.working) || b.recency - a.recency);
+    const top = candidates.slice(0, 3);
+    return [
+      '<system-reminder>',
+      'Existing active conversations in `Chats` matching the referenced project/branch (started outside this Bot):',
+      ...top.map(c => {
+        const branchNote = c.branch ? `, branch: ${c.branch}` : '';
+        const stateLabel = c.working ? 'running now' : 'recently active';
+        return `- \`${c.id}\` — "${c.title}" [project: ${c.projectLabel} (${c.workdir})${branchNote}, status: ${stateLabel}]`;
+      }),
+      'Routing rule: If the user is asking to inspect, continue, or steer work already underway in one of these `Chats` conversations, inspect it with `read_thread` or forward to it with `send_message_to_thread` (ask briefly first if intent is ambiguous) rather than opening a duplicate `create_thread`. If the user is starting a separate task, dispatch a new Worker with `create_thread`.',
+      '</system-reminder>',
+    ].join('\n');
+  }
+
+  turnRoutingContextForSession(
+    text: string,
+    metadata: Record<string, Json>,
+    sessionId: string,
+    extraNotes: readonly string[] = [],
+  ): string {
     if (!sessionId || this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId)) return '';
     if (metadata.externalFriendMessage === true || typeof metadata.friendRequestHandoff === 'string') return '';
     const bot = this.coordinatorBotForSession(sessionId);
@@ -1991,8 +2214,38 @@ export class BotsService {
     ) {
       return liveDeltaReminder;
     }
-    const routingNote = this.workerLifecycle.buildFollowUpRoutingNote(sessionId, bot.id);
-    return [liveDeltaReminder, routingNote].filter(Boolean).join('\n\n');
+    const now = (this.deps.now ?? Date.now)();
+    const openItemThreadIds = new Set(
+      this.listItems(bot.id)
+        .filter(item => item.status !== 'done' && item.status !== 'canceled')
+        .flatMap(item => item.linkedSessionIds),
+    );
+    const routingNote = this.workerLifecycle.buildFollowUpRoutingNote(sessionId, bot.id, { openItemThreadIds });
+    const needsYouNote = this.buildOpenNeedsYouTurnNote(bot.id, now);
+    return [liveDeltaReminder, routingNote, needsYouNote, ...extraNotes].filter(Boolean).join('\n\n');
+  }
+
+  async resolveTurnRoutingContextForSession(
+    text: string,
+    metadata: Record<string, Json>,
+    sessionId: string,
+  ): Promise<string> {
+    if (!sessionId || this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId)) return '';
+    if (metadata.externalFriendMessage === true || typeof metadata.friendRequestHandoff === 'string') return '';
+    const bot = this.coordinatorBotForSession(sessionId);
+    if (!bot) return '';
+    const isDelegated = metadata.botWorkerWakeup === true
+      || metadata.delegatedTurn === true
+      || text.trimStart().startsWith(DELEGATION_TAG_OPEN);
+    const externalChatsNote = isDelegated
+      ? ''
+      : await this.buildExternalProjectChatsNote(bot, text);
+    return this.turnRoutingContextForSession(
+      text,
+      metadata,
+      sessionId,
+      externalChatsNote ? [externalChatsNote] : [],
+    );
   }
 
   noteSessionWaitingUser(sessionId: string | null | undefined, waiting: boolean): void {

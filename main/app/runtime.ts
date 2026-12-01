@@ -882,7 +882,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     conversationContext: async (references, currentSessionId) => conversationContextBlock(references, currentSessionId),
     botContext: (references, currentSessionId) => bots ? bots.botReferenceContextBlock(references, currentSessionId) : '',
-    botTurnContext: (text, metadata, sessionId) => bots ? bots.turnRoutingContextForSession(text, metadata, sessionId) : '',
+    botTurnContext: (text, metadata, sessionId) => bots ? bots.resolveTurnRoutingContextForSession(text, metadata, sessionId) : '',
     friendContext: (text, metadata, sessionId) => friends ? friends.composerContext(text, metadata, sessionId) : Promise.resolve(''),
     friendDispatch: (text, metadata, sessionId) => friends ? friends.dispatchComposer(text, metadata, sessionId) : Promise.resolve(false),
     friendAccountId: () => communicationAccount()?.userId,
@@ -1165,6 +1165,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info),
+    authorizeBotUnattendedFollowUp: (botId, callerId, targetId) =>
+      bots ? bots.authorizeUnattendedWorkerFollowUp(botId, callerId, targetId) : { allowed: false },
     remote: {
       discover: signal => {
         if (!remoteThreads) throw new IpcHandlerError('APP_STARTING', 'Remote chat communication is starting');

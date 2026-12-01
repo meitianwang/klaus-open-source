@@ -48,6 +48,8 @@ import {
   jumpFromBotToSession,
   markBotUpNextSeen,
   refreshBotActivity,
+  replyToBotNeedsYouItem,
+  replyToUncoveredWaitingTask,
   stopBotGroupExecution,
   stopBotLookRun,
   stopBotMemoryTidyRun,
@@ -1073,22 +1075,7 @@ function NeedsYouCard({
     if (!trimmed || sending) return
     setSending(true)
     try {
-      await upsertBotItem({
-        botId: bot.id,
-        id: item.id,
-        status: 'working',
-        question: null,
-        snoozedUntil: null,
-        note: trimmed,
-        noteRole: 'user',
-      })
-      const targetSessionId = linkedSessionId || bot.homeSessionId
-      if (targetSessionId && window.klaus?.chat?.send) {
-        const messageText = linkedSessionId
-          ? trimmed
-          : `[Re: ${item.title}] ${trimmed}`
-        await window.klaus.chat.send(targetSessionId, messageText)
-      }
+      await replyToBotNeedsYouItem(bot, item, trimmed, linkedInfo ?? null)
       setReply('')
     } finally {
       setSending(false)
@@ -1192,8 +1179,8 @@ function UncoveredWaitingSessionCard({
     if (!trimmed || sending || !window.klaus?.chat?.send) return
     setSending(true)
     try {
-      await window.klaus.chat.send(task.id, trimmed)
-      setReply('')
+      const sent = await replyToUncoveredWaitingTask(bot, task, trimmed)
+      if (sent) setReply('')
     } finally {
       setSending(false)
     }

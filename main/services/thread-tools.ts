@@ -135,7 +135,12 @@ export interface ThreadToolsDeps {
   /** Optional notification when a Bot creates a new task conversation. */
   onBotThreadDispatched?(botId: string, info: { callerSessionId: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean }): void;
   /** Optional notification when a Bot forwards a follow-up to a local conversation. */
-  onBotThreadFollowUp?(botId: string, info: { callerSessionId: string; threadId: string; prompt: string }): void;
+  onBotThreadFollowUp?(botId: string, info: { callerSessionId: string; threadId: string; prompt: string; workdir?: string; unattended?: boolean }): void;
+  /**
+   * Optional scoped allowlist check permitting a scheduled Bot run to send bounded
+   * follow-ups exclusively to local Worker conversations previously dispatched by the same Bot.
+   */
+  authorizeBotUnattendedFollowUp?(botId: string, callerSessionId: string, targetThreadId: string): { allowed: boolean; reason?: string };
 }
 
 const integer = (minimum: number, maximum: number, fallback: number): JsonObject => ({ type: 'integer', minimum, maximum, default: fallback });
@@ -1166,10 +1171,21 @@ export class ThreadToolsService {
   private async mutateThread(args: ThreadWriteArguments, context: ThreadToolContext, check: () => void,
     creation?: { hostId: string; path?: string }): Promise<JsonObject> {
     check();
-    // Scheduled runs have nobody to answer an approval prompt, so a mutation is
-    // refused outright instead of hanging until the run's own timeout.
-    if (context.unattended) throw new Error('A scheduled run cannot change another conversation. Report the finding and let the user act on it from an attended conversation.');
     const caller = context.sessionId;
+    const attribution = this.deps.botAttribution?.(caller) ?? null;
+    // Scheduled runs have nobody to answer an approval prompt, so mutations are
+    // refused by default; the sole narrow exception is a Bot scheduled run sending
+    // a bounded follow-up to a local Worker previously dispatched by that same Bot.
+    if (context.unattended) {
+      if (args.tool === 'send_message_to_thread' && attribution && this.deps.authorizeBotUnattendedFollowUp) {
+        const verdict = this.deps.authorizeBotUnattendedFollowUp(attribution.botId, caller, args.threadId);
+        if (!verdict.allowed) {
+          throw new Error(verdict.reason || 'A scheduled run cannot change another conversation. Report the finding and let the user act on it from an attended conversation.');
+        }
+      } else {
+        throw new Error('A scheduled run cannot change another conversation. Report the finding and let the user act on it from an attended conversation.');
+      }
+    }
     switch (args.tool) {
       case 'send_message_to_thread': {
         this.assertTarget(args.threadId, caller);
@@ -1188,12 +1204,14 @@ export class ThreadToolsService {
           if (delivered.unconfirmed || delivered.removed) return { ...delivered, threadId: args.threadId, delivered: delivered.removed ? 'removed' : 'unconfirmed' };
           throw new Error(delivered.error);
         }
-        const attribution = this.deps.botAttribution?.(caller);
         if (attribution) {
+          const targetWorkdir = await this.deps.sessions.directory(args.threadId).catch(() => '');
           this.deps.onBotThreadFollowUp?.(attribution.botId, {
             callerSessionId: caller,
             threadId: args.threadId,
             prompt: args.prompt,
+            ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
+            ...(context.unattended ? { unattended: true } : {}),
           });
         }
         return { ok: true, threadId: args.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started',

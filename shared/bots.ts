@@ -67,6 +67,7 @@ export interface BotItemUpsertInput {
   linkedAutomationIds?: string[];
   note?: string;
   noteRole?: 'user' | 'bot' | 'system';
+  replyTargetSessionId?: string | null;
 }
 
 export const BOT_LOOK_AROUND_CADENCES = ['every-4h', 'every-2h', 'twice-daily', 'mornings'] as const;

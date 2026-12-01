@@ -1326,6 +1326,69 @@ export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem 
   return res.item
 }
 
+export async function replyToBotNeedsYouItem(
+  bot: Pick<BotDetail, 'id' | 'homeSessionId'>,
+  item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'>,
+  replyText: string,
+  linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
+): Promise<{ targetSessionId: string | null; sentToWorker: boolean }> {
+  const trimmed = replyText.trim()
+  if (!trimmed) return { targetSessionId: null, sentToWorker: false }
+  const linkedSessionId = item.linkedSessionIds[0] ?? null
+  const sendDirectToWaitingWorker = Boolean(linkedSessionId && linkedInfo?.waiting === true)
+
+  await upsertBotItem({
+    botId: bot.id,
+    id: item.id,
+    status: 'working',
+    question: null,
+    snoozedUntil: null,
+    note: trimmed,
+    noteRole: 'user',
+    replyTargetSessionId: sendDirectToWaitingWorker ? linkedSessionId : null,
+  })
+
+  let targetSessionId: string | null = sendDirectToWaitingWorker ? linkedSessionId : (bot.homeSessionId ?? null)
+  if (!sendDirectToWaitingWorker && !targetSessionId && win()?.klaus?.bots?.ensureHomeSession) {
+    const ensured = await win().klaus.bots.ensureHomeSession({ id: bot.id })
+    targetSessionId = ensured?.sessionId ?? null
+    void refreshBotsList()
+  }
+
+  if (targetSessionId && win()?.klaus?.chat?.send) {
+    const messageText = sendDirectToWaitingWorker
+      ? trimmed
+      : `[Re: ${item.title}] ${trimmed}`
+    await win().klaus.chat.send(targetSessionId, messageText)
+  }
+  return { targetSessionId, sentToWorker: sendDirectToWaitingWorker }
+}
+
+export async function replyToUncoveredWaitingTask(
+  bot: Pick<BotDetail, 'id'>,
+  task: Pick<BotDispatchedSessionInfo, 'id' | 'title'>,
+  replyText: string,
+): Promise<boolean> {
+  const trimmed = replyText.trim()
+  if (!trimmed || !win()?.klaus?.chat?.send) return false
+  const existingItems = state.activityByBotId[bot.id]?.items ?? []
+  const existingItem = existingItems.find(item => item.linkedSessionIds.includes(task.id)) ?? null
+  await upsertBotItem({
+    botId: bot.id,
+    ...(existingItem ? { id: existingItem.id } : {}),
+    title: existingItem?.title || task.title,
+    status: 'working',
+    question: null,
+    snoozedUntil: null,
+    linkedSessionIds: existingItem?.linkedSessionIds?.length ? existingItem.linkedSessionIds : [task.id],
+    note: trimmed,
+    noteRole: 'user',
+    replyTargetSessionId: task.id,
+  })
+  await win().klaus.chat.send(task.id, trimmed)
+  return true
+}
+
 export async function deleteBotItem(botId: string, itemId: string): Promise<void> {
   if (!win()?.klaus?.bots?.deleteItem) return
   const res = await win().klaus.bots.deleteItem({ botId, id: itemId })

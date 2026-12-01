@@ -24,6 +24,8 @@ export interface TrackedBotWorker {
   reportedTurnKeys: string[];
   reportedRequestIds: string[];
   forgottenOrigins?: string[];
+  unattendedFollowUpCount?: number;
+  unattendedFollowUpSessions?: string[];
   turnGeneration: number;
   createdAt: number;
   updatedAt: number;
@@ -87,6 +89,9 @@ const MAX_REPORTED_REQUEST_IDS = 32;
 const MAX_PENDING_REQUEST_IDS = 16;
 const MAX_HELD_WAKEUPS_PER_BOT = 24;
 const RECENT_FOLLOW_UP_WINDOW_MS = 12 * 60 * 60 * 1000;
+const RECENT_COMPLETED_CANDIDATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_ROUTING_CANDIDATE_WORKERS = 6;
+const MAX_UNATTENDED_FOLLOW_UPS_PER_WORKER = 2;
 const MAX_WORKER_SUMMARY_CHARS = 1_200;
 const MAX_WAKEUP_DETAIL_CHARS = 8_000;
 
@@ -101,8 +106,8 @@ const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
   'Do not specify a model unless the user explicitly requested a specific model or provider (pass "<source>:<modelId>" or a model identifier). Otherwise omit it so the Worker uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model.';
 
 const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
-  'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to message). '
-  + 'You are authorized to forward owner follow-ups on the same task or repository directly to your dispatched Worker without asking for separate confirmation first; ask first only before discarding substantial in-progress work. '
+  'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to continue). '
+  + 'You are authorized to forward owner follow-ups on the same task (in-flight or recently completed) directly to your dispatched Worker without asking for separate confirmation first; if the user starts a separate, unrelated task — even in the same repository — dispatch a new isolated Worker with create_thread instead. Ask first only before discarding substantial in-progress work. '
   + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. '
   + 'Delivery starts or steers the Worker turn and re-arms automatic completion and blocker notifications back to this Bot conversation, so finish your turn promptly without polling wait_threads.';
 
@@ -539,6 +544,10 @@ export class BotWorkerLifecycleStore {
           reportedTurnKeys: normalizeStringArray(obj?.reportedTurnKeys, MAX_REPORTED_TURN_KEYS),
           reportedRequestIds: normalizeStringArray(obj?.reportedRequestIds, MAX_REPORTED_REQUEST_IDS),
           forgottenOrigins: normalizeStringArray(obj?.forgottenOrigins, 16),
+          unattendedFollowUpCount: typeof obj?.unattendedFollowUpCount === 'number' && Number.isFinite(obj.unattendedFollowUpCount) && obj.unattendedFollowUpCount > 0
+            ? Math.floor(obj.unattendedFollowUpCount)
+            : 0,
+          unattendedFollowUpSessions: normalizeStringArray(obj?.unattendedFollowUpSessions, 8),
           turnGeneration: typeof obj?.turnGeneration === 'number' && Number.isFinite(obj.turnGeneration) && obj.turnGeneration >= 0
             ? Math.floor(obj.turnGeneration)
             : 1,
@@ -699,6 +708,8 @@ export class BotWorkerLifecycleStore {
       reportedTurnKeys: existing?.reportedTurnKeys ?? [],
       reportedRequestIds: existing?.reportedRequestIds ?? [],
       forgottenOrigins: (existing?.forgottenOrigins ?? []).filter(id => id !== args.callerSessionId),
+      unattendedFollowUpCount: 0,
+      unattendedFollowUpSessions: [],
       turnGeneration: (existing?.turnGeneration ?? 0) + 1,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -724,6 +735,9 @@ export class BotWorkerLifecycleStore {
     originChannelBinding?: JsonObject | null;
     threadId: string;
     fallbackTitle?: string;
+    workdir?: string | null;
+    preserveOrigin?: boolean;
+    unattended?: boolean;
   }): TrackedBotWorker | null {
     this.ensureLoaded(args.botId);
     const existingOwner = this.workerByThreadId.get(args.threadId);
@@ -733,14 +747,23 @@ export class BotWorkerLifecycleStore {
     const now = this.now();
     const list = this.workersByBot.get(args.botId) ?? [];
     const existing = list.find(w => w.threadId === args.threadId);
+    if (args.unattended && !existing) {
+      return null;
+    }
+    const keepOrigin = Boolean(args.preserveOrigin && existing);
+    const originSessionId = keepOrigin ? existing!.originSessionId : args.callerSessionId;
+    const prevUnattendedSessions = existing?.unattendedFollowUpSessions ?? [];
+    const nextUnattendedSessions = args.unattended
+      ? [...prevUnattendedSessions.filter(id => id !== args.callerSessionId), args.callerSessionId].slice(-8)
+      : [];
     const worker: TrackedBotWorker = {
       threadId: args.threadId,
       botId: args.botId,
-      originSessionId: args.callerSessionId,
-      originGroupId: args.originGroupId ?? existing?.originGroupId ?? null,
-      originChannelBinding: args.originChannelBinding ?? existing?.originChannelBinding ?? null,
+      originSessionId,
+      originGroupId: keepOrigin ? existing!.originGroupId : (args.originGroupId ?? existing?.originGroupId ?? null),
+      originChannelBinding: keepOrigin ? existing!.originChannelBinding : (args.originChannelBinding ?? existing?.originChannelBinding ?? null),
       title: existing?.title || args.fallbackTitle?.trim() || args.threadId,
-      workdir: existing?.workdir ?? null,
+      workdir: existing?.workdir ?? (typeof args.workdir === 'string' && args.workdir.trim() ? args.workdir.trim() : null),
       status: 'working',
       awaitingBotWakeup: true,
       lastSummary: existing?.lastSummary ?? null,
@@ -749,7 +772,9 @@ export class BotWorkerLifecycleStore {
       usageLimitResetAt: null,
       reportedTurnKeys: existing?.reportedTurnKeys ?? [],
       reportedRequestIds: existing?.reportedRequestIds ?? [],
-      forgottenOrigins: (existing?.forgottenOrigins ?? []).filter(id => id !== args.callerSessionId),
+      forgottenOrigins: (existing?.forgottenOrigins ?? []).filter(id => id !== originSessionId),
+      unattendedFollowUpCount: args.unattended ? (existing?.unattendedFollowUpCount ?? 0) + 1 : 0,
+      unattendedFollowUpSessions: nextUnattendedSessions,
       turnGeneration: (existing?.turnGeneration ?? 0) + 1,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -757,15 +782,41 @@ export class BotWorkerLifecycleStore {
     const next = [worker, ...list.filter(w => w.threadId !== args.threadId)].slice(0, MAX_WORKERS_PER_BOT);
     this.workersByBot.set(args.botId, next);
     this.workerByThreadId.set(args.threadId, worker);
-    let origins = this.activeWorkerByBotOrigin.get(args.botId);
-    if (!origins) {
-      origins = new Map();
-      this.activeWorkerByBotOrigin.set(args.botId, origins);
+    if (!args.unattended) {
+      let origins = this.activeWorkerByBotOrigin.get(args.botId);
+      if (!origins) {
+        origins = new Map();
+        this.activeWorkerByBotOrigin.set(args.botId, origins);
+      }
+      origins.set(originSessionId, args.threadId);
     }
-    origins.set(args.callerSessionId, args.threadId);
     this.streamingByWorker.delete(args.threadId);
     this.persist(args.botId);
     return worker;
+  }
+
+  authorizeUnattendedFollowUp(botId: string, callerSessionId: string, targetThreadId: string): { allowed: boolean; reason?: string } {
+    this.ensureLoaded(botId);
+    const worker = this.workerByThreadId.get(targetThreadId);
+    if (!worker || worker.botId !== botId) {
+      return {
+        allowed: false,
+        reason: 'A scheduled Bot run may only follow up on Worker conversations previously dispatched by the same Bot.',
+      };
+    }
+    if ((worker.unattendedFollowUpSessions ?? []).includes(callerSessionId)) {
+      return {
+        allowed: false,
+        reason: 'This scheduled run already sent a follow-up to that Worker conversation. Wait for the next run or report the status.',
+      };
+    }
+    if ((worker.unattendedFollowUpCount ?? 0) >= MAX_UNATTENDED_FOLLOW_UPS_PER_WORKER) {
+      return {
+        allowed: false,
+        reason: `Automatic scheduled follow-up limit (${MAX_UNATTENDED_FOLLOW_UPS_PER_WORKER}) reached for Worker "${worker.title}" without user interaction. Record the blocker with bot_manage_item (status: "needs_you") so the owner can review it.`,
+      };
+    }
+    return { allowed: true };
   }
 
   activeWorkerForOrigin(originSessionId: string, botId: string): TrackedBotWorker | null {
@@ -781,19 +832,34 @@ export class BotWorkerLifecycleStore {
     return worker;
   }
 
-  buildFollowUpRoutingNote(originSessionId: string, botId: string): string {
+  buildFollowUpRoutingNote(
+    originSessionId: string,
+    botId: string,
+    options?: { openItemThreadIds?: ReadonlySet<string> },
+  ): string {
     this.ensureLoaded(botId);
     const current = this.activeWorkerForOrigin(originSessionId, botId);
     const now = this.now();
-    const others = (this.workersByBot.get(botId) ?? [])
-      .filter(w => w.threadId !== current?.threadId
-        && !(w.forgottenOrigins ?? []).includes(originSessionId)
-        && (
-          w.status === 'working'
-          || w.status === 'waiting'
-          || w.status === 'needs_input'
-        ))
-      .slice(0, 4);
+    const openItemThreadIds = options?.openItemThreadIds;
+    const isLiveStatus = (status: BotWorkerStatus): boolean =>
+      status === 'working' || status === 'waiting' || status === 'needs_input';
+
+    const eligibleOthers = (this.workersByBot.get(botId) ?? []).filter(
+      w => w.threadId !== current?.threadId && !(w.forgottenOrigins ?? []).includes(originSessionId),
+    );
+    const liveOthers = eligibleOthers
+      .filter(w => isLiveStatus(w.status))
+      .sort((a, b) => {
+        const rank = (s: BotWorkerStatus) => (s === 'needs_input' ? 0 : s === 'working' ? 1 : 2);
+        return rank(a.status) - rank(b.status) || b.updatedAt - a.updatedAt;
+      });
+    const recentSettledOthers = eligibleOthers
+      .filter(w => !isLiveStatus(w.status) && (
+        now - w.updatedAt <= RECENT_COMPLETED_CANDIDATE_WINDOW_MS
+        || Boolean(openItemThreadIds?.has(w.threadId))
+      ))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const others = [...liveOthers, ...recentSettledOthers].slice(0, MAX_ROUTING_CANDIDATE_WORKERS);
 
     if (!current && others.length === 0) return '';
 
@@ -803,7 +869,10 @@ export class BotWorkerLifecycleStore {
       const limitNote = w.status === 'waiting' && w.usageLimitResetAt
         ? `, quota resets around ${formatResetClock(w.usageLimitResetAt, now)}`
         : '';
-      return `\`${w.threadId}\` — "${w.title}" [status: ${w.status}${repoLabel}${qNote}${limitNote}]`;
+      const summaryPreview = !isLiveStatus(w.status) && w.lastSummary
+        ? `, summary: "${truncateCleanly(w.lastSummary.replace(/\s+/g, ' '), 110)}"`
+        : '';
+      return `\`${w.threadId}\` — "${w.title}" [status: ${w.status}${repoLabel}${qNote}${limitNote}${summaryPreview}]`;
     };
 
     const lines = [
@@ -814,15 +883,16 @@ export class BotWorkerLifecycleStore {
       lines.push(`- Current bound Worker for this chat: ${describeWorker(current)}`);
     }
     for (const other of others) {
-      lines.push(`- Recent Worker: ${describeWorker(other)}`);
+      const prefix = isLiveStatus(other.status) ? 'Active Worker' : 'Recent completed Worker';
+      lines.push(`- ${prefix}: ${describeWorker(other)}`);
     }
     if (current) {
       lines.push(
-        `Routing rule: When the user's message is a follow-up, clarification, answer, extra constraint, or code/UI question related to "${current.title}"${current.workdir ? ` or \`${basename(current.workdir)}\`` : ''}, forward it directly with \`send_message_to_thread\` (\`threadId: "${current.threadId}"\`, including any user-attached file paths in \`attachments\`) and finish your turn immediately — do NOT inspect repository files yourself and do NOT call \`create_thread\` to open a duplicate Worker. If the user asks to drop/forget this current task and switch topics without starting a Worker yet, call \`bot_manage_item\` with \`action: "forget_work"\`. Only call \`create_thread\` when the user starts a genuinely separate task.`,
+        `Routing rule: Forward with \`send_message_to_thread\` (\`threadId: "${current.threadId}"\`, or another listed Worker ID above when the user revisits that earlier task; pass any user-attached file paths in \`attachments\`) ONLY when the user's message continues, refines, clarifies, answers, or inspects that specific task ("${current.title}" or a listed task above), then finish your turn immediately without inspecting repository files yourself. Even when targeting the same repository${current.workdir ? ` (\`${basename(current.workdir)}\`)` : ''}, if the user starts a genuinely separate feature, bug fix, or unrelated investigation, dispatch a fresh isolated Worker with \`create_thread\` (prefer \`environment: { type: "worktree" }\` on Git repositories) rather than mixing unrelated work into an existing Worker. If the user asks to drop/forget the current task and switch topics without starting a Worker yet, call \`bot_manage_item\` with \`action: "forget_work"\`.`,
       );
     } else {
       lines.push(
-        'Routing rule: Reuse an existing Worker above via `send_message_to_thread` when the user follows up on that task, or dispatch a new Worker via `create_thread` for a separate task — do NOT inspect external project files inline.',
+        'Routing rule: Reuse a listed Worker above via `send_message_to_thread` ONLY when the user explicitly follows up on or refines that specific task; even in the same repository, dispatch a fresh isolated Worker via `create_thread` for any separate task — do NOT inspect external project files inline.',
       );
     }
     lines.push('</system-reminder>');
