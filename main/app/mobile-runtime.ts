@@ -95,10 +95,24 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       const snapshot = bots.markGroupRead(payload);
       return { snapshot } as unknown as JsonObject;
     }
-    case 'group_send':
-      return await bots.sendGroupMessage(payload) as unknown as JsonObject;
-    case 'group_stop':
-      return await bots.stopGroup(payload) as unknown as JsonObject;
+    case 'group_send': {
+      const sent = await bots.sendGroupMessage(payload);
+      const groupId = typeof payload.groupId === 'string' ? payload.groupId.trim() : '';
+      let room: unknown;
+      if (groupId) {
+        try { room = bots.getGroupRoom({ id: groupId }); } catch { /* group summary in sent remains sufficient */ }
+      }
+      return { ...sent, ...(room ? { room } : {}) } as unknown as JsonObject;
+    }
+    case 'group_stop': {
+      const stopped = await bots.stopGroup(payload);
+      const groupId = typeof payload.groupId === 'string' ? payload.groupId.trim() : '';
+      let room: unknown;
+      if (groupId) {
+        try { room = bots.getGroupRoom({ id: groupId }); } catch { /* group summary in stopped remains sufficient */ }
+      }
+      return { ...stopped, ...(room ? { room } : {}) } as unknown as JsonObject;
+    }
     default:
       throw badRequest(`Unsupported Bot operation: ${op}`);
   }

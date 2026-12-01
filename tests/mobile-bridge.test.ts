@@ -2680,6 +2680,22 @@ void (async () => {
       assert.equal(httpEnsure.body.sessionId, 'bot-home-1');
       assert.equal(object(httpEnsure.body.session).id, 'bot-home-1');
 
+      const httpGroupRetry = await f.request('POST', '/api/mobile/bots/action', {
+        op: 'group_send',
+        payload: { groupId: 'grp-1', retryMessageId: 'msg-1', retryBotId: 'bot-dev' },
+      });
+      assert.equal(httpGroupRetry.status, 200);
+      assert.equal(httpGroupRetry.body.echoedOp, 'group_send');
+      assert.deepEqual(httpGroupRetry.body.payload, { groupId: 'grp-1', retryMessageId: 'msg-1', retryBotId: 'bot-dev' });
+
+      const httpGroupStop = await f.request('POST', '/api/mobile/bots/action', {
+        op: 'group_stop',
+        payload: { groupId: 'grp-1', botId: 'bot-dev' },
+      });
+      assert.equal(httpGroupStop.status, 200);
+      assert.equal(httpGroupStop.body.echoedOp, 'group_stop');
+      assert.deepEqual(httpGroupStop.body.payload, { groupId: 'grp-1', botId: 'bot-dev' });
+
       const client = await f.connect(); await client.next('hello');
       client.socket.send(JSON.stringify({ type: 'bots_request', requestId: 'req-bot-act', op: 'activity', payload: { id: 'default' } }));
       const actResult = await client.next('action_result');
