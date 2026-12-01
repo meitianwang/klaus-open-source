@@ -1,6 +1,7 @@
 import { approvalReview } from '../../../../contracts/approval-review'
 import { ApprovalReviewToolDetails } from './approval-review'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Icon } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { I18N, intlLocale, useT } from '../../i18n'
@@ -541,19 +542,50 @@ function OrdinaryToolCard({ tool, result, presentation, open, onToggle, locale, 
   </div>
 }
 
+const EMPTY_APPROVAL_REVIEWS: readonly NonNullable<ActivityToolData['approvalReviews']>[number][] = Object.freeze([])
+
 export function ActivityTool(props: ActivityToolProps & { suppressDelegations?: boolean }) {
   useT()
-  const overrides = useChatStream(state => state.sessions[props.tool.sessionId || '']?.turnCollapseOverrides)
-  const reviewUnits = useChatStream(state => state.sessions[props.tool.sessionId || '']?.liveUnits)
-  const history = useChatStream(state => state.sessions[props.tool.sessionId || '']?.history)
-  const reviews = new Map<string, NonNullable<ActivityToolData['approvalReviews']>[number]>()
-  for (const message of history ?? []) {
-    const review = message.kind === 'approval-review' ? approvalReview(message.approvalReview) : undefined
-    if (review?.targetItemId === props.tool.toolCallId) reviews.set(review.reviewId, review)
-  }
-  for (const unit of reviewUnits ?? []) if (unit.type === 'live-approval-review' && unit.review.targetItemId === props.tool.toolCallId) reviews.set(unit.review.reviewId, unit.review)
-  const tool = reviews.size ? { ...props.tool, approvalReviews: [...reviews.values()] } : props.tool
-  const prefix = `edit:${props.tool.toolCallId}:`
-  const expandedFiles = overrides ? Object.fromEntries(Object.entries(overrides).filter(([key]) => key.startsWith(prefix)).map(([key, collapsed]) => [key.slice(prefix.length), !collapsed])) : undefined
+  const sessionKey = props.tool.sessionId || ''
+  const targetId = props.tool.toolCallId
+  const prefix = `edit:${targetId}:`
+  const expandedFiles = useChatStream(useShallow(state => {
+    const overrides = state.sessions[sessionKey]?.turnCollapseOverrides
+    if (!overrides) return undefined
+    let matched: Record<string, boolean> | undefined
+    for (const [key, collapsed] of Object.entries(overrides)) {
+      if (!key.startsWith(prefix)) continue
+      ;(matched ??= {})[key.slice(prefix.length)] = !collapsed
+    }
+    return matched
+  }))
+  const liveReviews = useChatStream(useShallow(state => {
+    const units = state.sessions[sessionKey]?.liveUnits
+    if (!units?.length) return EMPTY_APPROVAL_REVIEWS
+    let matched: NonNullable<ActivityToolData['approvalReviews']>[number][] | null = null
+    for (const unit of units) {
+      if (unit.type === 'live-approval-review' && unit.review.targetItemId === targetId) {
+        ;(matched ??= []).push(unit.review)
+      }
+    }
+    return matched ?? EMPTY_APPROVAL_REVIEWS
+  }))
+  const history = useChatStream(state => state.sessions[sessionKey]?.history)
+  const historyReviews = useMemo(() => {
+    if (!history?.length) return EMPTY_APPROVAL_REVIEWS
+    let matched: NonNullable<ActivityToolData['approvalReviews']>[number][] | null = null
+    for (const message of history) {
+      const review = message.kind === 'approval-review' ? approvalReview(message.approvalReview) : undefined
+      if (review?.targetItemId === targetId) (matched ??= []).push(review)
+    }
+    return matched ?? EMPTY_APPROVAL_REVIEWS
+  }, [history, targetId])
+  const tool = useMemo(() => {
+    if (!historyReviews.length && !liveReviews.length) return props.tool
+    const reviews = new Map<string, NonNullable<ActivityToolData['approvalReviews']>[number]>()
+    for (const review of historyReviews) reviews.set(review.reviewId, review)
+    for (const review of liveReviews) reviews.set(review.reviewId, review)
+    return reviews.size ? { ...props.tool, approvalReviews: [...reviews.values()] } : props.tool
+  }, [props.tool, historyReviews, liveReviews])
   return <ActivityToolContent {...props} tool={tool} locale={intlLocale()} expandedFiles={expandedFiles} onToggleFile={props.tool.sessionId ? (path, open) => setTurnCollapsed(props.tool.sessionId!, `${prefix}${path}`, open) : undefined} />
 }

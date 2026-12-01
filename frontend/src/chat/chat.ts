@@ -10946,20 +10946,46 @@ let composerContinueOffered = false
 let composerContinueSessionId: string | null = null
 // Number of live-approval units per session in the stream store; a change means
 // a card appeared or resolved, which moves that row in/out of the waiting state.
+const liveApprovalUnitsCache = new WeakMap<object, string>()
 function liveApprovalCountSignature(state: { sessions: Record<string, { liveUnits: { type: string; req?: { requestId?: unknown } }[] }> }): string {
   const parts: string[] = []
   for (const [sessionId, stream] of Object.entries(state.sessions)) {
-    const live = liveApprovalsOf(stream.liveUnits as unknown as Array<Record<string, unknown>>)
-    if (live.length > 0) parts.push(`${sessionId}:${live.map(u => u.requestId).join(',')}`)
+    const units = stream.liveUnits
+    let ids = liveApprovalUnitsCache.get(units)
+    if (ids === undefined) {
+      const live = liveApprovalsOf(units as unknown as Array<Record<string, unknown>>)
+      ids = live.length > 0 ? live.map(u => u.requestId).join(',') : ''
+      liveApprovalUnitsCache.set(units, ids)
+    }
+    if (ids) parts.push(`${sessionId}:${ids}`)
   }
   return parts.sort().join('|')
+}
+
+function runtimeInferenceFieldsChanged(
+  prev: { running?: unknown; streamMode?: unknown; currentInference?: unknown; modelUpdate?: unknown } | undefined,
+  next: { running?: unknown; streamMode?: unknown; currentInference?: unknown; modelUpdate?: unknown } | undefined,
+): boolean {
+  return prev?.running !== next?.running
+    || prev?.streamMode !== next?.streamMode
+    || prev?.currentInference !== next?.currentInference
+    || prev?.modelUpdate !== next?.modelUpdate
 }
 
 let previousApprovalSignature = ''
 
 chatStreamStore.subscribe((state, previousState) => {
   reconcilePendingComposerSubmissions()
-  syncComposerInferenceStatus()
+  const mainId = window.currentSessionId
+  if (
+    (mainId ? runtimeInferenceFieldsChanged(previousState.sessions[mainId], state.sessions[mainId]) : false)
+    || [...sidePaneRuntimes.values()].some(rt => {
+      const sid = rt.sessionId
+      return sid ? runtimeInferenceFieldsChanged(previousState.sessions[sid], state.sessions[sid]) : false
+    })
+  ) {
+    syncComposerInferenceStatus()
+  }
   // Task events continue to update the agent cache, while every chat session's
   // own stream state independently drives its sidebar runtime state. This
   // subscription is global, so an off-screen session settles without waiting
@@ -21314,6 +21340,8 @@ if (appRootEl && artifactsPanel && inputWrapperEl && inputEl) {
   let maxComposerRefreshRaf = 0
   const scheduleMaxComposerRefresh = () => {
     if (maxComposerRefreshRaf) return
+    if (!document.body.classList.contains('artifacts-maximized')
+      && !document.body.classList.contains('maximized-composer-eligible')) return
     maxComposerRefreshRaf = requestAnimationFrame(() => {
       maxComposerRefreshRaf = 0
       maximizedComposer?.refresh()
@@ -21329,7 +21357,26 @@ if (appRootEl && artifactsPanel && inputWrapperEl && inputEl) {
 }
 for (const runtime of sidePaneRuntimes.values()) runtime.mountVoice?.()
 window.klausStopVoiceChatForSession = sessionId => voiceChatUi!.controller.stopForSession(sessionId)
-chatStreamStore.subscribe(() => voiceChatUi?.refresh())
+function voiceChatRelevantFieldsChanged(
+  prev: { running?: unknown; lastTerminalStatus?: unknown; stopRequestedAt?: unknown; continuedAt?: unknown } | undefined,
+  next: { running?: unknown; lastTerminalStatus?: unknown; stopRequestedAt?: unknown; continuedAt?: unknown } | undefined,
+): boolean {
+  return prev?.running !== next?.running
+    || prev?.lastTerminalStatus !== next?.lastTerminalStatus
+    || prev?.stopRequestedAt !== next?.stopRequestedAt
+    || prev?.continuedAt !== next?.continuedAt
+}
+chatStreamStore.subscribe((state, previous) => {
+  if (voiceChatUi?.controller.snapshot().open) {
+    voiceChatUi.refresh()
+    return
+  }
+  const id = window.currentSessionId
+  if ((id ? voiceChatRelevantFieldsChanged(previous.sessions[id], state.sessions[id]) : false)
+    || [...sidePaneRuntimes.values()].some(rt => rt.sessionId ? voiceChatRelevantFieldsChanged(previous.sessions[rt.sessionId], state.sessions[rt.sessionId]) : false)) {
+    voiceChatUi?.refresh()
+  }
+})
 klausApi.voice.chat.onToggle(({ action }: { action: 'start' | 'stop' }) => {
   if (action === 'stop') { void voiceChatUi?.controller.stop(); return }
   if (voiceChatUi?.controller.snapshot().open) return

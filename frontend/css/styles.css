@@ -313,7 +313,7 @@ a,
    grayscale antialiasing for a visibly thinner stroke. */
 html,
 body {
-  background: transparent;
+  background: var(--bg-under);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -350,7 +350,7 @@ select { font-weight: inherit; }
 body {
   height: 100vh;
   overflow: hidden;
-  background: var(--bg-window-translucent);
+  background: var(--bg-under);
 }
 
 :root.app-opaque,
@@ -362,7 +362,7 @@ body {
   display: flex;
   height: 100vh;
   position: relative;
-  background: transparent;
+  background: var(--bg);
 }
 
 .panel-resizer {

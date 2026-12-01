@@ -56,11 +56,11 @@ function ProgressSegment({ progress }: { progress: TaskProgress }) {
 }
 
 function ActionDots() {
-  // 会话对象整体订阅（引用稳定，patchSession 才换），进度在 memo 里派生——
-  // 选择器直接返回派生对象会每帧换引用，useSyncExternalStore 会当成一直在变。
+  // Subscribe directly to primitive scalars so streamed text/thinking patches
+  // on the session object do not re-render this island on every frame.
   const sessionId = useChatStream(state => state.currentSessionId)
-  const session = useChatStream(state => (state.currentSessionId ? state.sessions[state.currentSessionId] : null) ?? null)
-  const running = !!session?.running
+  const running = useChatStream(state => Boolean(state.currentSessionId && state.sessions[state.currentSessionId]?.running))
+  const activeTurnId = useChatStream(state => (state.currentSessionId ? state.sessions[state.currentSessionId]?.activeTurnId ?? null : null))
   const taskVersion = useSyncExternalStore(subscribeTaskItems, taskItemsVersion)
   const progress = useMemo(() => {
     if (!running) return null
@@ -68,7 +68,7 @@ function ActionDots() {
   }, [running, sessionId, taskVersion])
   // 只认当前回合那一组：回合结束 activeTurnId 归零，审查段随之退场，而下一回合
   // 在真正写文件之前不会挂着上一回合的数字。
-  const turn = useChangeTurn(sessionId, running ? session?.activeTurnId ?? null : null)
+  const turn = useChangeTurn(sessionId, running ? activeTurnId : null)
   // 只看有没有文件：二进制写入和拿不到基线的编辑报不出行数，再叠一道行数门槛就会
   // 把这些真发生过的修改藏掉入口。此时行数显示 –，与点开后一致。
   const hasReview = !!turn && turn.files.length > 0

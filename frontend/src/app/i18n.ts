@@ -86,7 +86,7 @@ const KLAUS_DEFAULT_APPEARANCE_THEMES: Record<Variant, any> = {
     contrast: 50,
     fonts: { code: null, ui: null },
     ink: '#dfdfdf',
-    opaqueWindows: false,
+    opaqueWindows: true,
     semanticColors: { diffAdded: '#00a240', diffRemoved: '#e02e2a', skill: '#b06dff' },
     surface: '#181818',
   },

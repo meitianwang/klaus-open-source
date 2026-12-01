@@ -39,9 +39,9 @@
 // contract. Recorded here only as the reason each number exists:
 //
 //   main         1280x820, min 480x600, hidden until boot, traffic lights at {16,16}.
-//                Its titlebar chrome is macOS-only now: `titleBarStyle: 'hidden'` and
-//                `transparent` apply on darwin alone, while win32 uses `'default'` with
-//                no overlay, i.e. a native caption strip the page does not draw under.
+//                Its titlebar chrome is macOS-only now: `titleBarStyle: 'hidden'` applies on
+//                darwin with an opaque window surface so WindowServer keeps opaque occlusion
+//                culling, while win32 uses `'default'` with no overlay.
 //   quick-input  680x104, "Klaus Quick Input", not resizable/decorated, transparent,
 //                always-on-top, all workspaces, skip taskbar, not
 //                minimizable/maximizable, hidden until shown
@@ -56,7 +56,7 @@
 // equivalent is `'hidden'`, which keeps the traffic lights while letting content extend
 // under them, and `trafficLightPosition` places them where the shell did.
 
-import { app, BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, nativeTheme, screen } from 'electron';
 import { join } from 'node:path';
 
 import { appRoot } from '../paths';
@@ -202,6 +202,10 @@ export function createVoiceChatWindow(): BrowserWindow {
  * frame. The caller decides when to `show()`. The retired Rust shell did the same with
  * `visible:false` in its window config.
  */
+function defaultOpaqueBackgroundColor(): string {
+  return nativeTheme.shouldUseDarkColors ? '#181818' : '#ffffff';
+}
+
 export function createMainWindow(productName = 'Klaus'): BrowserWindow {
   const window = createTrustedWindow({
     title: productName,
@@ -210,14 +214,14 @@ export function createMainWindow(productName = 'Klaus'): BrowserWindow {
     minWidth: 480,
     minHeight: 600,
     show: false,
-      transparent: process.platform === 'darwin',
-      titleBarStyle: process.platform === 'darwin' ? 'hidden' : 'default',
-      titleBarOverlay: false,
+    transparent: false,
+    backgroundColor: defaultOpaqueBackgroundColor(),
+    titleBarStyle: process.platform === 'darwin' ? 'hidden' : 'default',
+    titleBarOverlay: false,
     trafficLightPosition: { x: 16, y: 16 },
-    // macOS draws this window transparent. HTML fullscreen then resizes it into
-    // native fullscreen, and that transition exits element fullscreen, so a
-    // video's fullscreen control snaps the picture back and looks dead. Keep
-    // the video in the page top layer instead of resizing the window.
+    // Keep HTML element fullscreen inside the page top layer on macOS instead
+    // of transitioning the BrowserWindow into native Space fullscreen, which
+    // exits element fullscreen and snaps video controls back immediately.
     webPreferences: {
       ...securePreferences('main'),
       ...(process.platform === 'darwin' ? { disableHtmlFullscreenWindowResize: true } : {}),
@@ -241,7 +245,8 @@ export function createArtifactWindow(productName = 'Klaus'): BrowserWindow {
     minWidth: 480,
     minHeight: 480,
     show: false,
-    transparent: true,
+    transparent: false,
+    backgroundColor: defaultOpaqueBackgroundColor(),
     titleBarStyle: 'hidden',
     titleBarOverlay: process.platform === 'win32' ? { color: '#ffffff', symbolColor: '#1a1c1f', height: 42 } : false,
     trafficLightPosition: { x: 16, y: 16 },

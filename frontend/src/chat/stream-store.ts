@@ -406,7 +406,12 @@ const streamTransactions = createTransactionalStore<ChatStreamStore>(() => ({
 }))
 export const chatStreamStore = streamTransactions.store
 
+// Coalesce visible delta bursts to ~30 fps on high-refresh (120/144 Hz) panels
+// while keeping the leading delta and every structural lifecycle boundary immediate.
+const STREAM_FRAME_MIN_INTERVAL_MS = 32
+const monotonicNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 let frameQueue: ReturnType<typeof createStreamFrameQueue> | null = null
+let lastStreamFrameFlushAt = 0
 
 export function flushChatFrames(): void { frameQueue?.flush() }
 
@@ -414,8 +419,24 @@ export function flushChatFrames(): void { frameQueue?.flush() }
 export function ingestChatFrameEvent(event: any, context: { userInterrupted?: boolean } = {}): void {
   if (typeof window.requestAnimationFrame !== 'function') { ingestChatEvent(event, context); return }
   frameQueue ??= createStreamFrameQueue({
-    frame: callback => { const id = window.requestAnimationFrame(callback); return () => window.cancelAnimationFrame(id) },
-    timeout: callback => { const id = setTimeout(callback, 32); return () => clearTimeout(id) },
+    frame: callback => {
+      let timerId: ReturnType<typeof setTimeout> | null = null
+      let rafId = 0
+      const delay = lastStreamFrameFlushAt > 0 ? lastStreamFrameFlushAt + STREAM_FRAME_MIN_INTERVAL_MS - monotonicNow() : 0
+      if (delay <= 0) {
+        rafId = window.requestAnimationFrame(callback)
+      } else {
+        timerId = setTimeout(() => {
+          timerId = null
+          rafId = window.requestAnimationFrame(callback)
+        }, delay)
+      }
+      return () => {
+        if (timerId !== null) clearTimeout(timerId)
+        if (rafId) window.cancelAnimationFrame(rafId)
+      }
+    },
+    timeout: callback => { const id = setTimeout(callback, STREAM_FRAME_MIN_INTERVAL_MS); return () => clearTimeout(id) },
     visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
     watchVisibility: callback => {
       if (typeof document === 'undefined') return () => {}
@@ -423,9 +444,12 @@ export function ingestChatFrameEvent(event: any, context: { userInterrupted?: bo
       window.addEventListener('pagehide', callback)
       return () => { document.removeEventListener('visibilitychange', callback); window.removeEventListener('pagehide', callback) }
     },
-  }, events => streamTransactions.transact(() => {
-    for (const item of events) ingestChatEvent(item.event, item.context)
-  }))
+  }, events => {
+    lastStreamFrameFlushAt = monotonicNow()
+    streamTransactions.transact(() => {
+      for (const item of events) ingestChatEvent(item.event, item.context)
+    })
+  })
   frameQueue.enqueue(event, context)
 }
 
@@ -656,15 +680,12 @@ chatStreamStore.subscribe((next, previous) => {
 
 function patchSession(sessionId: string, patch: (prev: SessionStreamState) => Partial<SessionStreamState>): void {
   let retentionChanged = false
+  let mutated = false
   flushChatFrames()
   if (isSessionStreamRetired(sessionId)) return
   chatStreamStore.setState(state => {
     const prev = selectSessionStream(state, sessionId)
     const next = { ...prev, ...patch(prev) }
-    retentionChanged = next.savedTranscript !== prev.savedTranscript || next.historyLoading !== prev.historyLoading
-      || next.turnsPagination !== prev.turnsPagination || next.running !== prev.running
-      || next.supportsSavedItemAnchors !== prev.supportsSavedItemAnchors
-      || pendingHistoryRetentionRequest(next) !== pendingHistoryRetentionRequest(prev)
     const pendingEdit = pendingEditedTurns.get(sessionId)
     const observedTurnId = next.activeTurnId || next.liveTurnId
     if (pendingEdit && !pendingEdit.snapshot.replacementTurnId
@@ -674,7 +695,8 @@ function patchSession(sessionId: string, patch: (prev: SessionStreamState) => Pa
     const turnId = next.activeTurnId || prev.activeTurnId
     if (next.liveUnits !== prev.liveUnits || next.activeTurnId !== prev.activeTurnId || pendingUserTurns.has(sessionId)) {
       const adopted = new Set<PendingUserTurn>()
-      next.liveUnits = next.liveUnits.map(unit => {
+      let unitsChanged = false
+      const mappedUnits = next.liveUnits.map(unit => {
         const clientId = unit.type === 'live-user' ? clientMessageId(unit.msg) : undefined
         const pending = unit.pendingUserTurn ? pendingUserTurn(sessionId, unit.pendingUserTurn)
           : clientId ? [...(pendingUserTurns.get(sessionId)?.values() ?? [])].find(record => record.clientMessageId === clientId) : undefined
@@ -685,10 +707,16 @@ function patchSession(sessionId: string, patch: (prev: SessionStreamState) => Pa
         if (clientId && (pending || unit.optimisticUser || unit.pendingUserTurn)) {
           if (!pending?.observedTurnId) return unit
           if (pending.accepted) adopted.add(pending)
+          unitsChanged = true
           return { ...unit, turnId: pending.observedTurnId }
         }
-        return turnId ? { ...unit, turnId } : unit
+        if (turnId) {
+          unitsChanged = true
+          return { ...unit, turnId }
+        }
+        return unit
       })
+      if (unitsChanged) next.liveUnits = mappedUnits
       for (const record of adopted) forgetPendingUserTurn(sessionId, record)
     }
     // Keep one observed Turn order for the whole session. A Turn that history
@@ -704,19 +732,34 @@ function patchSession(sessionId: string, patch: (prev: SessionStreamState) => Pa
     if (sequence.length !== prev.turnSequence.length) next.turnSequence = sequence
     // Request cards have a separate host lifetime and are merged independently
     // during history handoff. Resolving one does not invalidate message history.
-    const previousMessages = prev.liveUnits.filter(unit => !('req' in unit))
-    const nextMessages = next.liveUnits.filter(unit => !('req' in unit))
-    if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId
-      || previousMessages.length !== nextMessages.length
-      || nextMessages.some((unit, index) => unit !== previousMessages[index])) {
-      next.liveRevision = prev.liveRevision + 1
+    if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId || next.liveUnits !== prev.liveUnits) {
+      const previousMessages = prev.liveUnits.filter(unit => !('req' in unit))
+      const nextMessages = next.liveUnits.filter(unit => !('req' in unit))
+      if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId
+        || previousMessages.length !== nextMessages.length
+        || nextMessages.some((unit, index) => unit !== previousMessages[index])) {
+        next.liveRevision = prev.liveRevision + 1
+      }
     }
     // liveStartSeq 的唯一维护点：live 层每次由空转为持有内容就重新打点，清空即
     // 复位。放在这里而不是各插入点，是因为 live 单元的产生散在整张事件表上。
     if (next.liveUnits.length === 0) next.liveStartSeq = Number.MAX_SAFE_INTEGER
     else if (prev.liveUnits.length === 0) next.liveStartSeq = nextSeq()
+    let changed = !(sessionId in state.sessions)
+    if (!changed) {
+      for (const key of Object.keys(next) as (keyof SessionStreamState)[]) {
+        if (!Object.is(next[key], prev[key])) { changed = true; break }
+      }
+    }
+    if (!changed) return state
+    mutated = true
+    retentionChanged = next.savedTranscript !== prev.savedTranscript || next.historyLoading !== prev.historyLoading
+      || next.turnsPagination !== prev.turnsPagination || next.running !== prev.running
+      || next.supportsSavedItemAnchors !== prev.supportsSavedItemAnchors
+      || pendingHistoryRetentionRequest(next) !== pendingHistoryRetentionRequest(prev)
     return { sessions: { ...state.sessions, [sessionId]: next } }
   })
+  if (!mutated) return
   rememberStream(sessionId)
   if (retentionChanged) scheduleHistoryRetention(sessionId)
 }

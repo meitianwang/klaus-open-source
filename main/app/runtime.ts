@@ -3624,6 +3624,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (![color, symbolColor].every(item => /^#[\da-f]{6}$/i.test(item))) throw new IpcHandlerError('BAD_REQUEST', 'Expected six-digit color values');
       const contents = webContents.fromId(context.senderId), owner = contents && BrowserWindow.fromWebContents(contents);
       if (!owner) throw new IpcHandlerError('WINDOW_CLOSED', 'The window is no longer available');
+      owner.setBackgroundColor(color);
       if (process.platform === 'win32') owner.setTitleBarOverlay({ color, symbolColor });
       return null;
     },

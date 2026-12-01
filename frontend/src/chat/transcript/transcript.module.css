@@ -1405,7 +1405,7 @@
   border-radius: 4px;
   background: linear-gradient(90deg, var(--border) 25%, var(--fg-tertiary) 50%, var(--border) 75%);
   background-size: 200% 100%;
-  animation: turn-work-shimmer 1.4s ease-in-out infinite;
+  animation: turn-work-shimmer 1.4s steps(28, end) infinite;
 }
 
 .turn-work-loading-text {

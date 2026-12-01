@@ -4055,15 +4055,53 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
   // final reply and the same engine file-change record.
   useEffect(() => {
     if (readOnly) return
+    let prevHistory: any[] | null | undefined = undefined
+    let cachedHistoryFinals = new Map<string, string>()
+    let prevSettledLiveSig = ''
+    let prevTurnStatuses: Record<string, string> | undefined = undefined
+    let prevRunning: boolean | undefined = undefined
+    let prevActiveTurnId: string | null | undefined = undefined
+    let prevLastTerminalStatus: string | null | undefined = undefined
+    let prevLiveTurnId: string | null | undefined = undefined
+    let prevArtifactsVer = -1
     const sync = () => {
       const stream = selectSessionStream(chatStreamStore.getState(), sessionId)
       if (stream.history === null && !stream.liveUnits.length) return
-      const finals = new Map<string, string>()
-      for (const message of stream.history ?? []) {
-        if (!message?.turnId) continue
-        const final = [...artifactUnitsForMessage(message)].reverse().find(unit => unit.type === 'text' && unit.isFinalReply && unit.segment?.text?.trim())
-        if (final) finals.set(message.turnId, final.segment?.text ?? '')
+      let settledLiveSig = ''
+      for (const unit of stream.liveUnits) {
+        if (unit.type !== 'live-text' || unit.streaming || !unit.turnId) continue
+        if (unit.phase === 'final_answer' || unit.turnTail) {
+          settledLiveSig += `${unit.turnId}:${unit.key}:${unit.text.length}\n`
+        }
       }
+      const currentArtifactsVer = artifactsVersion()
+      if (
+        stream.history === prevHistory
+        && settledLiveSig === prevSettledLiveSig
+        && stream.turnStatuses === prevTurnStatuses
+        && stream.running === prevRunning
+        && stream.activeTurnId === prevActiveTurnId
+        && stream.lastTerminalStatus === prevLastTerminalStatus
+        && stream.liveTurnId === prevLiveTurnId
+        && currentArtifactsVer === prevArtifactsVer
+      ) return
+      if (stream.history !== prevHistory) {
+        prevHistory = stream.history
+        cachedHistoryFinals = new Map<string, string>()
+        for (const message of stream.history ?? []) {
+          if (!message?.turnId) continue
+          const final = [...artifactUnitsForMessage(message)].reverse().find(unit => unit.type === 'text' && unit.isFinalReply && unit.segment?.text?.trim())
+          if (final) cachedHistoryFinals.set(message.turnId, final.segment?.text ?? '')
+        }
+      }
+      prevSettledLiveSig = settledLiveSig
+      prevTurnStatuses = stream.turnStatuses
+      prevRunning = stream.running
+      prevActiveTurnId = stream.activeTurnId
+      prevLastTerminalStatus = stream.lastTerminalStatus
+      prevLiveTurnId = stream.liveTurnId
+      prevArtifactsVer = currentArtifactsVer
+      const finals = new Map<string, string>(cachedHistoryFinals)
       for (const unit of stream.liveUnits) {
         if (unit.type !== 'live-text' || unit.streaming || !unit.turnId) continue
         if (unit.phase === 'final_answer' || unit.turnTail) finals.set(unit.turnId, unit.text)
