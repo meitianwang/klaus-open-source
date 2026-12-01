@@ -49,7 +49,7 @@ async function resolveMainProvider(sessionId: string, deps: SessionProviderDeps)
       ensureUnchanged();
       const entries = Array.isArray(catalog.models) ? catalog.models.map(object) : [];
       const entry = entries.find(entry => `antigravity:${string(entry.key)}` === selection);
-      if (entry) nativeThinkingLevel = antigravityModelThinkingLevel(entry);
+      if (entry) nativeThinkingLevel = antigravityModelThinkingLevel(entry, object(catalog.groupedModels));
     }
     return { kind: 'engineModel', selection, source: saved.source, ...(nativeThinkingLevel ? { nativeThinkingLevel } : {}) };
   } catch (error) {

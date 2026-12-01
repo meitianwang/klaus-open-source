@@ -951,6 +951,6 @@ export class ComposerService {
       return [source === 'trae' ? traeModelOptionForValue(option, string(option.value)) ?? option
         : source === 'kiro' ? kiroModelOptionForValue(option, string(option.value)) ?? option : option];
     });
-    return source === 'antigravity' ? antigravityModelOptions(entries, options) : source === 'cursor' ? cursorModelOptions(entries, options) : options;
+    return source === 'antigravity' ? antigravityModelOptions(entries, options, object(reply.groupedModels)) : source === 'cursor' ? cursorModelOptions(entries, options) : options;
   }
 }

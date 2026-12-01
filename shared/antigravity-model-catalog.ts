@@ -89,7 +89,10 @@ export function antigravityVariantForThinking(model: AntigravityModelMetadata | 
   const current = antigravityVariant(model, selection);
   if (!current) return undefined;
   const targets = (model?.antigravityVariants ?? []).filter(variant => variant.thinkingLevel === level);
-  return targets.find(variant => variant.value === current.value) ?? (targets.length === 1 ? targets[0] : undefined);
+  if (targets.find(variant => variant.value === current.value)) return current;
+  if (targets.length === 1) return targets[0];
+  const canonical = model?.antigravityFamilyId ? `antigravity:${model.antigravityFamilyId}-${level}` : undefined;
+  return canonical ? targets.find(variant => variant.value === canonical) : undefined;
 }
 
 export function antigravityThinkingLevels(model: AntigravityModelMetadata | null | undefined, selection: string): string[] {

@@ -175,3 +175,54 @@ test('Claude menus expose Max when the account catalog declares it', () => {
     }
   }
 })
+
+test('service groupedModels drives dynamic families and isolates internal tiered duplicates on Hydrogen', () => {
+  const { groupedModels, hydrogenEfforts, hydrogenTieredDuplicates, boronEntries } = vectors.serviceGrouping
+  const hydrogenCurated: JsonObject[] = [
+    { key: 'gemini-4-hydrogen-low', display_name: 'Gemini 4 Hydrogen (Low)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
+    { key: 'gemini-4-hydrogen-medium', display_name: 'Gemini 4 Hydrogen (Medium)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 2 } },
+    { key: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+    { key: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen (XHigh)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 100 } },
+  ]
+  const tieredRows = hydrogenTieredDuplicates as unknown as JsonObject[]
+  const boronRows = boronEntries as unknown as JsonObject[]
+  const legacySnapshotDuplicates: JsonObject[] = tieredRows.map(entry => {
+    const copy: JsonObject = { ...entry }
+    delete copy.inTieredModels
+    return copy
+  })
+
+  // Both service-grouped replies and pre-refresh cached snapshots without groupedModels
+  // must keep all four Hydrogen thinking levels selectable despite internal tiered entries.
+  const cases: Array<[JsonObject[], JsonObject | undefined]> = [
+    [[...hydrogenCurated, ...tieredRows, ...boronRows], groupedModels as unknown as JsonObject],
+    [[...hydrogenCurated, ...legacySnapshotDuplicates], undefined],
+  ]
+  for (const [entries, groups] of cases) {
+    const options = entries.map(entry => ({
+      value: `antigravity:${entry.key}`,
+      label: entry.display_name,
+      available: true,
+      ...(entry.inRecommendedSort === true ? { inRecommendedSort: true } : {}),
+    }))
+    const grouped = antigravityModelOptions(entries, options, groups)
+    const visible = visibleAntigravityModelOptions(grouped)
+    const hydrogen = visible.filter(item => item.label === 'Gemini 4 Hydrogen')
+    expect(hydrogen).toHaveLength(1)
+    expect(hydrogen[0]!.value).toBe('antigravity:gemini-4-hydrogen-medium')
+    const metadata = pickAntigravityModelMetadata(hydrogen[0])
+    expect(antigravityThinkingLevels(metadata, 'antigravity:gemini-4-hydrogen-medium')).toEqual(hydrogenEfforts)
+    for (const level of hydrogenEfforts) {
+      expect(antigravityVariantForThinking(metadata, 'antigravity:gemini-4-hydrogen-medium', level)?.value)
+        .toBe(`antigravity:gemini-4-hydrogen-${level}`)
+    }
+    expect(visible.some(item => String(item.value).includes('-tiered-'))).toBe(false)
+    if (groups) {
+      const boron = visible.find(item => item.label === 'Gemini 5 Boron')
+      expect(boron?.value).toBe('antigravity:gemini-5-boron-high')
+      const boronMeta = pickAntigravityModelMetadata(boron)
+      expect(antigravityThinkingLevels(boronMeta, 'antigravity:gemini-5-boron-high')).toEqual(['low', 'high', 'xhigh'])
+    }
+  }
+})
+

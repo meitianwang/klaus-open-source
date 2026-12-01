@@ -538,4 +538,47 @@ export function registerAntigravityModelVariantTests(h: Harness): void {
       delete f.reply.catalogBaseline;
     } finally { await f.close(); }
   });
+
+  h.test('service groupedModels exposes dynamic families and preserves Hydrogen High and XHigh beside tiered routes', async () => {
+    const f = await fixture();
+    try {
+      const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/antigravity-model-variants.json'), 'utf8'));
+      const { groupedModels, hydrogenEfforts, hydrogenTieredDuplicates, boronEntries } = vector.serviceGrouping;
+      f.reply.groupedModels = groupedModels;
+      f.entries.push(
+        { key: 'gemini-4-hydrogen-low', display_name: 'Gemini 4 Hydrogen (Low)', inRecommendedSort: true, providerMetadata: { thinkingLevel: 1, supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE' }, capabilities: {} },
+        { key: 'gemini-4-hydrogen-medium', display_name: 'Gemini 4 Hydrogen (Medium)', inRecommendedSort: true, providerMetadata: { thinkingLevel: 2, supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE' }, capabilities: {} },
+        { key: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', inRecommendedSort: true, providerMetadata: { thinkingLevel: 3, supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE' }, capabilities: {} },
+        { key: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen (XHigh)', inRecommendedSort: true, providerMetadata: { thinkingLevel: 100, supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE' }, capabilities: {} },
+        ...hydrogenTieredDuplicates,
+        ...boronEntries,
+      );
+
+      const rows = (await f.service.options('antigravity')).map(object);
+      const hydrogen = object(rows.find(row => row.label === 'Gemini 4 Hydrogen' && Array.isArray(row.antigravityVariants)));
+      assert.equal(hydrogen.value, 'antigravity:gemini-4-hydrogen-medium');
+      assert.deepEqual(hydrogen.supportedThinkingLevels, hydrogenEfforts);
+
+      const boron = object(rows.find(row => row.label === 'Gemini 5 Boron' && Array.isArray(row.antigravityVariants)));
+      assert.equal(boron.value, 'antigravity:gemini-5-boron-high');
+      assert.deepEqual(boron.supportedThinkingLevels, ['low', 'high', 'xhigh']);
+
+      await f.service.setModel({ sessionId: 'hydrogen-chat', source: 'antigravity', mode: 'antigravity:gemini-4-hydrogen-medium' });
+      for (const level of hydrogenEfforts as string[]) {
+        await f.service.setThinking({ sessionId: 'hydrogen-chat', level });
+        assert.equal(readSessionModel('hydrogen-chat', f.root).mode, `antigravity:gemini-4-hydrogen-${level}`);
+        assert.equal(readSessionThinkingLevel('hydrogen-chat', f.root), level);
+      }
+
+      const built = await buildSessionInitAsync({ rendererId: 'hydrogen-chat', cwd: f.root, configRoot: f.root }, { configRoot: f.root, request: f.request });
+      assert(built.ok);
+      assert.equal(built.selection, 'antigravity:gemini-4-hydrogen-xhigh');
+      assert.equal(object(built.init.config).effort, 'xhigh');
+
+      await f.service.setModel({ sessionId: 'boron-chat', source: 'antigravity', mode: 'antigravity:gemini-5-boron-high' });
+      const boronBuilt = await buildSessionInitAsync({ rendererId: 'boron-chat', cwd: f.root, configRoot: f.root }, { configRoot: f.root, request: f.request });
+      assert(boronBuilt.ok);
+      assert.equal(object(boronBuilt.init.config).effort, 'high');
+    } finally { await f.close(); }
+  });
 }

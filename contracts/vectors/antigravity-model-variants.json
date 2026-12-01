@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "reason": "Model menus retain concrete identities and truthful account state; only non-callable placeholders are hidden and recovered through the active account catalog.",
+  "version": 3,
+  "reason": "Model menus use service-declared groupedModels when available (with suffix fallback for cached snapshots), keep non-recommended internal tiered routing variants out of curated families, and preserve concrete identities and truthful account state.",
   "selectionPolicy": {
     "knownRestrictedMemberSelectable": true,
     "restrictedNativeThinkingSelectable": true,
@@ -33,6 +33,84 @@
     "stored": "antigravity:claude-opus-5-5-disabled",
     "accountDefault": "antigravity:gemini-3.8-flash-high",
     "sameFamily": { "stored": "antigravity:gemini-4-carbon-disabled", "resolved": "antigravity:gemini-4-carbon-high" }
+  },
+  "serviceGrouping": {
+    "groupedModels": {
+      "gemini-4-hydrogen": {
+        "displayName": "Gemini 4 Hydrogen",
+        "defaultThinkingSuffix": "medium",
+        "supportedThinkingLevels": [
+          { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+          { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+          { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+          { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+        ]
+      },
+      "gemini-5-boron": {
+        "displayName": "Gemini 5 Boron",
+        "defaultThinkingSuffix": "high",
+        "supportedThinkingLevels": [
+          { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+          { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+          { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+        ]
+      }
+    },
+    "hydrogenEfforts": ["low", "medium", "high", "xhigh"],
+    "hydrogenTieredDuplicates": [
+      {
+        "key": "gemini-4-hydrogen-tiered-high",
+        "display_name": "Gemini 4 Hydrogen (High)",
+        "inTieredModels": true,
+        "providerMetadata": {
+          "supportsThinking": true,
+          "modelProvider": "MODEL_PROVIDER_GOOGLE",
+          "thinkingLevel": 3
+        }
+      },
+      {
+        "key": "gemini-4-hydrogen-tiered-xhigh",
+        "display_name": "Gemini 4 Hydrogen (XHigh)",
+        "inTieredModels": true,
+        "providerMetadata": {
+          "supportsThinking": true,
+          "modelProvider": "MODEL_PROVIDER_GOOGLE",
+          "thinkingLevel": 100
+        }
+      }
+    ],
+    "boronEntries": [
+      {
+        "key": "gemini-5-boron-low",
+        "display_name": "Gemini 5 Boron (Low)",
+        "inRecommendedSort": true,
+        "providerMetadata": {
+          "supportsThinking": true,
+          "modelProvider": "MODEL_PROVIDER_GOOGLE",
+          "thinkingLevel": 1
+        }
+      },
+      {
+        "key": "gemini-5-boron-high",
+        "display_name": "Gemini 5 Boron (High)",
+        "inRecommendedSort": true,
+        "providerMetadata": {
+          "supportsThinking": true,
+          "modelProvider": "MODEL_PROVIDER_GOOGLE",
+          "thinkingLevel": 3
+        }
+      },
+      {
+        "key": "gemini-5-boron-xhigh",
+        "display_name": "Gemini 5 Boron (Extra High)",
+        "inRecommendedSort": true,
+        "providerMetadata": {
+          "supportsThinking": true,
+          "modelProvider": "MODEL_PROVIDER_GOOGLE",
+          "thinkingLevel": 100
+        }
+      }
+    ]
   },
   "entries": [
     {
