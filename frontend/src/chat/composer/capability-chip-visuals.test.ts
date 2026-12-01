@@ -14,10 +14,14 @@ test('catalog path bodies retain geometry but unsafe SVG is rejected', () => {
 })
 
 test('restored connector identity remains distinct from MCP', () => {
-  for (const id of ['github', 'macos-calendar']) {
+  for (const id of ['github', 'google-gmail', 'notion', 'slack', 'feishu', 'macos-calendar']) {
     const [ref] = normalizeComposerReferences(`[Label](klaus:mcp/${id})`, [])
     expect(ref.connectorId).toBe(id)
     expect(referenceCapabilityTile(ref, '')).toContain('is-connector-tile')
+  }
+  for (const id of ['github', 'google-gmail', 'notion', 'slack', 'feishu']) {
+    const [ref] = normalizeComposerReferences(`[Label](klaus:mcp/${id})`, [])
+    expect(referenceCapabilityTile(ref, '')).toContain(`src="extension-logos/connectors/${id}.png"`)
   }
 })
 

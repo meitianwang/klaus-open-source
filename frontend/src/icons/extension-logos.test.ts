@@ -29,6 +29,9 @@ describe('curated extension logos', () => {
   test('connector ids map to shipped brand tiles, unknown ids fall back empty', () => {
     expect(getConnectorLogoSrc('github')).toBe('extension-logos/connectors/github.png')
     expect(getConnectorLogoSrc('GitHub')).toBe('extension-logos/connectors/github.png')
+    expect(getConnectorLogoSrc('google-gmail')).toBe('extension-logos/connectors/google-gmail.png')
+    expect(getConnectorLogoSrc('notion')).toBe('extension-logos/connectors/notion.png')
+    expect(getConnectorLogoSrc('feishu')).toBe('extension-logos/connectors/feishu.png')
     expect(getConnectorLogoSrc('computeruse')).toBe('skill-logos/computer-use.png')
     expect(getConnectorLogoSrc('group:macos')).toBe('extension-logos/connectors/macos.png')
     expect(getConnectorLogoSrc('macos-mail')).toBe('')
@@ -37,10 +40,22 @@ describe('curated extension logos', () => {
   })
 
   test('every mapped connector tile exists on disk under public/', () => {
-    for (const id of ['github', 'computeruse', 'computer-use', 'group:macos', 'connectors:macos']) {
+    const catalogConnectorIds = [
+      'airtable', 'amap', 'arxiv', 'atlassian', 'baidu-map', 'cloudflare',
+      'context7', 'deepwiki', 'feishu', 'github', 'gitlab', 'gmaps',
+      'google-calendar', 'google-drive', 'google-gmail', 'huggingface',
+      'linear', 'neon', 'notion', 'sentry', 'slack', 'supabase', 'vercel',
+    ]
+    for (const id of catalogConnectorIds) {
+      expect(getConnectorLogoSrc(id)).toBe(`extension-logos/connectors/${id}.png`)
+    }
+    for (const id of [...catalogConnectorIds, 'computeruse', 'computer-use', 'group:macos', 'connectors:macos']) {
       const src = getConnectorLogoSrc(id)
       expect(src).not.toBe('')
-      expect(existsSync(new URL(`../../public/${src}`, import.meta.url))).toBe(true)
+      const fileUrl = new URL(`../../public/${src}`, import.meta.url)
+      expect(existsSync(fileUrl)).toBe(true)
+      const header = readFileSync(fileUrl).subarray(0, 8)
+      expect(Array.from(header)).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     }
   })
 

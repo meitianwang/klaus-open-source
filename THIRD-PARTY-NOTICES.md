@@ -12,9 +12,11 @@ packages; the packaged application collects runtime notices under
 ## Trademarks
 
 Product and vendor names and logos that appear in this repository — including
-Apple, GitHub, Google, Telegram, WeChat, WeCom, QQ, DingTalk, Feishu, iMessage,
-WhatsApp, Claude, Codex, Cursor, DeepSeek, Kimi, Qwen, Zhipu, Qoder, Trae, Kiro
-and MiniMax — are trademarks of their respective owners. They appear only to
+Airtable, Amap, Apple, arXiv, Atlassian, Baidu, Claude, Cloudflare, Codex,
+Context7, Cursor, DeepSeek, DeepWiki, DingTalk, Feishu, GitHub, GitLab, Google,
+Hugging Face, iMessage, Kimi, Kiro, Linear, MiniMax, Neon, Notion, Qoder, QQ,
+Qwen, Sentry, Slack, Supabase, Telegram, Trae, Vercel, WeChat, WeCom, WhatsApp
+and Zhipu — are trademarks of their respective owners. They appear only to
 identify the corresponding product or service and to indicate integration
 compatibility. Their use does not imply endorsement, and the MIT license granted
 here conveys no right to use those marks.
