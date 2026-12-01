@@ -5,7 +5,8 @@ import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { ComposerService } from './composer';
 import type { EngineSettings } from './engine-settings';
-import { MODEL_SOURCES } from './session-store';
+import { MODEL_SOURCES, modelSource, readLastSourceModel } from './session-store';
+import { withSettingsDb } from './settings';
 import { MODEL_TIERS, type ModelTierMapping, type ModelReference } from './model-tier-settings';
 import { type EngineRequest, type JsonObject, object, string, errorMessage } from './service-types';
 import { visibleLanguageModelOptions } from '../../shared/language-model-options';
@@ -123,3 +124,163 @@ export async function validateTierTarget(reference: ModelReference, deps: TierCa
     throw new IpcHandlerError('MODEL_TIER_TARGET_UNAVAILABLE', string(model?.reason) || string(source.reason) || 'The selected model is not available in this source');
   }
 }
+
+export interface ResolvedExplicitModelSelection {
+  source: string;
+  modelId: string;
+  selection: string;
+}
+
+const SOURCE_ALIASES: Readonly<Record<string, string>> = {
+  claude: 'subscription',
+  anthropic: 'subscription',
+  openai: 'codex',
+};
+
+function selectableCatalogEntries(sourceRow: JsonObject): Array<{ source: string; modelId: string }> {
+  const source = string(sourceRow.source);
+  if (!source) return [];
+  const options = Array.isArray(sourceRow.options) ? sourceRow.options.map(object) : [];
+  return visibleLanguageModelOptions(options, source)
+    .filter(row => modelOptionIsSelectable(row, source))
+    .map(row => ({ source, modelId: string(row.modelId) }))
+    .filter(entry => Boolean(entry.modelId));
+}
+
+function formatCandidateHint(candidates: ReadonlyArray<{ source: string; modelId: string }>, maxItems = 12): string {
+  if (candidates.length === 0) return '';
+  const shown = candidates.slice(0, maxItems).map(item => `${item.source}:${item.modelId}`);
+  const more = candidates.length > maxItems ? `, +${candidates.length - maxItems} more` : '';
+  return ` Available models: ${shown.join(', ')}${more}.`;
+}
+
+function pickDefaultSelectableForSource(
+  source: string,
+  sourceRow: JsonObject,
+  configRoot: string,
+): ResolvedExplicitModelSelection | null {
+  const rows = Array.isArray(sourceRow.options) ? sourceRow.options.map(object) : [];
+  if (rows.length === 0) return null;
+  let rememberedMode: string | undefined;
+  try {
+    rememberedMode = withSettingsDb(configRoot, db => readLastSourceModel(db, source));
+  } catch {
+    rememberedMode = undefined;
+  }
+  if (rememberedMode && rememberedMode.startsWith(source + ':')) {
+    const rememberedId = rememberedMode.slice(source.length + 1);
+    const remembered = modelOptionForValue(rows, rememberedId);
+    if (remembered && modelOptionIsSelectable(remembered, source)) {
+      const canonical = string(remembered.modelId) || rememberedId;
+      return { source, modelId: canonical, selection: `${source}:${canonical}` };
+    }
+  }
+  const visible = visibleLanguageModelOptions(rows, source);
+  const recommended = visible.find(row => row.inRecommendedSort === true && modelOptionIsSelectable(row, source))
+    ?? visible.find(row => modelOptionIsSelectable(row, source));
+  if (!recommended) return null;
+  const canonical = string(recommended.modelId);
+  return canonical ? { source, modelId: canonical, selection: `${source}:${canonical}` } : null;
+}
+
+/**
+ * Resolve an explicit model request (`"<source>:<modelId>"`, `"<source>"`, or a bare `"<modelId>"`)
+ * against the active catalog before creating a conversation, refusing signed-out or unknown targets
+ * upfront so no orphan conversation or worktree is left behind.
+ */
+export async function resolveExplicitModelSelection(
+  requestedModel: string,
+  preferredSource: string | undefined,
+  deps: TierCatalogDeps,
+): Promise<ResolvedExplicitModelSelection> {
+  const trimmed = requestedModel.trim();
+  if (!trimmed || trimmed === 'auto' || trimmed === 'inherit') {
+    throw new IpcHandlerError('INVALID_MODEL', 'Specify a concrete "<source>:<modelId>" model or omit the model parameter to use the default.');
+  }
+
+  const normalizedAliasSource = (() => {
+    const lower = trimmed.toLowerCase();
+    if (MODEL_SOURCES.includes(lower)) return { source: lower, modelId: '' };
+    if (SOURCE_ALIASES[lower]) return { source: SOURCE_ALIASES[lower]!, modelId: '' };
+    const colon = trimmed.indexOf(':');
+    if (colon > 0) {
+      const prefix = trimmed.slice(0, colon).toLowerCase();
+      const rest = trimmed.slice(colon + 1).trim();
+      const mapped = MODEL_SOURCES.includes(prefix) ? prefix : SOURCE_ALIASES[prefix];
+      if (mapped) return { source: mapped, modelId: rest === 'auto' ? '' : rest };
+    }
+    const direct = modelSource(trimmed);
+    if (direct) {
+      const rest = trimmed.slice(direct.length + 1).trim();
+      return { source: direct, modelId: rest === 'auto' ? '' : rest };
+    }
+    return null;
+  })();
+
+  if (normalizedAliasSource) {
+    const { source, modelId } = normalizedAliasSource;
+    const sourceRow = await sourceTierCatalog(source, deps);
+    if (!modelId) {
+      const picked = pickDefaultSelectableForSource(source, sourceRow, deps.configRoot);
+      if (picked) return picked;
+      throw new IpcHandlerError(
+        'MODEL_SELECTION_UNAVAILABLE',
+        string(sourceRow.reason) || `Model source "${source}" has no available models right now.`,
+      );
+    }
+    const rows = Array.isArray(sourceRow.options) ? sourceRow.options.map(object) : [];
+    const matched = modelOptionForValue(rows, modelId);
+    if (matched && modelOptionIsSelectable(matched, source)) {
+      const canonical = string(matched.modelId) || modelId;
+      return { source, modelId: canonical, selection: `${source}:${canonical}` };
+    }
+    const candidates = selectableCatalogEntries(sourceRow);
+    const reason = matched
+      ? (string(matched.reason) || `Model "${source}:${modelId}" is unavailable for this account.`)
+      : (sourceRow.status !== 'ready' && string(sourceRow.reason)
+        ? string(sourceRow.reason)
+        : `Model "${modelId}" was not found in source "${source}".`);
+    throw new IpcHandlerError('MODEL_SELECTION_UNAVAILABLE', `${reason}${formatCandidateHint(candidates)}`);
+  }
+
+  if (preferredSource && MODEL_SOURCES.includes(preferredSource)) {
+    const preferredCatalog = await sourceTierCatalog(preferredSource, deps);
+    const preferredRows = Array.isArray(preferredCatalog.options) ? preferredCatalog.options.map(object) : [];
+    const preferredMatch = modelOptionForValue(preferredRows, trimmed);
+    if (preferredMatch && modelOptionIsSelectable(preferredMatch, preferredSource)) {
+      const canonical = string(preferredMatch.modelId) || trimmed;
+      return { source: preferredSource, modelId: canonical, selection: `${preferredSource}:${canonical}` };
+    }
+  }
+
+  const allSources = await modelSourceCatalog(deps);
+  const matches: ResolvedExplicitModelSelection[] = [];
+  const allCandidates: Array<{ source: string; modelId: string }> = [];
+  for (const sourceRow of allSources) {
+    const source = string(sourceRow.source);
+    if (!source) continue;
+    for (const candidate of selectableCatalogEntries(sourceRow)) {
+      allCandidates.push(candidate);
+    }
+    if (source === preferredSource) continue;
+    const rows = Array.isArray(sourceRow.options) ? sourceRow.options.map(object) : [];
+    const found = modelOptionForValue(rows, trimmed);
+    if (found && modelOptionIsSelectable(found, source)) {
+      const canonical = string(found.modelId) || trimmed;
+      matches.push({ source, modelId: canonical, selection: `${source}:${canonical}` });
+    }
+  }
+
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new IpcHandlerError(
+      'AMBIGUOUS_MODEL_SELECTION',
+      `Model "${trimmed}" matches multiple signed-in sources (${matches.map(item => item.selection).join(', ')}). Pass "<source>:<modelId>" explicitly.`,
+    );
+  }
+  throw new IpcHandlerError(
+    'MODEL_SELECTION_UNAVAILABLE',
+    `Model "${trimmed}" is not available in any signed-in model source.${formatCandidateHint(allCandidates)}`,
+  );
+}
+

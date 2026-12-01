@@ -21,7 +21,25 @@ import {
 } from '../main/services/session-init';
 import { THREAD_TOOL_SPECS, ThreadToolsService } from '../main/services/thread-tools';
 import { parseDelegationEnvelope } from '../contracts/thread-delegation';
-import { kvSet } from '../main/services/settings';
+import { kvGet, kvSet } from '../main/services/settings';
+import {
+  applySessionOrchestrationSelection,
+  applySessionRuntimePolicy,
+  applySessionThinkingSelection,
+  applySessionUltraSelection,
+  pinSessionModel,
+  readSessionFastMode,
+  readSessionModel,
+  readSessionOrchestrationMode,
+  readSessionThinkingLevel,
+  readSessionUltraMode,
+  sessionPermissionPreset,
+  setSessionFastMode,
+  storedSessionSource,
+} from '../main/services/session-store';
+import { resolveExplicitModelSelection, type TierCatalogDeps } from '../main/services/model-tier-catalog';
+import type { EngineSettings } from '../main/services/engine-settings';
+import type { Json } from '../main/ipc/contract';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../shared/sidebar-preferences';
 import {
   BOT_GROUP_MAX_MEMBER_TURNS,
@@ -121,6 +139,8 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
       botName: 'Dev Bot',
       botTone: 'cobalt',
       botGlyph: 'code',
+      workerModel: null,
+      homeSessionId: devBot.homeSessionId,
     });
 
     // Isolated Bot MEMORY.md read/write and context note injection.
@@ -2148,4 +2168,409 @@ test('Coordinator prompt prefix stays byte-identical across Worker/item/memory/p
     await botsRef.close();
   });
 });
+
+test('Worker model selection resolves explicit catalog targets, Bot workerModel overrides, local caller inheritance without permission leakage, and cross-device isolation', async () => {
+  await withTempEnv(async configRoot => {
+    const repoPath = join(configRoot, 'workspace', 'billing-app');
+    mkdirSync(repoPath, { recursive: true });
+
+    let signedInSources = new Set<string>(['subscription', 'codex', 'custom']);
+    const catalogDeps = (): TierCatalogDeps => ({
+      configRoot,
+      request: async (method, params) => {
+        if (method === 'model/credential/read') {
+          const id = String((params as Record<string, unknown>)?.id ?? '');
+          return { apiKey: id ? 'synthetic-key' : '' };
+        }
+        if (method === 'subscription/models') {
+          return {
+            models: [
+              { alias: 'opus', label: 'Opus', tier: 'opus' },
+              { alias: 'sonnet', label: 'Sonnet', tier: 'sonnet' },
+              { alias: 'haiku', label: 'Haiku', tier: 'haiku' },
+            ],
+          };
+        }
+        if (method === 'codex/models') {
+          return {
+            models: [
+              { id: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true },
+              { id: 'gpt-5.4-mini', displayName: 'GPT-5.4 Mini' },
+              { id: 'shared-eval', displayName: 'Shared Eval (Codex)' },
+            ],
+          };
+        }
+        return {};
+      },
+      engine: {
+        providers: async () => ({
+          'local-qwen': { name: 'Local Qwen 32B', model: 'qwen3:32b', capabilities: {} },
+          'shared-eval': { name: 'Shared Eval (Custom)', model: 'shared-eval', capabilities: {} },
+        }),
+      } as unknown as EngineSettings,
+      sourceStatus: async source => ({
+        loggedIn: signedInSources.has(source),
+        ...(signedInSources.has(source) ? {} : { detail: `${source} account is signed out` }),
+      }),
+      log: () => {},
+    });
+
+    // Global defaults stay on subscription:haiku + low thinking throughout the entire test.
+    kvSet('composer.main_model', 'subscription:haiku', configRoot);
+    kvSet('composer.model_source', 'subscription', configRoot);
+    kvSet('composer.thinking_level', 'low', configRoot);
+
+    let seq = 0;
+    let worktreeCalls = 0;
+    let newSessionCount = 0;
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const remoteRequests: Array<{ hostId: string; name: string; args: Record<string, unknown> }> = [];
+
+    let bots!: BotsService;
+    const sessionsMock = {
+      async request() {
+        return { turns: [], hasMore: false };
+      },
+      async listSessions() {
+        return [];
+      },
+      async listArchivedSessions() {
+        return [];
+      },
+      async newSession(options?: {
+        localWorkdir?: string;
+        workdir?: string;
+        title?: string;
+        projectRoot?: string;
+        modelOverride?: string;
+        inheritModelFromSessionId?: string;
+        inheritModelFallbackSessionId?: string | null;
+        thinkingOverride?: string;
+        preserveThinkingDefault?: boolean;
+        runtimePolicyOverride?: unknown;
+        hostMetadata?: Record<string, Json>;
+      }) {
+        newSessionCount += 1;
+        const id = `sess-model-${++seq}`;
+        if (options?.runtimePolicyOverride) {
+          applySessionRuntimePolicy(id, { policy: { ...(options.runtimePolicyOverride as Record<string, Json>) } }, configRoot);
+        }
+        if (options?.modelOverride) {
+          pinSessionModel(configRoot, id, options.modelOverride);
+        } else if (options?.inheritModelFromSessionId) {
+          const { inheritSessionModelPreferences } = await import('../main/services/session-store');
+          inheritSessionModelPreferences(
+            options.inheritModelFromSessionId,
+            id,
+            configRoot,
+            options.inheritModelFallbackSessionId,
+          );
+        } else {
+          readSessionModel(id, configRoot);
+        }
+        if (options?.thinkingOverride) {
+          applySessionThinkingSelection(
+            id,
+            options.thinkingOverride,
+            configRoot,
+            undefined,
+            { updateDefaults: !options.preserveThinkingDefault },
+          );
+        }
+        return { id, title: options?.title ?? id };
+      },
+      async forkSession() { return { id: `fork-${++seq}` }; },
+      async rename() { return null; },
+      async setPinned() { return { ok: true }; },
+      async setArchived() { return { ok: true }; },
+      async directory() { return repoPath; },
+      async retireSession() { return null; },
+      async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+        deliveries.push({ targetId, request });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      },
+    };
+
+    bots = new BotsService({
+      configRoot,
+      sessions: sessionsMock,
+      validateWorkerModel: async workerModel => {
+        const resolved = await resolveExplicitModelSelection(workerModel, undefined, catalogDeps());
+        return resolved.selection;
+      },
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      projectRoots: () => [repoPath],
+      projects: async () => [{ path: repoPath, isGitRepository: true }],
+      createWorktree: async payload => {
+        worktreeCalls += 1;
+        const wt = join(configRoot, `wt-${worktreeCalls}`);
+        mkdirSync(wt, { recursive: true });
+        return { ok: true, path: wt, repoRoot: String(payload.workdir ?? repoPath) };
+      },
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId) => {
+        const preferredSource = callerSessionId
+          ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
+          : undefined;
+        return resolveExplicitModelSelection(requestedModel, preferredSource, catalogDeps());
+      },
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+      remote: {
+        discover: async () => ({
+          localHostId: 'local-mac',
+          hosts: [{ id: 'remote-win', name: 'Office PC', status: 'online' as const, features: { threads: true } }],
+        }),
+        uploadAttachment: async () => ({ path: '/tmp/x', name: 'x', mimeType: 'text/plain', size: 1 }),
+        request: async (hostId, name, args) => {
+          remoteRequests.push({ hostId, name, args: args as Record<string, unknown> });
+          return { ok: true, hostId, threadId: 'remote-worker-1', status: 'running', delivery: 'started' };
+        },
+      },
+    });
+
+    const { bot } = await bots.create({
+      name: 'Release Bot',
+      tone: 'cobalt',
+      glyph: 'code',
+      autonomy: 'auto',
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+    const frozenPrompt0 = bots.contextNoteForSession(homeId);
+
+    // Put the Bot home chat on codex:gpt-5.4 + high thinking + fast=true + ultra=true + bypassPermissions,
+    // while keeping global composer defaults back on subscription:haiku + low!
+    pinSessionModel(configRoot, homeId, 'codex:gpt-5.4');
+    applySessionThinkingSelection(homeId, 'high', configRoot, undefined, { updateDefaults: false });
+    setSessionFastMode(homeId, true, configRoot, 'codex', false);
+    applySessionUltraSelection(homeId, true, configRoot, undefined, { updateDefaults: false });
+    assert.equal(readSessionUltraMode(homeId, configRoot), true);
+    assert.equal(sessionPermissionPreset(homeId, configRoot), 'bypassPermissions');
+
+    const projRes = await threadTools.execute(
+      'list_projects',
+      {},
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const projectId = (JSON.parse(projRes.contentItems[0]!.text) as { projects: Array<{ projectId: string }> }).projects[0]!.projectId;
+
+    // 1. Default inheritance: omitted `model` and null `bot.workerModel` inherits Bot home chat's codex:gpt-5.4 + high + fast,
+    //    WITHOUT reading stale global subscription:haiku and WITHOUT leaking bypassPermissions/ultra/orchestration!
+    const inheritedRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Audit billing taxes',
+        prompt: 'Inspect tax rounding edge cases.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const worker1 = (JSON.parse(inheritedRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.deepEqual(readSessionModel(worker1, configRoot), { mode: 'codex:gpt-5.4', source: 'codex' });
+    assert.equal(readSessionThinkingLevel(worker1, configRoot), 'high');
+    assert.equal(readSessionFastMode(worker1, configRoot), true);
+    assert.equal(sessionPermissionPreset(worker1, configRoot), undefined, 'Worker must never inherit coordinator bypassPermissions');
+    assert.equal(readSessionUltraMode(worker1, configRoot), false);
+    assert.equal(readSessionOrchestrationMode(worker1, configRoot), false);
+    assert.equal(deliveries.at(-1)?.request.model, undefined);
+
+    // Group-member coordinator session with no direct session_main_models row falls back to Bot homeSessionId!
+    bots.registerCoordinatorSession('group-coord-unseeded', bot.id);
+    const groupInheritedRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Group dispatched audit',
+        prompt: 'Verify invoice totals.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: 'group-coord-unseeded', unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerFromGroup = (JSON.parse(groupInheritedRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.deepEqual(readSessionModel(workerFromGroup, configRoot), { mode: 'codex:gpt-5.4', source: 'codex' });
+
+    // 2. Bot-configured `workerModel`: validated on save, persisted to bot.json, preserves prompt prefix, and pins Worker!
+    await assert.rejects(
+      () => bots.update({ id: bot.id, workerModel: 'invalid-bare-string' }),
+      /workerModel must be a valid/,
+    );
+    await assert.rejects(
+      () => bots.update({ id: bot.id, workerModel: 'qoder:some-model' }),
+      /Sign in to this model source|unavailable/i,
+    );
+
+    const updatedBot = await bots.update({ id: bot.id, workerModel: 'subscription:opus' });
+    assert.equal(updatedBot.bot.workerModel, 'subscription:opus');
+    assert.equal(bots.contextNoteForSession(homeId), frozenPrompt0);
+    const persistedJson = JSON.parse(readFileSync(join(updatedBot.bot.botDir, 'bot.json'), 'utf8')) as { workerModel?: string };
+    assert.equal(persistedJson.workerModel, 'subscription:opus');
+
+    const botPinnedRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Deep architecture refactor',
+        prompt: 'Refactor payment ledger.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const worker2 = (JSON.parse(botPinnedRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.deepEqual(readSessionModel(worker2, configRoot), { mode: 'subscription:opus', source: 'subscription' });
+    assert.equal(deliveries.at(-1)?.request.model, undefined, 'session-pinned model must not also pass prefixed TurnOptions.model');
+
+    // 3. Explicit `args.model` overrides `bot.workerModel` (supports source:modelId, bare modelId, custom provider ID, and source shorthand)!
+    const explicitFullRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Fast mini check',
+        prompt: 'Run quick lint verification.',
+        model: 'codex:gpt-5.4-mini',
+        thinking: 'minimal',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const worker3 = (JSON.parse(explicitFullRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.deepEqual(readSessionModel(worker3, configRoot), { mode: 'codex:gpt-5.4-mini', source: 'codex' });
+    assert.equal(readSessionThinkingLevel(worker3, configRoot), 'low');
+    assert.equal(deliveries.at(-1)?.request.model, undefined);
+    assert.equal(deliveries.at(-1)?.request.effort, 'low');
+
+    // Bare model identifier (`local-qwen` -> `custom:local-qwen`) + `thinking: 'ultra'` -> `'max'` without mutating global composer defaults!
+    const explicitBareRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Local model check',
+        prompt: 'Summarize schema diff.',
+        model: 'local-qwen',
+        thinking: 'ultra',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const worker4 = (JSON.parse(explicitBareRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.deepEqual(readSessionModel(worker4, configRoot), { mode: 'custom:local-qwen', source: 'custom' });
+    assert.equal(readSessionThinkingLevel(worker4, configRoot), 'max');
+    assert.equal(kvGet('composer.main_model', configRoot), 'subscription:haiku');
+    assert.equal(kvGet('composer.thinking_level', configRoot), 'low');
+
+    // Provider shorthand (`model: 'codex'`) picks that signed-in source's selectable model!
+    const shorthandRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Codex shorthand run',
+        prompt: 'Verify migration script.',
+        model: 'codex',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const worker5 = (JSON.parse(shorthandRes.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.equal(readSessionModel(worker5, configRoot).source, 'codex');
+
+    // 4. Invalid / signed-out / ambiguous models fail BEFORE creating any worktree or session (zero orphans)!
+    const wtBeforeRejects = worktreeCalls;
+    const sessBeforeRejects = newSessionCount;
+
+    // Non-preferred caller (`subscription`) asking for ambiguous `shared-eval` across `codex` and `custom` fails with candidate hint:
+    pinSessionModel(configRoot, 'neutral-caller', 'subscription:sonnet');
+    const ambigRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Ambiguous run',
+        prompt: 'Run eval.',
+        model: 'shared-eval',
+        target: { type: 'project', projectId, environment: { type: 'worktree' } },
+      },
+      { sessionId: 'neutral-caller', unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(ambigRes.success, false);
+    assert.match(ambigRes.contentItems[0]!.text, /matches multiple signed-in sources/);
+    assert.match(ambigRes.contentItems[0]!.text, /codex:shared-eval/);
+    assert.match(ambigRes.contentItems[0]!.text, /custom:shared-eval/);
+
+    const unknownRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Unknown model run',
+        prompt: 'Run check.',
+        model: 'codex:nonexistent-model-999',
+        target: { type: 'project', projectId, environment: { type: 'worktree' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(unknownRes.success, false);
+    assert.match(unknownRes.contentItems[0]!.text, /Available models:/);
+
+    // Sign out `subscription` after `bot.workerModel = 'subscription:opus'` was saved -> fails cleanly before worktree/session creation!
+    signedInSources = new Set(['codex', 'custom']);
+    const signedOutBotWorkerRes = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Signed out worker model',
+        prompt: 'Run check.',
+        target: { type: 'project', projectId, environment: { type: 'worktree' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(signedOutBotWorkerRes.success, false);
+    assert.match(signedOutBotWorkerRes.contentItems[0]!.text, /Release Bot/);
+    assert.match(signedOutBotWorkerRes.contentItems[0]!.text, /subscription:opus/);
+    assert.equal(worktreeCalls, wtBeforeRejects, 'rejected model must never create an orphan worktree');
+    assert.equal(newSessionCount, sessBeforeRejects, 'rejected model must never create an orphan session');
+
+    // Resetting `workerModel: null` restores follow-Bot-chat behavior (`codex:gpt-5.4`).
+    const clearedBot = await bots.update({ id: bot.id, workerModel: null });
+    assert.equal(clearedBot.bot.workerModel, null);
+
+    // 5. Cross-device safety:
+    //    (a) Outbound remote `create_thread` with omitted `model` does NOT leak local `bot.workerModel` onto the remote wire!
+    signedInSources = new Set(['subscription', 'codex', 'custom']);
+    await bots.update({ id: bot.id, workerModel: 'subscription:opus' });
+    await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Remote build check',
+        prompt: 'Run Windows check.',
+        target: { type: 'projectless', hostId: 'remote-win' },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    );
+    const remoteCreates = remoteRequests.filter(r => r.name === 'create_thread');
+    assert.equal(remoteCreates.length, 1);
+    assert.equal(remoteCreates[0]!.args.model, undefined);
+
+    //    (b) Inbound `receiveRemote('create_thread')` from another host does NOT pollute local SQLite with remote caller UUID
+    //        and uses this target machine's own default (`subscription:haiku`) when `model` is omitted!
+    const inboundRemote = await threadTools.receiveRemote(
+      'create_thread',
+      {
+        caller: { hostId: 'remote-win', threadId: 'remote-caller-session-uuid' },
+        requestId: 'req-remote-1',
+        arguments: {
+          title: 'Inbound remote task',
+          prompt: 'Inspect logs on this Mac.',
+          target: { type: 'projectless' },
+        },
+      },
+      {
+        accountId: 'acc-1',
+        localHostId: 'local-mac',
+        signal: new AbortController().signal,
+        assertCurrent() {},
+      },
+    ) as { threadId: string };
+    assert.equal(storedSessionSource('remote-caller-session-uuid', configRoot), undefined);
+    assert.deepEqual(readSessionModel(inboundRemote.threadId, configRoot), {
+      mode: 'subscription:haiku',
+      source: 'subscription',
+    });
+
+    await bots.close();
+  });
+});
+
 

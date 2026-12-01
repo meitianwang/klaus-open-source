@@ -25,6 +25,12 @@ import {
 import { BotAppearancePicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import {
+  BotWorkerModelPicker,
+  parseBotWorkerModelDraft,
+  resolveBotWorkerModelDraft,
+  type BotWorkerModelDraft,
+} from './BotWorkerModelPicker'
+import {
   acceptBotSuggestion,
   activeNeedsYouItems,
   computeBotMetrics,
@@ -210,6 +216,9 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(bot.avatarDataUrl ?? null)
   const [soulMarkdown, setSoulMarkdown] = useState(bot.soulMarkdown)
   const [autonomy, setAutonomy] = useState<BotAutonomy>(bot.autonomy)
+  const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() =>
+    parseBotWorkerModelDraft(bot.workerModel),
+  )
   const [skills, setSkills] = useState<string[]>(bot.skills)
   const [skillDraft, setSkillDraft] = useState('')
   const [lookOn, setLookOn] = useState<boolean>(Boolean(initialLook.on))
@@ -237,6 +246,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     setAvatarDataUrl(bot.avatarDataUrl ?? null)
     setSoulMarkdown(bot.soulMarkdown)
     setAutonomy(bot.autonomy)
+    setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
     setSkills(bot.skills)
     setLookOn(Boolean(nextLook.on))
     setLookEvery(nextLook.every)
@@ -268,6 +278,11 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
 
   const handleSave = async () => {
     if (saving || !name.trim()) return
+    const resolvedWorkerModel = resolveBotWorkerModelDraft(workerModelDraft)
+    if (!resolvedWorkerModel.ok) {
+      ;(window as any).showToast?.(t('bots_worker_model_pick_required'))
+      return
+    }
     setSaving(true)
     try {
       const initialAvatar = bot.avatarDataUrl ?? null
@@ -280,6 +295,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
         ...(avatarDataUrl !== initialAvatar ? { avatarDataUrl } : {}),
         soulMarkdown,
         autonomy,
+        workerModel: resolvedWorkerModel.value,
         skills,
         lookAround: {
           on: lookOn,
@@ -297,6 +313,8 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
       }
       setSavedFlash(true)
       setTimeout(() => setSavedFlash(false), 1800)
+    } catch (error: any) {
+      ;(window as any).showToast?.(error?.message || String(error))
     } finally {
       setSaving(false)
     }
@@ -390,6 +408,14 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
             </button>
           </div>
         </div>
+
+        <BotWorkerModelPicker
+          idPrefix="bots-settings-worker-model"
+          compact
+          draft={workerModelDraft}
+          onChange={setWorkerModelDraft}
+          disabled={saving}
+        />
 
         <div className={styles.lookSettingsCard}>
           <div className={styles.lookSettingsHead}>

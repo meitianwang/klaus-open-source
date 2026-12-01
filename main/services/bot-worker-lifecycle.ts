@@ -94,8 +94,11 @@ const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   'Dispatch a dedicated Worker conversation for repository work (feature implementation, bug fixes, codebase investigation or Q&A, code review, verification), media production, or multi-step tasks so this Bot coordinator conversation stays fast and responsive. '
   + 'Do not wait for the user to ask for a "new chat" — proactively dispatch Worker conversations instead of inspecting or editing project repositories inline. '
   + 'Call list_projects first when needed; prefer environment: { type: "worktree" } on Git repositories when making code changes so parallel Workers remain isolated, or { type: "local" } for read-only investigation or explicit main-checkout work. '
-  + 'Forward relevant user files in attachments. Do not specify model unless the user explicitly requested one. '
+  + 'Forward relevant user files in attachments. Do not specify model unless the user explicitly requested a specific model or provider; when omitted, the Worker automatically uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model. '
   + 'After a successful call, include ::created-thread{threadId="..."} on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input.';
+
+const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
+  'Do not specify a model unless the user explicitly requested a specific model or provider (pass "<source>:<modelId>" or a model identifier). Otherwise omit it so the Worker uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model.';
 
 const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
   'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to message). '
@@ -298,6 +301,7 @@ export function applyBotCoordinatorThreadToolOverrides(spec: Json): Json {
         },
       };
     }) : target.anyOf;
+    const modelProp = object(props.model);
     return {
       ...row,
       description: BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION,
@@ -306,6 +310,9 @@ export function applyBotCoordinatorThreadToolOverrides(spec: Json): Json {
         properties: {
           ...props,
           ...(Object.keys(target).length ? { target: { ...target, ...(anyOf ? { anyOf } : {}) } } : {}),
+          ...(Object.keys(modelProp).length
+            ? { model: { ...modelProp, description: BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION } }
+            : {}),
         },
       },
     };

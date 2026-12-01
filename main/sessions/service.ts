@@ -53,7 +53,7 @@ import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirect
 import { ensureSessionVisualizationsDir } from '../services/visualizations';
 import { resolveModelTierTargets, type SessionProviderDeps } from '../services/session-provider';
 import { readModelTierMapping } from '../services/model-tier-settings';
-import { applySessionOrchestrationSelection, applySessionRuntimePolicy, applySessionUltraSelection, bindSessionWorkdir, forgetEphemeralPreferences, inheritSessionComposerPreferences, pinSessionModel, readSessionModel, readSessionThinkingLevel, setSessionThinkingLevel, sessionWorkdir } from '../services/session-store';
+import { applySessionOrchestrationSelection, applySessionRuntimePolicy, applySessionThinkingSelection, applySessionUltraSelection, bindSessionWorkdir, forgetEphemeralPreferences, inheritSessionComposerPreferences, inheritSessionModelPreferences, pinSessionModel, readSessionModel, readSessionThinkingLevel, setSessionThinkingLevel, sessionWorkdir } from '../services/session-store';
 import { applySessionAgent, assertSessionAgent, bindSessionAgent, sessionAgent, type SessionAgentProfile } from '../services/session-agent';
 import { requestAcknowledged } from '../engine/acknowledged';
 import type { ClientEvent } from '../engine/protocol';
@@ -198,8 +198,13 @@ interface NewSessionOptions {
   runtimePolicyOverride?: import('../../contracts/runtime-settings').RuntimePolicy; collaborationMode?: 'plan' | 'default'; hostMetadata?: Record<string, Json>;
   friendConversationGroup?: FriendConversationGroup;
   modelOverride?: string;
+  /** Copy model, source, thinking level and Fast-mode preferences from an existing local conversation without copying runtime policies or work modes. */
+  inheritModelFromSessionId?: string;
+  inheritModelFallbackSessionId?: string | null;
   /** Thinking level frozen onto the new conversation (scheduled tasks), read by the session init. */
   thinkingOverride?: string;
+  /** Apply `thinkingOverride` only to this conversation without rewriting the global thinking default. */
+  preserveThinkingDefault?: boolean;
   /** Work modes chosen on a draft before the conversation existed. They apply to this
    *  conversation only and never rewrite the defaults for future chats. */
   orchestrationModeOverride?: boolean;
@@ -3320,7 +3325,21 @@ export class SessionService {
     if (options.friendScope) bindFriendSession(this.configRoot, rendererId, options.friendScope);
     else if (options.runtimePolicyOverride) applySessionRuntimePolicy(rendererId, { policy: { ...options.runtimePolicyOverride } }, this.configRoot);
     if (options.modelOverride) pinSessionModel(this.configRoot, rendererId, options.modelOverride);
-    if (options.thinkingOverride) setSessionThinkingLevel(rendererId, options.thinkingOverride, this.configRoot);
+    else if (options.inheritModelFromSessionId) {
+      inheritSessionModelPreferences(
+        options.inheritModelFromSessionId,
+        rendererId,
+        this.configRoot,
+        options.inheritModelFallbackSessionId,
+      );
+    }
+    if (options.thinkingOverride) {
+      if (options.preserveThinkingDefault) {
+        applySessionThinkingSelection(rendererId, options.thinkingOverride, this.configRoot, undefined, { updateDefaults: false });
+      } else {
+        setSessionThinkingLevel(rendererId, options.thinkingOverride, this.configRoot);
+      }
+    }
     // A draft can carry a work mode picked before its conversation existed. Write
     // it as this conversation's own selection, before the init is built, so the
     // first turn and every later read see it without a second chain of writes.

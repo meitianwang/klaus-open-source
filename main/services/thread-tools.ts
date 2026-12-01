@@ -115,7 +115,23 @@ export interface ThreadToolsDeps {
    */
   enabled?(): boolean;
   /** Optional Bot attribution stamped on conversations created from a Bot home chat. */
-  botAttribution?(callerSessionId: string): { botId: string; botName: string; botTone: string; botGlyph: string } | null;
+  botAttribution?(callerSessionId: string): {
+    botId: string;
+    botName: string;
+    botTone: string;
+    botGlyph: string;
+    workerModel?: string | null;
+    homeSessionId?: string | null;
+  } | null;
+  /**
+   * Resolve and validate an explicit model target (`"<source>:<modelId>"`, `"<source>"`,
+   * or a bare model identifier) against the local catalog before creating a conversation.
+   */
+  resolveCreateThreadModel?(
+    requestedModel: string,
+    callerSessionId?: string,
+    fallbackSessionId?: string | null,
+  ): Promise<{ selection: string; source: string; modelId: string }>;
   /** Optional notification when a Bot creates a new task conversation. */
   onBotThreadDispatched?(botId: string, info: { callerSessionId: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean }): void;
   /** Optional notification when a Bot forwards a follow-up to a local conversation. */
@@ -144,6 +160,11 @@ export const THINKING_ARGUMENTS = ['low', 'medium', 'high', 'xhigh', 'max', 'min
 const EFFORT_ALIASES: Record<string, string> = { minimal: 'low' };
 function effortLevel(value: string): string {
   return EFFORT_ALIASES[value] ?? value;
+}
+function persistedThinkingLevel(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const normalized = effortLevel(value);
+  return normalized === 'ultra' ? 'max' : normalized;
 }
 const attachmentPaths: JsonObject = { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 4096 }, description: 'Optional local file paths (images, PDFs, audio, video, or other files) to send with the message. Relative paths resolve from this conversation working directory.' };
 
@@ -1232,6 +1253,47 @@ export class ThreadToolsService {
   private async createThread(args: Extract<ThreadWriteArguments, { tool: 'create_thread' }>, context: ThreadToolContext, check: () => void,
     creation?: { hostId: string; path?: string }): Promise<JsonObject> {
     check();
+    const isLocalCaller = !context.sourceHostId;
+    const attribution = isLocalCaller ? (this.deps.botAttribution?.(context.sessionId) ?? null) : null;
+    const configuredBotWorkerModel = typeof attribution?.workerModel === 'string' && attribution.workerModel.trim()
+      ? attribution.workerModel.trim()
+      : null;
+
+    let pinnedModelOverride: string | undefined;
+    let modelPinnedOnSession = false;
+    if (args.model !== undefined) {
+      if (this.deps.resolveCreateThreadModel) {
+        const resolved = await this.deps.resolveCreateThreadModel(
+          args.model,
+          isLocalCaller ? context.sessionId : undefined,
+          attribution?.homeSessionId ?? null,
+        );
+        check();
+        pinnedModelOverride = resolved.selection;
+        modelPinnedOnSession = true;
+      }
+    } else if (isLocalCaller && configuredBotWorkerModel) {
+      if (this.deps.resolveCreateThreadModel) {
+        try {
+          const resolved = await this.deps.resolveCreateThreadModel(
+            configuredBotWorkerModel,
+            context.sessionId,
+            attribution?.homeSessionId ?? null,
+          );
+          check();
+          pinnedModelOverride = resolved.selection;
+          modelPinnedOnSession = true;
+        } catch (error) {
+          throw new Error(
+            `Bot "${attribution?.botName ?? 'Bot'}" is configured to run dispatched tasks on "${configuredBotWorkerModel}", which is currently unavailable: ${errorMessage(error)} Update the Bot's Worker task model in Bot Settings or sign in to that model source.`,
+          );
+        }
+      } else {
+        pinnedModelOverride = configuredBotWorkerModel;
+        modelPinnedOnSession = true;
+      }
+    }
+
     const staged = context.verifiedAttachments ?? await this.stageLocalAttachments(args.attachments, context.sessionId, check);
     check();
     // The resolved target supplies the working directory: a project row's path,
@@ -1262,11 +1324,20 @@ export class ThreadToolsService {
         throw new Error('Unknown projectId. Call list_projects to find available projects.');
       }
     }
-    const attribution = this.deps.botAttribution?.(context.sessionId) ?? null;
+    const thinkingOverride = persistedThinkingLevel(args.thinking);
+    const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
     const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),
       ...(args.title === undefined ? {} : { title: args.title }),
       ...(projectRoot === undefined ? {} : { projectRoot }),
+      ...(pinnedModelOverride ? { modelOverride: pinnedModelOverride } : {}),
+      ...(shouldInheritCallerModel ? {
+        inheritModelFromSessionId: context.sessionId,
+        ...(attribution?.homeSessionId && attribution.homeSessionId !== context.sessionId
+          ? { inheritModelFallbackSessionId: attribution.homeSessionId }
+          : {}),
+      } : {}),
+      ...(thinkingOverride ? { thinkingOverride, preserveThinkingDefault: true } : {}),
       hostMetadata: {
         delegatedFrom: context.sessionId,
         ...(attribution ? {
@@ -1288,7 +1359,7 @@ export class ThreadToolsService {
       ...(staged.length ? { attachments: staged } : {}),
       displayText: args.prompt,
       initialInput: true,
-      ...(args.model === undefined ? {} : { model: args.model }),
+      ...(args.model === undefined || modelPinnedOnSession ? {} : { model: args.model }),
       ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
     });
     if (attribution) {

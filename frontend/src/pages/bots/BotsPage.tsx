@@ -15,6 +15,12 @@ import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
 import { BotRightPanel } from './BotRightPanel'
 import {
+  BotWorkerModelPicker,
+  parseBotWorkerModelDraft,
+  resolveBotWorkerModelDraft,
+  type BotWorkerModelDraft,
+} from './BotWorkerModelPicker'
+import {
   applyBotsSnapshot,
   attentionBadgeForSession,
   botGroupScopeId,
@@ -117,6 +123,7 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
   const [soulMarkdown, setSoulMarkdown] = useState(initialCopy.soulMarkdown)
   const [skillsText, setSkillsText] = useState(defaultTemplate.skills.join(', '))
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
+  const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
   const [submitting, setSubmitting] = useState(false)
 
   const applyTemplate = (id: BotTemplateId) => {
@@ -135,6 +142,11 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
 
   const handleSubmit = async () => {
     if (submitting || !name.trim()) return
+    const resolvedWorkerModel = resolveBotWorkerModelDraft(workerModelDraft)
+    if (!resolvedWorkerModel.ok) {
+      ;(window as any).showToast?.(t('bots_worker_model_pick_required'))
+      return
+    }
     setSubmitting(true)
     try {
       const skills = skillsText.split(',').map(s => s.trim()).filter(Boolean)
@@ -147,8 +159,11 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
         soulMarkdown,
         skills,
         autonomy,
+        workerModel: resolvedWorkerModel.value,
         templateId: selectedTemplate,
       })
+    } catch (error: any) {
+      ;(window as any).showToast?.(error?.message || String(error))
     } finally {
       setSubmitting(false)
     }
@@ -262,6 +277,13 @@ function BotCreateView({ initialTemplateId, hasExistingBots, activeBotId }: {
             </button>
           </div>
         </div>
+
+        <BotWorkerModelPicker
+          idPrefix="bots-create-worker-model"
+          draft={workerModelDraft}
+          onChange={setWorkerModelDraft}
+          disabled={submitting}
+        />
 
         <div className={styles.formActions}>
           {(hasExistingBots || getBotsState().groups.length > 0) && (

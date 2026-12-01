@@ -176,6 +176,7 @@ export interface BotRecord {
   description: string;
   skills: string[];
   autonomy: BotAutonomy;
+  workerModel?: string | null;
   paused: boolean;
   boundChannels: string[];
   disabledConnectors: string[];
@@ -208,6 +209,7 @@ export interface BotCreateInput {
   soulMarkdown?: string;
   skills?: string[];
   autonomy?: BotAutonomy;
+  workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
   disabledConnectors?: string[];
@@ -226,6 +228,7 @@ export interface BotUpdateInput {
   soulMarkdown?: string;
   skills?: string[];
   autonomy?: BotAutonomy;
+  workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
   disabledConnectors?: string[];
@@ -1383,3 +1386,70 @@ export function layoutBotGroupFaceCluster(memberCount: number): {
     overflowCount: memberCount - 3,
   };
 }
+
+export const BOT_WORKER_MODEL_SOURCES = [
+  'subscription',
+  'custom',
+  'codex',
+  'cursor',
+  'qoder',
+  'qwenwork',
+  'workbuddy',
+  'antigravity',
+  'trae',
+  'kiro',
+  'kimi',
+  'bailian',
+  'minimax',
+  'zhipu',
+  'ark',
+] as const;
+
+export type BotWorkerModelSource = (typeof BOT_WORKER_MODEL_SOURCES)[number];
+
+const BOT_WORKER_MODEL_SOURCE_SET: ReadonlySet<string> = new Set(BOT_WORKER_MODEL_SOURCES);
+const BOT_WORKER_MODEL_MAX_LEN = 256;
+
+export function splitBotWorkerModelReference(
+  value: unknown,
+): { source: BotWorkerModelSource; modelId: string } | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > BOT_WORKER_MODEL_MAX_LEN || /[\0-\x1f\x7f]/u.test(trimmed)) {
+    return null;
+  }
+  const colon = trimmed.indexOf(':');
+  if (colon <= 0 || colon >= trimmed.length - 1) return null;
+  const source = trimmed.slice(0, colon);
+  if (!BOT_WORKER_MODEL_SOURCE_SET.has(source)) return null;
+  const modelId = trimmed.slice(colon + 1).trim();
+  if (!modelId || modelId === 'auto' || modelId === 'inherit') return null;
+  return { source: source as BotWorkerModelSource, modelId };
+}
+
+export function isBotWorkerModelReference(value: unknown): value is string {
+  return splitBotWorkerModelReference(value) !== null;
+}
+
+export function normalizeStoredBotWorkerModel(value: unknown): string | null {
+  const parsed = splitBotWorkerModelReference(value);
+  return parsed ? `${parsed.source}:${parsed.modelId}` : null;
+}
+
+export function parseBotWorkerModelInput(
+  value: unknown,
+): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') {
+    return { ok: false, message: 'workerModel must be a "<source>:<modelId>" string or null' };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const parsed = splitBotWorkerModelReference(trimmed);
+  if (!parsed) {
+    return { ok: false, message: 'workerModel must be a valid "<source>:<modelId>" reference or null' };
+  }
+  return { ok: true, value: `${parsed.source}:${parsed.modelId}` };
+}
+

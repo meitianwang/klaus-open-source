@@ -1325,6 +1325,52 @@
   color: var(--fg-secondary);
 }
 
+.workerModelGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.workerModelStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workerModelSubfield {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.workerModelSublabel {
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.workerModelSourceIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.workerModelSourceIcon :global(img),
+.workerModelSourceIcon :global(svg) {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.workerModelWarn {
+  font-size: var(--text-xs);
+  color: var(--status-warning, #b45309);
+  line-height: 1.45;
+}
+
 .formActions {
   display: flex;
   align-items: center;

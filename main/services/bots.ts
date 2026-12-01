@@ -27,7 +27,9 @@ import {
   normalizeBotLookAround,
   normalizeBotSkills,
   normalizeBotTidyUp,
+  normalizeStoredBotWorkerModel,
   parseBotAvatarDataUrl,
+  parseBotWorkerModelInput,
   patchBotLookAround,
   patchBotTidyUp,
   projectMemorySlugForPath,
@@ -227,6 +229,7 @@ export interface BotsServiceDeps {
   onSessionPermissionChanged?: (sessionId: string, mode: 'default' | 'bypassPermissions') => Promise<unknown> | unknown;
   isWindowFocused?: () => boolean;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
+  validateWorkerModel?: (workerModel: string) => Promise<string>;
   projectRoots?: () => string[];
   projectsSummary?: () => Promise<string> | string;
   cronStore?: {
@@ -753,6 +756,7 @@ export class BotsService {
       description: seed.description,
       skills: [],
       autonomy: 'ask',
+      workerModel: null,
       paused: false,
       boundChannels: [],
       disabledConnectors: [],
@@ -786,6 +790,7 @@ export class BotsService {
       description: detail.description,
       skills: detail.skills,
       autonomy: detail.autonomy,
+      workerModel: detail.workerModel ?? null,
       paused: detail.paused,
       boundChannels: detail.boundChannels,
       disabledConnectors: detail.disabledConnectors,
@@ -897,6 +902,7 @@ export class BotsService {
       const description = typeof raw.description === 'string' ? raw.description.trim().slice(0, 280) : '';
       const skills = normalizeBotSkills(raw.skills);
       const autonomy: BotAutonomy = isBotAutonomy(raw.autonomy) ? raw.autonomy : 'ask';
+      const workerModel = normalizeStoredBotWorkerModel(raw.workerModel);
       const paused = raw.paused === true;
       const boundChannels = normalizeBotIdArray(raw.boundChannels, 16);
       const disabledConnectors = normalizeBotIdArray(raw.disabledConnectors, 32);
@@ -919,6 +925,7 @@ export class BotsService {
         description,
         skills,
         autonomy,
+        workerModel,
         paused,
         boundChannels,
         disabledConnectors,
@@ -1072,7 +1079,14 @@ export class BotsService {
     return null;
   }
 
-  attributionForCaller(callerSessionId: string): { botId: string; botName: string; botTone: BotTone; botGlyph: BotGlyph } | null {
+  attributionForCaller(callerSessionId: string): {
+    botId: string;
+    botName: string;
+    botTone: BotTone;
+    botGlyph: BotGlyph;
+    workerModel: string | null;
+    homeSessionId: string | null;
+  } | null {
     const bot = this.coordinatorBotForSession(callerSessionId);
     if (!bot) return null;
     return {
@@ -1080,6 +1094,8 @@ export class BotsService {
       botName: bot.name,
       botTone: bot.tone,
       botGlyph: bot.glyph,
+      workerModel: bot.workerModel ?? null,
+      homeSessionId: bot.homeSessionId ?? null,
     };
   }
 
@@ -1244,6 +1260,14 @@ export class BotsService {
       : (localeTemplate?.soulMarkdown ?? '')).slice(0, MAX_SOUL_CHARS);
     const skills = input.skills !== undefined ? normalizeBotSkills(input.skills) : [...(template?.skills ?? [])];
     const autonomy: BotAutonomy = isBotAutonomy(input.autonomy) ? input.autonomy : (template?.autonomy ?? 'ask');
+    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel);
+    if (!parsedWorkerModel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedWorkerModel.message);
+    }
+    let workerModel: string | null = parsedWorkerModel.value ?? null;
+    if (workerModel && this.deps.validateWorkerModel) {
+      workerModel = await this.deps.validateWorkerModel(workerModel);
+    }
     const paused = input.paused === true;
     const boundChannels = normalizeBotIdArray(input.boundChannels, 16);
     const disabledConnectors = normalizeBotIdArray(input.disabledConnectors, 32);
@@ -1264,6 +1288,7 @@ export class BotsService {
       description,
       skills,
       autonomy,
+      workerModel,
       paused,
       boundChannels,
       disabledConnectors,
@@ -1328,6 +1353,15 @@ export class BotsService {
     const nextGlyph = isBotGlyph(input.glyph) ? input.glyph : existing.glyph;
     const nextTone = isBotTone(input.tone) ? input.tone : existing.tone;
     const nextDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 280) : existing.description;
+    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel);
+    if (!parsedWorkerModel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedWorkerModel.message);
+    }
+    const currentWorkerModel = existing.workerModel ?? null;
+    let nextWorkerModel: string | null = parsedWorkerModel.value === undefined ? currentWorkerModel : parsedWorkerModel.value;
+    if (nextWorkerModel && nextWorkerModel !== currentWorkerModel && this.deps.validateWorkerModel) {
+      nextWorkerModel = await this.deps.validateWorkerModel(nextWorkerModel);
+    }
 
     const record: BotRecord = {
       id: existing.id,
@@ -1338,6 +1372,7 @@ export class BotsService {
       description: nextDescription,
       skills: input.skills !== undefined ? normalizeBotSkills(input.skills) : existing.skills,
       autonomy: isBotAutonomy(input.autonomy) ? input.autonomy : existing.autonomy,
+      workerModel: nextWorkerModel,
       paused: nextPaused,
       boundChannels: nextBoundChannels,
       disabledConnectors: nextDisabledConnectors,

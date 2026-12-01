@@ -92,7 +92,9 @@ import { SIDEBAR_UNREAD_SESSIONS_KEY } from '../../shared/sidebar-preferences';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
 import { claudeUsageCacheKey, readAntigravityUsageCacheKey, UsageService } from '../services/usage';
-import { bindSessionWorkdir, readSessionModel } from '../services/session-store';
+import { bindSessionWorkdir, readSessionModel, storedSessionSource } from '../services/session-store';
+import { EngineSettings } from '../services/engine-settings';
+import { resolveExplicitModelSelection } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
 import { FeatureGatesService } from '../services/feature-gates';
 import { registerFeatureGateHandlers } from '../ipc/handlers/feature-gates';
@@ -1140,6 +1142,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
     isHiddenTargetThread: id => Boolean(bots?.isInternalThread(id)),
     botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
+    resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId) => {
+      const preferredSource = callerSessionId
+        ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
+        : undefined;
+      return resolveExplicitModelSelection(requestedModel, preferredSource, {
+        configRoot,
+        request,
+        engine: new EngineSettings(request),
+        sourceStatus: modelSourceStatus,
+        log: (kind, detail) => log.write(kind, detail),
+      });
+    },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info),
     remote: {
@@ -2575,6 +2589,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onHomeSessionCreated: row => {
       chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id ?? ''), title: String(row.title ?? '') }]);
+    },
+    validateWorkerModel: async workerModel => {
+      const resolved = await resolveExplicitModelSelection(workerModel, undefined, {
+        configRoot,
+        request,
+        engine: engineSettings,
+        sourceStatus: modelSourceStatus,
+        log: (kind, detail) => log.write(kind, detail),
+      });
+      return resolved.selection;
     },
     projectRoots: () => {
       const roots = object(workspaces.projectsList())?.roots;

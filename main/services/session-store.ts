@@ -556,6 +556,62 @@ export function inheritSessionComposerPreferences(parentId: string, sessionId: s
     db.prepare('INSERT INTO session_runtime_policies (session_id, policy_json, updated_at) SELECT ?, policy_json, ? FROM session_runtime_policies WHERE session_id = ? ON CONFLICT(session_id) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at').run(sessionId, now, parentId);
   });
 }
+/** Read the stored model source of an existing conversation without seeding a new row. */
+export function storedSessionSource(sessionId: string, configRoot: string, fallbackSessionId?: string | null): string | undefined {
+  if (!sessionId && !fallbackSessionId) return undefined;
+  return withSettingsDb(configRoot, db => {
+    ensureTables(db, configRoot);
+    if (sessionId) {
+      const direct = sessionSourceIn(db, sessionId);
+      if (direct && MODEL_SOURCES.includes(direct)) return direct;
+    }
+    if (fallbackSessionId && fallbackSessionId !== sessionId) {
+      const fallback = sessionSourceIn(db, fallbackSessionId);
+      if (fallback && MODEL_SOURCES.includes(fallback)) return fallback;
+    }
+    return undefined;
+  });
+}
+
+/**
+ * Snapshot a caller conversation's model and reasoning preferences onto a newly
+ * dispatched conversation without copying runtime permission policies or work modes,
+ * and without altering global defaults for future chats.
+ */
+export function inheritSessionModelPreferences(
+  parentId: string,
+  sessionId: string,
+  configRoot: string,
+  fallbackParentId?: string | null,
+): SessionModelPreference {
+  return withSettingsTransaction(configRoot, db => {
+    ensureTables(db, configRoot);
+    seedWorkModesIn(db, sessionId);
+    const hasRow = (id: string | null | undefined): boolean =>
+      Boolean(id && db.prepare('SELECT 1 FROM session_main_models WHERE session_id = ? LIMIT 1').get(id));
+    const donorId = hasRow(parentId)
+      ? parentId
+      : hasRow(fallbackParentId)
+        ? String(fallbackParentId)
+        : parentId;
+    const model = donorId ? preferenceIn(db, donorId, defaultModelPreference(db)) : defaultModelPreference(db);
+    const thinking = donorId ? thinkingLevelIn(db, donorId) : defaultThinkingLevel(db);
+    const fast = donorId ? fastModeIn(db, donorId, model.source) : (fastModeDefaultFor(db, model.source) === 1);
+    const now = Date.now();
+    db.prepare('INSERT INTO session_main_models (session_id, mode, source, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET mode = excluded.mode, source = excluded.source, updated_at = excluded.updated_at')
+      .run(sessionId, model.mode, model.source, now);
+    db.prepare('INSERT INTO session_thinking_levels (session_id, level, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET level = excluded.level, updated_at = excluded.updated_at')
+      .run(sessionId, thinking, now);
+    seedFastMode(db, sessionId, model.source);
+    if (isRequestFastSource(model.source)) writeFastMode(db, sessionId, model.source, fast);
+    if (donorId) {
+      db.prepare('INSERT INTO session_model_selections (session_id, model_key, mode, thinking_level, updated_at) SELECT ?, model_key, mode, thinking_level, ? FROM session_model_selections WHERE session_id = ? ON CONFLICT(session_id, model_key) DO UPDATE SET mode = excluded.mode, thinking_level = excluded.thinking_level, updated_at = excluded.updated_at')
+        .run(sessionId, now, donorId);
+    }
+    return model;
+  });
+}
+
 /** Pin a host-owned conversation without changing the composer's future default. */
 export function pinSessionModel(configRoot: string, sessionId: string, mode: string): void {
   if (!validModelSelection(mode)) throw new IpcHandlerError('INVALID_MODEL', 'Select a valid model');
@@ -563,6 +619,7 @@ export function pinSessionModel(configRoot: string, sessionId: string, mode: str
   withSettingsTransaction(configRoot, db => {
     db.prepare('UPDATE session_main_models SET mode = ?, source = ?, updated_at = ? WHERE session_id = ?')
       .run(mode, source, Date.now(), sessionId);
+    if (source !== previous.source) seedFastMode(db, sessionId, source);
   });
 }
 
