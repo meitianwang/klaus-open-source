@@ -1,3 +1,6 @@
+import { EventEmitter } from "node:events";
+import { OAuthLoginWindowManager, extractLoopbackCallbackOrigin, isAllowedOAuthNavigation } from "../main/services/oauth-login-window";
+
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,6 +12,8 @@ import type { Json } from '../main/ipc/contract';
 import { waitFor, type Harness } from './harness';
 
 export function registerAntigravityLoginTests(h: Harness): void {
+  registerOAuthWindowTest(h);
+
   const vector = () => readFile(join(__dirname, '../../contracts/vectors/antigravity-login-vectors.json'), 'utf8').then(raw => JSON.parse(raw));
   async function fixture(reply?: (method: string, params: JsonObject) => Promise<Json>, override: Partial<SubscriptionAuthDeps> = {}) {
     const root = await mkdtemp(join(tmpdir(), 'klaus-antigravity-login-'));
@@ -25,6 +30,21 @@ export function registerAntigravityLoginTests(h: Harness): void {
     return { root, data, calls, urls, service, publications: () => publications,
       close: async () => { await service.close(); await rm(root, { recursive: true, force: true }); } };
   }
+
+  h.test('proxy protection rejects login before opening a browser or starting OAuth', async () => {
+    let windows = 0;
+    const f = await fixture(undefined, {
+      checkSourceEgress: async () => ({ allowed: false, hasIsolatedProxy: false }),
+      openOAuthWindow: async () => { windows++; return { handled: true }; },
+    });
+    try {
+      assert.deepEqual(await f.service.antigravityStart(), { ok: false, error: 'antigravity_proxy_blocked' });
+      assert.deepEqual(await f.service.claudeLogin(), { ok: false, error: 'proxy_guard_blocked' });
+      assert.deepEqual(f.calls, []);
+      assert.deepEqual(f.urls, []);
+      assert.equal(windows, 0);
+    } finally { await f.close(); }
+  });
 
   h.test('browser authorization uses named login methods and publishes only a completed account', async () => {
     const data = await vector(); let polls = 0;
@@ -157,5 +177,57 @@ export function registerAntigravityLoginTests(h: Harness): void {
         assert.equal(f.publications(), 0);
       } finally { await f.close(); }
     }
+  });
+}
+
+export function registerOAuthWindowTest(h: Harness): void {
+  h.test('isolates OAuth navigation, proxy setup, and close ownership', async () => {
+    const url = 'https://example.invalid/?redirect_uri=http%3A%2F%2Flocalhost%3A44001%2Fcallback';
+    const origins = extractLoopbackCallbackOrigin(url);
+    for (const target of [url, 'http://localhost:44001/callback', 'http://127.0.0.1:44001/callback']) assert(isAllowedOAuthNavigation(target, origins));
+    for (const target of ['http://localhost:9999', 'http://example.invalid', 'file:///tmp/x', 'javascript:void(0)']) assert(!isAllowedOAuthNavigation(target, origins));
+    let cancelled = 0, external = '', proxyApplied = false;
+    let win: EventEmitter & { close(): void };
+    let menu: Electron.MenuItemConstructorOptions[] = [];
+    const headers = { 'Sec-CH-UA': '"Chrome";v="1", "Electron";v="2"', 'Sec-CH-UA-Full-Version-List': '"Electron";v="2"' };
+    const sess = {
+      getUserAgent: () => 'Mozilla Chrome/1 Electron/2 Klaus/3',
+      setUserAgent: (ua: string) => assert.equal(ua, 'Mozilla Chrome/1'),
+      webRequest: { onBeforeSendHeaders: (listener: Function) => listener({ requestHeaders: headers }, () => {}) },
+    } as unknown as Electron.Session;
+    const manager = new OAuthLoginWindowManager({
+      getSession: partition => { assert.equal(partition, 'persist:klaus-oauth-antigravity'); return sess; },
+      createWindow: () => {
+        win = Object.assign(new EventEmitter(), {
+          close() { win.emit('closed'); }, isDestroyed: () => false,
+          loadURL: async () => assert(proxyApplied),
+          setMenu: () => {},
+          webContents: Object.assign(new EventEmitter(), { setWindowOpenHandler: () => {},
+            setWebRTCIPHandlingPolicy: (policy: string) => assert.equal(policy, 'disable_non_proxied_udp') }),
+        });
+        return win as unknown as Electron.BrowserWindow;
+      },
+      openExternal: async target => { external = target; }, copy: () => {},
+      menu: items => { menu = items[0]?.submenu as Electron.MenuItemConstructorOptions[]; return {} as Electron.Menu; },
+    });
+    const open = async () => {
+      proxyApplied = false;
+      await manager.open({ source: 'antigravity', url,
+        applyProxy: async () => { await Promise.resolve(); proxyApplied = true; }, onUserClosed: () => { cancelled++; } });
+    };
+    await open();
+    assert.deepEqual(headers, { 'Sec-CH-UA': '"Chrome";v="1"', 'Sec-CH-UA-Full-Version-List': '' });
+    win!.close();
+    assert.equal(cancelled, 1);
+    await open();
+    (menu[0]?.click as () => void)();
+    await Promise.resolve();
+    assert.equal(external, url);
+    assert.equal(manager.activeSessions().length, 0);
+    assert.equal(cancelled, 1);
+    await open();
+    manager.close('antigravity');
+    assert.equal(manager.activeSessions().length, 0);
+    assert.equal(cancelled, 1);
   });
 }

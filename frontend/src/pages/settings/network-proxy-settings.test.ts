@@ -9,6 +9,8 @@ import {
   defaultUseProxyForSource,
   effectiveUseProxyForSource,
   normalizeBypassList,
+  isSupportedOverseasRegion,
+
   normalizeNetworkProxyConfig,
   parsePastedProxyInput,
 } from '../../../../contracts/network-proxy-settings'
@@ -158,4 +160,14 @@ describe('network proxy contracts and settings helpers', () => {
     expect(filterNavEntries(NAV_ENTRIES, 'proxy', key => enDict[key] ?? key)).toContain(proxyEntry)
     expect(filterNavEntries(NAV_ENTRIES, '代理', key => zhDict[key] ?? key).some(entry => entry.stab === 'engineWeb')).toBe(false)
   })
+})
+
+test('protection defaults on and lists supported exit regions', () => {
+  expect(DEFAULT_NETWORK_PROXY_CONFIG.failClosed).toBe(true)
+  expect(normalizeNetworkProxyConfig({ failClosed: false }).failClosed).toBe(false)
+  for (const region of ['US', 'JP', 'SG']) expect(isSupportedOverseasRegion(region)).toBe(true)
+  for (const region of ['CN', 'HK', 'MO']) expect(isSupportedOverseasRegion(region)).toBe(false)
+  for (const locale of ['en', 'zh'] as const) {
+    for (const key of ['antigravity_proxy_blocked', 'proxy_guard_blocked']) expect(I18N[locale][key]).toBeTruthy()
+  }
 })

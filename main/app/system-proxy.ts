@@ -72,14 +72,15 @@ export function parseMacOsScutilProxy(stdout: string): Omit<SystemProxyDetection
     };
   };
 
-  return (
+  const pacEnabled = fields.ProxyAutoConfigEnable === '1' || fields.ProxyAutoDiscoveryEnable === '1';
+  return { ...(
     pick('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort', 'http') ??
     pick('HTTPEnable', 'HTTPProxy', 'HTTPPort', 'http') ??
     pick('SOCKSEnable', 'SOCKSProxy', 'SOCKSPort', 'socks5') ?? {
       detected: false,
       bypass,
     }
-  );
+  ), ...(pacEnabled ? { pacEnabled } : {}) };
 }
 
 /**
@@ -276,7 +277,7 @@ export async function detectSystemProxy(
     ) {
       const alive = await probe(candidate.host, candidate.port);
       if (!alive) {
-        return { detected: false, bypass: candidate.bypass };
+        return { detected: false, bypass: candidate.bypass, pacEnabled: candidate.pacEnabled, unreachableProxyUrl: candidate.proxyUrl };
       }
     }
     return candidate;
@@ -329,9 +330,9 @@ export async function detectSystemProxy(
   const envBase = await verifyAlive(parseAmbientEnvProxy(env));
   const mergedBypass = normalizeBypassList([...osBase.bypass, ...envBase.bypass]);
   if (envBase.detected) {
-    return { ...envBase, bypass: mergedBypass, ...tun };
+    return { ...envBase, pacEnabled: osBase.pacEnabled, bypass: mergedBypass, ...tun };
   }
-  return { detected: false, bypass: mergedBypass, ...tun };
+  return { ...osBase, ...envBase, pacEnabled: osBase.pacEnabled, unreachableProxyUrl: osBase.unreachableProxyUrl ?? envBase.unreachableProxyUrl, bypass: mergedBypass, ...tun };
 }
 
 /**

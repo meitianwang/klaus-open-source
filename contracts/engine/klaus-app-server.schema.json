@@ -6501,6 +6501,18 @@
         "title": "EngineConfigureNetworkProxyParams",
         "type": "object",
         "properties": {
+          "failClosedReset": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "guardArmed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "internationalSources": {
             "description": "Dual-site model sources whose active stored credential targets an international endpoint.",
             "default": null,
@@ -6511,6 +6523,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "pacEnabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "password": {
             "description": "Optional update to the encrypted proxy password (`Some(\"\")` deletes it; `None` leaves stored secret untouched).",
@@ -6531,11 +6549,23 @@
               "type": "string"
             }
           },
+          "systemProxyUnreachableUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "systemProxyUrl": {
             "description": "OS proxy URL observed by the host when mode is `system` (`Some(None)` clears it; `None` keeps previous).",
             "default": null,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "tunActive": {
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -23754,6 +23784,915 @@
         "properties": {
           "submissionId": {
             "type": "string"
+          }
+        }
+      }
+    },
+    "fs/readDirectory": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsReadDirectoryParams",
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsReadDirectoryResult",
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/FsDirectoryEntry"
+            }
+          }
+        },
+        "definitions": {
+          "FsDirectoryEntry": {
+            "type": "object",
+            "required": [
+              "fileName",
+              "isDirectory",
+              "isFile",
+              "isSymbolicLink",
+              "size"
+            ],
+            "properties": {
+              "fileName": {
+                "type": "string"
+              },
+              "isDirectory": {
+                "type": "boolean"
+              },
+              "isFile": {
+                "type": "boolean"
+              },
+              "isSymbolicLink": {
+                "type": "boolean"
+              },
+              "modifiedAtMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0.0
+              },
+              "size": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0.0
+              }
+            }
+          }
+        }
+      }
+    },
+    "fs/getMetadata": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsGetMetadataParams",
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "followSymlinks": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsGetMetadataResult",
+        "type": "object",
+        "required": [
+          "exists",
+          "isDirectory",
+          "isFile",
+          "isSymbolicLink",
+          "size"
+        ],
+        "properties": {
+          "canonicalPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "isDirectory": {
+            "type": "boolean"
+          },
+          "isFile": {
+            "type": "boolean"
+          },
+          "isSymbolicLink": {
+            "type": "boolean"
+          },
+          "modifiedAtMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "size": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      }
+    },
+    "fs/readFile": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsReadFileParams",
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "maxBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsReadFileResult",
+        "type": "object",
+        "required": [
+          "bytesRead",
+          "dataBase64",
+          "totalSize",
+          "truncated"
+        ],
+        "properties": {
+          "bytesRead": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "dataBase64": {
+            "type": "string"
+          },
+          "totalSize": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "fs/writeFile": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsWriteFileParams",
+        "type": "object",
+        "required": [
+          "dataBase64",
+          "path"
+        ],
+        "properties": {
+          "createParents": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dataBase64": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsWriteFileResult",
+        "type": "object",
+        "required": [
+          "bytesWritten"
+        ],
+        "properties": {
+          "bytesWritten": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        }
+      }
+    },
+    "fs/createDirectory": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsCreateDirectoryParams",
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "recursive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "fs/remove": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsRemoveParams",
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "force": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "recursive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "fs/rename": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsRenameParams",
+        "type": "object",
+        "required": [
+          "fromPath",
+          "toPath"
+        ],
+        "properties": {
+          "fromPath": {
+            "type": "string"
+          },
+          "toPath": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "command/exec": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "CommandExecParams",
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "env": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "maxOutputBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "stdinBase64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeoutMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "CommandExecResult",
+        "type": "object",
+        "required": [
+          "exitCode",
+          "stderrBase64",
+          "stdoutBase64",
+          "timedOut",
+          "truncated"
+        ],
+        "properties": {
+          "exitCode": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "stderrBase64": {
+            "type": "string"
+          },
+          "stdoutBase64": {
+            "type": "string"
+          },
+          "timedOut": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "workspace/fileSearch": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchParams",
+        "type": "object",
+        "required": [
+          "query",
+          "roots"
+        ],
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "query": {
+            "type": "string"
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchResult",
+        "type": "object",
+        "required": [
+          "hits",
+          "scanned"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/WorkspaceFileHit"
+            }
+          },
+          "scanned": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "definitions": {
+          "WorkspaceFileHit": {
+            "type": "object",
+            "required": [
+              "isDir",
+              "name",
+              "rel"
+            ],
+            "properties": {
+              "isDir": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "rel": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "workspace/fileSearchSessionStart": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchSessionStartParams",
+        "type": "object",
+        "required": [
+          "roots"
+        ],
+        "properties": {
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchSessionStartResult",
+        "type": "object",
+        "required": [
+          "roots",
+          "scanned",
+          "searchSessionId"
+        ],
+        "properties": {
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "scanned": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "searchSessionId": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "workspace/fileSearchSessionQuery": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchSessionQueryParams",
+        "type": "object",
+        "required": [
+          "query",
+          "searchSessionId"
+        ],
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "searchSessionId": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchResult",
+        "type": "object",
+        "required": [
+          "hits",
+          "scanned"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/WorkspaceFileHit"
+            }
+          },
+          "scanned": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "definitions": {
+          "WorkspaceFileHit": {
+            "type": "object",
+            "required": [
+              "isDir",
+              "name",
+              "rel"
+            ],
+            "properties": {
+              "isDir": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "rel": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "workspace/fileSearchSessionStop": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "WorkspaceFileSearchSessionStopParams",
+        "type": "object",
+        "required": [
+          "searchSessionId"
+        ],
+        "properties": {
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "searchSessionId": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "process/spawn": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessSpawnParams",
+        "type": "object",
+        "required": [
+          "cwd"
+        ],
+        "properties": {
+          "args": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "cols": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint16",
+            "minimum": 0.0
+          },
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "processId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint16",
+            "minimum": 0.0
+          },
+          "tty": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessSpawnResult",
+        "type": "object",
+        "required": [
+          "command",
+          "cwd",
+          "processId"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "processId": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "process/writeStdin": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessWriteStdinParams",
+        "type": "object",
+        "required": [
+          "dataBase64",
+          "processId"
+        ],
+        "properties": {
+          "dataBase64": {
+            "type": "string"
+          },
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "processId": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "process/resizePty": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessResizePtyParams",
+        "type": "object",
+        "required": [
+          "cols",
+          "processId",
+          "rows"
+        ],
+        "properties": {
+          "cols": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0.0
+          },
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "processId": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0.0
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "process/kill": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessKillParams",
+        "type": "object",
+        "required": [
+          "processId"
+        ],
+        "properties": {
+          "ownerTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "processId": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "FsMutationResult",
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "process/releaseOwner": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessReleaseOwnerParams",
+        "type": "object",
+        "required": [
+          "ownerTag"
+        ],
+        "properties": {
+          "ownerTag": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ProcessReleaseOwnerResult",
+        "type": "object",
+        "required": [
+          "closedSearches",
+          "killedProcesses"
+        ],
+        "properties": {
+          "closedSearches": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "killedProcesses": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
           }
         }
       }

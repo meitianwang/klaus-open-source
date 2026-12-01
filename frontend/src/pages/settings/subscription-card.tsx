@@ -1,3 +1,6 @@
+import proxyStyles from './network-proxy-card.module.css'
+import { effectiveUseProxyForSource, type NetworkProxySnapshot, type NetworkProxyTestResult } from '../../../../contracts/network-proxy-settings'
+import { openSettings } from './shell'
 // Each subscription source has one account card for its engine-owned credentials.
 import { useEffect, useRef, useState } from 'react'
 import { useT, t as tGlobal } from '../../i18n'
@@ -530,6 +533,8 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
 // Translate stable host error codes here instead of exposing internal identifiers.
 // Provider-specific codes for the same condition share the same user-facing text.
 const AUTH_ERROR_KEYS: Record<string, string> = {
+  antigravity_proxy_blocked: 'antigravity_proxy_blocked',
+  proxy_guard_blocked: 'proxy_guard_blocked',
   antigravity_local_not_found: 'antigravity_local_not_found',
   antigravity_local_unreadable: 'antigravity_local_unreadable',
   antigravity_auth_method_unsupported: 'antigravity_auth_method_unsupported',
@@ -935,6 +940,51 @@ export async function pollDeviceFlow(source: SubscriptionSource, flow: any, setS
   if (isCurrent()) setStatus(tGlobal(source.deviceExpired!))
 }
 
+function SourceProxyGuardStrip({ mode }: { mode: string }) {
+  const t = useT()
+  const [snapshot, setSnapshot] = useState<NetworkProxySnapshot | null>(null)
+  const [result, setResult] = useState<NetworkProxyTestResult | null>(null)
+  const [checking, setChecking] = useState(false)
+  useEffect(() => {
+    const api = w().klaus?.settings?.networkProxy
+    if (typeof api?.get !== 'function') return
+    let live = true
+    const refresh = () => { void Promise.resolve(api.get()).then(value => { if (live) setSnapshot(value ?? null) }).catch(() => {}) }
+    refresh()
+    window.addEventListener('klaus:network-proxy-changed', refresh)
+    return () => { live = false; window.removeEventListener('klaus:network-proxy-changed', refresh) }
+  }, [mode])
+  if (!snapshot) return null
+  const { config, system, protection } = snapshot
+  const proxied = effectiveUseProxyForSource(config, mode, snapshot.internationalSources)
+  const blocked = proxied && protection?.blocked
+  const endpoint = config.mode === 'manual' ? config : system.detected ? system : null
+  const active = proxied && !!endpoint?.port && !!endpoint.host
+  const api = w().klaus.settings.networkProxy
+  const tun = proxied && system.tunActive
+  const check = async () => {
+    setChecking(true)
+    try { setResult((await api.test({ focusSource: mode })).result) }
+    catch { setResult(null) }
+    finally { setChecking(false) }
+  }
+  return <div data-source-proxy-guard={mode} className={proxyStyles['source-guard-strip']}>
+    <div className={proxyStyles['status-indicator']}>
+      <span className={`${proxyStyles.dot} ${proxyStyles[!blocked && (active || tun) ? 'dot-ok' : 'dot-warn']}`} />
+      <span>{blocked ? t('proxy_guard_blocked') : active ? t('proxy_source_protected').replace('{protocol}', endpoint.protocol?.toUpperCase() ?? 'HTTP').replace('{address}', `${endpoint.host}:${endpoint.port}`) : tun ? t('proxy_tun_active') : t('proxy_source_direct_warn')}</span>
+    </div>
+    <div className={proxyStyles['row-actions']}>
+      {blocked && <button className={proxyStyles['ghost-btn']} type="button" onClick={() => { void api.detectSystem().then(() => api.get()).then(setSnapshot).catch(() => {}) }}>{t('proxy_redetect')}</button>}
+      <button className={proxyStyles['action-btn']} type="button" data-source-env-check={mode} disabled={checking} onClick={() => void check()}>{t(checking ? 'proxy_env_checking' : 'proxy_env_check')}</button>
+      <button className={proxyStyles['ghost-btn']} type="button" data-source-open-proxy={mode} onClick={() => openSettings('networkProxy')}>{t('network_proxy_settings')}</button>
+    </div>
+    {result && <div role="status" className={proxyStyles['source-guard-result']}>{result.ok ? `${result.latencyMs ?? '–'} ms · ${result.exitCountry ?? '–'} · ${result.sources.find(source => source.source === mode)?.ok ? '✓' : '–'}` : t('network_proxy_test_failed')}
+      {result.regionSupported === false && ` · ${t('proxy_region_warning')}`}
+      {result.claudeTraceMatch === false && ` · ${t('proxy_split_warning')}`}
+    </div>}
+  </div>
+}
+
 export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnLogin = true }: { mode: string; reloadSeq: number; reload: () => void; activateModelOnLogin?: boolean }) {
   const t = useT()
   const source = SUBSCRIPTION_SOURCES[mode]
@@ -1291,6 +1341,7 @@ export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnL
 
   return (
     <div className="settings-card" id={`${prefix}-card`}>
+      {(mode === 'subscription' || mode === 'antigravity') && <SourceProxyGuardStrip mode={mode} />}
       <div className="card-header">
         {status.unavailable
           ? <strong>{t('auth_status_unavailable')}</strong>

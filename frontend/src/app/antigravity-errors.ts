@@ -1,4 +1,5 @@
 const ANTIGRAVITY_ERROR_KEYS = new Set([
+  'antigravity_proxy_blocked',
   'antigravity_model_access_denied',
   'antigravity_model_not_offered',
   'antigravity_model_unlisted',

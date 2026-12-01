@@ -7,12 +7,14 @@ import {
   DUAL_SITE_MODEL_SOURCES,
   effectiveUseProxyForSource,
   isNetworkProxyMode,
+  isSupportedOverseasRegion,
   isNetworkProxyProtocol,
   normalizeBypassList,
   normalizeNetworkProxyConfig,
   normalizeProxyPort,
   type LocalProxyCandidate,
   type NetworkProxyConfig,
+  type NetworkProxyProtectionStatus,
   type NetworkProxyProtocol,
   type NetworkProxySnapshot,
   type NetworkProxyTestResult,
@@ -22,7 +24,7 @@ import {
 } from '../../contracts/network-proxy-settings';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
-import { detectSystemProxy, toElectronProxyConfig, type ExecCommand } from '../app/system-proxy';
+import { detectSystemProxy, isLoopbackProxyHost, probeLoopbackProxyPort, toElectronProxyConfig, type ExecCommand } from '../app/system-proxy';
 import {
   probeHttpThroughProxy,
   ProxyTunnelAgent,
@@ -73,6 +75,7 @@ const DEFAULT_TRACE_URLS = [
 ];
 
 export interface NetworkProxyServiceDeps {
+  oauthSessions?: () => Array<{ source: string; session: Session }>;
   configRoot: string;
   request: EngineRequest;
   sourceStatus?: (source: string) => Promise<Json>;
@@ -81,6 +84,7 @@ export interface NetworkProxyServiceDeps {
   env?: NodeJS.ProcessEnv;
   probeLoopback?: (host: string, port: number) => Promise<boolean>;
   cipher?: SecretCipher;
+  claudeTraceUrl?: string;
   traceUrls?: readonly string[];
   sourceProbeUrls?: Record<string, string>;
   browserSessions?: () => Session[];
@@ -318,6 +322,97 @@ export class NetworkProxyService {
     }
   }
 
+  private guardArmed = false;
+  private guardLoaded = false;
+  private manualProxyUnreachableUrl?: string;
+  private get guardPath(): string { return join(this.deps.configRoot, 'network-proxy-guard.json'); }
+
+  private ensureLoaded(): void {
+    if (this.guardLoaded) return;
+    this.guardLoaded = true;
+    try { this.guardArmed = JSON.parse(readFileSync(this.guardPath, 'utf8')).armed === true; }
+    catch { /* A new profile starts unarmed. */ }
+  }
+
+  private setGuardArmed(armed: boolean): void {
+    this.ensureLoaded();
+    if (this.guardArmed === armed) return;
+    mkdirSync(dirname(this.guardPath), { recursive: true });
+    writeFileSync(this.guardPath, JSON.stringify({ armed }));
+    this.guardArmed = armed;
+  }
+
+  private ignoredUnreachableProxyUrl?: string;
+
+  private setSystemDetection(system: SystemProxyDetection): void {
+    if (system.detected || system.unreachableProxyUrl !== this.ignoredUnreachableProxyUrl) {
+      this.ignoredUnreachableProxyUrl = undefined;
+    }
+    this.cachedSystem = system;
+  }
+
+  private effectiveUnreachableSystemProxyUrl(): string | undefined {
+    const url = this.cachedSystem.unreachableProxyUrl;
+    return url === this.ignoredUnreachableProxyUrl ? undefined : url;
+  }
+
+  getProtectionStatus(): NetworkProxyProtectionStatus {
+    this.ensureLoaded();
+    const { cachedConfig: config, cachedSystem: system } = this;
+    const status = { failClosed: config.failClosed, armed: this.guardArmed, blocked: false };
+    if (!config.failClosed || config.mode === 'direct') return status;
+    if (config.mode === 'manual') {
+      if (!this.resolveEffectiveEndpoint()) return { ...status, blocked: true, reason: 'manual_endpoint_invalid' };
+      if (this.manualProxyUnreachableUrl) return { ...status, blocked: true, reason: 'manual_proxy_unreachable', unreachableProxyUrl: this.manualProxyUnreachableUrl };
+    } else if (!system.detected) {
+      const unreachableProxyUrl = this.effectiveUnreachableSystemProxyUrl();
+      if (unreachableProxyUrl) return { ...status, blocked: true, reason: 'system_proxy_unreachable', unreachableProxyUrl };
+      if (!system.pacEnabled && !system.tunActive && this.guardArmed) return { ...status, blocked: true, reason: 'proxy_disconnected' };
+    }
+    return status;
+  }
+
+  private async updateGuard(reset = false): Promise<void> {
+    const { cachedConfig: config, cachedSystem: system } = this;
+    this.manualProxyUnreachableUrl = undefined;
+    if (reset || config.mode === 'direct') { this.setGuardArmed(false); return; }
+    if (config.mode === 'system') {
+      if (system.detected || system.tunActive) this.setGuardArmed(true);
+      return;
+    }
+    const endpoint = this.resolveEffectiveEndpoint();
+    if (!endpoint) return;
+    if (isLoopbackProxyHost(endpoint.host) && !(await (this.deps.probeLoopback ?? probeLoopbackProxyPort)(endpoint.host, endpoint.port, 350))) {
+      this.manualProxyUnreachableUrl = `${endpoint.protocol}://${endpoint.host}:${endpoint.port}`;
+    } else {
+      this.setGuardArmed(true);
+    }
+  }
+
+  async ensureSourceEgressAllowed(source: string) {
+    if (!effectiveUseProxyForSource(this.cachedConfig, source, this.cachedInternationalSources)) {
+      return { allowed: true, useProxy: false, hasIsolatedProxy: false };
+    }
+    if (this.cachedConfig.mode === 'manual') {
+      const wasBlocked = this.getProtectionStatus().blocked;
+      await this.updateGuard();
+      if (wasBlocked !== this.getProtectionStatus().blocked) await this.applyHostRuntime();
+    } else if (this.getProtectionStatus().blocked) {
+      await this.refreshSystemDetection();
+    }
+    const protection = this.getProtectionStatus();
+    return protection.blocked
+      ? { allowed: false, useProxy: true, hasIsolatedProxy: false, blockReason: protection.reason, error: 'proxy_guard_blocked' }
+      : { allowed: true, useProxy: true, hasIsolatedProxy: Boolean(this.resolveEffectiveEndpoint()) };
+  }
+
+  async applyToSourceSession(sess: Session, source: string): Promise<void> {
+    this.ensureLoaded();
+    const config = this.cachedConfig;
+    await this.applyToSession(sess, config.mode, effectiveUseProxyForSource(config, source, this.cachedInternationalSources),
+      this.resolveEffectiveEndpoint(), [...this.cachedSystem.bypass, ...config.bypass]);
+  }
+
   private async applyToSession(
     sess: Session | undefined,
     mode: NetworkProxyConfig['mode'],
@@ -330,7 +425,11 @@ export class NetworkProxyService {
       await sess.setProxy({ mode: 'direct' });
       return;
     }
-    const fallbackMode = mode === 'system' ? 'system' : 'direct';
+    if (this.getProtectionStatus().blocked) {
+      await sess.setProxy({ mode: 'fixed_servers', proxyRules: 'http=127.0.0.1:1;https=127.0.0.1:1', proxyBypassRules: '<-loopback>' });
+      return;
+    }
+    const fallbackMode = mode === 'system' && !this.ignoredUnreachableProxyUrl ? 'system' : 'direct';
     const proxyConfig = toElectronProxyConfig(
       endpoint ? { protocol: endpoint.protocol, host: endpoint.host, port: endpoint.port } : null,
       extraBypass,
@@ -359,6 +458,8 @@ export class NetworkProxyService {
       ),
     );
 
+    await Promise.all((this.deps.oauthSessions?.() ?? []).map(({ source, session }) => this.applyToSourceSession(session, source)));
+
     const subProxied =
       effectiveUseProxyForSource(config, 'subscription', this.cachedInternationalSources) ||
       effectiveUseProxyForSource(config, 'codex', this.cachedInternationalSources);
@@ -367,7 +468,9 @@ export class NetworkProxyService {
   }
 
   /** Fetch helper for overseas subscription OAuth & usage endpoints. */
-  subscriptionFetch = (url: string, init: RequestInit = {}): Promise<Response> => {
+  subscriptionFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    const decision = await this.ensureSourceEgressAllowed('subscription');
+    if (!decision.allowed) throw new Error(decision.error);
     const sess = this.getOrCreatePartition('subscription') ?? this.getDefaultSession();
     if (sess && typeof sess.fetch === 'function') {
       return sess.fetch(url, { ...init, credentials: 'omit' });
@@ -402,25 +505,26 @@ export class NetworkProxyService {
     });
   }
 
+  private async refreshSystemDetection(): Promise<void> {
+    const previous = this.cachedSystem;
+    const next = await this.readSystemProxy();
+    if (this.cachedConfig.mode !== 'system') return;
+    this.setSystemDetection(next);
+    if (previous.proxyUrl !== next.proxyUrl || previous.unreachableProxyUrl !== next.unreachableProxyUrl ||
+        previous.tunActive !== next.tunActive || previous.pacEnabled !== next.pacEnabled ||
+        previous.bypass.join('\n') !== next.bypass.join('\n')) {
+      await this.updateGuard();
+      await this.applyHostRuntime();
+      await this.pushEngineRuntime(this.cachedConfig, next, [...this.cachedInternationalSources]);
+    }
+  }
+
   startSystemWatcher(intervalMs = 15_000): void {
     if (this.systemWatchTimer) return;
     this.systemWatchTimer = setInterval(() => {
       if (this.pollingSystem || this.cachedConfig.mode !== 'system') return;
       this.pollingSystem = true;
-      void this.readSystemProxy()
-        .then(async nextSystem => {
-          const prevUrl = this.cachedSystem.detected ? (this.cachedSystem.proxyUrl ?? '') : '';
-          const nextUrl = nextSystem.detected ? (nextSystem.proxyUrl ?? '') : '';
-          const bypassChanged = nextSystem.bypass.join('\n') !== this.cachedSystem.bypass.join('\n');
-          const tunChanged = nextSystem.tunActive !== this.cachedSystem.tunActive;
-          if (nextUrl !== prevUrl || bypassChanged || tunChanged) {
-            this.cachedSystem = nextSystem;
-            await this.applyHostRuntime(this.cachedConfig, nextSystem);
-            if (nextUrl !== prevUrl || bypassChanged) {
-              await this.pushEngineRuntime(this.cachedConfig, nextSystem, [...this.cachedInternationalSources]);
-            }
-          }
-        })
+      void this.refreshSystemDetection()
         .catch(() => {})
         .finally(() => {
           this.pollingSystem = false;
@@ -440,11 +544,16 @@ export class NetworkProxyService {
     config: NetworkProxyConfig,
     system: SystemProxyDetection,
     internationalSources: string[],
-    options: { password?: string; clearPassword?: boolean } = {},
+    options: { password?: string; clearPassword?: boolean; failClosedReset?: boolean } = {},
   ): Promise<void> {
     const rpcParams: JsonObject = {
       systemProxyUrl: system.detected && system.proxyUrl ? system.proxyUrl : null,
       systemBypass: system.bypass,
+      systemProxyUnreachableUrl: this.effectiveUnreachableSystemProxyUrl() ?? null,
+      tunActive: system.tunActive,
+      pacEnabled: system.pacEnabled === true,
+      guardArmed: this.guardArmed,
+      failClosedReset: options.failClosedReset === true || config.mode === 'direct',
       internationalSources,
     };
     if (options.clearPassword) {
@@ -466,11 +575,12 @@ export class NetworkProxyService {
 
   async syncToEngine(options: { password?: string; clearPassword?: boolean } = {}): Promise<void> {
     const system = await this.readSystemProxy();
-    this.cachedSystem = system;
+    this.setSystemDetection(system);
     const [{ config }, sourceState] = await Promise.all([
       this.readConfigFromEngine(),
       this.inspectSourceStates(),
     ]);
+    await this.updateGuard();
     await this.applyHostRuntime(config, system);
     await this.pushEngineRuntime(config, system, sourceState.internationalSources, options);
   }
@@ -481,12 +591,14 @@ export class NetworkProxyService {
       this.readConfigFromEngine(),
       this.inspectSourceStates(),
     ]);
-    this.cachedSystem = system;
+    this.setSystemDetection(system);
+    await this.updateGuard();
     await this.applyHostRuntime(config, system);
     return {
       ok: true,
       config,
       system,
+      protection: this.getProtectionStatus(),
       connectedSources: sourceState.connectedSources,
       internationalSources: sourceState.internationalSources,
     };
@@ -494,7 +606,7 @@ export class NetworkProxyService {
 
   async detectSystem(): Promise<{ ok: true; system: SystemProxyDetection }> {
     const system = await this.readSystemProxy();
-    this.cachedSystem = system;
+    this.setSystemDetection(system);
     if (this.cachedConfig.mode === 'system') {
       await this.syncToEngine();
     }
@@ -562,6 +674,7 @@ export class NetworkProxyService {
 
       const nextConfig = normalizeNetworkProxyConfig({
         mode: nextMode,
+        failClosed: patch.failClosed ?? current.failClosed,
         protocol: nextProtocol,
         host: nextHost,
         port: nextPort,
@@ -613,15 +726,21 @@ export class NetworkProxyService {
         this.readSystemProxy(),
         this.inspectSourceStates(),
       ]);
-      this.cachedSystem = system;
+      this.setSystemDetection(system);
+      if (patch.allowDirectOnce === true) this.ignoredUnreachableProxyUrl = system.unreachableProxyUrl;
+      else if (patch.mode !== undefined || patch.failClosed !== undefined) this.ignoredUnreachableProxyUrl = undefined;
+      const reset = patch.allowDirectOnce === true || persisted.mode === 'direct' || (current.failClosed && !persisted.failClosed);
+      await this.updateGuard(reset);
       await this.applyHostRuntime(persisted, system);
       await this.pushEngineRuntime(persisted, system, sourceState.internationalSources, {
         ...(passwordForEngine !== undefined ? { password: passwordForEngine } : {}),
+        failClosedReset: reset,
         ...(clearPassword ? { clearPassword: true } : {}),
       });
       return {
         ok: true,
         config: persisted,
+        protection: this.getProtectionStatus(),
         system,
         connectedSources: sourceState.connectedSources,
         internationalSources: sourceState.internationalSources,
@@ -635,7 +754,7 @@ export class NetworkProxyService {
       this.readConfigFromEngine(),
       this.inspectSourceStates(),
     ]);
-    this.cachedSystem = system;
+    this.setSystemDetection(system);
 
     const merged = normalizeNetworkProxyConfig({
       ...saved,
@@ -699,10 +818,23 @@ export class NetworkProxyService {
     const probeMap = this.deps.sourceProbeUrls ?? SOURCE_PROBE_URLS;
     const activeProxiedSources = ALL_BUILTIN_MODEL_SOURCES.filter(
       source =>
-        sourceState.connectedSources[source] === true &&
+        (sourceState.connectedSources[source] === true || source === 'subscription' || source === 'antigravity' || source === candidate?.focusSource) &&
         effectiveUseProxyForSource(merged, source, sourceState.internationalSources) &&
         Boolean(probeMap[source]),
     );
+
+    let claudeExitCountry: string | undefined;
+    let claudeTraceMatch: boolean | undefined;
+    if (effectiveUseProxyForSource(merged, 'subscription', sourceState.internationalSources) &&
+        (this.deps.claudeTraceUrl || traceUrls === DEFAULT_TRACE_URLS)) {
+      claudeTraceMatch = false;
+      try {
+        const trace = await probeHttpThroughProxy(this.deps.claudeTraceUrl ?? 'https://claude.ai/cdn-cgi/trace', endpoint, { method: 'GET', timeoutMs: 5000 });
+        claudeExitCountry = parseCloudflareTrace(trace.body).country;
+        claudeTraceMatch = trace.status >= 200 && trace.status < 300 && isSupportedOverseasRegion(claudeExitCountry) &&
+          (!exitCountry || claudeExitCountry?.toUpperCase() === exitCountry.toUpperCase());
+      } catch { /* A failed trace cannot confirm matching egress. */ }
+    }
 
     const sources: ProxySourceReachability[] = await Promise.all(
       activeProxiedSources.map(async (source): Promise<ProxySourceReachability> => {
@@ -732,7 +864,10 @@ export class NetworkProxyService {
         effectiveProxyUrl,
         ...(latencyMs !== undefined ? { latencyMs } : {}),
         ...(exitIp ? { exitIp } : {}),
-        ...(exitCountry ? { exitCountry } : {}),
+        ...(exitCountry ? { exitCountry, regionSupported: isSupportedOverseasRegion(exitCountry) } : {}),
+        claudeExitCountry,
+        claudeTraceMatch,
+        guardChecks: { failClosed: merged.failClosed, remoteDns: Boolean(endpoint), oauthWindowProtected: Boolean(endpoint) },
         sources,
       },
     };

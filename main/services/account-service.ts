@@ -1,3 +1,4 @@
+import type { OAuthWindowHooks } from './oauth-login-window';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,7 +11,7 @@ import { writePrivateJson } from './account-files';
 import { type EngineRequest, type JsonObject, type ServicePush, object, string, errorMessage } from './service-types';
 import { SubscriptionAuthService, type SubscriptionAuthDeps, type SubscriptionCredentials } from './subscription-auth';
 
-export interface AccountDeps {
+export interface AccountDeps extends OAuthWindowHooks {
   configRoot?: string;
   request: EngineRequest;
   openExternal: (url: string) => Promise<void>;

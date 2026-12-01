@@ -6,6 +6,8 @@ import { knownTraeAuthErrorText, knownTraeErrorText } from './trae-errors'
 // Translate stable host error codes here instead of exposing internal identifiers.
 // Provider-specific codes for the same condition share the same user-facing text.
 export const AUTH_ERROR_KEYS: Record<string, string> = {
+  antigravity_proxy_blocked: 'antigravity_proxy_blocked',
+  proxy_guard_blocked: 'proxy_guard_blocked',
   antigravity_local_not_found: 'antigravity_local_not_found',
   antigravity_local_unreadable: 'antigravity_local_unreadable',
   antigravity_auth_method_unsupported: 'antigravity_auth_method_unsupported',
@@ -168,6 +170,7 @@ export function knownEngineSourceProseErrorText(
   if (typeof error !== 'string') return undefined
   const inner = stripTransportEnvelope(error)
   if (!inner) return undefined
+  if (/proxy protection blocked the request/i.test(inner)) return translate('proxy_guard_blocked')
 
   if (/no models are configured in \[modelProviders\]/i.test(inner)) {
     return translate('auth_card_custom_hint')

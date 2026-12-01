@@ -609,3 +609,27 @@
   font-size: var(--text-small);
   line-height: 1.35;
 }
+
+.guard-warning {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid light-dark(#ead29b, #6a5021);
+  border-radius: 12px;
+  background: light-dark(#fff7e6, #382c17);
+}
+
+.source-guard-strip {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2.5%, transparent);
+  margin-bottom: 12px;
+}
+
+.source-guard-result {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}

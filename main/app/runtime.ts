@@ -143,6 +143,7 @@ import { storedPermissionMode, finishPermissionDefaultMigration } from '../servi
 import { WindowsRuntimePolicyProjection, isNativeLocalWindows } from '../services/windows-runtime-policy';
 import { registerComposerPredictionHandlers } from '../ipc/handlers/composer-predictions';
 import { ComposerPredictions, COMPOSER_PREDICTIONS_ENABLED_KEY } from '../services/composer-predictions';
+import { OAuthLoginWindowManager } from '../services/oauth-login-window';
 import { registerAuthHandlers } from '../ipc/handlers/auth';
 import { SessionConfiguration } from '../sessions/configuration';
 import { AcknowledgedPush } from '../ipc/delivery';
@@ -692,7 +693,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   const modelSourceStatus = async (source: string) => source === 'subscription' ? account.subscriptions.claudeStatus()
     : source === 'codex' ? account.codexStatus() : request(`${source}/status`, {});
+  const oauthLoginWindows = new OAuthLoginWindowManager();
+  early.add(() => { oauthLoginWindows.closeAll(); });
   networkProxy = new NetworkProxyService({
+    oauthSessions: () => oauthLoginWindows.activeSessions(),
     configRoot,
     request: (method, params) => sessions.request(method, object(params) ?? {}),
     sourceStatus: modelSourceStatus,
@@ -2309,6 +2313,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     homeDir: options.externalAuthHomeDir,
     configRoot, request, push: emit, appVersion: app.getVersion(),
     subscriptionCredentials: credentials, subscriptionFetch,
+    checkSourceEgress: source => networkProxy.ensureSourceEgressAllowed(source),
+    openOAuthWindow: options => oauthLoginWindows.open({ ...options, language: () => app.getLocale(),
+      applyProxy: (session, source) => networkProxy.applyToSourceSession(session, source) }),
+    closeOAuthWindow: source => oauthLoginWindows.close(source),
     beforeWipeLocal: async () => {
       if (closing || preparingUpdate || restarting) throw new IpcHandlerError('APP_CLOSING', 'The application is already shutting down');
       await drainForQuit();

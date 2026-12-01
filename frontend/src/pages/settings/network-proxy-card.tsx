@@ -253,6 +253,7 @@ export function NetworkProxySection({
     try {
       const updated = (await api.set(patch)) as NetworkProxySnapshot
       setSnapshot(updated)
+      window.dispatchEvent(new Event('klaus:network-proxy-changed'))
       return updated
     } catch (reason: unknown) {
       if (previousSnapshot) setSnapshot(previousSnapshot)
@@ -448,8 +449,11 @@ export function NetworkProxySection({
     setActionError('')
     try {
       const reply = await api.detectSystem()
+      const fresh = await api.get?.()
+      if (fresh) setSnapshot(fresh)
+      window.dispatchEvent(new Event('klaus:network-proxy-changed'))
       const nextSystem = reply?.system
-      if (nextSystem) {
+      if (nextSystem && !fresh) {
         setSnapshot(prev => (prev ? { ...prev, system: nextSystem } : prev))
         if (!nextSystem.detected) {
           await scanLocalPorts()
@@ -588,6 +592,33 @@ export function NetworkProxySection({
               className={proxyStyles.panel}
               data-proxy-address-panel={config.mode}
             >
+              <div className={proxyStyles.row}>
+                <div className={proxyStyles['row-copy']}>
+                  <div className={proxyStyles['row-title']} id="klaus-proxy-fail-closed-title">{t('proxy_fail_closed')}</div>
+                  <div className={proxyStyles['row-desc']} id="klaus-proxy-fail-closed-desc">{t('proxy_fail_closed_desc')}</div>
+                </div>
+                <label className={settingsStyles['pref-switch']}>
+                  <input id="klaus-proxy-fail-closed-switch" data-proxy-fail-closed-switch type="checkbox"
+                    aria-labelledby="klaus-proxy-fail-closed-title" aria-describedby="klaus-proxy-fail-closed-desc"
+                    checked={config.failClosed} onChange={event => { void applyPatch({ failClosed: event.target.checked }) }} />
+                  <span className={settingsStyles['pref-switch-track']} />
+                </label>
+              </div>
+              {snapshot.protection?.blocked && <div role="alert" data-proxy-guard-banner className={proxyStyles['guard-warning']}>
+                <span>{t('proxy_guard_banner')}</span>
+                <div className={proxyStyles['row-actions']}>
+                  <button className={proxyStyles['action-btn']} type="button" onClick={() => void handleDetectSystem()}>{t('proxy_redetect')}</button>
+                  {(snapshot.protection.reason === 'proxy_disconnected' || snapshot.protection.reason === 'system_proxy_unreachable') && <button className={proxyStyles['ghost-btn']} type="button" onClick={() => void applyPatch({ allowDirectOnce: true })}>{t('proxy_allow_direct')}</button>}
+                </div>
+              </div>}
+              {config.mode === 'system' && !system.detected && system.tunActive && !snapshot.protection?.blocked &&
+                <div className={proxyStyles['status-line']}>
+                  <div className={proxyStyles['status-indicator']}><span className={`${proxyStyles.dot} ${proxyStyles['dot-ok']}`} />{t('proxy_tun_active')}</div>
+                  <div className={proxyStyles['row-actions']}>
+                    <button className={proxyStyles['action-btn']} type="button" onClick={() => void handleTestConnection()}>{t('network_proxy_test_btn')}</button>
+                    <button className={proxyStyles['ghost-btn']} type="button" onClick={switchToManualAndFocus}>{t('network_proxy_custom_link')}</button>
+                  </div>
+                </div>}
               {config.mode === 'system' && system.detected && (
                 <div className={proxyStyles['status-line']} data-proxy-system-detected>
                   <div className={proxyStyles['status-indicator']}>
@@ -620,7 +651,7 @@ export function NetworkProxySection({
                 </div>
               )}
 
-              {config.mode === 'system' && !system.detected && (
+              {config.mode === 'system' && !system.detected && !system.tunActive && !snapshot.protection?.blocked && (
                 <>
                   <div className={proxyStyles['status-line']} data-proxy-system-missing>
                     <div className={proxyStyles['status-indicator']}>
@@ -1247,6 +1278,9 @@ function ProxyTestResultBanner({
       data-proxy-test-result
       className={`${proxyStyles['test-card']} ${result.ok ? proxyStyles['test-card-ok'] : proxyStyles['test-card-fail']}`}
     >
+      {result.ok && result.regionSupported === false && <div data-proxy-region-warning className={proxyStyles['guard-warning']}>{t('proxy_region_warning')}</div>}
+      {result.ok && result.claudeTraceMatch === false && <div data-proxy-split-warning className={proxyStyles['guard-warning']}>{t('proxy_split_warning')}</div>}
+      {result.ok && result.guardChecks && <div data-proxy-guard-pills>{Object.entries(result.guardChecks).map(([key, enabled]) => <span key={key}>{enabled ? '✓' : '–'} {t(`proxy_check_${key}`)} </span>)}</div>}
       <div className={proxyStyles['test-head']}>
         <span>
           {result.ok

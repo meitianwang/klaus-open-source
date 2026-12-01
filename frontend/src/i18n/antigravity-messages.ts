@@ -1,4 +1,5 @@
 export const antigravityEn = {
+  antigravity_proxy_blocked: 'Proxy is disconnected or unreachable. Disconnect protection blocked this Antigravity request before any direct connection was made. Start your proxy client and try again, or check Settings → Network proxy.',
   auth_antigravity: 'Antigravity',
   voice_source_antigravity: 'Antigravity',
   auth_mode_switched_antigravity: 'Switched to Antigravity',
@@ -81,6 +82,7 @@ export const antigravityEn = {
 };
 
 export const antigravityZh = {
+  antigravity_proxy_blocked: '代理未启动或已断开，断线保护已拦截Antigravity 请求，未发生直连泄漏。请启动代理软件后重试，或在「设置 → 网络代理」中检查连接。',
   auth_antigravity: 'Antigravity',
   voice_source_antigravity: 'Antigravity',
   auth_mode_switched_antigravity: '已切换至 Antigravity',

@@ -1,3 +1,4 @@
+import type { OAuthWindowHooks } from './oauth-login-window';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
@@ -27,7 +28,7 @@ export interface SubscriptionCredentials {
   readQwenWorkCredential(): Promise<{ present: boolean; userInfo?: Json; machineId?: string; error?: string }>;
   readWorkBuddyCredential(region?: 'cn' | 'intl'): Promise<{ present: boolean; userInfo?: Json; machineId?: string; error?: string }>;
 }
-export interface SubscriptionAuthDeps {
+export interface SubscriptionAuthDeps extends OAuthWindowHooks {
   configRoot?: string;
   homeDir?: string;
   request: EngineRequest;
@@ -208,6 +209,8 @@ export class SubscriptionAuthService {
     this.fetcher = deps.fetch ?? fetch;
   }
   close(): Promise<void> {
+    this.deps.closeOAuthWindow?.('subscription');
+    this.deps.closeOAuthWindow?.('antigravity');
     this.closed = true; this.claudeEpoch++; this.codexEpoch++; this.qoderEpoch++; this.qwenworkEpoch++; this.workbuddyEpoch++; this.antigravityEpoch++; this.traeEpoch++; this.kiroEpoch++; this.cursorEpoch++; this.devices.clear();
     this.claudeController?.abort();
     for (const controller of this.pending) controller.abort();
@@ -342,6 +345,7 @@ export class SubscriptionAuthService {
     writePrivateJson(this.configFile(), { ...readJson(this.configFile()), oauthAccount: row });
   }
   async claudeImportLocal(): Promise<Json> {
+    this.deps.closeOAuthWindow?.('subscription');
     const epoch = ++this.claudeEpoch;
     this.claudeController?.abort();
     try {
@@ -369,6 +373,7 @@ export class SubscriptionAuthService {
     } catch (error) { return { ok: false, error: errorMessage(error) }; }
   }
   async claudeLogout(accountId?: string): Promise<Json> {
+    this.deps.closeOAuthWindow?.('subscription');
     ++this.claudeEpoch; this.claudeController?.abort();
     return this.writes.run(async (): Promise<Json> => {
       try {
@@ -420,6 +425,8 @@ export class SubscriptionAuthService {
     const listener = createServer();
     const timer = setTimeout(() => controller.abort(), this.deps.loginTimeoutMs ?? 10 * 60_000);
     try {
+      const egress = await this.deps.checkSourceEgress?.('subscription');
+      if (egress && !egress.allowed) throw new Error(egress.error ?? 'proxy_guard_blocked');
       this.check('claude', epoch);
       this.credentials();
       const config = claudeOAuthConfig();
@@ -451,7 +458,10 @@ export class SubscriptionAuthService {
       const url = new URL(config.authorize);
       for (const [key, value] of Object.entries({ code: 'true', client_id: CLAUDE_CLIENT_ID, response_type: 'code', redirect_uri: redirect, scope: SCOPES.join(' '), code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state })) url.searchParams.set(key, value);
       // The listener is already active; external browser handoff must not own its lifetime.
-      void this.deps.openExternal(url.href).catch(() => {});
+      if (this.deps.openOAuthWindow && egress?.hasIsolatedProxy) {
+        const opened = await this.deps.openOAuthWindow({ source: 'subscription', url: url.href, onUserClosed: () => controller.abort() });
+        if (!opened.handled) void this.deps.openExternal(url.href).catch(() => {});
+      } else void this.deps.openExternal(url.href).catch(() => {});
       const code = await captured;
       this.check('claude', epoch);
       // The token API can reject Electron's browser identity before validating the grant.
@@ -499,6 +509,7 @@ export class SubscriptionAuthService {
       browserResponse?.writeHead(400, { 'content-type': 'text/plain' }).end('Authorization failed. Return to Klaus and try again.');
       return { ok: false, error: errorMessage(error), ...(error instanceof ClaudeTokenExchangeError ? { diagnostics: error.diagnostics } : {}) };
     } finally {
+      if (this.claudeController === controller) this.deps.closeOAuthWindow?.('subscription');
       clearTimeout(timer); controller.abort(); listener.closeAllConnections(); listener.close();
       if (this.claudeController === controller) this.claudeController = undefined;
     }
@@ -972,6 +983,9 @@ export class SubscriptionAuthService {
       try {
         if (previousFlow) await this.deps.request('antigravity/loginCancel', { flow: { flowId: previousFlow.flowId } });
         if (stale()) throw new Error('antigravity_login_cancelled');
+        const egress = await this.deps.checkSourceEgress?.('antigravity');
+        if (egress && !egress.allowed) return { ok: false, error: 'antigravity_proxy_blocked' };
+        if (stale()) throw new Error('antigravity_login_cancelled');
         const result = object(await this.deps.request('antigravity/loginStart', {}));
         flowId = typeof result.flowId === 'string' ? result.flowId : undefined;
         if (stale()) throw new Error('antigravity_login_cancelled');
@@ -982,7 +996,13 @@ export class SubscriptionAuthService {
         if (!flowId || url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/auth'
           || url.username || url.password || url.hash) throw new Error('antigravity_login_url_invalid');
         this.antigravityLoginFlow = { flowId, epoch };
-        try { await this.deps.openExternal(url.href); }
+        try {
+          const opened = this.deps.openOAuthWindow && egress?.hasIsolatedProxy
+            ? await this.deps.openOAuthWindow({ source: 'antigravity', url: url.href, onUserClosed: () => {
+              if (flowId) void this.antigravityCancel(flowId).catch(() => {});
+            } }) : undefined;
+          if (!opened?.handled) await this.deps.openExternal(url.href);
+        }
         catch { throw new Error('antigravity_login_browser_failed'); }
         if (stale()) throw new Error('antigravity_login_cancelled');
         return result;
@@ -1006,6 +1026,7 @@ export class SubscriptionAuthService {
           await this.deps.request('antigravity/loginCancel', { flow: { flowId } }).catch(() => {});
           return { ok: false, error: 'antigravity_login_cancelled' };
         }
+        if (result.ok === true || result.pending !== true) this.deps.closeOAuthWindow?.('antigravity');
         if (result.ok === true) {
           await this.deps.onAuthChanged();
           if (stale()) {
@@ -1025,12 +1046,14 @@ export class SubscriptionAuthService {
 
   async antigravityCancel(flowId: string): Promise<Json> {
     if (this.closed || this.antigravityLoginFlow?.flowId !== flowId) return { ok: true, cancelled: true };
+    this.deps.closeOAuthWindow?.('antigravity');
     ++this.antigravityEpoch;
     this.antigravityLoginFlow = undefined;
     return object(await this.deps.request('antigravity/loginCancel', { flow: { flowId } }));
   }
 
   async antigravityImportLocal(): Promise<Json> {
+    this.deps.closeOAuthWindow?.('antigravity');
     const epoch = ++this.antigravityEpoch;
     const previousFlow = this.antigravityLoginFlow;
     this.antigravityLoginFlow = undefined;
@@ -1058,6 +1081,7 @@ export class SubscriptionAuthService {
   }
 
   async antigravityLogout(accountId?: string): Promise<Json> {
+    if (!accountId) this.deps.closeOAuthWindow?.('antigravity');
     const targetId = accountId?.trim() || undefined;
     if (!targetId) ++this.antigravityEpoch;
     const previousFlow = !targetId ? this.antigravityLoginFlow : undefined;

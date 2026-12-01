@@ -258,10 +258,12 @@ void h.test('parses Windows Internet Settings proxy and Electron proxy rules', (
 
 void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and runs end-to-end connectivity probes', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'klaus-network-proxy-test-'));
+  let region = "SG";
+  let signedIn = true;
   const targetServer = http.createServer((req, res) => {
     if (req.url?.startsWith('/cdn-cgi/trace')) {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end('ip=198.51.100.42\nloc=SG\n');
+      res.end(`ip=198.51.100.42\nloc=${req.url.includes('claude') ? 'CN' : region}\n`);
       return;
     }
     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -354,13 +356,15 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
       exec: async () => '',
       cipher: xorCipher,
       traceUrls: [`http://trace.example.invalid:${targetPort}/cdn-cgi/trace`],
+      claudeTraceUrl: `http://trace.example.invalid:${targetPort}/cdn-cgi/trace?claude`,
       sourceProbeUrls: {
+        antigravity: `http://anthropic.example.invalid:${targetPort}/antigravity`,
         subscription: `http://anthropic.example.invalid:${targetPort}/v1/messages`,
         qoder: `http://127.0.0.1:${targetPort}/qoder`,
         bailian: `http://anthropic.example.invalid:${targetPort}/bailian-intl`,
       },
       sourceStatus: async (source): Promise<Json> => {
-        if (source === 'subscription') return { loggedIn: true };
+        if (source === 'subscription') return { loggedIn: signedIn };
         if (source === 'qoder') return { loggedIn: true };
         if (source === 'bailian') return { loggedIn: true, region: 'intl' };
         return { loggedIn: false };
@@ -432,8 +436,20 @@ void h.test('scans local HTTP and SOCKS5 ports, encrypts proxy credentials, and 
     assertEqual(testReply.result.exitIp, '198.51.100.42', 'parsed exit IP');
     assertEqual(testReply.result.exitCountry, 'SG', 'parsed exit country');
     const probedSources = testReply.result.sources.map(s => s.source).sort();
-    assertDeepEqual(probedSources, ['bailian', 'subscription'], 'only proxied signed-in sources probed (qoder stayed direct)');
+    assertDeepEqual(probedSources, ['antigravity', 'bailian', 'subscription'], 'preflight and connected sources are probed');
     assert(testReply.result.sources.every(s => s.ok), 'all proxied source probes reachable');
+
+    signedIn = false;
+    region = 'HK';
+    const hk = (await service.testConnection()).result;
+    assertEqual(hk.regionSupported, false, 'Hong Kong exit is unsupported');
+    assert(hk.sources.some(source => source.source === 'subscription' && source.ok), 'probes signed-out subscription');
+    assert(hk.sources.some(source => source.source === 'antigravity' && source.ok), 'probes signed-out Antigravity');
+    region = 'US';
+    const split = (await service.testConnection()).result;
+    assertEqual(split.exitCountry, 'US', 'general trace uses US exit');
+    assertEqual(split.claudeExitCountry, 'CN', 'Claude trace uses CN exit');
+    assertEqual(split.claudeTraceMatch, false, 'split egress is flagged');
 
     // Verify engine respawn / boot sync re-hydrates decrypted password, and clearPassword sends password=""
     await service.syncToEngine();
@@ -634,6 +650,61 @@ void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback
     );
   } finally {
     await new Promise<void>(resolve => liveProxy.close(() => resolve()));
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+void h.test('guards zombie proxies and persists protection across restart', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-proxy-guard-'));
+  let advertised = true;
+  let alive = false;
+  const applied: unknown[] = [];
+  let config: Json = { mode: 'system' };
+  const createService = () => new NetworkProxyService({
+    configRoot: scratch,
+    platform: 'darwin',
+    exec: async (_file, args) => advertised && args.includes('--proxy')
+      ? 'HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 18080' : '',
+    probeLoopback: async () => alive,
+    defaultSession: () => undefined,
+    createPartitionSession: () => ({
+      setProxy: async (value: unknown) => { applied.push(value); },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+    }) as unknown as Electron.Session,
+    request: async (method, params) => {
+      if (method === 'config/batchWrite') config = (params as { edits: Array<{ value: Json }> }).edits[0]!.value;
+      return { values: { desktop: { networkProxy: config } } };
+    },
+  });
+  try {
+    const first = createService();
+    await first.syncToEngine();
+    const zombie = await first.getSnapshot();
+    assertEqual(zombie.system.unreachableProxyUrl, 'http://127.0.0.1:18080', 'retains zombie endpoint');
+    assertEqual((await first.ensureSourceEgressAllowed('qoder')).useProxy, false, 'qoder remains direct');
+    assertEqual((await first.ensureSourceEgressAllowed('subscription')).allowed, false, 'subscription is blocked');
+    assert(applied.some(value => (value as { proxyRules?: string }).proxyRules === 'http=127.0.0.1:1;https=127.0.0.1:1'), 'applies sink proxy');
+    assertEqual(await first.subscriptionFetch('https://example.invalid').then(() => '', (error: Error) => error.message), 'proxy_guard_blocked', 'rejects before fetch');
+    const bypass = await first.updateConfig({ allowDirectOnce: true });
+    assertEqual(bypass.protection.blocked, false, 'allows direct despite advertised dead proxy');
+    assertDeepEqual(applied.at(-2), { mode: 'direct' }, 'does not reuse dead OS proxy');
+    await first.updateConfig({ failClosed: true });
+    assertEqual(first.getProtectionStatus().blocked, true, 'explicit setting clears the exception');
+    alive = true;
+    assertEqual((await first.ensureSourceEgressAllowed('subscription')).allowed, true, 'recovers upon probe');
+    first.close();
+    advertised = false;
+    const restarted = createService();
+    await restarted.syncToEngine();
+    assertEqual((await restarted.ensureSourceEgressAllowed('subscription')).allowed, false, 'cold start preserves the guard');
+    advertised = true;
+    assertEqual((await restarted.ensureSourceEgressAllowed('subscription')).allowed, true, 'cold start recovers immediately');
+    advertised = false;
+    const reset = await restarted.updateConfig({ allowDirectOnce: true });
+    assertEqual(reset.protection.armed, false, 'explicit reset disarms');
+    assertEqual(reset.protection.blocked, false, 'explicit reset allows direct');
+    restarted.close();
+  } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 });

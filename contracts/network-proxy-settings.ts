@@ -75,6 +75,7 @@ export const COMMON_LOCAL_PROXY_PORTS = [
 
 export interface NetworkProxyConfig {
   mode: NetworkProxyMode;
+  failClosed: boolean;
   protocol: NetworkProxyProtocol;
   host: string;
   port: number | null;
@@ -88,8 +89,18 @@ export interface NetworkProxyConfig {
   terminal: boolean;
 }
 
+export const UNSUPPORTED_OVERSEAS_REGIONS = ['CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'SY', 'CU'] as const;
+
+export function isSupportedOverseasRegion(country?: string): boolean {
+  const code = country?.trim().toUpperCase();
+  return Boolean(code && !(UNSUPPORTED_OVERSEAS_REGIONS as readonly string[]).includes(code));
+}
+
 export interface NetworkProxyUpdatePatch {
+  focusSource?: string;
   mode?: NetworkProxyMode;
+  failClosed?: boolean;
+  allowDirectOnce?: boolean;
   protocol?: NetworkProxyProtocol;
   host?: string;
   port?: number | null;
@@ -106,6 +117,8 @@ export interface NetworkProxyUpdatePatch {
 
 export interface SystemProxyDetection {
   detected: boolean;
+  pacEnabled?: boolean;
+  unreachableProxyUrl?: string;
   protocol?: NetworkProxyProtocol;
   host?: string;
   port?: number;
@@ -136,11 +149,26 @@ export interface NetworkProxyTestResult {
   latencyMs?: number;
   exitIp?: string;
   exitCountry?: string;
+  regionSupported?: boolean;
+  claudeTraceMatch?: boolean;
+  claudeExitCountry?: string;
+  guardChecks?: { failClosed: boolean; remoteDns: boolean; oauthWindowProtected: boolean };
   error?: string;
   sources: ProxySourceReachability[];
 }
 
+export type NetworkProxyBlockReason = 'manual_endpoint_invalid' | 'manual_proxy_unreachable' | 'system_proxy_unreachable' | 'proxy_disconnected';
+
+export interface NetworkProxyProtectionStatus {
+  failClosed: boolean;
+  armed: boolean;
+  blocked: boolean;
+  reason?: NetworkProxyBlockReason;
+  unreachableProxyUrl?: string;
+}
+
 export interface NetworkProxySnapshot {
+  protection: NetworkProxyProtectionStatus;
   ok: true;
   config: NetworkProxyConfig;
   system: SystemProxyDetection;
@@ -150,6 +178,7 @@ export interface NetworkProxySnapshot {
 
 export const DEFAULT_NETWORK_PROXY_CONFIG: NetworkProxyConfig = {
   mode: 'system',
+  failClosed: true,
   protocol: 'http',
   host: '127.0.0.1',
   port: null,
@@ -268,6 +297,7 @@ export function normalizeNetworkProxyConfig(raw: unknown): NetworkProxyConfig {
   }
   return {
     mode,
+    failClosed: typeof obj.failClosed === 'boolean' ? obj.failClosed : true,
     protocol,
     host,
     port,
