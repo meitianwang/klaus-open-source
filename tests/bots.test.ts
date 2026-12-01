@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   BOT_MANAGE_ITEM_TOOL_SPEC,
   BotsService,
+  SEND_MESSAGE_TO_BOT_TOOL_SPEC,
   withBotToolsGate,
 } from '../main/services/bots';
 import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
@@ -979,6 +980,44 @@ test('Bot coordinator tools and capability directives override thread tool guida
   // Ensure canonical THREAD_TOOL_SPECS remain untouched in place.
   const canonicalCreate = THREAD_TOOL_SPECS.find(t => (t as { name?: string }).name === 'create_thread') as { description: string };
   assert.match(canonicalCreate.description, /Create a separate task only when the user explicitly asks/);
+
+  // Empty-state Bot pruning: send_message_to_bot is withheld when no targetable Bot exists.
+  const withBotTools = [...THREAD_TOOL_SPECS, SEND_MESSAGE_TO_BOT_TOOL_SPEC, BOT_MANAGE_ITEM_TOOL_SPEC];
+  const noBotsCatalog = withBotToolsGate(withBotTools, true, false, false, false);
+  assert.equal(
+    noBotsCatalog.some(t => (t as { name?: string }).name === 'send_message_to_bot'),
+    false,
+    'ordinary session omits send_message_to_bot when no Bot has been created or activated',
+  );
+  const activeBotsCatalog = withBotToolsGate(withBotTools, true, false, false, true);
+  assert.equal(
+    activeBotsCatalog.some(t => (t as { name?: string }).name === 'send_message_to_bot'),
+    true,
+    'ordinary session includes send_message_to_bot once a Bot exists',
+  );
+
+  await withTempEnv(async configRoot => {
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: 'home-default' }; },
+        async rename() { return null; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+    assert.equal(bots.hasTargetablePeerBotForSession('ordinary-1'), false, 'fresh profile has no targetable Bot');
+    // Even after listing triggers the untouched default seed, ordinary sessions still omit send_message_to_bot.
+    bots.list();
+    assert.equal(bots.hasTargetablePeerBotForSession('ordinary-1'), false, 'untouched default seed stays pruned');
+    // Opening the default Bot activates it for ordinary sessions, while its own coordinator session still has 0 peers.
+    await bots.ensureHomeSession('default');
+    assert.equal(bots.hasTargetablePeerBotForSession('ordinary-1'), true, 'activated default Bot enables send_message_to_bot for ordinary chats');
+    assert.equal(bots.hasTargetablePeerBotForSession('home-default'), false, 'sole Bot has no peer Bot to message');
+    // Creating a second Bot gives the coordinator session a peer Bot as well.
+    await bots.create({ name: 'Reviewer Bot' });
+    assert.equal(bots.hasTargetablePeerBotForSession('home-default'), true, 'second Bot enables peer messaging in coordinator session');
+    await bots.close();
+  });
 });
 
 test('BotsService tracks dispatched Workers across restarts, injects follow-up routing, and auto-wakes Bot on completion, blockers, and errors', async () => {

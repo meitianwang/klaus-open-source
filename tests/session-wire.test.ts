@@ -51,6 +51,9 @@ import { buildSessionInit, buildSessionConfig, resolveSessionAuth, sessionDir, I
 import { readModelTierMapping, setModelTierMapping, GLOBAL_MODEL_TIERS_KEY } from '../main/services/model-tier-settings';
 import { ModelFeatureSettings } from '../main/services/model-features';
 import { delegationProtocolNote, productContextNote } from '../main/services/klaus-control';
+import { DynamicTools, HOST_DEFERRED_TOOL_NAMESPACES } from '../main/sessions/dynamic-tools';
+import { GENERATION_TOOL_SPECS } from '../main/services/media-generation/contract';
+import { SHOW_WIDGET_TOOL_SPEC } from '../main/services/widgets';
 import { THREAD_TOOL_SPECS } from '../main/services/thread-tools';
 import { CRON_TOOL_SPECS } from '../main/services/cron-tools';
 import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
@@ -686,6 +689,104 @@ h.test('scheduling guidance reaches only sessions with the complete cron tool fa
     }
     await service.shutdown();
   }
+});
+
+h.test('deferred dynamic tool namespaces pack low-frequency families, preserve capability directives, and enforce namespace ownership on execution', async () => {
+  const resolved: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const dynamic = new DynamicTools({
+    request: async (method, params) => {
+      resolved.push({ method, params });
+      return {};
+    },
+    knownSession: id => id === 'session-ns',
+    log: () => undefined,
+  });
+
+  dynamic.register({ type: 'function', name: 'klaus_query', description: 'Query host state', inputSchema: { type: 'object' } }, () => ({ contentItems: [{ type: 'inputText', text: 'queried' }], success: true }));
+  for (const spec of THREAD_TOOL_SPECS) {
+    dynamic.register(spec, () => ({ contentItems: [{ type: 'inputText', text: `thread:${String(spec.name)}` }], success: true }), {
+      namespace: HOST_DEFERRED_TOOL_NAMESPACES.threads,
+      deferLoading: true,
+    });
+  }
+  for (const spec of GENERATION_TOOL_SPECS) {
+    dynamic.register(spec, () => ({ contentItems: [{ type: 'inputText', text: `media:${String(spec.name)}` }], success: true }), {
+      namespace: HOST_DEFERRED_TOOL_NAMESPACES.media,
+      deferLoading: true,
+    });
+  }
+  for (const spec of CRON_TOOL_SPECS) {
+    dynamic.register(spec, () => ({ contentItems: [{ type: 'inputText', text: `cron:${String(object(spec)?.name)}` }], success: true }), {
+      namespace: HOST_DEFERRED_TOOL_NAMESPACES.cron,
+      deferLoading: true,
+    });
+  }
+  for (const spec of [
+    SHOW_WIDGET_TOOL_SPEC,
+    { type: 'function', name: 'canvas_check', description: 'Check canvas', inputSchema: { type: 'object' } },
+    { type: 'function', name: 'canvas_document', description: 'Manage canvas document', inputSchema: { type: 'object' } },
+  ]) {
+    dynamic.register(spec, () => ({ contentItems: [{ type: 'inputText', text: `visual:${String((spec as Record<string, unknown>).name)}` }], success: true }), {
+      namespace: HOST_DEFERRED_TOOL_NAMESPACES.visuals,
+      deferLoading: true,
+    });
+  }
+
+  const packed = dynamic.packDefinitions(dynamic.definitions());
+  assertEqual(packed.length, 5, '1 direct tool + 4 deferred namespaces');
+  assertEqual(String(object(packed[0])?.name), 'klaus_query', 'un-namespaced direct tool stays flat');
+  const namespaces = packed.slice(1).map(entry => object(entry)!);
+  assertDeepEqual(
+    namespaces.map(ns => ({ name: ns.name, count: Array.isArray(ns.tools) ? ns.tools.length : 0, allDeferred: Array.isArray(ns.tools) && ns.tools.every(t => object(t)?.deferLoading === true) })),
+    [
+      { name: 'threads', count: 12, allDeferred: true },
+      { name: 'media', count: 4, allDeferred: true },
+      { name: 'cron', count: 3, allDeferred: true },
+      { name: 'visuals', count: 3, allDeferred: true },
+    ],
+    'all 22 tools across the 4 families are grouped into deferred namespaces',
+  );
+
+  // Bot Coordinator override keeps `threads` flat & direct while deferring the other 3 families.
+  const coordinatorPacked = dynamic.packDefinitions(dynamic.definitions(), { directNamespaces: ['threads'] });
+  assertEqual(
+    coordinatorPacked.filter(entry => object(entry)?.type === 'namespace').map(entry => object(entry)?.name).join(','),
+    'media,cron,visuals',
+    'directNamespaces keeps threads flat for coordinator sessions',
+  );
+
+  // Capability guidance still detects `threads` and `cron` inside packed namespaces.
+  const root = byoRoot(), client = new FakeClient().reply('session/start', { sessionId: 'packed-guidance' });
+  assertEqual(kvSet(THREAD_TOOLS_KEY, 'on', root), true, 'thread tools enabled');
+  const { service } = serviceWith(client, root, undefined, { dynamicTools: () => packed });
+  await service.newSession();
+  const init = rowAt(client.sent('session/start'), 0, 'packed start').init as Record<string, Json>;
+  const instructions = String(init.developerInstructions);
+  assert(instructions.includes('### Thread Coordination'), 'packed threads namespace retains Thread Coordination guidance');
+  assert(instructions.includes('### Automations'), 'packed cron namespace retains Automations guidance');
+  await service.shutdown();
+
+  // Dispatch accepts matching namespace, rejects mismatched or spoofed namespaces.
+  dynamic.receive({
+    type: 'sessionEvent',
+    params: {
+      sessionId: 'session-ns',
+      event: { dynamicToolCall: { callId: 'ok-ns', turnId: 't1', namespace: 'threads', tool: 'list_hosts', arguments: {} } },
+    },
+  });
+  dynamic.receive({
+    type: 'sessionEvent',
+    params: {
+      sessionId: 'session-ns',
+      event: { dynamicToolCall: { callId: 'bad-ns', turnId: 't1', namespace: 'threads', tool: 'klaus_query', arguments: {} } },
+    },
+  });
+  await waitFor(() => resolved.length === 2, 1000, 'both dynamic tool calls settle');
+  const okResp = object(resolved.find(item => item.params.callId === 'ok-ns')?.params.response as Json)!;
+  const badResp = object(resolved.find(item => item.params.callId === 'bad-ns')?.params.response as Json)!;
+  assertEqual(okResp.success, true, 'matching namespace dispatches to the registered handler');
+  assertEqual(badResp.success, false, 'mismatched namespace on a flat tool is rejected');
+  await dynamic.close();
 });
 
 h.test('inline visualization directory and directive ride along by default and disappear with the flag', async () => {

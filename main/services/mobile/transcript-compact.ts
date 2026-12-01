@@ -77,9 +77,13 @@ export interface CompactEditedFile {
   deletions: number;
 }
 
+const HOST_DYNAMIC_NAMESPACE_PREFIX = /^(?:threads|media|cron|visuals)(?:__|\.)/;
+const HOST_DYNAMIC_NAMESPACES: ReadonlySet<string> = new Set(['threads', 'media', 'cron', 'visuals']);
+
 function normalizedToolName(rawName: string): string {
   const lower = rawName.trim().toLowerCase();
-  return lower.startsWith('functions.') || lower.startsWith('functions_') ? lower.slice(10) : lower;
+  const withoutFn = lower.startsWith('functions.') || lower.startsWith('functions_') ? lower.slice(10) : lower;
+  return withoutFn.replace(HOST_DYNAMIC_NAMESPACE_PREFIX, '');
 }
 
 function truncateSingleLine(value: string, maxChars = MAX_SCALAR_CHARS): string {
@@ -293,7 +297,7 @@ export function compactMobileToolInput(toolName: string, rawInput: unknown, resu
     const qualified = innerName.startsWith('mcp__')
       ? innerName
       : server && innerName
-        ? `mcp__${server}__${innerName}`
+        ? (HOST_DYNAMIC_NAMESPACES.has(server.trim().toLowerCase()) ? `${server}__${innerName}` : `mcp__${server}__${innerName}`)
         : innerName || toolName;
     return {
       ...(innerName ? { name: truncateScalar(innerName) } : {}),

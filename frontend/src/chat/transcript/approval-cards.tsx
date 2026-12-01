@@ -17,6 +17,7 @@ import { friendsRuntimeSnapshot, subscribeFriendsRuntime } from '../../pages/fri
 import { renderMarkdownHtml } from '../markdown'
 import { chatStreamStore, getSessionStream, resolveLiveApproval } from '../stream-store'
 import { escapeHtml, primaryToolTarget } from './factories'
+import { unwrapIndirectToolCall } from './activity-semantic'
 import chatStyles from '../chat.module.css'
 import { buildSpecGoalObjective, createSpecReviewController, isSpecExecuteShortcut, specReviewPhase } from './spec-review-controller'
 import { createSpecAnnotationDelivery } from './spec-annotation-delivery'
@@ -93,11 +94,13 @@ export function PermissionCard({ req, startedAt, resolved, sessionId }: {
   useEffect(() => {
     if (resolved) submission.resolve(resolved.decision === 'allow' ? 'submitted' : 'skipped')
   }, [submission, resolved?.decision])
-  const inputPreview = req.toolInput ? JSON.stringify(req.toolInput, null, 2) : ''
+  const unwrappedTool = unwrapIndirectToolCall(req.toolName || '', req.toolInput)
+  const displayToolName = unwrappedTool.toolName || req.toolName || ''
+  const inputPreview = unwrappedTool.args ? JSON.stringify(unwrappedTool.args, null, 2) : (req.toolInput ? JSON.stringify(req.toolInput, null, 2) : '')
   // 被审批的对象（命令/路径/URL）常驻可见；完整输入仍在折叠区。
-  const target = primaryToolTarget(req.toolName || '', req.toolInput)
+  const target = primaryToolTarget(displayToolName, unwrappedTool.args)
   // 输入只有一个字段且已在对象行展示（如 bash 只有 command）时，折叠 JSON 是纯噪声。
-  const showInputDetails = !!inputPreview && !(target && req.toolInput && typeof req.toolInput === 'object' && Object.keys(req.toolInput).length === 1)
+  const showInputDetails = !!inputPreview && !(target && unwrappedTool.args && typeof unwrappedTool.args === 'object' && Object.keys(unwrappedTool.args as Record<string, unknown>).length === 1)
   // 引擎给的建议规则按 destination 分派：session 那条是「本会话内允许」按钮的载体
   // （规则内容由引擎推导，客户端不自造）；其余落盘档仍以勾选框形式给用户选。
   const suggestions: any[] = Array.isArray(req.suggestions) ? req.suggestions : []
@@ -164,7 +167,7 @@ export function PermissionCard({ req, startedAt, resolved, sessionId }: {
       aria-busy={!resolved && locked}
     >
       <ApprovalChip
-        iconHtml={rawIconHtml('permission-header')} label={t('permission_chip')} tool={req.toolName || ''}
+        iconHtml={rawIconHtml('permission-header')} label={t('permission_chip')} tool={displayToolName}
         timer={resolved ? null : <WaitingTimer startedAt={startedAt} />}
       />
       <div className={`${styles['permission-message']}`}>{req.message || t('permission_default_msg')}</div>

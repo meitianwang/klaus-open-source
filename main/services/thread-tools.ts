@@ -1635,7 +1635,13 @@ export class ThreadToolsService {
   }
 }
 
-export interface ThreadToolRegistry { register(spec: Json, handler: (input: Json, engineSessionId: string, signal: AbortSignal) => Promise<Json>, options?: { timeoutMs?: number }): void }
+export interface ThreadToolRegistry {
+  register(
+    spec: Json,
+    handler: (input: Json, engineSessionId: string, signal: AbortSignal) => Promise<Json>,
+    options?: { timeoutMs?: number; namespace?: { readonly name: string; readonly description: string }; deferLoading?: boolean },
+  ): void;
+}
 /**
  * `wait_threads` may block for its full `timeoutMs` (up to 120000) and THEN
  * spend a little longer reading every target for the timeout snapshot. The
@@ -1644,11 +1650,19 @@ export interface ThreadToolRegistry { register(spec: Json, handler: (input: Json
  * snapshot. Give it head-room past the largest legal wait.
  */
 const WAIT_TOOL_TIMEOUT_MS = 150_000;
+const THREAD_TOOLS_NAMESPACE = {
+  name: 'threads',
+  description: 'Inspect, create, fork, message, wait on, pin, rename, and archive conversations across local and remote hosts.',
+} as const;
 export function registerThreadTools(registry: ThreadToolRegistry, service: ThreadToolsService,
   context: (engineSessionId: string, signal: AbortSignal) => ThreadToolContext): void {
   for (const spec of THREAD_TOOL_SPECS) {
     const name = spec.name as ThreadToolName;
-    const options = name === 'wait_threads' ? { timeoutMs: WAIT_TOOL_TIMEOUT_MS } : undefined;
+    const options = {
+      ...(name === 'wait_threads' ? { timeoutMs: WAIT_TOOL_TIMEOUT_MS } : {}),
+      namespace: THREAD_TOOLS_NAMESPACE,
+      deferLoading: true,
+    };
     registry.register(spec, (input, engineSessionId, signal) => service.execute(name, input, context(engineSessionId, signal)), options);
   }
 }

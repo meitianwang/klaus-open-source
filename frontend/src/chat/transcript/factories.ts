@@ -12,6 +12,7 @@ import styles from './transcript.module.css'
 import { rawIconHtml } from '../../components/Icon'
 import { t as tGlobal } from '../../i18n'
 import { delegationAttachmentTag, chatActivityKind } from './chat-activity'
+import { unwrapIndirectToolCall } from './activity-semantic'
 import { deviceNameForHost, localDeviceId } from '../device-names'
 import { activityToolIconName } from './activity-tool-model'
 import { renderMarkdownHtml } from '../markdown'
@@ -199,6 +200,9 @@ export function advisorResultFromBlock(block: any): ReplayToolResult {
 // 工具调用的主对象（命令/路径/URL/模式）：权限卡的对象行与工具行摘要共用。
 // 提不出时返回空串，由调用方决定兜底（工具行用 JSON 截断，权限卡不展示）。
 export function primaryToolTarget(toolName: string, args: any): string {
+  const unwrapped = unwrapIndirectToolCall(String(toolName || ''), args)
+  toolName = unwrapped.toolName
+  args = unwrapped.args
   if (!args || typeof args !== 'object') return ''
   if (String(toolName).toLowerCase() === 'advisor' && args.model) return String(args.model)
   if (typeof args.command === 'string' && args.command) return '$ ' + args.command

@@ -188,6 +188,7 @@ export function withBotToolsGate(
   enabled: boolean,
   isCoordinatorBot = true,
   isLookAroundSession = false,
+  hasPeerBots = true,
 ): Json[] {
   const applyCoordinatorOverrides = enabled && isCoordinatorBot && !isLookAroundSession;
   return definitions
@@ -198,6 +199,7 @@ export function withBotToolsGate(
       if (name === 'bot_suggest_next_step') return isLookAroundSession;
       if (isLookAroundSession) return false;
       if (name === 'bot_manage_item' && !isCoordinatorBot) return false;
+      if (name === 'send_message_to_bot' && !hasPeerBots) return false;
       return true;
     })
     .map(spec => (applyCoordinatorOverrides ? applyBotCoordinatorThreadToolOverrides(spec) : spec));
@@ -1027,6 +1029,32 @@ export class BotsService {
       if (bound) return bound;
     }
     return null;
+  }
+
+  hasTargetablePeerBotForSession(sessionId?: string | null): boolean {
+    const records = this.readAllRecordsRaw();
+    if (records.length === 0) return false;
+    const channelCtx = sessionId ? this.deps.channelContextForSession?.(sessionId) : null;
+    const channelId = typeof channelCtx?.channelId === 'string' && channelCtx.channelId.trim()
+      ? channelCtx.channelId.trim()
+      : null;
+    const mappedId = sessionId ? this.coordinatorSessionToBot.get(sessionId) : undefined;
+    const selfBot = sessionId
+      ? records.find(bot =>
+          bot.homeSessionId === sessionId
+          || (mappedId !== undefined && bot.id === mappedId)
+          || (channelId !== null && bot.boundChannels.includes(channelId)),
+        ) ?? null
+      : null;
+    if (selfBot) {
+      return records.some(bot => bot.id !== selfBot.id);
+    }
+    return records.some(bot =>
+      bot.id !== 'default'
+      || Boolean(bot.homeSessionId)
+      || bot.boundChannels.length > 0
+      || bot.updatedAt > bot.createdAt,
+    );
   }
 
   isConnectorAllowedForSession(sessionId: string, connectorId: string): boolean {

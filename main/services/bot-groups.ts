@@ -80,9 +80,19 @@ function cleanReplyDisplayText(text: string): string {
 }
 
 function describeGroupToolActivity(toolName: string, input: JsonObject, isZh: boolean): string {
-  const normalized = (toolName || 'tool').trim();
-  const shortTitle = typeof input.title === 'string' && input.title.trim()
-    ? `：${input.title.trim().slice(0, 32)}`
+  let effectiveName = (toolName || 'tool').trim().replace(/^functions[._]/i, '');
+  let effectiveInput = input;
+  if (effectiveName.toLowerCase() === 'call_mcp_tool') {
+    const innerName = typeof input.name === 'string' ? input.name.trim() : '';
+    if (innerName) {
+      effectiveName = innerName.replace(/^functions[._]/i, '');
+      const innerArgs = object(input.arguments);
+      if (innerArgs) effectiveInput = innerArgs;
+    }
+  }
+  const normalized = effectiveName.replace(/^(?:threads|media|cron|visuals)(?:__|\.)/i, '');
+  const shortTitle = typeof effectiveInput.title === 'string' && effectiveInput.title.trim()
+    ? `：${effectiveInput.title.trim().slice(0, 32)}`
     : '';
   switch (normalized) {
     case 'list_projects':

@@ -15,6 +15,7 @@ import {
 } from './session-store';
 import type { Json } from '../ipc/contract';
 import { object, string } from './service-types';
+import { dynamicToolFunctionNames } from '../sessions/dynamic-tools';
 import { resolveAdvisorTarget, resolveOrchestratorTarget, resolveOrchestratorFallbackToMain, resolveFeatureTargets, resolveSessionProvider, type ProviderResolution, type SessionProviderDeps } from './session-provider';
 import { resolveRuntimePolicy, runtimePolicyConfig, type RuntimePolicy } from '../../contracts/runtime-settings';
 
@@ -358,7 +359,7 @@ export function computerHistoryDirective(): string {
 
 /** Keep host capability guidance coupled to the tools in this session. */
 export function hostCapabilityDirectives(tools: Json[]): string {
-  const names = new Set(tools.map(tool => string(object(tool).name)));
+  const names = dynamicToolFunctionNames(tools);
   const isBotCoordinator = names.has('bot_manage_item');
   return [
     names.has('wait_threads') && names.has('create_thread')

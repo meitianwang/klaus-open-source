@@ -4,14 +4,66 @@ import { object, string, errorMessage, type JsonObject } from '../services/servi
 import { toolText } from '../services/cron-tools';
 
 type Handler = (args: Json, sessionId: string, signal: AbortSignal, callId: string, turnId: string) => Json | Promise<Json>;
+export interface DynamicToolNamespace {
+  readonly name: string;
+  readonly description: string;
+}
 export interface DynamicToolOptions {
   timeoutMs?: number;
+  namespace?: DynamicToolNamespace;
+  deferLoading?: boolean;
 }
+
+export const HOST_DEFERRED_TOOL_NAMESPACES = {
+  threads: {
+    name: 'threads',
+    description: 'Inspect, create, fork, message, wait on, pin, rename, and archive conversations across local and remote hosts.',
+  },
+  media: {
+    name: 'media',
+    description: 'Generate or edit images, videos, spoken audio, and music with the configured multimodal backends.',
+  },
+  cron: {
+    name: 'cron',
+    description: 'Create, list, and cancel persistent local scheduled tasks, reminders, and recurring automations.',
+  },
+  visuals: {
+    name: 'visuals',
+    description: 'Validate and manage Canvas (.canvas.tsx) documents and render interactive HTML widgets in the conversation.',
+  },
+} as const satisfies Record<string, DynamicToolNamespace>;
+
+const NAMESPACE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const NAMESPACE_DESCRIPTION_MAX_UNITS = 1024;
+const RESERVED_DYNAMIC_TOOL_NAMESPACES: ReadonlySet<string> = new Set([
+  'api_tool', 'browser', 'computer', 'container', 'file_search', 'functions',
+  'image_gen', 'mcp', 'multi_tool_use', 'python', 'python_user_visible',
+  'submodel_delegator', 'terminal', 'tool_search', 'web',
+]);
+
+export function dynamicToolFunctionNames(definitions: readonly Json[]): Set<string> {
+  const names = new Set<string>();
+  for (const entry of definitions) {
+    const row = object(entry);
+    if (string(row.type) === 'namespace' && Array.isArray(row.tools)) {
+      for (const nested of row.tools) {
+        const nestedName = string(object(nested).name);
+        if (nestedName) names.add(nestedName);
+      }
+      continue;
+    }
+    const name = string(row.name);
+    if (name) names.add(name);
+  }
+  return names;
+}
+
 interface Pending { controller: AbortController; work: Promise<void>; sessionId: string; turnId: string; retired: boolean }
 
 /** Every dynamic call receives one bounded outcome, including failures and cancellation. */
 export class DynamicTools {
   private readonly tools = new Map<string, { spec: Json; handler: Handler; options: DynamicToolOptions }>();
+  private readonly namespaces = new Map<string, DynamicToolNamespace>();
   private readonly pending = new Map<string, Pending>();
   private readonly completed = new Set<string>();
   private closed = false;
@@ -27,9 +79,61 @@ export class DynamicTools {
     const name = string(object(spec).name);
     if (!name || this.tools.has(name)) throw new Error(`Invalid or duplicate dynamic tool: ${name}`);
     if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 4_200_000)) throw new Error('Invalid dynamic tool timeout');
+    if (options.deferLoading && !options.namespace) throw new Error(`Deferred dynamic tool requires a namespace: ${name}`);
+    if (options.namespace) {
+      const nsName = options.namespace.name;
+      const nsDesc = options.namespace.description;
+      if (!NAMESPACE_NAME_PATTERN.test(nsName) || RESERVED_DYNAMIC_TOOL_NAMESPACES.has(nsName) || nsName.startsWith('mcp__')) {
+        throw new Error(`Invalid or reserved dynamic tool namespace: ${nsName}`);
+      }
+      if (!nsDesc.trim() || nsDesc.length > NAMESPACE_DESCRIPTION_MAX_UNITS) {
+        throw new Error(`Invalid dynamic tool namespace description: ${nsName}`);
+      }
+      const existingNs = this.namespaces.get(nsName);
+      if (existingNs && existingNs.description !== nsDesc) {
+        throw new Error(`Conflicting description for dynamic tool namespace: ${nsName}`);
+      }
+      this.namespaces.set(nsName, options.namespace);
+    }
     this.tools.set(name, { spec, handler, options });
   }
   definitions(): Json[] { return [...this.tools.values()].map(tool => tool.spec); }
+  packDefinitions(definitions: readonly Json[], packOptions?: { directNamespaces?: Iterable<string> }): Json[] {
+    const directSet = new Set(packOptions?.directNamespaces ?? []);
+    const output: Json[] = [];
+    const groupedTools = new Map<string, Json[]>();
+    for (const entry of definitions) {
+      const row = object(entry);
+      if (string(row.type) === 'namespace') {
+        output.push(entry);
+        continue;
+      }
+      const name = string(row.name);
+      const registered = name ? this.tools.get(name) : undefined;
+      const ns = registered?.options.namespace;
+      if (!ns || directSet.has(ns.name)) {
+        output.push(entry);
+        continue;
+      }
+      let bucket = groupedTools.get(ns.name);
+      if (!bucket) {
+        bucket = [];
+        groupedTools.set(ns.name, bucket);
+        output.push({
+          type: 'namespace',
+          name: ns.name,
+          description: ns.description,
+          tools: bucket,
+        });
+      }
+      bucket.push({
+        ...row,
+        type: typeof row.type === 'string' && row.type ? row.type : 'function',
+        ...(registered.options.deferLoading ? { deferLoading: true } : {}),
+      });
+    }
+    return output;
+  }
   receive(event: ClientEvent, generation = 0): void {
     if (this.closed) return;
     if (this.generation !== generation) { this.invalidate(); this.generation = generation; }
@@ -68,11 +172,15 @@ export class DynamicTools {
     this.completed.clear();
   }
   private async execute(call: JsonObject, sessionId: string, controller: AbortController, revision: number, pending: Pending): Promise<void> {
-    const name = string(call.tool), tool = this.tools.get(name);
+    const rawName = string(call.tool), callNamespace = string(call.namespace);
+    const shortName = callNamespace && rawName.startsWith(`${callNamespace}__`)
+      ? rawName.slice(callNamespace.length + 2)
+      : rawName;
+    const tool = this.tools.get(rawName) ?? this.tools.get(shortName);
     let response: Json, handlerWork: Promise<Json> | undefined;
     if (this.closed || this.pending.size >= 64) response = toolText('The host cannot accept more dynamic calls.', false);
-    else if (string(call.namespace)) response = toolText('This dynamic tool namespace is unsupported.', false);
-    else if (!tool) response = toolText(`Unknown host tool: ${name}`, false);
+    else if (callNamespace && (!tool || tool.options.namespace?.name !== callNamespace)) response = toolText('This dynamic tool namespace is unsupported.', false);
+    else if (!tool) response = toolText(`Unknown host tool: ${rawName}`, false);
     else {
       let cancel!: () => void;
       const aborted = new Promise<Json>(resolve => { cancel = () => resolve(toolText('The host tool was cancelled or timed out.', false)); });

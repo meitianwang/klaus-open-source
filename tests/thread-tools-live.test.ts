@@ -46,7 +46,8 @@ const requestBodies: JsonObject[] = [];
  * When set, the fixture replies with a `tool_use` for this tool instead of text, so
  * a test can drive the engine into asking for permission. Cleared after one reply.
  */
-let scriptedToolCall: { name: string; input: JsonObject } | null = null;
+let scriptedToolCall: { id?: string; name: string; input: JsonObject } | null = null;
+const scriptedToolCalls: Array<{ id?: string; name: string; input: JsonObject }> = [];
 /**
  * When set, the fixture holds each request open until this resolves, so a turn
  * stays RUNNING while a test delivers into it. This is the only way to exercise
@@ -63,12 +64,14 @@ const server = createServer((request, response) => {
     const body = object(JSON.parse(Buffer.concat(chunks).toString()));
     assert.equal(request.headers['x-api-key'], 'fixture-only-key'); modelRequests += 1; requestBodies.push(body);
     if (holdProvider) { holdProvider.requests += 1; await holdProvider.gate; }
-    if (scriptedToolCall) {
+    const queuedCall = scriptedToolCalls.shift() ?? scriptedToolCall;
+    if (queuedCall) {
       // One tool call, then back to text. Shape mirrors memory-snapshots-live: a
       // tool_use block opened with empty input, streamed as input_json_delta, and
       // closed with stop_reason tool_use so the engine treats it as a real call.
-      const call = scriptedToolCall; scriptedToolCall = null;
-      const block = { type: 'tool_use', id: 'fixture-tool-call', name: call.name, input: call.input };
+      if (!scriptedToolCalls.length) scriptedToolCall = null;
+      const call = queuedCall;
+      const block = { type: 'tool_use', id: call.id ?? 'fixture-tool-call', name: call.name, input: call.input };
       const toolEvents = [
         { type: 'message_start', message: { id: 'fixture-tool', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
         { type: 'content_block_start', index: 0, content_block: { ...block, input: {} } },
@@ -566,6 +569,109 @@ h.test('plan mode denies send_message_to_thread outright while read_thread still
     finally {
       await request('session/close', { sessionId: planThread }).catch(() => undefined);
       state.forgetSession(planThread);
+    }
+  }
+});
+
+h.test('packed deferred host namespaces stay out of initial model schemas, unlock by bare short name, and execute via namespace wire calls', async () => {
+  const deferredThread = ids[2]!;
+  const dynamicErrors: string[] = [];
+  let hostReadCalls = 0;
+  const dynamic = new DynamicTools({
+    request,
+    knownSession: id => id === deferredThread,
+    log: message => { if (dynamicErrors.length < 4) dynamicErrors.push(message.slice(-2048)); },
+  });
+  registerThreadTools({
+    register(spec, handler, options) {
+      const name = string(object(spec).name);
+      dynamic.register(spec, async (input, engineId, signal) => {
+        if (name === 'read_thread') hostReadCalls += 1;
+        return handler(input, engineId, signal);
+      }, options);
+    },
+  }, tools, (engineId, signal) => ({
+    ...contextFor(engineId),
+    signal,
+    assertCurrent: () => { signal.throwIfAborted(); assert.equal(engineId, deferredThread, `expected ${deferredThread}, got ${engineId}`); },
+  }));
+  const packedTools = dynamic.packDefinitions(dynamic.definitions());
+  assert.equal(packedTools.length, 1, 'all 12 thread tools pack into one deferred threads namespace');
+  assert.equal(object(packedTools[0]).type, 'namespace', 'packed item type is namespace');
+  assert.equal(object(packedTools[0]).name, 'threads', 'packed namespace name is threads');
+  assert.equal(object((object(packedTools[0]).tools as Json[])[0]).deferLoading, true, 'nested functions carry deferLoading=true');
+
+  const started = object(await request('session/start', {
+    resume: deferredThread,
+    init: {
+      threadId: deferredThread,
+      cwd: profile,
+      provider: { type: 'anthropic', model: 'fixture-thread-model', baseUrl },
+      auth: { type: 'api_key', key: 'fixture-only-key' },
+      dynamicTools: packedTools,
+      permissionMode: 'default',
+      config: { autoMemory: false, autoDream: false, memoryRecall: false, memory: { enabled: false }, thinking: false, maxOutputTokens: 1024 },
+    },
+  }));
+  assert.equal(started.sessionId, deferredThread, `sessionId mismatch: ${String(started.sessionId)}`);
+
+  const approvals: string[] = [];
+  let completed = false;
+  const receive = (event: ClientEvent) => {
+    dynamic.receive(event, engine.generation);
+    if (event.type === 'reverseRequest') approvals.push(event.request.method);
+    if (event.type === 'turnCompleted' && object(event.params).sessionId === deferredThread) completed = true;
+  };
+  engine.client.on('event', receive);
+  await request('session/subscribe', { sessionId: deferredThread });
+  scriptedToolCalls.length = 0;
+  scriptedToolCalls.push(
+    { id: 'fixture-tool-search', name: 'tool_search', input: { query: 'select:read_thread,send_message_to_thread' } },
+    { id: 'fixture-tool-denied', name: 'call_mcp_tool', input: { server: 'threads', name: 'send_message_to_thread', arguments: { threadId: target, prompt: 'Denied in Plan.' } } },
+    { id: 'fixture-tool-call', name: 'call_mcp_tool', input: { server: 'threads', name: 'read_thread', arguments: { threadId: target } } },
+  );
+  try {
+    const beforeRequests = requestBodies.length;
+    await request('turn/start', { sessionId: deferredThread, input: 'Unlock, verify Plan denies mutation, and read the target conversation.' });
+    await waitFor(() => completed, 20_000, 'deferred tool_search + indirect Plan-checked calls turn completed');
+    assert.equal(requestBodies.length, beforeRequests + 4, `expected 4 requests, got ${requestBodies.length - beforeRequests}`);
+
+    const initialToolNames = ((requestBodies[beforeRequests]?.tools as Json[]) ?? []).map(entry => string(object(entry).name));
+    assert(initialToolNames.includes('tool_search') && initialToolNames.includes('call_mcp_tool'),
+      `tool_search + call_mcp_tool are present in initial model tools: ${initialToolNames.join(',')}`);
+    assert(!initialToolNames.includes('read_thread') && !initialToolNames.includes('threads__read_thread'),
+      `deferred host namespace tools are absent from initial model schemas: ${initialToolNames.join(',')}`);
+
+    const secondMessages = requestBodies[beforeRequests + 1]?.messages as Json[];
+    const searchUserBlocks = (object(secondMessages.at(-1)).content as Json[]).map(object);
+    const searchResult = searchUserBlocks.find(block => block.type === 'tool_result' && block.tool_use_id === 'fixture-tool-search');
+    assert(JSON.stringify(searchResult).includes('threads__read_thread') && JSON.stringify(searchResult).includes('threads__send_message_to_thread'),
+      `bare select: returns namespaced schemas: ${JSON.stringify(searchResult)}`);
+
+    const thirdMessages = requestBodies[beforeRequests + 2]?.messages as Json[];
+    const deniedUserBlocks = (object(thirdMessages.at(-1)).content as Json[]).map(object);
+    const deniedResult = deniedUserBlocks.find(block => block.type === 'tool_result' && block.tool_use_id === 'fixture-tool-denied');
+    assert.equal(object(deniedResult).is_error, true, `mutating deferred tool must still be denied in Plan mode: ${JSON.stringify(deniedResult)}`);
+
+    const finalMessages = requestBodies.at(-1)?.messages as Json[];
+    const lastUserBlocks = (object(finalMessages.at(-1)).content as Json[]).map(object);
+    const callResult = lastUserBlocks.find(block => block.type === 'tool_result' && block.tool_use_id === 'fixture-tool-call');
+    assert(callResult, 'final follow-up receives the unlocked namespaced dynamic tool result');
+    assert.notEqual(callResult.is_error, true, `namespaced dynamic tool call failed: ${JSON.stringify(callResult)}`);
+    const resultText = typeof callResult.content === 'string'
+      ? callResult.content
+      : (callResult.content as Json[]).map(item => string(object(item).text)).join('');
+    assert(resultText.includes(target), `the host read_thread payload reached the model: ${resultText}`);
+    assert.equal(hostReadCalls, 1, `host read_thread handler ran once (got ${hostReadCalls})`);
+    assert.deepEqual(approvals, [], `read-only deferred call must not prompt for approval: ${approvals.join(',')}`);
+    assert.deepEqual(dynamicErrors, [], `no dynamic tool protocol errors: ${dynamicErrors.join('; ')}`);
+  } finally {
+    engine.client.off('event', receive);
+    scriptedToolCalls.length = 0;
+    try { await dynamic.close(); }
+    finally {
+      await request('session/close', { sessionId: deferredThread }).catch(() => undefined);
+      state.forgetSession(deferredThread);
     }
   }
 });

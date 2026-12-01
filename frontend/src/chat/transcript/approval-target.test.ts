@@ -90,4 +90,39 @@ describe('the approval target of a cross-conversation write', () => {
     expect(primaryToolTarget('create_thread', { prompt: 'Do the work.' })).toBe('')
     expect(primaryToolTarget('fork_thread', { threadId: 'thread-b' })).toBe('')
   })
+
+  test('namespaced and indirect deferred calls unwrap to the canonical host tool presentation', async () => {
+    const { unwrapIndirectToolCall } = await import('./activity-semantic')
+    const { chatActivityKind, isExplicitMediaGenerationTool } = await import('./chat-activity')
+
+    expect(unwrapIndirectToolCall('threads__send_message_to_thread', { threadId: 't-1', prompt: 'Hello' })).toEqual({
+      toolName: 'send_message_to_thread',
+      args: { threadId: 't-1', prompt: 'Hello' },
+      unwrapped: true,
+    })
+    expect(unwrapIndirectToolCall('cron__CronCreate', { cron: '0 9 * * *', prompt: 'Check build' })).toEqual({
+      toolName: 'CronCreate',
+      args: { cron: '0 9 * * *', prompt: 'Check build' },
+      unwrapped: true,
+    })
+    expect(unwrapIndirectToolCall('call_mcp_tool', {
+      server: 'threads',
+      name: 'send_message_to_thread',
+      arguments: { threadId: 't-2', prompt: 'Ping' },
+    })).toEqual({
+      toolName: 'send_message_to_thread',
+      args: { threadId: 't-2', prompt: 'Ping' },
+      unwrapped: true,
+    })
+    expect(primaryToolTarget('threads__send_message_to_thread', { threadId: 'thread-b', prompt: 'Review PR.' }))
+      .toBe('thread-b — Review PR.')
+    expect(primaryToolTarget('call_mcp_tool', {
+      name: 'threads__send_message_to_thread',
+      arguments: { threadId: 'thread-c', prompt: 'Ship it.' },
+    })).toBe('thread-c — Ship it.')
+    expect(toolValueText('threads__send_message_to_thread', { threadId: 'thread-b', prompt: 'x'.repeat(500) })).toBe('')
+    expect(chatActivityKind('threads__send_message_to_thread')).toBe('send')
+    expect(isExplicitMediaGenerationTool('media__generate_image')).toBe(true)
+    expect(isExplicitMediaGenerationTool('visuals__show_widget')).toBe(false)
+  })
 })

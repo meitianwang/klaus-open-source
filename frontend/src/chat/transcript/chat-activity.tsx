@@ -165,7 +165,7 @@ function isGeneratedMediaInspection(toolName: string, args: unknown, inspectable
  * as text without image media items.
  */
 export function isExplicitMediaGenerationTool(toolName: string, args?: unknown): boolean {
-  const effective = args !== undefined ? unwrapIndirectToolCall(toolName, args).toolName : toolName
+  const effective = unwrapIndirectToolCall(toolName, args).toolName
   const kind = mediaGenerationKind(effective || '')
   return kind === 'image' || kind === 'video'
 }
@@ -195,7 +195,7 @@ export function collectTerminalGeneratedMediaPaths(
     }
   }
   for (const raw of tools) {
-    const unwrapped = raw.args !== undefined ? unwrapIndirectToolCall(raw.toolName, raw.args) : { toolName: raw.toolName, args: raw.args }
+    const unwrapped = unwrapIndirectToolCall(raw.toolName, raw.args)
     const name = (unwrapped.toolName || '').toLowerCase().replace(/^functions[._]/, '')
     if (isExplicitMediaGenerationTool(unwrapped.toolName)) {
       const consumed = consumedSourceImageKeys(unwrapped.args)
@@ -263,7 +263,7 @@ export function loadedActivityToolNames(tools: ChatActivityTool[]): Set<string> 
 }
 
 export function mcpActivitySource(toolName: string, args?: unknown): string | null {
-  const effective = args !== undefined ? unwrapIndirectToolCall(toolName, args).toolName : toolName
+  const effective = unwrapIndirectToolCall(toolName, args).toolName
   return /^mcp__(.+?)__.+$/.exec(effective)?.[1]?.trim() || null
 }
 
@@ -324,7 +324,7 @@ export function isCompactActivityTool(toolName: string, args?: unknown): boolean
  * so the summary text appears only on the surface that asked for it.
  */
 export function isPetPillOnlyTool(toolName: string, args?: unknown): boolean {
-  const effective = args !== undefined ? unwrapIndirectToolCall(toolName, args).toolName : toolName
+  const effective = unwrapIndirectToolCall(toolName, args).toolName
   return effective === 'update_running_summary'
 }
 

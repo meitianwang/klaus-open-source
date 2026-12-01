@@ -237,7 +237,7 @@ import { deleteCronTaskWithSessions, type CronCleanupDeps } from '../services/cr
 import { CronRuntime } from '../services/cron-runtime';
 import { CRON_TOOL_SPECS, executeCronTool } from '../services/cron-tools';
 import { backfillCronAutomationSessionMetadata } from '../services/cron-metadata';
-import { DynamicTools } from '../sessions/dynamic-tools';
+import { DynamicTools, HOST_DEFERRED_TOOL_NAMESPACES } from '../sessions/dynamic-tools';
 import type { WindowsProfileResult } from './windows-profile';
 import { registerFileExtensionHandlers } from '../ipc/handlers/extensions';
 import { FileExtensionService } from '../services/extensions/management';
@@ -923,12 +923,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const historyAllowed = remoteScoped === null && !isFriendTask
         && Boolean(computerHistory ? computerHistory.getSettings().enabled : false);
       const botAllowed = remoteScoped === null && !isFriendTask;
-      return withBotToolsGate(
+      const hasPeerBots = Boolean(bots?.hasTargetablePeerBotForSession(rendererId));
+      const gatedCatalog = withBotToolsGate(
         withComputerHistoryToolGate(withFriendToolsGate(friendScoped, friendsEnabled(configRoot)), historyAllowed),
         botAllowed,
         isBotCoordinator,
         isBotLookAround,
+        hasPeerBots,
       );
+      return dynamicTools
+        ? dynamicTools.packDefinitions(gatedCatalog, { directNamespaces: isBotCoordinator ? ['threads'] : [] })
+        : gatedCatalog;
     },
     productContextNote: rendererId => [productContextNote(), runningSummaryContextNote(runningSummaryAvailable(desktopPet?.snapshot())),
       !workspaces.remoteBinding(rendererId) ? workspaceDependencyNote() : '',
@@ -1110,7 +1115,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const result = await widgets.run(args, context.sessionId, callId);
     context.assertCurrent();
     return result;
-  });
+  }, { namespace: HOST_DEFERRED_TOOL_NAMESPACES.visuals, deferLoading: true });
   dynamicTools.register(COMPUTER_HISTORY_TOOL_SPEC, (args, engineId, signal) => {
     const context = hostToolContext(engineId, signal);
     context.assertCurrent();
@@ -1268,7 +1273,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     emit('app:preferences-changed', { key: 'cron' });
     if (callerBot) bots?.notifyChanged();
     return result;
-  });
+  }, { namespace: HOST_DEFERRED_TOOL_NAMESPACES.cron, deferLoading: true });
   early.add(() => dynamicTools?.close());
   cronRuntime = new CronRuntime({
     store: cronStore, newSession: options => {
@@ -1701,12 +1706,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const id = state.bindings().find(binding => binding.engineId === engineId)?.rendererId;
     if (!id) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The Canvas task is no longer active');
     return canvasByWindow.get(sessionMainWindow(id).webContents.id)!.executeCheck(id, object(args) ?? {});
-  });
+  }, { namespace: HOST_DEFERRED_TOOL_NAMESPACES.visuals, deferLoading: true });
   dynamicTools.register(canvas.documentToolSpec(), (args, engineId) => {
     const id = state.bindings().find(binding => binding.engineId === engineId)?.rendererId;
     if (!id) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The Canvas task is no longer active');
     return canvas.executeDocument(object(args) ?? {});
-  });
+  }, { namespace: HOST_DEFERRED_TOOL_NAMESPACES.visuals, deferLoading: true });
   digram = new DigramService({
     configRoot, pluginRoot: () => digramPluginPath, windowId: window.webContents.id, ownsWindow: id => mainWindows.has(id), emit: (channel, value) => {
       if (channel === 'digram:render-request') sendToMainWindow(focusedMainWindow(), channel, value);

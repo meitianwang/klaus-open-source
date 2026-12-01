@@ -17,15 +17,28 @@ export interface UnwrappedToolCall {
 }
 
 const PROJECTED_HOST_MCP_SERVER = /^mcp__host-(browser|prototype|digram|video-editing|design|ppt|photo-editing|motion-graphics|equity(?:-research)?|model3d|macos-[a-z0-9-]+)__/i
+const HOST_DYNAMIC_NAMESPACE_NAMES: ReadonlySet<string> = new Set(['threads', 'media', 'cron', 'visuals'])
+const HOST_DYNAMIC_NAMESPACE_PREFIX = /^(?:functions[._])?(?:threads|media|cron|visuals)(?:__|\.)([A-Za-z0-9_-]+)$/i
+
+function stripHostDynamicNamespace(name: string): string | null {
+  const match = HOST_DYNAMIC_NAMESPACE_PREFIX.exec(name.trim())
+  return match?.[1] ?? null
+}
 
 /**
- * Unwrap an indirect `call_mcp_tool` invocation into its target tool name and
- * inner arguments so activity rows, summaries, icons and detail panels present
- * the real tool action rather than the static transport wrapper.
+ * Unwrap an indirect `call_mcp_tool` invocation or a namespaced host dynamic
+ * tool (`threads__*`, `media__*`, `cron__*`, `visuals__*`) into its target tool
+ * name and inner arguments so activity rows, summaries, icons and detail panels
+ * present the real tool action rather than the transport wrapper.
  */
 export function unwrapIndirectToolCall(toolName: string, input?: unknown): UnwrappedToolCall {
   const normalized = (toolName || '').toLowerCase().replace(/^functions[._]/, '')
-  if (normalized !== 'call_mcp_tool') return { toolName, args: input, unwrapped: false }
+  if (normalized !== 'call_mcp_tool') {
+    const stripped = stripHostDynamicNamespace(toolName || '')
+    return stripped
+      ? { toolName: stripped, args: input, unwrapped: true }
+      : { toolName, args: input, unwrapped: false }
+  }
   let parsed = input
   if (typeof parsed === 'string') {
     try { parsed = JSON.parse(parsed) } catch { return { toolName, args: input, unwrapped: false } }
@@ -40,9 +53,11 @@ export function unwrapIndirectToolCall(toolName: string, input?: unknown): Unwra
   }
   const rawServer = typeof wrapper.server === 'string' ? wrapper.server.trim() : ''
   let resolvedName = rawServer && !rawName.startsWith('mcp__')
-    ? `mcp__${rawServer}__${rawName}`
+    ? (HOST_DYNAMIC_NAMESPACE_NAMES.has(rawServer.toLowerCase()) ? `${rawServer}__${rawName}` : `mcp__${rawServer}__${rawName}`)
     : rawName
-  if (resolvedName === 'app_state_query') resolvedName = 'klaus_query'
+  const strippedNamespace = stripHostDynamicNamespace(resolvedName)
+  if (strippedNamespace) resolvedName = strippedNamespace
+  else if (resolvedName === 'app_state_query') resolvedName = 'klaus_query'
   else if (resolvedName === 'app_state_action') resolvedName = 'klaus_action'
   else resolvedName = resolvedName.replace(PROJECTED_HOST_MCP_SERVER, (_, surface: string) => `mcp__klaus-${surface.toLowerCase()}__`)
   let innerArgs: unknown = wrapper.arguments === undefined || wrapper.arguments === null ? {} : wrapper.arguments
@@ -199,7 +214,7 @@ export const FRIEND_SEND_TOOLS: ReadonlySet<string> = new Set(['send_message_to_
 const FRIEND_TOOLS: ReadonlySet<string> = new Set(['list_friends', ...FRIEND_SEND_TOOLS])
 
 export function friendSendToolName(toolName: string, input?: unknown): string | null {
-  const effective = input !== undefined ? unwrapIndirectToolCall(toolName, input).toolName : toolName
+  const effective = unwrapIndirectToolCall(toolName, input).toolName
   const name = effective.toLowerCase().replace(/^functions[._]/, '')
   return FRIEND_SEND_TOOLS.has(name) ? name : null
 }

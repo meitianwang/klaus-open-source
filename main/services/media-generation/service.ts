@@ -332,6 +332,11 @@ export class MediaGenerationService {
   }
 }
 
+const MEDIA_GENERATION_NAMESPACE = {
+  name: 'media',
+  description: 'Generate or edit images, videos, spoken audio, and music with the configured multimodal backends.',
+} as const;
+
 export function registerMediaGenerationTools(dynamic: DynamicTools, service: MediaGenerationService,
   context: (name: GenerationTool, engineSessionId: string, signal: AbortSignal) => GenerationContext | Promise<GenerationContext>): void {
   // Fixed declarations keep an existing writer usable after an in-place model
@@ -339,5 +344,5 @@ export function registerMediaGenerationTools(dynamic: DynamicTools, service: Med
   for (const spec of GENERATION_TOOL_SPECS) dynamic.register(spec, async (input, sessionId, signal) => {
     try { return await service.execute(spec.name as GenerationTool, input, await context(spec.name as GenerationTool, sessionId, signal)); }
     catch (error) { return toolText(mediaGenerationErrorText(error), false); }
-  }, { timeoutMs: LIMITS.videoMs + 30_000 });
+  }, { timeoutMs: LIMITS.videoMs + 30_000, namespace: MEDIA_GENERATION_NAMESPACE, deferLoading: true });
 }
