@@ -9902,6 +9902,7 @@ async function ensureSession(pending?: PendingComposerSubmission) {
         saveRunModeForDraft(info.id)
         forgetRunModeForDraft(null)
       }
+      seedPromotedComposerPreferences(info.id, inheritedWorkMode)
       if (welcomeWorkMode === inheritedWorkMode) welcomeWorkMode = null
       window.dispatchEvent(new CustomEvent('klaus:session-change', { detail: { sessionId: info.id, promotedFromWelcome: true } }))
       if (pending) {
@@ -9921,6 +9922,7 @@ async function ensureSession(pending?: PendingComposerSubmission) {
     renderSessionList()
     return info.id
   })
+  const fallbackInheritedWorkMode = welcomeWorkMode
   promoteInflight = promotion
   try {
     const id = await promotion
@@ -9938,7 +9940,7 @@ async function ensureSession(pending?: PendingComposerSubmission) {
         preparingSubmissions.promote(null, id)
         await window.klaus?.browserUse?.setConversation?.(id).catch(() => {})
         if (window.currentSessionId === id && !pending.cancelled) {
-          seedPromotedComposerPreferences(id, welcomeWorkMode)
+          seedPromotedComposerPreferences(id, welcomeWorkMode ?? fallbackInheritedWorkMode)
           welcomeWorkMode = null
           visiblePendingSubmissionId = null
           window.dispatchEvent(new CustomEvent('klaus:session-change', { detail: { sessionId: id, promotedFromWelcome: true } }))
@@ -11021,6 +11023,7 @@ async function submitTurnPayload(targetSessionId: string, payload: OutgoingPaylo
   // creation wait; painting it again here would duplicate the row.
   if (!options.skipOptimistic) renderLocalUserPayload(targetSessionId, payload, { pending: true })
   try {
+    await flushPendingWorkModeMutation(targetSessionId)
     await klausApi.chat.send(
       targetSessionId,
       payload.finalText,
@@ -11590,7 +11593,10 @@ async function queueFollowUp(targetSessionId: string, payload: OutgoingPayload |
     pendingQueueAdditions.delete(key)
     return { status: 'refused', id, item }
   }
-  const result = await runClientQueueMutation<{ ok?: boolean }>(targetSessionId, id, () => klausApi.chat.clientQueueAdd(targetSessionId, id, item, anchors))
+  const result = await runClientQueueMutation<{ ok?: boolean }>(targetSessionId, id, async () => {
+    await flushPendingWorkModeMutation(targetSessionId)
+    return klausApi.chat.clientQueueAdd(targetSessionId, id, item, anchors)
+  })
   // Archive/delete cleanup consumes the record. A late refusal must not recreate
   // a row for a conversation the user has already removed.
   if (pendingQueueAdditions.get(key) !== pending) return { status: 'discarded', id, item }
@@ -11721,6 +11727,7 @@ async function steerFollowUp(targetSessionId: string, payload: OutgoingPayload |
   delivery('pending')
   let result
   try {
+    await flushPendingWorkModeMutation(targetSessionId)
     result = await klausApi.chat.followUp(targetSessionId, steeredPayload.finalText,
       steeredPayload.media.length > 0 ? steeredPayload.media : undefined,
       { ...sentUserDisplayMetadata(steeredPayload), clientMessageId: messageId, steerMessageId: messageId, expectedTurnId: targetTurnId })
@@ -14351,14 +14358,52 @@ let composerUltraEnabled = false
 type WelcomeWorkMode = 'orchestrate' | 'ultra' | 'off' | null
 let welcomeWorkMode: WelcomeWorkMode = null
 let workModeMutationRevision = 0
+let workModeMutationsInFlight = 0
+const pendingWorkModeMutations = new Map<string, Promise<boolean>>()
+
+function workModeScopeKey(sessionId: string | null | undefined): string {
+  return sessionId || '__welcome__'
+}
+
+async function flushPendingWorkModeMutation(sessionId: string | null | undefined): Promise<void> {
+  const inflight = pendingWorkModeMutations.get(workModeScopeKey(sessionId))
+  if (!inflight) return
+  try { await inflight } catch {}
+}
 
 function currentComposerExecutionMode(): SessionExecutionMode {
   return resolveSessionExecutionMode({ ultraMode: composerUltraEnabled, orchestrationMode: composerOrchestrateEnabled })
 }
 
 function syncExecutionModeSelect() {
+  const mode = currentComposerExecutionMode()
+  if (typeof executionModeSelectEl !== 'undefined' && executionModeSelectEl) {
+    executionModeSelectEl.dataset.mode = mode
+  }
   if (typeof executionModeApi !== 'undefined' && executionModeApi) {
-    executionModeApi.setValue(currentComposerExecutionMode())
+    executionModeApi.setValue(mode)
+  }
+  if (typeof executionModeSelectEl !== 'undefined' && executionModeSelectEl && typeof tt === 'function') {
+    const trigger = executionModeSelectEl.querySelector?.('.kls-select-trigger')
+    if (trigger) {
+      const labelKey = mode === 'orchestrate'
+        ? 'exec_mode_orchestrate'
+        : mode === 'parallel'
+          ? 'exec_mode_parallel'
+          : 'exec_mode_default'
+      trigger.setAttribute('aria-label', `${tt('exec_mode_aria_label')}: ${tt(labelKey)}`)
+      const activeSessionId = window.currentSessionId
+      const running = Boolean(activeSessionId && getSessionStream(activeSessionId).running)
+      const isOpen = executionModeSelectEl.classList.contains('open')
+      const tooltipFree = Boolean(executionModeSelectEl.closest?.('[data-klaus-tooltips="off"], [data-mode="side-chat"]'))
+      if (running && !isOpen && !tooltipFree) {
+        trigger.setAttribute('data-klaus-tip', tt('exec_mode_running_switch_tooltip'))
+        trigger.setAttribute('data-klaus-tip-placement', 'top')
+      } else {
+        trigger.removeAttribute('data-klaus-tip')
+        trigger.removeAttribute('data-klaus-tip-placement')
+      }
+    }
   }
 }
 
@@ -14373,6 +14418,17 @@ function patchCachedSessionWorkModes(sessionId: string | null, patch: { ultraMod
   if (cached) composerPreferencesBySession.set(sessionId, { ...cached, ...patch })
   if (composerPreferencesSnapshot && composerPreferencesSnapshot.sessionId === sessionId) {
     composerPreferencesSnapshot = { ...composerPreferencesSnapshot, ...patch }
+    if (composerPreferencesSnapshot.items?.length) {
+      mainModelApi?.setItems(composerPreferencesSnapshot.items, {
+        value: composerPreferencesSnapshot.mode,
+        thinkingLevel: composerPreferencesSnapshot.thinkingLevel,
+        ultraMode: composerPreferencesSnapshot.ultraMode,
+        fastMode: composerPreferencesSnapshot.fastMode,
+        fastModeSupported: composerPreferencesSnapshot.fastModeSupported,
+        fastModeBilling: composerPreferencesSnapshot.fastModeBilling,
+        unavailable: composerPreferencesSnapshot.unavailable,
+      })
+    }
   }
 }
 
@@ -14394,6 +14450,7 @@ function clearUnresolvedSessionWorkModeBadges() {
 }
 
 function handleExternalWorkModePreferenceChange(key: string) {
+  if (workModeMutationsInFlight > 0) return
   if (window.currentSessionId === null && (key === 'composer.orchestration_mode' || key === 'composer.ultra_mode')) {
     welcomeWorkMode = null
   }
@@ -14440,13 +14497,10 @@ function replaceComposerShortcutDraft(value: string, caret: number) {
 }
 
 async function setComposerExecutionMode(mode: SessionExecutionMode, explicitSessionId?: string | null): Promise<boolean> {
-  if (explicitSessionId === undefined && typeof isComposerRunContextVisible === 'function' && !isComposerRunContextVisible()) {
-    syncExecutionModeSelect()
-    return false
-  }
   const nextFlags = executionModeFlags(mode)
   const sourceSessionId = explicitSessionId ?? window.currentSessionId
   if (!sourceSessionId && explicitSessionId === undefined) {
+    const scopeKey = workModeScopeKey(null)
     const revision = ++workModeMutationRevision
     const prevWelcome = welcomeWorkMode
     const prevOrchestrate = composerOrchestrateEnabled
@@ -14456,32 +14510,44 @@ async function setComposerExecutionMode(mode: SessionExecutionMode, explicitSess
     composerUltraEnabled = nextFlags.ultraMode
     patchCachedSessionWorkModes(null, nextFlags)
     updateWorkModeBadges()
-    try {
-      if (mode === 'orchestrate') {
-        await klausApi.session.setOrchestrationMode(true, null)
-      } else if (mode === 'parallel') {
-        await klausApi.session.setUltraMode(true, null)
-      } else {
-        await Promise.all([
-          klausApi.session.setOrchestrationMode(false, null),
-          klausApi.session.setUltraMode(false, null),
-        ])
+    workModeMutationsInFlight++
+    const run = async (): Promise<boolean> => {
+      try {
+        if (mode === 'orchestrate') {
+          await klausApi.session.setOrchestrationMode(true, null)
+        } else if (mode === 'parallel') {
+          await klausApi.session.setUltraMode(true, null)
+        } else {
+          if (prevOrchestrate) await klausApi.session.setOrchestrationMode(false, null)
+          if (prevUltra) await klausApi.session.setUltraMode(false, null)
+          if (!prevOrchestrate && !prevUltra) {
+            await klausApi.session.setOrchestrationMode(false, null)
+            await klausApi.session.setUltraMode(false, null)
+          }
+        }
+        return true
+      } catch {
+        if (revision === workModeMutationRevision && window.currentSessionId === null) {
+          welcomeWorkMode = prevWelcome
+          composerOrchestrateEnabled = prevOrchestrate
+          composerUltraEnabled = prevUltra
+          patchCachedSessionWorkModes(null, { ultraMode: prevUltra, orchestrationMode: prevOrchestrate })
+          updateWorkModeBadges()
+        }
+        showToast(tt(mode === 'orchestrate' ? 'orchestrate_mode_failed' : mode === 'parallel' ? 'ultra_mode_failed' : 'exec_mode_failed'))
+        return false
       }
-      return true
-    } catch {
-      if (revision === workModeMutationRevision && window.currentSessionId === null) {
-        welcomeWorkMode = prevWelcome
-        composerOrchestrateEnabled = prevOrchestrate
-        composerUltraEnabled = prevUltra
-        patchCachedSessionWorkModes(null, { ultraMode: prevUltra, orchestrationMode: prevOrchestrate })
-        updateWorkModeBadges()
-      }
-      showToast(tt(mode === 'orchestrate' ? 'orchestrate_mode_failed' : mode === 'parallel' ? 'ultra_mode_failed' : 'exec_mode_failed'))
-      return false
     }
+    const task = run().finally(() => {
+      workModeMutationsInFlight = Math.max(0, workModeMutationsInFlight - 1)
+      if (pendingWorkModeMutations.get(scopeKey) === task) pendingWorkModeMutations.delete(scopeKey)
+    })
+    pendingWorkModeMutations.set(scopeKey, task)
+    return task
   }
   const targetSessionId = sourceSessionId
   if (!targetSessionId || (explicitSessionId === undefined && sourceSessionId !== window.currentSessionId)) return false
+  const scopeKey = workModeScopeKey(targetSessionId)
   const revision = ++workModeMutationRevision
   const prevOrchestrate = composerOrchestrateEnabled
   const prevUltra = composerUltraEnabled
@@ -14499,30 +14565,41 @@ async function setComposerExecutionMode(mode: SessionExecutionMode, explicitSess
     patchCachedSessionWorkModes(targetSessionId, nextFlags)
     updateWorkModeBadges()
   }
-  try {
-    if (mode === 'orchestrate') {
-      await klausApi.session.setOrchestrationMode(true, targetSessionId)
-    } else if (mode === 'parallel') {
-      await klausApi.session.setUltraMode(true, targetSessionId)
-    } else {
-      await Promise.all([
-        klausApi.session.setOrchestrationMode(false, targetSessionId),
-        klausApi.session.setUltraMode(false, targetSessionId),
-      ])
+  workModeMutationsInFlight++
+  const run = async (): Promise<boolean> => {
+    try {
+      if (mode === 'orchestrate') {
+        await klausApi.session.setOrchestrationMode(true, targetSessionId)
+      } else if (mode === 'parallel') {
+        await klausApi.session.setUltraMode(true, targetSessionId)
+      } else {
+        if (prevOrchestrate) await klausApi.session.setOrchestrationMode(false, targetSessionId)
+        if (prevUltra) await klausApi.session.setUltraMode(false, targetSessionId)
+        if (!prevOrchestrate && !prevUltra) {
+          await klausApi.session.setOrchestrationMode(false, targetSessionId)
+          await klausApi.session.setUltraMode(false, targetSessionId)
+        }
+      }
+      composerPreferencesBySession.delete(null)
+      if (revision === workModeMutationRevision && targetSessionId === window.currentSessionId) {
+        composerOrchestrateEnabled = nextFlags.orchestrationMode
+        composerUltraEnabled = nextFlags.ultraMode
+        patchCachedSessionWorkModes(targetSessionId, nextFlags)
+        updateWorkModeBadges()
+      }
+      return true
+    } catch {
+      restore()
+      showToast(tt(mode === 'orchestrate' ? 'orchestrate_mode_failed' : mode === 'parallel' ? 'ultra_mode_failed' : 'exec_mode_failed'))
+      return false
     }
-    composerPreferencesBySession.delete(null)
-    if (revision === workModeMutationRevision && targetSessionId === window.currentSessionId) {
-      composerOrchestrateEnabled = nextFlags.orchestrationMode
-      composerUltraEnabled = nextFlags.ultraMode
-      patchCachedSessionWorkModes(targetSessionId, nextFlags)
-      updateWorkModeBadges()
-    }
-    return true
-  } catch {
-    restore()
-    showToast(tt(mode === 'orchestrate' ? 'orchestrate_mode_failed' : mode === 'parallel' ? 'ultra_mode_failed' : 'exec_mode_failed'))
-    return false
   }
+  const task = run().finally(() => {
+    workModeMutationsInFlight = Math.max(0, workModeMutationsInFlight - 1)
+    if (pendingWorkModeMutations.get(scopeKey) === task) pendingWorkModeMutations.delete(scopeKey)
+  })
+  pendingWorkModeMutations.set(scopeKey, task)
+  return task
 }
 
 async function setComposerOrchestrateMode(next: boolean, explicitSessionId?: string | null): Promise<boolean> {
@@ -14542,6 +14619,10 @@ function updateWorkModeBadges() {
 }
 
 function syncWorkModeBadgesFromPreferences(snapshot: ComposerPreferencesSnapshot) {
+  if (pendingWorkModeMutations.has(workModeScopeKey(snapshot.sessionId))) {
+    updateWorkModeBadges()
+    return
+  }
   const resolved = snapshot.sessionId === null ? effectiveWelcomeWorkModes(snapshot) : { ultraMode: Boolean(snapshot.ultraMode), orchestrationMode: Boolean(snapshot.orchestrationMode) }
   composerUltraEnabled = resolved.ultraMode
   composerOrchestrateEnabled = resolved.orchestrationMode && !composerUltraEnabled
@@ -16133,14 +16214,20 @@ const executionModeApi = executionModeSelectEl && window.klsSelect
   ? window.klsSelect.bind(executionModeSelectEl, {
       items: executionModeItems(),
       value: currentComposerExecutionMode(),
-      align: 'end',
+      align: 'start',
+      direction: 'up',
       ariaLabelKey: 'exec_mode_aria_label',
+      ariaLabelWithValue: true,
+      onOpenChange: () => {
+        syncExecutionModeSelect()
+      },
       onChange: (value: string) => {
         const next: SessionExecutionMode = value === 'orchestrate' || value === 'parallel' ? value : 'default'
         void setComposerExecutionMode(next)
       },
     })
   : null
+syncExecutionModeSelect()
 
 const runModeApi = runModeSelectEl && window.klsSelect
   ? window.klsSelect.bind(runModeSelectEl, {
@@ -16209,22 +16296,6 @@ function renderComposerBranchLabel() {
   syncTruncatedTip(branchBtn, branchLabelEl, branch)
 }
 
-function isComposerRunContextVisible() {
-  const sessionId = window.currentSessionId
-  const pending = sessionId
-    ? [...pendingComposerSubmissions.values()].find(submission => submission.sessionId === sessionId)
-    : visiblePendingSubmissionId ? pendingComposerSubmissions.get(visiblePendingSubmissionId) : undefined
-  const streamId = sessionId || pending?.viewId
-  const stream = streamId ? chatStreamStore.getState().sessions[streamId] : undefined
-  return runContextRowVisible({
-    editable: canEditProjectForCurrentConversation(),
-    pendingSubmission: !!pending,
-    running: !!(stream?.running || sessionId && runningSessions.has(sessionId)),
-    liveUnitCount: stream?.liveUnits.length || 0,
-    history: stream?.history,
-  })
-}
-
 // Hide setup as soon as a submitted message owns this surface, independently
 // from the draft editability needed to finish first-turn workspace preparation.
 function syncComposerContextRowVisibility() {
@@ -16242,7 +16313,6 @@ function syncComposerContextRowVisibility() {
     liveUnitCount: stream?.liveUnits.length || 0,
     history: stream?.history,
   })
-  if (!visible && typeof executionModeApi !== 'undefined' && executionModeApi) executionModeApi.close?.()
   if (composerContextRowEl.hidden !== !visible) composerContextRowEl.hidden = !visible
   if (typeof deviceLocationController !== 'undefined' && deviceLocationController) deviceLocationController.refresh()
 }
@@ -16931,6 +17001,7 @@ async function refreshCatalogSource(source: string) {
 function syncComposerInferenceStatus() {
   const mainId = window.currentSessionId
   mainModelApi?.setRuntime(mainId ? getSessionStream(mainId) : null)
+  syncExecutionModeSelect()
   for (const runtime of sidePaneRuntimes.values()) runtime.syncRuntime?.()
 }
 // Successful catalogs are shared by both pickers and send preflight. Changes
@@ -16977,6 +17048,7 @@ function applyCachedComposerPreferences(sessionId: string | null): boolean {
     // while the async refresh rebuilds the model rows.
     permissionSelectApi?.setValue(cached.permissionMode)
     if (cached.permissionAvailable === false) permissionSelectApi?.setUnavailable()
+    if (typeof syncWorkModeBadgesFromPreferences === 'function') syncWorkModeBadgesFromPreferences(cached)
     return false
   }
   const hydrated = { ...cached, items: cachedItems }
@@ -17224,6 +17296,8 @@ void refreshComposerPreferences()
 function refreshComposerSelectorTranslations() {
   mainModelApi?.refresh()
   for (const runtime of sidePaneRuntimes.values()) runtime.refreshSelectors?.()
+  executionModeApi?.refresh()
+  syncExecutionModeSelect()
   permissionSelectApi?.refresh()
 }
 

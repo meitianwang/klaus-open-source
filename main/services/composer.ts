@@ -568,10 +568,13 @@ export class ComposerService {
       assertCurrent?.();
       const sessionId = sessionIdOf(payload);
       const previous = readSessionUltraMode(sessionId, this.configRoot);
+      const previousDefaultUltra = payload.updateDefaults !== false && sessionId
+        ? readSessionUltraMode('', this.configRoot)
+        : previous;
       // Enabling Ultra clears the conversation's orchestration switch inside the
       // same transaction, so that notice follows the same rule as the reverse one.
       const previousOrchestration = enabled ? readSessionOrchestrationMode(sessionId, this.configRoot) : false;
-      const defaultOrchestration = enabled && payload.updateDefaults !== false && sessionId
+      const defaultOrchestration = payload.updateDefaults !== false
         ? readSessionOrchestrationMode('', this.configRoot)
         : false;
       const values = permission === undefined ? undefined : await this.engine.resolved(sessionId ? await this.deps.sessionCwd?.(sessionId) : undefined);
@@ -595,7 +598,9 @@ export class ComposerService {
         }
         throw error;
       }
-      this.deps.push('app:preferences-changed', { key: 'composer.ultra_mode' });
+      if (previous !== enabled || previousDefaultUltra !== enabled) {
+        this.deps.push('app:preferences-changed', { key: 'composer.ultra_mode' });
+      }
       // Only a mode that actually changed state is announced. Announcing a key
       // the write did not touch makes every open composer drop its resolved state.
       if (previousOrchestration || defaultOrchestration) this.deps.push('app:preferences-changed', { key: 'composer.orchestration_mode' });
@@ -620,8 +625,11 @@ export class ComposerService {
       assertCurrent?.();
       const sessionId = sessionIdOf(payload);
       const previous = readSessionOrchestrationMode(sessionId, this.configRoot);
+      const previousDefaultOrchestration = payload.updateDefaults !== false && sessionId
+        ? readSessionOrchestrationMode('', this.configRoot)
+        : previous;
       const previousUltra = enabled ? readSessionUltraMode(sessionId, this.configRoot) : false;
-      const defaultUltra = enabled && payload.updateDefaults !== false && sessionId
+      const defaultUltra = payload.updateDefaults !== false
         ? readSessionUltraMode('', this.configRoot)
         : false;
       const values = permission === undefined ? undefined : await this.engine.resolved(sessionId ? await this.deps.sessionCwd?.(sessionId) : undefined);
@@ -645,7 +653,9 @@ export class ComposerService {
         }
         throw error;
       }
-      this.deps.push('app:preferences-changed', { key: 'composer.orchestration_mode' });
+      if (previous !== enabled || previousDefaultOrchestration !== enabled) {
+        this.deps.push('app:preferences-changed', { key: 'composer.orchestration_mode' });
+      }
       if (previousUltra || defaultUltra) this.deps.push('app:preferences-changed', { key: 'composer.ultra_mode' });
       if (permission !== undefined) this.deps.push('app:preferences-changed', { key: 'composer.permission_mode' });
       return { ok: true };

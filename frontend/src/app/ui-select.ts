@@ -54,20 +54,27 @@ export interface SelectApi {
 
 export interface BindOptions {
   onChange?: (value: string) => void
+  onOpenChange?: (open: boolean) => void
   items?: SelectItem[]
   value?: unknown
   placeholder?: string
   hideSelected?: boolean
   disabled?: boolean
   align?: 'start' | 'end'
+  direction?: 'down' | 'up'
   ariaLabelKey?: string
+  ariaLabelWithValue?: boolean
 }
 
-// Position a panel below its trigger in viewport coords. Flips horizontally
-// when overflowing right (or aligns right edges when align === 'end'), vertically
-// when overflowing bottom. Same algorithm as cron.js's positionPopup so behavior
-// matches across the app.
-function positionPanel(trigger: HTMLElement, panel: HTMLElement, align: 'start' | 'end' = 'start') {
+// Position a panel below or above its trigger in viewport coords. Flips horizontally
+// when overflowing right (or aligns right edges when align === 'end'), and vertically
+// when overflowing the chosen edge.
+function positionPanel(
+  trigger: HTMLElement,
+  panel: HTMLElement,
+  align: 'start' | 'end' = 'start',
+  direction: 'down' | 'up' = 'down',
+) {
   const rect = trigger.getBoundingClientRect()
   // A transformed or filtered ancestor (a modal's entrance animation carries a
   // transform; overlays carry backdrop-filter) becomes the containing block
@@ -110,7 +117,12 @@ function positionPanel(trigger: HTMLElement, panel: HTMLElement, align: 'start' 
     left = Math.max(8, Math.min(rect.right - pr.width, maxRight - pr.width)) - originX
     panel.style.left = `${left}px`
   }
-  if (pr.bottom > window.innerHeight - 8) {
+  if (direction === 'up') {
+    const above = rect.top - pr.height - 4
+    const maxTop = Math.max(8, window.innerHeight - pr.height - 8)
+    top = (above >= 8 ? above : Math.min(rect.bottom + 4, maxTop)) - originY
+    panel.style.top = `${top}px`
+  } else if (pr.bottom > window.innerHeight - 8) {
     top = Math.max(8, rect.top - pr.height - 4) - originY
     panel.style.top = `${top}px`
   }
@@ -123,14 +135,19 @@ function positionPanel(trigger: HTMLElement, panel: HTMLElement, align: 'start' 
 // is underneath. Re-position every frame while open; writes happen only when
 // the trigger actually moved or the panel drifted, so an idle open menu costs
 // one rect read per frame.
-function trackPanel(trigger: HTMLElement, panel: HTMLElement, align: () => 'start' | 'end'): () => void {
+function trackPanel(
+  trigger: HTMLElement,
+  panel: HTMLElement,
+  align: () => 'start' | 'end',
+  direction: () => 'down' | 'up',
+): () => void {
   let last: { x: number; y: number; w: number; h: number; top: string; left: string } | null = null
   let frame = 0
   const tick = () => {
     const rect = trigger.getBoundingClientRect()
     if (!last || last.x !== rect.left || last.y !== rect.top || last.w !== rect.width || last.h !== rect.height
       || panel.style.top !== last.top || panel.style.left !== last.left) {
-      positionPanel(trigger, panel, align())
+      positionPanel(trigger, panel, align(), direction())
       last = { x: rect.left, y: rect.top, w: rect.width, h: rect.height, top: panel.style.top, left: panel.style.left }
     }
     frame = requestAnimationFrame(tick)
@@ -150,7 +167,12 @@ document.addEventListener('click', (e) => {
 })
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return
-  for (const inst of instances) if (inst.el.classList.contains('open')) inst.close()
+  for (const inst of instances) {
+    if (!inst.el.classList.contains('open')) continue
+    const focusInside = inst.el.contains(document.activeElement)
+    inst.close()
+    if (focusInside) inst.el.querySelector<HTMLElement>('.kls-select-trigger')?.focus?.()
+  }
 })
 // Close on scroll — a fixed-position panel would otherwise detach from its
 // trigger when the page scrolls underneath it.
@@ -182,7 +204,8 @@ function renderItems(
     ? items.filter(it => String(it.value) !== String(selectedValue))
     : items
   panel.innerHTML = visibleItems.map(it => {
-    const sel = String(it.value) === String(selectedValue) ? ' is-selected' : ''
+    const isSelected = String(it.value) === String(selectedValue)
+    const sel = isSelected ? ' is-selected' : ''
     const label = escapeHtml(labelOf(it))
     // Panel rows intentionally carry no native title tooltip — hover bubbles
     // over dropdown options read as noise (product decision, applies to every
@@ -194,7 +217,7 @@ function renderItems(
     // user-controlled strings here.
     const iconHtml = it.iconHtml ? `<span class="kls-select-icon" aria-hidden="true">${it.iconHtml}</span>` : ''
     const off = it.disabled ? ' is-disabled' : ''
-    return `<button type="button" class="kls-select-item${sel}${off}" data-value="${escapeAttr(it.value)}"${it.disabled ? ' aria-disabled="true"' : ''}>${iconHtml}<span class="kls-select-item-copy"><span class="kls-select-item-label">${label}</span>${descHtml}</span></button>`
+    return `<button type="button" role="option" aria-selected="${isSelected ? 'true' : 'false'}" class="kls-select-item${sel}${off}" data-value="${escapeAttr(it.value)}"${it.disabled ? ' aria-disabled="true"' : ''}>${iconHtml}<span class="kls-select-item-copy"><span class="kls-select-item-label">${label}</span>${descHtml}</span></button>`
   }).join('')
 }
 
@@ -276,20 +299,24 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
   function open() {
     // One dropdown at a time: claiming closes every other registered overlay,
     // sibling ui-selects and the composer/sidebar popovers included.
+    const wasOpen = root.classList.contains('open')
     claimOverlay(overlayIdForElement(root, 'ui-select'))
     root.classList.add('open')
     trigger!.setAttribute('aria-expanded', 'true')
     panel!.hidden = false
-    positionPanel(trigger!, panel!, currentOpts.align ?? 'start')
+    positionPanel(trigger!, panel!, currentOpts.align ?? 'start', currentOpts.direction ?? 'down')
     stopTracking?.()
-    stopTracking = trackPanel(trigger!, panel!, () => currentOpts.align ?? 'start')
+    stopTracking = trackPanel(trigger!, panel!, () => currentOpts.align ?? 'start', () => currentOpts.direction ?? 'down')
+    if (!wasOpen) currentOpts.onOpenChange?.(true)
   }
   function close() {
+    const wasOpen = root.classList.contains('open')
     root.classList.remove('open')
     trigger!.setAttribute('aria-expanded', 'false')
     panel!.hidden = true
     stopTracking?.()
     stopTracking = null
+    if (wasOpen) currentOpts.onOpenChange?.(false)
   }
   function destroy() {
     close()
@@ -298,13 +325,18 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
     delete (root as any).__klsSelect
   }
   function refresh() {
-    if (currentOpts.ariaLabelKey && typeof (window as any).tt === 'function') {
-      trigger!.setAttribute('aria-label', (window as any).tt(currentOpts.ariaLabelKey))
-    }
     renderItems(panel!, items!, value, resolveLabel, resolveTooltip, resolveDescription, hideSelected())
     const match = items!.find(it => String(it.value) === String(value))
-    textEl!.textContent = match ? resolveLabel(match) : placeholder()
+    const selectedText = match ? resolveLabel(match) : placeholder()
+    textEl!.textContent = selectedText
     textEl!.classList.toggle('is-placeholder', !match && !!placeholder())
+    if (currentOpts.ariaLabelKey && typeof (window as any).tt === 'function') {
+      const baseLabel = (window as any).tt(currentOpts.ariaLabelKey)
+      trigger!.setAttribute(
+        'aria-label',
+        currentOpts.ariaLabelWithValue && selectedText ? `${baseLabel}: ${selectedText}` : baseLabel,
+      )
+    }
     // Mirror the selected item's icon onto the trigger so the closed pill
     // shows the same glyph as the panel row (matches the toolbar reference
     // where each mode pill renders its own icon next to the label).
@@ -363,10 +395,43 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
   panel!.setAttribute('role', 'listbox')
   setDisabled(opts.disabled === true)
 
+  function enabledPanelButtons(): HTMLButtonElement[] {
+    return [...panel!.querySelectorAll<HTMLButtonElement>('.kls-select-item:not(.is-disabled)')]
+  }
+
   trigger!.addEventListener('click', (e) => {
     e.stopPropagation()
     if (root.classList.contains('is-disabled')) return
     root.classList.contains('open') ? close() : open()
+  })
+  trigger!.addEventListener('keydown', (e) => {
+    if (root.classList.contains('is-disabled')) return
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    if (!root.classList.contains('open')) open()
+    const buttons = enabledPanelButtons()
+    const selected = buttons.find(btn => btn.classList.contains('is-selected'))
+      ?? (e.key === 'ArrowUp' ? buttons[buttons.length - 1] : buttons[0])
+    selected?.focus?.()
+  })
+  panel!.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      close()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const buttons = enabledPanelButtons()
+    if (buttons.length === 0) return
+    e.preventDefault()
+    const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement)
+    const nextIndex = e.key === 'Home'
+      ? 0
+      : e.key === 'End'
+        ? buttons.length - 1
+        : e.key === 'ArrowDown'
+          ? (currentIndex + 1) % buttons.length
+          : (currentIndex <= 0 ? buttons.length - 1 : currentIndex - 1)
+    buttons[nextIndex]?.focus?.()
   })
   panel!.addEventListener('click', (e) => {
     const item = (e.target as HTMLElement).closest<HTMLElement>('.kls-select-item')

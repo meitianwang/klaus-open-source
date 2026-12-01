@@ -98,6 +98,12 @@ export class ModelUpdates {
     await this.changed(id, current.origin);
   }
 
+  /** True while a live background publication is still settling and has not failed. */
+  inFlight(id: string): boolean {
+    const current = this.changes.get(id);
+    return Boolean(this.workers.has(id) && current && !current.failed);
+  }
+
   /** Admission joins preparation and confirmation; it never silently uses the cached provider. */
   async refresh(id: string, binding: ModelUpdateBinding): Promise<void> {
     this.deps.ensure(id, binding);

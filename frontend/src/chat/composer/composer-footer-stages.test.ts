@@ -40,6 +40,7 @@ describe('composer footer narrow-width progression', () => {
     const plusIdx = inputRowMarkup.indexOf('id="composer-plus-btn"')
     const authIdx = inputRowMarkup.indexOf('id="auth-mode-pill-host"')
     const modelIdx = inputRowMarkup.indexOf('id="main-model-select"')
+    const execIdx = inputRowMarkup.indexOf('id="execution-mode-select"')
     const permIdx = inputRowMarkup.indexOf('id="permission-select"')
     const ctxIdx = inputRowMarkup.indexOf('id="ctx-usage-chip"')
     const voiceIdx = inputRowMarkup.indexOf('id="voice-input-btn"')
@@ -47,7 +48,8 @@ describe('composer footer narrow-width progression', () => {
     expect(plusIdx).toBeGreaterThanOrEqual(0)
     expect(plusIdx).toBeLessThan(authIdx)
     expect(authIdx).toBeLessThan(modelIdx)
-    expect(modelIdx).toBeLessThan(permIdx)
+    expect(modelIdx).toBeLessThan(execIdx)
+    expect(execIdx).toBeLessThan(permIdx)
     expect(permIdx).toBeLessThan(ctxIdx)
     expect(ctxIdx).toBeLessThan(voiceIdx)
     expect(voiceIdx).toBeLessThan(sendIdx)
@@ -57,6 +59,17 @@ describe('composer footer narrow-width progression', () => {
     expect(styles).not.toContain('.input-row #auth-mode-pill { order:')
     expect(styles).not.toContain(`.input-row ${PERMISSIONS} { order:`)
     expect(styles).not.toContain(`.input-row ${MODELS} { order:`)
+  })
+
+  test('stage 520px collapses execution mode to icon-only and stage 340px hides only the default mode', () => {
+    const collapse = block(styles, '@container composer-footer (max-width: 520px)')
+    expect(collapse).toContain('#execution-mode-select :is(.kls-select-text, .kls-select-caret)')
+    expect(collapse).toContain('display: none')
+    expect(collapse).toContain('width: 28px')
+
+    const hideDefault = block(styles, '@container composer-footer (max-width: 340px)')
+    expect(hideDefault).toContain('#execution-mode-select:not([data-mode="orchestrate"]):not([data-mode="parallel"])')
+    expect(hideDefault).toContain('display: none')
   })
 
   test('stage 480px drops the permission label and caret but keeps the model label', () => {

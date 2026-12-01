@@ -81,7 +81,7 @@
 /* The implementation decision temporarily occupies the draft surface without consuming it. */
 #input-wrapper:has(#planning-decision-panel:not([hidden])) #input-area { padding: 4px 8px; border: 0; background: transparent; box-shadow: none; }
 #input-wrapper:has(#planning-decision-panel:not([hidden])) #input-area > :not(.input-row) { display: none; }
-#input-wrapper:has(#planning-decision-panel:not([hidden])) .input-row > :not(#main-model-select) { display: none; }
+#input-wrapper:has(#planning-decision-panel:not([hidden])) .input-row > :not(#main-model-select, #execution-mode-select) { display: none; }
 #planning-work-panel, #goal-work-panel { min-height: 0; height: 100%; }
 .artifacts-panel:not([data-mode="planning"]) #planning-work-panel, .artifacts-panel:not([data-mode="goal"]) #goal-work-panel { display: none; }
 .artifacts-panel[data-mode="planning"] .artifacts-section, .artifacts-panel[data-mode="goal"] .artifacts-section { display: none; }

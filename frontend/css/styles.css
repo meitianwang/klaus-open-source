@@ -3595,24 +3595,103 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 }
 .composer-branch-btn .branch-caret { width: 12px; height: 12px; flex-shrink: 0; }
 .composer-execution-mode-select {
-  margin-left: auto;
   flex: 0 0 auto;
 }
+#execution-mode-select .kls-select-trigger {
+  color: var(--fg-tertiary);
+  gap: 6px;
+}
+#execution-mode-select .kls-select-trigger:hover,
+#execution-mode-select.open .kls-select-trigger {
+  color: var(--fg-secondary);
+  background: var(--input-chip-hover);
+}
+#execution-mode-select .kls-select-trigger-icon {
+  width: 14px;
+  height: 14px;
+}
+#execution-mode-select[data-mode="orchestrate"] {
+  --exec-mode-tint: #8b5cf6;
+}
+[data-theme="dark"] #execution-mode-select[data-mode="orchestrate"] {
+  --exec-mode-tint: #a98bff;
+}
+#execution-mode-select[data-mode="parallel"] {
+  --exec-mode-tint: #d6489a;
+}
+[data-theme="dark"] #execution-mode-select[data-mode="parallel"] {
+  --exec-mode-tint: #f07ab8;
+}
+#execution-mode-select:is([data-mode="orchestrate"], [data-mode="parallel"]) .kls-select-trigger {
+  color: var(--exec-mode-tint);
+  background: var(--bg-hover);
+}
+#execution-mode-select:is([data-mode="orchestrate"], [data-mode="parallel"]) .kls-select-trigger:hover,
+#execution-mode-select:is([data-mode="orchestrate"], [data-mode="parallel"]).open .kls-select-trigger {
+  color: var(--exec-mode-tint);
+  background: var(--input-chip-hover);
+}
+#execution-mode-select:is([data-mode="orchestrate"], [data-mode="parallel"]) .kls-select-caret {
+  color: var(--exec-mode-tint);
+}
+#execution-mode-select .kls-select-panel,
 .composer-execution-mode-select .kls-select-panel {
   width: max-content;
-  max-width: min(332px, calc(100vw - 24px));
+  min-width: 300px;
+  max-width: min(380px, calc(100vw - 16px));
+  padding: 4px;
+  border-radius: 18px;
+  box-shadow: 0 8px 20px rgb(0 0 0 / 8%);
 }
-.composer-execution-mode-select .kls-select-item {
+#execution-mode-select .kls-select-item,
+.composer-execution-mode-select.kls-select--flat .kls-select-item {
+  min-height: 43px;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 13px;
   white-space: normal;
-  align-items: flex-start;
+  align-items: center;
+  color: var(--fg);
+  font-size: var(--text-body-sm);
+  font-weight: var(--weight-medium);
 }
-.composer-execution-mode-select .kls-select-icon {
-  margin-top: 2px;
+#execution-mode-select .kls-select-item-copy,
+.composer-execution-mode-select .kls-select-item-copy {
+  gap: 0;
 }
+#execution-mode-select .kls-select-item-label,
+.composer-execution-mode-select .kls-select-item-label {
+  line-height: 1.35;
+}
+#execution-mode-select .kls-select-item-desc,
 .composer-execution-mode-select .kls-select-item-desc {
   white-space: normal;
+  font-size: var(--text-body-sm);
+  line-height: 1.35;
+  color: var(--fg-tertiary);
+  font-weight: var(--weight-regular);
   overflow: visible;
   text-overflow: clip;
+}
+#execution-mode-select .kls-select-item.is-selected,
+#execution-mode-select .kls-select-item:hover,
+#execution-mode-select .kls-select-item:focus-visible,
+.composer-execution-mode-select.kls-select--flat .kls-select-item.is-selected,
+.composer-execution-mode-select.kls-select--flat .kls-select-item:hover,
+.composer-execution-mode-select.kls-select--flat .kls-select-item:focus-visible {
+  color: var(--fg);
+  font-weight: var(--weight-medium);
+  background: var(--bg-hover);
+}
+#execution-mode-select .kls-select-item::after,
+.composer-execution-mode-select .kls-select-item::after {
+  margin-left: 8px;
+  align-self: center;
+}
+#execution-mode-select .kls-select-icon,
+.composer-execution-mode-select .kls-select-icon {
+  width: 16px;
+  height: 16px;
 }
 
 /* Composer surface — one card chrome for both docks (welcome slot and chat):
@@ -5874,6 +5953,16 @@ body.sidebar-collapsed #settings-view {
   flex: 1 1 auto;
   min-width: 0;
 }
+@container composer-footer (max-width: 520px) {
+  #execution-mode-select :is(.kls-select-text, .kls-select-caret) {
+    display: none;
+  }
+  #execution-mode-select .kls-select-trigger {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+}
 @container composer-footer (max-width: 480px) {
   :is(#permission-select, #side-permission-select, #left-side-permission-select) :is(.kls-select-text, .kls-select-caret) {
     display: none;
@@ -5887,12 +5976,17 @@ body.sidebar-collapsed #settings-view {
     display: none;
   }
 }
+@container composer-footer (max-width: 340px) {
+  #execution-mode-select:not([data-mode="orchestrate"]):not([data-mode="parallel"]) {
+    display: none;
+  }
+}
 @container composer-footer (max-width: 300px) {
   :is(#permission-select, #side-permission-select, #left-side-permission-select) {
     display: none;
   }
 }
-:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #permission-select, :is(#side-permission-select, #left-side-permission-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-text {
+:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #execution-mode-select, #permission-select, :is(#side-permission-select, #left-side-permission-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-text {
   line-height: var(--leading-composer-control);
 }
 /* The friend intent host is created at runtime and stays hidden until a
@@ -11976,7 +12070,7 @@ button.slash-pill { cursor: pointer; }
 [data-theme="dark"] :is(.kls-attach-thumb, .sent-image-card) img { box-shadow: inset 0 0 0 .5px rgba(255,255,255,.14); }
 .kls-paste-card-open { border-radius: 10px; inset: 0; }
 .kls-paste-card-remove { z-index: 3; }
-#composer-plus-btn, :is(#main-model-select, #permission-select) .kls-select-trigger, .goal-mode-badge { height: 28px; border-radius: 7px; }
+#composer-plus-btn, :is(#main-model-select, #execution-mode-select, #permission-select) .kls-select-trigger, .goal-mode-badge { min-height: 0; height: 28px; border-radius: 7px; }
 #composer-context-row > button, #composer-context-row .kls-select-trigger { height: 26px; border-radius: 7px; }
 
 .slash-pill, button.slash-pill { border: none; margin: 0; font-family: inherit; box-sizing: border-box; appearance: none; }

@@ -53,7 +53,7 @@ import { ModelFeatureSettings } from '../main/services/model-features';
 import { delegationProtocolNote, productContextNote } from '../main/services/klaus-control';
 import { THREAD_TOOL_SPECS } from '../main/services/thread-tools';
 import { CRON_TOOL_SPECS } from '../main/services/cron-tools';
-import { bindSessionWorkdir, readSessionModel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
+import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
 import { ComposerService } from '../main/services/composer';
 import { kvGet, kvSet, withSettingsDb } from '../main/services/settings';
 import { recordCompletedSessionReply, recordInitialSessionRecency } from '../main/services/session-recency';
@@ -4954,6 +4954,40 @@ h.test('a lost model ACK blocks cached-provider inference until a confirmed repl
   assertEqual(state.inferenceUncertain('thread'), false, 'new complete selection restores known ownership');
   assertEqual(rowAt(client.sent('session/reconfigureModel'), 1, 'retry').expectedRevision, 1, 'retry rereads engine state instead of overwriting with the old CAS');
   assertEqual(client.sentSubmit('start-if-idle').length, 1, 'only the confirmed retry starts');
+});
+
+h.test('switching execution mode mid-turn and steering immediately joins the in-flight reconfiguration', async () => {
+  const root = byoRoot(), client = modelChangeClient().replySubmit('steer'), { service, state } = serviceWith(client, root);
+  await service.resolveLiveSession('thread');
+  state.markTurnRunning('thread', 'running-turn');
+  let releaseReconfigure!: () => void;
+  const original = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method, params) => {
+    const reply = await original(method, params);
+    if (method === 'session/reconfigureModel') {
+      await new Promise<void>(resolve => { releaseReconfigure = resolve; });
+    }
+    return reply;
+  };
+  applySessionOrchestrationSelection('thread', true, root);
+  state.markModelChanged('thread');
+  await service.publishInferenceChanges('thread');
+  await waitFor(() => Boolean(releaseReconfigure), 1000, 'background reconfiguration started after fence');
+  assertEqual(state.inferenceUncertain('thread'), true, 'reconfiguration is still in flight');
+
+  const steerPromise = service.followUp('thread', { text: 'steer with orchestration', expectedTurnId: 'running-turn' });
+  releaseReconfigure();
+  const result = object(await steerPromise);
+  assertEqual(result?.ok, true, 'steer succeeds once the in-flight mode publication settles');
+  assertEqual(state.inferenceUncertain('thread'), false, 'publication settled cleanly');
+  const publishedInit = object(rowAt(client.sent('session/reconfigureModel'), 0, 'mode reconfigure').init);
+  assertEqual(publishedInit?.orchestrationMode, true, 'orchestration mode published');
+  assertEqual(client.sentSubmit('steer').length, 1, 'mid-turn steer submitted after mode publication');
+  assertEqual(
+    client.calls.filter(call => ['session/reconfigureModel', 'turn/submit'].includes(call.method)).map(call => call.method).join(','),
+    'session/reconfigureModel,turn/submit',
+    'steer waits for mode publication before submitting',
+  );
 });
 
 h.test('a newer preference arriving during reconfiguration is applied before admitting a turn', async () => {

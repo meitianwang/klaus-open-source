@@ -961,7 +961,7 @@ export function applySessionUltraSelection(
   if (permissionPolicy !== undefined && !decodeRuntimePolicy(permissionPolicy)) throw new IpcHandlerError('BAD_REQUEST', 'invalid permission policy');
   return withSettingsTransaction(configRoot, db => {
     ensureTables(db, configRoot);
-    const keys = updateDefaults ? ['composer.ultra_mode', ...(enabled ? ['composer.orchestration_mode'] : [])] : [];
+    const keys = updateDefaults ? ['composer.ultra_mode', 'composer.orchestration_mode'] : [];
     const previous = keys.map(key => ({ key, value: get(db, key) }));
     const session = sessionId
       ? db.prepare('SELECT enabled, updated_at FROM session_ultra_modes WHERE session_id = ?').get(sessionId) as { enabled: number; updated_at: number } | undefined
@@ -975,10 +975,10 @@ export function applySessionUltraSelection(
     if (updateDefaults) {
       if (enabled) {
         put(db, 'composer.ultra_mode', '1');
-        db.prepare('DELETE FROM settings WHERE key = ?').run('composer.orchestration_mode');
       } else {
         db.prepare('DELETE FROM settings WHERE key = ?').run('composer.ultra_mode');
       }
+      db.prepare('DELETE FROM settings WHERE key = ?').run('composer.orchestration_mode');
     }
     const now = Math.max(
       Date.now(),
@@ -989,13 +989,12 @@ export function applySessionUltraSelection(
     const permissionJson = permissionPolicy ? JSON.stringify({ policy: permissionPolicy }) : undefined;
     if (sessionId && permissionJson) db.prepare('INSERT INTO session_runtime_policies (session_id, policy_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET policy_json = excluded.policy_json, updated_at = excluded.updated_at').run(sessionId, permissionJson, now);
     if (sessionId) {
+      if (!enabled) seedWorkModesIn(db, sessionId);
       db.prepare('INSERT INTO session_ultra_modes (session_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at')
         .run(sessionId, enabled ? 1 : 0, now);
       if (enabled) {
         db.prepare('INSERT INTO session_orchestration_modes (session_id, enabled, updated_at) VALUES (?, 0, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = 0, updated_at = excluded.updated_at')
           .run(sessionId, now);
-      } else {
-        seedWorkModesIn(db, sessionId);
       }
     }
     const written = keys.map(key => ({ key, value: get(db, key) }));
@@ -1054,7 +1053,7 @@ export function applySessionOrchestrationSelection(
   if (permissionPolicy !== undefined && !decodeRuntimePolicy(permissionPolicy)) throw new IpcHandlerError('BAD_REQUEST', 'invalid permission policy');
   return withSettingsTransaction(configRoot, db => {
     ensureTables(db, configRoot);
-    const keys = updateDefaults ? ['composer.orchestration_mode', ...(enabled ? ['composer.ultra_mode'] : [])] : [];
+    const keys = updateDefaults ? ['composer.orchestration_mode', 'composer.ultra_mode'] : [];
     const previous = keys.map(key => ({ key, value: get(db, key) }));
     const session = sessionId
       ? db.prepare('SELECT enabled, updated_at FROM session_orchestration_modes WHERE session_id = ?').get(sessionId) as { enabled: number; updated_at: number } | undefined
@@ -1068,10 +1067,10 @@ export function applySessionOrchestrationSelection(
     if (updateDefaults) {
       if (enabled) {
         put(db, 'composer.orchestration_mode', '1');
-        db.prepare('DELETE FROM settings WHERE key = ?').run('composer.ultra_mode');
       } else {
         db.prepare('DELETE FROM settings WHERE key = ?').run('composer.orchestration_mode');
       }
+      db.prepare('DELETE FROM settings WHERE key = ?').run('composer.ultra_mode');
     }
     const now = Math.max(
       Date.now(),
@@ -1085,6 +1084,7 @@ export function applySessionOrchestrationSelection(
         .run(sessionId, permissionJson, now);
     }
     if (sessionId) {
+      if (!enabled) seedWorkModesIn(db, sessionId);
       db.prepare('INSERT INTO session_orchestration_modes (session_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at')
         .run(sessionId, enabled ? 1 : 0, now);
       if (enabled) {

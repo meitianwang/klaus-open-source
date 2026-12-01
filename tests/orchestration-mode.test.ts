@@ -364,6 +364,54 @@ h.test('enabling Orchestration or Parallel mode in a session seeds subsequent ne
   assert.equal(readSessionUltraMode('new-after-orch', root), true);
 });
 
+h.test('switching back to Default mode clears cross-session defaults and skips no-op preference broadcasts', async () => {
+  const root = fresh();
+  const pushed: unknown[] = [];
+  const values = runtimePolicyConfig(presetRuntimePolicy('default')) as JsonObject;
+  const service = new ComposerService({
+    configRoot: root,
+    push: (channel: string, payload: unknown) => pushed.push({ channel, payload }),
+    onSessionConfigChanged: () => {},
+    request: async (method: string, raw: Json) => {
+      if (method === 'config/read') return { values: structuredClone(values), resolved: structuredClone(values), version: '1' };
+      if (method === 'config/batchWrite') {
+        const params = object(raw);
+        for (const item of params.edits as Json[]) {
+          const edit = object(item);
+          if (edit.value === null) delete values[String(edit.keyPath)];
+          else values[String(edit.keyPath)] = edit.value!;
+        }
+        return { version: '1' };
+      }
+      return {};
+    },
+  });
+
+  // s1 starts in Parallel, then s2 switches global defaults to Orchestrate.
+  await service.setUltraMode({ sessionId: 's1', enabled: true });
+  await service.setOrchestrationMode({ sessionId: 's2', enabled: true });
+  assert.equal(readSessionUltraMode('s1', root), true);
+  assert.equal(readSessionOrchestrationMode('', root), true);
+
+  // Returning s1 to Default mode clears both s1's Parallel flag and the remembered Orchestrate default.
+  pushed.length = 0;
+  await service.setUltraMode({ sessionId: 's1', enabled: false });
+  assert.equal(readSessionUltraMode('s1', root), false);
+  assert.equal(readSessionOrchestrationMode('s1', root), false);
+  assert.equal(readSessionUltraMode('', root), false);
+  assert.equal(readSessionOrchestrationMode('', root), false);
+  assert.deepEqual(pushed, [
+    { channel: 'app:preferences-changed', payload: { key: 'composer.ultra_mode' } },
+    { channel: 'app:preferences-changed', payload: { key: 'composer.orchestration_mode' } },
+  ]);
+
+  // Repeating false writes when already in Default mode emits no spurious broadcasts.
+  pushed.length = 0;
+  await service.setOrchestrationMode({ sessionId: 's1', enabled: false });
+  await service.setUltraMode({ sessionId: 's1', enabled: false });
+  assert.deepEqual(pushed, []);
+});
+
 void h.finish(process.argv[2] ?? join(tmpdir(), 'orchestration-mode-result.json'), 'orchestration-mode').then(code => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
   process.exitCode = code;

@@ -5420,6 +5420,14 @@ export class SessionService {
     // default, and the queue snapshot it pushes back then reported `priority:"next"` — i.e.
     // the message the user typed mid-turn was scheduled AFTER the running turn instead of
     // folded into it (`main.rs:6845-6852`).
+    if ((!this.deps.state.inferenceUncertain(rendererId) || this.modelUpdates.inFlight(rendererId))
+      && this.deps.state.inferencePending(rendererId)) {
+      try {
+        await this.refreshInferenceNow(rendererId, client, engineId);
+      } catch (error) {
+        return { ok: false, error: sessionFailureMessage(error) };
+      }
+    }
     this.requireTurnAuthorization(rendererId);
     let input: Json;
     try {

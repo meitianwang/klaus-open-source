@@ -3900,6 +3900,7 @@ browser_ext_connected: 'Extension connected',
     exec_mode_orchestrate: 'Orchestrate mode',
     exec_mode_parallel: 'Parallel mode',
     exec_mode_failed: 'Failed to switch execution mode',
+    exec_mode_running_switch_tooltip: 'Mode changes take effect on your next message',
     // 当前分支行上的未提交改动：本地模式只读计数，Worktree 模式是可点开关
     // （Qoder `branch.selector.uncommitted` / `includeUncommitted`）。
     branch_uncommitted_count: 'Uncommitted: {count} files',
@@ -8286,6 +8287,7 @@ browser_ext_connected: '扩展已连接',
     exec_mode_orchestrate: '编排模式',
     exec_mode_parallel: '并行模式',
     exec_mode_failed: '切换运行模式失败',
+    exec_mode_running_switch_tooltip: '切换模式将在下次发消息时生效',
     // 当前分支行上的未提交改动：本地模式只读计数，Worktree 模式是可点开关
     // （Qoder `branch.selector.uncommitted` / `includeUncommitted`）。
     branch_uncommitted_count: '未提交：{count} 个文件',

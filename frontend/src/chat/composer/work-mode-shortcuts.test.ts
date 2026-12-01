@@ -308,10 +308,13 @@ describe('welcome work mode draft lifecycle', () => {
   const source = createSourceFile('chat.ts', readFileSync(new URL('../chat.ts', import.meta.url), 'utf8'), ScriptTarget.ESNext, true)
   const names = [
     'toggleComposerSpecEnabled',
+    'workModeScopeKey',
+    'flushPendingWorkModeMutation',
     'currentComposerExecutionMode',
     'syncExecutionModeSelect',
     'effectiveWelcomeWorkModes',
     'patchCachedSessionWorkModes',
+    'handleExternalWorkModePreferenceChange',
     'seedPromotedComposerPreferences',
     'setComposerExecutionMode',
     'setComposerOrchestrateMode',
@@ -343,6 +346,9 @@ describe('welcome work mode draft lifecycle', () => {
       composerOrchestrateEnabled: false,
       welcomeWorkMode: null,
       workModeMutationRevision: 0,
+      workModeMutationsInFlight: 0,
+      pendingWorkModeMutations: new Map<string, Promise<boolean>>(),
+      getSessionStream: () => ({ running: false }),
       composerPreferencesRevision: 0,
       composerPreferencesSnapshot: null,
       composerPreferencesBySession: new Map<string | null, any>(),
@@ -407,13 +413,33 @@ describe('welcome work mode draft lifecycle', () => {
     expect(f.executionSelectValues.at(-1)).toBe('default')
   })
 
-  test('Plan mode composes with Orchestrate and Parallel without clearing the draft execution mode, and running sessions reject edits', async () => {
+  test('Plan mode composes with Orchestrate and Parallel without clearing the draft execution mode, and active conversations allow mid-session mode switches', async () => {
     const f = fixture()
+    let ariaLabel = ''
+    let runningTip = ''
+    let dataMode = 'default'
+    let selectOpen = false
+    f.context.executionModeSelectEl = {
+      classList: { contains: (cls: string) => cls === 'open' && selectOpen },
+      closest: () => null,
+      dataset: { get mode() { return dataMode }, set mode(next: string) { dataMode = next } },
+      querySelector: () => ({
+        setAttribute: (name: string, value: string) => {
+          if (name === 'aria-label') ariaLabel = value
+          if (name === 'data-klaus-tip') runningTip = value
+        },
+        removeAttribute: (name: string) => {
+          if (name === 'data-klaus-tip') runningTip = ''
+        },
+      }),
+    }
     f.context.composerPreferencesBySession.set(null, { sessionId: null, ultraMode: false, orchestrationMode: false })
     f.context.window.currentSessionId = 'sess-1'
     expect(await f.api.setComposerExecutionMode('parallel')).toBe(true)
     expect(f.ultraCalls).toEqual([{ enabled: true, sessionId: 'sess-1' }])
     expect(f.context.composerPreferencesBySession.has(null)).toBe(false)
+    expect(dataMode).toBe('parallel')
+    expect(ariaLabel).toBe('exec_mode_aria_label: exec_mode_parallel')
 
     f.ultraCalls.length = 0
     await f.api.toggleComposerSpecEnabled()
@@ -422,11 +448,47 @@ describe('welcome work mode draft lifecycle', () => {
     expect(f.api.composerUltraEnabled).toBe(true)
     expect(f.api.currentComposerExecutionMode()).toBe('parallel')
 
-    // Once the conversation starts running, run-context hides and rejects edits.
+    // Even after the conversation is active/running (run-context hidden), switching
+    // the execution mode succeeds so it can take effect on the next user message.
     f.setRunContextVisible(false)
-    expect(await f.api.setComposerExecutionMode('orchestrate')).toBe(false)
-    expect(f.orchestrationCalls).toEqual([])
+    expect(await f.api.setComposerExecutionMode('orchestrate')).toBe(true)
+    expect(f.orchestrationCalls).toEqual([{ enabled: true, sessionId: 'sess-1' }])
+    expect(f.api.currentComposerExecutionMode()).toBe('orchestrate')
+    expect(dataMode).toBe('orchestrate')
+    expect(ariaLabel).toBe('exec_mode_aria_label: exec_mode_orchestrate')
+    expect(runningTip).toBe('')
+
+    // While a turn is running, closed trigger carries next-message tooltip; opening hides it.
+    f.context.getSessionStream = () => ({ running: true })
+    f.api.syncExecutionModeSelect()
+    expect(runningTip).toBe('exec_mode_running_switch_tooltip')
+    selectOpen = true
+    f.api.syncExecutionModeSelect()
+    expect(runningTip).toBe('')
+  })
+
+  test('in-flight mode switch suppresses stale self-echoes and flushPendingWorkModeMutation awaits completion', async () => {
+    const f = fixture()
+    await f.api.setComposerExecutionMode('parallel')
     expect(f.api.currentComposerExecutionMode()).toBe('parallel')
+
+    let resolveClear!: () => void
+    f.context.klausApi.session.setUltraMode = () => new Promise<void>(resolve => { resolveClear = resolve })
+    const switchPromise = f.api.setComposerExecutionMode('default')
+    expect(f.api.currentComposerExecutionMode()).toBe('default')
+
+    // Intermediate preference echo with stale ultraMode:true cannot flip UI back to parallel
+    f.api.handleExternalWorkModePreferenceChange('composer.orchestration_mode')
+    f.api.syncWorkModeBadgesFromPreferences({ sessionId: null, ultraMode: true, orchestrationMode: false } as any)
+    expect(f.api.currentComposerExecutionMode()).toBe('default')
+
+    let flushed = false
+    const flushPromise = f.api.flushPendingWorkModeMutation(null).then(() => { flushed = true })
+    expect(flushed).toBe(false)
+    resolveClear()
+    await Promise.all([switchPromise, flushPromise])
+    expect(flushed).toBe(true)
+    expect(f.api.currentComposerExecutionMode()).toBe('default')
   })
 
   test('promoting a welcome draft seeds the promoted session with the picked mode', () => {
