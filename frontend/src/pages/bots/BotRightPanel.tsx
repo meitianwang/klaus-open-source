@@ -2177,7 +2177,7 @@ export function BotRightPanel() {
   const snap = useBotsState()
   const activeGroup = snap.subMode === 'group' ? findBotGroupById(snap.activeGroupId) : null
   const currentSessionId = typeof window !== 'undefined' ? ((window as any).currentSessionId as string | undefined) : undefined
-  const activeBot = findBotByHomeSessionId(currentSessionId) ?? findBotById(snap.activeBotId) ?? snap.bots[0] ?? null
+  const activeBot = findBotById(snap.activeBotId) ?? findBotByHomeSessionId(currentSessionId) ?? snap.bots[0] ?? null
 
   useEffect(() => {
     if (activeGroup) {
@@ -2200,14 +2200,14 @@ export function BotRightPanel() {
     const running = activeGroup.workingBotIds.length > 0
       || Boolean(room?.messages.some(m => m.turns.some(tr => tr.status === 'queued' || tr.status === 'streaming')))
     return (
-      <div className={styles.rightPanelRoot}>
+      <div key={`group:${activeGroup.id}`} className={styles.rightPanelRoot}>
         <BotGroupPanelHeader group={activeGroup} running={running} />
         {snap.panelMode === 'bot-persona' || snap.settingsOpenInPanel ? (
           <BotGroupSettingsTabContent key={activeGroup.id} group={activeGroup} />
         ) : snap.panelMode === 'bot-chats' ? (
-          <BotChatsTabContent tasks={groupTasks} showBotOwner />
+          <BotChatsTabContent key={`group:${activeGroup.id}`} tasks={groupTasks} showBotOwner />
         ) : (
-          <BotGroupItemsTabContent group={activeGroup} />
+          <BotGroupItemsTabContent key={activeGroup.id} group={activeGroup} />
         )}
       </div>
     )
@@ -2220,7 +2220,7 @@ export function BotRightPanel() {
   const metrics = computeBotMetrics(activeBot, snap)
 
   return (
-    <div className={styles.rightPanelRoot}>
+    <div key={`bot:${activeBot.id}`} className={styles.rightPanelRoot}>
       <BotPanelHeader
         bot={activeBot}
         working={metrics.workingCount > 0}
@@ -2229,9 +2229,9 @@ export function BotRightPanel() {
       {snap.panelMode === 'bot-persona' || snap.settingsOpenInPanel ? (
         <BotPersonaTabContent key={activeBot.id} bot={activeBot} />
       ) : snap.panelMode === 'bot-chats' ? (
-        <BotChatsTabContent tasks={tasks} />
+        <BotChatsTabContent key={`bot:${activeBot.id}`} tasks={tasks} />
       ) : (
-        <BotItemsTabContent bot={activeBot} activity={activity} tasks={tasks} />
+        <BotItemsTabContent key={activeBot.id} bot={activeBot} activity={activity} tasks={tasks} />
       )}
     </div>
   )

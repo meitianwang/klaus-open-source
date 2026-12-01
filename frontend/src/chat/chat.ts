@@ -1361,6 +1361,8 @@ let lastExtensionSubView: ExtensionSubView = 'mcp'
 let pendingBotHomeNavigation = false
 let pendingBotHomeSessionId: string | null = null
 let activeBotGroupRoomId: string | null = null
+let leavingBotGroupScopeForSessionSwitch: string | null = null
+let activeChatPanelSurfacePreservedForOverlay = false
 
 function delay(ms: number) {
   return new Promise((resolve: (v?: unknown) => void) => setTimeout(resolve, ms))
@@ -9341,7 +9343,8 @@ async function switchSession(id: string) {
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
   window.hideFriendsView?.()
-  clearActiveBotGroupRoomSurface()
+  const leavingGroupScope = clearActiveBotGroupRoomSurface() ?? leavingBotGroupScopeForSessionSwitch
+  leavingBotGroupScopeForSessionSwitch = null
   if (document.getElementById('settings-view')?.classList.contains('active')) toggleSettings()
   hideBtwPanel()
   switchingTargetSessionId = id
@@ -9355,8 +9358,11 @@ async function switchSession(id: string) {
   // dragged one session's whole panel — open state, browser page, terminal — into
   // the next, which is exactly the leak being fixed.
   if (window.currentSessionId !== id) captureTranscriptViewport(messagesEl)
-  saveArtifactsStateFor(window.currentSessionId || '')
-  window.KlausPanelTabs?.beginSessionSwitch?.(window.currentSessionId, id)
+  if (!leavingGroupScope && !activeChatPanelSurfacePreservedForOverlay) {
+    saveArtifactsStateFor(window.currentSessionId || '')
+  }
+  activeChatPanelSurfacePreservedForOverlay = false
+  window.KlausPanelTabs?.beginSessionSwitch?.(leavingGroupScope ?? window.currentSessionId, id)
 
   // Leaving a conversation abandons an edit of one of its sent messages, BEFORE the draft
   // is written: while editing, the composer holds that message's content, so stashing it
@@ -9607,12 +9613,14 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
   window.hideFriendsView?.()
-  clearActiveBotGroupRoomSurface()
-  if (window.currentSessionId && !options.discardLeavingDraft) {
+  const leavingGroupScope = clearActiveBotGroupRoomSurface() ?? leavingBotGroupScopeForSessionSwitch
+  leavingBotGroupScopeForSessionSwitch = null
+  if (window.currentSessionId && !options.discardLeavingDraft && !leavingGroupScope && !activeChatPanelSurfacePreservedForOverlay) {
     saveArtifactsStateFor(window.currentSessionId)
   }
+  activeChatPanelSurfacePreservedForOverlay = false
   window.KlausPanelTabs?.beginSessionSwitch?.(
-    options.discardLeavingDraft ? null : window.currentSessionId,
+    options.discardLeavingDraft ? null : (leavingGroupScope ?? window.currentSessionId),
     null,
   )
   if (typeof window.hideDiffView === 'function') window.hideDiffView()
@@ -18476,15 +18484,19 @@ function activeBotGroupScope(): string | null {
   return activeBotGroupRoomId ? botGroupScopeId(activeBotGroupRoomId) : null
 }
 
-function clearActiveBotGroupRoomSurface() {
+function clearActiveBotGroupRoomSurface(): string | null {
+  let clearedScope: string | null = null
   if (activeBotGroupRoomId) {
     const prevGroupId = activeBotGroupRoomId
     const prevScope = botGroupScopeId(prevGroupId)
     saveArtifactsStateFor(prevScope)
     activeBotGroupRoomId = null
     noteBotGroupSurfaceHidden(prevGroupId)
+    clearedScope = prevScope
+    leavingBotGroupScopeForSessionSwitch = prevScope
   }
   document.getElementById('bot-group-room-host')?.classList.remove('active')
+  return clearedScope
 }
 
 function clearPendingBotHomeNavigation() {
@@ -18547,7 +18559,7 @@ function scrollSidebarSessionRowIntoView(sessionId: string) {
 }
 
 function jumpToModuleUnreadSession(module: SessionModuleOwner, sessionId: string) {
-  returnToConversationsView()
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
   closeSidebarActivityView()
   setSidebarCollapsedExplicit(false)
   if (module === 'chats') {
@@ -18626,13 +18638,17 @@ function hideAllNonChatViews() {
   ;(window as any).klsPageViews?.get('team-collaboration')?.hide()
 }
 
-function returnToConversationsView() {
+function returnToConversationsView(opts?: { deferArtifactsPanelRestore?: boolean }) {
   hideAllNonChatViews()
   if (typeof window.hideDiffView === 'function') window.hideDiffView()
   if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
   if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
   setCurrentNonChatView(null)
-  restoreArtifactsPanelForChatView()
+  if (!opts?.deferArtifactsPanelRestore) {
+    activeChatPanelSurfacePreservedForOverlay = false
+    leavingBotGroupScopeForSessionSwitch = null
+    restoreArtifactsPanelForChatView()
+  }
   syncPrimaryRailState()
 }
 
@@ -18640,7 +18656,15 @@ function returnToConversationsView() {
 // 给对应入口加 .active、其它脱掉，并触发 session 列表重渲让会话条目按
 // 新状态决定要不要画 active。diff/workspace 是会话级详情页，不走这个全局状态。
 function setCurrentNonChatView(view: string | null) {
-  if (view !== null && view !== 'bots') clearPendingBotHomeNavigation()
+  if (view !== null) {
+    if (view !== 'bots') clearPendingBotHomeNavigation()
+    if (activeBotGroupRoomId) {
+      clearActiveBotGroupRoomSurface()
+    } else if (currentNonChatView === null && !document.getElementById('settings-view')?.classList.contains('active') && window.currentSessionId && !activeChatPanelSurfacePreservedForOverlay) {
+      saveArtifactsStateFor(window.currentSessionId)
+      activeChatPanelSurfacePreservedForOverlay = true
+    }
+  }
   if (isExtensionSubView(view)) lastExtensionSubView = view
   document.body.classList.toggle('non-chat-view', view !== null)
   if (view !== 'profile') (window as any).hideProfileView?.()
@@ -18680,29 +18704,37 @@ window.addEventListener('klaus:settings-visibility-change', (event) => {
 btnNewChat.addEventListener('click', () => {
   clearPendingBotHomeNavigation()
   const target = newChatTargetFromCurrentSelection()
-  returnToConversationsView()
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
   newChat(target)
 })
 
 document.getElementById('btn-rail-chats')?.addEventListener('click', () => {
-  const prevOwner = detectSessionModuleOwner(window.currentSessionId)
+  const prevOwner = detectSessionModuleOwner(effectiveRailSessionId())
   clearPendingBotHomeNavigation()
   const decision = decidePrimaryRailClick({ clicked: 'chats', currentSection: currentPrimaryRailSection(), sidebarCollapsed, openChatSessionId: activeOpenChatSessionId(), unreadCandidates: unreadCandidatesForRailModule('chats') })
   if (decision.kind === 'jump-unread' && decision.unreadSessionId) {
     jumpToModuleUnreadSession('chats', decision.unreadSessionId)
     return
   }
-  returnToConversationsView()
   if (prevOwner !== 'chats') {
+    returnToConversationsView({ deferArtifactsPanelRestore: true })
     const nextRegular = regularLocalSessions().filter(s => !s.archived && !isBotHomeSession(s.id, s) && classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats')[0]
     if (nextRegular) void switchSession(nextRegular.id)
     else enterNewChatState()
+  } else {
+    returnToConversationsView()
   }
   setSidebarCollapsedExplicit(false)
 })
 
 function openBotsOverlaySurface() {
   clearPendingBotHomeNavigation()
+  if (!activeBotGroupRoomId && currentNonChatView === null && !document.getElementById('settings-view')?.classList.contains('active')) {
+    if (window.currentSessionId && !activeChatPanelSurfacePreservedForOverlay) {
+      saveArtifactsStateFor(window.currentSessionId)
+    }
+    activeChatPanelSurfacePreservedForOverlay = true
+  }
   if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
   hideAllNonChatViews()
   ;(window as any).showBotsView?.()
@@ -18727,13 +18759,15 @@ function openBotsOverlaySurface() {
   clearPendingBotHomeNavigation()
   const prevScopeOrSession = activeBotGroupScope() ?? window.currentSessionId ?? null
   const nextScope = botGroupScopeId(groupId)
-  if (prevScopeOrSession && prevScopeOrSession !== nextScope) {
+  if (prevScopeOrSession && prevScopeOrSession !== nextScope && !activeChatPanelSurfacePreservedForOverlay) {
     saveArtifactsStateFor(prevScopeOrSession)
   }
+  activeChatPanelSurfacePreservedForOverlay = false
   if (document.getElementById('settings-view')?.classList.contains('active')) closeSettings()
   if (typeof window.hideDiffView === 'function') window.hideDiffView()
   if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
   hideAllNonChatViews()
+  leavingBotGroupScopeForSessionSwitch = null
   if (activeBotGroupRoomId && activeBotGroupRoomId !== groupId) {
     noteBotGroupSurfaceHidden(activeBotGroupRoomId)
   }
@@ -18763,10 +18797,18 @@ function openBotsOverlaySurface() {
   syncArtifactsToggleVisibility()
 }
 ;(window as any).klausBeginBotHomeNavigation = (sessionId: string | null) => {
-  clearActiveBotGroupRoomSurface()
+  const leavingGroupScope = clearActiveBotGroupRoomSurface()
+  if (!leavingGroupScope && window.currentSessionId && !activeChatPanelSurfacePreservedForOverlay) {
+    saveArtifactsStateFor(window.currentSessionId)
+    activeChatPanelSurfacePreservedForOverlay = true
+  }
   pendingBotHomeNavigation = true
   pendingBotHomeSessionId = sessionId
-  returnToConversationsView()
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
+  if (!sessionId || sessionId !== window.currentSessionId) {
+    artifactsPanel?.classList.add('collapsed')
+    syncArtifactsToggleVisibility()
+  }
   setSidebarCollapsedExplicit(false)
 }
 ;(window as any).klausSyncBotsBadges = () => {
@@ -18791,7 +18833,7 @@ function openBotsOverlaySurface() {
   if (preferredMode) {
     artifactsStateBySession.set(sessionId, { mode: preferredMode, collapsed: false })
   }
-  returnToConversationsView()
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
   setSidebarCollapsedExplicit(false)
   void switchSession(sessionId).finally(() => {
     clearPendingBotHomeNavigation()
@@ -18809,7 +18851,7 @@ function openBotsOverlaySurface() {
 }
 ;(window as any).klausJumpToChatSessionFromBot = (sessionId: string) => {
   clearPendingBotHomeNavigation()
-  returnToConversationsView()
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
   setSidebarCollapsedExplicit(false)
   const target = sessions.find(s => s.id === sessionId)
   const rawOwner = detectSessionModuleOwner(sessionId)
@@ -21556,8 +21598,16 @@ function syncArtifactsToggleVisibility() {
   botChatsRailBtn?.classList.toggle('active', !collapsed && mode === 'bot-chats')
   botChatsRailBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-chats'))
   const botPersonaRailBtn = document.getElementById('bot-rail-persona')
-  botPersonaRailBtn?.classList.toggle('active', !collapsed && mode === 'bot-persona')
-  botPersonaRailBtn?.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-persona'))
+  if (botPersonaRailBtn) {
+    const personaKey = activeBotGroupRoomId ? 'bots_group_panel_tab_settings' : 'bots_panel_tab_persona'
+    const personaLabel = tt(personaKey)
+    botPersonaRailBtn.setAttribute('data-i18n-title', personaKey)
+    botPersonaRailBtn.setAttribute('title', personaLabel)
+    botPersonaRailBtn.setAttribute('data-i18n-aria-label', personaKey)
+    botPersonaRailBtn.setAttribute('aria-label', personaLabel)
+    botPersonaRailBtn.classList.toggle('active', !collapsed && mode === 'bot-persona')
+    botPersonaRailBtn.setAttribute('aria-expanded', String(!collapsed && mode === 'bot-persona'))
+  }
   // The strip re-renders from the registry: active state depends on panel
   // open-state as well as mode, and maximize only applies while open.
   window.KlausPanelTabs?.render?.()
@@ -21638,6 +21688,10 @@ function closeArtifactsPanel() {
     return
   }
   artifactsPanel.classList.add('collapsed')
+  const closingScopeId = activeBotGroupScope() ?? window.currentSessionId
+  if (closingScopeId && isBotOnlyPanelMode(mode)) {
+    artifactsStateBySession.set(closingScopeId, { mode, collapsed: true })
+  }
   if (mode === 'monitor') chatMonitorExpanded = false
   if (mode === 'diff') {
     diffFilesPanelCollapsed = true
@@ -21858,7 +21912,12 @@ function prepareArtifactsPanelLayoutForSessionSwitch(targetSessionId: string) {
   const saved = artifactsStateBySession.get(targetSessionId)
   const botTarget = isBotTargetSession(targetSessionId)
   const collapsed = saved && (!isBotOnlyPanelMode(saved.mode) || botTarget) ? !!saved.collapsed : true
-  if (!botTarget && isBotOnlyPanelMode(artifactsPanel.getAttribute('data-mode'))) {
+  if (botTarget) {
+    const targetBotMode = normalizeBotPanelMode(saved?.mode)
+    if (targetBotMode !== 'workspace') {
+      setArtifactsPanelMode(targetBotMode)
+    }
+  } else if (isBotOnlyPanelMode(artifactsPanel.getAttribute('data-mode'))) {
     setArtifactsPanelMode('monitor')
   }
   artifactsPanel.setAttribute('data-session-switch-layout', '')

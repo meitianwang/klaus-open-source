@@ -1585,8 +1585,10 @@ export function BotsSecondaryPane() {
     if (!snap.groupsLoaded) void refreshBotGroupsList()
   }, [snap.loaded, snap.groupsLoaded])
 
-  // Auto-reveal the section containing the newly opened group or Bot conversation.
+  // Auto-reveal the section containing the newly opened group or Bot conversation,
+  // and dismiss any transient context menu left open from another row.
   useEffect(() => {
+    setContextMenu(null)
     if (snap.subMode === 'group' && snap.activeGroupId && sectionsCollapsed.groups) {
       persistCollapsed({ ...sectionsCollapsed, groups: false })
     } else if (snap.subMode === 'chat' && snap.activeBotId && sectionsCollapsed.bots) {
@@ -1785,6 +1787,7 @@ export function BotsSecondaryPane() {
                       <button
                         type="button"
                         data-bot-group-id={group.id}
+                        aria-current={isSelected ? 'page' : undefined}
                         className={`${styles.row}${isSelected ? ` ${styles.rowActive}` : ''}`}
                         onClick={() => {
                           if (!isRenaming) void openBotGroupRoom(group.id)
@@ -1942,9 +1945,16 @@ export function BotsSecondaryPane() {
                       <button
                         type="button"
                         data-bot-id={bot.id}
+                        aria-current={isSelected ? 'page' : undefined}
                         className={`${styles.row}${isSelected ? ` ${styles.rowActive}` : ''}`}
                         onClick={() => {
                           if (!isRenaming) void openBotHomeChat(bot.id)
+                        }}
+                        onDoubleClick={e => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setRenameDraft(bot.name)
+                          setRenamingTarget({ kind: 'bot', id: bot.id })
                         }}
                         onContextMenu={e => {
                           e.preventDefault()

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { t as tGlobal } from '../../i18n'
+import { dismissActiveFieldInfo } from './FieldInfoButton'
 import type {
   BotActivitySnapshot,
   BotCreateInput,
@@ -165,6 +166,7 @@ let state: BotsClientState = {
 }
 
 const listeners = new Set<() => void>()
+let botSurfaceNavSeq = 0
 
 function win(): any {
   return typeof window !== 'undefined' ? window : undefined
@@ -607,6 +609,10 @@ export function setBotSettingsOpenInPanel(open: boolean): void {
 }
 
 export function syncBotsRailSection(section: string): void {
+  if (section !== 'bots') {
+    botSurfaceNavSeq++
+    dismissActiveFieldInfo()
+  }
   if (state.railSection === section) return
   state = { ...state, railSection: section }
   emit()
@@ -724,7 +730,7 @@ export function syncBotSessionsProjection(input: {
   homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
   currentSessionId: string | null
 }): void {
-  const matchedBot = input.currentSessionId && state.subMode !== 'group'
+  const matchedBot = input.currentSessionId && state.subMode === 'chat'
     ? state.bots.find(b => b.homeSessionId === input.currentSessionId)
     : null
   const botSwitched = Boolean(matchedBot && state.activeBotId !== matchedBot.id)
@@ -906,7 +912,10 @@ export async function openBotHomeChat(
   botId: string,
   options?: { panelTab?: BotPanelTabMode; openSettings?: boolean },
 ): Promise<void> {
+  const navSeq = ++botSurfaceNavSeq
+  dismissActiveFieldInfo()
   if (!state.loaded) await refreshBotsList()
+  if (navSeq !== botSurfaceNavSeq) return
   const target = state.bots.find(b => b.id === botId) ?? state.bots[0] ?? null
   if (!target) {
     openBotCreateView()
@@ -923,28 +932,30 @@ export async function openBotHomeChat(
   }
   emit()
   acknowledgeBotHomeSeen(target.id)
-  win()?.klausHideBotGroupRoomSurface?.()
   win()?.klausBeginBotHomeNavigation?.(target.homeSessionId ?? null)
   let sessionId = target.homeSessionId
   if (!sessionId && win()?.klaus?.bots?.ensureHomeSession) {
     const ensured = await win().klaus.bots.ensureHomeSession({ id: target.id })
     sessionId = ensured.sessionId
     await refreshBotsList()
+    if (navSeq !== botSurfaceNavSeq) return
     acknowledgeBotHomeSeen(target.id)
   }
   void refreshBotActivity(target.id)
-  if (sessionId) {
+  if (sessionId && navSeq === botSurfaceNavSeq) {
     win()?.klausOpenBotChatSession?.(sessionId, preferredTab)
   }
 }
 
 export async function resetBotHomeChat(botId: string): Promise<string | null> {
   if (!botId || !win()?.klaus?.bots?.ensureHomeSession) return null
+  const navSeq = ++botSurfaceNavSeq
+  dismissActiveFieldInfo()
   const ensured = await win().klaus.bots.ensureHomeSession({ id: botId, reset: true })
   await refreshBotsList()
   void refreshBotActivity(botId)
+  if (navSeq !== botSurfaceNavSeq) return ensured.sessionId ?? null
   if (ensured.sessionId) {
-    win()?.klausHideBotGroupRoomSurface?.()
     win()?.klausBeginBotHomeNavigation?.(ensured.sessionId)
     win()?.klausOpenBotChatSession?.(ensured.sessionId)
   }
@@ -955,7 +966,10 @@ export async function openBotGroupRoom(
   groupId: string,
   options?: { panelTab?: BotPanelTabMode },
 ): Promise<void> {
+  const navSeq = ++botSurfaceNavSeq
+  dismissActiveFieldInfo()
   if (!state.groupsLoaded) await refreshBotGroupsList()
+  if (navSeq !== botSurfaceNavSeq) return
   const group = state.groups.find(g => g.id === groupId) ?? state.groups[0] ?? null
   if (!group) {
     openBotGroupCreateView()
@@ -974,6 +988,7 @@ export async function openBotGroupRoom(
   win()?.klausOpenBotGroupRoomSurface?.(group.id, options?.panelTab)
   notifyBadgesAndStrip()
   await loadBotGroupRoom(group.id)
+  if (navSeq !== botSurfaceNavSeq) return
   for (const member of group.members) {
     void refreshBotActivity(member.botId)
   }
@@ -1004,6 +1019,8 @@ export function openBotOverlaySubMode(
     if (targetId) void openBotHomeChat(targetId, { panelTab: 'bot-chats' })
     return
   }
+  botSurfaceNavSeq++
+  dismissActiveFieldInfo()
   state = {
     ...state,
     ...(options?.botId ? { activeBotId: options.botId } : {}),
@@ -1011,7 +1028,6 @@ export function openBotOverlaySubMode(
     createTemplateId: options?.templateId ?? (subMode === 'create' ? 'dev' : null),
   }
   emit()
-  win()?.klausHideBotGroupRoomSurface?.()
   win()?.klausOpenBotsOverlayView?.()
 }
 
@@ -1226,9 +1242,17 @@ export async function updateBotProfile(input: BotUpdateInput): Promise<BotDetail
 
 export async function deleteBotProfile(botId: string): Promise<void> {
   if (!win()?.klaus?.bots?.delete) return
-  const snapshot = await win().klaus.bots.delete({ id: botId })
+  const wasActiveBot = state.subMode !== 'group' && state.activeBotId === botId
+  const prevGroupId = state.subMode === 'group' ? state.activeGroupId : null
+  const snapshot: BotListSnapshot = await win().klaus.bots.delete({ id: botId })
   applyBotsSnapshot(snapshot)
   await refreshBotGroupsList()
+  if (prevGroupId && state.groups.some(g => g.id === prevGroupId)) {
+    return
+  }
+  if (!wasActiveBot && state.subMode === 'chat' && state.activeBotId && snapshot.bots.some(b => b.id === state.activeBotId)) {
+    return
+  }
   if (snapshot.bots.length > 0) {
     await openBotHomeChat(snapshot.bots[0]!.id)
   } else {

@@ -51,7 +51,7 @@ function currentLocaleKind(): 'zh' | 'en' {
   return (window as any).currentLang === 'en' ? 'en' : 'zh'
 }
 
-function BotHeaderBar() {
+export function BotHeaderBar() {
   const t = useT()
   const snap = useBotsState()
   const [resetting, setResetting] = useState(false)
@@ -70,7 +70,7 @@ function BotHeaderBar() {
     )
   }
   const currentId = typeof window !== 'undefined' ? ((window as any).currentSessionId as string | undefined) : undefined
-  const activeBot = findBotByHomeSessionId(currentId) ?? findBotById(snap.activeBotId) ?? snap.bots[0] ?? null
+  const activeBot = findBotById(snap.activeBotId) ?? findBotByHomeSessionId(currentId) ?? snap.bots[0] ?? null
   if (!activeBot) return null
 
   const handleResetChat = async () => {

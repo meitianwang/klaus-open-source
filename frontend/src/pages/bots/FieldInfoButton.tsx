@@ -11,6 +11,10 @@ export interface FieldInfoItem {
 
 let closeActiveFieldInfo: (() => void) | null = null
 
+export function dismissActiveFieldInfo(): void {
+  closeActiveFieldInfo?.()
+}
+
 export function FieldInfoButton({
   label,
   items,
