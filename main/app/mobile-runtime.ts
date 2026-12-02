@@ -194,17 +194,21 @@ export function createMobileRuntime(deps: {
       const filtered = page.rows.map(object).filter(row => {
         const id = string(row.id);
         const role = string(row.botRole);
-        if (role === 'look-around' || role === 'group-member') return false;
-        if (id && deps.bots?.isLookAroundSession(id)) return false;
+        if (role === 'look-around' || role === 'tidy-up' || role === 'group-member') return false;
+        if (id && deps.bots?.isCatalogHiddenSession(id)) return false;
         return true;
       });
       return { ...page, rows: filtered };
     }),
     catalogRow: (id, context, priority) => withCatalogOwner(context, async () => {
-      if (deps.bots?.isLookAroundSession(id)) return null;
-      return deps.sessions.catalogRow(id, { signal: context.signal, priority });
+      if (deps.bots?.isCatalogHiddenSession(id)) return null;
+      const row = await deps.sessions.catalogRow(id, { signal: context.signal, priority });
+      if (!row) return null;
+      const role = string(object(row).botRole);
+      if (role === 'look-around' || role === 'tidy-up' || role === 'group-member') return null;
+      return row;
     }),
-    catalogVisible: id => deps.sessions.isCatalogVisible(id) && !deps.bots?.isLookAroundSession(id),
+    catalogVisible: id => deps.sessions.isCatalogVisible(id) && !deps.bots?.isCatalogHiddenSession(id),
     followSession: async (sessionId, { signal, owner, onHistory, priority }) => {
       const current = deps.sessions.engine();
       const assertCurrent = (): void => {

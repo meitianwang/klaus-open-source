@@ -1760,8 +1760,27 @@ test('Live incremental persona/memory sync emits turn-boundary deltas and Nightl
     const tidySess = createdSessions.at(-1)!;
     assert.equal(tidySess.hostMetadata?.botRole, 'tidy-up');
     assert.ok(retiredSessionIds.includes(tidySess.id));
+    // Completed/retired tidy-up sessions must stay hidden from catalog & push notifications
+    // even after `runningBySession` clears in `finally` (and after service restart).
+    assert.equal(bots.isTidyUpSession(tidySess.id), true);
+    assert.equal(bots.isCatalogHiddenSession(tidySess.id), true);
 
     await bots.close();
+
+    const restarted = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: 'unused' }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async send() { return { ok: true }; },
+        async interrupt() { return { ok: true }; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+    assert.equal(restarted.isTidyUpSession(tidySess.id), true);
+    assert.equal(restarted.isCatalogHiddenSession(tidySess.id), true);
+    await restarted.close();
   });
 });
 

@@ -2803,7 +2803,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   notifications = new DesktopNotifications({
     focused: options.notificationFixture?.focused ?? (() => [...mainWindows.values()].some(owner => !owner.isDestroyed() && owner.isFocused())), setting,
     rendererId: id => state.bindings().find(row => row.engineId === id)?.rendererId,
-    isBackground: id => cronRuntime?.isRunSession(id) ?? false,
+    isBackground: id => (cronRuntime?.isRunSession(id) ?? false) || (bots?.isCatalogHiddenSession(id) ?? false),
     isPrivate: id => retiredPrivateSessions.isPrivateThread(id),
     pendingPresentation: (id, terminalId) => sessions.hasPendingNotificationWork(id, terminalId, events.agentTasks.activeConversations()),
     show: options.notificationFixture?.show ?? (notice => nativeNotifications.show(notice)),

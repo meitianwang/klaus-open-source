@@ -161,6 +161,7 @@ export class BotLookAroundService {
   private readonly now: () => number;
   private readonly runningByBot = new Map<string, ActiveLookRun>();
   private readonly runningBySession = new Map<string, ActiveLookRun>();
+  private readonly knownSessionIds = new Set<string>();
   private storeCache: PersistedLookStore | null = null;
   private timer?: NodeJS.Timeout;
   private closed = false;
@@ -193,6 +194,7 @@ export class BotLookAroundService {
               const sid = string(r?.sessionId);
               const startedAt = Number(r?.startedAt ?? 0);
               if (!sid || !Number.isFinite(startedAt) || startedAt <= 0) return [];
+              this.knownSessionIds.add(sid);
               return [{
                 sessionId: sid,
                 startedAt,
@@ -339,7 +341,9 @@ export class BotLookAroundService {
 
   isLookAroundSession(sessionId: string | null | undefined): boolean {
     if (!sessionId) return false;
-    return this.runningBySession.has(sessionId);
+    if (this.runningBySession.has(sessionId) || this.knownSessionIds.has(sessionId)) return true;
+    this.readStore();
+    return this.knownSessionIds.has(sessionId);
   }
 
   armBot(botId: string, at = this.now()): void {
@@ -720,6 +724,7 @@ export class BotLookAroundService {
       }
       active.sessionId = createdSessionId;
       active.bound = true;
+      this.knownSessionIds.add(createdSessionId);
       this.runningBySession.set(createdSessionId, active);
 
       rec.runs = [

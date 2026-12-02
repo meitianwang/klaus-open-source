@@ -620,6 +620,7 @@ export class BotMemoryTidyUpService {
   private readonly now: () => number;
   private readonly runningByBot = new Map<string, ActiveTidyRun>();
   private readonly runningBySession = new Map<string, ActiveTidyRun>();
+  private readonly knownSessionIds = new Set<string>();
   private storeCache: PersistedTidyStore | null = null;
   private timer?: NodeJS.Timeout;
   private closed = false;
@@ -652,6 +653,7 @@ export class BotMemoryTidyUpService {
               const sessionId = string(r?.sessionId).trim();
               const startedAt = Number(r?.startedAt ?? 0);
               if (!sessionId || !Number.isFinite(startedAt) || startedAt <= 0) return [];
+              this.knownSessionIds.add(sessionId);
               const summaryObj = object(r?.summary);
               const summary: BotTidyUpSummary | null = summaryObj && typeof summaryObj.at === 'number'
                 ? {
@@ -758,7 +760,9 @@ export class BotMemoryTidyUpService {
 
   isTidyUpSession(sessionId: string | null | undefined): boolean {
     if (!sessionId) return false;
-    return this.runningBySession.has(sessionId);
+    if (this.runningBySession.has(sessionId) || this.knownSessionIds.has(sessionId)) return true;
+    this.readStore();
+    return this.knownSessionIds.has(sessionId);
   }
 
   deleteBotState(botId: string): void {
@@ -1056,6 +1060,7 @@ export class BotMemoryTidyUpService {
         throw new Error('Memory tidy-up did not receive a session identity');
       }
       active.sessionId = createdSessionId;
+      this.knownSessionIds.add(createdSessionId);
       this.runningBySession.set(createdSessionId, active);
 
       rec.runs = [

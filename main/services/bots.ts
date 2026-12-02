@@ -589,6 +589,23 @@ export class BotsService {
     return this.memoryTidyUp.isTidyUpSession(sessionId);
   }
 
+  isGroupMemberSession(sessionId: string | null | undefined): boolean {
+    return this.groups.isGroupMemberSession(sessionId);
+  }
+
+  /**
+   * True when `sessionId` is an internal Bot session that is excluded from the
+   * user-facing mobile/desktop session catalog (look-around, memory tidy-up,
+   * or group-member transcript) and therefore must never emit catalog rows or
+   * standalone session notifications.
+   */
+  isCatalogHiddenSession(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    return this.lookAround.isLookAroundSession(sessionId)
+      || this.memoryTidyUp.isTidyUpSession(sessionId)
+      || this.groups.isGroupMemberSession(sessionId);
+  }
+
   /**
    * True when `sessionId` is an internal Bot coordinator, group-member, look-around,
    * or memory-tidy session that should be omitted from `list_threads` and blocked
