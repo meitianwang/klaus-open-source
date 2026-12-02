@@ -280,6 +280,22 @@ h.test('terminal execution errors, authentication errors and engine exits remain
   assertEqual(f.pushes.length, 3, 'actual failures still announce their errors');
   await f.runtime.close();
 });
+h.test('manual startup failure reports through runNow without pushing a duplicate cron:failed toast', async () => {
+  const f = fixture({ newSession: async () => { throw new Error('OAuth token refresh failed'); } });
+  f.add('manual-fail', { enabled: false });
+  const manual = await f.runtime.runNow('manual-fail');
+  assertEqual(manual.ok, false, 'runNow returns startup failure directly');
+  assertEqual(manual.error, 'OAuth token refresh failed', 'runNow carries the startup error message');
+  await waitFor(() => f.store.listRuns({ taskId: 'manual-fail' })[0]?.status === 'failed', 1000, 'manual startup failure persisted');
+  assertEqual(f.pushes.length, 0, 'manual startup failure does not push a duplicate cron:failed event');
+
+  f.add('scheduled-fail', { enabled: true });
+  f.advance(120_000);
+  await waitFor(() => f.store.listRuns({ taskId: 'scheduled-fail' })[0]?.status === 'failed', 1000, 'scheduled startup failure persisted');
+  assertEqual(f.pushes.length, 1, 'background scheduled startup failure still pushes cron:failed');
+  assertEqual(object(f.pushes[0]).taskId, 'scheduled-fail', 'background failure push identifies the scheduled task');
+  await f.runtime.close();
+});
 h.test('restart recovery marks all abandoned running rows without changing completed history', async () => {
   const f = fixture(); f.add('task');
   const completed = f.store.createRun('task', 'task', 'manual'); f.store.finishRun(completed.runId, 'success', 12);

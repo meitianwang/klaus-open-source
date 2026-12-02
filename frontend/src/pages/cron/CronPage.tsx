@@ -10,7 +10,7 @@ import { ModalPortal } from '../../components/ModalPortal'
 import { rawIconHtml } from '../../components/Icon'
 import {
   CRON_PAGE_RELOAD_EVENT, CRON_PAGE_VISIBLE_EVENT, channelLabelOf, confirmDeleteCronTask,
-  cronExecutionMode, cronExecutionTarget, cronPermissionPreset,
+  cronExecutionMode, cronExecutionTarget, cronPermissionPreset, cronRunErrorText,
   effectiveCronRunStatus, humanizeSchedule, nextSelectedCronTaskId, relFromNow,
   sortTasksFlat, taskMatchesSearch,
 } from './data'
@@ -312,15 +312,17 @@ export function CronPage() {
     try {
       const res = await api().runNow(task.id)
       if (!res?.ok) {
-        const already = /already running/i.test(res?.error || '')
-        throw new Error(already ? t('cron_run_already') : (res?.error || t('cron_run_failed')))
+        const message = res?.error ? cronRunErrorText(res.error, t, { model: task.model }) : t('cron_run_failed')
+        throw new Error(message)
       }
       w().showToast?.(t('cron_run_started'))
       w().surfaceCronRunInSidebar?.(task.id)
       void loadTasks()
       setTimeout(() => { void loadTasks() }, 800)
     } catch (error: any) {
-      w().showToast?.(error?.message || t('cron_run_failed'))
+      const raw = typeof error?.message === 'string' ? error.message : ''
+      w().showToast?.(raw ? cronRunErrorText(raw, t, { model: task.model }) : t('cron_run_failed'), { tone: 'danger' })
+      void loadTasks()
     } finally {
       endTaskOperation(task.id)
     }

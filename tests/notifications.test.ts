@@ -434,6 +434,19 @@ h.test('mobileOutcome receives session title, authFailed and channelDelivered fl
   f.service.cronOutcome({ sessionId: 'cron-2', taskName: 'Daily digest', status: 'failed', error: 'boom', reply: '', hasChannelBinding: true });
   assertDeepEqual(f.mobileDetails[2], { id: 'cron-2', turnId: 'cron', failed: true, options: { title: 'Daily digest' } }, 'channel-bound cron failure does not suppress mobile push');
 });
+h.test('cron failure notifications turn raw RPC OAuth errors into actionable localized copy', () => {
+  const f = fixture();
+  f.settings.set('language', 'zh');
+  f.service.cronOutcome({
+    sessionId: 'thread-auth',
+    taskName: 'Daily watch',
+    status: 'failed',
+    error: 'app-server rpc error -32000: administrator approval requirements failed: OAuth token refresh failed',
+    reply: '',
+  });
+  assertEqual(f.notices.length, 1, 'failure notification emitted');
+  assertEqual(f.notices[0]?.body, '该模型来源的登录已过期，请前往「设置 → 模型来源」重新登录。', 'raw RPC auth prefix replaced with friendly guidance');
+});
 h.test('shutdown prevents late events, prompts and outcomes from reviving notification state', () => {
   const f = fixture(); f.start(); f.service.close(); f.service.observeEngine({ type: 'streamClosed' }); f.finish();
   f.service.input('permission:request', { requestId: 'x', sessionId: 'thread' }); f.service.channelFailure('QQ', 'closed');

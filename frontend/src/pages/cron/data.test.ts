@@ -20,6 +20,25 @@ describe('scheduled-task page host contracts', () => {
     }
   })
 
+  test('translates RPC-wrapped OAuth and startup errors into actionable localized copy', () => {
+    const rawAuth = 'app-server rpc error -32000: administrator approval requirements failed: OAuth token refresh failed'
+    const rawNetwork = 'app-server rpc error -32000: connection refused'
+    const rawOther = 'app-server rpc error -32000: administrator approval requirements failed: custom policy blocked'
+    for (const language of ['en', 'zh'] as const) {
+      const translate = (key: string) => I18N[language][key]
+      expect(cronRunErrorText(rawAuth, translate, { model: 'codex:gpt-6.2-sol' }))
+        .toBe(translate('auth_err_source_login_expired').replace(/\{name\}/g, translate('auth_codex')))
+      expect(cronRunErrorText(rawAuth, translate))
+        .toBe(translate('error_auth_expired'))
+      expect(cronRunErrorText(rawNetwork, translate))
+        .toBe(translate('error_network_unreachable'))
+      expect(cronRunErrorText(rawOther, translate))
+        .toBe('custom policy blocked')
+      expect(cronRunErrorText('Task is already running', translate))
+        .toBe(translate('cron_run_already'))
+    }
+  })
+
   test('accepts the Electron and compatibility delete result shapes', () => {
     expect(cronDeleteSucceeded({ deleted: true, sessionCount: 2 })).toBe(true)
     expect(cronDeleteSucceeded({ ok: true })).toBe(true)

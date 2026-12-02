@@ -31,6 +31,7 @@ import { pickKiroModelMetadata, kiroThinkingLevels, kiroThinkingLevel, isKiroRou
 import { isAutomaticCursorSelection } from './composer/model-selection-values'
 import { knownKiroAuthErrorText } from '../app/kiro-errors'
 import { knownAntigravityErrorText } from '../app/antigravity-errors'
+import { cronRunErrorText } from '../pages/cron/data'
 import { createUsageSnapshotCache, driveUsageDashboardLoad, rerenderUsageDashboardIfDisplayed, type UsageLoadReason } from './usage-popover-cache'
 import { computeUserSubmenuPosition, readNativeOverlayInsetRight } from './user-submenu-layout'
 import { coerceRemotePanelMode, isRemoteScope } from './remote-surface-capabilities'
@@ -17417,10 +17418,14 @@ klausApi.on.friendMessageArrived?.((payload: FriendArrivalPayload) => {
 
 // Surface an in-app toast when a background cron run fails (system notifications
 // are unreliable in dev), jump to the run session on click, and refresh the sidebar.
-klausApi.on.cronFailed?.((p: { taskId?: string; taskName?: string; sessionId?: string; detail?: string } | null) => {
-  const label = (p && (p.taskName || p.taskId)) || '定时任务'
-  const detail = p && p.detail ? ` — ${p.detail}` : ''
-  window.showToast?.(`定时任务失败：${label}${detail}`, {
+klausApi.on.cronFailed?.((p: { taskId?: string; taskName?: string; sessionId?: string; detail?: string; model?: string } | null) => {
+  const label = (p && (p.taskName || p.taskId)) || tt('cron')
+  const detail = p?.detail ? cronRunErrorText(p.detail, tt, { model: p.model }) : ''
+  const message = detail
+    ? tt('cron_failed_toast').replace('{name}', label).replace('{detail}', detail)
+    : tt('cron_failed_toast_no_detail').replace('{name}', label)
+  window.showToast?.(message, {
+    tone: 'danger',
     onClick: p?.sessionId ? () => switchSession(p.sessionId!) : undefined,
     duration: 6000,
   })

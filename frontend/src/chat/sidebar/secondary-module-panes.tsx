@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
 import { Icon } from '../../components/Icon'
-import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, sortTasksFlat, type CronStatus, type CronTask } from '../../pages/cron/data'
+import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, cronRunErrorText, sortTasksFlat, type CronStatus, type CronTask } from '../../pages/cron/data'
 import { isChannelConfigured, type ChannelPresentationState } from '../../pages/channels/channel-state'
 import { MEMORY_DREAM_EVENT, getSelectedMemoryFile, normalizeMemorySelectionKey, selectMemoryFile, subscribeMemorySelection, getCurrentDream, type DreamRun } from '../../pages/memory/data'
 import '../../pages/team-collaboration/i18n'
@@ -561,15 +561,18 @@ function CronSecondaryPane() {
     try {
       const res = await win.klaus?.settings?.cron?.runNow?.(task.id)
       if (!res?.ok) {
-        const already = /already running/i.test(res?.error || '')
-        throw new Error(already ? t('cron_run_already') : (res?.error || t('cron_run_failed')))
+        const message = res?.error ? cronRunErrorText(res.error, t, { model: task.model }) : t('cron_run_failed')
+        throw new Error(message)
       }
       win.showToast?.(t('cron_run_started'))
       win.surfaceCronRunInSidebar?.(task.id)
       loadCronState()
       window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
     } catch (error: any) {
-      win.showToast?.(error?.message || t('cron_run_failed'), { tone: 'danger' })
+      const raw = typeof error?.message === 'string' ? error.message : ''
+      win.showToast?.(raw ? cronRunErrorText(raw, t, { model: task.model }) : t('cron_run_failed'), { tone: 'danger' })
+      loadCronState()
+      window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
     }
   }
 

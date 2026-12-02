@@ -43,6 +43,9 @@ for (const language of ['en', 'zh'] as const) {
     expect(text).toBe(translate('error_startup_generic').replace('{detail}', 'boom'))
     expect(text).not.toContain('app-server')
     expect(text).not.toContain("channel '")
+    const internalWrapped = "channel 'session:new' failed: app-server rpc error -32000: administrator approval requirements failed: custom policy blocked"
+    expect(friendlyErrorText(internalWrapped, translate))
+      .toBe(translate('error_startup_generic').replace('{detail}', 'custom policy blocked'))
   })
   test(`bare engine strings keep their kind-based wording in ${language}`, () => {
     expect(friendlyErrorText('connection timeout', translate)).toBeUndefined()

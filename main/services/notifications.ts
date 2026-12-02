@@ -253,13 +253,33 @@ export class DesktopNotifications {
       return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
     } catch { return []; }
   }
+  private formatCronError(error: string): string {
+    const stripped = error
+      .trim()
+      .replace(/^channel '[^']+' failed:\s*/u, '')
+      .replace(/^app-server rpc error -?\d+:\s*/u, '')
+      .replace(/^administrator approval requirements failed:\s*/i, '')
+      .trim();
+    if (/OAuth token refresh failed|OAuth refresh failed|refresh_token_invalidated|login_expired|Your session has ended|credential (?:is )?(?:missing|invalid|no longer stored)|requires (?:re-?)?login|not (?:logged in|authenticated)/i.test(stripped)) {
+      return this.chinese()
+        ? '该模型来源的登录已过期，请前往「设置 → 模型来源」重新登录。'
+        : 'Your model source login has expired. Sign in again in Settings → Model Sources.';
+    }
+    if (/timed? ?out|\btimeout\b|connection (?:refused|reset|closed|failed)|network (?:is )?unreachable|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|dns (?:lookup )?(?:failed|error)/i.test(stripped)) {
+      return this.chinese()
+        ? '无法连接模型服务，请检查网络后重试。'
+        : 'Could not reach the model service. Check your network and try again.';
+    }
+    return stripped || error;
+  }
   cronOutcome(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void {
     if (this.closed) return;
     // Per-task notification policy: `failed_runs_only` skips the
     // success banner entirely; failures and tasks with no policy always notify.
     const failed = value.status === 'failed' || !!value.error;
     if (!failed && value.notificationPolicy === 'failed_runs_only') return;
-    this.outcome(value.sessionId, failed, value.error || value.reply, true, value.taskName, 'cron', !failed && value.hasChannelBinding === true);
+    const body = value.error ? this.formatCronError(value.error) : value.reply;
+    this.outcome(value.sessionId, failed, body, true, value.taskName, 'cron', !failed && value.hasChannelBinding === true);
   }
   observeEngine(event: ClientEvent): void {
     if (this.closed) return;

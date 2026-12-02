@@ -1,6 +1,14 @@
 // Cron 页数据层（迁自 js/cron.js 的纯逻辑）：schedule 编译/解析/人话化、
 // 时间格式化 helpers、任务/运行行类型。
 import { t } from '../../i18n'
+import { knownModelSourceErrorText } from '../../app/model-source-errors'
+import {
+  friendlyErrorText,
+  isAuthFailureText,
+  isNetworkFailureText,
+  parseHostEnvelope,
+  stripInternalErrorPrefixes,
+} from '../../chat/friendly-errors'
 export { effectiveCronRunStatus } from '../../../../contracts/cron-runs'
 
 const w = () => window as any
@@ -90,10 +98,59 @@ export interface CronStatus {
   running: string[]
 }
 
-/** Keep transport diagnostics available without making them the primary run-history copy. */
-export function cronRunErrorText(error: string, translate: (key: string) => string = t): string {
-  if (/\bstream total timeout:\s*model response exceeded\s+\d+\s*ms\b/i.test(error)) {
+function cronModelSourceMode(model: string | null | undefined): string | undefined {
+  if (typeof model !== 'string') return undefined
+  const trimmed = model.trim()
+  if (!trimmed || trimmed === 'auto') return undefined
+  const colon = trimmed.indexOf(':')
+  if (colon <= 0) return undefined
+  const source = trimmed.slice(0, colon).trim().toLowerCase()
+  return source || undefined
+}
+
+/**
+ * Turn raw engine/host errors from scheduled-task startup or runs into concise,
+ * actionable localized copy without transport or internal-stage jargon.
+ */
+export function cronRunErrorText(
+  error: string,
+  translate: (key: string) => string = t,
+  options?: { model?: string | null },
+): string {
+  const raw = error.trim()
+  if (!raw) return translate('cron_run_failed')
+  if (/\bstream total timeout:\s*model response exceeded\s+\d+\s*ms\b/i.test(raw)) {
     return translate('cron_run_model_timeout')
+  }
+  if (/\balready running\b/i.test(raw)) {
+    return translate('cron_run_already')
+  }
+  const sourceMode = cronModelSourceMode(options?.model)
+  const { inner, enveloped } = parseHostEnvelope(raw)
+  const detail = stripInternalErrorPrefixes(inner)
+
+  const sourceError = knownModelSourceErrorText(detail, translate, sourceMode)
+  if (sourceError !== undefined) return sourceError
+
+  if (isAuthFailureText(detail)) {
+    if (sourceMode) {
+      const sourceKey = `auth_${sourceMode}`
+      const sourceName = translate(sourceKey)
+      if (sourceName && sourceName !== sourceKey) {
+        return translate('auth_err_source_login_expired').replace(/\{name\}/g, sourceName)
+      }
+    }
+    return translate('error_auth_expired')
+  }
+  if (isNetworkFailureText(detail)) {
+    return translate('error_network_unreachable')
+  }
+
+  const friendly = friendlyErrorText(raw, translate)
+  if (friendly !== undefined) return friendly
+
+  if (enveloped || detail !== raw) {
+    return detail || translate('cron_run_failed')
   }
   return error
 }

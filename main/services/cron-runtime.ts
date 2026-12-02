@@ -206,8 +206,12 @@ export class CronRuntime {
     try {
       this.deps.store.finishRun(entry.runId, result.status, Math.max(0, this.now() - entry.startedAt), result.error);
       if (entry.task.deleteAfterRun === true) this.deps.store.disableTask(taskId);
-      if (result.error) this.deps.push('cron:failed', { sessionId: entry.sessionId, taskId, taskName,
-        detail: result.error.split('\n')[0] ?? '', soft: result.status === 'success' });
+      // Manual startup failures already return `{ ok: false, error }` directly to
+      // the caller (`runNow`), so pushing `cron:failed` as well would trigger a
+      // duplicate error toast alongside the caller's own error notice.
+      if (result.error && !(entry.trigger === 'manual' && !entry.bound)) this.deps.push('cron:failed', { sessionId: entry.sessionId, taskId, taskName,
+        detail: result.error.split('\n')[0] ?? '', soft: result.status === 'success',
+        ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}) });
       this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}`);
       if (!this.closed && result.status !== 'stopped') this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply,
         notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,

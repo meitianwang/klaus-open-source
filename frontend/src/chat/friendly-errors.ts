@@ -35,6 +35,20 @@ const AUTH_FAILURE =
 const NETWORK_FAILURE =
   /timed? ?out|\btimeout\b|connection (?:refused|reset|closed|failed)|network (?:is )?unreachable|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|dns (?:lookup )?(?:failed|error)/i
 const STARTUP_CHANNEL = /^session:(?:new|start)$|^session\/prepare$/
+const INTERNAL_STAGE_PREFIX = /^administrator approval requirements failed:\s*/i
+
+/** Strip internal engine startup stage labels that are meaningless to users. */
+export function stripInternalErrorPrefixes(raw: string): string {
+  return raw.trim().replace(INTERNAL_STAGE_PREFIX, '').trim()
+}
+
+export function isAuthFailureText(text: string): boolean {
+  return AUTH_FAILURE.test(text)
+}
+
+export function isNetworkFailureText(text: string): boolean {
+  return NETWORK_FAILURE.test(text)
+}
 
 /**
  * Map an envelope failure to localized, actionable copy. Returns undefined when
@@ -44,12 +58,13 @@ const STARTUP_CHANNEL = /^session:(?:new|start)$|^session\/prepare$/
 export function friendlyErrorText(raw: string, t: (key: string) => string): string | undefined {
   const { channel, inner, enveloped } = parseHostEnvelope(raw)
   if (!enveloped) return undefined
-  const sourceError = knownModelSourceErrorText(inner, t)
+  const detail = stripInternalErrorPrefixes(inner)
+  const sourceError = knownModelSourceErrorText(detail, t)
   if (sourceError !== undefined) return sourceError
-  if (AUTH_FAILURE.test(inner)) return t('error_auth_expired')
-  if (NETWORK_FAILURE.test(inner)) return t('error_network_unreachable')
-  if (channel && STARTUP_CHANNEL.test(channel) && inner) {
-    return t('error_startup_generic').replace('{detail}', inner)
+  if (AUTH_FAILURE.test(detail)) return t('error_auth_expired')
+  if (NETWORK_FAILURE.test(detail)) return t('error_network_unreachable')
+  if (channel && STARTUP_CHANNEL.test(channel) && detail) {
+    return t('error_startup_generic').replace('{detail}', detail)
   }
   return undefined
 }
