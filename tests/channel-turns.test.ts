@@ -115,6 +115,9 @@ h.test('direct messages on a Bot-bound channel enter the Bot home session and se
     displayText: 'second dm',
     senderLabel: 'Bob',
   }, 'stamps distinct human sender label when present');
+  assertEqual(turns.isChannelTurn('bot-home-1'), true, 'recent channel turn stays recognized within grace window');
+  turns.noteDirectTurnStarted('bot-home-1');
+  assertEqual(turns.isChannelTurn('bot-home-1'), false, 'a new direct turn clears the channel grace window');
   await turns.close();
 });
 void h.finish(join(__dirname, 'channel-turns-result.json'), 'channel-turns').then(code => { process.exitCode = code; });

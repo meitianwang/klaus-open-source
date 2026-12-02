@@ -48,15 +48,33 @@ function channelDisplayMetadata(
   };
 }
 
+const RECENT_CHANNEL_TURN_GRACE_MS = 15_000;
+
 /** Maps an external conversation to an engine-owned, portable thread identity. */
 export class ChannelTurns {
   private readonly controller = new AbortController();
   private readonly pending = new Map<string, Promise<{ reply: string | null }>>();
   private readonly targetQueues = new Map<string, { queue: SerialMutations; refs: number }>();
   private readonly contexts = new Map<string, JsonObject>();
+  private readonly dedicatedSessions = new Set<string>();
+  private readonly recentTurnEndedAt = new Map<string, number>();
   private closing?: Promise<void>;
   constructor(private readonly deps: ChannelTurnsDeps) {}
   contextFor(id: string): JsonObject | undefined { const context = this.contexts.get(id); return context ? { ...context } : undefined; }
+  isChannelTurn(id: string, now = Date.now()): boolean {
+    if (!id) return false;
+    if (this.contexts.has(id) || this.dedicatedSessions.has(id)) return true;
+    const endedAt = this.recentTurnEndedAt.get(id);
+    if (endedAt !== undefined) {
+      if (now - endedAt < RECENT_CHANNEL_TURN_GRACE_MS) return true;
+      this.recentTurnEndedAt.delete(id);
+    }
+    return false;
+  }
+  noteDirectTurnStarted(id: string): void {
+    if (!id || this.contexts.has(id)) return;
+    this.recentTurnEndedAt.delete(id);
+  }
 
   private waitForSessionIdle(id: string, signal: AbortSignal): Promise<void> {
     const canStart = this.deps.sessions.canStartHostedTurn;
@@ -107,7 +125,13 @@ export class ChannelTurns {
       try {
         return await this.deps.sessions.sendAndWait(id, payload, signal);
       } finally {
-        if (this.contexts.get(id) === context) this.contexts.delete(id);
+        if (this.contexts.get(id) === context) {
+          this.contexts.delete(id);
+          this.recentTurnEndedAt.set(id, Date.now());
+          if (this.recentTurnEndedAt.size > 256) {
+            this.recentTurnEndedAt.delete(this.recentTurnEndedAt.keys().next().value!);
+          }
+        }
       }
     };
     if (!serializeTarget) return execute();
@@ -188,6 +212,10 @@ export class ChannelTurns {
       }
       const id = string(row.id);
       if (!id) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine did not return a messaging conversation identity');
+      this.dedicatedSessions.add(id);
+      if (this.dedicatedSessions.size > 1024) {
+        this.dedicatedSessions.delete(this.dedicatedSessions.values().next().value!);
+      }
       if (ownerBot) this.deps.onBotSessionBound?.(id, ownerBot.id);
       const context: JsonObject = { ...input.channelContext, sourceSessionKey: effectiveSessionKey, ...(ownerBot ? { botId: ownerBot.id } : {}) };
       const payload: Record<string, Json> = {

@@ -1407,6 +1407,60 @@ void (async () => {
       await waitFor(() => restored.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:enabled-after-restart'), 1000, 'Enabled phone notifications continue after reconfiguration');
     } finally { await f.close(); }
   });
+  await h.test('mobile push filtering suppresses desktop-viewed and policy-blocked sessions, blocks hidden broadcasts, and attaches deviceName and sessionTitle', async () => {
+    let viewingS1 = true;
+    const f = await mobileFixture({
+      isDesktopViewingSession: (sessionId, remoteOrigin) => remoteOrigin && viewingS1 && sessionId === 's1',
+      catalogVisible: sessionId => sessionId !== 'hidden-tidy',
+      suppressPushNotice: (sessionId, kind, options) => sessionId === 's2' && (kind === 'done' || kind === 'failed') && !options?.authFailed,
+      sessionTitle: sessionId => sessionId === 's1' ? 'Desktop fallback title' : undefined,
+    });
+    try {
+      f.account({ token: 'fixture-token', userId: 'fixture-user' });
+      f.updateStatus(await f.bridge.set({ enabled: true }));
+      await waitFor(() => f.relays.length > 0, 1000, 'Relay connected');
+      const relay = f.relays.at(-1)!;
+      const client = await f.connect(); await client.next('hello');
+
+      // 1. Actively focused desktop viewing suppresses new push notices but lets resolved cancellations through.
+      f.bridge.publishTaskNotice('s1', 'viewed-turn', false);
+      f.bridge.publishPermissionRequest({ sessionId: 's1', requestId: 'perm-viewed' }, f.owner());
+      f.bridge.publishEngineEvent({ type: 'permission_resolved', sessionId: 's1', requestId: 'perm-viewed', decision: 'allow' }, f.owner());
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).resolved === true), 1000, 'Resolved notice delivered');
+      const viewedEvents = relay.frames.filter(row => row.type === 'push_event').map(row => object(row.event));
+      assert.equal(viewedEvents.some(ev => ev.eventId === 'done:s1:viewed-turn'), false);
+      assert.equal(viewedEvents.some(ev => ev.eventId === 'permission:s1:perm-viewed' && ev.resolved !== true), false);
+      assert.equal(viewedEvents.some(ev => ev.eventId === 'permission:s1:perm-viewed' && ev.resolved === true), true);
+
+      // 2. When desktop is not viewing s1, push notice includes deviceName and updated sessionTitle.
+      viewingS1 = false;
+      f.bridge.publishEngineEvent({ type: 'session_title_updated', sessionId: 's1', title: 'Fix push spam\n' }, f.owner());
+      f.bridge.publishTaskNotice('s1', 'bg-turn', false);
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:bg-turn'), 1000, 'Background notice delivered');
+      const bgEvent = object(relay.frames.find(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:bg-turn')!.event);
+      assert.equal(bgEvent.deviceName, 'Fixture desktop');
+      assert.equal(bgEvent.sessionTitle, 'Fix push spam');
+
+      // 3. Policy-suppressed session skips done/failed but still pushes authFailed and permission.
+      f.bridge.publishTaskNotice('s2', 'suppressed-done', false);
+      f.bridge.publishTaskNotice('s2', 'auth-turn', true, { authFailed: true, title: 'Channel chat' });
+      f.bridge.publishPermissionRequest({ sessionId: 's2', requestId: 'perm-s2' }, f.owner());
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'permission:s2:perm-s2'), 1000, 'Permission on suppressed session still pushes');
+      const s2Events = relay.frames.filter(row => row.type === 'push_event' && object(row.event).sessionId === 's2').map(row => object(row.event));
+      assert.equal(s2Events.some(ev => ev.eventId === 'done:s2:suppressed-done'), false);
+      assert.equal(s2Events.some(ev => ev.eventId === 'failed:s2:auth-turn' && ev.sessionTitle === 'Channel chat'), true);
+
+      // 4. Hidden catalog sessions emit neither push notices nor WebSocket broadcasts to connected phones.
+      const beforeWsCount = client.messages.length;
+      f.bridge.publishEngineEvent({ type: 'done', sessionId: 'hidden-tidy', turnId: 'h1' }, f.owner());
+      f.bridge.publishDesktopStateEvent('question_requested', { sessionId: 'hidden-tidy', turnId: 'h1', requestId: 'q-hidden' }, f.owner());
+      f.bridge.publishPermissionRequest({ sessionId: 'hidden-tidy', requestId: 'perm-hidden' }, f.owner());
+      await sleep(80);
+      assert.equal(client.messages.slice(beforeWsCount).some(msg => string(msg.sessionId) === 'hidden-tidy' || string(object(msg.event).sessionId) === 'hidden-tidy'), false);
+      assert.equal(relay.frames.some(row => row.type === 'push_event' && object(row.event).sessionId === 'hidden-tidy'), false);
+      await stopSocket(client.socket);
+    } finally { await f.close(); }
+  });
   await h.test('friends readiness requires successful current-protocol registration rather than a legacy heartbeat fallback', async () => {
     const f = await mobileFixture({ friendMessage: async () => ({ accepted: true, taskId: 'pending-task', awaitingAuthorization: true }) });
     try {

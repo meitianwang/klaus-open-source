@@ -36,7 +36,7 @@ export interface CronRuntimeDeps {
   log(message: string): void;
   deliver?(binding: Json, text: string): Promise<void>;
   finished?(sessionId: string): void;
-  notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string }): void;
+  notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void;
   resolveBot?(botId: string): { id: string; name: string; tone: string; glyph: string; paused: boolean; botDir: string } | null;
   onBotRunSettled?(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void;
   now?: () => number;
@@ -45,6 +45,7 @@ export interface CronRuntimeDeps {
 /** One clock and one run per task, sharing the desktop's sole engine owner. */
 export class CronRuntime {
   private readonly running = new Map<string, Running>();
+  private readonly knownRunSessions = new Set<string>();
   private readonly now: () => number;
   private lastTick: number;
   private timer?: NodeJS.Timeout;
@@ -64,7 +65,24 @@ export class CronRuntime {
     return { running: [...this.running.keys()], nextRuns: Object.fromEntries(this.deps.store.listTasks().map(task => [string(task.id),
       task.enabled ? nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, this.now()) : null])) };
   }
-  isRunSession(id: string): boolean { return [...this.running.values()].some(entry => entry.bound && entry.sessionId === id); }
+  private rememberRunSession(id: string): void {
+    if (!id) return;
+    this.knownRunSessions.delete(id);
+    this.knownRunSessions.add(id);
+    if (this.knownRunSessions.size > 512) {
+      this.knownRunSessions.delete(this.knownRunSessions.values().next().value!);
+    }
+  }
+  isRunSession(id: string): boolean {
+    if (!id) return false;
+    if ([...this.running.values()].some(entry => entry.bound && entry.sessionId === id)) return true;
+    if (this.knownRunSessions.has(id)) return true;
+    if (this.deps.store.hasRunSession?.(id)) {
+      this.rememberRunSession(id);
+      return true;
+    }
+    return false;
+  }
   tick(): void {
     if (this.closed) return;
     const now = this.now(), from = this.lastTick;
@@ -166,6 +184,7 @@ export class CronRuntime {
           } } }));
       if (!string(row.id)) throw new Error('The scheduler did not receive a session identity');
       entry.sessionId = string(row.id); entry.bound = true;
+      this.rememberRunSession(entry.sessionId);
       this.deps.store.bindSession(entry.runId, entry.sessionId);
       entry.readyResolve();
       if (entry.cancelled || this.closed) await this.cancel(entry, { status: 'stopped', error: null });
@@ -191,7 +210,8 @@ export class CronRuntime {
         detail: result.error.split('\n')[0] ?? '', soft: result.status === 'success' });
       this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}`);
       if (!this.closed && result.status !== 'stopped') this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply,
-        notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined });
+        notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,
+        hasChannelBinding: Boolean(entry.task.channelBinding) });
       if (entry.task.channelBinding && result.status !== 'stopped') {
         const text = result.status === 'failed' ? `Scheduled task ${taskName} failed: ${result.error}` : entry.reply.trim();
         if (text && this.deps.deliver) await this.deps.deliver(entry.task.channelBinding, text);

@@ -13,6 +13,7 @@ import type { DigramService } from '../digram/service';
 import type { ComposerPredictions } from '../services/composer-predictions';
 import type { BotsService } from '../services/bots';
 import { mobileDesktopResource, mobileMediaPreview } from '../services/mobile/previews';
+import type { MobilePushKind } from '../services/mobile/push';
 import { badRequest } from '../services/mobile/protocol';
 import { object, string, type JsonObject } from '../services/service-types';
 
@@ -146,6 +147,8 @@ export function createMobileRuntime(deps: {
   desktopExecution?: Pick<import('../services/remote-execution-host').RemoteExecutionHost, 'attach' | 'detach' | 'invoke'>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
+  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean }) => boolean;
+  sessionTitle?: (sessionId: string) => string | undefined;
 }): MobileBridgeService {
   const withCatalogOwner = async <T>(context: MobileCallContext, operation: () => Promise<T>): Promise<T> => {
     const current = deps.sessions.engine();
@@ -174,6 +177,8 @@ export function createMobileRuntime(deps: {
     desktopNative: deps.desktopExecution ?? deps.desktopNative,
     unreadChanged: deps.unreadChanged,
     isDesktopViewingSession: deps.isDesktopViewingSession,
+    suppressPushNotice: deps.suppressPushNotice,
+    sessionTitle: deps.sessionTitle,
     log: deps.log,
     diagnosticsEnabled: deps.diagnosticsEnabled,
     engineOwner: () => mobileEngineOwner(deps.sessions),

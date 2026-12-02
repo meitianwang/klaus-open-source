@@ -607,6 +607,21 @@ export class BotsService {
   }
 
   /**
+   * True when `sessionId` is currently running (or just settled) as a Bot-dispatched
+   * Worker turn whose completion will wake its coordinator Bot to summarize back to
+   * the owner. Suppresses redundant standalone mobile outcome pushes for that turn
+   * while still allowing approval/question/auth-required alerts through.
+   */
+  isBotManagedWorkerTurn(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    if (this.workerLifecycle.isBotManagedWorkerTurn(sessionId)) return true;
+    for (const bot of this.readAllRecordsRaw()) {
+      this.workerLifecycle.listWorkers(bot.id);
+    }
+    return this.workerLifecycle.isBotManagedWorkerTurn(sessionId);
+  }
+
+  /**
    * True when `sessionId` is an internal Bot coordinator, group-member, look-around,
    * or memory-tidy session that should be omitted from `list_threads` and blocked
    * as a direct `send_message_to_thread` / `read_thread` / `fork_thread` target.

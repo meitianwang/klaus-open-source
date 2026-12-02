@@ -5,6 +5,7 @@ import { isKiroNativeEffort } from '../../../shared/kiro-model-catalog';
 import { isTraeNativeEffort } from '../../../shared/trae-model-catalog';
 import type { FriendMessage } from '../../../shared/friends';
 import { createHash, randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { readFile, stat } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -22,7 +23,7 @@ import { DirectDesktopServer } from './direct-server';
 import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
 import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
 import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
-import type { MobilePushKind } from './push';
+import { sanitizeMobilePushLabel, type MobilePushKind } from './push';
 import { mobileDeviceId, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
 import { MobileTaskStreams, taskCursor } from './task-stream';
@@ -81,6 +82,8 @@ export interface MobileBridgeDeps {
   botsRequest?: (op: string, payload: JsonObject, context: MobileCallContext) => Promise<JsonObject>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
+  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean }) => boolean;
+  sessionTitle?: (sessionId: string) => string | undefined;
 }
 interface TaskFollowState { snapshotting: boolean; revision: number; pending: JsonObject[]; pendingBytes: number; generation: number }
 /** Byte ceiling for one peer's write queue; the envelope count is the primary bound. */
@@ -145,6 +148,7 @@ export class MobileBridgeService {
   private readonly permissions = new Map<string, PendingInteraction>();
   private readonly elicitations = new Map<string, PendingInteraction>();
   private readonly questions = new Map<string, { owner: MobileEngineOwner; sessionId: string }>();
+  private readonly knownTitles = new Map<string, string>();
   private observedOwner?: MobileEngineOwner;
   private nextPredictionOwnerId = 2_000_000_000;
   constructor(private readonly deps: MobileBridgeDeps) {
@@ -2910,18 +2914,51 @@ export class MobileBridgeService {
     this.syncAwaitingSession(id);
     this.clearUnreadSessions([id]);
   }
-  publishTaskNotice(sessionId: string, turnId: string, failed: boolean): void {
-    this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId);
+  publishTaskNotice(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
+    this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId, false, options);
   }
-  private publishPushNotice(sessionId: string, kind: MobilePushKind, key: string, resolved = false): void {
+  private rememberTitle(sessionId: string, rawTitle: unknown): void {
+    const cleaned = sanitizeMobilePushLabel(rawTitle, 120);
+    if (!sessionId || !cleaned) return;
+    this.knownTitles.delete(sessionId);
+    this.knownTitles.set(sessionId, cleaned);
+    if (this.knownTitles.size > 1024) this.knownTitles.delete(this.knownTitles.keys().next().value!);
+  }
+  private pushMetadata(sessionId: string, titleOverride?: string): { deviceName?: string; sessionTitle?: string } {
+    const deviceName = sanitizeMobilePushLabel(this.deps.hostname ?? hostname(), 80);
+    const sessionTitle = sanitizeMobilePushLabel(titleOverride ?? this.knownTitles.get(sessionId) ?? this.deps.sessionTitle?.(sessionId), 120);
+    return {
+      ...(deviceName ? { deviceName } : {}),
+      ...(sessionTitle ? { sessionTitle } : {}),
+    };
+  }
+  private publishPushNotice(
+    sessionId: string,
+    kind: MobilePushKind,
+    key: string,
+    resolved = false,
+    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean },
+  ): void {
     const run = this.run, current = this.deps.account();
     if (!run?.relay || !run.config.enabled || !run.account || run.account.userId !== current?.userId || run.account.token !== current.token
       || !sessionId || !key || this.deps.catalogVisible?.(sessionId) === false) return;
-    run.relay.publishNotice({ sessionId, kind, eventId: `${kind}:${sessionId}:${key}`, occurredAt: Date.now(), ...(resolved ? { resolved: true } : {}) });
+    if (!resolved) {
+      if (this.deps.isDesktopViewingSession?.(sessionId, true) === true) return;
+      if (this.deps.suppressPushNotice?.(sessionId, kind, options) === true) return;
+    }
+    run.relay.publishNotice({
+      sessionId,
+      kind,
+      eventId: `${kind}:${sessionId}:${key}`,
+      occurredAt: Date.now(),
+      ...(resolved ? { resolved: true } : this.pushMetadata(sessionId, options?.title)),
+    });
   }
   publishEngineEvent(event: JsonObject, owner: MobileEngineOwner): void {
     if (!sameOwner(owner, this.deps.engineOwner())) return; this.owner();
     const type = string(event.type), id = nonempty(event.sessionId);
+    if (id && this.deps.catalogVisible?.(id) === false) return;
+    if (id && type === 'session_title_updated') this.rememberTitle(id, event.title);
     // `stream_mode` precedes EVERY delta (`ipc/project.ts:955-959`), and its modes include
     // `responding`, `thinking`, `tool-use` and `idle`. Adding on any of them re-lit a session that
     // had already settled — including `idle`, which is the opposite of working — so only the
@@ -3020,6 +3057,7 @@ export class MobileBridgeService {
     if (!sameOwner(owner, this.deps.engineOwner())) return;
     const run = this.run; if (!run) return;
     const sessionId = nonempty(payload.sessionId);
+    if (sessionId && this.deps.catalogVisible?.(sessionId) === false) return;
     if ((type === 'question_requested' || type === 'question_resolved' && ['answered', 'expired', 'cancelled'].includes(string(payload.state))
       || type === 'planning_input_requested' || type === 'planning_input_resolved' && ['answered', 'skipped', 'expired', 'cancelled'].includes(string(payload.status))) && sessionId) {
       const requestId = nonempty(payload.requestId), turnId = nonempty(payload.turnId);
@@ -3051,6 +3089,8 @@ export class MobileBridgeService {
   }
   private publishInteraction(card: JsonObject, owner: MobileEngineOwner, kind: InteractionKind): void {
     const run = this.run; if (!run) return;
+    const cardSessionId = nonempty(card.sessionId);
+    if (cardSessionId && this.deps.catalogVisible?.(cardSessionId) === false) return;
     const frame = this.pendingFrame(card, owner, kind); if (!frame) return;
     // Unconditional: a peer following another session must still see this session's approval
     // request, or the desktop turn waits on an answer no phone screen can show. The phone

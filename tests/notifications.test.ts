@@ -17,20 +17,21 @@ function fixture(rendererId: (id: string) => string | undefined = id => id === '
   const notices: DesktopNotice[] = [], sounds: string[] = [], logs: string[] = [], settings = new Map<string, string>();
   const broadcasts: Array<{ channel: string; payload: Json }> = [];
   const mobile: Array<{ id: string; turnId: string; failed: boolean }> = [];
+  const mobileDetails: Array<{ id: string; turnId: string; failed: boolean; options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean } }> = [];
   let focused = false, background = false, failDisplay = false, pending = false;
   const pendingReads: Array<{ id: string; turnId: string }> = [];
   const service = new DesktopNotifications({ focused: () => focused, setting: key => settings.get(key),
     rendererId, isBackground: () => background, isPrivate: id => id === 'private-thread',
     show: notice => { if (failDisplay) throw new Error('OS denied banner'); notices.push(notice); }, sound: kind => sounds.push(kind), log: message => logs.push(message),
     broadcast: (channel, payload) => broadcasts.push({ channel, payload }),
-    mobileOutcome: (id, turnId, failed) => mobile.push({ id, turnId, failed }),
+    mobileOutcome: (id, turnId, failed, options) => { mobile.push({ id, turnId, failed }); mobileDetails.push({ id, turnId, failed, options }); },
     pendingPresentation: (id, turnId) => { pendingReads.push({ id, turnId }); return pending; },
   });
   const start = (submission = 'submission', turn = 'actual', goalId?: string) => service.observeEngine({ type: 'productEvent', method: 'turn/started', params: { sessionId: 'engine', submissionId: submission, detail: { turnId: turn, ...(goalId ? { goalContinuation: true, inputOrigin: 'automatic', goalId } : {}) } } });
   const finish = (reason = 'completed', text = 'Finished work', id = 'submission', disposition?: TerminalNotificationDisposition) => service.observeEngine({ type: 'turnCompleted', params: { sessionId: 'engine', turnId: id, ...(disposition ? { terminalNotificationDisposition: disposition } : {}), result: { stopReason: reason, finalText: text } } });
   const decision = (value: { decisionId: string; priorSubmissionId: string; sessionId?: string; goalId?: string; successorSubmissionId?: string; pending: boolean; continued?: boolean; priorCompletionNotificationDisposition?: TerminalNotificationDisposition }) => service.observeEngine({ type: 'productEvent', method: 'goal.continuation', params: { sessionId: 'engine',
     ...(!value.pending ? { priorCompletionNotificationDisposition: value.continued ? 'suppress' : 'inherit' } : {}), ...value } });
-  return { service, notices, sounds, mobile, logs, settings, broadcasts, start, finish, decision, pendingReads, pending: (value: boolean) => { pending = value; },
+  return { service, notices, sounds, mobile, mobileDetails, logs, settings, broadcasts, start, finish, decision, pendingReads, pending: (value: boolean) => { pending = value; },
     focus: (value: boolean) => { focused = value; }, background: (value: boolean) => { background = value; }, failDisplay: () => { failDisplay = true; } };
 }
 h.test('live task outcome uses its persisted title and one Unicode-safe summary', () => {
@@ -421,6 +422,17 @@ h.test('the failed-runs-only notification policy silently skips successful runs'
   assertEqual(f.notices.length, 1, 'failures still notify under the policy');
   f.service.cronOutcome({ sessionId: 'thread-3', taskName: 'Verbose success', status: 'success', error: null, reply: 'Done', notificationPolicy: 'all_runs' });
   assertEqual(f.notices.length, 2, 'all-runs policy announces success');
+});
+h.test('mobileOutcome receives session title, authFailed and channelDelivered flags cleanly', () => {
+  const f = fixture();
+  f.service.remember({ id: 'thread', title: 'Fix mobile push' });
+  assertEqual(f.service.titleFor('thread'), 'Fix mobile push', 'titleFor exposes remembered title');
+  f.start('turn-1'); f.finish('auth_failed', 'Token expired', 'turn-1');
+  assertDeepEqual(f.mobileDetails[0], { id: 'thread', turnId: 'turn-1', failed: true, options: { title: 'Fix mobile push', authFailed: true } }, 'auth_failed carries authFailed and title');
+  f.service.cronOutcome({ sessionId: 'cron-1', taskName: 'Daily digest', status: 'success', error: null, reply: 'All good', hasChannelBinding: true });
+  assertDeepEqual(f.mobileDetails[1], { id: 'cron-1', turnId: 'cron', failed: false, options: { title: 'Daily digest', channelDelivered: true } }, 'channel-bound cron success marks channelDelivered');
+  f.service.cronOutcome({ sessionId: 'cron-2', taskName: 'Daily digest', status: 'failed', error: 'boom', reply: '', hasChannelBinding: true });
+  assertDeepEqual(f.mobileDetails[2], { id: 'cron-2', turnId: 'cron', failed: true, options: { title: 'Daily digest' } }, 'channel-bound cron failure does not suppress mobile push');
 });
 h.test('shutdown prevents late events, prompts and outcomes from reviving notification state', () => {
   const f = fixture(); f.start(); f.service.close(); f.service.observeEngine({ type: 'streamClosed' }); f.finish();

@@ -471,6 +471,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let petRealtimeProviderId: string | undefined;
   let notificationAuthorization: NotificationAuthorization | undefined;
   let cronRuntime: CronRuntime | undefined;
+  let channelTurns: ChannelTurns | undefined;
   let teamCollaboration: TeamCollaborationService | undefined;
   let featureGates: FeatureGatesService | undefined;
   let onboardingGuide: OnboardingGuideService | undefined;
@@ -841,7 +842,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const terminal = object(await requestAcknowledged(current.client, 'session/resolveMcpElicitation', { sessionId: engineId, requestId, response }, 'mcpElicitationResolved'));
       if (terminal?.requestId !== requestId || terminal.action !== response.action) throw new Error('The engine did not confirm the requested MCP elicitation response');
     },
-    observe: (event, generation) => { notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event); },
+    observe: (event, generation) => {
+      if (event.type === 'productEvent' && event.method === 'turn/started') {
+        const rendererId = state.bindings().find(binding => binding.engineId === string(object(event.params)?.sessionId))?.rendererId;
+        if (rendererId) channelTurns?.noteDirectTurnStarted(rendererId);
+      }
+      notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
+    },
   });
   sessions = new SessionService({
     modelSourceStatus,
@@ -1343,7 +1350,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const registry = new ChannelRegistry();
   const discordAccess = registerDiscordAccessHandlers(registry, { configRoot, onChanged: () => emit('app:preferences-changed', { key: 'channels' }) });
   early.add(() => discordAccess.close());
-  const channelTurns = new ChannelTurns({ sessions,
+  channelTurns = new ChannelTurns({ sessions,
     changed: row => { chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id), title: String(row.title ?? '') }]); },
     resolveBot: channelId => {
       const found = bots?.botByBoundChannel(channelId);
@@ -2741,6 +2748,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const owner = mainWindows.get(ownerId);
       return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && (!remoteOrigin || owner.isFocused());
     }),
+    suppressPushNotice: (sessionId, kind, options) => {
+      const friendId = friends?.friendshipIdForSession(sessionId);
+      if (friendId) {
+        try {
+          const parsed: unknown = JSON.parse(setting('notification.mutedFriends') || '[]');
+          if (Array.isArray(parsed) && parsed.includes(friendId)) return true;
+        } catch { /* ignore unreadable mute list */ }
+      }
+      if ((kind === 'done' || kind === 'failed') && !options?.authFailed) {
+        if (options?.channelDelivered) return true;
+        if (channelTurns?.isChannelTurn(sessionId)) return true;
+        if (bots?.isBotManagedWorkerTurn(sessionId)) return true;
+      }
+      return false;
+    },
+    sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
     composerPredictions, bots, configRoot, relayURL: account.serverUrl,
@@ -2828,7 +2851,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     show: options.notificationFixture?.show ?? (notice => nativeNotifications.show(notice)),
     sound: kind => emit('notify:sound', kind), log: message => log.write('notification', message),
     broadcast: (channel, payload) => emit(channel, payload),
-    mobileOutcome: (sessionId, turnId, failed) => mobile?.publishTaskNotice(sessionId, turnId, failed),
+    mobileOutcome: (sessionId, turnId, failed, options) => mobile?.publishTaskNotice(sessionId, turnId, failed, options),
   });
   const closeNotifications = (): void => { notificationNavigation.abort(); notificationAuthorization!.close(); notifications!.close(); nativeNotifications.close(); };
   early.add(closeNotifications);

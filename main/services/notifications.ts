@@ -16,7 +16,7 @@ export interface NotificationDeps {
   log(message: string): void;
   /** Renderer-facing broadcast; friend arrivals ride it so open windows can toast and count unread. */
   broadcast?(channel: string, payload: Json): void;
-  mobileOutcome?(sessionId: string, turnId: string, failed: boolean): void;
+  mobileOutcome?(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void;
   pendingPresentation?(sessionId: string, terminalId: string): boolean;
 }
 
@@ -131,6 +131,7 @@ export class DesktopNotifications {
     this.titles.delete(id); this.titles.set(id, title);
     if (this.titles.size > 1024) this.titles.delete(this.titles.keys().next().value!);
   }
+  titleFor(id: string): string | undefined { return this.titles.get(id); }
   forget(id: string): void { this.retireGoalDecision(id, false); this.titles.delete(id); this.active.delete(id); }
   interrupted(id: string): void {
     this.retireGoalDecision(id, false);
@@ -168,18 +169,19 @@ export class DesktopNotifications {
       this.deps.log(`Notification delivery ${JSON.stringify({ sessionId: notice.sessionId, desktop, sound: soundResult })}`);
     } catch (error) { this.deps.log(`Notification could not be delivered: ${String(error)}`); }
   }
-  private outcome(id: string, failed: boolean, body: string, background = false, title?: string, turnId?: string): void {
+  private outcome(id: string, failed: boolean, body: string, background = false, title?: string, turnId?: string, channelDelivered = false): void {
     const summary = notificationSummary(body);
     if (!summary) return;
-    if (turnId) this.mobileOutcome(id, turnId, failed);
+    const resolvedTitle = title || this.titles.get(id);
+    if (turnId) this.mobileOutcome(id, turnId, failed, { ...(resolvedTitle ? { title: resolvedTitle } : {}), ...(channelDelivered ? { channelDelivered: true } : {}) });
     this.deliver({ sessionId: id,
-      title: notificationSummary(title || this.titles.get(id) || `${this.chinese() ? '任务' : 'Task'} ${id.slice(0, 8)}`, NOTIFICATION_TITLE_CHARS),
+      title: notificationSummary(resolvedTitle || `${this.chinese() ? '任务' : 'Task'} ${id.slice(0, 8)}`, NOTIFICATION_TITLE_CHARS),
       subtitle: failed ? (this.chinese() ? '任务失败' : 'Task failed') : (this.chinese() ? '任务完成' : 'Task completed'),
       body: summary,
     }, failed ? 'input' : 'done', background || failed);
   }
-  private mobileOutcome(id: string, turnId: string, failed: boolean): void {
-    try { this.deps.mobileOutcome?.(id, turnId, failed); } catch { this.deps.log('Mobile outcome notification failed'); }
+  private mobileOutcome(id: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
+    try { this.deps.mobileOutcome?.(id, turnId, failed, options); } catch { this.deps.log('Mobile outcome notification failed'); }
   }
   private terminalOutcome(id: string, failed: boolean, body: string, turnId: string): void {
     if (this.pendingPresentation(id, turnId)) return;
@@ -251,12 +253,13 @@ export class DesktopNotifications {
       return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
     } catch { return []; }
   }
-  cronOutcome(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string }): void {
+  cronOutcome(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void {
     if (this.closed) return;
     // Per-task notification policy: `failed_runs_only` skips the
     // success banner entirely; failures and tasks with no policy always notify.
-    if (value.status !== 'failed' && !value.error && value.notificationPolicy === 'failed_runs_only') return;
-    this.outcome(value.sessionId, value.status === 'failed' || !!value.error, value.error || value.reply, true, value.taskName, 'cron');
+    const failed = value.status === 'failed' || !!value.error;
+    if (!failed && value.notificationPolicy === 'failed_runs_only') return;
+    this.outcome(value.sessionId, failed, value.error || value.reply, true, value.taskName, 'cron', !failed && value.hasChannelBinding === true);
   }
   observeEngine(event: ClientEvent): void {
     if (this.closed) return;
@@ -317,7 +320,8 @@ export class DesktopNotifications {
     if (reason === 'auth_failed') {
       // The suspended phone needs to open the affected chat to renew provider authorization.
       if (disposition === 'suppress' || this.pendingPresentation(id, turnId)) return;
-      this.mobileOutcome(id, turnId, true);
+      const resolvedTitle = this.titles.get(id);
+      this.mobileOutcome(id, turnId, true, { ...(resolvedTitle ? { title: resolvedTitle } : {}), authFailed: true });
       const authBody = failed ? notificationSummary(string(error.message)) : '';
       this.deliver({ title: 'Klaus', sessionId: id, body: authBody || (this.chinese() ? '需要重新登录' : 'Sign in required') }, 'input', true); return;
     }

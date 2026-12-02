@@ -246,6 +246,10 @@ export class CronStore {
     return this.operation(true, db => Number(db.prepare("UPDATE cron_runs SET status='failed',finished_at=started_at,duration_ms=0,error='interrupted (app restart)' WHERE status='running' AND started_at<?").run(now - 24 * 60 * 60_000).changes));
   }
   disableTask(id: string): void { this.operation(true, db => { db.prepare('UPDATE cron_tasks SET enabled=0,updated_at=? WHERE id=?').run(Date.now(), id); }); }
+  hasRunSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    return this.operation(false, db => Boolean(db.prepare('SELECT 1 FROM cron_runs WHERE session_id=? LIMIT 1').get(sessionId)));
+  }
   sessionSources(): JsonObject[] {
     return this.operation(false, db => db.prepare("SELECT id,task_id,task_name,session_id,trigger_type FROM cron_runs WHERE session_id!='' AND session_id NOT LIKE 'cron-run-%' ORDER BY started_at ASC,id ASC").all().map(row => ({ runId: Number(row.id), taskId: string(row.task_id), taskName: string(row.task_name), sessionId: string(row.session_id), triggerType: string(row.trigger_type) })));
   }

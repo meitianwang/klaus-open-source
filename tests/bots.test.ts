@@ -1137,6 +1137,7 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
 
     assert.equal(existsSync(join(bot.botDir, 'workers.json')), true);
     assert.equal(bots.listItems(bot.id)[0]?.status, 'working');
+    assert.equal(bots.isBotManagedWorkerTurn(workerId), true);
 
     // 2. Follow-up routing context injects active Worker ID for human messages, never for delegated wakeups.
     const routingNote = bots.turnRoutingContextForSession('Why is there still a native select?', {}, homeSessionId);
@@ -1184,6 +1185,7 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
     await new Promise(resolve => setImmediate(resolve));
 
     assert.equal(bots.listItems(bot.id)[0]?.status, 'done');
+    assert.equal(bots.isBotManagedWorkerTurn(workerId), true);
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0]?.request.botWorkerWakeup, true);
     assert.equal(deliveries[0]?.request.displayText, undefined);
@@ -1196,11 +1198,13 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
     assert.doesNotMatch(doneEnvelope?.input ?? '', /::created-thread/);
     deliveries.length = 0;
 
-    // Manual user turn inside Chats while disarmed does NOT spam unsolicited Bot wakeups.
+    // Manual user turn inside Chats while disarmed clears worker-turn suppression and does NOT spam unsolicited Bot wakeups.
     bots.observeChatEvents([
+      { type: 'stream_mode', sessionId: workerId, mode: 'requesting' },
       { type: 'text_delta', sessionId: workerId, turnId: 'turn-manual', messageId: 'm-2', phase: 'final_answer', text: 'Direct chat tweak.' },
       { type: 'done', sessionId: workerId, turnId: 'turn-manual' },
     ]);
+    assert.equal(bots.isBotManagedWorkerTurn(workerId), false);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(deliveries.length, 0);
 

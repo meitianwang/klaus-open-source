@@ -22,7 +22,7 @@ import { toolText } from './cron-tools';
 import type { ThreadToolContext } from './thread-tools';
 import { applyFriendReply } from './friend-reply-state';
 import { friendContextText, friendConversationNote, type OpenCollaboration } from './friend-context';
-import { friendConversationGroups } from './friend-conversation-groups';
+import { friendConversationGroupForSession, friendConversationGroups } from './friend-conversation-groups';
 
 interface Context { account: MobileAccount; signal: AbortSignal; check(): void; }
 export interface FriendsDeps {
@@ -211,6 +211,14 @@ export class FriendsService {
   /** A deleted conversation leaves every pairing it held. */
   forgetConversation(threadId: string): void {
     this.tasks.forgetChatSession(threadId);
+  }
+  /** The friendship owning `sessionId`, when that conversation belongs to a friend. */
+  friendshipIdForSession(sessionId: string): string | undefined {
+    const account = this.deps.account();
+    if (!account || !sessionId) return undefined;
+    const task = this.tasks.list(account.userId).find(row => row.threadId === sessionId || row.ownerChatThreadId === sessionId);
+    if (task?.friendId) return task.friendId;
+    return friendConversationGroupForSession(this.deps.configRoot, sessionId, account.userId)?.friendshipId;
   }
   /** The conversation id when it still exists, so a deleted one is never addressed. */
   private async liveThread(threadId: string | null | undefined): Promise<string | undefined> {

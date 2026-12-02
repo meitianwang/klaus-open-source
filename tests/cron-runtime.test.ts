@@ -344,6 +344,23 @@ h.test('Cron tools preserve the boundary between manual rows and tool-owned task
   assertEqual(f.store.listTasks().length, 1, 'manual task remains intact');
   await f.runtime.close();
 });
+h.test('isRunSession stays true after a cron run settles and notifies hasChannelBinding accurately', async () => {
+  const outcomes: Array<{ sessionId: string; status: string; hasChannelBinding?: boolean }> = [];
+  const f = fixture({
+    newSession: async () => ({ id: 'cron-run-session-1' }),
+    notifyOutcome: value => { outcomes.push({ sessionId: value.sessionId, status: value.status, hasChannelBinding: value.hasChannelBinding }); },
+    deliver: async () => {},
+  });
+  f.add('bound', { channelBinding: { channelId: 'fixture', targetId: 'chat' } });
+  const launched = await f.runtime.runNow('bound');
+  assertEqual(launched.ok, true, 'scheduled run started');
+  f.runtime.observeChat([{ type: 'text_delta', sessionId: 'cron-run-session-1', delta: 'Done' }, { type: 'done', sessionId: 'cron-run-session-1' }]);
+  await waitFor(() => outcomes.length === 1, 1000, 'cron outcome delivered');
+  assertEqual(f.runtime.isRunSession('cron-run-session-1'), true, 'finished cron run session stays recognized after running map cleanup');
+  assertEqual(f.store.hasRunSession('cron-run-session-1'), true, 'sqlite store recognizes persisted cron run session');
+  assertEqual(outcomes[0]?.hasChannelBinding, true, 'notifyOutcome receives hasChannelBinding');
+  await f.runtime.close();
+});
 h.test('CronCreate carries project, workspace and permission choices without losing strict validation', async () => {
   const f = fixture();
   const vector = JSON.parse(readFileSync(vectorPath('cron-tools-vectors.json'), 'utf8')) as Record<string, string>;

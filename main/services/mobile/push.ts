@@ -3,7 +3,23 @@ import { mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 export type MobilePushKind = 'done' | 'failed' | 'permission' | 'elicitation' | 'question';
-export interface MobilePushNotice { eventId: string; sessionId: string; kind: MobilePushKind; occurredAt: number; resolved?: true }
+export interface MobilePushNotice {
+  eventId: string;
+  sessionId: string;
+  kind: MobilePushKind;
+  occurredAt: number;
+  resolved?: true;
+  deviceName?: string;
+  sessionTitle?: string;
+}
+
+export function sanitizeMobilePushLabel(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length > maxLength ? chars.slice(0, maxLength - 1).join('') + '…' : cleaned;
+}
 const MAX_PENDING = 128;
 const MAX_OUTBOX_BYTES = 256 * 1024;
 const MAX_AGE_MS = 60 * 60 * 1000;
@@ -74,8 +90,12 @@ export class MobilePushOutbox {
 function valid(value: unknown): value is MobilePushNotice {
   if (!value || typeof value !== 'object') return false;
   const row = value as MobilePushNotice;
+  const validLabel = (label: unknown, maxLength: number): boolean =>
+    label === undefined || (typeof label === 'string' && label.length > 0 && label.length <= maxLength && !/[\u0000-\u001f\u007f]/.test(label));
   return typeof row.eventId === 'string' && row.eventId.length > 0 && row.eventId.length <= 512
     && typeof row.sessionId === 'string' && row.sessionId.length > 0 && row.sessionId.length <= 512
     && ['done', 'failed', 'permission', 'elicitation', 'question'].includes(row.kind)
-    && Number.isFinite(row.occurredAt) && row.occurredAt > 0 && row.occurredAt <= Date.now() + 300_000;
+    && Number.isFinite(row.occurredAt) && row.occurredAt > 0 && row.occurredAt <= Date.now() + 300_000
+    && validLabel(row.deviceName, 80)
+    && validLabel(row.sessionTitle, 120);
 }

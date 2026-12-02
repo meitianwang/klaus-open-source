@@ -77,6 +77,15 @@ export function friendConversationGroups(db: DatabaseSync, threadIds: readonly s
   return groups;
 }
 
+export function friendConversationGroupForSession(
+  configRoot: string,
+  threadId: string,
+  accountId: string | undefined,
+): FriendConversationGroup | undefined {
+  if (!accountId || !threadId) return undefined;
+  return withSettingsTransaction(configRoot, db => friendConversationGroups(db, [threadId], accountId).get(threadId));
+}
+
 export function forgetFriendConversationGroupIn(db: DatabaseSync, threadId: string): void {
   db.exec(DDL);
   db.prepare('DELETE FROM friend_conversation_groups WHERE thread_id=?').run(threadId);

@@ -92,6 +92,7 @@ const RECENT_FOLLOW_UP_WINDOW_MS = 12 * 60 * 60 * 1000;
 const RECENT_COMPLETED_CANDIDATE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_ROUTING_CANDIDATE_WORKERS = 6;
 const MAX_UNATTENDED_FOLLOW_UPS_PER_WORKER = 2;
+const RECENT_WORKER_WAKEUP_GRACE_MS = 30_000;
 const MAX_WORKER_SUMMARY_CHARS = 1_200;
 const MAX_WAKEUP_DETAIL_CHARS = 8_000;
 
@@ -472,6 +473,7 @@ export class BotWorkerLifecycleStore {
   private readonly activeWorkerByBotOrigin = new Map<string, Map<string, string>>();
   private readonly heldWakeupsByBot = new Map<string, HeldWorkerWakeup[]>();
   private readonly workerByThreadId = new Map<string, TrackedBotWorker>();
+  private readonly lastWakeupAtByThread = new Map<string, number>();
   private readonly streamingByWorker = new Map<string, StreamingWorkerTurnState>();
   private readonly pendingChannelWakeups = new Map<string, PendingChannelWakeupState>();
 
@@ -618,6 +620,19 @@ export class BotWorkerLifecycleStore {
 
   ownerForWorker(threadId: string): TrackedBotWorker | undefined {
     return this.workerByThreadId.get(threadId);
+  }
+
+  isBotManagedWorkerTurn(threadId: string, now = this.now()): boolean {
+    if (!threadId) return false;
+    const worker = this.workerByThreadId.get(threadId);
+    if (!worker) return false;
+    if (worker.awaitingBotWakeup) return true;
+    const wokeAt = this.lastWakeupAtByThread.get(threadId);
+    if (wokeAt !== undefined) {
+      if (now - wokeAt < RECENT_WORKER_WAKEUP_GRACE_MS) return true;
+      this.lastWakeupAtByThread.delete(threadId);
+    }
+    return false;
   }
 
   listWorkers(botId: string): TrackedBotWorker[] {
@@ -962,6 +977,10 @@ export class BotWorkerLifecycleStore {
     const worker = this.workerByThreadId.get(sessionId);
     if (!worker) return { wakeup: null, statusChange: null };
 
+    if (type === 'stream_mode' && string(ev?.mode) === 'requesting' && !worker.awaitingBotWakeup) {
+      this.lastWakeupAtByThread.delete(sessionId);
+    }
+
     if (
       type === 'permission_resolved'
       || type === 'elicit_resolved'
@@ -1098,6 +1117,7 @@ export class BotWorkerLifecycleStore {
     if (limitInfo?.isUsageLimit) {
       const detail = formatUsageLimitSummary(errorDetail, limitInfo.resetAt, now, isChinese);
       const shouldWakeCoordinator = worker.awaitingBotWakeup;
+      if (shouldWakeCoordinator) this.lastWakeupAtByThread.set(sessionId, now);
       worker.status = 'waiting';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;
@@ -1134,6 +1154,7 @@ export class BotWorkerLifecycleStore {
       : truncateCleanly(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WORKER_SUMMARY_CHARS);
 
     const shouldWakeCoordinator = worker.awaitingBotWakeup;
+    if (shouldWakeCoordinator) this.lastWakeupAtByThread.set(sessionId, now);
     worker.status = kind;
     worker.awaitingBotWakeup = false;
     worker.pendingQuestion = null;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bindFriendConversationGroup, friendConversationGroups } from '../main/services/friend-conversation-groups';
+import { bindFriendConversationGroup, friendConversationGroupForSession, friendConversationGroups } from '../main/services/friend-conversation-groups';
 import { FriendMessageStore } from '../main/services/friend-message-store';
 import { FriendTaskStore } from '../main/services/friend-task-store';
 import { forgetFriendSession, friendSessionScope } from '../main/services/friend-session-scope';
@@ -85,6 +85,8 @@ h.test('group recovery and stored ownership remain account-specific', () => {
     f.notice('mixed', {}, 'different-owner');
     f.notice('mixed');
     assert.equal(f.read(['mixed']).size, 0, 'a later account cannot claim a conversation created for another account');
+    assert.equal(friendConversationGroupForSession(f.root, 'legacy', group.accountId)?.friendshipId, group.friendshipId);
+    assert.equal(friendConversationGroupForSession(f.root, 'legacy', 'different-owner'), undefined);
   } finally { f.close(); }
 });
 
