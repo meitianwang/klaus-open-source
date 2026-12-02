@@ -104,6 +104,7 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
     assert.equal(initial.bots.length, 1);
     assert.equal(initial.bots[0]?.id, 'default');
     assert.equal(initial.bots[0]?.tone, 'slate');
+    assert.equal(initial.bots[0]?.lookAround.on, false);
 
     // Create specialist peer Bots, reorder them, verify localWorkdir isolation, and check unrestricted attribution.
     const { bot: devBot } = await service.create({
@@ -117,6 +118,7 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
       templateId: 'dev',
     });
     assert.ok(devBot.homeSessionId);
+    assert.equal(devBot.lookAround.on, false);
     assert.equal(createdSessions[0]?.localWorkdir, join(configRoot, 'bots', devBot.id));
     assert.equal(createdSessions[0]?.hostMetadata?.threadSource, 'bot');
 

@@ -369,4 +369,63 @@ describe('Bot channel session routing and right-panel projection', () => {
     await store.openBotHomeChat('bot-a')
     expect(store.computeBotMetrics(botA).unseenSuggestions).toBe(0)
   })
+
+  test('quiet background look-around does not light up the sidebar Bot row spinner while Up Next still shows running status', async () => {
+    const store = await import('./store')
+    const { BotsSecondaryPane } = await import('../../chat/sidebar/secondary-module-panes')
+    const { BotRightPanel } = await import('./BotRightPanel')
+
+    const bot = makeBot({
+      id: 'default',
+      name: '默认 Bot',
+      boundChannels: [],
+      homeSessionId: 'home-default',
+      lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+    })
+
+    ;(globalThis as any).window.klaus.bots.list = async () => ({
+      bots: [bot],
+      order: [bot.id],
+    })
+    ;(globalThis as any).window.klaus.bots.activity = async () => ({
+      botId: bot.id,
+      paused: false,
+      items: [],
+      automations: [],
+      channels: [],
+      connectors: [],
+      channelSessions: [],
+      upNext: {
+        state: {
+          running: true,
+          runSessionId: 'look-ephemeral-1',
+          seenAt: 0,
+          nextAt: null,
+          error: null,
+        },
+        items: [],
+      },
+    })
+
+    store.syncBotSessionsProjection({
+      dispatched: [],
+      homeStatus: {
+        'home-default': { working: false, waiting: false, unread: false, updatedAt: 100 },
+      },
+      currentSessionId: 'home-default',
+    })
+    await store.refreshBotsList()
+    await store.openBotHomeChat(bot.id)
+    await store.refreshBotActivity(bot.id)
+
+    expect(store.computeBotMetrics(bot).workingCount).toBe(0)
+
+    const sidebarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
+    expect(sidebarHtml).toContain('默认 Bot')
+    expect(sidebarHtml).not.toContain('botSpinner')
+
+    store.syncBotPanelSurfaceState('bot-home', true)
+    const panelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(panelHtml).toContain('正在后台巡检…')
+  })
 })

@@ -837,8 +837,9 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   const extraWaitingTasks = tasks.filter(t => t.waiting && !coveredSessions.has(t.id)).length
   const waitingCount = needsYou.length + extraWaitingTasks + (home?.waiting ? 1 : 0)
   const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a => a.running).length
-  const lookRunning = s.activityByBotId[bot.id]?.upNext?.state.running ? 1 : 0
-  const workingCount = tasks.filter(t => t.working && !t.waiting).length + (home?.working && !home?.waiting ? 1 : 0) + runningAutos + lookRunning
+  // Quiet background look-around runs stay scoped to the Up Next section and
+  // should not trigger the sidebar Bot row spinner as active user work.
+  const workingCount = tasks.filter(t => t.working && !t.waiting).length + (home?.working && !home?.waiting ? 1 : 0) + runningAutos
   const ackMap = s.ackTaskUnreadByBotId[bot.id]
   const taskUnreadCount = tasks.filter(t => {
     const units = effectiveTaskUnreadUnits(t)

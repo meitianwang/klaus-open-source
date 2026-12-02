@@ -133,7 +133,7 @@ export interface BotLookAroundConfig {
 export type BotLookAroundPatch = Partial<Omit<BotLookAroundConfig, 'since'>>;
 
 export const DEFAULT_BOT_LOOK_AROUND: BotLookAroundConfig = {
-  on: true,
+  on: false,
   every: 'every-4h',
   weekdaysOnly: true,
   focus: '',
