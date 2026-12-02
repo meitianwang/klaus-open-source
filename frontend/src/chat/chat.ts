@@ -2523,6 +2523,9 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
   clone.querySelector('#side-auth-mode-pill-host')?.remove()
   // Voice controls belong to the main React root; a DOM clone has no controller.
   clone.querySelectorAll('.voice-chat-composer-controls, .voice-chat-stage, .kls-select--friend-intent').forEach(element => element.remove())
+  // Main-composer legacy token overlay and slash button belong only to the main
+  // input; side composers render inline tokens directly inside their editor.
+  clone.querySelectorAll('#side-composer-token-layer, #side-slash-token, #side-composer-slash-mirror').forEach(element => element.remove())
   delete clone.dataset.voiceChat
   const modelRoot = clone.querySelector('#side-main-model-select')
   if (modelRoot) modelRoot.id = 'side-model-select' // reuse existing model-menu styling

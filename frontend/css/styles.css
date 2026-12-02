@@ -11975,7 +11975,7 @@ html[data-reading-mode="efficient"] .msg-group.assistant { padding: 2px 0; }
 .kls-panel-quote-btn svg, .kls-panel-quote-menu svg { width: 14px; height: 14px; flex: none; }
 
 /* Composer capability and context tokens share one inline rhythm. */
-:is(.slash-token, .slash-pill):not(.kls-inline-quote), .workspace-mention-pill {
+:is(.slash-token, .slash-pill):not(.kls-inline-quote):not(.hidden), .workspace-mention-pill {
   --inline-chip-bg: rgba(26, 28, 31, .055);
   --inline-chip-hover: rgba(26, 28, 31, .085);
   --inline-chip-ring: rgba(26, 28, 31, .12);

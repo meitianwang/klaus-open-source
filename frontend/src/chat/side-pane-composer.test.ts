@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { expect, test } from 'bun:test'
 import { dispatchComposerEditCommand } from './composer/contenteditable-control'
 import { createSidePaneComposerFixture } from './test-support/side-pane-composer-fixture'
@@ -287,4 +288,35 @@ test('cloning a main composer with an active prediction never leaks it into a ne
     expect(activeGhost.hidden).toBe(true)
   } finally { await f.destroy() }
 })
+
+test('cloning a main composer strips the legacy slash-token overlay layer and keeps hidden slash tokens unstyled', async () => {
+  const f = createSidePaneComposerFixture()
+  try {
+    const slashInputLine = f.document.getElementById('slash-input-line')!
+    const layer = f.document.createElement('div')
+    layer.id = 'composer-token-layer'
+    layer.className = 'hidden'
+    const tokenBtn = f.document.createElement('button')
+    tokenBtn.id = 'slash-token'
+    tokenBtn.className = 'slash-token hidden'
+    tokenBtn.innerHTML = '<span data-kls-icon="slash-token"></span><span id="slash-token-label"></span>'
+    const mirror = f.document.createElement('div')
+    mirror.id = 'composer-slash-mirror'
+    mirror.className = 'hidden'
+    layer.append(tokenBtn, mirror)
+    slashInputLine.prepend(layer)
+
+    f.window.klausSideSurfaceClear('right')
+    f.window.klausSideComposerPrepare('pending-no-slash-overlay', 'parent', 'right')
+    const sideWrapper = f.document.getElementById('side-input-wrapper')!
+    expect(sideWrapper.querySelector('#side-composer-token-layer')).toBeNull()
+    expect(sideWrapper.querySelector('#side-slash-token')).toBeNull()
+    expect(sideWrapper.querySelector('#side-composer-slash-mirror')).toBeNull()
+    expect(sideWrapper.querySelector('.slash-token')).toBeNull()
+
+    const styles = readFileSync(new URL('../../css/styles.css', import.meta.url), 'utf8')
+    expect(styles).toContain(':is(.slash-token, .slash-pill):not(.kls-inline-quote):not(.hidden), .workspace-mention-pill')
+  } finally { await f.destroy() }
+})
+
 
