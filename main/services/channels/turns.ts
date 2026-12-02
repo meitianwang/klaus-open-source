@@ -21,6 +21,7 @@ export interface ChannelTurnsDeps {
   resolveBot?(channelId: string): ChannelBotRouting | null;
   ensureBotHomeSession?(botId: string): Promise<string>;
   onBotSessionBound?(sessionId: string, botId: string): void;
+  onBotSessionUnbound?(sessionId: string): void;
   onTurnSettled?(listener: () => void): () => void;
   pausedReply?(botName: string): string;
 }
@@ -202,7 +203,16 @@ export class ChannelTurns {
               initiatedByBotGlyph: ownerBot.glyph,
               botCoordinatorId: ownerBot.id,
             } : {}),
-          } }));
+          },
+          ...(ownerBot ? {
+            beforeInit: rendererId => {
+              this.deps.onBotSessionBound?.(rendererId, ownerBot.id);
+              return () => {
+                this.deps.onBotSessionUnbound?.(rendererId);
+              };
+            },
+          } : {}),
+        }));
         combined.throwIfAborted();
         this.deps.changed?.(row);
       } else if (row.archived === true) {

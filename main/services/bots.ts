@@ -213,6 +213,7 @@ export interface BotsServiceDeps {
       title?: string;
       runtimePolicyOverride?: RuntimePolicy;
       hostMetadata?: Record<string, Json>;
+      beforeInit?: (rendererId: string) => (() => void) | void;
     }): Promise<Json>;
     rename(id: string, title: string): Promise<null>;
     retireSession?(id: string): Promise<unknown>;
@@ -506,7 +507,7 @@ export class BotsService {
       listBots: () => this.list().bots,
       getBot: id => this.get(id),
       registerCoordinatorSession: (sessionId, botId) => this.registerCoordinatorSession(sessionId, botId),
-      unregisterCoordinatorSession: sessionId => this.coordinatorSessionToBot.delete(sessionId),
+      unregisterCoordinatorSession: sessionId => this.unregisterCoordinatorSession(sessionId),
       bindSessionWorkdir: deps.bindSessionWorkdir,
       newSession: options => deps.sessions.newSession(options),
       send: async (id, prompt, displayMetadata, mediaPaths) => {
@@ -1045,6 +1046,12 @@ export class BotsService {
     this.coordinatorSessionToBot.set(sessionId, botId);
   }
 
+  unregisterCoordinatorSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.coordinatorSessionToBot.delete(sessionId);
+    this.liveContext.forgetSession(sessionId);
+  }
+
   coordinatorBotForSession(sessionId: string | null | undefined): BotDetail | null {
     if (!sessionId) return null;
     const home = this.botByHomeSession(sessionId);
@@ -1252,6 +1259,12 @@ export class BotsService {
           threadSource: 'bot',
           botId: current.id,
           botRole: 'home',
+        },
+        beforeInit: rendererId => {
+          this.registerCoordinatorSession(rendererId, current.id);
+          return () => {
+            this.unregisterCoordinatorSession(rendererId);
+          };
         },
       }));
       const sessionId = string(created?.id);
@@ -1504,6 +1517,9 @@ export class BotsService {
     this.liveContext.forgetBot(botId);
     this.workerLifecycle.forgetBot(botId);
     this.avatarDataCache.delete(botId);
+    for (const [sid, mappedBotId] of this.coordinatorSessionToBot) {
+      if (mappedBotId === botId) this.coordinatorSessionToBot.delete(sid);
+    }
 
     const currentOrder = parseOrder(this.readKv(BOTS_ORDER_KEY));
     kvSet(BOTS_ORDER_KEY, JSON.stringify(currentOrder.filter(item => item !== botId)), this.deps.configRoot);

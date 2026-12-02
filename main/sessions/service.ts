@@ -212,6 +212,12 @@ interface NewSessionOptions {
   /** Host-owned work directory that must not register a standalone local project. */
   localWorkdir?: string;
   agentProfile?: SessionAgentProfile;
+  /** Host-internal hook called once the new session's `rendererId` is allocated and before
+   *  `buildInit` / `session/start` runs, so role-bearing callers (Bot coordinators, look-around,
+   *  tidy-up, channel-bound Bot chats) can register the session identity before prompts, dynamic
+   *  tools, and PreToolUse command hooks are assembled. An optional rollback function returned by
+   *  the hook runs if session creation fails. */
+  beforeInit?: (rendererId: string) => (() => void) | void;
 }
 /** What a cross-conversation delivery carries, host-internal only. */
 function appendMediaFilePaths(text: string, media: Json[]): string {
@@ -3317,6 +3323,7 @@ export class SessionService {
     if (this.deps.workspaces && (requested || workspaceId || options.projectRoot)) this.deps.workspaces.bindSession(rendererId, { workdir: requested ?? undefined, workspaceId, projectRoot: options.projectRoot ?? undefined });
     let startedEngineId: string | undefined;
     let startupClient: EngineClientLike | undefined;
+    let rollbackBeforeInit: (() => void) | undefined;
     try {
     if (options.friendConversationGroup) {
       if (this.deps.friendAccountId && options.friendConversationGroup.accountId !== this.deps.friendAccountId()) throw new IpcHandlerError('ACCOUNT_CHANGED', 'The friend conversation belongs to another account');
@@ -3361,6 +3368,9 @@ export class SessionService {
     // through the host's remote_* tools, named by the directive below.
     const remoteBinding = resolvedBinding.startsWith('ssh://') ? resolvedBinding : null;
     const cwd = remoteBinding ? localScratchDir(rendererId, this.configRoot) : resolvedBinding;
+
+    const beforeInitCleanup = options.beforeInit?.(rendererId);
+    if (typeof beforeInitCleanup === 'function') rollbackBeforeInit = beforeInitCleanup;
 
     const built = await this.buildInit({
       rendererId,
@@ -3478,6 +3488,7 @@ export class SessionService {
         }
       }
       if (options.friendScope) deactivateFriendSession(this.configRoot, rendererId);
+      try { rollbackBeforeInit?.(); } catch { /* best-effort rollback */ }
       this.deps.workspaces?.forgetSession(rendererId);
       await this.deps.onDeleted?.(rendererId, options.friendScope ? { preserveFriendScope: true } : undefined);
       throw error;

@@ -7615,6 +7615,72 @@ h.test('friend continuation rechecks the exact consuming task and original saved
   }
 });
 
+h.test('newSession runs beforeInit before buildInit and rolls back on startup failure', async () => {
+  const registered = new Map<string, string>();
+  const rolledBack: string[] = [];
+  const client = new FakeClient().reply('session/start', { sessionId: 'prereg-live' });
+  const root = byoRoot();
+  const { service } = serviceWith(client, root, undefined, {
+    productContextNote: rendererId => registered.has(rendererId) ? `COORDINATOR_FOR:${registered.get(rendererId)}` : '',
+    dynamicTools: async (_configValues, rendererId) => registered.has(rendererId ?? '')
+      ? [{ name: 'bot_manage_item', description: 'Manage bot item', inputSchema: { type: 'object', properties: {} } }]
+      : [],
+    sessionCommandHooks: rendererId => registered.has(rendererId ?? '')
+      ? [{ event: 'PreToolUse', matcher: 'bash', command: 'echo block', timeoutMs: 1000 }]
+      : [],
+  });
+  try {
+    const row = object(await service.newSession({
+      beforeInit: rendererId => {
+        registered.set(rendererId, 'bot-new');
+        return () => {
+          registered.delete(rendererId);
+          rolledBack.push(rendererId);
+        };
+      },
+    }))!;
+    const id = String(row.id);
+    assertEqual(registered.get(id), 'bot-new', 'beforeInit stays registered when session/start succeeds');
+    assertEqual(rolledBack.length, 0, 'rollback does not run on success');
+    const startParams = object(client.sent('session/start')[0])!;
+    const init = object(startParams.init)!;
+    assert(String(init.developerInstructions ?? '').includes('COORDINATOR_FOR:bot-new'), 'first session/start receives role developerInstructions');
+    const tools = Array.isArray(init.dynamicTools) ? init.dynamicTools : [];
+    assert(tools.some(t => object(t)?.name === 'bot_manage_item'), 'first session/start receives role dynamicTools');
+    const hooks = Array.isArray(init.commandHooks) ? init.commandHooks : [];
+    assertEqual(hooks.length, 1, 'first session/start receives role PreToolUse commandHooks');
+    assertEqual(object(hooks[0])?.event, 'PreToolUse', 'command hook event is PreToolUse');
+  } finally {
+    await service.shutdown();
+  }
+
+  const failingClient = new FakeClient().failWith('session/start');
+  const { service: failingService } = serviceWith(failingClient, byoRoot(), undefined, {
+    productContextNote: rendererId => registered.has(rendererId) ? `COORDINATOR_FOR:${registered.get(rendererId)}` : '',
+  });
+  try {
+    let seenId = '';
+    await assertRejects(
+      () => failingService.newSession({
+        beforeInit: rendererId => {
+          seenId = rendererId;
+          registered.set(rendererId, 'bot-failing');
+          return () => {
+            registered.delete(rendererId);
+            rolledBack.push(rendererId);
+          };
+        },
+      }),
+      'failed session/start rejects',
+    );
+    assert(seenId.length > 0, 'beforeInit received the allocated rendererId before start failed');
+    assertEqual(registered.has(seenId), false, 'failed session/start rolls back beforeInit registration');
+    assertEqual(rolledBack.includes(seenId), true, 'rollback callback executed with the failed rendererId');
+  } finally {
+    await failingService.shutdown();
+  }
+});
+
 void (async () => {
   const failed = await h.finish(join(__dirname, 'session-wire-result.json'), 'session-wire');
   for (const root of roots) {

@@ -608,6 +608,7 @@ export interface BotMemoryTidyUpDeps {
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
     hostMetadata: Record<string, Json>;
+    beforeInit?: (rendererId: string) => (() => void) | void;
   }) => Promise<Json>;
   send: (sessionId: string, text: string, metadata: Record<string, Json>) => Promise<unknown>;
   interrupt: (sessionId: string) => Promise<unknown>;
@@ -1081,6 +1082,12 @@ export class BotMemoryTidyUpService {
           threadSource: 'bot',
           botId: bot.id,
           botRole: 'tidy-up',
+        },
+        beforeInit: rendererId => {
+          this.knownSessionIds.add(rendererId);
+          return () => {
+            this.knownSessionIds.delete(rendererId);
+          };
         },
       }));
       createdSessionId = string(created?.id).trim();

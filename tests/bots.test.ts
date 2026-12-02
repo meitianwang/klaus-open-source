@@ -3172,5 +3172,258 @@ test('projectMemorySlugForPath matches Rust engine project_slug across Windows/P
   });
 });
 
+test('new Bot home, reset, group, look-around, tidy-up, and channel sessions register role before session/start init', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-prereg-'));
+  try {
+    let seq = 0;
+    let failNextSession = false;
+    const initObservations: Array<{
+      rendererId: string;
+      botRole: string;
+      coordinatorBotId: string | null;
+      hasCoordinatorPrompt: boolean;
+      guardHookCount: number;
+      connectorAllowed: boolean;
+      isGroupMember: boolean;
+      isLookAround: boolean;
+      isTidyUp: boolean;
+      isHidden: boolean;
+    }> = [];
+
+    let service!: BotsService;
+    const fakeNewSession = async (options: {
+      localWorkdir?: string;
+      title?: string;
+      runtimePolicyOverride?: import('../contracts/runtime-settings').RuntimePolicy;
+      hostMetadata?: Record<string, Json>;
+      beforeInit?: (rendererId: string) => (() => void) | void;
+    }): Promise<Json> => {
+      const rendererId = `sess-prereg-${++seq}`;
+      const rollback = options.beforeInit?.(rendererId);
+      const botRole = String(options.hostMetadata?.botRole ?? options.hostMetadata?.threadSource ?? '');
+      // Mirror SessionService.createSessionNow: assemble init callbacks BEFORE newSession resolves.
+      const coordinator = service.coordinatorBotForSession(rendererId);
+      const prompt = service.contextNoteForSession(rendererId);
+      const hooks = service.coordinatorCommandHooksForSession(rendererId);
+      const connectorAllowed = service.isConnectorAllowedForSession(rendererId, 'blocked-connector');
+      const isGroupMember = service.isGroupMemberSession(rendererId);
+      const isLookAround = service.isLookAroundSession(rendererId);
+      const isTidyUp = service.isTidyUpSession(rendererId);
+      const isHidden = service.isCatalogHiddenSession(rendererId);
+      initObservations.push({
+        rendererId,
+        botRole,
+        coordinatorBotId: coordinator?.id ?? null,
+        hasCoordinatorPrompt: prompt.includes('Coordinator Operating Contract'),
+        guardHookCount: hooks.length,
+        connectorAllowed,
+        isGroupMember,
+        isLookAround,
+        isTidyUp,
+        isHidden,
+      });
+      if (failNextSession) {
+        failNextSession = false;
+        if (typeof rollback === 'function') rollback();
+        throw new Error('simulated-session-start-failure');
+      }
+      return { id: rendererId, title: options.title ?? 'New Chat' };
+    };
+
+    service = new BotsService({
+      configRoot: root,
+      sessions: {
+        newSession: fakeNewSession,
+        rename: async () => null,
+        deliverDelegation: async () => ({ ok: true, route: 'turn', archived: false, overridesApplied: false }),
+        send: async () => ({ ok: true }),
+        interrupt: async () => {},
+        retireSession: async () => {},
+      },
+      now: () => 1_796_230_000_000,
+    });
+
+    // 1. Brand-new Bot creation: homeSessionId is NOT yet in bot.json during buildInit,
+    //    yet coordinator profile, guard hook, and connector policy must all be active on the first start.
+    const created = await service.create({
+      name: 'Video Bot',
+      description: 'Video coordinator',
+      disabledConnectors: ['blocked-connector'],
+    });
+    const firstObs = initObservations.find(o => o.rendererId === created.bot.homeSessionId);
+    assert.ok(firstObs, 'new Bot home session ran buildInit');
+    assert.equal(firstObs.coordinatorBotId, created.bot.id);
+    assert.equal(firstObs.hasCoordinatorPrompt, true);
+    assert.equal(firstObs.guardHookCount, 1);
+    assert.equal(firstObs.connectorAllowed, false);
+
+    // 2. Resetting home session ("+ New conversation") must also pre-register before buildInit.
+    const resetRes = await service.ensureHomeSession(created.bot.id, { reset: true });
+    assert.notEqual(resetRes.sessionId, created.bot.homeSessionId);
+    const resetObs = initObservations.find(o => o.rendererId === resetRes.sessionId);
+    assert.ok(resetObs, 'reset Bot home session ran buildInit');
+    assert.equal(resetObs.coordinatorBotId, created.bot.id);
+    assert.equal(resetObs.hasCoordinatorPrompt, true);
+    assert.equal(resetObs.guardHookCount, 1);
+
+    // 3. Startup failure on reset rolls back pre-registration cleanly.
+    failNextSession = true;
+    const countBeforeFail = initObservations.length;
+    await assert.rejects(() => service.ensureHomeSession(created.bot.id, { reset: true }), /simulated-session-start-failure/);
+    const failedObs = initObservations[countBeforeFail];
+    assert.ok(failedObs, 'failed reset reached buildInit');
+    assert.equal(failedObs.coordinatorBotId, created.bot.id);
+    assert.equal(service.coordinatorBotForSession(failedObs.rendererId), null);
+
+    // Re-establish a valid home session for the bot before creating a group.
+    await service.ensureHomeSession(created.bot.id);
+
+    // 4. Bot group member sessions must be recognized as both coordinator AND hidden group-member during buildInit.
+    const second = await service.create({ name: 'Design Bot' });
+    const groupRes = await service.createGroup({ name: 'Media Squad', botIds: [created.bot.id, second.bot.id] });
+    assert.equal(groupRes.group.members.length, 2);
+    const groupObs = initObservations.filter(o => o.botRole === 'group-member');
+    assert.equal(groupObs.length, 2);
+    for (const obs of groupObs) {
+      assert.ok(obs.coordinatorBotId, 'group member has coordinator bot during buildInit');
+      assert.equal(obs.hasCoordinatorPrompt, true);
+      assert.equal(obs.guardHookCount, 1);
+      assert.equal(obs.isGroupMember, true);
+      assert.equal(obs.isHidden, true);
+    }
+
+    // Group creation failure rolls back both registeredMemberSessions and coordinatorSessionToBot.
+    failNextSession = true;
+    const countBeforeGroupFail = initObservations.length;
+    await assert.rejects(
+      () => service.createGroup({ name: 'Failing Group', botIds: [created.bot.id, second.bot.id] }),
+      /simulated-session-start-failure/,
+    );
+    const failedGroupObs = initObservations[countBeforeGroupFail];
+    assert.ok(failedGroupObs);
+    assert.equal(service.isGroupMemberSession(failedGroupObs.rendererId), false);
+    assert.equal(service.coordinatorBotForSession(failedGroupObs.rendererId), null);
+
+    // 5. Look-around and Memory tidy-up sessions register their role BEFORE buildInit
+    //    so dynamic tool gates give look-around bot_suggest_next_step and strip tools from tidy-up.
+    let lookAroundInitState: { isLookAround: boolean; hasSuggestTool: boolean } | null = null;
+    const lookAround = new BotLookAroundService({
+      configRoot: root,
+      listBots: () => [created.bot],
+      getBot: id => id === created.bot.id ? created.bot : null,
+      listBotItems: () => [],
+      readBotMemoryMarkdown: () => '',
+      autoDisableBotLookAround: () => {},
+      ensureBotHomeSession: async () => ({ bot: created.bot, sessionId: resetRes.sessionId }),
+      newSession: async options => {
+        const rendererId = 'sess-look-1';
+        const rollback = options.beforeInit?.(rendererId);
+        const isLookAround = lookAround.isLookAroundSession(rendererId);
+        const gated = withBotToolsGate(
+          [
+            BOT_MANAGE_ITEM_TOOL_SPEC,
+            SEND_MESSAGE_TO_BOT_TOOL_SPEC,
+            { name: 'bot_suggest_next_step', description: 'Suggest next step', inputSchema: { type: 'object', properties: {} } },
+          ],
+          true,
+          false,
+          isLookAround,
+          true,
+        );
+        lookAroundInitState = {
+          isLookAround,
+          hasSuggestTool: gated.some(spec => (spec as { name?: string }).name === 'bot_suggest_next_step'),
+        };
+        if (typeof rollback === 'function') rollback();
+        throw new Error('stop-after-init-check');
+      },
+      send: async () => ({ ok: true }),
+      interrupt: async () => {},
+      sendToHomeSession: async () => ({ ok: true }),
+      isChineseLocale: () => false,
+      emitChanged: () => {},
+    });
+    await lookAround.lookNow(created.bot.id);
+    assert.deepEqual(lookAroundInitState, { isLookAround: true, hasSuggestTool: true });
+    assert.equal(lookAround.isLookAroundSession('sess-look-1'), false);
+    await lookAround.close();
+
+    let tidyUpSeenDuringInit = false;
+    const tidyUp = new BotMemoryTidyUpService({
+      configRoot: root,
+      listBots: () => [created.bot],
+      getBot: id => id === created.bot.id ? created.bot : null,
+      isBotBusy: () => false,
+      readBotMemoryMarkdown: () => '# Existing memory\n- Keep this note.',
+      writeConsolidatedBotMemory: () => {},
+      collectRecentActivityContext: async () => ({ hasActivity: true, text: 'recent work' }),
+      newSession: async options => {
+        const rendererId = 'sess-tidy-1';
+        const rollback = options.beforeInit?.(rendererId);
+        tidyUpSeenDuringInit = tidyUp.isTidyUpSession(rendererId);
+        if (typeof rollback === 'function') rollback();
+        throw new Error('stop-after-tidy-init-check');
+      },
+      send: async () => ({ ok: true }),
+      interrupt: async () => {},
+      retireSession: async () => {},
+      emitChanged: () => {},
+    });
+    await assert.rejects(() => tidyUp.tidyNow(created.bot.id), /stop-after-tidy-init-check/);
+    assert.equal(tidyUpSeenDuringInit, true);
+    assert.equal(tidyUp.isTidyUpSession('sess-tidy-1'), false);
+    await tidyUp.close();
+
+    // 6. Channel-bound Bot group sessions pre-register coordinator identity before buildInit and roll back on failure.
+    const channelTurns = new ChannelTurns({
+      sessions: {
+        channelThread: async () => undefined,
+        newSession: fakeNewSession as never,
+        setArchived: async () => ({ ok: true }),
+        sendAndWait: async () => ({ reply: 'ok' }),
+      },
+      resolveBot: () => ({
+        id: created.bot.id,
+        name: created.bot.name,
+        tone: created.bot.tone,
+        glyph: created.bot.glyph,
+        paused: false,
+        botDir: created.bot.botDir,
+      }),
+      onBotSessionBound: (sid, botId) => service.registerCoordinatorSession(sid, botId),
+      onBotSessionUnbound: sid => service.unregisterCoordinatorSession(sid),
+    });
+    const countBeforeChannel = initObservations.length;
+    await channelTurns.run({
+      sessionKey: 'telegram:group-chat-1',
+      text: 'Please organize this project',
+      channelContext: { channelId: 'telegram', targetId: 'group-chat-1', chatType: 'group', senderLabel: 'User' },
+    }, new AbortController().signal);
+    const channelObs = initObservations[countBeforeChannel];
+    assert.ok(channelObs, 'channel-bound Bot session ran buildInit');
+    assert.equal(channelObs.coordinatorBotId, created.bot.id);
+    assert.equal(channelObs.hasCoordinatorPrompt, true);
+    assert.equal(channelObs.guardHookCount, 1);
+
+    failNextSession = true;
+    const countBeforeChannelFail = initObservations.length;
+    await assert.rejects(
+      () => channelTurns.run({
+        sessionKey: 'telegram:group-chat-fail',
+        text: 'Trigger failure',
+        channelContext: { channelId: 'telegram', targetId: 'group-chat-fail', chatType: 'group', senderLabel: 'User' },
+      }, new AbortController().signal),
+      /simulated-session-start-failure/,
+    );
+    const failedChannelObs = initObservations[countBeforeChannelFail];
+    assert.ok(failedChannelObs);
+    assert.equal(service.coordinatorBotForSession(failedChannelObs.rendererId), null);
+    channelTurns.close();
+    service.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 

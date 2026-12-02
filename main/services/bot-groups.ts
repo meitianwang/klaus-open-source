@@ -168,6 +168,7 @@ export interface BotGroupsDeps {
     localWorkdir: string;
     runtimePolicyOverride?: RuntimePolicy;
     hostMetadata: JsonObject;
+    beforeInit?: (rendererId: string) => (() => void) | void;
   }): Promise<Json>;
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject, mediaPaths?: string[]): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
@@ -576,6 +577,14 @@ export class BotGroupsService {
         botId: bot.id,
         botRole: 'group-member',
         botGroupId: groupId,
+      },
+      beforeInit: rendererId => {
+        this.registeredMemberSessions.add(rendererId);
+        this.deps.registerCoordinatorSession(rendererId, bot.id);
+        return () => {
+          this.registeredMemberSessions.delete(rendererId);
+          this.deps.unregisterCoordinatorSession?.(rendererId);
+        };
       },
     }));
     const sessionId = string(created?.id);

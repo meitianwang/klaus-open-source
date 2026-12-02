@@ -128,6 +128,7 @@ export interface BotLookAroundDeps {
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
     hostMetadata: JsonObject;
+    beforeInit?: (rendererId: string) => (() => void) | void;
   }): Promise<Json>;
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
@@ -716,6 +717,12 @@ export class BotLookAroundService {
           threadSource: 'bot',
           botId: bot.id,
           botRole: 'look-around',
+        },
+        beforeInit: rendererId => {
+          this.knownSessionIds.add(rendererId);
+          return () => {
+            this.knownSessionIds.delete(rendererId);
+          };
         },
       }));
       createdSessionId = string(created?.id);

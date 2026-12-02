@@ -1361,6 +1361,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return (await bots.ensureHomeSession(botId)).sessionId;
     },
     onBotSessionBound: (sessionId, botId) => bots?.registerCoordinatorSession(sessionId, botId),
+    onBotSessionUnbound: sessionId => bots?.unregisterCoordinatorSession(sessionId),
     onTurnSettled: listener => threadWaitSignals.onChange(listener),
     pausedReply: botName => {
       const lang = kvGet('language', configRoot);
