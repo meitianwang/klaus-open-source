@@ -198,6 +198,28 @@ app.whenReady().then(async () => {
     assert(Math.abs(held.distance - after.distance) <= 24 || held.distance > after.distance - 24, 'Live output does not pull the reader back to the end');
     return { opened, before, after, held };
   });
+  await check('fast upward wheel flings and outer scrollbar jumps leave no blank gaps', async () => {
+    await evaluate('scrollFixture.open("history")');
+    await evaluate('scrollFixture.bottom()');
+    await evaluate('scrollFixture.frames(6)');
+    await wheel(-1500, 12, 12);
+    await wait(250);
+    await evaluate('scrollFixture.bottom()');
+    await evaluate('scrollFixture.frames(6)');
+    await evaluate('scrollFixture.proxyScrollTo(0.45)');
+    await wait(120);
+    await evaluate('scrollFixture.proxyScrollTo(0.15)');
+    await wait(120);
+    await evaluate('scrollFixture.proxyScrollTo(0)');
+    await wait(300);
+    const trace = await evaluate('scrollFixture.samples.filter(frame=>frame.phase==="fast upward wheel flings and outer scrollbar jumps leave no blank gaps")');
+    const blanks = trace.filter(frame => frame.loadedTurns > 0 && !frame.covered);
+    const maxGapPx = trace.reduce((max, frame) => Math.max(max, frame.maxGapPx ?? 0), 0);
+    assert(trace.length > 0);
+    assert.equal(blanks.length, 0, `Blank frames during fast upward navigation: ${JSON.stringify(blanks.slice(0, 3))}`);
+    assert(maxGapPx <= 120, `Large uncovered viewport gap during fast upward navigation: ${maxGapPx}px`);
+    return { sampledFrames: trace.length, blankFrames: blanks.length, maxGapPx };
+  });
   const errors = await evaluate('scrollFixture.errors');
   assert.deepEqual(errors, []);
   assert.deepEqual(browserErrors, []);

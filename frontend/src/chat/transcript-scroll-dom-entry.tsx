@@ -3,6 +3,7 @@
 import { mountReactTranscript, unmountReactTranscript } from './transcript'
 import { beginPendingUserTurn, flushChatFrames, getSessionStream, ingestChatEvent, loadSessionHistory } from './stream-store'
 import { TranscriptScrollController, registerTranscriptScrollController } from './transcript-scroll-controller'
+import { mountOuterScrollbar } from './outer-scrollbar'
 import { captureTranscriptViewport, transcriptViewportState } from './transcript/viewport-state'
 import { composerDocumentFromText, snapshotComposerDocument } from './composer/document-model'
 
@@ -11,6 +12,13 @@ const host = window as any
 const viewport = document.getElementById('messages')!
 const controller = new TranscriptScrollController({ scrollEl: viewport, responseSpacer: true })
 registerTranscriptScrollController(controller)
+mountOuterScrollbar({
+  scrollEl: viewport,
+  region: document.body,
+  onUserScrollIntent: direction => {
+    if (direction) controller.noteUserScrollIntent(direction === 'up' ? 'away' : 'toward')
+  },
+})
 host.currentLang = 'en'
 host.getKnownSessionInfo = () => ({})
 const errors: string[] = []
@@ -129,12 +137,21 @@ function sample() {
     if (row) trackedDelta = row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - previousAnchor.top
   }
   const bounds = viewport.getBoundingClientRect()
-  const covered = [...viewport.querySelectorAll<HTMLElement>('[data-klaus-transcript-turn]')].some(row => {
-    const rect = row.getBoundingClientRect(); return rect.height > 0 && rect.top < bounds.bottom && rect.bottom > bounds.top
-  })
+  const intervals = [...viewport.querySelectorAll<HTMLElement>('[data-klaus-transcript-turn]')]
+    .map(row => row.getBoundingClientRect())
+    .filter(rect => rect.height > 0 && rect.top < bounds.bottom && rect.bottom > bounds.top)
+    .map(rect => [Math.max(0, rect.top - bounds.top), Math.min(bounds.height, rect.bottom - bounds.top)] as [number, number])
+    .sort((left, right) => left[0] - right[0])
+  const covered = intervals.length > 0
+  let cursor = 0, maxGapPx = 0
+  for (const [start, end] of intervals) {
+    if (start > cursor) maxGapPx = Math.max(maxGapPx, start - cursor)
+    if (end > cursor) cursor = end
+  }
+  maxGapPx = Math.round(Math.max(maxGapPx, bounds.height - cursor))
   const closedSectionsVisible = [...viewport.querySelectorAll<HTMLElement>('div[data-visible][aria-hidden="true"]')]
     .filter(element => element.getBoundingClientRect().height > 1).length
-  samples.push({ time: performance.now(), phase, ...metrics, trackedDelta, covered, closedSectionsVisible })
+  samples.push({ time: performance.now(), phase, ...metrics, trackedDelta, covered, maxGapPx, closedSectionsVisible })
   previousAnchor = metrics.anchor
   requestAnimationFrame(sample)
 }
@@ -203,6 +220,13 @@ host.scrollFixture = {
     if (spacer) spacer.scrollToBottom()
     else controller.scrollToBottom()
     await wait(320); await frames(4); return geometry()
+  },
+  proxyScrollTo(fraction: number) {
+    const proxy = document.body.querySelector<HTMLElement>('.chat-outer-scrollbar')
+    if (!proxy) throw new Error('Outer scrollbar proxy is not mounted')
+    const maxTop = Math.max(0, proxy.scrollHeight - proxy.clientHeight)
+    proxy.scrollTop = Math.round(maxTop * Math.max(0, Math.min(1, fraction)))
+    return { proxyTop: proxy.scrollTop, proxyHeight: proxy.scrollHeight, top: viewport.scrollTop }
   },
 }
 host.fixtureReady = true

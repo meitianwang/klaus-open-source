@@ -14,8 +14,8 @@ const fixture = join(output, 'fixture');
 mkdirSync(fixture);
 const dependencies = [
   'frontend/src/chat/transcript-scroll-dom-entry.tsx', 'frontend/src/chat/transcript-scroll-controller.ts',
-  'frontend/src/chat/transcript/TranscriptView.tsx', 'frontend/src/chat/transcript/virtual-transcript.tsx',
-  'frontend/src/chat/transcript/virtual-turn-list.tsx',
+  'frontend/src/chat/outer-scrollbar.ts', 'frontend/src/chat/transcript/TranscriptView.tsx',
+  'frontend/src/chat/transcript/virtual-transcript.tsx', 'frontend/src/chat/transcript/virtual-turn-list.tsx',
   'frontend/src/chat/transcript/virtual-turn-layout.ts', 'frontend/src/chat/transcript/response-spacer.ts',
   'frontend/src/chat/transcript/latest-turn-follow.ts', 'frontend/src/chat/transcript/viewport-state.ts',
   'frontend/src/chat/stream-store.ts', 'frontend/src/chat/saved-history-retention.ts', 'frontend/css/styles.css',
@@ -30,7 +30,7 @@ await require('esbuild').build({
 const css = pathToFileURL(join(desktop, 'frontend/css/styles.css')).href;
 writeFileSync(join(fixture, 'index.html'), `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <link rel="stylesheet" href="${css}"><link rel="stylesheet" href="browser.css"><style>
-html,body{margin:0;width:100%;height:100%;overflow:hidden}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;position:relative}
 #messages{display:block!important;width:100%;height:760px;box-sizing:border-box;--titlebar-height:0px;--thread-scroll-padding-bottom:16px}
 </style></head><body><main id="messages" tabindex="-1"></main><script src="browser.js"></script></body></html>`);
 const executable = require('electron');

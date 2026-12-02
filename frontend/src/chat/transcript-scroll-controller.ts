@@ -134,7 +134,7 @@ export class TranscriptScrollController {
   readonly responseSpacerController = new ResponseSpacerRegistry()
   private readonly usesResponseSpacer: boolean
   private readonly pendingPlacements = new Map<string, PendingLatestTurnPlacement>()
-  private readonly scrollListeners = new Set<(distance: number) => void>()
+  private readonly scrollListeners = new Set<(distance: number, fromScrollEvent?: boolean) => void>()
   private readonly userScrollListeners = new Set<(distance: number, previous: number) => void>()
   private readonly olderHistoryLoaders = new Map<HTMLElement, { loader: OlderHistoryLoader; autoLoad: boolean }>()
   private historyLoopRunning = false
@@ -286,7 +286,7 @@ export class TranscriptScrollController {
   hasResponseSpacer(): boolean { return this.usesResponseSpacer }
 
   /** Subscribe to every recorded distance; the listener runs once immediately. */
-  addScrollListener(listener: (distance: number) => void): () => void {
+  addScrollListener(listener: (distance: number, fromScrollEvent?: boolean) => void): () => void {
     this.scrollListeners.add(listener)
     listener(this.lastDistance)
     return () => { this.scrollListeners.delete(listener) }
@@ -458,19 +458,26 @@ export class TranscriptScrollController {
   /** Scrollbar input outside the element (the column's proxy scrollbar) is reader intent too. */
   noteUserScrollIntent(direction: ScrollDirection): void {
     if (!this.active || this.destroyed) return
+    if (direction === 'away' && this.scrollEl.scrollTop <= 0) this.loadOlderHistory()
     this.recordIntent(direction)
+  }
+
+  /** Synchronize immediately after an external scrollbar proxy updates `scrollEl.scrollTop`. */
+  syncExternalScroll(allowSync = false): void {
+    if (!this.active || this.destroyed) return
+    this.handleScroll(allowSync)
   }
 
   // ---- internals -----------------------------------------------------------
 
-  private record(distance: number): void {
+  private record(distance: number, fromScrollEvent = false): void {
     if (!this.active || this.destroyed) return
     // Hidden surfaces report a zero-size viewport; their last real position is kept.
     if (this.scrollEl.clientHeight === 0 && this.scrollEl.scrollHeight === 0) return
     if (this.unrounded?.actual !== distance) this.unrounded = null
     this.lastDistance = distance
     this.lastScrollHeight = this.scrollEl.scrollHeight
-    for (const listener of this.scrollListeners) listener(distance)
+    for (const listener of this.scrollListeners) listener(distance, fromScrollEvent)
     this.scrolledFromBottom = distance > BOTTOM_TOLERANCE_PX
     this.syncFloatButton()
   }
@@ -643,13 +650,17 @@ export class TranscriptScrollController {
 
   private clearTouch = (): void => { this.touchStart = null }
 
-  private settle(): void {
+  private settle(fromScrollEvent = false): void {
     const distance = distanceFromBottom(this.scrollEl)
     if (distance <= BOTTOM_TOLERANCE_PX && !this.timedAnimation) this.cancelAnimation()
-    this.record(distance)
+    this.record(distance, fromScrollEvent)
   }
 
   private onScroll = (): void => {
+    this.handleScroll(true)
+  }
+
+  private handleScroll(fromScrollEvent: boolean): void {
     if (!this.restoreViewport()) return
     const element = this.scrollEl
     const previous = this.lastDistance
@@ -662,10 +673,10 @@ export class TranscriptScrollController {
       }
     }
     const intent = this.intent
-    if (intent == null) { this.settle(); return }
+    if (intent == null) { this.settle(fromScrollEvent); return }
     const now = performance.now()
-    if (now - intent.lastAtMs > USER_INTENT_DECAY_MS) { this.intent = null; this.settle(); return }
-    this.settle()
+    if (now - intent.lastAtMs > USER_INTENT_DECAY_MS) { this.intent = null; this.settle(fromScrollEvent); return }
+    this.settle(fromScrollEvent)
     const current = distanceFromBottom(element)
     const direction = current > previous ? 'away' : current < previous ? 'toward' : null
     if (direction !== intent.direction) return

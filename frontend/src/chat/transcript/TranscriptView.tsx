@@ -4156,8 +4156,8 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
     for (const island of savedTranscript?.islands ?? []) {
       const boundary = island.olderBoundary
       if (boundary.status !== 'available' || !boundary.boundaryId) continue
-      const firstTurn = savedTranscript?.entitiesByKey[island.entries[0]?.value]?.id
-      const index = groups.findIndex(group => group.turnId === firstTurn)
+      const islandTurnIds = new Set(island.entries.map(entry => savedTranscript?.entitiesByKey[entry.value]?.id).filter(Boolean))
+      const index = groups.findIndex(group => group.turnId != null && islandTurnIds.has(group.turnId))
       if (index < 0) continue
       const request: TurnBoundaryRequest = { ...boundary, boundaryId: boundary.boundaryId,
         islandId: island.id, edge: 'older', generation: savedTranscript!.generation }

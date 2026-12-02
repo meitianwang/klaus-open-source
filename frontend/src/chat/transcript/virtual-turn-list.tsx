@@ -17,10 +17,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import {
-  BOTTOM_TOLERANCE_PX, DEFAULT_TURN_ESTIMATE_PX, INITIAL_VIEWPORT_HEIGHT_PX, TURN_OVERSCAN_COUNT,
-  buildTurnLayout, captureRestoreState, distanceCenteringTurn, distanceKeepingAnchor, initialWindowState,
-  nextWindowState, rangeAnchoredOnKey, sameKeys, turnRangeForDistance, viewportAnchorKey,
-  type TurnLayout, type TurnLayoutEntry, type TurnRestoreState, type TurnWindowState,
+  BOTTOM_TOLERANCE_PX, DEFAULT_TURN_ESTIMATE_PX, INITIAL_VIEWPORT_HEIGHT_PX, MIN_OVERSCAN_TARGET_PX,
+  MIN_OVERSCAN_TRIGGER_PX, TURN_OVERSCAN_COUNT, buildTurnLayout, captureRestoreState, distanceCenteringTurn,
+  distanceKeepingAnchor, initialWindowState, nextWindowState, rangePreservingAnchor, sameKeys, turnRangeForDistance,
+  viewportAnchorKey, type TurnLayout, type TurnLayoutEntry, type TurnRestoreState, type TurnWindowOverscan, type TurnWindowState,
 } from './virtual-turn-layout'
 import { type TranscriptScrollController } from '../transcript-scroll-controller'
 
@@ -77,6 +77,11 @@ export function hasCollapsedInlineSize(element: HTMLElement | null | undefined):
   return rect.height > 0 && rect.width <= 0
 }
 
+const overscanForViewport = (viewportHeightPx: number): TurnWindowOverscan => ({
+  triggerPx: Math.max(MIN_OVERSCAN_TRIGGER_PX, viewportHeightPx),
+  targetPx: Math.max(MIN_OVERSCAN_TARGET_PX, viewportHeightPx * 2),
+})
+
 function overflowBelowViewport(scrollEl: HTMLElement, element: HTMLElement | null): number {
   return element == null ? 0 : element.getBoundingClientRect().bottom - scrollEl.getBoundingClientRect().bottom
 }
@@ -124,7 +129,8 @@ export function VirtualTurnList({
       - scrollEl.clientTop + padding - scrollEl.clientHeight)
   }
   const [windowState, setWindowState] = useState<TurnWindowState>(() => initialWindowState(layout,
-    Math.max(0, controller.getLastScrollDistanceFromBottomPx() - getSpacerHeightPx()), initialRestoreState))
+    Math.max(0, controller.getLastScrollDistanceFromBottomPx() - getSpacerHeightPx()), initialRestoreState,
+    overscanForViewport(INITIAL_VIEWPORT_HEIGHT_PX)))
   const windowRef = useRef(windowState)
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest | null>(null)
   const scrollRequestRef = useRef<ScrollRequest | null>(null)
@@ -144,43 +150,73 @@ export function VirtualTurnList({
   const appliedLayoutRef = useRef(layout)
   const deferredLayoutRef = useRef<TurnLayout | null>(null)
   const viewportHeightRef = useRef<number | null>(null)
+  const inCommitRef = useRef(true)
+  inCommitRef.current = true
+  const inMeasureRef = useRef(false)
+  const gapKeys = useMemo(() => new Set(entries.filter(entry => entry.historyGap).map(entry => entry.key)), [entries])
 
   useLayoutEffect(() => {
     if (committedHeights !== heightsRef.current) setCommittedHeights(heightsRef.current)
   }, [entries, committedHeights])
 
-  // The geometry that includes measurements not yet committed to React state.
-  const currentLayout = (): TurnLayout => {
+  // Pure lookup of the layout that includes measurements not yet committed to React state.
+  const activeLayout = (): TurnLayout => {
     const built = builtLayoutRef.current
     if (built.source !== layout) {
       const next = committedHeights === heightsRef.current ? layout : buildTurnLayout(entries, heightsRef.current, { pixelScale })
       builtLayoutRef.current = { heights: heightsRef.current, source: layout, layout: next }
-      if (listRef.current) listRef.current.style.height = `${next.totalHeightPx}px`
     }
     return builtLayoutRef.current.layout
   }
 
-  const viewportHeight = () => (viewportHeightRef.current ??= scrollEl.clientHeight) || windowRef.current.viewportHeightPx || INITIAL_VIEWPORT_HEIGHT_PX
+  // The geometry that includes measurements not yet committed to React state.
+  const currentLayout = (): TurnLayout => {
+    const previous = builtLayoutRef.current.layout
+    const next = activeLayout()
+    if (next !== previous && listRef.current) listRef.current.style.height = `${next.totalHeightPx}px`
+    return next
+  }
+
+  const viewportHeight = () => {
+    const cached = viewportHeightRef.current
+    if (cached != null && cached > 0) return cached
+    const measured = scrollEl.clientHeight
+    if (measured > 0) { viewportHeightRef.current = measured; return measured }
+    return windowRef.current.viewportHeightPx || INITIAL_VIEWPORT_HEIGHT_PX
+  }
+
+  const renderLayout = activeLayout()
+  const renderHeights = heightsRef.current
 
   // Scroll request: render the turn that is being navigated to.
   let renderedRange = windowState.renderedRange
   if (scrollRequest != null) {
-    const distance = distanceCenteringTurn(layout, scrollRequest.key, windowState.viewportHeightPx)
-    if (distance != null) renderedRange = turnRangeForDistance(layout, distance, windowState.viewportHeightPx, TURN_OVERSCAN_COUNT)
-  } else if (!sameKeys(windowState.turnKeys, layout.turnKeys)) {
-    const anchorKey = windowState.turnKeys[windowState.renderedRange.startIndex]
-    if (anchorKey != null) renderedRange = rangeAnchoredOnKey(layout, anchorKey, renderedRange) ?? renderedRange
+    const distance = distanceCenteringTurn(renderLayout, scrollRequest.key, windowState.viewportHeightPx)
+    if (distance != null) {
+      const overscan = overscanForViewport(windowState.viewportHeightPx)
+      renderedRange = turnRangeForDistance(renderLayout, distance, windowState.viewportHeightPx, TURN_OVERSCAN_COUNT, overscan.targetPx)
+    }
+  } else if (!sameKeys(windowState.turnKeys, renderLayout.turnKeys)) {
+    renderedRange = rangePreservingAnchor(windowState.turnKeys, renderedRange, renderLayout, key => gapKeys.has(key)) ?? renderedRange
   }
 
-  const updateWindow = (distanceFromBottomPx: number, viewportHeightPx: number) => {
+  const updateWindow = (distanceFromBottomPx: number, viewportHeightPx: number, sync = false) => {
     if (hasCollapsedInlineSize(listRef.current) || hasCollapsedInlineSize(scrollEl)) return
     if (pendingRef.current != null || viewportHeightPx <= 0) return
     const current = windowRef.current
-    const next = nextWindowState(current, distanceFromBottomPx, currentLayout(), viewportHeightPx)
+    const next = nextWindowState(current, distanceFromBottomPx, currentLayout(), viewportHeightPx, overscanForViewport(viewportHeightPx))
     if (next === current) return
     windowRef.current = next
-    if (next.renderedRange.startIndex !== current.renderedRange.startIndex || next.renderedRange.endIndex !== current.renderedRange.endIndex
-      || !sameKeys(next.turnKeys, current.turnKeys)) setWindowState(next)
+    const windowChanged = next.renderedRange.startIndex !== current.renderedRange.startIndex
+      || next.renderedRange.endIndex !== current.renderedRange.endIndex
+      || !sameKeys(next.turnKeys, current.turnKeys)
+    if (!windowChanged) return
+    const commit = () => {
+      if (committedHeights !== heightsRef.current) setCommittedHeights(heightsRef.current)
+      setWindowState(next)
+    }
+    if (sync && !inCommitRef.current && !inMeasureRef.current) flushSync(commit)
+    else commit()
   }
 
   const applyCompensation = (pending: PendingCompensation) => {
@@ -253,7 +289,8 @@ export function VirtualTurnList({
         : (pending?.scrollDistanceFromBottomPx ?? controller.getUnroundedScrollDistanceFromBottomPx(domDistance)) + compensation
     }
     const windowDistance = target != null ? Math.max(0, target - gap) : windowRef.current.distanceFromBottomPx
-    const nextWindow = nextWindowState(windowRef.current, windowDistance, nextLayout, windowRef.current.viewportHeightPx)
+    const nextWindow = nextWindowState(windowRef.current, windowDistance, nextLayout, windowRef.current.viewportHeightPx,
+      overscanForViewport(windowRef.current.viewportHeightPx))
     const previousLatest = pending?.latestTurnHeightChange
     const turnElement = latestElement ?? previousLatest?.turnElement ?? null
     const result: PendingCompensation = {
@@ -289,8 +326,11 @@ export function VirtualTurnList({
       if (nextWindow !== windowRef.current) { windowRef.current = nextWindow; setWindowState(nextWindow) }
     }
     pendingRef.current = result
-    if (sync) flushSync(commit)
-    else commit()
+    inMeasureRef.current = true
+    try {
+      if (sync) flushSync(commit)
+      else commit()
+    } finally { inMeasureRef.current = false }
     return true
   }
   const measureRef = useRef(measure)
@@ -465,8 +505,8 @@ export function VirtualTurnList({
       }
     })
     viewport.observe(scrollEl)
-    const unsubscribe = controller.addScrollListener(distance => {
-      runtime.current.updateWindow(Math.max(0, distance - bottomGap()), viewportHeight())
+    const unsubscribe = controller.addScrollListener((distance, fromScrollEvent) => {
+      runtime.current.updateWindow(Math.max(0, distance - bottomGap()), viewportHeight(), fromScrollEvent === true)
       runtime.current.reportHistoryViewport(distance)
     })
     return () => { unsubscribe(); viewport.disconnect() }
@@ -539,22 +579,24 @@ export function VirtualTurnList({
     pendingRef.current = null
   }, [])
 
+  useLayoutEffect(() => { inCommitRef.current = false })
+
   const latestIndex = entries.length - 1
   const rows: ReactNode[] = []
   for (let index = renderedRange.startIndex; index < renderedRange.endIndex; index++) {
     const entry = entries[index]
     if (!entry) continue
-    const measured = committedHeights[entry.key] != null
+    const measured = renderHeights[entry.key] != null
     rows.push(<VirtualTurnRow key={entry.key} rowKey={entry.key} observe={observeRow}
-      gapBeforePx={index === renderedRange.startIndex ? 0 : layout.gapsBeforePx[index] ?? 0}
-      measuredHeightPx={measured ? layout.heightsPx[index] : undefined}
-      constrainedHeightPx={!measured && index !== latestIndex && scrollRequest?.key !== entry.key ? layout.heightsPx[index] : undefined}
+      gapBeforePx={index === renderedRange.startIndex ? 0 : renderLayout.gapsBeforePx[index] ?? 0}
+      measuredHeightPx={measured ? renderLayout.heightsPx[index] : undefined}
+      constrainedHeightPx={!measured && index !== latestIndex && scrollRequest?.key !== entry.key ? renderLayout.heightsPx[index] : undefined}
       minHeightPx={measured ? undefined : entry.minHeightPx}>
       {renderRow(entry.key)}
     </VirtualTurnRow>)
   }
-  return <div ref={element => { listRef.current = element }} data-virtual-turn-list="" style={{ position: 'relative', display: 'flow-root', flexShrink: 0, height: layout.totalHeightPx }}>
-    <div style={{ display: 'flex', flexDirection: 'column', marginTop: layout.topOffsetsPx[renderedRange.startIndex] ?? 0 }}>{rows}</div>
+  return <div ref={element => { listRef.current = element }} data-virtual-turn-list="" style={{ position: 'relative', display: 'flow-root', flexShrink: 0, height: renderLayout.totalHeightPx }}>
+    <div style={{ display: 'flex', flexDirection: 'column', marginTop: renderLayout.topOffsetsPx[renderedRange.startIndex] ?? 0 }}>{rows}</div>
   </div>
 }
 

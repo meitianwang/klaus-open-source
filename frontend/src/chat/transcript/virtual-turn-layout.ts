@@ -10,8 +10,20 @@
 export const DEFAULT_TURN_ESTIMATE_PX = 280
 export const TURN_OVERSCAN_COUNT = 2
 export const INITIAL_VIEWPORT_HEIGHT_PX = 800
+/** Minimum pixel buffer kept mounted beyond each viewport edge before shifting the window. */
+export const MIN_OVERSCAN_TRIGGER_PX = 800
+/** Target pixel buffer mounted beyond each viewport edge when the window shifts. */
+export const MIN_OVERSCAN_TARGET_PX = 1600
+/** Upper bound on extra turns added per side by pixel overscan for ultra-short turns. */
+export const MAX_PIXEL_OVERSCAN_TURNS = 24
 /** Same tolerance the scroll controller uses for "at the bottom". */
 export const BOTTOM_TOLERANCE_PX = 24
+
+export interface TurnWindowOverscan {
+  triggerPx?: number
+  targetPx?: number
+  maxTurns?: number
+}
 
 export interface TurnLayoutEntry {
   key: string
@@ -99,21 +111,60 @@ function firstIndexWithTopBelow(bottomOffsets: readonly number[], heights: reado
   return low
 }
 
-/** Turns intersecting [distance, distance + viewport] from the bottom, plus `overscan` turns each side. */
-export function turnRangeForDistance(layout: TurnLayout, distanceFromBottomPx: number, viewportHeightPx: number, overscan: number): TurnRange {
+/** Turns intersecting [distance, distance + viewport] from the bottom, plus count and optional pixel overscan each side. */
+export function turnRangeForDistance(layout: TurnLayout, distanceFromBottomPx: number, viewportHeightPx: number, overscan: number,
+  overscanPx = 0, maxOverscanTurns = MAX_PIXEL_OVERSCAN_TURNS): TurnRange {
   const count = layout.turnKeys.length
   if (count === 0) return { startIndex: 0, endIndex: 0 }
-  const bottom = Math.min(Math.max(0, distanceFromBottomPx), layout.totalHeightPx)
-  const top = Math.min(bottom + Math.max(0, viewportHeightPx), layout.totalHeightPx)
+  const viewport = Math.max(0, viewportHeightPx)
+  const maxDistance = Math.max(0, layout.totalHeightPx - viewport)
+  const bottom = Math.min(Math.max(0, distanceFromBottomPx), maxDistance)
+  const top = Math.min(bottom + viewport, layout.totalHeightPx)
   const first = firstIndexBelow(layout.bottomOffsetsPx, top)
   const last = firstIndexWithTopBelow(layout.bottomOffsetsPx, layout.heightsPx, bottom)
-  return { startIndex: Math.max(0, first - overscan), endIndex: Math.min(count, Math.max(last, first + 1) + overscan) }
+  let startIndex = Math.max(0, first - overscan)
+  let endIndex = Math.min(count, Math.max(last, first + 1) + overscan)
+  if (overscanPx > 0) {
+    const cap = Math.max(overscan, maxOverscanTurns)
+    const pixelTop = Math.min(top + overscanPx, layout.totalHeightPx)
+    const pixelBottom = Math.max(0, bottom - overscanPx)
+    const pixelFirst = firstIndexBelow(layout.bottomOffsetsPx, pixelTop)
+    const pixelLast = firstIndexWithTopBelow(layout.bottomOffsetsPx, layout.heightsPx, pixelBottom)
+    startIndex = Math.max(0, Math.min(startIndex, Math.max(pixelFirst, first - cap)))
+    endIndex = Math.min(count, Math.max(endIndex, Math.min(Math.max(pixelLast, first + 1), Math.max(last, first + 1) + cap)))
+  }
+  return { startIndex, endIndex }
 }
 
 /** After keys change, keep the previous first rendered turn as the window start. */
 export function rangeAnchoredOnKey(layout: TurnLayout, anchorKey: string, previous: TurnRange): TurnRange | null {
   const index = layout.turnIndexByKey.get(anchorKey)
   return index == null ? null : { startIndex: index, endIndex: Math.min(layout.turnKeys.length, index + previous.endIndex - previous.startIndex) }
+}
+
+/** Preserve the currently mounted turns across a key-list change, preferring a real turn over a history-gap sentinel. */
+export function rangePreservingAnchor(previousKeys: readonly string[], previous: TurnRange, nextLayout: TurnLayout,
+  isGapKey?: (key: string) => boolean): TurnRange | null {
+  const start = Math.max(0, Math.min(previous.startIndex, previousKeys.length))
+  const end = Math.max(start, Math.min(previous.endIndex, previousKeys.length))
+  const count = end - start
+  if (count === 0) return null
+  let fallback: { index: number; offset: number } | null = null
+  for (let i = start; i < end; i++) {
+    const key = previousKeys[i]
+    if (key == null) continue
+    const nextIndex = nextLayout.turnIndexByKey.get(key)
+    if (nextIndex == null) continue
+    const offset = i - start
+    if (!isGapKey?.(key)) {
+      const anchoredStart = Math.max(0, nextIndex - offset)
+      return { startIndex: anchoredStart, endIndex: Math.min(nextLayout.turnKeys.length, anchoredStart + count) }
+    }
+    fallback ??= { index: nextIndex, offset }
+  }
+  if (!fallback) return null
+  const anchoredStart = Math.max(0, fallback.index - fallback.offset)
+  return { startIndex: anchoredStart, endIndex: Math.min(nextLayout.turnKeys.length, anchoredStart + count) }
 }
 
 /** The distance that keeps `anchorKey`'s top edge where it was across two layouts. */
@@ -140,10 +191,17 @@ export function sameKeys(left: readonly string[], right: readonly string[]): boo
 }
 
 /** Keep the current rendered range while it still covers what the viewport needs. */
-export function nextWindowState(current: TurnWindowState, distanceFromBottomPx: number, layout: TurnLayout, viewportHeightPx: number): TurnWindowState {
-  const distance = Math.min(distanceFromBottomPx, layout.totalHeightPx)
-  const required = turnRangeForDistance(layout, distance, viewportHeightPx, TURN_OVERSCAN_COUNT)
-  const range = rangeCovers(current.renderedRange, required) ? current.renderedRange : required
+export function nextWindowState(current: TurnWindowState, distanceFromBottomPx: number, layout: TurnLayout, viewportHeightPx: number,
+  overscan?: TurnWindowOverscan): TurnWindowState {
+  const viewport = Math.max(0, viewportHeightPx)
+  const distance = Math.min(Math.max(0, distanceFromBottomPx), Math.max(0, layout.totalHeightPx - viewport))
+  const triggerPx = overscan?.triggerPx ?? 0
+  const targetPx = Math.max(triggerPx, overscan?.targetPx ?? 0)
+  const maxTurns = overscan?.maxTurns ?? MAX_PIXEL_OVERSCAN_TURNS
+  const required = turnRangeForDistance(layout, distance, viewportHeightPx, TURN_OVERSCAN_COUNT, triggerPx, maxTurns)
+  const range = rangeCovers(current.renderedRange, required)
+    ? current.renderedRange
+    : targetPx > triggerPx ? turnRangeForDistance(layout, distance, viewportHeightPx, TURN_OVERSCAN_COUNT, targetPx, maxTurns) : required
   return current.distanceFromBottomPx === distance && current.viewportHeightPx === viewportHeightPx
     && current.renderedRange.startIndex === range.startIndex && current.renderedRange.endIndex === range.endIndex
     && sameKeys(current.turnKeys, layout.turnKeys)
@@ -152,10 +210,13 @@ export function nextWindowState(current: TurnWindowState, distanceFromBottomPx: 
 }
 
 /** First window: saved anchor identity when known, otherwise the range at the saved distance. */
-export function initialWindowState(layout: TurnLayout, distanceFromBottomPx: number, restore: TurnRestoreState | null | undefined): TurnWindowState {
+export function initialWindowState(layout: TurnLayout, distanceFromBottomPx: number, restore: TurnRestoreState | null | undefined,
+  overscan?: TurnWindowOverscan): TurnWindowState {
   const viewportHeightPx = INITIAL_VIEWPORT_HEIGHT_PX
-  const distance = Math.min(distanceFromBottomPx, layout.totalHeightPx)
-  const computed = turnRangeForDistance(layout, distance, viewportHeightPx, TURN_OVERSCAN_COUNT)
+  const distance = Math.min(Math.max(0, distanceFromBottomPx), Math.max(0, layout.totalHeightPx - viewportHeightPx))
+  const targetPx = overscan?.targetPx ?? 0
+  const maxTurns = overscan?.maxTurns ?? MAX_PIXEL_OVERSCAN_TURNS
+  const computed = turnRangeForDistance(layout, distance, viewportHeightPx, TURN_OVERSCAN_COUNT, targetPx, maxTurns)
   const saved = restore?.renderedWindow
   const anchored = saved ? rangeAnchoredOnKey(layout, saved.anchorKey, {
     startIndex: 0, endIndex: Math.min(saved.count, computed.endIndex - computed.startIndex),

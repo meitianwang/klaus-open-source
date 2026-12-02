@@ -543,6 +543,21 @@ describe('older history loading', () => {
     controller.destroy(); resolve('continue'); await settle()
     expect(calls).toBe(1)
   })
+
+  test('proxy upward intent at the top loads older history and external scroll notifies listeners immediately', async () => {
+    const { element, controller } = fixture({ height: 2000, distance: 1200 })
+    let calls = 0
+    const seen: Array<{ distance: number; fromScrollEvent?: boolean }> = []
+    controller.addScrollListener((distance, fromScrollEvent) => seen.push({ distance, fromScrollEvent }))
+    controller.setOlderHistoryLoader(asElement(element), async () => { calls++; return 'stop' })
+    element.scrollTop = 0
+    controller.noteUserScrollIntent('away')
+    await settle()
+    expect(calls).toBe(1)
+    element.scrollTop = 300
+    controller.syncExternalScroll(true)
+    expect(seen.at(-1)).toEqual({ distance: 900, fromScrollEvent: true })
+  })
 })
 
 describe('newest response space', () => {

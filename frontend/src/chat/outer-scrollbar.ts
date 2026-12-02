@@ -13,6 +13,8 @@
 // guard. Visibility follows scrolling: the thumb is transparent at
 // rest and paints while either side is scrolling, fading 700ms after settle.
 
+import { transcriptScrollControllerFor } from './transcript-scroll-controller'
+
 const THUMB_FADE_MS = 700
 
 export interface OuterScrollbarHandle {
@@ -91,13 +93,13 @@ export function mountOuterScrollbar(options: {
   // is what makes the thumb track live output.
   const onSourceScroll = () => {
     if (!active || destroyed || syncingFrom === 'proxy') return
-    onProxyScroll()
+    onProxyScroll(true)
     syncingFrom = 'source'
     syncProxyPosition()
     syncingFrom = null
     armFade()
   }
-  const onProxyScroll = () => {
+  const onProxyScroll = (allowSync = false) => {
     if (!active || destroyed || syncingFrom === 'source' || proxy.style.display === 'none' || proxy.clientHeight <= 0) return
     const top = proxy.scrollTop
     if (Math.abs(top - lastProxyTop) <= 0.5) return
@@ -105,8 +107,10 @@ export function mountOuterScrollbar(options: {
     lastProxyTop = top
     onUserScrollIntent?.(direction)
     syncingFrom = 'proxy'
-    if (Math.abs(scrollEl.scrollTop - top) > 0.5) scrollEl.scrollTop = top
+    const moved = Math.abs(scrollEl.scrollTop - top) > 0.5
+    if (moved) scrollEl.scrollTop = top
     syncingFrom = null
+    if (moved) transcriptScrollControllerFor(scrollEl)?.syncExternalScroll(allowSync)
     armFade()
   }
 
@@ -122,7 +126,7 @@ export function mountOuterScrollbar(options: {
       releaseListeners.push(() => target.removeEventListener(type, listener))
     }
     listen(scrollEl, 'scroll', onSourceScroll)
-    listen(proxy, 'scroll', onProxyScroll)
+    listen(proxy, 'scroll', () => onProxyScroll(true))
     for (const type of ['touchstart', 'pointerdown']) listen(proxy, type, () => onUserScrollIntent?.())
     listen(proxy, 'wheel', (event: WheelEvent) => onUserScrollIntent?.(event.deltaY < 0 ? 'up' : 'down'))
     listen(window, 'resize', syncGeometry)
@@ -131,12 +135,39 @@ export function mountOuterScrollbar(options: {
       ro.observe(scrollEl)
       ro.observe(region)
       let observedContent: Element | null = null
+      let contentStyleObserver: MutationObserver | null = null
+      const unobserveContent = () => {
+        if (!observedContent) return
+        ro.unobserve(observedContent)
+        contentStyleObserver?.disconnect()
+        contentStyleObserver = null
+        observedContent = null
+      }
+      const observeContentChildren = (content: Element) => {
+        if (!contentStyleObserver) return
+        contentStyleObserver.disconnect()
+        contentStyleObserver.observe(content, { childList: true })
+        for (const child of Array.from(content.children)) {
+          contentStyleObserver.observe(child, { attributes: true, attributeFilter: ['style'] })
+        }
+      }
       const observeContent = () => {
         const content = scrollEl.firstElementChild
         if (content === observedContent) return
-        if (observedContent) ro.unobserve(observedContent)
+        unobserveContent()
         observedContent = content
-        if (content) ro.observe(content)
+        if (!content) return
+        if (typeof content.hasAttribute === 'function' && content.hasAttribute('data-klaus-transcript-content')
+          && typeof MutationObserver === 'function') {
+          contentStyleObserver = new MutationObserver(records => {
+            if (!current()) return
+            if (records.some(record => record.type === 'childList')) observeContentChildren(content)
+            syncGeometry()
+          })
+          observeContentChildren(content)
+        } else {
+          ro.observe(content)
+        }
       }
       observeContent()
       if (typeof MutationObserver === 'function') {
@@ -148,6 +179,7 @@ export function mountOuterScrollbar(options: {
         contentObserver.observe(scrollEl, { childList: true })
       }
       observers.push(ro)
+      releaseListeners.push(unobserveContent)
     }
   }
   const disconnect = () => {
