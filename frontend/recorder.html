@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src ipc: http://ipc.localhost">
-  <title>Velo Skill Recording</title>
+  <title>Klaus Skill Recording</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { background: transparent; height: 100%; overflow: hidden; }
@@ -62,7 +62,7 @@
         || new URLSearchParams(location.search).get('lang') === 'zh';
       document.getElementById('rec-stop').textContent = zh ? '停止' : 'Stop';
       document.getElementById('rec-discard').textContent = zh ? '丢弃' : 'Discard';
-      document.title = zh ? 'Velo 技能录制' : 'Velo Skill Recording';
+      document.title = zh ? 'Klaus 技能录制' : 'Klaus Skill Recording';
 
       let start = null;
       let busy = false;

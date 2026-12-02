@@ -63,7 +63,7 @@ describe('live authorization controls communicate the enforced boundary', () => 
     expect(I18N.zh.friends_menu_scan).toBe('扫码添加')
     expect(I18N.en.friends_menu_scan).toBe('Scan to add')
     expect(I18N.zh.friends_scan_camera_denied).toContain('摄像头')
-    expect(I18N.en.friends_scan_not_found).toContain('No Velo friend code')
+    expect(I18N.en.friends_scan_not_found).toContain('No Klaus friend code')
   })
   test('the my-QR menu and dialog wording exist in both languages', () => {
     // The dialog itself renders through a portal, so its DOM is pinned by the

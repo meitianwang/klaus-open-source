@@ -712,7 +712,7 @@ export function SkillsPage() {
   }
 
   const createViaKlaus = () => {
-    const seed = t('skills_via_klaus_draft') || 'Help me create a Velo skill that does "what it should do".'
+    const seed = t('skills_via_klaus_draft') || 'Help me create a Klaus skill that does "what it should do".'
     // `/skill-creator` 是客户端自带的内置命令（bundled-commands.json，标
     // `builtin-skill`），不靠市场安装——否则这个按钮插出来的就是个假芯片。
     draftInComposer({

@@ -206,7 +206,7 @@ export class DesktopNotifications {
     const fallback = channel === 'permission:request'
       ? (this.chinese() ? '等待你批准操作' : 'Waiting for your approval')
       : (this.chinese() ? '等待你的回答' : 'Waiting for your answer');
-    this.deliver({ title: 'Velo', body: notificationBody(detail, fallback), sessionId: id }, 'input');
+    this.deliver({ title: 'Klaus', body: notificationBody(detail, fallback), sessionId: id }, 'input');
   }
   channelFailure(label: string, detail: string): void {
     if (this.closed) return;
@@ -323,7 +323,7 @@ export class DesktopNotifications {
       const resolvedTitle = this.titles.get(id);
       this.mobileOutcome(id, turnId, true, { ...(resolvedTitle ? { title: resolvedTitle } : {}), authFailed: true });
       const authBody = failed ? notificationSummary(string(error.message)) : '';
-      this.deliver({ title: 'Velo', sessionId: id, body: authBody || (this.chinese() ? '需要重新登录' : 'Sign in required') }, 'input', true); return;
+      this.deliver({ title: 'Klaus', sessionId: id, body: authBody || (this.chinese() ? '需要重新登录' : 'Sign in required') }, 'input', true); return;
     }
     const body = failed ? string(error.message) || `Engine error (${reason})`
       : reason === 'completed' ? string(result.finalText) : string(result.finalText) || string(result.error);

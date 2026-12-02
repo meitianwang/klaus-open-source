@@ -1,4 +1,4 @@
-// Velo Desktop — 跨页共享 UI 助手（迁自 js/ui-shared.js）。
+// Klaus Desktop — 跨页共享 UI 助手（迁自 js/ui-shared.js）。
 // 从 settings.js / pages/channels.js 迁出的寄生共享块，统一归位：
 //   - showToast 全局轻提示（含 toast viewport 管理）
 //   - 斜杠命令中文本地化（SLASH_COMMAND_TEXT_ZH + window.klausSlashCommandI18n）
@@ -111,14 +111,14 @@ const SLASH_COMMAND_TEXT_ZH: Record<string, string[]> = {
   agents: ['代理配置', '管理代理配置。'],
   branch: ['创建分支', '从当前会话位置创建一个分支。', '[名称]'],
   btw: ['临时提问', '快速提出旁路问题，不打断主对话。', '<问题>'],
-  chrome: ['Chrome 设置', 'Velo in Chrome（Beta）设置。'],
+  chrome: ['Chrome 设置', 'Klaus in Chrome（Beta）设置。'],
   color: ['提示栏颜色', '设置本会话的提示栏颜色。', '<颜色|default>'],
   config: ['配置', '打开配置面板。'],
   copy: ['复制回复', '复制上一条回复到剪贴板，也可复制倒数第 N 条。', '[N]'],
   desktop: ['桌面应用', '在桌面应用中继续当前会话。'],
   context: ['上下文视图', '以彩色网格查看当前上下文用量。'],
   diff: ['查看变更', '查看未提交变更和每轮对话差异。'],
-  doctor: ['诊断', '诊断并验证 Velo 安装和设置。'],
+  doctor: ['诊断', '诊断并验证 Klaus 安装和设置。'],
   effort: ['推理强度', '设置模型使用的推理强度。', '[low|medium|high|max|auto]'],
   exit: ['退出', '退出 REPL。'],
   export: ['导出会话', '将当前对话导出到文件或剪贴板。', '[文件名]'],
@@ -143,7 +143,7 @@ const SLASH_COMMAND_TEXT_ZH: Record<string, string[]> = {
   session: ['远程会话', '显示远程会话 URL 和二维码。'],
   skills: ['技能', '列出可用技能。'],
   stats: ['使用统计', '显示使用统计和活动。'],
-  status: ['状态', '显示 Velo 状态，包括版本、模型、账号、API 连通性和工具状态。'],
+  status: ['状态', '显示 Klaus 状态，包括版本、模型、账号、API 连通性和工具状态。'],
   tag: ['会话标签', '切换当前会话的可搜索标签。', '<标签名>'],
   tasks: ['后台任务', '列出并管理后台任务。'],
   'terminal-setup': ['终端设置', '安装终端快捷键。'],
@@ -183,7 +183,7 @@ const SLASH_COMMAND_TEXT_ZH: Record<string, string[]> = {
   assistant: ['助手模式', '配置助手模式。'],
   'remote-control': ['远程控制', '管理 Remote Control bridge。'],
   voice: ['语音模式', '切换语音模式。'],
-  'web-setup': ['网页端设置', '在 Web 上设置 Velo。'],
+  'web-setup': ['网页端设置', '在 Web 上设置 Klaus。'],
   ultraplan: ['超级规划', '启动 ultraplan 会话。'],
   peers: ['对等会话', '列出已连接的 peer 会话。'],
   fork: ['分叉代理', '将当前会话分叉到一个子代理。'],
@@ -486,7 +486,7 @@ export function bindCardSearch(
   cronRunValues: getCronRunSearchValues,
 }
 
-// 全局统一的页面加载态：空页居中一枚灰色 Velo 品牌标（六边形对话气泡 +
+// 全局统一的页面加载态：空页居中一枚灰色 Klaus 品牌标（六边形对话气泡 +
 // 「>|」，与 logo 同形的描边重绘），动效 = 自我组装：先勾气泡轮廓、再画
 // 「>|」，成形停一拍后淡出重来（stroke-dashoffset 描边自绘，一笔一笔写出来）。
 // 管理页专用；会话区切换用 transcript-skeleton、对话流用 thinking 三点，各司其职。

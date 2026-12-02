@@ -149,7 +149,7 @@ const TRANSIENT = {
 export function createPetWindow(): BrowserWindow {
   return createTrustedWindow({
     ...TRANSIENT,
-    title: 'Velo Pet',
+    title: 'Klaus Pet',
     width: 480,
     height: 320,
     show: false,
@@ -187,7 +187,7 @@ function createTrustedWindow(options: Electron.BrowserWindowConstructorOptions):
 /** The live call stays accessible when its conversation is out of view. */
 export function createVoiceChatWindow(): BrowserWindow {
   return createTrustedWindow({
-    ...TRANSIENT, title: 'Velo Voice Chat', width: 356, height: 320, focusable: false,
+    ...TRANSIENT, title: 'Klaus Voice Chat', width: 356, height: 320, focusable: false,
     show: false, hasShadow: false, fullscreenable: false, backgroundColor: '#00000000',
     ...(process.platform === 'darwin' ? { type: 'panel' as const, acceptFirstMouse: true } : {}),
     webPreferences: { ...securePreferences('voice-chat'), backgroundThrottling: false },
@@ -206,7 +206,7 @@ function defaultOpaqueBackgroundColor(): string {
   return nativeTheme.shouldUseDarkColors ? '#181818' : '#ffffff';
 }
 
-export function createMainWindow(productName = 'Velo'): BrowserWindow {
+export function createMainWindow(productName = 'Klaus'): BrowserWindow {
   const window = createTrustedWindow({
     title: productName,
     width: 1280,
@@ -237,7 +237,7 @@ export function createMainWindow(productName = 'Velo'): BrowserWindow {
  *
  * A dedicated preload and role expose the small artifact bridge.
  */
-export function createArtifactWindow(productName = 'Velo'): BrowserWindow {
+export function createArtifactWindow(productName = 'Klaus'): BrowserWindow {
   return createTrustedWindow({
     title: productName,
     width: 980,
@@ -266,7 +266,7 @@ export function createArtifactWindow(productName = 'Velo'): BrowserWindow {
  */
 export function createQuickInputWindow(): BrowserWindow {
   return createTrustedWindow({
-    title: 'Velo Quick Input',
+    title: 'Klaus Quick Input',
     width: 680,
     height: 104,
     show: false,
@@ -284,7 +284,7 @@ export function createQuickInputWindow(): BrowserWindow {
 export function createRecorderWindow(lang?: string): BrowserWindow {
   const query = lang ? `?lang=${encodeURIComponent(lang)}` : '';
   const window = createTrustedWindow({
-    title: 'Velo Skill Recording',
+    title: 'Klaus Skill Recording',
     width: 240,
     height: 64,
     show: true,
@@ -315,7 +315,7 @@ export function createOverlayWindow(): BrowserWindow | null {
   if (bounds === null) return null;
 
   const window = createTrustedWindow({
-    title: 'Velo Computer Use Cursor',
+    title: 'Klaus Computer Use Cursor',
     x: bounds.x,
     y: bounds.y,
     width: Math.max(1, bounds.width),

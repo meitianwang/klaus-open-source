@@ -331,7 +331,7 @@ export function RuntimeSettingsTab({ embedded = false }: { embedded?: boolean })
       setDepsError(reason instanceof Error ? reason.message : t('runtime_write_error'))
     }
   }
-  const scopeOptions: Choice[] = [{ value: 'user', label: 'Velo', group: t('runtime_scope_global') }]
+  const scopeOptions: Choice[] = [{ value: 'user', label: 'Klaus', group: t('runtime_scope_global') }]
   for (const project of projects) scopeOptions.push({ value: project.path, label: project.label, description: project.path, group: t('runtime_scope_projects') })
   if (scope.kind === 'project' && !projects.some(project => project.path === scope.cwd)) {
     scopeOptions.push({ value: scope.cwd, label: scope.cwd.split(/[/\\]/).filter(Boolean).at(-1) || scope.cwd, description: scope.cwd, group: t('runtime_scope_projects') })

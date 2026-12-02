@@ -36,10 +36,10 @@ describe('Klaus query activity meaning', () => {
       [{ key: 'docs', action: 'section', arguments: { name: 'login' } }, '已读取帮助章节'],
       [{ key: 'docs', arguments: { action: 'search' } }, '已查看帮助文档功能'],
       [{ key: 'docs', action: 'outline' }, '已查看帮助目录'],
-      [{}, '已查询Velo'],
+      [{}, '已查询Klaus'],
     ]
     for (const [args, expected] of values) expect(dynamicActivityLabel(translate('zh'), { toolName: 'klaus_query', args, state: 'done' }, true)).toBe(expected)
-    for (const [state, expected] of [['running', '正在查询Velo'], ['error', '查询Velo失败'], ['interrupted', '已停止查询Velo']]) {
+    for (const [state, expected] of [['running', '正在查询Klaus'], ['error', '查询Klaus失败'], ['interrupted', '已停止查询Klaus']]) {
       expect(dynamicActivityLabel(translate('zh'), { toolName: 'klaus_query', args: '{', state }, state !== 'running')).toBe(expected)
     }
   })

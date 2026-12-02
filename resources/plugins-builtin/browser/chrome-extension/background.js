@@ -8,8 +8,8 @@ let loadedBuildMarker = null
 const STORAGE_TAB_GROUPS_KEY = 'TAB_GROUPS'
 const BORROWED_TABS_KEY = 'KLAUS_BORROWED_TABS'
 const PENDING_UPDATE_KEY = 'KLAUS_PENDING_EXTENSION_UPDATE'
-const DEFAULT_SESSION_TITLE = 'Velo'
-const DELIVERABLE_GROUP_TITLE = '✅ Velo'
+const DEFAULT_SESSION_TITLE = 'Klaus'
+const DELIVERABLE_GROUP_TITLE = '✅ Klaus'
 const DEFAULT_TAB_GROUP_COLOR = 'blue'
 const TAB_GROUP_COLORS = ['grey', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']
 const VALID_TAB_GROUP_COLORS = new Set([DEFAULT_TAB_GROUP_COLOR, ...TAB_GROUP_COLORS])
@@ -966,7 +966,7 @@ async function executeCdp(params) {
     )
   } catch (error) {
     if (method === 'DOM.setFileInputFiles' && uploadAccessDenied(error)) {
-      throw new Error(`To enable file upload, open chrome://extensions/?id=${chrome.runtime.id} in Chrome, select Details for Velo, and enable "Allow access to file URLs." Then retry the upload.`)
+      throw new Error(`To enable file upload, open chrome://extensions/?id=${chrome.runtime.id} in Chrome, select Details for Klaus, and enable "Allow access to file URLs." Then retry the upload.`)
     }
     // A command that never came back releases the tab: holding a debugger
     // whose last command timed out would leave the page paused and the

@@ -18,7 +18,7 @@ test('macOS updates use a versioned architecture-specific Electron ZIP', () => {
 test('macOS DMG uses a compact native layout without versioned volume chrome or overflow', () => {
   const config = macDmgConfiguration({ version: '1.2.3', arch: 'arm64' });
   equal(config.artifactName, 'Klaus-1.2.3-darwin-arm64.dmg');
-  equal(config.title, 'Velo');
+  equal(config.title, 'Klaus');
   equal(config.iconSize, 96); equal(config.iconTextSize, 12);
   deepEqual(config.contents, [
     { x: 130, y: 220, type: 'file' },

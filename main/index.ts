@@ -73,10 +73,10 @@ function acquireInstance(): DesktopInstanceGuard | undefined {
       addon: nativeAddonPath(),
     });
     if (acquired.acquired) return acquired.guard;
-    if (!acquired.forwarded) dialog.showErrorBox('Velo is already running', 'Quit the other Velo application, including its background process, before starting this installation.');
+    if (!acquired.forwarded) dialog.showErrorBox('Klaus is already running', 'Quit the other Klaus application, including its background process, before starting this installation.');
     app.exit(acquired.forwarded ? 0 : 1);
   } catch (error) {
-    dialog.showErrorBox('Velo could not secure its data profile', error instanceof Error ? error.message : String(error));
+    dialog.showErrorBox('Klaus could not secure its data profile', error instanceof Error ? error.message : String(error));
     app.exit(1);
   }
   return undefined;
@@ -93,7 +93,7 @@ if (notificationProbe) {
     try { windowsProfile = prepareWindowsProfile({ configRoot: configRootFrom(), appData: app.getPath('appData'), legacyUserDataDir: process.env.KLAUS_USER_DATA_DIR, legacyMigration: edition.legacyIdentity }); }
     catch (error) {
       try { guard.closeSync(); } catch (closeError) { console.error('Klaus instance startup cleanup:', closeError); }
-      dialog.showErrorBox('Velo could not prepare its profile', error instanceof Error ? error.message : String(error));
+      dialog.showErrorBox('Klaus could not prepare its profile', error instanceof Error ? error.message : String(error));
       app.exit(1);
     }
   }
@@ -139,13 +139,13 @@ if (notificationProbe) {
         if (app.isReady()) await startup;
         if (!ownershipFailure && !quitState.shouldAllowWithoutPrompt()) {
           const editors = [
-            { key: 'design', title: 'Velo could not save the interface design', service: runtime?.prototype },
-            { key: 'video', title: 'Velo could not close the video editor', service: runtime?.videoEditing },
-            { key: 'ppt', title: 'Velo could not save the presentation', service: runtime?.ppt },
-            { key: 'design-canvas', title: 'Velo could not save the design canvas', service: runtime?.design },
-            { key: 'photo-editing', title: 'Velo could not save the photo workspace', service: runtime?.photoEditing },
-            { key: 'motion-graphics', title: 'Velo could not close Motion Graphics', service: runtime?.motionGraphics },
-            { key: 'equity-research', title: 'Velo could not save the equity research workspace', service: runtime?.equityResearch },
+            { key: 'design', title: 'Klaus could not save the interface design', service: runtime?.prototype },
+            { key: 'video', title: 'Klaus could not close the video editor', service: runtime?.videoEditing },
+            { key: 'ppt', title: 'Klaus could not save the presentation', service: runtime?.ppt },
+            { key: 'design-canvas', title: 'Klaus could not save the design canvas', service: runtime?.design },
+            { key: 'photo-editing', title: 'Klaus could not save the photo workspace', service: runtime?.photoEditing },
+            { key: 'motion-graphics', title: 'Klaus could not close Motion Graphics', service: runtime?.motionGraphics },
+            { key: 'equity-research', title: 'Klaus could not save the equity research workspace', service: runtime?.equityResearch },
           ];
           const restoreEditors = (): void => {
             for (const entry of editors) entry.service?.abortClosePreparation?.();
@@ -218,7 +218,7 @@ if (notificationProbe) {
     }
     if (!app.isPackaged && process.connected && !quitting) process.send?.({ type: 'klaus:dev:ready', engines: runtime.engine.inspect().map(({ pid, generation }) => ({ pid, generation })) });
   }).catch(error => {
-    dialog.showErrorBox('Velo could not start', describeStartupFailure(error));
+    dialog.showErrorBox('Klaus could not start', describeStartupFailure(error));
     app.quit();
   });
 }

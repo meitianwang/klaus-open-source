@@ -11,7 +11,7 @@ const en = {
   actionFailed: 'Could not update the goal.', sourceChanged: 'The goal changed elsewhere. Revert to load the saved objective.',
   updatedNow: 'Updated just now', updated: 'Updated {time}', unsaved: 'Unsaved changes',
   resumePausedTitle: 'Resume paused goal?', resumeTitle: 'Resume goal?',
-  resumeBody: 'Velo will continue working toward this objective.', keepPaused: 'Keep paused', notNow: 'Not now',
+  resumeBody: 'Klaus will continue working toward this objective.', keepPaused: 'Keep paused', notNow: 'Not now',
   replaceTitle: 'Replace goal?', replaceBody: 'Use this objective for the current goal?', replace: 'Replace goal', cancel: 'Cancel',
   close: 'Close', pending: 'Updating goal…',
 }
@@ -26,7 +26,7 @@ const zh: typeof en = {
   actionFailed: '无法更新目标。', sourceChanged: '目标已在其他位置更改。请还原以加载已保存的内容。',
   updatedNow: '刚刚更新', updated: '{time}更新', unsaved: '有未保存的更改',
   resumePausedTitle: '恢复已暂停的目标？', resumeTitle: '恢复目标？',
-  resumeBody: 'Velo 将继续推进此目标。', keepPaused: '保持暂停', notNow: '暂不恢复',
+  resumeBody: 'Klaus 将继续推进此目标。', keepPaused: '保持暂停', notNow: '暂不恢复',
   replaceTitle: '替换目标？', replaceBody: '将当前目标替换为此内容？', replace: '替换目标', cancel: '取消',
   close: '关闭', pending: '正在更新目标…',
 }

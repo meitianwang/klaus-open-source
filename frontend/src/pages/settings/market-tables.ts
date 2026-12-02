@@ -39,8 +39,8 @@ const SKILL_TEXT_I18N = {
     zh: ['1Password 密钥管理', '通过 1Password CLI 读取密钥、注入凭据并管理保险库。'],
   },
   'agent-creator': {
-    en: ['Agent Creator', 'Create reusable Velo custom agents with clear roles, triggers, and tool scopes.'],
-    zh: ['智能体创建器', '创建角色、触发时机和工具范围清晰的 Velo 自定义智能体。'],
+    en: ['Agent Creator', 'Create reusable Klaus custom agents with clear roles, triggers, and tool scopes.'],
+    zh: ['智能体创建器', '创建角色、触发时机和工具范围清晰的 Klaus 自定义智能体。'],
   },
   'agent-browser': {
     en: ['Agent Browser', 'Automate browser navigation, form input, screenshots, scraping, and web app checks.'],
@@ -95,8 +95,8 @@ const SKILL_TEXT_I18N = {
 	    zh: ['Chrome 浏览器自动化', '使用 Chrome 自动化工具处理标签页、网页、表单、截图和日志。'],
 	  },
 	  'browser-use': {
-	    en: ['Browser Use', 'Use Velo built-in Browser Use for in-app navigation, page snapshots, clicking, typing, and screenshots.'],
-	    zh: ['内置浏览器', '使用 Velo 内置浏览器处理页内导航、页面快照、点击、输入和截图。'],
+	    en: ['Browser Use', 'Use Klaus built-in Browser Use for in-app navigation, page snapshots, clicking, typing, and screenshots.'],
+	    zh: ['内置浏览器', '使用 Klaus 内置浏览器处理页内导航、页面快照、点击、输入和截图。'],
 	  },
   'canvas': {
     en: ['Canvas', 'Create or edit .canvas.tsx visual artifacts that render in the Canvas preview window.'],
@@ -127,8 +127,8 @@ const SKILL_TEXT_I18N = {
     zh: ['定时任务管理', '代表用户创建和管理一次性、定时或周期性任务。'],
   },
   'debug': {
-    en: ['Debug', 'Enable and inspect Velo debug logs to diagnose the current desktop session.'],
-    zh: ['调试诊断', '启用并查看 Velo 调试日志，用于诊断当前桌面端会话。'],
+    en: ['Debug', 'Enable and inspect Klaus debug logs to diagnose the current desktop session.'],
+    zh: ['调试诊断', '启用并查看 Klaus 调试日志，用于诊断当前桌面端会话。'],
   },
   'digram': {
     en: ['Diagrams', 'Draw flowcharts, architecture layers and data charts in an editable side panel; icon nodes pick from a curated IT/cloud glyph library; import Mermaid flowcharts and restyle the document with a brand theme.'],
@@ -211,8 +211,8 @@ const SKILL_TEXT_I18N = {
     zh: ['快捷键帮助', '安全地查看和编辑键盘快捷键配置。'],
   },
   'klaus-docs': {
-    en: ['Velo Docs', 'Velo product self-knowledge: how features work, what settings mean, work modes, resident Bots, remote devices, model sources, network proxy, extensions, mobile & CLI, and troubleshooting — answered from the official Velo manual instead of model memory.'],
-    zh: ['Velo 产品手册', 'Velo 产品自知识：功能用法、设置含义、工作模式、常驻 Bot、远程设备、模型来源、网络代理、扩展能力、移动端与 CLI 及故障排查——以官方 Velo 手册为准回答，不靠模型记忆猜测。'],
+    en: ['Klaus Docs', 'Klaus product self-knowledge: how features work, what settings mean, work modes, resident Bots, remote devices, model sources, network proxy, extensions, mobile & CLI, and troubleshooting — answered from the official Klaus manual instead of model memory.'],
+    zh: ['Klaus 产品手册', 'Klaus 产品自知识：功能用法、设置含义、工作模式、常驻 Bot、远程设备、模型来源、网络代理、扩展能力、移动端与 CLI 及故障排查——以官方 Klaus 手册为准回答，不靠模型记忆猜测。'],
   },
   'layered-architecture-diagram': {
     en: ['Layered Architecture Diagram', 'Design and generate enterprise-style layered architecture diagrams in HTML or SVG.'],
@@ -323,16 +323,16 @@ const SKILL_TEXT_I18N = {
     zh: ['变声翻唱', '把一段录音换成另一个人的声音，词和旋律都保留：说话模式给录音配音或换成另一个说话人，翻唱模式按源音高重建，人声保留旋律只换音色。全部在本机运行，音频不上传。'],
   },
   'klaus-ppt': {
-    en: ['Velo Presentations', 'Create Velo-style presentation decks from structured business or product content.'],
-    zh: ['Velo 演示文稿', '根据结构化业务或产品内容生成 Velo 风格演示文稿。'],
+    en: ['Klaus Presentations', 'Create Klaus-style presentation decks from structured business or product content.'],
+    zh: ['Klaus 演示文稿', '根据结构化业务或产品内容生成 Klaus 风格演示文稿。'],
   },
   'remember': {
-    en: ['Remember', 'Save durable preferences, facts, or instructions into Velo memory.'],
-    zh: ['记住', '将长期偏好、事实或指令保存到 Velo 记忆中。'],
+    en: ['Remember', 'Save durable preferences, facts, or instructions into Klaus memory.'],
+    zh: ['记住', '将长期偏好、事实或指令保存到 Klaus 记忆中。'],
   },
   'schedule': {
-    en: ['Schedule Remote Agents', 'Create, update, list, or run scheduled remote Velo agents.'],
-    zh: ['远程定时 Agent', '创建、更新、查看或立即运行远程定时 Velo agent。'],
+    en: ['Schedule Remote Agents', 'Create, update, list, or run scheduled remote Klaus agents.'],
+    zh: ['远程定时 Agent', '创建、更新、查看或立即运行远程定时 Klaus agent。'],
   },
   'selective-proxy': {
     en: ['Selective Proxy', 'Configure selective proxy routing for developer tools and local workflows.'],
@@ -415,16 +415,16 @@ const SKILL_TEXT_I18N = {
     zh: ['技能创建器', '从零创建可复用技能、把当前对话的工作流提炼成技能，或根据执行经验原地迭代现有技能。'],
   },
   'slash-command-creator': {
-    en: ['Slash Command Creator', 'Create reusable Velo slash commands under the user commands directory.'],
-    zh: ['快捷命令创建器', '在用户命令目录下创建可复用的 Velo 快捷命令。'],
+    en: ['Slash Command Creator', 'Create reusable Klaus slash commands under the user commands directory.'],
+    zh: ['快捷命令创建器', '在用户命令目录下创建可复用的 Klaus 快捷命令。'],
   },
   'skillify': {
     en: ['Skillify', 'Turn the current repeatable session process into a reusable skill.'],
     zh: ['会话转技能', '将当前会话中的可复用流程沉淀为一个技能。'],
   },
   'stuck': {
-    en: ['Stuck Session Debugger', 'Diagnose frozen or slow Velo sessions and collect a report.'],
-    zh: ['卡住会话诊断', '诊断冻结或缓慢的 Velo 会话并整理报告。'],
+    en: ['Stuck Session Debugger', 'Diagnose frozen or slow Klaus sessions and collect a report.'],
+    zh: ['卡住会话诊断', '诊断冻结或缓慢的 Klaus 会话并整理报告。'],
   },
   'summarize': {
     en: ['Summarize', 'Condense long documents, conversations, or content into clear structured summaries.'],
@@ -459,8 +459,8 @@ const SKILL_TEXT_I18N = {
     zh: ['Trello', '管理 Trello 看板、列表、卡片、清单和流程更新。'],
   },
   'update-config': {
-    en: ['Update Config', 'Help edit Velo settings and hooks configuration safely.'],
-    zh: ['更新配置', '辅助安全编辑 Velo 设置和 hooks 配置。'],
+    en: ['Update Config', 'Help edit Klaus settings and hooks configuration safely.'],
+    zh: ['更新配置', '辅助安全编辑 Klaus 设置和 hooks 配置。'],
   },
   'vercel-deploy': {
     en: ['Vercel Deploy', 'Deploy applications and websites to Vercel and return live preview links.'],
@@ -819,7 +819,7 @@ const PLUGIN_NAME_ZH_OVERRIDES = {
   'cds-mcp': 'SAP CAP 开发',
   'chrome-devtools-mcp': 'Chrome DevTools 调试',
   'circleback': 'Circleback 会议上下文',
-  'claude-code-setup': 'Velo 自动化配置',
+  'claude-code-setup': 'Klaus 自动化配置',
   'claude-md-management': '项目记忆文档管理',
   'cloud-sql-postgresql': 'Cloud SQL PostgreSQL',
   'code-modernization': '代码现代化',
@@ -1020,8 +1020,8 @@ const PLUGIN_DESCRIPTION_ZH_OVERRIDES = {
   codex: '连接 Codex 进行代码审查、任务委托和工程协作。',
   'frontend-design': '创建具有辨识度和生产质感的前端界面，避免模板化的 AI 风格。',
   'plugin-dev': '提供插件开发、验证、钩子、MCP、命令和代理相关的工程工作流。',
-  'skill-creator': '引导创建结构清晰、触发准确、可维护的 Velo 技能。',
-  'slash-command-creator': '引导创建可复用的 Velo 快捷命令，并保存到用户命令目录。',
+  'skill-creator': '引导创建结构清晰、触发准确、可维护的 Klaus 技能。',
+  'slash-command-creator': '引导创建可复用的 Klaus 快捷命令，并保存到用户命令目录。',
   'code-review': '使用多个专门代理自动审查 PR，过滤低置信度问题并输出可执行反馈。',
   'code-simplifier': '在保持行为不变的前提下简化和整理近期修改过的代码。',
   'commit-commands': '提供提交、推送、创建 PR 等常用 Git 工作流命令。',
@@ -1046,7 +1046,7 @@ const PLUGIN_DESCRIPTION_ZH_RULES = [
 
 const PLUGIN_DESCRIPTION_ZH_BY_CATEGORY = {
   lsp: (name: any) => `${name} 为项目提供语言服务能力，包括代码智能、诊断、跳转和重构辅助。`,
-  mcp: 'MCP 插件，连接外部服务、数据源或工具，并在 Velo 中提供可调用能力。',
+  mcp: 'MCP 插件，连接外部服务、数据源或工具，并在 Klaus 中提供可调用能力。',
   dev: '开发工具插件，提供脚手架、代码生成、调试、部署或工程实践辅助。',
   security: '安全插件，帮助发现漏洞、审查依赖、检查配置并提供修复建议。',
   database: '数据库插件，支持连接、查询、建模、迁移、性能诊断和数据管理。',

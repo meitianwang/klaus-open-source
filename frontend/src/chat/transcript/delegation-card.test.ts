@@ -84,7 +84,7 @@ describe('the delegation bubble text', () => {
 describe('the delegation provenance label', () => {
   test('a local source provides one navigable label without exposing its id as prose', () => {
     const html = renderDelegationLabelHtml(encodeDelegationEnvelope('hi', 'thread-a'))
-    expect(html).toContain('Sent by Velo from another chat')
+    expect(html).toContain('Sent by Klaus from another chat')
     expect(html).toContain('<svg')
     expect(html.split('<button').length - 1).toBe(1)
     expect(html).toContain('data-delegation-source-id="thread-a"')
@@ -110,7 +110,7 @@ describe('the delegation provenance label', () => {
 
   test('a missing source id keeps the label but has no dead navigation button', () => {
     const withoutSource = renderDelegationLabelHtml(encodeDelegationEnvelope('hi', null))
-    expect(withoutSource).toContain('Sent by Velo from another chat')
+    expect(withoutSource).toContain('Sent by Klaus from another chat')
     expect(withoutSource).not.toContain('<button')
     expect(withoutSource).not.toContain('data-delegation-source-id')
   })
@@ -119,7 +119,7 @@ describe('the delegation provenance label', () => {
     ;(window as any).getKnownSessionInfo = (id: string) => id === 'thread-a' ? { title: 'Research' } : null
     try {
       const html = renderDelegationLabelHtml(encodeDelegationEnvelope('hi', 'thread-a'))
-      expect(html).toContain('Sent by Velo from Research')
+      expect(html).toContain('Sent by Klaus from Research')
       expect(html).toContain('data-delegation-source-id="thread-a"')
     } finally {
       delete (window as any).getKnownSessionInfo
@@ -171,7 +171,7 @@ describe('the delegation provenance label', () => {
     ;(window as any).currentLang = 'zh'
     try {
       const html = renderDelegationLabelHtml(encodeDelegationEnvelope('你好', 'thread-a'))
-      expect(html).toContain('由 Velo 从另一个对话发送')
+      expect(html).toContain('由 Klaus 从另一个对话发送')
     } finally {
       ;(window as any).currentLang = 'en'
     }
@@ -253,7 +253,7 @@ describe('the delegation tag the renderer looks for is the tag the host writes',
     const envelope = encodeDelegationEnvelope('Finish the migration.', 'thread-caller')
     expect(delegationEnvelopeInput(envelope)).toBe('Finish the migration.')
     const label = renderDelegationLabelHtml(envelope)
-    expect(label).toContain('Sent by Velo from another chat')
+    expect(label).toContain('Sent by Klaus from another chat')
     expect(label).not.toContain('klaus-delegation')
     expect(label).toContain('data-delegation-source-id="thread-caller"')
     expect(label.match(/<span>[^<]*<\/span>/)?.[0]).not.toContain('thread-caller')

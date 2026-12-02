@@ -10,7 +10,7 @@ interface AppDetails { name: string; iconDataUrl?: string }
 interface InstalledApp { name: string; path: string; bundleId?: string; running?: boolean; iconDataUrl?: string }
 interface Settings { allowedApps: string[] }
 const api = () => (window as any).settingsApi.computerUse
-const label = (app: string) => app === 'app:self' ? 'Velo' : app.replace(/^(bundle:|path:|name:)/, '')
+const label = (app: string) => app === 'app:self' ? 'Klaus' : app.replace(/^(bundle:|path:|name:)/, '')
 const iconSource = (value: unknown) => typeof value === 'string' && value.length < 90_000
   && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value) ? value : undefined
 function settings(value: any): Settings {

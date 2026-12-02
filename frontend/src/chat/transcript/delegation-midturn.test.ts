@@ -149,14 +149,14 @@ describe('the device dimension of a cross-computer delegation', () => {
 
   test('a local delivery keeps the unqualified provenance line', () => {
     const html = renderDelegationLabelHtml(encodeDelegationEnvelope('hi', 'thread-a'))
-    expect(html).toContain('Sent by Velo from another chat')
+    expect(html).toContain('Sent by Klaus from another chat')
     expect(html).not.toContain('computer')
   })
 
   test('this computer\'s device id still offers a local source link', () => {
     setDeviceNamesForTest([{ id: 'device-pro', name: 'This computer', isCurrent: true }], 'device-pro')
     const html = renderDelegationLabelParsedHtml('device-pro', 'thread-a')
-    expect(html).toContain('Sent by Velo from another chat')
+    expect(html).toContain('Sent by Klaus from another chat')
     expect(html).toContain('data-delegation-source-id="thread-a"')
   })
 

@@ -129,7 +129,7 @@ describe('friend messages', () => {
     expect(reply).toContain('data-friend-compose-action="reply"')
     expect(reply).toContain('M227.32,28.68')
     expect(handoff).toContain('data-friend-compose-action="handoff"')
-    expect(handoff).toContain('M5 7.4L10.3 19.2H13.8L8.5 7.4H5Z')
+    expect(handoff).toContain('M24 5 38.5 13v16.5')
   })
   test('friend message actions are icon buttons that sit in the message action bar with a tooltip', () => {
     const actions = friendMessageActionsHtml(external('hello', { friendIntent: 'notice', messageId: 'event-2' }), { friendshipId: 'friend-1', displayName: 'Mia' }, t)

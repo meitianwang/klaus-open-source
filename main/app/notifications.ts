@@ -88,7 +88,7 @@ export async function runNotificationProbe(holdMs = 30_000): Promise<boolean> {
     process.stderr.write('  failed:  desktop notifications are unavailable on this platform\n');
     return false;
   }
-  const notice = new Notification({ id: `klaus-${randomUUID()}`, title: 'Velo', subtitle: 'Task completed', body: 'Notification probe', silent: true });
+  const notice = new Notification({ id: `klaus-${randomUUID()}`, title: 'Klaus', subtitle: 'Task completed', body: 'Notification probe', silent: true });
   let failed = false;
   notice.once('show', () => { process.stdout.write('  shown:   native notification accepted\n'); });
   notice.once('click', () => { process.stdout.write('  clicked: native notification activated Klaus\n'); });
