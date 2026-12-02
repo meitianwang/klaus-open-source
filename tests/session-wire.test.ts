@@ -5600,6 +5600,28 @@ h.test('confirmed session deletion cascades stored preferences and legacy sideca
   assertEqual((await import('../main/services/settings')).withSettingsDb(root, db => Number(db.prepare('SELECT COUNT(*) AS count FROM session_main_models WHERE session_id=?').get('thread')?.count)), 0, 'deleted model preference is removed');
   await service.shutdown();
 });
+h.test('legacy sidecar cleanup skips symlinked project dirs and detects newly written sidecars after an empty scan', async () => {
+  const { removeSessionSidecars } = await import('../main/sessions/cleanup');
+  const root = freshRoot();
+  const projects = join(root, 'projects');
+  const emptyDir = join(projects, 'initially-empty');
+  const outsideDir = freshRoot();
+  mkdirSync(emptyDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'target.jsonl'), 'keep-outside');
+  symlinkSync(outsideDir, join(projects, 'linked-outside'), 'dir');
+
+  // First scan observes `initially-empty` with no sidecars.
+  await removeSessionSidecars(root, 'other-thread');
+  assertEqual(readFileSync(join(outsideDir, 'target.jsonl'), 'utf8'), 'keep-outside', 'symlinked project directory is never traversed');
+
+  // Writing a sidecar into that directory afterwards must still be discovered and deleted.
+  writeFileSync(join(emptyDir, 'target.jsonl'), 'stale');
+  writeFileSync(join(emptyDir, 'target.session-meta.json'), 'stale-meta');
+  await removeSessionSidecars(root, 'target');
+  assert(!existsSync(join(emptyDir, 'target.jsonl')), 'newly written jsonl sidecar is deleted');
+  assert(!existsSync(join(emptyDir, 'target.session-meta.json')), 'newly written meta sidecar is deleted');
+  assertEqual(readFileSync(join(outsideDir, 'target.jsonl'), 'utf8'), 'keep-outside', 'symlink target remains untouched');
+});
 h.test('workspace deletion waits for shared resource quiescence and removes only the own scratch directory', async () => {
   const root = byoRoot(), client = new FakeClient().replyAcknowledged('session/deleteSession', { deleted: { threadId: 'thread', deleted: true } });
   let enter = false, release!: () => void, unlocked = false; const gate = new Promise<void>(resolve => { release = resolve; });

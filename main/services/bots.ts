@@ -1489,7 +1489,6 @@ export class BotsService {
     this.liveContext.forgetBot(botId);
     this.workerLifecycle.forgetBot(botId);
     this.avatarDataCache.delete(botId);
-    await this.groups.removeBotFromAllGroups(botId);
 
     const currentOrder = parseOrder(this.readKv(BOTS_ORDER_KEY));
     kvSet(BOTS_ORDER_KEY, JSON.stringify(currentOrder.filter(item => item !== botId)), this.deps.configRoot);
@@ -1498,11 +1497,19 @@ export class BotsService {
     rmSync(existing.botDir, { recursive: true, force: true });
     rmSync(resolve(this.engineProjectMemoryPath(existing.botDir), '..'), { recursive: true, force: true });
     this.workerDigestsByBot.delete(botId);
+
+    const cleanupTasks: Promise<unknown>[] = [
+      this.groups.removeBotFromAllGroups(botId),
+    ];
     if (existing.homeSessionId && this.deps.sessions.retireSession) {
-      await this.deps.sessions.retireSession(existing.homeSessionId).catch(error => {
-        this.deps.log?.(`failed retiring deleted bot session ${existing.homeSessionId}: ${String(error)}`);
-      });
+      cleanupTasks.push(
+        this.deps.sessions.retireSession(existing.homeSessionId).catch(error => {
+          this.deps.log?.(`failed retiring deleted bot session ${existing.homeSessionId}: ${String(error)}`);
+        }),
+      );
     }
+    await Promise.all(cleanupTasks);
+
     const snapshot = this.list();
     this.notifyChanged(snapshot);
     return snapshot;

@@ -2969,5 +2969,77 @@ test('Coordinator routing unsticks same-repo tasks, retains recent completed Wor
   });
 });
 
+test('BotsService.delete and deleteGroup retire associated sessions concurrently', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    let activeRetires = 0;
+    let maxConcurrentRetires = 0;
+    let expectedBatchSize = 0;
+    let enteredInBatch = 0;
+    let releaseBatch: (() => void) | null = null;
+    const retiredIds: string[] = [];
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: `conc-sess-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession(id: string) {
+          retiredIds.push(id);
+          activeRetires += 1;
+          maxConcurrentRetires = Math.max(maxConcurrentRetires, activeRetires);
+          enteredInBatch += 1;
+          if (expectedBatchSize > 1) {
+            if (enteredInBatch >= expectedBatchSize) {
+              releaseBatch?.();
+            } else {
+              await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`retireSession did not run concurrently (entered=${enteredInBatch}, expected=${expectedBatchSize})`)), 1500);
+                const prev = releaseBatch;
+                releaseBatch = () => {
+                  clearTimeout(timer);
+                  prev?.();
+                  resolve();
+                };
+              });
+            }
+          }
+          activeRetires -= 1;
+          return { ok: true };
+        },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+
+    const { bot: botA } = await bots.create({ name: 'Alpha Bot' });
+    const { bot: botB } = await bots.create({ name: 'Beta Bot' });
+    const { bot: botC } = await bots.create({ name: 'Gamma Bot' });
+    await bots.ensureHomeSession(botA.id);
+    const { group } = await bots.createGroup({ name: 'Parallel Room', botIds: [botA.id, botB.id, botC.id] });
+
+    // Deleting botA must retire its home session AND its group member session concurrently (2 in flight).
+    expectedBatchSize = 2;
+    enteredInBatch = 0;
+    maxConcurrentRetires = 0;
+    releaseBatch = null;
+    retiredIds.length = 0;
+    await bots.delete({ id: botA.id });
+    assert.equal(retiredIds.length, 2);
+    assert.equal(maxConcurrentRetires, 2);
+
+    // Deleting the remaining 2-member group must retire both member sessions concurrently (2 in flight).
+    expectedBatchSize = 2;
+    enteredInBatch = 0;
+    maxConcurrentRetires = 0;
+    releaseBatch = null;
+    retiredIds.length = 0;
+    await bots.deleteGroup({ id: group.id });
+    assert.equal(retiredIds.length, 2);
+    assert.equal(maxConcurrentRetires, 2);
+
+    await bots.close();
+  });
+});
+
 
 

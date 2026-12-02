@@ -683,11 +683,13 @@ export class BotGroupsService {
           throw new IpcHandlerError('INVALID_ARGUMENT', `A Bot group requires at least ${BOT_GROUP_MEMBER_MIN} members.`);
         }
         const nextSet = new Set(requestedIds);
+        const removedSessions: string[] = [];
         for (const oldMember of existing.members) {
           if (!nextSet.has(oldMember.botId)) {
-            await this.retireMemberFromGroup(existing.id, oldMember);
+            removedSessions.push(await this.detachMemberFromGroup(existing.id, oldMember));
           }
         }
+        await this.retireSessionsInParallel(removedSessions);
 
         const freshBeforeRebuild = this.readRecord(groupId) ?? existing;
         const freshByBot = new Map(freshBeforeRebuild.members.map(m => [m.botId, m]));
@@ -785,9 +787,9 @@ export class BotGroupsService {
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot group not found');
 
     await this.stop({ groupId }).catch(() => {});
-    for (const member of existing.members) {
-      await this.retireMemberFromGroup(existing.id, member);
-    }
+    const sessionsToRetire = await Promise.all(
+      existing.members.map(member => this.detachMemberFromGroup(existing.id, member, { markMessagesRevoked: false })),
+    );
 
     const currentOrder = this.parseOrder(this.readKv(BOT_GROUPS_ORDER_KEY));
     kvSet(
@@ -796,6 +798,8 @@ export class BotGroupsService {
       this.deps.configRoot,
     );
     rmSync(this.groupDir(groupId), { recursive: true, force: true });
+
+    await this.retireSessionsInParallel(sessionsToRetire);
 
     const snapshot = this.list();
     this.broadcastGroupsChanged(snapshot);
@@ -829,16 +833,20 @@ export class BotGroupsService {
   async removeBotFromAllGroups(botId: string): Promise<void> {
     const all = this.readAllRecordsRaw();
     let changed = false;
+    const sessionsToRetire: string[] = [];
     for (const initial of all) {
       if (!initial.members.some(m => m.botId === botId)) continue;
       await this.withGroupMutationLock(initial.id, async () => {
         const record = this.readRecord(initial.id);
         const target = record?.members.find(m => m.botId === botId);
         if (!record || !target) return;
-        await this.retireMemberFromGroup(record.id, target);
+        const remaining = record.members.filter(m => m.botId !== botId);
+        sessionsToRetire.push(
+          await this.detachMemberFromGroup(record.id, target, { markMessagesRevoked: remaining.length > 0 }),
+        );
         const latest = this.readRecord(record.id) ?? record;
-        const remaining = latest.members.filter(m => m.botId !== botId);
-        if (remaining.length === 0) {
+        const latestRemaining = latest.members.filter(m => m.botId !== botId);
+        if (latestRemaining.length === 0) {
           const currentOrder = this.parseOrder(this.readKv(BOT_GROUPS_ORDER_KEY));
           kvSet(
             BOT_GROUPS_ORDER_KEY,
@@ -850,17 +858,17 @@ export class BotGroupsService {
           changed = true;
           return;
         }
-        const validIds = new Set(remaining.map(m => m.botId));
+        const validIds = new Set(latestRemaining.map(m => m.botId));
         const nextName = latest.customName
           ? latest.name
           : formatDefaultBotGroupName(
-              remaining.map(m => this.deps.getBot(m.botId)?.name ?? m.botId),
+              latestRemaining.map(m => this.deps.getBot(m.botId)?.name ?? m.botId),
               this.deps.isChineseLocale(),
             );
         const updated: BotGroupRecord = {
           ...latest,
           name: nextName,
-          members: remaining,
+          members: latestRemaining,
           replyMode: normalizeBotGroupReplyMode(latest.replyMode, validIds),
           updatedAt: this.now(),
           revision: latest.revision + 1,
@@ -870,6 +878,7 @@ export class BotGroupsService {
         changed = true;
       });
     }
+    await this.retireSessionsInParallel(sessionsToRetire);
     if (changed) {
       this.broadcastGroupsChanged();
     }
@@ -1089,7 +1098,11 @@ export class BotGroupsService {
     return 'delivered';
   }
 
-  private async retireMemberFromGroup(groupId: string, member: BotGroupMember): Promise<void> {
+  private async detachMemberFromGroup(
+    groupId: string,
+    member: BotGroupMember,
+    options?: { markMessagesRevoked?: boolean },
+  ): Promise<string> {
     const active = this.activeTurnsBySession.get(member.sessionId);
     if (active && !active.settled) {
       await this.deps.interrupt(member.sessionId).catch(() => {});
@@ -1097,25 +1110,30 @@ export class BotGroupsService {
     }
     this.registeredMemberSessions.delete(member.sessionId);
     this.deps.unregisterCoordinatorSession?.(member.sessionId);
-    if (this.deps.retireSession) {
-      await this.deps.retireSession(member.sessionId).catch(() => {});
-    }
-    // Mark any unfinished turn rows for this member as revoked while keeping finished turns intact.
-    const msgs = this.readMessages(groupId);
-    let touched = false;
-    for (const msg of msgs) {
-      for (const turn of msg.turns) {
-        if (turn.sessionId === member.sessionId && (turn.status === 'queued' || turn.status === 'streaming')) {
-          turn.status = 'stopped';
-          turn.revoked = true;
-          turn.finishedAt = this.now();
-          touched = true;
+    if (options?.markMessagesRevoked !== false) {
+      // Mark any unfinished turn rows for this member as revoked while keeping finished turns intact.
+      const msgs = this.readMessages(groupId);
+      let touched = false;
+      for (const msg of msgs) {
+        for (const turn of msg.turns) {
+          if (turn.sessionId === member.sessionId && (turn.status === 'queued' || turn.status === 'streaming')) {
+            turn.status = 'stopped';
+            turn.revoked = true;
+            turn.finishedAt = this.now();
+            touched = true;
+          }
         }
       }
+      if (touched) {
+        this.writeMessages(groupId, msgs);
+      }
     }
-    if (touched) {
-      this.writeMessages(groupId, msgs);
-    }
+    return member.sessionId;
+  }
+
+  private async retireSessionsInParallel(sessionIds: readonly string[]): Promise<void> {
+    if (!this.deps.retireSession || sessionIds.length === 0) return;
+    await Promise.allSettled(sessionIds.map(sessionId => this.deps.retireSession!(sessionId)));
   }
 
   async stop(raw: Json): Promise<{ group: BotGroupSummary }> {
