@@ -1,4 +1,5 @@
 import { pickAntigravityModelMetadata } from '../../../shared/antigravity-model-catalog';
+import { isConcreteLanguageModelOption, visibleLanguageModelOptions } from '../../../shared/language-model-options';
 import { isTraeNativeEffort, pickTraeModelMetadata, traeThinkingLevels, traeThinkingLevel, traeVariantForThinking } from '../../../shared/trae-model-catalog';
 import { isKiroNativeEffort, pickKiroModelMetadata, kiroThinkingLevels, kiroThinkingLevel, kiroVariantForThinking } from '../../../shared/kiro-model-catalog';
 import { pickFastModeMetadata } from '../../../shared/model-fast-mode';
@@ -69,10 +70,30 @@ async function bounded<T>(pending: Promise<T>, timeoutMs = QUERY_TIMEOUT_MS): Pr
   finally { if (timer) clearTimeout(timer); }
 }
 
+type MobileModelRow = JsonObject & { value: string; inRecommendedSort?: boolean };
+
+function stripCatalogCuration(rows: readonly MobileModelRow[]): JsonObject[] {
+  return rows.map(row => {
+    if (!Object.hasOwn(row, 'inRecommendedSort')) return row;
+    const { inRecommendedSort: _, ...clean } = row;
+    return clean;
+  });
+}
+
+function visibleMobileModels(rawModels: readonly MobileModelRow[], source: string, projectedSelection: string, preserveSelected: boolean): JsonObject[] {
+  const projected = projectedSelection ? modelOptionsForValue(rawModels, projectedSelection) : rawModels;
+  const visible = visibleLanguageModelOptions(projected, source);
+  if (preserveSelected && projectedSelection && !visible.some(row => row.value === projectedSelection || modelOptionHasValue(row, projectedSelection))) {
+    const current = modelOptionForValue(projected, projectedSelection);
+    if (current && isConcreteLanguageModelOption(current, source)) visible.push(current);
+  }
+  return stripCatalogCuration(visible);
+}
+
 /** One bounded discovery batch can serve multiple explicitly scoped snapshots. */
 export class MobileModelConfigProjection {
   private sourceEntries?: Map<string, Promise<JsonObject>>;
-  private readonly catalogs = new Map<string, Promise<JsonObject[]>>();
+  private readonly catalogs = new Map<string, Promise<MobileModelRow[]>>();
   constructor(private readonly call: MobileCall, private readonly revision: () => number = () => 0) {}
 
   private ensureSourceEntries(): Map<string, Promise<JsonObject>> {
@@ -101,19 +122,19 @@ export class MobileModelConfigProjection {
     return Promise.all(SOURCE_ROWS.map(([value]) => entries.get(value)!));
   }
 
-  models(source: string, catalogRead: 'warm' | 'cached' = 'warm'): Promise<JsonObject[]> {
+  models(source: string, catalogRead: 'warm' | 'cached' = 'warm'): Promise<MobileModelRow[]> {
     if (!MODEL_SOURCES.includes(source)) throw badRequest('source is invalid');
     const cacheKey = `${source}:${catalogRead}`;
     const existing = this.catalogs.get(cacheKey); if (existing) return existing;
     const params: JsonObject = catalogRead === 'cached' ? { source, read: 'cached' } : { source };
     const pending = bounded(this.call('session:get-main-model-options', params)).then(answer => {
-      const rows = object(answer).options, seen = new Set<string>(), models: JsonObject[] = [];
+      const rows = object(answer).options, seen = new Set<string>(), models: MobileModelRow[] = [];
       if (!Array.isArray(rows)) throw new MobileError(503, 'model_catalog_unavailable', 'The model catalog is unavailable');
       for (const raw of rows) {
         const row = object(raw), value = nonempty(row.value);
         if (!value || modelSource(value) !== source || seen.has(value)) continue;
         if (models.length >= MAX_MODELS) throw new MobileError(503, 'model_catalog_too_large', 'The model catalog exceeds the mobile limit');
-        seen.add(value); const model: JsonObject = { value, label: optionText(row.label) || value };
+        seen.add(value); const model: MobileModelRow = { value, label: optionText(row.label) || value };
         const description = optionText(row.description); if (description && source !== 'antigravity' && source !== 'trae' && source !== 'kiro') model.description = description;
         if (Array.isArray(row.supportedThinkingLevels)) model.supportedThinkingLevels = LEVELS.filter(level => (row.supportedThinkingLevels as Json[]).includes(level));
         if (typeof row.defaultThinkingLevel === 'string' && LEVELS.includes(row.defaultThinkingLevel)) model.defaultThinkingLevel = row.defaultThinkingLevel;
@@ -132,6 +153,7 @@ export class MobileModelConfigProjection {
         }
         if (typeof row.available === 'boolean') model.available = row.available;
         if (typeof row.reason === 'string') model.reason = row.reason;
+        if (source === 'antigravity' && row.inRecommendedSort === true) model.inRecommendedSort = true;
         models.push(model);
       }
       return models;
@@ -158,7 +180,7 @@ export class MobileModelConfigProjection {
       const selection = mainModel(main.mode), rawLevel = object(levelRaw).level;
       const thinkingLevel = source === 'trae' && isTraeNativeEffort(rawLevel) || source === 'kiro' && isKiroNativeEffort(rawLevel) ? rawLevel : thinking(rawLevel), catalogSource = previewSource ?? source;
       let catalogFailed = false;
-      const activeCatalogPromise = (async (): Promise<[JsonObject[], string | null]> => {
+      const activeCatalogPromise = (async (): Promise<[MobileModelRow[], string | null]> => {
         const targetSource = await this.sourceEntry(catalogSource);
         if (targetSource.available !== true) return [[], null];
         const catalog = this.models(catalogSource, 'cached').catch(() => {
@@ -175,7 +197,7 @@ export class MobileModelConfigProjection {
       const projectedSelection = previewSource === undefined
         ? (selection === 'auto' ? (nonempty(main.resolvedMode) ?? selection) : selection)
         : (catalogDefaultSelection ?? '');
-      const models = !catalogFailed && projectedSelection ? modelOptionsForValue(rawModels, projectedSelection) : rawModels;
+      const models = catalogFailed ? [] : visibleMobileModels(rawModels, catalogSource, projectedSelection, previewSource === undefined);
       // Discovery and model resolution can outlast a desktop or phone edit. Verify
       // persisted values again, so the response never combines separate epochs.
       const [latestMain, latestLevel, latestFastRaw, latestUltra, latestOrchestration] = await Promise.all([
@@ -225,9 +247,10 @@ export class MobileModelConfigProjection {
       const selection = preference.selection === 'auto'
         ? string(object(await this.call('session:get-main-model', { previewSource: preference.source })).resolvedMode) : preference.selection;
       const selected = modelOptionForValue(models, selection);
+      const cursorMetadata = preference.source === 'cursor' ? pickCursorModelMetadata(selected) : undefined;
       const supported = preference.source === 'cursor'
-        ? (includeThinking && preference.thinkingLevel !== 'ultra' ? cursorVariantForThinkingAndFast(selected, selection, preference.thinkingLevel, preference.fastMode)
-          : cursorVariantForFast(selected, selection, preference.fastMode)) !== undefined : selected?.supportsFastMode === true;
+        ? (includeThinking && preference.thinkingLevel !== 'ultra' ? cursorVariantForThinkingAndFast(cursorMetadata, selection, preference.thinkingLevel, preference.fastMode)
+          : cursorVariantForFast(cursorMetadata, selection, preference.fastMode)) !== undefined : selected?.supportsFastMode === true;
       if (!supported) throw new MobileError(409, 'model_selection_unavailable', 'Fast mode is unavailable for this model');
     }
     // The persisted thinking level remains the user's preference. The model and

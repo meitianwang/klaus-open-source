@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
-import { isAntigravityHarnessAlias, pickAntigravityModelMetadata } from '../../../shared/antigravity-model-catalog';
+import { isAntigravityHarnessAlias, isAntigravityPlaceholder, pickAntigravityModelMetadata } from '../../../shared/antigravity-model-catalog';
+import { visibleAntigravityModelOptions } from '../../../shared/antigravity-presentation';
 import { isKiroRoutingAlias, pickKiroModelMetadata } from '../../../shared/kiro-model-catalog';
 import { pickFastModeMetadata } from '../../../shared/model-fast-mode';
 import type { Json } from '../../ipc/contract';
@@ -8,7 +9,7 @@ import { object, string, type JsonObject } from '../service-types';
 import { FOLLOW_UP_MODE_KEY } from './follow-ups';
 import { COMPOSER_PREDICTIONS_ACCEPTED_KEY, COMPOSER_PREDICTIONS_ENABLED_KEY } from '../composer-predictions';
 import { MOBILE_AUTH_MODES, MOBILE_FEATURES, nonempty, optionText, pathBase, type MobileCall } from './protocol';
-import { modelOptionsForValue, pickCursorModelMetadata } from '../../../shared/cursor-model-catalog';
+import { modelOptionForValue, modelOptionHasValue, modelOptionsForValue, pickCursorModelMetadata } from '../../../shared/cursor-model-catalog';
 
 const rows = (value: unknown): JsonObject[] => Array.isArray(value) ? value.map(object) : [];
 
@@ -197,19 +198,33 @@ export class MobileProjection {
     const fast = object(await this.call('session:get-fast-mode', id ? { sessionId: id } : {}));
     const styles = await this.outputStyles(), cursor = main.source === 'cursor' || string(main.mode).startsWith('cursor:');
     const kiro = main.source === 'kiro' || string(main.mode).startsWith('kiro:');
-    const options: JsonObject[] = cursor || kiro ? [] : [{ value: 'auto', label: 'Auto' }], seen = new Set(options.map(option => string(option.value)));
+    type ProjectedModelOption = JsonObject & { value: string; inRecommendedSort?: boolean };
+    const options: ProjectedModelOption[] = cursor || kiro ? [] : [{ value: 'auto', label: 'Auto' }], seen = new Set(options.map(option => string(option.value)));
     for (const channel of ['session:get-main-model-options', 'session:get-custom-main-model-options']) {
       const answer = object(await this.call(channel, {}));
       for (const row of rows(answer.options)) {
         const value = nonempty(row.value); if (!value || seen.has(value)) continue;
         if ((kiro && value === 'auto') || value.startsWith('kiro:') && isKiroRoutingAlias(value)
-          || value.startsWith('antigravity:') && isAntigravityHarnessAlias(value)) continue;
-        seen.add(value); const option: JsonObject = { value, label: optionText(row.label) || value };
+          || value.startsWith('antigravity:') && (isAntigravityHarnessAlias(value) || isAntigravityPlaceholder(value))) continue;
+        seen.add(value); const option: ProjectedModelOption = { value, label: optionText(row.label) || value };
         const description = optionText(row.description); if (description) option.description = description;
+        if (value.startsWith('antigravity:') && row.inRecommendedSort === true) option.inRecommendedSort = true;
         Object.assign(option, pickCursorModelMetadata(row), pickAntigravityModelMetadata(row), pickKiroModelMetadata(row), pickFastModeMetadata(row));
         options.push(option);
       }
     }
+    const selectedMode = string(main.mode);
+    const projectedOptions = modelOptionsForValue(options, selectedMode);
+    const visibleOptions = visibleAntigravityModelOptions(projectedOptions);
+    if (selectedMode.startsWith('antigravity:') && !visibleOptions.some(row => row.value === selectedMode || modelOptionHasValue(row, selectedMode))) {
+      const current = modelOptionForValue(projectedOptions, selectedMode);
+      if (current) visibleOptions.push(current);
+    }
+    const mainModelOptions: JsonObject[] = visibleOptions.map(row => {
+      if (!Object.hasOwn(row, 'inRecommendedSort')) return row;
+      const { inRecommendedSort: _, ...clean } = row;
+      return clean;
+    });
     const mode = await this.call('settings:kv:get', { key: FOLLOW_UP_MODE_KEY });
     const predictionsRaw = await this.call('settings:kv:get', { key: COMPOSER_PREDICTIONS_ENABLED_KEY });
     const predictionsAcceptedRaw = await this.call('settings:kv:get', { key: COMPOSER_PREDICTIONS_ACCEPTED_KEY });
@@ -217,7 +232,7 @@ export class MobileProjection {
     const composerPredictionsAccepted = predictionsAcceptedRaw === 'on' || predictionsAcceptedRaw === 'true' || predictionsAcceptedRaw === '1';
     return { followUpMode: mode === 'steer' ? 'steer' : 'queue', composerPredictionsEnabled, composerPredictionsAccepted, mainModel: nonempty(main.mode), thinkingLevel: nonempty(thinking.level), fastMode: fast.enabled === true, fastModeSupported: fast.supported === true,
       ...(fast.billing === 'extraCredits' ? { fastModeBilling: 'extraCredits' } : {}), authMode: await this.authMode(), outputStyle: styles.current,
-      mainModelOptions: modelOptionsForValue(options, string(main.mode)), authModeOptions: MOBILE_AUTH_MODES.map(value => ({ value, label: ({ subscription: 'Claude Subscription', custom: 'Custom', codex: 'Codex', cursor: 'Cursor', qoder: 'Qoder', qwenwork: 'QwenWork', workbuddy: 'WorkBuddy', antigravity: 'Antigravity', trae: 'TRAE CN', kiro: 'Kiro', kimi: 'Kimi', bailian: 'Bailian Token Plan', minimax: 'MiniMax M Plan', zhipu: 'Zhipu Coding Plan', ark: 'Ark Coding Plan' } as Record<string, string>)[value] ?? value })), outputStyleOptions: styles.options };
+      mainModelOptions, authModeOptions: MOBILE_AUTH_MODES.map(value => ({ value, label: ({ subscription: 'Claude Subscription', custom: 'Custom', codex: 'Codex', cursor: 'Cursor', qoder: 'Qoder', qwenwork: 'QwenWork', workbuddy: 'WorkBuddy', antigravity: 'Antigravity', trae: 'TRAE CN', kiro: 'Kiro', kimi: 'Kimi', bailian: 'Bailian Token Plan', minimax: 'MiniMax M Plan', zhipu: 'Zhipu Coding Plan', ark: 'Ark Coding Plan' } as Record<string, string>)[value] ?? value })), outputStyleOptions: styles.options };
   }
   private async outputStyles(): Promise<{ current: string | null; options: JsonObject[] }> {
     let answer: JsonObject; try { answer = object(await this.call('settings:output-styles:list', {})); } catch { return { current: null, options: [] }; }

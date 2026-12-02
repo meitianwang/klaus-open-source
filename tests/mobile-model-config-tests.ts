@@ -475,4 +475,66 @@ export async function registerMobileModelConfigTests(h: Harness): Promise<void> 
       assert.equal(object(locked.body.error).type, 'session_has_messages');
     } finally { await f.close(); }
   });
+  await h.test('antigravity mobile catalogs filter to recommended models while preserving saved legacy selections', async () => {
+    const { f, composer, override, engineOverride } = await modelFixture();
+    try {
+      engineOverride(async method => {
+        if (method === 'antigravity/models') {
+          const models: JsonObject[] = [
+            { key: 'gemini-4-neon-low', display_name: 'Gemini 4 Neon (Low)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
+            { key: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', isDefault: true, inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+            { key: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 100 } },
+            { key: 'claude-opus-5-5-medium', display_name: 'Claude Opus 5.5 (Medium)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_ANTHROPIC', thinkingLevel: 2 } },
+            { key: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5 (High)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_ANTHROPIC', thinkingLevel: 3 } },
+            { key: 'gemini-3.8-flash-tiered', display_name: 'gemini-3.8-flash-tiered', providerMetadata: { supportsThinking: false, modelProvider: 'MODEL_PROVIDER_GOOGLE' } },
+            { key: 'tab_flash_lite_preview', display_name: 'tab_flash_lite_preview', providerMetadata: { supportsThinking: false, modelProvider: 'MODEL_PROVIDER_GOOGLE' } },
+            { key: 'gemini-4-argon-low', display_name: 'Gemini 4 Argon (Low)', providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
+            { key: 'gemini-4-argon-high', display_name: 'Gemini 4 Argon (High)', providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+          ];
+          return { models };
+        }
+        return undefined;
+      });
+      override(async (channel, payload): Promise<Json | undefined> => {
+        if (channel === 'antigravity-auth:status') return { loggedIn: true };
+        if (channel === 'session:get-main-model-options' && (payload.source === 'antigravity' || payload.source === undefined)) {
+          return { options: await composer.options('antigravity') };
+        }
+        return undefined;
+      });
+
+      const preview = object((await f.request('GET', '/api/mobile/model-config?sessionId=s2&source=antigravity')).body.modelConfig);
+      const previewModels = preview.models as JsonObject[];
+      assert.deepEqual(previewModels.map(row => row.label), ['Gemini 4 Neon', 'Claude Opus 5.5']);
+      assert(previewModels.every(row => !Object.hasOwn(row, 'inRecommendedSort')));
+
+      setSessionModel('s2', 'antigravity:gemini-4-neon-xhigh', 'antigravity', f.root);
+      const activeCurated = object((await f.request('GET', '/api/mobile/model-config?sessionId=s2')).body.modelConfig);
+      assert.deepEqual((activeCurated.models as JsonObject[]).map(row => row.value), [
+        'antigravity:gemini-4-neon-xhigh',
+        'antigravity:claude-opus-5-5-medium',
+      ]);
+
+      f.bridge.noteRendererSession([{ sessionId: 's2' }]);
+      const bootstrap = object((await f.request('GET', '/api/mobile/bootstrap')).body.runtimeConfig);
+      const bootstrapAntigravity = (bootstrap.mainModelOptions as JsonObject[]).filter(row => string(row.value).startsWith('antigravity:'));
+      assert.deepEqual(bootstrapAntigravity.map(row => row.value), [
+        'antigravity:gemini-4-neon-xhigh',
+        'antigravity:claude-opus-5-5-medium',
+      ]);
+      assert(bootstrapAntigravity.every(row => !Object.hasOwn(row, 'inRecommendedSort')));
+
+      // A saved historical non-recommended selection stays resolvable and editable for that conversation.
+      setSessionModel('s2', 'antigravity:gemini-4-argon-high', 'antigravity', f.root);
+      const savedLegacy = object((await f.request('GET', '/api/mobile/model-config?sessionId=s2')).body.modelConfig);
+      assert.deepEqual((savedLegacy.models as JsonObject[]).map(row => row.value), [
+        'antigravity:gemini-4-neon-high',
+        'antigravity:claude-opus-5-5-medium',
+        'antigravity:gemini-4-argon-high',
+      ]);
+      const effortUpdate = await f.request('POST', '/api/mobile/model-config', { sessionId: 's2', thinkingLevel: 'low' });
+      assert.equal(effortUpdate.status, 202);
+      assert.equal(object(effortUpdate.body.modelConfig).selection, 'antigravity:gemini-4-argon-low');
+    } finally { await f.close(); }
+  });
 }
