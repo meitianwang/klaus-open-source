@@ -19,6 +19,7 @@ import { NAV_SETTINGS_TABS } from '../../../../main/services/klaus-control/catal
 import { filterNavEntries, NAV_ENTRIES } from './settings-nav-entries'
 import {
   DOMESTIC_AND_DUAL_MODEL_SOURCES,
+  applyOptimisticProxyPatch,
   buildGroupOverrideMap,
   formatAddressField,
   resolveModeOnEnable,
@@ -170,4 +171,27 @@ test('protection defaults on and lists supported exit regions', () => {
   for (const locale of ['en', 'zh'] as const) {
     for (const key of ['antigravity_proxy_blocked', 'proxy_guard_blocked']) expect(I18N[locale][key]).toBeTruthy()
   }
+})
+
+test('optimistic proxy patch updates failClosed, toggles, and guard banner without bounce', () => {
+  const initial = {
+    ok: true as const,
+    config: normalizeNetworkProxyConfig({ mode: 'system', failClosed: true }),
+    system: { detected: true, protocol: 'http' as const, host: '127.0.0.1', port: 7897, bypass: [], tunActive: false, tunInterfaces: [] },
+    protection: { failClosed: true, armed: true, blocked: true, reason: 'proxy_disconnected' as const },
+    connectedSources: { subscription: true },
+    internationalSources: [],
+  }
+
+  const disabledFailClosed = applyOptimisticProxyPatch(initial, { failClosed: false })
+  expect(disabledFailClosed.config.failClosed).toBe(false)
+  expect(disabledFailClosed.protection?.blocked).toBe(false)
+
+  const toggledMasterOff = applyOptimisticProxyPatch(initial, { mode: 'direct' })
+  expect(toggledMasterOff.config.mode).toBe('direct')
+  expect(toggledMasterOff.protection?.blocked).toBe(false)
+
+  const toggledSource = applyOptimisticProxyPatch(initial, { sourceOverrides: { subscription: false, codex: null } })
+  expect(toggledSource.config.sourceOverrides).toEqual({ subscription: false })
+  expect(toggledSource.protection?.blocked).toBe(true)
 })

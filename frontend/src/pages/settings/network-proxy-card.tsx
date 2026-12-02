@@ -111,6 +111,50 @@ export function resolveModeOnEnable(
   return config.port !== null ? 'manual' : 'system'
 }
 
+export function applyOptimisticProxyPatch(
+  prev: NetworkProxySnapshot,
+  patch: NetworkProxyUpdatePatch,
+): NetworkProxySnapshot {
+  const nextOverrides: Record<string, boolean> =
+    patch.sourceOverrides !== undefined
+      ? Object.fromEntries(
+          Object.entries(patch.sourceOverrides).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
+        )
+      : prev.config.sourceOverrides
+  const clearGuardBanner =
+    prev.protection?.blocked &&
+    (patch.allowDirectOnce === true || patch.mode === 'direct' || patch.failClosed === false)
+  const nextProtection = clearGuardBanner
+    ? {
+        ...prev.protection,
+        failClosed: patch.failClosed ?? prev.protection.failClosed,
+        blocked: false,
+        reason: undefined,
+      }
+    : patch.failClosed !== undefined
+      ? { ...prev.protection, failClosed: patch.failClosed }
+      : prev.protection
+  return {
+    ...prev,
+    protection: nextProtection,
+    config: {
+      ...prev.config,
+      ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+      ...(patch.failClosed !== undefined ? { failClosed: patch.failClosed } : {}),
+      ...(patch.protocol !== undefined ? { protocol: patch.protocol } : {}),
+      ...(patch.host !== undefined ? { host: patch.host } : {}),
+      ...(patch.port !== undefined ? { port: patch.port } : {}),
+      ...(patch.authEnabled !== undefined ? { authEnabled: patch.authEnabled } : {}),
+      ...(patch.username !== undefined ? { username: patch.username } : {}),
+      ...(patch.bypass !== undefined ? { bypass: patch.bypass } : {}),
+      ...(patch.sourceOverrides !== undefined ? { sourceOverrides: nextOverrides } : {}),
+      ...(patch.browserAndSearch !== undefined ? { browserAndSearch: patch.browserAndSearch } : {}),
+      ...(patch.channels !== undefined ? { channels: patch.channels } : {}),
+      ...(patch.terminal !== undefined ? { terminal: patch.terminal } : {}),
+    },
+  }
+}
+
 export function NetworkProxySettingsTab() {
   const t = useT()
   return (
@@ -161,6 +205,9 @@ export function NetworkProxySection({
   const rememberedActiveModeRef = useRef<'system' | 'manual' | null>(null)
   const autoScanKeyRef = useRef<string>('')
   const addressInputRef = useRef<HTMLInputElement | null>(null)
+  const mutationSeqRef = useRef(0)
+  const pendingMutationsRef = useRef(0)
+  const suppressExternalRefreshUntilRef = useRef(0)
 
   const syncDraftsFromConfig = useCallback((next: NetworkProxySnapshot) => {
     setAddressDraft(formatAddressField(next.config.host, next.config.port))
@@ -195,74 +242,72 @@ export function NetworkProxySection({
   }, [loadAll])
 
   useEffect(() => {
+    let active = true
     const refreshModels = () => {
       const listFn = w().settingsApi?.models?.list ?? w().klaus?.settings?.models?.list
       if (typeof listFn !== 'function') return
       void listFn().then((models: unknown) => {
-        if (Array.isArray(models)) setCustomSummary(summarizeCustomModelsProxy(models))
+        if (active && Array.isArray(models)) setCustomSummary(summarizeCustomModelsProxy(models))
       }).catch(() => {})
     }
-    const refreshProxy = () => {
+    const refreshProxy = (event?: Event) => {
+      const isExternalProxyBroadcast = event?.type === 'klaus:network-proxy-changed'
+      if (isExternalProxyBroadcast) {
+        const detail = (event as CustomEvent<{ external?: boolean }> | undefined)?.detail
+        if (!detail?.external) return
+        if (pendingMutationsRef.current > 0 || Date.now() < suppressExternalRefreshUntilRef.current) return
+      }
       const getFn = w().klaus?.settings?.networkProxy?.get ?? w().settingsApi?.networkProxy?.get
       if (typeof getFn !== 'function') return
+      const seqAtStart = mutationSeqRef.current
       void getFn().then((snap: NetworkProxySnapshot) => {
-        if (snap?.config) setSnapshot(snap)
+        if (!active || !snap?.config || seqAtStart !== mutationSeqRef.current) return
+        setSnapshot(snap)
+        if (isExternalProxyBroadcast) syncDraftsFromConfig(snap)
       }).catch(() => {})
     }
     window.addEventListener('klaus:models-changed', refreshModels)
     window.addEventListener('klaus:auth-mode-changed', refreshProxy)
+    window.addEventListener('klaus:network-proxy-changed', refreshProxy)
     return () => {
+      active = false
       window.removeEventListener('klaus:models-changed', refreshModels)
       window.removeEventListener('klaus:auth-mode-changed', refreshProxy)
+      window.removeEventListener('klaus:network-proxy-changed', refreshProxy)
     }
-  }, [])
+  }, [syncDraftsFromConfig])
 
   const applyPatch = useCallback(async (patch: NetworkProxyUpdatePatch): Promise<NetworkProxySnapshot | null> => {
     const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
     if (!api?.set) return null
+    const seq = ++mutationSeqRef.current
+    pendingMutationsRef.current += 1
     let previousSnapshot: NetworkProxySnapshot | null = null
     setSnapshot(prev => {
       previousSnapshot = prev
-      if (!prev) return prev
-      const nextOverrides: Record<string, boolean> =
-        patch.sourceOverrides !== undefined
-          ? Object.fromEntries(
-              Object.entries(patch.sourceOverrides).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
-            )
-          : prev.config.sourceOverrides
-      return {
-        ...prev,
-        config: {
-          ...prev.config,
-          ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
-          ...(patch.protocol !== undefined ? { protocol: patch.protocol } : {}),
-          ...(patch.host !== undefined ? { host: patch.host } : {}),
-          ...(patch.port !== undefined ? { port: patch.port } : {}),
-          ...(patch.authEnabled !== undefined ? { authEnabled: patch.authEnabled } : {}),
-          ...(patch.username !== undefined ? { username: patch.username } : {}),
-          ...(patch.bypass !== undefined ? { bypass: patch.bypass } : {}),
-          ...(patch.sourceOverrides !== undefined ? { sourceOverrides: nextOverrides } : {}),
-          ...(patch.browserAndSearch !== undefined ? { browserAndSearch: patch.browserAndSearch } : {}),
-          ...(patch.channels !== undefined ? { channels: patch.channels } : {}),
-          ...(patch.terminal !== undefined ? { terminal: patch.terminal } : {}),
-        },
-      }
+      return prev ? applyOptimisticProxyPatch(prev, patch) : prev
     })
     setSaving(true)
     setActionError('')
     try {
       const updated = (await api.set(patch)) as NetworkProxySnapshot
-      setSnapshot(updated)
+      suppressExternalRefreshUntilRef.current = Date.now() + 250
+      if (seq === mutationSeqRef.current) {
+        setSnapshot(updated)
+      }
       window.dispatchEvent(new Event('klaus:network-proxy-changed'))
       return updated
     } catch (reason: unknown) {
-      if (previousSnapshot) setSnapshot(previousSnapshot)
+      if (seq === mutationSeqRef.current && previousSnapshot) {
+        setSnapshot(previousSnapshot)
+      }
       const msg = settingsErrorText('network-proxy-save', reason, 'settings_failed')
       setActionError(msg)
       w().showToast?.(msg)
       return null
     } finally {
-      setSaving(false)
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
+      setSaving(pendingMutationsRef.current > 0)
     }
   }, [])
 

@@ -68,4 +68,36 @@ describe('appearance preference application', () => {
     expect(rootProperties.get('--fg')).toBe('#dfdfdf')
     expect(rootProperties.get('--fg-secondary')).toBe('rgba(255, 255, 255, 0.7)')
   })
+
+  test('desktop.networkProxy preference broadcast notifies in place without remounting settings tab', async () => {
+    const { handleAppPreferencesChanged } = await import('./i18n')
+    const dispatched: Event[] = []
+    let loadSettingsCalls = 0
+    let kvReads = 0
+    const prevDispatch = appWindow.dispatchEvent
+    const prevKvGet = appWindow.klaus.settings.kv.get
+    appWindow.settingsVisible = true
+    appWindow.currentSettingsTab = 'networkProxy'
+    appWindow.loadSettingsTab = () => { loadSettingsCalls += 1 }
+    appWindow.dispatchEvent = (event: Event) => { dispatched.push(event) }
+    appWindow.klaus.settings.kv.get = async (key: string) => {
+      kvReads += 1
+      return preferences.get(key) ?? null
+    }
+    try {
+      handleAppPreferencesChanged({ key: 'desktop.networkProxy' })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(loadSettingsCalls).toBe(0)
+      expect(kvReads).toBe(0)
+      expect(dispatched).toHaveLength(1)
+      expect(dispatched[0]?.type).toBe('klaus:network-proxy-changed')
+      expect((dispatched[0] as CustomEvent<{ external?: boolean }>).detail).toEqual({ external: true })
+    } finally {
+      appWindow.dispatchEvent = prevDispatch
+      appWindow.klaus.settings.kv.get = prevKvGet
+      appWindow.settingsVisible = false
+      delete appWindow.currentSettingsTab
+      delete appWindow.loadSettingsTab
+    }
+  })
 })

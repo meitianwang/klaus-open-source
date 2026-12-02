@@ -659,29 +659,37 @@ w().KLAUS_APPEARANCE_FONT_FIELDS = KLAUS_APPEARANCE_FONT_FIELDS
 // changed the theme and nothing happened". So re-read the same way boot does.
 // Registered in both windows that load this module, because the artifact preview
 // window has its own copy of the theme.
+export function handleAppPreferencesChanged(payload?: { key?: string }): void {
+  // The browser page owns plugin enablement through its snapshot subscription
+  // and pending edits. Reapplying preferences here would remount that page
+  // twice, discarding its live controls before the mutation settles.
+  if (payload?.key === 'plugins' && w().settingsVisible && w().currentSettingsTab === 'browser') return
+  const key = payload?.key
+  // Network proxy writes do not affect language or theme; notify proxy surfaces
+  // in place instead of remounting the open settings tab twice.
+  if (key === 'desktop.networkProxy') {
+    window.dispatchEvent(new CustomEvent('klaus:network-proxy-changed', { detail: { external: true } }))
+    return
+  }
+  const refreshModels = key === 'model_tiers:global' || key === 'advisor' || key === 'orchestrator'
+    || key === 'feature_models' || key?.startsWith('model_catalog:')
+    || (w().settingsVisible && w().currentSettingsTab === 'modelTiers')
+  Promise.resolve(loadPreferences(!refreshModels)).then(() => {
+    if (refreshModels) {
+      window.dispatchEvent(new Event('klaus:models-changed'))
+      return
+    }
+    // loadPreferences covers appearance and language. This covers every other
+    // row: a settings tab that is open right now is showing what it read when
+    // it opened. Same guard as the language switch above.
+    if (typeof w().settingsVisible !== 'undefined' && w().settingsVisible && typeof w().loadSettingsTab === 'function' && typeof w().currentSettingsTab === 'string' && w().currentSettingsTab !== 'runtime') {
+      w().loadSettingsTab(w().currentSettingsTab)
+    }
+  }).catch(() => {})
+}
+
 try {
-  w().klaus?.on?.appPreferencesChanged?.((payload?: { key?: string }) => {
-    // The browser page owns plugin enablement through its snapshot subscription
-    // and pending edits. Reapplying preferences here would remount that page
-    // twice, discarding its live controls before the mutation settles.
-    if (payload?.key === 'plugins' && w().settingsVisible && w().currentSettingsTab === 'browser') return
-    const key = payload?.key
-    const refreshModels = key === 'model_tiers:global' || key === 'advisor' || key === 'orchestrator'
-      || key === 'feature_models' || key?.startsWith('model_catalog:')
-      || (w().settingsVisible && w().currentSettingsTab === 'modelTiers')
-    Promise.resolve(loadPreferences(!refreshModels)).then(() => {
-      if (refreshModels) {
-        window.dispatchEvent(new Event('klaus:models-changed'))
-        return
-      }
-      // loadPreferences covers appearance and language. This covers every other
-      // row: a settings tab that is open right now is showing what it read when
-      // it opened. Same guard as the language switch above.
-      if (typeof w().settingsVisible !== 'undefined' && w().settingsVisible && typeof w().loadSettingsTab === 'function' && typeof w().currentSettingsTab === 'string' && w().currentSettingsTab !== 'runtime') {
-        w().loadSettingsTab(w().currentSettingsTab)
-      }
-    }).catch(() => {})
-  })
+  w().klaus?.on?.appPreferencesChanged?.(handleAppPreferencesChanged)
 } catch {}
 
 loadPreferences()
