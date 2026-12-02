@@ -656,12 +656,27 @@ export function normalizeBotIdArray(raw: unknown, maxItems = 32): string[] {
   return out;
 }
 
+const ENGINE_PROJECT_SLUG_MAX = 200;
+
+function engineProjectSlugHash(value: string): number {
+  let hash = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    hash = (((hash << 5) - hash) + value.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash);
+}
+
 /**
  * Compute the engine's project-scoped memory directory slug for a local path.
- * Mirrors the engine path normalization (`/` and `\` replaced with `-`).
+ * Mirrors `crates/core/src/fs/paths.rs::project_slug`: every UTF-16 code unit
+ * outside ASCII `[A-Za-z0-9]` becomes `-` (including Windows drive colons `:`
+ * and dots `.`), and slugs longer than 200 chars are truncated and suffixed
+ * with a base-36 32-bit Java-style string hash.
  */
 export function projectMemorySlugForPath(dirPath: string): string {
-  return dirPath.replace(/[\\/]+/g, '-');
+  const slug = dirPath.replace(/[^A-Za-z0-9]/g, '-');
+  if (slug.length <= ENGINE_PROJECT_SLUG_MAX) return slug;
+  return `${slug.slice(0, ENGINE_PROJECT_SLUG_MAX)}-${engineProjectSlugHash(dirPath).toString(36)}`;
 }
 
 export function isBotLookAroundCadence(value: unknown): value is BotLookAroundCadence {

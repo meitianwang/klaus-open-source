@@ -989,6 +989,17 @@ export class BotMemoryTidyUpService {
     this.deps.writeConsolidatedBotMemory(bot, validated.nextMemoryMarkdown);
   }
 
+  private markScheduledSlotAttempted(
+    rec: StoredBotTidyRecord,
+    trigger: 'scheduled' | 'manual',
+    scheduledSlot: number | null,
+    at: number,
+  ): void {
+    if (trigger !== 'scheduled' || this.closed) return;
+    const slot = scheduledSlot ?? at;
+    rec.lastCheckedSlot = Math.max(rec.lastCheckedSlot ?? 0, slot);
+  }
+
   private async launchRun(
     bot: BotDetail,
     trigger: 'scheduled' | 'manual',
@@ -999,8 +1010,25 @@ export class BotMemoryTidyUpService {
     const rec = this.recordFor(bot.id);
     const sinceMs = rec.lastTidiedAt ?? 0;
 
-    const beforeMemory = this.deps.readBotMemoryMarkdown(bot);
-    const activity = await this.deps.collectRecentActivityContext(bot, sinceMs);
+    let beforeMemory: string;
+    let activity: { text: string; hasActivity: boolean };
+    try {
+      beforeMemory = this.deps.readBotMemoryMarkdown(bot);
+      activity = await this.deps.collectRecentActivityContext(bot, sinceMs);
+    } catch (error) {
+      const failedAt = this.now();
+      const latestRec = this.recordFor(bot.id);
+      const msg = errorMessage(error);
+      latestRec.runs = [
+        ...latestRec.runs,
+        { sessionId: `failed-${startedAt}`, startedAt, endedAt: failedAt, trigger, error: msg },
+      ].slice(-MAX_STORED_RUNS);
+      this.markScheduledSlotAttempted(latestRec, trigger, scheduledSlot, failedAt);
+      this.saveStore();
+      this.deps.emitChanged();
+      if (trigger === 'manual') throw error;
+      return;
+    }
 
     if (trigger === 'scheduled') {
       let memoryModifiedSince = false;
@@ -1012,7 +1040,7 @@ export class BotMemoryTidyUpService {
         memoryModifiedSince = false;
       }
       if (!activity.hasActivity && !memoryModifiedSince && beforeMemory.trim().length < 400) {
-        rec.lastCheckedSlot = scheduledSlot ?? startedAt;
+        this.markScheduledSlotAttempted(rec, trigger, scheduledSlot, startedAt);
         this.saveStore();
         return;
       }
@@ -1109,6 +1137,7 @@ export class BotMemoryTidyUpService {
             runEntry.endedAt = finishedAt;
             runEntry.error = err;
           }
+          this.markScheduledSlotAttempted(latestRec, trigger, scheduledSlot, finishedAt);
         } else {
           const currentLiveBot = this.deps.getBot(bot.id) ?? bot;
           const liveMemoryNow = this.deps.readBotMemoryMarkdown(currentLiveBot);
@@ -1130,10 +1159,11 @@ export class BotMemoryTidyUpService {
               runEntry.endedAt = finishedAt;
               runEntry.error = validated.reason;
             }
+            this.markScheduledSlotAttempted(latestRec, trigger, scheduledSlot, finishedAt);
           } else {
             this.applyValidatedTidyUp(currentLiveBot, validated.value);
             latestRec.lastTidiedAt = finishedAt;
-            latestRec.lastCheckedSlot = scheduledSlot ?? finishedAt;
+            latestRec.lastCheckedSlot = Math.max(latestRec.lastCheckedSlot ?? 0, scheduledSlot ?? finishedAt);
             latestRec.lastSummary = validated.value.summary;
             if (runEntry) {
               runEntry.endedAt = finishedAt;
@@ -1142,22 +1172,32 @@ export class BotMemoryTidyUpService {
             }
           }
         }
-      } else if (runEntry) {
-        runEntry.endedAt = finishedAt;
-        runEntry.error = outcome.error;
+      } else {
+        if (runEntry) {
+          runEntry.endedAt = finishedAt;
+          runEntry.error = outcome.error;
+        }
+        this.markScheduledSlotAttempted(latestRec, trigger, scheduledSlot, finishedAt);
       }
 
       this.saveStore();
     } catch (error) {
       const finishedAt = this.now();
       const latestRec = this.recordFor(bot.id);
+      const msg = errorMessage(error);
       const runEntry = createdSessionId
         ? latestRec.runs.find(r => r.sessionId === createdSessionId)
         : undefined;
       if (runEntry) {
         runEntry.endedAt = finishedAt;
-        runEntry.error = errorMessage(error);
+        runEntry.error = msg;
+      } else {
+        latestRec.runs = [
+          ...latestRec.runs,
+          { sessionId: `failed-${startedAt}`, startedAt, endedAt: finishedAt, trigger, error: msg },
+        ].slice(-MAX_STORED_RUNS);
       }
+      this.markScheduledSlotAttempted(latestRec, trigger, scheduledSlot, finishedAt);
       this.saveStore();
       if (trigger === 'manual') throw error;
     } finally {

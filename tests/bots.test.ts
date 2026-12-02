@@ -11,7 +11,8 @@ import {
   withBotToolsGate,
 } from '../main/services/bots';
 import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
-import { validateTidyUpDraft } from '../main/services/bot-memory-tidy-up';
+import { BotMemoryTidyUpService, validateTidyUpDraft } from '../main/services/bot-memory-tidy-up';
+import { projectMemorySlugForPath } from '../shared/bots';
 import { BotLookAroundService } from '../main/services/bot-look-around';
 import { BotGroupsService } from '../main/services/bot-groups';
 import { ChannelTurns } from '../main/services/channels/turns';
@@ -3038,6 +3039,130 @@ test('BotsService.delete and deleteGroup retire associated sessions concurrently
     assert.equal(maxConcurrentRetires, 2);
 
     await bots.close();
+  });
+});
+
+test('projectMemorySlugForPath matches Rust engine project_slug across Windows/POSIX/long paths and BotMemoryTidyUpService never spin-retries failed scheduled slots', async () => {
+  // 1. Exact parity with crates/core/src/fs/paths.rs::project_slug
+  assert.equal(
+    projectMemorySlugForPath('C:\\Users\\alice\\.klaus\\bots\\default'),
+    'C--Users-alice--klaus-bots-default',
+  );
+  assert.equal(
+    projectMemorySlugForPath('/Users/me/.klaus/bots/default'),
+    '-Users-me--klaus-bots-default',
+  );
+  assert.equal(projectMemorySlugForPath('/a😀b'), '-a--b');
+  assert.equal(projectMemorySlugForPath('a_b'), 'a-b');
+  assert.equal(projectMemorySlugForPath('a'.repeat(200)), 'a'.repeat(200));
+  assert.equal(projectMemorySlugForPath('a'.repeat(201)), `${'a'.repeat(200)}-rkvsv5`);
+  assert.equal(projectMemorySlugForPath('/x'.repeat(150)), `${'-x'.repeat(100)}-4y6yx2`);
+
+  // 2. Scheduled tidy-up failure (write error or invalid draft) must advance lastCheckedSlot
+  //    so subsequent 45s ticks in the same slot do NOT spin-retry, while next day's slot runs.
+  await withTempEnv(async configRoot => {
+    const botDir = join(configRoot, 'bots', 'default');
+    mkdirSync(botDir, { recursive: true });
+    const memoryPath = join(botDir, 'MEMORY.md');
+    writeFileSync(memoryPath, '# Memory\n' + '- Existing durable note line.\n'.repeat(20), 'utf8');
+
+    let nowMs = new Date(2026, 11, 2, 11, 0, 0).getTime(); // 11:00 local (catch-up for 03:00 slot)
+    let seq = 0;
+    let shouldThrowOnWrite = true;
+    const spawnedSessionIds: string[] = [];
+    const botDetail = {
+      id: 'default',
+      name: 'Default Bot',
+      glyph: 'bot' as const,
+      tone: 'slate' as const,
+      description: '',
+      skills: [],
+      autonomy: 'ask' as const,
+      paused: false,
+      boundChannels: [],
+      disabledConnectors: [],
+      lookAround: { on: false, every: 'every-4h' as const, weekdaysOnly: true, focus: '' },
+      tidyUp: { on: true, every: 'night' as const },
+      homeSessionId: 'home-1',
+      createdAt: nowMs - 86_400_000,
+      updatedAt: nowMs - 86_400_000,
+      soulMarkdown: '',
+      botDir,
+      memoryPath,
+    };
+
+    let service!: BotMemoryTidyUpService;
+    service = new BotMemoryTidyUpService({
+      configRoot,
+      now: () => nowMs,
+      listBots: () => [botDetail],
+      getBot: () => botDetail,
+      readBotMemoryMarkdown: () => readFileSync(memoryPath, 'utf8'),
+      writeConsolidatedBotMemory: () => {
+        if (shouldThrowOnWrite) {
+          throw new Error("ENOENT: no such file or directory, mkdir 'simulated-bad-path'");
+        }
+      },
+      collectRecentActivityContext: async () => ({ text: 'Recent activity', hasActivity: true }),
+      newSession: async () => {
+        const id = `tidy-sess-${++seq}`;
+        spawnedSessionIds.push(id);
+        return { id };
+      },
+      send: async sessionId => {
+        setImmediate(() => {
+          service.observeChatEvents([
+            {
+              type: 'text_delta',
+              sessionId,
+              messageId: `msg-${sessionId}`,
+              phase: 'final_answer',
+              text: [
+                'BEGIN MEMORY.md',
+                '# Memory',
+                ...Array.from({ length: 20 }, (_, i) => `- Consolidated durable note line ${i + 1}.`),
+                'END MEMORY.md',
+              ].join('\n'),
+            },
+            { type: 'done', sessionId },
+          ]);
+        });
+        return { ok: true };
+      },
+      interrupt: async () => {},
+      retireSession: async () => {},
+      emitChanged: () => {},
+    });
+
+    // Manual failure must NOT suppress the overnight scheduled slot.
+    await assert.rejects(() => service.tidyNow(botDetail.id), /simulated-bad-path/);
+    assert.equal(spawnedSessionIds.length, 1);
+
+    // Scheduled tick runs once for today's 03:00 slot, fails on write, and records lastCheckedSlot.
+    service.tick(nowMs);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(spawnedSessionIds.length, 2);
+    const afterFailure = service.snapshotForBot(botDetail, nowMs);
+    assert.match(afterFailure.error ?? '', /simulated-bad-path/);
+
+    // Subsequent ticks 45s and 10m later in the same day must NOT re-launch tidy-up.
+    nowMs += 45_000;
+    service.tick(nowMs);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    nowMs += 10 * 60_000;
+    service.tick(nowMs);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(spawnedSessionIds.length, 2);
+
+    // Next day's 03:05 slot becomes eligible again and succeeds once write recovers.
+    shouldThrowOnWrite = false;
+    nowMs = new Date(2026, 11, 3, 3, 5, 0).getTime();
+    service.tick(nowMs);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(spawnedSessionIds.length, 3);
+    assert.equal(service.snapshotForBot(botDetail, nowMs).error, null);
+
+    await service.close();
   });
 });
 
