@@ -142,6 +142,75 @@ describe('composer execution-mode selector interaction and cascade', () => {
     root.remove()
   })
 
+  test('delivers onChange before onOpenChange(false) so controlled callers syncing on close do not revert the chosen mode', () => {
+    const doc = domWindow.document as unknown as Document
+    const root = doc.createElement('div')
+    root.id = 'execution-mode-select'
+    root.className = 'kls-select kls-select--flat composer-execution-mode-select'
+    doc.body.appendChild(root)
+
+    let currentMode = 'default'
+    const events: string[] = []
+    let api: any
+    api = (domWindow as any).klsSelect.bind(root, {
+      items: [
+        { value: 'default', i18nKey: 'exec_mode_default', descriptionKey: 'exec_mode_default_desc', iconHtml: '<svg></svg>' },
+        { value: 'orchestrate', i18nKey: 'exec_mode_orchestrate', descriptionKey: 'orchestrate_mode_description', iconHtml: '<svg></svg>' },
+        { value: 'parallel', i18nKey: 'exec_mode_parallel', descriptionKey: 'ultra_mode_description', iconHtml: '<svg></svg>' },
+      ],
+      value: currentMode,
+      align: 'start',
+      direction: 'up',
+      ariaLabelKey: 'exec_mode_aria_label',
+      ariaLabelWithValue: true,
+      onOpenChange: (open: boolean) => {
+        events.push(`open:${open}:${currentMode}`)
+        // Simulate a caller that re-syncs the select to external state on open/close.
+        api?.setValue(currentMode)
+      },
+      onChange: (next: string) => {
+        events.push(`change:${next}:closed=${!root.classList.contains('open')}`)
+        currentMode = next
+        api?.setValue(currentMode)
+      },
+    })
+
+    const panel = root.querySelector<HTMLElement>('.kls-select-panel')!
+    const pick = (val: string) => {
+      api.open()
+      const btn = panel.querySelector<HTMLButtonElement>(`.kls-select-item[data-value="${val}"]`)!
+      btn.click()
+    }
+
+    pick('orchestrate')
+    expect(currentMode).toBe('orchestrate')
+    expect(api.getValue()).toBe('orchestrate')
+    expect(root.classList.contains('open')).toBe(false)
+
+    pick('parallel')
+    expect(currentMode).toBe('parallel')
+    expect(api.getValue()).toBe('parallel')
+
+    pick('default')
+    expect(currentMode).toBe('default')
+    expect(api.getValue()).toBe('default')
+
+    expect(events).toEqual([
+      'open:true:default',
+      'change:orchestrate:closed=true',
+      'open:false:orchestrate',
+      'open:true:orchestrate',
+      'change:parallel:closed=true',
+      'open:false:parallel',
+      'open:true:parallel',
+      'change:default:closed=true',
+      'open:false:default',
+    ])
+
+    api.destroy()
+    root.remove()
+  })
+
   test('stylesheet keeps higher specificity on #execution-mode-select items than .kls-select--flat', () => {
     expect(styles).toContain('#execution-mode-select .kls-select-item,')
     expect(styles).toContain('#execution-mode-select .kls-select-item.is-selected,')

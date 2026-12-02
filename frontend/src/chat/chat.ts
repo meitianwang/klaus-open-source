@@ -14412,6 +14412,23 @@ function currentComposerExecutionMode(): SessionExecutionMode {
   return resolveSessionExecutionMode({ ultraMode: composerUltraEnabled, orchestrationMode: composerOrchestrateEnabled })
 }
 
+function syncExecutionModeTriggerTooltip() {
+  if (typeof executionModeSelectEl === 'undefined' || !executionModeSelectEl || typeof tt !== 'function') return
+  const trigger = executionModeSelectEl.querySelector?.('.kls-select-trigger')
+  if (!trigger) return
+  const activeSessionId = window.currentSessionId
+  const running = Boolean(activeSessionId && getSessionStream(activeSessionId).running)
+  const isOpen = executionModeSelectEl.classList.contains('open')
+  const tooltipFree = Boolean(executionModeSelectEl.closest?.('[data-klaus-tooltips="off"], [data-mode="side-chat"]'))
+  if (running && !isOpen && !tooltipFree) {
+    trigger.setAttribute('data-klaus-tip', tt('exec_mode_running_switch_tooltip'))
+    trigger.setAttribute('data-klaus-tip-placement', 'top')
+  } else {
+    trigger.removeAttribute('data-klaus-tip')
+    trigger.removeAttribute('data-klaus-tip-placement')
+  }
+}
+
 function syncExecutionModeSelect() {
   const mode = currentComposerExecutionMode()
   if (typeof executionModeSelectEl !== 'undefined' && executionModeSelectEl) {
@@ -14429,19 +14446,9 @@ function syncExecutionModeSelect() {
           ? 'exec_mode_parallel'
           : 'exec_mode_default'
       trigger.setAttribute('aria-label', `${tt('exec_mode_aria_label')}: ${tt(labelKey)}`)
-      const activeSessionId = window.currentSessionId
-      const running = Boolean(activeSessionId && getSessionStream(activeSessionId).running)
-      const isOpen = executionModeSelectEl.classList.contains('open')
-      const tooltipFree = Boolean(executionModeSelectEl.closest?.('[data-klaus-tooltips="off"], [data-mode="side-chat"]'))
-      if (running && !isOpen && !tooltipFree) {
-        trigger.setAttribute('data-klaus-tip', tt('exec_mode_running_switch_tooltip'))
-        trigger.setAttribute('data-klaus-tip-placement', 'top')
-      } else {
-        trigger.removeAttribute('data-klaus-tip')
-        trigger.removeAttribute('data-klaus-tip-placement')
-      }
     }
   }
+  syncExecutionModeTriggerTooltip()
 }
 
 function effectiveWelcomeWorkModes(snapshot: { ultraMode?: boolean; orchestrationMode?: boolean }) {
@@ -16256,7 +16263,7 @@ const executionModeApi = executionModeSelectEl && window.klsSelect
       ariaLabelKey: 'exec_mode_aria_label',
       ariaLabelWithValue: true,
       onOpenChange: () => {
-        syncExecutionModeSelect()
+        syncExecutionModeTriggerTooltip()
       },
       onChange: (value: string) => {
         const next: SessionExecutionMode = value === 'orchestrate' || value === 'parallel' ? value : 'default'

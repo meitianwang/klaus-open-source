@@ -311,6 +311,7 @@ describe('welcome work mode draft lifecycle', () => {
     'workModeScopeKey',
     'flushPendingWorkModeMutation',
     'currentComposerExecutionMode',
+    'syncExecutionModeTriggerTooltip',
     'syncExecutionModeSelect',
     'effectiveWelcomeWorkModes',
     'patchCachedSessionWorkModes',
@@ -458,13 +459,19 @@ describe('welcome work mode draft lifecycle', () => {
     expect(ariaLabel).toBe('exec_mode_aria_label: exec_mode_orchestrate')
     expect(runningTip).toBe('')
 
-    // While a turn is running, closed trigger carries next-message tooltip; opening hides it.
+    // While a turn is running, closed trigger carries next-message tooltip; opening hides it
+    // without touching the select value.
     f.context.getSessionStream = () => ({ running: true })
     f.api.syncExecutionModeSelect()
     expect(runningTip).toBe('exec_mode_running_switch_tooltip')
+    const setValueCountBeforeToggle = f.executionSelectValues.length
     selectOpen = true
-    f.api.syncExecutionModeSelect()
+    f.api.syncExecutionModeTriggerTooltip()
     expect(runningTip).toBe('')
+    selectOpen = false
+    f.api.syncExecutionModeTriggerTooltip()
+    expect(runningTip).toBe('exec_mode_running_switch_tooltip')
+    expect(f.executionSelectValues.length).toBe(setValueCountBeforeToggle)
   })
 
   test('in-flight mode switch suppresses stale self-echoes and flushPendingWorkModeMutation awaits completion', async () => {

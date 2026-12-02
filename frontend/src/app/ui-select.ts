@@ -309,14 +309,17 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
     stopTracking = trackPanel(trigger!, panel!, () => currentOpts.align ?? 'start', () => currentOpts.direction ?? 'down')
     if (!wasOpen) currentOpts.onOpenChange?.(true)
   }
-  function close() {
+  function closePanel(): boolean {
     const wasOpen = root.classList.contains('open')
     root.classList.remove('open')
     trigger!.setAttribute('aria-expanded', 'false')
     panel!.hidden = true
     stopTracking?.()
     stopTracking = null
-    if (wasOpen) currentOpts.onOpenChange?.(false)
+    return wasOpen
+  }
+  function close() {
+    if (closePanel()) currentOpts.onOpenChange?.(false)
   }
   function destroy() {
     close()
@@ -443,8 +446,14 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
     if (next === value) { close(); return }
     value = next
     refresh()
-    close()
-    currentOpts.onChange?.(value)
+    // Close the panel DOM first, then notify onChange before onOpenChange(false)
+    // so a caller that re-syncs controlled state on close observes the new value
+    // instead of clobbering it back to the previous selection.
+    const wasOpen = closePanel()
+    currentOpts.onChange?.(next)
+    if (wasOpen && !root.classList.contains('open') && instances.has(api)) {
+      currentOpts.onOpenChange?.(false)
+    }
   })
 
   const api: SelectApi = {
