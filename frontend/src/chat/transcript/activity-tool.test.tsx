@@ -319,7 +319,7 @@ describe('a delegation inside tool output is folded, not printed as protocol mar
     // the same shape as the idle-delivered path: an ordinary user bubble with one
     // provenance line, not a tool-card attachment.
     expect(html).toContain('Stop and report what you found.')
-    expect(html).toContain('Sent by Klaus from another chat')
+    expect(html).toContain('Sent by Velo from another chat')
     expect(html).toContain('msg-group user delegation')
     expect(html).toContain('class="msg user"')
     expect(html).not.toContain('&lt;klaus-delegation&gt;')
@@ -373,14 +373,14 @@ describe('a delegation inside tool output is folded, not printed as protocol mar
     for (const output of [`HEAD\n${envelope}\nTAIL`, `   68\t${envelope}`]) {
       const html = render(tool({ output }), true)
       expect(html).toContain('&lt;klaus-delegation&gt;')
-      expect(html).not.toContain('Sent by Klaus from another chat')
+      expect(html).not.toContain('Sent by Velo from another chat')
     }
   })
 
   test('output with no envelope renders exactly as before', () => {
     const html = render(tool({ output: 'plain stdout\nline two' }), true)
     expect(html).toContain('plain stdout')
-    expect(html).not.toContain('Sent by Klaus from another chat')
+    expect(html).not.toContain('Sent by Velo from another chat')
   })
 
   test('a malformed envelope stays visible rather than being swallowed', () => {
@@ -389,7 +389,7 @@ describe('a delegation inside tool output is folded, not printed as protocol mar
     const html = render(tool({ output: 'before <klaus-delegation><input>unclosed' }), true)
     expect(html).toContain('before')
     expect(html).toContain('unclosed')
-    expect(html).not.toContain('Sent by Klaus from another chat')
+    expect(html).not.toContain('Sent by Velo from another chat')
   })
 
   test('markup in the message is escaped by the renderer, not injected', () => {
@@ -412,7 +412,7 @@ describe('a delegation inside tool output is folded, not printed as protocol mar
     ;(globalThis as any).window.currentLang = 'zh'
     try {
       const html = render(tool({ output: `out\n${envelope}` }), true)
-      expect(html).toContain('由 Klaus 从另一个对话发送')
+      expect(html).toContain('由 Velo 从另一个对话发送')
     } finally {
       ;(globalThis as any).window.currentLang = 'en'
     }

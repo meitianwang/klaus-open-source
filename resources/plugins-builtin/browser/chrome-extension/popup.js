@@ -33,7 +33,7 @@ function renderStatus(status) {
   statusPill.classList.toggle('connected', connected)
   statusPill.classList.toggle('disconnected', !connected)
   statusLabel.textContent = connected ? 'Connected' : 'Disconnected'
-  statusMessage.textContent = connected ? 'Control Chrome with Klaus.' : 'Use the Chrome plugin in Klaus to connect.'
+  statusMessage.textContent = connected ? 'Control Chrome with Velo.' : 'Use the Chrome plugin in Velo to connect.'
   const version = chrome.runtime.getManifest().version
   const host = typeof status?.hostName === 'string' ? status.hostName : 'Not available'
   statusDetails.textContent = `Host: ${host} - Version v${version}`

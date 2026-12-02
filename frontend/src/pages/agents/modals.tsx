@@ -30,8 +30,8 @@ function getMarketUiLang(): string { return w().getMarketUiLang() }
 export function defaultAgentPrompt(): string {
   const isZh = getMarketUiLang() === 'zh'
   return isZh
-    ? '你是一个专门的 Klaus 智能体。先澄清目标，保持输出简洁，并在需要时使用工具完成任务。'
-    : 'You are a focused Klaus agent. Clarify the goal, keep output concise, and use tools when needed to complete the task.'
+    ? '你是一个专门的 Velo 智能体。先澄清目标，保持输出简洁，并在需要时使用工具完成任务。'
+    : 'You are a focused Velo agent. Clarify the goal, keep output concise, and use tools when needed to complete the task.'
 }
 
 export function defaultAgentMarkdown(): string {

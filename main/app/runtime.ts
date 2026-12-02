@@ -554,15 +554,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         clearAbortedInstallState?.();
         setImmediate(() => {
           show();
-          dialog.showErrorBox('Klaus could not finish updating', staged
-            ? `${reason}\n\nThe update is staged and will finish the next time Klaus quits.`
+          dialog.showErrorBox('Velo could not finish updating', staged
+            ? `${reason}\n\nThe update is staged and will finish the next time Velo quits.`
             : reason);
         });
         return;
       }
-      dialog.showErrorBox('Klaus could not finish updating', staged
-        ? 'The update is staged, but Klaus could not finish closing all work. Reopen Klaus to finish updating.'
-        : 'The update could not start. Reopen Klaus and try again.');
+      dialog.showErrorBox('Velo could not finish updating', staged
+        ? 'The update is staged, but Velo could not finish closing all work. Reopen Velo to finish updating.'
+        : 'The update could not start. Reopen Velo and try again.');
       setImmediate(() => app.quit());
     } });
   early.add(() => updater.dispose());
@@ -2990,7 +2990,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const showQuickInput = (): Promise<{ok:boolean;error?:string}> => quickInput.show();
   const openQuickInput = (): void => {
     void showQuickInput().then(result => {
-      if (!result.ok) return dialog.showMessageBox({ type:'error', title:'Klaus Quick Input', message:result.error || 'Quick input could not open' });
+      if (!result.ok) return dialog.showMessageBox({ type:'error', title:'Velo Quick Input', message:result.error || 'Quick input could not open' });
       return undefined;
     }).catch(error => log.write('quick-input', String(error)));
   };
@@ -3744,8 +3744,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     if (!menusInitialized) return;
     const chinese = menuChinese();
     const labels = chinese
-      ? { newChat: '新对话', show: '显示 Klaus', quickInput: '快速输入', mini: '迷你助手', settings: '设置', quit: '退出' }
-      : { newChat: 'New Chat', show: 'Show Klaus', quickInput: 'Quick Input', mini: 'Mini', settings: 'Settings', quit: 'Quit' };
+      ? { newChat: '新对话', show: '显示 Velo', quickInput: '快速输入', mini: '迷你助手', settings: '设置', quit: '退出' }
+      : { newChat: 'New Chat', show: 'Show Velo', quickInput: 'Quick Input', mini: 'Mini', settings: 'Settings', quit: 'Quit' };
     const menuLabels = nativeMenuLabels(chinese);
     // Menu accelerators are computed from the LIVE keymap on every build, never
     // cached as constants — the live keymap is read each time. A user edit,

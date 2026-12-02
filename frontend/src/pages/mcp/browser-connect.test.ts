@@ -200,18 +200,18 @@ describe('browser extension status panel', () => {
   test('a disconnected extension that is installed asks for a reconnect, not a reinstall', () => {
     const html = render({ ...idle, extensionInstalled: true })
     expect(html).toContain('扩展已安装但未连接')
-    expect(html).not.toContain('安装并启用 Klaus 浏览器扩展后即可连接')
+    expect(html).not.toContain('安装并启用 Velo 浏览器扩展后即可连接')
   })
 
   test('an unreadable profile reports unknown installation instead of asking for an install', () => {
     const html = render({ ...idle, extensionInstallStateUnknown: true })
     expect(html).toContain('无法读取 Chrome 的配置')
-    expect(html).not.toContain('安装并启用 Klaus 浏览器扩展后即可连接')
+    expect(html).not.toContain('安装并启用 Velo 浏览器扩展后即可连接')
   })
 
   test('a confirmed absence still offers the install instructions', () => {
     const html = render(idle)
-    expect(html).toContain('安装并启用 Klaus 浏览器扩展后即可连接')
+    expect(html).toContain('安装并启用 Velo 浏览器扩展后即可连接')
     expect(html).not.toContain('扩展已安装但未连接')
     expect(html).not.toContain('无法读取 Chrome 的配置')
   })

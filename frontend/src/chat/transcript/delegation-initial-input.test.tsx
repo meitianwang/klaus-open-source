@@ -87,7 +87,7 @@ describe('a created conversation starts with an owner input', () => {
     expect(html).toContain('data-owner-sender-col')
     expect(html).not.toContain('data-agent-sender-col')
     expect(html).not.toContain('data-external-sender="true"')
-    expect(html).toContain('Sent by Klaus from another chat')
+    expect(html).toContain('Sent by Velo from another chat')
     expect(html).toContain(`data-copy-text="${prompt}"`)
     expect(html).not.toContain('&lt;klaus-delegation&gt;')
   })

@@ -15,8 +15,8 @@ import { BrowserWindow, screen } from 'electron';
 
 /** Banner copy, verbatim. Pinned by the computer-use observation contract vectors. */
 export const COMPUTER_USE_OVERLAY_COPY = {
-  en: { title: 'Klaus is using your computer', hint: 'Press Esc to stop' },
-  zh: { title: 'Klaus 正在操作你的电脑', hint: '按 Esc 停止' },
+  en: { title: 'Velo is using your computer', hint: 'Press Esc to stop' },
+  zh: { title: 'Velo 正在操作你的电脑', hint: '按 Esc 停止' },
 } as const;
 
 export type ComputerUseOverlayLanguage = keyof typeof COMPUTER_USE_OVERLAY_COPY;
@@ -40,7 +40,7 @@ export function overlayBannerBounds(area: { x: number; y: number; width: number;
 
 /** Shared construction options: every banner is a non-activating, click-through panel. */
 const bannerWindowOptions = () => ({
-  title: 'Klaus Computer Use',
+  title: 'Velo Computer Use',
   width: OVERLAY_WIDTH,
   height: OVERLAY_HEIGHT,
   show: false,

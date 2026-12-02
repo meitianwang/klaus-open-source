@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "reason": "Build-time editions isolate product services and local profiles without changing stored language preferences or the domestic upgrade identity.",
   "defaults": [
-    { "edition": "domestic", "serverUrl": "https://klaus-ai.cn", "productName": "Klaus", "application": "ai.klaus.desktop" },
-    { "edition": "international", "serverUrl": "https://klaus-ai.site", "productName": "Klaus International", "application": "ai.klaus.desktop.international" }
+    { "edition": "domestic", "serverUrl": "https://klaus-ai.cn", "productName": "Velo", "application": "ai.klaus.desktop" },
+    { "edition": "international", "serverUrl": "https://klaus-ai.site", "productName": "Velo International", "application": "ai.klaus.desktop.international" }
   ],
   "packagedEnvironmentSelection": "ignored",
   "distributionQuery": { "surface": "app", "action": "distribution", "channel": "app:distribution" },

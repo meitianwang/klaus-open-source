@@ -10364,24 +10364,24 @@ const SUGGESTION_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 function supportEmailStatusMessage(email: FeedbackEmailStatus | null | undefined, notConfiguredKey: string) {
   if (email?.serverAccepted) {
     if (email?.sent) {
-      return (tt('feedback_server_received_email_sent') || 'Submitted to Klaus support and emailed to {to}.')
+      return (tt('feedback_server_received_email_sent') || 'Submitted to Velo support and emailed to {to}.')
         .replace('{to}', email.to || 'support@klaus-ai.cn')
     }
-    return tt('feedback_server_received') || 'Submitted to Klaus support.'
+    return tt('feedback_server_received') || 'Submitted to Velo support.'
   }
   if (email?.skippedReason === 'not_authenticated') {
-    return tt('feedback_not_authenticated') || 'Sign in to submit this to Klaus support.'
+    return tt('feedback_not_authenticated') || 'Sign in to submit this to Velo support.'
   }
   if (email?.sent) {
     return (tt('feedback_email_sent') || 'Email sent to {to}.')
       .replace('{to}', email.to || '')
   }
   if (email?.attempted) {
-    return (tt('feedback_email_failed') || 'Could not send this to Klaus support right now.')
+    return (tt('feedback_email_failed') || 'Could not send this to Velo support right now.')
       .replace('{error}', email.error || 'Unknown error')
   }
   if (email?.skippedReason === 'smtp_not_configured') {
-    return (tt(notConfiguredKey) || tt('feedback_email_not_configured') || 'Issue recorded, but could not be sent to Klaus support right now.')
+    return (tt(notConfiguredKey) || tt('feedback_email_not_configured') || 'Issue recorded, but could not be sent to Velo support right now.')
       .replace('{to}', email.to || 'support@klaus-ai.cn')
   }
   return ''
@@ -10410,7 +10410,7 @@ async function submitDebugReport(description: string | { description: string; at
   if (!finalDescription) {
     const entered = await window.klausDialog.prompt!({
       title: tt('feedback_title') || 'Report issue',
-      message: tt('feedback_prompt') || 'Describe what happened. Klaus will use your description to help the support team investigate. You can review the next step before anything is submitted.',
+      message: tt('feedback_prompt') || 'Describe what happened. Velo will use your description to help the support team investigate. You can review the next step before anything is submitted.',
       placeholder: tt('feedback_placeholder') || 'What went wrong?',
       confirmText: tt('feedback_continue') || 'Continue',
       multiline: true,
@@ -10427,7 +10427,7 @@ async function submitDebugReport(description: string | { description: string; at
 
   const ok = await window.klausDialog.confirm({
     title: tt('feedback_consent_title') || 'Include session context?',
-    message: tt('feedback_consent_message') || 'Klaus will include your description and relevant conversation context so the support team can investigate. Sensitive information such as passwords and private credentials is hidden before submission.',
+    message: tt('feedback_consent_message') || 'Velo will include your description and relevant conversation context so the support team can investigate. Sensitive information such as passwords and private credentials is hidden before submission.',
     confirmText: tt('feedback_submit') || 'Submit',
     cancelText: tt('cancel') || 'Cancel',
   })
@@ -10525,8 +10525,8 @@ function openSuggestionDialog() {
       <div class="klaus-dialog-backdrop"></div>
       <div class="klaus-dialog-card suggestion-dialog-card" role="dialog" aria-modal="true">
         <div class="klaus-dialog-title">${escapeHtml(tt('suggestion_title') || 'Submit suggestion')}</div>
-        <div class="klaus-dialog-message suggestion-dialog-message">${escapeHtml(tt('suggestion_prompt') || 'Tell the Klaus team what you would like improved.')}</div>
-        <textarea class="klaus-dialog-input klaus-dialog-textarea suggestion-dialog-textarea" id="suggestion-description" placeholder="${escapeHtml(tt('suggestion_placeholder') || 'What should Klaus improve?')}"></textarea>
+        <div class="klaus-dialog-message suggestion-dialog-message">${escapeHtml(tt('suggestion_prompt') || 'Tell the Velo team what you would like improved.')}</div>
+        <textarea class="klaus-dialog-input klaus-dialog-textarea suggestion-dialog-textarea" id="suggestion-description" placeholder="${escapeHtml(tt('suggestion_placeholder') || 'What should Velo improve?')}"></textarea>
         <div class="suggestion-attachment-actions">
           <button class="suggestion-action-btn" type="button" data-add-attachments>
             ${klausIcon('suggestion-action-btn')}
@@ -20986,7 +20986,7 @@ klausApi.on.quickInputSubmit?.(createQuickInputConsumer(async text => {
   updateSendBtn()
   let accepted = false
   await send({ onAccepted: () => { accepted = true } })
-  if (!accepted) throw new Error('Check the main Klaus window to finish sending this message')
+  if (!accepted) throw new Error('Check the main Velo window to finish sending this message')
 }))
 
 // Canvas “Send to chat”：把用户在 canvas 里选中/点击的东西变成下一句 prompt。
