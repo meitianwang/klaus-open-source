@@ -4144,7 +4144,10 @@ export class SessionService {
       }
       if (cached === undefined) throw error;
       this.deps.log?.('session-list-cache-fallback', `${scope}: ${errorMessage(error)}`);
-      const visible = cached.filter(row => !this.deps.isPrivateThread?.(String(object(row)?.id ?? '')));
+      const visible = cached.filter(row => {
+        const id = String(object(row)?.id ?? '');
+        return !this.deps.isPrivateThread?.(id) && !this.deleted.has(id);
+      });
       for (const row of visible) { const value = object(row); if (value) this.deps.onThreadRow?.(value); }
       const decorated = this.decorateSessionRows(visible);
       // Keep a validated fallback so a failing catalog is not re-read for every
@@ -4179,7 +4182,7 @@ export class SessionService {
     const out: Json[] = [];
     for await (const page of this.sessionPages(includeArchived)) {
       const rows = includeArchived ? page.filter(row => object(row)?.archived === true) : page;
-      out.push(...rows.filter(row => !this.isSideTask(String(object(row)?.id))));
+      out.push(...rows.filter(row => this.isCatalogVisible(String(object(row)?.id ?? ''))));
     }
     return this.decorateSessionRows(out);
   }
@@ -5666,6 +5669,7 @@ export class SessionService {
   async threadRow(id: string, scheduling?: RpcRequestOptions): Promise<Record<string, Json>> {
     scheduling?.signal?.throwIfAborted();
     this.assertPublicThread(id);
+    if (this.deleted.has(id)) throw new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was deleted');
     const side = this.sideTasks.get(id);
     if (side) return this.sideTaskRow(side);
     const client = await this.client();
@@ -5689,6 +5693,42 @@ export class SessionService {
   }
   private assertPublicThread(id: string): void {
     if (this.deps.isPrivateThread?.(id)) throw new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was not found');
+  }
+  /** Tombstone sessions immediately so concurrent catalog reads, sidebar refreshes
+   *  and history opens treat them as deleted while background cleanup drains on disk. */
+  markDeletingSessions(ids: Iterable<string>): void {
+    let changed = false;
+    for (const id of ids) {
+      if (!id || id.startsWith('__') || this.deleted.has(id)) continue;
+      this.deleted.add(id);
+      this.mentionTitles.delete(id);
+      this.readableHistories.delete(id);
+      this.threadHistoryCache.invalidateSession(id);
+      changed = true;
+    }
+    if (!changed) return;
+    this.sessionListReads.clear();
+    for (const [scope, snapshot] of this.sessionSnapshots) {
+      this.sessionSnapshots.set(scope, snapshot.filter(row => !this.deleted.has(String(object(row)?.id ?? ''))));
+    }
+  }
+  /** Return automation session ids already present in cached catalog snapshots without an engine scan. */
+  cachedAutomationThreadIds(taskId: string): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const snapshot of this.sessionSnapshots.values()) {
+      for (const row of snapshot) {
+        const value = object(row);
+        const id = typeof value?.id === 'string' ? value.id : '';
+        if (!id || seen.has(id)) continue;
+        const metadata = object(value?.hostMetadata ?? value?.host_metadata);
+        if (object(value?.automation)?.taskId === taskId || object(metadata?.automation)?.taskId === taskId) {
+          seen.add(id);
+          ids.push(id);
+        }
+      }
+    }
+    return ids;
   }
   async automationThreadIds(taskId: string): Promise<string[]> {
     const ids: string[] = [];

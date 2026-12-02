@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
 import { Icon } from '../../components/Icon'
-import { sortTasksFlat, type CronStatus, type CronTask } from '../../pages/cron/data'
+import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, sortTasksFlat, type CronStatus, type CronTask } from '../../pages/cron/data'
 import { isChannelConfigured, type ChannelPresentationState } from '../../pages/channels/channel-state'
 import { MEMORY_DREAM_EVENT, getSelectedMemoryFile, normalizeMemorySelectionKey, selectMemoryFile, subscribeMemorySelection, getCurrentDream, type DreamRun } from '../../pages/memory/data'
 import '../../pages/team-collaboration/i18n'
@@ -420,7 +420,24 @@ function CronSecondaryPane() {
   const [sessionsSnap, setSessionsSnap] = useState<CronSessionsSnapshot>(readInitialCronSessionsSnapshot)
   const [selectedEmptyTaskId, setSelectedEmptyTaskId] = useState<string | null>(null)
   const [openEmptyTaskId, setOpenEmptyTaskId] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ taskId: string; x: number; y: number } | null>(null)
   const expansionMap = useModuleGroupExpansion('cron')
+
+  useEffect(() => {
+    if (!contextMenu) return
+    const close = () => setContextMenu(null)
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setContextMenu(null)
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('blur', close)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [contextMenu])
 
   const loadCronState = useCallback(() => {
     const api = (window as unknown as {
@@ -539,6 +556,59 @@ function CronSecondaryPane() {
     window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SELECT_EMPTY_EVENT, { detail: { taskId } }))
   }
 
+  const runTaskFromSidebar = async (task: CronTask) => {
+    const win = window as any
+    try {
+      const res = await win.klaus?.settings?.cron?.runNow?.(task.id)
+      if (!res?.ok) {
+        const already = /already running/i.test(res?.error || '')
+        throw new Error(already ? t('cron_run_already') : (res?.error || t('cron_run_failed')))
+      }
+      win.showToast?.(t('cron_run_started'))
+      win.surfaceCronRunInSidebar?.(task.id)
+      loadCronState()
+      window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
+    } catch (error: any) {
+      win.showToast?.(error?.message || t('cron_run_failed'), { tone: 'danger' })
+    }
+  }
+
+  const toggleTaskFromSidebar = async (task: CronTask) => {
+    const win = window as any
+    try {
+      const res = await win.klaus?.settings?.cron?.upsert?.({ ...task, enabled: !task.enabled, updatedAt: Date.now() })
+      if (res?.ok === false) throw new Error(res.error || t('settings_failed'))
+      setTasks(prev => prev.map(item => (item.id === task.id ? { ...item, enabled: !task.enabled } : item)))
+      loadCronState()
+      window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
+    } catch (error: any) {
+      win.showToast?.(error?.message || t('settings_failed'), { tone: 'danger' })
+    }
+  }
+
+  const editTaskFromSidebar = (task: CronTask) => {
+    setOpenEmptyTaskId(null)
+    setSelectedEmptyTaskId(null)
+    const detail = { type: 'edit', taskId: task.id }
+    ;(window as any).__klausPendingCronSidebarAction = detail
+    ;(window as unknown as { klausOpenCronSetup?: () => void }).klausOpenCronSetup?.()
+    window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SELECT_EMPTY_EVENT, { detail: { taskId: null } }))
+    window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_ACTION_EVENT, { detail }))
+  }
+
+  const deleteTaskFromSidebar = async (task: CronTask) => {
+    await confirmDeleteCronTask(task, {
+      translate: t,
+      onDeleted: () => {
+        setTasks(prev => prev.filter(item => item.id !== task.id))
+        setOpenEmptyTaskId(prev => (prev === task.id ? null : prev))
+        setSelectedEmptyTaskId(prev => (prev === task.id ? null : prev))
+        loadCronState()
+        window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
+      },
+    })
+  }
+
   const visibleTasks = sortTasksFlat(
     tasks.filter(task => {
       if (filter === 'enabled') return !!task.enabled
@@ -600,6 +670,10 @@ function CronSecondaryPane() {
                     className={`${styles.row}${rowHighlighted ? ` ${styles.rowActive}` : ''}`}
                     aria-expanded={isOpen}
                     onClick={() => handleTaskGroupClick(task.id, taskSessions)}
+                    onContextMenu={e => {
+                      e.preventDefault()
+                      setContextMenu({ taskId: task.id, x: e.clientX, y: e.clientY })
+                    }}
                   >
                     <span
                       className={`${styles.dot}${running ? ` ${styles.dotBusy}` : task.enabled ? ` ${styles.dotOk}` : ''}`}
@@ -687,6 +761,60 @@ function CronSecondaryPane() {
           </>
         )}
       </div>
+
+      {contextMenu && (() => {
+        const targetTask = tasks.find(item => item.id === contextMenu.taskId)
+        if (!targetTask) return null
+        const clampedTop = Math.min(contextMenu.y, Math.max(8, window.innerHeight - 160))
+        return (
+          <div
+            className={styles.botContextMenu}
+            style={{ left: `${Math.min(contextMenu.x, 220)}px`, top: `${clampedTop}px` }}
+            onClick={e => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                void runTaskFromSidebar(targetTask)
+              }}
+            >
+              {t('cron_run_now')}
+            </button>
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                void toggleTaskFromSidebar(targetTask)
+              }}
+            >
+              {targetTask.enabled ? t('cron_disable') : t('cron_enable')}
+            </button>
+            <button
+              type="button"
+              className={styles.botContextItem}
+              onClick={() => {
+                setContextMenu(null)
+                editTaskFromSidebar(targetTask)
+              }}
+            >
+              {t('cron_edit')}
+            </button>
+            <button
+              type="button"
+              className={`${styles.botContextItem} ${styles.botContextDanger}`}
+              onClick={() => {
+                setContextMenu(null)
+                void deleteTaskFromSidebar(targetTask)
+              }}
+            >
+              {t('delete_title')}
+            </button>
+          </div>
+        )
+      })()}
     </div>
   )
 }

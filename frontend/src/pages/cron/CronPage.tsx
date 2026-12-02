@@ -9,8 +9,9 @@ import { PageHeader } from '../../components/PageHeader'
 import { ModalPortal } from '../../components/ModalPortal'
 import { rawIconHtml } from '../../components/Icon'
 import {
-  CRON_PAGE_RELOAD_EVENT, CRON_PAGE_VISIBLE_EVENT, channelLabelOf, cronExecutionMode, cronExecutionTarget, cronPermissionPreset,
-  effectiveCronRunStatus, humanizeSchedule, relFromNow,
+  CRON_PAGE_RELOAD_EVENT, CRON_PAGE_VISIBLE_EVENT, channelLabelOf, confirmDeleteCronTask,
+  cronExecutionMode, cronExecutionTarget, cronPermissionPreset,
+  effectiveCronRunStatus, humanizeSchedule, nextSelectedCronTaskId, relFromNow,
   sortTasksFlat, taskMatchesSearch,
 } from './data'
 import type { CronRun, CronStatus, CronTask } from './data'
@@ -54,14 +55,28 @@ function CardMenu({ state, onClose, onAct }: {
     const pop = popRef.current
     if (!pop) return
     const rect = state.anchorRect
-    pop.style.top = `${rect.bottom + 4}px`
-    pop.style.left = `${rect.right - pop.offsetWidth}px`
+    const maxTop = Math.max(8, window.innerHeight - pop.offsetHeight - 8)
+    const maxLeft = Math.max(8, window.innerWidth - pop.offsetWidth - 8)
+    pop.style.top = `${Math.min(rect.bottom + 4, maxTop)}px`
+    pop.style.left = `${Math.max(8, Math.min(rect.right - pop.offsetWidth, maxLeft))}px`
   }, [state])
 
   useEffect(() => {
     const close = () => onClose()
-    const timer = setTimeout(() => document.addEventListener('click', close), 0)
-    return () => { clearTimeout(timer); document.removeEventListener('click', close) }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    const timer = setTimeout(() => {
+      document.addEventListener('click', close)
+      document.addEventListener('contextmenu', close)
+      document.addEventListener('keydown', onKeyDown)
+    }, 0)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('click', close)
+      document.removeEventListener('contextmenu', close)
+      document.removeEventListener('keydown', onKeyDown)
+    }
   }, [onClose])
 
   return (
@@ -94,6 +109,8 @@ export function CronPage() {
   })
   const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set())
   const pendingTaskIdsRef = useRef(new Set<string>())
+  const pendingEditTaskIdRef = useRef<string | null>(null)
+  const visibleTasksRef = useRef<CronTask[]>([])
   const visibleRef = useRef(true)
   const stateRef = useRef({ statusFilter, selectedId, tasksData })
   stateRef.current = { statusFilter, selectedId, tasksData }
@@ -223,21 +240,39 @@ export function CronPage() {
   }, [tasksData, statusFilter, selectedId, emptyTaskId])
 
   useEffect(() => {
-    const onSidebarAction = (event: Event) => {
-      const detail = (event as CustomEvent<{ type?: string; taskId?: string; filter?: 'all' | 'enabled' | 'paused' }>).detail
+    const applySidebarAction = (detail?: { type?: string; taskId?: string; filter?: 'all' | 'enabled' | 'paused' } | null) => {
       if (!detail) return
       if (detail.type === 'select' && typeof detail.taskId === 'string') {
         setEmptyTaskId(null)
         setSelectedId(detail.taskId)
+      } else if (detail.type === 'edit' && typeof detail.taskId === 'string') {
+        setEmptyTaskId(null)
+        setSelectedId(detail.taskId)
+        const target = stateRef.current.tasksData.tasks.find(item => item.id === detail.taskId)
+        if (target) {
+          pendingEditTaskIdRef.current = null
+          setFormTask({ task: target })
+        } else {
+          pendingEditTaskIdRef.current = detail.taskId
+        }
       } else if (detail.type === 'filter' && detail.filter) {
         setStatusFilter(detail.filter)
       } else if (detail.type === 'create-manual') {
         setFormTask({ task: null })
       }
     }
+    const onSidebarAction = (event: Event) => {
+      w().__klausPendingCronSidebarAction = null
+      applySidebarAction((event as CustomEvent<{ type?: string; taskId?: string; filter?: 'all' | 'enabled' | 'paused' }>).detail)
+    }
     const onSelectEmpty = (event: Event) => {
       const taskId = (event as CustomEvent<{ taskId?: string | null }>).detail?.taskId
       setEmptyTaskId(typeof taskId === 'string' && taskId ? taskId : null)
+    }
+    const pending = w().__klausPendingCronSidebarAction
+    if (pending) {
+      w().__klausPendingCronSidebarAction = null
+      applySidebarAction(pending)
     }
     window.addEventListener(CRON_SIDEBAR_ACTION_EVENT, onSidebarAction)
     window.addEventListener(CRON_SIDEBAR_SELECT_EMPTY_EVENT, onSelectEmpty)
@@ -246,6 +281,17 @@ export function CronPage() {
       window.removeEventListener(CRON_SIDEBAR_SELECT_EMPTY_EVENT, onSelectEmpty)
     }
   }, [])
+
+  useEffect(() => {
+    const pendingId = pendingEditTaskIdRef.current
+    if (!pendingId) return
+    const target = tasksData.tasks.find(item => item.id === pendingId)
+    if (!target) return
+    pendingEditTaskIdRef.current = null
+    setEmptyTaskId(null)
+    setSelectedId(target.id)
+    setFormTask({ task: target })
+  }, [tasksData.tasks])
 
   const toggleTaskEnabled = async (task: CronTask) => {
     if (!beginTaskOperation(task.id)) return
@@ -281,23 +327,23 @@ export function CronPage() {
   }
 
   const deleteTask = async (task: CronTask) => {
-    if (!(await w().klausDialog.confirm({
-      title: t('cron_delete_title').replace('{name}', task.name || t('cron_untitled')),
-      message: t('cron_delete_message'),
-      confirmText: t('cron_delete_confirm_btn'),
-      danger: true,
-    }))) return
-    if (!beginTaskOperation(task.id)) return
-    try {
-      const result = await api().delete(task.id)
-      if (!cronDeleteSucceeded(result)) throw new Error(result?.error || t('settings_failed'))
-      if (stateRef.current.selectedId === task.id) setSelectedId('')
-      await loadTasks()
-    } catch (error: any) {
-      w().showToast?.(error?.message || t('settings_failed'))
-    } finally {
-      endTaskOperation(task.id)
-    }
+    await confirmDeleteCronTask(task, {
+      translate: t,
+      begin: () => beginTaskOperation(task.id),
+      end: () => endTaskOperation(task.id),
+      onDeleted: () => {
+        const nextSelected = stateRef.current.selectedId === task.id
+          ? nextSelectedCronTaskId(visibleTasksRef.current, task.id)
+          : stateRef.current.selectedId
+        setTasksData(prev => ({
+          ...prev,
+          tasks: prev.tasks.filter(item => item.id !== task.id),
+        }))
+        if (stateRef.current.selectedId === task.id) setSelectedId(nextSelected)
+        setEmptyTaskId(prev => (prev === task.id ? null : prev))
+        void loadTasks()
+      },
+    })
   }
 
   // ---- "Create via Klaus" — seed the chat input with a real command chip ----
@@ -370,6 +416,7 @@ export function CronPage() {
     }),
     status,
   )
+  visibleTasksRef.current = visibleTasks
   const tasksFiltered = !!search || statusFilter !== 'all'
   const selected = visibleTasks.find(task => task.id === selectedId)
     || tasks.find(task => task.id === selectedId)
@@ -515,7 +562,7 @@ export function CronPage() {
             <button type="button" className="kls-pill-btn" disabled={pendingTaskIds.has(task.id)} onClick={() => { void toggleTaskEnabled(task) }}>
               {task.enabled ? t('cron_disable') : t('cron_enable')}
             </button>
-            <button type="button" className="kls-pill-btn" onClick={() => setFormTask({ task })}>{t('cron_edit')}</button>
+            <button type="button" className="kls-pill-btn" disabled={pendingTaskIds.has(task.id)} onClick={() => setFormTask({ task })}>{t('cron_edit')}</button>
             <button type="button" className={`kls-pill-btn ${styles['cron-detail-danger']}`} disabled={pendingTaskIds.has(task.id)} onClick={() => { void deleteTask(task) }}>
               {t('delete_title')}
             </button>
@@ -566,9 +613,18 @@ export function CronPage() {
             <button
               type="button"
               className="kls-pill-btn"
+              disabled={pendingTaskIds.has(emptyTask.id)}
               onClick={() => setFormTask({ task: emptyTask })}
             >
               {t('cron_edit')}
+            </button>
+            <button
+              type="button"
+              className={`kls-pill-btn ${styles['cron-detail-danger']}`}
+              disabled={pendingTaskIds.has(emptyTask.id)}
+              onClick={() => { void deleteTask(emptyTask) }}
+            >
+              {t('delete_title')}
             </button>
             <button
               type="button"
@@ -665,11 +721,4 @@ export function CronPage() {
       )}
     </div>
   )
-}
-
-function cronDeleteSucceeded(result: unknown): boolean {
-  if (result === true) return true
-  if (!result || typeof result !== 'object') return false
-  const payload = result as Record<string, unknown>
-  return payload.ok === true || payload.deleted === true
 }

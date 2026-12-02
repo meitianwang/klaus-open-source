@@ -1068,7 +1068,19 @@ button.cron-run-open { cursor: pointer; }
   flex-wrap: wrap;
 }
 
-.cron-detail-danger:hover { color: var(--status-error); border-color: var(--status-error); }
+.cron-detail-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+}
+.cron-detail-danger:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+.cron-detail-danger:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 
 .cron-detail-prompt {
   margin: 14px 0 0;

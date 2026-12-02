@@ -105,6 +105,59 @@ export function cronDeleteSucceeded(result: unknown): boolean {
   return payload.ok === true || payload.deleted === true
 }
 
+export function nextSelectedCronTaskId(visibleTasks: ReadonlyArray<Pick<CronTask, 'id'>>, deletedId: string): string {
+  const index = visibleTasks.findIndex(item => item.id === deletedId)
+  if (index < 0) return ''
+  return visibleTasks[index + 1]?.id ?? visibleTasks[index - 1]?.id ?? ''
+}
+
+export interface ConfirmDeleteCronTaskOptions {
+  translate?: (key: string) => string
+  begin?: () => boolean
+  end?: () => void
+  onDeleted?: () => void
+  host?: Record<string, any>
+}
+
+/** Confirm and delete a scheduled task with an in-dialog spinner and toast feedback. */
+export async function confirmDeleteCronTask(
+  task: Pick<CronTask, 'id' | 'name'>,
+  options: ConfirmDeleteCronTaskOptions = {},
+): Promise<boolean> {
+  const host = options.host ?? w()
+  const translate = options.translate ?? t
+  let executed = false
+  let succeeded = false
+
+  const runDelete = async (): Promise<boolean> => {
+    if (options.begin && !options.begin()) return false
+    try {
+      const result = await host.klaus?.settings?.cron?.delete?.(task.id)
+      if (!cronDeleteSucceeded(result)) throw new Error((result as { error?: string } | null)?.error || translate('settings_failed'))
+      executed = true
+      succeeded = true
+      options.onDeleted?.()
+      return true
+    } catch (error: any) {
+      host.showToast?.(error?.message || translate('settings_failed'), { tone: 'danger' })
+      return false
+    } finally {
+      options.end?.()
+    }
+  }
+
+  const confirmed = await host.klausDialog?.confirm?.({
+    title: translate('cron_delete_title').replace('{name}', task.name || translate('cron_untitled')),
+    message: translate('cron_delete_message'),
+    confirmText: translate('cron_delete_confirm_btn'),
+    danger: true,
+    onConfirm: runDelete,
+  })
+  if (confirmed && !executed) await runDelete()
+  if (succeeded) host.showToast?.(translate('toast_deleted'), { tone: 'success' })
+  return succeeded
+}
+
 export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask, 'enabled' | 'description' | 'thinking' | 'model' | 'workdir' | 'workspaceId' | 'permissionPreset' | 'notificationPolicy' | 'executionMode' | 'botId'> {
   if (!existing) return { enabled: true, executionMode: cronExecutionMode(undefined), permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only' }
   return {

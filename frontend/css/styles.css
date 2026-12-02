@@ -6544,6 +6544,11 @@ single repository — `disabled` + `disabledReason`). The row keeps its
   border-color: var(--input-border);
 }
 .klaus-dialog-cancel:hover { background: var(--bg-hover); }
+.klaus-dialog-cancel:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.klaus-dialog-cancel:disabled:hover { background: transparent; }
 .klaus-dialog-confirm {
   background: var(--accent);
   color: var(--accent-text);
@@ -6564,6 +6569,10 @@ single repository — `disabled` + `disabledReason`). The row keeps its
 .klaus-dialog-confirm.klaus-dialog-danger:hover {
   background: color-mix(in srgb, var(--danger) 88%, #000000);
   border-color: color-mix(in srgb, var(--danger) 88%, #000000);
+}
+.klaus-dialog-confirm.klaus-dialog-danger:disabled:hover {
+  background: var(--danger);
+  border-color: var(--danger);
 }
 .klaus-dialog-spinner {
   display: inline-block;

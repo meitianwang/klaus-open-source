@@ -526,6 +526,71 @@ h.test('tool task deletion cleans up recorded and pruned runs without touching s
   assertDeepEqual(f.store.taskSessionIds('gui'), ['gui-recorded'], 'settings history preserved');
   await f.runtime.close();
 });
+h.test('background session cleanup returns immediately while hiding and draining run conversations concurrently', async () => {
+  const f = fixture();
+  f.add('heavy', { userId: 'local' });
+  for (let i = 1; i <= 6; i++) f.store.bindSession(f.store.createRun('heavy', 'heavy', 'scheduled').runId, `run-${i}`);
+  let releaseDeletes!: () => void;
+  const deleteGate = new Promise<void>(resolve => { releaseDeletes = resolve; });
+  const hidden: string[][] = [], published: string[][] = [], deleted: string[] = [];
+  let inFlight = 0, maxInFlight = 0, changed = 0;
+  let tracked: Promise<void> | undefined;
+  const result = await deleteCronTaskWithSessions(f.store, 'heavy', 'settings', {
+    cancelTask: async () => 'run-active',
+    cachedAutomationThreadIds: () => ['run-cached', 'run-1'],
+    automationThreadIds: async () => ['run-pruned', 'run-cached', 'run-1'],
+    hideSessions: ids => { hidden.push(ids); },
+    onSessionsDeleted: ids => { published.push(ids); },
+    deleteSession: async id => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await deleteGate;
+      deleted.push(id);
+      inFlight--;
+    },
+    onChanged: () => { changed++; },
+    backgroundSessionCleanup: true,
+    trackCleanup: job => { tracked = job; },
+  });
+  assertEqual(result.deleted, true, 'task deletion returns immediately without waiting for slow session deletes');
+  assertEqual(changed, 1, 'UI refresh fired before background session deletes finish');
+  assertEqual(f.store.listTasks().length, 0, 'task already removed from sqlite');
+  assertEqual(deleted.length, 0, 'session deletions have not blocked the return');
+  assertDeepEqual(hidden[0], ['run-active', 'run-6', 'run-5', 'run-4', 'run-3', 'run-2', 'run-1', 'run-cached'], 'known sessions hidden immediately');
+  assertDeepEqual(published[0], hidden[0], 'known sessions removed from sidebar immediately');
+  assert(Boolean(tracked), 'background cleanup promise tracked for shutdown');
+  await waitFor(() => hidden.length === 2, 1000, 'pruned run discovered and hidden in background');
+  assertDeepEqual(hidden[1], ['run-pruned'], 'newly discovered pruned run hidden immediately');
+  assertDeepEqual(published[1], ['run-pruned'], 'newly discovered pruned run published immediately');
+  await waitFor(() => maxInFlight === 4, 1000, 'bounded concurrency starts up to 4 session deletes at once');
+  assertEqual(maxInFlight, 4, 'concurrency capped at 4');
+  releaseDeletes();
+  await tracked;
+  assertEqual(deleted.length, 9, 'all 9 run conversations drained in background');
+  await f.runtime.close();
+});
+h.test('background session cleanup stops scheduling new deletes once host is closing', async () => {
+  const f = fixture();
+  f.add('closing', { userId: 'local' });
+  for (let i = 1; i <= 6; i++) f.store.bindSession(f.store.createRun('closing', 'closing', 'scheduled').runId, `close-${i}`);
+  let closing = false;
+  const started: string[] = [];
+  let tracked: Promise<void> | undefined;
+  await deleteCronTaskWithSessions(f.store, 'closing', 'settings', {
+    deleteSession: async id => {
+      started.push(id);
+      closing = true;
+      await Promise.resolve();
+    },
+    onChanged: () => {},
+    backgroundSessionCleanup: true,
+    isClosing: () => closing,
+    trackCleanup: job => { tracked = job; },
+  });
+  await tracked;
+  assert(started.length < 6, 'shutdown stops queuing remaining session deletes');
+  await f.runtime.close();
+});
 void (async () => {
   const failed = await h.finish(join(__dirname, 'cron-runtime-result.json'), 'cron-runtime');
   for (const root of roots) rmSync(root, { recursive: true, force: true });

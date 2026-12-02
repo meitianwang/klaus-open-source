@@ -1253,9 +1253,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return { assertCurrent: owner.assertCurrent, local: workspaces.remoteBinding(owner.sessionId) === null };
   });
   early.add(() => threadTools.close());
+  let cronCleanupClosing = false;
+  const pendingCronCleanups = new Set<Promise<void>>();
+  const drainPendingCronCleanups = async (): Promise<void> => {
+    cronCleanupClosing = true;
+    if (!pendingCronCleanups.size) return;
+    await Promise.race([
+      Promise.allSettled([...pendingCronCleanups]),
+      new Promise<void>(resolve => { const timer = setTimeout(resolve, 2000); timer.unref(); }),
+    ]);
+  };
+  early.add(drainPendingCronCleanups);
   const cronCleanup: CronCleanupDeps = {
     cancelTask: async id => await cronRuntime?.cancelTask(id) ?? null,
+    cachedAutomationThreadIds: id => sessions.cachedAutomationThreadIds(id),
     automationThreadIds: id => sessions.automationThreadIds(id),
+    hideSessions: ids => sessions.markDeletingSessions(ids),
     deleteSession: id => sessions.deleteSession(id, existsSync(join(configRoot, 'sessions', id))),
     onSessionsDeleted: sessionIds => {
       emitStorageChatsChanged({ kind: 'deleted', sessionIds });
@@ -1263,6 +1276,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onChanged: () => { powerRuntime?.changed(); emit('app:preferences-changed', { key: 'cron' }); },
     log: message => log.write('cron', message),
+    backgroundSessionCleanup: true,
+    isClosing: () => cronCleanupClosing || closing,
+    trackCleanup: promise => {
+      pendingCronCleanups.add(promise);
+      void promise.finally(() => pendingCronCleanups.delete(promise));
+    },
   };
   for (const spec of CRON_TOOL_SPECS) dynamicTools.register(spec, (args, engineId, signal) => {
     const callerSessionId = state.bindings().find(binding => binding.engineId === engineId)?.rendererId;
@@ -3864,6 +3883,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }), mediaGeneration!.close(), Promise.resolve().then(() => powerRuntime?.close()), Promise.resolve().then(() => files?.close()),
         collaborationClosing, git.close(), questionsClosing, cronClosing, dream!.close(), memorySnapshots!.close(), pairingClosing, channelsClosing, channelTurnsClosing, channelsClosing.then(() => discordAccess.close(), () => discordAccess.close()), permissionRules.close(), skillWatcher.close(), extensions.close(), acquisitionClosing, hooksStyles.close(), attachments.close(), mcp.close(), documents.close(), agentTasks.close(),
         cronMetadataBackfill,
+        drainPendingCronCleanups(),
         computerUse!.shutdown().then(async result => {
           const picture = await pip!.shutdown();
           if (!result.complete || !picture.complete) throw new Error('Computer Use and Picture-in-Picture resources did not finish before the shutdown deadline');

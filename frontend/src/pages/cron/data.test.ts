@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  buildCronChannelSelectState, cronExecutionMode, resolveCronChannelBindingSelection, selectedCronChannelId,
+  buildCronChannelSelectState, confirmDeleteCronTask, cronExecutionMode, resolveCronChannelBindingSelection, selectedCronChannelId,
   compileSchedule, cronDeleteSucceeded, cronExecutionTarget, cronExecutionValue, cronPermissionPreset, cronRunErrorText,
-  effectiveCronRunStatus, navigateToCronRunSession, parseCronExecutionValue, parseSchedule,
+  effectiveCronRunStatus, navigateToCronRunSession, nextSelectedCronTaskId, parseCronExecutionValue, parseSchedule,
   resolvedCronTaskTimezone, retainedCronTaskFields,
 } from './data'
 import type { CronTask } from './data'
@@ -175,5 +175,90 @@ describe('scheduled channel picker', () => {
     expect(selectedCronChannelId('__existing__', null)).toBe('')
     expect(selectedCronChannelId('dm:other', group)).toBe('other')
     expect(selectedCronChannelId('', group)).toBe('')
+  })
+})
+
+describe('scheduled task delete interaction', () => {
+  test('picks the next adjacent visible task after deleting the selected task', () => {
+    const tasks = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
+    expect(nextSelectedCronTaskId(tasks, 'a')).toBe('b')
+    expect(nextSelectedCronTaskId(tasks, 'b')).toBe('c')
+    expect(nextSelectedCronTaskId(tasks, 'c')).toBe('b')
+    expect(nextSelectedCronTaskId([{ id: 'only' }], 'only')).toBe('')
+    expect(nextSelectedCronTaskId(tasks, 'missing')).toBe('')
+  })
+
+  test('runs delete inside the confirm dialog onConfirm handler and shows success toast', async () => {
+    const toasts: Array<{ message: string; opts?: Record<string, unknown> }> = []
+    const events: string[] = []
+    let receivedDanger = false
+    const host = {
+      klaus: {
+        settings: {
+          cron: {
+            delete: async (id: string) => {
+              events.push(`delete:${id}`)
+              return { deleted: true, sessionCount: 3 }
+            },
+          },
+        },
+      },
+      klausDialog: {
+        confirm: async (opts: { danger?: boolean; onConfirm?: () => Promise<boolean> }) => {
+          receivedDanger = opts.danger === true
+          events.push('dialog:open')
+          const ok = await opts.onConfirm?.()
+          events.push(`dialog:onConfirm:${ok}`)
+          return ok
+        },
+      },
+      showToast: (message: string, opts?: Record<string, unknown>) => {
+        toasts.push({ message, opts })
+      },
+    }
+    const deleted = await confirmDeleteCronTask(
+      { id: 'task-1', name: 'Hourly check' },
+      {
+        host,
+        translate: key => I18N.zh[key] ?? key,
+        begin: () => { events.push('begin'); return true },
+        end: () => { events.push('end') },
+        onDeleted: () => { events.push('onDeleted') },
+      },
+    )
+    expect(deleted).toBe(true)
+    expect(receivedDanger).toBe(true)
+    expect(events).toEqual(['dialog:open', 'begin', 'delete:task-1', 'onDeleted', 'end', 'dialog:onConfirm:true'])
+    expect(toasts).toEqual([{ message: I18N.zh.toast_deleted, opts: { tone: 'success' } }])
+  })
+
+  test('shows a danger toast and keeps dialog open (returns false) when delete fails', async () => {
+    const toasts: Array<{ message: string; opts?: Record<string, unknown> }> = []
+    let onConfirmResult: boolean | undefined
+    const host = {
+      klaus: {
+        settings: {
+          cron: {
+            delete: async () => ({ deleted: false, error: 'disk busy' }),
+          },
+        },
+      },
+      klausDialog: {
+        confirm: async (opts: { onConfirm?: () => Promise<boolean> }) => {
+          onConfirmResult = await opts.onConfirm?.()
+          return false
+        },
+      },
+      showToast: (message: string, opts?: Record<string, unknown>) => {
+        toasts.push({ message, opts })
+      },
+    }
+    const deleted = await confirmDeleteCronTask(
+      { id: 'task-2', name: 'Nightly sync' },
+      { host, translate: key => I18N.zh[key] ?? key },
+    )
+    expect(deleted).toBe(false)
+    expect(onConfirmResult).toBe(false)
+    expect(toasts).toEqual([{ message: 'disk busy', opts: { tone: 'danger' } }])
   })
 })
