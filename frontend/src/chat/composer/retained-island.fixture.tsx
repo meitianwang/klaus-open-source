@@ -13,7 +13,7 @@ let happy: any
 const originals = new Map<string, PropertyDescriptor | undefined>()
 beforeAll(async () => {
   happy = new Window({ url: 'http://localhost/' })
-  for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'Event', 'MouseEvent', 'CustomEvent', 'MutationObserver', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT']) {
+  for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'Element', 'Node', 'Event', 'InputEvent', 'MouseEvent', 'KeyboardEvent', 'CustomEvent', 'MutationObserver', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT']) {
     originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
     ;(globalThis as any)[key] = key === 'window' ? happy : key === 'IS_REACT_ACT_ENVIRONMENT' ? true
       : typeof happy[key] === 'function' && ['getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame'].includes(key) ? happy[key].bind(happy) : happy[key]
@@ -176,4 +176,78 @@ test('model trigger exposes a next-request tooltip only while a main turn is run
 
   await act(async () => { mainModel.dispose(); sideModel.dispose() })
   mainRoot.remove(); sidePanel.remove()
+})
+
+test('long model lists render a search box that filters, handles Escape/Enter, and resets on close', async () => {
+  const root = container()
+  root.id = 'main-model-select'
+  const chosen: string[] = []
+  happy.klaus.session.setMainModel = async (mode: string) => { chosen.push(mode); return { ok: true } }
+
+  const makeItems = (count: number) => Array.from({ length: count }, (_, index) => ({
+    value: `custom:provider/model-${index}`,
+    label: index === 7 ? 'DeepSeek Reasoner' : `Model ${index}`,
+  }))
+
+  let model!: NonNullable<ReturnType<typeof modelModule.mountModelSelect>>
+  await act(async () => {
+    model = modelModule.mountModelSelect(root, { getSessionId: () => 'search-session' })!
+    model.setItems(makeItems(modelModule.MODEL_SEARCH_THRESHOLD - 1), { value: 'custom:provider/model-0' })
+  })
+  await click(root.querySelector('button.kls-select-trigger'))
+  expect(root.querySelector('input[data-model-search="true"]')).toBeNull()
+  await click(root.querySelector('button.kls-select-trigger'))
+
+  await act(async () => {
+    model.setItems(makeItems(modelModule.MODEL_SEARCH_THRESHOLD), { value: 'custom:provider/model-0' })
+  })
+  await click(root.querySelector('button.kls-select-trigger'))
+  const input = root.querySelector('input[data-model-search="true"]') as HTMLInputElement | null
+  expect(input).not.toBeNull()
+  expect(document.activeElement).toBe(input)
+
+  const setSearch = async (text: string) => {
+    await act(async () => {
+      input!.focus()
+      input!.dispatchEvent(new happy.Event('focusin', { bubbles: true }))
+      input!.dispatchEvent(new happy.KeyboardEvent('keydown', { key: 'a', bubbles: true }))
+      Object.getOwnPropertyDescriptor(happy.HTMLInputElement.prototype, 'value')!.set!.call(input, text)
+      input!.dispatchEvent(new happy.InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }))
+      input!.dispatchEvent(new happy.Event('change', { bubbles: true }))
+      input!.dispatchEvent(new happy.KeyboardEvent('keyup', { key: 'a', bubbles: true }))
+    })
+  }
+
+  await setSearch('deepseek')
+  const matched = [...root.querySelectorAll('button[data-model-value]')]
+  expect(matched.map(el => el.getAttribute('data-model-value'))).toEqual(['custom:provider/model-7'])
+
+  await setSearch('no-such-model')
+  expect(root.querySelectorAll('button[data-model-value]').length).toBe(0)
+  expect(root.textContent).toContain('no_matching_models')
+
+  // First Escape clears the search query without closing the menu.
+  await act(async () => {
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  })
+  expect(input!.value).toBe('')
+  expect((root.querySelector('.kls-select-panel') as HTMLElement).hidden).toBe(false)
+  expect(root.querySelectorAll('button[data-model-value]').length).toBe(modelModule.MODEL_SEARCH_THRESHOLD)
+
+  // Enter selects the first matching enabled model.
+  await setSearch('reasoner')
+  await act(async () => {
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  })
+  expect(chosen).toEqual(['custom:provider/model-7'])
+
+  // Second Escape (when query is empty) closes the menu and resets state.
+  await setSearch('')
+  await act(async () => {
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  })
+  expect((root.querySelector('.kls-select-panel') as HTMLElement).hidden).toBe(true)
+
+  await act(async () => { model.dispose() })
+  root.remove()
 })

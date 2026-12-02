@@ -36,8 +36,11 @@ const { Icon } = await import('../../components/Icon')
 const {
   catalogNeedsLoading,
   concreteMainModelItems,
+  filterMainModelItems,
   hasConfiguredMainModel,
   isMainModelValue,
+  MODEL_SEARCH_THRESHOLD,
+  shouldShowModelSearch,
   mainModelItemLabel,
   mainModelItemDisabled,
   mainModelItemNote,
@@ -724,6 +727,60 @@ describe('running-turn model switch tooltip', () => {
     expect(modelSelectRunningTooltip({ ...active, disabled: true }, translate('en'))).toBe('')
     expect(modelSelectRunningTooltip({ ...active, hasModels: false }, translate('en'))).toBe('')
     expect(modelSelectRunningTooltip({ ...active, tooltipFreeZone: true }, translate('en'))).toBe('')
+  })
+})
+
+describe('long model list search filtering', () => {
+  const sampleItems: MainModelItem[] = [
+    { value: 'custom:anthropic/claude-opus-4-6', label: 'Claude Opus 4.6', description: 'Flagship reasoning' },
+    { value: 'custom:openai/gpt-5.4-mini', label: 'GPT-5.4 Mini', description: 'Fast everyday coding' },
+    {
+      value: 'antigravity:gemini-4-carbon-medium',
+      label: 'Gemini 4 Carbon',
+      antigravityFamilyId: 'gemini-4-carbon',
+      antigravityVariants: [
+        { value: 'antigravity:gemini-4-carbon-high', thinkingLevel: 'high', available: true },
+      ],
+    },
+    { value: 'qoder:ultimate', label: 'Ultimate' },
+  ]
+
+  test('shows the search bar only once visible models reach the threshold', () => {
+    const shortList = Array.from({ length: MODEL_SEARCH_THRESHOLD - 1 }, (_, index) => ({
+      value: `custom:model-${index}`,
+      label: `Model ${index}`,
+    }))
+    const longList = [
+      ...shortList,
+      { value: `custom:model-${MODEL_SEARCH_THRESHOLD}`, label: `Model ${MODEL_SEARCH_THRESHOLD}` },
+    ]
+    expect(shouldShowModelSearch(shortList)).toBe(false)
+    expect(shouldShowModelSearch(longList)).toBe(true)
+  })
+
+  test('filters case-insensitively by label, raw id, description, variant id, and multi-token queries', () => {
+    expect(filterMainModelItems(sampleItems, '', translate('en'))).toEqual(sampleItems)
+    expect(filterMainModelItems(sampleItems, '   ', translate('en'))).toEqual(sampleItems)
+    expect(filterMainModelItems(sampleItems, 'claude 4.6', translate('en')).map(item => item.value)).toEqual([
+      'custom:anthropic/claude-opus-4-6',
+    ])
+    expect(filterMainModelItems(sampleItems, 'openai/gpt-5.4', translate('en')).map(item => item.value)).toEqual([
+      'custom:openai/gpt-5.4-mini',
+    ])
+    expect(filterMainModelItems(sampleItems, 'everyday coding', translate('en')).map(item => item.value)).toEqual([
+      'custom:openai/gpt-5.4-mini',
+    ])
+    expect(filterMainModelItems(sampleItems, 'carbon-high', translate('en')).map(item => item.value)).toEqual([
+      'antigravity:gemini-4-carbon-medium',
+    ])
+    expect(filterMainModelItems(sampleItems, 'nonexistent-model', translate('en'))).toEqual([])
+  })
+
+  test('defines localized search placeholder and empty-match copy in both languages', () => {
+    expect(I18N.en.model_search_placeholder).toBe('Search models')
+    expect(I18N.zh.model_search_placeholder).toBe('搜索模型')
+    expect(I18N.en.no_matching_models).toBe('No matching models')
+    expect(I18N.zh.no_matching_models).toBe('没有匹配的模型')
   })
 })
 

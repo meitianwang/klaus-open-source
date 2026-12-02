@@ -78,11 +78,68 @@
   min-width: 148px;
 }
 
+.main-model-search {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  margin: 0 0 4px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  color: var(--fg-tertiary);
+  background: transparent;
+}
+
+.main-model-search:focus-within {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-secondary);
+}
+
+.main-model-search-icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.main-model-search input {
+  min-width: 0;
+  flex: 1;
+  height: 28px;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-small);
+}
+
+.main-model-search input::placeholder {
+  color: var(--fg-tertiary);
+}
+
+.main-model-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
 .main-model-list {
   flex: 0 1 auto;
   min-height: 0;
   max-height: 300px;
   overflow-y: auto;
+}
+
+/* Keep the list height steady while filtering so the search bar at the top of
+   an upward-opening popover does not jump vertically on every keystroke. */
+.main-model-list-searchable {
+  height: 300px;
+}
+
+.main-model-empty {
+  color: var(--fg-tertiary);
+  pointer-events: none;
 }
 
 /* Gateway catalog rows carry copy the plain pickers do not: a brand glyph, a

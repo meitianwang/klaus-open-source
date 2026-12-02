@@ -113,6 +113,39 @@ export function mainModelItemNote(
   return note
 }
 
+export const MODEL_SEARCH_THRESHOLD = 10
+
+export function shouldShowModelSearch(items: readonly MainModelItem[]): boolean {
+  return items.length >= MODEL_SEARCH_THRESHOLD
+}
+
+export function filterMainModelItems(
+  items: readonly MainModelItem[],
+  query: string,
+  translate: (key: string) => string = tt,
+): MainModelItem[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return items as MainModelItem[]
+  return items.filter(item => {
+    const colonIndex = item.value.indexOf(':')
+    const bareId = colonIndex >= 0 ? item.value.slice(colonIndex + 1) : ''
+    const haystack = [
+      mainModelItemLabel(item, translate),
+      item.value,
+      bareId,
+      item.description || '',
+      mainModelItemNote(item, translate) || '',
+      item.cursorModelId || '',
+      item.antigravityFamilyId || '',
+      ...(item.cursorVariants?.map(variant => variant.value) || []),
+      ...(item.antigravityVariants?.map(variant => variant.value) || []),
+      ...(item.traeVariants?.map(variant => variant.value) || []),
+      ...(item.kiroVariants?.map(variant => variant.value) || []),
+    ].join(' ').toLowerCase()
+    return tokens.every(token => haystack.includes(token))
+  })
+}
+
 // The engine resolves defaults. Missing or stale selections remain visibly
 // unavailable until the host resolves them or the user chooses another model.
 export function optimisticThinkingForModelSelection(
@@ -474,11 +507,14 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
     showToast(modelUpdateFailureText(update))
   }, [runtime])
   const panelRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const submenuRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const thinkingRowRef = useRef<HTMLButtonElement>(null)
   const contextRowRef = useRef<HTMLButtonElement>(null)
   const maxRowRef = useRef<HTMLButtonElement>(null)
+  const [searchQuery, setSearchQuery] = useState('')
   // refresh() 强制重渲（语言切换后 tt 输出变化）。
   const [, force] = useState(0)
   ;(store as any).__forceRender = () => force(v => v + 1)
@@ -487,6 +523,8 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
   const rememberedModes: Record<string, string> = {}
   for (const [key, entry] of Object.entries(rememberedModels)) rememberedModes[key] = entry.value
   const visibleItems = visibleAntigravityModelOptions(modelOptionsForRemembered(items, value, rememberedModes))
+  const showSearch = shouldShowModelSearch(visibleItems)
+  const filteredItems = showSearch ? filterMainModelItems(visibleItems, searchQuery) : visibleItems
   const cursorFast = cursorFastMode(selectedItem, value)
   const cursorContexts = value.startsWith('cursor:') ? cursorContextTiers(selectedItem, value) : []
   const cursorMax = value.startsWith('cursor:') ? cursorMaxMode(selectedItem, value) : { enabled: false, supported: false }
@@ -541,6 +579,10 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
     await saveModel(variant.value)
   }
 
+  useEffect(() => {
+    if (!open || !showSearch) setSearchQuery('')
+  }, [open, showSearch])
+
   // 外点/Escape/滚动关闭（对齐旧版三监听；root 内滚动不关）。
   useEffect(() => {
     if (!open) return
@@ -548,7 +590,13 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
       if (!rootEl.contains(event.target as Node)) close()
     }
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close()
+      if (event.key !== 'Escape') return
+      if (event.target === searchInputRef.current && searchInputRef.current?.value) {
+        event.preventDefault()
+        setSearchQuery('')
+        return
+      }
+      close()
     }
     const onScroll = (event: globalThis.Event) => {
       if (event.target instanceof Node && rootEl.contains(event.target)) return
@@ -582,7 +630,10 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
     }
     // 打开时让选中模型在固定高度列表里可见。
     targetPanel.querySelector(`.${styles['main-model-list']} .kls-select-item.is-selected`)?.scrollIntoView({ block: 'nearest' })
-  }, [open, items, value])
+    if (showSearch) {
+      searchInputRef.current?.focus({ preventScroll: true })
+    }
+  }, [open, items, value, showSearch])
 
   // 子菜单定位：右侧优先，放不下翻左；纵向对齐锚点行并 clamp 视口。
   // 锚点每次都从 ref 现取——面板内容随 items/档位重渲，缓存下来的节点会被换掉，
@@ -661,10 +712,47 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
         dangerouslySetInnerHTML={{ __html: `<span class="kls-select-text ${styles['main-model-trigger-text']}">${triggerHtml}</span>${rawIconHtml('chevron-down', { cls: 'kls-select-caret', size: 12 })}` }}
       />
       <div className={`kls-select-panel ${styles['main-model-menu-panel']}`} hidden={!open} ref={panelRef}>
+        {showSearch && (
+          <div className={styles['main-model-search']} onClick={event => event.stopPropagation()}>
+            <span className={styles['main-model-search-icon']} aria-hidden="true">
+              <Icon name="search" size={14} />
+            </span>
+            <input
+              ref={searchInputRef}
+              type="search"
+              data-model-search="true"
+              value={searchQuery}
+              placeholder={tt('model_search_placeholder')}
+              aria-label={tt('model_search_placeholder')}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={event => setSearchQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Enter' && searchQuery.trim()) {
+                  const first = filteredItems.find(item => !mainModelItemDisabled(item, thinkingPending))
+                  if (!first) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  void chooseModel(String(first.value))
+                  return
+                }
+                if (event.key === 'ArrowDown') {
+                  const firstBtn = listRef.current?.querySelector<HTMLButtonElement>('button.kls-select-item:not(:disabled)')
+                  if (!firstBtn) return
+                  event.preventDefault()
+                  firstBtn.focus()
+                }
+              }}
+            />
+          </div>
+        )}
         {/* 主面板：模型列表固定高度内滚动，底部常驻「推理强度 当前值 ›」一行。
             选中模型无可推理档时整行隐藏，不留死控件。 */}
-        <div className={styles['main-model-list']}>
-          {visibleItems.length > 0 ? visibleItems.map(item => (
+        <div
+          className={`${styles['main-model-list']}${showSearch ? ` ${styles['main-model-list-searchable']}` : ''}`}
+          ref={listRef}
+        >
+          {filteredItems.length > 0 ? filteredItems.map(item => (
             <button
               key={item.antigravityFamilyId ? `antigravity:${item.antigravityFamilyId}` : item.cursorModelId || String(item.value)}
               data-model-value={item.value}
@@ -690,9 +778,11 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
                 : null}
             </button>
           )) : (
-            <div className="kls-select-item" aria-disabled="true">
+            <div className={`kls-select-item ${styles['main-model-empty']}`} aria-disabled="true">
               <span className="kls-select-item-copy">
-                <span className="kls-select-item-label">{tt('no_models')}</span>
+                <span className="kls-select-item-label">
+                  {tt(visibleItems.length > 0 ? 'no_matching_models' : 'no_models')}
+                </span>
               </span>
             </div>
           )}
