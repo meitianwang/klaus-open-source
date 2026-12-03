@@ -94,3 +94,32 @@ for (const invalidation of ['push', 'clear', 'forget'] as const) test(`an explic
   expect(await pending).toEqual(invalidation === 'forget' ? { cancelled: true } : { value: f.snapshots.get('chat') })
   expect(f.snapshots.get('chat')?.objective).not.toBe('Obsolete objective')
 })
+
+test('a cold session read accepts an initial null revision-0 push arriving in flight', async () => {
+  let resolve!: (value: unknown) => void
+  const f = fixture(() => new Promise(done => { resolve = done }))
+  const pending = f.api.hydrateGoalSnapshot('fresh-chat')
+  // Host background hydration pushes the initial revision-0 empty snapshot before the coalesced IPC reply lands.
+  f.snapshots.receive('fresh-chat', null, 0)
+  resolve({ goal: null, goalRevision: 0 })
+  expect(await pending).toBeNull()
+  expect(f.snapshots.has('fresh-chat')).toBe(true)
+  expect(f.snapshots.revision('fresh-chat')).toBe(0)
+})
+
+test('a cold session read still rejects when superseded before any snapshot is installed', async () => {
+  let resolveFirst!: (value: unknown) => void
+  let calls = 0
+  const f = fixture(() => new Promise(done => {
+    calls++
+    if (calls === 1) resolveFirst = done
+  }))
+  const first = f.api.hydrateGoalSnapshot('fresh-chat').then(
+    value => ({ value }),
+    failure => ({ failure: (failure as Error).message }),
+  )
+  void f.api.hydrateGoalSnapshot('fresh-chat')
+  resolveFirst({ goal: null, goalRevision: 0 })
+  expect(await first).toEqual({ failure: 'Goal read was superseded' })
+  expect(f.snapshots.has('fresh-chat')).toBe(false)
+})

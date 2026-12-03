@@ -14383,13 +14383,14 @@ function onGoalUpdated(payload: GoalWireSnapshot & { sessionId?: string }, readT
   }
 }
 async function hydrateGoalSnapshot(sessionId: string): Promise<GoalSnapshot | null> {
+  const hadSnapshot = goalSnapshots.has(sessionId)
   const previous = goalSnapshots.get(sessionId), revision = goalSnapshots.revision(sessionId)
   const readToken = goalSnapshots.readToken(sessionId)
   try {
     const result = await klausApi.goal.get(sessionId)
     if (!result || !Object.hasOwn(result, 'goal') || !Number.isSafeInteger(result.goalRevision) || result.goalRevision < 0) throw new Error('Invalid goal snapshot')
     if (!goalSnapshots.isCurrentRead(sessionId, readToken)) {
-      if (goalSnapshots.has(sessionId) && (goalSnapshots.get(sessionId) !== previous || goalSnapshots.revision(sessionId) > revision)) return goalSnapshots.get(sessionId)
+      if (goalSnapshots.has(sessionId) && (!hadSnapshot || goalSnapshots.get(sessionId) !== previous || goalSnapshots.revision(sessionId) > revision)) return goalSnapshots.get(sessionId)
       throw new Error('Goal read was superseded')
     }
     onGoalUpdated({ sessionId, ...result }, readToken)
