@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
-import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
 import type { FriendMessage } from '../../../shared/friends';
 import { object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
-import { localMachineIdentities, mobileDeviceId, readMobileMachineIdentifier, type MobileSettings } from './settings';
+import { localMachineIdentities, mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, type MobileSettings } from './settings';
 import { responseText, sendSocket, stopSocket } from './transport';
 import { MobilePushOutbox, type MobilePushNotice } from './push';
 import { diagnosticFrame, MobileLoadDiagnostics, type DiagnosticMetadata } from './load-diagnostics';
@@ -57,6 +56,7 @@ interface RelayDeps {
   authorizationExpired?: () => void;
   socketHeartbeatMs?: number; socketPongTimeoutMs?: number;
   directAdvertisement?: () => JsonObject | null;
+  deviceNameResolved?: (name: string) => void;
   log?: (event: string, fields: JsonObject) => void;
   diagnosticsEnabled?: () => boolean;
 }
@@ -450,17 +450,29 @@ export class MobileRelay {
     if (!this.live()) return false;
     const deviceId = this.identity.deviceId;
     const machineFingerprint = this.identity.machineFingerprint;
-    const post = async (path: string, body: JsonObject): Promise<number> => {
+    const post = async (path: string, body: JsonObject): Promise<{ status: number; body?: JsonObject }> => {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
       const response = await (this.deps.fetch ?? fetch)(this.config.relayURL + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
       const retryAt = parseRetryAfter(response.headers.get('retry-after'));
       if (retryAt !== undefined) this.retryAt = retryAt;
-      await response.body?.cancel();
+      let parsed: JsonObject | undefined;
+      if (path === 'register' && response.status >= 200 && response.status < 300) {
+        const text = await responseText(response, 32 * 1024).catch(() => '');
+        if (text) {
+          try {
+            const raw: unknown = JSON.parse(text);
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw as JsonObject;
+          } catch { /* ignore non-JSON register response bodies */ }
+        }
+      } else {
+        await response.body?.cancel();
+      }
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
-      return response.status;
+      return { status: response.status, body: parsed };
     };
     const directAd = this.config.allowDesktopRemoteExecution ? this.deps.directAdvertisement?.() ?? null : null;
-    let status = await post('register', { deviceId, name: this.deps.hostname ?? hostname(), platform, relayId: this.config.relayId, relayUrl: this.config.relayURL,
+    const defaultName = this.deps.hostname ?? readDefaultMobileDeviceName(platform);
+    let result = await post('register', { deviceId, name: defaultName, platform, relayId: this.config.relayId, relayUrl: this.config.relayURL,
       features: {
         ...MOBILE_FEATURES,
         friendsMessaging: this.deps.friendMessage ? 3 : 0,
@@ -469,7 +481,12 @@ export class MobileRelay {
         ...(machineFingerprint ? { machineFingerprint } : {}),
         ...(directAd ? { desktopDirect: directAd } : {}),
       } });
-    if (!this.deps.friendMessage && status !== 401 && (status < 200 || status >= 300)) status = await post('heartbeat', { deviceId, relayId: this.config.relayId });
+    let status = result.status;
+    if (status >= 200 && status < 300) {
+      const resolvedName = string(object(result.body?.device).name).trim();
+      if (resolvedName) this.deps.deviceNameResolved?.(resolvedName);
+    }
+    if (!this.deps.friendMessage && status !== 401 && (status < 200 || status >= 300)) status = (await post('heartbeat', { deviceId, relayId: this.config.relayId })).status;
     if (status === 401) { this.error = 'Account authorization expired'; this.stop(); this.deps.authorizationExpired?.(); return false; }
     return this.live() && status >= 200 && status < 300;
   }

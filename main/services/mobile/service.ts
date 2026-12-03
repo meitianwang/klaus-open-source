@@ -5,7 +5,6 @@ import { isKiroNativeEffort } from '../../../shared/kiro-model-catalog';
 import { isTraeNativeEffort } from '../../../shared/trae-model-catalog';
 import type { FriendMessage } from '../../../shared/friends';
 import { createHash, randomUUID } from 'node:crypto';
-import { hostname } from 'node:os';
 import { readFile, stat } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -24,7 +23,7 @@ import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
 import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
 import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
 import { sanitizeMobilePushLabel, type MobilePushKind } from './push';
-import { mobileDeviceId, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
+import { mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
 import { MobileTaskStreams, taskCursor } from './task-stream';
 import { REMOTE_THREAD_OPERATIONS, type RemoteThreadOperation } from '../remote-thread-client';
@@ -149,6 +148,7 @@ export class MobileBridgeService {
   private readonly elicitations = new Map<string, PendingInteraction>();
   private readonly questions = new Map<string, { owner: MobileEngineOwner; sessionId: string }>();
   private readonly knownTitles = new Map<string, string>();
+  private resolvedDeviceName?: string;
   private observedOwner?: MobileEngineOwner;
   private nextPredictionOwnerId = 2_000_000_000;
   constructor(private readonly deps: MobileBridgeDeps) {
@@ -323,7 +323,15 @@ export class MobileBridgeService {
           method: 'POST',
           body: JSON.stringify({ deviceId, name }),
         });
-        if (response.status >= 200 && response.status < 300) return { ok: true, device: object(response.body.device) };
+        if (response.status >= 200 && response.status < 300) {
+          const device = object(response.body.device);
+          const account = this.deps.account();
+          const currentId = account ? await this.currentDeviceId(account).catch(() => '') : '';
+          if (deviceId === currentId || device.isCurrent === true) {
+            this.resolvedDeviceName = sanitizeMobilePushLabel(string(device.name), 80);
+          }
+          return { ok: true, device };
+        }
         return { ok: false, error: string(response.body.error) || 'device_rename_failed', status: response.status };
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : 'device_rename_failed' };
@@ -463,7 +471,15 @@ export class MobileBridgeService {
       if (this.deps.account()) {
         run.relay = new MobileRelay(
           { ...config, localBaseURL: 'http://127.0.0.1:' + run.port },
-          { ...this.deps, directAdvertisement: () => (run.directServer?.advertisement() ?? null) as unknown as JsonObject | null },
+          {
+            ...this.deps,
+            directAdvertisement: () => (run.directServer?.advertisement() ?? null) as unknown as JsonObject | null,
+            deviceNameResolved: name => {
+              if (this.run !== run) return;
+              const cleaned = sanitizeMobilePushLabel(name, 80);
+              if (cleaned) this.resolvedDeviceName = cleaned;
+            },
+          },
         );
         run.relay.start();
       }
@@ -477,7 +493,7 @@ export class MobileBridgeService {
     this.run?.relay?.resetDiagnostics();
   }
   private async stop(): Promise<void> {
-    const run = this.run; this.run = undefined; this.permissions.clear(); this.elicitations.clear(); this.working.clear(); this.observedOwner = undefined;
+    const run = this.run; this.run = undefined; this.resolvedDeviceName = undefined; this.permissions.clear(); this.elicitations.clear(); this.working.clear(); this.observedOwner = undefined;
     this.deps.connectionChanged?.();
     if (!run) return;
     if (run.idleSweep) clearInterval(run.idleSweep);
@@ -2931,7 +2947,10 @@ export class MobileBridgeService {
     if (this.knownTitles.size > 1024) this.knownTitles.delete(this.knownTitles.keys().next().value!);
   }
   private pushMetadata(sessionId: string, titleOverride?: string): { deviceName?: string; sessionTitle?: string } {
-    const deviceName = sanitizeMobilePushLabel(this.deps.hostname ?? hostname(), 80);
+    const deviceName = sanitizeMobilePushLabel(
+      this.resolvedDeviceName ?? this.deps.hostname ?? readDefaultMobileDeviceName(this.deps.platform ?? process.platform),
+      80,
+    );
     const sessionTitle = sanitizeMobilePushLabel(titleOverride ?? this.knownTitles.get(sessionId) ?? this.deps.sessionTitle?.(sessionId), 120);
     return {
       ...(deviceName ? { deviceName } : {}),

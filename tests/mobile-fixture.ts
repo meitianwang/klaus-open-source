@@ -25,15 +25,29 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInte
   const cloudRequests: { path: string; payload: JsonObject; request: IncomingMessage }[] = [];
   let registerStatus = 200, heartbeatStatus = 200;
   let cloudDevices: JsonObject[] = [];
+  let registeredDeviceName: string | undefined;
   let authorizationExpired = 0;
   const cloud = createServer((request, response) => { void (async () => {
     const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array));
-    cloudRequests.push({ path: request.url ?? '', payload: object(JSON.parse(Buffer.concat(chunks).toString() || '{}')), request });
+    const payload = object(JSON.parse(Buffer.concat(chunks).toString() || '{}'));
+    cloudRequests.push({ path: request.url ?? '', payload, request });
     if (request.method === 'GET' && request.url === '/api/mobile/devices') {
       response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify({ devices: cloudDevices })); return;
     }
+    if (request.method === 'POST' && request.url === '/api/mobile/devices/rename') {
+      const nextName = string(payload.name).trim();
+      registeredDeviceName = nextName || undefined;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ device: { id: string(payload.deviceId), name: nextName || 'Fixture desktop', isCurrent: true } }));
+      return;
+    }
     if (request.method === 'DELETE' && request.url?.startsWith('/api/mobile/devices/')) {
       response.writeHead(registerStatus, { 'content-type': 'application/json' }); response.end(registerStatus === 200 ? '{"ok":true}' : '{"error":"remove_failed"}'); return;
+    }
+    if (request.method === 'POST' && request.url === '/api/mobile/devices/register' && registerStatus >= 200 && registerStatus < 300 && registeredDeviceName) {
+      response.writeHead(registerStatus, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ device: { id: string(payload.deviceId), name: registeredDeviceName, isCurrent: true } }));
+      return;
     }
     response.writeHead(request.url?.endsWith('/heartbeat') ? heartbeatStatus : registerStatus, { 'content-type': 'application/json' }); response.end('{}');
   })().catch(() => response.destroy()); });
@@ -173,7 +187,9 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInte
     dropOwner: () => { ownerAvailable = false; },
     replaceOwner: () => { ownerAvailable = true; owner = { engine: {}, generation: owner.generation + 1 }; return owner; }, account: (value: MobileAccount | undefined) => { account = value; },
     intercept: (value: typeof intercept) => { intercept = value; }, cloudStatus: (register: number, heartbeat = 200) => { registerStatus = register; heartbeatStatus = heartbeat; },
-    cloudDevices: (value: JsonObject[]) => { cloudDevices = value; }, authorizationExpired: () => authorizationExpired,
+    cloudDevices: (value: JsonObject[]) => { cloudDevices = value; },
+    registeredDeviceName: (value: string | undefined) => { registeredDeviceName = value; },
+    authorizationExpired: () => authorizationExpired,
     close: async () => { await Promise.all([...clients].map(stopSocket)); await bridge.close(); await attachments.close(); media.close(); await Promise.all([...relay.clients].map(stopSocket)); await new Promise<void>(resolve => relay.close(() => resolve())); cloud.closeAllConnections(); await new Promise<void>(resolve => cloud.close(() => resolve())); await rm(root, { recursive: true, force: true }); },
   };
 }

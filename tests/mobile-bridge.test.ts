@@ -16,7 +16,7 @@ import type { JsonObject } from '../main/services/service-types';
 import { PNG_FIXTURE_BASE64 } from './fixtures/media';
 import type { Json } from '../main/ipc/contract';
 import { projectRows, projectWorkspaceGroups } from '../main/services/mobile/projection';
-import { ensureProfileScopedDeviceSeed, mobileDeviceId, MobileSettingsStore } from '../main/services/mobile/settings';
+import { ensureProfileScopedDeviceSeed, formatFallbackDeviceName, mobileDeviceId, MobileSettingsStore, readDefaultMobileDeviceName } from '../main/services/mobile/settings';
 import { MobileRelay } from '../main/services/mobile/relay';
 import { ClientMessageChunks, ReliableDelivery, ReliableDeliveryStore, stopSocket } from '../main/services/mobile/transport';
 import { activeFollowEvents, followQuestions } from '../main/services/mobile/follow-snapshot';
@@ -1459,6 +1459,53 @@ void (async () => {
       assert.equal(client.messages.slice(beforeWsCount).some(msg => string(msg.sessionId) === 'hidden-tidy' || string(object(msg.event).sessionId) === 'hidden-tidy'), false);
       assert.equal(relay.frames.some(row => row.type === 'push_event' && object(row.event).sessionId === 'hidden-tidy'), false);
       await stopSocket(client.socket);
+    } finally { await f.close(); }
+  });
+  await h.test('default device name prefers macOS ComputerName and strips .local fallback, while push notices adopt cloud-resolved and renamed device names', async () => {
+    assert.equal(
+      readDefaultMobileDeviceName('darwin', {
+        readMacComputerName: () => '  Studio MacBook Pro\n',
+        hostname: () => 'studio-mac.local',
+      }),
+      'Studio MacBook Pro',
+    );
+    assert.equal(
+      readDefaultMobileDeviceName('darwin', {
+        readMacComputerName: () => { throw new Error('scutil unavailable'); },
+        hostname: () => 'studio-mac.local',
+      }),
+      'studio-mac',
+    );
+    assert.equal(
+      readDefaultMobileDeviceName('win32', {
+        readMacComputerName: () => 'ignored-on-windows',
+        hostname: () => 'WORKSTATION-01',
+      }),
+      'WORKSTATION-01',
+    );
+    assert.equal(formatFallbackDeviceName('   ', 'darwin'), 'Klaus Desktop');
+    assert.equal(formatFallbackDeviceName('.local', 'darwin'), '.local');
+
+    const f = await mobileFixture();
+    try {
+      f.registeredDeviceName('Personal Mac');
+      f.account({ token: 'fixture-token', userId: 'fixture-user' });
+      f.updateStatus(await f.bridge.set({ enabled: true }));
+      await waitFor(() => f.relays.length > 0, 1000, 'Relay connected');
+      const relay = f.relays.at(-1)!;
+      f.bridge.publishTaskNotice('s1', 'cloud-name-turn', false);
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:cloud-name-turn'), 1000, 'Push with cloud-resolved name');
+      const firstEvent = object(relay.frames.find(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:cloud-name-turn')!.event);
+      assert.equal(firstEvent.deviceName, 'Personal Mac');
+
+      const registerRequest = f.cloudRequests.find(row => row.path === '/api/mobile/devices/register');
+      const currentDeviceId = string(registerRequest?.payload.deviceId);
+      const renamed = object(await f.bridge.renameDevice({ deviceId: currentDeviceId, name: 'Work MacBook' }));
+      assert.equal(renamed.ok, true);
+      f.bridge.publishTaskNotice('s1', 'renamed-turn', false);
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:renamed-turn'), 1000, 'Push after rename');
+      const secondEvent = object(relay.frames.find(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:renamed-turn')!.event);
+      assert.equal(secondEvent.deviceName, 'Work MacBook');
     } finally { await f.close(); }
   });
   await h.test('friends readiness requires successful current-protocol registration rather than a legacy heartbeat fallback', async () => {

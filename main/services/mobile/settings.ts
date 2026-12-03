@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import { withSettingsTransaction } from '../settings';
@@ -90,6 +91,57 @@ export function ensureProfileScopedDeviceSeed(configRoot: string): boolean {
     if (relayCopiedFromAnotherProfile) put('mobile_bridge.enabled', '0');
     return true;
   });
+}
+
+const cachedDefaultDeviceName = new Map<NodeJS.Platform, string>();
+
+export function formatFallbackDeviceName(rawHostname: string, platform: NodeJS.Platform = process.platform): string {
+  const cleaned = rawHostname.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Klaus Desktop';
+  if (platform === 'darwin') {
+    const stripped = cleaned.replace(/\.local$/iu, '').trim();
+    if (stripped) return stripped;
+  }
+  return cleaned;
+}
+
+/**
+ * Resolve a user-facing default computer name for device registration and notifications.
+ * On macOS, `scutil --get ComputerName` returns the Sharing/About computer name rather than
+ * the Bonjour `.local` hostname returned by `os.hostname()`.
+ */
+export function readDefaultMobileDeviceName(
+  platform: NodeJS.Platform = process.platform,
+  deps?: {
+    readMacComputerName?: () => string | undefined;
+    hostname?: () => string;
+  },
+): string {
+  const useCache = !deps;
+  if (useCache) {
+    const cached = cachedDefaultDeviceName.get(platform);
+    if (cached) return cached;
+  }
+  let resolved: string | undefined;
+  if (platform === 'darwin') {
+    try {
+      const raw = deps?.readMacComputerName
+        ? deps.readMacComputerName()
+        : execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], {
+            encoding: 'utf8',
+            timeout: 2000,
+            maxBuffer: 64 * 1024,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+      const cleaned = (raw ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (cleaned) resolved = cleaned;
+    } catch {
+      // Fall back to os.hostname() when scutil is unavailable.
+    }
+  }
+  const name = resolved || formatFallbackDeviceName((deps?.hostname ?? hostname)(), platform);
+  if (useCache) cachedDefaultDeviceName.set(platform, name);
+  return name;
 }
 
 const cachedPlatformMachineId = new Map<NodeJS.Platform, Promise<string | undefined>>();

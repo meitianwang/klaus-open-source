@@ -10,7 +10,7 @@ import { appshotContextText } from '../../contracts/appshot-context';
 import type { PetAppshotContext } from '../../contracts/desktop-pet-composer';
 import { PetActivityStore } from '../pets/activity-store';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { homedir, hostname } from 'node:os';
+import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { configRootFrom } from '../services/config-root';
@@ -43,7 +43,7 @@ import { registerThreadTools, ThreadToolsService, withThreadToolsGate, type Thre
 import { RemoteThreadClient } from '../services/remote-thread-client';
 import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
-import { ensureProfileScopedDeviceSeed, MobileSettingsStore } from '../services/mobile/settings';
+import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
 import { threadToolsEnabled } from '../services/session-init';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
@@ -2770,7 +2770,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
     composerPredictions, bots, configRoot, relayURL: account.serverUrl,
-    hostname: profileScopedDevice ? `${hostname()} (dev preview)` : undefined,
+    hostname: profileScopedDevice ? `${readDefaultMobileDeviceName()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),
     friendConnected: () => { void friends!.reconcileAuthorization().catch(error => log.write('friends-reconcile', String(error))); },
