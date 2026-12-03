@@ -458,10 +458,8 @@ export class SubscriptionAuthService {
       const url = new URL(config.authorize);
       for (const [key, value] of Object.entries({ code: 'true', client_id: CLAUDE_CLIENT_ID, response_type: 'code', redirect_uri: redirect, scope: SCOPES.join(' '), code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state })) url.searchParams.set(key, value);
       // The listener is already active; external browser handoff must not own its lifetime.
-      if (this.deps.openOAuthWindow && egress?.hasIsolatedProxy) {
-        const opened = await this.deps.openOAuthWindow({ source: 'subscription', url: url.href, onUserClosed: () => controller.abort() });
-        if (!opened.handled) void this.deps.openExternal(url.href).catch(() => {});
-      } else void this.deps.openExternal(url.href).catch(() => {});
+      // Use the system browser for OAuth so Google sign-in, passkeys, and Cloudflare checks succeed.
+      void this.deps.openExternal(url.href).catch(() => {});
       const code = await captured;
       this.check('claude', epoch);
       // The token API can reject Electron's browser identity before validating the grant.
@@ -997,11 +995,8 @@ export class SubscriptionAuthService {
           || url.username || url.password || url.hash) throw new Error('antigravity_login_url_invalid');
         this.antigravityLoginFlow = { flowId, epoch };
         try {
-          const opened = this.deps.openOAuthWindow && egress?.hasIsolatedProxy
-            ? await this.deps.openOAuthWindow({ source: 'antigravity', url: url.href, onUserClosed: () => {
-              if (flowId) void this.antigravityCancel(flowId).catch(() => {});
-            } }) : undefined;
-          if (!opened?.handled) await this.deps.openExternal(url.href);
+          // Use the system browser for Google OAuth; embedded webviews are rejected by Google.
+          await this.deps.openExternal(url.href);
         }
         catch { throw new Error('antigravity_login_browser_failed'); }
         if (stale()) throw new Error('antigravity_login_cancelled');

@@ -709,6 +709,162 @@ void h.test('guards zombie proxies and persists protection across restart', asyn
   }
 });
 
+void h.test('isolates per-source checks and classifies all four environment states accurately', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-proxy-isolation-'));
+  let baselineCountry = 'US';
+  let claudeStatus = 200;
+  let claudeCountry = 'US';
+  let googleAuthStatus = 302;
+  let antigravityApiStatus = 404;
+  let claudeApiStatus = 405;
+  const seenPaths: string[] = [];
+
+  const targetServer = http.createServer((req, res) => {
+    const reqUrl = req.url ?? '/';
+    seenPaths.push(reqUrl);
+    if (reqUrl === '/trace') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`ip=203.0.113.10\nloc=${baselineCountry}\n`);
+      return;
+    }
+    if (reqUrl === '/claude-trace') {
+      res.writeHead(claudeStatus, { 'content-type': 'text/plain' });
+      res.end(claudeStatus === 200 ? `ip=203.0.113.20\nloc=${claudeCountry}\n` : 'blocked');
+      return;
+    }
+    if (reqUrl === '/google-auth') {
+      res.writeHead(googleAuthStatus);
+      res.end();
+      return;
+    }
+    if (reqUrl === '/antigravity-api') {
+      res.writeHead(antigravityApiStatus);
+      res.end();
+      return;
+    }
+    if (reqUrl === '/claude-api') {
+      res.writeHead(claudeApiStatus);
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+
+  const httpProxy = createHttpProxyServer();
+  const targetSockets = trackSockets(targetServer);
+  const httpSockets = trackSockets(httpProxy.server);
+  const [targetPort, httpProxyPort] = await Promise.all([
+    listenServer(targetServer),
+    listenServer(httpProxy.server),
+  ]);
+
+  try {
+    const config: Json = {
+      mode: 'manual',
+      failClosed: true,
+      protocol: 'http',
+      host: '127.0.0.1',
+      port: httpProxyPort,
+    };
+    const service = new NetworkProxyService({
+      configRoot: scratch,
+      platform: 'darwin',
+      exec: async () => '',
+      traceUrls: [`http://127.0.0.1:${targetPort}/trace`],
+      claudeTraceUrl: `http://127.0.0.1:${targetPort}/claude-trace`,
+      googleAuthProbeUrl: `http://127.0.0.1:${targetPort}/google-auth`,
+      sourceProbeUrls: {
+        antigravity: `http://127.0.0.1:${targetPort}/antigravity-api`,
+        subscription: `http://127.0.0.1:${targetPort}/claude-api`,
+      },
+      request: async () => ({ values: { desktop: { networkProxy: config } } }),
+    });
+
+    // 1. Antigravity card isolation: even when claude.ai exits CN, Antigravity never probes claude.ai
+    baselineCountry = 'US';
+    claudeCountry = 'CN';
+    googleAuthStatus = 302;
+    antigravityApiStatus = 404;
+    seenPaths.length = 0;
+    const agOk = (await service.testConnection({ focusSource: 'antigravity' })).result;
+    assertEqual(agOk.ok, true, 'antigravity check passes');
+    assertEqual(agOk.focusSource, 'antigravity', 'focusSource echoed');
+    assertEqual(agOk.claudeTraceMatch, undefined, 'antigravity check omits claudeTraceMatch');
+    assertEqual(agOk.claudeExitCountry, undefined, 'antigravity check omits claudeExitCountry');
+    assert(!seenPaths.includes('/claude-trace'), 'antigravity check never hits claude.ai trace');
+    assert(seenPaths.includes('/google-auth'), 'antigravity check probes accounts.google.com');
+    assert(seenPaths.includes('/antigravity-api'), 'antigravity check probes cloudcode-pa.googleapis.com');
+    assert(!seenPaths.includes('/claude-api'), 'antigravity check skips api.anthropic.com');
+    assertDeepEqual(
+      agOk.domainChecks?.map(c => ({ source: c.source, domain: c.domain, status: c.status })),
+      [{ source: 'antigravity', domain: 'accounts.google.com', status: 'ok' }],
+      'antigravity domainChecks contains only accounts.google.com',
+    );
+    assertEqual(agOk.sources.length, 1, 'antigravity probes only antigravity API');
+    assertEqual(agOk.sources[0]?.source, 'antigravity', 'probed source is antigravity');
+    assertEqual(agOk.sources[0]?.domain, 'cloudcode-pa.googleapis.com', 'canonical antigravity domain reported');
+    assertEqual(agOk.sources[0]?.ok, true, 'HTTP 404 on root API path counts as reachable');
+    assert(!('oauthWindowProtected' in (agOk.guardChecks ?? {})), 'guardChecks omits retired oauthWindowProtected flag');
+
+    // 2. Antigravity blocked by HTTP 403 on Google auth
+    googleAuthStatus = 403;
+    const agBlocked = (await service.testConnection({ focusSource: 'antigravity' })).result;
+    assertEqual(agBlocked.domainChecks?.[0]?.status, 'blocked', 'HTTP 403 classified as blocked');
+    assertEqual(agBlocked.domainChecks?.[0]?.httpStatus, 403, 'HTTP status preserved');
+    googleAuthStatus = 302;
+
+    // 3. Claude Code card isolation & 4-state verdict:
+    // State (a): claude.ai -> CN (unsupported region) while baseline -> US
+    baselineCountry = 'US';
+    claudeStatus = 200;
+    claudeCountry = 'CN';
+    seenPaths.length = 0;
+    const claudeUnsupported = (await service.testConnection({ focusSource: 'subscription' })).result;
+    assert(!seenPaths.includes('/google-auth'), 'claude check never hits accounts.google.com');
+    assert(seenPaths.includes('/claude-trace'), 'claude check hits claude.ai');
+    assert(seenPaths.includes('/claude-api'), 'claude check hits api.anthropic.com');
+    assertEqual(claudeUnsupported.domainChecks?.[0]?.domain, 'claude.ai', 'domain explicitly claude.ai');
+    assertEqual(claudeUnsupported.domainChecks?.[0]?.status, 'unsupported_region', 'CN classified as unsupported_region');
+    assertEqual(claudeUnsupported.domainChecks?.[0]?.exitCountry, 'CN', 'exitCountry=CN');
+    assertEqual(claudeUnsupported.domainChecks?.[0]?.baselineCountry, 'US', 'baselineCountry=US');
+
+    // State (b): claude.ai -> JP (supported) while baseline -> US (supported) => cross_region
+    claudeCountry = 'JP';
+    const claudeCross = (await service.testConnection({ focusSource: 'subscription' })).result;
+    assertEqual(claudeCross.domainChecks?.[0]?.status, 'cross_region', 'JP vs US classified as cross_region');
+    assertEqual(claudeCross.domainChecks?.[0]?.exitCountry, 'JP', 'exitCountry=JP');
+    assertEqual(claudeCross.domainChecks?.[0]?.baselineCountry, 'US', 'baselineCountry=US');
+
+    // State (c): claude.ai -> HTTP 503 => blocked
+    claudeStatus = 503;
+    const claudeBlocked = (await service.testConnection({ focusSource: 'subscription' })).result;
+    assertEqual(claudeBlocked.domainChecks?.[0]?.status, 'blocked', 'HTTP 503 classified as blocked');
+    assertEqual(claudeBlocked.domainChecks?.[0]?.httpStatus, 503, 'httpStatus=503');
+
+    // State (d): all OK (claude.ai -> US, baseline -> US, API -> 405)
+    claudeStatus = 200;
+    claudeCountry = 'US';
+    claudeApiStatus = 405;
+    const claudeOk = (await service.testConnection({ focusSource: 'subscription' })).result;
+    assertEqual(claudeOk.domainChecks?.[0]?.status, 'ok', 'matching US classified as ok');
+    assertEqual(claudeOk.sources[0]?.domain, 'api.anthropic.com', 'canonical claude API domain');
+    assertEqual(claudeOk.sources[0]?.ok, true, 'API probe reachable');
+
+    // API HTTP 403 is flagged as failed for subscription/antigravity
+    claudeApiStatus = 403;
+    const claudeApiBlocked = (await service.testConnection({ focusSource: 'subscription' })).result;
+    assertEqual(claudeApiBlocked.sources[0]?.ok, false, 'API HTTP 403 marks source probe failed');
+    assertEqual(claudeApiBlocked.sources[0]?.status, 403, 'API HTTP 403 status preserved');
+  } finally {
+    await Promise.all([
+      closeServer(targetServer, targetSockets),
+      closeServer(httpProxy.server, httpSockets),
+    ]);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 const outDir = join(__dirname, '..', '..', 'dist', 'test-results');
 mkdirSync(outDir, { recursive: true });
 void h.finish(join(outDir, 'network-proxy.json'), 'network-proxy').then(code => {

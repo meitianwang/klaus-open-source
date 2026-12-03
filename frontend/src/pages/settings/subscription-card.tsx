@@ -1,5 +1,12 @@
 import proxyStyles from './network-proxy-card.module.css'
 import { effectiveUseProxyForSource, type NetworkProxySnapshot, type NetworkProxyTestResult } from '../../../../contracts/network-proxy-settings'
+import {
+  currentUiLocale,
+  evaluateNetworkProxyTest,
+  formatSourceMetricLine,
+  handoffProxyIssueToKlaus,
+  resolveSourceStripTone,
+} from './network-proxy-diagnostics'
 import { openSettings } from './shell'
 // Each subscription source has one account card for its engine-owned credentials.
 import { useEffect, useRef, useState } from 'react'
@@ -940,12 +947,13 @@ export async function pollDeviceFlow(source: SubscriptionSource, flow: any, setS
   if (isCurrent()) setStatus(tGlobal(source.deviceExpired!))
 }
 
-function SourceProxyGuardStrip({ mode }: { mode: string }) {
+export function SourceProxyGuardStrip({ mode }: { mode: 'subscription' | 'antigravity' }) {
   const t = useT()
   const [snapshot, setSnapshot] = useState<NetworkProxySnapshot | null>(null)
   const [result, setResult] = useState<NetworkProxyTestResult | null>(null)
   const [checking, setChecking] = useState(false)
   useEffect(() => {
+    setResult(null)
     const api = w().klaus?.settings?.networkProxy
     if (typeof api?.get !== 'function') return
     let live = true
@@ -957,32 +965,183 @@ function SourceProxyGuardStrip({ mode }: { mode: string }) {
   if (!snapshot) return null
   const { config, system, protection } = snapshot
   const proxied = effectiveUseProxyForSource(config, mode, snapshot.internationalSources)
-  const blocked = proxied && protection?.blocked
+  const blocked = Boolean(proxied && protection?.blocked)
   const endpoint = config.mode === 'manual' ? config : system.detected ? system : null
-  const active = proxied && !!endpoint?.port && !!endpoint.host
-  const api = w().klaus.settings.networkProxy
-  const tun = proxied && system.tunActive
+  const active = Boolean(proxied && endpoint?.port && endpoint.host)
+  const tun = Boolean(proxied && system.tunActive)
+  const showManualBrowserHint = Boolean(
+    active && !blocked && config.mode === 'manual' && !system.detected && !system.tunActive,
+  )
+  const api = w().klaus?.settings?.networkProxy
+  const locale = currentUiLocale()
+  const summary = result ? evaluateNetworkProxyTest(result, mode, t, locale) : null
+  const tone = resolveSourceStripTone({ blocked, active, tun, summary })
+  const dotClass =
+    tone === 'error' ? proxyStyles['dot-error'] : tone === 'warn' ? proxyStyles['dot-warn'] : proxyStyles['dot-ok']
+
   const check = async () => {
+    if (typeof api?.test !== 'function') return
     setChecking(true)
-    try { setResult((await api.test({ focusSource: mode })).result) }
-    catch { setResult(null) }
-    finally { setChecking(false) }
+    try {
+      const reply = await api.test({ focusSource: mode })
+      setResult(reply?.result ?? null)
+    } catch (error) {
+      setResult({
+        ok: false,
+        focusSource: mode,
+        effectiveProxyUrl: null,
+        error: error instanceof Error ? error.message : String(error),
+        domainChecks: [],
+        sources: [],
+      })
+    } finally {
+      setChecking(false)
+    }
   }
-  return <div data-source-proxy-guard={mode} className={proxyStyles['source-guard-strip']}>
-    <div className={proxyStyles['status-indicator']}>
-      <span className={`${proxyStyles.dot} ${proxyStyles[!blocked && (active || tun) ? 'dot-ok' : 'dot-warn']}`} />
-      <span>{blocked ? t('proxy_guard_blocked') : active ? t('proxy_source_protected').replace('{protocol}', endpoint.protocol?.toUpperCase() ?? 'HTTP').replace('{address}', `${endpoint.host}:${endpoint.port}`) : tun ? t('proxy_tun_active') : t('proxy_source_direct_warn')}</span>
+
+  const handleFixWithKlaus = () => {
+    handoffProxyIssueToKlaus({ target: mode, snapshot, result, t, locale })
+  }
+
+  const statusText = blocked
+    ? t('proxy_guard_blocked')
+    : active
+      ? t(config.failClosed ? 'proxy_source_protected' : 'proxy_source_connected')
+          .replace('{protocol}', endpoint?.protocol?.toUpperCase() ?? 'HTTP')
+          .replace('{address}', `${endpoint?.host}:${endpoint?.port}`)
+      : tun
+        ? t(config.failClosed ? 'proxy_tun_active' : 'proxy_tun_active_no_guard')
+        : t('proxy_source_direct_warn')
+
+  return (
+    <div data-source-proxy-guard={mode} data-proxy-tone={tone} className={proxyStyles['source-guard-strip']}>
+      <div className={proxyStyles['source-guard-head']}>
+        <div className={proxyStyles['status-indicator']}>
+          <span className={`${proxyStyles.dot} ${dotClass}`} data-proxy-dot-tone={tone} />
+          <span>{statusText}</span>
+        </div>
+        <div className={proxyStyles['row-actions']}>
+          {blocked ? (
+            <>
+              <button
+                className={proxyStyles['primary-btn']}
+                type="button"
+                data-proxy-fix-with-klaus={mode}
+                onClick={handleFixWithKlaus}
+              >
+                {t('proxy_fix_with_klaus')}
+              </button>
+              <button
+                className={proxyStyles['action-btn']}
+                type="button"
+                onClick={() => { void api?.detectSystem?.().then(() => api?.get?.()).then(setSnapshot).catch(() => {}) }}
+              >
+                {t('proxy_redetect')}
+              </button>
+              <button
+                className={proxyStyles['ghost-btn']}
+                type="button"
+                data-source-open-proxy={mode}
+                onClick={() => openSettings('networkProxy')}
+              >
+                {t('network_proxy_settings')}
+              </button>
+            </>
+          ) : !active && !tun ? (
+            <>
+              <button
+                className={proxyStyles['action-btn']}
+                type="button"
+                data-source-open-proxy={mode}
+                onClick={() => openSettings('networkProxy')}
+              >
+                {t('proxy_open_enable_btn')}
+              </button>
+              <button
+                className={proxyStyles['ghost-btn']}
+                type="button"
+                data-source-env-check={mode}
+                disabled={checking}
+                onClick={() => void check()}
+              >
+                {t(checking ? 'proxy_env_checking' : 'proxy_env_check')}
+              </button>
+            </>
+          ) : (
+            <>
+              {!summary?.hasIssue && (
+                <button
+                  className={proxyStyles['action-btn']}
+                  type="button"
+                  data-source-env-check={mode}
+                  disabled={checking}
+                  onClick={() => void check()}
+                >
+                  {t(checking ? 'proxy_env_checking' : result ? 'proxy_recheck' : 'proxy_env_check')}
+                </button>
+              )}
+              <button
+                className={proxyStyles['ghost-btn']}
+                type="button"
+                data-source-open-proxy={mode}
+                onClick={() => openSettings('networkProxy')}
+              >
+                {t('network_proxy_settings')}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {showManualBrowserHint && (
+        <div data-source-manual-browser-hint={mode} className={proxyStyles['subtle-hint']}>
+          {t('proxy_manual_browser_hint')}
+        </div>
+      )}
+
+      {result && summary && (
+        <div role="status" className={proxyStyles['source-guard-result']} data-source-guard-result={summary.tone}>
+          <div className={proxyStyles['source-guard-metrics']} data-source-guard-metrics>
+            {formatSourceMetricLine(mode, result, t, locale)}
+          </div>
+          {summary.hasIssue && (
+            <div
+              role="alert"
+              data-source-guard-alert={summary.tone}
+              className={`${proxyStyles['guard-alert']} ${summary.tone === 'error' ? proxyStyles['guard-alert-error'] : proxyStyles['guard-alert-warn']}`}
+            >
+              <div className={proxyStyles['guard-alert-lines']}>
+                {summary.findings.map(finding => (
+                  <p key={finding.id} className={proxyStyles['guard-alert-line']} data-finding-id={finding.id}>
+                    {finding.message}
+                  </p>
+                ))}
+              </div>
+              <div className={proxyStyles['row-actions']}>
+                <button
+                  className={proxyStyles['primary-btn']}
+                  type="button"
+                  data-proxy-fix-with-klaus={mode}
+                  onClick={handleFixWithKlaus}
+                >
+                  {t('proxy_fix_with_klaus')}
+                </button>
+                <button
+                  className={proxyStyles['action-btn']}
+                  type="button"
+                  data-proxy-recheck={mode}
+                  disabled={checking}
+                  onClick={() => void check()}
+                >
+                  {t(checking ? 'proxy_env_checking' : 'proxy_recheck')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
-    <div className={proxyStyles['row-actions']}>
-      {blocked && <button className={proxyStyles['ghost-btn']} type="button" onClick={() => { void api.detectSystem().then(() => api.get()).then(setSnapshot).catch(() => {}) }}>{t('proxy_redetect')}</button>}
-      <button className={proxyStyles['action-btn']} type="button" data-source-env-check={mode} disabled={checking} onClick={() => void check()}>{t(checking ? 'proxy_env_checking' : 'proxy_env_check')}</button>
-      <button className={proxyStyles['ghost-btn']} type="button" data-source-open-proxy={mode} onClick={() => openSettings('networkProxy')}>{t('network_proxy_settings')}</button>
-    </div>
-    {result && <div role="status" className={proxyStyles['source-guard-result']}>{result.ok ? `${result.latencyMs ?? '–'} ms · ${result.exitCountry ?? '–'} · ${result.sources.find(source => source.source === mode)?.ok ? '✓' : '–'}` : t('network_proxy_test_failed')}
-      {result.regionSupported === false && ` · ${t('proxy_region_warning')}`}
-      {result.claudeTraceMatch === false && ` · ${t('proxy_split_warning')}`}
-    </div>}
-  </div>
+  )
 }
 
 export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnLogin = true }: { mode: string; reloadSeq: number; reload: () => void; activateModelOnLogin?: boolean }) {

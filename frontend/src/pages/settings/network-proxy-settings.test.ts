@@ -27,6 +27,13 @@ import {
   summarizeBuiltinSourcesProxy,
   summarizeCustomModelsProxy,
 } from './network-proxy-card'
+import {
+  buildProxyFixPrompt,
+  evaluateNetworkProxyTest,
+  formatSourceMetricLine,
+  handoffProxyIssueToKlaus,
+  resolveSourceStripTone,
+} from './network-proxy-diagnostics'
 
 describe('network proxy contracts and settings helpers', () => {
   test('parses plain host:port, IPv6, HTTP, SOCKS5, and authenticated URLs', () => {
@@ -194,4 +201,241 @@ test('optimistic proxy patch updates failClosed, toggles, and guard banner witho
   const toggledSource = applyOptimisticProxyPatch(initial, { sourceOverrides: { subscription: false, codex: null } })
   expect(toggledSource.config.sourceOverrides).toEqual({ subscription: false })
   expect(toggledSource.protection?.blocked).toBe(true)
+})
+
+describe('network proxy diagnostics, 4-state verdicts, and Fix with Klaus handoff', () => {
+  const tZh = (key: string) => I18N.zh[key] ?? key
+  const tEn = (key: string) => I18N.en[key] ?? key
+
+  test('bilingual catalogs cover all proxy_ keys and drop retired embedded-login claims', () => {
+    for (const key of Object.keys(I18N.en).filter(k => k.startsWith('proxy_'))) {
+      expect(I18N.en[key]).toBeTruthy()
+      expect(I18N.zh[key]).toBeTruthy()
+    }
+    expect(I18N.en['proxy_check_oauthWindowProtected']).toBeUndefined()
+    expect(I18N.zh['proxy_check_oauthWindowProtected']).toBeUndefined()
+    expect(I18N.zh['proxy_source_protected']).not.toContain('受控登录')
+    expect(I18N.en['proxy_source_protected']!.toLowerCase()).not.toContain('isolated login')
+  })
+
+  test('isolates Antigravity from claude.ai and distinguishes all 4 verdict states', () => {
+    const antigravityClean = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        focusSource: 'antigravity',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 320,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription', domain: 'claude.ai', kind: 'auth', status: 'unsupported_region', exitCountry: 'CN', baselineCountry: 'US' },
+          { source: 'antigravity', domain: 'accounts.google.com', kind: 'auth', status: 'ok', httpStatus: 302 },
+        ],
+        sources: [{ source: 'antigravity', domain: 'cloudcode-pa.googleapis.com', ok: true, latencyMs: 280, status: 404 }],
+      },
+      'antigravity',
+      tZh,
+      'zh',
+    )
+    expect(antigravityClean.tone).toBe('ok')
+    expect(antigravityClean.hasIssue).toBe(false)
+    expect(antigravityClean.findings).toHaveLength(0)
+
+    const claudeUnsupported = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        focusSource: 'subscription',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 410,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription', domain: 'claude.ai', kind: 'auth', status: 'unsupported_region', exitCountry: 'CN', baselineCountry: 'US' },
+        ],
+        sources: [{ source: 'subscription', domain: 'api.anthropic.com', ok: true, latencyMs: 390, status: 405 }],
+      },
+      'subscription',
+      tZh,
+      'zh',
+    )
+    expect(claudeUnsupported.tone).toBe('warn')
+    expect(claudeUnsupported.findings[0]?.message).toContain('claude.ai')
+    expect(claudeUnsupported.findings[0]?.message).toContain('CN')
+    expect(claudeUnsupported.findings[0]?.message).toContain('US')
+
+    const claudeCrossRegion = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        focusSource: 'subscription',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 410,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription', domain: 'claude.ai', kind: 'auth', status: 'cross_region', exitCountry: 'JP', baselineCountry: 'US' },
+        ],
+        sources: [{ source: 'subscription', domain: 'api.anthropic.com', ok: true, latencyMs: 390, status: 405 }],
+      },
+      'subscription',
+      tZh,
+      'zh',
+    )
+    expect(claudeCrossRegion.tone).toBe('warn')
+    expect(claudeCrossRegion.findings[0]?.message).toContain('claude.ai')
+    expect(claudeCrossRegion.findings[0]?.message).toContain('JP')
+    expect(claudeCrossRegion.findings[0]?.message).toContain('均为受支持地区')
+
+    const claudeTimeout = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        focusSource: 'subscription',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 410,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription', domain: 'claude.ai', kind: 'auth', status: 'timeout', error: 'Request timed out' },
+        ],
+        sources: [{ source: 'subscription', domain: 'api.anthropic.com', ok: true, latencyMs: 390, status: 405 }],
+      },
+      'subscription',
+      tZh,
+      'zh',
+    )
+    expect(claudeTimeout.tone).toBe('error')
+    expect(claudeTimeout.findings[0]?.message).toContain('claude.ai')
+    expect(claudeTimeout.findings[0]?.message).toContain('超时')
+
+    const googleBlocked = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        focusSource: 'antigravity',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 350,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'antigravity', domain: 'accounts.google.com', kind: 'auth', status: 'blocked', httpStatus: 403 },
+        ],
+        sources: [{ source: 'antigravity', domain: 'cloudcode-pa.googleapis.com', ok: true, latencyMs: 300, status: 404 }],
+      },
+      'antigravity',
+      tEn,
+      'en',
+    )
+    expect(googleBlocked.tone).toBe('error')
+    expect(googleBlocked.findings[0]?.message).toContain('accounts.google.com')
+    expect(googleBlocked.findings[0]?.message).toContain('403')
+
+    const networkPageCheck = evaluateNetworkProxyTest(
+      {
+        ok: true,
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 500,
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription', domain: 'claude.ai', kind: 'auth', status: 'unsupported_region', exitCountry: 'CN', baselineCountry: 'US' },
+        ],
+        sources: [],
+      },
+      'networkProxy',
+      tZh,
+      'zh',
+    )
+    expect(networkPageCheck.findings[0]?.message).toContain('claude.ai')
+    expect(networkPageCheck.findings[0]?.message).not.toContain('网页授权域名')
+  })
+
+  test('links top status dot tone to check results and formats clear metric lines without bare checkmark', () => {
+    expect(resolveSourceStripTone({ blocked: true, active: true, tun: false, summary: null })).toBe('error')
+    expect(resolveSourceStripTone({ blocked: false, active: true, tun: false, summary: { tone: 'warn', findings: [], hasIssue: true } })).toBe('warn')
+    expect(resolveSourceStripTone({ blocked: false, active: true, tun: false, summary: { tone: 'error', findings: [], hasIssue: true } })).toBe('error')
+    expect(resolveSourceStripTone({ blocked: false, active: true, tun: false, summary: { tone: 'ok', findings: [], hasIssue: false } })).toBe('ok')
+    expect(resolveSourceStripTone({ blocked: false, active: false, tun: false, summary: { tone: 'ok', findings: [], hasIssue: false } })).toBe('warn')
+
+    const metric = formatSourceMetricLine(
+      'antigravity',
+      {
+        ok: true,
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 998,
+        exitCountry: 'US',
+        sources: [{ source: 'antigravity', domain: 'cloudcode-pa.googleapis.com', ok: true, latencyMs: 420 }],
+      },
+      tZh,
+      'zh',
+    )
+    expect(metric).toContain('US')
+    expect(metric).toContain('998 ms')
+    expect(metric).toContain('Antigravity API 正常')
+    expect(metric).not.toContain('✓')
+  })
+
+  test('Fix with Klaus closes settings, starts a new chat, and submits full diagnostic context', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window
+    let closedSettings = 0
+    let startedNewChat = 0
+    const submitted: string[] = []
+    const toasts: string[] = []
+    try {
+      ;(globalThis as { window?: unknown }).window = {
+        currentLang: 'zh',
+        closeSettings: () => { closedSettings += 1 },
+        klausComposer: {
+          startNewChat: () => { startedNewChat += 1 },
+          submit: async (text: string) => { submitted.push(text) },
+        },
+        showToast: (msg: string) => { toasts.push(msg) },
+      }
+      const snapshot = {
+        ok: true as const,
+        config: normalizeNetworkProxyConfig({ mode: 'manual', protocol: 'http', host: '127.0.0.1', port: 7897, failClosed: true }),
+        system: { detected: false, bypass: [], tunActive: false, tunInterfaces: [] },
+        protection: { failClosed: true, armed: true, blocked: false },
+        connectedSources: { subscription: true },
+        internationalSources: [],
+      }
+      const result = {
+        ok: true,
+        focusSource: 'subscription',
+        effectiveProxyUrl: 'http://127.0.0.1:7897',
+        latencyMs: 420,
+        exitIp: '198.51.100.42',
+        exitCountry: 'US',
+        regionSupported: true,
+        domainChecks: [
+          { source: 'subscription' as const, domain: 'claude.ai', kind: 'auth' as const, status: 'unsupported_region' as const, exitCountry: 'CN', baselineCountry: 'US' },
+        ],
+        sources: [{ source: 'subscription', domain: 'api.anthropic.com', ok: true, latencyMs: 380 }],
+      }
+
+      const ok = handoffProxyIssueToKlaus({ target: 'subscription', snapshot, result, t: tZh, locale: 'zh' })
+      expect(ok).toBe(true)
+      expect(closedSettings).toBe(1)
+      expect(startedNewChat).toBe(1)
+      expect(submitted).toHaveLength(1)
+      expect(submitted[0]).toContain('Claude Code')
+      expect(submitted[0]).toContain('HTTP 127.0.0.1:7897')
+      expect(submitted[0]).toContain('claude.ai')
+      expect(submitted[0]).toContain('CN')
+      expect(submitted[0]).toContain('US')
+      expect(submitted[0]).toContain('Clash')
+
+      const enPrompt = buildProxyFixPrompt({ target: 'antigravity', snapshot, result: { ...result, focusSource: 'antigravity', domainChecks: [{ source: 'antigravity', domain: 'accounts.google.com', kind: 'auth', status: 'blocked', httpStatus: 403 }] }, locale: 'en' })
+      expect(enPrompt).toContain('Antigravity')
+      expect(enPrompt).toContain('accounts.google.com')
+      expect(enPrompt).toContain('403')
+
+      // Fallback toast when composer is unavailable
+      ;(globalThis as { window?: unknown }).window = {
+        showToast: (msg: string) => { toasts.push(msg) },
+      }
+      expect(handoffProxyIssueToKlaus({ target: 'networkProxy', snapshot, result, t: tZh, locale: 'zh' })).toBe(false)
+      expect(toasts).toEqual([tZh('proxy_fix_unavailable')])
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+    }
+  })
 })

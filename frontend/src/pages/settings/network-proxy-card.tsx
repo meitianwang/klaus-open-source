@@ -22,6 +22,12 @@ import { useT } from '../../i18n'
 import { SettingsPage } from './kv'
 import { modelSourceIconHtml, sourceLabel } from './model-shared'
 import { settingsErrorText } from './settings-error-text'
+import {
+  currentUiLocale,
+  evaluateNetworkProxyTest,
+  formatCountryLabel,
+  handoffProxyIssueToKlaus,
+} from './network-proxy-diagnostics'
 import { openModelSettings } from './shell'
 import proxyStyles from './network-proxy-card.module.css'
 import settingsStyles from './settings.module.css'
@@ -652,15 +658,30 @@ export function NetworkProxySection({
               {snapshot.protection?.blocked && <div role="alert" data-proxy-guard-banner className={proxyStyles['guard-warning']}>
                 <span>{t('proxy_guard_banner')}</span>
                 <div className={proxyStyles['row-actions']}>
+                  <button
+                    className={proxyStyles['primary-btn']}
+                    type="button"
+                    data-proxy-fix-with-klaus="networkProxy"
+                    onClick={() => {
+                      handoffProxyIssueToKlaus({ target: 'networkProxy', snapshot, result: testResult, t })
+                    }}
+                  >
+                    {t('proxy_fix_with_klaus')}
+                  </button>
                   <button className={proxyStyles['action-btn']} type="button" onClick={() => void handleDetectSystem()}>{t('proxy_redetect')}</button>
                   {(snapshot.protection.reason === 'proxy_disconnected' || snapshot.protection.reason === 'system_proxy_unreachable') && <button className={proxyStyles['ghost-btn']} type="button" onClick={() => void applyPatch({ allowDirectOnce: true })}>{t('proxy_allow_direct')}</button>}
                 </div>
               </div>}
               {config.mode === 'system' && !system.detected && system.tunActive && !snapshot.protection?.blocked &&
                 <div className={proxyStyles['status-line']}>
-                  <div className={proxyStyles['status-indicator']}><span className={`${proxyStyles.dot} ${proxyStyles['dot-ok']}`} />{t('proxy_tun_active')}</div>
+                  <div className={proxyStyles['status-indicator']}>
+                    <span className={`${proxyStyles.dot} ${proxyStyles['dot-ok']}`} />
+                    {t(config.failClosed ? 'proxy_tun_active' : 'proxy_tun_active_no_guard')}
+                  </div>
                   <div className={proxyStyles['row-actions']}>
-                    <button className={proxyStyles['action-btn']} type="button" onClick={() => void handleTestConnection()}>{t('network_proxy_test_btn')}</button>
+                    <button className={proxyStyles['action-btn']} type="button" disabled={testing} onClick={() => void handleTestConnection()}>
+                      {testing ? t('network_proxy_testing') : t('network_proxy_test_btn')}
+                    </button>
                     <button className={proxyStyles['ghost-btn']} type="button" onClick={switchToManualAndFocus}>{t('network_proxy_custom_link')}</button>
                   </div>
                 </div>}
@@ -875,8 +896,14 @@ export function NetworkProxySection({
                 </>
               )}
 
-              {testResult && (config.mode === 'manual' || system.detected) && (
-                <ProxyTestResultBanner result={testResult} t={t} />
+              {testResult && (config.mode === 'manual' || system.detected || system.tunActive) && (
+                <ProxyTestResultBanner
+                  result={testResult}
+                  snapshot={snapshot}
+                  testing={testing}
+                  onRetest={() => { void handleTestConnection() }}
+                  t={t}
+                />
               )}
 
               {system.tunActive && (
@@ -1311,43 +1338,77 @@ function SourceRoutingTile({
   )
 }
 
-function ProxyTestResultBanner({
+export function ProxyTestResultBanner({
   result,
+  snapshot,
+  testing = false,
+  onRetest,
   t,
 }: {
   result: NetworkProxyTestResult
+  snapshot?: NetworkProxySnapshot | null
+  testing?: boolean
+  onRetest?: () => void
   t: (key: string) => string
 }) {
+  const locale = currentUiLocale()
+  const summary = evaluateNetworkProxyTest(result, 'networkProxy', t, locale)
+  const cardToneClass =
+    summary.tone === 'ok'
+      ? proxyStyles['test-card-ok']
+      : summary.tone === 'warn'
+        ? proxyStyles['test-card-warn']
+        : proxyStyles['test-card-fail']
+  const dotClass =
+    summary.tone === 'ok'
+      ? proxyStyles['dot-ok']
+      : summary.tone === 'warn'
+        ? proxyStyles['dot-warn']
+        : proxyStyles['dot-error']
+
+  const headText = !result.ok
+    ? `${t('network_proxy_test_failed')}${result.error ? `: ${result.error}` : ''}`
+    : summary.tone === 'error'
+      ? t('network_proxy_test_partial_fail').replace('{ms}', String(result.latencyMs ?? 0))
+      : summary.tone === 'warn'
+        ? t('network_proxy_test_warn').replace('{ms}', String(result.latencyMs ?? 0))
+        : t(result.effectiveProxyUrl ? 'network_proxy_test_ok' : 'network_proxy_test_direct_ok').replace(
+            '{ms}',
+            String(result.latencyMs ?? 0),
+          )
+
   return (
     <div
-      data-proxy-test-result
-      className={`${proxyStyles['test-card']} ${result.ok ? proxyStyles['test-card-ok'] : proxyStyles['test-card-fail']}`}
+      data-proxy-test-result={summary.tone}
+      className={`${proxyStyles['test-card']} ${cardToneClass}`}
     >
-      {result.ok && result.regionSupported === false && <div data-proxy-region-warning className={proxyStyles['guard-warning']}>{t('proxy_region_warning')}</div>}
-      {result.ok && result.claudeTraceMatch === false && <div data-proxy-split-warning className={proxyStyles['guard-warning']}>{t('proxy_split_warning')}</div>}
-      {result.ok && result.guardChecks && <div data-proxy-guard-pills>{Object.entries(result.guardChecks).map(([key, enabled]) => <span key={key}>{enabled ? '✓' : '–'} {t(`proxy_check_${key}`)} </span>)}</div>}
       <div className={proxyStyles['test-head']}>
-        <span>
-          {result.ok
-            ? t(result.effectiveProxyUrl ? 'network_proxy_test_ok' : 'network_proxy_test_direct_ok').replace(
-                '{ms}',
-                String(result.latencyMs ?? 0),
-              )
-            : `${t('network_proxy_test_failed')}${result.error ? `: ${result.error}` : ''}`}
-        </span>
+        <div className={proxyStyles['status-indicator']}>
+          <span className={`${proxyStyles.dot} ${dotClass}`} data-proxy-dot-tone={summary.tone} />
+          <span>{headText}</span>
+        </div>
         {result.ok && result.exitIp && (
           <span className={proxyStyles['test-meta']}>
             {t('network_proxy_test_exit')
               .replace('{ip}', result.exitIp)
-              .replace('{country}', result.exitCountry ? ` (${result.exitCountry})` : '')}
+              .replace('{country}', result.exitCountry ? ` · ${formatCountryLabel(result.exitCountry, locale)}` : '')}
           </span>
         )}
       </div>
+
+      {result.ok && result.guardChecks && (
+        <div data-proxy-guard-pills className={proxyStyles['guard-pills']}>
+          {Object.entries(result.guardChecks).map(([key, enabled]) => (
+            <span key={key}>{enabled ? '✓' : '–'} {t(`proxy_check_${key}`)}</span>
+          ))}
+        </div>
+      )}
+
       {Array.isArray(result.sources) && result.sources.length > 0 && (
         <div className={proxyStyles['test-sources']}>
           {result.sources.map(item => (
             <span key={item.source} className={proxyStyles['source-probe-pill']}>
-              <span className={`${proxyStyles.dot} ${item.ok ? proxyStyles['dot-ok'] : proxyStyles['dot-warn']}`} />
+              <span className={`${proxyStyles.dot} ${item.ok ? proxyStyles['dot-ok'] : proxyStyles['dot-error']}`} />
               <span>{sourceLabel(item.source, t)}</span>
               <span>
                 {item.ok
@@ -1356,6 +1417,51 @@ function ProxyTestResultBanner({
               </span>
             </span>
           ))}
+        </div>
+      )}
+
+      {summary.hasIssue && (
+        <div
+          role="alert"
+          data-proxy-test-alert={summary.tone}
+          className={`${proxyStyles['guard-alert']} ${summary.tone === 'error' ? proxyStyles['guard-alert-error'] : proxyStyles['guard-alert-warn']}`}
+        >
+          <div className={proxyStyles['guard-alert-lines']}>
+            {summary.findings.map(finding => (
+              <p key={finding.id} className={proxyStyles['guard-alert-line']} data-finding-id={finding.id}>
+                {finding.message}
+              </p>
+            ))}
+          </div>
+          <div className={proxyStyles['row-actions']}>
+            <button
+              className={proxyStyles['primary-btn']}
+              type="button"
+              data-proxy-fix-with-klaus="networkProxy"
+              onClick={() => {
+                handoffProxyIssueToKlaus({
+                  target: 'networkProxy',
+                  snapshot: snapshot ?? null,
+                  result,
+                  t,
+                  locale,
+                })
+              }}
+            >
+              {t('proxy_fix_with_klaus')}
+            </button>
+            {onRetest && (
+              <button
+                className={proxyStyles['action-btn']}
+                type="button"
+                data-proxy-recheck="networkProxy"
+                disabled={testing}
+                onClick={onRetest}
+              >
+                {t(testing ? 'network_proxy_testing' : 'proxy_recheck')}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -135,16 +135,39 @@ export interface LocalProxyCandidate {
   latencyMs: number;
 }
 
+export type DomainCheckStatus =
+  | 'ok'
+  | 'unsupported_region'
+  | 'cross_region'
+  | 'timeout'
+  | 'blocked'
+  | 'unreachable';
+
+export interface ProxyDomainCheck {
+  source: 'subscription' | 'antigravity';
+  domain: string;
+  kind: 'auth';
+  status: DomainCheckStatus;
+  exitCountry?: string;
+  baselineCountry?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
 export interface ProxySourceReachability {
   source: string;
+  domain?: string;
   ok: boolean;
   latencyMs?: number;
   status?: number;
+  timedOut?: boolean;
   error?: string;
 }
 
 export interface NetworkProxyTestResult {
   ok: boolean;
+  focusSource?: string;
   effectiveProxyUrl: string | null;
   latencyMs?: number;
   exitIp?: string;
@@ -152,7 +175,8 @@ export interface NetworkProxyTestResult {
   regionSupported?: boolean;
   claudeTraceMatch?: boolean;
   claudeExitCountry?: string;
-  guardChecks?: { failClosed: boolean; remoteDns: boolean; oauthWindowProtected: boolean };
+  domainChecks?: ProxyDomainCheck[];
+  guardChecks?: { failClosed: boolean; remoteDns: boolean };
   error?: string;
   sources: ProxySourceReachability[];
 }

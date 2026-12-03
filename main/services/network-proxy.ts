@@ -19,6 +19,7 @@ import {
   type NetworkProxySnapshot,
   type NetworkProxyTestResult,
   type NetworkProxyUpdatePatch,
+  type ProxyDomainCheck,
   type ProxySourceReachability,
   type SystemProxyDetection,
 } from '../../contracts/network-proxy-settings';
@@ -74,6 +75,23 @@ const DEFAULT_TRACE_URLS = [
   'https://1.1.1.1/cdn-cgi/trace',
 ];
 
+const DEFAULT_CLAUDE_TRACE_URL = 'https://claude.ai/cdn-cgi/trace';
+const DEFAULT_GOOGLE_AUTH_PROBE_URL = 'https://accounts.google.com/';
+
+function isTimeoutErrorMessage(message: string): boolean {
+  return /timed?\s*out|ETIMEDOUT/iu.test(message);
+}
+
+function probeDomainForSource(source: string, fallbackUrl?: string): string | undefined {
+  const canonical = SOURCE_PROBE_URLS[source] ?? fallbackUrl;
+  if (!canonical) return undefined;
+  try {
+    return new URL(canonical).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface NetworkProxyServiceDeps {
   oauthSessions?: () => Array<{ source: string; session: Session }>;
   configRoot: string;
@@ -85,6 +103,7 @@ export interface NetworkProxyServiceDeps {
   probeLoopback?: (host: string, port: number) => Promise<boolean>;
   cipher?: SecretCipher;
   claudeTraceUrl?: string;
+  googleAuthProbeUrl?: string;
   traceUrls?: readonly string[];
   sourceProbeUrls?: Record<string, string>;
   browserSessions?: () => Session[];
@@ -766,13 +785,19 @@ export class NetworkProxyService {
         ? candidate.password
         : this.cachedPassword;
 
+    const focusSource = typeof candidate?.focusSource === 'string' && candidate.focusSource.trim()
+      ? candidate.focusSource.trim()
+      : undefined;
+
     if (merged.mode === 'manual' && (!merged.host.trim() || !merged.port)) {
       return {
         ok: true,
         result: {
           ok: false,
+          ...(focusSource ? { focusSource } : {}),
           effectiveProxyUrl: null,
           error: 'Enter proxy host and port before testing.',
+          domainChecks: [],
           sources: [],
         },
       };
@@ -807,8 +832,10 @@ export class NetworkProxyService {
         ok: true,
         result: {
           ok: false,
+          ...(focusSource ? { focusSource } : {}),
           effectiveProxyUrl,
           ...(lastError ? { error: lastError } : {}),
+          domainChecks: [],
           sources: [],
         },
       };
@@ -816,60 +843,242 @@ export class NetworkProxyService {
 
     const { ip: exitIp, country: exitCountry } = parseCloudflareTrace(traceBody);
     const probeMap = this.deps.sourceProbeUrls ?? SOURCE_PROBE_URLS;
-    const activeProxiedSources = ALL_BUILTIN_MODEL_SOURCES.filter(
-      source =>
-        (sourceState.connectedSources[source] === true || source === 'subscription' || source === 'antigravity' || source === candidate?.focusSource) &&
-        effectiveUseProxyForSource(merged, source, sourceState.internationalSources) &&
-        Boolean(probeMap[source]),
-    );
 
-    let claudeExitCountry: string | undefined;
-    let claudeTraceMatch: boolean | undefined;
-    if (effectiveUseProxyForSource(merged, 'subscription', sourceState.internationalSources) &&
-        (this.deps.claudeTraceUrl || traceUrls === DEFAULT_TRACE_URLS)) {
-      claudeTraceMatch = false;
-      try {
-        const trace = await probeHttpThroughProxy(this.deps.claudeTraceUrl ?? 'https://claude.ai/cdn-cgi/trace', endpoint, { method: 'GET', timeoutMs: 5000 });
-        claudeExitCountry = parseCloudflareTrace(trace.body).country;
-        claudeTraceMatch = trace.status >= 200 && trace.status < 300 && isSupportedOverseasRegion(claudeExitCountry) &&
-          (!exitCountry || claudeExitCountry?.toUpperCase() === exitCountry.toUpperCase());
-      } catch { /* A failed trace cannot confirm matching egress. */ }
+    const targetSources = focusSource === 'antigravity' || focusSource === 'subscription'
+      ? (probeMap[focusSource] ? [focusSource] : [])
+      : ALL_BUILTIN_MODEL_SOURCES.filter(
+          source =>
+            (sourceState.connectedSources[source] === true || source === 'subscription' || source === 'antigravity' || source === focusSource) &&
+            effectiveUseProxyForSource(merged, source, sourceState.internationalSources) &&
+            Boolean(probeMap[source]),
+        );
+
+    const shouldProbeClaude =
+      (focusSource === 'subscription' ||
+        (!focusSource && effectiveUseProxyForSource(merged, 'subscription', sourceState.internationalSources))) &&
+      Boolean(this.deps.claudeTraceUrl || traceUrls === DEFAULT_TRACE_URLS);
+
+    const shouldProbeGoogleAuth =
+      (focusSource === 'antigravity' ||
+        (!focusSource && effectiveUseProxyForSource(merged, 'antigravity', sourceState.internationalSources))) &&
+      Boolean(this.deps.googleAuthProbeUrl || traceUrls === DEFAULT_TRACE_URLS);
+
+    const domainCheckTasks: Array<Promise<ProxyDomainCheck>> = [];
+    if (shouldProbeClaude) {
+      domainCheckTasks.push(this.probeClaudeAuthDomain(endpoint, exitCountry));
+    }
+    if (shouldProbeGoogleAuth) {
+      domainCheckTasks.push(this.probeGoogleAuthDomain(endpoint, exitCountry));
     }
 
-    const sources: ProxySourceReachability[] = await Promise.all(
-      activeProxiedSources.map(async (source): Promise<ProxySourceReachability> => {
-        const targetUrl = probeMap[source]!;
-        try {
-          const res = await probeHttpThroughProxy(targetUrl, endpoint, { method: 'HEAD', timeoutMs: 5000 });
-          return {
-            source,
-            ok: res.status > 0 && res.status < 500,
-            latencyMs: res.latencyMs,
-            status: res.status,
-          };
-        } catch (error) {
-          return {
-            source,
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }),
-    );
+    const [domainChecks, sources] = await Promise.all([
+      Promise.all(domainCheckTasks),
+      Promise.all(
+        targetSources.map(async (source): Promise<ProxySourceReachability> => {
+          const targetUrl = probeMap[source]!;
+          const domain = probeDomainForSource(source, targetUrl);
+          try {
+            const res = await probeHttpThroughProxy(targetUrl, endpoint, { method: 'HEAD', timeoutMs: 5000 });
+            const blockedStatus =
+              (source === 'subscription' || source === 'antigravity') && (res.status === 403 || res.status === 503);
+            const ok = res.status > 0 && res.status < 500 && !blockedStatus;
+            return {
+              source,
+              ...(domain ? { domain } : {}),
+              ok,
+              latencyMs: res.latencyMs,
+              status: res.status,
+              ...(!ok ? { error: `HTTP ${res.status}` } : {}),
+            };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return {
+              source,
+              ...(domain ? { domain } : {}),
+              ok: false,
+              timedOut: isTimeoutErrorMessage(message),
+              error: message,
+            };
+          }
+        }),
+      ),
+    ]);
+
+    const claudeCheck = domainChecks.find(check => check.source === 'subscription');
+    const claudeExitCountry = claudeCheck?.exitCountry;
+    const claudeTraceMatch = claudeCheck ? claudeCheck.status === 'ok' : undefined;
 
     return {
       ok: true,
       result: {
         ok: true,
+        ...(focusSource ? { focusSource } : {}),
         effectiveProxyUrl,
         ...(latencyMs !== undefined ? { latencyMs } : {}),
         ...(exitIp ? { exitIp } : {}),
         ...(exitCountry ? { exitCountry, regionSupported: isSupportedOverseasRegion(exitCountry) } : {}),
-        claudeExitCountry,
-        claudeTraceMatch,
-        guardChecks: { failClosed: merged.failClosed, remoteDns: Boolean(endpoint), oauthWindowProtected: Boolean(endpoint) },
+        ...(claudeExitCountry !== undefined ? { claudeExitCountry } : {}),
+        ...(claudeTraceMatch !== undefined ? { claudeTraceMatch } : {}),
+        domainChecks,
+        guardChecks: { failClosed: merged.failClosed, remoteDns: Boolean(endpoint) },
         sources,
       },
     };
+  }
+
+  private async probeClaudeAuthDomain(
+    endpoint: ResolvedProxyEndpoint | null,
+    baselineCountry?: string,
+  ): Promise<ProxyDomainCheck> {
+    const domain = 'claude.ai';
+    try {
+      const trace = await probeHttpThroughProxy(
+        this.deps.claudeTraceUrl ?? DEFAULT_CLAUDE_TRACE_URL,
+        endpoint,
+        { method: 'GET', timeoutMs: 5000 },
+      );
+      if (trace.status === 403 || trace.status === 503) {
+        return {
+          source: 'subscription',
+          domain,
+          kind: 'auth',
+          status: 'blocked',
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: trace.status,
+          latencyMs: trace.latencyMs,
+          error: `HTTP ${trace.status}`,
+        };
+      }
+      if (trace.status < 200 || trace.status >= 300) {
+        return {
+          source: 'subscription',
+          domain,
+          kind: 'auth',
+          status: 'unreachable',
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: trace.status,
+          latencyMs: trace.latencyMs,
+          error: `HTTP ${trace.status}`,
+        };
+      }
+      const claudeCountry = parseCloudflareTrace(trace.body).country;
+      if (!claudeCountry) {
+        return {
+          source: 'subscription',
+          domain,
+          kind: 'auth',
+          status: 'unreachable',
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: trace.status,
+          latencyMs: trace.latencyMs,
+          error: 'Missing exit region in trace response',
+        };
+      }
+      if (!isSupportedOverseasRegion(claudeCountry)) {
+        return {
+          source: 'subscription',
+          domain,
+          kind: 'auth',
+          status: 'unsupported_region',
+          exitCountry: claudeCountry,
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: trace.status,
+          latencyMs: trace.latencyMs,
+        };
+      }
+      if (
+        baselineCountry &&
+        isSupportedOverseasRegion(baselineCountry) &&
+        claudeCountry.toUpperCase() !== baselineCountry.toUpperCase()
+      ) {
+        return {
+          source: 'subscription',
+          domain,
+          kind: 'auth',
+          status: 'cross_region',
+          exitCountry: claudeCountry,
+          baselineCountry,
+          httpStatus: trace.status,
+          latencyMs: trace.latencyMs,
+        };
+      }
+      return {
+        source: 'subscription',
+        domain,
+        kind: 'auth',
+        status: 'ok',
+        exitCountry: claudeCountry,
+        ...(baselineCountry ? { baselineCountry } : {}),
+        httpStatus: trace.status,
+        latencyMs: trace.latencyMs,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        source: 'subscription',
+        domain,
+        kind: 'auth',
+        status: isTimeoutErrorMessage(message) ? 'timeout' : 'unreachable',
+        ...(baselineCountry ? { baselineCountry } : {}),
+        error: message,
+      };
+    }
+  }
+
+  private async probeGoogleAuthDomain(
+    endpoint: ResolvedProxyEndpoint | null,
+    baselineCountry?: string,
+  ): Promise<ProxyDomainCheck> {
+    const domain = 'accounts.google.com';
+    try {
+      const res = await probeHttpThroughProxy(
+        this.deps.googleAuthProbeUrl ?? DEFAULT_GOOGLE_AUTH_PROBE_URL,
+        endpoint,
+        { method: 'HEAD', timeoutMs: 5000 },
+      );
+      if (res.status === 403 || res.status === 503) {
+        return {
+          source: 'antigravity',
+          domain,
+          kind: 'auth',
+          status: 'blocked',
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: res.status,
+          latencyMs: res.latencyMs,
+          error: `HTTP ${res.status}`,
+        };
+      }
+      if (res.status <= 0 || res.status >= 500) {
+        return {
+          source: 'antigravity',
+          domain,
+          kind: 'auth',
+          status: 'unreachable',
+          ...(baselineCountry ? { baselineCountry } : {}),
+          httpStatus: res.status,
+          latencyMs: res.latencyMs,
+          error: `HTTP ${res.status}`,
+        };
+      }
+      return {
+        source: 'antigravity',
+        domain,
+        kind: 'auth',
+        status: 'ok',
+        ...(baselineCountry ? { baselineCountry } : {}),
+        httpStatus: res.status,
+        latencyMs: res.latencyMs,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        source: 'antigravity',
+        domain,
+        kind: 'auth',
+        status: isTimeoutErrorMessage(message) ? 'timeout' : 'unreachable',
+        ...(baselineCountry ? { baselineCountry } : {}),
+        error: message,
+      };
+    }
   }
 }

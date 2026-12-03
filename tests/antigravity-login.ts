@@ -46,6 +46,47 @@ export function registerAntigravityLoginTests(h: Harness): void {
     } finally { await f.close(); }
   });
 
+  h.test('both Antigravity and Claude Code launch the system browser even when isolated proxy is active', async () => {
+    let embeddedWindows = 0;
+    const checkedSources: string[] = [];
+    const f = await fixture(undefined, {
+      credentials: {
+        readClaudeOAuth: async () => ({ value: null }),
+        readClaudeAccounts: async () => ({ accounts: [] }),
+        writeClaudeAccounts: async () => ({ success: true }),
+        writeClaudeOAuth: async () => ({ success: true }),
+        removeClaudeOAuth: async () => true,
+        readLocalClaudeCredential: async () => ({ present: false }),
+        readCursorCredential: async () => ({ present: false }),
+        readQoderIdeCredential: async () => ({ present: false }),
+        readAntigravityKeychainSecret: async () => ({ present: false }),
+        readQwenWorkCredential: async () => ({ present: false }),
+        readWorkBuddyCredential: async () => ({ present: false }),
+      },
+      checkSourceEgress: async source => {
+        checkedSources.push(source);
+        return { allowed: true, hasIsolatedProxy: true };
+      },
+      openOAuthWindow: async () => { embeddedWindows++; return { handled: true }; },
+    });
+    try {
+      const agStart = await f.service.antigravityStart();
+      assert.deepEqual(agStart, f.data.start);
+      assert.equal(embeddedWindows, 0, 'Antigravity never opens an embedded Electron OAuth window');
+      assert.deepEqual(f.urls, [f.data.start.authUrl], 'Antigravity opens the system external browser');
+      assert.deepEqual(checkedSources, ['antigravity']);
+
+      const claudePending = f.service.claudeLogin();
+      await waitFor(() => f.urls.length === 2, 3000, 'Claude Code opens the system external browser');
+      assert.equal(embeddedWindows, 0, 'Claude Code never opens an embedded Electron OAuth window');
+      assert(f.urls[1]!.includes('/oauth/authorize'), 'Claude Code authorization URL opened externally');
+      assert.deepEqual(checkedSources, ['antigravity', 'subscription']);
+      await f.service.close();
+      const claudeResult = await claudePending as { ok?: boolean };
+      assert.equal(claudeResult.ok, false);
+    } finally { await f.close(); }
+  });
+
   h.test('browser authorization uses named login methods and publishes only a completed account', async () => {
     const data = await vector(); let polls = 0;
     const f = await fixture(async method => method === 'antigravity/loginStart' ? data.start
