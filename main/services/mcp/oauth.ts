@@ -36,6 +36,15 @@ function initializeMessage(text: string, eventStream: boolean): JsonObject | und
   return undefined;
 }
 
+const REFRESH_LEEWAY_MS: number = 300_000;
+const DEFAULT_TOKEN_TTL_MS: number = 3_600_000;
+function tokenTtlMs(tokens: JsonObject): number {
+  return typeof tokens.expires_in === 'number' && tokens.expires_in >= 0 && Number.isSafeInteger(tokens.expires_in * 1000) ? tokens.expires_in * 1000 : DEFAULT_TOKEN_TTL_MS;
+}
+function refreshLeewayMs(tokens: JsonObject): number {
+  return Math.min(REFRESH_LEEWAY_MS, Math.floor(tokenTtlMs(tokens) / 2));
+}
+
 /** Host-side discovery, DCR and token exchange. Only the injected secure store persists secrets. */
 export class McpOAuthService {
   private readonly pending = new Map<string, { controller: AbortController; promise: Promise<Json> }>();
@@ -74,7 +83,7 @@ export class McpOAuthService {
     abort(flow); if (!await this.deps.credentials.removeMcpOAuthRecord(flow.key, part)) throw new CredentialFailure('MCP credential delete failed'); abort(flow);
   }
   private async saveTokens(flow: Flow, tokens: JsonObject): Promise<void> {
-    const ttl = typeof tokens.expires_in === 'number' && Number.isSafeInteger(tokens.expires_in * 1000) ? tokens.expires_in * 1000 : 3_600_000;
+    const ttl = tokenTtlMs(tokens);
     const expiresAt = Date.now() + ttl; if (!Number.isSafeInteger(expiresAt)) throw new Error('Invalid OAuth token lifetime');
     await this.write(flow, 'tokens', { tokens, expiresAt });
   }
@@ -199,7 +208,7 @@ export class McpOAuthService {
   private async accessToken(flow: Flow): Promise<string | undefined> {
     const bundle = await this.read(flow, 'tokens'); if (!bundle) return undefined;
     const tokens = object(bundle.tokens), access = string(tokens.access_token); if (!access) return undefined;
-    if (!string(tokens.refresh_token) || typeof bundle.expiresAt !== 'number' || bundle.expiresAt - Date.now() > 300_000) return access;
+    if (!string(tokens.refresh_token) || typeof bundle.expiresAt !== 'number' || bundle.expiresAt - Date.now() > refreshLeewayMs(tokens)) return access;
     const discovery = await this.read(flow, 'discovery'), client = await this.read(flow, 'client'); if (!discovery || !client) return access;
     try { const fresh = await this.refresh(flow, discovery, client, string(tokens.refresh_token)); await this.saveTokens(flow, fresh); return string(fresh.access_token) || access; }
     catch (error) { if (error instanceof CredentialFailure) throw error; abort(flow); return access; }

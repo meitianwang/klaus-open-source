@@ -25,7 +25,7 @@ function credentials() {
   };
   return { store, values, operations, record: (key: string, part: McpOAuthPart) => object(values.get(id(key, part))) };
 }
-interface Options { redirectUri?: string; stateMismatch?: boolean; dcrFailure?: boolean; tokenFailure?: boolean; metadataFailure?: boolean; wrongResource?: boolean; noExplicitMetadata?: boolean; noMetadata?: boolean; sse?: boolean; public?: boolean; invalidInitialize?: boolean; confidential?: boolean; hungProbe?: boolean }
+interface Options { redirectUri?: string; stateMismatch?: boolean; dcrFailure?: boolean; tokenFailure?: boolean; metadataFailure?: boolean; wrongResource?: boolean; noExplicitMetadata?: boolean; noMetadata?: boolean; sse?: boolean; public?: boolean; invalidInitialize?: boolean; confidential?: boolean; hungProbe?: boolean; tokenExpiresIn?: number }
 async function fixture(options: Options = {}) {
   let base = '', stateMismatch = options.stateMismatch ?? false, invalidRefresh = false, registrations = 0, opens = 0;
   const redirect = options.redirectUri ?? await callbackUri(), requests: Array<{ path: string; method: string; headers: Record<string, string | string[] | undefined>; body: string }> = [], authorizations: URL[] = [];
@@ -66,12 +66,13 @@ async function fixture(options: Options = {}) {
         const params = new URLSearchParams(body);
         if (params.get('grant_type') === 'refresh_token' && invalidRefresh) { json(response, { error: 'invalid_client', error_description: 'client revoked' }, 400); return; }
         if (options.tokenFailure) { json(response, { error: 'invalid_grant', error_description: 'fixture grant rejected' }, 400); return; }
+        const expiresIn = options.tokenExpiresIn ?? 3600;
         if (params.get('grant_type') === 'authorization_code') {
           const auth = authorizations.at(-1)!;
           assertEqual(createHash('sha256').update(params.get('code_verifier')!).digest('base64url'), auth.searchParams.get('code_challenge'), 'actual PKCE proof reaches token endpoint');
           assertEqual(params.get('redirect_uri'), redirect, 'actual registered redirect');
-          json(response, { access_token: 'fixture-access', token_type: 'Bearer', expires_in: 3600, refresh_token: 'fixture-refresh', scope: 'challenge.read', dropMe: 'unmodelled' });
-        } else json(response, { access_token: 'refreshed-access', token_type: 'Bearer', expires_in: 3600 });
+          json(response, { access_token: 'fixture-access', token_type: 'Bearer', expires_in: expiresIn, refresh_token: 'fixture-refresh', scope: 'challenge.read', dropMe: 'unmodelled' });
+        } else json(response, { access_token: 'refreshed-access', token_type: 'Bearer', expires_in: expiresIn });
         return;
       }
       json(response, {}, 404);
@@ -123,6 +124,23 @@ export function registerMcpOAuthTests(h: Harness): void {
       c.values.set(key + ':tokens', { tokens: { access_token: 'expired-access', refresh_token: 'fixture-refresh' }, expiresAt: 0 }); f.invalidRefresh(true);
       assertEqual(object(await service.authenticate(f.config)).status, 'authenticated', 'invalid client recovers interactively'); assertEqual(f.registrations(), 2, 'stale client replaced'); assertEqual(f.opens(), 2, 'one fresh browser action');
       assert(c.operations.includes('remove:tokens') && c.operations.includes('remove:client'), 'stale records explicitly revoked');
+    } finally { await service.close(); await f.close(); }
+  });
+  h.test('short-lived MCP grants are reused until half their lifetime has elapsed', async () => {
+    const f = await fixture({ tokenExpiresIn: 300 }), c = credentials(), service = new McpOAuthService({ credentials: c.store, openExternal: f.openExternal, redirectUri: f.redirect });
+    try {
+      const tokenCalls = () => f.requests.filter(row => row.path === '/token');
+      assertEqual(object(await service.authenticate(f.config)).status, 'authenticated', 'initial 5-minute grant');
+      assertEqual(tokenCalls().length, 1, 'initial verification reuses fresh 5-minute grant without immediate refresh');
+      const key = mcpOAuthServerKey(f.config);
+      c.values.set(key + ':tokens', { ...c.record(key, 'tokens'), expiresAt: Date.now() + 200_000 });
+      assertEqual(object(await service.authenticate(f.config)).status, 'authenticated', 'reused above half lifetime');
+      assertEqual(tokenCalls().length, 1, 'above half lifetime does not refresh');
+      c.values.set(key + ':tokens', { ...c.record(key, 'tokens'), expiresAt: Date.now() + 140_000 });
+      assertEqual(object(await service.authenticate(f.config)).status, 'authenticated', 'proactively refreshed below half lifetime');
+      assertEqual(tokenCalls().length, 2, 'refresh runs once within half lifetime');
+      assertEqual(new URLSearchParams(tokenCalls().at(-1)!.body).get('grant_type'), 'refresh_token', 'refresh grant used');
+      assertEqual(f.opens(), 1, 'short-lived refresh opens no browser');
     } finally { await service.close(); await f.close(); }
   });
   h.test('MCP discovery failures are visible while state and token failures decline without phantom credentials', async () => {
