@@ -3597,6 +3597,10 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 .composer-execution-mode-select {
   flex: 0 0 auto;
 }
+#execution-mode-select[hidden],
+.composer-execution-mode-select[hidden] {
+  display: none !important;
+}
 #execution-mode-select .kls-select-trigger {
   color: var(--fg-tertiary);
   gap: 6px;

@@ -191,7 +191,7 @@ export class ChannelTurns {
           ...(typeof context.threadId === 'string' ? { threadId: context.threadId } : {}),
           ...(ownerBot ? { botId: ownerBot.id } : {}) };
         row = object(await this.deps.sessions.newSession({
-          ...(ownerBot ? { localWorkdir: ownerBot.botDir } : {}),
+          ...(ownerBot ? { localWorkdir: ownerBot.botDir, orchestrationModeOverride: false, ultraModeOverride: false } : {}),
           title: `${definition.name} · ${string(context.senderLabel) || string(context.targetId)}`.slice(0, 300),
           hostMetadata: {
             threadSource: 'channel',

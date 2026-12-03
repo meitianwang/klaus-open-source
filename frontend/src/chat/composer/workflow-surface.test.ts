@@ -3,10 +3,36 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from 'typescript'
-import { goalSurfaceControlsAvailable, goalSurfaceEligible, removeSideWorkflowControls } from './workflow-surface'
+import {
+  executionModeSurfaceEligible,
+  goalSurfaceControlsAvailable,
+  goalSurfaceEligible,
+  planSurfaceEligible,
+  removeSideWorkflowControls,
+} from './workflow-surface'
 
-for (const session of [null, { role: 'main' }, { role: 'main', threadSource: 'user' }]) test(`local and new-worktree drafts allow Goal: ${JSON.stringify(session)}`, () => {
+for (const session of [null, { role: 'main' }, { role: 'main', threadSource: 'user' }]) test(`local and new-worktree drafts allow Goal, Plan, and Execution Mode: ${JSON.stringify(session)}`, () => {
   expect(goalSurfaceEligible(session, false)).toBe(true)
+  expect(planSurfaceEligible(session)).toBe(true)
+  expect(executionModeSurfaceEligible(session)).toBe(true)
+})
+for (const session of [
+  { threadSource: 'bot' },
+  { hostMetadata: { threadSource: 'bot' } },
+  { botRole: 'home' },
+  { hostMetadata: { botRole: 'group-member' } },
+  { hostMetadata: { botCoordinatorId: 'bot-1' } },
+]) test(`Bot coordinator sessions hide Execution Mode, Plan, and Goal surfaces: ${JSON.stringify(session)}`, () => {
+  expect(executionModeSurfaceEligible(session)).toBe(false)
+  expect(planSurfaceEligible(session)).toBe(false)
+  expect(goalSurfaceControlsAvailable(session, false)).toBe(false)
+  expect(goalSurfaceEligible(session, false)).toBe(false)
+})
+test('explicit Bot home flag hides Execution Mode, Plan, and Goal surfaces even before metadata arrives', () => {
+  expect(executionModeSurfaceEligible({ role: 'main' }, true)).toBe(false)
+  expect(planSurfaceEligible({ role: 'main' }, true)).toBe(false)
+  expect(goalSurfaceControlsAvailable({ role: 'main' }, false, true)).toBe(false)
+  expect(goalSurfaceEligible({ role: 'main' }, false, true)).toBe(false)
 })
 for (const session of [{ role: 'side_task' }, { archived: true }, { threadSource: 'automation' }]) test(`ineligible conversation has no Goal mutation surface: ${JSON.stringify(session)}`, () => {
   expect(goalSurfaceEligible(session, false)).toBe(false)

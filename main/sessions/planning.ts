@@ -21,7 +21,7 @@ export class SessionPlanning {
       : await this.sessions.requestSession(id, method, params);
     const snapshot = planningSnapshot(reply.planning);
     if (!snapshot) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned an invalid planning snapshot');
-    if (this.configRoot && ['session/collaborationMode', 'session/plans'].includes(method) && snapshot.revision === 0 && sessionSpecMode(id, this.configRoot).enabled) {
+    if (this.configRoot && ['session/collaborationMode', 'session/plans'].includes(method) && snapshot.revision === 0 && !this.sessions.isBotCoordinatorSession(id) && sessionSpecMode(id, this.configRoot).enabled) {
       return this.serialize(id, async () => {
         const current = this.state.workflows.mode(id);
         if (current && current.revision > 0) return { ...reply, planning: current as unknown as Json };
@@ -45,6 +45,9 @@ export class SessionPlanning {
   get(id: string): Promise<JsonObject> { return this.request(id, 'session/collaborationMode'); }
   setMode(id: string, value: JsonObject): Promise<JsonObject> {
     if (value.mode !== 'default' && value.mode !== 'plan') throw new IpcHandlerError('BAD_REQUEST', 'mode must be default or plan');
+    if (value.mode === 'plan' && this.sessions.isBotCoordinatorSession(id)) {
+      throw new IpcHandlerError('PLANNING_UNAVAILABLE', 'Bot coordinator conversations do not support plan mode');
+    }
     const mode = value.mode, expectedRevision = revision(value.expectedRevision, false);
     return this.serialize(id, () => this.request(id, 'session/setCollaborationMode', { mode,
       ...(expectedRevision !== undefined ? { expectedRevision } : {}) }));

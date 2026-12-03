@@ -13,6 +13,9 @@ import {
   setSessionThinkingLevel,
 } from '../main/services/session-store';
 import { buildSessionInit } from '../main/services/session-init';
+import { SessionPlanning } from '../main/sessions/planning';
+import { projectSessionRows } from '../main/sessions/service';
+import { IpcHandlerError } from '../main/ipc/registry';
 import { inferenceInit, replaceInferenceInit } from '../main/sessions/inference';
 import { projectEngineEvent } from '../main/ipc/project';
 import { ChatEventForwarder, SessionEventPump } from '../main/sessions/events';
@@ -410,6 +413,97 @@ h.test('switching back to Default mode clears cross-session defaults and skips n
   await service.setOrchestrationMode({ sessionId: 's1', enabled: false });
   await service.setUltraMode({ sessionId: 's1', enabled: false });
   assert.deepEqual(pushed, []);
+});
+
+h.test('Bot coordinator sessions are locked to default work, plan, and goal modes across init, composer, planning, and row projection', async () => {
+  const root = fresh();
+  const values = runtimePolicyConfig(presetRuntimePolicy('default')) as JsonObject;
+  const botSessionId = 'bot-home-locked';
+  const service = new ComposerService({
+    configRoot: root,
+    push: () => {},
+    onSessionConfigChanged: () => {},
+    isBotCoordinatorSession: id => id === botSessionId,
+    request: async (method: string, raw: Json) => {
+      if (method === 'config/read') return { values: structuredClone(values), resolved: structuredClone(values), version: '1' };
+      if (method === 'config/batchWrite') {
+        const params = object(raw);
+        for (const item of params.edits as Json[]) {
+          const edit = object(item);
+          if (edit.value === null) delete values[String(edit.keyPath)];
+          else values[String(edit.keyPath)] = edit.value!;
+        }
+        return { version: '1' };
+      }
+      return {};
+    },
+  });
+
+  // Enable orchestration globally on a regular session first.
+  await service.setOrchestrationMode({ sessionId: 'regular-1', enabled: true });
+  assert.equal(readSessionOrchestrationMode('', root), true);
+
+  // Bot session reads report false and reject enabling orchestration/parallel/ultra without clearing global defaults.
+  assert.deepEqual(await service.getOrchestrationMode(botSessionId), { enabled: false });
+  assert.deepEqual(await service.getUltraMode(botSessionId), { enabled: false });
+  await assert.rejects(
+    () => service.setOrchestrationMode({ sessionId: botSessionId, enabled: true }),
+    (error: unknown) => error instanceof IpcHandlerError && error.code === 'WORK_MODE_UNAVAILABLE',
+  );
+  await assert.rejects(
+    () => service.setUltraMode({ sessionId: botSessionId, enabled: true }),
+    (error: unknown) => error instanceof IpcHandlerError && error.code === 'WORK_MODE_UNAVAILABLE',
+  );
+  await assert.rejects(
+    () => service.setModel({ sessionId: botSessionId, mode: 'auto', ultraMode: true }),
+    (error: unknown) => error instanceof IpcHandlerError && error.code === 'WORK_MODE_UNAVAILABLE',
+  );
+  assert.deepEqual(await service.setOrchestrationMode({ sessionId: botSessionId, enabled: false }), { ok: true });
+  assert.deepEqual(await service.setUltraMode({ sessionId: botSessionId, enabled: false }), { ok: true });
+  assert.equal(readSessionOrchestrationMode('', root), true);
+
+  // Session init with forceDefaultWorkMode strips orchestration, ultra, plan, and goal tools.
+  const init = buildSessionInit({
+    rendererId: botSessionId,
+    cwd: root,
+    configRoot: root,
+    collaborationMode: 'plan',
+    forceDefaultWorkMode: true,
+    resolvedAuth: { kind: 'engineModel', selection: 'subscription:opus', source: 'subscription' },
+  });
+  assert.equal(init.ok, true);
+  if (init.ok) {
+    assert.equal(init.init.orchestrationMode, undefined);
+    assert.equal(init.init.collaborationMode, 'default');
+    assert.equal(object(init.init.config).ultraMode, false);
+    assert.equal(object(init.init.config).goal, false);
+  }
+
+  // Planning rejects entering plan mode on Bot coordinator sessions while still allowing default.
+  const state = new HostState();
+  const planning = new SessionPlanning({
+    isBotCoordinatorSession: (id: string) => id === botSessionId,
+    requestThreadWorkflow: async () => ({ planning: { mode: 'default', revision: 1, plans: [] } }),
+    assertWorkflowThread: () => {},
+  } as never, state, root);
+  await assert.rejects(
+    async () => planning.setMode(botSessionId, { mode: 'plan' }),
+    (error: unknown) => error instanceof IpcHandlerError && error.code === 'PLANNING_UNAVAILABLE',
+  );
+  const reset = await planning.setMode(botSessionId, { mode: 'default' });
+  assert.equal(object(reset.planning).mode, 'default');
+
+  // Session row projection marks Bot home and Bot-coordinated threads as goal-ineligible.
+  const projected = projectSessionRows(
+    [
+      { id: botSessionId, hostMetadata: { threadSource: 'bot', botId: 'bot-1', botRole: 'home' } },
+      { id: 'bot-chan-1', hostMetadata: { threadSource: 'channel', botCoordinatorId: 'bot-1' } },
+    ],
+    state,
+    (id: string) => (id === botSessionId ? { botId: 'bot-1' } : null),
+  );
+  assert.equal(object(projected[0]).goalPursuitEligible, false);
+  assert.equal(object(projected[1]).goalPursuitEligible, false);
 });
 
 void h.finish(process.argv[2] ?? join(tmpdir(), 'orchestration-mode-result.json'), 'orchestration-mode').then(code => {

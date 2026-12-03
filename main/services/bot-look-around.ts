@@ -127,6 +127,8 @@ export interface BotLookAroundDeps {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
+    orchestrationModeOverride?: boolean;
+    ultraModeOverride?: boolean;
     hostMetadata: JsonObject;
     beforeInit?: (rendererId: string) => (() => void) | void;
   }): Promise<Json>;
@@ -713,6 +715,8 @@ export class BotLookAroundService {
         title: `${bot.name} · Look-around`,
         localWorkdir: bot.botDir,
         runtimePolicyOverride: readOnlyPolicy,
+        orchestrationModeOverride: false,
+        ultraModeOverride: false,
         hostMetadata: {
           threadSource: 'bot',
           botId: bot.id,

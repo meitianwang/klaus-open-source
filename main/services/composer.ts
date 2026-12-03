@@ -36,6 +36,7 @@ export interface ComposerDeps {
   engineSettings?: EngineSettings;
   sessionCwd?: (sessionId: string) => Promise<string | undefined>;
   runtimePolicyProjection?: RuntimePolicyProjection;
+  isBotCoordinatorSession?: (sessionId: string) => boolean;
 }
 const LEVELS: readonly string[] = THINKING_LEVELS;
 const PERMISSIONS = ['default', 'auto', 'bypassPermissions'];
@@ -241,6 +242,10 @@ export class ComposerService {
       // rung on the model channel; route it to its own switch.
       let ultraAlias = false;
       if (thinkingSelection === 'ultra') { ultraAlias = true; thinkingSelection = undefined; }
+      const isBotSession = Boolean(sessionId && this.deps.isBotCoordinatorSession?.(sessionId));
+      if (isBotSession && (ultraAlias || payload.ultraMode === true)) {
+        throw new IpcHandlerError('WORK_MODE_UNAVAILABLE', 'Bot coordinator conversations always run in default mode');
+      }
       const explicitThinking = thinkingSelection;
       // Source activation (`mode === 'auto'` with an explicit `source`) restores
       // the last concrete model and reasoning configuration chosen on that source,
@@ -548,6 +553,7 @@ export class ComposerService {
     catch { return { level }; }
   }
   async getUltraMode(sessionId: string): Promise<Json> {
+    if (sessionId && this.deps.isBotCoordinatorSession?.(sessionId)) return { enabled: false };
     return { enabled: readSessionUltraMode(sessionId, this.configRoot) };
   }
   /**
@@ -567,6 +573,10 @@ export class ComposerService {
     return this.mutations.run(async () => {
       assertCurrent?.();
       const sessionId = sessionIdOf(payload);
+      if (sessionId && this.deps.isBotCoordinatorSession?.(sessionId)) {
+        if (enabled) throw new IpcHandlerError('WORK_MODE_UNAVAILABLE', 'Bot coordinator conversations always run in default mode');
+        return { ok: true };
+      }
       const previous = readSessionUltraMode(sessionId, this.configRoot);
       const previousDefaultUltra = payload.updateDefaults !== false && sessionId
         ? readSessionUltraMode('', this.configRoot)
@@ -609,6 +619,7 @@ export class ComposerService {
     });
   }
   async getOrchestrationMode(sessionId: string): Promise<Json> {
+    if (sessionId && this.deps.isBotCoordinatorSession?.(sessionId)) return { enabled: false };
     return { enabled: readSessionOrchestrationMode(sessionId, this.configRoot) };
   }
   async setOrchestrationMode(payload: JsonObject, assertCurrent?: () => void): Promise<Json> {
@@ -624,6 +635,10 @@ export class ComposerService {
     return this.mutations.run(async () => {
       assertCurrent?.();
       const sessionId = sessionIdOf(payload);
+      if (sessionId && this.deps.isBotCoordinatorSession?.(sessionId)) {
+        if (enabled) throw new IpcHandlerError('WORK_MODE_UNAVAILABLE', 'Bot coordinator conversations always run in default mode');
+        return { ok: true };
+      }
       const previous = readSessionOrchestrationMode(sessionId, this.configRoot);
       const previousDefaultOrchestration = payload.updateDefaults !== false && sessionId
         ? readSessionOrchestrationMode('', this.configRoot)

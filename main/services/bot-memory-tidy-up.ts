@@ -607,6 +607,8 @@ export interface BotMemoryTidyUpDeps {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
+    orchestrationModeOverride?: boolean;
+    ultraModeOverride?: boolean;
     hostMetadata: Record<string, Json>;
     beforeInit?: (rendererId: string) => (() => void) | void;
   }) => Promise<Json>;
@@ -1078,6 +1080,8 @@ export class BotMemoryTidyUpService {
         title: `${bot.name} · Memory Tidy-up`,
         localWorkdir: bot.botDir,
         runtimePolicyOverride: readOnlyPolicy,
+        orchestrationModeOverride: false,
+        ultraModeOverride: false,
         hostMetadata: {
           threadSource: 'bot',
           botId: bot.id,

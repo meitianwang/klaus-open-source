@@ -167,6 +167,8 @@ export interface BotGroupsDeps {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride?: RuntimePolicy;
+    orchestrationModeOverride?: boolean;
+    ultraModeOverride?: boolean;
     hostMetadata: JsonObject;
     beforeInit?: (rendererId: string) => (() => void) | void;
   }): Promise<Json>;
@@ -571,6 +573,8 @@ export class BotGroupsService {
     const created = object(await this.deps.newSession({
       title: `${groupName} · ${bot.name}`,
       localWorkdir: bot.botDir,
+      orchestrationModeOverride: false,
+      ultraModeOverride: false,
       ...(bot.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),
       hostMetadata: {
         threadSource: 'bot',

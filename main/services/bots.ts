@@ -212,6 +212,8 @@ export interface BotsServiceDeps {
       localWorkdir?: string;
       title?: string;
       runtimePolicyOverride?: RuntimePolicy;
+      orchestrationModeOverride?: boolean;
+      ultraModeOverride?: boolean;
       hostMetadata?: Record<string, Json>;
       beforeInit?: (rendererId: string) => (() => void) | void;
     }): Promise<Json>;
@@ -1254,6 +1256,8 @@ export class BotsService {
       const created = object(await this.deps.sessions.newSession({
         localWorkdir: current.botDir,
         title: current.name,
+        orchestrationModeOverride: false,
+        ultraModeOverride: false,
         ...(current.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),
         hostMetadata: {
           threadSource: 'bot',

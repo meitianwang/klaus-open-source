@@ -411,6 +411,8 @@ export interface SessionServiceDeps {
   runtimePolicyProjection?: RuntimePolicyProjection;
   productContextNote?: (rendererId: string) => string;
   resolveBotHomeSession?: (sessionId: string, cwd?: string | null) => { botId: string } | null;
+  /** Returns true for Bot coordinator/internal sessions locked to default work/plan/goal modes. */
+  isBotCoordinatorSession?: (sessionId: string) => boolean;
   onReplyCompleted?: (rendererId: string, completedAt: number, promoted: boolean) => void;
   providers?: Omit<SessionProviderDeps, 'request' | 'configRoot'>;
   onDeleted?: (rendererId: string, options?: { preserveFriendScope: boolean }) => void | Promise<void>;
@@ -1926,11 +1928,21 @@ export class SessionService {
     if (!this.closing) this.deps.onDisconnected?.(engine.generation);
   }
 
+  isBotCoordinatorSession(rendererId: string): boolean {
+    if (!rendererId) return false;
+    return Boolean(this.deps.isBotCoordinatorSession?.(rendererId) || this.deps.resolveBotHomeSession?.(rendererId));
+  }
+
   private async buildProviderInit(options: SessionInitOptions, changeId?: string) {
     const modelPreferenceRevision = this.deps.state.modelPreferenceRevision(options.rendererId);
     const scoped = friendSessionScope(this.configRoot, options.rendererId);
     const seed = scoped ? friendPolicySeed(scoped, options.rendererId, this.configRoot) : undefined;
-    const built = await buildSessionInitAsync(scoped ? { ...options, runtimePolicyOverride: seed } : options, {
+    const forceDefaultWorkMode = options.forceDefaultWorkMode === true || this.isBotCoordinatorSession(options.rendererId);
+    const initOptions: SessionInitOptions = {
+      ...(scoped ? { ...options, runtimePolicyOverride: seed } : options),
+      ...(forceDefaultWorkMode ? { forceDefaultWorkMode: true, collaborationMode: 'default' as const } : {}),
+    };
+    const built = await buildSessionInitAsync(initOptions, {
       ...this.deps.providers,
       ...(changeId ? { changeId } : {}),
       configRoot: this.configRoot,
@@ -2750,13 +2762,16 @@ export class SessionService {
   /** Ownership eligibility is checked before owned files or model activation. */
   async assertGoalPursuitEligible(rendererId: string): Promise<void> {
     this.assertWorkflowThread(rendererId);
-    if (this.isSideTask(rendererId) || friendSessionScope(this.configRoot, rendererId) || this.deps.state.hasTaskResourceScope(rendererId)) {
+    if (this.isSideTask(rendererId) || this.isBotCoordinatorSession(rendererId) || friendSessionScope(this.configRoot, rendererId) || this.deps.state.hasTaskResourceScope(rendererId)) {
       throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
     }
     const captured = this.deps.state.liveSession(rendererId);
     try {
       const row = await this.threadRow(rendererId), metadata = object(row.hostMetadata ?? row.host_metadata);
-      if (row.threadSource === 'friend' || metadata?.threadSource === 'friend' || object(metadata?.friendTask)) throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
+      if (
+        row.threadSource === 'friend' || metadata?.threadSource === 'friend' || object(metadata?.friendTask)
+        || row.threadSource === 'bot' || metadata?.threadSource === 'bot' || typeof metadata?.botCoordinatorId === 'string'
+      ) throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
     } catch (error) {
       // A newly acknowledged lazy session can own its identity before its first rollout.
       if (!(error instanceof IpcHandlerError && error.code === 'SESSION_NOT_FOUND' && captured && this.deps.state.liveSession(rendererId) === captured)) throw error;
@@ -2764,7 +2779,7 @@ export class SessionService {
     const reply = await this.requestThreadWorkflow(rendererId, 'session/goal');
     if (reply.goalPursuitEligible !== true) throw new IpcHandlerError('GOAL_UNAVAILABLE', typeof reply.goalPursuitEligibilityNotice === 'string' ? reply.goalPursuitEligibilityNotice : 'This conversation cannot pursue persistent goals');
     this.assertWorkflowThread(rendererId);
-    if (friendSessionScope(this.configRoot, rendererId) || this.deps.state.hasTaskResourceScope(rendererId)) throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
+    if (this.isBotCoordinatorSession(rendererId) || friendSessionScope(this.configRoot, rendererId) || this.deps.state.hasTaskResourceScope(rendererId)) throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
   }
 
   /** Saved workflow operations do not activate a model or create a live session. */
@@ -3347,17 +3362,28 @@ export class SessionService {
         setSessionThinkingLevel(rendererId, options.thinkingOverride, this.configRoot);
       }
     }
+    const isBotCoordinator = this.isBotCoordinatorSession(rendererId)
+      || options.hostMetadata?.threadSource === 'bot'
+      || (typeof options.hostMetadata?.botCoordinatorId === 'string' && options.hostMetadata.botCoordinatorId.trim().length > 0);
     // A draft can carry a work mode picked before its conversation existed. Write
     // it as this conversation's own selection, before the init is built, so the
     // first turn and every later read see it without a second chain of writes.
-    if (typeof options.orchestrationModeOverride === 'boolean') {
-      applySessionOrchestrationSelection(rendererId, options.orchestrationModeOverride, this.configRoot, undefined, { updateDefaults: false });
-    }
-    if (typeof options.ultraModeOverride === 'boolean') {
-      // Ultra clears orchestration inside the same transaction; reading the model
-      // first binds the source-scoped last choice to this conversation's source.
+    // Bot coordinator/internal sessions are always locked to default mode and never
+    // inherit or mutate the user's remembered work-mode defaults.
+    if (isBotCoordinator) {
+      applySessionOrchestrationSelection(rendererId, false, this.configRoot, undefined, { updateDefaults: false });
       readSessionModel(rendererId, this.configRoot);
-      applySessionUltraSelection(rendererId, options.ultraModeOverride, this.configRoot, undefined, { updateDefaults: false });
+      applySessionUltraSelection(rendererId, false, this.configRoot, undefined, { updateDefaults: false });
+    } else {
+      if (typeof options.orchestrationModeOverride === 'boolean') {
+        applySessionOrchestrationSelection(rendererId, options.orchestrationModeOverride, this.configRoot, undefined, { updateDefaults: false });
+      }
+      if (typeof options.ultraModeOverride === 'boolean') {
+        // Ultra clears orchestration inside the same transaction; reading the model
+        // first binds the source-scoped last choice to this conversation's source.
+        readSessionModel(rendererId, this.configRoot);
+        applySessionUltraSelection(rendererId, options.ultraModeOverride, this.configRoot, undefined, { updateDefaults: false });
+      }
     }
     if (options.localWorkdir) bindSessionWorkdir(rendererId, options.localWorkdir, this.configRoot);
     if (options.agentProfile) bindSessionAgent(this.configRoot, rendererId, options.agentProfile);
@@ -3379,7 +3405,8 @@ export class SessionService {
       threadId: rendererId,
       hasProject: requested !== null || workspaceId !== undefined,
       runtimePolicyOverride: options.runtimePolicyOverride,
-      collaborationMode: options.collaborationMode,
+      collaborationMode: isBotCoordinator ? 'default' : options.collaborationMode,
+      ...(isBotCoordinator ? { forceDefaultWorkMode: true } : {}),
       configRoot: this.configRoot,
     }, source?.sideTask === true);
     if (!built.ok) {
@@ -6038,7 +6065,7 @@ function delegationTurnOptions(request: DelegationDeliveryRequest, displayMetada
  *
  * Page validation happens before projection so incomplete snapshots cannot erase the sidebar.
  */
-function projectSessionRows(
+export function projectSessionRows(
   rows: Json[],
   state: HostState,
   resolveBotHomeSession?: (sessionId: string, cwd?: string | null) => { botId: string } | null,
@@ -6073,11 +6100,13 @@ function projectSessionRows(
       const matchedBotHome = resolveBotHomeSession?.(id, rowCwd) ?? null;
       if (metadata.threadSource === 'bot' || matchedBotHome) {
         projected.threadSource = 'bot';
+        projected.goalPursuitEligible = false;
         const resolvedBotId = typeof metadata.botId === 'string' && metadata.botId ? metadata.botId : matchedBotHome?.botId;
         if (resolvedBotId) projected.botId = resolvedBotId;
         projected.botRole = typeof metadata.botRole === 'string' && metadata.botRole ? metadata.botRole : 'home';
       }
     }
+    if (typeof metadata.botCoordinatorId === 'string' && metadata.botCoordinatorId) projected.goalPursuitEligible = false;
     if (typeof metadata.delegatedFrom === 'string' && metadata.delegatedFrom) projected.delegatedFrom = metadata.delegatedFrom;
     if (typeof metadata.initiatedByBotId === 'string' && metadata.initiatedByBotId) {
       projected.initiatedByBotId = metadata.initiatedByBotId;

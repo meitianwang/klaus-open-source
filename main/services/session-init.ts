@@ -389,6 +389,8 @@ export interface SessionInitOptions {
   hasProject?: boolean;
   runtimePolicyOverride?: RuntimePolicy;
   collaborationMode?: 'plan' | 'default';
+  /** Lock a coordinator/internal Bot session to default work, plan, and goal modes. */
+  forceDefaultWorkMode?: boolean;
   configRoot?: string;
   resolvedAuth?: SessionAuthResolution;
 }
@@ -407,6 +409,7 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
     init.threadId = options.threadId;
   }
 
+  const forceDefaultWorkMode = options.forceDefaultWorkMode === true;
   // A host-resolved provider carries the context window; an engine-resolved BYO model has
   // the engine fill it from the definition, so the host sends none (main.rs:2094-2100).
   const storedThinking = thinkingLevelFor(rendererId, configRoot);
@@ -418,11 +421,12 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
     options.hasProject === true,
     null,
     options.runtimePolicyOverride ?? resolveRuntimePolicy({}),
-    readSessionUltraMode(rendererId, configRoot),
+    forceDefaultWorkMode ? false : readSessionUltraMode(rendererId, configRoot),
   );
 
   // Goal tools require explicit user intent; availability does not create an objective.
-  init.config.goal = true;
+  // Bot coordinator conversations disable goal tools outright so they stay a routing layer.
+  init.config.goal = !forceDefaultWorkMode;
   init.config.shellEnvCapture = true;
   if (resolved.source === 'codex' || resolved.supportsFastMode === true) {
     init.config.fastMode = readSessionFastMode(rendererId, configRoot, resolved.source);
@@ -430,7 +434,11 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
 
   init.developerInstructions = productContextNote();
   // This is a migration seed only. Persisted engine collaboration state takes precedence.
-  if (options.collaborationMode || sessionSpecMode(rendererId, configRoot).enabled) init.collaborationMode = options.collaborationMode ?? 'plan';
+  if (forceDefaultWorkMode) {
+    init.collaborationMode = 'default';
+  } else if (options.collaborationMode || sessionSpecMode(rendererId, configRoot).enabled) {
+    init.collaborationMode = options.collaborationMode ?? 'plan';
+  }
 
   // P1 declares no MCP servers and no runtime capability roots, because the surfaces that
   // own them (MCP connection stack, agent browser) are P3/P4. The field is sent as empty
@@ -447,7 +455,7 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
   if (orchestratorTarget !== null) init.orchestratorTarget = orchestratorTarget;
   const orchestratorFallbackToMain = resolved.orchestratorFallbackToMain === undefined ? resolveOrchestratorFallbackToMain(configRoot) : resolved.orchestratorFallbackToMain;
   if (orchestratorFallbackToMain) init.orchestratorFallbackToMain = true;
-  if (readSessionOrchestrationMode(rendererId, configRoot)) init.orchestrationMode = true;
+  if (!forceDefaultWorkMode && readSessionOrchestrationMode(rendererId, configRoot)) init.orchestrationMode = true;
   // Auxiliary feature targets ride the same publication: three optional slots,
   // an explicit null per unset slot, and the speech refinement model stays out
   // because the voice runtime reads its own pick at call time.

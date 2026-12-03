@@ -894,6 +894,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     friendDispatch: (text, metadata, sessionId) => friends ? friends.dispatchComposer(text, metadata, sessionId) : Promise.resolve(false),
     friendAccountId: () => communicationAccount()?.userId,
     resolveBotHomeSession: (sessionId, cwd) => bots ? bots.resolveHomeSession(sessionId, cwd) : null,
+    isBotCoordinatorSession: sessionId => Boolean(bots?.coordinatorBotForSession(sessionId) || bots?.isLookAroundSession(sessionId) || bots?.isTidyUpSession(sessionId)),
     onReplyCompleted: (sessionId, completedAt) => { bots?.onSessionReplyCompleted(sessionId, completedAt); },
     browserTabContext: (references, currentSessionId) => new BrowserTabMentionService(browserMcp.manager, browserMcp.chrome).context(references, currentSessionId),
     dynamicTools: async (configValues, rendererId) => {
@@ -2335,6 +2336,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     configRoot, request, engineSettings, push: emit, runtimePolicyProjection,
     sessionCwd: id => sessions.directory(id),
     beforeSessionModelChange: id => sessions.prepareModelChange(id),
+    isBotCoordinatorSession: id => sessions.isBotCoordinatorSession(id),
     onSessionConfigChanged: async change => {
       await configuration.composerChanged(change);
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error)));

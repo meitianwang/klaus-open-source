@@ -512,4 +512,59 @@ describe('welcome work mode draft lifecycle', () => {
     })
     expect(f.context.composerPreferencesBySession.get('promoted-1')?.mode).toBe('codex:gpt-6.1')
   })
+
+  test('Bot coordinator sessions hide the execution-mode switcher and reject non-default work modes and plan toggles', async () => {
+    const f = fixture()
+    let isBot = true
+    let closeCount = 0
+    const selectEl: any = {
+      hidden: false,
+      dataset: { mode: 'orchestrate' },
+      classList: { contains: (cls: string) => cls === 'open' },
+      querySelector: () => null,
+    }
+    f.context.executionModeSelectEl = selectEl
+    f.context.executionModeApi = {
+      setValue: (v: string) => f.executionSelectValues.push(v),
+      close: () => { closeCount += 1 },
+    }
+    f.context.composerExecutionModeEligible = () => !isBot
+    f.context.composerPlanEligible = () => !isBot
+    f.context.window.currentSessionId = 'bot-home-1'
+
+    let collaborationCalls = 0
+    f.context.klausApi.session.setCollaborationMode = async () => {
+      collaborationCalls += 1
+      return { planning: { mode: 'plan' } }
+    }
+
+    // Sync hides selector, closes open dropdown, and clamps dataset mode to default.
+    f.api.syncExecutionModeSelect()
+    expect(selectEl.hidden).toBe(true)
+    expect(selectEl.dataset.mode).toBe('default')
+    expect(closeCount).toBe(1)
+
+    // Work mode mutations and preference echoes stay locked to default with zero IPC calls.
+    expect(await f.api.setComposerExecutionMode('orchestrate')).toBe(false)
+    expect(await f.api.setComposerExecutionMode('parallel')).toBe(false)
+    expect(f.orchestrationCalls).toEqual([])
+    expect(f.ultraCalls).toEqual([])
+    f.api.syncWorkModeBadgesFromPreferences({
+      sessionId: 'bot-home-1',
+      orchestrationMode: true,
+      ultraMode: true,
+    } as any)
+    expect(f.api.composerOrchestrateEnabled).toBe(false)
+    expect(f.api.composerUltraEnabled).toBe(false)
+
+    // Plan/Spec toggle is blocked on Bot sessions without IPC.
+    expect(await f.api.toggleComposerSpecEnabled()).toBe(false)
+    expect(collaborationCalls).toBe(0)
+
+    // Returning to a regular chat restores the execution-mode selector.
+    isBot = false
+    f.context.window.currentSessionId = 'regular-1'
+    f.api.syncExecutionModeSelect()
+    expect(selectEl.hidden).toBe(false)
+  })
 })

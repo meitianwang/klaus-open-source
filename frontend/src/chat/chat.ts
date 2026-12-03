@@ -87,7 +87,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { createElement } from 'react'
 import { activateGoalShortcut, isGoalShortcut, withGoalShortcut } from './composer/goal-shortcut'
-import { goalSurfaceControlsAvailable, goalSurfaceEligible, removeSideWorkflowControls } from './composer/workflow-surface'
+import { executionModeSurfaceEligible, goalSurfaceControlsAvailable, goalSurfaceEligible, planSurfaceEligible, removeSideWorkflowControls } from './composer/workflow-surface'
 import { mapCaretAroundToken, placeholderCount, shiftPositionAfterRemoval } from './composer/slash-placeholder'
 import { closeSettings, openModelSettings, toggleSettings, openSettings } from '../pages/settings/shell'
 import { openTeamIssueDeepLink, restoreCollaborationRoute } from '../pages/team-collaboration/project-navigation'
@@ -9409,6 +9409,7 @@ async function switchSession(id: string) {
   switchingTargetSessionId = null
   composerSpecEnabled = false
   setComposerGoalEnabled(false)
+  updateWorkModeBadges()
   // Set the target viewport width before its transcript can paint. Surface
   // content still restores after the browser has adopted this conversation.
   prepareArtifactsPanelLayoutForSessionSwitch(id)
@@ -9663,6 +9664,7 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   composerSpecEnabled = false
   setComposerGoalEnabled(false)
   welcomeWorkMode = null
+  updateWorkModeBadges()
   updateGoalIndicator()
   updateSpecBanner()
   resetHistoryBrowsing()
@@ -13268,7 +13270,11 @@ async function fetchSlashCommands(options: { strict?: boolean; forceReload?: boo
     commands = await loadInstalledSlashCommands(options, error)
   }
   if (scope !== slashCatalogScope()) throw new StaleSlashCatalogRequest()
-  const currentCommands = withManualCompactCommand(withPlanShortcut(withComposerGoalShortcut(commands), tt('composer_plan'))).filter(command => !isManualCompactCommand(command)
+  const goalScoped = withComposerGoalShortcut(commands)
+  const planScoped = typeof withComposerPlanShortcut === 'function'
+    ? withComposerPlanShortcut(goalScoped)
+    : withPlanShortcut(goalScoped, tt('composer_plan'))
+  const currentCommands = withManualCompactCommand(planScoped).filter(command => !isManualCompactCommand(command)
     || manualCompactQueryAllowed(inputEl.value, currentSlashTrigger(), pendingFiles.length, window.currentSessionId))
   if (window.currentSessionId && !ctxPanel.sessions.has(window.currentSessionId)) void fetchContextStats(window.currentSessionId)
   currentCommands.forEach(cacheSlashCommand)
@@ -13338,7 +13344,13 @@ async function handleSlashMenu(options: { refreshOnly?: boolean } = {}) {
   }
   const seq = ++slashRequestSeq
   const query = trigger.query.toLowerCase()
-  const localCommands = trigger.prefix === '$' ? [] : withManualCompactCommand(withPlanShortcut(withComposerGoalShortcut([]), tt('composer_plan')))
+  const localCommands = trigger.prefix === '$'
+    ? []
+    : withManualCompactCommand(
+        typeof withComposerPlanShortcut === 'function'
+          ? withComposerPlanShortcut(withComposerGoalShortcut([]))
+          : withPlanShortcut(withComposerGoalShortcut([]), tt('composer_plan')),
+      )
     .filter(command => (!isManualCompactCommand(command) || manualCompactQueryAllowed(text, trigger, pendingFiles.length, window.currentSessionId)) && slashCommandMatchesSearch(command, query))
   if (localCommands.length && !options.refreshOnly) showSlashMenu(localCommands, trigger)
   let commands: SlashCommandInfo[]
@@ -13847,7 +13859,7 @@ configurePlanningWorkflow({
   },
   goalState: sessionId => ({
     eligible: goalPursuitEligibility.get(sessionId) !== false
-      && goalSurfaceEligible(findKnownSession(sessionId), !!detectChannelPrefix(sessionId)),
+      && goalSurfaceEligible(findKnownSession(sessionId), !!detectChannelPrefix(sessionId), isBotCoordinatorComposerSession(sessionId)),
     locked: hasLiveGoal(sessionId),
   }),
   prepareMode: async (sessionId, mode, content) => {
@@ -13964,7 +13976,7 @@ function applyPlanningUpdated({ sessionId, planning }: { sessionId: string; plan
   if (!receivePlanningSnapshot(sessionId, planning)) return
   ingestPlanningSnapshot(sessionId, planning)
   if (sessionId === window.currentSessionId) {
-    composerSpecEnabled = planning.mode === 'plan'
+    composerSpecEnabled = planning.mode === 'plan' && (typeof composerPlanEligible === 'function' ? composerPlanEligible(sessionId) : true)
     if (composerSpecEnabled && composerGoalEnabled) setComposerGoalEnabled(false)
     updateSpecBadge()
     if (composerSpecEnabled) composerPredictions?.suspend?.(sessionId)
@@ -13989,15 +14001,51 @@ function setComposerGoalEnabled(enabled: boolean) {
   updateGoalPlaceholder()
 }
 
+function isBotCoordinatorComposerSession(sessionId: string | null = window.currentSessionId): boolean {
+  if (typeof activeBotGroupRoomId !== 'undefined' && activeBotGroupRoomId) return true
+  if (
+    typeof pendingBotHomeNavigation !== 'undefined'
+    && pendingBotHomeNavigation
+    && (!sessionId || sessionId === pendingBotHomeSessionId || sessionId === window.currentSessionId)
+  ) {
+    return true
+  }
+  if (!sessionId) return false
+  const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
+  return typeof isBotHomeSession === 'function' ? isBotHomeSession(sessionId, known) : false
+}
+function composerExecutionModeEligible(sessionId: string | null = window.currentSessionId): boolean {
+  const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
+  const botSession = typeof isBotCoordinatorComposerSession === 'function' && isBotCoordinatorComposerSession(sessionId)
+  return executionModeSurfaceEligible(known, botSession)
+}
+function composerPlanEligible(sessionId: string | null = window.currentSessionId): boolean {
+  const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
+  const botSession = typeof isBotCoordinatorComposerSession === 'function' && isBotCoordinatorComposerSession(sessionId)
+  return planSurfaceEligible(known, botSession)
+}
+function withComposerPlanShortcut(commands: SlashCommandInfo[]): SlashCommandInfo[] {
+  if (composerPlanEligible()) return withPlanShortcut(commands, tt('composer_plan'))
+  return commands.filter(command => {
+    if (isPlanShortcut(command)) return false
+    const lowered = String(command?.name || '').toLowerCase()
+    return lowered !== 'plan' && lowered !== 'spec'
+  })
+}
+
 function composerGoalControlsAvailable(): boolean {
-  return goalSurfaceControlsAvailable(findKnownSession(window.currentSessionId), !!detectChannelPrefix(window.currentSessionId))
+  const botSession = typeof isBotCoordinatorComposerSession === 'function' && isBotCoordinatorComposerSession(window.currentSessionId)
+  return goalSurfaceControlsAvailable(findKnownSession(window.currentSessionId), !!detectChannelPrefix(window.currentSessionId), botSession)
 }
 function composerGoalEligible(sessionId: string | null = window.currentSessionId): boolean {
+  const botSession = typeof isBotCoordinatorComposerSession === 'function' && isBotCoordinatorComposerSession(sessionId)
   return goalPursuitEligibility.get(sessionId || '') !== false
-    && goalSurfaceEligible(findKnownSession(sessionId), !!detectChannelPrefix(sessionId))
+    && goalSurfaceEligible(findKnownSession(sessionId), !!detectChannelPrefix(sessionId), botSession)
 }
 function withComposerGoalShortcut(commands: SlashCommandInfo[]): SlashCommandInfo[] {
-  const scoped = composerGoalEligible() ? withGoalShortcut(commands, tt('composer_goal')) : commands.filter(command => !isGoalShortcut(command))
+  const scoped = composerGoalEligible()
+    ? withGoalShortcut(commands, tt('composer_goal'))
+    : commands.filter(command => !isGoalShortcut(command) && String(command?.name || '').toLowerCase() !== 'goal')
   return withApprovalReviewShortcut(scoped, tt('approval_review_shortcut'), !!window.currentSessionId && approvalReviewDenials(window.currentSessionId).length > 0)
 }
 
@@ -14084,7 +14132,7 @@ function updateGoalBadge() {
   const inputRow = inputWrapperEl?.querySelector('.input-row')
   if (!inputRow) return
   let badge = document.getElementById('goal-mode-badge')
-  if (!composerGoalEnabled) { badge?.remove(); return }
+  if (!composerGoalEnabled || !composerGoalEligible()) { badge?.remove(); return }
   if (!badge) {
     badge = document.createElement('button')
     badge.id = 'goal-mode-badge'
@@ -14360,7 +14408,11 @@ async function refreshGoalSnapshot(sessionId: string) {
 
 async function refreshComposerSpecEnabled() {
   const sessionId = window.currentSessionId
-  if (!sessionId) { composerSpecEnabled = false; updateSpecBadge(); return false }
+  if (!sessionId || (typeof composerPlanEligible === 'function' && !composerPlanEligible(sessionId))) {
+    composerSpecEnabled = false
+    updateSpecBadge()
+    return false
+  }
   const generation = ++specModeRevision
   try {
     const result = await klausApi.session.getCollaborationMode(sessionId)
@@ -14377,6 +14429,11 @@ async function refreshComposerSpecEnabled() {
 
 async function toggleComposerSpecEnabled() {
   const sourceSessionId = window.currentSessionId
+  if (typeof composerPlanEligible === 'function' && !composerPlanEligible(sourceSessionId)) {
+    composerSpecEnabled = false
+    updateWorkModeBadges()
+    return false
+  }
   const targetSessionId = sourceSessionId || await ensureSession()
   if (!targetSessionId || sourceSessionId && sourceSessionId !== window.currentSessionId) return composerSpecEnabled
   const next = !composerSpecEnabled
@@ -14431,9 +14488,14 @@ function syncExecutionModeTriggerTooltip() {
 }
 
 function syncExecutionModeSelect() {
-  const mode = currentComposerExecutionMode()
+  const available = typeof composerExecutionModeEligible === 'function' ? composerExecutionModeEligible() : true
+  const mode = available ? currentComposerExecutionMode() : 'default'
   if (typeof executionModeSelectEl !== 'undefined' && executionModeSelectEl) {
+    executionModeSelectEl.hidden = !available
     executionModeSelectEl.dataset.mode = mode
+    if (!available && executionModeSelectEl.classList.contains('open')) {
+      executionModeApi?.close?.()
+    }
   }
   if (typeof executionModeApi !== 'undefined' && executionModeApi) {
     executionModeApi.setValue(mode)
@@ -14479,6 +14541,12 @@ function patchCachedSessionWorkModes(sessionId: string | null, patch: { ultraMod
 
 function clearUnresolvedSessionWorkModeBadges() {
   const sessionId = window.currentSessionId
+  if (typeof composerExecutionModeEligible === 'function' && !composerExecutionModeEligible(sessionId)) {
+    composerOrchestrateEnabled = false
+    composerUltraEnabled = false
+    updateWorkModeBadges()
+    return
+  }
   const cached = composerPreferencesBySession.get(sessionId)
   if (sessionId === null) {
     const resolved = effectiveWelcomeWorkModes(cached ?? { ultraMode: false, orchestrationMode: false })
@@ -14544,6 +14612,14 @@ function replaceComposerShortcutDraft(value: string, caret: number) {
 async function setComposerExecutionMode(mode: SessionExecutionMode, explicitSessionId?: string | null): Promise<boolean> {
   const nextFlags = executionModeFlags(mode)
   const sourceSessionId = explicitSessionId ?? window.currentSessionId
+  if (typeof composerExecutionModeEligible === 'function' && !composerExecutionModeEligible(sourceSessionId)) {
+    if (explicitSessionId === undefined || sourceSessionId === window.currentSessionId) {
+      composerOrchestrateEnabled = false
+      composerUltraEnabled = false
+      updateWorkModeBadges()
+    }
+    return false
+  }
   if (!sourceSessionId && explicitSessionId === undefined) {
     const scopeKey = workModeScopeKey(null)
     const revision = ++workModeMutationRevision
@@ -14664,6 +14740,12 @@ function updateWorkModeBadges() {
 }
 
 function syncWorkModeBadgesFromPreferences(snapshot: ComposerPreferencesSnapshot) {
+  if (typeof composerExecutionModeEligible === 'function' && !composerExecutionModeEligible(snapshot.sessionId)) {
+    composerUltraEnabled = false
+    composerOrchestrateEnabled = false
+    updateWorkModeBadges()
+    return
+  }
   if (pendingWorkModeMutations.has(workModeScopeKey(snapshot.sessionId))) {
     updateWorkModeBadges()
     return
@@ -14675,6 +14757,7 @@ function syncWorkModeBadgesFromPreferences(snapshot: ComposerPreferencesSnapshot
 }
 
 async function activateComposerPlanShortcut(range: { start: number; end: number } | null) {
+  if (typeof composerPlanEligible === 'function' && !composerPlanEligible()) return false
   return activatePlanShortcut({
     sessionId: () => window.currentSessionId,
     readDraft: () => inputEl.value,
@@ -14692,7 +14775,7 @@ function updateSpecBadge() {
   if (!inputRow) return
   let badge = document.getElementById('plan-mode-badge')
   document.getElementById('spec-mode-badge')?.remove()
-  if (!composerSpecEnabled) { badge?.remove(); return }
+  if (!composerSpecEnabled || (typeof composerPlanEligible === 'function' && !composerPlanEligible())) { badge?.remove(); return }
   if (!badge) {
     badge = document.createElement('button')
     badge.id = 'plan-mode-badge'
@@ -18543,6 +18626,7 @@ function clearActiveBotGroupRoomSurface(): string | null {
 function clearPendingBotHomeNavigation() {
   pendingBotHomeNavigation = false
   pendingBotHomeSessionId = null
+  updateWorkModeBadges()
 }
 
 function effectiveRailSessionId(): string | null {
@@ -18845,6 +18929,7 @@ function openBotsOverlaySurface() {
   }
   pendingBotHomeNavigation = true
   pendingBotHomeSessionId = sessionId
+  updateWorkModeBadges()
   returnToConversationsView({ deferArtifactsPanelRestore: true })
   if (!sessionId || sessionId !== window.currentSessionId) {
     artifactsPanel?.classList.add('collapsed')
@@ -18859,6 +18944,7 @@ function openBotsOverlaySurface() {
   renderSessionList()
   syncTitlebarSessionTitle()
   syncArtifactsToggleVisibility()
+  updateWorkModeBadges()
 }
 ;(window as any).klausOpenBotWorkspaceFile = (filePath: string) => {
   if (!filePath) return
@@ -18871,6 +18957,7 @@ function openBotsOverlaySurface() {
 ;(window as any).klausOpenBotChatSession = (sessionId: string, preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace') => {
   pendingBotHomeNavigation = true
   pendingBotHomeSessionId = sessionId
+  updateWorkModeBadges()
   if (preferredMode) {
     artifactsStateBySession.set(sessionId, { mode: preferredMode, collapsed: false })
   }
