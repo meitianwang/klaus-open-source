@@ -728,6 +728,29 @@ export class MobileBridgeService {
     if (!path) return; const projection = this.projection(call), projects = projectRows(await projection.sessions(), await projection.workspace(), this.deps.configRoot);
     if (!projects.some(row => row.workdir === path)) throw new MobileError(403, 'unknown_project_workdir', 'Project conversations can only be created under an existing mobile project');
   }
+  private pendingGroupApprovalCountsForOverview(overview: JsonObject): Record<string, number> {
+    const pendingGroupApprovalCounts: Record<string, number> = {};
+    const rawGroups = Array.isArray(overview.groups)
+      ? overview.groups
+      : (Array.isArray(object(overview.groups).groups) ? (object(overview.groups).groups as Json[]) : []);
+    for (const rawGroup of rawGroups) {
+      const group = object(rawGroup);
+      const groupId = nonempty(group.id);
+      if (!groupId || !Array.isArray(group.members)) continue;
+      const memberSessions = new Set<string>();
+      for (const rawMember of group.members) {
+        const sid = nonempty(object(rawMember).sessionId);
+        if (sid) memberSessions.add(sid);
+      }
+      if (!memberSessions.size) continue;
+      let count = 0;
+      for (const entry of this.permissions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
+      for (const entry of this.elicitations.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
+      for (const entry of this.questions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
+      if (count > 0) pendingGroupApprovalCounts[groupId] = count;
+    }
+    return pendingGroupApprovalCounts;
+  }
   private async executeBotsOperation(run: Run, call: MobileCall, owner: MobileEngineOwner, op: string, args: JsonObject, signal: AbortSignal): Promise<JsonObject> {
     if (!this.deps.botsRequest && !(op === 'overview' && this.deps.botsOverview)) {
       throw new MobileError(501, 'bots_unavailable', 'Bots are unavailable on this desktop');
@@ -737,25 +760,7 @@ export class MobileBridgeService {
         ? this.deps.botsOverview()
         : await this.deps.botsRequest!('overview', {}, { signal, owner });
       this.assertReadCurrent(run, owner, signal, run.account);
-      const pendingGroupApprovalCounts: Record<string, number> = {};
-      if (Array.isArray(overview.groups)) {
-        for (const rawGroup of overview.groups) {
-          const group = object(rawGroup);
-          const groupId = nonempty(group.id);
-          if (!groupId || !Array.isArray(group.members)) continue;
-          const memberSessions = new Set<string>();
-          for (const rawMember of group.members) {
-            const sid = nonempty(object(rawMember).sessionId);
-            if (sid) memberSessions.add(sid);
-          }
-          if (!memberSessions.size) continue;
-          let count = 0;
-          for (const entry of this.permissions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
-          for (const entry of this.elicitations.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
-          for (const entry of this.questions.values()) if (entry.sessionId && memberSessions.has(entry.sessionId)) count++;
-          if (count > 0) pendingGroupApprovalCounts[groupId] = count;
-        }
-      }
+      const pendingGroupApprovalCounts = this.pendingGroupApprovalCountsForOverview(overview);
       return { ...overview, pendingGroupApprovalCounts };
     }
     const answer = await this.deps.botsRequest!(op, args, { signal, owner });
@@ -2840,7 +2845,8 @@ export class MobileBridgeService {
     if (![...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted)) return;
     try {
       const overview = this.deps.botsOverview();
-      this.broadcast(run, { type: 'bots_changed', ...overview }, undefined, () => true, true);
+      const pendingGroupApprovalCounts = this.pendingGroupApprovalCountsForOverview(overview);
+      this.broadcast(run, { type: 'bots_changed', ...overview, pendingGroupApprovalCounts }, undefined, () => true, true);
     } catch (error) {
       this.deps.log?.('bots_broadcast_failed', { message: error instanceof Error ? error.message : String(error) });
     }

@@ -27,7 +27,7 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       return await bots.update(payload) as unknown as JsonObject;
     case 'delete': {
       const snapshot = await bots.delete(payload);
-      return { snapshot } as unknown as JsonObject;
+      return { deleted: true, snapshot } as unknown as JsonObject;
     }
     case 'reorder': {
       const snapshot = bots.reorder(payload);
@@ -51,7 +51,7 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       return { memory } as unknown as JsonObject;
     }
     case 'write_memory': {
-      const memory = bots.writeMemory(payload);
+      const memory = await bots.writeMemory(payload);
       return { memory } as unknown as JsonObject;
     }
     case 'item_upsert':
@@ -86,7 +86,7 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       return await bots.updateGroup(payload) as unknown as JsonObject;
     case 'group_delete': {
       const snapshot = await bots.deleteGroup(payload);
-      return { snapshot } as unknown as JsonObject;
+      return { deleted: true, snapshot } as unknown as JsonObject;
     }
     case 'group_reorder': {
       const snapshot = bots.reorderGroups(payload);

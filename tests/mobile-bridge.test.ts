@@ -2606,30 +2606,44 @@ void (async () => {
   });
   await h.test('bots bridge isolates bot workspaces from projects and serves HTTP, WebSocket, and live push events', async () => {
     const sampleOverview: JsonObject = {
-      bots: {
-        bots: [{
-          id: 'default',
-          name: 'Klaus Assistant',
-          glyph: 'bot',
-          tone: 'slate',
-          description: 'Coordinates projects.',
-          skills: [],
-          autonomy: 'ask',
-          paused: false,
-          boundChannels: [],
-          disabledConnectors: [],
-          lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
-          homeSessionId: 'bot-home-1',
-          createdAt: 1,
-          updatedAt: 2,
-          soulMarkdown: '# Role',
-          botDir: '/tmp/fixture/.klaus/bots/default',
-          memoryPath: '/tmp/fixture/.klaus/bots/default/MEMORY.md',
-        }],
-        order: ['default'],
-        seededDefault: true,
-      },
-      groups: { groups: [], order: [] },
+      bots: [{
+        id: 'default',
+        name: 'Klaus Assistant',
+        glyph: 'bot',
+        tone: 'slate',
+        description: 'Coordinates projects.',
+        skills: [],
+        autonomy: 'ask',
+        paused: false,
+        boundChannels: [],
+        disabledConnectors: [],
+        lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+        homeSessionId: 'bot-home-1',
+        createdAt: 1,
+        updatedAt: 2,
+        soulMarkdown: '# Role',
+        botDir: '/tmp/fixture/.klaus/bots/default',
+        memoryPath: '/tmp/fixture/.klaus/bots/default/MEMORY.md',
+      }],
+      groups: [{
+        id: 'grp-1',
+        name: 'Core Team',
+        customName: true,
+        description: '',
+        members: [{ botId: 'bot-dev', sessionId: 'bot-group-m1', joinedAt: 10 }],
+        memberSnapshots: [{ botId: 'bot-dev', name: 'Dev Bot', tone: 'cobalt', glyph: 'code', description: '', paused: false }],
+        replyMode: { kind: 'bot', botId: 'bot-dev' },
+        workingBotIds: [],
+        createdAt: 10,
+        updatedAt: 20,
+        lastMessagePreview: 'Ready',
+        lastSpeakerName: 'Dev Bot',
+        unreadCount: 0,
+        revision: 1,
+      }],
+      botsOrder: ['default'],
+      groupsOrder: ['grp-1'],
+      seededDefault: true,
       summaryByBotId: { default: { needsYouCount: 1, activeItemCount: 2, unseenSuggestions: 0 } },
     };
     const recordedOps: Array<{ op: string; payload: JsonObject }> = [];
@@ -2724,10 +2738,23 @@ void (async () => {
       assert.equal(projectPaths.some(p => p.includes('/bots/')), false, 'bot folders never leak into mobile projects');
       assert.equal(boot.body.activeSessionId, 's1', 'default active fallback skips internal bot home session');
 
+      // Register a pending permission on group member session `bot-group-m1` so
+      // both GET /api/mobile/bots and `bots_changed` push must compute pendingGroupApprovalCounts['grp-1'] = 1.
+      f.bridge.publishPermissionRequest({
+        requestId: 'perm-group-1',
+        sessionId: 'bot-group-m1',
+        toolName: 'bash',
+        message: 'Run checks',
+        toolInput: { command: 'npm test' },
+      }, f.owner());
+
       const httpOverview = await f.request('GET', '/api/mobile/bots');
       assert.equal(httpOverview.status, 200);
       assert.equal(httpOverview.body.ok, true);
+      assert.equal(Array.isArray(httpOverview.body.bots), true);
+      assert.equal(Array.isArray(httpOverview.body.groups), true);
       assert.deepEqual(httpOverview.body.summaryByBotId, sampleOverview.summaryByBotId);
+      assert.deepEqual(httpOverview.body.pendingGroupApprovalCounts, { 'grp-1': 1 });
 
       const httpEnsure = await f.request('POST', '/api/mobile/bots/action', { op: 'ensure_home', payload: { id: 'default' } });
       assert.equal(httpEnsure.status, 200);
@@ -2761,7 +2788,10 @@ void (async () => {
 
       f.bridge.notifyBotsChanged();
       const changedFrame = await client.next('bots_changed');
+      assert.equal(Array.isArray(changedFrame.bots), true);
+      assert.equal(Array.isArray(changedFrame.groups), true);
       assert.deepEqual(changedFrame.summaryByBotId, sampleOverview.summaryByBotId);
+      assert.deepEqual(changedFrame.pendingGroupApprovalCounts, { 'grp-1': 1 });
 
       f.bridge.notifyBotGroupEvent({ type: 'room-updated', groupId: 'grp-1', group: { id: 'grp-1', name: 'Core Team' } });
       const groupFrame = await client.next('bot_group_event');

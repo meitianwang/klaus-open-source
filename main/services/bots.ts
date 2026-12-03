@@ -669,15 +669,18 @@ export class BotsService {
   }
 
   mobileOverview(): {
-    bots: BotListSnapshot;
-    groups: BotGroupListSnapshot;
+    bots: BotDetail[];
+    groups: BotGroupSummary[];
+    botsOrder: string[];
+    groupsOrder: string[];
+    seededDefault: boolean;
     summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }>;
   } {
-    const bots = this.list();
-    const groups = this.listGroups();
+    const botsSnapshot = this.list();
+    const groupsSnapshot = this.listGroups();
     const now = this.deps.now ? this.deps.now() : Date.now();
     const summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }> = {};
-    for (const bot of bots.bots) {
+    for (const bot of botsSnapshot.bots) {
       const items = this.listItems(bot.id);
       let needsYouCount = 0;
       let activeItemCount = 0;
@@ -698,7 +701,14 @@ export class BotsService {
       }
       summaryByBotId[bot.id] = { needsYouCount, activeItemCount, unseenSuggestions };
     }
-    return { bots, groups, summaryByBotId };
+    return {
+      bots: botsSnapshot.bots,
+      groups: groupsSnapshot.groups,
+      botsOrder: botsSnapshot.order,
+      groupsOrder: groupsSnapshot.order,
+      seededDefault: botsSnapshot.seededDefault,
+      summaryByBotId,
+    };
   }
 
   private allCoordinatorSessionsForBot(botId: string, homeSessionId?: string | null): string[] {
@@ -1793,7 +1803,9 @@ export class BotsService {
   deleteItem(raw: Json): { items: BotItem[] } {
     const payload = object(raw) ?? {};
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : '';
-    const itemId = typeof payload.id === 'string' ? payload.id.trim() : '';
+    const itemId = typeof payload.id === 'string' && payload.id.trim()
+      ? payload.id.trim()
+      : (typeof payload.itemId === 'string' ? payload.itemId.trim() : '');
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     const next = this.listItems(bot.id).filter(item => item.id !== itemId);

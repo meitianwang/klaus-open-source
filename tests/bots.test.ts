@@ -3425,5 +3425,112 @@ test('new Bot home, reset, group, look-around, tidy-up, and channel sessions reg
   }
 });
 
+test('mobileOverview emits flat bots/groups arrays and mobile action payloads stay wire-compatible', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-mobile-contract-'));
+  let seq = 0;
+  try {
+    const service = new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession() {
+          return { id: `sess-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const createdA = await service.create({
+      name: 'Release Bot',
+      description: 'Tracks release checklists',
+      soulMarkdown: '# Release Bot\nKeep deploys green.',
+      tone: 'cobalt',
+      glyph: 'ops',
+      autonomy: 'ask',
+      lookAround: { on: true, every: 'every-2h', weekdaysOnly: true, focus: 'release health' },
+    });
+    const createdB = await service.create({
+      name: 'QA Bot',
+      description: 'Verifies mobile regressions',
+      tone: 'moss',
+      glyph: 'code',
+      autonomy: 'auto',
+    });
+
+    const upserted = service.upsertItem({
+      botId: createdA.bot.id,
+      title: 'Approve build 45',
+      summary: 'Ready for TestFlight',
+      status: 'needs_you',
+      question: 'Ship to internal testers now?',
+      note: 'Checks look good',
+      noteRole: 'user',
+    });
+    assert.equal(upserted.item.status, 'needs_you');
+    assert.equal(upserted.item.question, 'Ship to internal testers now?');
+    assert.equal(upserted.item.notes[0]?.role, 'user');
+
+    const workingItem = service.upsertItem({
+      botId: createdA.bot.id,
+      title: 'Audit logs',
+      status: 'working',
+    });
+    assert.equal(workingItem.item.status, 'working');
+
+    const writtenMemory = await service.writeMemory({
+      id: createdA.bot.id,
+      memoryMarkdown: '# Memory\n- Always verify contract tests.\n',
+    });
+    assert.equal(writtenMemory.memoryMarkdown, '# Memory\n- Always verify contract tests.\n');
+    assert.ok(writtenMemory.memoryPath.endsWith('MEMORY.md'));
+
+    const createdGroup = await service.createGroup({
+      name: 'Release Council',
+      botIds: [createdA.bot.id, createdB.bot.id],
+      replyMode: { kind: 'bot', botId: createdA.bot.id },
+    });
+    assert.deepEqual(createdGroup.group.replyMode, { kind: 'bot', botId: createdA.bot.id });
+
+    const overview = service.mobileOverview();
+    assert.equal(Array.isArray(overview.bots), true, 'mobileOverview.bots must be a flat array');
+    assert.equal(Array.isArray(overview.groups), true, 'mobileOverview.groups must be a flat array');
+    assert.equal(Array.isArray(overview.botsOrder), true);
+    assert.equal(Array.isArray(overview.groupsOrder), true);
+    assert.equal(typeof overview.seededDefault, 'boolean');
+
+    const releaseBot = overview.bots.find(item => item.id === createdA.bot.id);
+    assert.ok(releaseBot);
+    assert.equal(releaseBot.description, 'Tracks release checklists');
+    assert.equal(releaseBot.soulMarkdown, '# Release Bot\nKeep deploys green.\n');
+    assert.equal(releaseBot.lookAround.on, true);
+    assert.equal(releaseBot.lookAround.every, 'every-2h');
+    assert.ok(releaseBot.botDir.length > 0);
+    assert.equal(overview.summaryByBotId[createdA.bot.id]?.needsYouCount, 1);
+    assert.equal(overview.summaryByBotId[createdA.bot.id]?.activeItemCount, 2);
+
+    const overviewGroup = overview.groups.find(item => item.id === createdGroup.group.id);
+    assert.ok(overviewGroup);
+    assert.deepEqual(overviewGroup.replyMode, { kind: 'bot', botId: createdA.bot.id });
+    assert.equal(overviewGroup.members.length, 2);
+
+    // Delete item via canonical `id` and via legacy `itemId` fallback.
+    const afterDeleteCanonical = service.deleteItem({ botId: createdA.bot.id, id: workingItem.item.id });
+    assert.equal(afterDeleteCanonical.items.some(item => item.id === workingItem.item.id), false);
+    const afterDeleteLegacy = service.deleteItem({ botId: createdA.bot.id, itemId: upserted.item.id });
+    assert.equal(afterDeleteLegacy.items.some(item => item.id === upserted.item.id), false);
+
+    service.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 
