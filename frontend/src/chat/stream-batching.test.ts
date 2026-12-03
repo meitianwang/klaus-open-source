@@ -46,15 +46,16 @@ describe('stream frame publication', () => {
     queue.dispose()
   })
 
-  test('keeps progress records and JSON argument snapshots intact', () => {
+  test('coalesces compatible progress chunks per tool while keeping JSON argument snapshots intact', () => {
     const time = scheduler()
     const seen: any[] = []
     const queue = createStreamFrameQueue(time.api, events => seen.push(...events.map(item => item.event)))
-    queue.enqueue({ sessionId: 'chat', type: 'progress', content: 'a' })
-    queue.enqueue({ sessionId: 'chat', type: 'progress', content: 'b' })
+    queue.enqueue({ sessionId: 'chat', type: 'progress', toolCallId: 'cmd-1', content: 'a' })
+    queue.enqueue({ sessionId: 'chat', type: 'progress', toolCallId: 'cmd-1', content: 'b' })
+    queue.enqueue({ sessionId: 'chat', type: 'progress', toolCallId: 'cmd-2', content: 'c' })
     queue.enqueue({ sessionId: 'chat', type: 'tool_input_delta', delta: '{"a":1}' })
     queue.enqueue({ sessionId: 'chat', type: 'tool_input_delta', delta: '{"a":2}' })
-    expect(seen.map(event => event.content ?? event.delta)).toEqual(['a', 'b', '{"a":1}', '{"a":2}'])
+    expect(seen.map(event => event.content ?? event.delta)).toEqual(['ab', 'c', '{"a":1}', '{"a":2}'])
   })
 
   test('publishes one consistent previous/current state for a transaction with synchronous reads', () => {

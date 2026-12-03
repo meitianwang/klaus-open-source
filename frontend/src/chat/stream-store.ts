@@ -51,6 +51,7 @@ export interface ToolCardState {
   args: unknown
   argsDelta: string
   progress: unknown[]
+  progressText?: string
   // awaiting-approval：调用已发起但停在权限审批上，此刻什么都没在跑。tool_start
   // 先于引擎的权限判定发出，所以这一行会先出现、再被审批挂住；审批给出结果后回
   // 到 running，终态仍由 tool_end 决定。
@@ -408,6 +409,25 @@ export const chatStreamStore = streamTransactions.store
 
 // Coalesce visible delta bursts to ~30 fps on high-refresh (120/144 Hz) panels
 // while keeping the leading delta and every structural lifecycle boundary immediate.
+const MAX_TOOL_PROGRESS_CHARS = 128_000
+const MAX_TOOL_PROGRESS_CHUNKS = 64
+const TOOL_PROGRESS_TRUNCATED_PREFIX = '... [earlier output truncated]\n'
+
+function appendToolProgress(card: ToolCardState, chunk: unknown): { progress: unknown[]; progressText: string } {
+  const chunkText = String(chunk ?? '')
+  const prevText = card.progressText ?? card.progress.map(part => String(part ?? '')).join('')
+  const combined = prevText + chunkText
+  if (combined.length > MAX_TOOL_PROGRESS_CHARS) {
+    const keepChars = Math.max(0, MAX_TOOL_PROGRESS_CHARS - TOOL_PROGRESS_TRUNCATED_PREFIX.length)
+    const tail = TOOL_PROGRESS_TRUNCATED_PREFIX + combined.slice(combined.length - keepChars)
+    return { progress: [tail], progressText: tail }
+  }
+  if (card.progress.length >= MAX_TOOL_PROGRESS_CHUNKS) {
+    return { progress: [combined], progressText: combined }
+  }
+  return { progress: [...card.progress, chunk], progressText: combined }
+}
+
 const STREAM_FRAME_MIN_INTERVAL_MS = 32
 const monotonicNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 let frameQueue: ReturnType<typeof createStreamFrameQueue> | null = null
@@ -722,21 +742,24 @@ function patchSession(sessionId: string, patch: (prev: SessionStreamState) => Pa
     // Keep one observed Turn order for the whole session. A Turn that history
     // later takes over keeps its slot, so a live-only Turn that preceded it can
     // still be placed before it instead of jumping to the transcript tail.
-    const sequence = [...prev.turnSequence]
-    const seenTurns = new Set(sequence)
-    for (const id of [next.activeTurnId, next.liveTurnId, ...next.liveUnits.map(unit => unit.turnId)]) {
-      if (!id || id === 'live' || seenTurns.has(id)) continue
-      seenTurns.add(id)
-      sequence.push(id)
+    if (next.liveUnits !== prev.liveUnits || next.activeTurnId !== prev.activeTurnId || next.liveTurnId !== prev.liveTurnId) {
+      const sequence = [...prev.turnSequence]
+      const seenTurns = new Set(sequence)
+      for (const id of [next.activeTurnId, next.liveTurnId, ...next.liveUnits.map(unit => unit.turnId)]) {
+        if (!id || id === 'live' || seenTurns.has(id)) continue
+        seenTurns.add(id)
+        sequence.push(id)
+      }
+      if (sequence.length !== prev.turnSequence.length) next.turnSequence = sequence
     }
-    if (sequence.length !== prev.turnSequence.length) next.turnSequence = sequence
     // Request cards have a separate host lifetime and are merged independently
     // during history handoff. Resolving one does not invalidate message history.
-    if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId || next.liveUnits !== prev.liveUnits) {
+    if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId) {
+      next.liveRevision = prev.liveRevision + 1
+    } else if (next.liveUnits !== prev.liveUnits) {
       const previousMessages = prev.liveUnits.filter(unit => !('req' in unit))
       const nextMessages = next.liveUnits.filter(unit => !('req' in unit))
-      if (next.tools !== prev.tools || next.activeTurnId !== prev.activeTurnId
-        || previousMessages.length !== nextMessages.length
+      if (previousMessages.length !== nextMessages.length
         || nextMessages.some((unit, index) => unit !== previousMessages[index])) {
         next.liveRevision = prev.liveRevision + 1
       }
@@ -1735,7 +1758,8 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       patchSession(sessionId, prev => {
         const card = prev.tools[event.toolCallId]
         if (!card || card.agent) return {}
-        return { tools: { ...prev.tools, [event.toolCallId]: { ...card, progress: [...card.progress, event.content] } } }
+        const nextProgress = appendToolProgress(card, event.content)
+        return { tools: { ...prev.tools, [event.toolCallId]: { ...card, ...nextProgress } } }
       })
       break
     case 'tool_end':
@@ -1777,7 +1801,9 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
               ...(event.isError && prev.stopRequestedAt != null && prev.interruptedLiveTurn == null
                 ? { stopWindowFailure: true as const }
                 : {}),
-              ...(typeof event.content === 'string' ? { content: event.content } : {}),
+              ...(typeof event.content === 'string'
+                ? { content: event.content, progress: [], progressText: undefined }
+                : {}),
               ...(typeof runtime.exitCode === 'number' ? { exitCode: runtime.exitCode } : {}),
               ...(typeof runtime.durationMs === 'number' ? { durationMs: runtime.durationMs } : card.startedAtMs ? { durationMs: Math.max(0, Date.now() - card.startedAtMs) } : {}),
               ...(media.length ? { media } : {}),

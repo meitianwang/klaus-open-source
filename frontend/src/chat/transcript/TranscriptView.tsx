@@ -2115,14 +2115,18 @@ export function transcriptGoalCompletions(history: readonly Unit[], live: readon
 function goalSourcesFromLive(live: readonly LiveUnit[], tools: Record<string, ToolCardState>): GoalCompletionSource[] {
   const sources: GoalCompletionSource[] = []
   for (const unit of live) {
-    if (unit.type === 'live-goal-completion') sources.push({
-      turnId: unit.turnId, snapshot: true,
-      completion: { goalId: unit.goal.goalId, durationSeconds: unit.goal.timeUsedSeconds },
-    })
+    if (unit.type === 'live-goal-completion') {
+      sources.push({
+        turnId: unit.turnId, snapshot: true,
+        completion: { goalId: unit.goal.goalId, durationSeconds: unit.goal.timeUsedSeconds },
+      })
+      continue
+    }
     if (unit.type !== 'live-tools') continue
     for (const id of unit.order) {
       const card = tools[id]
-      const completion = card && workflowRecordFromTool({ ...card, state: card.status })
+      if (!card || card.status !== 'ok' || card.toolName.toLowerCase() !== 'update_goal') continue
+      const completion = workflowRecordFromTool({ ...card, state: card.status })
       if (completion?.kind === 'goal-completed') sources.push({ turnId: unit.turnId, completion })
     }
   }
@@ -2135,9 +2139,14 @@ function useTranscriptGoalCompletions(sessionId: string, history: any[]): Readon
   // tool progress must not reparse the full conversation on every frame.
   const liveSignature = useChatStream(state => {
     const session = state.sessions[sessionId]
-    return JSON.stringify(goalSourcesFromLive(session?.liveUnits ?? EMPTY_LIVE, session?.tools ?? EMPTY_TOOLS))
+    if (!session || session.liveUnits.length === 0) return '[]'
+    const sources = goalSourcesFromLive(session.liveUnits, session.tools)
+    return sources.length === 0 ? '[]' : JSON.stringify(sources)
   })
-  return useMemo(() => goalCompletionsByTurn([...savedSources, ...JSON.parse(liveSignature) as GoalCompletionSource[]]), [savedSources, liveSignature])
+  return useMemo(
+    () => goalCompletionsByTurn(liveSignature === '[]' ? savedSources : [...savedSources, ...JSON.parse(liveSignature) as GoalCompletionSource[]]),
+    [savedSources, liveSignature],
+  )
 }
 
 // Preserve chronological turn segments before flattening for legacy consumers.
@@ -4346,21 +4355,26 @@ function liveActivityTool(card: ToolCardState): SegmentTool {
 
 function liveToolData(card: ToolCardState, sessionId = ''): ActivityToolData {
   return { ...card, sessionId, state: card.status === 'ok' ? 'done' : card.status,
-    output: card.content ?? card.progress.map(part => String(part ?? '')).join('') }
+    output: card.content ?? card.progressText ?? card.progress.map(part => String(part ?? '')).join('') }
 }
 
-export function LiveToolCard({ card, suppressFigurePaths, sessionId = '', stateSessionId = sessionId, open, onToggle, suppressDelegations = false, readOnly }: {
+export const LiveToolCard = memo(function LiveToolCard({ card, suppressFigurePaths, sessionId = '', stateSessionId = sessionId, open, onToggle, onToggleTool, suppressDelegations = false, readOnly }: {
   card: ToolCardState
   readOnly?: boolean
   suppressFigurePaths?: ReadonlySet<string>
   sessionId?: string
   stateSessionId?: string
   open: boolean
-  onToggle: () => void
+  onToggle?: () => void
+  onToggleTool?: (toolCallId: string) => void
   suppressDelegations?: boolean
 }) {
   const mediaCacheKey = combineMediaCacheKey(useContext(MediaCacheEpochContext), card.toolCallId)
   const parentAgentId = useChatStream(state => selectSubagentParentId(state, stateSessionId))
+  const handleToggle = useCallback(
+    () => (onToggle ? onToggle() : onToggleTool?.(card.toolCallId)),
+    [onToggle, onToggleTool, card.toolCallId],
+  )
   const data = { ...liveToolData(card, sessionId), parentAgentId }
   const media = (activityToolPresentation(data).kind === 'image' ? [] : card.media || []).filter(item => !suppressFigurePaths?.has(item.path)).map((item) => ({
     path: item.path,
@@ -4369,7 +4383,7 @@ export function LiveToolCard({ card, suppressFigurePaths, sessionId = '', stateS
   })).filter(item => item.src)
   return (
     <>
-      <ActivityTool tool={data} open={open} onToggle={onToggle} suppressDelegations={suppressDelegations} readOnly={readOnly} />
+      <ActivityTool tool={data} open={open} onToggle={handleToggle} suppressDelegations={suppressDelegations} readOnly={readOnly} />
       {media.length ? (
         <div className={styles['media-figures']}>
           {media.map((item, index) => (
@@ -4381,9 +4395,9 @@ export function LiveToolCard({ card, suppressFigurePaths, sessionId = '', stateS
       ) : null}
     </>
   )
-}
+})
 
-function LiveTools({ unit, tools, figurePaths, sessionId, stateSessionId, turnInterrupted, expandedToolIds, onToggleTool, readOnly }: {
+const LiveTools = memo(function LiveTools({ unit, tools, figurePaths, sessionId, stateSessionId, turnInterrupted, expandedToolIds, onToggleTool, readOnly }: {
   readOnly?: boolean
   unit: Extract<LiveUnit, { type: 'live-tools' }>
   tools: Record<string, ToolCardState>
@@ -4404,8 +4418,8 @@ function LiveTools({ unit, tools, figurePaths, sessionId, stateSessionId, turnIn
     chunks.push(
       <div className={styles['tool-container']} key={`tools-${batch[0].toolCallId}`}>
         {batch.map(card => (
-          <LiveToolCard card={card} suppressFigurePaths={figurePaths} sessionId={sessionId} stateSessionId={stateSessionId} readOnly={readOnly}
-            suppressDelegations open={expandedToolIds.has(card.toolCallId)} onToggle={() => onToggleTool(card.toolCallId)}
+          <LiveToolCard card={card} suppressFigurePaths={card.media?.length ? figurePaths : undefined} sessionId={sessionId} stateSessionId={stateSessionId} readOnly={readOnly}
+            suppressDelegations open={expandedToolIds.has(card.toolCallId)} onToggleTool={onToggleTool}
             key={card.toolCallId} />
         ))}
       </div>,
@@ -4431,7 +4445,22 @@ function LiveTools({ unit, tools, figurePaths, sessionId, stateSessionId, turnIn
   flushCards()
   flushActivities()
   return <>{chunks}</>
-}
+}, (prev, next) => {
+  if (
+    prev.unit !== next.unit ||
+    prev.sessionId !== next.sessionId ||
+    prev.stateSessionId !== next.stateSessionId ||
+    prev.turnInterrupted !== next.turnInterrupted ||
+    prev.readOnly !== next.readOnly ||
+    prev.onToggleTool !== next.onToggleTool ||
+    prev.figurePaths !== next.figurePaths
+  ) return false
+  for (const id of next.unit.order) {
+    if (prev.tools[id] !== next.tools[id]) return false
+    if (prev.expandedToolIds.has(id) !== next.expandedToolIds.has(id)) return false
+  }
+  return true
+})
 
 /**
  * Capacity retry: when the provider said how long to wait, the turn
@@ -4526,7 +4555,7 @@ export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAlia
   return unit.friendFollowUp ? <FriendFollowUp text={source} streaming={unit.streaming}>{bubble}</FriendFollowUp> : bubble
 }
 
-function LiveUnitView({ unit, tools, sessionId, unitProps, mediaPaths, mediaAliases, figurePaths, isLastText, endResourceTurn, turnInterrupted, expandedToolIds, onToggleTool }: {
+const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitProps, mediaPaths, mediaAliases, figurePaths, isLastText, endResourceTurn, turnInterrupted, expandedToolIds, onToggleTool }: {
   unit: LiveUnit
   tools: Record<string, ToolCardState>
   sessionId: string
@@ -4667,7 +4696,32 @@ function LiveUnitView({ unit, tools, sessionId, unitProps, mediaPaths, mediaAlia
     )
   }
   return null
-}
+}, (prev, next) => {
+  if (
+    prev.unit !== next.unit ||
+    prev.sessionId !== next.sessionId ||
+    prev.unitProps !== next.unitProps ||
+    prev.turnInterrupted !== next.turnInterrupted
+  ) return false
+  if (next.unit.type === 'live-tools') {
+    if (prev.figurePaths !== next.figurePaths || prev.onToggleTool !== next.onToggleTool) return false
+    for (const id of next.unit.order) {
+      if (prev.tools[id] !== next.tools[id]) return false
+      if (prev.expandedToolIds.has(id) !== next.expandedToolIds.has(id)) return false
+    }
+    return true
+  }
+  if (next.unit.type === 'live-text') {
+    return (
+      prev.isLastText === next.isLastText &&
+      prev.mediaPaths === next.mediaPaths &&
+      prev.mediaAliases === next.mediaAliases &&
+      prev.endResourceTurn?.turnId === next.endResourceTurn?.turnId &&
+      prev.endResourceTurn?.status === next.endResourceTurn?.status
+    )
+  }
+  return true
+})
 
 type LiveActivityNodeValue =
   | { kind: 'unit'; key: string; unit: LiveUnit }
@@ -5339,31 +5393,51 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
   const sessionWorkdir = (w().getKnownSessionInfo?.(sessionId)?.workdir as string | undefined) ?? null
   const worktreeRowStatus: 'running' | 'completed' | 'failed' | null = worktreeInitStatus
     ?? (isWorktreeSessionWorkdir(sessionWorkdir) ? 'completed' : null)
-  const expandedToolIds = new Set(Object.entries(collapseOverrides).filter(([key, collapsed]) => key.startsWith('tool:') && !collapsed).map(([key]) => key.slice(5)))
-  const toggleTool = (toolCallId: string) => {
-    const open = expandedToolIds.has(toolCallId)
+  const liveTurnId = useChatStream(state => state.sessions[sessionId]?.liveTurnId ?? null)
+  const turnKey = activeTurnId || liveTurnId || 'live'
+  const expandedToolIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const [key, collapsed] of Object.entries(collapseOverrides)) {
+      if (key.startsWith('tool:') && !collapsed) ids.add(key.slice(5))
+    }
+    return ids.size > 0 ? ids : EMPTY_PATHS
+  }, [collapseOverrides])
+  const toggleToolRefs = useRef({ expandedToolIds, tools, liveUnits, turnKey })
+  toggleToolRefs.current = { expandedToolIds, tools, liveUnits, turnKey }
+  const toggleTool = useCallback((toolCallId: string) => {
+    const current = toggleToolRefs.current
+    const open = current.expandedToolIds.has(toolCallId)
     setTurnCollapsed(sessionId, `tool:${toolCallId}`, open)
-    if (!open && /^mcp[_.]/i.test(tools[toolCallId]?.toolName || '')) {
-      const owner = liveUnits.find(unit => unit.type === 'live-tools' && unit.order.includes(toolCallId))?.turnId || turnKey
+    if (!open && /^mcp[_.]/i.test(current.tools[toolCallId]?.toolName || '')) {
+      const owner = current.liveUnits.find(unit => unit.type === 'live-tools' && unit.order.includes(toolCallId))?.turnId || current.turnKey
       setTurnCollapsed(sessionId, `mcp-expanded:${owner}`, true)
     }
-  }
+  }, [sessionId])
+  const onToggleFold = useCallback((foldKey: string, open: boolean) => {
+    setTurnCollapsed(sessionId, foldKey, open)
+  }, [sessionId])
   // 在途回合的同回合出图去重：末段 live-text 是最终回复（权威面），它嵌的图由
   // 回合末尾的出图区块让位；工具已出的图路径供中间 live-text 剩重，也供相对路径
   // 的嵌图解析（模型常贴生图结果里的裸文件名）。这两份都按回合算，见 contextForTurn。
-  const textUnits = liveUnits.filter(u => u.type === 'live-text')
+  const textUnits = useMemo(() => liveUnits.filter(u => u.type === 'live-text'), [liveUnits])
   const lastLiveText = textUnits.length ? textUnits[textUnits.length - 1] : null
-  const mediaPaths = new Set<string>()
-  for (const card of Object.values(tools)) {
-    for (const item of card.media || []) if (item?.path) mediaPaths.add(String(item.path))
-  }
-  const visualArtifacts = uniqueVisualArtifacts(liveUnits.flatMap(unit =>
+  const mediaPaths = useMemo(() => {
+    let paths: Set<string> | null = null
+    for (const card of Object.values(tools)) {
+      if (!card.media?.length) continue
+      for (const item of card.media) {
+        if (!item?.path) continue
+        paths ??= new Set<string>()
+        paths.add(String(item.path))
+      }
+    }
+    return paths ?? EMPTY_PATHS
+  }, [tools])
+  const visualArtifacts = useMemo(() => uniqueVisualArtifacts(liveUnits.flatMap(unit =>
     unit.type === 'live-tools'
       ? unit.order.map(toolCallId => tools[toolCallId]?.artifact)
       : [],
-  ))
-  const liveTurnId = useChatStream(state => state.sessions[sessionId]?.liveTurnId ?? null)
-  const turnKey = activeTurnId || liveTurnId || 'live'
+  )), [liveUnits, tools])
   const turnDurations = useChatStream(state => selectSessionStream(state, sessionId).turnDurations)
   const durationMs = turnDurations[turnKey]
   const liveTurnStatuses = useChatStream(state => selectSessionStream(state, sessionId).turnStatuses)
@@ -5400,8 +5474,8 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
   }
   const activityRenderProps: LiveActivityRenderProps = {
     tools, sessionId: unitProps.sessionId || sessionId, unitProps, mediaPaths, lastLiveText,
-    turnInterrupted, turnKey, collapseOverrides, durationMs, turnMedia: [], figurePaths: EMPTY_PATHS,
-    onToggleFold: (foldKey, open) => setTurnCollapsed(sessionId, foldKey, open),
+    turnInterrupted, turnKey, collapseOverrides, durationMs, turnMedia: EMPTY_TURN_MEDIA, figurePaths: EMPTY_PATHS,
+    onToggleFold,
     expandedToolIds,
     onToggleTool: toggleTool,
   }
@@ -5412,44 +5486,54 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
     // Ordered, not a Set: the turn-end block renders the images in the order the
     // tools produced them, so a turn that made three covers reads as a sequence.
     const produced: string[] = []
-    const images = new Set<string>()
+    let images: Set<string> | null = null
     const liveToolSamples: Array<{ toolName: string; args?: unknown; isError?: boolean; outputText?: string; media?: ReadonlyArray<{ path?: string; sourcePath?: string }> }> = []
     for (const unit of units) if (unit.type === 'live-tools') {
       for (const id of unit.order) {
         const card = tools[id]
         if (!card) continue
-        liveToolSamples.push({
-          toolName: card.toolName,
-          args: card.args,
-          isError: card.status === 'error',
-          outputText: card.content,
-          media: card.media,
-        })
+        if (card.media?.length || card.toolName) {
+          liveToolSamples.push({
+            toolName: card.toolName,
+            args: card.args,
+            isError: card.status === 'error',
+            outputText: card.content,
+            media: card.media,
+          })
+        }
         for (const item of card.media || []) {
           const path = item?.path ? String(item.path) : ''
           if (!path) continue
+          images ??= new Set<string>()
           images.add(path)
           if (!produced.includes(path)) produced.push(path)
         }
       }
     }
+    const imagePaths: ReadonlySet<string> = images ?? EMPTY_PATHS
     // Mirror the history layer (`foldTurnGroups`): promote only reported media or
     // terminal explicit generations, keeping mid-turn asset generations inside
     // their folded tool cards once downstream work runs.
     const liveStatus = liveTurnStatuses[owner] || (owner === turnKey ? (running ? '' : terminalStatus ?? '') : 'completed')
-    const mediaAliases = collectImageSourceAliases(units.flatMap(unit => unit.type === 'live-tools' ? unit.order.flatMap(id => tools[id]?.media || []) : []))
-    const resolvedFinal = final && images.size > 0 ? resolveRelativeImagePaths(final.text, images, mediaAliases) : final?.text || ''
-    const embedded = final ? collectMarkdownImagePaths(resolvedFinal) : EMPTY_PATHS
-    const explicitMedia = collectTerminalGeneratedMediaPaths(liveToolSamples, embedded.size > 0)
-    const reported = final ? collectReportedPaths(resolvedFinal, images, mediaAliases) : EMPTY_PATHS
-    const turnMedia = produced.filter(path => (explicitMedia.has(path) || reported.has(path)) && !embedded.has(path))
+    const rawMediaAliases = imagePaths.size > 0
+      ? collectImageSourceAliases(units.flatMap(unit => unit.type === 'live-tools' ? unit.order.flatMap(id => tools[id]?.media || []) : []))
+      : EMPTY_MEDIA_ALIASES
+    const mediaAliases = rawMediaAliases.size > 0 ? rawMediaAliases : EMPTY_MEDIA_ALIASES
+    const resolvedFinal = final && imagePaths.size > 0 ? resolveRelativeImagePaths(final.text, imagePaths, mediaAliases) : final?.text || ''
+    const embedded = final && (imagePaths.size > 0 || resolvedFinal.includes('![')) ? collectMarkdownImagePaths(resolvedFinal) : EMPTY_PATHS
+    const explicitMedia = produced.length > 0 ? collectTerminalGeneratedMediaPaths(liveToolSamples, embedded.size > 0) : EMPTY_PATHS
+    const reported = final && imagePaths.size > 0 ? collectReportedPaths(resolvedFinal, imagePaths, mediaAliases) : EMPTY_PATHS
+    const turnMedia = produced.length > 0 ? produced.filter(path => (explicitMedia.has(path) || reported.has(path)) && !embedded.has(path)) : EMPTY_TURN_MEDIA
     // The live layer holds a just-settled turn until history takes it over; the
     // same resource projection applies once that turn has completed or failed.
     const endResourceTurn = owner !== 'live' && (liveStatus === 'completed' || liveStatus === 'failed') ? { turnId: owner, status: liveStatus } : null
-    return { turnKey: owner, lastLiveText: final, endResourceTurn, mediaPaths: images, mediaAliases, durationMs: turnDurations[owner],
+    const figurePaths: ReadonlySet<string> = embedded.size === 0 && turnMedia.length === 0
+      ? EMPTY_PATHS
+      : new Set<string>([...embedded, ...turnMedia])
+    return { turnKey: owner, lastLiveText: final, endResourceTurn, mediaPaths: imagePaths, mediaAliases, durationMs: turnDurations[owner],
       turnMedia,
       // 已在别处呈现的图不在工具卡里再出一遍；没被汇报的图回到卡片，那是它唯一的呈现面。
-      figurePaths: new Set<string>([...embedded, ...turnMedia]),
+      figurePaths,
       turnInterrupted: units.some(unit => unit.type === 'live-turn-status') || liveStatus === 'interrupted' || owner === turnKey && turnInterrupted }
   }
   const currentUnits = liveUnits.filter(unit => !unit.turnId || unit.turnId === turnKey)
@@ -5622,6 +5706,8 @@ const EMPTY_TOOLS: Record<string, ToolCardState> = {}
 const EMPTY_TURN_SEQUENCE: string[] = []
 const EMPTY_AGENT_TASKS: Record<string, AgentTask> = {}
 const EMPTY_PATHS: ReadonlySet<string> = new Set()
+const EMPTY_MEDIA_ALIASES: ReadonlyMap<string, string> = new Map()
+const EMPTY_TURN_MEDIA: string[] = []
 
 // ==================== 静态消息数组渲染（teammate/sub-agent 视图） ====================
 // 不订阅 store：直接把 ChatMessage[] 走同一条 units 管线（工具卡/思考折叠

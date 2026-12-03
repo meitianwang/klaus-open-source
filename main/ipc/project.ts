@@ -232,6 +232,21 @@ function errorNoticeEvent(sessionId: string, item: Json): JsonRecord {
  * partial output. `isError` is true when the status is `failed` OR an `error` field is
  * present and non-null (`main.rs:4829-4830`).
  */
+function compactLiveToolResult(toolName: string, result: Json | undefined): Json | undefined {
+  if (toolName !== 'orchestrate_execution' || !result || typeof result !== 'object' || Array.isArray(result)) {
+    return result;
+  }
+  const record = result as JsonRecord;
+  if (record.kind !== 'orchestrated_stage' || !Array.isArray(record.items)) return result;
+  // The live renderer already received every child item incrementally through
+  // `orchestrator_stage_progress` (`orch:<toolCallId>:*`). Dropping the
+  // duplicate `items` array here avoids shipping megabytes of redundant JSON
+  // over IPC while persisted rollouts still retain `items` for saved-history
+  // replay in `main/sessions/history.ts`.
+  const { items: _omitted, ...summary } = record;
+  return summary;
+}
+
 function toolCallTerminalEvent(sessionId: string, item: Json, splitToolMedia?: ToolMediaProjector): JsonRecord[] {
   const failed = str(item, 'status') === 'failed';
   const errorField = field(item, 'error');
@@ -251,7 +266,7 @@ function toolCallTerminalEvent(sessionId: string, item: Json, splitToolMedia?: T
           ? errorField
           : jsonText(errorField as Json);
   } else {
-    const result = field(item, 'result');
+    const result = compactLiveToolResult(str(item, 'toolName'), field(item, 'result'));
     const split = splitToolMedia?.(result);
     if (split) { content = split.content; media = split.media; }
     else content = result === undefined ? '' : typeof result === 'string' ? result : jsonText(result);

@@ -1088,6 +1088,43 @@ h.test('orchestration stage progress projects inline into the parent turn', () =
   assertEqual(project({ type: 'tool.event', turnId: 'child', event: { type: 'file_change', change: { path: 'file', kind: 'modified' } } })[0]?.turnId, 'parent', 'diff belongs to the parent');
 });
 
+h.test('live orchestrate_execution tool_end omits duplicate items payload while preserving summary fields', () => {
+  const events = mapChatEvents({
+    type: 'productEvent',
+    method: 'item/completed',
+    params: {
+      sessionId: 'root',
+      item: {
+        type: 'tool_call',
+        id: 'stage-1',
+        toolName: 'orchestrate_execution',
+        status: 'completed',
+        result: {
+          kind: 'orchestrated_stage',
+          ok: true,
+          agentId: 'worker-1',
+          stepsUsed: 12,
+          stopReason: 'completed',
+          description: 'Fix failing tests',
+          report: 'All tests pass.',
+          items: [
+            { type: 'command_execution', id: 'cmd-1', command: 'npm test', aggregatedOutput: 'huge output'.repeat(1000) },
+          ],
+        },
+      },
+    },
+  });
+  const end = events.find(event => event.type === 'tool_end');
+  assertEqual(end?.toolCallId, 'stage-1', 'stage toolCallId preserved');
+  const parsed = JSON.parse(String(end?.content ?? '{}')) as Record<string, Json>;
+  assertEqual(parsed.kind, 'orchestrated_stage', 'kind preserved');
+  assertEqual(parsed.ok, true, 'ok preserved');
+  assertEqual(parsed.agentId, 'worker-1', 'agentId preserved');
+  assertEqual(parsed.stepsUsed, 12, 'stepsUsed preserved');
+  assertEqual(parsed.report, 'All tests pass.', 'report preserved');
+  assertEqual('items' in parsed, false, 'duplicate items omitted from live tool_end');
+});
+
 // Drain the queue, then report.
 void (async () => {
   const failed = await h.finish(`${__dirname}/project-result.json`, 'project');

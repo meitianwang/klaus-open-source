@@ -1592,3 +1592,24 @@ test('mobile-authored user frame with clientMessageId adopts engine turnId, surv
   expect(settled.liveUnits.filter(unit => unit.type === 'live-user')).toHaveLength(0)
   expect(settled.history?.filter(row => row.role === 'user')).toHaveLength(1)
 })
+
+test('tool progress compacts unbounded chunks and releases progress buffers on tool_end', () => {
+  const sessionId = 'sess-bounded-progress'
+  store.ingestChatEvent({ type: 'tool_start', sessionId, turnId: 'turn-1', toolCallId: 'bash-1', toolName: 'Bash', args: { command: 'npm test' } })
+  for (let i = 0; i < 150; i++) {
+    store.ingestChatEvent({ type: 'progress', sessionId, toolCallId: 'bash-1', content: `line-${i}-${'x'.repeat(1200)}\n` })
+  }
+  const mid = store.getSessionStream(sessionId).tools['bash-1']
+  expect(mid).toBeDefined()
+  expect(mid.progress.length).toBeLessThanOrEqual(64)
+  expect((mid.progressText ?? '').length).toBeLessThanOrEqual(128_000)
+  expect(mid.progressText).toContain('... [earlier output truncated]\n')
+  expect(mid.progressText).toContain('line-149-')
+
+  store.ingestChatEvent({ type: 'tool_end', sessionId, toolCallId: 'bash-1', toolName: 'Bash', isError: false, content: 'all green' })
+  const done = store.getSessionStream(sessionId).tools['bash-1']
+  expect(done.content).toBe('all green')
+  expect(done.progress).toEqual([])
+  expect(done.progressText).toBeUndefined()
+  store.retireSessionStream(sessionId)
+})

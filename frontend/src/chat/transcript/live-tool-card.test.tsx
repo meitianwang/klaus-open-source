@@ -52,4 +52,17 @@ describe('live tool card rendering', () => {
 
     expect(html).not.toContain('<img')
   })
+
+  test('renders pre-coalesced progressText without re-joining chunks and supports stable onToggleTool', () => {
+    const html = renderToStaticMarkup(
+      <LiveToolCard
+        card={{ ...bashCard([]), progress: ['stale'], progressText: 'coalesced output line' }}
+        open
+        onToggleTool={() => {}}
+      />,
+    )
+
+    expect(html).toContain('coalesced output line')
+    expect(html).not.toContain('stale')
+  })
 })
