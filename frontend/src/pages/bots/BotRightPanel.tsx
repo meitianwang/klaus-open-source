@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { DropdownSelect, StatusDotIndicator } from '../../components/DropdownSelect'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import {
@@ -1367,6 +1367,23 @@ function UpNextSection({
   )
 }
 
+function ledgerStatusDisplay(status: BotItemStatus): { labelKey: string; className: string } {
+  switch (status) {
+    case 'working':
+      return { labelKey: 'bots_item_status_working', className: styles.ledgerStatusWorking }
+    case 'waiting':
+      return { labelKey: 'bots_item_status_waiting', className: styles.ledgerStatusWaiting }
+    case 'planned':
+      return { labelKey: 'bots_item_status_planned', className: styles.ledgerStatusPlanned }
+    case 'needs_you':
+      return { labelKey: 'bots_item_status_needs_you', className: styles.ledgerStatusNeedsYou }
+    case 'done':
+    case 'canceled':
+    default:
+      return { labelKey: 'bots_item_status_done', className: styles.ledgerStatusDone }
+  }
+}
+
 function BotItemsTabContent({
   bot,
   activity,
@@ -1424,12 +1441,13 @@ function BotItemsTabContent({
     setAddingItem(false)
   }
 
-  const handleStatusChange = (item: BotItem, nextStatus: BotItemStatus) => {
+  const handleMarkItemDone = (item: BotItem) => {
     void upsertBotItem({
       botId: bot.id,
       id: item.id,
-      status: nextStatus,
-      ...(nextStatus !== 'needs_you' ? { snoozedUntil: null } : {}),
+      status: 'done',
+      question: null,
+      snoozedUntil: null,
     })
   }
 
@@ -1529,31 +1547,36 @@ function BotItemsTabContent({
           <div className={styles.panelStack}>
             {activeItems.map(item => {
               const lastNote = item.notes[item.notes.length - 1]
+              const statusDisplay = ledgerStatusDisplay(item.status)
               return (
                 <div key={item.id} className={styles.ledgerCard}>
                   <div className={styles.ledgerHead}>
-                    <DropdownSelect
-                      size="xs"
-                      value={item.status}
-                      ariaLabel={item.title}
-                      items={[
-                        { value: 'working', label: t('bots_item_status_working'), leading: <StatusDotIndicator color="var(--status-busy)" /> },
-                        { value: 'waiting', label: t('bots_item_status_waiting'), leading: <StatusDotIndicator color="var(--fg-tertiary)" /> },
-                        { value: 'planned', label: t('bots_item_status_planned'), leading: <StatusDotIndicator color="var(--fg-quaternary)" /> },
-                        { value: 'needs_you', label: t('bots_item_status_needs_you'), leading: <StatusDotIndicator color="var(--status-attn)" /> },
-                        { value: 'done', label: t('bots_item_status_done'), leading: <StatusDotIndicator color="var(--status-ok)" /> },
-                      ]}
-                      onChange={val => handleStatusChange(item, val as BotItemStatus)}
-                    />
-                    <span className={styles.ledgerTitle}>{item.title}</span>
-                    <button
-                      type="button"
-                      className={styles.panelMiniIconBtn}
-                      aria-label={t('bots_item_delete')}
-                      onClick={() => void deleteBotItem(bot.id, item.id)}
+                    <span
+                      className={`${styles.ledgerStatusTag} ${statusDisplay.className}`}
+                      data-item-status={item.status}
                     >
-                      <Icon name="row-close-x" size={12} />
-                    </button>
+                      <span className={styles.ledgerStatusDot} aria-hidden="true" />
+                      <span>{t(statusDisplay.labelKey)}</span>
+                    </span>
+                    <span className={styles.ledgerTitle}>{item.title}</span>
+                    <div className={styles.ledgerHeadActions}>
+                      <button
+                        type="button"
+                        className={`${styles.panelMiniIconBtn} ${styles.panelMiniIconBtnDone}`}
+                        aria-label={t('bots_home_mark_done')}
+                        onClick={() => handleMarkItemDone(item)}
+                      >
+                        <Icon name="check" size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.panelMiniIconBtn}
+                        aria-label={t('bots_item_delete')}
+                        onClick={() => void deleteBotItem(bot.id, item.id)}
+                      >
+                        <Icon name="row-close-x" size={12} />
+                      </button>
+                    </div>
                   </div>
 
                   {item.summary && (

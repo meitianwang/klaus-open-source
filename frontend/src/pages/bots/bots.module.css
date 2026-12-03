@@ -471,6 +471,59 @@
   min-width: 0;
 }
 
+.ledgerStatusTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ledgerStatusDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.ledgerStatusWorking {
+  background: color-mix(in srgb, var(--status-busy) 12%, transparent);
+  color: var(--status-busy);
+}
+
+.ledgerStatusWaiting {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg-secondary);
+}
+
+.ledgerStatusPlanned {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-tertiary);
+}
+
+.ledgerStatusNeedsYou {
+  background: color-mix(in srgb, var(--status-attn) 14%, transparent);
+  color: var(--status-attn);
+}
+
+.ledgerStatusDone {
+  background: color-mix(in srgb, var(--status-ok, #16a34a) 13%, transparent);
+  color: var(--status-ok, #16a34a);
+}
+
+.ledgerHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
 .ledgerDoneTag {
   padding: 1px 6px;
   border-radius: 999px;
@@ -536,6 +589,11 @@
 .panelMiniIconBtn:hover {
   background: var(--bg);
   color: var(--fg);
+}
+
+.panelMiniIconBtnDone:hover {
+  background: color-mix(in srgb, var(--status-ok, #16a34a) 12%, transparent);
+  color: var(--status-ok, #16a34a);
 }
 
 .doneDisclosure {

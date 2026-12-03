@@ -676,6 +676,15 @@ test('fresh Home Chat reset, rate-limit waiting cards, Nightly Memory Tidy-Up pa
     expect(staticListHtml).toContain('等待中')
     expect(staticListHtml).toContain('额度或速率受限（预计 15:30 恢复）')
 
+    // Ledger tab renders a read-only status badge with only mark-done and delete actions (no status dropdown).
+    syncBotPanelSurfaceState('bot-home', true)
+    const homePanelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(homePanelHtml).toContain('data-item-status="waiting"')
+    expect(homePanelHtml).toContain('等待中')
+    expect(homePanelHtml).toContain('aria-label="标记完成"')
+    expect(homePanelHtml).toContain('aria-label="删除事项"')
+    expect(homePanelHtml).not.toContain('aria-haspopup="listbox"')
+
     syncBotPanelSurfaceState('bot-chats', true)
     const chatsPanelHtml = renderToStaticMarkup(<BotRightPanel />)
     expect(chatsPanelHtml).toContain('等待中')
