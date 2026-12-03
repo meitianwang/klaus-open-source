@@ -148,6 +148,7 @@ export class MobileBridgeService {
   private readonly elicitations = new Map<string, PendingInteraction>();
   private readonly questions = new Map<string, { owner: MobileEngineOwner; sessionId: string }>();
   private readonly knownTitles = new Map<string, string>();
+  private readonly suppressedNotices = new Set<string>();
   private resolvedDeviceName?: string;
   private observedOwner?: MobileEngineOwner;
   private nextPredictionOwnerId = 2_000_000_000;
@@ -2966,6 +2967,21 @@ export class MobileBridgeService {
       ...(sessionTitle ? { sessionTitle } : {}),
     };
   }
+  private rememberSuppressedNotice(eventId: string): void {
+    this.suppressedNotices.delete(eventId);
+    this.suppressedNotices.add(eventId);
+    if (this.suppressedNotices.size > 512) {
+      this.suppressedNotices.delete(this.suppressedNotices.values().next().value!);
+    }
+  }
+  private shouldSuppressPushNotice(
+    sessionId: string,
+    kind: MobilePushKind,
+    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean },
+  ): boolean {
+    return this.deps.isDesktopViewingSession?.(sessionId, true) === true
+      || this.deps.suppressPushNotice?.(sessionId, kind, options) === true;
+  }
   private publishPushNotice(
     sessionId: string,
     kind: MobilePushKind,
@@ -2976,16 +2992,19 @@ export class MobileBridgeService {
     const run = this.run, current = this.deps.account();
     if (!run?.relay || !run.config.enabled || !run.account || run.account.userId !== current?.userId || run.account.token !== current.token
       || !sessionId || !key || this.deps.catalogVisible?.(sessionId) === false) return;
-    if (!resolved) {
-      if (this.deps.isDesktopViewingSession?.(sessionId, true) === true) return;
-      if (this.deps.suppressPushNotice?.(sessionId, kind, options) === true) return;
-    }
+    const eventId = `${kind}:${sessionId}:${key}`;
+    const suppressed = !resolved && this.shouldSuppressPushNotice(sessionId, kind, options);
+    if (suppressed) this.rememberSuppressedNotice(eventId);
+    // When desktop suppresses a notice (for example a Bot-managed Worker turn or an
+    // actively focused desktop chat), send a `resolved: true` fence instead of dropping
+    // it silently. Otherwise connected phones receiving the WebSocket `engine_event`
+    // call `/api/mobile/push/authorize-local`, see no owner row, and fire a local alert.
     run.relay.publishNotice({
       sessionId,
       kind,
-      eventId: `${kind}:${sessionId}:${key}`,
+      eventId,
       occurredAt: Date.now(),
-      ...(resolved ? { resolved: true } : this.pushMetadata(sessionId, options?.title)),
+      ...(resolved || suppressed ? { resolved: true } : this.pushMetadata(sessionId, options?.title)),
     });
   }
   publishEngineEvent(event: JsonObject, owner: MobileEngineOwner): void {
@@ -3022,7 +3041,18 @@ export class MobileBridgeService {
     const run = this.run; if (!run) return;
     const compactedEvent = compactMobileEngineEvent(event);
     if (compactedEvent) {
-      const engineFrame = { type: 'engine_event', event: compactedEvent };
+      let broadcastEvent = compactedEvent;
+      if (id && (type === 'done' || (type === 'api_error' && event.terminal === true) || type === 'auth_required')) {
+        const noticeKind: MobilePushKind = type === 'done' ? 'done' : 'failed';
+        const turnId = nonempty(event.turnId);
+        const eventId = turnId ? `${noticeKind}:${id}:${turnId}` : undefined;
+        const suppressNotification = (eventId !== undefined && this.suppressedNotices.has(eventId))
+          || this.shouldSuppressPushNotice(id, noticeKind, { authFailed: type === 'auth_required' });
+        if (suppressNotification) {
+          broadcastEvent = { ...compactedEvent, suppressNotification: true };
+        }
+      }
+      const engineFrame = { type: 'engine_event', event: broadcastEvent };
       this.broadcast(run, engineFrame, id ?? undefined);
       if (id) this.taskStreams.publish(id, engineFrame);
     }
@@ -3092,6 +3122,7 @@ export class MobileBridgeService {
     const run = this.run; if (!run) return;
     const sessionId = nonempty(payload.sessionId);
     if (sessionId && this.deps.catalogVisible?.(sessionId) === false) return;
+    let suppressNotification = false;
     if ((type === 'question_requested' || type === 'question_resolved' && ['answered', 'expired', 'cancelled'].includes(string(payload.state))
       || type === 'planning_input_requested' || type === 'planning_input_resolved' && ['answered', 'skipped', 'expired', 'cancelled'].includes(string(payload.status))) && sessionId) {
       const requestId = nonempty(payload.requestId), turnId = nonempty(payload.turnId);
@@ -3102,9 +3133,10 @@ export class MobileBridgeService {
         else this.questions.set(key, { owner, sessionId });
         if (this.syncAwaitingSession(sessionId)) this.scheduleState(run, owner, true);
       }
+      if (!resolved) suppressNotification = this.shouldSuppressPushNotice(sessionId, 'question');
       if (requestId && turnId) this.publishPushNotice(sessionId, 'question', `${turnId}:${requestId}`, resolved);
     }
-    const frame = { type: 'engine_event', event: { ...payload, type } };
+    const frame = { type: 'engine_event', event: { ...payload, type, ...(suppressNotification ? { suppressNotification: true } : {}) } };
     this.broadcast(run, frame, sessionId ?? undefined);
     if (sessionId) this.taskStreams.publish(sessionId, frame);
   }
@@ -3126,14 +3158,17 @@ export class MobileBridgeService {
     const cardSessionId = nonempty(card.sessionId);
     if (cardSessionId && this.deps.catalogVisible?.(cardSessionId) === false) return;
     const frame = this.pendingFrame(card, owner, kind); if (!frame) return;
+    const sessionId = nonempty(frame.sessionId);
+    const pushKind: MobilePushKind = kind === 'permission' ? 'permission' : 'elicitation';
+    const suppressNotification = Boolean(sessionId && this.shouldSuppressPushNotice(sessionId, pushKind));
+    const outgoing = suppressNotification ? { ...frame, suppressNotification: true } : frame;
     // Unconditional: a peer following another session must still see this session's approval
     // request, or the desktop turn waits on an answer no phone screen can show. The phone
     // deduplicates by requestId, so a later follow replay cannot double the card.
-    this.broadcast(run, frame, nonempty(frame.sessionId) ?? undefined, () => true, true);
-    const sessionId = nonempty(frame.sessionId);
+    this.broadcast(run, outgoing, sessionId ?? undefined, () => true, true);
     if (sessionId) {
-      this.taskStreams.publish(sessionId, frame);
-      this.publishPushNotice(sessionId, kind === 'permission' ? 'permission' : 'elicitation', string(frame.requestId));
+      this.taskStreams.publish(sessionId, outgoing);
+      this.publishPushNotice(sessionId, pushKind, string(frame.requestId));
     }
   }
 }

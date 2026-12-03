@@ -1137,6 +1137,44 @@ describe('pending user submission ownership', () => {
     expect(userBubbles(sessionId).map(unit => unit.msg.uuid)).toEqual(['running-extra'])
   })
 
+  test('consecutive identical bare api_error frames coalesce in place without hiding errors separated by a user message', () => {
+    const sessionId = 'dedup-live-quota-errors'
+    store.ingestChatEvent({
+      type: 'api_error',
+      sessionId,
+      turnId: 'wake-1',
+      terminal: true,
+      kind: 'quota',
+      error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m35s.',
+    })
+    store.ingestChatEvent({
+      type: 'api_error',
+      sessionId,
+      turnId: 'wake-2',
+      terminal: true,
+      kind: 'quota',
+      error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m10s.',
+    })
+    const afterWakeups = store.getSessionStream(sessionId).liveUnits.filter(unit => unit.type === 'live-error')
+    expect(afterWakeups).toHaveLength(1)
+    expect(afterWakeups[0].type === 'live-error' ? afterWakeups[0].text : '').toContain('107h17m10s')
+
+    store.ingestChatEvent({
+      type: 'user_message',
+      sessionId,
+      message: { uuid: 'user-msg-1', message: { content: 'Switch to Neon' } },
+    })
+    store.ingestChatEvent({
+      type: 'api_error',
+      sessionId,
+      turnId: 'user-turn-1',
+      terminal: true,
+      kind: 'quota',
+      error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h16m50s.',
+    })
+    expect(store.getSessionStream(sessionId).liveUnits.filter(unit => unit.type === 'live-error')).toHaveLength(2)
+  })
+
   test('first final text records its arrival once and a late send reply cannot restart a completed turn', () => {
     const sessionId = 'pending-final-clock'
     const previousNow = Date.now

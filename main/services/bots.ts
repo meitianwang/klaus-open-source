@@ -80,9 +80,14 @@ import { BotGroupsService } from './bot-groups';
 import {
   applyBotCoordinatorThreadToolOverrides,
   BotWorkerLifecycleStore,
+  extractUsageLimitInfo,
   type WorkerStatusChangeSignal,
   type WorkerWakeupSignal,
 } from './bot-worker-lifecycle';
+
+const COORDINATOR_USAGE_LIMIT_MIN_COOLDOWN_MS = 60_000;
+const COORDINATOR_USAGE_LIMIT_DEFAULT_COOLDOWN_MS = 10 * 60_000;
+const COORDINATOR_USAGE_LIMIT_MAX_COOLDOWN_MS = 30 * 60_000;
 
 const BOTS_SEEDED_KEY = 'bots.seeded_default';
 const BOTS_ORDER_KEY = 'bots.sidebar_order';
@@ -444,6 +449,7 @@ export class BotsService {
   private readonly homeSessionCreations = new Map<string, Promise<string>>();
   private readonly workerOwnerBySession = new Map<string, { botId: string; title: string }>();
   private readonly coordinatorSessionToBot = new Map<string, string>();
+  private readonly coordinatorUsageLimitBySession = new Map<string, { at: number; until: number }>();
   private readonly workerDigestsByBot = new Map<string, WorkerDigestEntry[]>();
   private readonly boundHomeWorkdirs = new Set<string>();
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
@@ -2379,6 +2385,22 @@ export class BotsService {
         this.noteSessionWaitingUser(sessionId, false);
       }
 
+      if (type === 'done' || type === 'user_message' || type === 'model_update') {
+        this.coordinatorUsageLimitBySession.delete(sessionId);
+      }
+
+      if (type === 'api_error' && ev?.terminal === true && this.coordinatorBotForSession(sessionId)) {
+        const errText = string(ev?.error).trim() || string(ev?.message).trim();
+        const now = (this.deps.now ?? Date.now)();
+        const limit = extractUsageLimitInfo(ev, errText, now);
+        if (limit.isUsageLimit) {
+          const until = limit.resetAt && limit.resetAt > now
+            ? Math.min(now + COORDINATOR_USAGE_LIMIT_MAX_COOLDOWN_MS, Math.max(now + COORDINATOR_USAGE_LIMIT_MIN_COOLDOWN_MS, limit.resetAt))
+            : now + COORDINATOR_USAGE_LIMIT_DEFAULT_COOLDOWN_MS;
+          this.coordinatorUsageLimitBySession.set(sessionId, { at: now, until });
+        }
+      }
+
       if (type === 'done') {
         const homeBot = this.botByHomeSession(sessionId);
         if (homeBot) {
@@ -2511,6 +2533,18 @@ export class BotsService {
       }
       if (groupStatus === 'delivered') {
         return;
+      }
+    }
+
+    if (kind === 'usage_limit') {
+      const targetSessionId = worker.originSessionId?.trim() || bot.homeSessionId || '';
+      const blocked = targetSessionId ? this.coordinatorUsageLimitBySession.get(targetSessionId) : undefined;
+      if (blocked) {
+        if (blocked.until > now) {
+          this.deps.log?.(`bot worker usage_limit wakeup skipped for already quota-limited coordinator (${bot.id}, session ${targetSessionId})`);
+          return;
+        }
+        this.coordinatorUsageLimitBySession.delete(targetSessionId);
       }
     }
 

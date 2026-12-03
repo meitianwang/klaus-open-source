@@ -1385,13 +1385,13 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         }
       }
       if (failed && !context.userInterrupted) {
-        units = [...units, {
+        units = appendOrReplaceLiveError(units, {
           type: 'live-error',
           key: nextKey('er'),
           text: String(event.error ?? '').trim(),
           kind: typeof event.kind === 'string' ? event.kind : undefined,
           errorDetails: detailsForApiError(event),
-        }]
+        })
       }
       // Attach end-of-turn usage to the last assistant message on completed Turns.
       // The interrupted branch above attaches its own action row without usage.
@@ -1885,14 +1885,23 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         }],
       }))
       break
-    case 'api_error':
+    case 'api_error': {
+      const nextError: Extract<LiveUnit, { type: 'live-error' }> = {
+        type: 'live-error',
+        key: nextKey('er'),
+        text: String(event.error ?? '').trim(),
+        kind: typeof event.kind === 'string' ? event.kind : undefined,
+        retryAfterMs: typeof event.retryAfterMs === 'number' ? event.retryAfterMs : undefined,
+        errorDetails: detailsForApiError(event),
+      }
       patchSession(sessionId, prev => ({
         activityVisible: false,
         ...(context.userInterrupted ? {} : {
-          liveUnits: [...sealTail(prev.liveUnits), { type: 'live-error', key: nextKey('er'), text: String(event.error ?? '').trim(), kind: typeof event.kind === 'string' ? event.kind : undefined, retryAfterMs: typeof event.retryAfterMs === 'number' ? event.retryAfterMs : undefined, errorDetails: detailsForApiError(event) }],
+          liveUnits: appendOrReplaceLiveError(sealTail(prev.liveUnits), nextError),
         }),
       }))
       break
+    }
     case 'file':
       if (event.name && event.url) {
         patchSession(sessionId, prev => ({
@@ -2037,6 +2046,41 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       break
     }
   }
+}
+
+function liveErrorSignature(unit: Pick<Extract<LiveUnit, { type: 'live-error' }>, 'text' | 'kind' | 'errorDetails'>): string {
+  const code = unit.errorDetails?.code?.trim().toLowerCase()
+  if (code) return `code:${code}`
+  const raw = (unit.text || unit.errorDetails?.message || '').trim()
+  const prefixCode = raw.match(/^([a-z][a-z0-9_]+)\s*(?:\[|:)/i)?.[1]?.toLowerCase()
+  if (prefixCode) return `code:${prefixCode}`
+  const normalized = raw
+    .replace(/\bResets in\s+[\w\s.:-]+/gi, 'Resets in <duration>')
+    .replace(/\brequest[_ -]?id\s*[:=]\s*\S+/gi, 'request_id=<id>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+  const kind = (unit.kind || unit.errorDetails?.kind || '').trim().toLowerCase()
+  return `${kind}|${normalized}`
+}
+
+function sameLiveErrorSignature(
+  left: Pick<Extract<LiveUnit, { type: 'live-error' }>, 'text' | 'kind' | 'errorDetails'>,
+  right: Pick<Extract<LiveUnit, { type: 'live-error' }>, 'text' | 'kind' | 'errorDetails'>,
+): boolean {
+  const a = liveErrorSignature(left)
+  return a !== '|' && a === liveErrorSignature(right)
+}
+
+function appendOrReplaceLiveError(
+  units: LiveUnit[],
+  nextError: Extract<LiveUnit, { type: 'live-error' }>,
+): LiveUnit[] {
+  const last = units[units.length - 1]
+  if (last?.type === 'live-error' && !last.submissionUuid && sameLiveErrorSignature(last, nextError)) {
+    return [...units.slice(0, -1), { ...nextError, key: last.key }]
+  }
+  return [...units, nextError]
 }
 
 // 只收口 text（tool_start 的块边界语义：文本定格，但当前 tools 容器可继续收卡）。

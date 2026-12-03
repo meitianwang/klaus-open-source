@@ -426,6 +426,7 @@ function buildHistoryMessages(
   finalMessageIds: Set<string>,
   configRoot: string | undefined,
   presentationRecords: Json[],
+  droppedWakeupTurnIds?: Set<string>,
 ): Json[] {
   const objects = messages.filter(
     (message): message is JsonObject => message !== null && typeof message === 'object' && !Array.isArray(message),
@@ -555,6 +556,10 @@ function buildHistoryMessages(
         }
       }
       if (isBotWorkerWakeupMessage(row.text, row.localRender ?? message.localRender)) {
+        const wakeupTurnId = turnIdFor(message, turnIds);
+        if (typeof wakeupTurnId === 'string' && wakeupTurnId) {
+          droppedWakeupTurnIds?.add(wakeupTurnId);
+        }
         continue;
       }
     }
@@ -626,6 +631,33 @@ function notificationHistory(value: Json | undefined): Json[] {
  * @param reply       the facade result for `session/history`
  * @param sessionId   the RENDERER id, which is what rows are keyed and attributed by
  */
+/**
+ * Produce a stable error signature for silent failed worker-wakeup turns so consecutive
+ * identical failures (for example two workers hitting the same exhausted quota within seconds,
+ * differing only in reset countdown or request ID) collapse to a single error notice.
+ */
+function silentWakeupErrorSignature(
+  turnId: string,
+  turnErrors: JsonObject,
+  turnErrorKinds: JsonObject,
+  turnErrorDetails: JsonObject,
+): string {
+  const details = providerErrorDetails(turnErrorDetails[turnId]);
+  const code = details?.code?.trim().toLowerCase();
+  if (code) return `code:${code}`;
+  const raw = (strOpt(turnErrors[turnId]) ?? details?.message ?? '').trim();
+  const prefixCode = raw.match(/^([a-z][a-z0-9_]+)\s*(?:\[|:)/i)?.[1]?.toLowerCase();
+  if (prefixCode) return `code:${prefixCode}`;
+  const normalized = raw
+    .replace(/\bResets in\s+[\w\s.:-]+/gi, 'Resets in <duration>')
+    .replace(/\brequest[_ -]?id\s*[:=]\s*\S+/gi, 'request_id=<id>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const kind = (strOpt(turnErrorKinds[turnId]) ?? details?.kind ?? '').trim().toLowerCase();
+  return `${kind}|${normalized}`;
+}
+
 export function projectSessionHistory(reply: Json, sessionId: string, configRoot?: string): Json {
   const history = obj(reply);
 
@@ -637,7 +669,11 @@ export function projectSessionHistory(reply: Json, sessionId: string, configRoot
   const turnIds = obj(history.historyTurnIds);
   const turnErrors = { ...obj(history.turnErrors) };
   const turnErrorKinds = { ...obj(history.turnErrorKinds) };
-  const turnErrorDetails = obj(history.turnErrorDetails);
+  const turnErrorDetails = { ...obj(history.turnErrorDetails) };
+  const turnStatuses = { ...obj(history.turnStatuses) };
+  const turnStartedAtMs = { ...obj(history.turnStartedAtMs) };
+  const turnFinishedAtMs = { ...obj(history.turnFinishedAtMs) };
+  const turnDurations = { ...obj(history.turnDurations) };
   for (const [turnId, value] of Object.entries(turnErrorDetails)) {
     const details = providerErrorDetails(value);
     if (!details) continue;
@@ -652,7 +688,8 @@ export function projectSessionHistory(reply: Json, sessionId: string, configRoot
     if (id !== undefined) finalMessageIds.add(id);
   }
 
-  const projectedMessages = buildHistoryMessages(messages, sessionId, turnIds, finalMessageIds, configRoot, arr(history.presentationRecords));
+  const droppedWakeupTurnIds = new Set<string>();
+  const projectedMessages = buildHistoryMessages(messages, sessionId, turnIds, finalMessageIds, configRoot, arr(history.presentationRecords), droppedWakeupTurnIds);
   const goalCompletions: Json[] = [];
   const seenGoals = new Set<string>();
   for (const row of projectedMessages) for (const block of arr(obj(row).contentBlocks)) {
@@ -685,16 +722,53 @@ export function projectSessionHistory(reply: Json, sessionId: string, configRoot
     projectedMessages.splice(position || projectedMessages.length, 0, row);
   }
 
+  if (droppedWakeupTurnIds.size > 0) {
+    const representedTurnIds = new Set<string>();
+    for (const row of projectedMessages) {
+      const id = strOpt(obj(row).turnId);
+      if (id) representedTurnIds.add(id);
+    }
+    const orderedTurnIds = Object.keys(turnStartedAtMs)
+      .filter(id => {
+        const start = turnStartedAtMs[id];
+        return typeof start === 'number' && Number.isFinite(start) && start > 0
+          && (representedTurnIds.has(id) || turnStatuses[id] === 'failed');
+      })
+      .sort((left, right) => (turnStartedAtMs[left] as number) - (turnStartedAtMs[right] as number));
+    let previousSilentWakeup: { turnId: string; sig: string } | null = null;
+    for (const id of orderedTurnIds) {
+      const isSilentWakeupFailure = !representedTurnIds.has(id)
+        && droppedWakeupTurnIds.has(id)
+        && turnStatuses[id] === 'failed'
+        && Boolean((strOpt(turnErrors[id]) ?? '').trim() || providerErrorDetails(turnErrorDetails[id])?.message?.trim());
+      if (!isSilentWakeupFailure) {
+        previousSilentWakeup = null;
+        continue;
+      }
+      const sig = silentWakeupErrorSignature(id, turnErrors, turnErrorKinds, turnErrorDetails);
+      if (previousSilentWakeup && previousSilentWakeup.sig === sig && sig !== '|') {
+        delete turnStatuses[previousSilentWakeup.turnId];
+        delete turnErrors[previousSilentWakeup.turnId];
+        delete turnErrorKinds[previousSilentWakeup.turnId];
+        delete turnErrorDetails[previousSilentWakeup.turnId];
+        delete turnStartedAtMs[previousSilentWakeup.turnId];
+        delete turnFinishedAtMs[previousSilentWakeup.turnId];
+        delete turnDurations[previousSilentWakeup.turnId];
+      }
+      previousSilentWakeup = { turnId: id, sig };
+    }
+  }
+
   return {
     messages: projectedMessages,
     ...(Array.isArray(history.approvalReviews) ? { approvalReviews: history.approvalReviews } : {}),
     ...(goalCompletions.length ? { goalCompletions } : {}),
     agentNotifications: notificationHistory(history.agentNotifications),
-    turnStartedAtMs: history.turnStartedAtMs ?? {},
-    turnFinishedAtMs: history.turnFinishedAtMs ?? {},
-    turnStatuses: history.turnStatuses ?? {},
+    turnStartedAtMs,
+    turnFinishedAtMs,
+    turnStatuses,
     ...(history.turnGoalMetadata === undefined ? {} : { turnGoalMetadata: goalTurnMetadataMap(history.turnGoalMetadata) as unknown as Json }),
-    turnDurations: history.turnDurations ?? {},
+    turnDurations,
     turnErrors,
     turnErrorKinds,
     ...(history.turnErrorDetails === undefined ? {} : { turnErrorDetails }),

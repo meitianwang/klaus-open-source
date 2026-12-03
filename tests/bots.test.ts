@@ -1296,6 +1296,93 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
   });
 });
 
+test('BotsService suppresses redundant usage_limit worker wakeups once the coordinator session itself fails on quota and resumes after recovery', async () => {
+  await withTempEnv(async configRoot => {
+    let nowMs = 1_796_229_246_000;
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const bots = new BotsService({
+      configRoot,
+      now: () => nowMs,
+      sessions: {
+        newSession: async () => ({ id: 'home-quota-bot' }),
+        rename: async () => null,
+        deliverDelegation: async (targetId, request) => {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+    const { bot } = await bots.create({ name: 'Clip Bot', role: 'Video editor', model: 'antigravity:claude-opus-5-5-high' });
+    const homeSessionId = (await bots.ensureHomeSession(bot.id)).sessionId;
+
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeSessionId, threadId: 'worker-a', title: 'Storyboard & B-roll', workdir: '/tmp/ep1', prompt: 'Build storyboard' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeSessionId, threadId: 'worker-b', title: 'Skill & plugin packaging', workdir: '/tmp/ep2', prompt: 'Package skill' });
+
+    // Worker A hits quota exhaustion -> wakes coordinator once.
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: 'worker-a',
+        turnId: 'w-a-1',
+        terminal: true,
+        kind: 'quota',
+        error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m35s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes('worker-a'))?.status, 'waiting');
+    deliveries.length = 0;
+
+    // Coordinator's wakeup turn immediately fails with the same quota error.
+    nowMs += 5_000;
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: homeSessionId,
+        turnId: 'coord-fail-1',
+        terminal: true,
+        kind: 'quota',
+        error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m30s.',
+      },
+    ]);
+
+    // 25s later Worker B also hits quota exhaustion -> its item updates to waiting, but coordinator is NOT spammed with a second doomed wakeup.
+    nowMs += 25_000;
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: 'worker-b',
+        turnId: 'w-b-1',
+        terminal: true,
+        kind: 'quota',
+        error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m05s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes('worker-b'))?.status, 'waiting');
+    assert.equal(deliveries.length, 0);
+
+    // Once the coordinator changes model or completes a turn, usage_limit wakeups resume normally.
+    nowMs += 5_000;
+    bots.observeChatEvents([{ type: 'model_update', sessionId: homeSessionId }]);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeSessionId, threadId: 'worker-c', title: 'Final render', workdir: '/tmp/ep3', prompt: 'Render video' });
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: 'worker-c',
+        turnId: 'w-c-1',
+        terminal: true,
+        kind: 'quota',
+        error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m00s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    await bots.close();
+  });
+});
+
 test('BotsService routes Worker completion wakeups back to outbound messaging channels and multi-Bot group rooms', async () => {
   await withTempEnv(async configRoot => {
     let seq = 0;

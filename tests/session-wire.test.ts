@@ -5523,6 +5523,56 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
     }, 'bot-home') as Record<string, Json>;
     const projectedUuids = (projected.messages as Array<Record<string, Json>>).map(row => row.uuid);
     assertDeepEqual(projectedUuids, ['u-real', 'a-1', 'a-2', 'u-peer'], 'history projection filters Worker wakeups while preserving real user, assistant, and peer delegation rows');
+
+    // 6. Consecutive silent failed botWorkerWakeup turns with the same quota error collapse to one notice while preserving failures separated by a visible user message.
+    const quotaProjected = projectSessionHistory({
+      history: [
+        { type: 'user', uuid: 'u-init', content: [{ type: 'text', text: '剪辑这期视频' }] },
+        { type: 'assistant', uuid: 'a-init', content: [{ type: 'text', text: '已派发两个会话。', phase: 'final_answer' }] },
+        { type: 'user', uuid: 'u-wake-1', content: [{ type: 'text', text: envelopeText }] },
+        { type: 'system', subtype: 'user_display', text: JSON.stringify({ messageUuid: 'u-wake-1', localRender: { botWorkerWakeup: true } }) },
+        { type: 'user', uuid: 'u-wake-2', content: [{ type: 'text', text: envelopeText }] },
+        { type: 'system', subtype: 'user_display', text: JSON.stringify({ messageUuid: 'u-wake-2', localRender: { botWorkerWakeup: true } }) },
+        { type: 'user', uuid: 'u-follow', content: [{ type: 'text', text: '切到 neon 模型吧' }] },
+      ],
+      historyTurnIds: {
+        'u-init': 't-init',
+        'a-init': 't-init',
+        'u-wake-1': 't-wake-1',
+        'u-wake-2': 't-wake-2',
+        'u-follow': 't-follow',
+      },
+      turnStartedAtMs: {
+        't-init': 1000,
+        't-wake-1': 2000,
+        't-wake-2': 2025,
+        't-follow': 3000,
+      },
+      turnStatuses: {
+        't-init': 'completed',
+        't-wake-1': 'failed',
+        't-wake-2': 'failed',
+        't-follow': 'failed',
+      },
+      turnErrors: {
+        't-wake-1': 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m35s.',
+        't-wake-2': 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 107h17m10s.',
+        't-follow': 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Third-party quota reached. Resets in 106h58m10s.',
+      },
+      turnErrorKinds: {
+        't-wake-1': 'quota',
+        't-wake-2': 'quota',
+        't-follow': 'quota',
+      },
+    }, 'bot-home') as Record<string, Json>;
+    assertDeepEqual(
+      Object.keys(object(quotaProjected.turnStatuses) ?? {}),
+      ['t-init', 't-wake-2', 't-follow'],
+      'consecutive silent wakeup quota failures collapse to one while keeping the subsequent user turn failure',
+    );
+    assertEqual(object(quotaProjected.turnErrors)?.['t-wake-1'], undefined, 'duplicate silent wakeup error is pruned');
+    assertEqual(typeof object(quotaProjected.turnErrors)?.['t-wake-2'], 'string', 'latest silent wakeup error is retained');
+    assertEqual(typeof object(quotaProjected.turnErrors)?.['t-follow'], 'string', 'visible user turn error is retained');
   } finally {
     await service.shutdown();
   }

@@ -1422,33 +1422,47 @@ void (async () => {
       const relay = f.relays.at(-1)!;
       const client = await f.connect(); await client.next('hello');
 
-      // 1. Actively focused desktop viewing suppresses new push notices but lets resolved cancellations through.
+      // 1. Actively focused desktop viewing suppresses new push notices via a `resolved: true` fence (preventing phone local-fallback alerts) and flags WebSocket engine events.
       f.bridge.publishTaskNotice('s1', 'viewed-turn', false);
+      f.bridge.publishEngineEvent({ type: 'done', sessionId: 's1', turnId: 'viewed-turn' }, f.owner());
       f.bridge.publishPermissionRequest({ sessionId: 's1', requestId: 'perm-viewed' }, f.owner());
       f.bridge.publishEngineEvent({ type: 'permission_resolved', sessionId: 's1', requestId: 'perm-viewed', decision: 'allow' }, f.owner());
-      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).resolved === true), 1000, 'Resolved notice delivered');
+      await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'permission:s1:perm-viewed' && object(row.event).resolved === true), 1000, 'Resolved notice delivered');
       const viewedEvents = relay.frames.filter(row => row.type === 'push_event').map(row => object(row.event));
-      assert.equal(viewedEvents.some(ev => ev.eventId === 'done:s1:viewed-turn'), false);
+      assert.equal(viewedEvents.some(ev => ev.eventId === 'done:s1:viewed-turn' && ev.resolved !== true), false);
+      assert.equal(viewedEvents.some(ev => ev.eventId === 'done:s1:viewed-turn' && ev.resolved === true), true);
       assert.equal(viewedEvents.some(ev => ev.eventId === 'permission:s1:perm-viewed' && ev.resolved !== true), false);
       assert.equal(viewedEvents.some(ev => ev.eventId === 'permission:s1:perm-viewed' && ev.resolved === true), true);
+      await waitFor(() => client.messages.some(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'viewed-turn'), 1000, 'Viewed done frame delivered');
+      const viewedDone = client.messages.find(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'viewed-turn')!;
+      assert.equal(object(viewedDone.event).suppressNotification, true);
 
-      // 2. When desktop is not viewing s1, push notice includes deviceName and updated sessionTitle.
+      // 2. When desktop is not viewing s1, push notice includes deviceName and updated sessionTitle, and engine_event is not marked suppressed.
       viewingS1 = false;
       f.bridge.publishEngineEvent({ type: 'session_title_updated', sessionId: 's1', title: 'Fix push spam\n' }, f.owner());
       f.bridge.publishTaskNotice('s1', 'bg-turn', false);
+      f.bridge.publishEngineEvent({ type: 'done', sessionId: 's1', turnId: 'bg-turn' }, f.owner());
       await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:bg-turn'), 1000, 'Background notice delivered');
       const bgEvent = object(relay.frames.find(row => row.type === 'push_event' && object(row.event).eventId === 'done:s1:bg-turn')!.event);
       assert.equal(bgEvent.deviceName, 'Fixture desktop');
       assert.equal(bgEvent.sessionTitle, 'Fix push spam');
+      await waitFor(() => client.messages.some(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'bg-turn'), 1000, 'Background done frame delivered');
+      const bgDone = client.messages.find(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'bg-turn')!;
+      assert.equal(object(bgDone.event).suppressNotification, undefined);
 
-      // 3. Policy-suppressed session skips done/failed but still pushes authFailed and permission.
+      // 3. Policy-suppressed session fences done/failed with `resolved: true` + `suppressNotification: true`, while still pushing authFailed and permission.
       f.bridge.publishTaskNotice('s2', 'suppressed-done', false);
+      f.bridge.publishEngineEvent({ type: 'done', sessionId: 's2', turnId: 'suppressed-done' }, f.owner());
       f.bridge.publishTaskNotice('s2', 'auth-turn', true, { authFailed: true, title: 'Channel chat' });
       f.bridge.publishPermissionRequest({ sessionId: 's2', requestId: 'perm-s2' }, f.owner());
       await waitFor(() => relay.frames.some(row => row.type === 'push_event' && object(row.event).eventId === 'permission:s2:perm-s2'), 1000, 'Permission on suppressed session still pushes');
       const s2Events = relay.frames.filter(row => row.type === 'push_event' && object(row.event).sessionId === 's2').map(row => object(row.event));
-      assert.equal(s2Events.some(ev => ev.eventId === 'done:s2:suppressed-done'), false);
+      assert.equal(s2Events.some(ev => ev.eventId === 'done:s2:suppressed-done' && ev.resolved !== true), false);
+      assert.equal(s2Events.some(ev => ev.eventId === 'done:s2:suppressed-done' && ev.resolved === true), true);
       assert.equal(s2Events.some(ev => ev.eventId === 'failed:s2:auth-turn' && ev.sessionTitle === 'Channel chat'), true);
+      await waitFor(() => client.messages.some(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'suppressed-done'), 1000, 'Suppressed worker done frame delivered');
+      const suppressedDone = client.messages.find(msg => msg.type === 'engine_event' && object(msg.event).type === 'done' && object(msg.event).turnId === 'suppressed-done')!;
+      assert.equal(object(suppressedDone.event).suppressNotification, true);
 
       // 4. Hidden catalog sessions emit neither push notices nor WebSocket broadcasts to connected phones.
       const beforeWsCount = client.messages.length;

@@ -213,7 +213,7 @@ function parseEpochTimestamp(raw: unknown): number | null {
   return null;
 }
 
-function extractUsageLimitInfo(
+export function extractUsageLimitInfo(
   ev: Record<string, unknown>,
   errorDetail: string,
   now: number,
