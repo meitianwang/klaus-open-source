@@ -250,7 +250,12 @@ export class GitService {
     let dir = resolve(start);
     for (;;) {
       if (ceilings.includes(dir)) return undefined;
-      if (await exists(join(dir, '.git'))) return dir;
+      try {
+        if (await exists(join(dir, '.git'))) return dir;
+      } catch (error) {
+        if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
+        throw error;
+      }
       const parent = dirname(dir); if (parent === dir) return undefined; dir = parent;
     }
   }
@@ -355,8 +360,13 @@ export class GitService {
     return this.run(async (): Promise<Json> => {
       const dir = this.workdir(payload); if (!dir) throw new Error('invalid workdir');
       const root = await this.findRoot(dir); if (!root) throw new Error('not a git repository');
-      const branches = assertGit(await this.process.run(root, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads/']), 'git branch listing failed')
-        .split('\n').map(line => line.trim()).filter(Boolean);
+      const listed = await this.process.run(root, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads/']);
+      if (listed.code !== 0) {
+        const detail = gitError(listed, 'git branch listing failed');
+        if (/not a git repository/i.test(detail)) throw new Error('not a git repository');
+        throw new Error(detail);
+      }
+      const branches = listed.stdout.split('\n').map(line => line.trim()).filter(Boolean);
       const current = await this.process.run(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
       // A valid initialized repository with no commit is a Git target, but has no selectable
       // branch yet. Keep process failures visible when refs exist instead of classifying them
@@ -408,10 +418,13 @@ export class GitService {
       const dir = this.workdir(payload); if (!dir) throw new Error('invalid workdir');
       const branch = string(payload.branch).trim();
       if (branch && (branch.startsWith('-') || /[\s\0]/.test(branch))) throw new Error('invalid branch name');
+      const timeoutMs = typeof payload.timeoutMs === 'number' && Number.isFinite(payload.timeoutMs)
+        ? Math.min(60_000, Math.max(1_000, Math.floor(payload.timeoutMs))) : undefined;
+      const runOptions = timeoutMs ? { timeoutMs } : undefined;
       const root = await this.findRoot(dir); if (!root) throw new Error('not a git repository');
-      const current = assertGit(await this.process.run(root, ['rev-parse', '--abbrev-ref', 'HEAD']), 'not a git repository').trim();
+      const current = assertGit(await this.process.run(root, ['rev-parse', '--abbrev-ref', 'HEAD'], runOptions), 'not a git repository').trim();
       const base = { gitRoot: root, current, branch: branch || current };
-      const status = assertGit(await this.process.run(root, ['--no-optional-locks', 'status', '--porcelain', '-z']), 'git status failed');
+      const status = assertGit(await this.process.run(root, ['--no-optional-locks', 'status', '--porcelain', '-z'], runOptions), 'git status failed');
       const entries = porcelainEntries(status);
       // The count is working-tree plus index entries, and an untracked file counts
       // as a working-tree change — so this is every entry `git status --porcelain`

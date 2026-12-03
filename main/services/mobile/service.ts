@@ -574,7 +574,8 @@ export class MobileBridgeService {
       const row = object(answer);
       if (row.ok === false && channel !== 'chat:follow-up' && channel !== 'chat:continue' && !channel.startsWith('chat:client-queue-')) {
         const code = string(row.error) || string(object(row.error).code) || 'desktop_error';
-        throw new MobileError(code === 'export_session_empty' ? 422 : 500, code, string(object(row.error).message) || 'Desktop request failed');
+        const detail = string(object(row.error).message) || (code === 'export_session_empty' ? 'This conversation has no messages to export.' : string(row.error));
+        throw new MobileError(code === 'export_session_empty' ? 422 : 500, code, detail || 'Desktop request failed');
       }
       return answer;
     };
@@ -735,13 +736,21 @@ export class MobileBridgeService {
       if (orchestrate) await call('session:set-orchestration-mode', { sessionId: id, enabled: false, updateDefaults });
     }
   }
-  private async knownWorkdir(call: MobileCall, path: string | null, workspaceId: string | null = null): Promise<void> {
+  private async knownWorkdir(call: MobileCall, path: string | null, workspaceId: string | null = null, catalog?: MobileCatalog): Promise<void> {
     if (workspaceId) {
       const groups = await this.projection(call).workspaceGroups();
       if (!groups.some(group => string(group.id) === workspaceId)) throw new MobileError(403, 'unknown_workspace', 'Workspace conversations can only be created under an existing desktop workspace');
       return;
     }
-    if (!path) return; const projection = this.projection(call), projects = projectRows(await projection.sessions(), await projection.workspace(), this.deps.configRoot);
+    if (!path) return;
+    const workspace = await this.projection(call).workspace();
+    // Fast-path registered project roots so opening a project draft does not wait on a full session scan.
+    if (projectRows([], workspace, this.deps.configRoot).some(row => row.workdir === path)) return;
+    if (catalog) {
+      const cached = projectRows(await this.projection(call, catalog).sessions(), workspace, this.deps.configRoot);
+      if (cached.some(row => row.workdir === path)) return;
+    }
+    const projects = projectRows(await this.projection(call).sessions(), workspace, this.deps.configRoot);
     if (!projects.some(row => row.workdir === path)) throw new MobileError(403, 'unknown_project_workdir', 'Project conversations can only be created under an existing mobile project');
   }
   private pendingGroupApprovalCountsForOverview(overview: JsonObject): Record<string, number> {
@@ -928,11 +937,11 @@ export class MobileBridgeService {
     }
     if (method === 'POST' && path === '/api/mobile/attachments') return result(201, await call('chat:upload', attachmentUpload(payload)));
     if (method === 'POST' && path === '/api/mobile/new-chat/context') {
-      return result(200, await mobileNewChatContext(call, { workdir: workdir(payload.workdir), workspaceId: workspaceId(payload.workspaceId) }, (scope, dir, space) => this.knownWorkdir(scope, dir, space)));
+      return result(200, await mobileNewChatContext(call, { workdir: workdir(payload.workdir), workspaceId: workspaceId(payload.workspaceId) }, (scope, dir, space) => this.knownWorkdir(scope, dir, space, run.catalog)));
     }
     if (method === 'POST' && path === '/api/mobile/new-chat/branch') {
       // A confirmed mutation owns its admission independently of the waiting HTTP connection.
-      const task = mobileNewChatBranch(this.call(run, owner), { workdir: workdir(payload.workdir), workspaceId: workspaceId(payload.workspaceId) }, payload, (scope, dir, space) => this.knownWorkdir(scope, dir, space));
+      const task = mobileNewChatBranch(this.call(run, owner), { workdir: workdir(payload.workdir), workspaceId: workspaceId(payload.workspaceId) }, payload, (scope, dir, space) => this.knownWorkdir(scope, dir, space, run.catalog));
       this.track(run, task);
       return result(200, await task);
     }
@@ -948,7 +957,7 @@ export class MobileBridgeService {
       return result(201, promoted);
     }
     if (method === 'POST' && path === '/api/mobile/active-workdir') {
-      const dir = workdir(payload.workdir); await this.knownWorkdir(call, dir); await call('projects:set-active', { path: dir }); await this.broadcastState(run, call);
+      const dir = workdir(payload.workdir); await this.knownWorkdir(call, dir, null, run.catalog); await call('projects:set-active', { path: dir }); await this.broadcastState(run, call);
       return result(202, { ok: true, workdir: dir });
     }
     const responseKind = path === '/api/mobile/permissions/respond' ? 'permission' : path === '/api/mobile/elicitations/respond' ? 'elicit' : undefined;
@@ -1172,7 +1181,7 @@ export class MobileBridgeService {
       case 'workdir': {
         const history = await this.history(call, id);
         if (history.length) throw new MobileError(409, 'session_has_messages', 'Project can only be changed before the desktop session has messages');
-        const dir = workdir(payload.workdir); await this.knownWorkdir(call, dir);
+        const dir = workdir(payload.workdir); await this.knownWorkdir(call, dir, null, run.catalog);
         await call(dir ? 'session:set-workdir' : 'session:clear-workdir', { sessionId: id, ...(dir ? { dir } : {}) }); base.workdir = dir; run.catalog?.invalidate(id); await this.broadcastState(run, call, true); break;
       }
       case 'delete':
@@ -1248,14 +1257,14 @@ export class MobileBridgeService {
     if (!existing && run.promotions.size >= 500) throw new MobileError(429, 'too_many_drafts', 'Too many mobile drafts are being promoted');
     const entry: DraftPromotion = { createdAt: now, fingerprint, owner, settled: false };
     const task = (async (): Promise<JsonObject> => {
-      await this.knownWorkdir(call, spaceId ? null : dir, spaceId);
+      await this.knownWorkdir(call, spaceId ? null : dir, spaceId, run.catalog);
       if (preference) await new MobileModelConfigProjection(call).validate(preference);
       let ownedWorktree: string | undefined, sessionId: string | undefined;
       let created: JsonObject = {}, workModeState: JsonObject;
       try {
         let worktree: JsonObject | undefined;
         if (mode.mode === 'worktree') {
-          const context = await mobileNewChatContext(call, { workdir: dir, workspaceId: spaceId }, (scope, path, space) => this.knownWorkdir(scope, path, space));
+          const context = await mobileNewChatContext(call, { workdir: dir, workspaceId: spaceId }, (scope, path, space) => this.knownWorkdir(scope, path, space, run.catalog));
           if (!context.worktreeEnabled) throw new MobileError(409, 'worktree_unavailable', 'Worktree mode is unavailable for this run target');
           if (mode.baseRef && mode.baseRef !== context.current && !(context.branches as string[]).includes(mode.baseRef)) throw badRequest('baseRef is not a known local branch');
           worktree = object(await call('worktree:create-from-workdir', { workdir: dir, ...(mode.baseRef ? { baseRef: mode.baseRef } : {}), includeUncommitted: mode.includeUncommitted }));

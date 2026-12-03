@@ -323,4 +323,70 @@ export async function registerMobileNewChatTests(h: Harness): Promise<void> {
       assert(!f.calls.some(row => ['git:checkout', 'git:commit-paths', 'worktree:create-from-workdir', 'chat:send'].includes(row.channel)));
     } finally { await fixture.close(); }
   });
+  await h.test('new-chat context degrades non-local, broken, and slow-status Git states while preserving real error details', async () => {
+    const fixture = await repositoryFixture(), { f, project } = fixture;
+    try {
+      const remoteProject = 'ssh://dev-host/srv/app';
+      const brokenProject = join(f.root, 'broken-git');
+      await mkdir(brokenProject);
+      await writeFile(join(brokenProject, '.git'), 'gitdir: /nonexistent/worktree/path\n');
+      fixture.intercept(async channel => channel === 'projects:list'
+        ? { activeRoot: project, roots: [{ path: project, label: 'Fixture project' }, { path: remoteProject, label: 'Remote SSH' }, { path: brokenProject, label: 'Broken Git' }] }
+        : undefined);
+
+      // Registered project roots fast-path knownWorkdir without scanning session:list.
+      f.calls.length = 0;
+      const remote = await f.request('POST', '/api/mobile/new-chat/context', { workdir: remoteProject });
+      assert.equal(remote.status, 200); assert.deepEqual(remote.body, vectors.nonGit);
+      assert(!f.calls.some(row => row.channel === 'session:list'));
+
+      const broken = await f.request('POST', '/api/mobile/new-chat/context', { workdir: brokenProject });
+      assert.equal(broken.status, 200); assert.deepEqual(broken.body, vectors.nonGit);
+
+      // Missing git CLI or dubious ownership disables Git controls cleanly instead of 500.
+      fixture.intercept(async (channel): Promise<Json | undefined> => {
+        if (channel === 'projects:list') return { activeRoot: project, roots: [{ path: project, label: 'Fixture project' }] };
+        if (channel === 'git:branches') return { ok: false, error: 'spawn git ENOENT' };
+        return undefined;
+      });
+      const noGitCli = await f.request('POST', '/api/mobile/new-chat/context', { workdir: project });
+      assert.equal(noGitCli.status, 200); assert.deepEqual(noGitCli.body, vectors.nonGit);
+
+      fixture.intercept(async (channel): Promise<Json | undefined> => {
+        if (channel === 'projects:list') return { activeRoot: project, roots: [{ path: project, label: 'Fixture project' }] };
+        if (channel === 'git:branches') return { ok: false, error: 'fatal: detected dubious ownership in repository at /repo' };
+        return undefined;
+      });
+      const dubious = await f.request('POST', '/api/mobile/new-chat/context', { workdir: project });
+      assert.equal(dubious.status, 200); assert.deepEqual(dubious.body, vectors.nonGit);
+
+      // Unexpected handler failures preserve the real error text in message rather than hiding behind a generic fallback.
+      fixture.intercept(async (channel): Promise<Json | undefined> => {
+        if (channel === 'projects:list') return { activeRoot: project, roots: [{ path: project, label: 'Fixture project' }] };
+        if (channel === 'git:branches') return { ok: false, error: 'fixture_git_io_failure' };
+        return undefined;
+      });
+      const unexpected = await f.request('POST', '/api/mobile/new-chat/context', { workdir: project });
+      assert.equal(unexpected.status, 500);
+      assert.equal(object(unexpected.body.error).type, 'fixture_git_io_failure');
+      assert.equal(object(unexpected.body.error).message, 'fixture_git_io_failure');
+
+      // Slow or oversized git:uncommitted degrades dirty count to false/0 while keeping Git/Worktree ready.
+      fixture.intercept(undefined);
+      await fixture.init();
+      fixture.intercept(async channel => channel === 'git:uncommitted' ? { ok: false, error: 'git output exceeded its size limit' } : undefined);
+      const statusFailed = await f.request('POST', '/api/mobile/new-chat/context', { workdir: project });
+      assert.equal(statusFailed.status, 200);
+      assert.equal(statusFailed.body.isGit, true);
+      assert.equal(statusFailed.body.current, 'main');
+      assert.equal(statusFailed.body.worktreeEnabled, true);
+      assert.equal(statusFailed.body.dirty, false);
+      assert.equal(statusFailed.body.changes, 0);
+
+      // Engine replacement during git:uncommitted must still abort with 409.
+      fixture.intercept(async channel => { if (channel === 'git:uncommitted') f.replaceOwner(); return undefined; });
+      const replaced = await f.request('POST', '/api/mobile/new-chat/context', { workdir: project });
+      assert.equal(replaced.status, 409); assert.equal(object(replaced.body.error).type, 'engine_replaced');
+    } finally { await fixture.close(); }
+  });
 }

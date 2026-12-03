@@ -37,25 +37,45 @@ function branchNames(info: JsonObject): string[] {
   return Array.isArray(info.branches) ? info.branches.filter((value): value is string => typeof value === 'string' && value.length > 0) : [];
 }
 
+const NEW_CHAT_UNCOMMITTED_TIMEOUT_MS = 10_000;
+
+function isNonGitContextError(code: string): boolean {
+  return code === 'not a git repository'
+    || /\bnot a git repository\b/i.test(code)
+    || /\bENOENT\b/u.test(code)
+    || /xcode-select:.*no developer tools|xcrun: error: invalid active developer path/i.test(code)
+    || /dubious ownership/i.test(code);
+}
+
 export async function mobileNewChatContext(call: MobileCall, target: MobileNewChatTarget, known: KnownMobileTarget): Promise<JsonObject> {
   await known(call, target.workdir, target.workspaceId);
   const kind = target.workspaceId ? 'workspace' : target.workdir ? 'project' : 'none';
   const base: JsonObject = { target: kind, isGit: false, current: null, branches: [], gitRoot: null, dirty: false, changes: 0, worktreeEnabled: false,
     worktreeDisabledReason: kind === 'workspace' ? 'workspace' : kind === 'none' ? 'no_project' : 'not_git' };
   if (kind !== 'project') return base;
+  // Remote SSH projects are not local Git repositories on this desktop host.
+  if (target.workdir!.startsWith('ssh://')) return base;
   let info: JsonObject;
   try { info = object(await call('git:branches', { workdir: target.workdir })); }
   catch (error) {
-    // Only the named Git service's explicit classification is a non-repository. Connection,
-    // permission and process failures remain errors, rather than silently disabling a capability.
-    if (error instanceof MobileError && error.code === 'not a git repository') return base;
+    // Non-repository, missing-Git-CLI, and dubious-ownership states disable Git controls cleanly.
+    // Unexpected permission, connection, and process failures remain errors rather than hiding them.
+    if (error instanceof MobileError && isNonGitContextError(error.code)) return base;
     throw error;
   }
   const branches = branchNames(info), current = currentBranch(info, branches), gitRoot = string(info.gitRoot) || target.workdir;
   if (!current) return { ...base, isGit: true, gitRoot, branches, worktreeDisabledReason: 'no_branch' };
-  const pending = object(await call('git:uncommitted', { workdir: target.workdir }));
-  return { ...base, isGit: true, current, branches, gitRoot, dirty: pending.dirty === true,
-    changes: typeof pending.changes === 'number' && Number.isSafeInteger(pending.changes) && pending.changes >= 0 ? pending.changes : 0,
+  let dirty = false, changes = 0;
+  try {
+    const pending = object(await call('git:uncommitted', { workdir: target.workdir, timeoutMs: NEW_CHAT_UNCOMMITTED_TIMEOUT_MS }));
+    dirty = pending.dirty === true;
+    changes = typeof pending.changes === 'number' && Number.isSafeInteger(pending.changes) && pending.changes >= 0 ? pending.changes : 0;
+  } catch (error) {
+    // Auth, target-access, and engine-ownership errors must still abort the context load; a slow
+    // or oversized `git status` only omits the dirty-count badge so project chat creation still works.
+    if (error instanceof MobileError && (error.status === 401 || error.status === 403 || error.status === 409)) throw error;
+  }
+  return { ...base, isGit: true, current, branches, gitRoot, dirty, changes,
     worktreeEnabled: true, worktreeDisabledReason: null };
 }
 

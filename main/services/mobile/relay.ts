@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
 import type { FriendMessage } from '../../../shared/friends';
-import { object, string, type JsonObject } from '../service-types';
+import { errorMessage, object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
 import { localMachineIdentities, mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, type MobileSettings } from './settings';
 import { responseText, sendSocket, stopSocket } from './transport';
@@ -367,7 +367,12 @@ export class MobileRelay {
       const response = await (this.deps.fetch ?? fetch)(url, { method, headers: { authorization: 'Bearer ' + this.config.token, 'content-type': 'application/json' }, body: method === 'POST' ? body : undefined, signal: AbortSignal.any([signal, timeout]), redirect: 'error' });
       const text = await responseText(response, MOBILE_BODY_LIMIT);
       if (!signal.aborted && this.live()) sendSocket(socket, { type: 'http_response', requestId, status: response.status, body: text, contentType: response.headers.get('content-type') || 'application/json; charset=utf-8' }, FRAME_LIMIT);
-    } catch {
+    } catch (error) {
+      this.deps.log?.('relay_http_forward_failed', {
+        method: string(message.method) || 'GET',
+        path: string(message.path),
+        error: errorMessage(error),
+      });
       if (!signal.aborted && this.live()) sendSocket(socket, { type: 'error', requestId, code: 'desktop_request_failed', message: 'Desktop request failed' }, FRAME_LIMIT);
     }
   }
