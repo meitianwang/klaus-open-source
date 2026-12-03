@@ -24,7 +24,7 @@ import {
   type BotUpdateInput,
   type BotUpNextSnapshot,
 } from '../../../../shared/bots'
-import { BotAppearancePicker } from './BotAppearancePicker'
+import { BotAppearancePicker, BotGroupAvatarPicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import {
   BotWorkerModelPicker,
@@ -170,7 +170,7 @@ function BotGroupPanelHeader({
   return (
     <div className={styles.panelStickyHeader}>
       <div className={styles.panelHeaderLeft}>
-        <BotGroupAvatar members={group.memberSnapshots} size={22} />
+        <BotGroupAvatar members={group.memberSnapshots} avatarUrl={group.avatarDataUrl} size={22} />
         <span className={styles.panelBotName}>{group.name}</span>
         <span className={`${styles.panelStatusBadge} ${running ? styles.panelStatusActive : styles.panelStatusStandby}`}>
           {running
@@ -1860,6 +1860,8 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
   const snap = useBotsState()
   const groupId = group.id
   const [name, setName] = useState(group.name)
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(group.avatarDataUrl ?? null)
+  const [appearanceOpen, setAppearanceOpen] = useState(false)
   const [memberIds, setMemberIds] = useState<string[]>(() => group.members.map(m => m.botId))
   const [replyKind, setReplyKind] = useState<'all' | 'mentions' | 'bot'>(() => group.replyMode.kind)
   const [leadBotId, setLeadBotId] = useState<string>(() => (
@@ -1946,12 +1948,13 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
   useEffect(() => {
     const canSync = (field: string) => !dirtyFieldsRef.current.has(field)
     if (canSync('name') && !focusedNameRef.current) setName(group.name)
+    if (canSync('avatarDataUrl')) setAvatarDataUrl(group.avatarDataUrl ?? null)
     if (canSync('botIds')) setMemberIds(group.members.map(m => m.botId))
     if (canSync('replyMode')) {
       setReplyKind(group.replyMode.kind)
       setLeadBotId(group.replyMode.kind === 'bot' ? group.replyMode.botId : (group.members[0]?.botId ?? ''))
     }
-  }, [group.updatedAt, group.name])
+  }, [group.updatedAt, group.name, group.avatarDataUrl])
 
   const selectedBots = useMemo(
     () => memberIds.map(id => snap.bots.find(b => b.id === id)).filter((b): b is BotDetail => Boolean(b)),
@@ -2011,31 +2014,78 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
                 items={[t('bots_group_name_info')]}
               />
             </div>
-            <input
-              id={`bot-group-name-${group.id}`}
-              type="text"
-              className={styles.input}
-              value={name}
-              placeholder={t('bots_group_name_placeholder')}
-              onFocus={() => { focusedNameRef.current = true }}
-              onCompositionStart={() => { composingNameRef.current = true }}
-              onCompositionEnd={e => {
-                composingNameRef.current = false
-                markDirty('name')
-                queueGroupPatch({ name: e.currentTarget.value.trim() }, 'debounce')
-              }}
-              onChange={e => {
-                const nextVal = e.target.value
-                setName(nextVal)
-                markDirty('name')
-                queueGroupPatch({ name: nextVal.trim() }, composingNameRef.current ? 'hold' : 'debounce')
-              }}
-              onBlur={() => {
-                focusedNameRef.current = false
-                composingNameRef.current = false
-                flushGroupPatch()
-              }}
-            />
+            <div className={styles.identityHeroRow}>
+              <button
+                type="button"
+                className={`${styles.identityAvatarBtn}${appearanceOpen ? ` ${styles.identityAvatarBtnOpen}` : ''}`}
+                data-bot-group-appearance-toggle="true"
+                aria-expanded={appearanceOpen}
+                aria-label={avatarDataUrl ? t('bots_avatar_change') : t('bots_avatar_upload')}
+                onClick={() => setAppearanceOpen(prev => !prev)}
+              >
+                <BotGroupAvatar
+                  members={selectedBots.length > 0 ? selectedBots : group.memberSnapshots}
+                  avatarUrl={avatarDataUrl}
+                  size={26}
+                />
+                <span className={styles.identityAvatarEditBadge} aria-hidden="true">
+                  <Icon name="edit" size={10} />
+                </span>
+              </button>
+              <input
+                id={`bot-group-name-${group.id}`}
+                type="text"
+                className={styles.input}
+                value={name}
+                placeholder={t('bots_group_name_placeholder')}
+                onFocus={() => { focusedNameRef.current = true }}
+                onCompositionStart={() => { composingNameRef.current = true }}
+                onCompositionEnd={e => {
+                  composingNameRef.current = false
+                  markDirty('name')
+                  queueGroupPatch({ name: e.currentTarget.value.trim() }, 'debounce')
+                }}
+                onChange={e => {
+                  const nextVal = e.target.value
+                  setName(nextVal)
+                  markDirty('name')
+                  queueGroupPatch({ name: nextVal.trim() }, composingNameRef.current ? 'hold' : 'debounce')
+                }}
+                onBlur={() => {
+                  focusedNameRef.current = false
+                  composingNameRef.current = false
+                  flushGroupPatch()
+                }}
+              />
+            </div>
+
+            {appearanceOpen ? (
+              <div className={styles.appearancePopoverWrap}>
+                <BotGroupAvatarPicker
+                  key={group.id}
+                  compact
+                  members={selectedBots.length > 0 ? selectedBots : group.memberSnapshots}
+                  avatarDataUrl={avatarDataUrl}
+                  onAvatarChange={nextAvatar => {
+                    setAvatarDataUrl(nextAvatar)
+                    markDirty('avatarDataUrl')
+                    queueGroupPatch(
+                      { avatarDataUrl: nextAvatar },
+                      nextAvatar === null ? 'immediate' : 'short-debounce',
+                    )
+                  }}
+                />
+                <div className={styles.appearanceDoneRow}>
+                  <button
+                    type="button"
+                    className={styles.panelLinkBtn}
+                    onClick={() => setAppearanceOpen(false)}
+                  >
+                    {t('bots_config_done')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className={styles.field}>

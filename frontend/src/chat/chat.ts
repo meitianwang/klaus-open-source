@@ -20780,6 +20780,11 @@ function handleComposerFileDrop(e: DragEvent) {
   const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
   if (target?.closest('.inline-user-edit')) return
   const { files, directories, orderedFiles } = droppedFileEntries(e.dataTransfer)
+  const botGroupHost = document.querySelector<HTMLElement>('#bot-group-room-host:not([hidden])')
+  if (botGroupHost) {
+    if (files.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: files }))
+    return
+  }
   const ready = directoryEntriesFromDrop(directories)
   const ordinary = new Set(files)
   const sideComposer = target?.closest('#side-input-wrapper')

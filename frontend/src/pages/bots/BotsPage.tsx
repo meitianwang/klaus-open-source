@@ -63,7 +63,7 @@ export function BotHeaderBar() {
     return (
       <div className={styles.headerBar}>
         <div className={styles.headerIdentity}>
-          <BotGroupAvatar members={activeGroup.memberSnapshots} size={22} />
+          <BotGroupAvatar members={activeGroup.memberSnapshots} avatarUrl={activeGroup.avatarDataUrl} size={22} />
           <span className={styles.headerName}>{activeGroup.name}</span>
         </div>
       </div>

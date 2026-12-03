@@ -174,20 +174,60 @@ export type BotGroupAvatarMember = Pick<BotGroupMemberSnapshot, 'tone' | 'glyph'
 
 export function BotGroupAvatar({
   members,
+  avatarUrl,
   size = 22,
   className,
 }: {
   members: ReadonlyArray<BotGroupAvatarMember>
+  avatarUrl?: string | null
   size?: number
   className?: string
 }) {
+  const [brokenCustomUrl, setBrokenCustomUrl] = useState<string | null>(null)
   const [brokenSlots, setBrokenSlots] = useState<Record<string, boolean>>({})
+  const containerRadius = Math.max(5, Math.round(size * 0.28))
+  const cleanGroupUrl = typeof avatarUrl === 'string' && avatarUrl.trim() ? avatarUrl.trim() : null
+  if (cleanGroupUrl && brokenCustomUrl !== cleanGroupUrl) {
+    return (
+      <span
+        className={className}
+        data-group-custom-avatar="true"
+        aria-hidden="true"
+        style={{
+          position: 'relative',
+          width: `${size}px`,
+          height: `${size}px`,
+          borderRadius: `${containerRadius}px`,
+          background: 'color-mix(in srgb, var(--fg) 5%, transparent)',
+          boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--fg) 10%, transparent)',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+          overflow: 'hidden',
+        }}
+      >
+        <img
+          src={cleanGroupUrl}
+          alt=""
+          draggable={false}
+          onError={() => setBrokenCustomUrl(cleanGroupUrl)}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            display: 'block',
+            borderRadius: 'inherit',
+          }}
+        />
+      </span>
+    )
+  }
   const count = members.length
   if (count === 0) {
     return <BotAvatar tone="slate" glyph="bot" size={size} className={className} />
   }
   const { slots, overflowCount } = layoutBotGroupFaceCluster(count)
-  const containerRadius = Math.max(5, Math.round(size * 0.28))
   const containerStyle: CSSProperties = {
     position: 'relative',
     width: `${size}px`,

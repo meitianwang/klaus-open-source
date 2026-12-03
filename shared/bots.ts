@@ -958,6 +958,7 @@ export interface BotGroupRecord {
   id: string;
   name: string;
   customName: boolean;
+  avatarFile?: BotAvatarFilename | null;
   description: string;
   members: BotGroupMember[];
   replyMode: BotGroupReplyMode;
@@ -970,6 +971,7 @@ export interface BotGroupRecord {
 }
 
 export interface BotGroupSummary extends BotGroupRecord {
+  avatarDataUrl?: string | null;
   workingBotIds: string[];
   memberSnapshots: BotGroupMemberSnapshot[];
 }
@@ -1038,6 +1040,7 @@ export interface BotGroupRoomDetail {
 
 export interface BotGroupCreateInput {
   name?: string;
+  avatarDataUrl?: string | null;
   description?: string;
   botIds: string[];
   replyMode?: BotGroupReplyMode;
@@ -1046,6 +1049,7 @@ export interface BotGroupCreateInput {
 export interface BotGroupUpdateInput {
   id: string;
   name?: string;
+  avatarDataUrl?: string | null;
   description?: string;
   botIds?: string[];
   replyMode?: BotGroupReplyMode;

@@ -70,6 +70,11 @@ export interface BotGroupAttachmentDraft {
   name: string
   previewUrl?: string
   isImage?: boolean
+  mime?: string
+  size?: number
+  kind?: 'file' | 'pasted-text'
+  pastedPreview?: string
+  characterCount?: number
 }
 
 export interface BotGroupComposerDraft {

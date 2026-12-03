@@ -907,13 +907,65 @@ test('BotsService persists custom Bot avatars as isolated image files, validates
     assert.equal(parsedJson.avatarFile, 'avatar.png');
     assert.equal('avatarDataUrl' in parsedJson, false);
 
-    // Group snapshot carries member custom avatarDataUrl.
+    // Group snapshot carries member custom avatarDataUrl and supports custom group avatars on disk.
+    await assert.rejects(
+      () => bots.createGroup({
+        name: 'Spoof Group',
+        botIds: [designBot.id, peerBot.id],
+        avatarDataUrl: 'data:image/png;base64,QUFBQUFBQUFB',
+      }),
+      /Invalid avatar image content/,
+    );
+
     const { group } = await bots.createGroup({
       name: 'Design Sync',
       botIds: [designBot.id, peerBot.id],
+      avatarDataUrl: validPngDataUrl,
     });
+    assert.equal(group.avatarFile, 'avatar.png');
+    assert.equal(group.avatarDataUrl, validPngDataUrl);
     assert.equal(group.memberSnapshots.find(m => m.botId === designBot.id)?.avatarDataUrl, validPngDataUrl);
     assert.equal(group.memberSnapshots.find(m => m.botId === peerBot.id)?.avatarDataUrl, undefined);
+
+    // group.json stores only `avatarFile` filename, never raw base64 data.
+    const groupDir = join(configRoot, 'bot-groups', group.id);
+    assert.equal(existsSync(join(groupDir, 'avatar.png')), true);
+    const rawGroupJson = JSON.parse(readFileSync(join(groupDir, 'group.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(rawGroupJson.avatarFile, 'avatar.png');
+    assert.equal('avatarDataUrl' in rawGroupJson, false);
+
+    // Updating group name preserves custom group avatar; replacing with WebP swaps disk file & broadcasts.
+    const { group: renamedGroup } = await bots.updateGroup({
+      id: group.id,
+      name: 'Design Studio',
+    });
+    assert.equal(renamedGroup.avatarDataUrl, validPngDataUrl);
+    assert.equal(existsSync(join(groupDir, 'avatar.png')), true);
+
+    groupEvents.length = 0;
+    const { group: webpGroup } = await bots.updateGroup({
+      id: group.id,
+      avatarDataUrl: validWebpDataUrl,
+    });
+    assert.equal(webpGroup.avatarFile, 'avatar.webp');
+    assert.equal(webpGroup.avatarDataUrl, validWebpDataUrl);
+    assert.equal(existsSync(join(groupDir, 'avatar.webp')), true);
+    assert.equal(existsSync(join(groupDir, 'avatar.png')), false);
+    assert.equal(bots.getGroupRoom({ id: group.id }).group.avatarDataUrl, validWebpDataUrl);
+    const groupAvatarEv = groupEvents.find(ev => ev.type === 'groups-changed');
+    assert.ok(groupAvatarEv && groupAvatarEv.type === 'groups-changed');
+    assert.equal(groupAvatarEv.snapshot.groups[0]?.avatarDataUrl, validWebpDataUrl);
+
+    // Clearing custom group avatar (`avatarDataUrl: null`) removes image file and omits `avatarFile` in group.json.
+    const { group: clearedGroup } = await bots.updateGroup({
+      id: group.id,
+      avatarDataUrl: null,
+    });
+    assert.equal(clearedGroup.avatarDataUrl, null);
+    assert.equal(clearedGroup.avatarFile, undefined);
+    assert.equal(existsSync(join(groupDir, 'avatar.webp')), false);
+    const clearedGroupJson = JSON.parse(readFileSync(join(groupDir, 'group.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal('avatarFile' in clearedGroupJson, false);
 
     // Updating non-avatar fields preserves custom avatar.
     const { bot: afterDesc } = await bots.update({

@@ -7,7 +7,7 @@ export interface VoiceLiveSurface {
 
 /** Resolve the surface belonging to the pressed button, including cloned composers. */
 export function voiceLiveSurface(button: HTMLElement | null): VoiceLiveSurface {
-  const root = button?.closest<HTMLElement>('.proposed-plan-review, #input-area, #side-input-area')
+  const root = button?.closest<HTMLElement>('.proposed-plan-review, #input-area, #side-input-area, [data-voice-surface]')
     ?? document.getElementById('input-area') ?? button?.parentElement
   let strip = root?.querySelector<HTMLElement>('[data-voice-live], [id$="voice-live-strip"]') ?? null
   if (!strip && root) {

@@ -1,6 +1,6 @@
 import type { TextContextEditCommand } from '../../shared/text-context-menu.js'
 
-const INPUT_TEXT = '[data-klaus-document-control="1"]:is(#input,#side-input,.inline-user-edit-input)'
+const INPUT_TEXT = '[data-klaus-document-control="1"]:is(#input,#side-input,.inline-user-edit-input,[data-bot-group-composer-input="1"])'
 const SUBMITTED_TEXT = '[data-user-message-body],.user-content-reader-text'
 
 type TextMenuOwner = {

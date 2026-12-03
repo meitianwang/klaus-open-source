@@ -14,9 +14,9 @@ import { bindApprovalPromptsBridge } from '../../chat/approval-prompts-bridge'
 import { botsEn, botsZh } from '../../i18n/bots-messages'
 import { icon } from '../../icons/registry'
 import { DropdownSelect } from '../../components/DropdownSelect'
-import { BotAppearancePicker } from './BotAppearancePicker'
+import { BotAppearancePicker, BotGroupAvatarPicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar, BotNeutralOptionAvatar } from './BotAvatar'
-import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
+import { BotGroupCreateView, BotGroupRoomStage, resolveBotGroupMentionTokens } from './BotGroupRoom'
 import { BotInlineDispatchedCard, renderBotCreatedThreadListHtml } from './BotsPage'
 import { BotRightPanel } from './BotRightPanel'
 import {
@@ -408,6 +408,50 @@ test('custom Bot avatars render across BotAvatar, BotGroupAvatar, BotAppearanceP
   expect(clusterMixed).toContain(`src="${sampleAvatar}"`)
   expect(clusterMixed).toContain('<svg')
 
+  const sampleGroupAvatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mNk+M9QzwAEjDAGACCpA/9t6R8tAAAAAElFTkSuQmCC'
+  const groupCustomHtml = renderToStaticMarkup(
+    <BotGroupAvatar
+      size={32}
+      avatarUrl={sampleGroupAvatar}
+      members={[
+        { tone: 'aurora', glyph: 'pen' },
+        { tone: 'moss', glyph: 'ops' },
+      ]}
+    />,
+  )
+  expect(groupCustomHtml).toContain('data-group-custom-avatar="true"')
+  expect(groupCustomHtml).toContain(`src="${sampleGroupAvatar}"`)
+  expect(groupCustomHtml).not.toContain('data-group-slot-custom="true"')
+
+  const groupPickerEmptyHtml = renderToStaticMarkup(
+    <BotGroupAvatarPicker
+      members={[
+        { tone: 'aurora', glyph: 'pen' },
+        { tone: 'moss', glyph: 'ops' },
+      ]}
+      avatarDataUrl={null}
+      onAvatarChange={() => {}}
+    />,
+  )
+  expect(groupPickerEmptyHtml).toContain('data-bot-group-avatar-picker="true"')
+  expect(groupPickerEmptyHtml).toContain('data-bot-group-avatar-file-input="true"')
+  expect(groupPickerEmptyHtml).toContain('上传头像')
+
+  const groupPickerActiveHtml = renderToStaticMarkup(
+    <BotGroupAvatarPicker
+      members={[
+        { tone: 'aurora', glyph: 'pen' },
+        { tone: 'moss', glyph: 'ops' },
+      ]}
+      avatarDataUrl={sampleGroupAvatar}
+      onAvatarChange={() => {}}
+    />,
+  )
+  expect(groupPickerActiveHtml).toContain('更换图片')
+  expect(groupPickerActiveHtml).toContain('调整裁切')
+  expect(groupPickerActiveHtml).toContain('恢复拼贴头像')
+  expect(groupPickerActiveHtml).toContain(`src="${sampleGroupAvatar}"`)
+
   const pickerEmptyHtml = renderToStaticMarkup(
     <BotAppearancePicker
       tone="cobalt"
@@ -491,6 +535,46 @@ test('custom Bot avatars render across BotAvatar, BotGroupAvatar, BotAppearanceP
   await openBotGroupRoom('grp-empty')
   const stageWithAvatarHtml = renderToStaticMarkup(<BotGroupRoomStage />)
   expect(stageWithAvatarHtml).toContain(`src="${sampleAvatar}"`)
+
+  // Custom group avatar renders across sidebar, empty group stage, group create page, and right panel settings.
+  const currentGroup = getBotsState().groups.find(g => g.id === 'grp-empty')!
+  const freshEmptyGroup = {
+    ...currentGroup,
+    id: 'grp-custom-avatar',
+    avatarFile: 'avatar.png' as const,
+    avatarDataUrl: sampleGroupAvatar,
+  }
+  applyBotGroupsSnapshot({
+    order: [...getBotsState().groupOrder, 'grp-custom-avatar'],
+    groups: [
+      ...getBotsState().groups.map(g => (
+        g.id === 'grp-empty'
+          ? { ...currentGroup, avatarFile: 'avatar.png' as const, avatarDataUrl: sampleGroupAvatar }
+          : g
+      )),
+      freshEmptyGroup,
+    ],
+  })
+  const sidebarWithGroupAvatarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
+  expect(sidebarWithGroupAvatarHtml).toContain('data-group-custom-avatar="true"')
+  expect(sidebarWithGroupAvatarHtml).toContain(`src="${sampleGroupAvatar}"`)
+
+  await openBotGroupRoom('grp-custom-avatar')
+  const stageWithGroupAvatarHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(stageWithGroupAvatarHtml).toContain('data-group-custom-avatar="true"')
+  expect(stageWithGroupAvatarHtml).toContain(`src="${sampleGroupAvatar}"`)
+
+  syncBotPanelSurfaceState('bot-persona', true)
+  const rightPanelGroupSettingsHtml = renderToStaticMarkup(<BotRightPanel />)
+  expect(rightPanelGroupSettingsHtml).toContain('data-bot-group-appearance-toggle="true"')
+  expect(rightPanelGroupSettingsHtml).toContain('data-group-custom-avatar="true"')
+  expect(rightPanelGroupSettingsHtml).toContain(`src="${sampleGroupAvatar}"`)
+
+  await openBotGroupRoom('grp-empty')
+
+  const createGroupHtml = renderToStaticMarkup(<BotGroupCreateView />)
+  expect(createGroupHtml).toContain('data-bot-group-appearance-toggle="true"')
+  expect(createGroupHtml).toContain('群聊头像')
 })
 
 test('DropdownSelect renders custom Klaus dropdown with Bot avatars and pages/bots + pages/channels avoid native <select>', () => {
@@ -904,8 +988,24 @@ test('group room renders tool activity trail, retry & resume actions, per-group 
   expect(stageHtml).toContain('data-group-turn-retry="turn-act-dev"')
   expect(stageHtml).toContain('report.pdf')
   expect(stageHtml).toContain('spec.md')
-  expect(stageHtml).toContain('data-group-audience-preview="true"')
-  expect(stageHtml).toContain('将由 开发 Bot 接话')
+  expect(stageHtml).not.toContain('data-group-audience-preview')
+  expect(stageHtml).not.toContain('将由 开发 Bot 接话')
+  expect(stageHtml).toContain('data-group-send-mode="running-submit"')
+  expect(stageHtml).toContain('aria-label="排队"')
+
+  // When idle with empty draft and the latest message ended in error/stopped, composer offers Continue mode matching #send.
+  applyBotGroupsSnapshot({
+    order: ['grp-alpha', 'grp-beta'],
+    groups: [
+      { ...getBotsState().groups[0]!, workingBotIds: [] },
+      getBotsState().groups[1]!,
+    ],
+  })
+  setBotGroupDraft('grp-alpha', { text: '', attachments: [] })
+  const continueStageHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+  expect(continueStageHtml).toContain('data-group-send-mode="continue"')
+  expect(continueStageHtml).toContain('aria-label="继续"')
+  expect(continueStageHtml).toContain('icon-continue')
 
   bindApprovalPromptsBridge(null)
   syncBotSessionsProjection({ dispatched: [], homeStatus: {}, currentSessionId: null })
@@ -1184,4 +1284,139 @@ test('Bot delete and group dissolve move consequence copy out of BotRightPanel i
     win.currentLang = prevLang
   }
 })
+
+test('group composer aligns with single-Bot / session composer chrome, mention tokens, attachment cards, and send/stop modes while omitting model/permission/context controls', async () => {
+  const win = window as any
+  const prevLang = win.currentLang
+  win.currentLang = 'zh'
+  try {
+    const fakeDoc = {
+      createElement(tag: string) {
+        const attrs: Record<string, string> = {}
+        const children: any[] = []
+        return {
+          tagName: tag.toUpperCase(),
+          className: '',
+          textContent: '',
+          innerHTML: '',
+          src: '',
+          alt: '',
+          style: {} as Record<string, string>,
+          dataset: {} as Record<string, string>,
+          setAttribute(k: string, v: string) { attrs[k] = v },
+          getAttribute(k: string) { return attrs[k] ?? null },
+          appendChild(child: any) { children.push(child); return child },
+          append(...nodes: any[]) { children.push(...nodes) },
+          addEventListener() {},
+          children,
+        }
+      },
+    } as unknown as Document
+
+    const members = [
+      { botId: 'default', name: '默认 Bot', tone: 'cobalt' as const, glyph: 'bot' as const, description: '', paused: false },
+      { botId: 'bot-pro', name: '默认 Bot Pro', tone: 'aurora' as const, glyph: 'code' as const, avatarDataUrl: 'data:image/png;base64,iVBORw0KGgo=', description: '', paused: false },
+      { botId: 'bot-ops', name: '运维 Bot', tone: 'moss' as const, glyph: 'ops' as const, description: '', paused: false },
+    ]
+
+    const tokens = resolveBotGroupMentionTokens(
+      '@所有人 请@默认 Bot Pro 和 @默认 Bot 一起排查 user@默认 Bot 不算',
+      members,
+      '所有人',
+      fakeDoc,
+    )
+    expect(tokens.map(tok => ({ value: tok.value, id: (tok.data as any)?.id }))).toEqual([
+      { value: '@所有人', id: '__everyone__' },
+      { value: '@默认 Bot Pro', id: 'bot-pro' },
+      { value: '@默认 Bot', id: 'default' },
+    ])
+    expect(tokens[0]?.element.className).toContain('slash-token composer-reference-token is-bot-reference')
+    expect((tokens[1]?.element as any).children[0]?.children[0]?.tagName).toBe('IMG')
+
+    applyBotGroupsSnapshot({
+      order: ['grp-composer'],
+      groups: [
+        {
+          id: 'grp-composer',
+          name: '统一输入群',
+          customName: true,
+          description: '',
+          members: [
+            { botId: 'default', sessionId: 'gc-1', joinedAt: 1 },
+            { botId: 'bot-ops', sessionId: 'gc-2', joinedAt: 1 },
+          ],
+          replyMode: { kind: 'bot', botId: 'default' },
+          createdAt: 10,
+          updatedAt: 100,
+          lastMessagePreview: '',
+          lastSpeakerName: null,
+          unreadCount: 0,
+          revision: 1,
+          workingBotIds: [],
+          memberSnapshots: [members[0]!, members[2]!],
+        },
+      ],
+    })
+    await openBotGroupRoom('grp-composer')
+    setBotGroupDraft('grp-composer', { text: '', attachments: [] })
+
+    const idleHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+    expect(idleHtml).toContain('data-bot-group-composer-card="grp-composer"')
+    expect(idleHtml).toContain('data-voice-surface="bot-group"')
+    expect(idleHtml).toContain('data-bot-group-composer-input="1"')
+    expect(idleHtml).toContain('data-voice-live=""')
+    expect(idleHtml).toContain('aria-label="添加照片和文件"')
+    expect(idleHtml).toContain('kls-select--flat')
+    expect(idleHtml).not.toContain('kls-select--xs')
+    expect(idleHtml).not.toContain('data-group-audience-preview')
+    expect(idleHtml).not.toContain('将由 默认 Bot 接话')
+    expect(idleHtml).toContain('data-voice-state="idle"')
+    expect(idleHtml).toContain('data-group-send-mode="send"')
+    // Excluded controls: no model selector, permission selector, or context usage row.
+    expect(idleHtml).not.toContain('main-model-select')
+    expect(idleHtml).not.toContain('permission-select')
+    expect(idleHtml).not.toContain('ctx-usage-chip')
+    expect(idleHtml).not.toContain('composer-context-row')
+
+    // Attachment preview cards use shared composer card classes.
+    setBotGroupDraft('grp-composer', {
+      text: '@默认 Bot 看看这三个附件',
+      attachments: [
+        { path: '/tmp/shot.png', name: 'shot.png', previewUrl: 'klaus-media://shot.png', isImage: true, kind: 'file' },
+        { path: '/tmp/spec.pdf', name: 'spec.pdf', isImage: false, size: 2048, kind: 'file' },
+        { path: '/tmp/pasted.txt', name: 'pasted.txt', kind: 'pasted-text', pastedPreview: 'Large log snippet', characterCount: 6200 },
+      ],
+    })
+    const draftHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+    expect(draftHtml).toContain('class="kls-attach-row')
+    expect(draftHtml).toContain('kls-attach-item kls-attach-thumb')
+    expect(draftHtml).toContain('class="kls-attach-chip"')
+    expect(draftHtml).toContain('data-file-tone="pdf"')
+    expect(draftHtml).toContain('class="kls-paste-card"')
+    expect(draftHtml).toContain('Large log snippet')
+
+    // Running group switches unified circle button between `stop` (empty draft) and `running-submit` (has draft).
+    applyBotGroupsSnapshot({
+      order: ['grp-composer'],
+      groups: [
+        {
+          ...getBotsState().groups[0]!,
+          workingBotIds: ['default'],
+        },
+      ],
+    })
+    setBotGroupDraft('grp-composer', { text: '', attachments: [] })
+    const runningStopHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+    expect(runningStopHtml).toContain('data-group-send-mode="stop"')
+    expect(runningStopHtml).not.toContain('groupStopSquare')
+
+    setBotGroupDraft('grp-composer', { text: '补充一句跟进说明', attachments: [] })
+    const runningSubmitHtml = renderToStaticMarkup(<BotGroupRoomStage />)
+    expect(runningSubmitHtml).toContain('data-group-send-mode="running-submit"')
+  } finally {
+    win.currentLang = prevLang
+  }
+})
+
+
 

@@ -1934,7 +1934,7 @@ export function BotsSecondaryPane() {
                           setContextMenu({ kind: 'group', groupId: group.id, x: e.clientX, y: e.clientY })
                         }}
                       >
-                        <BotGroupAvatar members={group.memberSnapshots} size={22} />
+                        <BotGroupAvatar members={group.memberSnapshots} avatarUrl={group.avatarDataUrl} size={22} />
                         {isRenaming ? (
                           <input
                             type="text"

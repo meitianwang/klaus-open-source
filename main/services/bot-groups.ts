@@ -8,6 +8,13 @@ import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import {
+  decodeValidatedBotAvatarDataUrl,
+  resolveAvatarForDir,
+  writeAvatarFilesInDir,
+  type AvatarDataCacheEntry,
+  type DecodedBotAvatar,
+} from './bot-avatar-files';
+import {
   BOT_GROUP_MAX_MEMBER_TURNS,
   BOT_GROUP_MAX_ROUNDS,
   BOT_GROUP_MEMBER_MAX,
@@ -19,11 +26,13 @@ import {
   isBotGlyph,
   isBotTone,
   isPassGroupReply,
+  isSafeBotAvatarFilename,
   isStreamingPassPrefix,
   normalizeBotGroupReplyMode,
   normalizeBotIdArray,
   parseBotGroupMentions,
   resolveBotGroupInitialAudience,
+  type BotAvatarFilename,
   type BotDetail,
   type BotGlyph,
   type BotGroupCreateInput,
@@ -191,6 +200,7 @@ export class BotGroupsService {
   private readonly registeredMemberSessions = new Set<string>();
   private viewingGroupId: string | null = null;
   private closed = false;
+  private readonly avatarDataCache = new Map<string, AvatarDataCacheEntry>();
 
   constructor(private readonly deps: BotGroupsDeps) {
     this.now = deps.now ?? Date.now;
@@ -324,10 +334,14 @@ export class BotGroupsService {
       const name = typeof raw.name === 'string' && raw.name.trim()
         ? raw.name.trim().slice(0, BOT_GROUP_NAME_MAX_LENGTH)
         : groupId;
+      const avatarFile: BotAvatarFilename | undefined = isSafeBotAvatarFilename(raw.avatarFile)
+        ? raw.avatarFile
+        : undefined;
       return {
         id: groupId,
         name,
         customName: raw.customName === true,
+        ...(avatarFile ? { avatarFile } : {}),
         description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 280) : '',
         members,
         replyMode: normalizeBotGroupReplyMode(raw.replyMode, seenBotIds),
@@ -480,8 +494,17 @@ export class BotGroupsService {
     const effectiveName = record.customName
       ? record.name
       : formatDefaultBotGroupName(memberSnapshots.map(m => m.name), this.deps.isChineseLocale());
+    const { avatarFile, avatarDataUrl } = resolveAvatarForDir(
+      this.avatarDataCache,
+      record.id,
+      this.groupDir(record.id),
+      record.avatarFile,
+    );
+    const { avatarFile: _ignoredAvatarFile, ...restRecord } = record;
     return {
-      ...record,
+      ...restRecord,
+      ...(avatarFile ? { avatarFile } : {}),
+      avatarDataUrl,
       name: effectiveName,
       workingBotIds,
       memberSnapshots,
@@ -620,14 +643,18 @@ export class BotGroupsService {
       bots.push(found);
     }
 
+    const decodedAvatar = typeof input.avatarDataUrl === 'string' && input.avatarDataUrl.trim()
+      ? decodeValidatedBotAvatarDataUrl(input.avatarDataUrl)
+      : null;
+
     const customRawName = typeof input.name === 'string' ? input.name.trim().slice(0, BOT_GROUP_NAME_MAX_LENGTH) : '';
     const customName = customRawName.length > 0;
     const effectiveName = customName
       ? customRawName
       : formatDefaultBotGroupName(bots.map(b => b.name), this.deps.isChineseLocale());
 
-    // Reuse an existing unnamed group when the exact same member set already has a room.
-    if (!customName) {
+    // Reuse an existing unnamed group when the exact same member set already has a room and no custom avatar is requested.
+    if (!customName && !decodedAvatar) {
       const requestedKey = [...requestedIds].sort().join(',');
       const duplicate = existingGroups.find(g =>
         !g.customName
@@ -652,12 +679,16 @@ export class BotGroupsService {
       });
     }
 
+    const avatarFile = decodedAvatar
+      ? writeAvatarFilesInDir(this.avatarDataCache, groupId, this.groupDir(groupId), decodedAvatar)
+      : null;
     const validSet = new Set(requestedIds);
     const defaultReplyMode = defaultBotGroupReplyMode(requestedIds);
     const record: BotGroupRecord = {
       id: groupId,
       name: effectiveName,
       customName,
+      ...(avatarFile ? { avatarFile } : {}),
       description: typeof input.description === 'string' ? input.description.trim().slice(0, 280) : '',
       members,
       replyMode: normalizeBotGroupReplyMode(input.replyMode, validSet, defaultReplyMode),
@@ -687,6 +718,13 @@ export class BotGroupsService {
     return this.withGroupMutationLock(groupId, async () => {
       const existing = this.readRecord(groupId);
       if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot group not found');
+
+      const avatarMutation: 'keep' | 'clear' | DecodedBotAvatar =
+        input.avatarDataUrl === undefined
+          ? 'keep'
+          : input.avatarDataUrl === null || (typeof input.avatarDataUrl === 'string' && !input.avatarDataUrl.trim())
+            ? 'clear'
+            : decodeValidatedBotAvatarDataUrl(input.avatarDataUrl);
 
       const now = this.now();
       let nextMembers = [...existing.members];
@@ -762,10 +800,18 @@ export class BotGroupsService {
         ? normalizeBotGroupReplyMode(input.replyMode, validMemberIds)
         : normalizeBotGroupReplyMode(latestRecord.replyMode, validMemberIds);
 
+      const nextAvatarFile: BotAvatarFilename | null = avatarMutation === 'keep'
+        ? (latestRecord.avatarFile ?? null)
+        : avatarMutation === 'clear'
+          ? writeAvatarFilesInDir(this.avatarDataCache, groupId, this.groupDir(groupId), null)
+          : writeAvatarFilesInDir(this.avatarDataCache, groupId, this.groupDir(groupId), avatarMutation);
+
+      const { avatarFile: _prevAvatarFile, ...restLatest } = latestRecord;
       const updatedRecord: BotGroupRecord = {
-        ...latestRecord,
+        ...restLatest,
         name: nextName,
         customName: nextCustomName,
+        ...(nextAvatarFile ? { avatarFile: nextAvatarFile } : {}),
         description: typeof input.description === 'string'
           ? input.description.trim().slice(0, 280)
           : latestRecord.description,
@@ -810,6 +856,7 @@ export class BotGroupsService {
       JSON.stringify(currentOrder.filter(id => id !== groupId)),
       this.deps.configRoot,
     );
+    this.avatarDataCache.delete(groupId);
     rmSync(this.groupDir(groupId), { recursive: true, force: true });
 
     await this.retireSessionsInParallel(sessionsToRetire);
