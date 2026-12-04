@@ -18,6 +18,7 @@ export const CRON_TOOL_SPECS: Json[] = [
         workspaceId: { description: 'Optional workspace whose project directories every run may use. Mutually exclusive with workdir.', type: 'string' },
         permissionPreset: { description: 'Optional permission preset for each run. Omit to preserve the previous unrestricted scheduled-task behavior; an explicit value follows the ordinary conversation presets.', type: 'string', enum: [...CRON_PERMISSION_PRESETS] },
         executionMode: { description: 'Optional execution mode when starting each run: default, orchestrate, or parallel. Omit for default.', type: 'string', enum: [...CRON_EXECUTION_MODES] },
+        reuseSession: { description: 'Optional for recurring tasks. False (default) starts a fresh conversation for each run; true reuses the same conversation across runs so later triggers keep prior context.', type: 'boolean' },
       },
       required: ['cron', 'prompt'], additionalProperties: false,
     },
@@ -199,7 +200,7 @@ export function executeCronTool(store: CronStore, name: string, input: unknown, 
     } catch { return toolText('定时任务系统不可用。', false); }
   }
   if (name !== 'CronCreate') return toolText(`Dynamic tool is not registered: ${name}`, false);
-  const parsed = parseToolInput(input, ['cron', 'prompt'], ['name', 'workdir', 'workspaceId', 'permissionPreset', 'executionMode'], ['recurring']);
+  const parsed = parseToolInput(input, ['cron', 'prompt'], ['name', 'workdir', 'workspaceId', 'permissionPreset', 'executionMode'], ['recurring', 'reuseSession']);
   if (parsed.error) return toolText(parsed.error, false);
   const args = parsed.value!, schedule = string(args.cron).trim(), prompt = string(args.prompt);
   if (!parseCronFields(schedule)) return toolText(`cron 表达式无效："${schedule}"。应为 5 个字段：分 时 日 月 周。`, false);
@@ -221,9 +222,9 @@ export function executeCronTool(store: CronStore, name: string, input: unknown, 
   }
   try {
     if (store.toolTasks().length >= 50) return toolText('定时任务过多（上限 50），请先取消一个再创建。', false);
-    const recurring = args.recurring !== false, id = newTaskId();
+    const recurring = args.recurring !== false, reuseSession = recurring && args.reuseSession === true, id = newTaskId();
     store.upsertTask({ id, userId: 'desktop', name: string(args.name) || [...prompt].slice(0, 40).join(''), schedule, prompt,
-      ...(workdir ? { workdir } : {}), ...(workspaceId ? { workspaceId } : {}), permissionPreset, executionMode,
+      ...(workdir ? { workdir } : {}), ...(workspaceId ? { workspaceId } : {}), permissionPreset, executionMode, reuseSession,
       ...(context?.botId ? { botId: context.botId } : {}),
       enabled: true, deleteAfterRun: !recurring, createdBy: 'klaus_chat', createdAt: Date.now() });
     const human = cronToolScheduleLabel(schedule);

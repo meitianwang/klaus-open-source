@@ -284,6 +284,7 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
   const selectedChannel = selectedCronChannelId(channelSelection, existing?.channelBinding)
   const qqWarning = selectedChannel === 'qqbot' || selectedChannel === 'qq'
   const [executionMode, setExecutionMode] = useState<CronExecutionMode>(() => cronExecutionMode(existing?.executionMode))
+  const [reuseSession, setReuseSession] = useState(() => existing?.reuseSession === true)
   const botsSnap = useBotsState()
   const [botIdValue, setBotIdValue] = useState<string>(() => existing?.botId?.trim() || '')
   useEffect(() => {
@@ -586,6 +587,7 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
         channelBinding,
         ...(!editingId ? { createdBy: 'ui' } : {}),
         executionMode,
+        reuseSession: isOneShot ? false : reuseSession,
         botId: botIdValue || null,
         model: model || null,
         workdir: target.kind === 'project' ? target.root : null,
@@ -886,6 +888,30 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
             </div>
             <p className={styles['cron-form-hint']}>{t('cron_form_model_hint')}</p>
           </div>
+
+          {freq !== 'oneshot' && (
+            <div className={styles['cron-form-row']}>
+              <label>{t('cron_form_reuse_session')}</label>
+              <div
+                className={`${styles['cron-notify-toggle']}${reuseSession ? ' on' : ''}`}
+                id="cron-form-reuse-session"
+                role="switch"
+                tabIndex={0}
+                aria-checked={reuseSession}
+                onClick={() => setReuseSession(value => !value)}
+                onKeyDown={(event) => {
+                  if (event.key === ' ' || event.key === 'Enter') {
+                    event.preventDefault()
+                    setReuseSession(value => !value)
+                  }
+                }}
+              >
+                <span className={styles['cron-notify-track']}><span className={styles['cron-notify-thumb']} /></span>
+                <span className={styles['cron-notify-label']}>{t('cron_form_reuse_session_toggle')}</span>
+              </div>
+              <p className={styles['cron-form-hint']}>{t('cron_form_reuse_session_hint')}</p>
+            </div>
+          )}
 
           {/* Per-task notification policy. Default = notify on
               failures only; the toggle opts into a banner for every run. */}

@@ -36,6 +36,8 @@ describe('scheduled-task page host contracts', () => {
         .toBe('custom policy blocked')
       expect(cronRunErrorText('Task is already running', translate))
         .toBe(translate('cron_run_already'))
+      expect(cronRunErrorText('The bound conversation is currently busy. Try again after the active turn finishes.', translate))
+        .toBe(translate('cron_run_session_busy'))
     }
   })
 
@@ -68,15 +70,18 @@ describe('scheduled-task page host contracts', () => {
       enabled: false, description: 'context', thinking: 'high',
       model: 'codex:fixture', workdir: '/tmp/proj', workspaceId: null, botId: null,
       executionMode: 'default', permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only',
+      reuseSession: false,
     })
     expect(retainedCronTaskFields({ id: 'task-1', enabled: false, description: 'context', thinking: 'high' })).toEqual({
       enabled: false, description: 'context', thinking: 'high',
       model: null, workdir: null, workspaceId: null, botId: null, executionMode: 'default', permissionPreset: 'bypassPermissions',
-      notificationPolicy: 'failed_runs_only',
+      notificationPolicy: 'failed_runs_only', reuseSession: false,
     })
+    expect(retainedCronTaskFields({ id: 'task-reuse', reuseSession: true })).toMatchObject({ reuseSession: true })
     expect(retainedCronTaskFields({ id: 'task-bot', botId: 'bot-ops' })).toMatchObject({ botId: 'bot-ops' })
     expect(retainedCronTaskFields(null)).toEqual({
       enabled: true, executionMode: 'default', permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only',
+      reuseSession: false,
     })
     expect(retainedCronTaskFields({
       id: 'task-2', workspaceId: 'workspace-1', permissionPreset: 'auto',

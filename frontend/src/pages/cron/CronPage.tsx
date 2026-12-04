@@ -528,6 +528,7 @@ export function CronPage() {
     const assignedBotName = botNameOf(task)
     if (assignedBotName) meta.push(`Bot: ${assignedBotName}`)
     meta.push(executionLabel(task), executionModeLabel(task), permissionLabel(task))
+    if (task.reuseSession) meta.push(t('cron_detail_reuse_session'))
     if (task.channelBinding) meta.push(channelLabelOf(task.channelBinding.channelId))
     return (
       <div className={styles['cron-detail']} key={task.id}>

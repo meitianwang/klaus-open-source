@@ -41,6 +41,8 @@ export interface CronTask {
   timezone?: string
   executionMode?: CronExecutionMode | null
   botId?: string | null
+  reuseSession?: boolean
+  sessionId?: string | null
   channelBinding?: CronChannelBinding | null
   createdBy?: string
   /** Notification gating: 'failed_runs_only' (default) | 'all_runs'. */
@@ -124,6 +126,9 @@ export function cronRunErrorText(
   }
   if (/\balready running\b/i.test(raw)) {
     return translate('cron_run_already')
+  }
+  if (/\bbound conversation is currently busy\b/i.test(raw)) {
+    return translate('cron_run_session_busy')
   }
   const sourceMode = cronModelSourceMode(options?.model)
   const { inner, enveloped } = parseHostEnvelope(raw)
@@ -215,8 +220,8 @@ export async function confirmDeleteCronTask(
   return succeeded
 }
 
-export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask, 'enabled' | 'description' | 'thinking' | 'model' | 'workdir' | 'workspaceId' | 'permissionPreset' | 'notificationPolicy' | 'executionMode' | 'botId'> {
-  if (!existing) return { enabled: true, executionMode: cronExecutionMode(undefined), permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only' }
+export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask, 'enabled' | 'description' | 'thinking' | 'model' | 'workdir' | 'workspaceId' | 'permissionPreset' | 'notificationPolicy' | 'executionMode' | 'botId' | 'reuseSession'> {
+  if (!existing) return { enabled: true, executionMode: cronExecutionMode(undefined), permissionPreset: 'bypassPermissions', notificationPolicy: 'failed_runs_only', reuseSession: false }
   return {
     executionMode: cronExecutionMode(existing?.executionMode),
     enabled: existing.enabled !== false,
@@ -228,6 +233,7 @@ export function retainedCronTaskFields(existing: CronTask | null): Pick<CronTask
     botId: existing.botId?.trim() || null,
     permissionPreset: cronPermissionPreset(existing.permissionPreset),
     notificationPolicy: existing.notificationPolicy === 'all_runs' ? 'all_runs' : 'failed_runs_only',
+    reuseSession: existing.reuseSession === true,
   }
 }
 

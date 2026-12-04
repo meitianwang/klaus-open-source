@@ -152,7 +152,8 @@ h.test('task location and permission fields are persisted and validated', async 
     id: 'project', name: 'project', description: null, schedule: '* * * * *', prompt: 'Task', enabled: true,
     thinking: null, deleteAfterRun: false, timezone: null, channelBinding: null,
     createdBy: 'manual', notificationPolicy: 'failed_runs_only', model: null, workdir: '/tmp/project',
-    workspaceId: null, permissionPreset: 'auto', executionMode: 'default', botId: null, createdAt: f.store.getTask('project')!.createdAt,
+    workspaceId: null, permissionPreset: 'auto', executionMode: 'default', botId: null,
+    reuseSession: false, sessionId: null, createdAt: f.store.getTask('project')!.createdAt,
     updatedAt: f.store.getTask('project')!.updatedAt,
   }, 'project location and permission persist');
   f.add('bot-owned', { botId: 'dev-bot', permissionPreset: 'auto' });
@@ -622,6 +623,214 @@ h.test('background session cleanup stops scheduling new deletes once host is clo
   });
   await tracked;
   assert(started.length < 6, 'shutdown stops queuing remaining session deletes');
+  await f.runtime.close();
+});
+h.test('reused scheduled tasks keep one conversation across runs, sync config and survive run pruning', async () => {
+  const newSessionCalls: Json[] = [];
+  const prepared: Array<{ id: string; config: Json }> = [];
+  const stamps: Json[] = [];
+  const f = fixture({
+    newSession: async options => { newSessionCalls.push(options as unknown as Json); return { id: `session-${newSessionCalls.length}` }; },
+    resolveReusableSession: async () => 'available',
+    prepareReusedSession: (id, config) => { prepared.push({ id, config: config as unknown as Json }); },
+    send: async (id, _prompt, display) => { f.sent.push(id); stamps.push(display as Json); },
+  });
+  f.add('daily-reuse', { enabled: true, reuseSession: true, model: 'codex:model-a', thinking: 'medium' });
+
+  // Run 1 (scheduled): creates session-1 and persists it on the task.
+  f.advance(120_000);
+  await waitFor(() => f.sent.length === 1, 1000, 'first run sent');
+  assertEqual(newSessionCalls.length, 1, 'first run creates a conversation');
+  assertEqual(prepared.length, 0, 'first run uses newSession rather than prepareReusedSession');
+  assertEqual(f.store.getTask('daily-reuse')?.sessionId, 'session-1', 'task persists bound session');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'run 1 settled');
+
+  // Edit prompt and model without changing location: bound session stays intact.
+  f.add('daily-reuse', { enabled: true, reuseSession: true, prompt: 'Updated', model: 'codex:model-b', thinking: 'high', executionMode: 'parallel' });
+  assertEqual(f.store.getTask('daily-reuse')?.sessionId, 'session-1', 'editing prompt/model retains bound session');
+
+  // Run 2 (manual) & Run 3 (scheduled): both reuse session-1 with refreshed config.
+  const run2 = await f.runtime.runNow('daily-reuse');
+  assertEqual(run2.ok, true, 'manual run accepted');
+  assertEqual(run2.sessionId, 'session-1', 'manual run reuses bound session');
+  assertEqual(newSessionCalls.length, 1, 'no new session created on run 2');
+  assertEqual(prepared.length, 1, 'prepareReusedSession called before reused run');
+  assertEqual(prepared[0]?.id, 'session-1', 'prepare targets reused session');
+  assertEqual(object(prepared[0]?.config).model, 'codex:model-b', 'updated model propagated');
+  assertEqual(object(prepared[0]?.config).ultraModeOverride, true, 'updated execution mode propagated');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'run 2 settled');
+
+  f.advance(120_000);
+  await waitFor(() => f.sent.length === 3, 1000, 'third run sent');
+  assertEqual(newSessionCalls.length, 1, 'still only one session created across 3 runs');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'run 3 settled');
+
+  const runs = f.store.listRuns({ taskId: 'daily-reuse' });
+  assertEqual(runs.length, 3, 'each run records its own cron_runs row');
+  assertDeepEqual(runs.map(row => row.sessionId), ['session-1', 'session-1', 'session-1'], 'all runs point to the reused session');
+  assertDeepEqual(stamps.map(stamp => object(stamp).runId), [1, 2, 3], 'each trigger message carries its own runId');
+
+  // Pruning finished runs does not forget the task's bound session.
+  f.store.pruneRuns({ taskId: 'daily-reuse', before: Date.now() + 10_000 });
+  assertEqual(f.store.listRuns({ taskId: 'daily-reuse' }).length, 0, 'runs pruned');
+  assertEqual(f.store.getTask('daily-reuse')?.sessionId, 'session-1', 'bound session survives pruneRuns');
+  assertEqual(f.store.hasRunSession('session-1'), true, 'hasRunSession recognizes bound task session after prune');
+  assertDeepEqual(f.store.taskSessionIds('daily-reuse'), ['session-1'], 'taskSessionIds includes bound session after prune');
+
+  f.advance(120_000);
+  await waitFor(() => f.sent.length === 4, 1000, 'fourth run after prune still reuses session');
+  assertEqual(newSessionCalls.length, 1, 'no new session after pruneRuns');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'run 4 settled');
+  await f.runtime.close();
+});
+h.test('reused task skips scheduled tick and refuses manual run when bound session is busy with another turn', async () => {
+  let busy = false;
+  const f = fixture({
+    resolveReusableSession: async () => 'available',
+    isSessionBusy: () => busy,
+  });
+  f.add('busy-guard', { enabled: true, reuseSession: true });
+  const first = await f.runtime.runNow('busy-guard');
+  assertEqual(first.sessionId, 'session-1', 'first run binds session-1');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'first run settled');
+
+  busy = true;
+  f.advance(120_000);
+  assertEqual(f.sent.length, 1, 'scheduled tick skipped while bound session is busy');
+  assertEqual(f.store.listRuns({ taskId: 'busy-guard' }).length, 1, 'skipped tick writes no false failed run');
+
+  const refused = await f.runtime.runNow('busy-guard');
+  assertEqual(refused.ok, false, 'manual run refused while bound session is busy');
+  assert(string(refused.error).includes('busy'), 'refusal error explains busy conversation');
+  assertEqual(f.store.listRuns({ taskId: 'busy-guard' }).length, 1, 'refused manual run writes no failed run');
+
+  busy = false;
+  f.advance(120_000);
+  await waitFor(() => f.sent.length === 2, 1000, 'next scheduled slot runs once session is idle');
+  assertEqual(f.sent[1], 'session-1', 'resumes in the same bound session');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'second run settled');
+  await f.runtime.close();
+});
+h.test('reused task rotates cleanly when bound session is deleted, archived or target changes, without dropping binding on transient errors', async () => {
+  let probe: 'available' | 'missing' | 'archived' | 'error' = 'available';
+  let createdCount = 0;
+  const f = fixture({
+    newSession: async () => ({ id: `session-${++createdCount}` }),
+    resolveReusableSession: async () => {
+      if (probe === 'error') throw new Error('temporary engine timeout');
+      return probe;
+    },
+  });
+  f.add('rotate', { enabled: false, reuseSession: true });
+
+  const r1 = await f.runtime.runNow('rotate');
+  assertEqual(r1.sessionId, 'session-1', 'initial session');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'r1 settled');
+
+  // Transient probe error fails the run without erasing the bound session.
+  probe = 'error';
+  const rErr = await f.runtime.runNow('rotate');
+  assertEqual(rErr.ok, false, 'transient error fails run');
+  assertEqual(f.store.getTask('rotate')?.sessionId, 'session-1', 'transient error preserves bound session');
+
+  // Deleted session triggers automatic rotation to a fresh conversation.
+  probe = 'missing';
+  const r2 = await f.runtime.runNow('rotate');
+  assertEqual(r2.sessionId, 'session-2', 'missing session rotates to session-2');
+  assertEqual(f.store.getTask('rotate')?.sessionId, 'session-2', 'new session persisted');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-2' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'r2 settled');
+
+  // Archived session also rotates to a fresh conversation.
+  probe = 'archived';
+  const r3 = await f.runtime.runNow('rotate');
+  assertEqual(r3.sessionId, 'session-3', 'archived session rotates to session-3');
+  assertEqual(f.store.getTask('rotate')?.sessionId, 'session-3', 'session-3 persisted');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'session-3' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'r3 settled');
+
+  // Direct deletion callback clears the bound session immediately.
+  f.store.clearBoundSession('session-3');
+  assertEqual(f.store.getTask('rotate')?.sessionId, null, 'clearBoundSession clears pointer');
+
+  // Changing workdir or disabling reuseSession clears the bound session.
+  f.store.setTaskSession('rotate', 'session-4');
+  assertEqual(f.store.getTask('rotate')?.sessionId, 'session-4', 'rebound');
+  f.add('rotate', { enabled: false, reuseSession: true, workdir: '/tmp/new-project' });
+  assertEqual(f.store.getTask('rotate')?.sessionId, null, 'changing workdir clears bound session');
+
+  f.store.setTaskSession('rotate', 'session-5');
+  f.add('rotate', { enabled: false, reuseSession: false, workdir: '/tmp/new-project' });
+  assertEqual(f.store.getTask('rotate')?.sessionId, null, 'disabling reuseSession clears bound session');
+  await f.runtime.close();
+});
+h.test('startup recovery identifies interrupted cron sessions without losing reuse binding and deduplicates task deletion', async () => {
+  const f = fixture();
+  f.add('restart-task', { enabled: true, reuseSession: true });
+  const run1 = f.store.createRun('restart-task', 'restart-task', 'scheduled');
+  f.store.bindSession(run1.runId, 'session-interrupted');
+  f.store.setTaskSession('restart-task', 'session-interrupted');
+  f.add('idle-task', { enabled: true, reuseSession: true });
+  const run2 = f.store.createRun('idle-task', 'idle-task', 'scheduled');
+  f.store.bindSession(run2.runId, 'session-idle');
+  f.store.finishRun(run2.runId, 'success', 500, null);
+  f.store.setTaskSession('idle-task', 'session-idle');
+
+  f.runtime.start();
+  assertEqual(f.runtime.wasInterruptedAtStartup('session-interrupted'), true, 'interrupted cron session excluded from startup auto-resume');
+  assertEqual(f.runtime.wasInterruptedAtStartup('session-idle'), false, 'idle reused session is not flagged');
+  assertEqual(f.runtime.wasInterruptedAtStartup('ordinary-chat'), false, 'ordinary chat is not flagged');
+  assertEqual(f.store.getTask('restart-task')?.sessionId, 'session-interrupted', 'reuse binding survives restart recovery');
+
+  // Multiple runs sharing one session count as one unique conversation on delete.
+  f.store.bindSession(f.store.createRun('idle-task', 'idle-task', 'scheduled').runId, 'session-idle');
+  f.store.bindSession(f.store.createRun('idle-task', 'idle-task', 'scheduled').runId, 'session-idle');
+  const deletedResult = object(f.store.deleteTask('idle-task'));
+  assertEqual(deletedResult.deleted, true, 'task deleted');
+  assertEqual(deletedResult.sessionCount, 1, 'sessionCount deduplicates reused conversation');
+
+  // Deleting a task after pruning all runs still deletes the bound session.
+  f.store.pruneRuns({ taskId: 'restart-task', before: Date.now() + 10_000 });
+  const deletedIds: string[] = [];
+  await deleteCronTaskWithSessions(f.store, 'restart-task', 'settings', {
+    deleteSession: async id => { deletedIds.push(id); },
+    onChanged: () => {},
+  });
+  assertDeepEqual(deletedIds, ['session-interrupted'], 'bound session cleaned up even after pruneRuns');
+  await f.runtime.close();
+});
+h.test('CronCreate tool persists reuseSession for recurring tasks and disables it for one-shot tasks', async () => {
+  const f = fixture();
+  const recurring = executeCronTool(f.store, 'CronCreate', {
+    cron: '*/15 * * * *',
+    prompt: 'Check build status',
+    reuseSession: true,
+  });
+  assertEqual(recurring.success, true, 'recurring CronCreate with reuseSession succeeds');
+  const oneShot = executeCronTool(f.store, 'CronCreate', {
+    cron: '0 9 1 1 *',
+    prompt: 'One-time reminder',
+    recurring: false,
+    reuseSession: true,
+  });
+  assertEqual(oneShot.success, true, 'one-shot CronCreate succeeds');
+  const invalid = executeCronTool(f.store, 'CronCreate', {
+    cron: '*/15 * * * *',
+    prompt: 'Invalid flag',
+    reuseSession: 'yes',
+  });
+  assertEqual(invalid.success, false, 'non-boolean reuseSession rejected');
+  const tasks = f.store.toolTasks();
+  assertEqual(tasks.length, 2, 'two tool tasks stored');
+  assertEqual(tasks[0]?.reuseSession, true, 'recurring task stores reuseSession=true');
+  assertEqual(tasks[1]?.reuseSession, false, 'one-shot task forces reuseSession=false');
   await f.runtime.close();
 });
 void (async () => {

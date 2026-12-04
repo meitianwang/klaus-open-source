@@ -24,11 +24,23 @@ interface Running {
   settle(outcome: Outcome): void; outcome: Promise<Outcome>; done: Promise<void>;
   ready: Promise<void>; readyResolve(): void; readyReject(error: unknown): void; interrupting?: Promise<void>;
 }
+export type ReusableSessionState = 'available' | 'missing' | 'archived';
+export interface ReusedSessionConfig {
+  runtimePolicyOverride: import('../../contracts/runtime-settings').RuntimePolicy;
+  orchestrationModeOverride: boolean;
+  ultraModeOverride: boolean;
+  model?: string;
+  thinking?: string;
+  ownerBotId?: string | null;
+}
 export interface CronRuntimeDeps {
   store: CronStore;
   newSession(options: { title: string; runtimePolicyOverride: import('../../contracts/runtime-settings').RuntimePolicy; hostMetadata: JsonObject;
     orchestrationModeOverride?: boolean; ultraModeOverride?: boolean;
     localWorkdir?: string; workdir?: string | null; projectRoot?: string | null; workspaceId?: string | null }): Promise<Json>;
+  resolveReusableSession?(sessionId: string): Promise<ReusableSessionState>;
+  isSessionBusy?(sessionId: string): boolean;
+  prepareReusedSession?(sessionId: string, config: ReusedSessionConfig): Promise<void> | void;
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
   rendererId(engineId: string): string | undefined;
@@ -46,6 +58,7 @@ export interface CronRuntimeDeps {
 export class CronRuntime {
   private readonly running = new Map<string, Running>();
   private readonly knownRunSessions = new Set<string>();
+  private readonly startupInterruptedSessions = new Set<string>();
   private readonly now: () => number;
   private lastTick: number;
   private timer?: NodeJS.Timeout;
@@ -54,12 +67,17 @@ export class CronRuntime {
   constructor(private readonly deps: CronRuntimeDeps) { this.now = deps.now ?? Date.now; this.lastTick = this.now(); }
   start(): void {
     if (this.timer || this.closed) return;
-    this.deps.store.recoverInterruptedRuns();
+    for (const sessionId of this.deps.store.recoverInterruptedRunSessions()) {
+      this.startupInterruptedSessions.add(sessionId);
+    }
     this.lastTick = this.now();
     this.timer = setInterval(() => {
       try { this.tick(); } catch (error) { this.deps.log(`scheduler: ${errorMessage(error)}`); }
     }, 1000);
     this.timer.unref();
+  }
+  wasInterruptedAtStartup(id: string): boolean {
+    return Boolean(id && this.startupInterruptedSessions.has(id));
   }
   status(): JsonObject {
     return { running: [...this.running.keys()], nextRuns: Object.fromEntries(this.deps.store.listTasks().map(task => [string(task.id),
@@ -94,18 +112,32 @@ export class CronRuntime {
       const botId = typeof task.botId === 'string' && task.botId.trim() ? task.botId.trim() : null;
       if (botId && this.deps.resolveBot?.(botId)?.paused === true) continue;
       const next = nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, Math.max(from, Number(task.createdAt) || from));
-      if (next !== null && next <= now) this.execute(task, 'scheduled');
+      if (next !== null && next <= now) {
+        const boundId = task.reuseSession === true && typeof task.sessionId === 'string' ? task.sessionId.trim() : '';
+        if (boundId && this.deps.isSessionBusy?.(boundId) === true) {
+          this.deps.log(`task=${string(task.id)} skipped: bound session ${boundId} is busy`);
+          continue;
+        }
+        this.execute(task, 'scheduled');
+      }
     }
   }
   async runNow(id: string): Promise<JsonObject> {
     let task: JsonObject | null;
     try { task = this.deps.store.getTask(id); } catch (error) { return { ok: false, error: errorMessage(error) }; }
     if (this.closed || !task || this.running.has(id)) return { ok: false, error: 'task not found or already running' };
+    const boundId = task.reuseSession === true && typeof task.sessionId === 'string' ? task.sessionId.trim() : '';
+    if (boundId && this.deps.isSessionBusy?.(boundId) === true) {
+      return { ok: false, error: 'The bound conversation is currently busy. Try again after the active turn finishes.' };
+    }
     const entry = this.execute(task, 'manual');
     try {
       await entry.ready;
       return entry.cancelled ? { ok: false, error: 'Task startup was cancelled' } : { ok: true, sessionId: entry.sessionId };
-    } catch (error) { return { ok: false, error: errorMessage(error) }; }
+    } catch (error) {
+      await entry.done.catch(() => {});
+      return { ok: false, error: errorMessage(error) };
+    }
   }
   private execute(task: JsonObject, trigger: string): Running {
     if (this.running.size >= 32) throw new Error('Too many scheduled tasks are running');
@@ -165,25 +197,56 @@ export class CronRuntime {
       const ultraModeOverride = executionMode === 'parallel';
       const rawBotId = typeof entry.task.botId === 'string' && entry.task.botId.trim() ? entry.task.botId.trim() : null;
       const ownerBot = rawBotId ? (this.deps.resolveBot?.(rawBotId) ?? null) : null;
-      const row = object(await this.deps.newSession({ title: taskName, runtimePolicyOverride: presetRuntimePolicy(permissionPreset),
-        orchestrationModeOverride, ultraModeOverride,
-        ...(workspaceId ? { workspaceId } : workdir ? { workdir, projectRoot: workdir } : ownerBot ? { localWorkdir: ownerBot.botDir } : {}),
-        hostMetadata: { threadSource: 'automation',
-          ...(ownerBot ? {
-            initiatedByBotId: ownerBot.id,
-            initiatedByBotName: ownerBot.name,
-            initiatedByBotTone: ownerBot.tone,
-            initiatedByBotGlyph: ownerBot.glyph,
-            botCoordinatorId: ownerBot.id,
-          } : {}),
-          automation: {
-            taskId, taskName, runId: entry.runId, triggerType: entry.trigger, executionMode,
-            ...(ownerBot ? { botId: ownerBot.id } : rawBotId ? { botId: rawBotId } : {}),
-            ...(typeof entry.task.thinking === 'string' && entry.task.thinking ? { thinking: entry.task.thinking } : {}),
+      const reuseSession = entry.task.reuseSession === true;
+      const candidateSessionId = reuseSession && typeof entry.task.sessionId === 'string' && entry.task.sessionId.trim()
+        ? entry.task.sessionId.trim()
+        : null;
+      let reusedSessionId: string | null = null;
+      if (candidateSessionId) {
+        const state = this.deps.resolveReusableSession ? await this.deps.resolveReusableSession(candidateSessionId) : 'available';
+        if (state === 'available') {
+          if (this.deps.isSessionBusy?.(candidateSessionId) === true) {
+            throw new Error('The bound conversation is currently busy. Try again after the active turn finishes.');
+          }
+          await this.deps.prepareReusedSession?.(candidateSessionId, {
+            runtimePolicyOverride: presetRuntimePolicy(permissionPreset),
+            orchestrationModeOverride,
+            ultraModeOverride,
             ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}),
-          } } }));
-      if (!string(row.id)) throw new Error('The scheduler did not receive a session identity');
-      entry.sessionId = string(row.id); entry.bound = true;
+            ...(typeof entry.task.thinking === 'string' && entry.task.thinking ? { thinking: entry.task.thinking } : {}),
+            ownerBotId: ownerBot ? ownerBot.id : rawBotId,
+          });
+          reusedSessionId = candidateSessionId;
+        } else {
+          this.deps.log(`task=${taskId}: bound session ${candidateSessionId} is ${state}; starting a new conversation`);
+          this.deps.store.clearTaskSession(taskId, candidateSessionId);
+        }
+      }
+      if (reusedSessionId) {
+        entry.sessionId = reusedSessionId;
+      } else {
+        const row = object(await this.deps.newSession({ title: taskName, runtimePolicyOverride: presetRuntimePolicy(permissionPreset),
+          orchestrationModeOverride, ultraModeOverride,
+          ...(workspaceId ? { workspaceId } : workdir ? { workdir, projectRoot: workdir } : ownerBot ? { localWorkdir: ownerBot.botDir } : {}),
+          hostMetadata: { threadSource: 'automation',
+            ...(ownerBot ? {
+              initiatedByBotId: ownerBot.id,
+              initiatedByBotName: ownerBot.name,
+              initiatedByBotTone: ownerBot.tone,
+              initiatedByBotGlyph: ownerBot.glyph,
+              botCoordinatorId: ownerBot.id,
+            } : {}),
+            automation: {
+              taskId, taskName, runId: entry.runId, triggerType: entry.trigger, executionMode,
+              ...(ownerBot ? { botId: ownerBot.id } : rawBotId ? { botId: rawBotId } : {}),
+              ...(typeof entry.task.thinking === 'string' && entry.task.thinking ? { thinking: entry.task.thinking } : {}),
+              ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}),
+            } } }));
+        if (!string(row.id)) throw new Error('The scheduler did not receive a session identity');
+        entry.sessionId = string(row.id);
+        if (reuseSession) this.deps.store.setTaskSession(taskId, entry.sessionId);
+      }
+      entry.bound = true;
       this.rememberRunSession(entry.sessionId);
       this.deps.store.bindSession(entry.runId, entry.sessionId);
       entry.readyResolve();

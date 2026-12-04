@@ -48,6 +48,10 @@
               "orchestrate",
               "parallel"
             ]
+          },
+          "reuseSession": {
+            "description": "Optional for recurring tasks. False (default) starts a fresh conversation for each run; true reuses the same conversation across runs so later triggers keep prior context.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -93,6 +97,6 @@
   "invalidPermissionPreset": "permissionPreset 必须是 default、auto、bypassPermissions 之一。",
   "invalidExpression": "cron 表达式无效：\"invalid\"。应为 5 个字段：分 时 日 月 周。",
   "unreachableExpression": "cron 表达式 \"0 0 31 2 *\" 在未来一年内没有任何可触发时刻。",
-  "promptChangeReason": "Clarify local scheduling, existing-task inspection, readable saved instructions, monitoring notification intent, and cancellation scope, and expose the chosen project, workspace, execution mode, and permission preset for scheduled runs.",
+  "promptChangeReason": "Clarify local scheduling, existing-task inspection, readable saved instructions, monitoring notification intent, and cancellation scope, and expose the chosen project, workspace, execution mode, permission preset, and same-conversation reuse option for scheduled runs.",
   "invalidExecutionMode": "executionMode 必须是 default、orchestrate、parallel 之一。"
 }

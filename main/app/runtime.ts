@@ -92,7 +92,16 @@ import { SIDEBAR_UNREAD_SESSIONS_KEY } from '../../shared/sidebar-preferences';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
 import { claudeUsageCacheKey, readAntigravityUsageCacheKey, UsageService } from '../services/usage';
-import { bindSessionWorkdir, readSessionModel, storedSessionSource } from '../services/session-store';
+import {
+  applySessionOrchestrationSelection,
+  applySessionRuntimePolicy,
+  applySessionThinkingSelection,
+  applySessionUltraSelection,
+  bindSessionWorkdir,
+  pinSessionModel,
+  readSessionModel,
+  storedSessionSource,
+} from '../services/session-store';
 import { EngineSettings } from '../services/engine-settings';
 import { resolveExplicitModelSelection } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
@@ -1035,6 +1044,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await composerPredictions?.invalidateSession(id);
       if (!options?.preserveFriendScope) { forgetFriendSession(configRoot, id); friends?.forgetConversation(id); }
       notifications?.forget(id); petActivity?.forget(id);
+      cronStore.clearBoundSession(id);
       mobile?.forgetSession(id);
       dream?.forget(id); memorySnapshots?.forget(id);
       pip?.service.removeSession(id, true);
@@ -1317,6 +1327,32 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (id && ownerBotId) bots?.registerCoordinatorSession(id, ownerBotId);
         return created;
       });
+    },
+    resolveReusableSession: async id => {
+      try {
+        const row = await sessions.threadRow(id);
+        return row.archived === true ? 'archived' : 'available';
+      } catch (error) {
+        if (error instanceof IpcHandlerError && error.code === 'SESSION_NOT_FOUND') return 'missing';
+        throw error;
+      }
+    },
+    isSessionBusy: id => state.isWorking(id),
+    prepareReusedSession: (id, config) => {
+      applySessionRuntimePolicy(id, { policy: { ...config.runtimePolicyOverride } }, configRoot);
+      if (config.model) pinSessionModel(configRoot, id, config.model);
+      if (config.thinking) applySessionThinkingSelection(id, config.thinking, configRoot, undefined, { updateDefaults: false });
+      if (config.ownerBotId) {
+        bots?.registerCoordinatorSession(id, config.ownerBotId);
+        applySessionOrchestrationSelection(id, false, configRoot, undefined, { updateDefaults: false });
+        readSessionModel(id, configRoot);
+        applySessionUltraSelection(id, false, configRoot, undefined, { updateDefaults: false });
+      } else {
+        applySessionOrchestrationSelection(id, config.orchestrationModeOverride, configRoot, undefined, { updateDefaults: false });
+        readSessionModel(id, configRoot);
+        applySessionUltraSelection(id, config.ultraModeOverride, configRoot, undefined, { updateDefaults: false });
+      }
+      configuration.markChanged(id);
     },
     send: (id, prompt, displayMetadata) => sessions.send(id, { text: prompt, ...(displayMetadata ? { displayMetadata } : {}) }, undefined, undefined, { frame: true }), interrupt: id => sessions.interrupt(id, undefined, 'system'),
     rendererId: id => state.bindings().find(binding => binding.engineId === id)?.rendererId,
@@ -4160,7 +4196,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     void runStartupResumeRecovery(resumeLedger, {
       history: sessionId => sessions.history(sessionId),
       continueTurn: sessionId => sessions.continueTurn(sessionId),
-      isRecoverable: sessionId => !sessionId.startsWith('__') && !sessionId.startsWith('channel-'),
+      // Scheduled runs interrupted by a restart are marked failed by CronRuntime.start()
+      // and must wait for their next slot instead of auto-resuming at startup.
+      isRecoverable: sessionId => !sessionId.startsWith('__') && !sessionId.startsWith('channel-') && !cronRuntime?.wasInterruptedAtStartup(sessionId),
       log: (kind, message) => log.write(kind, message),
     }).then(resumed => { if (resumed.length) log.write('resume-recovery', `auto-continued ${resumed.length} session(s): ${resumed.join(',')}`); });
   });

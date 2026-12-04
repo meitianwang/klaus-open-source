@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS cron_tasks (
   delete_after_run INTEGER DEFAULT 0, timezone TEXT, deliver TEXT, webhook_url TEXT,
   webhook_token TEXT, failure_alert TEXT, channel_binding TEXT, created_by TEXT, engine_mode TEXT,
   workspace_id TEXT, permission_preset TEXT, execution_mode TEXT, bot_id TEXT,
+  reuse_session INTEGER NOT NULL DEFAULT 0, session_id TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cron_runs (
@@ -26,7 +27,7 @@ CREATE TABLE IF NOT EXISTS cron_runs (
 CREATE INDEX IF NOT EXISTS idx_cron_runs_started ON cron_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cron_runs_task ON cron_runs(task_id);
 `;
-const TASK_COLUMNS = 'id,name,description,schedule,prompt,enabled,thinking,delete_after_run,timezone,channel_binding,created_by,notification_policy,model,workdir,workspace_id,permission_preset,execution_mode,bot_id,created_at,updated_at';
+const TASK_COLUMNS = 'id,name,description,schedule,prompt,enabled,thinking,delete_after_run,timezone,channel_binding,created_by,notification_policy,model,workdir,workspace_id,permission_preset,execution_mode,bot_id,reuse_session,session_id,created_at,updated_at';
 export const CRON_EXECUTION_MODES = ['default', 'orchestrate', 'parallel'] as const;
 export type CronExecutionMode = typeof CRON_EXECUTION_MODES[number];
 export const CRON_PERMISSION_PRESETS = ['default', 'auto', 'bypassPermissions'] as const satisfies readonly PermissionPreset[];
@@ -63,6 +64,12 @@ function ensureColumns(db: DatabaseSync): void {
   db.exec("UPDATE cron_tasks SET execution_mode='default' WHERE execution_mode IS NULL");
   if (!columns.some(column => column.name === 'bot_id')) {
     db.exec('ALTER TABLE cron_tasks ADD COLUMN bot_id TEXT');
+  }
+  if (!columns.some(column => column.name === 'reuse_session')) {
+    db.exec('ALTER TABLE cron_tasks ADD COLUMN reuse_session INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!columns.some(column => column.name === 'session_id')) {
+    db.exec('ALTER TABLE cron_tasks ADD COLUMN session_id TEXT');
   }
   const migration = 'migrated.cron_stopped_runs_v1';
   if (!db.prepare('SELECT 1 FROM settings WHERE key=?').get(migration)) {
@@ -128,6 +135,8 @@ function task(row: Record<string, unknown>): JsonObject {
     executionMode: storedExecutionMode(row.execution_mode, string(row.id)),
     permissionPreset: storedPermissionPreset(row.permission_preset, string(row.id)),
     botId: optional(row.bot_id),
+    reuseSession: row.reuse_session === 1,
+    sessionId: optional(row.session_id),
     createdAt: integer(row.created_at) ?? 0, updatedAt: integer(row.updated_at) ?? 0,
   };
 }
@@ -160,6 +169,38 @@ export class CronStore {
   recoverInterruptedRuns(): number {
     return this.operation(true, db => Number(db.prepare("UPDATE cron_runs SET status='failed',finished_at=?,duration_ms=MAX(0,?-started_at),error='interrupted (app restart)' WHERE status='running'").run(Date.now(), Date.now()).changes));
   }
+  recoverInterruptedRunSessions(): string[] {
+    return this.operation(true, db => {
+      const ids = [...new Set(db.prepare(
+        "SELECT session_id FROM cron_runs WHERE status='running' AND session_id!='' AND session_id NOT LIKE 'cron-run-%'",
+      ).all().map(row => String(row.session_id)))];
+      const now = Date.now();
+      db.prepare("UPDATE cron_runs SET status='failed',finished_at=?,duration_ms=MAX(0,?-started_at),error='interrupted (app restart)' WHERE status='running'").run(now, now);
+      return ids;
+    });
+  }
+  setTaskSession(taskId: string, sessionId: string): void {
+    if (!taskId || !sessionId) return;
+    this.operation(true, db => {
+      db.prepare('UPDATE cron_tasks SET session_id=? WHERE id=? AND reuse_session=1').run(sessionId, taskId);
+    });
+  }
+  clearTaskSession(taskId: string, expectedSessionId?: string): void {
+    if (!taskId) return;
+    this.operation(true, db => {
+      if (expectedSessionId) {
+        db.prepare('UPDATE cron_tasks SET session_id=NULL WHERE id=? AND session_id=?').run(taskId, expectedSessionId);
+      } else {
+        db.prepare('UPDATE cron_tasks SET session_id=NULL WHERE id=?').run(taskId);
+      }
+    });
+  }
+  clearBoundSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.operation(true, db => {
+      db.prepare('UPDATE cron_tasks SET session_id=NULL WHERE session_id=?').run(sessionId);
+    });
+  }
   getTask(id: string): JsonObject | null {
     return this.operation(false, db => { const row = db.prepare(`SELECT ${TASK_COLUMNS} FROM cron_tasks WHERE id=?`).get(id); return row ? task(row) : null; });
   }
@@ -171,7 +212,10 @@ export class CronStore {
       const workspaceId = optionalText(payload, 'workspaceId');
       if (workdir && workspaceId) throw new IpcHandlerError('BAD_REQUEST', 'workspaceId and workdir are mutually exclusive');
       const selectedPermission = permissionPreset(payload.permissionPreset);
-      const existing = db.prepare('SELECT channel_binding,created_by,bot_id FROM cron_tasks WHERE id=?').get(id), now = Date.now();
+      if (payload.reuseSession !== undefined && payload.reuseSession !== null && typeof payload.reuseSession !== 'boolean') {
+        throw new IpcHandlerError('BAD_REQUEST', 'reuseSession must be a boolean');
+      }
+      const existing = db.prepare('SELECT channel_binding,created_by,bot_id,workdir,workspace_id,reuse_session,session_id FROM cron_tasks WHERE id=?').get(id), now = Date.now();
       const retainedBinding = binding(existing?.channel_binding);
       const channelBinding = payload.channelBinding === undefined
         ? (retainedBinding !== null ? JSON.stringify(retainedBinding) : null)
@@ -179,31 +223,50 @@ export class CronStore {
       const botId = payload.botId === undefined
         ? (optional(existing?.bot_id) ?? null)
         : payload.botId === null ? null : (optionalText(payload, 'botId') ?? null);
-      db.prepare(`INSERT INTO cron_tasks (id,user_id,name,description,schedule,prompt,enabled,thinking,delete_after_run,timezone,channel_binding,created_by,notification_policy,model,workdir,workspace_id,permission_preset,execution_mode,bot_id,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      const reuseSession = payload.reuseSession === undefined
+        ? existing?.reuse_session === 1
+        : payload.reuseSession === true;
+      const targetChanged = Boolean(existing) && (
+        optional(existing?.workdir) !== workdir
+        || optional(existing?.workspace_id) !== workspaceId
+        || optional(existing?.bot_id) !== botId
+      );
+      // Session location and Bot ownership are fixed at creation, so changing
+      // them or disabling reuse rotates the bound conversation on the next run.
+      const boundSessionId = reuseSession && !targetChanged ? optional(existing?.session_id) : null;
+      db.prepare(`INSERT INTO cron_tasks (id,user_id,name,description,schedule,prompt,enabled,thinking,delete_after_run,timezone,channel_binding,created_by,notification_policy,model,workdir,workspace_id,permission_preset,execution_mode,bot_id,reuse_session,session_id,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
         name=excluded.name,description=excluded.description,schedule=excluded.schedule,prompt=excluded.prompt,
         enabled=excluded.enabled,thinking=excluded.thinking,
         delete_after_run=excluded.delete_after_run,timezone=excluded.timezone,notification_policy=excluded.notification_policy,
         model=excluded.model,workdir=excluded.workdir,workspace_id=excluded.workspace_id,
         permission_preset=excluded.permission_preset,channel_binding=excluded.channel_binding,
-        execution_mode=excluded.execution_mode,bot_id=excluded.bot_id,updated_at=excluded.updated_at`).run(
+        execution_mode=excluded.execution_mode,bot_id=excluded.bot_id,
+        reuse_session=excluded.reuse_session,session_id=excluded.session_id,updated_at=excluded.updated_at`).run(
         id, optional(payload.userId), optional(payload.name), optional(payload.description), string(payload.schedule), string(payload.prompt), Number(payload.enabled === true), optional(payload.thinking),
         Number(payload.deleteAfterRun === true), optional(payload.timezone), channelBinding,
         optional(payload.createdBy) ?? optional(existing?.created_by) ?? 'manual',
         payload.notificationPolicy === 'all_runs' ? 'all_runs' : 'failed_runs_only',
         optional(payload.model), workdir, workspaceId, selectedPermission, executionMode(payload.executionMode), botId,
+        Number(reuseSession), boundSessionId,
         integer(payload.createdAt) || now, now,
       );
     });
   }
   taskSessionIds(id: string): string[] {
-    return this.operation(false, db => [...new Set(db.prepare(
-      "SELECT session_id FROM cron_runs WHERE task_id=? AND session_id!='' AND session_id NOT LIKE 'cron-run-%' ORDER BY started_at DESC,id DESC",
-    ).all(id).map(row => String(row.session_id)))]);
+    return this.operation(false, db => {
+      const bound = db.prepare("SELECT session_id FROM cron_tasks WHERE id=? AND session_id IS NOT NULL AND session_id!='' AND session_id NOT LIKE 'cron-run-%'").get(id);
+      const fromRuns = db.prepare(
+        "SELECT session_id FROM cron_runs WHERE task_id=? AND session_id!='' AND session_id NOT LIKE 'cron-run-%' ORDER BY started_at DESC,id DESC",
+      ).all(id).map(row => String(row.session_id));
+      return [...new Set([...(bound ? [String(bound.session_id)] : []), ...fromRuns])];
+    });
   }
   deleteTask(id: string): Json {
     return this.operation(true, db => {
-      const sessionCount = Number(db.prepare("SELECT COUNT(*) AS count FROM cron_runs WHERE task_id=? AND session_id!='' AND session_id NOT LIKE 'cron-run-%'").get(id)!.count);
+      const bound = db.prepare("SELECT session_id FROM cron_tasks WHERE id=? AND session_id IS NOT NULL AND session_id!='' AND session_id NOT LIKE 'cron-run-%'").get(id);
+      const fromRuns = db.prepare("SELECT DISTINCT session_id FROM cron_runs WHERE task_id=? AND session_id!='' AND session_id NOT LIKE 'cron-run-%'").all(id).map(row => String(row.session_id));
+      const sessionCount = new Set([...(bound ? [String(bound.session_id)] : []), ...fromRuns]).size;
       db.prepare('DELETE FROM cron_runs WHERE task_id=?').run(id);
       const deleted = db.prepare('DELETE FROM cron_tasks WHERE id=?').run(id).changes > 0;
       return { deleted, sessionCount };
@@ -248,7 +311,10 @@ export class CronStore {
   disableTask(id: string): void { this.operation(true, db => { db.prepare('UPDATE cron_tasks SET enabled=0,updated_at=? WHERE id=?').run(Date.now(), id); }); }
   hasRunSession(sessionId: string): boolean {
     if (!sessionId) return false;
-    return this.operation(false, db => Boolean(db.prepare('SELECT 1 FROM cron_runs WHERE session_id=? LIMIT 1').get(sessionId)));
+    return this.operation(false, db => Boolean(
+      db.prepare('SELECT 1 FROM cron_runs WHERE session_id=? LIMIT 1').get(sessionId)
+      || db.prepare('SELECT 1 FROM cron_tasks WHERE session_id=? LIMIT 1').get(sessionId),
+    ));
   }
   sessionSources(): JsonObject[] {
     return this.operation(false, db => db.prepare("SELECT id,task_id,task_name,session_id,trigger_type FROM cron_runs WHERE session_id!='' AND session_id NOT LIKE 'cron-run-%' ORDER BY started_at ASC,id ASC").all().map(row => ({ runId: Number(row.id), taskId: string(row.task_id), taskName: string(row.task_name), sessionId: string(row.session_id), triggerType: string(row.trigger_type) })));
