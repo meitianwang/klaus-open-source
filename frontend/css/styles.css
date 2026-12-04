@@ -3577,7 +3577,8 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
   font-family: var(--font);
   font-size: var(--text-body-sm);
   font-weight: var(--weight-regular);
-  line-height: 1;
+  /* Match sibling select triggers so descenders are not clipped by .branch-label overflow:hidden. */
+  line-height: var(--leading-normal);
   cursor: pointer;
   transition: background var(--transition), color var(--transition);
 }
@@ -3832,7 +3833,8 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
   font-family: var(--font);
   font-size: var(--text-body-sm);
   font-weight: var(--weight-regular);
-  line-height: 1;
+  /* Match sibling select triggers so descenders are not clipped by .workdir-label overflow:hidden. */
+  line-height: var(--leading-normal);
   /* override <button> default text-align:center so label hugs the icon */
   text-align: left;
   transition:
