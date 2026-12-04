@@ -1817,7 +1817,7 @@ export function BotsSecondaryPane() {
   for (const bot of snap.bots) {
     const m = computeBotMetrics(bot, snap)
     botsWaitingTotal += m.waitingCount
-    botsWorkingTotal += m.workingCount
+    if (m.homeWorking) botsWorkingTotal += 1
     if (m.unreadCount > 0 || m.unseenSuggestions > 0) botsUnreadTotal += 1
   }
 
@@ -2013,7 +2013,7 @@ export function BotsSecondaryPane() {
                   {botsWaitingTotal > 0 ? (
                     <span className={styles.botAttnPill}>{botsWaitingTotal}</span>
                   ) : botsWorkingTotal > 0 ? (
-                    <span className={styles.botSpinner} aria-hidden="true" />
+                    <span className={styles.botSpinner} data-bot-spinner="true" aria-hidden="true" />
                   ) : (
                     <span className={`${styles.dot} ${styles.dotAttn}`} aria-hidden="true" />
                   )}
@@ -2134,8 +2134,8 @@ export function BotsSecondaryPane() {
                             <span className={styles.botAttnPill}>{metrics.waitingCount}</span>
                           ) : bot.paused ? (
                             <span className={styles.botTime}>{t('bots_panel_status_paused')}</span>
-                          ) : metrics.workingCount > 0 ? (
-                            <span className={styles.botSpinner} aria-hidden="true" />
+                          ) : metrics.homeWorking ? (
+                            <span className={styles.botSpinner} data-bot-spinner="true" aria-hidden="true" />
                           ) : (metrics.unreadCount > 0 || metrics.unseenSuggestions > 0) ? (
                             <span className={`${styles.dot} ${styles.dotAttn}`} aria-hidden="true" />
                           ) : metrics.latestActivityAt > 0 ? (

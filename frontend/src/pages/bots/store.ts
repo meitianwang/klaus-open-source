@@ -825,6 +825,7 @@ export function unseenSuggestionsCount(botId: string, s: BotsClientState = state
 export interface BotAggregateMetrics {
   waitingCount: number
   workingCount: number
+  homeWorking: boolean
   unreadCount: number
   unseenSuggestions: number
   totalTasks: number
@@ -842,9 +843,13 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   const extraWaitingTasks = tasks.filter(t => t.waiting && !coveredSessions.has(t.id)).length
   const waitingCount = needsYou.length + extraWaitingTasks + (home?.waiting ? 1 : 0)
   const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a => a.running).length
+  const homeWorking = Boolean(home?.working && !home?.waiting)
   // Quiet background look-around runs stay scoped to the Up Next section and
-  // should not trigger the sidebar Bot row spinner as active user work.
-  const workingCount = tasks.filter(t => t.working && !t.waiting).length + (home?.working && !home?.waiting ? 1 : 0) + runningAutos
+  // are excluded from both homeWorking and workingCount. Sidebar Bot rows spin
+  // only for homeWorking so they stay aligned with the center composer, while
+  // workingCount still aggregates dispatched workers and automations for the
+  // right-panel coordination status badge.
+  const workingCount = tasks.filter(t => t.working && !t.waiting).length + (homeWorking ? 1 : 0) + runningAutos
   const ackMap = s.ackTaskUnreadByBotId[bot.id]
   const taskUnreadCount = tasks.filter(t => {
     const units = effectiveTaskUnreadUnits(t)
@@ -863,6 +868,7 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   return {
     waitingCount,
     workingCount,
+    homeWorking,
     unreadCount,
     unseenSuggestions,
     totalTasks: tasks.length,

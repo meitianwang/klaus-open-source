@@ -2592,9 +2592,12 @@ export class BotsService {
         text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
         botWorkerWakeup: true,
       };
-      const delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
+      let delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
       if (!delivered.ok && preferredSessionId && bot.homeSessionId && preferredSessionId !== bot.homeSessionId) {
-        await this.deps.sessions.deliverDelegation(bot.homeSessionId, payload);
+        delivered = await this.deps.sessions.deliverDelegation(bot.homeSessionId, payload);
+      }
+      if (!delivered.ok) {
+        this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${delivered.error}`);
       }
     } catch (error) {
       this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);

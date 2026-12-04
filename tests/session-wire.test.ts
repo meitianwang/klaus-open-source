@@ -5578,6 +5578,101 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
   }
 });
 
+h.test('deliverDelegation retries across turn-boundary races without retrying unconfirmed steers', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('engine/readSessionSummary', { session: { id: 'thread' } })
+    .reply('session/start', { sessionId: 'live' })
+    .reply('session/setSkills', {})
+    .reply('session/setRuntimePolicy', {})
+    .reply('session/updateConfig', {})
+    .replySubmit('start-if-idle', 'delegated-fallback-turn');
+  let clearTurnDuringContext = false;
+  const { service, state } = serviceWith(client, root, undefined, {
+    botTurnContext: async () => {
+      if (clearTurnDuringContext) {
+        clearTurnDuringContext = false;
+        state.clearTurnRunning('thread');
+      }
+      return '';
+    },
+  });
+  await service.client();
+  state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:fixture' });
+  const envelopeText = encodeDelegationEnvelope('Worker finished analysis', 'worker-race');
+
+  try {
+    // 1. Busy -> idle on host during steer preparation: falls back immediately to start-if-idle.
+    state.markTurnRunning('thread', 'turn-ending-local');
+    clearTurnDuringContext = true;
+    const localEndResult = await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true });
+    assertEqual(localEndResult.ok, true, 'local busy-to-idle transition succeeds');
+    assertEqual(localEndResult.ok ? localEndResult.route : undefined, 'turn', 'falls back to starting a new turn');
+    assertEqual(client.sentSubmit('steer').length, 0, 'never issued stale steer once host cleared turn');
+    assertEqual(client.sentSubmit('start-if-idle').length, 1, 'started one fresh turn');
+
+    // 2. Busy -> idle on engine while host turnCompleted is still in flight: waits briefly, then starts a new turn.
+    state.clearTurnRunning('thread');
+    state.markTurnRunning('thread', 'turn-ending-engine');
+    const originalRequest = client.requestWithTimeout.bind(client);
+    let modeBehavior: 'no-active-turn' | 'expected-turn-mismatch' | 'invalid-ack' | 'default' = 'no-active-turn';
+    client.requestWithTimeout = async (method, params) => {
+      if (method === 'turn/submit') {
+        const req = object(params) ?? {};
+        if (req.mode === 'steer' && modeBehavior === 'no-active-turn') {
+          modeBehavior = 'default';
+          client.calls.push({ method, params });
+          setTimeout(() => state.clearTurnRunning('thread'), 10);
+          return { status: 'not-submitted', submissionId: req.submissionId, reason: { code: 'no-active-turn' } };
+        }
+        if (req.mode === 'steer' && modeBehavior === 'expected-turn-mismatch') {
+          modeBehavior = 'default';
+          client.calls.push({ method, params });
+          setTimeout(() => state.markTurnRunning('thread', 'turn-rotated-b'), 10);
+          return { status: 'not-submitted', submissionId: req.submissionId, reason: { code: 'expected-turn-mismatch' } };
+        }
+        if (req.mode === 'steer' && modeBehavior === 'invalid-ack') {
+          modeBehavior = 'default';
+          client.calls.push({ method, params });
+          return { status: 'steered', submissionId: 'wrong-submission-id', turnId: String(req.expectedTurnId ?? '') };
+        }
+      }
+      return originalRequest(method, params);
+    };
+
+    const engineEndResult = await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true });
+    assertEqual(engineEndResult.ok, true, 'engine no-active-turn race recovers via start-if-idle');
+    assertEqual(engineEndResult.ok ? engineEndResult.route : undefined, 'turn', 'recovers onto fresh turn route');
+    assertEqual(client.sentSubmit('start-if-idle').length, 2, 'started second fresh turn after engine refusal');
+
+    // 3. Turn rotated from turn-a -> turn-b while steering: retries steering against turn-b.
+    state.clearTurnRunning('thread');
+    state.markTurnRunning('thread', 'turn-rotated-a');
+    client.replySubmit('steer');
+    modeBehavior = 'expected-turn-mismatch';
+    const rotatedResult = await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true });
+    assertEqual(rotatedResult.ok, true, 'expected-turn-mismatch recovers against replacement turn');
+    assertEqual(rotatedResult.ok ? rotatedResult.route : undefined, 'steer', 'recovers onto steer route');
+    const steers = client.sentSubmit('steer');
+    const lastSteer = rowAt(steers, steers.length - 1, 'replacement steer');
+    assertEqual(lastSteer.expectedTurnId, 'turn-rotated-b', 'retry targets the new active turn');
+
+    // 4. Unconfirmed steer admission is never retried (avoids duplicate delivery).
+    state.clearTurnRunning('thread');
+    state.markTurnRunning('thread', 'turn-unconfirmed');
+    const startCountBefore = client.sentSubmit('start-if-idle').length;
+    const steerCountBefore = client.sentSubmit('steer').length;
+    modeBehavior = 'invalid-ack';
+    const unconfirmedResult = await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true });
+    assertEqual(unconfirmedResult.ok, false, 'unconfirmed steer stays failed');
+    assertEqual(!unconfirmedResult.ok && unconfirmedResult.unconfirmed, true, 'preserves unconfirmed marker');
+    assertEqual(client.sentSubmit('start-if-idle').length, startCountBefore, 'unconfirmed steer never falls back to start-if-idle');
+    assertEqual(client.sentSubmit('steer').length, steerCountBefore + 1, 'unconfirmed steer is issued only once');
+  } finally {
+    await service.shutdown();
+  }
+});
+
 h.test('hosted messaging pushes the display snapshot with the admitted user frame', async () => {
   const root = byoRoot(), client = new FakeClient();
   const { service, state, pushed } = serviceWith(client, root);

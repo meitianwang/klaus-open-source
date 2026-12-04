@@ -1,12 +1,12 @@
 import { withInputPresentation } from '../../contracts/steer-marker';
 import { isBotWorkerWakeupEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
 import type { AcknowledgedClient } from '../engine/acknowledged';
-import { submitTurnInput, type TurnInputRequest, type TurnInputAccepted } from '../engine/turn-input';
+import { submitTurnInput, TurnInputRefusedError, type TurnInputRequest, type TurnInputAccepted } from '../engine/turn-input';
 import type { ClientEvent } from '../engine/protocol';
 import { object } from '../ipc/arguments';
 import type { Json } from '../ipc/contract';
 
-export type FollowUpReply = { ok: true; messageId: string } | { ok: false; error: string; unconfirmed?: boolean; removed?: boolean; messageId?: string };
+export type FollowUpReply = { ok: true; messageId: string } | { ok: false; error: string; refusalCode?: string; unconfirmed?: boolean; removed?: boolean; messageId?: string };
 export interface FollowUpRequest {
   client: AcknowledgedClient;
   sessionId: string;
@@ -144,7 +144,11 @@ export class FollowUps {
           error: 'Follow-up admission was not confirmed. Check queued messages before sending it again.' });
         if (job.early) this.outcome(job, job.early);
         if (this.current(job) && job.terminalReason) void this.turnEnded(request.client, request.engineSessionId, request.targetTurnId, job.terminalReason);
-      } else { resolve({ ok: false, error: message }); this.finish(job); }
+      } else {
+        const refusalCode = error instanceof TurnInputRefusedError ? error.reason.code : undefined;
+        resolve({ ok: false, error: message, ...(refusalCode ? { refusalCode } : {}) });
+        this.finish(job);
+      }
     });
     return reply;
   }

@@ -5299,49 +5299,76 @@ export class SessionService {
         : request.initialInput === true ? { ...initialMetadata,
             ...(initialAttachments?.length ? { attachments: initialAttachments.map(item => ({ ...item })) } : {}) }
           : request.displayText !== undefined || displayAttachments.length ? { displayText: request.displayText ?? '', ...attachmentMetadata } : undefined;
-    if (this.deps.state.isWorking(targetId)) {
-      const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia);
-      return delegatedSteerResult(steered, archived, this.delegationOverridesRequested(request));
-    }
-    try {
-      const engineId = await this.resolveLiveSession(targetId);
-      const client = await this.client();
-      const botTurnContext = request.external !== true && this.deps.botTurnContext
-        ? await Promise.resolve(this.deps.botTurnContext(text, { ...(deliveryMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
-        : '';
-      const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
-      const input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
-      // The `delegation-` prefix tags this turn's identity, mirroring `channel-`
-      // (IM turns) and `steer-` (follow-ups). A client-supplied submissionId
-      // becomes the engine's turn id verbatim, so a delegated turn is then
-      // distinguishable from one a human typed — in logs and in any future
-      // turn-origin-aware surface. No admission token: a delegated turn does not
-      // claim `hostedTurns` ownership the way an IM turn does.
-      const submissionId = `delegation-${randomMessageId()}`;
-      const startedTurnId = await this.startTurn(client, targetId, engineId, input, delegationTurnOptions(request, deliveryMetadata), undefined, submissionId);
-      // The engine starts this turn on its own admission, so no client typed the
-      // message and no optimistic bubble exists: without this frame the live layer
-      // shows the turn running with NO user row until history reloads at turn end.
-      // Same contract as the IM channel path's admitted() push, including the display
-      // snapshot the engine persists as its provider-invisible metadata row.
-      this.pushHostAuthoredTurnFrames(targetId, startedTurnId, text, withInputPresentation(deliveryMetadata, 'turn'), inlineMedia);
-      // Seed the title from the SENDER's prose: an envelope would otherwise make
-      // `<klaus-delegation>` the conversation's first title. Internal Bot Worker
-      // wakeups never rename or seed the coordinator conversation's title.
-      if (request.botWorkerWakeup !== true) {
-        this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
-      }
-      return { ok: true, route: 'turn', archived, overridesApplied: this.delegationOverridesRequested(request) };
-    } catch (error) {
-      if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS') {
-        // The recipient started its own turn between the check above and the
-        // admission inside `startTurn`. Steer rather than fail: the message is
-        // still delivered, which is what the sender asked for.
+    const overridesRequested = this.delegationOverridesRequested(request);
+    const MAX_TURN_TRANSITION_ATTEMPTS = 4;
+    let lead: string | undefined;
+    for (let attempt = 0; attempt < MAX_TURN_TRANSITION_ATTEMPTS; attempt++) {
+      if (this.closing) return { ok: false, error: 'The application is closing' };
+      if (this.deps.state.isWorking(targetId)) {
+        const priorTurnId = this.deps.state.runningSubmissionId(targetId);
         const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia);
-        return delegatedSteerResult(steered, archived, this.delegationOverridesRequested(request), 'The conversation started a turn while this message was being delivered.');
+        if (steered.ok || steered.unconfirmed || steered.removed) {
+          return delegatedSteerResult(steered, archived, overridesRequested, lead);
+        }
+        const retryableBoundaryRace = steered.refusalCode === 'no-active-turn' || steered.refusalCode === 'expected-turn-mismatch';
+        if (!retryableBoundaryRace || attempt + 1 >= MAX_TURN_TRANSITION_ATTEMPTS) {
+          return delegatedSteerResult(steered, archived, overridesRequested, lead);
+        }
+        // The active turn ended or rotated while steering was in flight. When host
+        // state still lags the engine's refusal (turnCompleted not yet processed),
+        // yield briefly so the in-flight lifecycle event can settle local state
+        // before the next attempt starts a turn or steers the replacement turn.
+        const hostStateLags = (steered.refusalCode === 'no-active-turn' && this.deps.state.isWorking(targetId))
+          || (steered.refusalCode === 'expected-turn-mismatch' && this.deps.state.runningSubmissionId(targetId) === priorTurnId);
+        if (hostStateLags) {
+          await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+        continue;
       }
-      return { ok: false, error: sessionFailureMessage(error) };
+      try {
+        const engineId = await this.resolveLiveSession(targetId);
+        const client = await this.client();
+        const botTurnContext = request.external !== true && this.deps.botTurnContext
+          ? await Promise.resolve(this.deps.botTurnContext(text, { ...(deliveryMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
+          : '';
+        const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
+        const input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
+        // The `delegation-` prefix tags this turn's identity, mirroring `channel-`
+        // (IM turns) and `steer-` (follow-ups). A client-supplied submissionId
+        // becomes the engine's turn id verbatim, so a delegated turn is then
+        // distinguishable from one a human typed — in logs and in any future
+        // turn-origin-aware surface. No admission token: a delegated turn does not
+        // claim `hostedTurns` ownership the way an IM turn does.
+        const submissionId = `delegation-${randomMessageId()}`;
+        const startedTurnId = await this.startTurn(client, targetId, engineId, input, delegationTurnOptions(request, deliveryMetadata), undefined, submissionId);
+        // The engine starts this turn on its own admission, so no client typed the
+        // message and no optimistic bubble exists: without this frame the live layer
+        // shows the turn running with NO user row until history reloads at turn end.
+        // Same contract as the IM channel path's admitted() push, including the display
+        // snapshot the engine persists as its provider-invisible metadata row.
+        this.pushHostAuthoredTurnFrames(targetId, startedTurnId, text, withInputPresentation(deliveryMetadata, 'turn'), inlineMedia);
+        // Seed the title from the SENDER's prose: an envelope would otherwise make
+        // `<klaus-delegation>` the conversation's first title. Internal Bot Worker
+        // wakeups never rename or seed the coordinator conversation's title.
+        if (request.botWorkerWakeup !== true) {
+          this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
+        }
+        return { ok: true, route: 'turn', archived, overridesApplied: overridesRequested };
+      } catch (error) {
+        if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS' && attempt + 1 < MAX_TURN_TRANSITION_ATTEMPTS) {
+          // The recipient started its own turn between the check above and the
+          // admission inside `startTurn`. Loop to steer rather than fail; if that
+          // turn also ends before steering lands, the next iteration starts a turn.
+          lead = 'The conversation started a turn while this message was being delivered.';
+          if (!this.deps.state.isWorking(targetId)) {
+            await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+          }
+          continue;
+        }
+        return { ok: false, error: sessionFailureMessage(error) };
+      }
     }
+    return { ok: false, error: 'The conversation changed state repeatedly while this message was being delivered.' };
   }
 
   private delegationOverridesRequested(request: DelegationDeliveryRequest): boolean {
@@ -5352,7 +5379,7 @@ export class SessionService {
   private async steerDelegation(targetId: string, text: string, displayText: string, displayMetadata?: Record<string, Json>, stableMessageId?: string, assertStillAuthorized?:()=>void, validateContinuation?:()=>Promise<boolean>, inlineMedia: Json[] = []): Promise<FollowUpReply> {
     assertStillAuthorized?.();
     const targetTurnId = this.deps.state.runningSubmissionId(targetId);
-    if (!targetTurnId || !this.deps.state.isWorking(targetId)) return { ok: false, error: 'The recipient turn ended before the message could be steered. Check queued messages before retrying.' };
+    if (!targetTurnId || !this.deps.state.isWorking(targetId)) return { ok: false, refusalCode: 'no-active-turn', error: 'The recipient turn ended before the message could be steered. Check queued messages before retrying.' };
     let binding: { engineId: string; client: EngineClientLike };
     try { binding = this.liveFollowUpBinding(targetId); }
     catch (error) { return { ok: false, error: sessionFailureMessage(error) }; }
@@ -5372,7 +5399,13 @@ export class SessionService {
       this.assertFollowUpBinding(targetId, engineId, client);
       this.requireTurnAuthorization(targetId);
       if(validateContinuation&&!await validateContinuation())return {ok:false,error:'The original task no longer needs this result'};
-      if (!this.deps.state.isWorking(targetId) || this.deps.state.runningSubmissionId(targetId) !== targetTurnId) return { ok: false, error: 'The recipient turn changed before the message could be steered.' };
+      if (!this.deps.state.isWorking(targetId) || this.deps.state.runningSubmissionId(targetId) !== targetTurnId) {
+        return {
+          ok: false,
+          refusalCode: this.deps.state.isWorking(targetId) ? 'expected-turn-mismatch' : 'no-active-turn',
+          error: 'The recipient turn changed before the message could be steered.',
+        };
+      }
       return this.followUps.submit({ client, sessionId: targetId, engineSessionId: engineId, messageId, targetTurnId, text, displayText, input,
         delivery: 'delegation',
         ...(displayMetadata ? { displayMetadata } : {}),

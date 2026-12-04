@@ -422,10 +422,117 @@ describe('Bot channel session routing and right-panel projection', () => {
 
     const sidebarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
     expect(sidebarHtml).toContain('默认 Bot')
-    expect(sidebarHtml).not.toContain('botSpinner')
+    expect(sidebarHtml).not.toContain('data-bot-spinner="true"')
 
     store.syncBotPanelSurfaceState('bot-home', true)
     const panelHtml = renderToStaticMarkup(<BotRightPanel />)
     expect(panelHtml).toContain('正在后台巡检…')
+  })
+
+  test('dispatched worker sessions and automations keep right-panel Coordinating badge without spinning the sidebar Bot row when home chat is idle', async () => {
+    const store = await import('./store')
+    const { BotsSecondaryPane } = await import('../../chat/sidebar/secondary-module-panes')
+    const { BotRightPanel } = await import('./BotRightPanel')
+
+    const bot = makeBot({
+      id: 'bot-video',
+      name: '剪辑 Bot',
+      boundChannels: [],
+      homeSessionId: 'home-video',
+    })
+
+    ;(globalThis as any).window.klaus.bots.list = async () => ({
+      bots: [bot],
+      order: [bot.id],
+    })
+    ;(globalThis as any).window.klaus.bots.activity = async () => ({
+      botId: bot.id,
+      paused: false,
+      items: [],
+      automations: [
+        {
+          id: 'auto-1',
+          name: '视频数据巡检',
+          schedule: '0 9 * * *',
+          enabled: true,
+          running: true,
+          lastRunAt: 150,
+          nextRunAt: 250,
+        },
+      ],
+      channels: [],
+      connectors: [],
+      channelSessions: [],
+      upNext: {
+        state: {
+          running: false,
+          runSessionId: null,
+          seenAt: 0,
+          nextAt: null,
+          error: null,
+        },
+        items: [],
+      },
+    })
+
+    store.syncBotSessionsProjection({
+      dispatched: [
+        {
+          id: 'worker-1',
+          botId: bot.id,
+          botName: bot.name,
+          botTone: bot.tone,
+          botGlyph: bot.glyph,
+          title: '抖音运营诊断',
+          projectName: null,
+          channelId: null,
+          channelName: null,
+          workdir: null,
+          gitBranch: null,
+          isWorktree: false,
+          updatedAt: 200,
+          working: true,
+          waiting: false,
+          waitingKind: null,
+          unread: false,
+          unreadCount: 0,
+        },
+      ],
+      homeStatus: {
+        'home-video': { working: false, waiting: false, unread: false, updatedAt: 180 },
+      },
+      currentSessionId: 'home-video',
+    })
+    await store.refreshBotsList()
+    await store.openBotHomeChat(bot.id)
+    await store.refreshBotActivity(bot.id)
+
+    const idleHomeMetrics = store.computeBotMetrics(bot)
+    expect(idleHomeMetrics.homeWorking).toBe(false)
+    expect(idleHomeMetrics.workingCount).toBe(2)
+
+    const idleSidebarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
+    expect(idleSidebarHtml).toContain('剪辑 Bot')
+    expect(idleSidebarHtml).not.toContain('data-bot-spinner="true"')
+
+    store.syncBotPanelSurfaceState('bot-chats', true)
+    const panelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(panelHtml).toContain('调度中')
+    expect(panelHtml).toContain('抖音运营诊断')
+
+    // Once the Bot's own home conversation starts running, the sidebar row spins.
+    store.syncBotSessionsProjection({
+      dispatched: [],
+      homeStatus: {
+        'home-video': { working: true, waiting: false, unread: false, updatedAt: 220 },
+      },
+      currentSessionId: 'home-video',
+    })
+    const activeHomeMetrics = store.computeBotMetrics(bot)
+    expect(activeHomeMetrics.homeWorking).toBe(true)
+    expect(activeHomeMetrics.workingCount).toBe(2)
+
+    const activeSidebarHtml = renderToStaticMarkup(<BotsSecondaryPane />)
+    expect(activeSidebarHtml).toContain('data-bot-spinner="true"')
   })
 })
