@@ -32,7 +32,8 @@ const stylesheet = readFileSync(new URL('./transcript.module.css', import.meta.u
 
 const { renderCreatedThreadCardHtml, renderCreatedThreadListHtml } = await import('./factories')
 const { parseCreatedThreadDirective } = await import('../../../../contracts/created-thread-directive')
-const { makeTranscriptClickHandler, postProcessHtmlForTests } = await import('./TranscriptView')
+const { makeTranscriptClickHandler, postProcessHtmlForTests, resolveCreatedThreadNavigationTarget } = await import('./TranscriptView')
+const { chatStreamStore } = await import('../stream-store')
 
 const attr = (html: string, name: string): string | null => {
   const match = new RegExp(`${name}="([^"]*)"`).exec(html)
@@ -91,6 +92,81 @@ describe('thread card navigation through the transcript click delegate', () => {
     const { stopped } = click(cardWith('[data-created-thread-id]', { createdThreadId: 'thread-b' }))
     expect(navigated).toEqual(['thread-b'])
     expect(stopped).toBe(true)
+  })
+
+  test('clicking a remote created-thread card navigates using device identity', () => {
+    const navigated: string[] = []
+    ;(globalThis as any).window.klausSwitchSession = (id: string) => { navigated.push(id) }
+    const { stopped } = click(cardWith('[data-created-thread-id]', {
+      createdThreadId: '15290f34-21b5-4e62-ae61-361e38835c8f',
+      createdThreadHostId: 'host-win-1',
+    }))
+    expect(navigated).toEqual(['device:host-win-1:15290f34-21b5-4e62-ae61-361e38835c8f'])
+    expect(stopped).toBe(true)
+  })
+
+  test('a saved bare created-thread card resolves remote hostId from its conversation tool output', () => {
+    const navigated: string[] = []
+    ;(globalThis as any).window.klausSwitchSession = (id: string) => { navigated.push(id) }
+    const previous = chatStreamStore.getState().sessions['current-session']
+    chatStreamStore.setState({
+      sessions: {
+        ...chatStreamStore.getState().sessions,
+        'current-session': {
+          ...(previous || ({} as any)),
+          tools: {},
+          liveUnits: [],
+          history: [
+            {
+              role: 'assistant',
+              contentBlocks: [
+                {
+                  type: 'tool_use',
+                  name: 'create_thread',
+                  input: { target: { type: 'projectless', hostId: 'host-win-1' }, prompt: 'download file' },
+                  __result: {
+                    text: JSON.stringify({
+                      ok: true,
+                      threadId: '15290f34-21b5-4e62-ae61-361e38835c8f',
+                      hostId: 'host-win-1',
+                      kind: 'klaus',
+                      title: 'Download task',
+                      delivered: 'started',
+                    }),
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    })
+    try {
+      const { stopped } = click(cardWith('[data-created-thread-id]', {
+        createdThreadId: '15290f34-21b5-4e62-ae61-361e38835c8f',
+      }))
+      expect(navigated).toEqual(['device:host-win-1:15290f34-21b5-4e62-ae61-361e38835c8f'])
+      expect(stopped).toBe(true)
+    } finally {
+      const sessions = { ...chatStreamStore.getState().sessions }
+      if (previous) sessions['current-session'] = previous
+      else delete sessions['current-session']
+      chatStreamStore.setState({ sessions })
+    }
+  })
+
+  test('remote target resolution keeps local ids bare and inherits parent remote host', () => {
+    expect(resolveCreatedThreadNavigationTarget('t-1', 'local', { sessionId: 'local-parent', localHostId: 'mac-1' })).toBe('t-1')
+    expect(resolveCreatedThreadNavigationTarget('t-1', 'mac-1', { sessionId: 'local-parent', localHostId: 'mac-1' })).toBe('t-1')
+    expect(resolveCreatedThreadNavigationTarget('t-1', undefined, { sessionId: 'device:win-1:parent-1', localHostId: 'mac-1' })).toBe('device:win-1:t-1')
+    expect(resolveCreatedThreadNavigationTarget('t-1', 'local', { sessionId: 'device:win-1:parent-1', localHostId: 'mac-1' })).toBe('device:win-1:t-1')
+    expect(resolveCreatedThreadNavigationTarget('device:win-1:t-1', undefined, { sessionId: 'local-parent', localHostId: 'mac-1' })).toBe('device:win-1:t-1')
+  })
+
+  test('postProcessHtmlForTests preserves hostId on rendered created-thread buttons', () => {
+    const html = postProcess('<p>::created-thread{threadId=&quot;thread-remote&quot; hostId=&quot;host-win-1&quot;}</p>')
+    expect(attr(html, 'data-created-thread-id')).toBe('thread-remote')
+    expect(attr(html, 'data-created-thread-host-id')).toBe('host-win-1')
   })
 
   test('an empty id stops the click but navigates nowhere', () => {

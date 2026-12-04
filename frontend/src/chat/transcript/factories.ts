@@ -880,12 +880,24 @@ export function renderResolvedAskUserCardHtml(block: any): { className: string; 
 /** The default-visible list caps at three entries. */
 export const CREATED_THREAD_LIST_CAP = 3
 
+/** One navigable created-thread reference rendered into a card button. */
+export interface CreatedThreadCardRef {
+  threadId: string
+  hostId?: string
+}
+
+function normalizeCreatedThreadRef(entry: string | CreatedThreadCardRef): CreatedThreadCardRef {
+  return typeof entry === 'string' ? { threadId: entry } : entry
+}
+
 /** One row button. `compact` is the list's overflow variant: smaller icon box. */
-export function renderCreatedThreadCardHtml(threadId: string, compact = false): string {
+export function renderCreatedThreadCardHtml(threadId: string, compact = false, hostId?: string): string {
   const label = tGlobal('chat_activity_created_thread_label')
   const open = tGlobal('chat_activity_created_thread_open')
   const icon = rawIconHtml('chat-activity', { size: compact ? 16 : 20 })
-  return `<button type="button" class="${styles['created-thread-card']}${compact ? ` ${styles['created-thread-card-compact']}` : ''}" data-created-thread-id="${escapeHtml(threadId)}" aria-label="${escapeHtml(open)}">`
+  const normalizedHostId = typeof hostId === 'string' ? hostId.trim() : ''
+  const hostAttr = normalizedHostId ? ` data-created-thread-host-id="${escapeHtml(normalizedHostId)}"` : ''
+  return `<button type="button" class="${styles['created-thread-card']}${compact ? ` ${styles['created-thread-card-compact']}` : ''}" data-created-thread-id="${escapeHtml(threadId)}"${hostAttr} aria-label="${escapeHtml(open)}">`
     + `<span class="${styles['created-thread-icon']}">${icon}</span>`
     + `<span class="${styles['created-thread-title']}">${escapeHtml(label)}</span>`
     + `<span class="${styles['created-thread-trailing']}">${rawIconHtml('chevron-down', { size: 16, cls: styles['created-thread-chevron'] })}`
@@ -900,17 +912,18 @@ export function renderCreatedThreadCardHtml(threadId: string, compact = false): 
  * keeps `data-created-thread-list` so tests and the click delegate can find it
  * without parsing class names.
  */
-export function renderCreatedThreadListHtml(threadIds: readonly string[]): string {
-  if (threadIds.length === 0) return ''
-  const visible = threadIds.slice(0, CREATED_THREAD_LIST_CAP)
-  const overflow = threadIds.slice(CREATED_THREAD_LIST_CAP)
-  const rows = visible.map(id => renderCreatedThreadCardHtml(id)).join('')
+export function renderCreatedThreadListHtml(entries: readonly (string | CreatedThreadCardRef)[]): string {
+  if (entries.length === 0) return ''
+  const refs = entries.map(normalizeCreatedThreadRef)
+  const visible = refs.slice(0, CREATED_THREAD_LIST_CAP)
+  const overflow = refs.slice(CREATED_THREAD_LIST_CAP)
+  const rows = visible.map(ref => renderCreatedThreadCardHtml(ref.threadId, false, ref.hostId)).join('')
   if (overflow.length === 0) {
     return `<div class="${styles['created-thread-list']}" data-created-thread-list>${rows}</div>`
   }
   const more = tGlobal('chat_activity_created_thread_more').replace('{n}', String(overflow.length))
   const fewer = tGlobal('chat_activity_created_thread_fewer')
-  const hiddenRows = overflow.map(id => renderCreatedThreadCardHtml(id, true).replace('<button type="button"', '<button data-hidden-overflow type="button"')).join('')
+  const hiddenRows = overflow.map(ref => renderCreatedThreadCardHtml(ref.threadId, true, ref.hostId).replace('<button type="button"', '<button data-hidden-overflow type="button"')).join('')
   return `<div class="${styles['created-thread-list']}" data-created-thread-list data-collapsed="true">`
     + rows
     + `<button type="button" class="${styles['created-thread-more']}" data-created-thread-more aria-expanded="false" data-more-label="${escapeHtml(more)}" data-fewer-label="${escapeHtml(fewer)}">`

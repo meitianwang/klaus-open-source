@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import vectors from '../../../../contracts/vectors/created-thread-directive-vectors.json'
-import { parseCreatedThreadDirective, CREATED_THREAD_ID_ATTRIBUTE, CREATED_THREAD_PREFIX } from '../../../../contracts/created-thread-directive'
+import { parseCreatedThreadDirective, CREATED_THREAD_HOST_ID_ATTRIBUTE, CREATED_THREAD_ID_ATTRIBUTE, CREATED_THREAD_PREFIX } from '../../../../contracts/created-thread-directive'
 
 type JsonObject = Record<string, unknown>
 const cases = (key: 'accepts' | 'rejects' | 'markdownStructure'): JsonObject[] => vectors[key] as JsonObject[]
@@ -11,6 +11,7 @@ describe('the ::created-thread directive contract', () => {
       const directive = parseCreatedThreadDirective(String(vector.line))
       expect(directive).not.toBe(null)
       expect(directive?.threadId).toBe(vector.expectedThreadId)
+      expect(directive?.hostId).toBe(vector.expectedHostId as string | undefined)
       // The matched text is the trimmed line, so the renderer consumes exactly
       // what it recognized and leaves nothing half-parsed behind.
       expect(directive?.matched).toBe(String(vector.line).trim())
@@ -19,11 +20,13 @@ describe('the ::created-thread directive contract', () => {
 
   for (const vector of cases('rejects')) {
     test(`rejects: ${vector.name}`, () => {
-      // The over-long case carries a placeholder so the committed vector stays
-      // readable; expand it to a real id past the 512 bound.
+      // The over-long cases carry placeholders so the committed vectors stay
+      // readable; expand them to real values past their bounds.
       const line = vector.name === 'an over-long id past the 512 bound'
         ? `::created-thread{threadId="${'a'.repeat(513)}"}`
-        : String(vector.line)
+        : vector.name === 'an over-long hostId past the 128 bound'
+          ? `::created-thread{threadId="thread-b" hostId="${'h'.repeat(129)}"}`
+          : String(vector.line)
       expect(parseCreatedThreadDirective(line)).toBe(null)
     })
   }
@@ -35,6 +38,13 @@ describe('the ::created-thread directive contract', () => {
     expect(parseCreatedThreadDirective(over)).toBe(null)
   })
 
+  test('a hostId of exactly 128 characters parses and 129 does not', () => {
+    const at = `::created-thread{threadId="thread-b" hostId="${'h'.repeat(128)}"}`
+    const over = `::created-thread{threadId="thread-b" hostId="${'h'.repeat(129)}"}`
+    expect(parseCreatedThreadDirective(at)?.hostId).toHaveLength(128)
+    expect(parseCreatedThreadDirective(over)).toBe(null)
+  })
+
   test('a non-string input is refused rather than thrown on', () => {
     // The argument is model-authored text routed through textContent, which is
     // always a string, but the guard keeps a future caller from crashing.
@@ -43,12 +53,12 @@ describe('the ::created-thread directive contract', () => {
     expect(parseCreatedThreadDirective(42 as unknown as string)).toBe(null)
   })
 
-  test('the exported constants describe the syntax the regex accepts', () => {
+  test('the exported constants describe the syntax the parser accepts', () => {
     expect(CREATED_THREAD_PREFIX).toBe('::created-thread')
     expect(CREATED_THREAD_ID_ATTRIBUTE).toBe('threadId')
-    // The single-attribute form is the whole contract; a second attribute name
-    // appearing here would mean the parser and the prompt drifted apart.
+    expect(CREATED_THREAD_HOST_ID_ATTRIBUTE).toBe('hostId')
     expect(parseCreatedThreadDirective(`${CREATED_THREAD_PREFIX}{${CREATED_THREAD_ID_ATTRIBUTE}="x"}`)?.threadId).toBe('x')
+    expect(parseCreatedThreadDirective(`${CREATED_THREAD_PREFIX}{${CREATED_THREAD_ID_ATTRIBUTE}="x" ${CREATED_THREAD_HOST_ID_ATTRIBUTE}="host-1"}`)?.hostId).toBe('host-1')
   })
 })
 

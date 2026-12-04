@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm'
 import { JsxEmit, ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 import { createStore } from 'zustand/vanilla'
 import { selectSideTaskQuoteTarget, type SideTaskQuotePanel } from '../../../../contracts/side-task-quotes'
+import { isRemotePanelAllowed, isRemoteScope } from '../remote-surface-capabilities'
 import vectors from '../../../../contracts/vectors/side-task-quote-routing-vectors.json'
 
 // Execute the actual registry and its drag/drop mutation, without mounting React.
@@ -20,7 +21,9 @@ export function createPanelTabsFixture(window: any, panel: any) {
     '../../app/window-state': { windowStateKey: (key: string) => key },
     '../../icons/registry': { icon: () => '' },
     '../subagent-avatar': {}, '../subagent-identity': {},
-    '../subagent-state': { subscribeSubagents() {} }, './panels.module.css': {},
+    '../subagent-state': { subscribeSubagents() {} },
+    '../remote-surface-capabilities': { isRemotePanelAllowed, isRemoteScope },
+    './panels.module.css': {},
   }
   const api = runInNewContext(script, {
     window, CustomEvent, exports: {}, require: (name: string) => {

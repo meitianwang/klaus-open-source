@@ -451,6 +451,22 @@ function addHint() {
 }
 
 // ── Sync with the main session's side-task family ────────────────────────
+function isUnsupportedHistoryPageError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /unsupported|unknown\s+channel|not\s+allowed|not\s+found.*session:history-page/i.test(message)
+}
+
+async function readParentHistorySummary(sessionId: string): Promise<any> {
+  if (typeof api.session.historyPage === 'function') {
+    try {
+      return await api.session.historyPage(sessionId, { limit: 1, itemsView: 'summary' })
+    } catch (error) {
+      if (!isUnsupportedHistoryPageError(error)) throw error
+    }
+  }
+  return api.session.history(sessionId)
+}
+
 async function parentHasUserMessage(sessionId: string): Promise<boolean> {
   if (readyParents.has(sessionId)) return true
   const loaded = w().klausSideTaskHasUserMessage?.(sessionId)
@@ -459,7 +475,7 @@ async function parentHasUserMessage(sessionId: string): Promise<boolean> {
   const existing = eligibilityReads.get(sessionId)
   if (existing) return existing
   const request = (async () => {
-    const raw = await api.session.history(sessionId)
+    const raw = await readParentHistorySummary(sessionId)
     const history: Array<{ role?: string }> = Array.isArray(raw) ? raw : (raw?.messages ?? [])
     if (history.some(message => message?.role === 'user')) readyParents.add(sessionId)
     return readyParents.has(sessionId)
@@ -508,8 +524,16 @@ async function refreshFamily(sessionId: string | null) {
   if (sequence !== refreshSequence) return
   const nextParent = listed.find(task => task.id === sessionId)?.parentSessionId || listed[0]?.parentSessionId || (knownTask ? listParent : sessionId)
   // Eligibility is monotonic after the first user message. Reuse the transcript
-  // store before asking the host for a complete history solely for this gate.
-  const ready = await parentHasUserMessage(nextParent)
+  // store before asking the host for a summary page solely for this gate. If the
+  // parent's history cannot be read right now (missing, deleted, or offline),
+  // keep the rail gate closed without popping a modal over the main transcript's
+  // own load-failure banner.
+  let ready = false
+  try {
+    ready = await parentHasUserMessage(nextParent)
+  } catch {
+    ready = false
+  }
   if (sequence !== refreshSequence) return
   const familyChanged = nextParent !== parentId || familyNavigationRevision !== navigationRevision
   const saved = familyChanged ? stateBySession.get(sessionId) : undefined

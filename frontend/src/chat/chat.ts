@@ -355,6 +355,7 @@ window.getKnownSessionInfo = (sessionId: string) => findKnownSession(sessionId)
   const stream = chatStreamStore.getState().sessions[sessionId]
   if (!stream) return null
   if (stream.history?.some(message => message.role === 'user') || stream.liveUnits.some(unit => unit.type === 'live-user')) return true
+  if (stream.historyLoadFailed) return false
   return stream.history === null ? null : false
 }
 // Per-surface streaming state (buffer / currentMsgGroup / paintSuspended /

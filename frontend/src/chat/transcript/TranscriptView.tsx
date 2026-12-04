@@ -1,4 +1,6 @@
 import { appendLocalMediaCacheKey, stampLocalMediaHtml } from '../../../bridge/media-url'
+import { deviceIdentity, parseDeviceIdentity } from '../../../bridge/remote-identity'
+import { localDeviceId } from '../device-names'
 import { friendlyErrorText } from '../friendly-errors'
 import { noticeI18nKey } from '../notice-codes'
 import { pendingSubmissionRecovery } from '../composer/pending-submission'
@@ -301,7 +303,7 @@ export function makeTranscriptClickHandler(
       void runMessageAction(action, sessionId, uuid, group, turnId)
       return
     }
-    handleTranscriptClick(event as unknown as React.MouseEvent)
+    handleTranscriptClick(event as unknown as React.MouseEvent, sessionId)
   }
 }
 
@@ -684,7 +686,119 @@ export function makeTranscriptMediaErrorHandler(): (event: Event) => void {
   }
 }
 
-function handleTranscriptClick(event: React.MouseEvent): void {
+function findThreadHostInValue(value: unknown, threadId: string, seen: Set<object>, depth: number): string | null {
+  if (depth > 6 || value == null) return null
+  if (typeof value === 'string') {
+    if (!value.includes(threadId)) return null
+    const trimmed = value.trim()
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null
+    try {
+      return findThreadHostInValue(JSON.parse(trimmed), threadId, seen, depth + 1)
+    } catch {
+      return null
+    }
+  }
+  if (typeof value !== 'object') return null
+  if (seen.has(value)) return null
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findThreadHostInValue(item, threadId, seen, depth + 1)
+      if (found) return found
+    }
+    return null
+  }
+  const record = value as Record<string, unknown>
+  const matchedId = record.threadId ?? record.thread_id
+  const rawHost = record.hostId ?? record.host_id
+  if (matchedId === threadId && typeof rawHost === 'string' && rawHost.trim()) {
+    return rawHost.trim()
+  }
+  for (const child of Object.values(record)) {
+    const found = findThreadHostInValue(child, threadId, seen, depth + 1)
+    if (found) return found
+  }
+  return null
+}
+
+function findThreadHostInStream(
+  stream: { history?: any[] | null; tools?: Record<string, ToolCardState> } | null | undefined,
+  threadId: string,
+): string | null {
+  if (!stream) return null
+  const seen = new Set<object>()
+  if (stream.tools) {
+    for (const tool of Object.values(stream.tools)) {
+      const found = findThreadHostInValue(tool.content, threadId, seen, 0)
+        ?? findThreadHostInValue(tool.args, threadId, seen, 0)
+      if (found) return found
+    }
+  }
+  if (Array.isArray(stream.history)) {
+    for (let i = stream.history.length - 1; i >= 0; i -= 1) {
+      const blocks = stream.history[i]?.contentBlocks
+      if (!Array.isArray(blocks)) continue
+      for (let j = blocks.length - 1; j >= 0; j -= 1) {
+        const block = blocks[j]
+        if (!block || typeof block !== 'object') continue
+        if (block.type === 'tool_use') {
+          const found = findThreadHostInValue(block.__result, threadId, seen, 0)
+            ?? findThreadHostInValue(block.input, threadId, seen, 0)
+          if (found) return found
+        } else if (block.type === 'tool_result') {
+          const found = findThreadHostInValue(block.content, threadId, seen, 0)
+          if (found) return found
+        }
+      }
+    }
+  }
+  return null
+}
+
+function normalizeCreatedThreadHost(rawHost: string | undefined, parentHostId: string | null, localHostId: string | null): string | null {
+  const trimmed = rawHost?.trim() || ''
+  if (!trimmed) return null
+  if (trimmed === 'local') return parentHostId
+  if (localHostId && trimmed === localHostId) return null
+  return trimmed
+}
+
+/**
+ * Resolve the navigation identity for a `::created-thread` card.
+ *
+ * A card created on another computer carries `hostId` on the directive (or in
+ * the conversation's `create_thread` tool output for transcripts written before
+ * `hostId` was added to the directive). Resolving it to `device:<hostId>:<id>`
+ * routes `klausSwitchSession` to the remote host instead of failing as a missing
+ * local conversation.
+ */
+export function resolveCreatedThreadNavigationTarget(
+  threadId: string,
+  explicitHostId?: string,
+  context?: {
+    sessionId?: string
+    localHostId?: string | null
+    stream?: { history?: any[] | null; tools?: Record<string, ToolCardState> } | null
+  },
+): string | null {
+  if (!threadId) return null
+  if (parseDeviceIdentity(threadId)) return threadId
+  const parentHostId = parseDeviceIdentity(context?.sessionId)?.hostId ?? null
+  const localHostId = context?.localHostId ?? null
+  if (explicitHostId && explicitHostId.trim()) {
+    const hostId = normalizeCreatedThreadHost(explicitHostId, parentHostId, localHostId)
+    return hostId ? deviceIdentity(hostId, threadId) : threadId
+  }
+  const streamHost = findThreadHostInStream(context?.stream, threadId)
+  if (streamHost) {
+    const hostId = normalizeCreatedThreadHost(streamHost, parentHostId, localHostId)
+    return hostId ? deviceIdentity(hostId, threadId) : threadId
+  }
+  if (parentHostId) return deviceIdentity(parentHostId, threadId)
+  return threadId
+}
+
+function handleTranscriptClick(event: React.MouseEvent, sessionId?: string): void {
   const target = event.target as HTMLElement
   const processButton = target.closest('[data-background-process-shell-id]') as HTMLButtonElement | null
   if (processButton) {
@@ -724,18 +838,21 @@ function handleTranscriptClick(event: React.MouseEvent): void {
   const threadNav = target.closest('[data-created-thread-id]') as HTMLElement | null
   if (threadNav) {
     event.stopPropagation()
-    // Same contract as the read/send activity cards: a nonempty id goes straight to
-    // the switcher, which loads an empty history for one that no longer exists
-    // rather than failing. Validating against the sidebar here would race a stale
-    // inventory and give these cards stricter rules than their siblings for no
-    // user-visible benefit.
     const id = threadNav.dataset.createdThreadId || ''
-    if (id) {
+    const explicitHostId = threadNav.dataset.createdThreadHostId || undefined
+    const activeSessionId = sessionId || w().currentSessionId || undefined
+    const stream = activeSessionId ? chatStreamStore.getState().sessions[activeSessionId] : undefined
+    const targetId = resolveCreatedThreadNavigationTarget(id, explicitHostId, {
+      sessionId: activeSessionId,
+      localHostId: localDeviceId(),
+      stream,
+    })
+    if (targetId) {
       const ownerBot = findBotByHomeSessionId(w().currentSessionId)
       if (ownerBot) {
-        jumpFromBotToSession(id, ownerBot.id)
+        jumpFromBotToSession(targetId, ownerBot.id)
       } else {
-        void w().klausSwitchSession?.(id)
+        void w().klausSwitchSession?.(targetId)
       }
     }
     return
@@ -876,7 +993,7 @@ function inlineVisPostProcess(html: string, sessionId?: string): string {
  */
 export function postProcessHtmlForTests(paragraphs: readonly string[]): string {
   const kept: string[] = []
-  const threadIds: string[] = []
+  const entries: Array<{ threadId: string; hostId?: string }> = []
   for (const paragraph of paragraphs) {
     // `<br>` becomes a newline BEFORE tag stripping, mirroring the DOM walk's
     // br→text replacement: with `breaks: true`, marked separates consecutive
@@ -888,9 +1005,11 @@ export function postProcessHtmlForTests(paragraphs: readonly string[]): string {
     if (lines.length === 0) { kept.push(paragraph); continue }
     const directives = lines.map(line => parseCreatedThreadDirective(line))
     if (directives.some(d => d === null)) { kept.push(paragraph); continue }
-    for (const directive of directives) threadIds.push(directive!.threadId)
+    for (const directive of directives) {
+      entries.push(directive!.hostId ? { threadId: directive!.threadId, hostId: directive!.hostId } : { threadId: directive!.threadId })
+    }
   }
-  const cards = renderCreatedThreadListHtml(threadIds)
+  const cards = renderCreatedThreadListHtml(entries)
   return `${kept.join('')}${cards}`
 }
 
@@ -915,7 +1034,7 @@ export function postProcessHtmlForTests(paragraphs: readonly string[]): string {
  * Returns '' when nothing parsed, so the caller appends nothing.
  */
 function renderCreatedThreadCards(host: HTMLElement, sessionId?: string): string {
-  const threadIds: string[] = []
+  const entries: Array<{ threadId: string; hostId?: string }> = []
   for (const paragraph of [...host.querySelectorAll('p')]) {
     // `textContent`, never `innerHTML`: entities such as `&quot;` must come back
     // decoded to match the directive syntax. `<br>` must become a newline FIRST
@@ -927,11 +1046,13 @@ function renderCreatedThreadCards(host: HTMLElement, sessionId?: string): string
     if (lines.length === 0) continue
     const directives = lines.map(line => parseCreatedThreadDirective(line))
     if (directives.some(d => d === null)) continue
-    for (const directive of directives) threadIds.push(directive!.threadId)
+    for (const directive of directives) {
+      entries.push(directive!.hostId ? { threadId: directive!.threadId, hostId: directive!.hostId } : { threadId: directive!.threadId })
+    }
     paragraph.remove()
   }
   const ownerBot = findBotByHomeSessionId(sessionId ?? w().currentSessionId)
-  return ownerBot ? renderBotCreatedThreadListHtml(threadIds) : renderCreatedThreadListHtml(threadIds)
+  return ownerBot ? renderBotCreatedThreadListHtml(entries) : renderCreatedThreadListHtml(entries)
 }
 
 // ==================== user 消息 HTML（appendUserMsg 的纯构造版） ====================

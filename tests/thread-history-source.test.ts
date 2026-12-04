@@ -5,7 +5,7 @@
 // flickering settled rows off the screen.
 
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -487,6 +487,16 @@ h.test('a history read finishing after idle retirement cannot recreate its relea
   assertEqual(cache.peek('conv'), undefined, 'the late response has no retained payload');
   assertEqual(cache.watermark('conv'), undefined, 'the late response has no retained watermark');
   await service.shutdown();
+});
+
+h.test('failed resume of a missing session does not leave an orphan scratch directory', async () => {
+  const root = freshRoot();
+  const client = new FakeClient().failWith('session/start');
+  const { service } = serviceWith(client, root);
+  try {
+    await assertRejects(() => service.resolveLiveSession('missing-remote-id', false, false), 'missing session fails resume');
+    assertEqual(existsSync(join(root, 'sessions', 'missing-remote-id')), false, 'newly created empty scratch directory is removed on failure');
+  } finally { await service.shutdown(); }
 });
 
 h.test('temp roots are cleaned', async () => {

@@ -36,7 +36,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRuntimeRead, SessionRuntimeSnapshot } from '../../contracts/session-runtime';
 import { clientMessageId } from '../../contracts/message-identity';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { closeSync, openSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, readdirSync, rmdirSync } from 'node:fs';
 import { persistentSessionIdentity, scratchDirectory, removeScratchDirectory, removeSessionSidecars } from './cleanup';
 import { conversationReferencesIn } from '../services/conversation-mention';
 import { botReferencesIn, type BotReference } from '../../shared/composer-reference-scan';
@@ -3229,6 +3229,11 @@ export class SessionService {
 
       const client = await this.client();
       signal?.throwIfAborted();
+      // Track whether a default scratch dir was newly created for this resume so
+      // a failed resume of a missing/non-local session never leaves an orphan dir.
+      const defaultScratch = await scratchDirectory(this.configRoot, rendererId);
+      const scratchExistedBefore = Boolean(defaultScratch) && existsSync(defaultScratch);
+      try {
       // A resumed thread runs in its own session directory, never in the OS temp dir
       // (`main.rs:2011-2013`). A remote binding resolves to the local scratch
       // directory instead: the engine only understands local paths, and the
@@ -3282,6 +3287,12 @@ export class SessionService {
       }
       this.scheduleGoalHydration(rendererId, client, engineId);
       return engineId;
+      } catch (error) {
+        if (defaultScratch && !scratchExistedBefore) {
+          try { rmdirSync(defaultScratch); } catch { /* non-empty or already removed */ }
+        }
+        throw error;
+      }
     });
   }
 

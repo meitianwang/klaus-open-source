@@ -755,3 +755,29 @@ test('a new family title arriving before listing or eligibility history survives
   expect(f.state.active).toBeNull()
   expect(f.state.bound).toBeNull()
 })
+
+test('eligibility prefers read-only historyPage over session.history when available', async () => {
+  const f = fixture()
+  const pageCalls: Array<{ id: string; options: unknown }> = []
+  ;(f.api.session as any).historyPage = async (id: string, options: unknown) => {
+    pageCalls.push({ id, options })
+    return { messages: [{ role: 'user' }] }
+  }
+  f.switchTo('cold-thread')
+  await settle()
+  expect(pageCalls).toEqual([{ id: 'cold-thread', options: { limit: 1, itemsView: 'summary' } }])
+  expect(f.calls.history).toEqual([])
+  expect(f.actions.canCreate()).toBe(true)
+})
+
+test('a missing parent history during session switch closes the gate without popping an alert modal', async () => {
+  const f = fixture()
+  ;(f.api.session as any).historyPage = async () => {
+    throw new Error("channel 'session:history-page' failed: app-server rpc error -32004: saved conversation not found")
+  }
+  f.switchTo('missing-thread')
+  await settle()
+  expect(f.messages).toEqual([])
+  expect(f.actions.canCreate()).toBe(false)
+})
+

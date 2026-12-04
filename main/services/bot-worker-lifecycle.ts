@@ -129,7 +129,7 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
 
 function stripPresentationDirectives(raw: string): string {
   return raw
-    .replace(/^\s*::created-thread\{threadId="[^"\r\n]+"\}\s*$/gm, '')
+    .replace(/^\s*::created-thread\{[^}\r\n]*\bthreadId="[^"\r\n]+"[^}\r\n]*\}\s*$/gm, '')
     .replace(/^\s*::(?:klaus-)?inline-vis(?:-frame)?\{path="[^"\r\n]+"\}\s*$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

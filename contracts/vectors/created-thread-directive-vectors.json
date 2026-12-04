@@ -1,5 +1,5 @@
 {
-  "_why": "The directive is model-authored text, which is untrusted input, and its parsed attribute becomes the argument to klausSwitchSession. So every rejection case is pinned here: anything that is not exactly one well-formed directive on its own line stays visible text. That is the deliberate asymmetry — showing the user raw protocol syntax is a cosmetic wart, while swallowing a sentence the model wrote deletes content they were owed, and raising a card for a directive the model was merely DISCUSSING (inside a code fence) navigates somewhere the user never asked to go. Klaus accepts only threadId: create_thread builds the worktree BEFORE starting the conversation and always returns a real thread id, so a clientThreadId form would render a card nothing could resolve.",
+  "_why": "The directive is model-authored text, which is untrusted input, and its parsed attributes resolve the target passed to klausSwitchSession. So every rejection case is pinned here: anything that is not exactly one well-formed directive on its own line stays visible text. That is the deliberate asymmetry — showing the user raw protocol syntax is a cosmetic wart, while swallowing a sentence the model wrote deletes content they were owed, and raising a card for a directive the model was merely DISCUSSING (inside a code fence) navigates somewhere the user never asked to go. Klaus accepts required threadId plus optional hostId (for a chat created on another computer); create_thread builds the worktree before starting the conversation and always returns a real thread id, so unknown attributes such as clientThreadId stay rejected.",
   "accepts": [
     {
       "name": "the documented form",
@@ -35,6 +35,24 @@
       "name": "an id containing angle brackets and ampersand parses unescaped",
       "line": "::created-thread{threadId=\"a<b>&c\"}",
       "expectedThreadId": "a<b>&c"
+    },
+    {
+      "name": "a remote thread includes hostId alongside threadId",
+      "line": "::created-thread{threadId=\"15290f34-21b5-4e62-ae61-361e38835c8f\" hostId=\"host-win-1\"}",
+      "expectedThreadId": "15290f34-21b5-4e62-ae61-361e38835c8f",
+      "expectedHostId": "host-win-1"
+    },
+    {
+      "name": "hostId may appear before threadId",
+      "line": "::created-thread{hostId=\"host-win-1\" threadId=\"thread-b\"}",
+      "expectedThreadId": "thread-b",
+      "expectedHostId": "host-win-1"
+    },
+    {
+      "name": "explicit local hostId parses cleanly",
+      "line": "::created-thread{threadId=\"thread-b\" hostId=\"local\"}",
+      "expectedThreadId": "thread-b",
+      "expectedHostId": "local"
     }
   ],
   "rejects": [
@@ -58,7 +76,14 @@
     { "name": "a directive glued after prose", "line": "Done. ::created-thread{threadId=\"thread-b\"}" },
     { "name": "a directive glued before prose", "line": "::created-thread{threadId=\"thread-b\"} is ready." },
     { "name": "two directives on one line", "line": "::created-thread{threadId=\"a\"} ::created-thread{threadId=\"b\"}" },
-    { "name": "an over-long id past the 512 bound", "line": "::created-thread{threadId=\"REPEAT\"}" }
+    { "name": "an over-long id past the 512 bound", "line": "::created-thread{threadId=\"REPEAT\"}" },
+    { "name": "hostId without threadId", "line": "::created-thread{hostId=\"host-win-1\"}" },
+    { "name": "an empty hostId", "line": "::created-thread{threadId=\"thread-b\" hostId=\"\"}" },
+    { "name": "a whitespace-only hostId", "line": "::created-thread{threadId=\"thread-b\" hostId=\"   \"}" },
+    { "name": "duplicate threadId attribute", "line": "::created-thread{threadId=\"a\" threadId=\"b\"}" },
+    { "name": "duplicate hostId attribute", "line": "::created-thread{threadId=\"a\" hostId=\"h1\" hostId=\"h2\"}" },
+    { "name": "missing space between attributes", "line": "::created-thread{threadId=\"a\"hostId=\"h1\"}" },
+    { "name": "an over-long hostId past the 128 bound", "line": "::created-thread{threadId=\"thread-b\" hostId=\"REPEAT_HOST\"}" }
   ],
   "markdownStructure": [
     {

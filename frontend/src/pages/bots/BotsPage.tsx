@@ -616,10 +616,12 @@ function projectNameFromSessionWorkdir(workdir: unknown): string | null {
   return parts[parts.length - 1] || null
 }
 
-export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): string {
-  if (threadIds.length === 0) return ''
+export function renderBotCreatedThreadListHtml(entries: readonly (string | { threadId: string; hostId?: string })[]): string {
+  if (entries.length === 0) return ''
   const snap = getBotsState()
-  return threadIds.map(threadId => {
+  return entries.map(entry => {
+    const threadId = typeof entry === 'string' ? entry : entry.threadId
+    const hostId = typeof entry === 'string' ? undefined : entry.hostId?.trim() || undefined
     const item = snap.dispatchedSessions.find(d => d.id === threadId) ?? null
     const linkedItem = findLinkedItemForDispatchedSession(threadId, snap)
     const known = (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(threadId) : null) || null
@@ -644,6 +646,7 @@ export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): st
         ? styles.statusWorking
         : styles.statusDone
     const enterLabel = working && !waiting && !isRateWaiting ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
+    const hostAttr = hostId ? ` data-created-thread-host-id="${escapeBotCardHtml(hostId)}"` : ''
     return `<div class="${styles.inlineTaskCard}" data-bot-dispatched-thread-id="${escapeBotCardHtml(threadId)}">`
       + `<div class="${styles.taskMain}">`
       + `<div class="${styles.taskTitleLine}">`
@@ -657,7 +660,7 @@ export function renderBotCreatedThreadListHtml(threadIds: readonly string[]): st
       + `</div>`
       + `</div>`
       + `<div class="${styles.taskActions}">`
-      + `<button type="button" class="${styles.primaryBtn}" data-created-thread-id="${escapeBotCardHtml(threadId)}">${escapeBotCardHtml(enterLabel)}</button>`
+      + `<button type="button" class="${styles.primaryBtn}" data-created-thread-id="${escapeBotCardHtml(threadId)}"${hostAttr}>${escapeBotCardHtml(enterLabel)}</button>`
       + `</div>`
       + `</div>`
   }).join('')

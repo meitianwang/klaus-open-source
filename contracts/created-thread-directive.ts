@@ -20,40 +20,35 @@ export const CREATED_THREAD_DIRECTIVE = 'created-thread'
 /** The full directive prefix, used for scanning raw text. */
 export const CREATED_THREAD_PREFIX = `::${CREATED_THREAD_DIRECTIVE}`
 
-/**
- * The single attribute the directive accepts.
- *
- * Codex also has `clientThreadId` for a creation whose worktree is still being
- * set up, so the real thread id does not exist yet. Klaus has no equivalent: its
- * `create_thread` creates the worktree FIRST and only then starts the
- * conversation (`thread-tools.ts` awaits `createWorktree` before `newSession`),
- * so the tool always returns a real `threadId` and never a pending client id.
- * Accepting a second attribute here would mean rendering a card for an id that
- * nothing can resolve, so the syntax stays one attribute wide.
- */
+/** The required attribute naming the created conversation. */
 export const CREATED_THREAD_ID_ATTRIBUTE = 'threadId'
+
+/** Optional attribute naming the remote computer that owns the created conversation. */
+export const CREATED_THREAD_HOST_ID_ATTRIBUTE = 'hostId'
 
 /** A directive recognized in a line of model output. */
 export interface CreatedThreadDirective {
   /** The conversation to open. */
   threadId: string
+  /** Optional remote host id when the conversation lives on another computer. */
+  hostId?: string
   /** The full matched text, so the caller can remove exactly what was consumed. */
   matched: string
 }
 
 /**
- * One directive on its own line: `::created-thread{threadId="…"}`.
+ * One directive on its own line: `::created-thread{threadId="…"}` or
+ * `::created-thread{threadId="…" hostId="…"}`.
  *
- * - Requires the whole line to be the directive. Codex asks for "its own line"
- *   and the model does not always comply; a directive glued into prose is left as
- *   text, because lifting it out would silently delete the surrounding sentence.
+ * - Requires the whole line to be the directive; a directive glued into prose is
+ *   left as text so surrounding sentences are never silently deleted.
  * - Attribute values are double-quoted and may contain any character except a
- *   double quote and a newline. There is no escape syntax: a thread id is a uuid,
- *   so needing one would already mean the text is not a real directive.
- * - Rejects an empty or over-long id rather than emitting a card that would
- *   navigate nowhere.
+ *   double quote and a newline.
+ * - Accepts only `threadId` (required, 1..512 chars) and optional `hostId`
+ *   (1..128 chars), in either order, rejecting unknown or duplicate attributes.
  */
-const DIRECTIVE_LINE_RE = /^::created-thread\{threadId="([^"\n]{1,512})"\}[ \t]*$/
+const DIRECTIVE_OUTER_RE = /^::created-thread\{([^}\n]+)\}[ \t]*$/
+const DIRECTIVE_ATTR_RE = /^([A-Za-z][A-Za-z0-9]*)="([^"\n]*)"/
 
 /**
  * Parse one line of model output.
@@ -65,11 +60,39 @@ export function parseCreatedThreadDirective(line: string): CreatedThreadDirectiv
   if (typeof line !== 'string') return null
   const trimmed = line.trim()
   if (!trimmed.startsWith(CREATED_THREAD_PREFIX)) return null
-  const match = DIRECTIVE_LINE_RE.exec(trimmed)
-  if (!match) return null
-  const id = match[1]
-  if (!id || !id.trim()) return null
-  return { threadId: id, matched: trimmed }
+  const outer = DIRECTIVE_OUTER_RE.exec(trimmed)
+  if (!outer) return null
+
+  let rest = outer[1]!
+  let threadId: string | undefined
+  let hostId: string | undefined
+
+  while (rest.length > 0) {
+    const attr = DIRECTIVE_ATTR_RE.exec(rest)
+    if (!attr) return null
+    const name = attr[1]!
+    const value = attr[2]!
+    if (name === CREATED_THREAD_ID_ATTRIBUTE) {
+      if (threadId !== undefined || value.length < 1 || value.length > 512 || !value.trim()) return null
+      threadId = value
+    } else if (name === CREATED_THREAD_HOST_ID_ATTRIBUTE) {
+      if (hostId !== undefined || value.length < 1 || value.length > 128 || !value.trim()) return null
+      hostId = value
+    } else {
+      return null
+    }
+    rest = rest.slice(attr[0].length)
+    if (rest.length > 0) {
+      if (!/^[ \t]+/.test(rest)) return null
+      rest = rest.replace(/^[ \t]+/, '')
+      if (rest.length === 0) return null
+    }
+  }
+
+  if (!threadId) return null
+  return hostId !== undefined
+    ? { threadId, hostId, matched: trimmed }
+    : { threadId, matched: trimmed }
 }
 
 // Parsing stops here on purpose. Whether a directive line became its own
