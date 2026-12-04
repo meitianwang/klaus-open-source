@@ -450,6 +450,7 @@ export class BotsService {
   private readonly workerOwnerBySession = new Map<string, { botId: string; title: string }>();
   private readonly coordinatorSessionToBot = new Map<string, string>();
   private readonly coordinatorUsageLimitBySession = new Map<string, { at: number; until: number }>();
+  private readonly wakeupDeliveryChains = new Map<string, Promise<void>>();
   private readonly workerDigestsByBot = new Map<string, WorkerDigestEntry[]>();
   private readonly boundHomeWorkdirs = new Set<string>();
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
@@ -580,6 +581,50 @@ export class BotsService {
   startBackgroundServices(): void {
     this.lookAround.start();
     this.memoryTidyUp.start();
+  }
+
+  /**
+   * Reconciles persisted `working` / `needs_input` Worker records after app boot
+   * once startup resume recovery has finished. Any Worker not actually running
+   * in the fresh process is marked `stopped` and its orphaned board items move
+   * out of `working` / `needs_you` so restarts never leave zombie tasks behind.
+   */
+  reconcileInterruptedWorkersOnStartup(): number {
+    const isWorking = (sessionId: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sessionId));
+    const isChinese = this.isChineseLocale();
+    let totalReconciled = 0;
+    for (const bot of this.readAllRecordsRaw()) {
+      const reconciled = this.workerLifecycle.reconcileInterruptedWorkers(bot.id, isWorking, isChinese);
+      if (reconciled.length === 0) continue;
+      totalReconciled += reconciled.length;
+      const items = this.listItems(bot.id);
+      for (const worker of reconciled) {
+        const linkedItems = items.filter(
+          item => item.linkedSessionIds.includes(worker.threadId)
+            && (item.status === 'working' || item.status === 'needs_you'),
+        );
+        for (const linked of linkedItems) {
+          const anotherActive = linked.linkedSessionIds.some(
+            sid => sid !== worker.threadId && (isWorking(sid) || this.workerLifecycle.ownerForWorker(sid)?.status === 'working'),
+          );
+          if (anotherActive) continue;
+          this.upsertItem({
+            botId: bot.id,
+            id: linked.id,
+            status: 'canceled',
+            question: null,
+            snoozedUntil: null,
+            note: isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart',
+            noteRole: 'system',
+          });
+        }
+      }
+    }
+    if (totalReconciled > 0) {
+      this.notifyChanged();
+      this.deps.log?.(`reconciled ${totalReconciled} stale Bot worker(s) on startup`);
+    }
+    return totalReconciled;
   }
 
   async close(): Promise<void> {
@@ -1301,6 +1346,9 @@ export class BotsService {
           updatedAt: (this.deps.now ?? Date.now)(),
         });
       }
+      if (options?.reset && previousSessionId && previousSessionId !== sessionId) {
+        this.workerLifecycle.retargetOriginSession(botId, previousSessionId, sessionId);
+      }
       this.notifyChanged();
       return sessionId;
     })();
@@ -1532,6 +1580,17 @@ export class BotsService {
     const existing = this.get(botId);
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
+    const workersToInterrupt = Array.from(new Set(
+      this.workerLifecycle.listWorkers(botId)
+        .filter(
+          worker => worker.status === 'working'
+            || worker.status === 'needs_input'
+            || worker.awaitingBotWakeup
+            || Boolean(this.deps.sessions.isSessionWorking?.(worker.threadId)),
+        )
+        .map(worker => worker.threadId),
+    ));
+
     this.lookAround.deleteBotState(botId);
     this.memoryTidyUp.deleteBotState(botId);
     this.liveContext.forgetBot(botId);
@@ -1552,6 +1611,15 @@ export class BotsService {
     const cleanupTasks: Promise<unknown>[] = [
       this.groups.removeBotFromAllGroups(botId),
     ];
+    if (this.deps.sessions.interrupt) {
+      for (const workerThreadId of workersToInterrupt) {
+        cleanupTasks.push(
+          this.deps.sessions.interrupt(workerThreadId).catch(error => {
+            this.deps.log?.(`failed interrupting worker session ${workerThreadId} for deleted bot ${botId}: ${String(error)}`);
+          }),
+        );
+      }
+    }
     if (existing.homeSessionId && this.deps.sessions.retireSession) {
       cleanupTasks.push(
         this.deps.sessions.retireSession(existing.homeSessionId).catch(error => {
@@ -2419,9 +2487,42 @@ export class BotsService {
   }
 
   private handleWorkerStatusChange(change: WorkerStatusChangeSignal): void {
-    const { worker, clearedAllPendingRequests } = change;
+    const { reason, worker, clearedAllPendingRequests } = change;
     const bot = this.get(worker.botId);
     if (!bot) return;
+
+    if (reason === 'stopped') {
+      const isChinese = this.isChineseLocale();
+      const items = this.listItems(bot.id);
+      const linkedItems = items.filter(
+        item => item.linkedSessionIds.includes(worker.threadId)
+          && (item.status === 'working' || item.status === 'needs_you' || item.status === 'waiting'),
+      );
+      let updatedAny = false;
+      for (const linked of linkedItems) {
+        const anotherActive = linked.linkedSessionIds.some(sid => {
+          if (sid === worker.threadId) return false;
+          if (this.deps.sessions.isSessionWorking?.(sid)) return true;
+          const sibling = this.workerLifecycle.ownerForWorker(sid);
+          return sibling?.status === 'working' || sibling?.status === 'needs_input';
+        });
+        if (anotherActive) continue;
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          status: 'canceled',
+          question: null,
+          snoozedUntil: null,
+          note: isChinese ? '任务会话已手动停止' : 'Worker conversation stopped',
+          noteRole: 'system',
+        });
+        updatedAny = true;
+      }
+      if (!updatedAny) {
+        this.notifyChanged();
+      }
+      return;
+    }
 
     if (clearedAllPendingRequests && worker.status === 'working') {
       const items = this.listItems(bot.id);
@@ -2554,6 +2655,13 @@ export class BotsService {
   private flushHeldWakeupsForBot(bot: BotDetail): void {
     const held = this.workerLifecycle.drainHeldWakeups(bot.id);
     if (held.length === 0) return;
+
+    const pendingByTarget = new Map<string, {
+      preferredSessionId: string | null;
+      channelBinding: JsonObject | null;
+      entries: typeof held;
+    }>();
+
     for (const entry of held) {
       if (entry.originGroupId) {
         const groupStatus = this.groups.deliverWorkerOutcomeToGroup({
@@ -2565,43 +2673,111 @@ export class BotsService {
         });
         if (groupStatus === 'delivered') continue;
       }
+      const preferredSessionId = entry.originGroupId ? null : entry.originSessionId;
+      const targetKey = `${preferredSessionId?.trim() || bot.homeSessionId || bot.id}::${entry.originChannelBinding ? JSON.stringify(entry.originChannelBinding) : ''}`;
+      const bucket = pendingByTarget.get(targetKey);
+      if (bucket) {
+        bucket.entries.push(entry);
+      } else {
+        pendingByTarget.set(targetKey, {
+          preferredSessionId,
+          channelBinding: entry.originChannelBinding,
+          entries: [entry],
+        });
+      }
+    }
+
+    const isChinese = this.isChineseLocale();
+    for (const bucket of pendingByTarget.values()) {
+      if (bucket.entries.length === 1) {
+        const only = bucket.entries[0]!;
+        void this.deliverWorkerWakeupToCoordinatorSession(
+          bot,
+          bucket.preferredSessionId,
+          bucket.channelBinding,
+          only.workerThreadId,
+          only.wakeupMessage,
+        );
+        continue;
+      }
+      const latestEntry = bucket.entries[bucket.entries.length - 1]!;
+      const combinedHeader = isChinese
+        ? `以下 ${bucket.entries.length} 个后台任务在 Bot 暂停期间产生了更新，请一并汇总汇报给用户：`
+        : `The following ${bucket.entries.length} background tasks updated while this Bot was paused. Summarize them together for the user:`;
+      const combinedMessage = `${combinedHeader}\n\n${bucket.entries.map(item => item.wakeupMessage).join('\n\n---\n\n')}`;
       void this.deliverWorkerWakeupToCoordinatorSession(
         bot,
-        entry.originGroupId ? null : entry.originSessionId,
-        entry.originChannelBinding,
-        entry.workerThreadId,
-        entry.wakeupMessage,
+        bucket.preferredSessionId,
+        bucket.channelBinding,
+        latestEntry.workerThreadId,
+        combinedMessage,
       );
     }
   }
 
-  private async deliverWorkerWakeupToCoordinatorSession(
+  private enqueueCoordinatorWakeupDelivery(targetKey: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.wakeupDeliveryChains.get(targetKey) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    const tracked = next.finally(() => {
+      if (this.wakeupDeliveryChains.get(targetKey) === tracked) {
+        this.wakeupDeliveryChains.delete(targetKey);
+      }
+    });
+    this.wakeupDeliveryChains.set(targetKey, tracked);
+    return tracked;
+  }
+
+  private deliverWorkerWakeupToCoordinatorSession(
     bot: BotDetail,
     preferredSessionId: string | null,
     channelBinding: JsonObject | null,
     workerThreadId: string,
     wakeupMessage: string,
   ): Promise<void> {
-    try {
-      const primaryTarget = preferredSessionId?.trim() || bot.homeSessionId || (await this.ensureHomeSession(bot.id)).sessionId;
-      if (!primaryTarget) return;
-      if (channelBinding) {
-        this.workerLifecycle.armPendingChannelWakeup(primaryTarget, channelBinding);
+    const queueKey = preferredSessionId?.trim() || bot.homeSessionId || `bot:${bot.id}`;
+    return this.enqueueCoordinatorWakeupDelivery(queueKey, async () => {
+      let armedTarget: string | null = null;
+      try {
+        const latestBot = this.get(bot.id);
+        if (!latestBot) return;
+        const primaryTarget = preferredSessionId?.trim() || latestBot.homeSessionId || (await this.ensureHomeSession(latestBot.id)).sessionId;
+        if (!primaryTarget) return;
+        if (channelBinding) {
+          this.workerLifecycle.armPendingChannelWakeup(primaryTarget, channelBinding);
+          armedTarget = primaryTarget;
+        }
+        const payload: DelegationDeliveryRequest = {
+          text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
+          botWorkerWakeup: true,
+        };
+        let delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
+        if (!delivered.ok) {
+          if (channelBinding && armedTarget) {
+            this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
+            armedTarget = null;
+          }
+          if (preferredSessionId && latestBot.homeSessionId && preferredSessionId !== latestBot.homeSessionId) {
+            if (channelBinding) {
+              this.workerLifecycle.armPendingChannelWakeup(latestBot.homeSessionId, channelBinding);
+              armedTarget = latestBot.homeSessionId;
+            }
+            delivered = await this.deps.sessions.deliverDelegation(latestBot.homeSessionId, payload);
+            if (!delivered.ok && channelBinding && armedTarget) {
+              this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
+              armedTarget = null;
+            }
+          }
+        }
+        if (!delivered.ok) {
+          this.deps.log?.(`bot worker wakeup delivery failed (${latestBot.id}): ${delivered.error}`);
+        }
+      } catch (error) {
+        if (channelBinding && armedTarget) {
+          this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
+        }
+        this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);
       }
-      const payload: DelegationDeliveryRequest = {
-        text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
-        botWorkerWakeup: true,
-      };
-      let delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
-      if (!delivered.ok && preferredSessionId && bot.homeSessionId && preferredSessionId !== bot.homeSessionId) {
-        delivered = await this.deps.sessions.deliverDelegation(bot.homeSessionId, payload);
-      }
-      if (!delivered.ok) {
-        this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${delivered.error}`);
-      }
-    } catch (error) {
-      this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);
-    }
+    });
   }
 
   onAutomationRunSettled(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void {

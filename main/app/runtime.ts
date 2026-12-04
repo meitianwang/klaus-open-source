@@ -4200,7 +4200,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // and must wait for their next slot instead of auto-resuming at startup.
       isRecoverable: sessionId => !sessionId.startsWith('__') && !sessionId.startsWith('channel-') && !cronRuntime?.wasInterruptedAtStartup(sessionId),
       log: (kind, message) => log.write(kind, message),
-    }).then(resumed => { if (resumed.length) log.write('resume-recovery', `auto-continued ${resumed.length} session(s): ${resumed.join(',')}`); });
+    })
+      .then(resumed => { if (resumed.length) log.write('resume-recovery', `auto-continued ${resumed.length} session(s): ${resumed.join(',')}`); })
+      .finally(() => {
+        if (!closing) bots?.reconcileInterruptedWorkersOnStartup();
+      });
   });
   early.add(() => clearImmediate(resumeRecoveryImmediate));
   const systemPathOpener = createSystemPathOpener({

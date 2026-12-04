@@ -49,7 +49,6 @@ import {
   markBotUpNextSeen,
   refreshBotActivity,
   replyToBotNeedsYouItem,
-  replyToUncoveredWaitingTask,
   stopBotGroupExecution,
   stopBotLookRun,
   stopBotMemoryTidyRun,
@@ -1069,13 +1068,19 @@ function NeedsYouCard({
   const [sending, setSending] = useState(false)
   const linkedSessionId = item.linkedSessionIds[0] ?? null
   const linkedInfo = linkedSessionId ? dispatchedLookup.get(linkedSessionId) : undefined
+  const linkedWorkerWaiting = Boolean(linkedSessionId && linkedInfo?.waiting === true)
+  const isApprovalWait = linkedInfo?.waitingKind === 'approval'
 
   const handleReplyAndContinue = async () => {
     const trimmed = reply.trim()
     if (!trimmed || sending) return
     setSending(true)
     try {
-      await replyToBotNeedsYouItem(bot, item, trimmed, linkedInfo ?? null)
+      const outcome = await replyToBotNeedsYouItem(bot, item, trimmed, linkedInfo ?? null)
+      if (outcome.requiresSessionInteraction && outcome.targetSessionId) {
+        jumpFromBotToSession(outcome.targetSessionId, bot.id)
+        return
+      }
       setReply('')
     } finally {
       setSending(false)
@@ -1086,15 +1091,23 @@ function NeedsYouCard({
     <div className={styles.needsYouCard}>
       <div className={styles.needsYouHead}>
         {showBotOwner && <BotAvatar tone={bot.tone} glyph={bot.glyph} avatarUrl={bot.avatarDataUrl} size={16} />}
-        <span className={styles.needsYouBadge}>{t('bots_item_status_needs_you')}</span>
+        <span className={styles.needsYouBadge}>
+          {linkedWorkerWaiting && isApprovalWait
+            ? t('bots_card_status_approval')
+            : t('bots_item_status_needs_you')}
+        </span>
         <span className={styles.needsYouTitle}>{item.title}</span>
         {item.updatedAt > 0 && (
           <span className={styles.panelMetaTime}>{formatRelativeShort(item.updatedAt, locale)}</span>
         )}
       </div>
 
-      {(item.question || item.summary) && (
-        <div className={styles.needsYouPrompt}>{item.question || item.summary}</div>
+      {(item.question || item.summary || linkedWorkerWaiting) && (
+        <div className={styles.needsYouPrompt}>
+          {item.question
+            || item.summary
+            || t(isApprovalWait ? 'bots_home_waiting_approval_hint' : 'bots_home_waiting_input_hint')}
+        </div>
       )}
 
       {linkedInfo && (
@@ -1110,32 +1123,44 @@ function NeedsYouCard({
         </div>
       )}
 
-      <div className={styles.inlineReplyRow}>
-        <input
-          type="text"
-          className={styles.inlineReplyInput}
-          value={reply}
-          placeholder={t('bots_home_reply_placeholder')}
-          onChange={e => setReply(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              void handleReplyAndContinue()
-            }
-          }}
-        />
-        <button
-          type="button"
-          className={styles.inlineReplyBtn}
-          disabled={!reply.trim() || sending}
-          onClick={() => void handleReplyAndContinue()}
-        >
-          {t('bots_home_reply_send')}
-        </button>
-      </div>
+      {linkedWorkerWaiting && linkedSessionId ? (
+        <div className={styles.inlineReplyRow}>
+          <button
+            type="button"
+            className={styles.inlineReplyBtn}
+            onClick={() => jumpFromBotToSession(linkedSessionId, bot.id)}
+          >
+            {t(isApprovalWait ? 'bots_home_open_to_approve' : 'bots_home_open_to_respond')}
+          </button>
+        </div>
+      ) : (
+        <div className={styles.inlineReplyRow}>
+          <input
+            type="text"
+            className={styles.inlineReplyInput}
+            value={reply}
+            placeholder={t('bots_home_reply_placeholder')}
+            onChange={e => setReply(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void handleReplyAndContinue()
+              }
+            }}
+          />
+          <button
+            type="button"
+            className={styles.inlineReplyBtn}
+            disabled={!reply.trim() || sending}
+            onClick={() => void handleReplyAndContinue()}
+          >
+            {t('bots_home_reply_send')}
+          </button>
+        </div>
+      )}
 
       <div className={styles.needsYouFoot}>
-        {linkedSessionId && (
+        {linkedSessionId && !linkedWorkerWaiting && (
           <button
             type="button"
             className={styles.panelSubtleBtn}
@@ -1171,61 +1196,29 @@ function UncoveredWaitingSessionCard({
   task: BotDispatchedSessionInfo
 }) {
   const t = useT()
-  const [reply, setReply] = useState('')
-  const [sending, setSending] = useState(false)
-
-  const handleSend = async () => {
-    const trimmed = reply.trim()
-    if (!trimmed || sending || !window.klaus?.chat?.send) return
-    setSending(true)
-    try {
-      const sent = await replyToUncoveredWaitingTask(bot, task, trimmed)
-      if (sent) setReply('')
-    } finally {
-      setSending(false)
-    }
-  }
+  const isApprovalWait = task.waitingKind === 'approval'
 
   return (
     <div className={styles.needsYouCard}>
       <div className={styles.needsYouHead}>
-        <span className={styles.needsYouBadge}>{t('bots_card_status_waiting')}</span>
+        <span className={styles.needsYouBadge}>
+          {t(isApprovalWait ? 'bots_card_status_approval' : 'bots_card_status_waiting')}
+        </span>
         <span className={styles.needsYouTitle}>{task.title}</span>
       </div>
       <div className={styles.needsYouPrompt}>
         {task.projectName || t('bots_card_regular_chat')}
         {task.gitBranch ? ` · ${task.gitBranch}` : ''}
-      </div>
-      <div className={styles.inlineReplyRow}>
-        <input
-          type="text"
-          className={styles.inlineReplyInput}
-          value={reply}
-          placeholder={t('bots_home_reply_placeholder')}
-          onChange={e => setReply(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              void handleSend()
-            }
-          }}
-        />
-        <button
-          type="button"
-          className={styles.inlineReplyBtn}
-          disabled={!reply.trim() || sending}
-          onClick={() => void handleSend()}
-        >
-          {t('bots_home_reply_send')}
-        </button>
+        {' · '}
+        {t(isApprovalWait ? 'bots_home_waiting_approval_hint' : 'bots_home_waiting_input_hint')}
       </div>
       <div className={styles.needsYouFoot}>
         <button
           type="button"
-          className={styles.panelSubtleBtn}
+          className={styles.inlineReplyBtn}
           onClick={() => jumpFromBotToSession(task.id, bot.id)}
         >
-          {t('bots_card_enter_session')}
+          {t(isApprovalWait ? 'bots_home_open_to_approve' : 'bots_home_open_to_respond')}
         </button>
       </div>
     </div>
@@ -1377,8 +1370,9 @@ function ledgerStatusDisplay(status: BotItemStatus): { labelKey: string; classNa
       return { labelKey: 'bots_item_status_planned', className: styles.ledgerStatusPlanned }
     case 'needs_you':
       return { labelKey: 'bots_item_status_needs_you', className: styles.ledgerStatusNeedsYou }
-    case 'done':
     case 'canceled':
+      return { labelKey: 'bots_item_status_canceled', className: styles.ledgerStatusDone }
+    case 'done':
     default:
       return { labelKey: 'bots_item_status_done', className: styles.ledgerStatusDone }
   }
@@ -1625,7 +1619,9 @@ function BotItemsTabContent({
                     {doneItems.map(item => (
                       <div key={item.id} className={`${styles.ledgerCard} ${styles.ledgerCardDone}`}>
                         <div className={styles.ledgerHead}>
-                          <span className={styles.ledgerDoneTag}>{t('bots_item_status_done')}</span>
+                          <span className={styles.ledgerDoneTag}>
+                            {t(item.status === 'canceled' ? 'bots_item_status_canceled' : 'bots_item_status_done')}
+                          </span>
                           <span className={styles.ledgerTitle}>{item.title}</span>
                           <button
                             type="button"

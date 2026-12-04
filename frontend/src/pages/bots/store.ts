@@ -1338,16 +1338,49 @@ export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem 
   return res.item
 }
 
+function isTurnInProgressError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  return /TURN_IN_PROGRESS|turn(?:\s+is)?\s+(?:already\s+)?in\s+progress|active\s+turn/i.test(text)
+}
+
 export async function replyToBotNeedsYouItem(
   bot: Pick<BotDetail, 'id' | 'homeSessionId'>,
   item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'>,
   replyText: string,
   linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
-): Promise<{ targetSessionId: string | null; sentToWorker: boolean }> {
+): Promise<{ targetSessionId: string | null; sentToWorker: boolean; requiresSessionInteraction?: boolean }> {
   const trimmed = replyText.trim()
   if (!trimmed) return { targetSessionId: null, sentToWorker: false }
   const linkedSessionId = item.linkedSessionIds[0] ?? null
-  const sendDirectToWaitingWorker = Boolean(linkedSessionId && linkedInfo?.waiting === true)
+  if (linkedSessionId && linkedInfo?.waiting === true) {
+    // Active approval / interactive prompt cards on a running Worker cannot be
+    // answered via `chat:send` (which rejects with TURN_IN_PROGRESS). Keep the
+    // item intact so the user opens the Worker conversation to respond directly.
+    return { targetSessionId: linkedSessionId, sentToWorker: false, requiresSessionInteraction: true }
+  }
+
+  let targetSessionId: string | null = bot.homeSessionId ?? null
+  if (!targetSessionId && win()?.klaus?.bots?.ensureHomeSession) {
+    const ensured = await win().klaus.bots.ensureHomeSession({ id: bot.id })
+    targetSessionId = ensured?.sessionId ?? null
+    void refreshBotsList()
+  }
+
+  if (targetSessionId && win()?.klaus?.chat?.send) {
+    const messageText = `[Re: ${item.title}] ${trimmed}`
+    try {
+      await win().klaus.chat.send(targetSessionId, messageText)
+    } catch (error) {
+      if (isTurnInProgressError(error) && typeof win()?.klaus?.chat?.followUp === 'function') {
+        const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText)
+        if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
+          throw new Error(typeof followUpResult.error === 'string' && followUpResult.error ? followUpResult.error : 'Follow-up delivery failed')
+        }
+      } else {
+        throw error
+      }
+    }
+  }
 
   await upsertBotItem({
     botId: bot.id,
@@ -1357,48 +1390,9 @@ export async function replyToBotNeedsYouItem(
     snoozedUntil: null,
     note: trimmed,
     noteRole: 'user',
-    replyTargetSessionId: sendDirectToWaitingWorker ? linkedSessionId : null,
+    replyTargetSessionId: null,
   })
-
-  let targetSessionId: string | null = sendDirectToWaitingWorker ? linkedSessionId : (bot.homeSessionId ?? null)
-  if (!sendDirectToWaitingWorker && !targetSessionId && win()?.klaus?.bots?.ensureHomeSession) {
-    const ensured = await win().klaus.bots.ensureHomeSession({ id: bot.id })
-    targetSessionId = ensured?.sessionId ?? null
-    void refreshBotsList()
-  }
-
-  if (targetSessionId && win()?.klaus?.chat?.send) {
-    const messageText = sendDirectToWaitingWorker
-      ? trimmed
-      : `[Re: ${item.title}] ${trimmed}`
-    await win().klaus.chat.send(targetSessionId, messageText)
-  }
-  return { targetSessionId, sentToWorker: sendDirectToWaitingWorker }
-}
-
-export async function replyToUncoveredWaitingTask(
-  bot: Pick<BotDetail, 'id'>,
-  task: Pick<BotDispatchedSessionInfo, 'id' | 'title'>,
-  replyText: string,
-): Promise<boolean> {
-  const trimmed = replyText.trim()
-  if (!trimmed || !win()?.klaus?.chat?.send) return false
-  const existingItems = state.activityByBotId[bot.id]?.items ?? []
-  const existingItem = existingItems.find(item => item.linkedSessionIds.includes(task.id)) ?? null
-  await upsertBotItem({
-    botId: bot.id,
-    ...(existingItem ? { id: existingItem.id } : {}),
-    title: existingItem?.title || task.title,
-    status: 'working',
-    question: null,
-    snoozedUntil: null,
-    linkedSessionIds: existingItem?.linkedSessionIds?.length ? existingItem.linkedSessionIds : [task.id],
-    note: trimmed,
-    noteRole: 'user',
-    replyTargetSessionId: task.id,
-  })
-  await win().klaus.chat.send(task.id, trimmed)
-  return true
+  return { targetSessionId, sentToWorker: false }
 }
 
 export async function deleteBotItem(botId: string, itemId: string): Promise<void> {

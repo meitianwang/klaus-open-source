@@ -60,6 +60,7 @@ interface StreamingWorkerTurnState {
 
 interface PendingChannelWakeupState {
   binding: JsonObject;
+  bindingKey: string;
   orderedMessageIds: string[];
   messagesById: Map<string, { phase: string; text: string }>;
 }
@@ -73,7 +74,7 @@ export interface WorkerWakeupSignal {
 }
 
 export interface WorkerStatusChangeSignal {
-  reason: 'request_resolved' | 'resumed_working';
+  reason: 'request_resolved' | 'resumed_working' | 'stopped';
   worker: TrackedBotWorker;
   clearedAllPendingRequests: boolean;
 }
@@ -475,7 +476,7 @@ export class BotWorkerLifecycleStore {
   private readonly workerByThreadId = new Map<string, TrackedBotWorker>();
   private readonly lastWakeupAtByThread = new Map<string, number>();
   private readonly streamingByWorker = new Map<string, StreamingWorkerTurnState>();
-  private readonly pendingChannelWakeups = new Map<string, PendingChannelWakeupState>();
+  private readonly pendingChannelWakeups = new Map<string, PendingChannelWakeupState[]>();
 
   constructor(
     private readonly botDirFor: (botId: string) => string,
@@ -661,6 +662,65 @@ export class BotWorkerLifecycleStore {
     this.heldWakeupsByBot.set(botId, []);
     this.persist(botId);
     return [...current];
+  }
+
+  retargetOriginSession(botId: string, previousSessionId: string, nextSessionId: string): number {
+    const prev = previousSessionId.trim();
+    const next = nextSessionId.trim();
+    if (!prev || !next || prev === next) return 0;
+    this.ensureLoaded(botId);
+    let updated = 0;
+    const now = this.now();
+    for (const worker of this.workersByBot.get(botId) ?? []) {
+      if (worker.originSessionId !== prev || worker.originGroupId) continue;
+      if (
+        worker.awaitingBotWakeup
+        || worker.status === 'working'
+        || worker.status === 'needs_input'
+        || worker.status === 'waiting'
+      ) {
+        worker.originSessionId = next;
+        worker.updatedAt = now;
+        updated += 1;
+      }
+    }
+    for (const held of this.heldWakeupsByBot.get(botId) ?? []) {
+      if (held.originSessionId !== prev || held.originGroupId) continue;
+      held.originSessionId = next;
+      updated += 1;
+    }
+    if (updated > 0) {
+      this.persist(botId);
+    }
+    return updated;
+  }
+
+  reconcileInterruptedWorkers(
+    botId: string,
+    isSessionWorking: (sessionId: string) => boolean,
+    isChinese: boolean,
+  ): TrackedBotWorker[] {
+    this.ensureLoaded(botId);
+    const workers = this.workersByBot.get(botId) ?? [];
+    const reconciled: TrackedBotWorker[] = [];
+    const now = this.now();
+    for (const worker of workers) {
+      if (worker.status !== 'working' && worker.status !== 'needs_input') continue;
+      if (isSessionWorking(worker.threadId)) continue;
+      worker.status = 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart';
+      worker.updatedAt = now;
+      this.streamingByWorker.delete(worker.threadId);
+      reconciled.push({ ...worker });
+    }
+    if (reconciled.length > 0) {
+      this.persist(botId);
+    }
+    return reconciled;
   }
 
   clearActiveWorkerForOrigin(botId: string, originSessionId?: string | null): string | null {
@@ -1013,10 +1073,15 @@ export class BotWorkerLifecycleStore {
       stream.messagesById.clear();
       stream.lastError = null;
       stream.lastUsageLimit = null;
-      const statusChange = worker.status === 'waiting' || worker.status === 'needs_input'
-        ? this.transitionWaitingToWorking(worker)
-        : null;
-      return { wakeup: null, statusChange };
+      if (worker.status === 'waiting' || worker.status === 'needs_input') {
+        return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
+      }
+      if (type === 'user_message' && (worker.status === 'stopped' || worker.status === 'done' || worker.status === 'failed')) {
+        worker.status = 'working';
+        worker.updatedAt = this.now();
+        this.persist(worker.botId);
+      }
+      return { wakeup: null, statusChange: null };
     }
     if (eventTurnId && !stream.turnId) {
       stream.turnId = eventTurnId;
@@ -1073,18 +1138,23 @@ export class BotWorkerLifecycleStore {
 
     if (type === 'interrupted') {
       const hadPending = worker.pendingRequestIds.length > 0 || worker.status === 'needs_input';
+      const wasActive = worker.status === 'working'
+        || worker.status === 'needs_input'
+        || worker.status === 'waiting'
+        || worker.awaitingBotWakeup;
       worker.status = 'stopped';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
+      worker.lastSummary = isChinese ? '已手动停止' : 'Stopped by user';
       worker.updatedAt = this.now();
       this.streamingByWorker.delete(sessionId);
       this.persist(worker.botId);
       return {
         wakeup: null,
-        statusChange: hadPending
-          ? { reason: 'request_resolved', worker: { ...worker }, clearedAllPendingRequests: true }
+        statusChange: wasActive
+          ? { reason: 'stopped', worker: { ...worker }, clearedAllPendingRequests: hadPending }
           : null,
       };
     }
@@ -1237,11 +1307,38 @@ export class BotWorkerLifecycleStore {
   }
 
   armPendingChannelWakeup(coordinatorSessionId: string, binding: JsonObject): void {
-    this.pendingChannelWakeups.set(coordinatorSessionId, {
+    const bindingKey = JSON.stringify(binding);
+    const queue = this.pendingChannelWakeups.get(coordinatorSessionId) ?? [];
+    const last = queue[queue.length - 1];
+    if (last && last.bindingKey === bindingKey) {
+      return;
+    }
+    queue.push({
       binding,
+      bindingKey,
       orderedMessageIds: [],
       messagesById: new Map(),
     });
+    if (queue.length > 16) {
+      queue.splice(0, queue.length - 16);
+    }
+    this.pendingChannelWakeups.set(coordinatorSessionId, queue);
+  }
+
+  disarmPendingChannelWakeup(coordinatorSessionId: string, binding: JsonObject): void {
+    const queue = this.pendingChannelWakeups.get(coordinatorSessionId);
+    if (!queue || queue.length === 0) return;
+    const bindingKey = JSON.stringify(binding);
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const entry = queue[i]!;
+      if (entry.bindingKey === bindingKey && entry.orderedMessageIds.length === 0) {
+        queue.splice(i, 1);
+        break;
+      }
+    }
+    if (queue.length === 0) {
+      this.pendingChannelWakeups.delete(coordinatorSessionId);
+    }
   }
 
   observeCoordinatorChatEvent(raw: Json): { binding: JsonObject; text: string } | null {
@@ -1249,8 +1346,9 @@ export class BotWorkerLifecycleStore {
     const sessionId = string(ev?.sessionId).trim();
     const type = string(ev?.type).trim();
     if (!sessionId || !type) return null;
-    const pending = this.pendingChannelWakeups.get(sessionId);
-    if (!pending) return null;
+    const queue = this.pendingChannelWakeups.get(sessionId);
+    const pending = queue?.[0];
+    if (!pending || !queue) return null;
 
     if (type === 'text_delta' && ev?.phase !== 'analysis' && ev?.phase !== 'reasoning') {
       const msgKey = string(ev?.messageId).trim() || `part-${string(ev?.phase).trim() || 'answer'}`;
@@ -1274,12 +1372,14 @@ export class BotWorkerLifecycleStore {
     }
 
     if (type === 'interrupted' || (type === 'api_error' && ev?.terminal === true)) {
-      this.pendingChannelWakeups.delete(sessionId);
+      queue.shift();
+      if (queue.length === 0) this.pendingChannelWakeups.delete(sessionId);
       return null;
     }
 
     if (type === 'done') {
-      this.pendingChannelWakeups.delete(sessionId);
+      queue.shift();
+      if (queue.length === 0) this.pendingChannelWakeups.delete(sessionId);
       const replyText = selectTurnFinalText(pending.orderedMessageIds, pending.messagesById);
       if (!replyText) return null;
       return { binding: pending.binding, text: replyText };

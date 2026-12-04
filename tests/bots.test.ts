@@ -3671,5 +3671,239 @@ test('mobileOverview emits flat bots/groups arrays and mobile action payloads st
   }
 });
 
+test('Worker lifecycle fixes: manual stop syncs board item, home reset retargets active Workers, startup reconciles stale Workers, delete stops running Workers, and wakeups serialize/coalesce cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-worker-fixes-'));
+  let seq = 0;
+  const interruptedIds: string[] = [];
+  const runningSessions = new Set<string>();
+  const deliveredWakeups: Array<{ targetId: string; text: string }> = [];
+  const channelReplies: Array<{ binding: Record<string, unknown>; text: string }> = [];
+  const channelBindingsBySession = new Map<string, Record<string, string>>();
+  let inFlightDeliveries = 0;
+  let maxConcurrentDeliveries = 0;
+  let slowDeliveryMs = 0;
+  let failNextDelivery = false;
+  try {
+    const createService = () => new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession() {
+          return { id: `home-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async interrupt(id) {
+          interruptedIds.push(id);
+          runningSessions.delete(id);
+          return null;
+        },
+        isSessionWorking(id) {
+          return runningSessions.has(id);
+        },
+        async deliverDelegation(targetId, request) {
+          inFlightDeliveries += 1;
+          maxConcurrentDeliveries = Math.max(maxConcurrentDeliveries, inFlightDeliveries);
+          try {
+            if (slowDeliveryMs > 0) {
+              await new Promise(resolve => setTimeout(resolve, slowDeliveryMs));
+            }
+            if (failNextDelivery) {
+              failNextDelivery = false;
+              return { ok: false, error: 'Simulated coordinator failure' };
+            }
+            deliveredWakeups.push({ targetId, text: request.text });
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          } finally {
+            inFlightDeliveries -= 1;
+          }
+        },
+      },
+      channelContextForSession: sid => channelBindingsBySession.get(sid),
+      deliverChannelMessage: async (binding, content) => {
+        channelReplies.push({ binding, text: content });
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Worker Ops Bot' });
+    const home1 = (await bots.ensureHomeSession(bot.id)).sessionId;
+
+    // 1. Manual Worker Stop (`interrupted`) moves linked board item out of `working` to `canceled`.
+    const workerStopId = 'worker-manual-stop';
+    runningSessions.add(workerStopId);
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home1,
+      threadId: workerStopId,
+      title: 'Refactor parser',
+      workdir: '/tmp/repo-a',
+      prompt: 'Refactor parser',
+    });
+    const stopItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Refactor parser',
+      status: 'working',
+      linkedSessionIds: [workerStopId],
+    }).item;
+    bots.observeChatEvents([{ sessionId: workerStopId, type: 'interrupted' }]);
+    const stopItemAfter = bots.listItems(bot.id).find(item => item.id === stopItem.id);
+    assert.equal(stopItemAfter?.status, 'canceled');
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerStopId)?.status, 'stopped');
+
+    // Sibling guard: if an item has TWO linked Workers and one stops while the other is still working, item stays `working`.
+    const workerSibA = 'worker-sib-a';
+    const workerSibB = 'worker-sib-b';
+    runningSessions.add(workerSibA);
+    runningSessions.add(workerSibB);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home1, threadId: workerSibA, title: 'Part A', prompt: 'Part A' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home1, threadId: workerSibB, title: 'Part B', prompt: 'Part B' });
+    const multiItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Two-part migration',
+      status: 'working',
+      linkedSessionIds: [workerSibA, workerSibB],
+    }).item;
+    runningSessions.delete(workerSibA);
+    bots.observeChatEvents([{ sessionId: workerSibA, type: 'interrupted' }]);
+    assert.equal(bots.listItems(bot.id).find(item => item.id === multiItem.id)?.status, 'working');
+
+    // 2. Resetting Bot home chat (`ensureHomeSession({ reset: true })`) retargets in-flight Workers to the NEW home session.
+    const resetRes = await bots.ensureHomeSession(bot.id, { reset: true });
+    const home2 = resetRes.sessionId;
+    assert.notEqual(home2, home1);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerSibB)?.originSessionId, home2);
+
+    bots.observeChatEvents([
+      { sessionId: workerSibB, type: 'text_delta', text: 'Part B finished cleanly.' },
+      { sessionId: workerSibB, type: 'done', turnId: 'turn-sib-b' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveredWakeups.length, 1);
+    assert.equal(deliveredWakeups[0]?.targetId, home2, 'Worker completion must wake the new reset home session, not the abandoned old one');
+
+    // 3. Unpausing Bot with 2 held wakeups for the same home session coalesces them into 1 delivery,
+    //    and concurrent wakeups for the same coordinator serialize cleanly without overlapping.
+    await bots.update({ id: bot.id, paused: true });
+    const wPaused1 = 'worker-paused-1';
+    const wPaused2 = 'worker-paused-2';
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wPaused1, title: 'Task One', prompt: 'Task One' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wPaused2, title: 'Task Two', prompt: 'Task Two' });
+    bots.observeChatEvents([
+      { sessionId: wPaused1, type: 'text_delta', text: 'Task One output' },
+      { sessionId: wPaused1, type: 'done', turnId: 'turn-p1' },
+      { sessionId: wPaused2, type: 'text_delta', text: 'Task Two output' },
+      { sessionId: wPaused2, type: 'done', turnId: 'turn-p2' },
+    ]);
+    assert.equal(deliveredWakeups.length, 1, 'Wakeups stay held while paused');
+    await bots.update({ id: bot.id, paused: false });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveredWakeups.length, 2, 'Two held wakeups for the same home session coalesce into one combined wakeup');
+    assert.match(deliveredWakeups[1]!.text, /Task One/);
+    assert.match(deliveredWakeups[1]!.text, /Task Two/);
+
+    // Concurrent live completions serialize per target coordinator session.
+    slowDeliveryMs = 20;
+    const wConc1 = 'worker-conc-1';
+    const wConc2 = 'worker-conc-2';
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wConc1, title: 'Concurrent A', prompt: 'Concurrent A' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wConc2, title: 'Concurrent B', prompt: 'Concurrent B' });
+    bots.observeChatEvents([
+      { sessionId: wConc1, type: 'text_delta', text: 'Done A' },
+      { sessionId: wConc1, type: 'done', turnId: 'turn-c1' },
+      { sessionId: wConc2, type: 'text_delta', text: 'Done B' },
+      { sessionId: wConc2, type: 'done', turnId: 'turn-c2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    slowDeliveryMs = 0;
+    assert.equal(maxConcurrentDeliveries, 1, 'Coordinator wakeup deliveries for the same target session must not overlap');
+    assert.equal(deliveredWakeups.length, 4);
+
+    // 4. Multi-slot `pendingChannelWakeups` preserves separate channel bindings across back-to-back turns and disarms on failure.
+    const bindingA = { channelId: 'feishu', targetId: 'chat-A' };
+    const bindingB = { channelId: 'feishu', targetId: 'chat-B' };
+    bots.workerLifecycle.armPendingChannelWakeup(home2, bindingA);
+    bots.workerLifecycle.armPendingChannelWakeup(home2, bindingB);
+    bots.observeChatEvents([
+      { sessionId: home2, type: 'text_delta', text: 'Reply for chat A' },
+      { sessionId: home2, type: 'done' },
+      { sessionId: home2, type: 'text_delta', text: 'Reply for chat B' },
+      { sessionId: home2, type: 'done' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(channelReplies.length, 2);
+    assert.deepEqual(channelReplies[0], { binding: bindingA, text: 'Reply for chat A' });
+    assert.deepEqual(channelReplies[1], { binding: bindingB, text: 'Reply for chat B' });
+
+    // Failed delivery disarms the pending channel wakeup so a subsequent desktop turn is never leaked to the channel.
+    failNextDelivery = true;
+    const channelCoord = 'channel-coord-1';
+    channelBindingsBySession.set(channelCoord, bindingA);
+    const wFailChan = 'worker-fail-chan';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: channelCoord,
+      threadId: wFailChan,
+      title: 'Channel Task',
+      prompt: 'Channel Task',
+    });
+    bots.observeChatEvents([
+      { sessionId: wFailChan, type: 'text_delta', text: 'Done' },
+      { sessionId: wFailChan, type: 'done', turnId: 'turn-fail-chan' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    bots.observeChatEvents([
+      { sessionId: channelCoord, type: 'text_delta', text: 'Private desktop reply' },
+      { sessionId: channelCoord, type: 'done' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(channelReplies.length, 2, 'Failed wakeup must disarm channel binding instead of leaking next desktop turn');
+
+    // 5. Startup reconciliation marks stale non-running `working` / `needs_input` Workers `stopped`
+    //    and moves their orphaned board items to `canceled`, while sparing actively running Workers.
+    const wStale = 'worker-stale-before-restart';
+    const wResumed = 'worker-resumed-after-restart';
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wStale, title: 'Stale job', prompt: 'Stale job' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: home2, threadId: wResumed, title: 'Resumed job', prompt: 'Resumed job' });
+    const staleItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Stale job',
+      status: 'working',
+      linkedSessionIds: [wStale],
+    }).item;
+    const resumedItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Resumed job',
+      status: 'working',
+      linkedSessionIds: [wResumed],
+    }).item;
+    await bots.close();
+
+    // Simulate cold process restart where only `wResumed` is actually running.
+    runningSessions.clear();
+    runningSessions.add(wResumed);
+    const restartedBots = createService();
+    const reconciledCount = restartedBots.reconcileInterruptedWorkersOnStartup();
+    assert.equal(reconciledCount, 1);
+    assert.equal(restartedBots.workerLifecycle.ownerForWorker(wStale)?.status, 'stopped');
+    assert.equal(restartedBots.workerLifecycle.ownerForWorker(wStale)?.awaitingBotWakeup, false);
+    assert.equal(restartedBots.listItems(bot.id).find(item => item.id === staleItem.id)?.status, 'canceled');
+    assert.equal(restartedBots.workerLifecycle.ownerForWorker(wResumed)?.status, 'working');
+    assert.equal(restartedBots.listItems(bot.id).find(item => item.id === resumedItem.id)?.status, 'working');
+
+    // 6. Pausing Bot leaves running Workers untouched; deleting Bot interrupts running Workers!
+    interruptedIds.length = 0;
+    await restartedBots.update({ id: bot.id, paused: true });
+    assert.equal(interruptedIds.includes(wResumed), false, 'Pausing Bot must not stop running Workers');
+
+    await restartedBots.delete({ id: bot.id });
+    assert.equal(interruptedIds.includes(wResumed), true, 'Deleting Bot must interrupt its running Workers');
+    await restartedBots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 
