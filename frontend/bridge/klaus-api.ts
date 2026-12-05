@@ -1916,6 +1916,8 @@ expose('klaus', {
     // the background cadence runs in the host without this flag.
     check: (args?: { explicit?: boolean; download?: boolean }) => call('updater:check', args ?? {}),
     install: () => call('updater:install'),
+    answerInstallConfirm: (requestId: string, confirmed: boolean) =>
+      call('updater:answer-install-confirm', { requestId, confirmed }),
   },
 
   friends: {
@@ -2129,6 +2131,10 @@ expose('klaus', {
       subscribe('klausAuth:loginPending', (payload: { url?: string }) => cb(payload)),
     updaterStatus: (cb: (status: any) => void): Unsubscribe =>
       subscribe('updater:status', (status: any) => cb(status)),
+    updaterConfirmInstall: (cb: (request: { requestId: string; version: string; activeSessionCount: number }) => void): Unsubscribe =>
+      subscribe('updater:confirm-install', (request: { requestId: string; version: string; activeSessionCount: number }) => cb(request)),
+    updaterConfirmInstallCancelled: (cb: (event: { requestId: string }) => void): Unsubscribe =>
+      subscribe('updater:confirm-install-cancelled', (event: { requestId: string }) => cb(event)),
     pluginProgress: (cb: (progress: any) => void): Unsubscribe =>
       subscribe('plugins:progress', (progress: any) => cb(progress)),
     skillProgress: (cb: (progress: any) => void): Unsubscribe =>

@@ -6,7 +6,10 @@ import {
   noticeFor, parseDismissRecord, remainingTime, settingsActionFor, settingsHintFor, surfacesFor,
   type UpdateStatus,
 } from './model'
-import { applyUpdateStatus, installUpdate, resetUpdateNotices, updateSnapshot } from './store'
+import {
+  applyUpdateStatus, dismissInstallConfirmation, installUpdate, presentInstallConfirmation,
+  resetUpdateNotices, respondInstallConfirmation, updateSnapshot,
+} from './store'
 
 function statusFor(entry: {
   state: string; supported?: boolean; version?: string | null; postponed?: boolean
@@ -185,6 +188,58 @@ describe('update notice behaviour beyond the pinned cases', () => {
       const failed = await installUpdate()
       expect(failed.ok).toBe(false)
       expect(toasts).toEqual([{ message: 'update_install_failed', tone: 'danger' }])
+    } finally {
+      resetUpdateNotices()
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window
+      else (globalThis as { window?: unknown }).window = prevWindow
+    }
+  })
+
+  test('in-app install confirmation responds to host requests and clears on cancel or phase change', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window
+    const answers: Array<{ requestId: string; confirmed: boolean }> = []
+    ;(globalThis as { window?: unknown }).window = {
+      klaus: {
+        updater: {
+          answerInstallConfirm: async (requestId: string, confirmed: boolean) => {
+            answers.push({ requestId, confirmed })
+            return { ok: true, settled: true }
+          },
+        },
+      },
+    }
+    try {
+      resetUpdateNotices()
+      applyUpdateStatus(statusFor({ state: 'downloaded' }))
+
+      presentInstallConfirmation({ requestId: 'uic-1', version: '1.1.0', activeSessionCount: 2 })
+      expect(updateSnapshot().pendingConfirmation).toEqual({
+        requestId: 'uic-1', version: '1.1.0', activeSessionCount: 2,
+      })
+
+      respondInstallConfirmation(false)
+      expect(updateSnapshot().pendingConfirmation).toBeNull()
+      expect(updateSnapshot().installRequested).toBe(false)
+      expect(answers).toEqual([{ requestId: 'uic-1', confirmed: false }])
+
+      presentInstallConfirmation({ requestId: 'uic-2', version: '1.1.0', activeSessionCount: 1 })
+      respondInstallConfirmation(true)
+      expect(updateSnapshot().pendingConfirmation).toBeNull()
+      expect(updateSnapshot().installRequested).toBe(true)
+      expect(answers).toEqual([
+        { requestId: 'uic-1', confirmed: false },
+        { requestId: 'uic-2', confirmed: true },
+      ])
+
+      presentInstallConfirmation({ requestId: 'uic-3', version: '1.1.0', activeSessionCount: 1 })
+      dismissInstallConfirmation('uic-other')
+      expect(updateSnapshot().pendingConfirmation?.requestId).toBe('uic-3')
+      dismissInstallConfirmation('uic-3')
+      expect(updateSnapshot().pendingConfirmation).toBeNull()
+
+      presentInstallConfirmation({ requestId: 'uic-4', version: '1.1.0', activeSessionCount: 1 })
+      applyUpdateStatus(statusFor({ state: 'installing' }))
+      expect(updateSnapshot().pendingConfirmation).toBeNull()
     } finally {
       resetUpdateNotices()
       if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window

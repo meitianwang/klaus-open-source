@@ -7,8 +7,8 @@ import { UpdateBanner, UpdateOverlays, useUpdateSnapshot } from './components'
 import { startUpdateNotices } from './store'
 
 function SidebarUpdateCard() {
-  const { status, surfaces, downloadRequested, installRequested } = useUpdateSnapshot()
-  return <UpdateBanner status={status} surfaces={surfaces} pending={installRequested} downloadingPending={downloadRequested} />
+  const { status, surfaces, downloadRequested, installRequested, pendingConfirmation } = useUpdateSnapshot()
+  return <UpdateBanner status={status} surfaces={surfaces} pending={installRequested && !pendingConfirmation} downloadingPending={downloadRequested} />
 }
 
 let cardRoot: Root | null = null

@@ -37,6 +37,7 @@ app.whenReady().then(async () => {
     await capture('available-card', 'window.updateSurfacesFixture.available()')
     await capture('downloading-card', 'window.updateSurfacesFixture.downloading()')
     await capture('ready-card', 'window.updateSurfacesFixture.ready()')
+    await capture('confirm-install-modal', 'window.updateSurfacesFixture.confirmInstall()')
     await capture('installing-overlay', 'window.updateSurfacesFixture.installing()')
     await capture('settings-page', 'window.updateSurfacesFixture.settings()')
 

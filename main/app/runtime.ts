@@ -23,6 +23,7 @@ import { readLastTurnChanges, readLastTurnFromHistory } from '../services/last-t
 import { EngineManager } from '../engine/manager';
 import { SessionService } from '../sessions/service';
 import { createDesktopUpdater } from '../updater/runtime';
+import { PendingUpdateInstallConfirmations } from '../updater/confirm-requests';
 import {
   armProcessExitWatchdog,
   DEFAULT_FORCED_EXIT_MS,
@@ -1430,7 +1431,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
   });
   early.add(() => permissionRules.close());
-  registerUpdaterHandlers(registry, updater);
+  const updateInstallConfirmations = new PendingUpdateInstallConfirmations(requestId => {
+    emit('updater:confirm-install-cancelled', { requestId });
+  });
+  early.add(() => updateInstallConfirmations.clear());
+  registerUpdaterHandlers(registry, updater, updateInstallConfirmations);
   registerAttachmentHandlers(registry, attachments, pastedText);
   registerFileExtensionHandlers(registry, { extensions, workspaces, configRoot, trashPath: path => shell.trashItem(path), onChanged: async () => configuration.markChanged() });
   hooksStyles = registerHookStyleHandlers(registry, {
@@ -3986,38 +3991,49 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     if (signal.aborted) return false;
     const activeLocalSessions = state.runningSessions().filter(id => !id.startsWith('__') && !id.startsWith('channel-'));
     if (activeLocalSessions.length === 0) return true;
-    const langValue = kvGet('language', configRoot);
-    const isZh = (!isFailure(langValue) && typeof langValue === 'string' ? langValue : edition.defaultLanguage) === 'zh';
     show();
     const targetWindow = focusedMainWindow();
-    const count = activeLocalSessions.length;
-    const prompt = isZh
-      ? {
-          type: 'warning' as const,
-          buttons: ['立即更新', '取消'],
-          defaultId: 0,
-          cancelId: 1,
-          noLink: true,
-          title: `更新 ${edition.productName}`,
-          message: `立即更新并重启 ${edition.productName}？`,
-          detail: `当前有 ${count} 个正在运行的本地会话将被暂时中断，升级到 v${version} 重启后会自动恢复继续。`,
+    if (!targetWindow || targetWindow.isDestroyed() || targetWindow.webContents.isDestroyed()) return false;
+    if (targetWindow.isMinimized()) targetWindow.restore();
+    targetWindow.focus();
+    const prompt = { version, activeSessionCount: activeLocalSessions.length };
+    const waitController = new AbortController();
+    const abortWait = (): void => { waitController.abort(); };
+    signal.addEventListener('abort', abortWait, { once: true });
+    const { requestId, confirmed } = updateInstallConfirmations.request(prompt, signal);
+    const cancelForWindowLoss = (): void => {
+      waitController.abort();
+      updateInstallConfirmations.cancel(requestId);
+    };
+    const cancelForReload = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
+      if (isMainFrame && !isInPlace) cancelForWindowLoss();
+    };
+    targetWindow.once('closed', cancelForWindowLoss);
+    targetWindow.webContents.once('destroyed', cancelForWindowLoss);
+    targetWindow.webContents.once('render-process-gone', cancelForWindowLoss);
+    targetWindow.webContents.on('did-start-navigation', cancelForReload);
+    try {
+      await subscriptions.wait(targetWindow.webContents.id, 'updater:confirm-install', waitController.signal);
+      if (signal.aborted || waitController.signal.aborted || targetWindow.isDestroyed() || targetWindow.webContents.isDestroyed()) {
+        updateInstallConfirmations.cancel(requestId);
+        return false;
+      }
+      sendToMainWindow(targetWindow, 'updater:confirm-install', { requestId, ...prompt });
+      return await confirmed;
+    } catch {
+      updateInstallConfirmations.cancel(requestId);
+      return false;
+    } finally {
+      signal.removeEventListener('abort', abortWait);
+      if (!targetWindow.isDestroyed()) {
+        targetWindow.removeListener('closed', cancelForWindowLoss);
+        if (!targetWindow.webContents.isDestroyed()) {
+          targetWindow.webContents.removeListener('destroyed', cancelForWindowLoss);
+          targetWindow.webContents.removeListener('render-process-gone', cancelForWindowLoss);
+          targetWindow.webContents.removeListener('did-start-navigation', cancelForReload);
         }
-      : {
-          type: 'warning' as const,
-          buttons: ['Update and Restart', 'Cancel'],
-          defaultId: 0,
-          cancelId: 1,
-          noLink: true,
-          title: `Update ${edition.productName}`,
-          message: `Update and restart ${edition.productName} now?`,
-          detail: count === 1
-            ? `1 active local session on this computer will be interrupted while installing v${version} and will resume automatically after restart.`
-            : `${count} active local sessions on this computer will be interrupted while installing v${version} and will resume automatically after restart.`,
-        };
-    const response = targetWindow && !targetWindow.isDestroyed()
-      ? await dialog.showMessageBox(targetWindow, prompt)
-      : await dialog.showMessageBox(prompt);
-    return response.response === 0 && !signal.aborted;
+      }
+    }
   };
   clearAbortedInstallState = () => {
     preparingUpdate = false;

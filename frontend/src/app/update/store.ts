@@ -9,6 +9,12 @@ import {
   type DismissRecord, type NoticeState, type UpdateNotice, type UpdateStatus, type UpdateSurfaces,
 } from './model'
 
+export interface UpdateInstallConfirmation {
+  requestId: string
+  version: string
+  activeSessionCount: number
+}
+
 export interface UpdateSnapshot {
   status: UpdateStatus | null
   surfaces: UpdateSurfaces
@@ -16,6 +22,8 @@ export interface UpdateSnapshot {
   downloadRequested: boolean
   /** An install was accepted and the hand-off has not reached the host yet. */
   installRequested: boolean
+  /** Host-parked pre-install confirmation waiting for the user's decision. */
+  pendingConfirmation: UpdateInstallConfirmation | null
 }
 
 type Listener = () => void
@@ -24,10 +32,15 @@ interface UpdaterBridge {
   status?: () => Promise<UpdateStatus>
   check?: (args?: { explicit?: boolean; download?: boolean }) => Promise<UpdateStatus>
   install?: () => Promise<{ ok?: boolean; error?: string; cancelled?: boolean }>
+  answerInstallConfirm?: (requestId: string, confirmed: boolean) => Promise<unknown>
 }
 interface HostApi {
   updater?: UpdaterBridge
-  on?: { updaterStatus?: (cb: (status: UpdateStatus | null) => void) => unknown }
+  on?: {
+    updaterStatus?: (cb: (status: UpdateStatus | null) => void) => unknown
+    updaterConfirmInstall?: (cb: (request: UpdateInstallConfirmation) => void) => unknown
+    updaterConfirmInstallCancelled?: (cb: (event: { requestId?: string }) => void) => unknown
+  }
 }
 /** The toast and translation helpers are window globals, not bridge members. */
 interface NoticeApi {
@@ -54,6 +67,7 @@ let status: UpdateStatus | null = null
 let dismissedRecord: DismissRecord | null = null
 let downloadRequested = false
 let installRequested = false
+let pendingConfirmation: UpdateInstallConfirmation | null = null
 let lastPhase = ''
 let noticeState: NoticeState = initialNoticeState()
 let snapshot: UpdateSnapshot = {
@@ -61,6 +75,7 @@ let snapshot: UpdateSnapshot = {
   surfaces: surfacesFor({ status: null, dismissed: false, installRequested: false }),
   downloadRequested: false,
   installRequested: false,
+  pendingConfirmation: null,
 }
 
 function storage(): Storage | null {
@@ -87,6 +102,7 @@ function rebuild(): void {
     surfaces: surfacesFor({ status, dismissed: dismissedNow(), installRequested }),
     downloadRequested,
     installRequested,
+    pendingConfirmation,
   }
 }
 
@@ -130,7 +146,10 @@ export function applyUpdateStatus(next: UpdateStatus | null): void {
     if (next?.state !== 'available') downloadRequested = false
     // The hand-off is over once the host reports any new phase, including the
     // failure that replaces it.
-    if (next?.state !== 'downloaded') installRequested = false
+    if (next?.state !== 'downloaded') {
+      installRequested = false
+      pendingConfirmation = null
+    }
   }
   const notice = noticeFor(next ?? {}, noticeState)
   emit()
@@ -221,8 +240,39 @@ export async function installUpdate(): Promise<{ ok?: boolean; error?: string; c
   }
 }
 
+export function presentInstallConfirmation(request: UpdateInstallConfirmation | null): void {
+  if (!request || typeof request.requestId !== 'string' || !request.requestId.trim()) {
+    if (!pendingConfirmation) return
+    pendingConfirmation = null
+    emit()
+    return
+  }
+  pendingConfirmation = {
+    requestId: request.requestId,
+    version: String(request.version ?? ''),
+    activeSessionCount: Math.max(1, Math.floor(Number(request.activeSessionCount) || 1)),
+  }
+  emit()
+}
+
+export function dismissInstallConfirmation(requestId?: string): void {
+  if (!pendingConfirmation) return
+  if (requestId && pendingConfirmation.requestId !== requestId) return
+  pendingConfirmation = null
+  emit()
+}
+
+export function respondInstallConfirmation(confirmed: boolean): void {
+  const current = pendingConfirmation
+  if (!current) return
+  pendingConfirmation = null
+  if (confirmed) installRequested = true
+  emit()
+  void host().updater?.answerInstallConfirm?.(current.requestId, confirmed).catch(() => {})
+}
+
 let started = false
-let unsubscribeHost: (() => void) | null = null
+let unsubscribeHost: Array<() => void> = []
 
 /** Boot once per renderer: read the current status, then follow host pushes. */
 export function startUpdateNotices(): void {
@@ -231,19 +281,24 @@ export function startUpdateNotices(): void {
   dismissedRecord = parseDismissRecord(storage()?.getItem(DISMISS_STORAGE_KEY))
   const api = host()
   void api.updater?.status?.().then(next => applyUpdateStatus(next ?? null)).catch(() => {})
-  const subscription = api.on?.updaterStatus?.(next => applyUpdateStatus(next ?? null))
-  if (typeof subscription === 'function') unsubscribeHost = subscription as () => void
+  const pushSubs = [
+    api.on?.updaterStatus?.(next => applyUpdateStatus(next ?? null)),
+    api.on?.updaterConfirmInstall?.(request => presentInstallConfirmation(request ?? null)),
+    api.on?.updaterConfirmInstallCancelled?.(event => dismissInstallConfirmation(event?.requestId)),
+  ]
+  unsubscribeHost = pushSubs.filter((sub): sub is () => void => typeof sub === 'function')
 }
 
 /** Test seam: drops all presentation state without touching the host. */
 export function resetUpdateNotices(): void {
-  unsubscribeHost?.()
-  unsubscribeHost = null
+  for (const unsubscribe of unsubscribeHost) unsubscribe()
+  unsubscribeHost = []
   started = false
   status = null
   dismissedRecord = null
   downloadRequested = false
   installRequested = false
+  pendingConfirmation = null
   lastPhase = ''
   noticeState = initialNoticeState()
   listeners.clear()

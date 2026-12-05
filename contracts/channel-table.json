@@ -6,8 +6,8 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 849,
-    "registeredPush": 93,
+    "registeredInvoke": 850,
+    "registeredPush": 95,
     "roles": 15
   },
   "pushChannels": [
@@ -98,6 +98,8 @@
     "terminal:exit",
     "tray:new-chat",
     "tray:open-settings",
+    "updater:confirm-install",
+    "updater:confirm-install-cancelled",
     "updater:status",
     "video-editing:open-panel",
     "voice:chat:event",
@@ -897,6 +899,7 @@
         "trae-auth:poll",
         "trae-auth:start",
         "trae-auth:status",
+        "updater:answer-install-confirm",
         "updater:check",
         "updater:install",
         "updater:status",
@@ -1051,6 +1054,8 @@
         "terminal:exit",
         "tray:new-chat",
         "tray:open-settings",
+        "updater:confirm-install",
+        "updater:confirm-install-cancelled",
         "updater:status",
         "video-editing:open-panel",
         "voice:chat:event",

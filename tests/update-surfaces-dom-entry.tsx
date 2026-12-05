@@ -47,6 +47,9 @@ let checkCalls: Array<{ explicit?: boolean; download?: boolean } | undefined> = 
 let installCalls = 0
 let resolvePendingInstall: ((value: { ok: boolean; error?: string; cancelled?: boolean }) => void) | null = null
 let push: ((status: unknown) => void) | undefined
+let pushConfirmInstall: ((request: { requestId: string; version: string; activeSessionCount: number }) => void) | undefined
+let pushConfirmCancelled: ((event: { requestId: string }) => void) | undefined
+const confirmAnswers: Array<{ requestId: string; confirmed: boolean }> = []
 let prefListener: ((payload: { key: string }) => void) | undefined
 w.klaus = {
   updater: {
@@ -63,9 +66,23 @@ w.klaus = {
       }
       return { ok: false, error: 'fixture install refused' }
     },
+    answerInstallConfirm: async (requestId: string, confirmed: boolean) => {
+      confirmAnswers.push({ requestId, confirmed })
+      if (!confirmed) {
+        resolvePendingInstall?.({ ok: false, cancelled: true })
+        resolvePendingInstall = null
+      }
+      return { ok: true, settled: true }
+    },
   },
   on: {
     updaterStatus: (cb: (status: unknown) => void) => { push = cb; return () => { push = undefined } },
+    updaterConfirmInstall: (cb: (request: { requestId: string; version: string; activeSessionCount: number }) => void) => {
+      pushConfirmInstall = cb; return () => { pushConfirmInstall = undefined }
+    },
+    updaterConfirmInstallCancelled: (cb: (event: { requestId: string }) => void) => {
+      pushConfirmCancelled = cb; return () => { pushConfirmCancelled = undefined }
+    },
     appPreferencesChanged: (cb: (payload: { key: string }) => void) => { prefListener = cb; return () => { prefListener = undefined } },
   },
   app: { distribution: async () => ({ productName: 'Klaus' }) },
@@ -182,6 +199,65 @@ async function run() {
     !surface('update-installing') && !!surface('update-banner') && toasts.some(toast => /could not be installed/i.test(toast.message)),
     JSON.stringify(toasts))
   check('each install click issued one host request', installCalls === 2, `calls=${installCalls}`)
+
+  // When active local sessions are running, the host asks the renderer to show
+  // an in-app confirmation modal instead of an OS dialog.
+  toasts.length = 0
+  confirmAnswers.length = 0
+  resolvePendingInstall = () => {}
+  action('update-install', '[data-surface="update-banner"] ')!.click()
+  await settle()
+  pushConfirmInstall?.({ requestId: 'uic-1', version: '0.8.0', activeSessionCount: 2 })
+  await settle()
+  const confirmSurface = surface('update-confirm-install')
+  check('active-session confirmation renders inside the app with version and count copy',
+    !!confirmSurface
+      && confirmSurface.getAttribute('role') === 'dialog'
+      && confirmSurface.getAttribute('aria-modal') === 'true'
+      && (confirmSurface.textContent ?? '').includes('0.8.0')
+      && (confirmSurface.textContent ?? '').includes('2 active local sessions'),
+    confirmSurface?.textContent ?? 'missing')
+  check('sidebar ready button does not show preparing while waiting for confirmation',
+    action('update-install', '[data-surface="update-banner"] ')?.textContent === I18N.en.update_restart,
+    action('update-install', '[data-surface="update-banner"] ')?.textContent ?? '')
+  check('confirmation dialog autofocuses the primary proceed action',
+    document.activeElement === action('update-confirm-proceed', '[data-surface="update-confirm-install"] '),
+    (document.activeElement as HTMLElement | null)?.dataset?.action ?? 'none')
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await settle()
+  check('pressing Escape dismisses confirmation, sends false, and emits no error toast',
+    !surface('update-confirm-install')
+      && confirmAnswers.length === 1
+      && confirmAnswers[0]?.requestId === 'uic-1'
+      && confirmAnswers[0]?.confirmed === false
+      && toasts.length === 0,
+    JSON.stringify({ answers: confirmAnswers, toasts }))
+
+  resolvePendingInstall = () => {}
+  action('update-install', '[data-surface="update-banner"] ')!.click()
+  await settle()
+  pushConfirmInstall?.({ requestId: 'uic-2', version: '0.8.0', activeSessionCount: 1 })
+  await settle()
+  check('single active session uses singular confirmation copy',
+    (surface('update-confirm-install')?.textContent ?? '').includes('1 active local session'),
+    surface('update-confirm-install')?.textContent ?? 'missing')
+  action('update-confirm-proceed', '[data-surface="update-confirm-install"] ')!.click()
+  await settle()
+  check('confirming in-app dialog closes it, answers true, and transitions card to preparing',
+    !surface('update-confirm-install')
+      && confirmAnswers.at(-1)?.requestId === 'uic-2'
+      && confirmAnswers.at(-1)?.confirmed === true
+      && action('update-install', '[data-surface="update-banner"] ')?.disabled === true
+      && action('update-install', '[data-surface="update-banner"] ')?.textContent === I18N.en.update_preparing,
+    JSON.stringify({ answers: confirmAnswers, text: action('update-install', '[data-surface="update-banner"] ')?.textContent }))
+  pushConfirmInstall?.({ requestId: 'uic-3', version: '0.8.0', activeSessionCount: 1 })
+  await settle()
+  pushConfirmCancelled?.({ requestId: 'uic-3' })
+  await settle()
+  check('host cancellation event closes the confirmation modal', !surface('update-confirm-install'))
+  resolvePendingInstall?.({ ok: true })
+  resolvePendingInstall = null
+  await settle()
 
   // Installation owns the centered modal, traps focus, and offers no way out.
   applyUpdateStatus({ ...base, state: 'installing', progress: { percent: 88, bytesPerSecond: 0, transferred: TOTAL, total: TOTAL, installing: true } } as never)
@@ -309,6 +385,11 @@ async function run() {
     },
     ready: async () => {
       applyUpdateStatus({ ...base, state: 'downloaded' } as never)
+      await settle(); renderSettings()
+    },
+    confirmInstall: async () => {
+      applyUpdateStatus({ ...base, state: 'downloaded', availableVersion: '0.8.4' } as never)
+      pushConfirmInstall?.({ requestId: 'uic-capture', version: '0.8.4', activeSessionCount: 1 })
       await settle(); renderSettings()
     },
     installing: async () => {

@@ -2,14 +2,15 @@
 // disagree about the phase:
 //   - the persistent sidebar card for available, downloading, and ready offers,
 //   - the centered installation hand-off, raised only once installation begins.
-import { Fragment, useCallback, useEffect, useId, useRef, useSyncExternalStore } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { Icon } from '../../components/Icon'
 import { ModalPortal } from '../../components/ModalPortal'
 import { useT } from '../../i18n'
+import { desktopDistribution, loadDesktopDistribution, subscribeDesktopDistribution } from '../distribution'
 import { displayPercent, formatBytes, remainingTime, type UpdateProgress, type UpdateStatus } from './model'
 import {
-  deferUpdate, downloadUpdate, installUpdate, subscribeUpdate, updateSnapshot,
-  type UpdateSnapshot,
+  deferUpdate, downloadUpdate, installUpdate, respondInstallConfirmation, subscribeUpdate, updateSnapshot,
+  type UpdateInstallConfirmation, type UpdateSnapshot,
 } from './store'
 import styles from './update.module.css'
 
@@ -34,7 +35,9 @@ function useDialogFocus(onEscape?: () => void) {
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const buttons = () => Array.from(container.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
-    if (buttons()[0]) buttons()[0]!.focus()
+    const autofocus = container.current?.querySelector<HTMLButtonElement>('button[data-autofocus="true"]:not(:disabled)')
+    if (autofocus) autofocus.focus()
+    else if (buttons()[0]) buttons()[0]!.focus()
     else container.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && escape.current) {
@@ -197,10 +200,69 @@ export function UpdateBanner({ status, surfaces, pending, downloadingPending = f
   </div>
 }
 
-/** Modal installation hand-off, mounted once per renderer. */
+/**
+ * In-app confirmation shown before restarting into a staged update when active
+ * local sessions would be temporarily interrupted.
+ */
+export function UpdateConfirmInstallModal({ request }: { request: UpdateInstallConfirmation }) {
+  const t = useT()
+  const titleId = useId()
+  const descId = useId()
+  const [distribution, setDistribution] = useState(desktopDistribution)
+  const onCancel = useCallback(() => { respondInstallConfirmation(false) }, [])
+  const onConfirm = useCallback(() => { respondInstallConfirmation(true) }, [])
+  const container = useDialogFocus(onCancel)
+
+  useEffect(() => {
+    let cancelled = false
+    const unsubscribe = subscribeDesktopDistribution(() => {
+      if (!cancelled) setDistribution(desktopDistribution())
+    })
+    void loadDesktopDistribution().then(value => {
+      if (!cancelled) setDistribution(value)
+    }).catch(() => {})
+    return () => { cancelled = true; unsubscribe() }
+  }, [])
+
+  const product = distribution.productName || 'Klaus'
+  const count = Math.max(1, request.activeSessionCount)
+  const titleText = fill(t('update_confirm_install_title'), { product })
+  const bodyKey = count === 1 ? 'update_confirm_install_body_one' : 'update_confirm_install_body_many'
+  const bodyText = fill(t(bodyKey), { count: String(count), version: request.version })
+
+  return <ModalPortal>
+    <div className={styles.backdrop} onClick={event => { if (event.target === event.currentTarget) onCancel() }}>
+      <div
+        className={styles.dialog}
+        ref={container}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        data-surface="update-confirm-install"
+      >
+        <div className={styles.head}>
+          <UpdateAppBadge />
+          <div className={styles.headText}>
+            <h2 className={styles.title} id={titleId}>{titleText}</h2>
+            <p className={styles.subtitle} id={descId}>{bodyText}</p>
+          </div>
+        </div>
+        <div className={styles.confirmActions}>
+          <button type="button" className="btn-sm" data-action="update-confirm-cancel" onClick={onCancel}>{t('cancel')}</button>
+          <button type="button" className="btn-sm btn-primary" data-action="update-confirm-proceed" data-autofocus="true" onClick={onConfirm}>{t('update_confirm_install_action')}</button>
+        </div>
+      </div>
+    </div>
+  </ModalPortal>
+}
+
+/** Modal installation hand-off and active-session confirmation, mounted once per renderer. */
 export function UpdateOverlays() {
-  const { status, surfaces } = useUpdateSnapshot()
+  const { status, surfaces, pendingConfirmation } = useUpdateSnapshot()
   return <>
     {surfaces.installingOverlay && <UpdateInstallingOverlay status={status} />}
+    {!surfaces.installingOverlay && pendingConfirmation && <UpdateConfirmInstallModal request={pendingConfirmation} />}
   </>
 }

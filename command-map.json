@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 849,
-    "pushDeclared": 93
+    "invokeDeclared": 850,
+    "pushDeclared": 95
   },
   "rows": [
     {
@@ -3121,6 +3121,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "updater:answer-install-confirm",
+      "kind": "invoke"
+    },
+    {
       "channel": "updater:check",
       "kind": "invoke"
     },
@@ -3746,6 +3750,14 @@
     },
     {
       "channel": "tray:open-settings",
+      "kind": "push"
+    },
+    {
+      "channel": "updater:confirm-install",
+      "kind": "push"
+    },
+    {
+      "channel": "updater:confirm-install-cancelled",
       "kind": "push"
     },
     {

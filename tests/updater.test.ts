@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerUpdaterHandlers, UPDATER_CHANNELS } from '../main/ipc/handlers/updater';
+import { PendingUpdateInstallConfirmations } from '../main/updater/confirm-requests';
 import { UpdateService, type PendingUpdate, type UpdateStatus } from '../main/updater/service';
 import { parseReleaseEnvelope } from '../main/updater/policy';
 import { serveVerifiedMacUpdate } from '../main/updater/platform';
@@ -688,6 +689,40 @@ void (async () => {
       await upgraded.dispose();
     } finally {
       await cleanDirectory(directory);
+    }
+  });
+  await h.test('in-app pre-install confirmation channel settles parked confirmations once and respects abort/clear', async () => {
+    const f = await setup();
+    try {
+      const settledIds: string[] = [];
+      const confirmations = new PendingUpdateInstallConfirmations(id => { settledIds.push(id); });
+      const registry = new ChannelRegistry();
+      registerUpdaterHandlers(registry, f.service, confirmations);
+      const call = (channel: string, args: unknown[] = []) => registry.lookup(channel)!({ channel, role: 'main', senderId: 1, args: args as never });
+
+      const first = confirmations.request({ version: '1.1.0', activeSessionCount: 1 });
+      equal(confirmations.size(), 1);
+      deepEqual(await call('updater:answer-install-confirm', [{ requestId: first.requestId, confirmed: true }]), { ok: true, settled: true });
+      equal(await first.confirmed, true);
+      equal(confirmations.size(), 0);
+      deepEqual(await call('updater:answer-install-confirm', [{ requestId: first.requestId, confirmed: false }]), { ok: true, settled: false });
+
+      const second = confirmations.request({ version: '1.1.0', activeSessionCount: 2 });
+      deepEqual(await call('updater:answer-install-confirm', [{ requestId: second.requestId, confirmed: false }]), { ok: true, settled: true });
+      equal(await second.confirmed, false);
+
+      const controller = new AbortController();
+      const aborted = confirmations.request({ version: '1.1.0', activeSessionCount: 1 }, controller.signal);
+      controller.abort();
+      equal(await aborted.confirmed, false);
+
+      const cleared = confirmations.request({ version: '1.1.0', activeSessionCount: 3 });
+      confirmations.clear();
+      equal(await cleared.confirmed, false);
+      equal(confirmations.size(), 0);
+      deepEqual(settledIds, [first.requestId, second.requestId, aborted.requestId, cleared.requestId]);
+    } finally {
+      await f.close();
     }
   });
   process.exitCode = await h.finish(join(__dirname, 'updater.result.json'), 'updater');
