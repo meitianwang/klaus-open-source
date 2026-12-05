@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { readTraeCredential, readTraeLoginDevice } from '../main/services/trae-credential';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { readTraeCredential, readTraeLoginDevice, traeStoragePath } from '../main/services/trae-credential';
 import type { Harness } from './harness';
 
 const salt = Buffer.from([77,212,194,230,184,49,98,9,14,82,179,199,166,115,59,164,28,178,70,43,130,154,181,138,25,107,57,219,87,23,117,36,244,155,175,127,8,232,214,141,38,167,46,55,193,169,90,47,31,5,165,24,146,174,242,148,151,50,182,42,56,170,221,88]);
@@ -18,9 +18,9 @@ function encoded(value: unknown): string {
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'klaus-trae-reader-'));
-  const directory = join(root, 'Library', 'Application Support', 'Trae CN', 'User', 'globalStorage');
+  const path = traeStoragePath(root);
+  const directory = dirname(path);
   await mkdir(directory, { recursive: true });
-  const path = join(directory, 'storage.json');
   const keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1', privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
   const user = { token: 'synthetic-access', refreshToken: 'synthetic-refresh', expiredAt: '2030-01-01T00:00:00.000Z', refreshExpiredAt: '2030-02-01T00:00:00.000Z', host: 'https://api.trae.cn', userId: 'synthetic-user', account: { username: 'Test User', email: '', unrelatedSecret: 'must-not-escape' } };
   const device = { privateKeyPEM: keys.privateKey, publicKeyPEM: keys.publicKey };
@@ -30,6 +30,15 @@ async function fixture() {
 }
 
 export function registerTraeCredentialTests(h: Harness): void {
+  h.test('local Trae storage path resolves macOS, Windows and Linux layouts while preserving custom-home isolation', () => {
+    const userHome = homedir();
+    assert.equal(traeStoragePath('/custom-home', 'darwin', {}), join('/custom-home', 'Library', 'Application Support', 'Trae CN', 'User', 'globalStorage', 'storage.json'));
+    assert.equal(traeStoragePath('/custom-home', 'win32', { APPDATA: 'D:\\Roaming' }), join('/custom-home', 'AppData', 'Roaming', 'Trae CN', 'User', 'globalStorage', 'storage.json'));
+    assert.equal(traeStoragePath(userHome, 'win32', { APPDATA: 'D:\\Roaming' }), join('D:\\Roaming', 'Trae CN', 'User', 'globalStorage', 'storage.json'));
+    assert.equal(traeStoragePath('/custom-home', 'linux', { XDG_CONFIG_HOME: '/custom-xdg' }), join('/custom-home', '.config', 'Trae CN', 'User', 'globalStorage', 'storage.json'));
+    assert.equal(traeStoragePath(userHome, 'linux', { XDG_CONFIG_HOME: '/custom-xdg' }), join('/custom-xdg', 'Trae CN', 'User', 'globalStorage', 'storage.json'));
+  });
+
   h.test('local Trae import returns only bounded account and associated device proof without changing source bytes', async () => {
     const f = await fixture();
     try {

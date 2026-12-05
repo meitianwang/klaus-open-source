@@ -47,9 +47,21 @@ function expiry(value: unknown): number {
   return milliseconds;
 }
 
+export function traeStoragePath(home = homedir(), platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'win32') {
+    const appData = home === homedir() && env.APPDATA ? env.APPDATA : join(home, 'AppData', 'Roaming');
+    return join(appData, 'Trae CN', 'User', 'globalStorage', 'storage.json');
+  }
+  if (platform === 'linux') {
+    const configHome = home === homedir() && env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(home, '.config');
+    return join(configHome, 'Trae CN', 'User', 'globalStorage', 'storage.json');
+  }
+  return join(home, 'Library', 'Application Support', 'Trae CN', 'User', 'globalStorage', 'storage.json');
+}
+
 async function readStore(home: string): Promise<Record<string, unknown>> {
   let file;
-  try { file = await open(join(home, 'Library', 'Application Support', 'Trae CN', 'User', 'globalStorage', 'storage.json'), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); }
+  try { file = await open(traeStoragePath(home), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); }
   catch (error) { throw new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'trae_local_not_found' : 'trae_local_unreadable'); }
   try {
     const info = await file.stat();
