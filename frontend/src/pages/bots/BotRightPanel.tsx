@@ -1312,10 +1312,6 @@ function UpNextSection({
         )}
       </div>
 
-      {upNext?.state.error && !running && (
-        <div className={styles.upNextErrorLine}>{upNext.state.error}</div>
-      )}
-
       {openItems.length === 0 ? (
         <div className={styles.panelQuietEmpty}>{t('bots_up_next_empty')}</div>
       ) : (

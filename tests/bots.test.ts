@@ -463,6 +463,8 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     const ephemeralSessions: Array<{ id: string; localWorkdir: string; sandboxMode: string; approvalPolicy: unknown }> = [];
     const retiredEphemeral: string[] = [];
     const homeSent: Array<{ sessionId: string; text: string }> = [];
+    const lookLogs: string[] = [];
+    let failNextLook = false;
 
     // 1. Pure slot math: never fires overnight (before 08:00 or after 20:00), skips weekends when weekdaysOnly=true,
     //    and arming at 13:30 does NOT catch up the 12:00 slot.
@@ -542,6 +544,15 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
         return { id };
       },
       async send(sessionId) {
+        if (failNextLook) {
+          failNextLook = false;
+          queueMicrotask(() => {
+            lookService.observeChatEvents([
+              { sessionId, type: 'api_error', terminal: true, error: 'Look-around timed out' },
+            ]);
+          });
+          return { ok: true };
+        }
         // Simulate the background read-only session invoking `bot_suggest_next_step` twice
         // (one duplicate of a dismissed suggestion, one fresh actionable suggestion) and finishing.
         queueMicrotask(() => {
@@ -578,6 +589,7 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
       },
       isChineseLocale: () => true,
       emitChanged: () => {},
+      log: message => { lookLogs.push(message); },
     });
 
     fakeNow = monday1605;
@@ -610,6 +622,18 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     assert.equal(startedRes.sessionId, devBot.homeSessionId);
     assert.equal(homeSent.length, 1);
     assert.match(homeSent[0]!.text, /Delete the stale release\/0\.7\.29 branch/);
+
+    // A failed look-around logs internally and preserves the previous successful lastLookedAt timestamp.
+    const lastSuccessAt = secondSnap.state.lastLookedAt;
+    assert.ok(typeof lastSuccessAt === 'number' && lastSuccessAt > 0);
+    fakeNow += 30 * 60_000;
+    failNextLook = true;
+    await lookService.lookNow(devBot.id);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const afterFailureSnap = lookService.snapshotForBot(bots.get(devBot.id)!);
+    assert.equal(afterFailureSnap.state.lastLookedAt, lastSuccessAt);
+    assert.equal(afterFailureSnap.state.error, 'Look-around timed out');
+    assert.ok(lookLogs.some(line => line.includes('Look-around timed out')));
 
     await lookService.close();
   });

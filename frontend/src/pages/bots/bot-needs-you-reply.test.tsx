@@ -249,6 +249,25 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       channels: [],
       connectors: [],
       channelSessions: [],
+      upNext: {
+        state: {
+          running: false,
+          lastLookedAt: 100,
+          nextAt: null,
+          error: 'Look-around timed out',
+          seenAt: 0,
+        },
+        items: [
+          {
+            id: 'sug-1',
+            title: 'Verify pending release notes',
+            why: 'Draft is still waiting for final publish.',
+            ask: 'Review and publish the release notes.',
+            createdAt: 100,
+            status: 'open',
+          },
+        ],
+      },
     }
     ;(globalThis as any).window.klaus.bots.activity = async () => mockActivity
 
@@ -343,6 +362,10 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     // Only ONE text <input> should exist across all three Needs You cards (the coordinator card only!)
     const inputCount = (html.match(/<input\b/g) ?? []).length
     expect(inputCount).toBe(1)
+
+    // Up Next keeps rendering open suggestions without exposing internal look-around errors
+    expect(html).toContain('Verify pending release notes')
+    expect(html).not.toContain('Look-around timed out')
 
     // Sidebar tooltip policy holds (zero title / data-klaus-tip attributes)
     expect(html).not.toContain(' title=')

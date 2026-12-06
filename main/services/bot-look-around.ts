@@ -370,6 +370,7 @@ export class BotLookAroundService {
     const rec = this.recordFor(bot.id, now);
     const active = this.runningByBot.get(bot.id);
     const latestFinished = [...rec.runs].reverse().find(r => r.endedAt !== undefined);
+    const latestSuccessful = [...rec.runs].reverse().find(r => r.endedAt !== undefined && !r.error);
     const lastStartedAt = rec.runs.at(-1)?.startedAt;
     const nextAt = bot.paused || !bot.lookAround.on
       ? null
@@ -382,9 +383,9 @@ export class BotLookAroundService {
       state: {
         running: Boolean(active),
         ...(active?.sessionId ? { runSessionId: active.sessionId } : {}),
-        ...(latestFinished?.endedAt ? { lastLookedAt: latestFinished.endedAt } : {}),
-        ...(latestFinished?.endedAt && latestFinished.startedAt
-          ? { tookMs: Math.max(0, latestFinished.endedAt - latestFinished.startedAt) }
+        ...(latestSuccessful?.endedAt ? { lastLookedAt: latestSuccessful.endedAt } : {}),
+        ...(latestSuccessful?.endedAt && latestSuccessful.startedAt
+          ? { tookMs: Math.max(0, latestSuccessful.endedAt - latestSuccessful.startedAt) }
           : {}),
         nextAt,
         error: !active && latestFinished?.error ? latestFinished.error : null,
@@ -797,6 +798,7 @@ export class BotLookAroundService {
           ...incomingByKey.values(),
         ].slice(-MAX_STORED_SUGGESTIONS);
       } else if (outcome.status === 'failed') {
+        this.deps.log?.(`look-around failed for ${bot.id} (${trigger}): ${outcome.error || 'unknown error'}`);
         if (trigger === 'scheduled') {
           latestRec.consecutiveFailures += 1;
           if (latestRec.consecutiveFailures >= MAX_CONSECUTIVE_AUTO_FAILURES) {
@@ -810,6 +812,7 @@ export class BotLookAroundService {
     } catch (error) {
       const finishedAt = this.now();
       const msg = errorMessage(error);
+      this.deps.log?.(`look-around failed for ${bot.id} (${trigger}): ${msg}`);
       this.settleActiveRun(active, { status: 'failed', error: msg });
       const latestRec = this.recordFor(bot.id, finishedAt);
       const runEntry = createdSessionId ? latestRec.runs.find(r => r.sessionId === createdSessionId) : undefined;
