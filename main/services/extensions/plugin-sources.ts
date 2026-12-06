@@ -37,7 +37,8 @@ export class PluginSources {
   }
   private check(): void { if (this.closed) throw new Error('Plugin acquisition is closed'); }
   private async command(cwd: string, args: string[]): Promise<string> {
-    this.check(); const result = await this.git.run(cwd, args, { maxBytes: 1024 * 1024 });
+    // core.longpaths lets git on Windows check out paths beyond MAX_PATH; a deep plugin repository fails to clone without it. No-op on other platforms.
+    this.check(); const result = await this.git.run(cwd, ['-c', 'core.longpaths=true', ...args], { maxBytes: 1024 * 1024 });
     if (result.code !== 0) throw new Error(gitError(result, 'Plugin git operation failed')); this.check(); return result.stdout.trim();
   }
   private async copy(source: string, target: string, options: PluginStageOptions = {}): Promise<void> {

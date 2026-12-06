@@ -148,7 +148,8 @@ export class PluginMarketplaceService {
   }
   private async command(cwd: string, args: string[], signal: AbortSignal): Promise<string> {
     checkCancelled(signal);
-    const result = await this.git.run(cwd, ['-c', 'core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes', ...args], { maxBytes: 1024 ** 2 });
+    // core.longpaths lets git on Windows check out paths beyond MAX_PATH; a deep marketplace repository (submodules included) fails to clone without it. No-op on other platforms.
+    const result = await this.git.run(cwd, ['-c', 'core.longpaths=true', '-c', 'core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes', ...args], { maxBytes: 1024 ** 2 });
     checkCancelled(signal); if (result.code !== 0) throw new Error(gitError(result, 'Marketplace git operation failed')); return result.stdout.trim();
   }
   private async clone(source: Source, signal: AbortSignal): Promise<Content> {
