@@ -390,6 +390,10 @@ expose('klaus', {
       call('session:mention-candidates', opts),
     runtimeState: (sessionIds?: string[]): Promise<import('../../contracts/session-runtime').SessionRuntimeRead> =>
       call('session:runtime-state', sessionIds ? { sessionIds } : undefined),
+    unreadList: (opts?: { hostId?: string }): Promise<{ unreadSessionIds: string[] }> =>
+      call('session:unread-list', opts),
+    markRead: (sessionIds?: string[], opts?: { all?: boolean }): Promise<{ unreadSessionIds: string[] }> =>
+      call('session:mark-read', opts?.all ? { all: true } : { sessionIds: sessionIds ?? [] }),
     listArchived: () => call('session:list-archived'),
     retainView: (sessionId: string, viewId: string) => call('session:view-retain', { sessionId, viewId }),
     releaseView: (sessionId: string, viewId: string) => call('session:view-release', { sessionId, viewId }),
@@ -2120,6 +2124,8 @@ expose('klaus', {
      */
     appPreferencesChanged: (cb: (payload: { key: string }) => void): Unsubscribe =>
       subscribe('app:preferences-changed', (payload: { key: string }) => cb(payload)),
+    sessionUnreadChanged: (cb: (payload: { unreadSessionIds: string[]; hostId?: string }) => void): Unsubscribe =>
+      subscribe('session:unread-changed', (payload: { unreadSessionIds: string[]; hostId?: string }) => cb(payload)),
     /**
      * The keymap changed on the host side: a binding was set/removed/reset, so
      * the stored accelerators, the native menu and the os-global hotkeys all

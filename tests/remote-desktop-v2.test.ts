@@ -6,7 +6,11 @@ import { tmpdir } from 'node:os';
 import { join, normalize } from 'node:path';
 import { describe, it } from 'node:test';
 import WebSocket, { WebSocketServer } from 'ws';
-import { DESKTOP_REMOTE_PROTOCOL_VERSION } from '../contracts/desktop-remote';
+import { DESKTOP_REMOTE_PROTOCOL_VERSION, desktopRemoteChannelAllowed, desktopRemoteEventAllowed } from '../contracts/desktop-remote';
+import { ChannelRegistry } from '../main/ipc/registry';
+import { registerSessionHandlers } from '../main/ipc/handlers/sessions';
+import { kvGet, kvSet } from '../main/services/settings';
+import { parseSidebarUnreadSessions, serializeSidebarUnreadSessions, SIDEBAR_UNREAD_SESSIONS_KEY } from '../shared/sidebar-preferences';
 import { DeviceProjectService, validateSafeCloneUrl } from '../main/services/device-projects';
 import { DirectDesktopServer, generateDirectTlsMaterial } from '../main/services/mobile/direct-server';
 import { RemoteDesktopClient } from '../main/services/remote-desktop-client';
@@ -650,6 +654,53 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       await client.close();
       await new Promise<void>(resolve => httpServer.close(() => resolve()));
       rmSync(clientDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exposes session:unread-list, session:mark-read, and session:unread-changed on the remote desktop allowlist and persists read mutations', async () => {
+    assert.equal(desktopRemoteChannelAllowed('session:unread-list'), true);
+    assert.equal(desktopRemoteChannelAllowed('session:mark-read'), true);
+    assert.equal(desktopRemoteEventAllowed('session:unread-changed'), true);
+    assert.equal(desktopRemoteChannelAllowed('settings:kv:get'), false);
+    assert.equal(desktopRemoteChannelAllowed('settings:kv:set'), false);
+
+    const configRoot = mkdtempSync(join(tmpdir(), 'klaus-rd-unread-'));
+    try {
+      let unreadChangedCalls = 0;
+      const registry = new ChannelRegistry();
+      registerSessionHandlers(registry, {
+        sessions: {} as any,
+        state: {} as any,
+        events: {} as any,
+        configRoot,
+        chooseExportPath: async () => undefined,
+        onUnreadChanged: () => {
+          unreadChangedCalls += 1;
+        },
+      });
+
+      const invoke = async (channel: string, payload: Record<string, unknown>) =>
+        await registry.lookup(channel)!({ role: 'main', senderId: 1, channel, args: [payload as any] });
+
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(['s1', 's2', 's3']), configRoot);
+      const initial = await invoke('session:unread-list', {});
+      assert.deepEqual(initial, { unreadSessionIds: ['s1', 's2', 's3'] });
+
+      const afterPartial = await invoke('session:mark-read', { sessionIds: ['s2'] });
+      assert.deepEqual(afterPartial, { unreadSessionIds: ['s1', 's3'] });
+      assert.equal(unreadChangedCalls, 1);
+      assert.deepEqual(parseSidebarUnreadSessions(kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, configRoot)), ['s1', 's3']);
+
+      const repeat = await invoke('session:mark-read', { sessionIds: ['s2'] });
+      assert.deepEqual(repeat, { unreadSessionIds: ['s1', 's3'] });
+      assert.equal(unreadChangedCalls, 1);
+
+      const afterAll = await invoke('session:mark-read', { all: true });
+      assert.deepEqual(afterAll, { unreadSessionIds: [] });
+      assert.equal(unreadChangedCalls, 2);
+      assert.deepEqual(parseSidebarUnreadSessions(kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, configRoot)), []);
+    } finally {
+      rmSync(configRoot, { recursive: true, force: true });
     }
   });
 });

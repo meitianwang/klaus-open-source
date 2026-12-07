@@ -42,6 +42,12 @@ export function mapDeviceIdentities(value: unknown, hostId: string, direction: '
         out[key] = item.map(entry => (typeof entry === 'string' && entry ? identity(entry) : entry))
         continue
       }
+      if ((typed?.channel === 'session:unread-list' || typed?.channel === 'session:mark-read' || typed?.channel === 'session:unread-changed')
+        && (key === 'sessionIds' || key === 'unreadSessionIds')
+        && Array.isArray(item)) {
+        out[key] = item.map(entry => (typeof entry === 'string' && entry ? identity(entry) : entry))
+        continue
+      }
       // Requests have one typed envelope. Their contents and user-selected data
       // must not gain routing semantics merely by containing an identity key.
       if (typed?.kind === 'request' && !(typed.channel === 'agents:save-tasks' && key === 'tasks')) continue

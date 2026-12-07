@@ -393,6 +393,9 @@ function startRemoteEvents(): void {
       const updated = { ...args[0], hostId: frame.hostId, hostName: knownDevices.find(d => d.id === frame.hostId)?.name || frame.hostId }
       sessionCatalog.upsertSession('session:list', frame.hostId, updated)
     }
+    if (frame.channel === 'session:unread-changed' && args[0] && typeof args[0] === 'object') {
+      args[0] = { ...args[0], hostId: frame.hostId }
+    }
     await Promise.all([...(remoteListeners.get(frame.channel) || [])].map(async listener => {
       try { await listener(...args) }
       catch (error) { console.error('[remote-device] event failed', error); throw error }
@@ -493,6 +496,80 @@ async function allDeviceSessionRuntimeState(input: unknown): Promise<{ sessions:
   }
 }
 
+async function allDeviceSessionUnreadList(input: unknown): Promise<{ unreadSessionIds: string[] }> {
+  const targetHostId = typeof (input as any)?.hostId === 'string' ? (input as any).hostId.trim() : ''
+  if (targetHostId) {
+    const remoteReply = await callOnDevice(targetHostId, 'session:unread-list', {}).catch(() => ({ unreadSessionIds: [] }))
+    return {
+      unreadSessionIds: Array.isArray(remoteReply?.unreadSessionIds) ? remoteReply.unreadSessionIds : [],
+    }
+  }
+  const localReply = await callLocal('session:unread-list', {})
+  const connectedHosts = knownDevices.filter(device => device.connected && device.status === 'online')
+  if (connectedHosts.length === 0) {
+    return {
+      unreadSessionIds: Array.isArray(localReply?.unreadSessionIds) ? localReply.unreadSessionIds : [],
+    }
+  }
+  const remoteReplies = await Promise.all(
+    connectedHosts.map(device =>
+      callOnDevice(device.id, 'session:unread-list', {}).catch(() => ({ unreadSessionIds: [] })),
+    ),
+  )
+  return {
+    unreadSessionIds: [
+      ...(Array.isArray(localReply?.unreadSessionIds) ? localReply.unreadSessionIds : []),
+      ...remoteReplies.flatMap(reply => (Array.isArray(reply?.unreadSessionIds) ? reply.unreadSessionIds : [])),
+    ],
+  }
+}
+
+async function allDeviceSessionMarkRead(input: unknown): Promise<{ unreadSessionIds: string[] }> {
+  const clearAll = (input as any)?.all === true
+  if (clearAll) {
+    const connectedHosts = knownDevices.filter(device => device.connected && device.status === 'online')
+    const [localReply, ...remoteReplies] = await Promise.all([
+      callLocal('session:mark-read', { all: true }),
+      ...connectedHosts.map(device =>
+        callOnDevice(device.id, 'session:mark-read', { all: true }).catch(() => ({ unreadSessionIds: [] })),
+      ),
+    ])
+    return {
+      unreadSessionIds: [
+        ...(Array.isArray(localReply?.unreadSessionIds) ? localReply.unreadSessionIds : []),
+        ...remoteReplies.flatMap(reply => (Array.isArray(reply?.unreadSessionIds) ? reply.unreadSessionIds : [])),
+      ],
+    }
+  }
+  const rawIds = Array.isArray((input as any)?.sessionIds) ? ((input as any).sessionIds as string[]) : []
+  const localIds: string[] = []
+  const byHost = new Map<string, string[]>()
+  for (const id of rawIds) {
+    if (typeof id !== 'string' || !id) continue
+    const parsed = parseDeviceIdentity(id)
+    if (!parsed) {
+      localIds.push(id)
+      continue
+    }
+    const bucket = byHost.get(parsed.hostId) ?? []
+    bucket.push(id)
+    byHost.set(parsed.hostId, bucket)
+  }
+  const tasks: Array<Promise<{ unreadSessionIds: string[] }>> = []
+  if (localIds.length > 0) {
+    tasks.push(callLocal('session:mark-read', { sessionIds: localIds }))
+  }
+  for (const [hostId, hostSessionIds] of byHost.entries()) {
+    tasks.push(
+      callOnDevice(hostId, 'session:mark-read', { sessionIds: hostSessionIds }).catch(() => ({ unreadSessionIds: [] })),
+    )
+  }
+  const replies = await Promise.all(tasks)
+  return {
+    unreadSessionIds: replies.flatMap(reply => (Array.isArray(reply?.unreadSessionIds) ? reply.unreadSessionIds : [])),
+  }
+}
+
 async function allDeviceSessions(channel: CatalogChannel): Promise<any[]> {
   await bootstrapRemoteDesktopCache()
   const local = await callLocal(channel)
@@ -505,7 +582,7 @@ const REMOTE_READ_CHANNELS = new Set<string>([
   'session:get-workdir', 'session:get-resolved-workdir',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',
-  'session:get-fast-mode', 'session:get-spec-mode', 'session:get-permission-mode', 'session:runtime-state',
+  'session:get-fast-mode', 'session:get-spec-mode', 'session:get-permission-mode', 'session:runtime-state', 'session:unread-list',
   'projects:list', 'projects:resolve-root', 'workspaces:list',
   'device-projects:context', 'device-projects:browse', 'device-projects:validate',
   'git:branches', 'git:status', 'worktree:status',
@@ -607,6 +684,8 @@ const MISS_IS_UNDEFINED = new Set(['settings:kv:get'])
 export function call(channel: string, ...args: unknown[]): Promise<any> {
   if (channel === 'session:list' || channel === 'session:list-archived') return allDeviceSessions(channel)
   if (channel === 'session:runtime-state') return allDeviceSessionRuntimeState(args[0])
+  if (channel === 'session:unread-list') return allDeviceSessionUnreadList(args[0])
+  if (channel === 'session:mark-read') return allDeviceSessionMarkRead(args[0])
   if (channel.startsWith('projects:') || channel === 'workspaces:list') return callLocal(channel, ...args)
   if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || ['worktree:list', 'worktree:configure', 'worktree:storage-delete'].includes(channel)) {
     return callLocal(channel, ...args)

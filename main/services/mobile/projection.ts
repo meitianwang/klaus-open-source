@@ -147,9 +147,30 @@ export class MobileProjection {
     private readonly unread: ReadonlySet<string> = new Set(),
     private readonly awaitingInput: ReadonlySet<string> = new Set(),
     private readonly configRoot?: string,
+    private readonly resolveMissingCatalogRows?: (ids: string[]) => Promise<JsonObject[]>,
   ) {}
   async sessions(): Promise<JsonObject[]> {
-    const rawRows = this.catalogRows ? await this.catalogRows() : rows(await this.call('session:list'));
+    let rawRows = this.catalogRows ? await this.catalogRows() : rows(await this.call('session:list'));
+    if (this.catalogRows && this.resolveMissingCatalogRows) {
+      const present = new Set(rawRows.map(row => string(row.id)).filter(Boolean));
+      const attentionIds = new Set<string>([
+        ...this.working,
+        ...this.awaiting,
+        ...this.awaitingInput,
+        ...this.unread,
+      ]);
+      const missing = [...attentionIds].filter(id => id && !present.has(id));
+      if (missing.length > 0) {
+        const extra = await this.resolveMissingCatalogRows(missing);
+        for (const row of extra) {
+          const id = string(row.id);
+          if (id && !present.has(id)) {
+            present.add(id);
+            rawRows = [...rawRows, row];
+          }
+        }
+      }
+    }
     return rawRows
       .filter(row => {
         const role = string(row.botRole);

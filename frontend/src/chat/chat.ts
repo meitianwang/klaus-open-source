@@ -6,6 +6,7 @@ import { subscribePredictionRefresh } from './composer/prediction-refresh'
 import { friendComposeMetadata, friendComposeTarget, friendIntentEditable, friendSendLabel, reconcileFriendComposeContext, hasFriendQuoteInstruction, type FriendComposeContext } from './composer/friend-compose'
 import { mountFriendIntentSelect, type FriendIntentSelectApi } from './composer/friend-intent-select'
 import { friendMessageUnreadTracker } from './friend-unread'
+import { filterLocalUnreadSessionIds, mergeScopedUnreadSessionIds } from './sidebar/remote-unread'
 import { mediaInputMime } from '../../../shared/media-input'
 import { createQueueRemovalRequest, type RemovalRequest } from '../../bridge/queue-removal'
 import { applyStorageChange } from './storage-cleanup'
@@ -1607,6 +1608,10 @@ function isSidebarSessionWorking(sessionId: string) {
   })
 }
 
+function isChatWindowFocused() {
+  return typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()
+}
+
 function isSessionOpenInChatView(sessionId: string) {
   const settingsOpen = typeof document !== 'undefined' && !!document.getElementById('settings-view')?.classList.contains('active')
   const groupRoomOpen = typeof activeBotGroupRoomId !== 'undefined' && !!activeBotGroupRoomId
@@ -1619,6 +1624,10 @@ function isSessionOpenInChatView(sessionId: string) {
 }
 ;(window as any).klausIsSessionOpenInChatView = isSessionOpenInChatView
 
+function isSessionActivelyViewedInFocusedChat(sessionId: string) {
+  return isSessionOpenInChatView(sessionId) && isChatWindowFocused()
+}
+
 function isSidebarSessionCompleteUnread(sessionId: string) {
   return !!sessionId && sidebarCompletedSessions.has(sessionId) && !isSidebarSessionWorking(sessionId)
 }
@@ -1630,6 +1639,8 @@ function sidebarSessionStatusKind(sessionId: string) {
 }
 
 let sidebarUnreadRevision = 0
+const hydratedRemoteUnreadHosts = new Set<string>()
+const remoteUnreadRevisionByHost = new Map<string, number>()
 
 function writeSidebarCompletedMirror() {
   persistLocalValue(SIDEBAR_COMPLETED_MIRROR_KEY, serializeSidebarUnreadSessions(sidebarCompletedSessions))
@@ -1637,7 +1648,8 @@ function writeSidebarCompletedMirror() {
 
 function persistSidebarCompletedSessions() {
   sidebarUnreadRevision += 1
-  unreadSessionsQueue.commit(serializeSidebarUnreadSessions(sidebarCompletedSessions))
+  writeSidebarCompletedMirror()
+  unreadSessionsQueue.commit(serializeSidebarUnreadSessions(filterLocalUnreadSessionIds(sidebarCompletedSessions)))
 }
 
 function replaceSidebarCompletedSessions(ids: Iterable<string>): boolean {
@@ -1649,29 +1661,78 @@ function replaceSidebarCompletedSessions(ids: Iterable<string>): boolean {
   return true
 }
 
+function replaceScopedSidebarCompletedSessions(hostId: string | null, scopedIds: Iterable<string>): boolean {
+  return replaceSidebarCompletedSessions(mergeScopedUnreadSessionIds(sidebarCompletedSessions, hostId, scopedIds))
+}
+
+function applyRemoteHostUnreadSessions(hostId: string, rawIds: Iterable<string>) {
+  if (!hostId) return
+  const parsed = parseSidebarUnreadSessions([...rawIds]).filter(id => parseDeviceIdentity(id)?.hostId === hostId)
+  const openId = window.currentSessionId || ''
+  const openOnHost = Boolean(openId && parseDeviceIdentity(openId)?.hostId === hostId && isSessionActivelyViewedInFocusedChat(openId))
+  const filtered = openOnHost ? parsed.filter(id => id !== openId) : parsed
+  const nextSet = new Set(filtered)
+  let clearedFriendUnread = false
+  let clearedChannelUnread = false
+  for (const prevId of [...sidebarCompletedSessions]) {
+    if (parseDeviceIdentity(prevId)?.hostId !== hostId) continue
+    if (!nextSet.has(prevId)) {
+      if (sharedFriendUnread().clearSession(prevId)) clearedFriendUnread = true
+      if (typeof sharedChannelUnread === 'function' && sharedChannelUnread().clearSession(prevId)) clearedChannelUnread = true
+    }
+  }
+  const changed = replaceScopedSidebarCompletedSessions(hostId, filtered)
+  if (filtered.length !== parsed.length && openId) {
+    void klausApi.session?.markRead?.([openId]).catch(() => {})
+  }
+  if (changed || clearedFriendUnread || clearedChannelUnread) {
+    renderSessionList()
+    syncSidebarToolbar()
+    syncApprovalBadge()
+  }
+}
+
+async function refreshRemoteHostUnreadSessions(hostId: string) {
+  if (!hostId) return
+  const rev = (remoteUnreadRevisionByHost.get(hostId) ?? 0) + 1
+  remoteUnreadRevisionByHost.set(hostId, rev)
+  let reply: { unreadSessionIds?: string[] } | undefined
+  try { reply = await klausApi.session?.unreadList?.({ hostId }) } catch { return }
+  if ((remoteUnreadRevisionByHost.get(hostId) ?? 0) !== rev) return
+  hydratedRemoteUnreadHosts.add(hostId)
+  applyRemoteHostUnreadSessions(hostId, Array.isArray(reply?.unreadSessionIds) ? reply.unreadSessionIds : [])
+}
+
 async function hydrateSidebarUnreadSessions() {
   const revision = sidebarUnreadRevision
   let stored: unknown
   try { stored = await klausApi.settings?.kv?.get?.(SIDEBAR_UNREAD_SESSIONS_KEY) } catch { return }
   if (!mayApplyAsyncState(revision, sidebarUnreadRevision)) return
   if (stored === null || stored === undefined) {
-    if (sidebarCompletedSessions.size > 0) {
-      await seedSidebarUiState(unreadSessionsQueue, SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(sidebarCompletedSessions), SIDEBAR_COMPLETED_MIRROR_KEY)
+    const localSeed = filterLocalUnreadSessionIds(sidebarCompletedSessions)
+    if (localSeed.length > 0) {
+      await seedSidebarUiState(unreadSessionsQueue, SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(localSeed), SIDEBAR_COMPLETED_MIRROR_KEY)
     }
     return
   }
-  const parsed = parseSidebarUnreadSessions(stored)
+  const rawParsed = parseSidebarUnreadSessions(stored)
+  const parsed = rawParsed.filter(id => !parseDeviceIdentity(id))
   const openId = window.currentSessionId || ''
-  const openInChat = Boolean(openId && isSessionOpenInChatView(openId))
+  const openInChat = Boolean(openId && !parseDeviceIdentity(openId) && isSessionActivelyViewedInFocusedChat(openId))
   const filtered = openInChat ? parsed.filter(id => id !== openId) : parsed
   const clearedChannel = openInChat && typeof sharedChannelUnread === 'function' ? sharedChannelUnread().clearSession(openId) : false
-  const changed = replaceSidebarCompletedSessions(filtered)
-  unreadSessionsQueue.noteDurable(serializeSidebarUnreadSessions(parsed))
-  if (filtered.length !== parsed.length) persistSidebarCompletedSessions()
+  const changed = replaceScopedSidebarCompletedSessions(null, filtered)
+  unreadSessionsQueue.noteDurable(serializeSidebarUnreadSessions(rawParsed))
+  if (filtered.length !== rawParsed.length) persistSidebarCompletedSessions()
   if (changed || clearedChannel) {
     renderSessionList()
     syncSidebarToolbar()
     syncApprovalBadge()
+  }
+  for (const host of cachedDevices().hosts) {
+    if (host.connected === true && host.status === 'online' && !hydratedRemoteUnreadHosts.has(host.id)) {
+      void refreshRemoteHostUnreadSessions(host.id)
+    }
   }
 }
 
@@ -1680,23 +1741,25 @@ async function applyRemoteSidebarUnreadChange() {
   let stored: unknown
   try { stored = await klausApi.settings?.kv?.get?.(SIDEBAR_UNREAD_SESSIONS_KEY) } catch { return }
   if (!mayApplyAsyncState(revision, sidebarUnreadRevision)) return
-  const parsed = parseSidebarUnreadSessions(stored)
+  const rawParsed = parseSidebarUnreadSessions(stored)
+  const parsed = rawParsed.filter(id => !parseDeviceIdentity(id))
   const openId = window.currentSessionId || ''
-  const filtered = openId && isSessionOpenInChatView(openId) && (typeof document === 'undefined' || document.hasFocus())
+  const filtered = openId && !parseDeviceIdentity(openId) && isSessionActivelyViewedInFocusedChat(openId)
     ? parsed.filter(id => id !== openId)
     : parsed
   const nextSet = new Set(filtered)
   let clearedFriendUnread = false
   let clearedChannelUnread = false
   for (const prevId of [...sidebarCompletedSessions]) {
+    if (parseDeviceIdentity(prevId)) continue
     if (!nextSet.has(prevId)) {
       if (sharedFriendUnread().clearSession(prevId)) clearedFriendUnread = true
       if (typeof sharedChannelUnread === 'function' && sharedChannelUnread().clearSession(prevId)) clearedChannelUnread = true
     }
   }
-  const changed = replaceSidebarCompletedSessions(filtered)
-  unreadSessionsQueue.noteDurable(serializeSidebarUnreadSessions(parsed))
-  if (filtered.length !== parsed.length) persistSidebarCompletedSessions()
+  const changed = replaceScopedSidebarCompletedSessions(null, filtered)
+  unreadSessionsQueue.noteDurable(serializeSidebarUnreadSessions(rawParsed))
+  if (filtered.length !== rawParsed.length) persistSidebarCompletedSessions()
   if (changed || clearedFriendUnread || clearedChannelUnread) {
     renderSessionList()
     syncSidebarToolbar()
@@ -1805,17 +1868,21 @@ function markSidebarSessionCompleted(sessionId: string) {
     const known = typeof findKnownSession === 'function' ? findKnownSession(sessionId) : null
     if (isInternalBotMemberOrLookSession(sessionId, known)) return
   }
-  if (isSessionOpenInChatView(sessionId)) {
+  const isRemote = typeof parseDeviceIdentity === 'function' && !!parseDeviceIdentity(sessionId)
+  if (isSessionActivelyViewedInFocusedChat(sessionId)) {
     if (typeof sharedChannelUnread === 'function') sharedChannelUnread().noteTurnAborted(sessionId)
     const hadChannelUnread = typeof sharedChannelUnread === 'function' && sharedChannelUnread().countOf(sessionId) > 0
-    if (sidebarCompletedSessions.has(sessionId) || hadChannelUnread) markSidebarSessionSeen(sessionId)
-    const isRemote = typeof parseDeviceIdentity === 'function' && !!parseDeviceIdentity(sessionId)
+    if (sidebarCompletedSessions.has(sessionId) || hadChannelUnread) {
+      markSidebarSessionSeen(sessionId)
+    } else if (isRemote) {
+      void klausApi.session?.markRead?.([sessionId]).catch(() => {})
+    }
     const openBot = !isRemote && typeof findBotByHomeSessionId === 'function' ? findBotByHomeSessionId(sessionId) : null
     if (openBot && typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(openBot.id, { notify: true })
     return
   }
   const dispatchedOwner = typeof resolveDispatchedOwnerBot === 'function' ? resolveDispatchedOwnerBot(sessionId) : null
-  if (dispatchedOwner?.bot.homeSessionId && isSessionOpenInChatView(dispatchedOwner.bot.homeSessionId)) {
+  if (dispatchedOwner?.bot.homeSessionId && isSessionActivelyViewedInFocusedChat(dispatchedOwner.bot.homeSessionId)) {
     if (!dispatchedOwner.isChannel) {
       if (sidebarCompletedSessions.has(sessionId)) markSidebarSessionSeen(sessionId)
       if (typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(dispatchedOwner.bot.id, { notify: true })
@@ -1836,14 +1903,15 @@ function markSidebarSessionCompleted(sessionId: string) {
     ? sharedChannelUnread().noteTurnCompleted(sessionId, { knownChannel: knownChannelVerdict(sessionId) })
     : false
   sidebarCompletedSessions.add(sessionId)
-  persistSidebarCompletedSessions()
+  if (isRemote) writeSidebarCompletedMirror()
+  else persistSidebarCompletedSessions()
   if (before !== sidebarSessionStatusKind(sessionId) || channelChanged) {
     renderSessionList()
     syncSidebarToolbar()
   }
 }
 
-function markSidebarSessionSeen(sessionId: string, { render = true } = {}) {
+function markSidebarSessionSeen(sessionId: string, { render = true, syncRemote = true } = {}) {
   // Friend-message and channel-message unread ledgers settle on the same
   // open/seen paths as turn-completion unread, so opening a session clears all
   // unread state at once.
@@ -1857,7 +1925,12 @@ function markSidebarSessionSeen(sessionId: string, { render = true } = {}) {
   if (!sessionId || !sidebarCompletedSessions.has(sessionId)) return
   const before = sidebarSessionStatusKind(sessionId)
   sidebarCompletedSessions.delete(sessionId)
-  persistSidebarCompletedSessions()
+  if (parseDeviceIdentity(sessionId)) {
+    writeSidebarCompletedMirror()
+    if (syncRemote) void klausApi.session?.markRead?.([sessionId]).catch(() => {})
+  } else {
+    persistSidebarCompletedSessions()
+  }
   if (render && before !== sidebarSessionStatusKind(sessionId)) renderSessionList()
 }
 
@@ -10083,10 +10156,15 @@ function renderSidebarActivityView() {
     markAll.className = 'sidebar-activity-mark-all'
     markAll.textContent = tt('activity_mark_all_read') || 'Mark all as read'
     markAll.addEventListener('click', () => {
+      const remoteSeenIds: string[] = []
       for (const session of sessions) {
-        if (classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats' && isSidebarSessionCompleteUnread(session.id)) markSidebarSessionSeen(session.id, { render: false })
+        if (classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats' && isSidebarSessionCompleteUnread(session.id)) {
+          if (parseDeviceIdentity(session.id)) remoteSeenIds.push(session.id)
+          markSidebarSessionSeen(session.id, { render: false, syncRemote: false })
+        }
       }
       persistSidebarCompletedSessions()
+      if (remoteSeenIds.length > 0) void klausApi.session?.markRead?.(remoteSeenIds).catch(() => {})
       renderSessionList()
       syncSidebarToolbar()
       syncApprovalBadge()
@@ -18389,9 +18467,25 @@ window.addEventListener('klaus:devices-changed', () => {
     const remote = parseDeviceIdentity(s.id)
     return !remote || connected.has(remote.hostId)
   })
+  for (const id of [...sidebarCompletedSessions]) {
+    const remote = parseDeviceIdentity(id)
+    if (remote && !connected.has(remote.hostId)) {
+      sidebarCompletedSessions.delete(id)
+      hydratedRemoteUnreadHosts.delete(remote.hostId)
+    }
+  }
+  writeSidebarCompletedMirror()
+  for (const hostId of [...hydratedRemoteUnreadHosts]) {
+    if (!connected.has(hostId)) hydratedRemoteUnreadHosts.delete(hostId)
+  }
   for (const host of cachedDevices().hosts) {
-    if (host.connected === true && host.status === 'online' && !hasRemoteHostProjectRegistry(host.id)) {
-      void refreshRemoteHostProjects(host.id, { render: true, refreshWorkdir: false })
+    if (host.connected === true && host.status === 'online') {
+      if (!hasRemoteHostProjectRegistry(host.id)) {
+        void refreshRemoteHostProjects(host.id, { render: true, refreshWorkdir: false })
+      }
+      if (!hydratedRemoteUnreadHosts.has(host.id)) {
+        void refreshRemoteHostUnreadSessions(host.id)
+      }
     }
   }
   renderSessionList()
@@ -18405,7 +18499,14 @@ window.addEventListener('klaus:device-status', (event) => {
   if (!hostId || !status) return
   const prev = lastKnownHostOnline.get(hostId)
   lastKnownHostOnline.set(hostId, status)
-  if (status === 'online' && prev && prev !== 'online') {
+  if (status !== 'online') {
+    hydratedRemoteUnreadHosts.delete(hostId)
+    return
+  }
+  if (!prev || prev !== 'online' || !hydratedRemoteUnreadHosts.has(hostId)) {
+    void refreshRemoteHostUnreadSessions(hostId)
+  }
+  if (prev && prev !== 'online') {
     void refreshRemoteHostProjects(hostId, { render: true, refreshWorkdir: false })
     const auditTargets = new Set<string>()
     for (const id of runningSessions) {
@@ -19263,9 +19364,16 @@ klausApi.on.appPreferencesChanged?.(({ key }: { key?: string }) => {
   // one transaction), so it arrives under its own broadcast key.
   if (key === SIDEBAR_PROJECT_ORDER_CHANGED_KEY) void applyRemoteSidebarProjectOrder()
 })
+klausApi.on.sessionUnreadChanged?.((payload: { unreadSessionIds?: string[]; hostId?: string }) => {
+  const hostId = typeof payload?.hostId === 'string' ? payload.hostId.trim() : ''
+  if (!hostId) return
+  remoteUnreadRevisionByHost.set(hostId, (remoteUnreadRevisionByHost.get(hostId) ?? 0) + 1)
+  hydratedRemoteUnreadHosts.add(hostId)
+  applyRemoteHostUnreadSessions(hostId, Array.isArray(payload?.unreadSessionIds) ? payload.unreadSessionIds : [])
+})
 const settleOpenUnreadSession = () => {
   const openId = window.currentSessionId || ''
-  if (!openId || !isSessionOpenInChatView(openId)) return
+  if (!openId || !isSessionActivelyViewedInFocusedChat(openId)) return
   const hasFriendUnread = typeof sharedFriendUnread === 'function' && sharedFriendUnread().countOf(openId) > 0
   const hasChannelUnread = typeof sharedChannelUnread === 'function' && sharedChannelUnread().countOf(openId) > 0
   if (sidebarCompletedSessions.has(openId) || hasFriendUnread || hasChannelUnread) {

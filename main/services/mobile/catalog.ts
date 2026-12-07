@@ -99,6 +99,13 @@ export class MobileCatalog {
     return this.visibleRows();
   }
 
+  async resolveMissing(ids: readonly string[]): Promise<JsonObject[]> {
+    const candidates = ids.filter(id => id && !this.controller.signal.aborted && this.source.visible(id));
+    if (!candidates.length) return [];
+    const resolved = await Promise.all(candidates.map(id => this.source.row(id, this.controller.signal).catch(() => null)));
+    return resolved.filter((row): row is JsonObject => row !== null && this.source.visible(string(row.id)));
+  }
+
   private visibleRows(): JsonObject[] {
     return [...this.entries].filter(([id]) => this.source.visible(id)).map(([, value]) => value.row);
   }

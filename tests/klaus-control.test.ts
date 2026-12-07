@@ -297,7 +297,8 @@ void (async () => {
       // 835 adds the twelve `bots:*` owner Bot directory, memory inspector, sidebar order, item ledger, connector scoping, and activity snapshot channels.
       // 850 adds the five `bots:up-next:*` proactive daytime look-around channels, nine `bots:groups:*` multi-Bot group room channels, and `updater:answer-install-confirm`, all owner-UI transports in CONTROL_EXCLUSIONS.
       // 851 adds `session:move-to-project`, the sidebar's cross-project move transport with owner folder-access confirmation (excluded in favour of the named move_thread_to_project tool).
-      assert.equal(channels.size, 851);
+      // 853 adds `session:unread-list` and `session:mark-read`, the cross-computer unread attention transports excluded in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 853);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

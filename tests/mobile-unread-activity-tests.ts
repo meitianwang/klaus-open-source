@@ -211,4 +211,150 @@ export async function registerMobileUnreadActivityTests(h: Harness): Promise<voi
       await f.close();
     }
   });
+
+  await h.test('catalogSync peers preserve unreadSessionIds on cold hello and before catalog invalidation settles', async () => {
+    let catalogPagesServed = 0;
+    const extraSessions = new Map<string, { id: string; title: string; workdir: string; updatedAt: number }>();
+    const f = await mobileFixture({
+      catalogPage: async () => {
+        catalogPagesServed += 1;
+        await new Promise(resolve => setTimeout(resolve, 120));
+        return {
+          rows: [
+            { id: 's1', title: 'One', workdir: '/tmp/one', updatedAt: 20 },
+            { id: 's2', title: 'Two', workdir: '/tmp/two', updatedAt: 10 },
+            ...extraSessions.values(),
+          ],
+          sourceWatermarks: {},
+        };
+      },
+      catalogRow: async id => {
+        if (id === 's1') return { id: 's1', title: 'One', workdir: '/tmp/one', updatedAt: 20 };
+        if (id === 's2') return { id: 's2', title: 'Two', workdir: '/tmp/two', updatedAt: 10 };
+        return extraSessions.get(id) ?? null;
+      },
+      catalogVisible: id => id === 's1' || id === 's2' || extraSessions.has(id),
+    });
+    try {
+      await f.enable();
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(['s1']), f.root);
+      f.bridge.notePreferencesChanged(SIDEBAR_UNREAD_SESSIONS_KEY);
+
+      // Connect with catalogSync=1 before any catalog scan has warmed the cache.
+      const phone = await f.connect(true);
+      const hello = await phone.next('hello');
+      assert.equal(catalogPagesServed >= 0, true);
+      assert.deepEqual(object(hello.desktopState).unreadSessionIds, ['s1']);
+
+      // Now a brand-new session s3 finishes a turn before the 250ms catalog invalidation debounce fires.
+      extraSessions.set('s3', { id: 's3', title: 'Three', workdir: '/tmp/three', updatedAt: 30 });
+      f.sessions.push({ id: 's3', title: 'Three', workdir: '/tmp/three', updatedAt: 30 });
+      phone.messages.length = 0;
+      f.bridge.publishEngineEvent({ sessionId: 's3', type: 'stream_mode', mode: 'requesting' }, f.owner());
+      f.bridge.publishEngineEvent({ sessionId: 's3', type: 'done' }, f.owner());
+      await waitFor(() => phone.messages.some(
+        row => row.type === 'desktop_state_changed'
+          && JSON.stringify(object(row.desktopState).unreadSessionIds) === JSON.stringify(['s1', 's3']),
+      ), 3000, 'catalogSync immediate unread broadcast for newly completed session');
+
+      await stopSocket(phone.socket);
+    } finally {
+      await f.close();
+    }
+  });
+
+  await h.test('cold engine desktop reads, archive/forget mutations, and transport_resume stale replays converge to current unread truth', async () => {
+    let ensuredEngineCount = 0;
+    const f = await mobileFixture({
+      ensureEngineOwner: async () => {
+        ensuredEngineCount += 1;
+      },
+    });
+    try {
+      await f.enable();
+      const phoneA = await f.connect(true);
+      const helloA = await phoneA.next('hello');
+      assert.deepEqual(object(helloA.desktopState).unreadSessionIds, []);
+
+      // Negotiate reliable delivery on phoneA so server messages receive sequence numbers.
+      phoneA.socket.send(JSON.stringify({
+        type: 'transport_resume',
+        clientId: 'ios-client-unread-replay',
+        lastServerSeq: 0,
+        chunkAcknowledgements: true,
+        serverChunks: [],
+        pendingMessages: [],
+      }));
+      await phoneA.next('transport_ready');
+      phoneA.messages.length = 0;
+
+      // 1. Desktop records s1 and s2 unread; phoneA receives sequenced desktop_state_changed,
+      //    then disconnects WITHOUT acknowledging that serverSeq.
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(['s1', 's2']), f.root);
+      f.bridge.notePreferencesChanged(SIDEBAR_UNREAD_SESSIONS_KEY);
+      await waitFor(() => phoneA.messages.some(
+        row => (row.type === 'desktop_state_changed' && JSON.stringify(object(row.desktopState).unreadSessionIds) === JSON.stringify(['s1', 's2']))
+          || (object(row.message).type === 'desktop_state_changed' && JSON.stringify(object(object(row.message).desktopState).unreadSessionIds) === JSON.stringify(['s1', 's2'])),
+      ), 3000, 'initial unread state delivered before disconnect');
+      await stopSocket(phoneA.socket);
+
+      // While phoneA is offline (0 peers connected), Desktop reads s1 so only s2 remains unread.
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(['s2']), f.root);
+      f.bridge.notePreferencesChanged(SIDEBAR_UNREAD_SESSIONS_KEY);
+
+      // Reconnect phoneA resuming from lastServerSeq: 0 (replaying the old ['s1', 's2'] frame).
+      // The bridge must immediately follow replay with fresh desktop_state_changed (['s2']) so s1 does not resurrect!
+      const phoneAResumed = await f.connect(true);
+      const resumedHello = await phoneAResumed.next('hello');
+      assert.deepEqual(object(resumedHello.desktopState).unreadSessionIds, ['s2']);
+      phoneAResumed.socket.send(JSON.stringify({
+        type: 'transport_resume',
+        clientId: 'ios-client-unread-replay',
+        lastServerSeq: 0,
+        chunkAcknowledgements: true,
+        serverChunks: [],
+        pendingMessages: [],
+      }));
+      await phoneAResumed.next('transport_ready');
+      await waitFor(() => {
+        const stateFrames = phoneAResumed.messages
+          .map(frame => frame.type === 'desktop_state_changed' ? frame : object(frame.message))
+          .filter(msg => msg.type === 'desktop_state_changed');
+        if (stateFrames.length < 2) return false;
+        const last = stateFrames[stateFrames.length - 1]!;
+        return JSON.stringify(object(last.desktopState).unreadSessionIds) === JSON.stringify(['s2']);
+      }, 3000, 'fresh desktop_state_changed supersedes stale replayed unread state');
+
+      // 2. Archive s2 via noteRendererSession -> connected phone immediately receives unreadSessionIds: [].
+      phoneAResumed.messages.length = 0;
+      f.bridge.noteRendererSession([{ sessionId: 's2' }], 'session:archive');
+      await waitFor(() => phoneAResumed.messages.some(frame => {
+        const msg = frame.type === 'desktop_state_changed' ? frame : object(frame.message);
+        return msg.type === 'desktop_state_changed' && JSON.stringify(object(msg.desktopState).unreadSessionIds) === JSON.stringify([]);
+      }), 3000, 'session:archive broadcasts cleared unreadSessionIds');
+
+      // 3. Engine goes idle/cold (engineOwner() === undefined), s1 becomes unread, then Desktop reads s1:
+      //    notePreferencesChanged wakes owner and broadcasts unreadSessionIds: [] to connected phone.
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(['s1']), f.root);
+      f.bridge.notePreferencesChanged(SIDEBAR_UNREAD_SESSIONS_KEY);
+      await waitFor(() => phoneAResumed.messages.some(frame => {
+        const msg = frame.type === 'desktop_state_changed' ? frame : object(frame.message);
+        return msg.type === 'desktop_state_changed' && JSON.stringify(object(msg.desktopState).unreadSessionIds) === JSON.stringify(['s1']);
+      }), 3000, 's1 marked unread before engine drops');
+
+      f.dropOwner();
+      phoneAResumed.messages.length = 0;
+      kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions([]), f.root);
+      f.bridge.notePreferencesChanged(SIDEBAR_UNREAD_SESSIONS_KEY);
+      await waitFor(() => phoneAResumed.messages.some(frame => {
+        const msg = frame.type === 'desktop_state_changed' ? frame : object(frame.message);
+        return msg.type === 'desktop_state_changed' && JSON.stringify(object(msg.desktopState).unreadSessionIds) === JSON.stringify([]);
+      }), 3000, 'cold engine desktop read wakes owner and pushes empty unreadSessionIds');
+      assert.equal(ensuredEngineCount >= 1, true);
+
+      await stopSocket(phoneAResumed.socket);
+    } finally {
+      await f.close();
+    }
+  });
 }

@@ -20,7 +20,7 @@ export function parseDeviceIdentity(value: unknown): { hostId: string; id: strin
 }
 
 export const DESKTOP_REMOTE_CHANNELS = [
-  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:fork',
+  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list', 'session:mark-read', 'session:fork',
   'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',
   'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace', 'session:move-to-project',
   'session:file-changes', 'session:background-processes', 'session:background-process-output', 'session:stop-background-process',
@@ -72,7 +72,7 @@ export const DESKTOP_REMOTE_CHANNELS = [
 ] as const;
 
 export const DESKTOP_REMOTE_EVENTS = [
-  'chat:event:batch', 'session:updated', 'permission:request', 'elicit:request', 'question:requested', 'question:resolved',
+  'chat:event:batch', 'session:updated', 'session:unread-changed', 'permission:request', 'elicit:request', 'question:requested', 'question:resolved',
   'planning-input:requested', 'planning-input:resolved', 'plan:updated',
   'engine:status', 'engine:process-crashed', 'goal:updated', 'background-process:changed',
   'terminal:data', 'terminal:exit',

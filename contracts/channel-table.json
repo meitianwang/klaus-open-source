@@ -6,8 +6,8 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 851,
-    "registeredPush": 95,
+    "registeredInvoke": 853,
+    "registeredPush": 96,
     "roles": 15
   },
   "pushChannels": [
@@ -87,6 +87,7 @@
     "remote-desktop:event",
     "remote-desktop:status",
     "run-preview:changed",
+    "session:unread-changed",
     "settings:browser-use:changed",
     "settings:browser-use:import-progress",
     "settings:runtime:windows-sandbox-setup-completed",
@@ -702,6 +703,7 @@
         "session:history-page",
         "session:list",
         "session:list-archived",
+        "session:mark-read",
         "session:mention-candidates",
         "session:move-to-project",
         "session:new",
@@ -722,6 +724,7 @@
         "session:set-workspace",
         "session:stop-background-process",
         "session:unarchive",
+        "session:unread-list",
         "session:view-release",
         "session:view-retain",
         "settings:advisor:get",
@@ -1044,6 +1047,7 @@
         "remote-desktop:event",
         "remote-desktop:status",
         "run-preview:changed",
+        "session:unread-changed",
         "settings:browser-use:changed",
         "settings:browser-use:import-progress",
         "settings:runtime:windows-sandbox-setup-completed",

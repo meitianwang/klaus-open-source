@@ -584,7 +584,24 @@ export class MobileBridgeService {
     };
   }
   private projection(call: MobileCall, catalog?: MobileCatalog): MobileProjection {
-    return new MobileProjection(call, () => this.activeSession, this.working, this.awaitingInteraction, catalog ? () => catalog.cached() : undefined, this.unread, this.awaitingInput, this.deps.configRoot);
+    return new MobileProjection(
+      call,
+      () => this.activeSession,
+      this.working,
+      this.awaitingInteraction,
+      catalog ? () => catalog.cached() : undefined,
+      this.unread,
+      this.awaitingInput,
+      this.deps.configRoot,
+      catalog ? async ids => {
+        const visibleIds = ids.filter(id => this.deps.catalogVisible?.(id) ?? true);
+        if (!visibleIds.length) return [];
+        if (this.deps.catalogRow) return catalog.resolveMissing(visibleIds);
+        const missing = new Set(visibleIds);
+        const listed = await call('session:list').catch(() => []);
+        return Array.isArray(listed) ? listed.map(object).filter(row => missing.has(string(row.id))) : [];
+      } : undefined,
+    );
   }
   private catalog(run: Run): MobileCatalog {
     return run.catalog ??= new MobileCatalog({
@@ -1473,8 +1490,7 @@ export class MobileBridgeService {
     if (key === SIDEBAR_UNREAD_SESSIONS_KEY) {
       if (this.suppressUnreadEcho) return;
       if (!this.reloadUnreadFromStore()) return;
-      const run = this.run, owner = this.deps.engineOwner();
-      if (run && owner) this.scheduleState(run, owner);
+      this.scheduleUnreadStateBroadcast();
       return;
     }
     if (key === FOLLOW_UP_MODE_KEY || key === COMPOSER_PREDICTIONS_ENABLED_KEY || key === COMPOSER_PREDICTIONS_ACCEPTED_KEY || key === NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY) {
@@ -1834,6 +1850,14 @@ export class MobileBridgeService {
       } else {
         this.sendWire(peer, { type: 'transport_ready', latestSeq: replay.latestSeq, lastClientSeq: replay.lastClientSeq, clientChunks });
         await this.sendReplay(peer, replay.frames);
+        const replayedState = replay.frames.some(frame => {
+          const msgType = string(object(frame.message).type);
+          return msgType === 'desktop_state_changed' || msgType === 'sessions_changed' || frame.type === 'server_message_chunk';
+        });
+        if (replayedState) {
+          const desktopState = await this.projection(call, peer.catalogSync ? this.catalog(run) : undefined).desktopState();
+          this.broadcast(run, { type: 'desktop_state_changed', desktopState, projects: desktopState.projects! }, undefined, candidate => candidate === peer);
+        }
       }
       this.recoverPendingMessages(run, peer, pending);
       return;
@@ -2894,13 +2918,29 @@ export class MobileBridgeService {
     run.stateRefresh = refresh().finally(() => { run.stateRefresh = undefined; });
     this.track(run, run.stateRefresh);
   }
+  private scheduleUnreadStateBroadcast(): void {
+    const run = this.run;
+    if (!run || run.controller.signal.aborted) return;
+    const hasMobilePeer = [...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted);
+    if (!hasMobilePeer) return;
+    const owner = this.deps.engineOwner();
+    if (owner) {
+      this.scheduleState(run, owner);
+      return;
+    }
+    this.track(run, this.acquireOwner(run.controller.signal).then(acquired => {
+      if (this.run === run && !run.controller.signal.aborted) this.scheduleState(run, acquired);
+    }).catch(() => {}));
+  }
   noteRendererSession(args: Json[], channel?: string): void {
     const id = nonempty(object(args[0]).sessionId);
     if (id && this.activeSession !== id) {
       this.activeSession = id;
       const owner = this.deps.engineOwner(); if (this.run && owner) this.scheduleState(this.run, owner);
     }
-    if (id && (channel === 'session:archive' || channel === 'session:delete')) this.clearUnreadSessions([id]);
+    if (id && (channel === 'session:archive' || channel === 'session:delete') && this.clearUnreadSessions([id])) {
+      this.scheduleUnreadStateBroadcast();
+    }
     if (id && channel && ['session:rename', 'session:set-pinned', 'session:set-workdir', 'session:clear-workdir', 'session:archive', 'session:unarchive'].includes(channel)) this.noteSessionMetadata(id);
     const workspaceMutation = channel === 'workspaces:save' || channel === 'workspaces:delete';
     if (workspaceMutation) this.run?.catalog?.invalidate();
@@ -2991,7 +3031,7 @@ export class MobileBridgeService {
     for (const [key, entry] of this.elicitations) if (entry.sessionId === id) this.elicitations.delete(key);
     for (const [key, entry] of this.questions) if (entry.sessionId === id) this.questions.delete(key);
     this.syncAwaitingSession(id);
-    this.clearUnreadSessions([id]);
+    if (this.clearUnreadSessions([id])) this.scheduleUnreadStateBroadcast();
   }
   publishTaskNotice(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
     this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId, false, { ...options, ...(turnId ? { turnId } : {}) });

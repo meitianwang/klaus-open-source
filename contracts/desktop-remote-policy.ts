@@ -3,7 +3,7 @@ export type DesktopRemotePolicy = 'read' | 'stream' | 'control' | 'mutation';
 export type DesktopRemotePriority = 'critical' | 'interactive' | 'background';
 
 const reads = new Set([
-  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state',
+  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list',
   'session:get-workdir', 'session:get-resolved-workdir',
   'session:file-changes', 'session:background-processes', 'session:background-process-output',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
@@ -55,7 +55,7 @@ const subprocessHeavyChannels = new Set([
 ]);
 
 const coalescableReadChannels = new Set([
-  'session:list', 'session:list-archived', 'projects:list', 'workspaces:list',
+  'session:list', 'session:list-archived', 'session:unread-list', 'projects:list', 'workspaces:list',
   'git:branches', 'worktree:status', 'device-projects:context', 'device-projects:browse',
   'session:get-main-model-options', 'session:get-custom-main-model-options', 'engine:slashCommands',
   'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',

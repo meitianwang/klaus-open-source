@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 851,
-    "pushDeclared": 95
+    "invokeDeclared": 853,
+    "pushDeclared": 96
   },
   "rows": [
     {
@@ -2333,6 +2333,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "session:mark-read",
+      "kind": "invoke"
+    },
+    {
       "channel": "session:mention-candidates",
       "kind": "invoke"
     },
@@ -2410,6 +2414,10 @@
     },
     {
       "channel": "session:unarchive",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:unread-list",
       "kind": "invoke"
     },
     {
@@ -3710,6 +3718,10 @@
     },
     {
       "channel": "run-preview:changed",
+      "kind": "push"
+    },
+    {
+      "channel": "session:unread-changed",
       "kind": "push"
     },
     {

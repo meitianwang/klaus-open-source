@@ -8,6 +8,8 @@ import type { SessionService } from '../../sessions/service';
 import type { SessionEventPump } from '../../sessions/events';
 import { exportThread } from '../../sessions/lifecycle';
 import { sessionDir } from '../../services/session-init';
+import { kvGet, kvSet, isFailure } from '../../services/settings';
+import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions, serializeSidebarUnreadSessions } from '../../../shared/sidebar-preferences';
 import type { Json } from '../contract';
 
 export function registerSessionHandlers(registry: ChannelRegistry, deps: {
@@ -17,6 +19,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
   configRoot: string;
   chooseExportPath(defaultPath: string): Promise<string | undefined>;
   onAttentionResolved?(kind: 'permission' | 'elicit', payload: Json): void;
+  onUnreadChanged?(): void | Promise<void>;
 }): void {
   const { sessions, state, events } = deps;
   registry.registerAll({
@@ -51,6 +54,37 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
         throw new IpcHandlerError('BAD_REQUEST', 'sessionIds must be a bounded list of conversation identities');
       }
       return sessions.runtimeState(ids as string[] | undefined) as unknown as Promise<Json>;
+    },
+    'session:unread-list': () => {
+      const stored = kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, deps.configRoot);
+      if (isFailure(stored)) throw new IpcHandlerError(stored.code, stored.message);
+      return { unreadSessionIds: parseSidebarUnreadSessions(stored) };
+    },
+    'session:mark-read': async context => {
+      const value = payload(context);
+      const clearAll = value.all === true;
+      if (value.all !== undefined && typeof value.all !== 'boolean') {
+        throw new IpcHandlerError('BAD_REQUEST', 'all must be a boolean');
+      }
+      const ids = value.sessionIds;
+      if (ids !== undefined && (!Array.isArray(ids) || ids.length > 512
+        || ids.some(id => typeof id !== 'string' || !id || id.length > 512))) {
+        throw new IpcHandlerError('BAD_REQUEST', 'sessionIds must be a bounded list of conversation identities');
+      }
+      const stored = kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, deps.configRoot);
+      if (isFailure(stored)) throw new IpcHandlerError(stored.code, stored.message);
+      const current = parseSidebarUnreadSessions(stored);
+      if (!clearAll && (!Array.isArray(ids) || ids.length === 0)) {
+        return { unreadSessionIds: current };
+      }
+      const removeSet = clearAll ? null : new Set((ids as string[]).map(id => id.trim()).filter(Boolean));
+      const next = removeSet ? current.filter(id => !removeSet.has(id)) : [];
+      if (next.length !== current.length) {
+        const written = kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(next), deps.configRoot);
+        if (isFailure(written)) throw new IpcHandlerError(written.code, written.message);
+        await deps.onUnreadChanged?.();
+      }
+      return { unreadSessionIds: next };
     },
     'session:list-archived': () => sessions.listArchivedSessions(),
     'session:view-retain': context => {

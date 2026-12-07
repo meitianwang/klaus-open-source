@@ -94,7 +94,7 @@ import { MemorySnapshotService } from '../services/memory-snapshots';
 import { registerUsageHandlers } from '../ipc/handlers/usage';
 import { createMobileRuntime, mobileEngineOwner } from './mobile-runtime';
 import { RemoteExecutionHost } from '../services/remote-execution-host';
-import { SIDEBAR_UNREAD_SESSIONS_KEY } from '../../shared/sidebar-preferences';
+import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions } from '../../shared/sidebar-preferences';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
 import { claudeUsageCacheKey, readAntigravityUsageCacheKey, UsageService } from '../services/usage';
@@ -443,6 +443,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     petActivity?.input(channel, value);
     bots?.observePushChannel(channel, value);
     if (mobile && channel === 'app:preferences-changed') mobile.notePreferencesChanged(string(object(value)?.key));
+    if (channel === 'app:preferences-changed' && object(value)?.key === SIDEBAR_UNREAD_SESSIONS_KEY) {
+      const unreadRaw = kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, configRoot);
+      const unreadSessionIds = !isFailure(unreadRaw) ? parseSidebarUnreadSessions(unreadRaw) : [];
+      emit('session:unread-changed', { unreadSessionIds });
+    }
     if (mobile && channel === 'permission:request') {
       const owner = mobileEngineOwner(sessions); if (owner) mobile.publishPermissionRequest(object(value) ?? {}, owner);
     }
@@ -1578,6 +1583,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(() => { app.removeListener('browser-window-focus', checkPluginUpdates); });
   registerSessionHandlers(registry, { sessions, state, events, configRoot,
     onAttentionResolved: (kind, value) => petActivity?.input(`${kind}:resolved`, value),
+    onUnreadChanged: () => emit('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY }),
     chooseExportPath: options.chooseSessionExportPath ?? (async defaultPath => {
       const result = await dialog.showSaveDialog(window, { defaultPath, filters: [{ name: 'Text', extensions: ['txt'] }] });
       return result.canceled ? undefined : result.filePath;
@@ -2828,9 +2834,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   mobile = createMobileRuntime({ registry, router, sessions, threadTools,
     connectionChanged: () => powerRuntime?.changed(),
     unreadChanged: () => emit('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY }),
-    isDesktopViewingSession: (sessionId, remoteOrigin) => sessions.retainedViewOwners(sessionId).some(ownerId => {
+    isDesktopViewingSession: (sessionId, _remoteOrigin) => sessions.retainedViewOwners(sessionId).some(ownerId => {
       const owner = mainWindows.get(ownerId);
-      return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && (!remoteOrigin || owner.isFocused());
+      return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && owner.isFocused();
     }),
     suppressPushNotice: (sessionId, kind, options) => {
       const friendId = friends?.friendshipIdForSession(sessionId);

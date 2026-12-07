@@ -3931,6 +3931,8 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "memory-snapshot:respond": "approval is the user's decision",
   "session:set-permission-mode": "the approval policy of a conversation is the user's decision",
   "session:set-pinned": "sidebar organization is the user's decision",
+  "session:unread-list": "renderer unread badge hydration across local and remote computers; attention state is the user's inbox",
+  "session:mark-read": "marking a conversation read is the user's attention state",
   "chat:send": "turn transport",
   "chat:interrupt": "turn transport",
   "chat:continue": "turn transport",

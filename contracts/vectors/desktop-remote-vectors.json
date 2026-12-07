@@ -10,6 +10,8 @@
     "session:history-page",
     "session:history-items",
     "session:runtime-state",
+    "session:unread-list",
+    "session:mark-read",
     "session:get-ultra-mode",
     "session:set-ultra-mode",
     "session:get-orchestration-mode",
@@ -39,6 +41,7 @@
   "requiredEvents": [
     "chat:event:batch",
     "session:updated",
+    "session:unread-changed",
     "permission:request",
     "elicit:request",
     "question:requested",
