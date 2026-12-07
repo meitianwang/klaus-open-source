@@ -31,12 +31,16 @@ export class MobileHydrationQueue {
   }
 
   private drain(): void {
-    for (const foreground of [true, false]) {
-      while ((foreground ? this.activeForeground < 1 : this.activeBackground < 2)) {
-        const index = this.pending.findIndex(entry => entry.foreground === foreground);
-        if (index < 0) break;
-        this.pending.splice(index, 1)[0]!.start();
-      }
+    while (this.activeForeground < 1) {
+      const index = this.pending.findIndex(entry => entry.foreground);
+      if (index < 0) break;
+      this.pending.splice(index, 1)[0]!.start();
+    }
+    if (this.activeForeground > 0 || this.pending.some(entry => entry.foreground)) return;
+    while (this.activeBackground < 2) {
+      const index = this.pending.findIndex(entry => !entry.foreground);
+      if (index < 0) break;
+      this.pending.splice(index, 1)[0]!.start();
     }
   }
 }

@@ -99,7 +99,7 @@ interface DesktopSubprocessQueue {
 }
 interface DesktopClient { customRetired: Map<string, { fingerprint: string }>; retired: DesktopRetiredSequences; touchedAt: number; subprocess: DesktopSubprocessQueue }
 interface DesktopRequest { clientId: string; policy: DesktopRemotePolicy; operationSeq?: number; controller?: AbortController; completedRead?: boolean; nativeSenderId?: number; fingerprint: string; owner: MobileEngineOwner; createdAt: number; settled: boolean; result: Promise<JsonObject>; bytes: number }
-interface Peer { admissions: Map<string, AbortController>; wireJobs: DesktopWireJob[]; wirePumping: boolean; desktopFeatures?: JsonObject; desktopNative?: DesktopNativePeer; desktopClientId?: string; desktopOnly?: boolean; desktopChunks: Map<string, { count: number; bytes: number; parts: Map<number, Buffer>; touchedAt: number }>; socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
+interface Peer { admissions: Map<string, AbortController>; wireJobs: DesktopWireJob[]; wirePumping: boolean; desktopFeatures?: JsonObject; desktopNative?: DesktopNativePeer; desktopClientId?: string; desktopOnly?: boolean; desktopChunks: Map<string, { count: number; bytes: number; parts: Map<number, Buffer>; touchedAt: number }>; socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; activeForegroundHydrations: number; foregroundIdleWaiters: Array<() => void>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
 interface DraftPromotion { createdAt: number; fingerprint: string; owner: MobileEngineOwner; task?: Promise<JsonObject>; settled: boolean; ownedSessionId?: string; ownedWorktreePath?: string; cleanupFailures?: JsonObject[] }
 interface RecentSend { createdAt: number; requestId: string; fingerprint: string; completion: Promise<JsonObject>; settled: boolean }
 interface PendingMobileMessage { sessionId: string; clientMessageId: string; clientSeq?: number }
@@ -1594,7 +1594,7 @@ export class MobileBridgeService {
     if (pending.sessionId) this.taskStreams.publish(pending.sessionId, frame);
   }
   private peer(run: Run, socket: WebSocket, catalogSync = false, desktopOnly = false): void {
-    const peer: Peer = { admissions: new Map(), wireJobs: [], wirePumping: false, desktopOnly, desktopChunks: new Map(), socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: desktopOnly, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
+    const peer: Peer = { admissions: new Map(), wireJobs: [], wirePumping: false, desktopOnly, desktopChunks: new Map(), socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), activeForegroundHydrations: 0, foregroundIdleWaiters: [], controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: desktopOnly, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
       diagnostics: new MobileLoadDiagnostics(event => this.deps.log?.('load_diagnostic', event), undefined,
         { enabled: () => this.deps.diagnosticsEnabled?.() === true }) }; run.peers.add(peer);
     const signal = AbortSignal.any([run.controller.signal, peer.controller.signal]);
@@ -1898,21 +1898,29 @@ export class MobileBridgeService {
       peer.followRequests.get(id)?.abort(); const controller = new AbortController(); peer.followRequests.set(id, controller);
       this.deps.sessionInterestChanged?.(id);
       const signal = AbortSignal.any([controller.signal, peer.controller.signal, run.controller.signal]);
-      const priority = payload.foreground === true ? 'interactive' : 'background';
+      const isForeground = payload.foreground === true;
+      const priority = isForeground ? 'interactive' : 'background';
       const read = this.call(run, owner, signal, undefined, priority);
       const hydrationQueuedAt = diagnostic && peer.diagnostics.enabled() ? performance.now() : undefined;
       peer.diagnostics.record(diagnostic, 'hydration_queued');
+      if (isForeground) peer.activeForegroundHydrations++;
       this.track(run, this.hydration.run(async () => {
         peer.diagnostics.record(diagnostic, 'hydration_started', { durationMs: hydrationQueuedAt === undefined ? undefined : performance.now() - hydrationQueuedAt });
         await this.knownSession(read, id);
         await this.followTask(peer, read, owner, id, cursor, transportRequestId ?? undefined, payload.historyRead === true, signal, priority, diagnostic);
         if (diagnostic) void peer.sendTail.then(() => peer.diagnostics.finish(diagnostic));
-      }, signal, payload.foreground === true).catch(error => {
+      }, signal, isForeground).catch(error => {
         peer.diagnostics.finish(diagnostic, signal.aborted ? 'cancelled' : 'rejected');
         if (peer.followRequests.get(id) === controller && peer.follows.delete(id)) this.taskStreams.unfollow(id);
         if (!signal.aborted) this.socketError(peer, error, payload, clientSeq);
       })
         .finally(() => {
+          if (isForeground) {
+            peer.activeForegroundHydrations = Math.max(0, peer.activeForegroundHydrations - 1);
+            if (peer.activeForegroundHydrations === 0) {
+              for (const wake of peer.foregroundIdleWaiters.splice(0)) wake();
+            }
+          }
           if (peer.followRequests.get(id) === controller) { peer.followRequests.delete(id); this.deps.sessionInterestChanged?.(id); }
         }));
       return;
@@ -2095,6 +2103,27 @@ export class MobileBridgeService {
     for (const pending of this.questions.values()) if (pending.sessionId === sessionId) return true;
     return false;
   }
+  private async yieldBackgroundSnapshotToForeground(peer: Peer, signal?: AbortSignal): Promise<void> {
+    if (peer.activeForegroundHydrations <= 0 || signal?.aborted || peer.controller.signal.aborted) return;
+    await new Promise<void>(resolve => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        peer.controller.signal.removeEventListener('abort', finish);
+        const index = peer.foregroundIdleWaiters.indexOf(finish);
+        if (index >= 0) peer.foregroundIdleWaiters.splice(index, 1);
+        resolve();
+      };
+      const timer = setTimeout(finish, 5_000);
+      timer.unref();
+      peer.foregroundIdleWaiters.push(finish);
+      signal?.addEventListener('abort', finish, { once: true });
+      peer.controller.signal.addEventListener('abort', finish, { once: true });
+    });
+  }
   private async followTask(peer: Peer, call: MobileCall, owner: MobileEngineOwner, sessionId: string, cursor?: { streamId: string; revision: number }, transportRequestId?: string, historyRead = false, signal?: AbortSignal, priority: 'interactive' | 'background' = 'background', diagnostic?: DiagnosticMetadata): Promise<void> {
     let follow = peer.follows.get(sessionId);
     if (!follow) {
@@ -2108,6 +2137,10 @@ export class MobileBridgeService {
     const correlation: JsonObject = transportRequestId ? { transportRequestId } : {};
     const current = (): boolean => peer.follows.get(sessionId) === follow && follow.generation === generation && !signal?.aborted;
     if (cursor) {
+      if (priority === 'background' && peer.activeForegroundHydrations > 0) {
+        await this.yieldBackgroundSnapshotToForeground(peer, signal);
+        if (!current()) return;
+      }
       const replay = this.taskStreams.replay(sessionId, cursor);
       if (peer.follows.get(sessionId) !== follow || follow.generation !== generation) return;
       if (replay) {
@@ -2121,7 +2154,7 @@ export class MobileBridgeService {
       this.sendPeer(peer, { ...this.taskStreams.gap(sessionId, cursor), ...correlation });
     }
     const followCall = historyRead ? this.call(this.run!, owner, signal, history => {
-      if (current()) {
+      if (current() && !(priority === 'background' && peer.activeForegroundHydrations > 0)) {
         peer.diagnostics.record(diagnostic, 'history_prepared', { count: Array.isArray(object(history).messages) ? (object(history).messages as Json[]).length : 0 });
         this.sendPeer(peer, diagnosticResponse({ type: 'task_history', sessionId, history: compactMobileHistory({ ...object(history), sessionId }), ...correlation }, diagnostic));
       }
@@ -2143,6 +2176,12 @@ export class MobileBridgeService {
     const pendingQuestions = await call('question:pending', { sessionId });
     const taskSnapshot = object(await call('tasks:list', { sessionId }).catch(() => ({})));
     if (peer.follows.get(sessionId) !== follow || follow.generation !== generation) return;
+    // Yield before taking the stream cut or assigning reliable transport sequences so an in-flight
+    // foreground session claims earlier sequence numbers without violating per-client FIFO delivery.
+    if (priority === 'background' && peer.activeForegroundHydrations > 0) {
+      await this.yieldBackgroundSnapshotToForeground(peer, signal);
+      if (!current()) return;
+    }
     const cut = this.taskStreams.snapshotCut(sessionId, follow.pending, snapshot.streamId, snapshot.revision);
     if (peer.follows.get(sessionId) !== follow || follow.generation !== generation) return;
     const questionSnapshot = followQuestions(pendingQuestions, sessionId, cut.liveEvents);

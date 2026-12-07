@@ -6,11 +6,18 @@ import type { FriendMessage } from '../../../shared/friends';
 import { errorMessage, object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
 import { localMachineIdentities, mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, type MobileSettings } from './settings';
-import { responseText, sendSocket, stopSocket } from './transport';
+import { responseText, sendSocket, stopSocket, type SocketWriteObservation } from './transport';
 import { MobilePushOutbox, type MobilePushNotice } from './push';
 import { diagnosticFrame, MobileLoadDiagnostics, type DiagnosticMetadata } from './load-diagnostics';
 
 const FRAME_LIMIT = 36 * 1024 * 1024;
+/** Soft ceiling on the shared relay socket buffer so bulk streams cannot bury interactive frames. */
+const DEFAULT_OUTBOUND_HIGH_WATER_BYTES = 128 * 1024;
+/** Deficit round-robin quantum granted per client lane pass. */
+const DEFAULT_OUTBOUND_QUANTUM_BYTES = 64 * 1024;
+/** Per-client queued outbound thresholds that pause and resume the local loopback producer. */
+const DEFAULT_LOCAL_BACKPRESSURE_HIGH_BYTES = 512 * 1024;
+const DEFAULT_LOCAL_BACKPRESSURE_LOW_BYTES = 256 * 1024;
 /** Reconnect backoff grows from here and is never capped above the ceiling. */
 const RECONNECT_BACKOFF_INITIAL_MS = 5_000;
 const RECONNECT_BACKOFF_CAP_MS = 30_000;
@@ -59,13 +66,38 @@ interface RelayDeps {
   deviceNameResolved?: (name: string) => void;
   log?: (event: string, fields: JsonObject) => void;
   diagnosticsEnabled?: () => boolean;
+  outboundHighWaterBytes?: number;
+  outboundQuantumBytes?: number;
+  localBackpressureHighBytes?: number;
+  localBackpressureLowBytes?: number;
 }
 interface LocalQueuedFrame { data: string; diagnostic?: DiagnosticMetadata; queuedAt?: number }
-interface LocalConnection { socket: WebSocket; queued: LocalQueuedFrame[]; bytes: number; paused: boolean; diagnostics: MobileLoadDiagnostics }
+interface LocalConnection { socket: WebSocket; queued: LocalQueuedFrame[]; bytes: number; paused: boolean; backpressured: boolean; interactive: boolean; diagnostics: MobileLoadDiagnostics }
+interface RelayOutboundItem {
+  payload: JsonObject;
+  estimatedBytes: number;
+  observe?: (event: SocketWriteObservation) => void;
+  onDiscard?: () => void;
+  clearDiagnostics?: () => void;
+}
+interface RelayClientLane {
+  interactive: boolean;
+  deficit: number;
+  queuedBytes: number;
+  queue: RelayOutboundItem[];
+}
 export class MobileRelay {
   private readonly abort = new AbortController();
   private readonly jobs = new Set<Promise<unknown>>();
   private readonly locals = new Map<string, LocalConnection>();
+  private readonly controlOutbound: RelayOutboundItem[] = [];
+  private readonly outboundLanes = new Map<string, RelayClientLane>();
+  private readonly outboundWakeWaiters: Array<() => void> = [];
+  private controlStreakBytes = 0;
+  private interactiveLaneCursor = 0;
+  private bulkLaneCursor = 0;
+  private queuedOutboundCount = 0;
+  private outboundPumping = false;
   private socket?: WebSocket;
   private readonly requests = new Set<string>();
   private readonly connections = new Set<Promise<void>>();
@@ -113,6 +145,10 @@ export class MobileRelay {
       local.diagnostics.reset();
       for (const item of local.queued) { item.diagnostic = undefined; item.queuedAt = undefined; }
     }
+    for (const item of this.controlOutbound) item.clearDiagnostics?.();
+    for (const lane of this.outboundLanes.values()) {
+      for (const item of lane.queue) item.clearDiagnostics?.();
+    }
   }
   publishNotice(notice: MobilePushNotice): void {
     if (!this.config.enabled || !this.live()) return;
@@ -124,7 +160,206 @@ export class MobileRelay {
   private sendNotices(): void {
     const socket = this.socket;
     if (!this.config.enabled || !socket || socket.readyState !== WebSocket.OPEN || !this.live()) return;
-    for (const event of this.outbox?.notices() ?? []) sendSocket(socket, { type: 'push_event', event: { ...event } }, FRAME_LIMIT);
+    for (const event of this.outbox?.notices() ?? []) this.sendRelayFrame(socket, { type: 'push_event', event: { ...event } });
+  }
+  private estimateRelayPayloadBytes(payload: JsonObject): number {
+    if (typeof payload.data === 'string') return Buffer.byteLength(payload.data) + 96;
+    if (typeof payload.body === 'string') return Buffer.byteLength(payload.body) + 128;
+    return 256;
+  }
+  private wakeOutboundPump(): void {
+    for (const wake of this.outboundWakeWaiters.splice(0)) wake();
+  }
+  private syncLocalFlow(local: LocalConnection): void {
+    if (local.socket.readyState !== WebSocket.OPEN) return;
+    if (local.paused || local.backpressured) local.socket.pause();
+    else local.socket.resume();
+  }
+  private discardClientLane(clientId: string): void {
+    const lane = this.outboundLanes.get(clientId);
+    if (!lane) return;
+    this.outboundLanes.delete(clientId);
+    this.queuedOutboundCount = Math.max(0, this.queuedOutboundCount - lane.queue.length);
+    for (const item of lane.queue.splice(0)) item.onDiscard?.();
+    const local = this.locals.get(clientId);
+    if (local && local.backpressured) {
+      local.backpressured = false;
+      this.syncLocalFlow(local);
+    }
+  }
+  private clearAllRelayOutbound(): void {
+    for (const item of this.controlOutbound.splice(0)) item.onDiscard?.();
+    for (const lane of this.outboundLanes.values()) {
+      for (const item of lane.queue.splice(0)) item.onDiscard?.();
+    }
+    this.outboundLanes.clear();
+    this.queuedOutboundCount = 0;
+    this.controlStreakBytes = 0;
+    this.wakeOutboundPump();
+  }
+  private dispatchRelayWrite(socket: WebSocket, item: RelayOutboundItem): boolean {
+    const sent = sendSocket(socket, item.payload, FRAME_LIMIT, observation => {
+      item.observe?.(observation);
+      if (observation.phase === 'complete') this.wakeOutboundPump();
+    });
+    if (!sent) {
+      item.onDiscard?.();
+      this.wakeOutboundPump();
+    }
+    return sent;
+  }
+  private sendRelayFrame(socket: WebSocket, payload: JsonObject, options?: {
+    clientId?: string;
+    interactive?: boolean;
+    observe?: (event: SocketWriteObservation) => void;
+    onDiscard?: () => void;
+    clearDiagnostics?: () => void;
+  }): void {
+    if (!this.live() || this.socket !== socket || socket.readyState !== WebSocket.OPEN) {
+      options?.onDiscard?.();
+      return;
+    }
+    const highWater = this.deps.outboundHighWaterBytes ?? DEFAULT_OUTBOUND_HIGH_WATER_BYTES;
+    const estimatedBytes = this.estimateRelayPayloadBytes(payload);
+    const clientId = options?.clientId;
+    const existingLane = clientId ? this.outboundLanes.get(clientId) : undefined;
+    const item: RelayOutboundItem = {
+      payload,
+      estimatedBytes,
+      observe: options?.observe,
+      onDiscard: options?.onDiscard,
+      clearDiagnostics: options?.clearDiagnostics,
+    };
+    if (!this.outboundPumping && this.queuedOutboundCount === 0
+      && (!existingLane || existingLane.queue.length === 0)
+      && socket.bufferedAmount < highWater) {
+      this.dispatchRelayWrite(socket, item);
+      return;
+    }
+    if (!clientId) {
+      this.controlOutbound.push(item);
+      this.queuedOutboundCount++;
+    } else {
+      const local = this.locals.get(clientId);
+      const interactive = Boolean(options?.interactive || local?.interactive);
+      let lane = existingLane;
+      if (!lane) {
+        lane = { interactive, deficit: 0, queuedBytes: 0, queue: [] };
+        this.outboundLanes.set(clientId, lane);
+      } else if (interactive) {
+        lane.interactive = true;
+      }
+      if (lane.queuedBytes + estimatedBytes > FRAME_LIMIT * 2) {
+        options?.onDiscard?.();
+        this.discardClientLane(clientId);
+        if (local) {
+          local.diagnostics.close();
+          this.locals.delete(clientId);
+          this.trackConnection(stopSocket(local.socket));
+        }
+        return;
+      }
+      lane.queue.push(item);
+      lane.queuedBytes += estimatedBytes;
+      this.queuedOutboundCount++;
+      const highBackpressure = this.deps.localBackpressureHighBytes ?? DEFAULT_LOCAL_BACKPRESSURE_HIGH_BYTES;
+      if (local && !local.backpressured && lane.queuedBytes >= highBackpressure) {
+        local.backpressured = true;
+        this.syncLocalFlow(local);
+      }
+    }
+    this.pumpRelayOutbound(socket);
+  }
+  private pickLaneOutboundItem(interactive: boolean): RelayOutboundItem | undefined {
+    const active: Array<[string, RelayClientLane]> = [];
+    for (const entry of this.outboundLanes.entries()) {
+      if (entry[1].interactive === interactive && entry[1].queue.length > 0) active.push(entry);
+    }
+    if (!active.length) return undefined;
+    const quantum = this.deps.outboundQuantumBytes ?? DEFAULT_OUTBOUND_QUANTUM_BYTES;
+    const lowBackpressure = this.deps.localBackpressureLowBytes ?? DEFAULT_LOCAL_BACKPRESSURE_LOW_BYTES;
+    const start = (interactive ? this.interactiveLaneCursor : this.bulkLaneCursor) % active.length;
+    let chosenIndex = -1;
+    for (let offset = 0; offset < active.length; offset++) {
+      const idx = (start + offset) % active.length;
+      const lane = active[idx]![1];
+      if (lane.deficit <= 0) lane.deficit += quantum;
+      if (lane.queue[0]!.estimatedBytes <= lane.deficit) {
+        chosenIndex = idx;
+        break;
+      }
+    }
+    if (chosenIndex < 0) chosenIndex = start;
+    const [clientId, lane] = active[chosenIndex]!;
+    if (interactive) this.interactiveLaneCursor = chosenIndex + 1;
+    else this.bulkLaneCursor = chosenIndex + 1;
+    const item = lane.queue.shift()!;
+    this.queuedOutboundCount = Math.max(0, this.queuedOutboundCount - 1);
+    lane.queuedBytes = Math.max(0, lane.queuedBytes - item.estimatedBytes);
+    lane.deficit = lane.queue.length === 0 ? 0 : lane.deficit - item.estimatedBytes;
+    const local = this.locals.get(clientId);
+    if (local && local.backpressured && lane.queuedBytes <= lowBackpressure) {
+      local.backpressured = false;
+      this.syncLocalFlow(local);
+    }
+    if (lane.queue.length === 0 && !local) this.outboundLanes.delete(clientId);
+    return item;
+  }
+  private nextRelayOutboundItem(): RelayOutboundItem | undefined {
+    const hasInteractive = [...this.outboundLanes.values()].some(lane => lane.interactive && lane.queue.length > 0);
+    if (this.controlOutbound.length > 0 && (!hasInteractive || this.controlStreakBytes < 256 * 1024)) {
+      const item = this.controlOutbound.shift()!;
+      this.queuedOutboundCount = Math.max(0, this.queuedOutboundCount - 1);
+      this.controlStreakBytes += item.estimatedBytes;
+      return item;
+    }
+    const interactive = this.pickLaneOutboundItem(true);
+    if (interactive) {
+      this.controlStreakBytes = 0;
+      return interactive;
+    }
+    if (this.controlOutbound.length > 0) {
+      const item = this.controlOutbound.shift()!;
+      this.queuedOutboundCount = Math.max(0, this.queuedOutboundCount - 1);
+      this.controlStreakBytes += item.estimatedBytes;
+      return item;
+    }
+    this.controlStreakBytes = 0;
+    return this.pickLaneOutboundItem(false);
+  }
+  private pumpRelayOutbound(socket: WebSocket): void {
+    if (this.outboundPumping) return;
+    this.outboundPumping = true;
+    const highWater = this.deps.outboundHighWaterBytes ?? DEFAULT_OUTBOUND_HIGH_WATER_BYTES;
+    this.track((async () => {
+      try {
+        while (this.live() && this.socket === socket && socket.readyState === WebSocket.OPEN && this.queuedOutboundCount > 0) {
+          while (this.live() && this.socket === socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount >= highWater) {
+            await new Promise<void>(resolve => {
+              let settled = false;
+              const finish = (): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(finish, 10);
+              timer.unref();
+              this.outboundWakeWaiters.push(finish);
+            });
+          }
+          if (!this.live() || this.socket !== socket || socket.readyState !== WebSocket.OPEN) break;
+          const next = this.nextRelayOutboundItem();
+          if (!next) break;
+          this.dispatchRelayWrite(socket, next);
+        }
+      } finally {
+        this.outboundPumping = false;
+        if (this.live() && this.socket === socket && socket.readyState === WebSocket.OPEN && this.queuedOutboundCount > 0) {
+          this.pumpRelayOutbound(socket);
+        }
+      }
+    })());
   }
   close(): Promise<void> {
     this.stop();
@@ -144,6 +379,7 @@ export class MobileRelay {
     if (this.initialPowerTimer) clearTimeout(this.initialPowerTimer);
     this.powerChanged('disconnected');
     if (hadFriendTransport) this.connectionEvent('friends_disconnected', this.deps.friendDisconnected);
+    this.clearAllRelayOutbound();
     if (this.socket) this.trackConnection(stopSocket(this.socket));
     for (const local of this.locals.values()) { local.diagnostics.close(); this.trackConnection(stopSocket(local.socket)); }
     this.locals.clear();
@@ -266,6 +502,7 @@ export class MobileRelay {
           this.socket = undefined; this.connected = false; this.friendReady = false; if (!this.stopped) this.error = 'Relay disconnected';
           this.powerChanged(this.stopped ? 'disconnected' : 'error');
           if (hadFriendTransport) this.connectionEvent('friends_disconnected', this.deps.friendDisconnected);
+          this.clearAllRelayOutbound();
           for (const local of this.locals.values()) { local.diagnostics.close(); this.trackConnection(stopSocket(local.socket)); } this.locals.clear();
         }
         const replaced = code === RELAY_CLOSE_DESKTOP_REPLACED;
@@ -298,9 +535,9 @@ export class MobileRelay {
           try {
             if (!this.deps.friendMessage || !this.friendReady) throw new Error('Friend tasks are unavailable on this desktop');
             const result = await this.deps.friendMessage(object(message.message) as unknown as FriendMessage, signal);
-            if (!signal.aborted && this.live()) sendSocket(socket, { type: 'friend_message_response', requestId, ...result }, FRAME_LIMIT);
+            if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'friend_message_response', requestId, ...result });
           } catch (error) {
-            if (!signal.aborted && this.live()) sendSocket(socket, { type: 'friend_message_response', requestId, accepted: false, error: 'The receiving computer could not admit this friend task' }, FRAME_LIMIT);
+            if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'friend_message_response', requestId, accepted: false, error: 'The receiving computer could not admit this friend task' });
           } finally { this.requests.delete(requestId); }
         })());
         break;
@@ -319,9 +556,7 @@ export class MobileRelay {
         const local = this.locals.get(clientId); if (!local || typeof message.paused !== 'boolean') return;
         local.paused = message.paused;
         local.diagnostics.flow(local.paused);
-        if (local.socket.readyState === WebSocket.OPEN) {
-          if (local.paused) local.socket.pause(); else local.socket.resume();
-        }
+        this.syncLocalFlow(local);
         break;
       }
       case 'mobile_ws_message': {
@@ -340,7 +575,12 @@ export class MobileRelay {
         }
         break;
       }
-      case 'mobile_ws_close': { const local = this.locals.get(clientId); if (local) { local.diagnostics.close(); this.locals.delete(clientId); this.trackConnection(stopSocket(local.socket)); } break; }
+      case 'mobile_ws_close': {
+        this.discardClientLane(clientId);
+        const local = this.locals.get(clientId);
+        if (local) { local.diagnostics.close(); this.locals.delete(clientId); this.trackConnection(stopSocket(local.socket)); }
+        break;
+      }
       default: break;
     }
   }
@@ -353,8 +593,8 @@ export class MobileRelay {
   private async forwardHTTP(message: JsonObject, socket: WebSocket, signal: AbortSignal): Promise<void> {
     const requestId = string(message.requestId);
     if (!this.config.enabled) {
-      if (!signal.aborted && this.live()) sendSocket(socket, { type: 'http_response', requestId, status: 403,
-        body: JSON.stringify({ error: { type: 'remote_access_disabled', message: 'Remote access is disabled' } }) }, FRAME_LIMIT);
+      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'http_response', requestId, status: 403,
+        body: JSON.stringify({ error: { type: 'remote_access_disabled', message: 'Remote access is disabled' } }) });
       return;
     }
     try {
@@ -366,31 +606,32 @@ export class MobileRelay {
       const timeout = AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000);
       const response = await (this.deps.fetch ?? fetch)(url, { method, headers: { authorization: 'Bearer ' + this.config.token, 'content-type': 'application/json' }, body: method === 'POST' ? body : undefined, signal: AbortSignal.any([signal, timeout]), redirect: 'error' });
       const text = await responseText(response, MOBILE_BODY_LIMIT);
-      if (!signal.aborted && this.live()) sendSocket(socket, { type: 'http_response', requestId, status: response.status, body: text, contentType: response.headers.get('content-type') || 'application/json; charset=utf-8' }, FRAME_LIMIT);
+      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'http_response', requestId, status: response.status, body: text, contentType: response.headers.get('content-type') || 'application/json; charset=utf-8' });
     } catch (error) {
       this.deps.log?.('relay_http_forward_failed', {
         method: string(message.method) || 'GET',
         path: string(message.path),
         error: errorMessage(error),
       });
-      if (!signal.aborted && this.live()) sendSocket(socket, { type: 'error', requestId, code: 'desktop_request_failed', message: 'Desktop request failed' }, FRAME_LIMIT);
+      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'error', requestId, code: 'desktop_request_failed', message: 'Desktop request failed' });
     }
   }
   private openLocal(id: string, relay: WebSocket, signal: AbortSignal, catalogSync = false): void {
-    if (!this.config.enabled) { if (!signal.aborted && this.live()) sendSocket(relay, { type: 'mobile_ws_close', clientId: id, code: 1008, reason: 'Remote access is disabled' }, FRAME_LIMIT); return; }
+    if (!this.config.enabled) { if (!signal.aborted && this.live()) this.sendRelayFrame(relay, { type: 'mobile_ws_close', clientId: id, code: 1008, reason: 'Remote access is disabled' }); return; }
+    this.discardClientLane(id);
     const old = this.locals.get(id); if (old) { old.diagnostics.close(); this.trackConnection(stopSocket(old.socket)); }
     if (!old && this.locals.size >= 64) return;
     const socket = new WebSocket(this.config.localBaseURL.replace(/^http/u, 'ws') + '/api/mobile/ws', {
       headers: { authorization: 'Bearer ' + this.config.token, ...(catalogSync ? { 'x-klaus-mobile-catalog': '1' } : {}) },
       maxPayload: MOBILE_BODY_LIMIT, perMessageDeflate: false, handshakeTimeout: this.deps.requestTimeoutMs ?? 30_000,
     });
-    const local: LocalConnection = { socket, queued: [], bytes: 0, paused: false,
+    const local: LocalConnection = { socket, queued: [], bytes: 0, paused: false, backpressured: false, interactive: catalogSync,
       diagnostics: new MobileLoadDiagnostics(event => this.deps.log?.('load_diagnostic', event), undefined,
         { layer: 'outerRelay', enabled: () => this.deps.diagnosticsEnabled?.() === true }) }; this.locals.set(id, local);
     const current = (): boolean => this.live() && !signal.aborted && this.locals.get(id) === local;
     socket.once('open', () => {
       if (!current()) { socket.terminate(); return; }
-      if (local.paused) socket.pause();
+      this.syncLocalFlow(local);
       for (const item of local.queued) {
         if (socket.bufferedAmount + Buffer.byteLength(item.data) > MOBILE_BODY_LIMIT * 2) { socket.close(1013, 'relay consumer too slow'); break; }
         this.writeLocal(local, item);
@@ -400,29 +641,50 @@ export class MobileRelay {
     socket.on('message', bytes => {
       if (!current()) return;
       const observedAt = local.diagnostics.enabled() ? performance.now() : undefined;
-      const data = bytes.toString(), frame = observedAt === undefined ? undefined : diagnosticFrame(data);
-      const sample = frame && (frame.fields.index === undefined || frame.fields.index === 0 || frame.last);
+      const data = bytes.toString();
+      let frame = observedAt === undefined ? undefined : diagnosticFrame(data);
+      const sample = Boolean(frame && (frame.fields.index === undefined || frame.fields.index === 0 || frame.last));
       local.diagnostics.observeResponse(frame?.metadata, observedAt);
-      if (sample) local.diagnostics.record(frame.metadata, 'bridge_response_received', { ...frame.fields, bytes: Buffer.byteLength(data) }, observedAt);
-      const startedAt = frame ? performance.now() : 0;
-      const sent = sendSocket(relay, { type: 'mobile_ws_message', clientId: id, data }, FRAME_LIMIT, frame ? observation => {
-        const fields = { ...frame.fields, bytes: observation.bytes, bufferedBytes: observation.bufferedBytes };
-        if (observation.phase === 'started') {
-          if (sample) local.diagnostics.record(frame.metadata, 'bridge_relay_write_started', fields);
-        } else {
-          const wireBytes = observation.success ? local.diagnostics.wrote(frame.metadata, observation.bytes) : undefined;
-          if (sample) local.diagnostics.record(frame.metadata, 'bridge_relay_write_complete',
-            { ...fields, wireBytes, durationMs: performance.now() - startedAt, errorCode: observation.success ? undefined : 'send_failed' });
-          if (!observation.success) local.diagnostics.finish(frame.metadata, 'send_failed');
-          else if (frame.last && ['task_follow_ready', 'error'].includes(frame.metadata.diagnosticMessage)) local.diagnostics.finish(frame.metadata);
-        }
-      } : undefined);
-      if (!sent && frame) local.diagnostics.finish(frame.metadata, 'send_failed');
+      if (sample && frame) local.diagnostics.record(frame.metadata, 'bridge_response_received', { ...frame.fields, bytes: Buffer.byteLength(data) }, observedAt);
+      let writeStartedAt = 0;
+      this.sendRelayFrame(relay, { type: 'mobile_ws_message', clientId: id, data }, {
+        clientId: id,
+        interactive: catalogSync,
+        clearDiagnostics: () => { frame = undefined; },
+        observe: observation => {
+          if (!frame) return;
+          const fields = { ...frame.fields, bytes: observation.bytes, bufferedBytes: observation.bufferedBytes };
+          if (observation.phase === 'started') {
+            writeStartedAt = performance.now();
+            if (sample) local.diagnostics.record(frame.metadata, 'bridge_relay_write_started', fields);
+          } else {
+            const wireBytes = observation.success ? local.diagnostics.wrote(frame.metadata, observation.bytes) : undefined;
+            if (sample) local.diagnostics.record(frame.metadata, 'bridge_relay_write_complete',
+              { ...fields, wireBytes, durationMs: writeStartedAt > 0 ? performance.now() - writeStartedAt : 0, errorCode: observation.success ? undefined : 'send_failed' });
+            if (!observation.success) local.diagnostics.finish(frame.metadata, 'send_failed');
+            else if (frame.last && ['task_follow_ready', 'error'].includes(frame.metadata.diagnosticMessage)) local.diagnostics.finish(frame.metadata);
+          }
+        },
+      });
     });
-    socket.on('error', () => { if (current()) sendSocket(relay, { type: 'error', clientId: id, code: 'desktop_ws_failed', message: 'Desktop WebSocket failed' }, FRAME_LIMIT); });
+    socket.on('error', () => {
+      if (current()) this.sendRelayFrame(relay, { type: 'error', clientId: id, code: 'desktop_ws_failed', message: 'Desktop WebSocket failed' }, { clientId: id, interactive: catalogSync });
+    });
     socket.once('close', (code, reason) => {
-      if (this.locals.get(id) !== local) return; local.diagnostics.close(); this.locals.delete(id);
-      if (this.live() && !signal.aborted) sendSocket(relay, { type: 'mobile_ws_close', clientId: id, code, reason: reason.toString().slice(0, 120) }, FRAME_LIMIT);
+      if (this.locals.get(id) !== local) return;
+      this.locals.delete(id);
+      const closeReason = reason.toString().slice(0, 120);
+      if (this.live() && !signal.aborted) {
+        this.sendRelayFrame(relay, { type: 'mobile_ws_close', clientId: id, code, reason: closeReason }, {
+          clientId: id,
+          interactive: catalogSync,
+          onDiscard: () => local.diagnostics.close(),
+          observe: observation => { if (observation.phase === 'complete') local.diagnostics.close(); },
+        });
+      } else {
+        this.discardClientLane(id);
+        local.diagnostics.close();
+      }
     });
   }
   private writeLocal(local: LocalConnection, item: LocalQueuedFrame): void {

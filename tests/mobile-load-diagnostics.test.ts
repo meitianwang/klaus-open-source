@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import WebSocket, { WebSocketServer } from 'ws';
 import { diagnosticFrame, diagnosticMetadata, diagnosticRequest, diagnosticResponse, MOBILE_DIAGNOSTIC_PHASES, MobileLoadDiagnostics } from '../main/services/mobile/load-diagnostics';
+import { MobileRelay } from '../main/services/mobile/relay';
+import { MobileSettingsStore } from '../main/services/mobile/settings';
 import { encodedSocketFrame, ReliableDelivery } from '../main/services/mobile/transport';
 import { object, type JsonObject } from '../main/services/service-types';
 import { Harness, sleep, waitFor } from './harness';
@@ -252,6 +258,226 @@ void (async () => {
       await sink.close();
       assert.equal(await readFile(target, 'utf8'), 'unchanged');
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await h.test('foreground follow preempts background hydration and snapshot sequencing without breaking monotonic reliable seq or dropping live patches', async () => {
+    const f = await mobileFixture({
+      catalogPage: async () => ({ rows: [], sourceWatermarks: {}, membershipFingerprint: 'empty', metadataFingerprint: 'empty' }),
+      catalogRow: async sessionId => ({ id: sessionId, title: sessionId, createdAt: 1, updatedAt: 1 }),
+    });
+    try {
+      f.sessions.push(
+        { id: 'fg', title: 'Foreground', createdAt: 1, updatedAt: 4 },
+        { id: 'bg1', title: 'Background 1', createdAt: 1, updatedAt: 3 },
+        { id: 'bg2', title: 'Background 2', createdAt: 1, updatedAt: 2 },
+        { id: 'bg3', title: 'Background 3', createdAt: 1, updatedAt: 1 },
+      );
+      f.histories.set('fg', [{ id: 'fg-m1', type: 'assistant', text: 'foreground-saved-answer' }]);
+      f.histories.set('bg1', [{ id: 'bg1-m1', type: 'assistant', text: 'bulk-bg1-'.repeat(24_000) }]);
+      f.histories.set('bg2', [{ id: 'bg2-m1', type: 'assistant', text: 'bulk-bg2-'.repeat(24_000) }]);
+      f.histories.set('bg3', [{ id: 'bg3-m1', type: 'assistant', text: 'bulk-bg3-'.repeat(24_000) }]);
+      f.intercept(async (channel, payload) => {
+        const sid = String(object(payload).sessionId ?? '');
+        if (channel === 'session:read') {
+          await sleep(sid === 'bg1' ? 18 : sid === 'fg' ? 40 : 65);
+          return undefined;
+        }
+        if (channel === 'session:follow') {
+          await sleep(sid === 'bg1' ? 10 : sid === 'fg' ? 10 : 30);
+          return undefined;
+        }
+        return undefined;
+      });
+      await f.enable();
+      f.bridge.publishEngineEvent({ type: 'stream_mode', mode: 'requesting', sessionId: 'bg1' }, f.owner());
+      f.bridge.publishEngineEvent({ type: 'stream_mode', mode: 'requesting', sessionId: 'bg2' }, f.owner());
+      f.bridge.publishEngineEvent({ type: 'stream_mode', mode: 'requesting', sessionId: 'bg3' }, f.owner());
+      const client = await f.connect(true);
+      await client.next('hello');
+      client.socket.send(JSON.stringify({ type: 'transport_resume', clientId: 'priority-peer', lastServerSeq: 0 }));
+      await client.next('transport_ready');
+
+      // bg1 + bg2 occupy the 2 background slots; bg3 queues in pending; fg arrives at t=10ms.
+      client.socket.send(JSON.stringify({ type: 'client_message', seq: 1, message: { type: 'follow_task', sessionId: 'bg1', transportRequestId: 'req-bg1', historyRead: true, foreground: false } }));
+      client.socket.send(JSON.stringify({ type: 'client_message', seq: 2, message: { type: 'follow_task', sessionId: 'bg2', transportRequestId: 'req-bg2', historyRead: true, foreground: false } }));
+      client.socket.send(JSON.stringify({ type: 'client_message', seq: 3, message: { type: 'follow_task', sessionId: 'bg3', transportRequestId: 'req-bg3', historyRead: true, foreground: false } }));
+      await sleep(10);
+      client.socket.send(JSON.stringify({ type: 'client_message', seq: 4, message: { type: 'follow_task', sessionId: 'fg', transportRequestId: 'req-fg', historyRead: true, foreground: true } }));
+      // At t=35ms, bg1 has already finished session:follow (18+10=28ms) and is parked inside
+      // yieldBackgroundSnapshotToForeground waiting for fg (~10+50=60ms). Emit a live delta on bg1!
+      await sleep(25);
+      f.bridge.publishEngineEvent({ type: 'text_delta', sessionId: 'bg1', turnId: 't-bg1', delta: 'live-during-foreground-yield' }, f.owner());
+
+      const decodeDelivered = (): { seq: number; message: JsonObject }[] => {
+        const chunks = new Map<number, { count: number; parts: Map<number, string> }>();
+        const out: { seq: number; message: JsonObject }[] = [];
+        for (const frame of client.messages) {
+          if (frame.type === 'server_message' && typeof frame.seq === 'number') {
+            out.push({ seq: frame.seq, message: object(frame.message) });
+          } else if (frame.type === 'server_message_chunk' && typeof frame.seq === 'number') {
+            let entry = chunks.get(frame.seq);
+            if (!entry) { entry = { count: Number(frame.count), parts: new Map() }; chunks.set(frame.seq, entry); }
+            entry.parts.set(Number(frame.index), String(frame.data));
+            if (entry.parts.size === entry.count) {
+              const joined = Buffer.concat([...Array(entry.count).keys()].map(idx => Buffer.from(entry.parts.get(idx)!, 'base64'))).toString('utf8');
+              out.push({ seq: frame.seq, message: object(JSON.parse(joined)) });
+            }
+          }
+        }
+        return out;
+      };
+
+      await waitFor(() => {
+        const delivered = decodeDelivered();
+        return ['fg', 'bg1', 'bg2', 'bg3'].every(id => delivered.some(row => row.message.type === 'task_follow_ready' && row.message.sessionId === id));
+      }, 3000, 'Foreground and background follows settle');
+      await sleep(40);
+
+      const delivered = decodeDelivered();
+      for (let i = 0; i < delivered.length; i++) {
+        assert.equal(delivered[i]!.seq, i + 1, `reliable sequence must stay strictly consecutive at index ${i}`);
+      }
+      const fgSnapshotSeq = delivered.find(row => row.message.type === 'task_snapshot' && row.message.sessionId === 'fg')!.seq;
+      for (const bgId of ['bg1', 'bg2', 'bg3']) {
+        const bgSnapshotSeq = delivered.find(row => row.message.type === 'task_snapshot' && row.message.sessionId === bgId)!.seq;
+        assert(fgSnapshotSeq < bgSnapshotSeq,
+          `expected foreground snapshot seq (${fgSnapshotSeq}) before ${bgId} snapshot (${bgSnapshotSeq})`);
+      }
+      const fgHistorySeq = delivered.find(row => row.message.type === 'task_history' && row.message.sessionId === 'fg')!.seq;
+      const bg3HistorySeq = delivered.find(row => row.message.type === 'task_history' && row.message.sessionId === 'bg3')!.seq;
+      assert(fgHistorySeq < bg3HistorySeq, `queued background hydration bg3 (${bg3HistorySeq}) must yield to foreground hydration fg (${fgHistorySeq})`);
+      const bg1Serialized = JSON.stringify(delivered.filter(row => row.message.sessionId === 'bg1').map(row => row.message));
+      assert(bg1Serialized.includes('live-during-foreground-yield'), 'live background delta emitted during foreground yield must not be dropped');
+    } finally { await f.close(); }
+  });
+  await h.test('relay outbound scheduler prioritizes interactive mobile frames over bulk lanes under WAN backpressure and purges remotely closed lanes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'klaus-relay-scheduler-'));
+    const localClients = new Map<string, WebSocket>();
+    let nextLocalId = 0;
+    const localServer = createServer();
+    const localWss = new WebSocketServer({ server: localServer, maxPayload: 36 * 1024 * 1024 });
+    const relayFrames: { atMs: number; frame: JsonObject }[] = [];
+    let relayServerSocket: WebSocket | undefined;
+    const cloudServer = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+    const relayWss = new WebSocketServer({ server: cloudServer, maxPayload: 36 * 1024 * 1024 });
+    let relay: MobileRelay | undefined;
+
+    try {
+      localWss.on('connection', socket => {
+        const tag = `local-${++nextLocalId}`;
+        localClients.set(tag, socket);
+        socket.on('message', raw => {
+          const msg = object(JSON.parse(raw.toString()));
+          if (msg.type === 'burst_bulk') {
+            const count = Number(msg.count ?? 12);
+            const chunk = 'B'.repeat(Number(msg.bytes ?? 96_000));
+            for (let index = 0; index < count; index++) {
+              socket.send(JSON.stringify({ type: 'bulk_chunk', index, data: chunk }));
+            }
+          } else if (msg.type === 'interactive_read') {
+            socket.send(JSON.stringify({ type: 'server_message', seq: 1, message: { type: 'task_history', sessionId: 's-fg', text: 'F'.repeat(24_000) } }));
+            socket.send(JSON.stringify({ type: 'server_message', seq: 2, message: { type: 'task_snapshot', sessionId: 's-fg', revision: 1 } }));
+            socket.send(JSON.stringify({ type: 'server_message', seq: 3, message: { type: 'task_follow_ready', sessionId: 's-fg' } }));
+          } else if (msg.type === 'close_cleanly') {
+            socket.send(JSON.stringify({ type: 'final_before_close', ok: true }));
+            socket.close(1000, 'done');
+          }
+        });
+      });
+      localServer.listen(0, '127.0.0.1');
+      await once(localServer, 'listening');
+      const localPort = (localServer.address() as { port: number }).port;
+
+      relayWss.on('connection', socket => {
+        relayServerSocket = socket;
+        socket.on('message', raw => {
+          const frame = object(JSON.parse(raw.toString()));
+          relayFrames.push({ atMs: performance.now(), frame });
+          if (frame.type === 'desktop_hello') {
+            socket.send(JSON.stringify({ type: 'desktop_hello_ack', friendsMessaging: 0, remoteAccessEnabled: true }));
+          }
+        });
+      });
+      cloudServer.listen(0, '127.0.0.1');
+      await once(cloudServer, 'listening');
+      const cloudPort = (cloudServer.address() as { port: number }).port;
+      const relayURL = `http://127.0.0.1:${cloudPort}`;
+      const baseSettings = new MobileSettingsStore(root, relayURL, {}).read();
+      relay = new MobileRelay({ ...baseSettings, enabled: true, allowDesktopRemoteExecution: true, localBaseURL: `http://127.0.0.1:${localPort}` }, {
+        configRoot: root,
+        account: () => ({ token: 'tok', userId: 'u1' }),
+        machineIdentifier: async () => 'sched-machine',
+        outboundHighWaterBytes: 32 * 1024,
+        outboundQuantumBytes: 32 * 1024,
+        localBackpressureHighBytes: 256 * 1024,
+        localBackpressureLowBytes: 128 * 1024,
+      });
+
+      relay.start();
+      await waitFor(() => relay!.status().connected && Boolean(relayServerSocket), 3000, 'Relay connected');
+      const clientRelaySocket = (relay as unknown as { socket: WebSocket }).socket;
+      let simulatedBufferedBytes = 0;
+      const originalSend = clientRelaySocket.send.bind(clientRelaySocket);
+      Object.defineProperty(clientRelaySocket, 'bufferedAmount', { get: () => simulatedBufferedBytes, configurable: true });
+      (clientRelaySocket as unknown as { send: (...args: unknown[]) => void }).send = (data: unknown, ...rest: unknown[]) => {
+        const bytes = typeof data === 'string' ? Buffer.byteLength(data) : Buffer.isBuffer(data) ? data.length : 0;
+        simulatedBufferedBytes += bytes;
+        const drainMs = Math.max(4, Math.round((bytes / (320 * 1024)) * 1000));
+        setTimeout(() => { simulatedBufferedBytes = Math.max(0, simulatedBufferedBytes - bytes); }, drainMs);
+        return (originalSend as (...a: unknown[]) => void)(data, ...rest);
+      };
+
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_open', clientId: 'bulk-desktop', catalogSync: 0 }));
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_open', clientId: 'stale-mobile', catalogSync: 1 }));
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_open', clientId: 'phone-fg', catalogSync: 1 }));
+      await waitFor(() => localClients.size === 3, 2000, 'Three virtual lanes opened');
+
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_message', clientId: 'bulk-desktop', data: JSON.stringify({ type: 'burst_bulk', count: 14, bytes: 96_000 }) }));
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_message', clientId: 'stale-mobile', data: JSON.stringify({ type: 'burst_bulk', count: 10, bytes: 80_000 }) }));
+      await waitFor(() => relayFrames.some(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'bulk-desktop'), 2000, 'Bulk transfer started');
+
+      // Remotely disconnect stale-mobile while its remaining chunks are still queued in its lane.
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_close', clientId: 'stale-mobile', code: 1001 }));
+      const staleCountAtClose = relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'stale-mobile').length;
+
+      const requestAt = performance.now();
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_message', clientId: 'phone-fg', data: JSON.stringify({ type: 'interactive_read' }) }));
+      await waitFor(() => relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'phone-fg').length === 3, 2000, 'Interactive phone frames delivered');
+
+      const phoneDeliveredAt = relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'phone-fg').at(-1)!.atMs;
+      const phoneLatencyMs = phoneDeliveredAt - requestAt;
+      const bulkDeliveredBeforePhoneDone = relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'bulk-desktop' && row.atMs <= phoneDeliveredAt).length;
+      assert(bulkDeliveredBeforePhoneDone < 6, `interactive phone frames should preempt queued bulk tail (bulk delivered before phone finished: ${bulkDeliveredBeforePhoneDone}/14)`);
+      assert(phoneLatencyMs < 800, `expected interactive phone latency < 800ms on 320KB/s link, got ${Math.round(phoneLatencyMs)}ms`);
+
+      await waitFor(() => relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'bulk-desktop').length === 14, 8000, 'All bulk frames still complete without loss');
+      const bulkIndices = relayFrames
+        .filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'bulk-desktop')
+        .map(row => Number(object(JSON.parse(String(row.frame.data))).index));
+      assert.deepEqual(bulkIndices, [...Array(14).keys()], 'per-client bulk lane must stay strictly FIFO without loss');
+
+      const phoneSeqs = relayFrames
+        .filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'phone-fg')
+        .map(row => Number(object(JSON.parse(String(row.frame.data))).seq));
+      assert.deepEqual(phoneSeqs, [1, 2, 3], 'per-client interactive lane must preserve monotonic reliable seq');
+
+      const staleCountFinal = relayFrames.filter(row => row.frame.type === 'mobile_ws_message' && row.frame.clientId === 'stale-mobile').length;
+      assert(staleCountFinal <= staleCountAtClose + 1 && staleCountFinal < 10, `expected remotely closed lane backlog to be purged immediately, got ${staleCountFinal}/10 sent`);
+
+      // Verify local clean close still flushes mobile_ws_close AFTER the client's final message.
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_open', clientId: 'clean-close', catalogSync: 1 }));
+      await waitFor(() => localClients.size === 4, 2000, 'Clean close lane opened');
+      relayServerSocket!.send(JSON.stringify({ type: 'mobile_ws_message', clientId: 'clean-close', data: JSON.stringify({ type: 'close_cleanly' }) }));
+      await waitFor(() => relayFrames.some(row => row.frame.type === 'mobile_ws_close' && row.frame.clientId === 'clean-close'), 2000, 'Clean close frame delivered');
+      const cleanEvents = relayFrames.filter(row => row.frame.clientId === 'clean-close').map(row => String(row.frame.type));
+      assert.deepEqual(cleanEvents, ['mobile_ws_message', 'mobile_ws_close']);
+    } finally {
+      await relay?.close();
+      for (const s of localClients.values()) try { s.terminate(); } catch {}
+      try { relayServerSocket?.terminate(); } catch {}
+      await new Promise<void>(resolve => localWss.close(() => { localServer.close(() => resolve()); resolve(); }));
+      await new Promise<void>(resolve => relayWss.close(() => { cloudServer.close(() => resolve()); resolve(); }));
+      await rm(root, { recursive: true, force: true });
+    }
   });
   process.exitCode = await h.finish(join(__dirname, '../mobile-load-diagnostics-result.json'), 'mobile-load-diagnostics');
 })();
