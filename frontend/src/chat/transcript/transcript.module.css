@@ -2186,6 +2186,20 @@
   color: var(--fg-tertiary);
 }
 
+/* The Bot's face at the start of each turn in its home chat. The anchor is a
+   zero-height box inside the reading column, so the column keeps its exact
+   geometry; the face itself hangs in the left gutter (global stylesheet,
+   keyed on data-turn-speaker-col, beside the other sender columns). */
+.turn-speaker-anchor {
+  position: relative;
+  max-width: 720px;
+  height: 0;
+  margin: 0 auto;
+}
+.turn-speaker-col {
+  user-select: none;
+}
+
 .question-custom input[type="password"] { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; }
 
 /* Read-only authored structure keeps literal text spacing within each block. */

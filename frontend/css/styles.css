@@ -11856,11 +11856,25 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 .msg-group.user [data-external-sender-col],
 .msg-group.user [data-agent-sender-col] { right: 100%; margin-right: 6px; }
 .msg-group.user [data-owner-sender-col] { left: 100%; margin-left: 6px; }
+/* A Bot turn's face hangs on the same left gutter as an incoming sender. The
+   anchor sits directly above the turn's first line (its time header or the
+   reply itself), so the face lines up with that line rather than the row top. */
+[data-turn-speaker-col] { position: absolute; top: 9px; right: 100%; margin-right: 6px; }
+[data-turn-speaker-lead="header"] > [data-turn-speaker-col] { top: 6px; }
+/* Leading the list, the header's top margin collapses through the empty anchor. */
+[data-turn-speaker-lead="header-first"] > [data-turn-speaker-col] { top: -2px; }
+[data-turn-speaker-lead="flush"] > [data-turn-speaker-col] { top: 1px; }
 @container (max-width: 844px) {
   .msg-group.user [data-external-sender-col],
   .msg-group.user [data-agent-sender-col],
-  .msg-group.user [data-owner-sender-col] { display: none; }
+  .msg-group.user [data-owner-sender-col],
+  [data-turn-speaker-col] { display: none; }
 }
+/* A turn with no message of its own (a background report, a scheduled
+   continuation) starts right under the previous reply. Extra leading space
+   keeps the two from reading as one answer, also where the gutter face is
+   hidden. */
+[data-klaus-transcript-turn][data-turn-opener="none"] { padding-top: 20px; }
 
 /* The side task transcript renders the same owner and incoming rows, but its
    panel hands each row the full panel width: there is no 720px column and no
@@ -11868,7 +11882,8 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
    instead of reading as margin decoration. Keep the faces off that surface. */
 .side-messages-slot [data-external-sender-col],
 .side-messages-slot [data-agent-sender-col],
-.side-messages-slot [data-owner-sender-col] { display: none; }
+.side-messages-slot [data-owner-sender-col],
+.side-messages-slot [data-turn-speaker-col] { display: none; }
 
 /* The Changes surface owns both review columns below the shared panel tabs. */
 .artifacts-panel[data-mode="diff"] #diff-view.active {

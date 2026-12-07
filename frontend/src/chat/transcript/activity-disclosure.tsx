@@ -23,7 +23,11 @@ function preserveAnchor(element: HTMLElement): void {
   requestAnimationFrame(follow)
 }
 
-export type ActivityDisclosureSection = { key: string; persistent: boolean; content: ReactNode }
+/**
+ * `bare` sections are zero-height decorations (a speaker face hung in the
+ * gutter) that must not add the section spacing a persistent row carries.
+ */
+export type ActivityDisclosureSection = { key: string; persistent: boolean; content: ReactNode; bare?: boolean }
 
 function useDisclosureMotion(open: boolean, durationMs: number) {
   const [mounted, setMounted] = useState(open)
@@ -84,7 +88,9 @@ export function ActivityDisclosure({ open, onToggle, label, children, sections, 
     {sections ? <div id={id} className={styles.sections}>
       {sections.map(section => <Fragment key={section.key}>
         {headerBefore === section.key ? <div className={styles.sectionHeader}>{header}</div> : null}
-        {section.persistent
+        {section.bare
+        ? <div key="content" className={styles.bare}>{section.content}</div>
+        : section.persistent
         ? <div key="content" className={styles.persistent}>{section.content}</div>
         : <CollapsibleSection key="content" open={open}>{section.content}</CollapsibleSection>}
       </Fragment>)}

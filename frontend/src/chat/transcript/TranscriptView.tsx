@@ -38,14 +38,14 @@ import { activityCollapseState, describeActivity, projectActivity, turnCollapseS
 import { ActivityTool, activityToolDisplayName, activityToolIconName, activityToolPresentation, advisorActivityLabel, delegatedToolOutput, isAdvisorToolName, type ActivityToolData } from './activity-tool'
 import { semanticActivity, semanticActivityLabel, unwrapIndirectToolCall } from './activity-semantic'
 import { mediaGenerationKind, mediaGenerationLabel, mediaGenerationSummaryState } from './media-generation-activity'
-import { ActivityDisclosure } from './activity-disclosure'
+import { ActivityDisclosure, type ActivityDisclosureSection } from './activity-disclosure'
 import { isAgentActionToolName, isHiddenAgentMessageTool } from './activity-agent-action-model'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { intlLocale, useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
-import { findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
+import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
@@ -5336,6 +5336,18 @@ function openingHistoryUser(group: HistoryTurnGroup): Unit | undefined {
     .find((node): node is Extract<RenderNode, { kind: 'unit' }> => node.kind === 'unit' && node.unit.type === 'user')?.unit
 }
 
+/**
+ * Whether a turn starts with a visible message bubble. A turn that does not
+ * (a background report, a scheduled continuation) would otherwise sit flush
+ * against the previous reply, so its frame gets extra leading space.
+ */
+export function turnOpensWithMessage(saved?: HistoryTurnGroup, live?: LiveTurnSegment): boolean {
+  const savedLead = saved?.nodes[0]
+  if (savedLead?.kind === 'unit' && (savedLead.unit.type === 'user' || savedLead.unit.type === 'delegation')) return true
+  const liveLead = live?.nodes[0]
+  return liveLead?.kind === 'unit' && (liveLead.unit.type === 'live-user' || liveLead.unit.type === 'live-delegation')
+}
+
 /** Saved and streamed projections share the same section parents and user rows. */
 const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, identity, saved, live, liveProps, renderHistoryNode, unitProps }: {
   renderKey: string
@@ -5347,6 +5359,7 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
   unitProps: UnitProps
 }) {
   const t = useT()
+  useBotsState()
   const savedFold = saved?.nodes.find((node): node is TurnFoldNode => node.kind === 'turn-fold')
   const element = useRef<HTMLDivElement>(null)
   const liveFold = live?.nodes.find(node => node.kind === 'turn')
@@ -5381,7 +5394,7 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
     startedAtMs={fold.running || fold.completedAtMs != null ? fold.startedAtMs ?? null : null}
     completedAtMs={fold.completedAtMs} durationMs={foldDurationMs}
     fallback={fold.running ? undefined : t('activity_previous_messages').replace('{count}', String(fold.messageCount))} /> : null
-  const sections = new Map<string, { key: string; persistent: boolean; content: ReactNode }>()
+  const sections = new Map<string, ActivityDisclosureSection>()
   let openerKey: string | undefined
   const add = (key: string, persistent: boolean, content: ReactNode, follows = true) => {
     if (!sections.has(key)) sections.set(key, { key, persistent, content: follows ? <div data-latest-turn-follow-content="">{content}</div> : content })
@@ -5446,8 +5459,26 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
     const index = orderedSections.findIndex(section => section.key === openerKey)
     if (index > 0) orderedSections.unshift(...orderedSections.splice(index, 1))
   }
+  const opensWithMessage = turnOpensWithMessage(saved, live)
+  // A Bot's home chat puts the Bot's face where its turn begins, so two reports
+  // that arrive back to back read as two replies instead of one long answer.
+  const speakerBot = findBotByHomeSessionId(owner)
+  const speakerIndex = opensWithMessage ? 1 : 0
+  if (speakerBot && orderedSections.length > speakerIndex) {
+    // The face aligns with the first line that follows it: the turn's time
+    // header, or the reply itself (flush when nothing precedes it).
+    const lead = orderedSections[speakerIndex]?.key === 'turn-work-header' && fold ? (speakerIndex === 0 ? 'header-first' : 'header')
+      : speakerIndex === 0 && !fold ? 'flush' : 'content'
+    orderedSections.splice(speakerIndex, 0, { key: 'turn-speaker', persistent: true, bare: true, content: (
+      <div className={styles['turn-speaker-anchor']} data-turn-speaker-lead={lead}>
+        <div className={styles['turn-speaker-col']} data-turn-speaker-col="" aria-hidden="true">
+          <BotAvatar tone={speakerBot.tone} glyph={speakerBot.glyph} avatarUrl={speakerBot.avatarDataUrl} size={28} />
+        </div>
+      </div>
+    ) })
+  }
   return <div ref={element} data-klaus-transcript-turn="" data-klaus-transcript-turn-id={saved?.turnId || live?.owner}
-    data-klaus-transcript-turn-key={saved?.key}>
+    data-klaus-transcript-turn-key={saved?.key} data-turn-opener={opensWithMessage ? undefined : 'none'}>
     <ActivityDisclosure variant="turn" enabled={!!fold} open={open} label={label}
       headerBefore={fold ? 'turn-work-header' : undefined}
       onToggle={() => savedFold ? setTurnCollapsed(unitProps.streamSessionId || unitProps.sessionId || '', foldKey, open)

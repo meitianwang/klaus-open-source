@@ -64,6 +64,9 @@
   mask-image: none;
 }
 .disclosure[data-enabled='false'] > .sections > .persistent:first-child { padding-top: 0; }
+/* A bare decoration leading the list must not push the first real row down. */
+.bare { height: 0; }
+.disclosure[data-enabled='false'] > .sections > .bare:first-child + .persistent { padding-top: 0; }
 @media (prefers-reduced-motion: reduce) {
   .motion, .chevron { transition: none; }
 }
