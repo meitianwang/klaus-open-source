@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 850,
+    "registeredInvoke": 851,
     "registeredPush": 95,
     "roles": 15
   },
@@ -703,6 +703,7 @@
         "session:list",
         "session:list-archived",
         "session:mention-candidates",
+        "session:move-to-project",
         "session:new",
         "session:pick-workdir",
         "session:pick-workdirs",

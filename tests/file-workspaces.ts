@@ -123,11 +123,11 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assert(paths.includes(join(f.dir, 'hidden/match.ts')) && !paths.includes(join(f.dir, 'dist/match.ts')), 'changing exclusions invalidates the search snapshot');
     } finally { f.files.close(); }
   });
-  h.test('files/workspaces register 37 real channels and enforce duplicate ownership', async () => {
+  h.test('files/workspaces register 38 real channels and enforce duplicate ownership', async () => {
     const f = await fixture(freshRoot());
     try {
       assertDeepEqual(f.registry.channels(), [...FILE_CHANNELS, ...WORKSPACE_CHANNELS].sort(), 'actual registrations');
-      assertEqual(f.registry.size(), 37, 'registered channels');
+      assertEqual(f.registry.size(), 38, 'registered channels');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdir'), { path: null }, 'cancelled picker');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdirs'), { paths: [] }, 'cancelled multi picker');
       assertDeepEqual(await invoke(f.registry, 'workspace:list', {}), { error: 'invalid sessionId' }, 'invalid arguments reach service');
@@ -858,5 +858,111 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assertEqual(f.workspaces.workspaceId('new'), undefined, 'no unchecked membership saved');
       assertEqual(f.changed.length, 0, 'no engine invalidation from refused selection');
     } finally { release(); f.files.close(); }
+  });
+  h.test('0/1/N-folder projects save, upgrade bare projects in place, and promote primary folders without displacing worktrees', async () => {
+    const root = freshRoot(), f = await fixture(root);
+    const second = join(root, 'second'), third = join(root, 'third'), wt = join(root, 'worktrees', 'wt-1');
+    await mkdir(second); await mkdir(third); await mkdir(wt, { recursive: true });
+    try {
+      const zero = object(f.workspaces.save({ id: 'empty-proj', name: 'Scratch Ideas', roots: [] }));
+      assertEqual(zero.id, 'empty-proj', '0-folder project saves with its id');
+      const zeroGroup = (zero.workspaces as Json[]).map(object).find(g => g.id === 'empty-proj');
+      assertDeepEqual(zeroGroup?.roots, [], '0-folder project keeps empty folder list');
+      f.workspaces.bindSession('zero-chat', { workspaceId: 'empty-proj' });
+      assertEqual(f.workspaces.workspaceId('zero-chat'), 'empty-proj', 'session binds to 0-folder project');
+      assertEqual(f.workspaces.customWorkdir('zero-chat'), undefined, '0-folder project sets no custom workdir');
+
+      f.workspaces.projectsAdd({ path: f.dir, label: 'Alpha' });
+      f.workspaces.projectsAdd({ path: third, label: 'Gamma' });
+      f.workspaces.projectsReorder({ keys: ['ws:empty-proj', f.dir, third] });
+      withSettingsDb(root, db => {
+        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+          'sidebar.preferences',
+          JSON.stringify({
+            pinnedProjectKeys: [f.dir],
+            customSections: [{ id: 'sec-1', name: 'Focus', itemKeys: [`project:${f.dir}`] }],
+            projectThreadOrders: { [f.dir]: ['s-bare'] },
+          }),
+        );
+      });
+      f.workspaces.bindSession('s-bare', { workdir: f.dir });
+      withSettingsDb(root, db => {
+        db.exec('CREATE TABLE IF NOT EXISTS managed_worktree_origins (path TEXT PRIMARY KEY, repo_root TEXT NOT NULL)');
+        db.prepare('INSERT OR REPLACE INTO managed_worktree_origins (path, repo_root) VALUES (?, ?)').run(wt, f.dir);
+      });
+      f.workspaces.bindSession('s-wt', { workdir: wt, projectRoot: f.dir });
+
+      const upgraded = object(f.workspaces.save({
+        id: 'alpha-multi',
+        name: 'Alpha Multi',
+        roots: [f.dir, second],
+        replaceProjectPath: f.dir,
+      }));
+      assertEqual(upgraded.id, 'alpha-multi', 'upgraded project created');
+      assertEqual(f.workspaces.workspaceId('s-bare'), 'alpha-multi', 'member session migrated to upgraded project');
+      assertEqual(f.workspaces.workspaceId('s-wt'), 'alpha-multi', 'worktree member migrated to upgraded project');
+      assertEqual(f.workspaces.customWorkdir('s-wt'), wt, 'worktree session keeps its isolated worktree cwd');
+      const listedAfterUpgrade = object(f.workspaces.projectsList());
+      assertDeepEqual(listedAfterUpgrade.sidebarOrder, ['ws:empty-proj', 'ws:alpha-multi', third], 'upgraded project keeps the exact sidebar slot');
+      const rewrittenPrefs = withSettingsDb(root, db => {
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('sidebar.preferences') as { value?: string } | undefined;
+        return row?.value ? JSON.parse(row.value) : null;
+      });
+      assertDeepEqual(rewrittenPrefs.pinnedProjectKeys, ['ws:alpha-multi'], 'pinned project key rewritten');
+      assertDeepEqual(rewrittenPrefs.customSections[0].itemKeys, ['project:ws:alpha-multi'], 'custom section project token rewritten');
+      assertDeepEqual(rewrittenPrefs.projectThreadOrders['ws:alpha-multi'], ['s-bare'], 'per-project manual thread order rewritten');
+
+      f.workspaces.save({ id: 'alpha-multi', name: 'Alpha Multi', roots: [second, f.dir] });
+      assertEqual(f.workspaces.customWorkdir('s-bare'), second, 'promoting a new primary folder updates bound non-worktree session cwd');
+      assertEqual(f.workspaces.customWorkdir('s-wt'), wt, 'worktree session cwd stays untouched across primary folder change');
+    } finally { f.files.close(); }
+  });
+  h.test('moveSessionToProject gates missing folders on confirmation, upgrades single-folder targets, and supports projectless unassignment', async () => {
+    const root = freshRoot(), f = await fixture(root);
+    const folderA = join(root, 'folder-a'), folderB = join(root, 'folder-b');
+    await mkdir(folderA); await mkdir(folderB);
+    try {
+      f.workspaces.projectsAdd({ path: folderA, label: 'ProjA' });
+      f.workspaces.projectsAdd({ path: folderB, label: 'ProjB' });
+      f.workspaces.bindSession('chat-a', { workdir: folderA });
+
+      const gate = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a',
+        targetProjectKey: folderB,
+      }));
+      assertEqual(gate.ok, false, 'missing folder pauses for confirmation');
+      assertEqual(gate.needsFolderConfirmation, true, 'confirmation flag returned');
+      assertDeepEqual(gate.missingFolders, [folderA], 'missing session folder reported');
+
+      const withoutAdd = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a',
+        targetProjectKey: folderB,
+        confirmWithoutAddingFolders: true,
+      }));
+      assertEqual(withoutAdd.ok, true, 'confirmed move without folder addition succeeds');
+      assertEqual(withoutAdd.projectKey, folderB, 'target bare project stays single-folder');
+      assertEqual(f.workspaces.customWorkdir('chat-a'), folderB, 'session cwd rebound to target primary folder');
+
+      f.workspaces.bindSession('chat-a2', { workdir: folderA });
+      const withAdd = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a2',
+        targetProjectKey: folderB,
+        addMissingFolders: true,
+      }));
+      assertEqual(withAdd.ok, true, 'confirmed move with folder addition succeeds');
+      assert(String(withAdd.projectKey).startsWith('ws:'), 'single-folder target upgraded to multi-folder project');
+      assertEqual(withAdd.replacedProjectKey, folderB, 'replaced bare project key reported');
+      assertDeepEqual(withAdd.addedFolders, [folderA], 'added folders reported');
+
+      const unassigned = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a',
+        targetProjectKey: null,
+      }));
+      assertEqual(unassigned.ok, true, 'unassigning from project succeeds');
+      const decorated = f.workspaces.decorateSessionRows([{ id: 'chat-a', title: 'Chat A' }]);
+      assertEqual(object(decorated[0]).projectless, true, 'decorated row marks explicit projectless assignment');
+      assertEqual(object(decorated[0]).projectRoot, null, 'decorated row clears projectRoot while preserving cwd');
+      assertEqual(object(decorated[0]).workdir, folderB, 'underlying session folder remains intact');
+    } finally { f.files.close(); }
   });
 }

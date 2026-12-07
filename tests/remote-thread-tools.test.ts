@@ -9,6 +9,8 @@ import { parseDelegationEnvelope } from '../contracts/thread-delegation';
 import type { RemoteThreadOperation } from '../main/services/remote-thread-client';
 import { object, type JsonObject } from '../main/services/service-types';
 import { ThreadToolsService, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
+import { createSidebarOrganizationController } from '../main/services/sidebar-organization';
+import { WorkspaceStore } from '../main/services/workspaces';
 import { AttachmentService } from '../main/services/attachments';
 import { Harness, waitFor } from './harness';
 
@@ -511,6 +513,146 @@ h.test('incoming attachment descriptors cannot reference files outside the uploa
   object(request.arguments).uploadedAttachments = [{ path: file!.path, name: file!.name, mimeType: 'image/png' }];
   await assert.rejects(f.b.service.receiveRemote('send_message_to_thread', request, remoteContext(f.b)), /uploads directory/i);
   assert.equal(f.b.delivered.length, 0);
+});
+
+h.test('sidebar organization and project tools manage custom sections, ordering, preferences, and 0/1/N-folder projects', async () => {
+  const dir = mkdtempSync(join(root, 'sidebar-tools-'));
+  const repoA = join(dir, 'repo-a'), repoB = join(dir, 'repo-b');
+  mkdirSync(repoA); mkdirSync(repoB);
+  const changedKeys: string[] = [];
+  const workspaces = new WorkspaceStore({
+    configRoot: dir,
+    onSessionWorkdirChanged: async () => {},
+    push: () => {},
+    pickDirectory: async () => null,
+  });
+  workspaces.projectsAdd({ path: repoA, label: 'Repo A' });
+  workspaces.save({ id: 'notes-only', name: 'Notes Only', roots: [] });
+  workspaces.save({ id: 'dual-stack', name: 'Dual Stack', roots: [repoA, repoB] });
+
+  const sessionMap = new Map<string, JsonObject>([
+    ['t-1', { id: 't-1', title: 'First chat', pinned: false, updatedAt: 100, workdir: repoA, projectRoot: repoA }],
+    ['t-2', { id: 't-2', title: 'Second chat', pinned: false, updatedAt: 200, workdir: '' }],
+  ]);
+  const createdSessions: JsonObject[] = [];
+  const sidebarOrganization = createSidebarOrganizationController({
+    configRoot: dir,
+    workspaces,
+    sessions: {
+      async listSessions() { return workspaces.decorateSessionRows([...sessionMap.values()]); },
+      async setPinned(id, pinned) {
+        const cur = sessionMap.get(id);
+        if (!cur) throw new Error('missing session');
+        cur.pinned = pinned;
+        return { ok: true, pinned };
+      },
+    },
+    onPreferencesChanged: key => changedKeys.push(key),
+  });
+
+  const baseFixture = fixture('local-tools');
+  const toolService = new ThreadToolsService({
+    ...baseFixture.deps,
+    sidebarOrganization,
+    workspaceGroups: () => {
+      const listed = object(workspaces.list());
+      const groups = Array.isArray(listed.workspaces) ? listed.workspaces : [];
+      return groups.map(g => ({ id: String(object(g).id), name: String(object(g).name), roots: (object(g).roots as string[]) ?? [] }));
+    },
+    sessions: {
+      async request() { return page('local', 't-1', true); },
+      async listSessions() { return workspaces.decorateSessionRows([...sessionMap.values()]); },
+      async listArchivedSessions() { return []; },
+      async deliverDelegation() { return successfulDelivery; },
+      async newSession(options) {
+        const id = `created-ws-${createdSessions.length + 1}`;
+        createdSessions.push(clone(options));
+        if (typeof options.workspaceId === 'string' && options.workspaceId) {
+          workspaces.bindSession(id, { workspaceId: options.workspaceId, ...(typeof options.workdir === 'string' && options.workdir ? { workdir: options.workdir } : {}) });
+        } else if (typeof options.workdir === 'string' && options.workdir) {
+          workspaces.bindSession(id, { workdir: options.workdir });
+        }
+        sessionMap.set(id, { id, title: 'Created', pinned: false, updatedAt: 300, workdir: String(options.workdir ?? '') });
+        return { id };
+      },
+      async forkSession() { throw new Error('unexpected'); },
+      async rename() { return null; },
+      async setPinned(id, pinned) {
+        const cur = sessionMap.get(id);
+        if (cur) cur.pinned = pinned;
+        return { ok: true, pinned };
+      },
+      async setArchived() { return { ok: true }; },
+      async directory(id) { return workspaces.resolveSessionDirectory(id); },
+    },
+    projects: async () => workspaces.listUnifiedProjects().map(item => ({
+      key: item.id,
+      path: item.roots[0] ?? '',
+      roots: item.roots,
+      label: item.name,
+      isGitRepository: false,
+    })),
+    projectRoots: () => workspaces.listUnifiedProjects().flatMap(item => item.roots),
+  });
+  services.push(toolService);
+
+  const createdSec = body(await toolService.execute('create_sidebar_section', { name: 'Sprint Focus' }, context()));
+  const sectionId = String(object(createdSec.section).id);
+  assert.ok(sectionId.length > 0);
+  const renamedSec = body(await toolService.execute('rename_sidebar_section', { sectionId, name: 'Active Sprint' }, context()));
+  assert.equal(object(renamedSec.section).name, 'Active Sprint');
+
+  body(await toolService.execute('move_thread_to_sidebar_section', { threadId: 't-2', sectionId }, context()));
+  body(await toolService.execute('move_project_to_sidebar_section', { projectId: 'ws:notes-only', sectionId: 'pinned' }, context()));
+  body(await toolService.execute('move_project_to_sidebar_section', { projectId: 'ws:dual-stack', sectionId }, context()));
+  body(await toolService.execute('reorder_sidebar_section', {
+    sectionId,
+    itemIds: ['project:ws:dual-stack', 'thread:t-2'],
+  }, context()));
+
+  const listedProjects = body(await toolService.execute('list_projects', {}, context()));
+  const projectEntries = listedProjects.projects as JsonObject[];
+  const notesEntry = projectEntries.find(entry => entry.label === 'Notes Only');
+  const dualEntry = projectEntries.find(entry => entry.label === 'Dual Stack');
+  assert.ok(notesEntry && dualEntry);
+  assert.deepEqual(notesEntry!.roots, []);
+  assert.equal(notesEntry!.pinned, true);
+  assert.deepEqual(dualEntry!.roots, [repoA, repoB]);
+  assert.equal(dualEntry!.sectionId, sectionId);
+
+  const createdInZero = body(await toolService.execute('create_thread', {
+    target: { type: 'project', projectId: String(notesEntry!.projectId), environment: { type: 'local' } },
+    prompt: 'Draft notes',
+  }, context()));
+  assert.equal(createdSessions[0]?.workspaceId, 'notes-only');
+  assert.ok(String(createdInZero.threadId).startsWith('created-ws-'));
+
+  body(await toolService.execute('move_thread_to_project', {
+    threadId: 't-2',
+    projectId: String(dualEntry!.projectId),
+  }, context()));
+  assert.equal(workspaces.workspaceId('t-2'), 'dual-stack');
+
+  body(await toolService.execute('update_sidebar_preferences', {
+    grouping: { mode: 'folder' },
+    sorting: { chats: 'manual', pinned: 'updated_at' },
+  }, context()));
+  body(await toolService.execute('reorder_sidebar_sections', {
+    sectionIds: ['pinned', `custom:${sectionId}`, 'recent', 'projects', 'channels'],
+  }, context()));
+
+  const listedWithSidebar = body(await toolService.execute('list_threads', {}, context()));
+  const listedT2 = (listedWithSidebar.threads as JsonObject[]).find(item => item.id === 't-2');
+  assert.ok(listedT2);
+  assert.equal(listedT2!.sectionId, sectionId);
+  assert.equal(listedT2!.projectId, String(dualEntry!.projectId));
+  assert.equal(object(listedWithSidebar.sidebar).mode, 'folder');
+  assert.equal(object(listedWithSidebar.sidebar).sortMode, 'manual');
+  assert.equal(object(listedWithSidebar.sidebar).pinnedSortMode, 'updated_at');
+
+  body(await toolService.execute('delete_sidebar_section', { sectionId }, context()));
+  assert.equal(sidebarOrganization.snapshot().customSections.length, 0);
+  assert.ok(changedKeys.includes('sidebar.preferences'));
 });
 
 void h.finish(join(root, 'result.json'), 'remote-thread-tools').then(async code => {

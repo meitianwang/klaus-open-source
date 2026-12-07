@@ -159,7 +159,7 @@ import type { QueueSnapshotEvent } from './engine-events'
 import { needsPausedQueueConfirmation, decisionFromDialog } from './composer/paused-queue-submit'
 import { encodeSelectedTextEnvelope, parseSelectedTextEnvelope, formatQuoteChipLabel, quoteSourceIconName, type QuoteAddOptions, type QuoteSourceMetadata } from './selected-text-envelope'
 import { dispatchWidgetInteraction, type WidgetInteractionRequest } from './widget-interaction'
-import { mountSidebar, type SessionRowSpec } from './sidebar/session-list'
+import { mountSidebar, type CustomSectionItemSpec, type CustomSectionSnapshot, type ProjectRowSpec, type SessionRowSpec } from './sidebar/session-list'
 import { friendGroupThreadTitle } from './sidebar/friend-title'
 import { sharedChannelUnread } from './sidebar/channel-unread'
 import { sharedFriendUnread } from './sidebar/friend-unread'
@@ -169,11 +169,11 @@ import { compareByAttentionState } from './sidebar/sort'
 import { applyProvisionalSessionTitle, automationSourceLabel, isPinnedSession, isPlaceholderSessionTitle, mergeSidebarSessionSnapshot, partitionSidebarSessions, preserveVisibleSessionTitle, provisionalSessionTitle, provisionalTitleForPayload, sessionTitleForCurrentSession, shouldDiscardEmptySessionOnLeave } from './sidebar/model'
 import {
   SIDEBAR_SECTION_KEYS,
-  CollapseWriteQueue, deviceSectionKey, hasMoreProjectThreads, isDeviceSectionKey, isProjectOpen, isSectionCollapsed, mayApplyAsyncState,
+  CollapseWriteQueue, customSectionIdFromKey, customSectionKey, deviceSectionKey, hasMoreProjectThreads, isCustomSectionKey, isDeviceSectionKey, isProjectOpen, isSectionCollapsed, mayApplyAsyncState,
   mergeCollapsedBadge, parseProjectExpansionMap, parseSectionsCollapsed, placeProvisionalProjectRow,
   projectThreadWindow, readProjectExpansion, reduceCollapsedBadge, revealDecision, seedSectionsFromLegacy,
   showMoreAfterPress, withProjectExpansion, withSectionCollapsed,
-  type AnySidebarSectionKey, type CollapsedBadge, type SectionsCollapsed, type SidebarSectionKey,
+  type AnySidebarSectionKey, type CollapsedBadge, type CustomSectionKey, type SectionsCollapsed, type SidebarSectionKey, type TopLevelSidebarSectionKey,
 } from './sidebar/collapse'
 import {
   DEFAULT_SIDEBAR_PREFERENCES,
@@ -183,16 +183,28 @@ import {
   RECENT_PREVIEW_LIMIT,
   connectionGroupKey,
   effectiveOrganizeMode,
+  folderGroupKey,
   mergeReorderedSubset,
   moveSectionInOrder,
   parseConnectionGroupKey,
+  parseFolderGroupKey,
   parseSidebarPreferences,
+  projectCustomSectionId,
   recentPaginationMode,
+  resolveSessionFolderPath,
   revealTargetForMode,
+  threadCustomSectionId,
   windowExpandableList,
+  withCreatedCustomSection,
+  withDeletedCustomSection,
+  withProjectMovedToSection,
+  withRenamedCustomSection,
+  withThreadMovedToSection,
+  type CustomSidebarSection,
   type SidebarOrganizeMode,
   type SidebarPreferences,
 } from './sidebar/organize'
+type PinnedSortMode = SidebarPreferences['pinnedSortMode']
 import { SIDEBAR_PREFERENCES_KEY, SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_PROJECT_ORDER_CHANGED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY } from '../../../contracts/sidebar-collapse'
 import { parseSidebarUnreadSessions, serializeSidebarUnreadSessions, SIDEBAR_UNREAD_SESSIONS_KEY } from '../../../shared/sidebar-preferences'
 import { bootFeatureOnboarding } from '../app/feature-onboarding'
@@ -1257,6 +1269,8 @@ let pendingNewChatProjectRoot: string | null = null
 // When set, the new session is created bound to this workspace (its primary
 // root becomes the cwd, the extra roots ride along).
 let pendingNewChatWorkspaceId: string | null = null
+let pendingNewChatCustomSectionId: string | null = null
+const pendingSubmissionCustomSections = new Map<string, string>()
 const expandedProjectThreadLists = (() => {
   try { return new Set(JSON.parse(localStorage.getItem(PROJECT_THREAD_EXPANDED_KEY) || '[]')) }
   catch { return new Set() }
@@ -1276,7 +1290,7 @@ let sidebarPreferencesRevision = 0
 let recentPaginationState: { expanded: boolean; page: number } = { expanded: false, page: 0 }
 let lastRenderedVisibleProjectKeys: string[] = []
 let lastRenderedFullProjectKeys: string[] = []
-let lastRenderedVisibleSectionKeys: SidebarSectionKey[] = [...SIDEBAR_SECTION_KEYS]
+let lastRenderedVisibleSectionKeys: TopLevelSidebarSectionKey[] = [...SIDEBAR_SECTION_KEYS]
 // The Projects section's user-dragged order, as section keys top to bottom
 // (`ws:<id>`, `friend:<id>`, or a normalized project workdir). The host owns the
 // durable row (settings.db `workspace.sidebar_project_order`, written by
@@ -5340,7 +5354,7 @@ async function refreshProjectWorkspaces(options: { render?: boolean; refreshWork
           name: String(w?.name || ''),
           roots: Array.isArray(w?.roots) ? w!.roots!.filter((r): r is string => typeof r === 'string') : [],
         }))
-        .filter((w: { id: string; roots: string[] }) => !!w.id && w.roots.length > 0)
+        .filter((w: { id: string; name: string; roots: string[] }) => !!w.id && (w.roots.length > 0 || !!w.name))
     } catch (err) {
       console.warn('[workspaces] refresh failed:', err)
     }
@@ -5390,6 +5404,7 @@ function projectStateKey(workdirOrKey: string | null): string | null {
   if (isWorkspaceStateKey(workdirOrKey)) return workdirOrKey
   if (isFriendStateKey(workdirOrKey)) return workdirOrKey
   if (parseConnectionGroupKey(workdirOrKey)) return workdirOrKey
+  if (parseFolderGroupKey(workdirOrKey)) return workdirOrKey
   const remoteProject = parseDeviceProjectKey(workdirOrKey)
   if (remoteProject) {
     const normalized = normalizeProjectWorkdir(remoteProject.workdir)
@@ -5676,18 +5691,20 @@ function newChatTargetFromCurrentSelection(): { workdir: string | null; workspac
 
 function projectlessConversationSessions() {
   return groupedLocalSessions().filter((session) => !(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(session.id))
-    && !normalizeProjectWorkdir(session.workdir) && !session.workspaceId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
+    && !session.workspaceId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
     && !isBotHomeSession(session.id, session)
-    && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats'))
+    && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats')
+    && !sessionProjectKey(session))
 }
 
 function remoteProjectlessConversationSessions(hostId: string) {
   return groupedLocalSessions().filter((session) => {
     const remote = parseDeviceIdentity(session.id)
     if (!remote || remote.hostId !== hostId) return false
-    return !normalizeProjectWorkdir(session.workdir) && !session.workspaceId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
+    return !session.workspaceId && !session.friendGroupId && session.threadSource !== 'automation' && !session.automation?.taskId
       && !isBotHomeSession(session.id, session)
       && (typeof classifySessionModuleOwner !== 'function' || classifySessionModuleOwner(session, !!detectChannelPrefix(session.id, session)) === 'chats')
+      && !sessionProjectKey(session)
   })
 }
 
@@ -5845,7 +5862,13 @@ function applyCollapseRow(key: string, value: string) {
   const parsed = safeJsonParse(value)
   if (key === SIDEBAR_PROJECT_EXPANDED_KEY) sidebarProjectExpansion = parseProjectExpansionMap(parsed)
   else if (key === SIDEBAR_SECTIONS_COLLAPSED_KEY) sidebarSectionsCollapsed = parseSectionsCollapsed(parsed)
-  else if (key === SIDEBAR_PREFERENCES_KEY) sidebarPreferences = parseSidebarPreferences(parsed)
+  else if (key === SIDEBAR_PREFERENCES_KEY) {
+    sidebarPreferences = parseSidebarPreferences(parsed)
+    if (typeof sidebarSortMode !== 'undefined' && sidebarPreferences.sortMode !== sidebarSortMode) {
+      sidebarSortMode = sidebarPreferences.sortMode
+      storeSortMode(sidebarSortMode)
+    }
+  }
   else if (key === SIDEBAR_UNREAD_SESSIONS_KEY) {
     sidebarCompletedSessions.clear()
     for (const id of parseSidebarUnreadSessions(parsed)) sidebarCompletedSessions.add(id)
@@ -5966,6 +5989,10 @@ async function hydrateSidebarCollapseState() {
           sidebarPreferencesQueue.noteDurable(JSON.stringify(prefs))
           if (JSON.stringify(prefs) !== JSON.stringify(sidebarPreferences)) {
             sidebarPreferences = prefs
+            if (typeof sidebarSortMode !== 'undefined' && prefs.sortMode !== sidebarSortMode) {
+              sidebarSortMode = prefs.sortMode
+              storeSortMode(sidebarSortMode)
+            }
             persistLocalValue(SIDEBAR_PREFERENCES_MIRROR_KEY, JSON.stringify(prefs))
             changed = true
           }
@@ -6012,6 +6039,11 @@ async function applyRemoteSidebarCollapseChange(key: string) {
       const next = parseSidebarPreferences(safeJsonParse(raw))
       if (JSON.stringify(next) === JSON.stringify(sidebarPreferences)) return
       sidebarPreferences = next
+      if (typeof sidebarSortMode !== 'undefined' && next.sortMode !== sidebarSortMode) {
+        sidebarSortMode = next.sortMode
+        storeSortMode(sidebarSortMode)
+        syncSidebarToolbar()
+      }
       persistLocalValue(SIDEBAR_PREFERENCES_MIRROR_KEY, JSON.stringify(next))
     } else {
       return
@@ -6062,7 +6094,7 @@ function projectCollapsedBadge(key: string): CollapsedBadge {
   return reduceCollapsedBadge(projectGroupSessionIds(key).map(sidebarSessionActivity))
 }
 
-function sectionCollapsedBadge(section: SidebarSectionKey): CollapsedBadge {
+function sectionCollapsedBadge(section: TopLevelSidebarSectionKey): CollapsedBadge {
   return reduceCollapsedBadge(sectionSessionIdsForBadge(section).map(sidebarSessionActivity))
 }
 
@@ -6141,53 +6173,145 @@ function connectionConversationSessions(hostId: string | null): SessionInfo[] {
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
 }
 
+function resolveSessionFolderTarget(session: SessionInfo): { folderPath: string; hostId: string | null } | null {
+  const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(session.id) : null
+  const rawWorkdir = normalizeProjectWorkdir(session.workdir)
+  const worktreeOrigin = rawWorkdir && isWorktreeSessionWorkdir(rawWorkdir)
+    ? (normalizeProjectWorkdir(session.projectRoot) || (!remote ? worktreeProjectRootCache.get(rawWorkdir) : null) || null)
+    : null
+  const folderPath = resolveSessionFolderPath({
+    workdir: rawWorkdir,
+    worktreeOrigin,
+    projectRoot: normalizeProjectWorkdir(session.projectRoot),
+    projectless: session.projectless,
+  })
+  if (!folderPath) return null
+  return { folderPath, hostId: remote?.hostId ?? null }
+}
+
+function folderConversationSessions(key: string): SessionInfo[] {
+  const parsed = parseFolderGroupKey(key)
+  if (!parsed) return []
+  const targetComp = projectWorkdirComparisonKey(parsed.path)
+  return groupedLocalSessions()
+    .filter((session) => {
+      if (!isChatOwnedSidebarSession(session)) return false
+      const target = resolveSessionFolderTarget(session)
+      if (!target) return false
+      if ((target.hostId ?? null) !== (parsed.hostId ?? null)) return false
+      return projectWorkdirComparisonKey(target.folderPath) === targetComp
+    })
+    .slice()
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+}
+
+function customSectionThreadSet(): Set<string> {
+  const out = new Set<string>()
+  for (const sec of sidebarPreferences.customSections) {
+    for (const token of sec.itemKeys) {
+      if (token.startsWith('thread:')) out.add(token.slice('thread:'.length))
+    }
+  }
+  return out
+}
+
+function customSectionProjectSet(): Set<string> {
+  const out = new Set<string>()
+  for (const sec of sidebarPreferences.customSections) {
+    for (const token of sec.itemKeys) {
+      if (token.startsWith('project:')) out.add(token.slice('project:'.length))
+    }
+  }
+  return out
+}
+
 /** Every session that belongs to a section, including ones hidden inside a
  *  collapsed project group — a folded group must still report that something in
  *  it is running. */
-function sectionSessionIdsForBadge(section: SidebarSectionKey): string[] {
+function sectionSessionIdsForBadge(section: TopLevelSidebarSectionKey): string[] {
   const connectedHostIds = new Set(connectedRemoteHostsForSidebar().map(h => h.id))
   const isIncludedHost = (s: SessionInfo) => {
     const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
     return remote === null || connectedHostIds.has(remote.hostId)
   }
+  if (isCustomSectionKey(section)) {
+    const secId = customSectionIdFromKey(section)
+    const sec = sidebarPreferences.customSections.find(item => item.id === secId)
+    if (!sec) return []
+    const ids = new Set<string>()
+    for (const token of sec.itemKeys) {
+      if (token.startsWith('thread:')) ids.add(token.slice('thread:'.length))
+      else if (token.startsWith('project:')) {
+        for (const id of projectGroupSessionIds(token.slice('project:'.length))) ids.add(id)
+      }
+    }
+    return [...ids]
+  }
+  const inCustomThreads = customSectionThreadSet()
+  const inCustomProjects = customSectionProjectSet()
+  const pinnedProjects = new Set(sidebarPreferences.pinnedProjectKeys)
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
   if (section === 'pinned') {
-    return partitions.pinned.filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
+    const ids = new Set<string>(
+      partitions.pinned
+        .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id))
+        .map(s => s.id),
+    )
+    for (const projectKey of pinnedProjects) {
+      if (inCustomProjects.has(projectKey)) continue
+      for (const id of projectGroupSessionIds(projectKey)) ids.add(id)
+    }
+    return [...ids]
   }
   if (section === 'channels') return partitions.channels.map(s => s.id)
   const mode = activeSidebarOrganizeMode()
   if (section === 'recent') {
     if (mode === 'connection') return []
     if (mode === 'list') {
-      return groupedLocalSessions().filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
+      return groupedLocalSessions()
+        .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id))
+        .map(s => s.id)
+    }
+    if (mode === 'folder') {
+      return groupedLocalSessions()
+        .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id) && !resolveSessionFolderTarget(s))
+        .map(s => s.id)
     }
     return [
       ...projectlessConversationSessions(),
       ...[...connectedHostIds].flatMap(hostId => remoteProjectlessConversationSessions(hostId)),
-    ].map(s => s.id)
+    ].filter(s => !inCustomThreads.has(s.id)).map(s => s.id)
   }
   if (mode === 'list') return []
   if (mode === 'connection') {
     return groupedLocalSessions().filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
   }
+  if (mode === 'folder') {
+    return groupedLocalSessions()
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id) && !!resolveSessionFolderTarget(s))
+      .map(s => s.id)
+  }
   return groupedLocalSessions()
     .filter((s) => {
-      if (!isIncludedHost(s) || !isChatOwnedSidebarSession(s)) return false
+      if (!isIncludedHost(s) || !isChatOwnedSidebarSession(s) || inCustomThreads.has(s.id)) return false
       const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
       if (remote) {
         const rawWsId = parseDeviceIdentity(s.workspaceId)?.id ?? s.workspaceId
         if (rawWsId) return true
         return !!normalizeProjectWorkdir(s.workdir)
       }
-      return !!projectStateKey(s.workspaceId ? workspaceContainerKey(s.workspaceId) : sessionProjectKey(s))
+      const pKey = projectStateKey(s.workspaceId ? workspaceContainerKey(s.workspaceId) : sessionProjectKey(s))
+      if (!pKey || pinnedProjects.has(pKey) || inCustomProjects.has(pKey)) return false
+      return true
     })
     .map(s => s.id)
 }
 
-/** Session ids belonging to one project group (or workspace container, connection group, or friend folder). */
+/** Session ids belonging to one project group (or workspace container, connection group, folder group, or friend folder). */
 function projectGroupSessionIds(key: string): string[] {
   const conn = parseConnectionGroupKey(key)
   if (conn) return connectionConversationSessions(conn.hostId).map(s => s.id)
+  if (parseFolderGroupKey(key)) return folderConversationSessions(key).map(s => s.id)
   const workspaceId = workspaceIdFromKey(key)
   if (workspaceId) return workspaceConversationSessions(workspaceId).map(s => s.id)
   const friendshipId = friendshipIdFromKey(key)
@@ -6357,7 +6481,11 @@ function attachSidebarMenuChrome(menu: HTMLElement, anchor: HTMLElement | null, 
   menu.style.top = `${Math.min(Math.max(8, rawTop), maxTop)}px`
   projectMenuEl = menu
   const onMouseDown = (e: MouseEvent) => {
-    if (projectMenuEl?.contains(e.target as Node) || anchor?.contains(e.target as Node)) return
+    if (
+      projectMenuEl?.contains(e.target as Node)
+      || anchor?.contains(e.target as Node)
+      || !!(e.target as HTMLElement | null)?.closest?.('.sidebar-submenu-panel')
+    ) return
     closeProjectMenu()
   }
   const onKeyDown = (e: KeyboardEvent) => {
@@ -6393,19 +6521,603 @@ function showFriendFolderMenu(key: string, anchor: HTMLElement | null, point: { 
   attachSidebarMenuChrome(menu, anchor, point)
 }
 
-function showProjectMenu(project: { key?: string; workdir: string; name: string; hostId?: string | null }, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
+type SidebarSubmenuEntry =
+  | { kind: 'divider' }
+  | { kind: 'item'; label: string; checked?: boolean; danger?: boolean; disabled?: boolean; dataAttr?: Record<string, string>; onClick: () => void | Promise<void> }
+
+function attachSidebarSubmenu(
+  parentMenu: HTMLElement,
+  label: string,
+  entries: SidebarSubmenuEntry[],
+  onDismissRootMenu: () => void,
+  options: { iconHtml?: string; itemClassName?: string; dataSubmenu?: string } = {},
+): HTMLButtonElement {
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.setAttribute('role', 'menuitem')
+  trigger.setAttribute('aria-haspopup', 'menu')
+  trigger.setAttribute('aria-expanded', 'false')
+  if (options.dataSubmenu) trigger.setAttribute('data-submenu', options.dataSubmenu)
+  trigger.className = (options.itemClassName || 'project-menu-item') + ' sidebar-submenu-trigger'
+  trigger.innerHTML = `${options.iconHtml !== undefined ? `<span class="menu-item-icon">${options.iconHtml}</span>` : ''}<span class="menu-item-label">${escapeHtml(label)}</span><span class="sidebar-submenu-chevron" aria-hidden="true">${klausIcon('chevron-right', { size: 12 })}</span>`
+
+  let panel: HTMLDivElement | null = null
+  let hideTimer: number | null = null
+
+  const clearHide = () => {
+    if (hideTimer !== null) {
+      window.clearTimeout(hideTimer)
+      hideTimer = null
+    }
+  }
+  const destroyPanel = () => {
+    clearHide()
+    if (panel) {
+      panel.remove()
+      panel = null
+    }
+    trigger.setAttribute('aria-expanded', 'false')
+  }
+  const scheduleHide = () => {
+    clearHide()
+    hideTimer = window.setTimeout(destroyPanel, 140)
+  }
+
+  const openPanel = () => {
+    clearHide()
+    if (panel) return
+    for (const other of document.querySelectorAll('.sidebar-submenu-panel')) other.remove()
+    panel = document.createElement('div')
+    panel.className = 'sidebar-submenu-panel'
+    panel.setAttribute('role', 'menu')
+    if (options.dataSubmenu) panel.setAttribute('data-submenu-panel', options.dataSubmenu)
+    for (const entry of entries) {
+      if (entry.kind === 'divider') {
+        const div = document.createElement('div')
+        div.className = 'sidebar-menu-divider'
+        div.setAttribute('role', 'separator')
+        panel.appendChild(div)
+        continue
+      }
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.setAttribute('role', entry.checked !== undefined ? 'menuitemradio' : 'menuitem')
+      if (entry.checked !== undefined) btn.setAttribute('aria-checked', entry.checked ? 'true' : 'false')
+      if (entry.danger) btn.className = 'danger'
+      if (entry.disabled) btn.disabled = true
+      if (entry.dataAttr) {
+        for (const [k, v] of Object.entries(entry.dataAttr)) btn.setAttribute(k, v)
+      }
+      btn.textContent = entry.label
+      btn.addEventListener('click', async (ev) => {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (entry.disabled) return
+        destroyPanel()
+        onDismissRootMenu()
+        await entry.onClick()
+      })
+      panel.appendChild(btn)
+    }
+    panel.addEventListener('pointerenter', clearHide)
+    panel.addEventListener('pointerleave', scheduleHide)
+    document.body.appendChild(panel)
+    const rect = trigger.getBoundingClientRect()
+    const panelRect = panel.getBoundingClientRect()
+    const margin = 8
+    const rightLimit = effectiveViewportRight(rect.right)
+    const leftPos = rect.right + 4 + panelRect.width <= rightLimit - margin
+      ? rect.right + 4
+      : Math.max(margin, rect.left - panelRect.width - 4)
+    const topPos = Math.max(margin, Math.min(rect.top - 4, window.innerHeight - panelRect.height - margin))
+    panel.style.left = `${leftPos}px`
+    panel.style.top = `${topPos}px`
+    trigger.setAttribute('aria-expanded', 'true')
+  }
+
+  trigger.addEventListener('pointerenter', openPanel)
+  trigger.addEventListener('pointerleave', scheduleHide)
+  trigger.addEventListener('focus', openPanel)
+  trigger.addEventListener('click', (ev) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (panel) destroyPanel()
+    else openPanel()
+  })
+
+  const observer = new MutationObserver(() => {
+    if (!parentMenu.isConnected) {
+      observer.disconnect()
+      destroyPanel()
+    }
+  })
+  observer.observe(document.body, { childList: true, subtree: false })
+
+  parentMenu.appendChild(trigger)
+  return trigger
+}
+
+function listLocalProjectsForMenu(): Array<{ key: string; name: string; workdir: string; isWorkspace: boolean; workspaceId?: string; roots: string[] }> {
+  const items: Array<{ key: string; name: string; workdir: string; isWorkspace: boolean; workspaceId?: string; roots: string[] }> = []
+  for (const ws of projectWorkspaces) {
+    const primary = ws.roots[0] ? normalizeProjectWorkdir(ws.roots[0]) || ws.roots[0] : ''
+    items.push({
+      key: workspaceContainerKey(ws.id),
+      name: ws.name || (primary ? basenameOf(primary) : ws.id),
+      workdir: primary,
+      isWorkspace: true,
+      workspaceId: ws.id,
+      roots: ws.roots,
+    })
+  }
+  for (const proj of projectRowsFromSessions()) {
+    items.push({
+      key: proj.key,
+      name: proj.name,
+      workdir: proj.workdir,
+      isWorkspace: false,
+      roots: proj.workdir ? [proj.workdir] : [],
+    })
+  }
+  return orderProjectRows(items)
+}
+
+function currentProjectSectionPlacement(projectKey: string): 'pinned' | 'projects' | CustomSectionKey {
+  const customId = projectCustomSectionId(sidebarPreferences, projectKey)
+  if (customId) return customSectionKey(customId)
+  if (sidebarPreferences.pinnedProjectKeys.includes(projectKey)) return 'pinned'
+  return 'projects'
+}
+
+function currentThreadSectionPlacement(session: SessionInfo): 'pinned' | 'default' | CustomSectionKey {
+  const customId = threadCustomSectionId(sidebarPreferences, session.id)
+  if (customId) return customSectionKey(customId)
+  if (isPinnedSession(session)) return 'pinned'
+  return 'default'
+}
+
+function assignThreadToCustomSection(sessionId: string, sectionId: string, beforeItemId?: string | null) {
+  const moved = withThreadMovedToSection(sidebarPreferences, {
+    threadId: sessionId,
+    targetSection: customSectionKey(sectionId),
+    beforeToken: beforeItemId,
+  })
+  commitSidebarPreferences(moved.prefs)
+}
+
+function removeThreadFromAllCustomSections(sessionId: string) {
+  if (!threadCustomSectionId(sidebarPreferences, sessionId)) return
+  const token = `thread:${sessionId}`
+  const nextSections = sidebarPreferences.customSections.map(sec => ({
+    ...sec,
+    itemKeys: sec.itemKeys.filter(entry => entry !== token),
+  }))
+  commitSidebarPreferences({ customSections: nextSections })
+}
+
+function moveThreadToSidebarSection(
+  sessionId: string,
+  targetSection: 'pinned' | 'recent' | CustomSectionKey,
+  beforeItemId?: string | null,
+) {
+  const session = sessions.find(s => s.id === sessionId)
+  if (!session) return
+  const mappedTarget = targetSection === 'recent' ? 'default' : targetSection
+  const moved = withThreadMovedToSection(sidebarPreferences, {
+    threadId: sessionId,
+    targetSection: mappedTarget,
+    beforeToken: beforeItemId,
+  })
+  commitSidebarPreferences(moved.prefs)
+  if (isCustomSectionKey(targetSection)) {
+    setSidebarSectionCollapsed(targetSection, false)
+  } else if (targetSection === 'pinned') {
+    setSidebarSectionCollapsed('pinned', false)
+  }
+  if (moved.pinned !== isPinnedSession(session)) {
+    void toggleSessionPinned(session)
+  } else {
+    renderSessionList()
+  }
+}
+
+function moveProjectToSidebarSection(
+  projectKey: string,
+  targetSection: 'pinned' | 'projects' | CustomSectionKey,
+  beforeItemId?: string | null,
+) {
+  if (!projectKey) return
+  const nextPrefs = withProjectMovedToSection(sidebarPreferences, {
+    projectKey,
+    targetSection,
+    beforeToken: beforeItemId,
+  })
+  if (targetSection === 'pinned') {
+    setSidebarSectionCollapsed('pinned', false)
+  } else if (isCustomSectionKey(targetSection)) {
+    setSidebarSectionCollapsed(targetSection, false)
+  } else {
+    setSidebarSectionCollapsed('projects', false)
+  }
+  commitSidebarPreferences(nextPrefs)
+  renderSessionList()
+}
+
+function reorderSidebarSectionItems(
+  sectionKey: 'pinned' | 'recent' | CustomSectionKey,
+  orderedItemIds: string[],
+) {
+  if (isCustomSectionKey(sectionKey)) {
+    const secId = customSectionIdFromKey(sectionKey)
+    if (!secId) return
+    const nextSections = sidebarPreferences.customSections.map(sec => (
+      sec.id === secId
+        ? { ...sec, itemKeys: reconcileOrder(orderedItemIds, sec.itemKeys) }
+        : sec
+    ))
+    commitSidebarPreferences({ customSections: nextSections })
+    renderSessionList()
+    return
+  }
+  if (sectionKey === 'pinned') {
+    const projKeys: string[] = []
+    const threadIds: string[] = []
+    for (const id of orderedItemIds) {
+      if (id.startsWith('project:')) projKeys.push(id.slice('project:'.length))
+      else if (id.startsWith('thread:')) threadIds.push(id.slice('thread:'.length))
+      else threadIds.push(id)
+    }
+    commitSidebarPreferences({
+      ...(projKeys.length > 0 ? { pinnedProjectKeys: reconcileOrder(projKeys, sidebarPreferences.pinnedProjectKeys) } : {}),
+      ...(threadIds.length > 0 ? { pinnedThreadOrder: reconcileOrder(threadIds, [...new Set([...sidebarPreferences.pinnedThreadOrder, ...threadIds])]) } : {}),
+    })
+    renderSessionList()
+    return
+  }
+  commitSidebarPreferences({
+    recentThreadOrder: reconcileOrder(orderedItemIds, [...new Set([...sidebarPreferences.recentThreadOrder, ...orderedItemIds])]),
+  })
+  renderSessionList()
+}
+
+function reorderSidebarProjectThreads(projectKey: string, orderedSessionIds: string[]) {
+  if (!projectKey) return
+  const existing = sidebarPreferences.projectThreadOrders[projectKey] ?? []
+  const merged = reconcileOrder(orderedSessionIds, [...new Set([...existing, ...orderedSessionIds])])
+  commitSidebarPreferences({
+    projectThreadOrders: {
+      ...sidebarPreferences.projectThreadOrders,
+      [projectKey]: merged,
+    },
+  })
+  renderSessionList()
+}
+
+function markSessionsReadInGroup(sessionIds: string[]) {
+  let changed = false
+  for (const id of sessionIds) {
+    if (sidebarCompletedSessions.delete(id)) changed = true
+  }
+  if (!changed) return
+  unreadSessionsQueue.commit(serializeSidebarUnreadSessions(sidebarCompletedSessions))
+  renderSessionList()
+  syncSidebarToolbar()
+  syncApprovalBadge()
+}
+
+async function archiveSessionsInGroup(groupName: string, sessionIds: string[]) {
+  const activeSessions = sessionIds
+    .map(id => sessions.find(s => s.id === id))
+    .filter((s): s is SessionInfo => !!s && !s.archived)
+  if (activeSessions.length === 0) return
+  const ok = await window.klausDialog.confirm({
+    title: tt('sidebar_batch_archive_confirm_title'),
+    message: tt('sidebar_batch_archive_confirm_message')
+      .replace('{name}', groupName)
+      .replace('{count}', String(activeSessions.length)),
+    confirmText: tt('project_menu_archive_threads'),
+    danger: true,
+  })
+  if (!ok) return
+  const archivedSet = new Set<string>()
+  for (const s of activeSessions) {
+    try {
+      const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
+      if (remote) await callOnDevice(remote.hostId, 'session:archive', { sessionId: remote.id, archived: true })
+      else await klausApi.session.archive(s.id, true)
+      archivedSet.add(s.id)
+    } catch (err) {
+      console.warn('[sidebar] batch archive failed for', s.id, err)
+    }
+  }
+  if (archivedSet.size === 0) return
+  sessions = sessions.filter(s => !archivedSet.has(s.id))
+  if (window.currentSessionId && archivedSet.has(window.currentSessionId)) {
+    enterNewChatState({ workdir: null, workspaceId: null, discardLeavingDraft: true })
+  } else {
+    renderSessionList()
+  }
+}
+
+function openCustomSectionModal(
+  existing: CustomSidebarSection | null,
+  onSaved?: (section: CustomSidebarSection) => void,
+) {
+  const isEdit = !!existing
+  let name = existing?.name || ''
+  const modal = document.createElement('div')
+  modal.className = 'kls-modal-overlay'
+  modal.setAttribute('data-custom-section-modal', isEdit ? 'rename' : 'create')
+  const close = () => {
+    modal.remove()
+    document.removeEventListener('keydown', onKey, true)
+  }
+  const submit = () => {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    if (isEdit && existing) {
+      const nextPrefs = withRenamedCustomSection(sidebarPreferences, existing.id, trimmed)
+      commitSidebarPreferences(nextPrefs)
+      const updated = nextPrefs.customSections.find(s => s.id === existing.id) || { ...existing, name: trimmed }
+      close()
+      renderSessionList()
+      onSaved?.(updated)
+      return
+    }
+    const id = crypto.randomUUID()
+    const nextPrefs = withCreatedCustomSection(sidebarPreferences, { id, name: trimmed })
+    const created = nextPrefs.customSections.find(s => s.id === id) || { id, name: trimmed, itemKeys: [] }
+    const secKey = customSectionKey(id)
+    commitSidebarPreferences(nextPrefs)
+    setSidebarSectionCollapsed(secKey, false)
+    close()
+    renderSessionList()
+    onSaved?.(created)
+  }
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') close()
+  }
+  modal.innerHTML = `
+    <div class="kls-modal">
+      <div class="kls-modal-head">
+        <div>
+          <h3 class="kls-modal-title">${escapeHtml(isEdit ? tt('sidebar_section_rename_title') : tt('sidebar_section_create_title'))}</h3>
+        </div>
+        <button type="button" class="kls-modal-close" data-close aria-label="${escapeHtml(tt('sidebar_section_cancel'))}">${klausIcon('close', { size: 18 })}</button>
+      </div>
+      <div class="kls-modal-body">
+        <div class="kls-field">
+          <label class="kls-field-label" for="custom-section-name">${escapeHtml(tt('sidebar_section_name_label'))}</label>
+          <input class="kls-input" id="custom-section-name" placeholder="${escapeHtml(tt('sidebar_section_name_placeholder'))}" value="${escapeHtml(name)}">
+        </div>
+      </div>
+      <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" class="kls-modal-close" data-cancel style="width:auto;padding:0 12px">${escapeHtml(tt('sidebar_section_cancel'))}</button>
+        <button type="button" class="kls-submit-btn" id="custom-section-submit">${escapeHtml(isEdit ? tt('sidebar_section_save_submit') : tt('sidebar_section_create_submit'))}</button>
+      </div>
+    </div>`
+  const input = modal.querySelector<HTMLInputElement>('#custom-section-name')
+  input?.addEventListener('input', (e) => { name = (e.target as HTMLInputElement).value })
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      submit()
+    }
+  })
+  modal.querySelector('[data-close]')?.addEventListener('click', close)
+  modal.querySelector('[data-cancel]')?.addEventListener('click', close)
+  modal.querySelector('#custom-section-submit')?.addEventListener('click', submit)
+  modal.addEventListener('mousedown', (e) => { if (e.target === modal) close() })
+  document.addEventListener('keydown', onKey, true)
+  document.body.appendChild(modal)
+  setTimeout(() => { input?.focus(); input?.select() }, 0)
+}
+
+async function removeCustomSection(sectionId: string) {
+  const sec = sidebarPreferences.customSections.find(s => s.id === sectionId)
+  if (!sec) return
+  const ok = await window.klausDialog.confirm({
+    title: tt('sidebar_section_delete_confirm_title'),
+    message: tt('sidebar_section_delete_confirm_message').replace('{name}', sec.name),
+    confirmText: tt('sidebar_section_menu_delete'),
+    danger: true,
+  })
+  if (!ok) return
+  if (pendingNewChatCustomSectionId === sectionId) pendingNewChatCustomSectionId = null
+  commitSidebarPreferences(withDeletedCustomSection(sidebarPreferences, sectionId))
+  renderSessionList()
+}
+
+function startCustomSectionNewChat(sectionId: string) {
+  const sec = sidebarPreferences.customSections.find(s => s.id === sectionId)
+  if (!sec) return
+  const secKey = customSectionKey(sectionId)
+  setSidebarSectionCollapsed(secKey, false)
+  if (getDraftDevice() !== null) {
+    setDraftDevice(null)
+    deviceLocationController?.draftChanged(true, null)
+  }
+  setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+  enterNewChatState({ workdir: null, workspaceId: null })
+  pendingNewChatCustomSectionId = sectionId
+  renderSessionList()
+}
+
+function showCustomSectionMenu(sectionId: string, anchor: HTMLElement | null, point: { x: number; y: number } | null = null) {
+  closeProjectMenu()
+  const sec = sidebarPreferences.customSections.find(s => s.id === sectionId)
+  if (!sec || (!anchor && !point)) return
+  const menu = document.createElement('div')
+  menu.className = 'project-menu'
+  menu.setAttribute('data-custom-section-context-menu', sectionId)
+
+  const addItem = (label: string, onClick: () => void | Promise<void>, options: { danger?: boolean; disabled?: boolean } = {}) => {
+    const item = document.createElement('button')
+    item.type = 'button'
+    item.className = 'project-menu-item' + (options.danger ? ' danger' : '')
+    if (options.disabled) item.disabled = true
+    item.textContent = label
+    item.addEventListener('click', async (e) => {
+      e.stopPropagation()
+      if (options.disabled) return
+      closeProjectMenu()
+      await onClick()
+    })
+    menu.appendChild(item)
+  }
+
+  const allSessionIds = sectionSessionIdsForBadge(customSectionKey(sectionId))
+  const hasUnread = allSessionIds.some(id => isSidebarSessionCompleteUnread(id))
+
+  addItem(tt('project_menu_new_chat'), () => startCustomSectionNewChat(sectionId))
+  addItem(tt('sidebar_section_menu_rename'), () => openCustomSectionModal(sec))
+  addItem(tt('sidebar_section_menu_mark_read'), () => markSessionsReadInGroup(allSessionIds), { disabled: !hasUnread })
+  addItem(tt('sidebar_section_menu_archive_threads'), () => archiveSessionsInGroup(sec.name, allSessionIds), { disabled: allSessionIds.length === 0 })
+  addItem(tt('sidebar_new_section'), () => openCustomSectionModal(null))
+  addItem(tt('sidebar_section_menu_delete'), () => removeCustomSection(sectionId), { danger: true })
+
+  attachSidebarMenuChrome(menu, anchor, point)
+}
+
+async function promptMissingFoldersConfirmation(
+  targetProjectName: string,
+  missingFolders: string[],
+): Promise<'add' | 'without' | 'cancel'> {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (choice: 'add' | 'without' | 'cancel') => {
+      if (settled) return
+      settled = true
+      modal.remove()
+      document.removeEventListener('keydown', onKey, true)
+      resolve(choice)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') finish('cancel')
+    }
+    const modal = document.createElement('div')
+    modal.className = 'kls-modal-overlay'
+    modal.setAttribute('data-missing-folders-modal', '')
+    modal.innerHTML = `
+      <div class="kls-modal">
+        <div class="kls-modal-head">
+          <div>
+            <h3 class="kls-modal-title">${escapeHtml(tt('session_move_missing_folders_title'))}</h3>
+          </div>
+          <button type="button" class="kls-modal-close" data-choice="cancel" aria-label="${escapeHtml(tt('sidebar_section_cancel'))}">${klausIcon('close', { size: 18 })}</button>
+        </div>
+        <div class="kls-modal-body">
+          <p class="kls-modal-subtitle" style="margin:0">${escapeHtml(tt('session_move_missing_folders_body').replace('{project}', targetProjectName))}</p>
+          <div class="kls-missing-folder-list">
+            ${missingFolders.map(folder => `<div>${escapeHtml(folder)}</div>`).join('')}
+          </div>
+        </div>
+        <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+          <button type="button" class="kls-modal-close" data-choice="cancel" style="width:auto;padding:0 12px">${escapeHtml(tt('sidebar_section_cancel'))}</button>
+          <button type="button" class="kls-modal-close" data-choice="without" style="width:auto;padding:0 12px">${escapeHtml(tt('session_move_without_adding'))}</button>
+          <button type="button" class="kls-submit-btn" data-choice="add">${escapeHtml(tt('session_move_add_and_move'))}</button>
+        </div>
+      </div>`
+    modal.querySelectorAll<HTMLButtonElement>('[data-choice]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const c = btn.getAttribute('data-choice') as 'add' | 'without' | 'cancel'
+        finish(c || 'cancel')
+      })
+    })
+    modal.addEventListener('mousedown', (e) => { if (e.target === modal) finish('cancel') })
+    document.addEventListener('keydown', onKey, true)
+    document.body.appendChild(modal)
+  })
+}
+
+async function moveSessionToProjectInteractive(sessionId: string, targetProjectKey: string | null): Promise<boolean> {
+  if (!sessionId || typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(sessionId)) return false
+  try {
+    let res = await klausApi.session.moveToProject({
+      sessionId,
+      targetProjectKey,
+      addMissingFolders: false,
+    })
+    if (res && res.ok === false && res.needsFolderConfirmation && Array.isArray(res.missingFolders) && res.missingFolders.length > 0) {
+      const choice = await promptMissingFoldersConfirmation(
+        res.targetProjectName || targetProjectKey || '',
+        res.missingFolders,
+      )
+      if (choice === 'cancel') return false
+      res = await klausApi.session.moveToProject({
+        sessionId,
+        targetProjectKey,
+        addMissingFolders: choice === 'add',
+        confirmWithoutAddingFolders: choice === 'without',
+      })
+    }
+    if (!res || res.ok === false) {
+      const msg = res?.error || tt('session_move_failed')
+      showToast(`${tt('session_move_failed')}: ${msg}`)
+      return false
+    }
+    if (res.targetProjectKey) {
+      removeThreadFromAllCustomSections(sessionId)
+    }
+    await Promise.all([
+      refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
+      updateSessionInList(),
+    ])
+    if (res.targetProjectKey) {
+      revealSidebarTargetFor({ hostId: null, projectKey: res.targetProjectKey })
+    }
+    renderSessionList()
+    void refreshWorkdirButton()
+    return true
+  } catch (err) {
+    showToast(`${tt('session_move_failed')}: ${(err as Error | null)?.message || String(err)}`)
+    return false
+  }
+}
+
+async function removeWorkspaceProject(workspace: { id: string; name: string; roots: string[] }) {
+  const count = workspaceConversationSessions(workspace.id).length
+  const ok = await window.klausDialog.confirm({
+    title: tt('project_remove_title'),
+    message: tt('project_remove_message')
+      .replace('{name}', workspace.name || workspace.id)
+      .replace('{count}', String(count)),
+    confirmText: tt('project_menu_remove'),
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await klausApi.workspaces.delete(workspace.id, true)
+    if (pendingNewChatWorkspaceId === workspace.id) pendingNewChatWorkspaceId = null
+    const wsKey = workspaceContainerKey(workspace.id)
+    forgetProjectThreadListState(wsKey)
+    moveProjectToSidebarSection(wsKey, 'projects')
+    await Promise.all([
+      refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
+      updateSessionInList(),
+    ])
+    renderSessionList()
+    void refreshWorkdirButton()
+  } catch (err) {
+    await window.klausDialog.alert((err as Error | null)?.message || String(err))
+  }
+}
+
+function showProjectMenu(project: { key?: string; workdir: string; name: string; hostId?: string | null; isWorkspace?: boolean; workspaceId?: string | null }, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
   closeProjectMenu()
   if (!anchor && !point) return
   const menu = document.createElement('div')
   menu.className = 'project-menu'
 
-  const addItem = (label: string, onClick: () => void, options: { danger?: boolean } = {}) => {
+  const addItem = (label: string, onClick: () => void | Promise<void>, options: { danger?: boolean; disabled?: boolean } = {}) => {
     const item = document.createElement('button')
     item.type = 'button'
     item.className = 'project-menu-item' + (options.danger ? ' danger' : '')
+    if (options.disabled) item.disabled = true
     item.textContent = label
     item.addEventListener('click', async (e) => {
       e.stopPropagation()
+      if (options.disabled) return
       closeProjectMenu()
       await onClick()
     })
@@ -6413,17 +7125,84 @@ function showProjectMenu(project: { key?: string; workdir: string; name: string;
   }
 
   const targetKey = project.key || (project.hostId ? deviceProjectKey(project.hostId, project.workdir) : project.workdir)
+  const folderParsed = parseFolderGroupKey(targetKey)
+  const wsId = project.workspaceId || workspaceIdFromKey(targetKey)
+  const wsRecord = wsId && !project.hostId ? workspaceById(wsId, null) : null
+  const isLocalSavedProject = !project.hostId && !folderParsed
+  const groupSessionIds = projectGroupSessionIds(targetKey)
+  const hasUnread = groupSessionIds.some(id => isSidebarSessionCompleteUnread(id))
+
   addItem(tt('project_menu_new_chat'), async () => startProjectNewChat(targetKey))
-  // ssh:// 项目与远程设备项目没有本地目录可以在 Finder 里展示，隐掉该项；复制路径仍可用。
-  if (!isSshProjectWorkdir(project.workdir) && !project.hostId) {
+
+  if (isLocalSavedProject) {
+    const placement = currentProjectSectionPlacement(targetKey)
+    const isPinned = placement === 'pinned'
+    addItem(isPinned ? tt('project_menu_unpin') : tt('project_menu_pin'), () => {
+      moveProjectToSidebarSection(targetKey, isPinned ? 'projects' : 'pinned')
+    })
+    addItem(tt('project_menu_edit'), async () => {
+      if (wsRecord) {
+        await openProjectEditorModal({ kind: 'workspace', id: wsRecord.id, name: wsRecord.name, roots: wsRecord.roots })
+      } else {
+        await openProjectEditorModal({ kind: 'bare', path: project.workdir, name: project.name })
+      }
+    })
+    const sectionSubmenuEntries: SidebarSubmenuEntry[] = [
+      {
+        kind: 'item',
+        label: tt('pinned_chats'),
+        checked: placement === 'pinned',
+        dataAttr: { 'data-move-project-section': 'pinned' },
+        onClick: () => moveProjectToSidebarSection(targetKey, 'pinned'),
+      },
+      ...sidebarPreferences.customSections.map((sec): SidebarSubmenuEntry => {
+        const secKey = customSectionKey(sec.id)
+        return {
+          kind: 'item',
+          label: sec.name,
+          checked: placement === secKey,
+          dataAttr: { 'data-move-project-section': secKey },
+          onClick: () => moveProjectToSidebarSection(targetKey, secKey),
+        }
+      }),
+      {
+        kind: 'item',
+        label: tt('projects'),
+        checked: placement === 'projects',
+        dataAttr: { 'data-move-project-section': 'projects' },
+        onClick: () => moveProjectToSidebarSection(targetKey, 'projects'),
+      },
+      { kind: 'divider' },
+      {
+        kind: 'item',
+        label: tt('sidebar_new_section'),
+        onClick: () => openCustomSectionModal(null, (created) => {
+          moveProjectToSidebarSection(targetKey, customSectionKey(created.id))
+        }),
+      },
+    ]
+    attachSidebarSubmenu(menu, tt('project_menu_move_to_section'), sectionSubmenuEntries, closeProjectMenu, {
+      itemClassName: 'project-menu-item',
+      dataSubmenu: 'project-move-section',
+    })
+  }
+
+  // ssh:// 项目、0文件夹项目与远程设备项目没有本地目录可以在 Finder 里展示，隐掉该项。
+  if (project.workdir && !isSshProjectWorkdir(project.workdir) && !project.hostId) {
     addItem(tt('project_menu_reveal'), async () => {
       await klausApi.artifacts?.reveal?.(project.workdir).catch((err: unknown) => console.warn('[projects] reveal failed:', err))
     })
   }
-  addItem(tt('project_menu_copy_path'), async () => {
-    await writeClipboardText(project.workdir).catch((err: unknown) => console.warn('[projects] copy path failed:', err))
-  })
-  if (project.hostId) {
+  if (project.workdir) {
+    addItem(tt('project_menu_copy_path'), async () => {
+      await writeClipboardText(project.workdir).catch((err: unknown) => console.warn('[projects] copy path failed:', err))
+    })
+  }
+
+  addItem(tt('project_menu_mark_read'), () => markSessionsReadInGroup(groupSessionIds), { disabled: !hasUnread })
+  addItem(tt('project_menu_archive_threads'), () => archiveSessionsInGroup(project.name, groupSessionIds), { disabled: groupSessionIds.length === 0 })
+
+  if (project.hostId && !folderParsed) {
     const remoteHostId = project.hostId
     const host = cachedDevices().hosts.find(item => item.id === remoteHostId)
     const hostName = host?.name || remoteHostId
@@ -6434,7 +7213,12 @@ function showProjectMenu(project: { key?: string; workdir: string; name: string;
       addItem(tt('device_reconnect_action'), async () => reconnectSidebarRemoteDevice(remoteHostId))
     }
   }
-  addItem(tt('project_menu_remove'), async () => removeProject(project), { danger: true })
+  if (!folderParsed) {
+    addItem(tt('project_menu_remove'), async () => {
+      if (wsRecord) await removeWorkspaceProject(wsRecord)
+      else await removeProject(project)
+    }, { danger: true })
+  }
 
   attachSidebarMenuChrome(menu, anchor, point)
 }
@@ -6565,11 +7349,12 @@ async function setWorkspaceForCurrentNewConversation(workspaceId: string | null)
     window.showToast?.(tt('workdir_new_chat_only'))
     return
   }
-  const primary = workspacePrimaryRoot(workspaceId)
-  if (workspaceId && !primary) {
+  const ws = workspaceId ? workspaceById(workspaceId) : null
+  if (workspaceId && !ws) {
     await window.klausDialog.alert(tt('workspace_empty_error'))
     return
   }
+  const primary = workspacePrimaryRoot(workspaceId)
   const draft = !window.currentSessionId
   if (workspaceId) revealWorkspaceChoiceInSidebar(workspaceId, { draft })
   else revealProjectChoiceInSidebar(null, { draft })
@@ -6737,37 +7522,53 @@ async function connectSshFromProjectPicker() {
 // Workspace editor: name a group, select existing projects, or pick folders
 // without registering them as standalone projects. The first folder is the cwd;
 // v1 accepts local absolute paths only, so ssh:// roots are excluded.
-async function openWorkspaceEditor(existing: { id: string; name: string; roots: string[] } | null) {
-  // The editor picks from the registered-project list; refresh it first.
+type ProjectEditorTarget =
+  | { kind: 'workspace'; id: string; name: string; roots: string[] }
+  | { kind: 'bare'; path: string; name: string }
+
+async function openProjectEditorModal(
+  existing: ProjectEditorTarget | null,
+  onSavedProject?: (projectKey: string) => void | Promise<void>,
+) {
   await refreshProjectWorkspaces({ render: false, refreshWorkdir: false })
   const isEdit = !!existing
   let name = existing?.name || ''
-  // `selected` preserves check order; selected[0] is the workspace PRIMARY root.
-  const selected: string[] = (existing?.roots || [])
+  const selected: string[] = (
+    existing?.kind === 'workspace'
+      ? existing.roots
+      : existing?.kind === 'bare' && existing.path
+        ? [existing.path]
+        : []
+  )
     .map((r) => normalizeProjectWorkdir(r))
     .filter((r): r is string => !!r)
 
   const modal = document.createElement('div')
   modal.className = 'kls-modal-overlay'
+  modal.setAttribute('data-project-editor-modal', isEdit ? 'edit' : 'create')
   const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
   function close() { modal.remove(); document.removeEventListener('keydown', onKey, true) }
 
-  const rowStyle = 'display:flex;align-items:center;gap:8px;width:100%;text-align:left'
   function render() {
     const available = projectRoots
       .map((r) => normalizeProjectWorkdir(r))
-      .filter((r): r is string => !!r && !isSshProjectWorkdir(r) && !selected.includes(r))
+      .filter((r): r is string => !!r && !isSshProjectWorkdir(r) && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(r)))
     const selectedHtml = selected.length
       ? selected.map((root, i) => `
-        <div class="project-picker-item" style="${rowStyle}">
+        <div class="kls-project-folder-row" data-project-folder-row="${escapeHtml(root)}">
           <span class="project-picker-icon">${projectFolderIconSvg()}</span>
-          <span class="project-picker-label">${escapeHtml(workdirDisplayName(root))}</span>
-          ${i === 0 ? `<span class="kls-required" style="font-size:11px">${escapeHtml(tt('workspace_primary_badge'))}</span>` : ''}
-          <button type="button" class="kls-modal-close" data-ws-remove="${escapeHtml(root)}" aria-label="remove">${klausIcon('close', { size: 14 })}</button>
+          <div class="kls-project-folder-info">
+            <div class="kls-project-folder-name">${escapeHtml(workdirDisplayName(root))}</div>
+            <div class="kls-project-folder-path">${escapeHtml(root)}</div>
+          </div>
+          ${i === 0
+            ? `<span class="kls-project-primary-badge" data-primary-badge="">${escapeHtml(tt('project_modal_primary_badge'))}</span>`
+            : `<button type="button" class="kls-project-make-primary" data-make-primary="${escapeHtml(root)}">${escapeHtml(tt('project_modal_make_primary'))}</button>`}
+          <button type="button" class="kls-modal-close" data-folder-remove="${escapeHtml(root)}" aria-label="${escapeHtml(tt('project_menu_remove'))}">${klausIcon('close', { size: 14 })}</button>
         </div>`).join('')
-      : `<div class="project-picker-empty">${escapeHtml(tt('workspace_no_folders'))}</div>`
+      : ''
     const availableHtml = available.map((root) => `
-      <button type="button" class="project-picker-item" data-ws-select="${escapeHtml(root)}" style="${rowStyle}">
+      <button type="button" class="project-picker-item" data-folder-select="${escapeHtml(root)}" style="display:flex;align-items:center;gap:8px;width:100%;text-align:left">
         <span class="project-picker-icon">${projectFolderIconSvg()}</span>
         <span class="project-picker-label">${escapeHtml(workdirDisplayName(root))}</span>
       </button>`).join('')
@@ -6775,81 +7576,197 @@ async function openWorkspaceEditor(existing: { id: string; name: string; roots: 
       <div class="kls-modal">
         <div class="kls-modal-head">
           <div>
-            <h3 class="kls-modal-title">${escapeHtml(isEdit ? tt('workspace_edit_title') : tt('workspace_create_title'))}</h3>
-            <p class="kls-modal-subtitle">${escapeHtml(tt('workspace_modal_subtitle'))}</p>
+            <h3 class="kls-modal-title">${escapeHtml(isEdit ? tt('project_modal_edit_title') : tt('project_modal_create_title'))}</h3>
+            <p class="kls-modal-subtitle">${escapeHtml(tt('project_modal_subtitle'))}</p>
           </div>
-          <button class="kls-modal-close" data-close aria-label="close">${klausIcon('close', { size: 18 })}</button>
+          <button type="button" class="kls-modal-close" data-close aria-label="${escapeHtml(tt('sidebar_section_cancel'))}">${klausIcon('close', { size: 18 })}</button>
         </div>
         <div class="kls-modal-body">
           <div class="kls-field">
-            <label class="kls-field-label">${escapeHtml(tt('workspace_name_label'))}</label>
-            <input class="kls-input" id="ws-name" placeholder="${escapeHtml(tt('workspace_name_placeholder'))}" value="${escapeHtml(name)}">
+            <label class="kls-field-label" for="project-modal-name">${escapeHtml(tt('project_modal_name_label'))}</label>
+            <input class="kls-input" id="project-modal-name" placeholder="${escapeHtml(tt('project_modal_name_placeholder'))}" value="${escapeHtml(name)}">
           </div>
           <div class="kls-field">
-            <label class="kls-field-label">${escapeHtml(tt('workspace_folders_label'))} <span class="kls-required">*</span></label>
-            <div class="kls-field-hint">${escapeHtml(tt('workspace_primary_hint'))}</div>
-            <div class="project-picker-list">${selectedHtml}</div>
-            ${availableHtml ? `<div class="project-picker-section-label">${escapeHtml(tt('workspace_available_label'))}</div><div class="project-picker-list">${availableHtml}</div>` : ''}
-            <button class="kls-field-add-btn" id="ws-add-folder">${escapeHtml(tt('workspace_add_folder'))}</button>
+            <label class="kls-field-label">${escapeHtml(tt('project_modal_folders_label'))}</label>
+            <div class="kls-field-hint">${escapeHtml(tt('project_modal_folders_hint'))}</div>
+            ${selectedHtml ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">${selectedHtml}</div>` : ''}
+            <div class="kls-project-modal-dropzone" id="project-modal-dropzone">
+              <div>${escapeHtml(selected.length === 0 ? tt('project_modal_no_folders') : tt('project_modal_drop_hint'))}</div>
+              <div style="margin-top:8px">
+                <button type="button" class="kls-field-add-btn" id="project-modal-add-folder">${escapeHtml(tt('project_modal_add_folder'))}</button>
+              </div>
+            </div>
+            ${availableHtml ? `<div class="project-picker-section-label" style="margin-top:8px">${escapeHtml(tt('workspace_available_label'))}</div><div class="project-picker-list">${availableHtml}</div>` : ''}
           </div>
         </div>
         <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end">
-          ${isEdit ? `<button class="kls-modal-close" id="ws-delete" style="width:auto;padding:0 12px">${escapeHtml(tt('workspace_delete'))}</button>` : ''}
-          <button class="kls-submit-btn" id="ws-submit">${escapeHtml(isEdit ? tt('workspace_save_submit') : tt('workspace_create_submit'))}</button>
+          ${isEdit ? `<button type="button" class="kls-modal-close" id="project-modal-delete" style="width:auto;padding:0 12px">${escapeHtml(tt('project_menu_remove'))}</button>` : ''}
+          <button type="button" class="kls-submit-btn" id="project-modal-submit">${escapeHtml(isEdit ? tt('project_modal_save_submit') : tt('project_modal_create_submit'))}</button>
         </div>
       </div>`
-    modal.querySelector('#ws-name')?.addEventListener('input', (e) => { name = (e.target as HTMLInputElement).value })
+
+    modal.querySelector<HTMLInputElement>('#project-modal-name')?.addEventListener('input', (e) => {
+      name = (e.target as HTMLInputElement).value
+    })
     modal.querySelector('[data-close]')?.addEventListener('click', close)
-    modal.querySelectorAll('[data-ws-select]').forEach((btn) => btn.addEventListener('click', () => {
-      const root = btn.getAttribute('data-ws-select') || ''
-      if (root && !selected.includes(root)) selected.push(root)
+    modal.querySelectorAll<HTMLButtonElement>('[data-folder-select]').forEach((btn) => btn.addEventListener('click', () => {
+      const root = normalizeProjectWorkdir(btn.getAttribute('data-folder-select') || '')
+      if (root && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(root))) {
+        selected.push(root)
+        if (!name.trim() && selected.length === 1) name = basenameOf(root) || root
+      }
       render()
     }))
-    modal.querySelectorAll('[data-ws-remove]').forEach((btn) => btn.addEventListener('click', (e) => {
+    modal.querySelectorAll<HTMLButtonElement>('[data-folder-remove]').forEach((btn) => btn.addEventListener('click', (e) => {
       e.stopPropagation()
-      const root = btn.getAttribute('data-ws-remove') || ''
+      const root = btn.getAttribute('data-folder-remove') || ''
       const idx = selected.indexOf(root)
       if (idx >= 0) selected.splice(idx, 1)
       render()
     }))
-    modal.querySelector('#ws-add-folder')?.addEventListener('click', async () => {
+    modal.querySelectorAll<HTMLButtonElement>('[data-make-primary]').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      const root = btn.getAttribute('data-make-primary') || ''
+      const idx = selected.indexOf(root)
+      if (idx > 0) {
+        selected.splice(idx, 1)
+        selected.unshift(root)
+      }
+      render()
+    }))
+    modal.querySelector('#project-modal-add-folder')?.addEventListener('click', async () => {
       for (const added of await pickProjectWorkdirs()) {
-        if (!selected.includes(added)) selected.push(added)
+        if (!selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(added))) {
+          selected.push(added)
+          if (!name.trim() && selected.length === 1) name = basenameOf(added) || added
+        }
       }
       render()
     })
-    modal.querySelector('#ws-submit')?.addEventListener('click', async () => {
-      if (!selected.length) { await window.klausDialog.alert(tt('workspace_empty_error')); return }
+
+    const dropzone = modal.querySelector<HTMLElement>('#project-modal-dropzone')
+    if (dropzone) {
+      dropzone.addEventListener('dragover', (ev) => {
+        ev.preventDefault()
+        dropzone.classList.add('is-dragover')
+      })
+      dropzone.addEventListener('dragleave', () => {
+        dropzone.classList.remove('is-dragover')
+      })
+      dropzone.addEventListener('drop', (ev) => {
+        ev.preventDefault()
+        dropzone.classList.remove('is-dragover')
+        const files = Array.from(ev.dataTransfer?.files || [])
+        let changed = false
+        for (const f of files) {
+          const rawPath = (f as File & { path?: string }).path
+          const norm = normalizeProjectWorkdir(rawPath || null)
+          if (norm && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(norm))) {
+            selected.push(norm)
+            if (!name.trim() && selected.length === 1) name = basenameOf(norm) || norm
+            changed = true
+          }
+        }
+        if (changed) render()
+      })
+    }
+
+    modal.querySelector('#project-modal-submit')?.addEventListener('click', async () => {
+      const trimmedName = name.trim()
+      if (selected.length === 0 && !trimmedName) {
+        await window.klausDialog.alert(tt('project_modal_name_required'))
+        return
+      }
+      const effectiveName = trimmedName || (selected[0] ? (basenameOf(selected[0]) || selected[0]) : 'Project')
       try {
-        const res = await klausApi.workspaces.save({ id: existing?.id, name: name.trim(), roots: selected })
+        if (existing?.kind === 'bare') {
+          if (selected.length === 1 && projectWorkdirComparisonKey(selected[0]!) === projectWorkdirComparisonKey(existing.path)) {
+            const res = await klausApi.projects.add(selected[0]!, effectiveName)
+            if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+            await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
+            close()
+            await onSavedProject?.(selected[0]!)
+            return
+          }
+          const res = await klausApi.workspaces.save({
+            name: effectiveName,
+            roots: selected,
+            replaceProjectPath: existing.path,
+          })
+          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+          const savedId = typeof res?.id === 'string' ? res.id : null
+          await Promise.all([
+            refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
+            updateSessionInList(),
+          ])
+          renderSessionList()
+          void refreshWorkdirButton()
+          close()
+          if (savedId) await onSavedProject?.(workspaceContainerKey(savedId))
+          return
+        }
+
+        if (existing?.kind === 'workspace') {
+          const res = await klausApi.workspaces.save({
+            id: existing.id,
+            name: effectiveName,
+            roots: selected,
+          })
+          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+          const savedId = typeof res?.id === 'string' ? res.id : existing.id
+          await Promise.all([
+            refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
+            updateSessionInList(),
+          ])
+          renderSessionList()
+          void refreshWorkdirButton()
+          close()
+          await onSavedProject?.(workspaceContainerKey(savedId))
+          return
+        }
+
+        // Creating a brand-new project
+        if (selected.length === 1) {
+          const folder = selected[0]!
+          const res = await klausApi.projects.add(folder, trimmedName || undefined)
+          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+          await refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
+          close()
+          if (onSavedProject) {
+            await onSavedProject(folder)
+          } else if (canEditProjectForCurrentConversation()) {
+            await setProjectForCurrentNewConversation(folder)
+          }
+          return
+        }
+
+        const res = await klausApi.workspaces.save({
+          name: effectiveName,
+          roots: selected,
+        })
         if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
         await refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
-        const savedId = typeof res?.id === 'string' ? res.id : (existing?.id || null)
+        const savedId = typeof res?.id === 'string' ? res.id : null
         close()
-        if (savedId) await setWorkspaceForCurrentNewConversation(savedId)
+        if (savedId) {
+          if (onSavedProject) {
+            await onSavedProject(workspaceContainerKey(savedId))
+          } else if (canEditProjectForCurrentConversation()) {
+            await setWorkspaceForCurrentNewConversation(savedId)
+          }
+        }
       } catch (err) {
         await window.klausDialog.alert((err as Error | null)?.message || String(err))
       }
     })
-    modal.querySelector('#ws-delete')?.addEventListener('click', async () => {
+
+    modal.querySelector('#project-modal-delete')?.addEventListener('click', async () => {
       if (!existing) return
-      // A workspace owns its sessions: deleting the group takes them along,
-      // which the confirmation states with the exact count.
-      const count = workspaceConversationSessions(existing.id).length
-      const ok = await window.klausDialog.confirm({
-        title: tt('workspace_delete_title'),
-        message: tt('workspace_delete_message').replace('{count}', String(count)),
-        confirmText: tt('workspace_delete'),
-        danger: true,
-      })
-      if (!ok) return
-      try {
-        await klausApi.workspaces.delete(existing.id, true)
-        if (pendingNewChatWorkspaceId === existing.id) pendingNewChatWorkspaceId = null
-        await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
-        close()
-      } catch (err) {
-        await window.klausDialog.alert((err as Error | null)?.message || String(err))
+      close()
+      if (existing.kind === 'workspace') {
+        await removeWorkspaceProject({ id: existing.id, name: existing.name, roots: existing.roots })
+      } else {
+        await removeProject({ key: existing.path, workdir: existing.path, name: existing.name })
       }
     })
   }
@@ -6858,6 +7775,10 @@ async function openWorkspaceEditor(existing: { id: string; name: string; roots: 
   modal.addEventListener('mousedown', (e) => { if (e.target === modal) close() })
   document.addEventListener('keydown', onKey, true)
   render()
+}
+
+async function openWorkspaceEditor(existing: { id: string; name: string; roots: string[] } | null) {
+  await openProjectEditorModal(existing ? { kind: 'workspace', ...existing } : null)
 }
 
 function focusProjectPickerSearch(caret = projectPickerSearch.length) {
@@ -7434,6 +8355,7 @@ function syncAfterProjectRemoval(workdir: string | null, deletedIds: Set<string>
 }
 
 function startProjectNewChat(workdirOrKey: string | null) {
+  pendingNewChatCustomSectionId = null
   const conn = parseConnectionGroupKey(workdirOrKey)
   if (conn) {
     if (conn.kind === 'remote' && conn.hostId) {
@@ -7449,10 +8371,28 @@ function startProjectNewChat(workdirOrKey: string | null) {
     enterNewChatState({ workdir: null, workspaceId: null })
     return
   }
+  const folderParsed = parseFolderGroupKey(workdirOrKey)
+  if (folderParsed) {
+    revealSidebarTargetFor({ hostId: folderParsed.hostId, projectKey: workdirOrKey }, { draft: true })
+    if (folderParsed.hostId) {
+      setDraftDevice(folderParsed.hostId)
+      deviceLocationController?.draftChanged(true, folderParsed.hostId)
+      setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+    } else {
+      if (getDraftDevice() !== null) {
+        setDraftDevice(null)
+        deviceLocationController?.draftChanged(true, null)
+      }
+      setActiveProjectWorkdir(folderParsed.path, { render: false, refreshWorkdir: false })
+    }
+    enterNewChatState({ workdir: folderParsed.path, workspaceId: null })
+    return
+  }
   const remoteWs = parseDeviceWorkspaceKey(workdirOrKey)
   if (remoteWs) {
+    const ws = workspaceById(remoteWs.workspaceId, remoteWs.hostId)
+    if (!ws) return
     const primary = workspacePrimaryRoot(remoteWs.workspaceId, remoteWs.hostId)
-    if (!primary) return
     revealSidebarTargetFor({ hostId: remoteWs.hostId, projectKey: workdirOrKey }, { draft: true })
     setDraftDevice(remoteWs.hostId)
     deviceLocationController?.draftChanged(true, remoteWs.hostId)
@@ -7489,10 +8429,12 @@ function startProjectNewChat(workdirOrKey: string | null) {
 }
 
 // New chat bound to a workspace: opens its container and drafts the workspace so
-// ensureSession creates the session with cwd = primary root + extra roots.
+// ensureSession creates the session with cwd = primary root + extra roots (or null for a 0-folder project).
 function startWorkspaceNewChat(workspaceId: string) {
-  const primary = workspacePrimaryRoot(workspaceId)
-  if (!primary) return
+  pendingNewChatCustomSectionId = null
+  const ws = workspaceById(workspaceId, null)
+  if (!ws) return
+  const primary = workspacePrimaryRoot(workspaceId, null)
   revealSidebarTargetFor({ hostId: null, projectKey: workspaceContainerKey(workspaceId) }, { draft: true })
   setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
   enterNewChatState({ workdir: primary, workspaceId })
@@ -7580,17 +8522,25 @@ function firstInputRequestId(sessionId: string): string | null {
  *  exactly this path (`cAn`→`vAn`→`TAn`) and leaves its flat sections with one.
  *  Klaus flat sections never had timestamps, so nothing was added there. */
 function projectThreadsWindow(key: string, groupSessions: SessionInfo[]) {
-  const state = projectShowMoreState(key)
-  const visible = projectThreadWindow(groupSessions, state, s => s.id === window.currentSessionId)
+  const inCustom = customSectionThreadSet()
+  const filteredSessions = groupSessions.filter(s => !inCustom.has(s.id))
+  const manualOrder = sidebarSortMode === 'manual' ? (sidebarPreferences.projectThreadOrders[key] ?? []) : undefined
   const friendshipId = friendshipIdFromKey(key)
-  return {
-    rows: visible.map((session) => {
+  const orderedRows = sortSessionRows(
+    filteredSessions.map((session) => {
       const row = sidebarSessionRowSpec(session)
       return friendshipId
         ? { ...row, title: friendGroupThreadTitle(row.title, friendshipId, session.hostMetadata) }
         : row
     }),
-    more: hasMoreProjectThreads(groupSessions.length, state),
+    sidebarSortMode,
+    manualOrder,
+  )
+  const state = projectShowMoreState(key)
+  const visible = projectThreadWindow(orderedRows, state, r => r.id === window.currentSessionId)
+  return {
+    rows: visible,
+    more: hasMoreProjectThreads(orderedRows.length, state),
   }
 }
 
@@ -7769,17 +8719,17 @@ function commitSidebarConnectionOrder(keys: string[]) {
   renderSessionList()
 }
 
-function commitSidebarSectionOrder(reorderedVisibleSections: SidebarSectionKey[]) {
+function commitSidebarSectionOrder(reorderedVisibleSections: TopLevelSidebarSectionKey[]) {
   const merged = mergeReorderedSubset(
     sidebarPreferences.sectionOrder,
     lastRenderedVisibleSectionKeys,
     reorderedVisibleSections,
-  ) as SidebarSectionKey[]
+  ) as TopLevelSidebarSectionKey[]
   commitSidebarPreferences({ sectionOrder: merged })
   renderSessionList()
 }
 
-function moveSidebarSection(section: SidebarSectionKey, delta: -1 | 1) {
+function moveSidebarSection(section: TopLevelSidebarSectionKey, delta: -1 | 1) {
   const nextOrder = moveSectionInOrder(
     sidebarPreferences.sectionOrder,
     lastRenderedVisibleSectionKeys,
@@ -7813,6 +8763,7 @@ function decorateUngroupedSessionRow(
 function buildSidebarSnapshot() {
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
   const sortMode = sidebarSortMode
+  const pinnedSortMode: PinnedSortMode = sidebarPreferences.pinnedSortMode
   const connectedHosts = connectedRemoteHostsForSidebar()
   const connectedHostIds = new Set(connectedHosts.map(h => h.id))
   const hostMap = new Map(connectedHosts.map(h => [h.id, { name: h.name || h.id, status: h.status || 'offline' }] as const))
@@ -7823,16 +8774,137 @@ function buildSidebarSnapshot() {
     return remote === null || connectedHostIds.has(remote.hostId)
   }
 
-  // Unified Pinned across local and connected remote computers.
+  const inCustomThreads = customSectionThreadSet()
+  const inCustomProjects = customSectionProjectSet()
+  const pinnedProjectKeySet = new Set(sidebarPreferences.pinnedProjectKeys.filter(k => !inCustomProjects.has(k)))
+
+  // Build all saved local & remote project rows once so Pinned, Custom Sections, and Projects share one representation.
+  const localTargetKey = draftHost === null && !pendingNewChatCustomSectionId
+    ? (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir())
+    : null
+  const savedLocalProjects: ProjectRowSpec[] = [
+    ...workspaceRowsForSidebar(),
+    ...projectRowsFromSessions().map((project) => {
+      const key = project.key
+      const closing = closingProjectThreadLists.has(key)
+      const open = isProjectThreadListOpen(key) && !closing
+      const justOpened = openingProjectThreadLists.delete(key)
+      const projectSessions = (open || closing) ? projectConversationSessions(key) : []
+      const threads = (open || closing) ? projectThreadsWindow(key, projectSessions) : null
+      return {
+        key,
+        name: project.name,
+        workdir: project.workdir,
+        ssh: !project.hostId && isSshProjectWorkdir(project.workdir),
+        active: !window.currentSessionId && !visiblePendingSubmissionId && localTargetKey === key,
+        expanded: open,
+        justOpened,
+        closing,
+        collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+        threads: threads && threads.rows.length > 0 ? threads : null,
+      }
+    }),
+  ]
+  const savedRemoteProjects: ProjectRowSpec[] = connectedHosts.flatMap((host) => {
+    const hostName = host.name || host.id
+    const hostStatus = host.status || 'offline'
+    const remoteTargetKey = draftHost === host.id
+      ? (draftProjectWorkdir() ? deviceProjectKey(host.id, draftProjectWorkdir()!) : null)
+      : null
+    const wsRows = remoteWorkspaceRowsForHost(host.id).map(wsRow => ({
+      ...wsRow,
+      remoteHostId: host.id,
+      remoteHostName: hostName,
+      remoteHostStatus: hostStatus,
+    }))
+    const projRows = remoteProjectRowsForHost(host.id, { withHostSuffix: false }).map((project) => {
+      const key = project.key
+      const closing = closingProjectThreadLists.has(key)
+      const open = isProjectThreadListOpen(key) && !closing
+      const justOpened = openingProjectThreadLists.delete(key)
+      const projectSessions = (open || closing) ? projectConversationSessions(key) : []
+      const threads = (open || closing) ? projectThreadsWindow(key, projectSessions) : null
+      return {
+        key,
+        name: project.name,
+        workdir: project.workdir,
+        ssh: false,
+        remoteHostId: host.id,
+        remoteHostName: hostName,
+        remoteHostStatus: hostStatus,
+        active: !window.currentSessionId && !visiblePendingSubmissionId && remoteTargetKey === key,
+        expanded: open,
+        justOpened,
+        closing,
+        collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+        threads: threads && threads.rows.length > 0 ? threads : null,
+      }
+    })
+    return [...wsRows, ...projRows]
+  })
+  const allOrderedSavedProjects = orderProjectRows([...savedLocalProjects, ...savedRemoteProjects])
+  const savedProjectByKey = new Map(allOrderedSavedProjects.map(p => [p.key, p] as const))
+
+  // Unified Pinned across local and connected remote computers (threads + pinned projects).
   const pinnedRows = sortSessionRows(
     partitions.pinned
-      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s))
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id))
       .map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
-    sortMode,
+    pinnedSortMode === 'updated_at' ? 'updated_at' : 'manual',
+    sidebarPreferences.pinnedThreadOrder,
   )
+  const pinnedProjects: ProjectRowSpec[] = organizeMode === 'project'
+    ? sidebarPreferences.pinnedProjectKeys
+        .filter(k => !inCustomProjects.has(k))
+        .flatMap(k => {
+          const proj = savedProjectByKey.get(k)
+          return proj ? [proj] : []
+        })
+    : []
 
-  let fullProjectRows: Array<import('./sidebar/session-list').ProjectRowSpec> = []
-  let visibleProjectRows: Array<import('./sidebar/session-list').ProjectRowSpec> = []
+  // Custom sections (ordered items mixing threads and projects).
+  const sessionById = new Map(
+    groupedLocalSessions()
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s))
+      .map(s => [s.id, s] as const),
+  )
+  const customSectionSnapshots: CustomSectionSnapshot[] = sidebarPreferences.customSections.map((sec) => {
+    const secKey = customSectionKey(sec.id)
+    const items: CustomSectionItemSpec[] = []
+    for (const token of sec.itemKeys) {
+      if (token.startsWith('thread:')) {
+        const threadId = token.slice('thread:'.length)
+        const s = sessionById.get(threadId)
+        if (!s) continue
+        items.push({
+          kind: 'thread',
+          itemId: token,
+          row: decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap),
+        })
+      } else if (organizeMode === 'project' && token.startsWith('project:')) {
+        const projKey = token.slice('project:'.length)
+        const proj = savedProjectByKey.get(projKey)
+        if (!proj) continue
+        items.push({
+          kind: 'project',
+          itemId: token,
+          project: proj,
+        })
+      }
+    }
+    const collapsed = isSidebarSectionCollapsed(secKey)
+    return {
+      id: sec.id,
+      sectionKey: secKey,
+      name: sec.name,
+      items,
+      collapsed,
+      collapsedBadge: collapsed ? sectionCollapsedBadge(secKey) : null,
+    }
+  })
+
+  let fullProjectRows: ProjectRowSpec[] = []
+  let visibleProjectRows: ProjectRowSpec[] = []
   let projectsMore = false
   let projectsCanShowLess = false
   let projectsHidden = false
@@ -7840,85 +8912,95 @@ function buildSidebarSnapshot() {
   let keepRecentVisibleWhenEmpty = false
 
   if (organizeMode === 'project') {
-    const localTargetKey = draftHost === null
-      ? (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir())
-      : null
-    const localProjects: Array<import('./sidebar/session-list').ProjectRowSpec> = [
-      ...workspaceRowsForSidebar(),
-      ...projectRowsFromSessions().map((project) => {
-        const key = project.key
-        const closing = closingProjectThreadLists.has(key)
-        const open = isProjectThreadListOpen(key) && !closing
-        const justOpened = openingProjectThreadLists.delete(key)
-        const projectSessions = (open || closing) ? projectConversationSessions(key) : []
-        return {
-          key,
-          name: project.name,
-          workdir: project.workdir,
-          ssh: !project.hostId && isSshProjectWorkdir(project.workdir),
-          active: !window.currentSessionId && !visiblePendingSubmissionId && localTargetKey === key,
-          expanded: open,
-          justOpened,
-          closing,
-          collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
-          threads: (open || closing) && projectSessions.length > 0 ? projectThreadsWindow(key, projectSessions) : null,
-        }
-      }),
-    ]
-    const remoteProjects: Array<import('./sidebar/session-list').ProjectRowSpec> = connectedHosts.flatMap((host) => {
-      const hostName = host.name || host.id
-      const hostStatus = host.status || 'offline'
-      const remoteTargetKey = draftHost === host.id
-        ? (draftProjectWorkdir() ? deviceProjectKey(host.id, draftProjectWorkdir()!) : null)
-        : null
-      const wsRows = remoteWorkspaceRowsForHost(host.id).map(wsRow => ({
-        ...wsRow,
-        remoteHostId: host.id,
-        remoteHostName: hostName,
-        remoteHostStatus: hostStatus,
-      }))
-      const projRows = remoteProjectRowsForHost(host.id, { withHostSuffix: false }).map((project) => {
-        const key = project.key
-        const closing = closingProjectThreadLists.has(key)
-        const open = isProjectThreadListOpen(key) && !closing
-        const justOpened = openingProjectThreadLists.delete(key)
-        const projectSessions = (open || closing) ? projectConversationSessions(key) : []
-        return {
-          key,
-          name: project.name,
-          workdir: project.workdir,
-          ssh: false,
-          remoteHostId: host.id,
-          remoteHostName: hostName,
-          remoteHostStatus: hostStatus,
-          active: !window.currentSessionId && !visiblePendingSubmissionId && remoteTargetKey === key,
-          expanded: open,
-          justOpened,
-          closing,
-          collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
-          threads: (open || closing) && projectSessions.length > 0 ? projectThreadsWindow(key, projectSessions) : null,
-        }
-      })
-      return [...wsRows, ...projRows]
-    })
-    fullProjectRows = orderProjectRows([...localProjects, ...remoteProjects])
+    fullProjectRows = allOrderedSavedProjects.filter(
+      p => !pinnedProjectKeySet.has(p.key) && !inCustomProjects.has(p.key),
+    )
 
     const allProjectless = [
       ...projectlessConversationSessions(),
       ...connectedHosts.flatMap(host => remoteProjectlessConversationSessions(host.id)),
-    ].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    ]
+      .filter(s => !inCustomThreads.has(s.id))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     unwindowedRecentRows = sortSessionRows(
       allProjectless.map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
       sortMode,
+      sidebarPreferences.recentThreadOrder,
+    )
+  } else if (organizeMode === 'folder') {
+    const folderBuckets = new Map<string, { key: string; folderPath: string; hostId: string | null; latestAt: number; sessions: SessionInfo[] }>()
+    const folderlessSessions: SessionInfo[] = []
+    for (const s of groupedLocalSessions()) {
+      if (!isIncludedHost(s) || !isChatOwnedSidebarSession(s) || inCustomThreads.has(s.id)) continue
+      const target = resolveSessionFolderTarget(s)
+      if (!target) {
+        folderlessSessions.push(s)
+        continue
+      }
+      const key = folderGroupKey(target.folderPath, target.hostId)
+      const existing = folderBuckets.get(key)
+      const updated = s.updatedAt || 0
+      if (existing) {
+        existing.sessions.push(s)
+        if (updated > existing.latestAt) existing.latestAt = updated
+      } else {
+        folderBuckets.set(key, {
+          key,
+          folderPath: target.folderPath,
+          hostId: target.hostId,
+          latestAt: updated,
+          sessions: [s],
+        })
+      }
+    }
+    const sortedBuckets = [...folderBuckets.values()].sort((a, b) => b.latestAt - a.latestAt)
+    fullProjectRows = sortedBuckets.map((bucket) => {
+      const key = bucket.key
+      const closing = closingProjectThreadLists.has(key)
+      const open = isProjectThreadListOpen(key) && !closing
+      const justOpened = openingProjectThreadLists.delete(key)
+      const host = bucket.hostId ? hostMap.get(bucket.hostId) : null
+      const sortedSessions = bucket.sessions.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      const threads = (open || closing) ? projectThreadsWindow(key, sortedSessions) : null
+      return {
+        key,
+        name: basenameOf(bucket.folderPath) || bucket.folderPath,
+        workdir: bucket.folderPath,
+        ssh: !bucket.hostId && isSshProjectWorkdir(bucket.folderPath),
+        ...(bucket.hostId
+          ? {
+              remoteHostId: bucket.hostId,
+              remoteHostName: host?.name || deviceDisplayName(bucket.hostId),
+              remoteHostStatus: host?.status || 'offline',
+            }
+          : {}),
+        active: !window.currentSessionId
+          && !visiblePendingSubmissionId
+          && draftHost === bucket.hostId
+          && projectWorkdirComparisonKey(draftProjectWorkdir() || '') === projectWorkdirComparisonKey(bucket.folderPath),
+        expanded: open,
+        justOpened,
+        closing,
+        collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+        threads: threads && threads.rows.length > 0 ? threads : null,
+      }
+    })
+    visibleProjectRows = fullProjectRows
+    folderlessSessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    unwindowedRecentRows = sortSessionRows(
+      folderlessSessions.map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
+      sortMode,
+      sidebarPreferences.recentThreadOrder,
     )
   } else if (organizeMode === 'connection') {
-    const rawConnRows: Array<import('./sidebar/session-list').ProjectRowSpec> = [
+    const rawConnRows: ProjectRowSpec[] = [
       (() => {
         const key = connectionGroupKey(null)
         const closing = closingProjectThreadLists.has(key)
         const open = isProjectThreadListOpen(key) && !closing
         const justOpened = openingProjectThreadLists.delete(key)
         const connSessions = (open || closing) ? connectionConversationSessions(null) : []
+        const threads = (open || closing) ? projectThreadsWindow(key, connSessions) : null
         return {
           key,
           name: tt('device_local') || 'This computer',
@@ -7930,7 +9012,7 @@ function buildSidebarSnapshot() {
           justOpened,
           closing,
           collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
-          threads: (open || closing) && connSessions.length > 0 ? projectThreadsWindow(key, connSessions) : null,
+          threads: threads && threads.rows.length > 0 ? threads : null,
         }
       })(),
       ...connectedHosts.map((host) => {
@@ -7939,6 +9021,7 @@ function buildSidebarSnapshot() {
         const open = isProjectThreadListOpen(key) && !closing
         const justOpened = openingProjectThreadLists.delete(key)
         const connSessions = (open || closing) ? connectionConversationSessions(host.id) : []
+        const threads = (open || closing) ? projectThreadsWindow(key, connSessions) : null
         return {
           key,
           name: host.name || host.id,
@@ -7953,7 +9036,7 @@ function buildSidebarSnapshot() {
           justOpened,
           closing,
           collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
-          threads: (open || closing) && connSessions.length > 0 ? projectThreadsWindow(key, connSessions) : null,
+          threads: threads && threads.rows.length > 0 ? threads : null,
         }
       }),
     ]
@@ -7969,12 +9052,13 @@ function buildSidebarSnapshot() {
     projectsHidden = true
     keepRecentVisibleWhenEmpty = true
     const allChats = groupedLocalSessions()
-      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s))
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id))
       .slice()
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     unwindowedRecentRows = sortSessionRows(
       allChats.map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
       sortMode,
+      sidebarPreferences.recentThreadOrder,
     )
   }
 
@@ -8000,9 +9084,32 @@ function buildSidebarSnapshot() {
     row.leadState = row.working ? 'working' : 'read'
     row.draft = false
 
+    const pendingCustomSecId = pendingSubmissionCustomSections.get(pending.id) ?? null
+    if (pendingCustomSecId) {
+      const targetCustom = customSectionSnapshots.find(cs => cs.id === pendingCustomSecId)
+      if (targetCustom) {
+        targetCustom.items.unshift({
+          kind: 'thread',
+          itemId: `thread:${row.id}`,
+          row,
+        })
+        if (targetCustom.collapsed) {
+          targetCustom.collapsedBadge = mergeCollapsedBadge(targetCustom.collapsedBadge, {
+            working: row.working,
+            unread: false,
+            waiting: false,
+          })
+        }
+        continue
+      }
+    }
+
     let groupKey: string | null = null
     if (organizeMode === 'connection') {
       groupKey = connectionGroupKey(null)
+    } else if (organizeMode === 'folder') {
+      const folderPath = normalizeProjectWorkdir(pending.projectRoot || pending.workdir)
+      groupKey = folderPath ? folderGroupKey(folderPath, null) : null
     } else if (organizeMode === 'project') {
       groupKey = pending.workspaceId
         ? workspaceContainerKey(pending.workspaceId)
@@ -8057,16 +9164,21 @@ function buildSidebarSnapshot() {
     visibleProjectRows = projWindow.rows
     projectsMore = projWindow.more
     projectsCanShowLess = projWindow.canShowLess
-  } else if (organizeMode === 'connection') {
+  } else if (organizeMode === 'connection' || organizeMode === 'folder') {
     visibleProjectRows = fullProjectRows
   }
 
-  const sectionOrder = sidebarPreferences.sectionOrder
+  const customKeySet = new Set(customSectionSnapshots.map(cs => cs.sectionKey))
+  const sectionOrder: TopLevelSidebarSectionKey[] = [
+    ...sidebarPreferences.sectionOrder.filter(k => (SIDEBAR_SECTION_KEYS as readonly string[]).includes(k) || customKeySet.has(k as CustomSectionKey)),
+    ...customSectionSnapshots.map(cs => cs.sectionKey).filter(k => !sidebarPreferences.sectionOrder.includes(k)),
+  ]
   const visibleSections = sectionOrder.filter((key) => {
-    if (key === 'pinned') return pinnedRows.length > 0
+    if (key === 'pinned') return pinnedRows.length > 0 || pinnedProjects.length > 0
     if (key === 'channels') return false
     if (key === 'projects') return !projectsHidden
-    return unwindowedRecentRows.length > 0 || keepRecentVisibleWhenEmpty
+    if (key === 'recent') return unwindowedRecentRows.length > 0 || keepRecentVisibleWhenEmpty
+    return customKeySet.has(key as CustomSectionKey)
   })
   const paginationMode = recentPaginationMode(visibleSections)
   const recentWindow = windowExpandableList(unwindowedRecentRows, {
@@ -8087,9 +9199,11 @@ function buildSidebarSnapshot() {
     organizeMode,
     sectionOrder,
     sortMode,
+    pinnedSortMode,
     sortMenuOpen: sidebarSortMenuOpen,
     pinned: {
       rows: pinnedRows,
+      projects: pinnedProjects,
       collapsed: isSidebarSectionCollapsed('pinned'),
       collapsedBadge: isSidebarSectionCollapsed('pinned') ? sectionCollapsedBadge('pinned') : null,
     },
@@ -8116,15 +9230,15 @@ function buildSidebarSnapshot() {
       paginationMode,
       keepVisibleWhenEmpty: keepRecentVisibleWhenEmpty,
     },
+    customSections: customSectionSnapshots,
     remoteDevices: [],
   }
 }
 
-/** Priority ordering applies INSIDE each section: section membership and pinned
- *  order are structural, the attention sort only reorders members (it applies
- *  `rI` per group, never across its Pinned/Recent split). */
-function sortSessionRows(rows: SessionRowSpec[], mode: SidebarSortMode): SessionRowSpec[] {
-  if (mode !== 'priority') return rows
+/** Ordering applies INSIDE each section: section membership and pinned
+ *  order are structural, the sort mode only reorders members within each group. */
+function sortSessionRows(rows: SessionRowSpec[], mode: SidebarSortMode, manualOrder?: readonly string[]): SessionRowSpec[] {
+  if (mode === 'updated_at') return rows
   const recencyById = new Map(sessions.map(s => [s.id, s.updatedAt] as const))
   return sortSectionRows(
     rows.map(row => ({
@@ -8139,6 +9253,7 @@ function sortSessionRows(rows: SessionRowSpec[], mode: SidebarSortMode): Session
       recencyAt: recencyById.get(row.id) ?? 0,
     })),
     mode,
+    { manualOrder, idOf: row => row.id },
   ) as SessionRowSpec[]
 }
 
@@ -8162,6 +9277,16 @@ const sidebarApi = mountSidebar({
         if (conn.kind === 'remote' && conn.hostId) showRemoteDeviceSectionMenu(conn.hostId, anchor, point)
         return
       }
+      const folderParsed = parseFolderGroupKey(key)
+      if (folderParsed) {
+        showProjectMenu({
+          key,
+          workdir: folderParsed.path,
+          name: basenameOf(folderParsed.path) || folderParsed.path,
+          hostId: folderParsed.hostId,
+        }, anchor, point)
+        return
+      }
       const remoteWs = parseDeviceWorkspaceKey(key)
       if (remoteWs) {
         showRemoteDeviceSectionMenu(remoteWs.hostId, anchor, point)
@@ -8170,7 +9295,16 @@ const sidebarApi = mountSidebar({
       const workspaceId = workspaceIdFromKey(key)
       if (workspaceId) {
         const workspace = workspaceById(workspaceId, null)
-        if (workspace) openWorkspaceEditor({ id: workspace.id, name: workspace.name, roots: workspace.roots })
+        if (workspace) {
+          const primary = workspacePrimaryRoot(workspace.id, null) || ''
+          showProjectMenu({
+            key,
+            workdir: primary,
+            name: workspace.name || (primary ? basenameOf(primary) : workspace.id),
+            isWorkspace: true,
+            workspaceId: workspace.id,
+          }, anchor, point)
+        }
         return
       }
       // A friend folder owns no registry entry: no rename, no removal, no MCP
@@ -8183,6 +9317,10 @@ const sidebarApi = mountSidebar({
       if (project) showProjectMenu(project, anchor, point)
     },
     projectNewChat: (workdir) => { if (!isFriendStateKey(workdir)) startProjectNewChat(workdir) },
+    customSectionNewChat: (sectionId: string) => startCustomSectionNewChat(sectionId),
+    customSectionMenu: (sectionId: string, anchor: HTMLElement, point: { x: number; y: number } | null) => {
+      showCustomSectionMenu(sectionId, anchor, point)
+    },
     // Pagination: each press reveals ten more rows and there is no
     // "show less" inside a project group.
     showMoreThreads: (key: string) => projectShowMorePress(key),
@@ -8203,7 +9341,7 @@ const sidebarApi = mountSidebar({
       renderSessionList()
     },
     toggleSection: (section) => toggleSidebarSection(section),
-    addProjectFromSection: () => { void pickAndRegisterProjectWorkdir() },
+    addProjectFromSection: () => { void openProjectEditorModal(null) },
     connectRemoteComputer: () => { void connectRemoteDeviceFromProjectPicker(null) },
     addRemoteProject: (hostId: string) => { void connectRemoteDeviceFromProjectPicker(hostId) },
     newRemoteDeviceChat: (hostId: string) => startRemoteDeviceNewChat(hostId),
@@ -8214,8 +9352,23 @@ const sidebarApi = mountSidebar({
     projectCloseFinished: (key: string) => projectSidebarCloseFinished(key),
     reorderProjects: (keys: string[]) => commitVisibleSidebarProjectOrder(keys),
     reorderConnections: (keys: string[]) => commitSidebarConnectionOrder(keys),
-    reorderSections: (keys: SidebarSectionKey[]) => commitSidebarSectionOrder(keys),
-    moveSection: (section: SidebarSectionKey, delta: -1 | 1) => moveSidebarSection(section, delta),
+    reorderSections: (keys: TopLevelSidebarSectionKey[]) => commitSidebarSectionOrder(keys),
+    moveSection: (section: TopLevelSidebarSectionKey, delta: -1 | 1) => moveSidebarSection(section, delta),
+    moveThreadToProject: (sessionId: string, targetProjectKey: string | null) => {
+      void moveSessionToProjectInteractive(sessionId, targetProjectKey)
+    },
+    moveThreadToSection: (sessionId: string, targetSection: 'pinned' | 'recent' | CustomSectionKey, beforeItemId?: string | null) => {
+      moveThreadToSidebarSection(sessionId, targetSection, beforeItemId)
+    },
+    moveProjectToSection: (projectKey: string, targetSection: 'pinned' | 'projects' | CustomSectionKey, beforeItemId?: string | null) => {
+      moveProjectToSidebarSection(projectKey, targetSection, beforeItemId)
+    },
+    reorderSectionItems: (sectionKey: 'pinned' | 'recent' | CustomSectionKey, orderedItemIds: string[]) => {
+      reorderSidebarSectionItems(sectionKey, orderedItemIds)
+    },
+    reorderProjectThreads: (projectKey: string, orderedSessionIds: string[]) => {
+      reorderSidebarProjectThreads(projectKey, orderedSessionIds)
+    },
     snoozeInput: (sessionId: string, requestId: string) => snoozeSidebarInputRequest(sessionId, requestId),
     openSortMenu: (anchor: HTMLElement) => {
       // Clicking the trigger again closes the open menu (toggle).
@@ -8736,15 +9889,22 @@ window.addEventListener(FRIENDS_SIDEBAR_SYNC_EVENT, (event) => {
 // first-paint mirror like the other sidebar state; the menu lives in the
 // sidebar header (activity view trigger + sort entry).
 
-let sidebarSortMode: SidebarSortMode = readStoredSortMode()
+let sidebarSortMode: SidebarSortMode = sidebarPreferences.sortMode || readStoredSortMode()
 
 function setSidebarSortMode(mode: SidebarSortMode) {
-  if (sidebarSortMode === mode) return
+  if (sidebarSortMode === mode && sidebarPreferences.sortMode === mode) return
   sidebarSortMode = mode
   storeSortMode(mode)
+  commitSidebarPreferences({ sortMode: mode })
   renderSessionList()
   syncSidebarToolbar()
   window.dispatchEvent(new CustomEvent('klaus:sidebar-sort-changed', { detail: { mode } }))
+}
+
+function setSidebarPinnedSortMode(mode: PinnedSortMode) {
+  if (sidebarPreferences.pinnedSortMode === mode) return
+  commitSidebarPreferences({ pinnedSortMode: mode })
+  renderSessionList()
 }
 
 // ==================== activity view (priorityThreads) ====================
@@ -8985,11 +10145,19 @@ function openSidebarSortMenu(anchor: HTMLElement) {
     menu.appendChild(heading)
   }
 
+  const appendDivider = () => {
+    const div = document.createElement('div')
+    div.className = 'sidebar-menu-divider'
+    div.setAttribute('role', 'separator')
+    menu.appendChild(div)
+  }
+
   const activeOrganize = activeSidebarOrganizeMode()
   const hasRemote = connectedRemoteHostsForSidebar().length > 0
   appendHeading(tt('sidebar_organize_heading') || 'Organize sidebar')
   const organizeOptions: Array<{ mode: SidebarOrganizeMode; label: string }> = [
     { mode: 'project', label: tt('sidebar_organize_project') || 'By project' },
+    { mode: 'folder', label: tt('sidebar_organize_folder') || 'By folder' },
     ...(hasRemote || activeOrganize === 'connection'
       ? [{ mode: 'connection' as const, label: tt('sidebar_organize_connection') || 'By connection' }]
       : []),
@@ -9009,14 +10177,12 @@ function openSidebarSortMenu(anchor: HTMLElement) {
     menu.appendChild(item)
   }
 
-  const divider = document.createElement('div')
-  divider.className = 'sidebar-menu-divider'
-  divider.setAttribute('role', 'separator')
-  menu.appendChild(divider)
+  appendDivider()
 
   appendHeading(tt('sidebar_sort_heading') || 'Sort chats by')
   const modes: Array<{ mode: SidebarSortMode; label: string }> = [
     { mode: 'updated_at', label: tt('sidebar_sort_updated') || 'Last updated' },
+    { mode: 'manual', label: tt('sidebar_sort_manual') || 'Manual order' },
     { mode: 'priority', label: tt('sidebar_sort_priority') || 'Priority' },
   ]
   for (const { mode, label } of modes) {
@@ -9032,6 +10198,44 @@ function openSidebarSortMenu(anchor: HTMLElement) {
     })
     menu.appendChild(item)
   }
+
+  const inCustomThreads = customSectionThreadSet()
+  const inCustomProjects = customSectionProjectSet()
+  const hasPinnedItems = sessions.some(s => isPinnedSession(s) && isChatOwnedSidebarSession(s) && !inCustomThreads.has(s.id))
+    || sidebarPreferences.pinnedProjectKeys.some(k => !inCustomProjects.has(k))
+  if (hasPinnedItems) {
+    appendDivider()
+    appendHeading(tt('sidebar_pinned_sort_heading') || 'Sort pinned by')
+    const pinnedModes: Array<{ mode: PinnedSortMode; label: string }> = [
+      { mode: 'manual', label: tt('sidebar_sort_manual') || 'Manual order' },
+      { mode: 'updated_at', label: tt('sidebar_sort_updated') || 'Last updated' },
+    ]
+    for (const { mode, label } of pinnedModes) {
+      const item = document.createElement('button')
+      item.type = 'button'
+      item.setAttribute('role', 'menuitemradio')
+      item.setAttribute('data-pinned-sort-mode', mode)
+      item.setAttribute('aria-checked', sidebarPreferences.pinnedSortMode === mode ? 'true' : 'false')
+      item.textContent = label
+      item.addEventListener('click', () => {
+        setSidebarPinnedSortMode(mode)
+        closeSidebarSortMenu()
+      })
+      menu.appendChild(item)
+    }
+  }
+
+  appendDivider()
+  const newSectionBtn = document.createElement('button')
+  newSectionBtn.type = 'button'
+  newSectionBtn.setAttribute('role', 'menuitem')
+  newSectionBtn.setAttribute('data-action', 'new-section')
+  newSectionBtn.textContent = tt('sidebar_new_section') || 'New section…'
+  newSectionBtn.addEventListener('click', () => {
+    closeSidebarSortMenu()
+    openCustomSectionModal(null)
+  })
+  menu.appendChild(newSectionBtn)
   document.body.appendChild(menu)
   const rect = anchor.getBoundingClientRect()
   const margin = 8
@@ -9127,8 +10331,16 @@ function syncTitlebarSessionTitle() {
   }
   const title = titlebarSessionTitle()
   if (title) {
+    const activeSession = currentId ? findKnownSession(currentId) : null
+    const showMenuTrigger = !!activeSession && !activeSession.archived
     const existingBtn = titlebarSessionTitleEl.querySelector<HTMLButtonElement>(':scope > button.titlebar-session-title-btn')
-    if (existingBtn && titlebarSessionTitleEl.childElementCount === 1 && existingBtn.textContent === title && !titlebarSessionTitleEl.hasAttribute('aria-hidden')) {
+    const existingMenuBtn = titlebarSessionTitleEl.querySelector<HTMLButtonElement>(':scope > button.titlebar-session-menu-btn')
+    if (
+      existingBtn
+      && existingBtn.textContent === title
+      && Boolean(existingMenuBtn) === showMenuTrigger
+      && !titlebarSessionTitleEl.hasAttribute('aria-hidden')
+    ) {
       return
     }
     const btn = document.createElement('button')
@@ -9145,7 +10357,40 @@ function syncTitlebarSessionTitle() {
       const id = window.currentSessionId
       if (id) startTitlebarSessionRename(id)
     })
-    titlebarSessionTitleEl.replaceChildren(btn)
+    const children: HTMLElement[] = [btn]
+    if (showMenuTrigger) {
+      const menuBtn = document.createElement('button')
+      menuBtn.type = 'button'
+      menuBtn.className = 'titlebar-session-menu-btn'
+      menuBtn.setAttribute('aria-haspopup', 'menu')
+      menuBtn.setAttribute('aria-label', tt('titlebar_session_options') || 'Conversation options')
+      menuBtn.setAttribute('data-titlebar-session-menu', '')
+      menuBtn.innerHTML = klausIcon('chevron-down', { size: 12 })
+      menuBtn.addEventListener('click', (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const id = window.currentSessionId
+        const s = id ? findKnownSession(id) : null
+        if (!s) return
+        if (sessionContextMenu) {
+          closeSessionContextMenu()
+          return
+        }
+        const rect = menuBtn.getBoundingClientRect()
+        showSessionContextMenu(
+          {
+            clientX: rect.left,
+            clientY: rect.bottom + 6,
+            preventDefault() {},
+            stopPropagation() {},
+          },
+          s,
+          null,
+        )
+      })
+      children.push(menuBtn)
+    }
+    titlebarSessionTitleEl.replaceChildren(...children)
     titlebarSessionTitleEl.removeAttribute('title')
     titlebarSessionTitleEl.toggleAttribute('aria-hidden', false)
     return
@@ -9557,6 +10802,7 @@ function projectIdentityForWorkdir(workdir: string | null): string | null {
 
 /** The project a session belongs to; null for workspace-bound, friend-bound or projectless. */
 function sessionProjectKey(session: SessionInfo): string | null {
+  if (session.projectless) return null
   if (session.workspaceId) return null
   if (session.friendGroupId) return null
   if (session.threadSource === 'automation' || session.automation?.taskId) return null
@@ -9646,6 +10892,116 @@ function showSessionContextMenu(
   menu.innerHTML = items.map(([action, label, tone]) =>
     `<button type="button" role="menuitem" data-action="${action}" class="${tone === 'danger' ? 'danger' : ''}"><span class="menu-item-icon">${sessionMenuItemIconSvg(action)}</span><span class="menu-item-label">${escapeHtml(label)}</span></button>`
   ).join('')
+
+  const isLocalActiveChat = !!session
+    && !session.archived
+    && !(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(session.id))
+    && isChatOwnedSidebarSession(session)
+
+  if (isLocalActiveChat && session) {
+    const pinAnchor = menu.querySelector('button[data-action="pin"], button[data-action="unpin"]')
+    const currentProjKey = session.workspaceId
+      ? workspaceContainerKey(session.workspaceId)
+      : sessionProjectKey(session)
+    const localProjects = listLocalProjectsForMenu()
+    const projectEntries: SidebarSubmenuEntry[] = [
+      ...localProjects.map((proj): SidebarSubmenuEntry => {
+        const isCurrent = !!currentProjKey && (
+          proj.key === currentProjKey
+          || (!proj.isWorkspace && !isWorkspaceStateKey(currentProjKey) && projectWorkdirComparisonKey(proj.key) === projectWorkdirComparisonKey(currentProjKey))
+        )
+        return {
+          kind: 'item',
+          label: proj.name,
+          checked: isCurrent,
+          dataAttr: { 'data-move-session-project': proj.key },
+          onClick: () => {
+            if (!isCurrent) void moveSessionToProjectInteractive(session.id, proj.key)
+          },
+        }
+      }),
+      ...(currentProjKey
+        ? [
+            ...(localProjects.length > 0 ? [{ kind: 'divider' as const }] : []),
+            {
+              kind: 'item' as const,
+              label: tt('session_menu_remove_from_project'),
+              dataAttr: { 'data-move-session-project': '' },
+              onClick: () => { void moveSessionToProjectInteractive(session.id, null) },
+            },
+          ]
+        : []),
+      ...(localProjects.length > 0 || currentProjKey ? [{ kind: 'divider' as const }] : []),
+      {
+        kind: 'item',
+        label: tt('session_menu_new_project_and_move'),
+        dataAttr: { 'data-move-session-new-project': '' },
+        onClick: () => {
+          void openProjectEditorModal(null, async (createdProjectKey) => {
+            await moveSessionToProjectInteractive(session.id, createdProjectKey)
+          })
+        },
+      },
+    ]
+
+    const sectionPlacement = currentThreadSectionPlacement(session)
+    const defaultSectionLabel = currentProjKey ? tt('projects') : tt('recent_chats')
+    const sectionEntries: SidebarSubmenuEntry[] = [
+      {
+        kind: 'item',
+        label: tt('pinned_chats'),
+        checked: sectionPlacement === 'pinned',
+        dataAttr: { 'data-move-session-section': 'pinned' },
+        onClick: () => moveThreadToSidebarSection(session.id, 'pinned'),
+      },
+      ...sidebarPreferences.customSections.map((sec): SidebarSubmenuEntry => {
+        const secKey = customSectionKey(sec.id)
+        return {
+          kind: 'item',
+          label: sec.name,
+          checked: sectionPlacement === secKey,
+          dataAttr: { 'data-move-session-section': secKey },
+          onClick: () => moveThreadToSidebarSection(session.id, secKey),
+        }
+      }),
+      {
+        kind: 'item',
+        label: defaultSectionLabel,
+        checked: sectionPlacement === 'default',
+        dataAttr: { 'data-move-session-section': 'recent' },
+        onClick: () => moveThreadToSidebarSection(session.id, 'recent'),
+      },
+      { kind: 'divider' },
+      {
+        kind: 'item',
+        label: tt('sidebar_new_section'),
+        onClick: () => openCustomSectionModal(null, (created) => {
+          moveThreadToSidebarSection(session.id, customSectionKey(created.id))
+        }),
+      },
+    ]
+
+    const holder = document.createDocumentFragment()
+    const tempParent = document.createElement('div')
+    const moveProjBtn = attachSidebarSubmenu(tempParent, tt('session_menu_move_to_project'), projectEntries, closeSessionContextMenu, {
+      iconHtml: projectFolderIconSvg(),
+      itemClassName: '',
+      dataSubmenu: 'session-move-project',
+    })
+    const moveSecBtn = attachSidebarSubmenu(tempParent, tt('session_menu_move_to_section'), sectionEntries, closeSessionContextMenu, {
+      iconHtml: sessionMenuItemIconSvg('pin'),
+      itemClassName: '',
+      dataSubmenu: 'session-move-section',
+    })
+    holder.appendChild(moveProjBtn)
+    holder.appendChild(moveSecBtn)
+    if (pinAnchor && pinAnchor.nextSibling) {
+      menu.insertBefore(holder, pinAnchor.nextSibling)
+    } else {
+      menu.appendChild(holder)
+    }
+  }
+
   document.body.appendChild(menu)
   sessionContextMenu = menu
 
@@ -9679,7 +11035,10 @@ function showSessionContextMenu(
   menu.style.left = Math.max(margin, left) + 'px'
   menu.style.top = Math.max(margin, top) + 'px'
 
-  const onPointerDown = (ev: PointerEvent) => { if (!menu.contains(ev.target as Node)) closeSessionContextMenu() }
+  const onPointerDown = (ev: PointerEvent) => {
+    if (menu.contains(ev.target as Node) || !!(ev.target as HTMLElement | null)?.closest?.('.sidebar-submenu-panel')) return
+    closeSessionContextMenu()
+  }
   const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeSessionContextMenu() }
   const onClose = () => closeSessionContextMenu()
   setTimeout(() => {
@@ -10099,6 +11458,7 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
     setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
   }
   pendingNewChatProjectRoot = projectIdentityForWorkdir(pendingNewChatWorkdir)
+  if (typeof pendingNewChatCustomSectionId !== 'undefined') pendingNewChatCustomSectionId = null
 
   parkOrchestratorFallbackPrompts(null)
   window.currentSessionId = null
@@ -10317,6 +11677,14 @@ async function ensureSession(pending?: PendingComposerSubmission) {
       return info.id
     }
     if (pending) promotePendingComposerSubmission(pending, info.id)
+    const targetCustomSec = pending && typeof pendingSubmissionCustomSections !== 'undefined'
+      ? pendingSubmissionCustomSections.get(pending.id) || null
+      : (typeof pendingNewChatCustomSectionId !== 'undefined' ? pendingNewChatCustomSectionId : null)
+    if (targetCustomSec && typeof assignThreadToCustomSection === 'function') {
+      if (pending && typeof pendingSubmissionCustomSections !== 'undefined') pendingSubmissionCustomSections.delete(pending.id)
+      else if (typeof pendingNewChatCustomSectionId !== 'undefined') pendingNewChatCustomSectionId = null
+      assignThreadToCustomSection(info.id, targetCustomSec)
+    }
     if (pending && !pending.cancelled) {
       saveRunModeForDraft(info.id)
       forgetRunModeForDraft(null)
@@ -12719,6 +14087,10 @@ function createPendingComposerSubmissionRecord(sourceSessionId: string | null, d
     phase: 'preparing', cancelled: false, ...(goalMode ? { goalMode: true } : {}),
   }
   pendingComposerSubmissions.set(id, pending)
+  if (!sourceSessionId && typeof pendingNewChatCustomSectionId !== 'undefined' && pendingNewChatCustomSectionId && typeof pendingSubmissionCustomSections !== 'undefined') {
+    pendingSubmissionCustomSections.set(id, pendingNewChatCustomSectionId)
+    pendingNewChatCustomSectionId = null
+  }
   return pending
 }
 

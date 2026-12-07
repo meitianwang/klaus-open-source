@@ -739,7 +739,7 @@ h.test('deferred dynamic tool namespaces pack low-frequency families, preserve c
   assertDeepEqual(
     namespaces.map(ns => ({ name: ns.name, count: Array.isArray(ns.tools) ? ns.tools.length : 0, allDeferred: Array.isArray(ns.tools) && ns.tools.every(t => object(t)?.deferLoading === true) })),
     [
-      { name: 'threads', count: 12, allDeferred: true },
+      { name: 'threads', count: 22, allDeferred: true },
       { name: 'media', count: 4, allDeferred: true },
       { name: 'cron', count: 3, allDeferred: true },
       { name: 'visuals', count: 3, allDeferred: true },

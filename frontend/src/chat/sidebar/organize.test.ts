@@ -5,20 +5,34 @@ import {
   PROJECT_LIST_PREVIEW_LIMIT,
   RECENT_PREVIEW_LIMIT,
   connectionGroupKey,
+  customSectionKey,
   effectiveOrganizeMode,
+  folderGroupKey,
+  isProjectPinned,
   mergeReorderedSubset,
   moveSectionInOrder,
   parseConnectionGroupKey,
+  parseFolderGroupKey,
   parseSidebarPreferences,
+  projectCustomSectionId,
   recentPaginationMode,
+  resolveSessionFolderPath,
   revealTargetForMode,
+  threadCustomSectionId,
   windowExpandableList,
+  withCreatedCustomSection,
+  withDeletedCustomSection,
+  withProjectMovedToSection,
+  withRenamedCustomSection,
+  withReorderedSectionItems,
+  withThreadMovedToSection,
   type SidebarOrganizeMode,
+  type TopLevelSidebarSectionKey,
 } from './organize'
-import type { SidebarSectionKey } from '../../../../contracts/sidebar-collapse'
+import { orderItemsManually } from './sort'
 
 describe('sidebar organize & pagination contract vectors', () => {
-  test('effective organize mode falls back from connection to project when no remote computer is connected', () => {
+  test('effective organize mode supports project, folder, connection fallback, and list', () => {
     for (const entry of vectors.effectiveMode) {
       expect(effectiveOrganizeMode(entry.stored as SidebarOrganizeMode, entry.hasRemote)).toBe(entry.effective)
     }
@@ -26,7 +40,7 @@ describe('sidebar organize & pagination contract vectors', () => {
 
   test('Recent switches between infiniteScroll at the bottom and button pagination when another section sits below', () => {
     for (const entry of vectors.recentPaginationMode) {
-      expect(recentPaginationMode(entry.visibleSections as SidebarSectionKey[])).toBe(entry.mode)
+      expect(recentPaginationMode(entry.visibleSections as TopLevelSidebarSectionKey[])).toBe(entry.mode)
     }
   })
 
@@ -98,34 +112,99 @@ describe('sidebar organize & pagination contract vectors', () => {
     expect(mergeReorderedSubset(sub.full, sub.visible, sub.reorderedVisible)).toEqual(sub.expected)
   })
 
-  test('section reorder moves visible sections while preserving hidden canonical keys', () => {
+  test('section reorder moves visible sections including custom sections while preserving hidden canonical keys', () => {
     const moved = moveSectionInOrder(
-      ['pinned', 'channels', 'projects', 'recent'],
-      ['pinned', 'projects', 'recent'],
+      ['pinned', 'channels', 'custom:s1', 'projects', 'recent'],
+      ['pinned', 'custom:s1', 'projects', 'recent'],
       'recent',
       -1,
+      [{ id: 's1', name: 'Focus', itemKeys: [] }],
     )
-    expect(moved).toEqual(['pinned', 'channels', 'recent', 'projects'])
-    expect(recentPaginationMode(['pinned', 'recent', 'projects'])).toBe('button')
+    expect(moved).toEqual(['pinned', 'channels', 'custom:s1', 'recent', 'projects'])
+    expect(recentPaginationMode(['pinned', 'custom:s1', 'recent', 'projects'])).toBe('button')
   })
 
-  test('connection group keys round-trip and preferences sanitize malformed inputs', () => {
+  test('connection and folder group keys round-trip and folder resolution handles worktrees and scratch folders', () => {
     expect(parseConnectionGroupKey(connectionGroupKey(null))).toEqual({ kind: 'local', hostId: null })
     expect(parseConnectionGroupKey(connectionGroupKey('mac-studio'))).toEqual({ kind: 'remote', hostId: 'mac-studio' })
     expect(parseConnectionGroupKey('bogus')).toBeNull()
 
+    expect(parseFolderGroupKey(folderGroupKey('/Users/dev/repo'))).toEqual({ hostId: null, path: '/Users/dev/repo' })
+    expect(parseFolderGroupKey(folderGroupKey('/Users/dev/repo', 'mac-mini'))).toEqual({
+      hostId: 'mac-mini',
+      path: '/Users/dev/repo',
+    })
+
+    for (const entry of vectors.folderResolution) {
+      expect(resolveSessionFolderPath(entry)).toBe(entry.expected)
+    }
+
+    const manual = vectors.manualOrder
+    expect(orderItemsManually(manual.incoming, manual.recorded, id => id)).toEqual(manual.expected)
+  })
+
+  test('preferences sanitize malformed inputs and support custom section lifecycle and project pinning exclusivity', () => {
     expect(parseSidebarPreferences(null)).toEqual(DEFAULT_SIDEBAR_PREFERENCES)
     expect(parseSidebarPreferences({
       mode: 'connection',
+      sortMode: 'manual',
+      pinnedSortMode: 'updated_at',
       sectionOrder: ['recent', 'projects', 'bogus'],
       projectListExpanded: true,
       connectionOrder: ['conn:host:mac', 42, 'conn:local'],
     })).toEqual({
+      ...DEFAULT_SIDEBAR_PREFERENCES,
       mode: 'connection',
+      sortMode: 'manual',
+      pinnedSortMode: 'updated_at',
       sectionOrder: ['recent', 'projects', 'pinned', 'channels'],
       projectListExpanded: true,
       connectionOrder: ['conn:host:mac', 'conn:local'],
     })
+
+    let prefs = withCreatedCustomSection(DEFAULT_SIDEBAR_PREFERENCES, { id: 'sec-1', name: 'Release' })
+    expect(prefs.sectionOrder).toEqual(['pinned', 'channels', 'custom:sec-1', 'projects', 'recent'])
+
+    prefs = withRenamedCustomSection(prefs, 'sec-1', 'Launch')
+    expect(prefs.customSections[0]?.name).toBe('Launch')
+
+    const movedThread = withThreadMovedToSection(prefs, {
+      threadId: 't-1',
+      targetSection: customSectionKey('sec-1'),
+    })
+    prefs = movedThread.prefs
+    expect(movedThread.pinned).toBe(false)
+    expect(threadCustomSectionId(prefs, 't-1')).toBe('sec-1')
+
+    const pinnedThread = withThreadMovedToSection(prefs, {
+      threadId: 't-1',
+      targetSection: 'pinned',
+    })
+    prefs = pinnedThread.prefs
+    expect(pinnedThread.pinned).toBe(true)
+    expect(threadCustomSectionId(prefs, 't-1')).toBeNull()
+    expect(prefs.pinnedThreadOrder).toEqual(['t-1'])
+
+    prefs = withProjectMovedToSection(prefs, {
+      projectKey: 'ws:alpha',
+      targetSection: customSectionKey('sec-1'),
+    })
+    expect(projectCustomSectionId(prefs, 'ws:alpha')).toBe('sec-1')
+    expect(isProjectPinned(prefs, 'ws:alpha')).toBe(false)
+
+    prefs = withProjectMovedToSection(prefs, {
+      projectKey: 'ws:alpha',
+      targetSection: 'pinned',
+    })
+    expect(projectCustomSectionId(prefs, 'ws:alpha')).toBeNull()
+    expect(isProjectPinned(prefs, 'ws:alpha')).toBe(true)
+
+    prefs = withReorderedSectionItems(prefs, 'recent', ['t-3', 't-2'])
+    expect(prefs.recentThreadOrder).toEqual(['t-3', 't-2'])
+
+    prefs = withDeletedCustomSection(prefs, 'sec-1')
+    expect(prefs.customSections).toEqual([])
+    expect(prefs.sectionOrder).toEqual(['pinned', 'channels', 'projects', 'recent'])
   })
 
   test('reveal targets map conversations to the right section and group container in every mode', () => {
@@ -135,7 +214,11 @@ describe('sidebar organize & pagination contract vectors', () => {
         pinned: entry.pinned,
         hostId: entry.hostId,
         projectKey: entry.projectKey,
-      })).toEqual(entry.expected as { section: SidebarSectionKey; groupKey: string | null })
+        folderPath: (entry as { folderPath?: string | null }).folderPath,
+        customSectionId: (entry as { customSectionId?: string | null }).customSectionId,
+        projectPinned: (entry as { projectPinned?: boolean }).projectPinned,
+        projectCustomSectionId: (entry as { projectCustomSectionId?: string | null }).projectCustomSectionId,
+      })).toEqual(entry.expected as { section: TopLevelSidebarSectionKey; groupKey: string | null })
     }
   })
 })

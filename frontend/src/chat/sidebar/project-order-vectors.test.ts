@@ -204,9 +204,9 @@ describe('sidebar project order contract vectors', () => {
 
     expect(reorderSource).toContain(`export const PROJECT_REORDER_DISTANCE_PX = ${gesture.activationDistancePx}`)
     expect(reorderSource).toContain(`activationConstraint: { distance: PROJECT_REORDER_DISTANCE_PX }`)
-    // Listeners on the row, not the group block.
-    expect(reorderSource).toContain('onPointerDown: reorderable')
-    expect(listSource).toContain('onPointerDown={drag.row.onPointerDown}')
+    // Listeners on the row, not the group block (gated on canDrag = reorderable || allowExternalDrag).
+    expect(reorderSource).toContain('onPointerDown: canDrag')
+    expect(listSource).toContain('onPointerDown={drag.row.onPointerDown')
     expect(reorderSource).toContain('inert: true')
     // Keyboard path keeps Enter/Space for the existing fold gesture.
     expect(reorderSource).toContain("event.altKey")
@@ -223,8 +223,8 @@ describe('sidebar project order contract vectors', () => {
     expect(reorderSource).toContain("overflow !== 'auto' && overflow !== 'scroll'")
     expect(reorderSource).toContain('function resetShellScroll()')
     expect(reorderSource).toContain('resetShellScroll()')
-    // Below two rows there is nothing to reorder against.
-    expect(listSource).toContain('reorderable={snapshot.projects.rows.length > 1}')
+    // Below two rows (or in folder organization mode) there is nothing to reorder against.
+    expect(listSource).toContain('reorderable={!isFolderMode && snapshot.projects.rows.length > 1}')
 
     const css = readRepo('frontend/src/chat/sidebar/sidebar.module.css')
     // Zero-height indicator so painting it cannot shift a row.

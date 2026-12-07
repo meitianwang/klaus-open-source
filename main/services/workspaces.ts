@@ -100,8 +100,62 @@ function groups(db: DatabaseSync): WorkspaceGroup[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap(raw => {
     const row = object(raw), id = string(row.id).trim(), paths = roots(row.roots);
-    return id && paths.length ? [{ id, name: string(row.name).trim(), roots: paths }] : [];
+    const rawName = string(row.name).trim();
+    const name = rawName || (paths.length ? basename(paths[0]!) : '');
+    return id && (paths.length > 0 || name.length > 0) ? [{ id, name, roots: paths }] : [];
   });
+}
+
+/** Keep `sidebar.preferences` references consistent when a project key is upgraded or deleted. */
+function rewriteSidebarPreferencesProjectKey(db: DatabaseSync, oldKey: string, nextKey: string | null): void {
+  const raw = json(get(db, 'sidebar.preferences'));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const prefs = { ...(raw as Record<string, unknown>) };
+  let dirty = false;
+  if (Array.isArray(prefs.pinnedProjectKeys)) {
+    const updated = [...new Set(prefs.pinnedProjectKeys.flatMap(item => {
+      if (typeof item !== 'string') return [];
+      if (item !== oldKey) return [item];
+      dirty = true;
+      return nextKey ? [nextKey] : [];
+    }))];
+    if (dirty) prefs.pinnedProjectKeys = updated;
+  }
+  if (Array.isArray(prefs.customSections)) {
+    const oldToken = `project:${oldKey}`;
+    const nextToken = nextKey ? `project:${nextKey}` : null;
+    let sectionsDirty = false;
+    const sections = prefs.customSections.map(entry => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const rec = entry as Record<string, unknown>;
+      if (!Array.isArray(rec.itemKeys)) return entry;
+      let rowChanged = false;
+      const itemKeys = [...new Set(rec.itemKeys.flatMap(token => {
+        if (typeof token !== 'string') return [];
+        if (token !== oldToken) return [token];
+        rowChanged = true;
+        return nextToken ? [nextToken] : [];
+      }))];
+      if (!rowChanged) return entry;
+      sectionsDirty = true;
+      return { ...rec, itemKeys };
+    });
+    if (sectionsDirty) {
+      prefs.customSections = sections;
+      dirty = true;
+    }
+  }
+  if (prefs.projectThreadOrders && typeof prefs.projectThreadOrders === 'object' && !Array.isArray(prefs.projectThreadOrders)) {
+    const orders = { ...(prefs.projectThreadOrders as Record<string, unknown>) };
+    if (Object.hasOwn(orders, oldKey)) {
+      const existing = orders[oldKey];
+      delete orders[oldKey];
+      if (nextKey && !Object.hasOwn(orders, nextKey)) orders[nextKey] = existing;
+      prefs.projectThreadOrders = orders;
+      dirty = true;
+    }
+  }
+  if (dirty) put(db, 'sidebar.preferences', JSON.stringify(prefs));
 }
 function ensureTables(db: DatabaseSync): void {
   db.exec('CREATE TABLE IF NOT EXISTS session_workdirs (session_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, updated_at INTEGER NOT NULL)');
@@ -217,7 +271,7 @@ function migrateMembers(db: DatabaseSync): void {
   }
   put(db, 'workspace.project_members_separated.v1', '1');
 }
-function registerProject(db: DatabaseSync, rawPath: string, label?: string, options: { promote?: boolean } = {}): string {
+function registerProject(db: DatabaseSync, rawPath: string, label?: string, options: { promote?: boolean; clearLabel?: boolean } = {}): string {
   migrateMembers(db);
   const saved = projectState(db);
   const path = resolveRegisteredProjectPath(saved.roots, rawPath);
@@ -239,8 +293,15 @@ function registerProject(db: DatabaseSync, rawPath: string, label?: string, opti
     }
   }
   const cleanLabel = label?.trim();
-  if (cleanLabel) saved.labels[path] = cleanLabel;
-  writeProjectState(db, saved, Boolean(cleanLabel));
+  let labelMutated = false;
+  if (cleanLabel) {
+    saved.labels[path] = cleanLabel;
+    labelMutated = true;
+  } else if (options.clearLabel && Object.hasOwn(saved.labels, path)) {
+    delete saved.labels[path];
+    labelMutated = true;
+  }
+  writeProjectState(db, saved, labelMutated);
   return path;
 }
 
@@ -273,8 +334,11 @@ export class WorkspaceStore {
       const workspaceId = sessionId.slice(DRAFT_WORKSPACE_SCOPE_PREFIX.length);
       const group = this.readExistingSettings<WorkspaceGroup | undefined>(undefined, db =>
         groups(db).find(group => group.id === workspaceId));
-      if (!group?.roots.length) throw new IpcHandlerError('FORBIDDEN', 'Unknown draft workspace');
-      return { workspaceId, roots: group.roots };
+      if (!group) throw new IpcHandlerError('FORBIDDEN', 'Unknown draft workspace');
+      return {
+        workspaceId,
+        roots: group.roots.length ? group.roots : [join(this.configRoot, 'sessions', '__draft__')],
+      };
     }
     const path = normalizeProjectPath(sessionId.slice(DRAFT_PROJECT_SCOPE_PREFIX.length));
     if (path?.startsWith('ssh://')) {
@@ -319,13 +383,15 @@ export class WorkspaceStore {
         const value = object(row), id = value.id;
         if (typeof id !== 'string') return row;
         const bound = bindings.get(id);
+        const workspaceMembership = typeof bound?.workspace_id === 'string' && bound.workspace_id ? bound.workspace_id : null;
+        const explicitlyProjectless = !workspaceMembership && typeof bound?.project_root === 'string' && bound.project_root === '';
         const normalizedWorkdir = normalizeProjectPath(value.workdir);
         const managedSession = Boolean(normalizedWorkdir && !normalizedWorkdir.startsWith('ssh://') && pathInside(normalizedWorkdir, sessionsRoot));
-        const rawBoundRoot = typeof bound?.project_root === 'string' && bound.project_root ? normalizeProjectPath(bound.project_root) : undefined;
+        const rawBoundRoot = !explicitlyProjectless && typeof bound?.project_root === 'string' && bound.project_root ? normalizeProjectPath(bound.project_root) : undefined;
         let projectRoot = rawBoundRoot && (rawBoundRoot.startsWith('ssh://') || !pathInside(rawBoundRoot, sessionsRoot))
           ? resolveRegisteredProjectPath(savedRoots, rawBoundRoot)
           : null;
-        if (!projectRoot && !managedSession && normalizedWorkdir) {
+        if (!explicitlyProjectless && !projectRoot && !managedSession && normalizedWorkdir) {
           if (!projectRoots.has(normalizedWorkdir)) {
             const managed = origins.has(resolve(normalizedWorkdir)) || managedRoots.some(root => resolve(normalizedWorkdir) !== resolve(root) && pathInside(normalizedWorkdir, root));
             const rawRoot = managed ? normalizeProjectPath(origins.get(resolve(normalizedWorkdir))) : normalizedWorkdir;
@@ -337,8 +403,9 @@ export class WorkspaceStore {
         const boundScratch = Boolean(boundWorkdir && !boundWorkdir.startsWith('ssh://') && pathInside(boundWorkdir, sessionsRoot));
         return { ...value,
           workdir: boundWorkdir && !boundScratch ? boundWorkdir : managedSession ? null : value.workdir ?? null,
-          workspaceId: typeof bound?.workspace_id === 'string' && bound.workspace_id ? bound.workspace_id : null,
+          workspaceId: workspaceMembership,
           projectRoot,
+          ...(explicitlyProjectless ? { projectless: true } : {}),
         };
       });
     };
@@ -419,18 +486,23 @@ export class WorkspaceStore {
   }
   /** The roots a session's extensions span: its workspace's member folders, else its own workdir. */
   sessionRoots(sessionId: string): string[] {
-    if (isDraftWorkspaceScopeId(sessionId)) return this.draftScope(sessionId).roots.filter(path => isAbsolute(path)).map(path => resolve(path));
+    const sessionsRoot = join(this.configRoot, 'sessions');
+    if (isDraftWorkspaceScopeId(sessionId)) {
+      return this.draftScope(sessionId).roots
+        .filter(path => isAbsolute(path) && !pathInside(path, sessionsRoot))
+        .map(path => resolve(path));
+    }
     return this.readExistingSettings<string[]>([], db => {
       const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => String(row.name)));
-      if (!tables.has('session_workdirs')) return [];
-      const workdir = db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(sessionId)?.workdir;
       const workspaceId = tables.has('session_workspaces')
         ? db.prepare('SELECT workspace_id FROM session_workspaces WHERE session_id = ?').get(sessionId)?.workspace_id : undefined;
       if (typeof workspaceId === 'string' && workspaceId) {
-        const roots = groups(db).find(group => group.id === workspaceId)?.roots;
-        if (roots?.length) return roots.map(path => resolve(path));
+        const group = groups(db).find(item => item.id === workspaceId);
+        if (group) return group.roots.map(path => resolve(path));
       }
-      return typeof workdir === 'string' && workdir ? [resolve(workdir)] : [];
+      if (!tables.has('session_workdirs')) return [];
+      const workdir = db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(sessionId)?.workdir;
+      return typeof workdir === 'string' && workdir && !pathInside(workdir, sessionsRoot) ? [resolve(workdir)] : [];
     });
   }
   /** A live chat owns its managed worktree until the chat is deleted or rebound. */
@@ -532,7 +604,14 @@ export class WorkspaceStore {
           db.prepare('DELETE FROM session_workspaces WHERE session_id = ?').run(id);
           db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(id);
         }
-        const keptGroups = before.groups.map(group => ({ ...group, roots: group.roots.filter(path => !removed.has(path)) })).filter(group => group.roots.length);
+        const keptGroups = before.groups
+          .map(group => ({
+            ...group,
+            hadFolders: group.roots.length > 0,
+            roots: group.roots.filter(path => !removed.has(path)),
+          }))
+          .filter(group => group.roots.length > 0 || !group.hadFolders)
+          .map(({ id, name, roots }) => ({ id, name, roots }));
         if (affectedGroups.size) put(db, 'workspace.groups', JSON.stringify(keptGroups));
         const saved = before.projects;
         saved.roots = saved.roots.filter(path => !removed.has(path)); saved.order = saved.order.filter(path => !removed.has(path));
@@ -593,8 +672,20 @@ export class WorkspaceStore {
     if (!sessionId) throw new IpcHandlerError('BAD_REQUEST', 'invalid sessionId');
     withSettingsTransaction(this.configRoot, db => {
       ensureTables(db);
-      const paths = context.workspaceId ? groups(db).find(group => group.id === context.workspaceId)?.roots : undefined;
-      if (context.workspaceId && !paths?.length) throw new IpcHandlerError('BAD_REQUEST', 'unknown workspace');
+      const group = context.workspaceId ? groups(db).find(item => item.id === context.workspaceId) : undefined;
+      if (context.workspaceId && !group) throw new IpcHandlerError('BAD_REQUEST', 'unknown workspace');
+      if (group && group.roots.length === 0) {
+        const explicitWorkdir = normalizeProjectPath(context.workdir);
+        if (explicitWorkdir) {
+          db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(sessionId, explicitWorkdir, Date.now());
+        } else {
+          db.prepare('DELETE FROM session_workdirs WHERE session_id = ?').run(sessionId);
+        }
+        db.prepare('INSERT INTO session_workspaces (session_id, workspace_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace_id = excluded.workspace_id, updated_at = excluded.updated_at').run(sessionId, group.id, Date.now());
+        db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(sessionId);
+        return;
+      }
+      const paths = group?.roots;
       const path = paths?.[0] ?? normalizeProjectPath(context.workdir);
       if (!path) throw new IpcHandlerError('BAD_REQUEST', 'invalid dir');
       db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(sessionId, path, Date.now());
@@ -706,8 +797,14 @@ export class WorkspaceStore {
     const id = string(payload.sessionId).trim(), workspaceId = string(payload.workspaceId).trim();
     if (!id) return { error: 'invalid sessionId' };
     if (!workspaceId) return this.clearWorkdir({ sessionId: id });
-    const paths = this.workspaceRoots(workspaceId);
-    if (!paths.length) return { error: 'unknown workspace' };
+    const group = withSettingsDb(this.configRoot, db => groups(db).find(item => item.id === workspaceId));
+    if (!group) return { error: 'unknown workspace' };
+    const paths = group.roots;
+    if (!paths.length) {
+      this.bindSession(id, { workspaceId });
+      await this.changed(id);
+      return { ok: true };
+    }
     return this.withDirectoryOperation(async () => paths, async () => {
       if (JSON.stringify(this.workspaceRoots(workspaceId)) !== JSON.stringify(paths)) {
         throw new IpcHandlerError('WORKSPACE_CHANGED', 'Workspace folders changed; select the workspace again');
@@ -728,25 +825,120 @@ export class WorkspaceStore {
   }
   save(payload: JsonObject): Json {
     const paths = roots(payload.roots);
-    if (!paths.length) return { error: 'a workspace needs at least one folder' };
-    return withSettingsTransaction(this.configRoot, db => {
-      migrateMembers(db);
-      const id = string(payload.id).trim() || randomUUID(), name = string(payload.name).trim() || basename(paths[0]!);
+    const rawName = string(payload.name).trim();
+    if (!paths.length && !rawName) return { error: 'a workspace needs at least one folder' };
+    const replaceRaw = payload.replaceProjectPath !== undefined ? normalizeProjectPath(payload.replaceProjectPath) : undefined;
+    const invalidated = new Set<string>();
+    const result = withSettingsTransaction(this.configRoot, db => {
+      migrateMembers(db); ensureTables(db);
+      const id = string(payload.id).trim() || randomUUID(), name = rawName || basename(paths[0]!);
       const saved = groups(db), index = saved.findIndex(group => group.id === id), group = { id, name, roots: paths };
+      const previous = index >= 0 ? saved[index] : undefined;
+      const key = `ws:${id}`;
+      let replacedProjectKey: string | undefined;
+      if (replaceRaw) {
+        const projects = projectState(db);
+        const oldPath = resolveRegisteredProjectPath(projects.roots, replaceRaw);
+        replacedProjectKey = oldPath;
+        projects.roots = projects.roots.filter(root => root !== oldPath);
+        projects.order = projects.order.filter(root => root !== oldPath);
+        delete projects.labels[oldPath];
+        writeProjectState(db, projects, true);
+        if (projects.active === oldPath) put(db, 'workspace.active_root', '');
+        const sidebarOrder = sidebarProjectOrder(db);
+        if (sidebarOrder.length) {
+          const slot = sidebarOrder.findIndex(entry => projectPathComparisonKey(entry) === projectPathComparisonKey(oldPath));
+          const nextOrder = slot >= 0
+            ? sidebarOrder.map((entry, idx) => (idx === slot ? key : entry)).filter((entry, idx, arr) => arr.indexOf(entry) === idx)
+            : [key, ...sidebarOrder.filter(entry => entry !== key)];
+          put(db, 'workspace.sidebar_project_order', JSON.stringify(nextOrder));
+        }
+        rewriteSidebarPreferencesProjectKey(db, oldPath, key);
+        const assignedRows = db.prepare('SELECT session_id FROM session_project_assignments WHERE project_root = ?').all(oldPath);
+        const unboundWorkdirs = db.prepare(`
+          SELECT d.session_id, d.workdir FROM session_workdirs d
+          LEFT JOIN session_workspaces w ON w.session_id = d.session_id
+          LEFT JOIN session_project_assignments p ON p.session_id = d.session_id
+          WHERE w.session_id IS NULL AND (p.session_id IS NULL OR p.project_root != '')
+        `).all();
+        const memberSessionIds = new Set<string>(assignedRows.map(row => String(row.session_id)));
+        for (const row of unboundWorkdirs) {
+          const sid = String(row.session_id), dir = normalizeProjectPath(row.workdir);
+          if (!dir) continue;
+          const origin = !dir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(dir))) : undefined;
+          const owner = origin ?? dir;
+          if (projectPathComparisonKey(owner) === projectPathComparisonKey(oldPath)) memberSessionIds.add(sid);
+        }
+        const now = Date.now();
+        for (const sid of memberSessionIds) {
+          const curDir = normalizeProjectPath(db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(sid)?.workdir);
+          db.prepare('INSERT INTO session_workspaces (session_id, workspace_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace_id = excluded.workspace_id, updated_at = excluded.updated_at').run(sid, id, now);
+          db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(sid);
+          if (!paths.length) {
+            db.prepare('DELETE FROM session_workdirs WHERE session_id = ?').run(sid);
+          } else {
+            const primary = paths[0]!;
+            const wtOrigin = curDir && !curDir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(curDir))) : undefined;
+            const keepWorktree = Boolean(
+              wtOrigin && paths.some(root => !root.startsWith('ssh://') && projectPathComparisonKey(wtOrigin) === projectPathComparisonKey(root)),
+            );
+            const targetWorkdir = keepWorktree && curDir ? curDir : primary;
+            db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(sid, targetWorkdir, now);
+          }
+          invalidated.add(sid);
+        }
+      }
       if (index < 0) {
         saved.push(group);
-        const sidebarOrder = sidebarProjectOrder(db), key = `ws:${id}`;
-        if (sidebarOrder.length && !sidebarOrder.includes(key)) put(db, 'workspace.sidebar_project_order', JSON.stringify([key, ...sidebarOrder]));
-      } else saved[index] = group;
-      put(db, 'workspace.groups', JSON.stringify(saved)); return { id, workspaces: saved.map(item => ({ ...item })) };
+        if (!replaceRaw) {
+          const sidebarOrder = sidebarProjectOrder(db);
+          if (sidebarOrder.length && !sidebarOrder.includes(key)) put(db, 'workspace.sidebar_project_order', JSON.stringify([key, ...sidebarOrder]));
+        }
+      } else {
+        saved[index] = group;
+        if (previous && JSON.stringify(previous.roots) !== JSON.stringify(paths)) {
+          const boundIds = db.prepare('SELECT session_id FROM session_workspaces WHERE workspace_id = ?').all(id).map(row => String(row.session_id));
+          const now = Date.now();
+          for (const sid of boundIds) {
+            const curDir = normalizeProjectPath(db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(sid)?.workdir);
+            if (!paths.length) {
+              db.prepare('DELETE FROM session_workdirs WHERE session_id = ?').run(sid);
+            } else {
+              const primary = paths[0]!;
+              const wtOrigin = curDir && !curDir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(curDir))) : undefined;
+              const keepWorktree = Boolean(
+                wtOrigin && paths.some(root => !root.startsWith('ssh://') && projectPathComparisonKey(wtOrigin) === projectPathComparisonKey(root)),
+              );
+              if (!keepWorktree) {
+                db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(sid, primary, now);
+              }
+            }
+            invalidated.add(sid);
+          }
+        }
+      }
+      put(db, 'workspace.groups', JSON.stringify(saved));
+      return {
+        id,
+        projectKey: key,
+        ...(replacedProjectKey ? { replacedProjectKey } : {}),
+        workspaces: saved.map(item => ({ ...item })),
+      };
     });
+    for (const sid of invalidated) {
+      for (const listener of this.invalidationListeners) listener(sid);
+      Promise.resolve(this.deps.onSessionWorkdirChanged(sid)).catch(() => {});
+      this.deps.push('chat:event', { type: 'workspace:invalidated', sessionId: sid });
+    }
+    return result;
   }
   delete(payload: JsonObject): Json {
     const id = string(payload.id).trim(); if (!id) return { error: 'invalid id' };
     return withSettingsTransaction(this.configRoot, db => {
-      migrateMembers(db);
+      migrateMembers(db); ensureTables(db);
       const sessionIds = db.prepare('SELECT session_id FROM session_workspaces WHERE workspace_id = ?').all(id).map(row => String(row.session_id));
       const saved = groups(db).filter(group => group.id !== id);
+      const now = Date.now();
       for (const sessionId of sessionIds) {
         // A deleted group must never strand its sessions: without this the
         // membership row points at a group that no longer exists and the
@@ -757,12 +949,17 @@ export class WorkspaceStore {
           // every durable row here lets the host delete their transcripts.
           db.prepare('DELETE FROM session_workdirs WHERE session_id = ?').run(sessionId);
           db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(sessionId);
+        } else {
+          // Mark surviving sessions projectless so they appear in Recent while
+          // preserving `session_workdirs` for ongoing relative paths.
+          db.prepare('INSERT INTO session_project_assignments (session_id, project_root, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET project_root = excluded.project_root, updated_at = excluded.updated_at').run(sessionId, '', now);
         }
       }
       put(db, 'workspace.groups', JSON.stringify(saved));
       // Drop this container's slot from the dragged sidebar order in the same
       // transaction, so a deleted workspace cannot keep a reserved position.
       put(db, 'workspace.sidebar_project_order', JSON.stringify(sidebarProjectOrder(db).filter(key => key !== `ws:${id}`)));
+      rewriteSidebarPreferencesProjectKey(db, `ws:${id}`, null);
       return { workspaces: saved.map(group => ({ ...group })), deletedSessions: sessionIds };
     });
   }
@@ -835,7 +1032,8 @@ export class WorkspaceStore {
   }
   projectsAdd(payload: JsonObject): Json {
     const path = normalizeProjectPath(payload.path); if (!path) return { error: 'invalid path' };
-    withSettingsTransaction(this.configRoot, db => registerProject(db, path, string(payload.label), { promote: true }));
+    const options = payload.keepOrder === true ? { promote: false } : { promote: true };
+    withSettingsTransaction(this.configRoot, db => registerProject(db, path, string(payload.label), payload.clearLabel === true ? { ...options, clearLabel: true } : options));
     return this.projectsList();
   }
   /** Commit a fully validated device selection without leaving partial project entries. */
@@ -867,16 +1065,293 @@ export class WorkspaceStore {
   projectsRemove(payload: JsonObject): Json {
     const normalized = normalizeProjectPath(payload.path); if (!normalized) return { error: 'invalid path' };
     withSettingsTransaction(this.configRoot, db => {
-      migrateMembers(db); const saved = projectState(db);
+      migrateMembers(db); ensureTables(db); const saved = projectState(db);
       const path = resolveRegisteredProjectPath(saved.roots, normalized);
       saved.roots = saved.roots.filter(root => root !== path); saved.order = saved.order.filter(root => root !== path);
       delete saved.labels[path]; writeProjectState(db, saved, true);
       // The dragged sidebar order names this row too; leaving it behind would keep
       // a slot reserved for a project that is gone.
       put(db, 'workspace.sidebar_project_order', JSON.stringify(sidebarProjectOrder(db).filter(key => key !== path)));
+      rewriteSidebarPreferencesProjectKey(db, path, null);
       if (saved.active === path) put(db, 'workspace.active_root', '');
+      if (payload.unassignSessions === true) {
+        const now = Date.now();
+        const assigned = db.prepare('SELECT session_id FROM session_project_assignments WHERE project_root = ?').all(path);
+        for (const row of assigned) {
+          db.prepare('UPDATE session_project_assignments SET project_root = ?, updated_at = ? WHERE session_id = ?').run('', now, String(row.session_id));
+        }
+        const unbound = db.prepare(`
+          SELECT d.session_id, d.workdir FROM session_workdirs d
+          LEFT JOIN session_workspaces w ON w.session_id = d.session_id
+          LEFT JOIN session_project_assignments p ON p.session_id = d.session_id
+          WHERE w.session_id IS NULL AND p.session_id IS NULL
+        `).all();
+        for (const row of unbound) {
+          const sid = String(row.session_id), dir = normalizeProjectPath(row.workdir);
+          if (!dir) continue;
+          const origin = !dir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(dir))) : undefined;
+          const owner = origin ?? dir;
+          if (projectPathComparisonKey(owner) === projectPathComparisonKey(path)) {
+            db.prepare('INSERT INTO session_project_assignments (session_id, project_root, updated_at) VALUES (?, ?, ?)').run(sid, '', now);
+          }
+        }
+      }
     });
     return this.projectsList();
+  }
+
+  /** Unified snapshot of all saved local projects (0, 1, or N folders) in sidebar order. */
+  listUnifiedProjects(): Array<{ id: string; name: string; roots: string[]; kind: 'group' | 'root' }> {
+    return withSettingsTransaction(this.configRoot, db => {
+      migrateMembers(db);
+      migrateWorktreeProjects(db, candidate => this.isManagedWorktree(candidate));
+      migrateFriendHomeProjects(db, candidate => isFriendScratchWorkdir(this.configRoot, candidate));
+      ensureTables(db);
+      const savedGroups = groups(db);
+      const savedProjects = projectState(db);
+      const members = workspaceMemberRoots(db);
+      const sessionsRoot = join(this.configRoot, 'sessions');
+      const items = new Map<string, { id: string; name: string; roots: string[]; kind: 'group' | 'root' }>();
+      for (const group of savedGroups) {
+        const id = `ws:${group.id}`;
+        items.set(id, { id, name: group.name, roots: [...group.roots], kind: 'group' });
+      }
+      const includeRoot = (path: string) => {
+        if (!path.trim() || (!path.startsWith('ssh://') && pathInside(path, sessionsRoot)) || this.isManagedWorktree(path)
+          || isFriendScratchWorkdir(this.configRoot, path)) return;
+        if (members.has(path) && !Object.hasOwn(savedProjects.labels, path)) return;
+        if (!items.has(path)) {
+          items.set(path, {
+            id: path,
+            name: savedProjects.labels[path] || basename(path) || path,
+            roots: [path],
+            kind: 'root',
+          });
+        }
+      };
+      savedProjects.roots.forEach(includeRoot);
+      if (savedProjects.active) includeRoot(savedProjects.active);
+      const sidebarOrder = sidebarProjectOrder(db);
+      const order = sidebarOrder.length ? sidebarOrder : savedProjects.order;
+      return [...items.values()].sort((a, b) => {
+        const ar = order.indexOf(a.id), br = order.indexOf(b.id);
+        return (ar < 0 ? Infinity : ar) - (br < 0 ? Infinity : br) || a.name.localeCompare(b.name);
+      });
+    });
+  }
+
+  /**
+   * Move an existing conversation to a target project (`ws:<id>` or registered
+   * folder `<path>`), or remove it from its project (`targetProjectKey = null`).
+   *
+   * When moving from a project with folders not covered by the target project,
+   * refuses silent folder expansion unless `addMissingFolders === true` and
+   * returns `{ ok: false, needsFolderConfirmation: true, missingFolders, ... }`
+   * so the UI can confirm folder access with the owner first.
+   */
+  async moveSessionToProject(payload: JsonObject): Promise<Json> {
+    const id = string(payload.sessionId).trim();
+    if (!id || id.includes('\0')) return { error: 'invalid sessionId' };
+    const rawTarget = payload.targetProjectKey;
+    const targetInput = rawTarget === null || rawTarget === undefined ? '' : string(rawTarget).trim();
+    const fallbackWorkdir = normalizeProjectPath(payload.fallbackWorkdir);
+    const addMissingFolders = payload.addMissingFolders === true;
+    const confirmWithoutAddingFolders = payload.confirmWithoutAddingFolders === true;
+    const sessionsRoot = join(this.configRoot, 'sessions');
+
+    if (!targetInput) {
+      withSettingsTransaction(this.configRoot, db => {
+        ensureTables(db);
+        const now = Date.now();
+        const curWs = db.prepare('SELECT workspace_id FROM session_workspaces WHERE session_id = ?').get(id)?.workspace_id;
+        const curDir = normalizeProjectPath(db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(id)?.workdir) ?? fallbackWorkdir;
+        if (typeof curWs === 'string' && curWs && !curDir) {
+          const primary = groups(db).find(group => group.id === curWs)?.roots[0];
+          if (primary) {
+            db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(id, primary, now);
+          }
+        } else if (curDir && !db.prepare('SELECT 1 FROM session_workdirs WHERE session_id = ?').get(id)) {
+          db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?)').run(id, curDir, now);
+        }
+        db.prepare('DELETE FROM session_workspaces WHERE session_id = ?').run(id);
+        db.prepare('INSERT INTO session_project_assignments (session_id, project_root, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET project_root = excluded.project_root, updated_at = excluded.updated_at').run(id, '', now);
+      });
+      await this.changed(id);
+      return { ok: true, projectKey: null };
+    }
+
+    const coversFolder = (root: string, folder: string): boolean => {
+      if (root.startsWith('ssh://') || folder.startsWith('ssh://')) return root === folder;
+      return pathInside(folder, root);
+    };
+
+    const plan = withSettingsDb(this.configRoot, db => {
+      migrateMembers(db); ensureTables(db);
+      const savedGroups = groups(db);
+      const savedProjects = projectState(db);
+      const curWsRow = db.prepare('SELECT workspace_id FROM session_workspaces WHERE session_id = ?').get(id)?.workspace_id;
+      const curWsId = typeof curWsRow === 'string' && curWsRow ? curWsRow : null;
+      const curAssignRow = db.prepare('SELECT project_root FROM session_project_assignments WHERE session_id = ?').get(id)?.project_root;
+      const explicitlyUnassigned = !curWsId && typeof curAssignRow === 'string' && curAssignRow === '';
+      const curAssignedRoot = !explicitlyUnassigned && typeof curAssignRow === 'string' && curAssignRow
+        ? resolveRegisteredProjectPath(savedProjects.roots, normalizeProjectPath(curAssignRow) ?? curAssignRow)
+        : null;
+      const curDir = normalizeProjectPath(db.prepare('SELECT workdir FROM session_workdirs WHERE session_id = ?').get(id)?.workdir) ?? fallbackWorkdir;
+
+      let sourceRoots: string[] = [];
+      let currentProjectKey: string | null = null;
+      if (curWsId) {
+        currentProjectKey = `ws:${curWsId}`;
+        sourceRoots = savedGroups.find(group => group.id === curWsId)?.roots ?? [];
+      } else if (curAssignedRoot) {
+        currentProjectKey = curAssignedRoot;
+        sourceRoots = [curAssignedRoot];
+      } else if (!explicitlyUnassigned && curDir && (curDir.startsWith('ssh://') || (!pathInside(curDir, sessionsRoot) && !isFriendScratchWorkdir(this.configRoot, curDir)))) {
+        const origin = !curDir.startsWith('ssh://') && this.isManagedWorktree(curDir)
+          ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(curDir)))
+          : undefined;
+        const owner = origin ?? curDir;
+        const resolved = resolveRegisteredProjectPath(savedProjects.roots, owner);
+        if (savedProjects.roots.includes(resolved)) {
+          currentProjectKey = resolved;
+          sourceRoots = [resolved];
+        }
+      }
+
+      if (targetInput.startsWith('ws:')) {
+        const wsId = targetInput.slice(3).trim();
+        const group = savedGroups.find(item => item.id === wsId);
+        if (!group) return { kind: 'error' as const, error: 'unknown project' };
+        const canonicalKey = `ws:${group.id}`;
+        if (currentProjectKey === canonicalKey) return { kind: 'noop' as const, projectKey: canonicalKey };
+        const missingFolders = sourceRoots.filter(folder => !group.roots.some(root => coversFolder(root, folder)));
+        return {
+          kind: 'group' as const,
+          wsId: group.id,
+          projectKey: canonicalKey,
+          projectName: group.name,
+          targetRoots: [...group.roots],
+          missingFolders,
+          curDir: curDir ?? null,
+        };
+      }
+
+      const normPath = normalizeProjectPath(targetInput);
+      if (!normPath) return { kind: 'error' as const, error: 'unknown project' };
+      const regPath = resolveRegisteredProjectPath(savedProjects.roots, normPath);
+      if (!savedProjects.roots.includes(regPath)) return { kind: 'error' as const, error: 'unknown project' };
+      if (currentProjectKey && projectPathComparisonKey(currentProjectKey) === projectPathComparisonKey(regPath)) {
+        return { kind: 'noop' as const, projectKey: regPath };
+      }
+      const targetRoots = [regPath];
+      const projectName = savedProjects.labels[regPath] || basename(regPath) || regPath;
+      const missingFolders = sourceRoots.filter(folder => !targetRoots.some(root => coversFolder(root, folder)));
+      return {
+        kind: 'root' as const,
+        regPath,
+        projectKey: regPath,
+        projectName,
+        targetRoots,
+        missingFolders,
+        curDir: curDir ?? null,
+      };
+    });
+
+    if (plan.kind === 'error') return { error: plan.error };
+    if (plan.kind === 'noop') return { ok: true, projectKey: plan.projectKey, unchanged: true };
+    if (plan.missingFolders.length > 0 && !addMissingFolders && !confirmWithoutAddingFolders) {
+      return {
+        ok: false,
+        needsFolderConfirmation: true,
+        missingFolders: plan.missingFolders,
+        targetProjectKey: plan.projectKey,
+        targetProjectName: plan.projectName,
+      };
+    }
+
+    const foldersToAdd = addMissingFolders ? plan.missingFolders : [];
+    const finalRoots = [...plan.targetRoots, ...foldersToAdd];
+    const localOperationRoots = finalRoots.filter(path => !path.startsWith('ssh://'));
+
+    const applyMove = async (): Promise<Json> => {
+      const coInvalidated = new Set<string>([id]);
+      let finalProjectKey = plan.projectKey;
+      let replacedProjectKey: string | undefined;
+
+      if (plan.kind === 'root' && foldersToAdd.length > 0) {
+        // Adding folders to a single-folder bare project upgrades it in place
+        // to a multi-folder project container while keeping its slot and members.
+        const saved = object(this.save({
+          name: plan.projectName,
+          roots: finalRoots,
+          replaceProjectPath: plan.regPath,
+        }));
+        const upgradedId = string(saved.id).trim();
+        finalProjectKey = `ws:${upgradedId}`;
+        replacedProjectKey = plan.regPath;
+        withSettingsTransaction(this.configRoot, db => {
+          ensureTables(db);
+          const now = Date.now();
+          const primary = finalRoots[0]!;
+          const wtOrigin = plan.curDir && !plan.curDir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(plan.curDir))) : undefined;
+          const keepWorktree = Boolean(
+            wtOrigin && finalRoots.some(root => !root.startsWith('ssh://') && projectPathComparisonKey(wtOrigin) === projectPathComparisonKey(root)),
+          );
+          const workdir = keepWorktree && plan.curDir ? plan.curDir : primary;
+          db.prepare('INSERT INTO session_workspaces (session_id, workspace_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace_id = excluded.workspace_id, updated_at = excluded.updated_at').run(id, upgradedId, now);
+          db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(id);
+          db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(id, workdir, now);
+        });
+      } else if (plan.kind === 'group') {
+        if (foldersToAdd.length > 0) {
+          this.save({ id: plan.wsId, name: plan.projectName, roots: finalRoots });
+        }
+        withSettingsTransaction(this.configRoot, db => {
+          ensureTables(db);
+          const now = Date.now();
+          db.prepare('INSERT INTO session_workspaces (session_id, workspace_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace_id = excluded.workspace_id, updated_at = excluded.updated_at').run(id, plan.wsId, now);
+          db.prepare('DELETE FROM session_project_assignments WHERE session_id = ?').run(id);
+          if (!finalRoots.length) {
+            db.prepare('DELETE FROM session_workdirs WHERE session_id = ?').run(id);
+          } else {
+            const primary = finalRoots[0]!;
+            const wtOrigin = plan.curDir && !plan.curDir.startsWith('ssh://') ? normalizeProjectPath(managedWorktreeOrigin(db, resolve(plan.curDir))) : undefined;
+            const keepWorktree = Boolean(
+              wtOrigin && finalRoots.some(root => !root.startsWith('ssh://') && projectPathComparisonKey(wtOrigin) === projectPathComparisonKey(root)),
+            );
+            const workdir = keepWorktree && plan.curDir ? plan.curDir : primary;
+            db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(id, workdir, now);
+          }
+        });
+      } else {
+        withSettingsTransaction(this.configRoot, db => {
+          ensureTables(db);
+          const now = Date.now();
+          const primary = plan.regPath;
+          const keepWorktree = Boolean(
+            plan.curDir && !plan.curDir.startsWith('ssh://') && !primary.startsWith('ssh://')
+            && managedWorktreeOrigin(db, resolve(plan.curDir))
+            && projectPathComparisonKey(normalizeProjectPath(managedWorktreeOrigin(db, resolve(plan.curDir))) ?? '') === projectPathComparisonKey(primary),
+          );
+          const workdir = keepWorktree && plan.curDir ? plan.curDir : primary;
+          db.prepare('DELETE FROM session_workspaces WHERE session_id = ?').run(id);
+          db.prepare('INSERT INTO session_project_assignments (session_id, project_root, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET project_root = excluded.project_root, updated_at = excluded.updated_at').run(id, primary, now);
+          db.prepare('INSERT INTO session_workdirs (session_id, workdir, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET workdir = excluded.workdir, updated_at = excluded.updated_at').run(id, workdir, now);
+        });
+      }
+
+      for (const sid of coInvalidated) await this.changed(sid);
+      return {
+        ok: true,
+        projectKey: finalProjectKey,
+        ...(replacedProjectKey ? { replacedProjectKey } : {}),
+        addedFolders: foldersToAdd,
+      };
+    };
+
+    return localOperationRoots.length
+      ? this.withDirectoryOperation(async () => localOperationRoots, applyMove)
+      : applyMove();
   }
   projectsSetActive(payload: JsonObject): Json {
     const raw = payload.path, path = raw == null || raw === '' ? '' : normalizeProjectPath(raw);

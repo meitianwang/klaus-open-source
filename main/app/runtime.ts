@@ -41,6 +41,7 @@ import { runStartupResumeRecovery } from '../sessions/resume-recovery';
 import { registerUpdaterHandlers } from '../ipc/handlers/updater';
 import { RetiredPrivateSessions } from '../services/retired-private-sessions';
 import { registerThreadTools, ThreadToolsService, withThreadToolsGate, type ThreadToolContext } from '../services/thread-tools';
+import { createSidebarOrganizationController } from '../services/sidebar-organization';
 import { RemoteThreadClient } from '../services/remote-thread-client';
 import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
@@ -1161,8 +1162,27 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;
+  const sidebarOrganization = createSidebarOrganizationController({
+    configRoot,
+    workspaces,
+    sessions,
+    onPreferencesChanged: key => emit('app:preferences-changed', { key }),
+  });
   const threadTools = new ThreadToolsService({
     sessions,
+    sidebarOrganization,
+    workspaceGroups: () => {
+      const listed = object(workspaces.list());
+      const groups = Array.isArray(listed?.workspaces) ? listed.workspaces : [];
+      return groups.map(entry => {
+        const rec = object(entry);
+        return {
+          id: string(rec?.id),
+          name: string(rec?.name),
+          roots: Array.isArray(rec?.roots) ? rec.roots.map(String) : [],
+        };
+      }).filter(item => item.id.length > 0);
+    },
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
     isHiddenTargetThread: id => Boolean(bots?.isInternalThread(id)),
     botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
@@ -1216,20 +1236,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     // `findRoot` the worktree service resolves a repository with, so a project that
     // reports "worktree-able" here is one the worktree path will also accept.
     projects: async () => {
-      const roots = object(workspaces.projectsList())?.roots;
-      const rows = Array.isArray(roots) ? roots : [];
-      return Promise.all(rows.flatMap(entry => {
-        const row = object(entry);
-        const path = typeof row?.path === 'string' ? row.path : '';
-        const label = row?.label;
-        const count = row?.conversationCount;
-        if (!path.trim()) return [];
-        return [(async () => ({
-          path,
-          ...(typeof label === 'string' && label.trim() ? { label } : {}),
-          ...(typeof count === 'number' ? { conversationCount: count } : {}),
-          isGitRepository: Boolean(await git.findRoot(path)),
-        }))()];
+      const unified = workspaces.listUnifiedProjects();
+      return Promise.all(unified.map(async item => {
+        const primaryPath = item.roots[0] ?? '';
+        return {
+          key: item.id,
+          path: primaryPath,
+          roots: item.roots,
+          ...(item.name ? { label: item.name } : {}),
+          isGitRepository: primaryPath ? Boolean(await git.findRoot(primaryPath)) : false,
+        };
       }));
     },
     // Directory rebinding is workspace state, so it goes to the workspace store

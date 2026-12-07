@@ -99,6 +99,8 @@ export interface ProjectGroupDragProps {
 export interface ProjectReorderApi {
   /** Whether dragging is offered. False below two rows: nothing to reorder against. */
   reorderable: boolean
+  /** Whether dragging outside the list onto another section is offered. */
+  allowExternalDrag?: boolean
   /** The keys in the order currently painted, top to bottom. */
   keys: string[]
   /** Where the insertion line sits, or null while nothing is in flight. */
@@ -202,15 +204,31 @@ function createProjectCollision(pointer: { current: { x: number; y: number } | n
  * commit is in flight, which keeps the indicator painted at the drop position
  * until the host confirms the order.
  */
-export function ProjectReorderList({ keys, reorderable, pending, onCommit, overlayFor, children }: {
+export function ProjectReorderList({
+  keys,
+  reorderable,
+  allowExternalDrag = false,
+  pending,
+  onCommit,
+  onExternalPointerHover,
+  onExternalPointerDrop,
+  overlayFor,
+  children,
+}: {
   /** Keys in the order to paint, top to bottom. */
   keys: string[]
   /** Whether dragging is offered; false below two rows. */
   reorderable: boolean
+  /** Whether dragging out onto another sidebar section is enabled. */
+  allowExternalDrag?: boolean
   /** Whether a commit is in flight. */
   pending: boolean
   /** Called with the section's complete new key order after a drop or an alt+arrow move. */
   onCommit(keys: string[]): void
+  /** Optional external drop-zone hover probe; returning true suppresses the internal insertion line. */
+  onExternalPointerHover?(key: string | null, point: { x: number; y: number } | null): boolean
+  /** Optional external drop-zone handler; returning true handles the drop outside this list. */
+  onExternalPointerDrop?(key: string, point: { x: number; y: number } | null): boolean
   /** The lifted copy's contents for one key: its glyph and its label. */
   overlayFor(key: string): { iconHtml: string; label: string } | null
   children: React.ReactNode
@@ -270,14 +288,19 @@ export function ProjectReorderList({ keys, reorderable, pending, onCommit, overl
   }, [])
 
   const handleDragMove = useCallback((event: DragMoveEvent) => {
+    if (onExternalPointerHover?.(activeKeyRef.current, pointer.current)) {
+      setLiveTarget(null)
+      return
+    }
     setLiveTarget(resolveTarget(
       rectOf(event.active.rect.current.translated),
       keyOfDragId(event.over?.id),
       rectOf(event.over?.rect),
     ))
-  }, [resolveTarget])
+  }, [onExternalPointerHover, resolveTarget])
 
   const handleDragEnd = useCallback((event: DragEndEvent) => {
+    const endPoint = pointer.current
     // Resolved from the END event rather than reused from the last move: the last
     // move can predate the pointer's final position, which would commit a slot
     // the user did not drop on.
@@ -287,19 +310,22 @@ export function ProjectReorderList({ keys, reorderable, pending, onCommit, overl
       rectOf(event.over?.rect),
     )
     const dragged = keyOfDragId(event.active.id)
+    onExternalPointerHover?.(null, null)
     clearGesture()
     resetShellScroll()
+    if (dragged != null && onExternalPointerDrop?.(dragged, endPoint)) return
     // Released on itself, on the row it already neighbours, or outside the list:
     // nothing changes, so nothing is written.
     if (dragged == null || target == null) return
     setCommittedTarget(target)
     onCommit(moveBefore(keysRef.current, dragged, target.beforeKey))
-  }, [clearGesture, onCommit, resolveTarget])
+  }, [clearGesture, onCommit, onExternalPointerDrop, onExternalPointerHover, resolveTarget])
 
   const handleDragCancel = useCallback(() => {
+    onExternalPointerHover?.(null, null)
     clearGesture()
     resetShellScroll()
-  }, [clearGesture])
+  }, [clearGesture, onExternalPointerHover])
 
   // A gesture that loses its pointer must not stay stuck: switching windows or
   // losing capture mid-drag would leave the lifted overlay on screen with no way
@@ -332,20 +358,24 @@ export function ProjectReorderList({ keys, reorderable, pending, onCommit, overl
 
   const api = useMemo<ProjectReorderApi>(() => ({
     reorderable,
+    allowExternalDrag,
     keys,
     dropIndicator: liveTarget ?? (pending ? committedTarget : null),
     activeKey,
     moveByOffset,
-  }), [activeKey, committedTarget, keys, liveTarget, moveByOffset, pending, reorderable])
+  }), [activeKey, allowExternalDrag, committedTarget, keys, liveTarget, moveByOffset, pending, reorderable])
 
   const overlay = activeKey == null ? null : overlayFor(activeKey)
+  const modifiers = allowExternalDrag
+    ? [restrictToVerticalAxis, restrictToFirstScrollableAncestor]
+    : [restrictToVerticalAxis, restrictToFirstScrollableAncestor, restrictToParentElement]
 
   return (
     <ProjectReorderContext.Provider value={api}>
       <DndContext
         sensors={sensors}
         collisionDetection={collisionDetection}
-        modifiers={[restrictToVerticalAxis, restrictToFirstScrollableAncestor, restrictToParentElement]}
+        modifiers={modifiers}
         // Re-measure droppables continuously during the drag: edge auto-scroll
         // moves the list under a stationary pointer, which changes every row's
         // viewport-relative rect. A one-shot measurement at drag start would
@@ -456,9 +486,10 @@ function resetShellScroll(): void {
 export function useProjectGroupDrag(key: string): ProjectGroupDragProps {
   const reorder = useProjectReorder()
   const reorderable = reorder?.reorderable ?? false
+  const canDrag = reorderable || (reorder?.allowExternalDrag ?? false)
   const {
     attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging,
-  } = useSortable({ id: dragIdOfProject(key), disabled: !reorderable })
+  } = useSortable({ id: dragIdOfProject(key), disabled: !canDrag })
 
   const isActive = reorder?.activeKey === key
 
@@ -482,7 +513,7 @@ export function useProjectGroupDrag(key: string): ProjectGroupDragProps {
     transition,
     // Touch dragging must not also scroll the list, or the gesture both moves the
     // row and drags the sidebar.
-    touchAction: reorderable ? 'none' : undefined,
+    touchAction: canDrag ? 'none' : undefined,
   }
 
   return {
@@ -502,7 +533,7 @@ export function useProjectGroupDrag(key: string): ProjectGroupDragProps {
       // the section renders them, so this cannot change what the row is.
       'aria-roledescription': reorderable ? attributes['aria-roledescription'] : undefined,
       'aria-describedby': reorderable ? attributes['aria-describedby'] : undefined,
-      onPointerDown: reorderable
+      onPointerDown: canDrag
         ? (listeners?.onPointerDown as ((event: React.PointerEvent<HTMLElement>) => void) | undefined)
         : undefined,
     },

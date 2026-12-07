@@ -1,8 +1,10 @@
 {
-  "_why": "Pins the sidebar organization modes (`project`, `connection`, `list`), position-aware pagination for Recent (`infiniteScroll` at the bottom vs `button` when another section sits below), the single-orphan anti-truncation rule (`remaining <= 1` shows all items instead of rendering a Show more button for one hidden row), reveal-all project-list expansion with Show less, subset drag-reorder preservation of off-window items, and mode-aware session reveal targeting.",
+  "_why": "Pins the four sidebar organization modes (`project`, `folder`, `connection`, `list`), manual vs priority vs chronological sort rules, custom sections, project pinning exclusivity, position-aware pagination for Recent (`infiniteScroll` at the bottom vs `button` when another section sits below), the single-orphan anti-truncation rule (`remaining <= 1` shows all items instead of rendering a Show more button for one hidden row), reveal-all project-list expansion with Show less, subset drag-reorder preservation of off-window items, and mode-aware session reveal targeting.",
   "effectiveMode": [
     { "stored": "project", "hasRemote": false, "effective": "project" },
     { "stored": "project", "hasRemote": true, "effective": "project" },
+    { "stored": "folder", "hasRemote": false, "effective": "folder" },
+    { "stored": "folder", "hasRemote": true, "effective": "folder" },
     { "stored": "connection", "hasRemote": true, "effective": "connection" },
     { "stored": "connection", "hasRemote": false, "effective": "project" },
     { "stored": "list", "hasRemote": false, "effective": "list" },
@@ -10,8 +12,10 @@
   ],
   "recentPaginationMode": [
     { "visibleSections": ["pinned", "projects", "recent"], "mode": "infiniteScroll" },
+    { "visibleSections": ["pinned", "custom:sec-1", "projects", "recent"], "mode": "infiniteScroll" },
     { "visibleSections": ["recent"], "mode": "infiniteScroll" },
     { "visibleSections": ["pinned", "recent", "projects"], "mode": "button" },
+    { "visibleSections": ["pinned", "recent", "custom:sec-1"], "mode": "button" },
     { "visibleSections": ["recent", "projects"], "mode": "button" }
   ],
   "windowing": {
@@ -71,10 +75,26 @@
     "reorderedVisible": ["p1", "p5", "p2", "p3", "p4"],
     "expected": ["p1", "p5", "p2", "p3", "p4", "p6", "p7"]
   },
+  "folderResolution": [
+    { "workdir": "/Users/alice/app/web", "worktreeOrigin": null, "projectRoot": "/Users/alice/app", "projectless": false, "expected": "/Users/alice/app/web" },
+    { "workdir": "/Users/alice/.klaus/worktrees/wt-1", "worktreeOrigin": "/Users/alice/app/api", "projectRoot": "/Users/alice/app/api", "projectless": false, "expected": "/Users/alice/app/api" },
+    { "workdir": "/Users/alice/.klaus/sessions/sess-1", "worktreeOrigin": null, "projectRoot": null, "projectless": true, "expected": null },
+    { "workdir": "/Users/alice/notes/", "worktreeOrigin": null, "projectRoot": null, "projectless": true, "expected": "/Users/alice/notes" }
+  ],
+  "manualOrder": {
+    "incoming": ["c4", "c3", "c2", "c1"],
+    "recorded": ["c2", "c1", "c3"],
+    "expected": ["c4", "c2", "c1", "c3"]
+  },
   "revealTargets": [
     { "mode": "project", "pinned": true, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "pinned", "groupKey": null } },
+    { "mode": "project", "pinned": false, "hostId": null, "projectKey": "/repo", "customSectionId": "sec-release", "expected": { "section": "custom:sec-release", "groupKey": null } },
+    { "mode": "project", "pinned": false, "hostId": null, "projectKey": "ws:core", "projectPinned": true, "expected": { "section": "pinned", "groupKey": "ws:core" } },
+    { "mode": "project", "pinned": false, "hostId": null, "projectKey": "ws:core", "projectCustomSectionId": "sec-sprint", "expected": { "section": "custom:sec-sprint", "groupKey": "ws:core" } },
     { "mode": "project", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "projects", "groupKey": "device:mac-studio:/repo" } },
     { "mode": "project", "pinned": false, "hostId": "mac-studio", "projectKey": null, "expected": { "section": "recent", "groupKey": null } },
+    { "mode": "folder", "pinned": false, "hostId": null, "projectKey": "ws:multi", "folderPath": "/Users/alice/api", "expected": { "section": "projects", "groupKey": "folder:local:/Users/alice/api" } },
+    { "mode": "folder", "pinned": false, "hostId": null, "projectKey": "ws:zero", "folderPath": null, "expected": { "section": "recent", "groupKey": null } },
     { "mode": "connection", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "projects", "groupKey": "conn:host:mac-studio" } },
     { "mode": "connection", "pinned": false, "hostId": null, "projectKey": "/local/repo", "expected": { "section": "projects", "groupKey": "conn:local" } },
     { "mode": "list", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "recent", "groupKey": null } }

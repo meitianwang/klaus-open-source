@@ -5,13 +5,22 @@ import { createRoot } from 'react-dom/client'
 import { createPortal } from 'react-dom'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, createContext, useContext } from 'react'
 import { rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { escapeHtml } from '../transcript/factories'
-import { SIDEBAR_SECTION_KEYS, type AnySidebarSectionKey, type CollapsedBadge, type DeviceSectionKey, type SidebarSectionKey } from './collapse'
+import {
+  SIDEBAR_SECTION_KEYS,
+  isCustomSectionKey,
+  type AnySidebarSectionKey,
+  type CollapsedBadge,
+  type CustomSectionKey,
+  type DeviceSectionKey,
+  type SidebarSectionKey,
+  type TopLevelSidebarSectionKey,
+} from './collapse'
 import type { SidebarSortMode } from './sort'
-import type { RecentPaginationMode, SidebarOrganizeMode } from './organize'
+import { parseFolderGroupKey, type RecentPaginationMode, type SidebarOrganizeMode } from './organize'
 import { MarqueeText } from './marquee-text'
 import { InlineRenameInput, useInlineRenameForRow } from './inline-rename'
 import type { SessionWaitingKind } from './attention'
@@ -125,6 +134,23 @@ export interface RecentSectionSpec extends SidebarSectionSpec<SessionRowSpec> {
   keepVisibleWhenEmpty?: boolean
 }
 
+export interface PinnedSectionSpec extends SidebarSectionSpec<SessionRowSpec> {
+  projects?: ProjectRowSpec[]
+}
+
+export type CustomSectionItemSpec =
+  | { kind: 'thread'; itemId: string; row: SessionRowSpec }
+  | { kind: 'project'; itemId: string; project: ProjectRowSpec }
+
+export interface CustomSectionSnapshot {
+  id: string
+  sectionKey: CustomSectionKey
+  name: string
+  collapsed: boolean
+  collapsedBadge: CollapsedBadge
+  items: CustomSectionItemSpec[]
+}
+
 export interface RemoteDeviceSectionSpec {
   hostId: string
   sectionKey: DeviceSectionKey
@@ -138,19 +164,23 @@ export interface RemoteDeviceSectionSpec {
 }
 
 export interface SidebarSnapshot {
-  pinned: SidebarSectionSpec<SessionRowSpec>
+  pinned: PinnedSectionSpec
   channels: SidebarSectionSpec<SessionRowSpec>
   projects: ProjectsSectionSpec
   recent: RecentSectionSpec
-  /** Active sidebar grouping mode (`project` | `connection` | `list`). */
+  /** User-created custom sections rendered at their `sectionOrder` positions. */
+  customSections?: CustomSectionSnapshot[]
+  /** Active sidebar grouping mode (`project` | `folder` | `connection` | `list`). */
   organizeMode?: SidebarOrganizeMode
-  /** Persisted top-level section order. */
-  sectionOrder?: SidebarSectionKey[]
+  /** Persisted top-level section order (including `custom:<id>` keys). */
+  sectionOrder?: TopLevelSidebarSectionKey[]
   /** Connected remote computers rendered as independent foldable device sections (legacy fallback). */
   remoteDevices?: RemoteDeviceSectionSpec[]
   /** Active ordering; drives the sort action's aria-label so
    *  React re-renders own every attribute on the button. */
   sortMode: SidebarSortMode
+  /** Pinned section ordering (`manual` | `updated_at`). */
+  pinnedSortMode?: 'manual' | 'updated_at'
   /** Whether the ordering menu is open; drives the trigger's aria-expanded. */
   sortMenuOpen: boolean
 }
@@ -182,8 +212,17 @@ export interface SidebarActions {
    *  stays correct if a row appears or vanishes between the drag and the write. */
   reorderProjects(keys: string[]): void
   reorderConnections?(keys: string[]): void
-  reorderSections?(keys: SidebarSectionKey[]): void
-  moveSection?(section: SidebarSectionKey, delta: -1 | 1): void
+  reorderSections?(keys: TopLevelSidebarSectionKey[]): void
+  moveSection?(section: TopLevelSidebarSectionKey, delta: -1 | 1): void
+  /** Custom section actions. */
+  customSectionNewChat?(sectionId: string): void
+  customSectionMenu?(sectionId: string, anchor: HTMLElement | null, point: { x: number; y: number } | null): void
+  /** Cross-section & manual item drag-and-drop actions. */
+  moveThreadToProject?(sessionId: string, targetProjectKey: string | null): void
+  moveThreadToSection?(sessionId: string, targetSection: 'pinned' | 'recent' | CustomSectionKey, beforeId?: string | null): void
+  moveProjectToSection?(projectKey: string, targetSection: 'pinned' | 'projects' | CustomSectionKey, beforeId?: string | null): void
+  reorderSectionItems?(section: 'pinned' | 'recent' | CustomSectionKey, itemIds: string[]): void
+  reorderProjectThreads?(projectKey: string, sessionIds: string[]): void
   /** Snooze a Needs-input wait for 60s. */
   snoozeInput(sessionId: string, requestId: string): void
   /** Open the sidebar ordering menu anchored to the section
@@ -360,30 +399,49 @@ function SessionRowActions({ row, actions }: { row: SessionRowSpec; actions: Sid
   )
 }
 
-function SessionRow({ row, actions }: { row: SessionRowSpec; actions: SidebarActions }) {
+function SessionRow({
+  row,
+  actions,
+  sectionKey = 'recent',
+  itemId,
+}: {
+  row: SessionRowSpec
+  actions: SidebarActions
+  sectionKey?: TopLevelSidebarSectionKey
+  itemId?: string
+}) {
   const rowKey = `session:${row.renderKey ?? row.id}`
   const activeRename = useInlineRenameForRow(row.id, rowKey)
   const isRenaming = Boolean(activeRename)
+  const dragCtx = useContext(SidebarItemDragContext)
+  const effectiveItemId = itemId ?? row.id
+  const showsBefore = dragCtx?.inlineIndicator?.containerKey === sectionKey && dragCtx?.inlineIndicator?.beforeId === effectiveItemId
+  const isDragging = dragCtx?.activeKind === 'thread' && dragCtx?.activeItemId === row.id
   return (
-    <SessionRowContainer
-      className={styles['session-item'] + ' ' + MARQUEE_GROUP_CLASS + (row.active ? ' active' : '') + (row.working ? ' is-working' : '') + (row.completeUnread ? ' is-complete-unread' : '') + (row.waitingCount > 0 ? ' is-waiting' : '') + (isRenaming ? ' is-renaming' : '')}
-      row={row}
-      rowKey={rowKey}
-      isRenaming={isRenaming}
-      actions={actions}
-      onClick={() => {
-        actions.switchSession(row.id)
-      }}
-    >
-      <RawHtml tag="span" className={styles.contents} html={sessionRowPrefixHtml(row)} />
-      {activeRename ? (
-        <InlineRenameInput key={activeRename.id} rename={activeRename} className={styles['session-rename-input']} />
-      ) : (
-        <MarqueeText className={styles['s-title']} animateOnGroupHover><span dir="auto">{row.title}</span></MarqueeText>
-      )}
-      <RawHtml tag="span" className={styles.contents} html={sessionRowSuffixHtml(row)} />
-      <SessionRowActions row={row} actions={actions} />
-    </SessionRowContainer>
+    <>
+      {showsBefore ? <ProjectDropIndicator /> : null}
+      <SessionRowContainer
+        className={styles['session-item'] + ' ' + MARQUEE_GROUP_CLASS + (row.active ? ' active' : '') + (row.working ? ' is-working' : '') + (row.completeUnread ? ' is-complete-unread' : '') + (row.waitingCount > 0 ? ' is-waiting' : '') + (isRenaming ? ' is-renaming' : '') + (isDragging ? ` ${styles['session-item-dragging']}` : '')}
+        row={row}
+        rowKey={rowKey}
+        dragItemId={effectiveItemId}
+        isRenaming={isRenaming}
+        actions={actions}
+        onPointerDown={dragCtx && !isRenaming ? (e) => dragCtx.startThreadDrag(e, row, { sectionKey, itemId: effectiveItemId }) : undefined}
+        onClick={() => {
+          actions.switchSession(row.id)
+        }}
+      >
+        <RawHtml tag="span" className={styles.contents} html={sessionRowPrefixHtml(row)} />
+        {activeRename ? (
+          <InlineRenameInput key={activeRename.id} rename={activeRename} className={styles['session-rename-input']} />
+        ) : (
+          <MarqueeText className={styles['s-title']} animateOnGroupHover><span dir="auto">{row.title}</span></MarqueeText>
+        )}
+        <RawHtml tag="span" className={styles.contents} html={sessionRowSuffixHtml(row)} />
+        <SessionRowActions row={row} actions={actions} />
+      </SessionRowContainer>
+    </>
   )
 }
 
@@ -414,6 +472,29 @@ function collapsedBadgeHtml(badge: CollapsedBadge): string {
  *  The prop is named `label`, not `title`, because a `title=` attribute on a
  *  sidebar surface would be a tooltip and the tooltip-policy guard is
  *  deliberately strict about that (AGENTS.md). */
+type ItemDragKind = 'thread' | 'project'
+
+interface SidebarItemDragApi {
+  activeItemId: string | null
+  activeKind: ItemDragKind | null
+  hoveredProjectKey: string | null
+  hoveredSectionKey: TopLevelSidebarSectionKey | null
+  inlineIndicator: { containerKey: string; beforeId: string | null } | null
+  suppressRowClickRef: React.MutableRefObject<boolean>
+  startThreadDrag(
+    event: React.PointerEvent<HTMLElement>,
+    row: SessionRowSpec,
+    source: { sectionKey: TopLevelSidebarSectionKey; projectKey?: string | null; itemId?: string },
+  ): void
+  startStandaloneProjectDrag(
+    event: React.PointerEvent<HTMLElement>,
+    project: ProjectRowSpec,
+    source: { sectionKey: TopLevelSidebarSectionKey; itemId: string },
+  ): void
+}
+
+const SidebarItemDragContext = createContext<SidebarItemDragApi | null>(null)
+
 function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, trailing, onSectionPointerDown, suppressToggleRef }: {
   label: string
   sectionKey: AnySidebarSectionKey
@@ -425,7 +506,7 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, 
   onSectionPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
   suppressToggleRef?: React.MutableRefObject<boolean>
 }) {
-  const isTopLevelSection = (SIDEBAR_SECTION_KEYS as readonly string[]).includes(sectionKey)
+  const isTopLevelSection = (SIDEBAR_SECTION_KEYS as readonly string[]).includes(sectionKey) || isCustomSectionKey(sectionKey)
   return (
     <div className={styles['sidebar-section-head']}>
       <button
@@ -439,7 +520,7 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, 
           if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
           e.preventDefault()
           e.stopPropagation()
-          actions.moveSection?.(sectionKey as SidebarSectionKey, e.key === 'ArrowUp' ? -1 : 1)
+          actions.moveSection?.(sectionKey as TopLevelSidebarSectionKey, e.key === 'ArrowUp' ? -1 : 1)
         }}
         onClick={(e) => {
           if (suppressToggleRef?.current) {
@@ -527,12 +608,20 @@ function SessionSection({
   onSectionPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
   suppressToggleRef?: React.MutableRefObject<boolean>
 }) {
-  if (section.rows.length === 0 && !keepVisibleWhenEmpty) return null
+  const dragCtx = useContext(SidebarItemDragContext)
+  const isDropTarget = dragCtx?.hoveredSectionKey === sectionKey
+  const pinnedProjects = (section as PinnedSectionSpec).projects ?? []
+  if (section.rows.length === 0 && pinnedProjects.length === 0 && !keepVisibleWhenEmpty) return null
+  const showsEndIndicator = dragCtx?.inlineIndicator?.containerKey === sectionKey && dragCtx?.inlineIndicator?.beforeId === null
   return (
     <section
       ref={sectionRef}
       data-sidebar-section={sectionKey}
-      className={styles['sidebar-task-section'] + (dragging ? ` ${styles['sidebar-task-section-dragging']}` : '')}
+      className={
+        styles['sidebar-task-section']
+        + (dragging ? ` ${styles['sidebar-task-section-dragging']}` : '')
+        + (isDropTarget ? ` ${styles['sidebar-section-drop-target']}` : '')
+      }
     >
       <SectionHeader
         label={label}
@@ -545,9 +634,27 @@ function SessionSection({
         suppressToggleRef={suppressToggleRef}
       />
       {section.collapsed ? null : (
-        <div className={styles['sidebar-task-section-body']}>
-          {section.rows.map(row => <SessionRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
-          {section.rows.length === 0 && keepVisibleWhenEmpty ? (
+        <div className={styles['sidebar-task-section-body']} data-drag-container={sectionKey}>
+          {pinnedProjects.map(project => (
+            <ProjectRow
+              project={project}
+              actions={actions}
+              sectionKey={sectionKey as TopLevelSidebarSectionKey}
+              dragItemId={sectionKey === 'pinned' ? `project:${project.key}` : project.key}
+              key={`pinned-proj:${project.key}`}
+            />
+          ))}
+          {section.rows.map(row => (
+            <SessionRow
+              row={row}
+              actions={actions}
+              sectionKey={sectionKey as TopLevelSidebarSectionKey}
+              itemId={sectionKey === 'pinned' ? `thread:${row.id}` : row.id}
+              key={row.renderKey ?? row.id}
+            />
+          ))}
+          {showsEndIndicator ? <ProjectDropIndicator /> : null}
+          {section.rows.length === 0 && pinnedProjects.length === 0 && keepVisibleWhenEmpty ? (
             <div className={styles['project-connection-empty']}>{sidebarLabel('sidebar_no_chats', '暂无会话')}</div>
           ) : null}
           {more && paginationMode === 'infiniteScroll' ? (
@@ -642,54 +749,84 @@ function projectThreadSuffixHtml(row: ProjectThreadRowSpec): string {
   return `${row.branchIconHtml}${statusChipHtml(row)}`
 }
 
-function ProjectThreadRow({ row, actions }: { row: ProjectThreadRowSpec; actions: SidebarActions }) {
+function ProjectThreadRow({
+  row,
+  projectKey,
+  sectionKey = 'projects',
+  actions,
+}: {
+  row: ProjectThreadRowSpec
+  projectKey: string
+  sectionKey?: TopLevelSidebarSectionKey
+  actions: SidebarActions
+}) {
   const rowKey = `project-thread:${row.renderKey ?? row.id}`
   const activeRename = useInlineRenameForRow(row.id, rowKey)
   const isRenaming = Boolean(activeRename)
+  const dragCtx = useContext(SidebarItemDragContext)
+  const containerKey = `project:${projectKey}`
+  const showsBefore = dragCtx?.inlineIndicator?.containerKey === containerKey && dragCtx?.inlineIndicator?.beforeId === row.id
+  const isDragging = dragCtx?.activeKind === 'thread' && dragCtx?.activeItemId === row.id
   return (
-    <SessionRowContainer
-      className={styles['project-thread-item'] + ' ' + MARQUEE_GROUP_CLASS + (row.active ? ' active' : '') + (row.working ? ' is-working' : '') + (row.completeUnread ? ' is-complete-unread' : '') + (row.waitingCount > 0 ? ' is-waiting' : '') + (isRenaming ? ' is-renaming' : '')}
-      row={row}
-      rowKey={rowKey}
-      isRenaming={isRenaming}
-      actions={actions}
-      onClick={() => {
-        actions.switchSession(row.id)
-      }}
-    >
-      <RawHtml tag="span" className={styles.contents} html={projectThreadPrefixHtml(row)} />
-      {activeRename ? (
-        <InlineRenameInput key={activeRename.id} rename={activeRename} className={styles['session-rename-input']} />
-      ) : (
-        <MarqueeText className={styles['project-thread-title']} animateOnGroupHover><span dir="auto">{row.title}</span></MarqueeText>
-      )}
-      <RawHtml tag="span" className={styles.contents} html={projectThreadSuffixHtml(row)} />
-      <SessionRowActions row={row} actions={actions} />
-    </SessionRowContainer>
+    <>
+      {showsBefore ? <ProjectDropIndicator /> : null}
+      <SessionRowContainer
+        className={styles['project-thread-item'] + ' ' + MARQUEE_GROUP_CLASS + (row.active ? ' active' : '') + (row.working ? ' is-working' : '') + (row.completeUnread ? ' is-complete-unread' : '') + (row.waitingCount > 0 ? ' is-waiting' : '') + (isRenaming ? ' is-renaming' : '') + (isDragging ? ` ${styles['session-item-dragging']}` : '')}
+        row={row}
+        rowKey={rowKey}
+        dragItemId={row.id}
+        isRenaming={isRenaming}
+        actions={actions}
+        onPointerDown={dragCtx && !isRenaming ? (e) => dragCtx.startThreadDrag(e, row, { sectionKey, projectKey }) : undefined}
+        onClick={() => {
+          actions.switchSession(row.id)
+        }}
+      >
+        <RawHtml tag="span" className={styles.contents} html={projectThreadPrefixHtml(row)} />
+        {activeRename ? (
+          <InlineRenameInput key={activeRename.id} rename={activeRename} className={styles['session-rename-input']} />
+        ) : (
+          <MarqueeText className={styles['project-thread-title']} animateOnGroupHover><span dir="auto">{row.title}</span></MarqueeText>
+        )}
+        <RawHtml tag="span" className={styles.contents} html={projectThreadSuffixHtml(row)} />
+        <SessionRowActions row={row} actions={actions} />
+      </SessionRowContainer>
+    </>
   )
 }
 
 /** Shared row shell for both row kinds: keyboard activation, the context menu,
  *  and the Needs-input pill's snooze click. A snooze click must not also switch
  *  sessions, so the pill button stops propagation. */
-function SessionRowContainer({ className, row, rowKey, isRenaming, actions, onClick, children }: {
+function SessionRowContainer({ className, row, rowKey, dragItemId, isRenaming, actions, onPointerDown, onClick, children }: {
   className: string
   row: SessionRowSpec
   rowKey: string
+  dragItemId?: string
   isRenaming?: boolean
   actions: SidebarActions
+  onPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void
   onClick: (e: React.MouseEvent) => void
   children: React.ReactNode
 }) {
+  const dragCtx = useContext(SidebarItemDragContext)
   return (
     <div
       className={className}
       data-session-id={row.id}
+      data-drag-item-id={dragItemId ?? row.id}
       data-rename-row-key={rowKey}
       tabIndex={isRenaming ? -1 : 0}
       aria-current={row.active ? 'page' : undefined}
       data-waiting={row.waitingCount > 0 ? row.waitingKind : undefined}
+      onPointerDown={onPointerDown}
       onClick={(e) => {
+        if (dragCtx?.suppressRowClickRef.current) {
+          dragCtx.suppressRowClickRef.current = false
+          e.preventDefault()
+          e.stopPropagation()
+          return
+        }
         if (isRenaming || (e.target as HTMLElement).closest('input')) return
         if ((e.target as HTMLElement).closest('[data-session-action]')) return
         const snoozeBtn = (e.target as HTMLElement).closest('.s-status-pill') as HTMLElement | null
@@ -723,7 +860,15 @@ function SessionRowContainer({ className, row, rowKey, isRenaming, actions, onCl
   )
 }
 
-function ProjectThreadList({ project, actions }: { project: ProjectRowSpec; actions: SidebarActions }) {
+function ProjectThreadList({
+  project,
+  sectionKey = 'projects',
+  actions,
+}: {
+  project: ProjectRowSpec
+  sectionKey?: TopLevelSidebarSectionKey
+  actions: SidebarActions
+}) {
   const ref = useRef<HTMLDivElement>(null)
   const closingStarted = useRef(false)
 
@@ -791,8 +936,11 @@ function ProjectThreadList({ project, actions }: { project: ProjectRowSpec; acti
   const isReconnecting = project.remoteHostStatus === 'reconnecting'
   if (!threads && !project.connectionKind) return null
   const rows = threads?.rows ?? []
+  const dragCtx = useContext(SidebarItemDragContext)
+  const containerKey = `project:${project.key}`
+  const showsEndIndicator = dragCtx?.inlineIndicator?.containerKey === containerKey && dragCtx?.inlineIndicator?.beforeId === null
   return (
-    <div className={styles['project-thread-list']} data-project-key={project.key} ref={ref}>
+    <div className={styles['project-thread-list']} data-drag-container={containerKey} data-project-key={project.key} ref={ref}>
       {isConnectionOffline && project.remoteHostId ? (
         <div className={styles['sidebar-device-offline-bar']}>
           <span className={styles['sidebar-device-offline-text']}>
@@ -812,7 +960,16 @@ function ProjectThreadList({ project, actions }: { project: ProjectRowSpec; acti
           </button>
         </div>
       ) : null}
-      {rows.map(row => <ProjectThreadRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
+      {rows.map(row => (
+        <ProjectThreadRow
+          row={row}
+          projectKey={project.key}
+          sectionKey={sectionKey}
+          actions={actions}
+          key={row.renderKey ?? row.id}
+        />
+      ))}
+      {showsEndIndicator ? <ProjectDropIndicator /> : null}
       {project.connectionKind && rows.length === 0 ? (
         <div className={styles['project-connection-empty']}>{sidebarLabel('sidebar_no_chats', '暂无会话')}</div>
       ) : null}
@@ -848,7 +1005,7 @@ function projectLeadIconHtml(project: ProjectRowSpec, open: boolean): string {
 
 function projectActionControlsHtml(project: ProjectRowSpec): string {
   if (project.isFriend) return ''
-  if (project.connectionKind === 'local') {
+  if (project.connectionKind === 'local' || parseFolderGroupKey(project.key)) {
     const newLabel = sidebarLabel('new_chat', '新建对话')
     return `
     <button class="${styles['project-sb-new']}" type="button" aria-label="${escapeHtml(newLabel)}">
@@ -875,31 +1032,61 @@ function projectActionControlsHtml(project: ProjectRowSpec): string {
     </button>`
 }
 
-function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: SidebarActions }) {
+function ProjectRow({
+  project,
+  actions,
+  sectionKey = 'projects',
+  dragItemId,
+}: {
+  project: ProjectRowSpec
+  actions: SidebarActions
+  sectionKey?: TopLevelSidebarSectionKey
+  dragItemId?: string
+}) {
   const open = project.expanded && !project.closing
   const drag = useProjectGroupDrag(project.key)
   const reorder = useProjectReorder()
+  const itemDragCtx = useContext(SidebarItemDragContext)
+  const effectiveDragItemId = dragItemId ?? project.key
   // The line is a SIBLING above the group, not a child of it: it marks the
   // boundary the group will be inserted at, and a boundary belongs to no group.
-  const showsIndicator = reorder?.dropIndicator?.beforeKey === project.key
+  const showsIndicator = reorder
+    ? reorder.dropIndicator?.beforeKey === project.key
+    : (itemDragCtx?.inlineIndicator?.containerKey === sectionKey && itemDragCtx?.inlineIndicator?.beforeId === effectiveDragItemId)
+  const isDropTarget = itemDragCtx?.hoveredProjectKey === project.key
+  const isStandaloneDragging = !reorder && itemDragCtx?.activeKind === 'project' && itemDragCtx?.activeItemId === project.key
   const hostTagHtml = !project.connectionKind && project.remoteHostName
     ? `<span class="${styles['project-sb-host']}"><span class="${styles['s-host-dot']}${hostDotClass(project.remoteHostStatus)}" aria-hidden="true"></span><span class="${styles['project-sb-host-name']}">${escapeHtml(project.remoteHostName)}</span></span>`
     : ''
   return (
     <>
       {showsIndicator ? <ProjectDropIndicator /> : null}
-      <div ref={drag.group.ref} style={drag.group.style} className={drag.group.className} {...(drag.group.inert ? { inert: true } : {})}>
+      <div
+        ref={drag.group.ref}
+        style={drag.group.style}
+        className={drag.group.className + (isStandaloneDragging ? ` ${styles['session-item-dragging']}` : '')}
+        {...(drag.group.inert ? { inert: true } : {})}
+      >
       <div
         ref={drag.row.ref}
         aria-roledescription={drag.row['aria-roledescription']}
         aria-describedby={drag.row['aria-describedby']}
-        onPointerDown={drag.row.onPointerDown}
-        className={styles['project-sb-item'] + (project.active ? ' active' : '')}
+        onPointerDown={drag.row.onPointerDown ?? (itemDragCtx && sectionKey !== 'projects'
+          ? (e) => itemDragCtx.startStandaloneProjectDrag(e, project, { sectionKey, itemId: effectiveDragItemId })
+          : undefined)}
+        className={styles['project-sb-item'] + (project.active ? ' active' : '') + (isDropTarget ? ' is-drop-target' : '')}
         data-project-key={project.key}
+        data-drag-item-id={effectiveDragItemId}
         data-connection-kind={project.connectionKind}
         tabIndex={0}
         aria-expanded={open ? 'true' : 'false'}
         onClick={(e) => {
+          if (itemDragCtx?.suppressRowClickRef.current) {
+            itemDragCtx.suppressRowClickRef.current = false
+            e.preventDefault()
+            e.stopPropagation()
+            return
+          }
           const target = e.target as HTMLElement
           if (target.closest(`.${styles['project-sb-more']}`)) {
             e.stopPropagation()
@@ -939,7 +1126,7 @@ function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: Si
         }}
       />
       {(project.expanded || project.closing) && (project.threads || project.connectionKind) ? (
-        <ProjectThreadList project={project} actions={actions} key={`list-${project.key}`} />
+        <ProjectThreadList project={project} sectionKey={sectionKey} actions={actions} key={`list-${project.key}`} />
       ) : null}
       </div>
     </>
@@ -1065,16 +1252,112 @@ function RemoteDeviceSection({ device, actions }: { device: RemoteDeviceSectionS
   )
 }
 
+function CustomSectionView({
+  spec,
+  actions,
+  sectionRef,
+  dragging,
+  onSectionPointerDown,
+  suppressToggleRef,
+}: {
+  spec: CustomSectionSnapshot
+  actions: SidebarActions
+  sectionRef?: (node: HTMLElement | null) => void
+  dragging?: boolean
+  onSectionPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
+  suppressToggleRef?: React.MutableRefObject<boolean>
+}) {
+  const dragCtx = useContext(SidebarItemDragContext)
+  const isDropTarget = dragCtx?.hoveredSectionKey === spec.sectionKey
+  const showsEndIndicator = dragCtx?.inlineIndicator?.containerKey === spec.sectionKey && dragCtx?.inlineIndicator?.beforeId === null
+  return (
+    <section
+      ref={sectionRef}
+      data-sidebar-section={spec.sectionKey}
+      data-custom-section-id={spec.id}
+      className={
+        styles['sidebar-task-section']
+        + (dragging ? ` ${styles['sidebar-task-section-dragging']}` : '')
+        + (isDropTarget ? ` ${styles['sidebar-section-drop-target']}` : '')
+      }
+    >
+      <SectionHeader
+        label={spec.name}
+        sectionKey={spec.sectionKey}
+        collapsed={spec.collapsed}
+        badge={spec.collapsed ? spec.collapsedBadge : null}
+        actions={actions}
+        onSectionPointerDown={onSectionPointerDown}
+        suppressToggleRef={suppressToggleRef}
+        trailing={(
+          <>
+            <button
+              type="button"
+              className={styles['sidebar-section-action']}
+              aria-haspopup="menu"
+              aria-label={sidebarLabel('sidebar_section_options', '分组选项')}
+              data-custom-section-menu={spec.id}
+              onClick={(e) => { e.stopPropagation(); actions.customSectionMenu?.(spec.id, e.currentTarget, null) }}
+              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-more') }}
+            />
+            <button
+              type="button"
+              className={styles['sidebar-section-action']}
+              aria-label={sidebarLabel('sidebar_section_new_chat', '在此分组中新建对话')}
+              data-custom-section-new-chat={spec.id}
+              onClick={(e) => { e.stopPropagation(); actions.customSectionNewChat?.(spec.id) }}
+              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-new-chat') }}
+            />
+          </>
+        )}
+      />
+      {spec.collapsed ? null : (
+        <div className={styles['sidebar-task-section-body']} data-drag-container={spec.sectionKey}>
+          {spec.items.length === 0 ? (
+            <div className={styles['sidebar-custom-empty-dropzone']} data-custom-section-dropzone={spec.id}>
+              {sidebarLabel('sidebar_section_empty_dropzone', '将对话或项目拖到这里')}
+            </div>
+          ) : (
+            <>
+              {spec.items.map(entry => entry.kind === 'thread' ? (
+                <SessionRow
+                  row={entry.row}
+                  actions={actions}
+                  sectionKey={spec.sectionKey}
+                  itemId={entry.itemId}
+                  key={`cs-t:${entry.row.renderKey ?? entry.row.id}`}
+                />
+              ) : (
+                <ProjectRow
+                  project={entry.project}
+                  actions={actions}
+                  sectionKey={spec.sectionKey}
+                  dragItemId={entry.itemId}
+                  key={`cs-p:${entry.project.key}`}
+                />
+              ))}
+              {showsEndIndicator ? <ProjectDropIndicator /> : null}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  )
+}
+
 function SortMenuButton({ snapshot, actions }: { snapshot: SidebarSnapshot; actions: SidebarActions }) {
+  const ariaLabel = snapshot.sortMode === 'priority'
+    ? sidebarLabel('sidebar_sort_priority_desc', 'Needs input and unread chats first')
+    : snapshot.sortMode === 'manual'
+      ? sidebarLabel('sidebar_sort_manual_desc', 'Organize sidebar and sort chats (manual order)')
+      : sidebarLabel('sidebar_sort_updated_desc', 'Sort chats by last updated time')
   return (
     <button
       type="button"
       className={styles['sidebar-section-action']}
       aria-haspopup="menu"
       aria-expanded={snapshot.sortMenuOpen ? 'true' : 'false'}
-      aria-label={snapshot.sortMode === 'priority'
-        ? sidebarLabel('sidebar_sort_priority_desc', 'Needs input and unread chats first')
-        : sidebarLabel('sidebar_sort_updated_desc', 'Sort chats by last updated time')}
+      aria-label={ariaLabel}
       onClick={(e) => { e.stopPropagation(); actions.openSortMenu(e.currentTarget) }}
       dangerouslySetInnerHTML={{ __html: rawIconHtml('sidebar-sort') }}
     />
@@ -1082,52 +1365,405 @@ function SortMenuButton({ snapshot, actions }: { snapshot: SidebarSnapshot; acti
 }
 
 interface SectionDragState {
-  activeKey: SidebarSectionKey
-  beforeKey: SidebarSectionKey | null | undefined
+  activeKey: TopLevelSidebarSectionKey
+  beforeKey: TopLevelSidebarSectionKey | null | undefined
   pointerX: number
   pointerY: number
   label: string
 }
 
+interface ItemDragVisualState {
+  kind: ItemDragKind
+  activeId: string
+  label: string
+  iconHtml?: string
+  pointerX: number
+  pointerY: number
+  hoveredProjectKey: string | null
+  hoveredSectionKey: TopLevelSidebarSectionKey | null
+  inlineIndicator: { containerKey: string; beforeId: string | null } | null
+}
+
+function resolveContainerSlot(
+  containerKey: string,
+  clientY: number,
+): { itemIds: string[]; beforeId: string | null } | null {
+  if (typeof document === 'undefined') return null
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(containerKey) : containerKey.replace(/"/g, '\\"')
+  const container = document.querySelector<HTMLElement>(`[data-drag-container="${escaped}"]`)
+  if (!container) return null
+  const nodes: HTMLElement[] = []
+  for (const child of Array.from(container.children) as HTMLElement[]) {
+    if (child.hasAttribute('data-drag-item-id')) {
+      nodes.push(child)
+    } else {
+      const inner = child.querySelector<HTMLElement>(':scope > [data-drag-item-id]')
+      if (inner) nodes.push(inner)
+    }
+  }
+  const itemIds = nodes.map(n => n.getAttribute('data-drag-item-id') || '').filter(Boolean)
+  let beforeId: string | null = null
+  for (const node of nodes) {
+    const id = node.getAttribute('data-drag-item-id')
+    if (!id) continue
+    const box = node.getBoundingClientRect()
+    if (clientY < (box.top + box.bottom) / 2) {
+      beforeId = id
+      break
+    }
+  }
+  return { itemIds, beforeId }
+}
+
 export function SidebarRoot({ store, actions }: { store: Store; actions: SidebarActions }) {
   const snapshot = useStore(store, state => state.snapshot)
-  const sectionNodesRef = useRef<Partial<Record<SidebarSectionKey, HTMLElement | null>>>({})
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const sectionNodesRef = useRef<Partial<Record<TopLevelSidebarSectionKey, HTMLElement | null>>>({})
   const suppressToggleRef = useRef(false)
+  const suppressRowClickRef = useRef(false)
   const [sectionDrag, setSectionDrag] = useState<SectionDragState | null>(null)
+  const [itemDrag, setItemDrag] = useState<ItemDragVisualState | null>(null)
+  const [externalProjectHoverSection, setExternalProjectHoverSection] = useState<TopLevelSidebarSectionKey | null>(null)
 
   if (!snapshot) return null
   const organizeMode: SidebarOrganizeMode = snapshot.organizeMode ?? 'project'
   const isConnectionMode = organizeMode === 'connection'
+  const isFolderMode = organizeMode === 'folder'
   const isListMode = organizeMode === 'list'
   const remoteDevices = snapshot.remoteDevices ?? []
+  const customSections = snapshot.customSections ?? []
+  const customMap = new Map(customSections.map(sec => [sec.sectionKey, sec] as const))
   const projectsHeading = isConnectionMode
     ? sidebarLabel('sidebar_connections', '设备')
-    : remoteDevices.length > 0
-      ? sidebarLabel('local_projects', '本机项目')
-      : sidebarLabel('projects', '项目')
+    : isFolderMode
+      ? sidebarLabel('sidebar_folders', '文件夹')
+      : remoteDevices.length > 0
+        ? sidebarLabel('local_projects', '本机项目')
+        : sidebarLabel('projects', '项目')
 
   const rawOrder = snapshot.sectionOrder ?? [...SIDEBAR_SECTION_KEYS]
-  const orderedKeys: SidebarSectionKey[] = [
-    ...rawOrder.filter((key): key is SidebarSectionKey => (SIDEBAR_SECTION_KEYS as readonly string[]).includes(key)),
-    ...SIDEBAR_SECTION_KEYS.filter(key => !rawOrder.includes(key)),
-  ]
-  const isSectionVisible = (key: SidebarSectionKey): boolean => {
-    if (key === 'pinned') return snapshot.pinned.rows.length > 0
+  const orderedKeys: TopLevelSidebarSectionKey[] = []
+  const seenKeys = new Set<TopLevelSidebarSectionKey>()
+  for (const key of rawOrder) {
+    if ((SIDEBAR_SECTION_KEYS as readonly string[]).includes(key) || customMap.has(key as CustomSectionKey)) {
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key)
+        orderedKeys.push(key)
+      }
+    }
+  }
+  for (const key of SIDEBAR_SECTION_KEYS) {
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key)
+      orderedKeys.push(key)
+    }
+  }
+  for (const sec of customSections) {
+    if (!seenKeys.has(sec.sectionKey)) {
+      seenKeys.add(sec.sectionKey)
+      orderedKeys.push(sec.sectionKey)
+    }
+  }
+
+  const isSectionVisible = (key: TopLevelSidebarSectionKey): boolean => {
+    if (key === 'pinned') return snapshot.pinned.rows.length > 0 || (snapshot.pinned.projects?.length ?? 0) > 0
     if (key === 'channels') return snapshot.channels.rows.length > 0
     if (key === 'projects') return !isListMode && !snapshot.projects.hidden
-    return snapshot.recent.rows.length > 0 || snapshot.recent.keepVisibleWhenEmpty === true
+    if (key === 'recent') return snapshot.recent.rows.length > 0 || snapshot.recent.keepVisibleWhenEmpty === true
+    return customMap.has(key as CustomSectionKey)
   }
   const visibleSectionKeys = orderedKeys.filter(isSectionVisible)
   const canReorderSections = visibleSectionKeys.length > 1 && typeof actions.reorderSections === 'function'
 
-  const sectionLabelOf = (key: SidebarSectionKey): string => {
+  const sectionLabelOf = (key: TopLevelSidebarSectionKey): string => {
     if (key === 'pinned') return sidebarLabel('pinned_chats', '置顶任务')
     if (key === 'channels') return sidebarLabel('im_sessions', '渠道会话')
     if (key === 'projects') return projectsHeading
-    return sidebarLabel('recent_chats', '最近任务')
+    if (key === 'recent') return sidebarLabel('recent_chats', '最近任务')
+    return customMap.get(key as CustomSectionKey)?.name ?? key
   }
 
-  const startSectionPointerDrag = (sectionKey: SidebarSectionKey) => (event: React.PointerEvent<HTMLButtonElement>) => {
+  const allKnownProjects = new Map<string, ProjectRowSpec>()
+  for (const p of snapshot.projects.rows) allKnownProjects.set(p.key, p)
+  for (const p of snapshot.pinned.projects ?? []) allKnownProjects.set(p.key, p)
+  for (const sec of customSections) {
+    for (const entry of sec.items) {
+      if (entry.kind === 'project') allKnownProjects.set(entry.project.key, entry.project)
+    }
+  }
+  const isMovableLocalProjectKey = (projectKey: string): boolean => {
+    const proj = allKnownProjects.get(projectKey)
+    if (!proj) return false
+    if (proj.isFriend || proj.connectionKind || proj.remoteHostId) return false
+    if (parseFolderGroupKey(projectKey)) return false
+    return true
+  }
+
+  const findSectionUnderPoint = (x: number, y: number): TopLevelSidebarSectionKey | null => {
+    if (typeof document === 'undefined') return null
+    const els = document.elementsFromPoint(x, y)
+    for (const el of els) {
+      const secEl = (el as HTMLElement).closest?.('[data-sidebar-section]') as HTMLElement | null
+      if (secEl) {
+        const key = secEl.getAttribute('data-sidebar-section') as TopLevelSidebarSectionKey | null
+        if (key && visibleSectionKeys.includes(key)) return key
+      }
+    }
+    return null
+  }
+
+  const findProjectUnderPoint = (x: number, y: number): string | null => {
+    if (typeof document === 'undefined') return null
+    const els = document.elementsFromPoint(x, y)
+    for (const el of els) {
+      const projEl = (el as HTMLElement).closest?.('[data-project-key]') as HTMLElement | null
+      if (projEl) {
+        const key = projEl.getAttribute('data-project-key')
+        if (key) return key
+      }
+    }
+    return null
+  }
+
+  const startThreadDrag: SidebarItemDragApi['startThreadDrag'] = (event, row, source) => {
+    if (event.button !== 0 || row.id.startsWith('pending:')) return
+    const targetEl = event.target as HTMLElement
+    if (targetEl.closest('button, input, [data-session-action], .s-status-pill')) return
+    const startX = event.clientX
+    const startY = event.clientY
+    let dragging = false
+    let latestAction: (() => void) | null = null
+
+    const evaluateMove = (clientX: number, clientY: number) => {
+      latestAction = null
+      let hoveredProjectKey: string | null = null
+      let hoveredSectionKey: TopLevelSidebarSectionKey | null = null
+      let inlineIndicator: { containerKey: string; beforeId: string | null } | null = null
+
+      const overProjectKey = findProjectUnderPoint(clientX, clientY)
+      const overSectionKey = findSectionUnderPoint(clientX, clientY)
+
+      if (overProjectKey && overProjectKey === source.projectKey && snapshot.sortMode === 'manual') {
+        const containerKey = `project:${overProjectKey}`
+        const slot = resolveContainerSlot(containerKey, clientY)
+        if (slot) {
+          inlineIndicator = { containerKey, beforeId: slot.beforeId }
+          const reordered = moveBefore(slot.itemIds, row.id, slot.beforeId)
+          if (JSON.stringify(reordered) !== JSON.stringify(slot.itemIds)) {
+            latestAction = () => actions.reorderProjectThreads?.(overProjectKey, reordered)
+          }
+        }
+      } else if (overProjectKey && overProjectKey !== source.projectKey && isMovableLocalProjectKey(overProjectKey)) {
+        hoveredProjectKey = overProjectKey
+        latestAction = () => actions.moveThreadToProject?.(row.id, overProjectKey)
+      } else if (overSectionKey) {
+        const sameTopSection = overSectionKey === source.sectionKey && !source.projectKey
+        const canManualReorderHere = isCustomSectionKey(overSectionKey)
+          || (overSectionKey === 'pinned' && (snapshot.pinnedSortMode ?? 'manual') === 'manual')
+          || (overSectionKey === 'recent' && snapshot.sortMode === 'manual')
+        if (sameTopSection && canManualReorderHere) {
+          const slot = resolveContainerSlot(overSectionKey, clientY)
+          const activeDragId = source.itemId ?? row.id
+          if (slot && slot.itemIds.includes(activeDragId)) {
+            inlineIndicator = { containerKey: overSectionKey, beforeId: slot.beforeId }
+            const reordered = moveBefore(slot.itemIds, activeDragId, slot.beforeId)
+            if (JSON.stringify(reordered) !== JSON.stringify(slot.itemIds)) {
+              latestAction = () => actions.reorderSectionItems?.(
+                overSectionKey as 'pinned' | 'recent' | CustomSectionKey,
+                reordered,
+              )
+            }
+          }
+        } else if (!sameTopSection && (overSectionKey === 'pinned' || isCustomSectionKey(overSectionKey))) {
+          hoveredSectionKey = overSectionKey
+          const slot = resolveContainerSlot(overSectionKey, clientY)
+          const beforeId = slot?.beforeId ?? null
+          if (slot && slot.itemIds.length > 0) {
+            inlineIndicator = { containerKey: overSectionKey, beforeId }
+          }
+          latestAction = () => actions.moveThreadToSection?.(
+            row.id,
+            overSectionKey as 'pinned' | CustomSectionKey,
+            beforeId,
+          )
+        } else if (overSectionKey === 'recent') {
+          if (source.sectionKey === 'pinned' || isCustomSectionKey(source.sectionKey)) {
+            hoveredSectionKey = 'recent'
+            const slot = resolveContainerSlot('recent', clientY)
+            const beforeId = slot?.beforeId ?? null
+            latestAction = () => actions.moveThreadToSection?.(row.id, 'recent', beforeId)
+          } else if (source.projectKey && organizeMode === 'project') {
+            hoveredSectionKey = 'recent'
+            latestAction = () => actions.moveThreadToProject?.(row.id, null)
+          }
+        }
+      }
+
+      setItemDrag({
+        kind: 'thread',
+        activeId: row.id,
+        label: row.title,
+        pointerX: clientX,
+        pointerY: clientY,
+        hoveredProjectKey,
+        hoveredSectionKey,
+        inlineIndicator,
+      })
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return
+      dragging = true
+      suppressRowClickRef.current = true
+      evaluateMove(ev.clientX, ev.clientY)
+    }
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('pointerup', onUp, true)
+      window.removeEventListener('pointercancel', onCancel, true)
+    }
+    const onUp = () => {
+      cleanup()
+      if (dragging) {
+        setItemDrag(null)
+        latestAction?.()
+        setTimeout(() => { suppressRowClickRef.current = false }, 0)
+      }
+    }
+    const onCancel = () => {
+      cleanup()
+      if (dragging) {
+        setItemDrag(null)
+        setTimeout(() => { suppressRowClickRef.current = false }, 0)
+      }
+    }
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('pointercancel', onCancel, true)
+  }
+
+  const startStandaloneProjectDrag: SidebarItemDragApi['startStandaloneProjectDrag'] = (event, project, source) => {
+    if (event.button !== 0 || !isMovableLocalProjectKey(project.key)) return
+    const targetEl = event.target as HTMLElement
+    if (targetEl.closest('button, input')) return
+    const startX = event.clientX
+    const startY = event.clientY
+    let dragging = false
+    let latestAction: (() => void) | null = null
+
+    const evaluateMove = (clientX: number, clientY: number) => {
+      latestAction = null
+      let hoveredSectionKey: TopLevelSidebarSectionKey | null = null
+      let inlineIndicator: { containerKey: string; beforeId: string | null } | null = null
+      const overSectionKey = findSectionUnderPoint(clientX, clientY)
+      if (overSectionKey === source.sectionKey && (isCustomSectionKey(overSectionKey) || overSectionKey === 'pinned')) {
+        const slot = resolveContainerSlot(overSectionKey, clientY)
+        if (slot && slot.itemIds.includes(source.itemId)) {
+          inlineIndicator = { containerKey: overSectionKey, beforeId: slot.beforeId }
+          const reordered = moveBefore(slot.itemIds, source.itemId, slot.beforeId)
+          if (JSON.stringify(reordered) !== JSON.stringify(slot.itemIds)) {
+            latestAction = () => actions.reorderSectionItems?.(
+              overSectionKey as 'pinned' | CustomSectionKey,
+              reordered,
+            )
+          }
+        }
+      } else if (
+        overSectionKey
+        && overSectionKey !== source.sectionKey
+        && (overSectionKey === 'pinned' || overSectionKey === 'projects' || isCustomSectionKey(overSectionKey))
+      ) {
+        hoveredSectionKey = overSectionKey
+        const slot = resolveContainerSlot(overSectionKey, clientY)
+        const beforeId = slot?.beforeId ?? null
+        latestAction = () => actions.moveProjectToSection?.(
+          project.key,
+          overSectionKey as 'pinned' | 'projects' | CustomSectionKey,
+          beforeId,
+        )
+      }
+      setItemDrag({
+        kind: 'project',
+        activeId: project.key,
+        label: project.name,
+        iconHtml: projectLeadIconHtml(project, project.expanded && !project.closing),
+        pointerX: clientX,
+        pointerY: clientY,
+        hoveredProjectKey: null,
+        hoveredSectionKey,
+        inlineIndicator,
+      })
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return
+      dragging = true
+      suppressRowClickRef.current = true
+      evaluateMove(ev.clientX, ev.clientY)
+    }
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('pointerup', onUp, true)
+      window.removeEventListener('pointercancel', onCancel, true)
+    }
+    const onUp = () => {
+      cleanup()
+      if (dragging) {
+        setItemDrag(null)
+        latestAction?.()
+        setTimeout(() => { suppressRowClickRef.current = false }, 0)
+      }
+    }
+    const onCancel = () => {
+      cleanup()
+      if (dragging) {
+        setItemDrag(null)
+        setTimeout(() => { suppressRowClickRef.current = false }, 0)
+      }
+    }
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('pointercancel', onCancel, true)
+  }
+
+  const handleExternalProjectHover = (projectKey: string | null, point: { x: number; y: number } | null): boolean => {
+    if (!projectKey || !point || !isMovableLocalProjectKey(projectKey)) {
+      if (externalProjectHoverSection !== null) setExternalProjectHoverSection(null)
+      return false
+    }
+    const sec = findSectionUnderPoint(point.x, point.y)
+    if (sec && (sec === 'pinned' || isCustomSectionKey(sec))) {
+      if (externalProjectHoverSection !== sec) setExternalProjectHoverSection(sec)
+      return true
+    }
+    if (externalProjectHoverSection !== null) setExternalProjectHoverSection(null)
+    return false
+  }
+
+  const handleExternalProjectDrop = (projectKey: string, point: { x: number; y: number } | null): boolean => {
+    setExternalProjectHoverSection(null)
+    if (!point || !isMovableLocalProjectKey(projectKey)) return false
+    const sec = findSectionUnderPoint(point.x, point.y)
+    if (sec && (sec === 'pinned' || isCustomSectionKey(sec))) {
+      const slot = resolveContainerSlot(sec, point.y)
+      actions.moveProjectToSection?.(projectKey, sec, slot?.beforeId ?? null)
+      return true
+    }
+    return false
+  }
+
+  const itemDragApi: SidebarItemDragApi = {
+    activeItemId: itemDrag?.activeId ?? null,
+    activeKind: itemDrag?.kind ?? null,
+    hoveredProjectKey: itemDrag?.hoveredProjectKey ?? null,
+    hoveredSectionKey: itemDrag?.hoveredSectionKey ?? externalProjectHoverSection,
+    inlineIndicator: itemDrag?.inlineIndicator ?? null,
+    suppressRowClickRef,
+    startThreadDrag,
+    startStandaloneProjectDrag,
+  }
+
+  const startSectionPointerDrag = (sectionKey: TopLevelSidebarSectionKey) => (event: React.PointerEvent<HTMLButtonElement>) => {
     if (!canReorderSections || event.button !== 0) return
     const startX = event.clientX
     const startY = event.clientY
@@ -1139,7 +1775,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
       const activeNode = sectionNodesRef.current[sectionKey]
       const activeBox = activeNode?.getBoundingClientRect()
       const activeRect = activeBox ? { top: activeBox.top, bottom: activeBox.bottom } : { top: clientY - 12, bottom: clientY + 12 }
-      let overKey: SidebarSectionKey | null = null
+      let overKey: TopLevelSidebarSectionKey | null = null
       let bestDist = Number.POSITIVE_INFINITY
       for (const candidate of visibleSectionKeys) {
         const node = sectionNodesRef.current[candidate]
@@ -1171,7 +1807,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
       latestTarget = computeTarget(moveEv.clientY)
       setSectionDrag({
         activeKey: sectionKey,
-        beforeKey: latestTarget ? (latestTarget.beforeKey as SidebarSectionKey | null) : undefined,
+        beforeKey: latestTarget ? (latestTarget.beforeKey as TopLevelSidebarSectionKey | null) : undefined,
         pointerX: moveEv.clientX,
         pointerY: moveEv.clientY,
         label,
@@ -1189,7 +1825,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
       if (dragging) {
         setSectionDrag(null)
         if (latestTarget) {
-          const nextVisible = moveBefore(visibleSectionKeys, sectionKey, latestTarget.beforeKey) as SidebarSectionKey[]
+          const nextVisible = moveBefore(visibleSectionKeys, sectionKey, latestTarget.beforeKey) as TopLevelSidebarSectionKey[]
           actions.reorderSections?.(nextVisible)
         }
         setTimeout(() => { suppressToggleRef.current = false }, 0)
@@ -1209,10 +1845,31 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
     window.addEventListener('pointercancel', onCancel, true)
   }
 
-  const renderSection = (key: SidebarSectionKey) => {
+  const hasExternalProjectSections = !isConnectionMode && !isFolderMode && typeof actions.moveProjectToSection === 'function'
+    && (customSections.length > 0 || isSectionVisible('pinned'))
+
+  const renderSection = (key: TopLevelSidebarSectionKey) => {
     if (!isSectionVisible(key)) return null
     const showBeforeIndicator = sectionDrag?.beforeKey === key
     const isDraggingThis = sectionDrag?.activeKey === key
+
+    if (isCustomSectionKey(key)) {
+      const spec = customMap.get(key)
+      if (!spec) return null
+      return (
+        <div key={key} className={styles.contents}>
+          {showBeforeIndicator ? <ProjectDropIndicator /> : null}
+          <CustomSectionView
+            spec={spec}
+            actions={actions}
+            sectionRef={(node) => { sectionNodesRef.current[key] = node }}
+            dragging={isDraggingThis}
+            onSectionPointerDown={canReorderSections ? startSectionPointerDrag(key) : undefined}
+            suppressToggleRef={suppressToggleRef}
+          />
+        </div>
+      )
+    }
 
     if (key === 'pinned') {
       return (
@@ -1254,13 +1911,18 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
       const reorderHandler = isConnectionMode
         ? (actions.reorderConnections ?? actions.reorderProjects)
         : actions.reorderProjects
+      const isDropTarget = itemDragApi.hoveredSectionKey === 'projects'
       return (
         <div key="projects" className={styles.contents}>
           {showBeforeIndicator ? <ProjectDropIndicator /> : null}
           <section
             ref={(node) => { sectionNodesRef.current.projects = node }}
             data-sidebar-section="projects"
-            className={styles['sidebar-task-section'] + (isDraggingThis ? ` ${styles['sidebar-task-section-dragging']}` : '')}
+            className={
+              styles['sidebar-task-section']
+              + (isDraggingThis ? ` ${styles['sidebar-task-section-dragging']}` : '')
+              + (isDropTarget ? ` ${styles['sidebar-section-drop-target']}` : '')
+            }
           >
             <SectionHeader
               label={projectsHeading}
@@ -1283,7 +1945,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
                         dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
                       />
                     ) : null
-                  ) : (
+                  ) : isFolderMode ? null : (
                     <button
                       type="button"
                       className={styles['sidebar-section-action'] + (snapshot.projects.rows.length === 0 ? ` ${styles['sidebar-section-action-visible']}` : '')}
@@ -1299,9 +1961,12 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
               <>
                 <ProjectReorderList
                   keys={snapshot.projects.rows.map(project => project.key)}
-                  reorderable={snapshot.projects.rows.length > 1}
+                  reorderable={!isFolderMode && snapshot.projects.rows.length > 1}
+                  allowExternalDrag={hasExternalProjectSections}
                   pending={snapshot.projects.reorderPending === true}
                   onCommit={reorderHandler}
+                  onExternalPointerHover={hasExternalProjectSections ? handleExternalProjectHover : undefined}
+                  onExternalPointerDrop={hasExternalProjectSections ? handleExternalProjectDrop : undefined}
                   overlayFor={rowKey => {
                     const project = snapshot.projects.rows.find(row => row.key === rowKey)
                     if (!project) return null
@@ -1314,7 +1979,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
                   {snapshot.projects.rows.map(project => <ProjectRow project={project} actions={actions} key={project.key} />)}
                   <ProjectListEndIndicator />
                 </ProjectReorderList>
-                {!isConnectionMode && snapshot.projects.more ? (
+                {!isConnectionMode && !isFolderMode && snapshot.projects.more ? (
                   <button
                     type="button"
                     className={styles['sidebar-section-more']}
@@ -1324,7 +1989,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
                     {sidebarLabel('project_threads_show_more', '展开显示')}
                   </button>
                 ) : null}
-                {!isConnectionMode && !snapshot.projects.more && snapshot.projects.canShowLess ? (
+                {!isConnectionMode && !isFolderMode && !snapshot.projects.more && snapshot.projects.canShowLess ? (
                   <button
                     type="button"
                     className={styles['sidebar-section-more']}
@@ -1335,6 +2000,8 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
                   </button>
                 ) : null}
               </>
+            ) : isFolderMode ? (
+              <div className={styles['project-connection-empty']}>{sidebarLabel('sidebar_no_chats', '暂无会话')}</div>
             ) : (
               <button
                 type="button"
@@ -1379,28 +2046,52 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
   }
 
   return (
-    <div className={styles['unified-sidebar']}>
-      {orderedKeys.map(renderSection)}
-      {sectionDrag?.beforeKey === null ? <ProjectDropIndicator /> : null}
-      {remoteDevices.map(device => (
-        <RemoteDeviceSection device={device} actions={actions} key={device.sectionKey} />
-      ))}
-      {sectionDrag && typeof document !== 'undefined' && document.body ? createPortal(
-        <div
-          className={styles['project-reorder-overlay']}
-          style={{
-            position: 'fixed',
-            left: `${Math.max(8, sectionDrag.pointerX - 24)}px`,
-            top: `${Math.max(8, sectionDrag.pointerY - 14)}px`,
-            pointerEvents: 'none',
-            zIndex: 1005,
-          }}
-        >
-          <span className={styles['project-reorder-overlay-label']}>{sectionDrag.label}</span>
-        </div>,
-        document.body,
-      ) : null}
-    </div>
+    <SidebarItemDragContext.Provider value={itemDragApi}>
+      <div ref={rootRef} className={styles['unified-sidebar']}>
+        {orderedKeys.map(renderSection)}
+        {sectionDrag?.beforeKey === null ? <ProjectDropIndicator /> : null}
+        {remoteDevices.map(device => (
+          <RemoteDeviceSection device={device} actions={actions} key={device.sectionKey} />
+        ))}
+        {sectionDrag && typeof document !== 'undefined' && document.body ? createPortal(
+          <div
+            className={styles['project-reorder-overlay']}
+            style={{
+              position: 'fixed',
+              left: `${Math.max(8, sectionDrag.pointerX - 24)}px`,
+              top: `${Math.max(8, sectionDrag.pointerY - 14)}px`,
+              pointerEvents: 'none',
+              zIndex: 1005,
+            }}
+          >
+            <span className={styles['project-reorder-overlay-label']}>{sectionDrag.label}</span>
+          </div>,
+          document.body,
+        ) : null}
+        {itemDrag && typeof document !== 'undefined' && document.body ? createPortal(
+          <div
+            className={styles['project-reorder-overlay']}
+            style={{
+              position: 'fixed',
+              left: `${Math.max(8, itemDrag.pointerX + 10)}px`,
+              top: `${Math.max(8, itemDrag.pointerY - 14)}px`,
+              pointerEvents: 'none',
+              zIndex: 1005,
+            }}
+          >
+            {itemDrag.iconHtml ? (
+              <span
+                className={styles['project-reorder-overlay-icon']}
+                aria-hidden="true"
+                dangerouslySetInnerHTML={{ __html: itemDrag.iconHtml }}
+              />
+            ) : null}
+            <span className={styles['project-reorder-overlay-label']}>{itemDrag.label}</span>
+          </div>,
+          document.body,
+        ) : null}
+      </div>
+    </SidebarItemDragContext.Provider>
   )
 }
 

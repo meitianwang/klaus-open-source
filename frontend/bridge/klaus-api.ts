@@ -483,6 +483,18 @@ expose('klaus', {
      *  workspaceId clears both bindings, so the session falls back to projectless. */
     setWorkspace: (sessionId: string, workspaceId: string | null) =>
       call('session:set-workspace', { sessionId, workspaceId }),
+    /** Move a conversation to a saved project (`ws:<id>` or registered `<path>`),
+     *  or remove it from its project (`targetProjectKey = null`). */
+    moveToProject: (
+      sessionId: string,
+      targetProjectKey: string | null,
+      options?: { addMissingFolders?: boolean; fallbackWorkdir?: string | null },
+    ) => call('session:move-to-project', {
+      sessionId,
+      targetProjectKey,
+      ...(options?.addMissingFolders ? { addMissingFolders: true } : {}),
+      ...(options?.fallbackWorkdir ? { fallbackWorkdir: options.fallbackWorkdir } : {}),
+    }),
     /** Per-session main model picker. With no session, reads or writes the
      *  remembered default used when the next conversation is created. */
     getMainModel: (sessionId?: string | null, options?: { resolve?: boolean }): Promise<MainModelSelection> =>
@@ -572,8 +584,16 @@ expose('klaus', {
   // carry a session workdir; this global state decides what new chats inherit.
   projects: {
     list: () => call('projects:list'),
-    add: (path: string, label?: string) => call('projects:add', { path, label }),
-    remove: (path: string) => call('projects:remove', { path }),
+    add: (path: string, label?: string, options?: { keepOrder?: boolean; clearLabel?: boolean }) => call('projects:add', {
+      path,
+      label,
+      ...(options?.keepOrder ? { keepOrder: true } : {}),
+      ...(options?.clearLabel ? { clearLabel: true } : {}),
+    }),
+    remove: (path: string, options?: { unassignSessions?: boolean }) => call('projects:remove', {
+      path,
+      ...(options?.unassignSessions ? { unassignSessions: true } : {}),
+    }),
     setActive: (path: string | null) => call('projects:set-active', { path }),
     resolveRoot: (path: string) => call('projects:resolve-root', { path }) as Promise<{ root: string | null } | null | undefined>,
     // Persist the dragged Projects-section order. `keys` is the section's
@@ -582,13 +602,11 @@ expose('klaus', {
     // answers with the refreshed projects:list payload.
     reorder: (keys: string[]) => call('projects:reorder', { keys }),
   },
-  // Multi-folder workspaces (settings.db workspace.groups KV). A workspace
-  // groups >=1 registered roots under a name; roots[0] is the PRIMARY root the
-  // bound session runs in. list returns { workspaces: [{id,name,roots}] }; save
-  // creates (omit id) or updates (with id) and echoes the id back.
+  // Multi-folder or zero-folder project containers (settings.db workspace.groups KV).
+  // `roots[0]` is the PRIMARY root the bound session runs in when folders are attached.
   workspaces: {
     list: () => call('workspaces:list'),
-    save: (input: { id?: string; name?: string; roots: string[] }) => call('workspaces:save', input),
+    save: (input: { id?: string; name?: string; roots: string[]; replaceProjectPath?: string }) => call('workspaces:save', input),
     delete: (id: string, deleteSessions?: boolean) => call('workspaces:delete', { id, ...(deleteSessions ? { deleteSessions: true } : {}) }),
   },
 

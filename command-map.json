@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 850,
+    "invokeDeclared": 851,
     "pushDeclared": 95
   },
   "rows": [
@@ -2334,6 +2334,10 @@
     },
     {
       "channel": "session:mention-candidates",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:move-to-project",
       "kind": "invoke"
     },
     {

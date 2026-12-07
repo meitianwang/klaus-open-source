@@ -25,8 +25,26 @@ export const SIDEBAR_PROJECT_EXPANDED_KEY = 'sidebar.project_expanded'
  *  project-list expansion, and connection-group ordering. */
 export const SIDEBAR_PREFERENCES_KEY = 'sidebar.preferences'
 
-export const SIDEBAR_ORGANIZE_MODES = ['project', 'connection', 'list'] as const
+export const SIDEBAR_ORGANIZE_MODES = ['project', 'folder', 'connection', 'list'] as const
 export type SidebarOrganizeMode = (typeof SIDEBAR_ORGANIZE_MODES)[number]
+
+export const SIDEBAR_SORT_MODES = ['updated_at', 'manual', 'priority'] as const
+export type SidebarSortMode = (typeof SIDEBAR_SORT_MODES)[number]
+
+export type CustomSectionKey = `custom:${string}`
+export type TopLevelSidebarSectionKey = SidebarSectionKey | CustomSectionKey
+
+export function customSectionKey(id: string): CustomSectionKey {
+  return `custom:${id}`
+}
+
+export function isCustomSectionKey(key: unknown): key is CustomSectionKey {
+  return typeof key === 'string' && key.startsWith('custom:') && key.length > 'custom:'.length
+}
+
+export function customSectionIdFromKey(key: unknown): string | null {
+  return isCustomSectionKey(key) ? key.slice('custom:'.length) : null
+}
 
 /**
  * Broadcast key for the dragged Projects-section order.

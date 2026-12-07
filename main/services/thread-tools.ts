@@ -13,6 +13,8 @@ import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope, parseDelegationEnvelope 
 import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { ThreadWaitCoordinator, type ThreadWaitState, type WaitOutcome } from './thread-wait';
 import type { RemoteThreadClient, RemoteThreadOperation } from './remote-thread-client';
+import type { SidebarOrganizationController } from './sidebar-organization';
+import { SIDEBAR_ORGANIZE_MODES, SIDEBAR_SORT_MODES, type SidebarOrganizeMode, type SidebarSortMode } from '../../contracts/sidebar-collapse';
 
 /**
  * The conversation-coordination tool family. The three read tools existed first;
@@ -24,11 +26,21 @@ import type { RemoteThreadClient, RemoteThreadOperation } from './remote-thread-
 export type ThreadToolName =
   | 'list_threads' | 'list_archived_threads' | 'read_thread' | 'wait_threads' | 'list_hosts' | 'list_projects'
   | 'send_message_to_thread' | 'create_thread' | 'fork_thread'
-  | 'set_thread_pinned' | 'set_thread_archived' | 'set_thread_title';
+  | 'set_thread_pinned' | 'set_thread_archived' | 'set_thread_title'
+  | 'move_thread_to_project'
+  | 'create_sidebar_section' | 'rename_sidebar_section' | 'delete_sidebar_section'
+  | 'move_thread_to_sidebar_section' | 'move_project_to_sidebar_section'
+  | 'reorder_sidebar_section' | 'reorder_sidebar_projects' | 'reorder_sidebar_sections'
+  | 'update_sidebar_preferences';
 
 /** Tools that mutate another conversation (or create one). */
 export const THREAD_WRITE_TOOLS = ['send_message_to_thread', 'create_thread', 'fork_thread',
-  'set_thread_pinned', 'set_thread_archived', 'set_thread_title'] as const;
+  'set_thread_pinned', 'set_thread_archived', 'set_thread_title',
+  'move_thread_to_project',
+  'create_sidebar_section', 'rename_sidebar_section', 'delete_sidebar_section',
+  'move_thread_to_sidebar_section', 'move_project_to_sidebar_section',
+  'reorder_sidebar_section', 'reorder_sidebar_projects', 'reorder_sidebar_sections',
+  'update_sidebar_preferences'] as const;
 
 export interface ThreadToolContext {
   verifiedAttachments?: StagedDelegationAttachment[];
@@ -78,7 +90,18 @@ export interface ThreadToolsDeps {
    * even possible, so the answer comes from the same git lookup the worktree
    * service itself uses rather than from a guess.
    */
-  projects?(): Promise<Array<{ path: string; label?: string; conversationCount?: number; isGitRepository: boolean }>>;
+  projects?(): Promise<Array<{
+    key?: string;
+    path: string;
+    roots?: string[];
+    label?: string;
+    conversationCount?: number;
+    isGitRepository: boolean;
+  }>>;
+  /** Multi-folder or zero-folder project containers (`ws:<id>`) for target validation. */
+  workspaceGroups?(): Array<{ id: string; name: string; roots: string[] }>;
+  /** Optional sidebar organization controller for section, ordering, and cross-project operations. */
+  sidebarOrganization?: SidebarOrganizationController;
   runtimeStatus?(threadId: string, stored: Json): Json;
   /** Registered project roots; `create_thread` validates a target against these. */
   projectRoots?(): string[];
@@ -240,6 +263,79 @@ export const THREAD_TOOL_SPECS: JsonObject[] = [
   { type: 'function', name: 'set_thread_title', readOnly: false,
     description: 'Rename a conversation in the background. Omit threadId to target the calling conversation.',
     inputSchema: { type: 'object', properties: { threadId: text(512), title: text(2000) }, required: ['title'], additionalProperties: false } },
+  { type: 'function', name: 'move_thread_to_project', readOnly: false,
+    description: 'Move a conversation into a saved project on the same computer, or pass projectId: null to remove a local conversation from its project so it lives in Recent. Refuses cross-computer moves and refuses moves that would require widening folder access without owner confirmation in the sidebar.',
+    inputSchema: { type: 'object', properties: {
+      threadId: text(512),
+      projectId: { description: 'Target projectId returned by list_projects, or null to remove the conversation from its project.', anyOf: [{ type: 'string', minLength: 1, maxLength: 4096 }, { type: 'null' }] },
+      hostId: text(128),
+      beforeThreadId: text(512),
+    }, required: ['threadId', 'projectId'], additionalProperties: false } },
+  { type: 'function', name: 'create_sidebar_section', readOnly: false,
+    description: 'Create a custom section in the conversation sidebar so related conversations and projects can be grouped together.',
+    inputSchema: { type: 'object', properties: {
+      name: text(120),
+      afterSectionId: text(256),
+    }, required: ['name'], additionalProperties: false } },
+  { type: 'function', name: 'rename_sidebar_section', readOnly: false,
+    description: 'Rename an existing custom sidebar section.',
+    inputSchema: { type: 'object', properties: {
+      sectionId: text(256),
+      name: text(120),
+    }, required: ['sectionId', 'name'], additionalProperties: false } },
+  { type: 'function', name: 'delete_sidebar_section', readOnly: false,
+    description: 'Delete a custom sidebar section. Conversations and projects inside it are kept and return to their standard sections.',
+    inputSchema: { type: 'object', properties: {
+      sectionId: text(256),
+    }, required: ['sectionId'], additionalProperties: false } },
+  { type: 'function', name: 'move_thread_to_sidebar_section', readOnly: false,
+    description: 'Place a conversation into a custom sidebar section, pin it ("pinned"), or pass null / "recent" to return it to its default section.',
+    inputSchema: { type: 'object', properties: {
+      threadId: text(512),
+      sectionId: { description: 'Custom section id, "pinned", or null / "recent" to remove custom section placement.', anyOf: [{ type: 'string', minLength: 1, maxLength: 256 }, { type: 'null' }] },
+      beforeThreadId: text(512),
+    }, required: ['threadId', 'sectionId'], additionalProperties: false } },
+  { type: 'function', name: 'move_project_to_sidebar_section', readOnly: false,
+    description: 'Move a saved project group into "pinned", into a custom sidebar section, or pass null / "projects" to return it to the default Projects section.',
+    inputSchema: { type: 'object', properties: {
+      projectId: text(4096),
+      sectionId: { description: 'Custom section id, "pinned", or null / "projects" to return to Projects.', anyOf: [{ type: 'string', minLength: 1, maxLength: 256 }, { type: 'null' }] },
+      beforeItemId: text(4096),
+    }, required: ['projectId', 'sectionId'], additionalProperties: false } },
+  { type: 'function', name: 'reorder_sidebar_section', readOnly: false,
+    description: 'Reorder items inside a sidebar section ("pinned", "recent", a custom section id, or "project:<projectId>").',
+    inputSchema: { type: 'object', properties: {
+      sectionId: text(4096),
+      itemIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', minLength: 1, maxLength: 4096 } },
+    }, required: ['sectionId', 'itemIds'], additionalProperties: false } },
+  { type: 'function', name: 'reorder_sidebar_projects', readOnly: false,
+    description: 'Reorder saved projects in the Projects sidebar section.',
+    inputSchema: { type: 'object', properties: {
+      projectIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', minLength: 1, maxLength: 4096 } },
+    }, required: ['projectIds'], additionalProperties: false } },
+  { type: 'function', name: 'reorder_sidebar_sections', readOnly: false,
+    description: 'Reorder top-level sections in the conversation sidebar ("pinned", "channels", "projects", "recent", and custom section ids).',
+    inputSchema: { type: 'object', properties: {
+      sectionIds: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 256 } },
+    }, required: ['sectionIds'], additionalProperties: false } },
+  { type: 'function', name: 'update_sidebar_preferences', readOnly: false,
+    description: 'Update how the conversation sidebar groups and sorts conversations.',
+    inputSchema: { type: 'object', properties: {
+      grouping: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['mode'],
+        properties: { mode: { type: 'string', enum: [...SIDEBAR_ORGANIZE_MODES] } },
+      },
+      sorting: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          chats: { type: 'string', enum: [...SIDEBAR_SORT_MODES] },
+          pinned: { type: 'string', enum: ['manual', 'updated_at'] },
+        },
+      },
+    }, additionalProperties: false } },
 ];
 
 /**
@@ -277,7 +373,17 @@ export type ThreadWriteArguments =
   | { tool: 'fork_thread'; threadId?: string; environment: ParsedEnvironment }
   | { tool: 'set_thread_pinned'; threadId: string; pinned: boolean }
   | { tool: 'set_thread_archived'; threadId?: string; archived: boolean }
-  | { tool: 'set_thread_title'; threadId?: string; title: string };
+  | { tool: 'set_thread_title'; threadId?: string; title: string }
+  | { tool: 'move_thread_to_project'; threadId: string; projectId: string | null; hostId?: string; beforeThreadId?: string }
+  | { tool: 'create_sidebar_section'; name: string; afterSectionId?: string }
+  | { tool: 'rename_sidebar_section'; sectionId: string; name: string }
+  | { tool: 'delete_sidebar_section'; sectionId: string }
+  | { tool: 'move_thread_to_sidebar_section'; threadId: string; sectionId: string | null; beforeThreadId?: string }
+  | { tool: 'move_project_to_sidebar_section'; projectId: string; sectionId: string | null; beforeItemId?: string }
+  | { tool: 'reorder_sidebar_section'; sectionId: string; itemIds: string[] }
+  | { tool: 'reorder_sidebar_projects'; projectIds: string[] }
+  | { tool: 'reorder_sidebar_sections'; sectionIds: string[] }
+  | { tool: 'update_sidebar_preferences'; grouping?: { mode: SidebarOrganizeMode }; sorting?: { chats?: SidebarSortMode; pinned?: 'manual' | 'updated_at' } };
 export type ThreadEnvironment = 'same-directory' | 'worktree' | null;
 /**
  * A parsed `create_thread` target: a saved project (which carries the computer
@@ -521,6 +627,125 @@ function parseWriteArguments(name: string, input: Json, hasVerifiedAttachments =
     case 'set_thread_title':
       return { tool: name, title: requiredString(fields, 'title', name),
         ...(optionalString(fields, 'threadId') === undefined ? {} : { threadId: optionalString(fields, 'threadId') }) };
+    case 'move_thread_to_project': {
+      const rawProjectId = fields.projectId;
+      if (rawProjectId !== null && (typeof rawProjectId !== 'string' || !rawProjectId.trim() || rawProjectId.length > 4096)) {
+        throw new Error(`${name} requires projectId to be a non-empty string or null.`);
+      }
+      return {
+        tool: name,
+        threadId: requiredString(fields, 'threadId', name),
+        projectId: rawProjectId === null ? null : rawProjectId.trim(),
+        ...(optionalString(fields, 'hostId') === undefined ? {} : { hostId: optionalString(fields, 'hostId') }),
+        ...(optionalString(fields, 'beforeThreadId') === undefined ? {} : { beforeThreadId: optionalString(fields, 'beforeThreadId') }),
+      };
+    }
+    case 'create_sidebar_section':
+      return {
+        tool: name,
+        name: requiredString(fields, 'name', name),
+        ...(optionalString(fields, 'afterSectionId') === undefined ? {} : { afterSectionId: optionalString(fields, 'afterSectionId') }),
+      };
+    case 'rename_sidebar_section':
+      return {
+        tool: name,
+        sectionId: requiredString(fields, 'sectionId', name),
+        name: requiredString(fields, 'name', name),
+      };
+    case 'delete_sidebar_section':
+      return {
+        tool: name,
+        sectionId: requiredString(fields, 'sectionId', name),
+      };
+    case 'move_thread_to_sidebar_section': {
+      const rawSectionId = fields.sectionId;
+      if (rawSectionId !== null && (typeof rawSectionId !== 'string' || !rawSectionId.trim() || rawSectionId.length > 256)) {
+        throw new Error(`${name} requires sectionId to be a non-empty string or null.`);
+      }
+      return {
+        tool: name,
+        threadId: requiredString(fields, 'threadId', name),
+        sectionId: rawSectionId === null ? null : rawSectionId.trim(),
+        ...(optionalString(fields, 'beforeThreadId') === undefined ? {} : { beforeThreadId: optionalString(fields, 'beforeThreadId') }),
+      };
+    }
+    case 'move_project_to_sidebar_section': {
+      const rawSectionId = fields.sectionId;
+      if (rawSectionId !== null && (typeof rawSectionId !== 'string' || !rawSectionId.trim() || rawSectionId.length > 256)) {
+        throw new Error(`${name} requires sectionId to be a non-empty string or null.`);
+      }
+      return {
+        tool: name,
+        projectId: requiredString(fields, 'projectId', name),
+        sectionId: rawSectionId === null ? null : rawSectionId.trim(),
+        ...(optionalString(fields, 'beforeItemId') === undefined ? {} : { beforeItemId: optionalString(fields, 'beforeItemId') }),
+      };
+    }
+    case 'reorder_sidebar_section': {
+      const itemIds = fields.itemIds;
+      if (!Array.isArray(itemIds) || !itemIds.length || itemIds.length > 500 || !itemIds.every(item => typeof item === 'string' && item.trim().length > 0 && item.length <= 4096)) {
+        throw new Error(`${name} requires itemIds as a non-empty array of strings.`);
+      }
+      return {
+        tool: name,
+        sectionId: requiredString(fields, 'sectionId', name),
+        itemIds: itemIds.map(item => String(item).trim()),
+      };
+    }
+    case 'reorder_sidebar_projects': {
+      const projectIds = fields.projectIds;
+      if (!Array.isArray(projectIds) || !projectIds.length || projectIds.length > 500 || !projectIds.every(item => typeof item === 'string' && item.trim().length > 0 && item.length <= 4096)) {
+        throw new Error(`${name} requires projectIds as a non-empty array of strings.`);
+      }
+      return {
+        tool: name,
+        projectIds: projectIds.map(item => String(item).trim()),
+      };
+    }
+    case 'reorder_sidebar_sections': {
+      const sectionIds = fields.sectionIds;
+      if (!Array.isArray(sectionIds) || !sectionIds.length || sectionIds.length > 100 || !sectionIds.every(item => typeof item === 'string' && item.trim().length > 0 && item.length <= 256)) {
+        throw new Error(`${name} requires sectionIds as a non-empty array of strings.`);
+      }
+      return {
+        tool: name,
+        sectionIds: sectionIds.map(item => String(item).trim()),
+      };
+    }
+    case 'update_sidebar_preferences': {
+      let grouping: { mode: SidebarOrganizeMode } | undefined;
+      let sorting: { chats?: SidebarSortMode; pinned?: 'manual' | 'updated_at' } | undefined;
+      if (fields.grouping !== undefined) {
+        if (!fields.grouping || typeof fields.grouping !== 'object' || Array.isArray(fields.grouping)) {
+          throw new Error(`${name}.grouping must be an object.`);
+        }
+        const g = object(fields.grouping);
+        for (const k of Object.keys(g)) if (k !== 'mode') throw new Error(`${name}.grouping received unknown field: ${k}`);
+        if (typeof g.mode !== 'string' || !(SIDEBAR_ORGANIZE_MODES as readonly string[]).includes(g.mode)) {
+          throw new Error(`${name}.grouping.mode must be one of: ${SIDEBAR_ORGANIZE_MODES.join(', ')}.`);
+        }
+        grouping = { mode: g.mode as SidebarOrganizeMode };
+      }
+      if (fields.sorting !== undefined) {
+        if (!fields.sorting || typeof fields.sorting !== 'object' || Array.isArray(fields.sorting)) {
+          throw new Error(`${name}.sorting must be an object.`);
+        }
+        const s = object(fields.sorting);
+        for (const k of Object.keys(s)) if (k !== 'chats' && k !== 'pinned') throw new Error(`${name}.sorting received unknown field: ${k}`);
+        if (s.chats !== undefined && (typeof s.chats !== 'string' || !(SIDEBAR_SORT_MODES as readonly string[]).includes(s.chats))) {
+          throw new Error(`${name}.sorting.chats must be one of: ${SIDEBAR_SORT_MODES.join(', ')}.`);
+        }
+        if (s.pinned !== undefined && s.pinned !== 'manual' && s.pinned !== 'updated_at') {
+          throw new Error(`${name}.sorting.pinned must be manual or updated_at.`);
+        }
+        sorting = {
+          ...(s.chats !== undefined ? { chats: s.chats as SidebarSortMode } : {}),
+          ...(s.pinned !== undefined ? { pinned: s.pinned as 'manual' | 'updated_at' } : {}),
+        };
+      }
+      if (!grouping && !sorting) throw new Error(`${name} requires grouping or sorting.`);
+      return { tool: name, ...(grouping ? { grouping } : {}), ...(sorting ? { sorting } : {}) };
+    }
     default:
       throw new Error('Unknown conversation tool.');
   }
@@ -650,7 +875,9 @@ export class ThreadToolsService {
         const hostId = creation ? creation.hostId : await this.resolveHost(object(input).hostId, signal);
         check();
         let result: JsonObject;
-        if (hostId !== 'local') {
+        if (hostId !== 'local' && args.tool === 'move_thread_to_project') {
+          result = await this.mutateThread({ ...args, hostId }, context, check);
+        } else if (hostId !== 'local') {
           if (context.unattended) throw new Error('A scheduled run cannot change another conversation.');
           let attachmentPayload: JsonObject = {};
           if (args.tool === 'send_message_to_thread' || args.tool === 'create_thread') {
@@ -739,7 +966,7 @@ export class ThreadToolsService {
    * Projectless targets may name a computer directly.
    */
   private async resolveCreateTarget(target: ParsedTarget, signal: AbortSignal, check: () => void):
-    Promise<{ hostId: string; path?: string } | null> {
+    Promise<{ hostId: string; path?: string; workspaceId?: string } | null> {
     if (target.kind === 'projectless') {
       const hostId = await this.resolveHost(target.hostId, signal);
       if (hostId === 'local') return { hostId };
@@ -760,6 +987,12 @@ export class ThreadToolsService {
     }
     check();
     if (hostId === 'local') {
+      if (path.startsWith('ws:')) {
+        const wsId = path.slice(3).trim();
+        const group = this.deps.workspaceGroups?.().find(entry => entry.id === wsId);
+        if (!group) throw new Error('Unknown projectId. Call list_projects to find available projects.');
+        return { hostId: 'local', workspaceId: group.id, ...(group.roots[0] ? { path: group.roots[0] } : {}) };
+      }
       // Strict membership: a project target can only come from a row
       // `list_projects` reported, and those rows are the registry itself. A
       // machine with no saved projects has no project rows to offer, so a
@@ -923,17 +1156,32 @@ export class ThreadToolsService {
     if (!this.deps.projects) return { projects: [], untrustedDataNotice: PROJECT_NOTICE, notice: 'Saved projects are unavailable on this computer.' };
     const rows = await this.deps.projects();
     check();
-    // A project id is the [host, path] pair encoded as JSON: the same value a
+    const sidebarPrefs = this.deps.sidebarOrganization?.snapshot();
+    const pinnedProjectSet = new Set(sidebarPrefs?.pinnedProjectKeys ?? []);
+    const projectSectionOf = (sidebarKey: string): string | null => {
+      if (pinnedProjectSet.has(sidebarKey)) return 'pinned';
+      const custom = sidebarPrefs?.customSections.find(sec => sec.itemKeys.includes(`project:${sidebarKey}`));
+      return custom ? custom.id : null;
+    };
+    // A project id is the [host, key] pair encoded as JSON: the same value a
     // create_thread target carries back, so listing and creating agree on one
-    // identity. The local half keeps the bare path for readability.
-    const projects: Json[] = rows.map(row => ({
-      projectId: JSON.stringify(['local', row.path]),
-      path: row.path,
-      ...(row.label === undefined || row.label === '' ? {} : { label: row.label }),
-      ...(typeof row.conversationCount === 'number' ? { conversationCount: row.conversationCount } : {}),
-      isGitRepository: row.isGitRepository === true,
-      hostId: 'local',
-    }));
+    // identity. Single-folder projects keep the bare path for readability;
+    // zero-folder and multi-folder containers carry `ws:<id>`.
+    const projects: Json[] = rows.map(row => {
+      const key = row.key ?? row.path;
+      const folderRoots = row.roots ?? (row.path ? [row.path] : []);
+      const sectionId = sidebarPrefs ? projectSectionOf(key) : undefined;
+      return {
+        projectId: JSON.stringify(['local', key]),
+        path: row.path,
+        roots: folderRoots,
+        ...(row.label === undefined || row.label === '' ? {} : { label: row.label }),
+        ...(typeof row.conversationCount === 'number' ? { conversationCount: row.conversationCount } : {}),
+        ...(sidebarPrefs ? { pinned: pinnedProjectSet.has(key), sectionId: sectionId ?? 'projects' } : {}),
+        isGitRepository: row.isGitRepository === true,
+        hostId: 'local',
+      };
+    });
     // Peer computers contribute their own saved projects so a conversation can be
     // created where the folder lives. Discovery failure is an explicit source
     // entry rather than a local-only list: a model that silently believes there
@@ -1169,7 +1417,7 @@ export class ThreadToolsService {
    * turn budget bounds, because each turn re-arms the next.
    */
   private async mutateThread(args: ThreadWriteArguments, context: ThreadToolContext, check: () => void,
-    creation?: { hostId: string; path?: string }): Promise<JsonObject> {
+    creation?: { hostId: string; path?: string; workspaceId?: string }): Promise<JsonObject> {
     check();
     const caller = context.sessionId;
     const attribution = this.deps.botAttribution?.(caller) ?? null;
@@ -1247,6 +1495,48 @@ export class ThreadToolsService {
         await this.deps.sessions.rename(target, args.title);
         return { ok: true, threadId: target, title: args.title };
       }
+      case 'move_thread_to_project': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        if (args.threadId !== caller) this.assertReadable(args.threadId);
+        return this.deps.sidebarOrganization.moveThreadToProject(args);
+      }
+      case 'create_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.createSection(args);
+      }
+      case 'rename_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.renameSection(args);
+      }
+      case 'delete_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.deleteSection(args);
+      }
+      case 'move_thread_to_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        if (args.threadId !== caller) this.assertReadable(args.threadId);
+        return this.deps.sidebarOrganization.moveThreadToSection(args);
+      }
+      case 'move_project_to_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.moveProjectToSection(args);
+      }
+      case 'reorder_sidebar_section': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.reorderSection(args);
+      }
+      case 'reorder_sidebar_projects': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.reorderProjects(args);
+      }
+      case 'reorder_sidebar_sections': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.reorderSections(args);
+      }
+      case 'update_sidebar_preferences': {
+        if (!this.deps.sidebarOrganization) throw new Error('Sidebar organization is not available.');
+        return this.deps.sidebarOrganization.updatePreferences(args);
+      }
       default:
         throw new Error('Unknown conversation tool.');
     }
@@ -1269,7 +1559,7 @@ export class ThreadToolsService {
   }
 
   private async createThread(args: Extract<ThreadWriteArguments, { tool: 'create_thread' }>, context: ThreadToolContext, check: () => void,
-    creation?: { hostId: string; path?: string }): Promise<JsonObject> {
+    creation?: { hostId: string; path?: string; workspaceId?: string }): Promise<JsonObject> {
     check();
     const isLocalCaller = !context.sourceHostId;
     const attribution = isLocalCaller ? (this.deps.botAttribution?.(context.sessionId) ?? null) : null;
@@ -1317,11 +1607,13 @@ export class ThreadToolsService {
     // The resolved target supplies the working directory: a project row's path,
     // or nothing for repository-free work.
     let workdir = args.target.kind === 'project' ? creation?.path : undefined;
+    const targetWorkspaceId = args.target.kind === 'project' ? creation?.workspaceId : undefined;
     let projectRoot: string | undefined;
     // A repository-free target has no environment to speak of, so its creation
     // always runs in the session's default directory.
     const environment: ParsedEnvironment = args.target.kind === 'project' ? args.target.environment : { kind: null };
     if (environment.kind === 'worktree') {
+      if (targetWorkspaceId && !workdir) throw new Error('A project without folders cannot use a worktree environment.');
       if (!this.deps.createWorktree) throw new Error('Worktree support is not available.');
       const source = workdir ?? await this.deps.sessions.directory(context.sessionId);
       const created = object(await this.deps.createWorktree({ workdir: source,
@@ -1336,7 +1628,7 @@ export class ThreadToolsService {
       // Membership follows the origin repository, not the worktree, so the new
       // conversation still belongs to the project the user sees in the sidebar.
       projectRoot = string(created.repoRoot) || source;
-    } else if (workdir !== undefined) {
+    } else if (workdir !== undefined && !targetWorkspaceId) {
       const roots = this.deps.projectRoots?.() ?? [];
       if (roots.length && !roots.some(root => root === workdir)) {
         throw new Error('Unknown projectId. Call list_projects to find available projects.');
@@ -1346,8 +1638,9 @@ export class ThreadToolsService {
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
     const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),
+      ...(targetWorkspaceId === undefined ? {} : { workspaceId: targetWorkspaceId }),
       ...(args.title === undefined ? {} : { title: args.title }),
-      ...(projectRoot === undefined ? {} : { projectRoot }),
+      ...(projectRoot === undefined || targetWorkspaceId !== undefined ? {} : { projectRoot }),
       ...(pinnedModelOverride ? { modelOverride: pinnedModelOverride } : {}),
       ...(shouldInheritCallerModel ? {
         inheritModelFromSessionId: context.sessionId,
@@ -1608,8 +1901,18 @@ export class ThreadToolsService {
     const title = string(row.title).trim() ? string(row.title) : preview || id;
     const metadata = object(row.hostMetadata ?? row.host_metadata), retrieval = string(metadata.retrievalSummary).trim() || (preview && preview !== title ? preview : null);
     const stored = row.status ?? { type: row.isWorking === true ? 'active' : 'notLoaded' };
-    const project = row.workspaceId ?? row.projectId;
-    const result: JsonObject = { id, kind: 'klaus', projectId: typeof project === 'string' && project.length <= 4096 ? project : null, hostId: 'local',
+    const resolvedProjectId = typeof row.projectId === 'string' && row.projectId
+      ? row.projectId
+      : typeof row.workspaceId === 'string' && row.workspaceId
+        ? JSON.stringify(['local', `ws:${row.workspaceId}`])
+        : typeof row.projectRoot === 'string' && row.projectRoot
+          ? JSON.stringify(['local', row.projectRoot])
+          : null;
+    const sidebarPrefs = this.deps.sidebarOrganization?.snapshot();
+    const customSection = sidebarPrefs?.customSections.find(sec => sec.itemKeys.includes(`thread:${id}`));
+    const sectionId = pinnedAt(row) > 0 ? 'pinned' : customSection ? customSection.id : null;
+    const result: JsonObject = { id, kind: 'klaus', projectId: typeof resolvedProjectId === 'string' && resolvedProjectId.length <= 4096 ? resolvedProjectId : null, hostId: 'local',
+      ...(sidebarPrefs ? { sectionId } : {}),
       status: statusType(this.deps.runtimeStatus?.(id, stored) ?? stored).slice(0, 128), cwd: null, updatedAt: updatedAt(row) / 1000 };
     if (row.recencyAt !== undefined) result.recencyAt = timestamp(row.recencyAt) / 1000;
     limitedField(result, 'cwd', typeof (row.workdir ?? row.cwd) === 'string' ? String(row.workdir ?? row.cwd) : null, 4096);
@@ -1638,7 +1941,24 @@ export class ThreadToolsService {
     } else {
       const pinned = rows.filter(row => pinnedAt(row) > 0).sort((a, b) => pinnedAt(b) - pinnedAt(a) || byId(string(a.id), string(b.id)));
       const recent = rows.filter(row => pinnedAt(row) <= 0).sort((a, b) => timestamp(b.recencyAt ?? b.updatedAt ?? b.createdAt) - timestamp(a.recencyAt ?? a.updatedAt ?? a.createdAt) || byId(string(b.id), string(a.id)));
-      result = { schemaVersion: 4, untrustedDataNotice: NOTICE, pinnedThreads: [], threads: [], unavailableHosts: [], unavailableSources: [] };
+      const sidebarPrefs = this.deps.sidebarOrganization?.snapshot();
+      result = {
+        schemaVersion: 4,
+        untrustedDataNotice: NOTICE,
+        pinnedThreads: [],
+        threads: [],
+        ...(sidebarPrefs ? {
+          sidebar: {
+            mode: sidebarPrefs.mode,
+            sortMode: sidebarPrefs.sortMode,
+            pinnedSortMode: sidebarPrefs.pinnedSortMode,
+            sectionOrder: sidebarPrefs.sectionOrder,
+            customSections: sidebarPrefs.customSections.map(sec => ({ id: sec.id, name: sec.name, itemCount: sec.itemKeys.length })),
+          },
+        } : {}),
+        unavailableHosts: [],
+        unavailableSources: [],
+      };
       let size = JSON.stringify(result).length;
       for (const [index, row] of pinned.entries()) {
         const summary = { ...this.summary(row), pinnedIndex: index + 1 }; size += JSON.stringify(summary).length + 1;

@@ -70,14 +70,16 @@ describe('section collapse', () => {
     expect(isSectionCollapsed(base, 'recent')).toBe(false)
   })
 
-  test('connected device section keys persist independently alongside built-in sections', () => {
+  test('connected device and custom section keys persist independently alongside built-in sections', () => {
     const devKey = deviceSectionKey('office-mac')
+    const customKey = 'custom:sprint-1' as const
     expect(devKey).toBe('device:office-mac')
-    const parsed = parseSectionsCollapsed({ projects: false, [devKey]: true, 'device:': true, bogus: true })
+    const parsed = parseSectionsCollapsed({ projects: false, [devKey]: true, [customKey]: true, 'device:': true, 'custom:': true, bogus: true })
     expect(isSectionCollapsed(parsed, devKey)).toBe(true)
+    expect(isSectionCollapsed(parsed, customKey)).toBe(true)
     expect(isSectionCollapsed(parsed, deviceSectionKey('other-mac'))).toBe(false)
-    const unfolded = withSectionCollapsed(parsed, devKey, false)
-    expect(isSectionCollapsed(unfolded, devKey)).toBe(false)
+    const unfolded = withSectionCollapsed(parsed, customKey, false)
+    expect(isSectionCollapsed(unfolded, customKey)).toBe(false)
   })
 })
 

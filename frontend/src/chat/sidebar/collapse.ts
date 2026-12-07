@@ -17,9 +17,25 @@
 // This module is I/O free so every rule is unit-testable. chat.ts owns the
 // localStorage/KV reads and writes and calls into these functions.
 
-import { SIDEBAR_SECTION_KEYS, type SidebarSectionKey } from '../../../../contracts/sidebar-collapse'
+import {
+  SIDEBAR_SECTION_KEYS,
+  customSectionIdFromKey,
+  customSectionKey,
+  isCustomSectionKey,
+  type CustomSectionKey,
+  type SidebarSectionKey,
+  type TopLevelSidebarSectionKey,
+} from '../../../../contracts/sidebar-collapse'
 
-export { SIDEBAR_SECTION_KEYS, type SidebarSectionKey }
+export {
+  SIDEBAR_SECTION_KEYS,
+  customSectionIdFromKey,
+  customSectionKey,
+  isCustomSectionKey,
+  type CustomSectionKey,
+  type SidebarSectionKey,
+  type TopLevelSidebarSectionKey,
+}
 
 
 /** Rows shown before the first "show more". */
@@ -73,7 +89,7 @@ export function withProjectExpansion(
 // --- section collapse ---
 
 export type DeviceSectionKey = `device:${string}`
-export type AnySidebarSectionKey = SidebarSectionKey | DeviceSectionKey
+export type AnySidebarSectionKey = SidebarSectionKey | DeviceSectionKey | CustomSectionKey
 
 export function deviceSectionKey(hostId: string): DeviceSectionKey {
   return `device:${hostId}`
@@ -83,14 +99,14 @@ export function isDeviceSectionKey(key: string): key is DeviceSectionKey {
   return key.startsWith('device:') && key.length > 'device:'.length
 }
 
-export type SectionsCollapsed = Record<SidebarSectionKey, boolean> & Partial<Record<DeviceSectionKey, boolean>>
+export type SectionsCollapsed = Record<SidebarSectionKey, boolean> & Partial<Record<DeviceSectionKey | CustomSectionKey, boolean>>
 
 export function parseSectionsCollapsed(raw: unknown): SectionsCollapsed {
   const source = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out = {} as SectionsCollapsed
   for (const key of SIDEBAR_SECTION_KEYS) out[key] = source[key] === true
   for (const [key, value] of Object.entries(source)) {
-    if (isDeviceSectionKey(key) && typeof value === 'boolean') {
+    if ((isDeviceSectionKey(key) || isCustomSectionKey(key)) && typeof value === 'boolean') {
       out[key] = value
     }
   }

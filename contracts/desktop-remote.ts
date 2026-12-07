@@ -4,7 +4,7 @@ export const DESKTOP_REMOTE_PROTOCOL_VERSION = 1;
 export const DESKTOP_REMOTE_CHANNELS = [
   'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:fork',
   'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',
-  'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace',
+  'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace', 'session:move-to-project',
   'session:file-changes', 'session:background-processes', 'session:background-process-output', 'session:stop-background-process',
   'session:get-main-model', 'session:set-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:set-thinking-level', 'session:get-fast-mode', 'session:set-fast-mode',

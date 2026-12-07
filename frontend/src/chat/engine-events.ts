@@ -374,6 +374,10 @@ export interface SessionInfo {
   // the directory it runs in: a worktree session carries its
   // origin repository here so the sidebar files it under that project.
   projectRoot?: string | null
+  // True when the user explicitly removed this conversation from any project while
+  // keeping its working directory intact; prevents re-inferring project membership
+  // from `workdir` under project-grouped views.
+  projectless?: boolean
   isWorking?: boolean
   archived?: boolean
   role?: string

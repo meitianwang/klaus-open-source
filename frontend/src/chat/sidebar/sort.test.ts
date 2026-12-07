@@ -46,6 +46,8 @@ describe('sort mode persistence', () => {
     try {
       storeSortMode('priority')
       expect(readStoredSortMode()).toBe('priority')
+      storeSortMode('manual')
+      expect(readStoredSortMode()).toBe('manual')
       storeSortMode('updated_at')
       expect(readStoredSortMode()).toBe('updated_at')
     } finally {

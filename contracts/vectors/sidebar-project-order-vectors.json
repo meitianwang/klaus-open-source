@@ -76,6 +76,6 @@
     "singleAxisList": "the section is one flat column of groups — there are no sub-lists, so a strategy that handles nested containers is not needed and neighbours never reorder mid-drag",
     "autoScrollOnlyRealScrollContainers": "autoScroll canScroll accepts ONLY elements whose computed overflow-y is auto or scroll AND whose rect contains the pointer. Overflow-hidden shells (html, body, #app, #sidebar) must never be scroll targets: a hidden-overflow box is still programmatically scrollable in Chromium, and the lifted overlay is portalled to the body, so while it hangs near the window's bottom edge the body's scroll height exceeds its client height and an unrestricted auto-scroller drags the WHOLE interface upward, leaving header rows clipped off the top and window background below the footer after release",
     "shellScrollResetOnGestureEnd": "on drag end and cancel, every overflow-hidden shell box (documentElement, body, #app, #sidebar) is reset to scrollTop 0, so a finished gesture always leaves the shell exactly where it was",
-    "belowTwoRowsNotReorderable": "reorderable is false with fewer than two rows: nothing to reorder against, and the drag listeners are not attached at all"
+    "belowTwoRowsNotReorderable": "reorderable is false with fewer than two rows or while organized by disk folder; canDrag remains enabled in project mode via allowExternalDrag so a single project can still be dragged onto Pinned or a custom section"
   }
 }
