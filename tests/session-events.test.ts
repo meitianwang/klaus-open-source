@@ -845,4 +845,33 @@ h.test('turn completion persistence failures mark the live session binding stale
   assertEqual(f.state.isStale('conversation'), true, 'poisoned rollout marks the binding stale so retry reopens from disk');
 });
 
+h.test('ChatEventForwarder coalesces consecutive string tool progress chunks within a frame and bounds the retained tail', () => {
+  const batches: Json[][] = [];
+  const forwarder = new ChatEventForwarder((_channel, value) => {
+    batches.push((Array.isArray(value) ? value : [value]) as Json[]);
+  });
+  for (let index = 0; index < 1_000; index++) {
+    forwarder.enqueue([{
+      type: 'progress',
+      sessionId: 'conversation',
+      toolName: '',
+      toolCallId: 'bash-1',
+      content: `SCRIPT ERROR: frame ${index}\n`,
+    }]);
+  }
+  forwarder.enqueue([
+    { type: 'progress', sessionId: 'conversation', toolName: '', toolCallId: 'bash-2', content: 'other tool\n' },
+    { type: 'progress', sessionId: 'conversation', toolName: '', toolCallId: 'bash-2', content: 'second line\n' },
+  ]);
+  assertEqual(batches.length, 0, 'coalesced progress bursts wait for the frame timer instead of forcing 256-item synchronous flushes');
+  forwarder.close();
+  assertEqual(batches.length, 1, 'close flushes one coalesced batch');
+  assertEqual(batches[0]!.length, 2, 'each tool call collapses its consecutive string chunks into one frame');
+  const first = batches[0]![0] as Record<string, Json>;
+  const second = batches[0]![1] as Record<string, Json>;
+  assertEqual(typeof first.content === 'string' && first.content.length <= 64 * 1024, true, 'coalesced content stays within the batch cap');
+  assertEqual(typeof first.content === 'string' && first.content.endsWith('SCRIPT ERROR: frame 999\n'), true, 'latest tail is preserved');
+  assertEqual(second.content, 'other tool\nsecond line\n', 'separate tool call preserves exact concatenated output');
+});
+
 void h.finish(join(__dirname, 'session-events-result.json'), 'session-events').then(code => process.exit(code));

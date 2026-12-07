@@ -21,6 +21,25 @@ import { needsCursorReadoption } from '../services/subscription-auth';
 
 type Emit = (channel: string, payload: Json) => void;
 
+const MAX_BATCHED_PROGRESS_CHARS = 64 * 1024;
+
+function tryCoalesceToolProgress(previous: Json | undefined, next: Json): Json | undefined {
+  const prevObj = object(previous), nextObj = object(next);
+  if (!prevObj || !nextObj) return undefined;
+  if (prevObj.type !== 'progress' || nextObj.type !== 'progress') return undefined;
+  if (typeof prevObj.content !== 'string' || typeof nextObj.content !== 'string') return undefined;
+  if (prevObj.sessionId !== nextObj.sessionId || prevObj.toolCallId !== nextObj.toolCallId || prevObj.toolName !== nextObj.toolName) return undefined;
+  if (Object.keys(prevObj).length !== Object.keys(nextObj).length) return undefined;
+  for (const key of Object.keys(prevObj)) {
+    if (key !== 'content' && prevObj[key] !== nextObj[key]) return undefined;
+  }
+  const combined = prevObj.content + nextObj.content;
+  const content = combined.length > MAX_BATCHED_PROGRESS_CHARS
+    ? combined.slice(combined.length - MAX_BATCHED_PROGRESS_CHARS)
+    : combined;
+  return { ...prevObj, content };
+}
+
 /** One queue for every chat source; separate approval pushes flush it first. */
 export class ChatEventForwarder {
   private pending: Json[] = [];
@@ -33,6 +52,11 @@ export class ChatEventForwarder {
     if (this.closed || !events.length) return;
     this.observe?.(events);
     for (const event of events) {
+      const merged = this.pending.length ? tryCoalesceToolProgress(this.pending[this.pending.length - 1], event) : undefined;
+      if (merged !== undefined) {
+        this.pending[this.pending.length - 1] = merged;
+        continue;
+      }
       this.pending.push(event);
       if (this.pending.length === 256) this.flush();
     }
