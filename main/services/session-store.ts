@@ -451,6 +451,75 @@ function ensureTables(db: DatabaseSync, configRoot: string): void {
     }
     put(db, 'migrated.antigravity_harness_models_v1', '1');
   }
+  if (!get(db, 'migrated.codex_retired_gpt56_v1')) {
+    const retiredCodexIds: Record<string, string> = {
+      'gpt-5.6-sol': 'gpt-6.2-sol',
+      'gpt-5.6-terra': 'gpt-6.1-terra',
+    };
+    const rewriteCodexSelection = (value: string): string => {
+      if (!value.startsWith('codex:')) return value;
+      const replacement = retiredCodexIds[value.slice('codex:'.length).toLowerCase()];
+      return replacement ? `codex:${replacement}` : value;
+    };
+    const now = Date.now();
+    for (const key of [
+      'composer.main_model',
+      'composer.last_model:codex',
+      'advisor.model',
+      'orchestrator.model',
+      'feature_models.title',
+      'feature_models.prediction',
+      'feature_models.memory',
+      'feature_models.voice_refinement',
+    ]) {
+      const stored = get(db, key);
+      if (typeof stored === 'string' && stored) {
+        const next = rewriteCodexSelection(stored);
+        if (next !== stored) put(db, key, next);
+      }
+    }
+    const sessions = db.prepare("SELECT session_id, mode FROM session_main_models WHERE source = 'codex'")
+      .all() as Array<{ session_id: string; mode: string }>;
+    const updateSession = db.prepare('UPDATE session_main_models SET mode = ?, updated_at = ? WHERE session_id = ?');
+    for (const row of sessions) {
+      const next = rewriteCodexSelection(String(row.mode));
+      if (next !== row.mode) updateSession.run(next, now, String(row.session_id));
+    }
+    const globalTiers = get(db, 'model_tiers:global');
+    if (globalTiers) {
+      try {
+        const mapping: Record<string, unknown> = JSON.parse(globalTiers);
+        let changed = false;
+        for (const tier of ['high', 'medium', 'low']) {
+          const ref = mapping[tier] as { source?: string; modelId?: string } | null | undefined;
+          const replacement = ref?.source === 'codex' && typeof ref.modelId === 'string'
+            ? retiredCodexIds[ref.modelId.toLowerCase()] : undefined;
+          if (ref && replacement) { mapping[tier] = { ...ref, modelId: replacement }; changed = true; }
+        }
+        if (changed) put(db, 'model_tiers:global', JSON.stringify(mapping));
+      } catch { /* a corrupt row is left for the reader to reject */ }
+    }
+    const legacyTiers = get(db, 'model_tiers:codex');
+    if (legacyTiers) {
+      try {
+        const mapping: Record<string, unknown> = JSON.parse(legacyTiers);
+        let changed = false;
+        for (const tier of ['high', 'medium', 'low']) {
+          const id = mapping[tier];
+          if (typeof id === 'string') {
+            const replacement = retiredCodexIds[id.toLowerCase()]
+              ?? (id.startsWith('codex:') ? retiredCodexIds[id.slice('codex:'.length).toLowerCase()] : undefined);
+            if (replacement) {
+              mapping[tier] = id.startsWith('codex:') ? `codex:${replacement}` : replacement;
+              changed = true;
+            }
+          }
+        }
+        if (changed) put(db, 'model_tiers:codex', JSON.stringify(mapping));
+      } catch { /* preserve malformed legacy rows untouched */ }
+    }
+    put(db, 'migrated.codex_retired_gpt56_v1', '1');
+  }
 }
 
 /** The original Codex table and default remain the migration source for that account. */

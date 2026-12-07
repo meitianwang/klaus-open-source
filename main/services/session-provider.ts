@@ -30,7 +30,8 @@ async function resolveMainProvider(sessionId: string, deps: SessionProviderDeps)
       if (latest.mode !== saved.mode || latest.source !== saved.source) throw new IpcHandlerError('MODEL_SELECTION_CHANGED', 'The model selection changed while the session was starting. Try again.');
     };
     ensureUnchanged();
-    if (['high', 'medium', 'low'].includes(saved.mode)) {
+    if (['high', 'medium', 'low'].includes(saved.mode)
+      || (saved.mode !== 'auto' && selection !== saved.mode)) {
       pinSessionModel(root, sessionId, selection);
       saved.mode = selection;
     }

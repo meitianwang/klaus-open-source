@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { ComposerService } from '../main/services/composer';
+import { resolveSessionProvider } from '../main/services/session-provider';
+import { kvGet, withSettingsTransaction } from '../main/services/settings';
 import {
   applySessionUltraSelection,
   forgetEphemeralPreferences,
@@ -320,6 +322,70 @@ h.test('switching into an unremembered subscription model adopts its declared de
 
   await composer.setModel({ sessionId: 'sub-chat', source: 'subscription', mode: 'subscription:opus' });
   assertEqual(readSessionThinkingLevel('sub-chat', root), 'high', 'returning to Opus 5.5 restores the user explicit high choice');
+});
+
+h.test('retired Codex GPT-5.6 preferences migrate across settings, sessions, and tiers', () => {
+  const root = freshRoot();
+  readSessionModel('seed', root);
+  withSettingsTransaction(root, db => {
+    const put = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    put.run('composer.main_model', 'codex:gpt-5.6-sol');
+    put.run('composer.last_model:codex', 'codex:gpt-5.6-terra');
+    put.run('advisor.model', 'codex:gpt-5.6-sol');
+    put.run('orchestrator.model', 'codex:gpt-5.6-terra');
+    put.run('feature_models.memory', 'codex:gpt-5.6-terra');
+    put.run('model_tiers:global', JSON.stringify({
+      high: { source: 'codex', modelId: 'gpt-5.6-sol' },
+      medium: { source: 'codex', modelId: 'gpt-5.6-terra' },
+      low: { source: 'codex', modelId: 'gpt-5.6-luna' },
+    }));
+    put.run('model_tiers:codex', JSON.stringify({
+      high: 'gpt-5.6-sol',
+      medium: 'codex:gpt-5.6-terra',
+      low: 'gpt-5.6-luna',
+    }));
+    db.prepare('INSERT OR REPLACE INTO session_main_models (session_id, mode, source, updated_at) VALUES (?, ?, ?, ?)')
+      .run('legacy-sol', 'codex:gpt-5.6-sol', 'codex', 1);
+    db.prepare('INSERT OR REPLACE INTO session_main_models (session_id, mode, source, updated_at) VALUES (?, ?, ?, ?)')
+      .run('legacy-terra', 'codex:gpt-5.6-terra', 'codex', 1);
+    db.prepare('INSERT OR REPLACE INTO session_main_models (session_id, mode, source, updated_at) VALUES (?, ?, ?, ?)')
+      .run('active-luna', 'codex:gpt-5.6-luna', 'codex', 1);
+    db.prepare('DELETE FROM settings WHERE key = ?').run('migrated.codex_retired_gpt56_v1');
+  });
+
+  assertEqual(readSessionModel('legacy-sol', root).mode, 'codex:gpt-6.2-sol', 'legacy sol session migrates to gpt-6.2-sol');
+  assertEqual(readSessionModel('legacy-terra', root).mode, 'codex:gpt-6.1-terra', 'legacy terra session migrates to gpt-6.1-terra');
+  assertEqual(readSessionModel('active-luna', root).mode, 'codex:gpt-5.6-luna', 'active gpt-5.6-luna session stays unchanged');
+  assertEqual(kvGet('composer.main_model', root), 'codex:gpt-6.2-sol', 'global default model migrates');
+  assertEqual(kvGet('composer.last_model:codex', root), 'codex:gpt-6.1-terra', 'remembered codex model migrates');
+  assertEqual(kvGet('advisor.model', root), 'codex:gpt-6.2-sol', 'advisor target migrates');
+  assertEqual(kvGet('orchestrator.model', root), 'codex:gpt-6.1-terra', 'orchestrator target migrates');
+  assertEqual(kvGet('feature_models.memory', root), 'codex:gpt-6.1-terra', 'feature target migrates');
+  const globalTiers = JSON.parse(String(kvGet('model_tiers:global', root))) as Record<string, { source: string; modelId: string }>;
+  assertEqual(globalTiers.high?.modelId, 'gpt-6.2-sol', 'global high tier migrates');
+  assertEqual(globalTiers.medium?.modelId, 'gpt-6.1-terra', 'global medium tier migrates');
+  assertEqual(globalTiers.low?.modelId, 'gpt-5.6-luna', 'global low tier stays unchanged');
+  const codexTiers = JSON.parse(String(kvGet('model_tiers:codex', root))) as Record<string, string>;
+  assertEqual(codexTiers.high, 'gpt-6.2-sol', 'codex high tier migrates');
+  assertEqual(codexTiers.medium, 'codex:gpt-6.1-terra', 'codex medium tier keeps prefix and migrates');
+  assertEqual(codexTiers.low, 'gpt-5.6-luna', 'codex low tier stays unchanged');
+});
+
+h.test('resolveSessionProvider pins a migrated concrete selection onto that conversation only', async () => {
+  const root = freshRoot();
+  setSessionModel('retire-send', 'codex:gpt-5.6-terra', 'codex', root, { updateDefaults: false });
+  const resolved = await resolveSessionProvider('retire-send', {
+    configRoot: root,
+    request: async (method): Promise<Json> => {
+      if (method === 'model/selection/resolve') return { source: 'codex', selection: 'codex:gpt-6.1-terra' };
+      return {};
+    },
+  });
+  assertEqual(resolved.kind, 'engineModel', 'provider resolves migrated selection');
+  if (resolved.kind === 'engineModel') {
+    assertEqual(resolved.selection, 'codex:gpt-6.1-terra', 'resolved selection adopts replacement model');
+  }
+  assertEqual(readSessionModel('retire-send', root).mode, 'codex:gpt-6.1-terra', 'conversation row is updated to replacement model');
 });
 
 void (async () => {
