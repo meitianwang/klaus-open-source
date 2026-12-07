@@ -1099,3 +1099,126 @@
   margin-top: 2px;
 }
 
+/* Subtle remote-computer indicator on ungrouped chats and unified project rows. */
+.s-host-badge,
+.project-sb-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  max-width: 108px;
+  min-width: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-xxs);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  color: var(--fg-tertiary);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.s-host-badge-name,
+.project-sb-host-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.s-host-dot {
+  display: inline-block;
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--fg-quaternary);
+}
+
+.s-host-dot:global(.is-online) {
+  background: var(--status-ok, #22c55e);
+}
+
+.s-host-dot:global(.is-reconnecting) {
+  background: var(--warning, #f59e0b);
+}
+
+/* Connection-group lead icon + live status dot when organized by connection. */
+.project-connection-lead {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+}
+
+.project-connection-lead svg {
+  width: 16px;
+  height: 16px;
+}
+
+.project-connection-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--bg-secondary, var(--bg));
+  background: var(--fg-quaternary);
+}
+
+.project-connection-dot:global(.is-online) {
+  background: var(--status-ok, #22c55e);
+}
+
+.project-connection-dot:global(.is-reconnecting) {
+  background: var(--warning, #f59e0b);
+}
+
+.project-connection-empty {
+  padding: 4px 8px 6px 28px;
+  color: var(--fg-quaternary);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+/* Section-level Show more / Show less control and infinite-scroll sentinel. */
+.sidebar-section-more {
+  align-self: flex-start;
+  min-height: calc(var(--text-body) * 1.5 + 8px);
+  margin: 1px 0 4px 20px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-quaternary);
+  cursor: pointer;
+  font-family: var(--font);
+  font-size: var(--text-body);
+}
+
+.sidebar-section-more:hover,
+.sidebar-section-more:focus-visible {
+  outline: none;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg-secondary);
+  box-shadow: none;
+}
+
+.sidebar-infinite-sentinel {
+  width: 100%;
+  min-height: 1px;
+  pointer-events: none;
+}
+
+/* Top-level section drag dimming when dragging a section header. */
+.sidebar-task-section-dragging {
+  opacity: 0.3;
+}
+
+

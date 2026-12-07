@@ -30,6 +30,9 @@ const LABELS: Record<string, string> = {
   device_section_offline_hint: 'Offline · cached chats available',
   device_reconnect_action: 'Reconnect',
   project_threads_show_more: 'Show more',
+  sidebar_connections: 'Connections',
+  sidebar_show_less: 'Show less',
+  sidebar_no_chats: 'No chats',
   sidebar_badge_working: 'Working',
   sidebar_badge_attention: 'Needs attention',
   project_menu: 'Project menu',
@@ -684,3 +687,154 @@ describe('connected remote device sections', () => {
     expect(html).toContain('Cached conversation')
   })
 })
+
+describe('unified sidebar organization modes, section ordering, and expandable pagination', () => {
+  test('By project mode integrates remote projects and remote ungrouped chats with subtle host tags and zero forbidden tooltips', () => {
+    const html = render(snapshot({
+      organizeMode: 'project',
+      pinned: {
+        rows: [row('device:mac-studio:p1', {
+          title: 'Pinned remote chat',
+          pinned: true,
+          remoteHostName: 'Mac Studio',
+          remoteHostStatus: 'online',
+        })],
+        collapsed: false,
+        collapsedBadge: null,
+      },
+      projects: {
+        rows: [
+          project('/work/local-app', { name: 'local-app' }),
+          project('device:mac-studio:/work/engine', {
+            name: 'engine',
+            workdir: '/work/engine',
+            remoteHostId: 'mac-studio',
+            remoteHostName: 'Mac Studio',
+            remoteHostStatus: 'online',
+            expanded: true,
+            threads: { rows: [row('device:mac-studio:t1', { title: 'Remote project thread' })], more: false },
+          }),
+        ],
+        collapsed: false,
+        collapsedBadge: null,
+        more: true,
+        canShowLess: false,
+      },
+      recent: {
+        rows: [
+          row('local-r1', { title: 'Local recent chat' }),
+          row('device:mac-studio:r1', {
+            title: 'Remote projectless chat',
+            remoteHostName: 'Mac Studio',
+            remoteHostStatus: 'online',
+          }),
+        ],
+        collapsed: false,
+        collapsedBadge: null,
+        more: true,
+        paginationMode: 'infiniteScroll',
+      },
+    }))
+
+    expect(html).toContain('>Projects<')
+    expect(html).toContain('Pinned remote chat')
+    expect(html).toContain('Remote project thread')
+    expect(html).toContain('Remote projectless chat')
+    expect(html).toContain('Mac Studio')
+    expect(html).toContain('data-projects-show-more=""')
+    expect(html).toContain('data-sidebar-infinite-sentinel=""')
+    expect(html).not.toContain('data-section-show-more="recent"')
+
+    const withoutRowActions = html.replace(/<button[^>]*data-session-action="(?:pin|archive)"[^>]*>[\s\S]*?<\/button>/g, '')
+    expect(html).not.toMatch(/\stitle="/)
+    expect(withoutRowActions).not.toContain('data-klaus-tip')
+  })
+
+  test('moving Recent above Projects switches Recent from infinite scroll to Show more / Show less button pagination', () => {
+    const truncated = render(snapshot({
+      organizeMode: 'project',
+      sectionOrder: ['pinned', 'recent', 'projects', 'channels'],
+      projects: { rows: [project('/work/app', { name: 'app' })], collapsed: false, collapsedBadge: null },
+      recent: {
+        rows: [row('r1', { title: 'Chat 1' })],
+        collapsed: false,
+        collapsedBadge: null,
+        more: true,
+        canShowLess: false,
+        paginationMode: 'button',
+      },
+    }))
+    expect(truncated.indexOf('data-section-toggle="recent"')).toBeLessThan(truncated.indexOf('data-section-toggle="projects"'))
+    expect(truncated).toContain('data-section-show-more="recent"')
+    expect(truncated).not.toContain('data-sidebar-infinite-sentinel=""')
+
+    const fullyExpanded = render(snapshot({
+      organizeMode: 'project',
+      sectionOrder: ['pinned', 'recent', 'projects', 'channels'],
+      projects: { rows: [project('/work/app', { name: 'app' }), project('/work/b', { name: 'b' })], collapsed: false, collapsedBadge: null, more: false, canShowLess: true },
+      recent: {
+        rows: [row('r1', { title: 'Chat 1' }), row('r2', { title: 'Chat 2' })],
+        collapsed: false,
+        collapsedBadge: null,
+        more: false,
+        canShowLess: true,
+        paginationMode: 'button',
+      },
+    }))
+    expect(fullyExpanded).toContain('data-section-show-less="recent"')
+    expect(fullyExpanded).toContain('data-projects-show-less=""')
+  })
+
+  test('By connection mode switches section heading to Connections and renders computer groups with offline notice', () => {
+    const html = render(snapshot({
+      organizeMode: 'connection',
+      projects: {
+        rows: [
+          project('conn:local', {
+            name: 'This computer',
+            connectionKind: 'local',
+            expanded: true,
+            threads: { rows: [row('local-1', { title: 'Local task' })], more: false },
+          }),
+          project('conn:host:win-pc', {
+            name: 'Home PC',
+            connectionKind: 'remote',
+            remoteHostId: 'win-pc',
+            remoteHostName: 'Home PC',
+            remoteHostStatus: 'offline',
+            expanded: true,
+            threads: null,
+          }),
+        ],
+        collapsed: false,
+        collapsedBadge: null,
+      },
+      recent: { rows: [], collapsed: false, collapsedBadge: null },
+    }))
+
+    expect(html).toContain('>Connections<')
+    expect(html).toContain('data-connection-kind="local"')
+    expect(html).toContain('data-connection-kind="remote"')
+    expect(html).toContain('Local task')
+    expect(html).toContain('Offline · cached chats available')
+    expect(html).toContain('Reconnect')
+    expect(html).toContain('No chats')
+
+    const withoutRowActions = html.replace(/<button[^>]*data-session-action="(?:pin|archive)"[^>]*>[\s\S]*?<\/button>/g, '')
+    expect(html).not.toMatch(/\stitle="/)
+    expect(withoutRowActions).not.toContain('data-klaus-tip')
+  })
+
+  test('In one list mode hides Projects and keeps Recent header and sort trigger mounted even when empty', () => {
+    const html = render(snapshot({
+      organizeMode: 'list',
+      projects: { rows: [project('/work/app', { name: 'app' })], collapsed: false, collapsedBadge: null, hidden: true },
+      recent: { rows: [], collapsed: false, collapsedBadge: null, keepVisibleWhenEmpty: true, paginationMode: 'infiniteScroll' },
+    }))
+    expect(html).not.toContain('data-section-toggle="projects"')
+    expect(html).toContain('data-section-toggle="recent"')
+    expect(html).toContain('No chats')
+    expect(html).toContain('aria-haspopup="menu"')
+  })
+})
+

@@ -2,17 +2,20 @@
 // session model and one row implementation. Automation executions are ordinary
 // sessions with a source marker; their definitions and history stay in Scheduled.
 import { createRoot } from 'react-dom/client'
+import { createPortal } from 'react-dom'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
-import { useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { escapeHtml } from '../transcript/factories'
-import type { AnySidebarSectionKey, CollapsedBadge, DeviceSectionKey } from './collapse'
+import { SIDEBAR_SECTION_KEYS, type AnySidebarSectionKey, type CollapsedBadge, type DeviceSectionKey, type SidebarSectionKey } from './collapse'
 import type { SidebarSortMode } from './sort'
+import type { RecentPaginationMode, SidebarOrganizeMode } from './organize'
 import { MarqueeText } from './marquee-text'
 import { InlineRenameInput, useInlineRenameForRow } from './inline-rename'
 import type { SessionWaitingKind } from './attention'
+import { dropPlacement, dropTargetFrom, moveBefore } from './project-order'
 import { ProjectDropIndicator, ProjectReorderList, useProjectGroupDrag, useProjectReorder } from './project-reorder'
 import styles from './sidebar.module.css'
 
@@ -47,6 +50,9 @@ export interface SessionRowSpec {
   unreadCount: number
   /** A friend message that awaits the user's reply parks a static pill. */
   friendAwaiting?: boolean
+  /** Remote computer label shown on ungrouped rows (`Pinned` and `Recent`). */
+  remoteHostName?: string | null
+  remoteHostStatus?: string | null
 }
 
 /** A thread row inside a project group. Rows inside a project group carry no
@@ -62,6 +68,12 @@ export interface ProjectRowSpec {
   /** A friend folder: grouped by friendship, no project menu and no new-chat. */
   isFriend?: boolean
   workspaceId?: string | null
+  /** Remote host metadata for remote projects/workspaces or connection groups. */
+  remoteHostId?: string | null
+  remoteHostName?: string | null
+  remoteHostStatus?: string | null
+  /** Present when organized by connection (`conn:local` or `conn:host:<id>`). */
+  connectionKind?: 'local' | 'remote'
   active: boolean
   expanded: boolean
   justOpened: boolean
@@ -94,6 +106,23 @@ export interface SidebarSectionSpec<T> {
 export interface ProjectsSectionSpec extends SidebarSectionSpec<ProjectRowSpec> {
   /** A reorder commit is in flight. */
   reorderPending?: boolean
+  /** Additional project folders exist beyond the collapsed preview cap. */
+  more?: boolean
+  /** True when the folder list was expanded and can collapse back to preview. */
+  canShowLess?: boolean
+  /** Hidden when `organizeMode === 'list'`. */
+  hidden?: boolean
+}
+
+export interface RecentSectionSpec extends SidebarSectionSpec<SessionRowSpec> {
+  /** Additional conversations remain beyond the active window. */
+  more?: boolean
+  /** True when button pagination expanded the list and can collapse back. */
+  canShowLess?: boolean
+  /** `infiniteScroll` at the sidebar tail; `button` when another section sits below. */
+  paginationMode?: RecentPaginationMode
+  /** Keep the section header mounted even with 0 rows (used in `list` mode). */
+  keepVisibleWhenEmpty?: boolean
 }
 
 export interface RemoteDeviceSectionSpec {
@@ -112,8 +141,12 @@ export interface SidebarSnapshot {
   pinned: SidebarSectionSpec<SessionRowSpec>
   channels: SidebarSectionSpec<SessionRowSpec>
   projects: ProjectsSectionSpec
-  recent: SidebarSectionSpec<SessionRowSpec>
-  /** Connected remote computers rendered as independent foldable device sections. */
+  recent: RecentSectionSpec
+  /** Active sidebar grouping mode (`project` | `connection` | `list`). */
+  organizeMode?: SidebarOrganizeMode
+  /** Persisted top-level section order. */
+  sectionOrder?: SidebarSectionKey[]
+  /** Connected remote computers rendered as independent foldable device sections (legacy fallback). */
   remoteDevices?: RemoteDeviceSectionSpec[]
   /** Active ordering; drives the sort action's aria-label so
    *  React re-renders own every attribute on the button. */
@@ -132,8 +165,13 @@ export interface SidebarActions {
   /** Reveal ten more threads in a group (5 shown first, then +10 per press;
    *  there is no "show less" inside a project group). */
   showMoreThreads(key: string): void
+  showMoreProjects?(): void
+  showLessProjects?(): void
+  loadMoreRecent?(): void
+  showLessRecent?(): void
   toggleSection(section: AnySidebarSectionKey): void
   addProjectFromSection(): void
+  connectRemoteComputer?(): void
   addRemoteProject?(hostId: string): void
   newRemoteDeviceChat?(hostId: string): void
   reconnectRemoteDevice?(hostId: string): void
@@ -143,6 +181,9 @@ export interface SidebarActions {
    *  top-to-bottom key list, not an index pair: the host stores that list, and it
    *  stays correct if a row appears or vanishes between the drag and the write. */
   reorderProjects(keys: string[]): void
+  reorderConnections?(keys: string[]): void
+  reorderSections?(keys: SidebarSectionKey[]): void
+  moveSection?(section: SidebarSectionKey, delta: -1 | 1): void
   /** Snooze a Needs-input wait for 60s. */
   snoozeInput(sessionId: string, requestId: string): void
   /** Open the sidebar ordering menu anchored to the section
@@ -193,9 +234,18 @@ function sessionRowPrefixHtml(row: SessionRowSpec): string {
   return `${leadHtml(leadState)}${automationHtml}${badgeHtml}${worktreeBadgeHtml}`
 }
 
+function hostDotClass(status: string | null | undefined): string {
+  if (status === 'online') return ' is-online'
+  if (status === 'reconnecting') return ' is-reconnecting'
+  return ''
+}
+
 function sessionRowSuffixHtml(row: SessionRowSpec): string {
+  const hostHtml = row.remoteHostName
+    ? `<span class="${styles['s-host-badge']}"><span class="${styles['s-host-dot']}${hostDotClass(row.remoteHostStatus)}" aria-hidden="true"></span><span class="${styles['s-host-badge-name']}">${escapeHtml(row.remoteHostName)}</span></span>`
+    : ''
   const draftHtml = row.draft ? `<span class="s-draft-badge">${escapeHtml(tt('draft_badge'))}</span>` : ''
-  return `${row.branchIconHtml}${draftHtml}${statusChipHtml(row)}`
+  return `${hostHtml}${row.branchIconHtml}${draftHtml}${statusChipHtml(row)}`
 }
 
 // ==================== waiting-state chips ====================
@@ -364,7 +414,7 @@ function collapsedBadgeHtml(badge: CollapsedBadge): string {
  *  The prop is named `label`, not `title`, because a `title=` attribute on a
  *  sidebar surface would be a tooltip and the tooltip-policy guard is
  *  deliberately strict about that (AGENTS.md). */
-function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, trailing }: {
+function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, trailing, onSectionPointerDown, suppressToggleRef }: {
   label: string
   sectionKey: AnySidebarSectionKey
   collapsed: boolean
@@ -372,7 +422,10 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, 
   actions: SidebarActions
   leading?: React.ReactNode
   trailing?: React.ReactNode
+  onSectionPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
+  suppressToggleRef?: React.MutableRefObject<boolean>
 }) {
+  const isTopLevelSection = (SIDEBAR_SECTION_KEYS as readonly string[]).includes(sectionKey)
   return (
     <div className={styles['sidebar-section-head']}>
       <button
@@ -380,7 +433,23 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, 
         className={styles['sidebar-section-toggle'] + (collapsed ? ' is-collapsed' : '')}
         data-section-toggle={sectionKey}
         aria-expanded={collapsed ? 'false' : 'true'}
-        onClick={() => actions.toggleSection(sectionKey)}
+        onPointerDown={onSectionPointerDown}
+        onKeyDown={(e) => {
+          if (!isTopLevelSection || !e.altKey) return
+          if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+          e.preventDefault()
+          e.stopPropagation()
+          actions.moveSection?.(sectionKey as SidebarSectionKey, e.key === 'ArrowUp' ? -1 : 1)
+        }}
+        onClick={(e) => {
+          if (suppressToggleRef?.current) {
+            suppressToggleRef.current = false
+            e.preventDefault()
+            e.stopPropagation()
+            return
+          }
+          actions.toggleSection(sectionKey)
+        }}
       >
         {leading}
         <span className={styles['sidebar-section-label']}>{label}</span>
@@ -398,20 +467,112 @@ function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, 
   )
 }
 
-function SessionSection({ label, sectionKey, section, actions, trailing }: {
+function InfiniteScrollSentinel({ onLoadMore }: { onLoadMore: () => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const callbackRef = useRef(onLoadMore)
+  callbackRef.current = onLoadMore
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return
+    if (typeof IntersectionObserver === 'undefined') return
+    const scrollRoot = node.closest('.sidebar-scroll')
+    let fired = false
+    const observer = new IntersectionObserver((entries) => {
+      if (fired) return
+      if (entries.some(entry => entry.isIntersecting)) {
+        fired = true
+        observer.disconnect()
+        callbackRef.current()
+      }
+    }, {
+      root: scrollRoot instanceof Element ? scrollRoot : null,
+      rootMargin: '160px 0px',
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  return <div ref={ref} className={styles['sidebar-infinite-sentinel']} data-sidebar-infinite-sentinel="" />
+}
+
+function SessionSection({
+  label,
+  sectionKey,
+  section,
+  actions,
+  trailing,
+  more,
+  canShowLess,
+  paginationMode,
+  keepVisibleWhenEmpty,
+  onShowMore,
+  onShowLess,
+  sectionRef,
+  dragging,
+  onSectionPointerDown,
+  suppressToggleRef,
+}: {
   label: string
   sectionKey: AnySidebarSectionKey
   section: SidebarSectionSpec<SessionRowSpec>
   actions: SidebarActions
   trailing?: React.ReactNode
+  more?: boolean
+  canShowLess?: boolean
+  paginationMode?: RecentPaginationMode
+  keepVisibleWhenEmpty?: boolean
+  onShowMore?: () => void
+  onShowLess?: () => void
+  sectionRef?: (node: HTMLElement | null) => void
+  dragging?: boolean
+  onSectionPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
+  suppressToggleRef?: React.MutableRefObject<boolean>
 }) {
-  if (section.rows.length === 0) return null
+  if (section.rows.length === 0 && !keepVisibleWhenEmpty) return null
   return (
-    <section className={styles['sidebar-task-section']}>
-      <SectionHeader label={label} sectionKey={sectionKey} collapsed={section.collapsed} badge={section.collapsedBadge} actions={actions} trailing={trailing} />
+    <section
+      ref={sectionRef}
+      data-sidebar-section={sectionKey}
+      className={styles['sidebar-task-section'] + (dragging ? ` ${styles['sidebar-task-section-dragging']}` : '')}
+    >
+      <SectionHeader
+        label={label}
+        sectionKey={sectionKey}
+        collapsed={section.collapsed}
+        badge={section.collapsedBadge}
+        actions={actions}
+        trailing={trailing}
+        onSectionPointerDown={onSectionPointerDown}
+        suppressToggleRef={suppressToggleRef}
+      />
       {section.collapsed ? null : (
         <div className={styles['sidebar-task-section-body']}>
           {section.rows.map(row => <SessionRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
+          {section.rows.length === 0 && keepVisibleWhenEmpty ? (
+            <div className={styles['project-connection-empty']}>{sidebarLabel('sidebar_no_chats', '暂无会话')}</div>
+          ) : null}
+          {more && paginationMode === 'infiniteScroll' ? (
+            <InfiniteScrollSentinel key={section.rows.length} onLoadMore={() => onShowMore?.()} />
+          ) : null}
+          {more && paginationMode !== 'infiniteScroll' ? (
+            <button
+              type="button"
+              className={styles['sidebar-section-more']}
+              data-section-show-more={sectionKey}
+              onClick={(e) => { e.stopPropagation(); onShowMore?.() }}
+            >
+              {sidebarLabel('project_threads_show_more', '展开显示')}
+            </button>
+          ) : null}
+          {!more && canShowLess && paginationMode === 'button' ? (
+            <button
+              type="button"
+              className={styles['sidebar-section-more']}
+              data-section-show-less={sectionKey}
+              onClick={(e) => { e.stopPropagation(); onShowLess?.() }}
+            >
+              {sidebarLabel('sidebar_show_less', '收起')}
+            </button>
+          ) : null}
         </div>
       )}
     </section>
@@ -625,11 +786,37 @@ function ProjectThreadList({ project, actions }: { project: ProjectRowSpec; acti
   }, [project.closing, project.justOpened])
 
   const threads = project.threads
-  if (!threads) return null
+  const isRemoteConnection = project.connectionKind === 'remote'
+  const isConnectionOffline = isRemoteConnection && project.remoteHostStatus !== 'online'
+  const isReconnecting = project.remoteHostStatus === 'reconnecting'
+  if (!threads && !project.connectionKind) return null
+  const rows = threads?.rows ?? []
   return (
     <div className={styles['project-thread-list']} data-project-key={project.key} ref={ref}>
-      {threads.rows.map(row => <ProjectThreadRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
-      {threads.more ? (
+      {isConnectionOffline && project.remoteHostId ? (
+        <div className={styles['sidebar-device-offline-bar']}>
+          <span className={styles['sidebar-device-offline-text']}>
+            {isReconnecting
+              ? sidebarLabel('device_reconnecting', '正在重连…')
+              : sidebarLabel('device_section_offline_hint', '设备离线 · 可浏览已缓存会话')}
+          </span>
+          <button
+            type="button"
+            className={styles['sidebar-device-reconnect-btn']}
+            disabled={isReconnecting}
+            onClick={(e) => { e.stopPropagation(); actions.reconnectRemoteDevice?.(project.remoteHostId!) }}
+          >
+            {isReconnecting
+              ? sidebarLabel('device_reconnecting_short', '重连中')
+              : sidebarLabel('device_reconnect_action', '重新连接')}
+          </button>
+        </div>
+      ) : null}
+      {rows.map(row => <ProjectThreadRow row={row} actions={actions} key={row.renderKey ?? row.id} />)}
+      {project.connectionKind && rows.length === 0 ? (
+        <div className={styles['project-connection-empty']}>{sidebarLabel('sidebar_no_chats', '暂无会话')}</div>
+      ) : null}
+      {threads?.more ? (
         <button
           type="button" className={styles['project-thread-more']}
           onClick={(e) => { e.stopPropagation(); actions.showMoreThreads(project.key) }}
@@ -643,12 +830,49 @@ function ProjectThreadList({ project, actions }: { project: ProjectRowSpec; acti
  *  folder glyph. Identity wins over state: a remote host
  *  keeps its own icon and never swaps, so an SSH project (the remote analogue)
  *  and a multi-folder workspace (the stacked-folder identity) keep theirs too.
- *  Only an ordinary local folder flips open/closed. */
+ *  Only an ordinary folder flips open/closed. */
 function projectFolderIconName(project: ProjectRowSpec, open: boolean): string {
+  if (project.connectionKind) return 'run-mode-local'
   if (project.ssh) return 'project-sb-3'
   if (project.isWorkspace) return 'project-sb-workspace'
   if (project.isFriend) return 'sb-nav-friends'
   return open ? 'project-sb-open' : 'project-sb'
+}
+
+function projectLeadIconHtml(project: ProjectRowSpec, open: boolean): string {
+  if (project.connectionKind === 'remote') {
+    return `<span class="${styles['project-connection-lead']}">${rawIconHtml('run-mode-local')}<span class="${styles['project-connection-dot']}${hostDotClass(project.remoteHostStatus)}" aria-hidden="true"></span></span>`
+  }
+  return rawIconHtml(projectFolderIconName(project, open))
+}
+
+function projectActionControlsHtml(project: ProjectRowSpec): string {
+  if (project.isFriend) return ''
+  if (project.connectionKind === 'local') {
+    const newLabel = sidebarLabel('new_chat', '新建对话')
+    return `
+    <button class="${styles['project-sb-new']}" type="button" aria-label="${escapeHtml(newLabel)}">
+      ${rawIconHtml('chat-project-new-chat')}
+    </button>`
+  }
+  if (project.connectionKind === 'remote') {
+    const moreLabel = sidebarLabel('device_section_more', '{device} 设备菜单').replace('{device}', project.name)
+    const newLabel = sidebarLabel('device_section_new_chat', '在 {device} 上新建会话').replace('{device}', project.name)
+    return `
+    <button class="${styles['project-sb-more']}" type="button" aria-label="${escapeHtml(moreLabel)}">
+      ${rawIconHtml('chat-project-more')}
+    </button>
+    <button class="${styles['project-sb-new']}" type="button" aria-label="${escapeHtml(newLabel)}">
+      ${rawIconHtml('chat-project-new-chat')}
+    </button>`
+  }
+  return `
+    <button class="${styles['project-sb-more']}" type="button" aria-label="${escapeHtml(tt('project_menu'))}">
+      ${rawIconHtml('chat-project-more')}
+    </button>
+    <button class="${styles['project-sb-new']}" type="button" aria-label="${escapeHtml(tt('project_new_chat'))}">
+      ${rawIconHtml('chat-project-new-chat')}
+    </button>`
 }
 
 function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: SidebarActions }) {
@@ -658,6 +882,9 @@ function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: Si
   // The line is a SIBLING above the group, not a child of it: it marks the
   // boundary the group will be inserted at, and a boundary belongs to no group.
   const showsIndicator = reorder?.dropIndicator?.beforeKey === project.key
+  const hostTagHtml = !project.connectionKind && project.remoteHostName
+    ? `<span class="${styles['project-sb-host']}"><span class="${styles['s-host-dot']}${hostDotClass(project.remoteHostStatus)}" aria-hidden="true"></span><span class="${styles['project-sb-host-name']}">${escapeHtml(project.remoteHostName)}</span></span>`
+    : ''
   return (
     <>
       {showsIndicator ? <ProjectDropIndicator /> : null}
@@ -669,6 +896,7 @@ function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: Si
         onPointerDown={drag.row.onPointerDown}
         className={styles['project-sb-item'] + (project.active ? ' active' : '')}
         data-project-key={project.key}
+        data-connection-kind={project.connectionKind}
         tabIndex={0}
         aria-expanded={open ? 'true' : 'false'}
         onClick={(e) => {
@@ -695,26 +923,22 @@ function ProjectRow({ project, actions }: { project: ProjectRowSpec; actions: Si
           actions.toggleProject(project.key)
         }}
         onContextMenu={(e) => {
+          if (project.connectionKind === 'local') return
           e.preventDefault()
           e.stopPropagation()
           actions.projectMenu(project.key, null, { x: e.clientX, y: e.clientY })
         }}
         dangerouslySetInnerHTML={{
           __html: `
-    ${rawIconHtml(projectFolderIconName(project, open))}
+    ${projectLeadIconHtml(project, open)}
     <span class="${styles['project-sb-title']}">${escapeHtml(project.name)}</span>
+    ${hostTagHtml}
     ${open ? '' : `<span class="${styles['project-sb-badge']}">${collapsedBadgeHtml(project.collapsedBadge)}</span>`}
     ${project.isFriend && project.pendingCount ? `<span class="${styles['s-group-count']}" role="status" aria-label="${escapeHtml(sidebarLabel('sidebar_badge_attention', 'Needs attention'))}: ${project.pendingCount}">${project.pendingCount > 99 ? '99+' : project.pendingCount}</span>` : ''}
-    ${project.isFriend ? '' : `
-    <button class="${styles['project-sb-more']}" type="button" aria-label="${escapeHtml(tt('project_menu'))}">
-      ${rawIconHtml('chat-project-more')}
-    </button>
-    <button class="${styles['project-sb-new']}" type="button" aria-label="${escapeHtml(tt('project_new_chat'))}">
-      ${rawIconHtml('chat-project-new-chat')}
-    </button>`}`,
+    ${projectActionControlsHtml(project)}`,
         }}
       />
-      {(project.expanded || project.closing) && project.threads ? (
+      {(project.expanded || project.closing) && (project.threads || project.connectionKind) ? (
         <ProjectThreadList project={project} actions={actions} key={`list-${project.key}`} />
       ) : null}
       </div>
@@ -841,99 +1065,341 @@ function RemoteDeviceSection({ device, actions }: { device: RemoteDeviceSectionS
   )
 }
 
+function SortMenuButton({ snapshot, actions }: { snapshot: SidebarSnapshot; actions: SidebarActions }) {
+  return (
+    <button
+      type="button"
+      className={styles['sidebar-section-action']}
+      aria-haspopup="menu"
+      aria-expanded={snapshot.sortMenuOpen ? 'true' : 'false'}
+      aria-label={snapshot.sortMode === 'priority'
+        ? sidebarLabel('sidebar_sort_priority_desc', 'Needs input and unread chats first')
+        : sidebarLabel('sidebar_sort_updated_desc', 'Sort chats by last updated time')}
+      onClick={(e) => { e.stopPropagation(); actions.openSortMenu(e.currentTarget) }}
+      dangerouslySetInnerHTML={{ __html: rawIconHtml('sidebar-sort') }}
+    />
+  )
+}
+
+interface SectionDragState {
+  activeKey: SidebarSectionKey
+  beforeKey: SidebarSectionKey | null | undefined
+  pointerX: number
+  pointerY: number
+  label: string
+}
+
 export function SidebarRoot({ store, actions }: { store: Store; actions: SidebarActions }) {
   const snapshot = useStore(store, state => state.snapshot)
+  const sectionNodesRef = useRef<Partial<Record<SidebarSectionKey, HTMLElement | null>>>({})
+  const suppressToggleRef = useRef(false)
+  const [sectionDrag, setSectionDrag] = useState<SectionDragState | null>(null)
+
   if (!snapshot) return null
+  const organizeMode: SidebarOrganizeMode = snapshot.organizeMode ?? 'project'
+  const isConnectionMode = organizeMode === 'connection'
+  const isListMode = organizeMode === 'list'
   const remoteDevices = snapshot.remoteDevices ?? []
-  const projectsHeading = remoteDevices.length > 0
-    ? sidebarLabel('local_projects', '本机项目')
-    : sidebarLabel('projects', '项目')
+  const projectsHeading = isConnectionMode
+    ? sidebarLabel('sidebar_connections', '设备')
+    : remoteDevices.length > 0
+      ? sidebarLabel('local_projects', '本机项目')
+      : sidebarLabel('projects', '项目')
+
+  const rawOrder = snapshot.sectionOrder ?? [...SIDEBAR_SECTION_KEYS]
+  const orderedKeys: SidebarSectionKey[] = [
+    ...rawOrder.filter((key): key is SidebarSectionKey => (SIDEBAR_SECTION_KEYS as readonly string[]).includes(key)),
+    ...SIDEBAR_SECTION_KEYS.filter(key => !rawOrder.includes(key)),
+  ]
+  const isSectionVisible = (key: SidebarSectionKey): boolean => {
+    if (key === 'pinned') return snapshot.pinned.rows.length > 0
+    if (key === 'channels') return snapshot.channels.rows.length > 0
+    if (key === 'projects') return !isListMode && !snapshot.projects.hidden
+    return snapshot.recent.rows.length > 0 || snapshot.recent.keepVisibleWhenEmpty === true
+  }
+  const visibleSectionKeys = orderedKeys.filter(isSectionVisible)
+  const canReorderSections = visibleSectionKeys.length > 1 && typeof actions.reorderSections === 'function'
+
+  const sectionLabelOf = (key: SidebarSectionKey): string => {
+    if (key === 'pinned') return sidebarLabel('pinned_chats', '置顶任务')
+    if (key === 'channels') return sidebarLabel('im_sessions', '渠道会话')
+    if (key === 'projects') return projectsHeading
+    return sidebarLabel('recent_chats', '最近任务')
+  }
+
+  const startSectionPointerDrag = (sectionKey: SidebarSectionKey) => (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!canReorderSections || event.button !== 0) return
+    const startX = event.clientX
+    const startY = event.clientY
+    const label = sectionLabelOf(sectionKey)
+    let dragging = false
+    let latestTarget: { beforeKey: string | null } | null = null
+
+    const computeTarget = (clientY: number): { beforeKey: string | null } | null => {
+      const activeNode = sectionNodesRef.current[sectionKey]
+      const activeBox = activeNode?.getBoundingClientRect()
+      const activeRect = activeBox ? { top: activeBox.top, bottom: activeBox.bottom } : { top: clientY - 12, bottom: clientY + 12 }
+      let overKey: SidebarSectionKey | null = null
+      let bestDist = Number.POSITIVE_INFINITY
+      for (const candidate of visibleSectionKeys) {
+        const node = sectionNodesRef.current[candidate]
+        if (!node) continue
+        const box = node.getBoundingClientRect()
+        if (clientY >= box.top && clientY <= box.bottom) {
+          overKey = candidate
+          break
+        }
+        const mid = (box.top + box.bottom) / 2
+        const dist = Math.abs(clientY - mid)
+        if (dist < bestDist) {
+          bestDist = dist
+          overKey = candidate
+        }
+      }
+      if (!overKey) return null
+      const overBox = sectionNodesRef.current[overKey]!.getBoundingClientRect()
+      const placement = dropPlacement(activeRect, clientY, { top: overBox.top, bottom: overBox.bottom })
+      return dropTargetFrom(visibleSectionKeys, sectionKey, overKey, placement)
+    }
+
+    const onMove = (moveEv: PointerEvent) => {
+      const dx = moveEv.clientX - startX
+      const dy = moveEv.clientY - startY
+      if (!dragging && Math.hypot(dx, dy) < 6) return
+      dragging = true
+      suppressToggleRef.current = true
+      latestTarget = computeTarget(moveEv.clientY)
+      setSectionDrag({
+        activeKey: sectionKey,
+        beforeKey: latestTarget ? (latestTarget.beforeKey as SidebarSectionKey | null) : undefined,
+        pointerX: moveEv.clientX,
+        pointerY: moveEv.clientY,
+        label,
+      })
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('pointerup', onUp, true)
+      window.removeEventListener('pointercancel', onCancel, true)
+    }
+
+    const onUp = () => {
+      cleanup()
+      if (dragging) {
+        setSectionDrag(null)
+        if (latestTarget) {
+          const nextVisible = moveBefore(visibleSectionKeys, sectionKey, latestTarget.beforeKey) as SidebarSectionKey[]
+          actions.reorderSections?.(nextVisible)
+        }
+        setTimeout(() => { suppressToggleRef.current = false }, 0)
+      }
+    }
+
+    const onCancel = () => {
+      cleanup()
+      if (dragging) {
+        setSectionDrag(null)
+        setTimeout(() => { suppressToggleRef.current = false }, 0)
+      }
+    }
+
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('pointercancel', onCancel, true)
+  }
+
+  const renderSection = (key: SidebarSectionKey) => {
+    if (!isSectionVisible(key)) return null
+    const showBeforeIndicator = sectionDrag?.beforeKey === key
+    const isDraggingThis = sectionDrag?.activeKey === key
+
+    if (key === 'pinned') {
+      return (
+        <div key="pinned" className={styles.contents}>
+          {showBeforeIndicator ? <ProjectDropIndicator /> : null}
+          <SessionSection
+            label={sectionLabelOf('pinned')}
+            sectionKey="pinned"
+            section={snapshot.pinned}
+            actions={actions}
+            sectionRef={(node) => { sectionNodesRef.current.pinned = node }}
+            dragging={isDraggingThis}
+            onSectionPointerDown={canReorderSections ? startSectionPointerDrag('pinned') : undefined}
+            suppressToggleRef={suppressToggleRef}
+          />
+        </div>
+      )
+    }
+
+    if (key === 'channels') {
+      return (
+        <div key="channels" className={styles.contents}>
+          {showBeforeIndicator ? <ProjectDropIndicator /> : null}
+          <SessionSection
+            label={sectionLabelOf('channels')}
+            sectionKey="channels"
+            section={snapshot.channels}
+            actions={actions}
+            sectionRef={(node) => { sectionNodesRef.current.channels = node }}
+            dragging={isDraggingThis}
+            onSectionPointerDown={canReorderSections ? startSectionPointerDrag('channels') : undefined}
+            suppressToggleRef={suppressToggleRef}
+          />
+        </div>
+      )
+    }
+
+    if (key === 'projects') {
+      const reorderHandler = isConnectionMode
+        ? (actions.reorderConnections ?? actions.reorderProjects)
+        : actions.reorderProjects
+      return (
+        <div key="projects" className={styles.contents}>
+          {showBeforeIndicator ? <ProjectDropIndicator /> : null}
+          <section
+            ref={(node) => { sectionNodesRef.current.projects = node }}
+            data-sidebar-section="projects"
+            className={styles['sidebar-task-section'] + (isDraggingThis ? ` ${styles['sidebar-task-section-dragging']}` : '')}
+          >
+            <SectionHeader
+              label={projectsHeading}
+              sectionKey="projects"
+              collapsed={snapshot.projects.collapsed}
+              badge={snapshot.projects.rows.length > 0 ? snapshot.projects.collapsedBadge : null}
+              actions={actions}
+              onSectionPointerDown={canReorderSections ? startSectionPointerDrag('projects') : undefined}
+              suppressToggleRef={suppressToggleRef}
+              trailing={(
+                <>
+                  <SortMenuButton snapshot={snapshot} actions={actions} />
+                  {isConnectionMode ? (
+                    actions.connectRemoteComputer ? (
+                      <button
+                        type="button"
+                        className={styles['sidebar-section-action']}
+                        aria-label={sidebarLabel('remote_device_modal_title', '连接远程设备')}
+                        onClick={(e) => { e.stopPropagation(); actions.connectRemoteComputer?.() }}
+                        dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
+                      />
+                    ) : null
+                  ) : (
+                    <button
+                      type="button"
+                      className={styles['sidebar-section-action'] + (snapshot.projects.rows.length === 0 ? ` ${styles['sidebar-section-action-visible']}` : '')}
+                      aria-label={sidebarLabel('project_add', '添加项目')}
+                      onClick={(e) => { e.stopPropagation(); actions.addProjectFromSection() }}
+                      dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
+                    />
+                  )}
+                </>
+              )}
+            />
+            {snapshot.projects.collapsed ? null : snapshot.projects.rows.length > 0 ? (
+              <>
+                <ProjectReorderList
+                  keys={snapshot.projects.rows.map(project => project.key)}
+                  reorderable={snapshot.projects.rows.length > 1}
+                  pending={snapshot.projects.reorderPending === true}
+                  onCommit={reorderHandler}
+                  overlayFor={rowKey => {
+                    const project = snapshot.projects.rows.find(row => row.key === rowKey)
+                    if (!project) return null
+                    return {
+                      iconHtml: projectLeadIconHtml(project, project.expanded && !project.closing),
+                      label: project.name,
+                    }
+                  }}
+                >
+                  {snapshot.projects.rows.map(project => <ProjectRow project={project} actions={actions} key={project.key} />)}
+                  <ProjectListEndIndicator />
+                </ProjectReorderList>
+                {!isConnectionMode && snapshot.projects.more ? (
+                  <button
+                    type="button"
+                    className={styles['sidebar-section-more']}
+                    data-projects-show-more=""
+                    onClick={(e) => { e.stopPropagation(); actions.showMoreProjects?.() }}
+                  >
+                    {sidebarLabel('project_threads_show_more', '展开显示')}
+                  </button>
+                ) : null}
+                {!isConnectionMode && !snapshot.projects.more && snapshot.projects.canShowLess ? (
+                  <button
+                    type="button"
+                    className={styles['sidebar-section-more']}
+                    data-projects-show-less=""
+                    onClick={(e) => { e.stopPropagation(); actions.showLessProjects?.() }}
+                  >
+                    {sidebarLabel('sidebar_show_less', '收起')}
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <button
+                type="button"
+                className={styles['project-empty-add']}
+                onClick={() => actions.addProjectFromSection()}
+              >
+                <span
+                  className={styles['project-empty-add-icon']}
+                  aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
+                />
+                <span>{sidebarLabel('projects_empty_add', '添加项目文件夹')}</span>
+              </button>
+            )}
+          </section>
+        </div>
+      )
+    }
+
+    return (
+      <div key="recent" className={styles.contents}>
+        {showBeforeIndicator ? <ProjectDropIndicator /> : null}
+        <SessionSection
+          label={sectionLabelOf('recent')}
+          sectionKey="recent"
+          section={snapshot.recent}
+          actions={actions}
+          more={snapshot.recent.more}
+          canShowLess={snapshot.recent.canShowLess}
+          paginationMode={snapshot.recent.paginationMode}
+          keepVisibleWhenEmpty={snapshot.recent.keepVisibleWhenEmpty}
+          onShowMore={actions.loadMoreRecent}
+          onShowLess={actions.showLessRecent}
+          sectionRef={(node) => { sectionNodesRef.current.recent = node }}
+          dragging={isDraggingThis}
+          onSectionPointerDown={canReorderSections ? startSectionPointerDrag('recent') : undefined}
+          suppressToggleRef={suppressToggleRef}
+          trailing={<SortMenuButton snapshot={snapshot} actions={actions} />}
+        />
+      </div>
+    )
+  }
+
   return (
     <div className={styles['unified-sidebar']}>
-      <SessionSection
-        label={sidebarLabel('pinned_chats', '置顶任务')}
-        sectionKey="pinned"
-        section={snapshot.pinned}
-        actions={actions}
-      />
-      <SessionSection
-        label={sidebarLabel('im_sessions', '渠道会话')}
-        sectionKey="channels"
-        section={snapshot.channels}
-        actions={actions}
-      />
-      <section className={styles['sidebar-task-section']}>
-        <SectionHeader
-          label={projectsHeading}
-          sectionKey="projects"
-          collapsed={snapshot.projects.collapsed}
-          badge={snapshot.projects.rows.length > 0 ? snapshot.projects.collapsedBadge : null}
-          actions={actions}
-          trailing={(
-            <button
-              type="button"
-              className={styles['sidebar-section-action'] + (snapshot.projects.rows.length === 0 ? ` ${styles['sidebar-section-action-visible']}` : '')}
-              aria-label={sidebarLabel('project_add', '添加项目')}
-              onClick={(e) => { e.stopPropagation(); actions.addProjectFromSection() }}
-              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
-            />
-          )}
-        />
-        {snapshot.projects.collapsed ? null : snapshot.projects.rows.length > 0 ? (
-          <ProjectReorderList
-            keys={snapshot.projects.rows.map(project => project.key)}
-            reorderable={snapshot.projects.rows.length > 1}
-            pending={snapshot.projects.reorderPending === true}
-            onCommit={actions.reorderProjects}
-            overlayFor={key => {
-              const project = snapshot.projects.rows.find(row => row.key === key)
-              if (!project) return null
-              return {
-                iconHtml: rawIconHtml(projectFolderIconName(project, project.expanded && !project.closing)),
-                label: project.name,
-              }
-            }}
-          >
-            {snapshot.projects.rows.map(project => <ProjectRow project={project} actions={actions} key={project.key} />)}
-            <ProjectListEndIndicator />
-          </ProjectReorderList>
-        ) : (
-          <button
-            type="button"
-            className={styles['project-empty-add']}
-            onClick={() => actions.addProjectFromSection()}
-          >
-            <span
-              className={styles['project-empty-add-icon']}
-              aria-hidden="true"
-              dangerouslySetInnerHTML={{ __html: rawIconHtml('chat-project-add') }}
-            />
-            <span>{sidebarLabel('projects_empty_add', '添加项目文件夹')}</span>
-          </button>
-        )}
-      </section>
-      <SessionSection
-        label={sidebarLabel('recent_chats', '最近任务')}
-        sectionKey="recent"
-        section={snapshot.recent}
-        actions={actions}
-        trailing={(
-          <button
-            type="button"
-            className={styles['sidebar-section-action']}
-            aria-haspopup="menu"
-            aria-expanded={snapshot.sortMenuOpen ? 'true' : 'false'}
-            aria-label={snapshot.sortMode === 'priority'
-              ? sidebarLabel('sidebar_sort_priority_desc', 'Needs input and unread chats first')
-              : sidebarLabel('sidebar_sort_updated_desc', 'Sort chats by last updated time')}
-            onClick={(e) => { e.stopPropagation(); actions.openSortMenu(e.currentTarget) }}
-            dangerouslySetInnerHTML={{ __html: rawIconHtml('sidebar-sort') }}
-          />
-        )}
-      />
+      {orderedKeys.map(renderSection)}
+      {sectionDrag?.beforeKey === null ? <ProjectDropIndicator /> : null}
       {remoteDevices.map(device => (
         <RemoteDeviceSection device={device} actions={actions} key={device.sectionKey} />
       ))}
+      {sectionDrag && typeof document !== 'undefined' && document.body ? createPortal(
+        <div
+          className={styles['project-reorder-overlay']}
+          style={{
+            position: 'fixed',
+            left: `${Math.max(8, sectionDrag.pointerX - 24)}px`,
+            top: `${Math.max(8, sectionDrag.pointerY - 14)}px`,
+            pointerEvents: 'none',
+            zIndex: 1005,
+          }}
+        >
+          <span className={styles['project-reorder-overlay-label']}>{sectionDrag.label}</span>
+        </div>,
+        document.body,
+      ) : null}
     </div>
   )
 }

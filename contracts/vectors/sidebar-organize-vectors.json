@@ -1,0 +1,82 @@
+{
+  "_why": "Pins the sidebar organization modes (`project`, `connection`, `list`), position-aware pagination for Recent (`infiniteScroll` at the bottom vs `button` when another section sits below), the single-orphan anti-truncation rule (`remaining <= 1` shows all items instead of rendering a Show more button for one hidden row), reveal-all project-list expansion with Show less, subset drag-reorder preservation of off-window items, and mode-aware session reveal targeting.",
+  "effectiveMode": [
+    { "stored": "project", "hasRemote": false, "effective": "project" },
+    { "stored": "project", "hasRemote": true, "effective": "project" },
+    { "stored": "connection", "hasRemote": true, "effective": "connection" },
+    { "stored": "connection", "hasRemote": false, "effective": "project" },
+    { "stored": "list", "hasRemote": false, "effective": "list" },
+    { "stored": "list", "hasRemote": true, "effective": "list" }
+  ],
+  "recentPaginationMode": [
+    { "visibleSections": ["pinned", "projects", "recent"], "mode": "infiniteScroll" },
+    { "visibleSections": ["recent"], "mode": "infiniteScroll" },
+    { "visibleSections": ["pinned", "recent", "projects"], "mode": "button" },
+    { "visibleSections": ["recent", "projects"], "mode": "button" }
+  ],
+  "windowing": {
+    "recentCapAtTen": {
+      "count": 25,
+      "maxItems": 10,
+      "expanded": false,
+      "page": 0,
+      "expectedVisible": 10,
+      "more": true,
+      "canShowLess": false
+    },
+    "singleOrphanRevealsAll": {
+      "count": 11,
+      "maxItems": 10,
+      "expanded": false,
+      "page": 0,
+      "expectedVisible": 11,
+      "more": false,
+      "canShowLess": false
+    },
+    "twoRemainingTruncates": {
+      "count": 12,
+      "maxItems": 10,
+      "expanded": false,
+      "page": 0,
+      "expectedVisible": 10,
+      "more": true,
+      "canShowLess": false
+    },
+    "forcedActiveBeyondWindow": {
+      "items": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13"],
+      "maxItems": 10,
+      "expanded": false,
+      "forced": "c13",
+      "expectedRows": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c13"],
+      "more": true
+    },
+    "forcedActiveLeavingSingleOrphanRevealsAll": {
+      "items": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"],
+      "maxItems": 10,
+      "expanded": false,
+      "forced": "c12",
+      "expectedRows": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"],
+      "more": false
+    },
+    "projectListRevealAllAndShowLess": {
+      "count": 8,
+      "maxItems": 5,
+      "collapsedExpected": { "visible": 5, "more": true, "canShowLess": false },
+      "expandedExpected": { "visible": 8, "more": false, "canShowLess": true }
+    }
+  },
+  "subsetReorder": {
+    "full": ["p1", "p2", "p3", "p4", "p5", "p6", "p7"],
+    "visible": ["p1", "p2", "p3", "p4", "p5"],
+    "reorderedVisible": ["p1", "p5", "p2", "p3", "p4"],
+    "expected": ["p1", "p5", "p2", "p3", "p4", "p6", "p7"]
+  },
+  "revealTargets": [
+    { "mode": "project", "pinned": true, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "pinned", "groupKey": null } },
+    { "mode": "project", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "projects", "groupKey": "device:mac-studio:/repo" } },
+    { "mode": "project", "pinned": false, "hostId": "mac-studio", "projectKey": null, "expected": { "section": "recent", "groupKey": null } },
+    { "mode": "connection", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "projects", "groupKey": "conn:host:mac-studio" } },
+    { "mode": "connection", "pinned": false, "hostId": null, "projectKey": "/local/repo", "expected": { "section": "projects", "groupKey": "conn:local" } },
+    { "mode": "list", "pinned": false, "hostId": "mac-studio", "projectKey": "device:mac-studio:/repo", "expected": { "section": "recent", "groupKey": null } }
+  ]
+}

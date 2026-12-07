@@ -168,13 +168,32 @@ import { readStoredSortMode, sortSectionRows, storeSortMode, type SidebarSortMod
 import { compareByAttentionState } from './sidebar/sort'
 import { applyProvisionalSessionTitle, automationSourceLabel, isPinnedSession, isPlaceholderSessionTitle, mergeSidebarSessionSnapshot, partitionSidebarSessions, preserveVisibleSessionTitle, provisionalSessionTitle, provisionalTitleForPayload, sessionTitleForCurrentSession, shouldDiscardEmptySessionOnLeave } from './sidebar/model'
 import {
+  SIDEBAR_SECTION_KEYS,
   CollapseWriteQueue, deviceSectionKey, hasMoreProjectThreads, isDeviceSectionKey, isProjectOpen, isSectionCollapsed, mayApplyAsyncState,
   mergeCollapsedBadge, parseProjectExpansionMap, parseSectionsCollapsed, placeProvisionalProjectRow,
   projectThreadWindow, readProjectExpansion, reduceCollapsedBadge, revealDecision, seedSectionsFromLegacy,
   showMoreAfterPress, withProjectExpansion, withSectionCollapsed,
   type AnySidebarSectionKey, type CollapsedBadge, type SectionsCollapsed, type SidebarSectionKey,
 } from './sidebar/collapse'
-import { SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_PROJECT_ORDER_CHANGED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY } from '../../../contracts/sidebar-collapse'
+import {
+  DEFAULT_SIDEBAR_PREFERENCES,
+  LIST_MODE_PREVIEW_LIMIT,
+  PROJECT_LIST_PREVIEW_LIMIT,
+  RECENT_PAGE_STEP,
+  RECENT_PREVIEW_LIMIT,
+  connectionGroupKey,
+  effectiveOrganizeMode,
+  mergeReorderedSubset,
+  moveSectionInOrder,
+  parseConnectionGroupKey,
+  parseSidebarPreferences,
+  recentPaginationMode,
+  revealTargetForMode,
+  windowExpandableList,
+  type SidebarOrganizeMode,
+  type SidebarPreferences,
+} from './sidebar/organize'
+import { SIDEBAR_PREFERENCES_KEY, SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_PROJECT_ORDER_CHANGED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY } from '../../../contracts/sidebar-collapse'
 import { parseSidebarUnreadSessions, serializeSidebarUnreadSessions, SIDEBAR_UNREAD_SESSIONS_KEY } from '../../../shared/sidebar-preferences'
 import { bootFeatureOnboarding } from '../app/feature-onboarding'
 import { normalizeProjectWorkdirPath, parseStoredOrder, projectWorkdirComparisonKey, reconcileOrder } from './sidebar/project-order'
@@ -1209,6 +1228,7 @@ const CONVERSATIONS_COLLAPSED_KEY = 'klaus_conversations_collapsed'
 // staging them would resurrect stale values.
 const SIDEBAR_PROJECT_EXPANDED_MIRROR_KEY = 'klaus_sidebar_project_expanded_mirror'
 const SIDEBAR_SECTIONS_COLLAPSED_MIRROR_KEY = 'klaus_sidebar_sections_collapsed_mirror'
+const SIDEBAR_PREFERENCES_MIRROR_KEY = 'klaus_sidebar_preferences_mirror'
 // First-paint mirror of the dragged Projects order. Same split as the two rows
 // above: settings.db is authoritative and overwrites it on hydrate, the mirror
 // only lets the first synchronous paint show the remembered arrangement.
@@ -1251,6 +1271,12 @@ const expandedProjectThreadLists = (() => {
 // exemption depends on telling those apart, which a collapsed-Set cannot.
 let sidebarProjectExpansion = readLocalProjectExpansion()
 let sidebarSectionsCollapsed = readLocalSectionsCollapsed()
+let sidebarPreferences: SidebarPreferences = readLocalSidebarPreferences()
+let sidebarPreferencesRevision = 0
+let recentPaginationState: { expanded: boolean; page: number } = { expanded: false, page: 0 }
+let lastRenderedVisibleProjectKeys: string[] = []
+let lastRenderedFullProjectKeys: string[] = []
+let lastRenderedVisibleSectionKeys: SidebarSectionKey[] = [...SIDEBAR_SECTION_KEYS]
 // The Projects section's user-dragged order, as section keys top to bottom
 // (`ws:<id>`, `friend:<id>`, or a normalized project workdir). The host owns the
 // durable row (settings.db `workspace.sidebar_project_order`, written by
@@ -1319,6 +1345,12 @@ function readLocalProjectOrder(): string[] {
   const raw = localSidebarMirrorValue(SIDEBAR_PROJECT_ORDER_MIRROR_KEY)
   if (!raw) return []
   try { return parseStoredOrder(JSON.parse(raw)) } catch { return [] }
+}
+
+function readLocalSidebarPreferences(): SidebarPreferences {
+  const raw = localSidebarMirrorValue(SIDEBAR_PREFERENCES_MIRROR_KEY)
+  if (!raw) return parseSidebarPreferences(null)
+  try { return parseSidebarPreferences(JSON.parse(raw)) } catch { return parseSidebarPreferences(null) }
 }
 let projectRoots: string[] = []
 let projectLabels: Record<string, string> = {}
@@ -5357,6 +5389,7 @@ function workspaceIdFromKey(key: string | null) {
 function projectStateKey(workdirOrKey: string | null): string | null {
   if (isWorkspaceStateKey(workdirOrKey)) return workdirOrKey
   if (isFriendStateKey(workdirOrKey)) return workdirOrKey
+  if (parseConnectionGroupKey(workdirOrKey)) return workdirOrKey
   const remoteProject = parseDeviceProjectKey(workdirOrKey)
   if (remoteProject) {
     const normalized = normalizeProjectWorkdir(remoteProject.workdir)
@@ -5743,16 +5776,51 @@ function setSidebarSectionCollapsed(section: AnySidebarSectionKey, collapsed: bo
 }
 
 function toggleSidebarSection(section: AnySidebarSectionKey) {
-  setSidebarSectionCollapsed(section, !isSidebarSectionCollapsed(section))
+  const nextCollapsed = !isSidebarSectionCollapsed(section)
+  setSidebarSectionCollapsed(section, nextCollapsed)
+  if (nextCollapsed && section === 'recent') {
+    recentPaginationState = { expanded: false, page: 0 }
+  }
+  if (nextCollapsed && section === 'projects' && sidebarPreferences.projectListExpanded) {
+    commitSidebarPreferences({ projectListExpanded: false })
+  }
   renderSessionList()
+}
+
+function connectedRemoteHostsForSidebar() {
+  return sortDevicesDeterministically(
+    cachedDevices().hosts.filter(host => host.connected === true),
+  )
+}
+
+function activeSidebarOrganizeMode(): SidebarOrganizeMode {
+  return effectiveOrganizeMode(sidebarPreferences.mode, connectedRemoteHostsForSidebar().length > 0)
+}
+
+function revealSidebarTargetFor(input: {
+  pinned?: boolean
+  hostId?: string | null
+  projectKey?: string | null
+}, options: { draft?: boolean } = {}) {
+  const target = revealTargetForMode({
+    mode: activeSidebarOrganizeMode(),
+    pinned: input.pinned === true,
+    hostId: input.hostId ?? null,
+    projectKey: input.projectKey ?? null,
+  })
+  revealProjectInSidebar(target.section, target.groupKey, options)
 }
 
 function sectionForProjectKey(projectKey: string | null): AnySidebarSectionKey {
   const remoteWs = typeof parseDeviceWorkspaceKey === 'function' ? parseDeviceWorkspaceKey(projectKey) : null
-  if (remoteWs) return deviceSectionKey(remoteWs.hostId)
   const remoteProj = typeof parseDeviceProjectKey === 'function' ? parseDeviceProjectKey(projectKey) : null
-  if (remoteProj) return deviceSectionKey(remoteProj.hostId)
-  return 'projects'
+  const hostId = remoteWs?.hostId ?? remoteProj?.hostId ?? null
+  return revealTargetForMode({
+    mode: activeSidebarOrganizeMode(),
+    pinned: false,
+    hostId,
+    projectKey,
+  }).section
 }
 
 // --- reveal on session switch / new chat ---------------------------------
@@ -5777,6 +5845,7 @@ function applyCollapseRow(key: string, value: string) {
   const parsed = safeJsonParse(value)
   if (key === SIDEBAR_PROJECT_EXPANDED_KEY) sidebarProjectExpansion = parseProjectExpansionMap(parsed)
   else if (key === SIDEBAR_SECTIONS_COLLAPSED_KEY) sidebarSectionsCollapsed = parseSectionsCollapsed(parsed)
+  else if (key === SIDEBAR_PREFERENCES_KEY) sidebarPreferences = parseSidebarPreferences(parsed)
   else if (key === SIDEBAR_UNREAD_SESSIONS_KEY) {
     sidebarCompletedSessions.clear()
     for (const id of parseSidebarUnreadSessions(parsed)) sidebarCompletedSessions.add(id)
@@ -5785,6 +5854,7 @@ function applyCollapseRow(key: string, value: string) {
 
 function currentCollapseRow(key: string): string {
   if (key === SIDEBAR_PROJECT_EXPANDED_KEY) return JSON.stringify(sidebarProjectExpansion)
+  if (key === SIDEBAR_PREFERENCES_KEY) return JSON.stringify(sidebarPreferences)
   if (key === SIDEBAR_UNREAD_SESSIONS_KEY) return serializeSidebarUnreadSessions(sidebarCompletedSessions)
   return JSON.stringify(sidebarSectionsCollapsed)
 }
@@ -5814,7 +5884,16 @@ function createCollapseWriteQueue(key: string, mirrorKey: string): CollapseWrite
 // leave settings.db holding the older value (see CollapseWriteQueue).
 const projectExpansionQueue = createCollapseWriteQueue(SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_PROJECT_EXPANDED_MIRROR_KEY)
 const sectionsCollapsedQueue = createCollapseWriteQueue(SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_SECTIONS_COLLAPSED_MIRROR_KEY)
+const sidebarPreferencesQueue = createCollapseWriteQueue(SIDEBAR_PREFERENCES_KEY, SIDEBAR_PREFERENCES_MIRROR_KEY)
 const unreadSessionsQueue = createCollapseWriteQueue(SIDEBAR_UNREAD_SESSIONS_KEY, SIDEBAR_COMPLETED_MIRROR_KEY)
+
+function commitSidebarPreferences(patch: Partial<SidebarPreferences>) {
+  const next = parseSidebarPreferences({ ...sidebarPreferences, ...patch })
+  if (JSON.stringify(next) === JSON.stringify(sidebarPreferences)) return
+  sidebarPreferences = next
+  sidebarPreferencesRevision += 1
+  sidebarPreferencesQueue.commit(JSON.stringify(sidebarPreferences))
+}
 
 /** Write a missing KV row from the local mirror at first hydrate. Failure is
  *  benign: the mirror stands and the next launch retries. */
@@ -5837,11 +5916,13 @@ async function hydrateSidebarCollapseState() {
   sidebarCollapseHydrate = (async () => {
     const projectsRevision = projectExpansionRevision
     const sectionsRevision = sectionsCollapsedRevision
+    const prefsRevision = sidebarPreferencesRevision
     let changed = false
     try {
-      const [rawProjects, rawSections] = await Promise.all([
+      const [rawProjects, rawSections, rawPrefs] = await Promise.all([
         klausApi.settings?.kv?.get?.(SIDEBAR_PROJECT_EXPANDED_KEY),
         klausApi.settings?.kv?.get?.(SIDEBAR_SECTIONS_COLLAPSED_KEY),
+        klausApi.settings?.kv?.get?.(SIDEBAR_PREFERENCES_KEY),
       ])
       if (mayApplyAsyncState(projectsRevision, projectExpansionRevision)) {
         // A missing row means "never persisted", not "everything expanded": the
@@ -5877,6 +5958,19 @@ async function hydrateSidebarCollapseState() {
           }
         }
       }
+      if (mayApplyAsyncState(prefsRevision, sidebarPreferencesRevision)) {
+        if (rawPrefs == null) {
+          await seedSidebarUiState(sidebarPreferencesQueue, SIDEBAR_PREFERENCES_KEY, JSON.stringify(sidebarPreferences), SIDEBAR_PREFERENCES_MIRROR_KEY)
+        } else {
+          const prefs = parseSidebarPreferences(safeJsonParse(rawPrefs))
+          sidebarPreferencesQueue.noteDurable(JSON.stringify(prefs))
+          if (JSON.stringify(prefs) !== JSON.stringify(sidebarPreferences)) {
+            sidebarPreferences = prefs
+            persistLocalValue(SIDEBAR_PREFERENCES_MIRROR_KEY, JSON.stringify(prefs))
+            changed = true
+          }
+        }
+      }
     } catch {
       // An unavailable host must not block the sidebar; the mirror stands.
     }
@@ -5894,7 +5988,11 @@ function safeJsonParse(raw: unknown): unknown {
  *  echo of this window's own write and must not re-render; a local write that
  *  landed mid-flight also wins. */
 async function applyRemoteSidebarCollapseChange(key: string) {
-  const revision = key === SIDEBAR_PROJECT_EXPANDED_KEY ? projectExpansionRevision : sectionsCollapsedRevision
+  const revision = key === SIDEBAR_PROJECT_EXPANDED_KEY
+    ? projectExpansionRevision
+    : key === SIDEBAR_PREFERENCES_KEY
+      ? sidebarPreferencesRevision
+      : sectionsCollapsedRevision
   try {
     const raw = await klausApi.settings?.kv?.get?.(key)
     if (key === SIDEBAR_PROJECT_EXPANDED_KEY) {
@@ -5909,6 +6007,12 @@ async function applyRemoteSidebarCollapseChange(key: string) {
       if (JSON.stringify(next) === JSON.stringify(sidebarSectionsCollapsed)) return
       sidebarSectionsCollapsed = next
       persistLocalValue(SIDEBAR_SECTIONS_COLLAPSED_MIRROR_KEY, JSON.stringify(next))
+    } else if (key === SIDEBAR_PREFERENCES_KEY) {
+      if (!mayApplyAsyncState(revision, sidebarPreferencesRevision)) return
+      const next = parseSidebarPreferences(safeJsonParse(raw))
+      if (JSON.stringify(next) === JSON.stringify(sidebarPreferences)) return
+      sidebarPreferences = next
+      persistLocalValue(SIDEBAR_PREFERENCES_MIRROR_KEY, JSON.stringify(next))
     } else {
       return
     }
@@ -6018,25 +6122,72 @@ function isSidebarSessionWaiting(sessionId: string) {
   return sidebarSessionWait(sessionId).count > 0
 }
 
+function isChatOwnedSidebarSession(s: SessionInfo): boolean {
+  return !isBotHomeSession(s.id, s)
+    && (typeof classifySessionModuleOwner === 'function'
+      ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats'
+      : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
+}
+
+function connectionConversationSessions(hostId: string | null): SessionInfo[] {
+  return groupedLocalSessions()
+    .filter((session) => {
+      if (!isChatOwnedSidebarSession(session)) return false
+      const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(session.id) : null
+      if (hostId === null) return remote === null
+      return remote?.hostId === hostId
+    })
+    .slice()
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+}
+
 /** Every session that belongs to a section, including ones hidden inside a
  *  collapsed project group — a folded group must still report that something in
  *  it is running. */
 function sectionSessionIdsForBadge(section: SidebarSectionKey): string[] {
-  const isLocalSession = (s: SessionInfo) => !(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(s.id))
-  const isChatOwned = (s: SessionInfo) => !isBotHomeSession(s.id, s) && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
+  const connectedHostIds = new Set(connectedRemoteHostsForSidebar().map(h => h.id))
+  const isIncludedHost = (s: SessionInfo) => {
+    const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
+    return remote === null || connectedHostIds.has(remote.hostId)
+  }
   const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
-  if (section === 'pinned') return partitions.pinned.filter(s => isLocalSession(s) && isChatOwned(s)).map(s => s.id)
+  if (section === 'pinned') {
+    return partitions.pinned.filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
+  }
   if (section === 'channels') return partitions.channels.map(s => s.id)
-  if (section === 'recent') return projectlessConversationSessions().map(s => s.id)
-  // 'projects': everything filing under a local workspace container or a plain local project
-  // (friend and scheduled-task conversations live in their dedicated module panes).
+  const mode = activeSidebarOrganizeMode()
+  if (section === 'recent') {
+    if (mode === 'connection') return []
+    if (mode === 'list') {
+      return groupedLocalSessions().filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
+    }
+    return [
+      ...projectlessConversationSessions(),
+      ...[...connectedHostIds].flatMap(hostId => remoteProjectlessConversationSessions(hostId)),
+    ].map(s => s.id)
+  }
+  if (mode === 'list') return []
+  if (mode === 'connection') {
+    return groupedLocalSessions().filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s)).map(s => s.id)
+  }
   return groupedLocalSessions()
-    .filter(s => isLocalSession(s) && isChatOwned(s) && !!projectStateKey(s.workspaceId ? workspaceContainerKey(s.workspaceId) : sessionProjectKey(s)))
+    .filter((s) => {
+      if (!isIncludedHost(s) || !isChatOwnedSidebarSession(s)) return false
+      const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
+      if (remote) {
+        const rawWsId = parseDeviceIdentity(s.workspaceId)?.id ?? s.workspaceId
+        if (rawWsId) return true
+        return !!normalizeProjectWorkdir(s.workdir)
+      }
+      return !!projectStateKey(s.workspaceId ? workspaceContainerKey(s.workspaceId) : sessionProjectKey(s))
+    })
     .map(s => s.id)
 }
 
-/** Session ids belonging to one project group (or workspace container, or friend folder). */
+/** Session ids belonging to one project group (or workspace container, connection group, or friend folder). */
 function projectGroupSessionIds(key: string): string[] {
+  const conn = parseConnectionGroupKey(key)
+  if (conn) return connectionConversationSessions(conn.hostId).map(s => s.id)
   const workspaceId = workspaceIdFromKey(key)
   if (workspaceId) return workspaceConversationSessions(workspaceId).map(s => s.id)
   const friendshipId = friendshipIdFromKey(key)
@@ -6113,7 +6264,7 @@ function toggleProjectSidebarItem(workdirOrKey: string | null) {
   const nextOpen = !currentlyOpen
   // A project row click only changes the visible sidebar selection. The next
   // conversation target changes only through an explicit new-chat entry.
-  if (!isWorkspaceStateKey(key) && !isFriendStateKey(key) && !parseDeviceProjectKey(key)) {
+  if (!isWorkspaceStateKey(key) && !isFriendStateKey(key) && !parseDeviceProjectKey(key) && !parseConnectionGroupKey(key)) {
     setActiveProjectWorkdir(key, { render: false, refreshWorkdir: false })
   }
   if (!nextOpen) {
@@ -6272,6 +6423,17 @@ function showProjectMenu(project: { key?: string; workdir: string; name: string;
   addItem(tt('project_menu_copy_path'), async () => {
     await writeClipboardText(project.workdir).catch((err: unknown) => console.warn('[projects] copy path failed:', err))
   })
+  if (project.hostId) {
+    const remoteHostId = project.hostId
+    const host = cachedDevices().hosts.find(item => item.id === remoteHostId)
+    const hostName = host?.name || remoteHostId
+    addItem(tt('device_section_add_project').replace('{device}', hostName), async () => {
+      await connectRemoteDeviceFromProjectPicker(remoteHostId)
+    })
+    if (host && host.status !== 'online') {
+      addItem(tt('device_reconnect_action'), async () => reconnectSidebarRemoteDevice(remoteHostId))
+    }
+  }
   addItem(tt('project_menu_remove'), async () => removeProject(project), { danger: true })
 
   attachSidebarMenuChrome(menu, anchor, point)
@@ -6337,15 +6499,14 @@ function revealProjectChoiceInSidebar(workdir: string | null, options: { draft?:
   const hostId = currentComposerHostId()
   const normalized = normalizeProjectWorkdir(workdir)
   if (hostId) {
-    revealProjectInSidebar(deviceSectionKey(hostId), normalized ? deviceProjectKey(hostId, normalized) : null, options)
+    revealSidebarTargetFor({
+      hostId,
+      projectKey: normalized ? deviceProjectKey(hostId, normalized) : null,
+    }, options)
     return
   }
   const key = resolveCanonicalProjectRoot(normalized)
-  if (key) {
-    revealProjectInSidebar('projects', key, options)
-    return
-  }
-  setSidebarSectionCollapsed('recent', false)
+  revealSidebarTargetFor({ hostId: null, projectKey: key || null }, options)
 }
 
 async function setProjectForCurrentNewConversation(workdir: string | null) {
@@ -6390,8 +6551,10 @@ async function setProjectForCurrentNewConversation(workdir: string | null) {
 // revealProjectChoiceInSidebar but keyed by the `ws:<id>` container key.
 function revealWorkspaceChoiceInSidebar(workspaceId: string, options: { draft?: boolean } = {}) {
   const hostId = currentComposerHostId()
-  if (hostId) revealProjectInSidebar(deviceSectionKey(hostId), deviceWorkspaceKey(hostId, workspaceId), options)
-  else revealProjectInSidebar('projects', workspaceContainerKey(workspaceId), options)
+  revealSidebarTargetFor({
+    hostId,
+    projectKey: hostId ? deviceWorkspaceKey(hostId, workspaceId) : workspaceContainerKey(workspaceId),
+  }, options)
 }
 
 // Select a WORKSPACE as the run target of the current new chat (or an editable
@@ -6496,12 +6659,14 @@ function applyRemoteDeviceSelection(hostId: string | null, target: { workdir?: s
     else setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
   }
   if (hostId) {
-    setSidebarSectionCollapsed(deviceSectionKey(hostId), false)
-    if (nextWorkspaceId) {
-      revealProjectInSidebar(deviceSectionKey(hostId), deviceWorkspaceKey(hostId, nextWorkspaceId), { draft: true })
-    } else if (nextWorkdir) {
-      revealProjectInSidebar(deviceSectionKey(hostId), deviceProjectKey(hostId, nextWorkdir), { draft: true })
-    }
+    revealSidebarTargetFor({
+      hostId,
+      projectKey: nextWorkspaceId
+        ? deviceWorkspaceKey(hostId, nextWorkspaceId)
+        : nextWorkdir
+          ? deviceProjectKey(hostId, nextWorkdir)
+          : null,
+    }, { draft: true })
   }
   renderSessionList()
   void refreshWorkdirButton()
@@ -7269,11 +7434,26 @@ function syncAfterProjectRemoval(workdir: string | null, deletedIds: Set<string>
 }
 
 function startProjectNewChat(workdirOrKey: string | null) {
+  const conn = parseConnectionGroupKey(workdirOrKey)
+  if (conn) {
+    if (conn.kind === 'remote' && conn.hostId) {
+      startRemoteDeviceNewChat(conn.hostId)
+      return
+    }
+    revealSidebarTargetFor({ hostId: null, projectKey: null }, { draft: true })
+    if (getDraftDevice() !== null) {
+      setDraftDevice(null)
+      deviceLocationController?.draftChanged(true, null)
+    }
+    setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
+    enterNewChatState({ workdir: null, workspaceId: null })
+    return
+  }
   const remoteWs = parseDeviceWorkspaceKey(workdirOrKey)
   if (remoteWs) {
     const primary = workspacePrimaryRoot(remoteWs.workspaceId, remoteWs.hostId)
     if (!primary) return
-    revealProjectInSidebar(deviceSectionKey(remoteWs.hostId), workdirOrKey, { draft: true })
+    revealSidebarTargetFor({ hostId: remoteWs.hostId, projectKey: workdirOrKey }, { draft: true })
     setDraftDevice(remoteWs.hostId)
     deviceLocationController?.draftChanged(true, remoteWs.hostId)
     setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
@@ -7283,7 +7463,7 @@ function startProjectNewChat(workdirOrKey: string | null) {
   const remoteProject = parseDeviceProjectKey(workdirOrKey)
   if (remoteProject) {
     const next = normalizeProjectWorkdir(remoteProject.workdir)
-    revealProjectInSidebar(deviceSectionKey(remoteProject.hostId), workdirOrKey, { draft: true })
+    revealSidebarTargetFor({ hostId: remoteProject.hostId, projectKey: workdirOrKey }, { draft: true })
     setDraftDevice(remoteProject.hostId)
     deviceLocationController?.draftChanged(true, remoteProject.hostId)
     setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
@@ -7303,7 +7483,7 @@ function startProjectNewChat(workdirOrKey: string | null) {
   }
   const next = normalizeProjectWorkdir(workdirOrKey)
   // New chat is a draft: reveal the project but respect an explicit fold.
-  revealProjectInSidebar('projects', next, { draft: true })
+  revealSidebarTargetFor({ hostId: null, projectKey: next }, { draft: true })
   setActiveProjectWorkdir(next, { render: false, refreshWorkdir: false })
   enterNewChatState({ workdir: next })
 }
@@ -7313,7 +7493,7 @@ function startProjectNewChat(workdirOrKey: string | null) {
 function startWorkspaceNewChat(workspaceId: string) {
   const primary = workspacePrimaryRoot(workspaceId)
   if (!primary) return
-  revealProjectInSidebar('projects', workspaceContainerKey(workspaceId), { draft: true })
+  revealSidebarTargetFor({ hostId: null, projectKey: workspaceContainerKey(workspaceId) }, { draft: true })
   setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
   enterNewChatState({ workdir: primary, workspaceId })
 }
@@ -7576,32 +7756,128 @@ async function applyRemoteSidebarProjectOrder() {
   }
 }
 
-function buildRemoteDeviceSections(partitions: ReturnType<typeof partitionSidebarSessions>, sortMode: SidebarSortMode) {
-  const connectedHosts = sortDevicesDeterministically(
-    cachedDevices().hosts.filter(host => host.connected === true),
-  )
-  if (connectedHosts.length === 0) return []
-  const draftHost = getDraftDevice()
-  const isChatOwned = (s: SessionInfo) => !isBotHomeSession(s.id, s)
-    && (typeof classifySessionModuleOwner === 'function'
-      ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats'
-      : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))
+function commitVisibleSidebarProjectOrder(reorderedVisibleKeys: string[]) {
+  const merged = lastRenderedFullProjectKeys.length > 0
+    ? mergeReorderedSubset(lastRenderedFullProjectKeys, lastRenderedVisibleProjectKeys, reorderedVisibleKeys)
+    : reorderedVisibleKeys
+  commitSidebarProjectOrder(merged)
+}
 
-  return connectedHosts.map(host => {
-    const sectionKey = deviceSectionKey(host.id)
-    const collapsed = isSidebarSectionCollapsed(sectionKey)
-    const targetKey = draftHost === host.id
-      ? (draftProjectWorkdir() ? deviceProjectKey(host.id, draftProjectWorkdir()!) : null)
+function commitSidebarConnectionOrder(keys: string[]) {
+  const next = reconcileOrder(keys, keys)
+  commitSidebarPreferences({ connectionOrder: next })
+  renderSessionList()
+}
+
+function commitSidebarSectionOrder(reorderedVisibleSections: SidebarSectionKey[]) {
+  const merged = mergeReorderedSubset(
+    sidebarPreferences.sectionOrder,
+    lastRenderedVisibleSectionKeys,
+    reorderedVisibleSections,
+  ) as SidebarSectionKey[]
+  commitSidebarPreferences({ sectionOrder: merged })
+  renderSessionList()
+}
+
+function moveSidebarSection(section: SidebarSectionKey, delta: -1 | 1) {
+  const nextOrder = moveSectionInOrder(
+    sidebarPreferences.sectionOrder,
+    lastRenderedVisibleSectionKeys,
+    section,
+    delta,
+  )
+  commitSidebarPreferences({ sectionOrder: nextOrder })
+  renderSessionList()
+}
+
+function setSidebarOrganizeMode(mode: SidebarOrganizeMode) {
+  recentPaginationState = { expanded: false, page: 0 }
+  commitSidebarPreferences({ mode })
+  renderSessionList()
+}
+
+function decorateUngroupedSessionRow(
+  row: SessionRowSpec,
+  hostMap: Map<string, { name: string; status: string }>,
+): SessionRowSpec {
+  const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(row.id) : null
+  if (!remote) return row
+  const host = hostMap.get(remote.hostId)
+  return {
+    ...row,
+    remoteHostName: host?.name || deviceDisplayName(remote.hostId),
+    remoteHostStatus: host?.status || 'offline',
+  }
+}
+
+function buildSidebarSnapshot() {
+  const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
+  const sortMode = sidebarSortMode
+  const connectedHosts = connectedRemoteHostsForSidebar()
+  const connectedHostIds = new Set(connectedHosts.map(h => h.id))
+  const hostMap = new Map(connectedHosts.map(h => [h.id, { name: h.name || h.id, status: h.status || 'offline' }] as const))
+  const organizeMode = effectiveOrganizeMode(sidebarPreferences.mode, connectedHosts.length > 0)
+  const draftHost = typeof getDraftDevice === 'function' ? getDraftDevice() : null
+  const isIncludedHost = (s: SessionInfo) => {
+    const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
+    return remote === null || connectedHostIds.has(remote.hostId)
+  }
+
+  // Unified Pinned across local and connected remote computers.
+  const pinnedRows = sortSessionRows(
+    partitions.pinned
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s))
+      .map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
+    sortMode,
+  )
+
+  let fullProjectRows: Array<import('./sidebar/session-list').ProjectRowSpec> = []
+  let visibleProjectRows: Array<import('./sidebar/session-list').ProjectRowSpec> = []
+  let projectsMore = false
+  let projectsCanShowLess = false
+  let projectsHidden = false
+  let unwindowedRecentRows: SessionRowSpec[] = []
+  let keepRecentVisibleWhenEmpty = false
+
+  if (organizeMode === 'project') {
+    const localTargetKey = draftHost === null
+      ? (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir())
       : null
-    const pinnedRows = sortSessionRows(
-      partitions.pinned
-        .filter(s => parseDeviceIdentity(s.id)?.hostId === host.id && isChatOwned(s))
-        .map(sidebarSessionRowSpec),
-      sortMode,
-    )
-    const projectRows = [
-      ...remoteWorkspaceRowsForHost(host.id),
-      ...remoteProjectRowsForHost(host.id, { withHostSuffix: false }).map(project => {
+    const localProjects: Array<import('./sidebar/session-list').ProjectRowSpec> = [
+      ...workspaceRowsForSidebar(),
+      ...projectRowsFromSessions().map((project) => {
+        const key = project.key
+        const closing = closingProjectThreadLists.has(key)
+        const open = isProjectThreadListOpen(key) && !closing
+        const justOpened = openingProjectThreadLists.delete(key)
+        const projectSessions = (open || closing) ? projectConversationSessions(key) : []
+        return {
+          key,
+          name: project.name,
+          workdir: project.workdir,
+          ssh: !project.hostId && isSshProjectWorkdir(project.workdir),
+          active: !window.currentSessionId && !visiblePendingSubmissionId && localTargetKey === key,
+          expanded: open,
+          justOpened,
+          closing,
+          collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+          threads: (open || closing) && projectSessions.length > 0 ? projectThreadsWindow(key, projectSessions) : null,
+        }
+      }),
+    ]
+    const remoteProjects: Array<import('./sidebar/session-list').ProjectRowSpec> = connectedHosts.flatMap((host) => {
+      const hostName = host.name || host.id
+      const hostStatus = host.status || 'offline'
+      const remoteTargetKey = draftHost === host.id
+        ? (draftProjectWorkdir() ? deviceProjectKey(host.id, draftProjectWorkdir()!) : null)
+        : null
+      const wsRows = remoteWorkspaceRowsForHost(host.id).map(wsRow => ({
+        ...wsRow,
+        remoteHostId: host.id,
+        remoteHostName: hostName,
+        remoteHostStatus: hostStatus,
+      }))
+      const projRows = remoteProjectRowsForHost(host.id, { withHostSuffix: false }).map((project) => {
         const key = project.key
         const closing = closingProjectThreadLists.has(key)
         const open = isProjectThreadListOpen(key) && !closing
@@ -7612,80 +7888,208 @@ function buildRemoteDeviceSections(partitions: ReturnType<typeof partitionSideba
           name: project.name,
           workdir: project.workdir,
           ssh: false,
-          active: !window.currentSessionId && !visiblePendingSubmissionId && targetKey === key,
+          remoteHostId: host.id,
+          remoteHostName: hostName,
+          remoteHostStatus: hostStatus,
+          active: !window.currentSessionId && !visiblePendingSubmissionId && remoteTargetKey === key,
           expanded: open,
           justOpened,
           closing,
           collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
           threads: (open || closing) && projectSessions.length > 0 ? projectThreadsWindow(key, projectSessions) : null,
         }
-      }),
-    ]
-    const recentRows = sortSessionRows(
-      remoteProjectlessConversationSessions(host.id).map(sidebarSessionRowSpec),
+      })
+      return [...wsRows, ...projRows]
+    })
+    fullProjectRows = orderProjectRows([...localProjects, ...remoteProjects])
+
+    const allProjectless = [
+      ...projectlessConversationSessions(),
+      ...connectedHosts.flatMap(host => remoteProjectlessConversationSessions(host.id)),
+    ].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    unwindowedRecentRows = sortSessionRows(
+      allProjectless.map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
       sortMode,
     )
-    const hostSessionIds = sessions
-      .filter(s => parseDeviceIdentity(s.id)?.hostId === host.id && isChatOwned(s))
-      .map(s => s.id)
-    const collapsedBadge = collapsed ? reduceCollapsedBadge(hostSessionIds.map(sidebarSessionActivity)) : null
-    return {
-      hostId: host.id,
-      sectionKey,
-      name: host.name || host.id,
-      status: host.status || 'offline',
-      collapsed,
-      collapsedBadge,
-      pinnedRows,
-      projectRows,
-      recentRows,
-    }
-  })
-}
+  } else if (organizeMode === 'connection') {
+    const rawConnRows: Array<import('./sidebar/session-list').ProjectRowSpec> = [
+      (() => {
+        const key = connectionGroupKey(null)
+        const closing = closingProjectThreadLists.has(key)
+        const open = isProjectThreadListOpen(key) && !closing
+        const justOpened = openingProjectThreadLists.delete(key)
+        const connSessions = (open || closing) ? connectionConversationSessions(null) : []
+        return {
+          key,
+          name: tt('device_local') || 'This computer',
+          workdir: '',
+          ssh: false,
+          connectionKind: 'local' as const,
+          active: !window.currentSessionId && !visiblePendingSubmissionId && draftHost === null,
+          expanded: open,
+          justOpened,
+          closing,
+          collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+          threads: (open || closing) && connSessions.length > 0 ? projectThreadsWindow(key, connSessions) : null,
+        }
+      })(),
+      ...connectedHosts.map((host) => {
+        const key = connectionGroupKey(host.id)
+        const closing = closingProjectThreadLists.has(key)
+        const open = isProjectThreadListOpen(key) && !closing
+        const justOpened = openingProjectThreadLists.delete(key)
+        const connSessions = (open || closing) ? connectionConversationSessions(host.id) : []
+        return {
+          key,
+          name: host.name || host.id,
+          workdir: '',
+          ssh: false,
+          connectionKind: 'remote' as const,
+          remoteHostId: host.id,
+          remoteHostName: host.name || host.id,
+          remoteHostStatus: host.status || 'offline',
+          active: !window.currentSessionId && !visiblePendingSubmissionId && draftHost === host.id,
+          expanded: open,
+          justOpened,
+          closing,
+          collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
+          threads: (open || closing) && connSessions.length > 0 ? projectThreadsWindow(key, connSessions) : null,
+        }
+      }),
+    ]
+    const byKey = new Map(rawConnRows.map(row => [row.key, row]))
+    fullProjectRows = reconcileOrder(sidebarPreferences.connectionOrder, rawConnRows.map(row => row.key))
+      .flatMap(key => {
+        const row = byKey.get(key)
+        return row ? [row] : []
+      })
+    visibleProjectRows = fullProjectRows
+    unwindowedRecentRows = []
+  } else {
+    projectsHidden = true
+    keepRecentVisibleWhenEmpty = true
+    const allChats = groupedLocalSessions()
+      .filter(s => isIncludedHost(s) && isChatOwnedSidebarSession(s))
+      .slice()
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    unwindowedRecentRows = sortSessionRows(
+      allChats.map(s => decorateUngroupedSessionRow(sidebarSessionRowSpec(s), hostMap)),
+      sortMode,
+    )
+  }
 
-function buildSidebarSnapshot() {
-  const partitions = partitionSidebarSessions(sessions, sessionId => !!detectChannelPrefix(sessionId))
-  const sortMode = sidebarSortMode
-  const draftHost = typeof getDraftDevice === 'function' ? getDraftDevice() : null
-  const isLocalSession = (s: SessionInfo) => !(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(s.id))
-  const projects = [...workspaceRowsForSidebar(), ...projectRowsFromSessions().map(project => {
-    const key = project.key
-    const closing = closingProjectThreadLists.has(key)
-    const open = isProjectThreadListOpen(key) && !closing
-    const justOpened = openingProjectThreadLists.delete(key)
-    const projectSessions = (open || closing) ? projectConversationSessions(key) : []
-    const targetKey = draftHost === null
-      ? (normalizeProjectWorkdir(pendingNewChatProjectRoot) || selectedProjectWorkdir())
-      : null
-    return {
-      key,
-      name: project.name,
-      workdir: project.workdir,
-      ssh: !project.hostId && isSshProjectWorkdir(project.workdir),
-      active: !window.currentSessionId && !visiblePendingSubmissionId && targetKey === key,
-      expanded: open,
-      justOpened,
-      closing,
-      // While the exit animation plays the rows are still on screen (closing),
-      // so the badge must wait until they are actually gone.
-      collapsedBadge: (open || closing) ? null : projectCollapsedBadge(key),
-      threads: (open || closing) && projectSessions.length > 0 ? projectThreadsWindow(key, projectSessions) : null,
+  // Integrate unmaterialized provisional submissions BEFORE windowing so preview
+  // caps, forced active rows, and pagination indicators stay exact.
+  const provisionalCounts = new Map<string, number>()
+  let recentCollapsedBadge: CollapsedBadge = isSidebarSectionCollapsed('recent') ? sectionCollapsedBadge('recent') : null
+  let projectsCollapsedBadge: CollapsedBadge = isSidebarSectionCollapsed('projects') ? sectionCollapsedBadge('projects') : null
+  const projectsCollapsed = isSidebarSectionCollapsed('projects')
+  const recentCollapsed = isSidebarSectionCollapsed('recent')
+
+  for (const pending of pendingComposerSubmissions.values()) {
+    if (pending.sessionId) continue
+    const row = sidebarSessionRowSpec({
+      id: pending.viewId,
+      title: pending.provisionalTitle || tt('new_chat'),
+      createdAt: pending.startedAtMs,
+      updatedAt: pending.startedAtMs,
+      workdir: pending.workdir,
+    })
+    row.active = window.currentSessionId === null && visiblePendingSubmissionId === pending.id && !currentNonChatView
+    row.working = pending.phase === 'preparing' || pending.phase === 'submitting'
+    row.leadState = row.working ? 'working' : 'read'
+    row.draft = false
+
+    let groupKey: string | null = null
+    if (organizeMode === 'connection') {
+      groupKey = connectionGroupKey(null)
+    } else if (organizeMode === 'project') {
+      groupKey = pending.workspaceId
+        ? workspaceContainerKey(pending.workspaceId)
+        : normalizeProjectWorkdir(pending.projectRoot || pending.workdir)
     }
-  })]
-  // Apply the user's dragged order last. Rows are built in their natural order
-  // (workspace containers, plain projects) because each builder reads a different
-  // source; the stored order is what decides where they land. `reconcileOrder`
-  // also drops keys whose row vanished and appends unarranged session-derived
-  // rows at the tail, so a row can never be lost or duplicated by a stale order.
-  const orderedProjects = orderProjectRows(projects)
-  const remoteDevices = typeof buildRemoteDeviceSections === 'function'
-    ? buildRemoteDeviceSections(partitions, sortMode)
-    : []
+    const projectIndex = groupKey ? fullProjectRows.findIndex(project => project.key === groupKey) : -1
+    if (projectIndex !== -1) {
+      const project = fullProjectRows[projectIndex]!
+      const priorAdded = provisionalCounts.get(project.key) || 0
+      provisionalCounts.set(project.key, priorAdded + 1)
+      const existingTotal = project.expanded ? projectGroupSessionIds(project.key).length + priorAdded : 0
+      fullProjectRows[projectIndex] = {
+        ...project,
+        ...placeProvisionalProjectRow(project, row, projectShowMoreState(project.key), existingTotal),
+      }
+      if (projectsCollapsed) {
+        projectsCollapsedBadge = mergeCollapsedBadge(projectsCollapsedBadge, {
+          working: row.working,
+          unread: false,
+          waiting: false,
+        })
+      }
+    } else {
+      unwindowedRecentRows.unshift(row)
+      if (recentCollapsed) {
+        recentCollapsedBadge = mergeCollapsedBadge(recentCollapsedBadge, {
+          working: row.working,
+          unread: false,
+          waiting: false,
+        })
+      }
+    }
+  }
+
+  if (organizeMode === 'project') {
+    const activeSessionId = window.currentSessionId
+    const activeGroupSet = new Set<string>()
+    if (activeSessionId) {
+      for (const proj of fullProjectRows) {
+        if (projectGroupSessionIds(proj.key).includes(activeSessionId)) {
+          activeGroupSet.add(proj.key)
+        }
+      }
+    }
+    const projWindow = windowExpandableList(fullProjectRows, {
+      maxItems: PROJECT_LIST_PREVIEW_LIMIT,
+      expanded: sidebarPreferences.projectListExpanded,
+      revealAllOnExpand: true,
+      showLessButton: true,
+      isForced: proj => proj.active || activeGroupSet.has(proj.key),
+    })
+    visibleProjectRows = projWindow.rows
+    projectsMore = projWindow.more
+    projectsCanShowLess = projWindow.canShowLess
+  } else if (organizeMode === 'connection') {
+    visibleProjectRows = fullProjectRows
+  }
+
+  const sectionOrder = sidebarPreferences.sectionOrder
+  const visibleSections = sectionOrder.filter((key) => {
+    if (key === 'pinned') return pinnedRows.length > 0
+    if (key === 'channels') return false
+    if (key === 'projects') return !projectsHidden
+    return unwindowedRecentRows.length > 0 || keepRecentVisibleWhenEmpty
+  })
+  const paginationMode = recentPaginationMode(visibleSections)
+  const recentWindow = windowExpandableList(unwindowedRecentRows, {
+    maxItems: organizeMode === 'list' ? LIST_MODE_PREVIEW_LIMIT : RECENT_PREVIEW_LIMIT,
+    step: RECENT_PAGE_STEP,
+    expanded: recentPaginationState.expanded,
+    page: recentPaginationState.page,
+    revealAllOnExpand: false,
+    showLessButton: paginationMode === 'button',
+    isForced: row => row.active,
+  })
+
+  lastRenderedFullProjectKeys = fullProjectRows.map(p => p.key)
+  lastRenderedVisibleProjectKeys = visibleProjectRows.map(p => p.key)
+  lastRenderedVisibleSectionKeys = visibleSections
+
   return {
+    organizeMode,
+    sectionOrder,
     sortMode,
     sortMenuOpen: sidebarSortMenuOpen,
     pinned: {
-      rows: sortSessionRows(partitions.pinned.filter(s => isLocalSession(s) && !isBotHomeSession(s.id, s) && (typeof classifySessionModuleOwner === 'function' ? classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats' : (!detectChannelPrefix(s.id, s) && !s.friendGroupId && s.threadSource !== 'friend' && s.threadSource !== 'automation' && !s.automation?.taskId))).map(sidebarSessionRowSpec), sortMode),
+      rows: pinnedRows,
       collapsed: isSidebarSectionCollapsed('pinned'),
       collapsedBadge: isSidebarSectionCollapsed('pinned') ? sectionCollapsedBadge('pinned') : null,
     },
@@ -7695,17 +8099,24 @@ function buildSidebarSnapshot() {
       collapsedBadge: null,
     },
     projects: {
-      rows: orderedProjects,
-      collapsed: isSidebarSectionCollapsed('projects'),
-      collapsedBadge: isSidebarSectionCollapsed('projects') ? sectionCollapsedBadge('projects') : null,
+      rows: visibleProjectRows,
+      collapsed: projectsCollapsed,
+      collapsedBadge: projectsCollapsedBadge,
       reorderPending: sidebarProjectOrderPending !== null,
+      more: projectsMore,
+      canShowLess: projectsCanShowLess,
+      hidden: projectsHidden,
     },
     recent: {
-      rows: sortSessionRows(projectlessConversationSessions().map(sidebarSessionRowSpec), sortMode),
-      collapsed: isSidebarSectionCollapsed('recent'),
-      collapsedBadge: isSidebarSectionCollapsed('recent') ? sectionCollapsedBadge('recent') : null,
+      rows: recentWindow.rows,
+      collapsed: recentCollapsed,
+      collapsedBadge: recentCollapsedBadge,
+      more: recentWindow.more,
+      canShowLess: recentWindow.canShowLess,
+      paginationMode,
+      keepVisibleWhenEmpty: keepRecentVisibleWhenEmpty,
     },
-    remoteDevices,
+    remoteDevices: [],
   }
 }
 
@@ -7746,8 +8157,16 @@ const sidebarApi = mountSidebar({
     },
     toggleProject: (workdir) => toggleProjectSidebarItem(workdir),
     projectMenu: (key: string, anchor: HTMLElement, point: { x: number; y: number } | null) => {
+      const conn = parseConnectionGroupKey(key)
+      if (conn) {
+        if (conn.kind === 'remote' && conn.hostId) showRemoteDeviceSectionMenu(conn.hostId, anchor, point)
+        return
+      }
       const remoteWs = parseDeviceWorkspaceKey(key)
-      if (remoteWs) return
+      if (remoteWs) {
+        showRemoteDeviceSectionMenu(remoteWs.hostId, anchor, point)
+        return
+      }
       const workspaceId = workspaceIdFromKey(key)
       if (workspaceId) {
         const workspace = workspaceById(workspaceId, null)
@@ -7767,8 +8186,25 @@ const sidebarApi = mountSidebar({
     // Pagination: each press reveals ten more rows and there is no
     // "show less" inside a project group.
     showMoreThreads: (key: string) => projectShowMorePress(key),
+    showMoreProjects: () => {
+      commitSidebarPreferences({ projectListExpanded: true })
+      renderSessionList()
+    },
+    showLessProjects: () => {
+      commitSidebarPreferences({ projectListExpanded: false })
+      renderSessionList()
+    },
+    loadMoreRecent: () => {
+      recentPaginationState = showMoreAfterPress(recentPaginationState)
+      renderSessionList()
+    },
+    showLessRecent: () => {
+      recentPaginationState = { expanded: false, page: 0 }
+      renderSessionList()
+    },
     toggleSection: (section) => toggleSidebarSection(section),
     addProjectFromSection: () => { void pickAndRegisterProjectWorkdir() },
+    connectRemoteComputer: () => { void connectRemoteDeviceFromProjectPicker(null) },
     addRemoteProject: (hostId: string) => { void connectRemoteDeviceFromProjectPicker(hostId) },
     newRemoteDeviceChat: (hostId: string) => startRemoteDeviceNewChat(hostId),
     reconnectRemoteDevice: (hostId: string) => { void reconnectSidebarRemoteDevice(hostId) },
@@ -7776,7 +8212,10 @@ const sidebarApi = mountSidebar({
       showRemoteDeviceSectionMenu(hostId, anchor, point)
     },
     projectCloseFinished: (key: string) => projectSidebarCloseFinished(key),
-    reorderProjects: (keys: string[]) => commitSidebarProjectOrder(keys),
+    reorderProjects: (keys: string[]) => commitVisibleSidebarProjectOrder(keys),
+    reorderConnections: (keys: string[]) => commitSidebarConnectionOrder(keys),
+    reorderSections: (keys: SidebarSectionKey[]) => commitSidebarSectionOrder(keys),
+    moveSection: (section: SidebarSectionKey, delta: -1 | 1) => moveSidebarSection(section, delta),
     snoozeInput: (sessionId: string, requestId: string) => snoozeSidebarInputRequest(sessionId, requestId),
     openSortMenu: (anchor: HTMLElement) => {
       // Clicking the trigger again closes the open menu (toggle).
@@ -7795,7 +8234,7 @@ const sidebarApi = mountSidebar({
 
 function startRemoteDeviceNewChat(hostId: string) {
   if (!hostId) return
-  setSidebarSectionCollapsed(deviceSectionKey(hostId), false)
+  revealSidebarTargetFor({ hostId, projectKey: null }, { draft: true })
   setDraftDevice(hostId)
   deviceLocationController?.draftChanged(true, hostId)
   setActiveProjectWorkdir(null, { render: false, refreshWorkdir: false })
@@ -8215,44 +8654,6 @@ function stepSessionNeedingAttention(): boolean {
 
 function renderSessionList() {
   const snapshot = buildSidebarSnapshot()
-  const provisionalCounts = new Map<string, number>()
-  for (const pending of pendingComposerSubmissions.values()) {
-    if (pending.sessionId) continue
-    const row = sidebarSessionRowSpec({ id: pending.viewId, title: pending.provisionalTitle || tt('new_chat'),
-      createdAt: pending.startedAtMs, updatedAt: pending.startedAtMs, workdir: pending.workdir })
-    row.active = window.currentSessionId === null && visiblePendingSubmissionId === pending.id && !currentNonChatView
-    row.working = pending.phase === 'preparing' || pending.phase === 'submitting'
-    row.leadState = row.working ? 'working' : 'read'
-    row.draft = false
-    const key = pending.workspaceId ? workspaceContainerKey(pending.workspaceId) : normalizeProjectWorkdir(pending.projectRoot || pending.workdir)
-    const projectIndex = key ? snapshot.projects.rows.findIndex(project => project.key === key) : -1
-    if (projectIndex !== -1) {
-      const project = snapshot.projects.rows[projectIndex]!
-      const priorAdded = provisionalCounts.get(project.key) || 0
-      provisionalCounts.set(project.key, priorAdded + 1)
-      const existingTotal = project.expanded ? projectGroupSessionIds(project.key).length + priorAdded : 0
-      snapshot.projects.rows[projectIndex] = {
-        ...project,
-        ...placeProvisionalProjectRow(project, row, projectShowMoreState(project.key), existingTotal),
-      }
-      if (snapshot.projects.collapsed) {
-        snapshot.projects.collapsedBadge = mergeCollapsedBadge(snapshot.projects.collapsedBadge, {
-          working: row.working,
-          unread: false,
-          waiting: false,
-        })
-      }
-    } else {
-      snapshot.recent.rows.unshift(row)
-      if (snapshot.recent.collapsed) {
-        snapshot.recent.collapsedBadge = mergeCollapsedBadge(snapshot.recent.collapsedBadge, {
-          working: row.working,
-          unread: false,
-          waiting: false,
-        })
-      }
-    }
-  }
   sidebarApi?.render(snapshot)
   if (typeof syncSecondarySidebarModulePanes === 'function') syncSecondarySidebarModulePanes()
   if (typeof syncPrimaryRailState === 'function') syncPrimaryRailState()
@@ -8575,6 +8976,45 @@ function openSidebarSortMenu(anchor: HTMLElement) {
   const menu = document.createElement('div')
   menu.className = 'workspace-context-menu sidebar-sort-menu'
   menu.setAttribute('role', 'menu')
+
+  const appendHeading = (text: string) => {
+    const heading = document.createElement('div')
+    heading.className = 'sidebar-menu-heading'
+    heading.setAttribute('role', 'presentation')
+    heading.textContent = text
+    menu.appendChild(heading)
+  }
+
+  const activeOrganize = activeSidebarOrganizeMode()
+  const hasRemote = connectedRemoteHostsForSidebar().length > 0
+  appendHeading(tt('sidebar_organize_heading') || 'Organize sidebar')
+  const organizeOptions: Array<{ mode: SidebarOrganizeMode; label: string }> = [
+    { mode: 'project', label: tt('sidebar_organize_project') || 'By project' },
+    ...(hasRemote || activeOrganize === 'connection'
+      ? [{ mode: 'connection' as const, label: tt('sidebar_organize_connection') || 'By connection' }]
+      : []),
+    { mode: 'list', label: tt('sidebar_organize_list') || 'In one list' },
+  ]
+  for (const { mode, label } of organizeOptions) {
+    const item = document.createElement('button')
+    item.type = 'button'
+    item.setAttribute('role', 'menuitemradio')
+    item.setAttribute('data-organize-mode', mode)
+    item.setAttribute('aria-checked', activeOrganize === mode ? 'true' : 'false')
+    item.textContent = label
+    item.addEventListener('click', () => {
+      setSidebarOrganizeMode(mode)
+      closeSidebarSortMenu()
+    })
+    menu.appendChild(item)
+  }
+
+  const divider = document.createElement('div')
+  divider.className = 'sidebar-menu-divider'
+  divider.setAttribute('role', 'separator')
+  menu.appendChild(divider)
+
+  appendHeading(tt('sidebar_sort_heading') || 'Sort chats by')
   const modes: Array<{ mode: SidebarSortMode; label: string }> = [
     { mode: 'updated_at', label: tt('sidebar_sort_updated') || 'Last updated' },
     { mode: 'priority', label: tt('sidebar_sort_priority') || 'Priority' },
@@ -8583,6 +9023,7 @@ function openSidebarSortMenu(anchor: HTMLElement) {
     const item = document.createElement('button')
     item.type = 'button'
     item.setAttribute('role', 'menuitemradio')
+    item.setAttribute('data-sort-mode', mode)
     item.setAttribute('aria-checked', sidebarSortMode === mode ? 'true' : 'false')
     item.textContent = label
     item.addEventListener('click', () => {
@@ -9488,16 +9929,16 @@ async function switchSession(id: string) {
     if (remoteTarget) {
       setSidebarSectionCollapsed(deviceSectionKey(remoteTarget.hostId), false)
     }
-    if (targetSession && !isPinnedSession(targetSession)) {
+    if (targetSession) {
       const rawWsId = parseDeviceIdentity(targetSession.workspaceId)?.id ?? targetSession.workspaceId
       const projectKey = rawWsId
         ? (remoteTarget ? deviceWorkspaceKey(remoteTarget.hostId, rawWsId) : workspaceContainerKey(rawWsId))
         : sessionProjectKey(targetSession)
-      if (projectKey) {
-        // Opening a real session always reveals it: the draft exemption exists
-        // only for a chat that does not exist yet.
-        revealProjectInSidebar(sectionForProjectKey(projectKey), projectKey)
-      }
+      revealSidebarTargetFor({
+        pinned: isPinnedSession(targetSession),
+        hostId: remoteTarget?.hostId ?? null,
+        projectKey: projectKey || null,
+      })
     }
     setActiveProjectWorkdir(targetSession ? sessionProjectKey(targetSession) : null, { render: false, refreshWorkdir: false })
   }
@@ -17336,7 +17777,7 @@ const COMPOSER_PREFERENCE_KEYS = new Set([
 // Persisted-atom updates are broadcast to all windows, so a fold made in one window lands in the others. The handler re-reads the row
 // and skips when the value equals local state, which absorbs the echo of this
 // window's own write.
-const SIDEBAR_COLLAPSE_KEYS = new Set([SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY])
+const SIDEBAR_COLLAPSE_KEYS = new Set([SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_PREFERENCES_KEY])
 klausApi.on.appPreferencesChanged?.(({ key }: { key?: string }) => {
   if (key === 'cron') void refreshCronTasksForSidebar()
   if (key === PREDICTIONS_ENABLED_KEY || key === PREDICTIONS_ACCEPTED_KEY) {
@@ -18988,15 +19429,15 @@ function openBotsOverlaySurface() {
   const targetModule: SessionModuleOwner = rawOwner === 'bots' ? 'chats' : rawOwner
   if (targetModule === 'chats') {
     const remoteTarget = parseDeviceIdentity(sessionId)
-    if (remoteTarget) setSidebarSectionCollapsed(deviceSectionKey(remoteTarget.hostId), false)
-    if (target && isPinnedSession(target)) {
-      if (!remoteTarget) setSidebarSectionCollapsed('pinned', false)
-    } else if (target && sessionProjectKey(target)) {
-      const pk = sessionProjectKey(target)
-      revealProjectInSidebar(sectionForProjectKey(pk), pk)
-    } else if (target && !target.workspaceId) {
-      if (!remoteTarget) setSidebarSectionCollapsed('recent', false)
-    }
+    const rawWsId = target ? (parseDeviceIdentity(target.workspaceId)?.id ?? target.workspaceId) : null
+    const pk = rawWsId
+      ? (remoteTarget ? deviceWorkspaceKey(remoteTarget.hostId, rawWsId) : workspaceContainerKey(rawWsId))
+      : (target ? sessionProjectKey(target) : null)
+    revealSidebarTargetFor({
+      pinned: !!(target && isPinnedSession(target)),
+      hostId: remoteTarget?.hostId ?? null,
+      projectKey: pk || null,
+    })
   }
   const reveal = () => window.dispatchEvent(new CustomEvent(SIDEBAR_REVEAL_SESSION_EVENT, { detail: { module: targetModule, sessionId } }))
   ;(window as unknown as { __klausPendingSidebarReveal?: PendingSidebarReveal | null }).__klausPendingSidebarReveal = { module: targetModule, sessionId }

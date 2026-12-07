@@ -3,10 +3,11 @@
   "storage": {
     "sectionsKey": "sidebar.sections_collapsed",
     "projectExpandedKey": "sidebar.project_expanded",
+    "preferencesKey": "sidebar.preferences",
     "sectionsShape": { "pinned": false, "channels": false, "projects": false, "recent": false },
     "projectExpandedShape": { "/repo/app": true, "/repo/tool": false },
-    "mirrorKeys": ["klaus_sidebar_project_expanded_mirror", "klaus_sidebar_sections_collapsed_mirror"],
-    "legacyMigrationWhitelistMustNotContain": ["sidebar.sections_collapsed", "sidebar.project_expanded"]
+    "mirrorKeys": ["klaus_sidebar_project_expanded_mirror", "klaus_sidebar_sections_collapsed_mirror", "klaus_sidebar_preferences_mirror"],
+    "legacyMigrationWhitelistMustNotContain": ["sidebar.sections_collapsed", "sidebar.project_expanded", "sidebar.preferences"]
   },
   "expansion": {
     "unsetIsOpen": { "map": {}, "key": "/repo/app", "open": true },

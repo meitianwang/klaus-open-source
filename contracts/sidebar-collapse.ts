@@ -21,6 +21,12 @@ export type SidebarSectionKey = (typeof SIDEBAR_SECTION_KEYS)[number]
 export const SIDEBAR_SECTIONS_COLLAPSED_KEY = 'sidebar.sections_collapsed'
 /** settings.db KV row holding `{ [projectKey]: boolean }` (tri-state by presence). */
 export const SIDEBAR_PROJECT_EXPANDED_KEY = 'sidebar.project_expanded'
+/** settings.db KV row holding sidebar organization mode, top-level section order,
+ *  project-list expansion, and connection-group ordering. */
+export const SIDEBAR_PREFERENCES_KEY = 'sidebar.preferences'
+
+export const SIDEBAR_ORGANIZE_MODES = ['project', 'connection', 'list'] as const
+export type SidebarOrganizeMode = (typeof SIDEBAR_ORGANIZE_MODES)[number]
 
 /**
  * Broadcast key for the dragged Projects-section order.
@@ -44,4 +50,5 @@ export const SIDEBAR_PROJECT_ORDER_CHANGED_KEY = 'sidebar.project_order'
 export const SIDEBAR_UI_STATE_KEYS: readonly string[] = [
   SIDEBAR_SECTIONS_COLLAPSED_KEY,
   SIDEBAR_PROJECT_EXPANDED_KEY,
+  SIDEBAR_PREFERENCES_KEY,
 ]

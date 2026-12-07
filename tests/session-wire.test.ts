@@ -5302,7 +5302,7 @@ h.test('folding a sidebar group or section never marks a live session stale', as
   const configuration = new SessionConfiguration({ state, configRoot: root, request: (method, params) => service.request(method, params), log: () => {} });
   await service.resolveLiveSession('thread');
   assertEqual(state.isStale('thread'), false, 'the session starts live');
-  for (const key of ['sidebar.sections_collapsed', 'sidebar.project_expanded']) configuration.settingsChanged(key);
+  for (const key of ['sidebar.sections_collapsed', 'sidebar.project_expanded', 'sidebar.preferences']) configuration.settingsChanged(key);
   assertEqual(state.isStale('thread'), false, 'a sidebar collapse write does not close a live session');
   assertEqual(client.sent('session/close').length, 0, 'no teardown was scheduled by a UI-only key');
 });

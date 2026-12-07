@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import vectors from '../../../../contracts/vectors/sidebar-collapse-vectors.json'
-import { SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_UI_STATE_KEYS } from '../../../../contracts/sidebar-collapse'
+import { SIDEBAR_PREFERENCES_KEY, SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_UI_STATE_KEYS } from '../../../../contracts/sidebar-collapse'
 import {
   PROJECT_THREAD_PAGE_STEP,
   PROJECT_THREAD_PREVIEW_LIMIT,
@@ -47,12 +47,13 @@ describe('sidebar collapse contract vectors', () => {
   test('storage keys match the shared contract and stay out of the legacy migration whitelist', () => {
     expect(SIDEBAR_SECTIONS_COLLAPSED_KEY).toBe(vectors.storage.sectionsKey)
     expect(SIDEBAR_PROJECT_EXPANDED_KEY).toBe(vectors.storage.projectExpandedKey)
-    expect(SIDEBAR_UI_STATE_KEYS).toEqual([SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_PROJECT_EXPANDED_KEY])
+    expect(SIDEBAR_PREFERENCES_KEY).toBe(vectors.storage.preferencesKey)
+    expect(SIDEBAR_UI_STATE_KEYS).toEqual([SIDEBAR_SECTIONS_COLLAPSED_KEY, SIDEBAR_PROJECT_EXPANDED_KEY, SIDEBAR_PREFERENCES_KEY])
     // The localStorage mirror key literals in chat.ts must match the contract, so
     // the declared mirrorKeys row cannot drift into a dangling claim.
     const chat = readRepo('frontend/src/chat/chat.ts')
     const mirrorKeys = vectors.storage.mirrorKeys as string[]
-    expect(mirrorKeys.length).toBe(2)
+    expect(mirrorKeys.length).toBe(3)
     for (const key of mirrorKeys) {
       expect(chat).toContain(`= '${key}'`)
     }
