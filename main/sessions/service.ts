@@ -1244,10 +1244,14 @@ export class SessionService {
   async runtimeState(sessionIds?: readonly string[]): Promise<SessionRuntimeRead> {
     const owner = this.attached;
     const requested = sessionIds ? new Set(sessionIds) : null;
-    const bindings = this.deps.state.bindings().filter(row => (!requested || requested.has(row.rendererId)) && this.isRuntimeVisible(row.rendererId));
+    const bound = this.deps.state.bindings().filter(row => (!requested || requested.has(row.rendererId)) && this.isRuntimeVisible(row.rendererId));
+    const boundIds = new Set(bound.map(row => row.rendererId));
+    const targets: Array<{ rendererId: string; engineId?: string }> = requested
+      ? [...bound, ...[...requested].filter(id => Boolean(id) && !boundIds.has(id) && this.isRuntimeVisible(id)).map(rendererId => ({ rendererId }))]
+      : bound;
     const sessions: SessionRuntimeSnapshot[] = [], unavailableSessionIds: string[] = [];
-    if (!owner || owner.client.isClosed()) return { sessions, workingSessionIds: [], unavailableSessionIds: bindings.map(row => row.rendererId) };
-    await Promise.all(bindings.map(async binding => {
+    if (!owner || owner.client.isClosed()) return { sessions, workingSessionIds: [], unavailableSessionIds: targets.map(row => row.rendererId) };
+    await Promise.all(targets.map(async binding => {
       try {
         // This read inspects lifecycle only. It never replaces transcript state
         // or invents completion from a missing entry in the host's registry.
@@ -1286,10 +1290,10 @@ export class SessionService {
           }
           return undefined;
         })();
-        const submittedClientId = clientMessageId(turn) ?? nativeClientId ?? (typeof turn?.id === 'string'
+        const submittedClientId = clientMessageId(turn) ?? nativeClientId ?? (binding.engineId && typeof turn?.id === 'string'
           ? this.deps.state.turnClientMessageId(binding.rendererId, binding.engineId, turn.id)
             ?? this.deps.state.bindSubmittedTurnFromMessages(binding.rendererId, binding.engineId, turn.id, canonicalUserIds) : undefined);
-        if (typeof turn?.id === 'string' && ['completed', 'failed', 'interrupted'].includes(String(turn.status))) {
+        if (binding.engineId && typeof turn?.id === 'string' && ['completed', 'failed', 'interrupted'].includes(String(turn.status))) {
           this.deps.state.settleSubmittedTurn(binding.rendererId, binding.engineId, new Set([turn.id]));
         }
         sessions.push({ sessionId: binding.rendererId, status: status.type as SessionRuntimeSnapshot['status'],

@@ -59,7 +59,12 @@ function fixture() {
   })
   const actions = runInNewContext(transpileModule(`${declarations.join('\n')}\n({ ${names.join(', ')} })`, {
     compilerOptions: { target: ScriptTarget.ES2022 },
-  }).outputText, context) as { auditSessionRuntimeState(ids?: string[]): Promise<void>; scheduleSessionRuntimeAudit(options?: { sessionId?: string; retry?: boolean }): void; setSessionRunning(id: string, running: boolean): void }
+  }).outputText, context) as {
+    auditSessionRuntimeState(ids?: string[]): Promise<void>
+    scheduleSessionRuntimeAudit(options?: { sessionId?: string; retry?: boolean }): void
+    syncSidebarWorkingFromSessions(list: Array<{ id: string; isWorking?: boolean }>): void
+    setSessionRunning(id: string, running: boolean): void
+  }
   return { context, actions, calls, timers, async flush() {
     const first = timers.entries().next().value
     if (!first) throw Error('No scheduled runtime audit')
@@ -280,3 +285,88 @@ test('idle evidence with an unresolved response retries that exact owner without
   expect(f.context.streams[id].activeTurnId).toBe('turn-one')
   expect(f.calls.catalog).toBe(0)
 })
+
+test('unscoped audits inspect locally running sessions omitted from active host bindings and settle on explicit terminal snapshots', async () => {
+  const f = fixture(), id = 'device:remote-host:retired-session'
+  f.context.streams[id] = live('turn-3')
+  f.actions.setSessionRunning(id, true)
+  f.context.reconcileNativeSessionRuntime = row => {
+    if (row.sessionId === id && row.turn?.status === 'completed') {
+      f.context.runningSessions.delete(id)
+      f.context.streams = { ...f.context.streams, [id]: { ...idle(), lastTerminalStatus: 'completed' } }
+    }
+  }
+  f.context.readRuntime = async ids => ids?.includes(id)
+    ? {
+        workingSessionIds: [],
+        snapshots: [{ sessionId: id, status: 'notLoaded', turn: { id: 'turn-4', status: 'completed', startedAt: 20, completedAt: 30 } }],
+      }
+    : { workingSessionIds: [] }
+  await f.actions.auditSessionRuntimeState()
+  expect(f.calls.scopes).toEqual([undefined, [id]])
+  expect(f.context.runningSessions.has(id)).toBe(false)
+  expect(f.context.streams[id]?.running).toBe(false)
+  expect(f.calls.catalog).toBe(0)
+})
+
+test('catalog working-flag disagreements schedule targeted runtime inspection instead of trusting list metadata directly', async () => {
+  const f = fixture(), stuckId = 'device:remote-host:stuck-chat', startedId = 'device:remote-host:started-chat'
+  f.context.streams[stuckId] = live('turn-3')
+  f.actions.setSessionRunning(stuckId, true)
+  f.actions.syncSidebarWorkingFromSessions([
+    { id: stuckId, isWorking: false },
+    { id: startedId, isWorking: true },
+  ])
+  expect(f.context.runningSessions.has(stuckId)).toBe(true)
+  expect(f.timers.size).toBe(1)
+  await f.flush()
+  expect(f.calls.scopes).toEqual([[stuckId, startedId]])
+})
+
+test('hydrated idle remote transcripts mark stale once when online catalog recency advances past loaded turns', () => {
+  const marked: string[] = []
+  const node = ast.statements.find(value => isFunctionDeclaration(value) && value.name?.text === 'reconcileHydratedRemoteHistoryFreshness')
+  if (!node) throw Error('Missing function: reconcileHydratedRemoteHistoryFreshness')
+  const code = transpileModule(source.slice(node.pos, node.end), { compilerOptions: { target: ScriptTarget.ES2022 } }).outputText
+  const streams: Record<string, any> = {
+    'device:remote-host:stale-chat': {
+      history: [{ role: 'user', uuid: 'u1' }],
+      running: false,
+      provisional: false,
+      historyLoading: false,
+      turnStartedAtMs: { t1: 1_000 },
+      turnFinishedAtMs: { t1: 2_000 },
+    },
+    'device:remote-host:fresh-chat': {
+      history: [{ role: 'user', uuid: 'u2' }],
+      running: false,
+      provisional: false,
+      historyLoading: false,
+      turnStartedAtMs: { t2: 9_000 },
+      turnFinishedAtMs: { t2: 9_960 },
+    },
+  }
+  let hostStatus = 'reconnecting'
+  const vmContext = {
+    syncedSessionCatalogUpdatedAt: new Map<string, number>(),
+    chatStreamStore: { getState: () => ({ sessions: streams }) },
+    cachedDevices: () => ({ hosts: [{ id: 'remote-host', status: hostStatus }] }),
+    parseDeviceIdentity: (id: string) => id.startsWith('device:remote-host:')
+      ? { hostId: 'remote-host', value: id.slice('device:remote-host:'.length) }
+      : null,
+    markSessionHistoryStale: (id: string) => { marked.push(id) },
+  }
+  const reconcile = runInNewContext(`${code}; reconcileHydratedRemoteHistoryFreshness`, vmContext) as (rows: any[]) => void
+  const list = [
+    { id: 'device:remote-host:stale-chat', updatedAt: 10_000, hostStatus: 'online' },
+    { id: 'device:remote-host:fresh-chat', updatedAt: 10_000, hostStatus: 'online' },
+  ]
+  reconcile(list)
+  expect(marked).toEqual([])
+  hostStatus = 'online'
+  reconcile(list)
+  expect(marked).toEqual(['device:remote-host:stale-chat'])
+  reconcile(list)
+  expect(marked).toEqual(['device:remote-host:stale-chat'])
+})
+

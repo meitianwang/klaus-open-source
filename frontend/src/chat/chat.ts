@@ -59,7 +59,7 @@ import { openFileCitationFromElement } from './file-citation-open'
 import { DraftSessionPromotion } from './draft-session-promotion'
 import { canRestorePendingDraft, goalSubmissionUserUuid, setPendingSubmissionRecovery, clearPendingSubmissionRecovery, pendingSubmissionRecovery, type PendingComposerSubmission } from './composer/pending-submission'
 import { clearUnsentSubmission, recordUnsentSubmission, unsentSubmissionFor, type UnsentSubmissionRecord } from './composer/unsent-submissions'
-import { beginPendingUserTurn, movePendingUserTurn, bindPendingUserTurn, finishPendingUserTurn, discardPendingUserTurn } from './stream-store'
+import { beginPendingUserTurn, movePendingUserTurn, bindPendingUserTurn, finishPendingUserTurn, discardPendingUserTurn, hasPendingTurnStart, markSessionHistoryStale } from './stream-store'
 // The transcript owns both halves of an edit's identity: which message the newest bubble
 // names (`editTargetFromRow`), and how a sent message's recorded display metadata maps
 // back onto composer chips. Reading them from there keeps one definition of each.
@@ -1862,7 +1862,15 @@ function updateSidebarWorkingSource(set: Set<string>, sessionId: string, working
 function syncSidebarWorkingFromSessions(list: Pick<SessionInfo, 'id' | 'isWorking'>[]) {
   for (const s of list || []) {
     if (!s?.id) continue
-    updateSidebarWorkingSource(sidebarListedWorkingSessions, s.id, !!s.isWorking, { render: false })
+    const listedWorking = !!s.isWorking
+    updateSidebarWorkingSource(sidebarListedWorkingSessions, s.id, listedWorking, { render: false })
+    const stream = getSessionStream(s.id)
+    if (stream.provisional) continue
+    if (!listedWorking && (runningSessions.has(s.id) || stream.running)) {
+      scheduleSessionRuntimeAudit({ sessionId: s.id })
+    } else if (listedWorking && !runningSessions.has(s.id) && !stream.running) {
+      scheduleSessionRuntimeAudit({ sessionId: s.id })
+    }
   }
 }
 
@@ -1917,8 +1925,31 @@ async function auditSessionRuntimeState(sessionIds?: string[]) {
   try {
     const runtimeAtRequest = chatStreamStore.getState().sessions
     const reply = await klausApi.session.runtimeState(sessionIds)
+    const snapshots = [...reply.sessions]
+    const unavailableIds = [...reply.unavailableSessionIds]
+    if (!sessionIds) {
+      const covered = new Set<string>([
+        ...snapshots.map(row => row.sessionId),
+        ...unavailableIds,
+      ])
+      const missingRunningIds = [...new Set([...runningSessions, ...Object.keys(runtimeAtRequest)])].filter(id => {
+        if (!id || covered.has(id) || isSessionStreamRetired(id)) return false
+        const before = runtimeAtRequest[id], current = getSessionStream(id)
+        if (before?.provisional || current.provisional) return false
+        return runningSessions.has(id) || Boolean(before?.running && current.running)
+      })
+      if (missingRunningIds.length > 0) {
+        try {
+          const targeted = await klausApi.session.runtimeState(missingRunningIds)
+          snapshots.push(...targeted.sessions)
+          unavailableIds.push(...targeted.unavailableSessionIds)
+        } catch {
+          unavailableIds.push(...missingRunningIds)
+        }
+      }
+    }
     const outcomePending = new Set<string>()
-    for (const snapshot of reply.sessions) {
+    for (const snapshot of snapshots) {
       const id = snapshot.sessionId
       if (sessionIds && !sessionIds.includes(id)) continue
       if (isSessionStreamRetired(id)) continue
@@ -1935,7 +1966,7 @@ async function auditSessionRuntimeState(sessionIds?: string[]) {
       reconcileNativeSessionRuntime(snapshot)
       if (getSessionStream(id).runtimeEvidence?.outcomePending) outcomePending.add(id)
     }
-    const unavailable = reply.unavailableSessionIds.filter((id: string) => !sessionIds || sessionIds.includes(id))
+    const unavailable = unavailableIds.filter((id: string) => !sessionIds || sessionIds.includes(id))
     retrySessionRuntimeAudit([...new Set([...unavailable, ...outcomePending])])
   } catch {
     // A failed read proves no terminal outcome; retry exactly the scope that failed.
@@ -11243,6 +11274,16 @@ async function switchSession(id: string) {
   resurfaceUnsentSubmission(id)
   const targetStream = getSessionStream(id)
   if (targetStream.history === null && !targetStream.historyLoading) void loadSessionHistory(id)
+  const knownTargetSession = findKnownSession(id)
+  if (knownTargetSession && typeof reconcileHydratedRemoteHistoryFreshness === 'function') {
+    reconcileHydratedRemoteHistoryFreshness([knownTargetSession])
+  }
+  if (targetStream.running && !targetStream.provisional && !hasPendingTurnStart(id)
+    && typeof scheduleSessionRuntimeAudit === 'function'
+    && ((typeof isRemoteScope === 'function' && isRemoteScope(id))
+      || (typeof sidebarListedWorkingSessions !== 'undefined' && !sidebarListedWorkingSessions.has(id)))) {
+    scheduleSessionRuntimeAudit({ sessionId: id })
+  }
   mountReactTranscript(id, messagesEl, { scroll: 'main' })
   syncMainTranscriptChrome()
   ;(window as any).klausUpdateSideSendButton?.()
@@ -18330,8 +18371,16 @@ window.addEventListener('klaus:device-status', (event) => {
   lastKnownHostOnline.set(hostId, status)
   if (status === 'online' && prev && prev !== 'online') {
     void refreshRemoteHostProjects(hostId, { render: true, refreshWorkdir: false })
+    const auditTargets = new Set<string>()
+    for (const id of runningSessions) {
+      if (parseDeviceIdentity(id)?.hostId === hostId && !getSessionStream(id).provisional) auditTargets.add(id)
+    }
+    for (const [id, stream] of Object.entries(chatStreamStore.getState().sessions)) {
+      if (stream?.running && !stream.provisional && parseDeviceIdentity(id)?.hostId === hostId) auditTargets.add(id)
+    }
+    for (const id of auditTargets) scheduleSessionRuntimeAudit({ sessionId: id })
     if (window.currentSessionId && parseDeviceIdentity(window.currentSessionId)?.hostId === hostId) {
-      void loadSessionHistory(window.currentSessionId)
+      if (!auditTargets.has(window.currentSessionId)) void loadSessionHistory(window.currentSessionId)
       void restorePendingPermissions(window.currentSessionId)
     }
   }
@@ -19898,6 +19947,32 @@ async function readSessionSnapshot(): Promise<SessionInfo[] | null> {
   }
 }
 
+const syncedSessionCatalogUpdatedAt = new Map<string, number>()
+
+function reconcileHydratedRemoteHistoryFreshness(list: SessionInfo[]) {
+  const streams = chatStreamStore.getState().sessions
+  const deviceStatusById = new Map(cachedDevices().hosts.map(host => [host.id, host.status]))
+  for (const session of list) {
+    if (!session?.id || typeof session.updatedAt !== 'number' || !Number.isFinite(session.updatedAt) || session.updatedAt <= 0) continue
+    const remote = parseDeviceIdentity(session.id)
+    if (!remote) continue
+    const liveHostStatus = deviceStatusById.get(remote.hostId) ?? session.hostStatus
+    if (liveHostStatus && liveHostStatus !== 'online') continue
+    const stream = streams[session.id]
+    if (!stream || stream.history === null || stream.running || stream.provisional || stream.historyLoading) continue
+    if (session.updatedAt <= (syncedSessionCatalogUpdatedAt.get(session.id) ?? 0)) continue
+    syncedSessionCatalogUpdatedAt.set(session.id, session.updatedAt)
+    const turnTimes = [
+      ...Object.values(stream.turnFinishedAtMs || {}),
+      ...Object.values(stream.turnStartedAtMs || {}),
+    ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
+    const latestTurnMs = turnTimes.length > 0 ? Math.max(...turnTimes) : 0
+    if (session.updatedAt > latestTurnMs + 1_000) {
+      markSessionHistoryStale(session.id)
+    }
+  }
+}
+
 async function updateSessionInList({ reorder = false }: { reorder?: boolean } = {}) {
   const reorderSeq = reorder ? ++sessionListReorderSeq : sessionListReorderSeq
   const titleVersionsAtRequest = new Map(sessionTitleVersions)
@@ -19913,6 +19988,7 @@ async function updateSessionInList({ reorder = false }: { reorder?: boolean } = 
   // a restart, background continuations) converges here instead of waiting for
   // an audit that only runs once the renderer already thinks something is live.
   syncSidebarWorkingFromSessions(sessions)
+  reconcileHydratedRemoteHistoryFreshness(sessions)
   await refreshProjectWorkspaces({ render: false, refreshWorkdir: false })
   renderSessionList()
   // Surfaces that read the ledger through window.getKnownSessionInfo (the

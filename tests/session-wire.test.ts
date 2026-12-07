@@ -1051,6 +1051,15 @@ h.test('runtime state inspects explicit native status for ordinary and side conv
   const focused = object(await handler({ ...context, args: [{ sessionIds: ['side-task'] }] }))!;
   assertDeepEqual(focused.workingSessionIds, ['side-task'], 'a session notification invalidates only its own inspection');
   assertEqual(client.sent('engine/readThread').length, 7, 'a focused recovery does not rescan other native sessions');
+  state.forgetSession('background-chat', 'session-closed');
+  client.reply('engine/readThread', { thread: { id: 'background-chat', status: { type: 'notLoaded' } },
+    turns: [{ id: 'settled-turn', status: 'completed', startedAt: 10, completedAt: 20, items: [] }] });
+  const retired = object(await handler({ ...context, args: [{ sessionIds: ['background-chat', 'private-chat'] }] }))!;
+  assertDeepEqual(retired.workingSessionIds, [], 'an unloaded conversation reports no active work');
+  assertDeepEqual(retired.unavailableSessionIds, [], 'an unloaded persistent conversation remains inspectable by explicit id');
+  assertEqual((retired.sessions as Json[]).length, 1, 'private sessions remain excluded even when explicitly requested');
+  assertEqual(object((retired.sessions as Json[])[0])?.status, 'notLoaded', 'explicit inspection surfaces notLoaded status');
+  assertEqual(object(object((retired.sessions as Json[])[0])?.turn)?.id, 'settled-turn', 'explicit inspection returns the persisted terminal turn after binding retirement');
   await assertRejects(() => Promise.resolve(handler({ ...context, args: [{ sessionIds: [42] }] })),
     'malformed runtime inspection identities are refused');
 });

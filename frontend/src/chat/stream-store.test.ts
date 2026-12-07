@@ -1538,6 +1538,100 @@ describe('modern submitted identity ownership', () => {
     expect(userBubbles(sessionId).map(unit => unit.msg.uuid)).toEqual(['keep'])
     expect(store.getSessionStream(sessionId).activeTurnId).toBe('turn-a')
   })
+
+  test('an unloaded snapshot carrying an explicit terminal outcome settles an admitted running turn', async () => {
+    const sessionId = 'modern-unloaded-terminal'
+    start(sessionId, 'turn-3')
+    store.ingestChatEvent({ type: 'text_delta', sessionId, turnId: 'turn-3', text: 'partial before transport drop' })
+    respond = async () => ({
+      messages: [
+        { role: 'user', uuid: 'u3', turnId: 'turn-3', text: 'ask status' },
+        { role: 'assistant', uuid: 'a3', turnId: 'turn-3', text: 'completed answer on remote host' },
+      ],
+      turnStatuses: { 'turn-3': 'completed' },
+      turnStartedAtMs: { 'turn-3': 1_000 },
+      turnFinishedAtMs: { 'turn-3': 2_000 },
+    })
+    store.reconcileNativeSessionRuntime({
+      sessionId,
+      status: 'notLoaded',
+      turn: { id: 'turn-3', status: 'completed', startedAt: 1_000, completedAt: 2_000 },
+    })
+    await flush()
+    const state = store.getSessionStream(sessionId)
+    expect(state).toMatchObject({
+      running: false,
+      activeTurnId: null,
+      lastTerminalStatus: 'completed',
+      historyStale: false,
+      runtimeEvidence: { status: 'notLoaded', outcomePending: false },
+    })
+    expect(state.history?.map(row => row.uuid)).toEqual(['u3', 'a3'])
+  })
+
+  test('a completed successor turn on an idle or unloaded session settles a stuck earlier turn and reconciles saved history', async () => {
+    const sessionId = 'modern-successor-terminal-recovery'
+    store.ingestChatEvent({
+      type: 'session_runtime_status',
+      sessionId,
+      status: 'active',
+      turnId: 'turn-3',
+      startedAtMs: 10_000,
+    })
+    store.ingestChatEvent({ type: 'text_delta', sessionId, turnId: 'turn-3', text: 'stale partial' })
+    expect(store.getSessionStream(sessionId)).toMatchObject({ running: true, activeTurnId: 'turn-3', turnStartedAt: 10_000 })
+    respond = async () => ({
+      messages: [
+        { role: 'user', uuid: 'u3', turnId: 'turn-3', text: 'check progress' },
+        { role: 'assistant', uuid: 'a3', turnId: 'turn-3', text: 'all checks passed' },
+        { role: 'user', uuid: 'u4', turnId: 'turn-4', text: 'push changes' },
+        { role: 'assistant', uuid: 'a4', turnId: 'turn-4', text: 'pushed commit' },
+      ],
+      turnStatuses: { 'turn-3': 'completed', 'turn-4': 'completed' },
+      turnStartedAtMs: { 'turn-3': 10_000, 'turn-4': 20_000 },
+      turnFinishedAtMs: { 'turn-3': 15_000, 'turn-4': 25_000 },
+    })
+    store.reconcileNativeSessionRuntime({
+      sessionId,
+      status: 'notLoaded',
+      turn: { id: 'turn-4', status: 'completed', startedAt: 20_000, completedAt: 25_000 },
+    })
+    await flush()
+    const state = store.getSessionStream(sessionId)
+    expect(state).toMatchObject({
+      running: false,
+      activeTurnId: null,
+      liveTurnId: null,
+      lastTerminalStatus: 'completed',
+      turnStartedAt: 0,
+      historyStale: false,
+      turnStatuses: { 'turn-3': 'completed', 'turn-4': 'completed' },
+    })
+    expect(state.history?.map(row => row.uuid)).toEqual(['u3', 'a3', 'u4', 'a4'])
+    expect(state.liveUnits).toHaveLength(0)
+  })
+
+  test('an active successor snapshot advances past a superseded stuck turn without dropping unadmitted input', async () => {
+    const sessionId = 'modern-active-successor-recovery'
+    store.ingestChatEvent({
+      type: 'session_runtime_status',
+      sessionId,
+      status: 'active',
+      turnId: 'turn-3',
+      startedAtMs: 10_000,
+    })
+    store.reconcileNativeSessionRuntime({
+      sessionId,
+      status: 'active',
+      turn: { id: 'turn-4', status: 'inProgress', startedAt: 20_000, completedAt: null },
+    })
+    expect(store.getSessionStream(sessionId)).toMatchObject({
+      running: true,
+      activeTurnId: 'turn-4',
+      liveTurnId: 'turn-4',
+      turnStartedAt: 20_000,
+    })
+  })
 })
 
 test('notice_retract removes only the keyed false-alarm interrupt notice', () => {

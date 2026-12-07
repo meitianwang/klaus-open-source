@@ -2439,21 +2439,42 @@ export function clearTurnInterruptRequest(sessionId: string): void {
  * the webview: stop animating first, then let persisted history replace the
  * stale live layer and restore the Turn's completed/failed status.
  */
+/** Mark an already-hydrated idle transcript for silent background refresh without blanking it. */
+export function markSessionHistoryStale(sessionId: string): void {
+  if (!sessionId || isSessionStreamRetired(sessionId)) return
+  patchSession(sessionId, prev => (prev.history !== null && !prev.historyStale ? { historyStale: true } : {}))
+}
+
 /** Apply an explicit inspection result without replacing the transcript's live/event cut. */
 export function reconcileNativeSessionRuntime(snapshot: SessionRuntimeSnapshot): void {
   const { sessionId, turn } = snapshot
   const current = getSessionStream(sessionId)
   const pending = unadmittedUserTurn(sessionId)
   const matchedPending = !!pending?.clientMessageId && pending.clientMessageId === turn?.clientMessageId
-  if (pending && (!turn?.clientMessageId || pending.clientMessageId !== turn.clientMessageId)
-    || current.provisional || snapshot.status === 'notLoaded') return
   const terminal = !!turn && ['completed', 'failed', 'interrupted'].includes(turn.status)
+  if (pending && (!turn?.clientMessageId || pending.clientMessageId !== turn.clientMessageId)
+    || current.provisional || snapshot.status === 'notLoaded' && !terminal) return
   const evidence = { status: snapshot.status, activeFlags: snapshot.activeFlags || [],
     outcomePending: snapshot.status === 'idle' && current.running && !terminal }
+  const currentStart = (current.activeTurnId && current.turnStartedAtMs[current.activeTurnId]) || current.turnStartedAt
   if (snapshot.status === 'active') {
     if (turn && current.activeTurnId && current.activeTurnId !== turn.id
-      && (turn.startedAt == null || turn.startedAt < current.turnStartedAt)) return
+      && (turn.startedAt == null || turn.startedAt < currentStart)) return
     if (turn?.status === 'inProgress') {
+      const advancesSupersededTurn = !!current.activeTurnId && current.activeTurnId !== turn.id
+        && !current.turnSequence.includes(turn.id)
+        && currentStart > 0 && typeof turn.startedAt === 'number' && turn.startedAt >= currentStart
+      if (advancesSupersededTurn) {
+        patchSession(sessionId, prev => ({
+          activeTurnId: turn.id,
+          liveTurnId: turn.id,
+          interruptedLiveTurn: null,
+          stopRequestedAt: null,
+          historyStale: true,
+          turnSequence: [...prev.turnSequence, turn.id],
+        }))
+        void loadSessionHistory(sessionId)
+      }
       ingestChatEvent({ type: 'session_runtime_status', sessionId,
         status: 'active', turnId: turn.id, clientMessageId: turn.clientMessageId, startedAtMs: turn.startedAt })
       patchSession(sessionId, () => ({ runtimeEvidence: evidence }))
@@ -2462,6 +2483,47 @@ export function reconcileNativeSessionRuntime(snapshot: SessionRuntimeSnapshot):
   }
   if (!turn || !terminal) {
     patchSession(sessionId, () => ({ runtimeEvidence: evidence }))
+    return
+  }
+  const trackedTurnId = current.activeTurnId || current.liveTurnId
+  const settledBySuccessor = !matchedPending && !!trackedTurnId && trackedTurnId !== turn.id
+    && !current.turnSequence.includes(turn.id)
+    && currentStart > 0
+    && typeof turn.completedAt === 'number' && turn.completedAt >= currentStart
+    && (turn.startedAt == null || turn.startedAt >= currentStart)
+  if (settledBySuccessor) {
+    if (current.running || current.activityVisible || current.thinkingActive || current.activeTurnId != null) {
+      patchSession(sessionId, prev => {
+        const thinkingPatch = finalizeThinking(prev)
+        return {
+          ...thinkingPatch,
+          running: false,
+          goalContinuationId: null,
+          streamMode: 'idle',
+          activityVisible: false,
+          asyncQuestions: expireAsyncQuestions(prev.asyncQuestions, prev.activeTurnId),
+          activeTurnId: null,
+          liveTurnId: turn.id,
+          interruptedLiveTurn: null,
+          lastTerminalStatus: turn.status as 'completed' | 'failed' | 'interrupted',
+          currentInference: null,
+          turnStartedAt: 0,
+          stopRequestedAt: null,
+          liveUnits: sealTail((thinkingPatch.liveUnits as LiveUnit[]) || prev.liveUnits),
+          historyStale: true,
+          compactionPendingTrigger: null,
+          runtimeEvidence: { status: snapshot.status, activeFlags: snapshot.activeFlags || [], outcomePending: false },
+          turnStatuses: { ...prev.turnStatuses, [turn.id]: turn.status },
+        }
+      })
+      void loadSessionHistory(sessionId, { reconcile: true })
+    } else {
+      patchSession(sessionId, prev => ({
+        runtimeEvidence: { status: snapshot.status, activeFlags: snapshot.activeFlags || [], outcomePending: false },
+        turnStatuses: { ...prev.turnStatuses, [turn.id]: turn.status },
+        ...(prev.history !== null && !prev.turnStatuses[turn.id] ? { historyStale: true } : {}),
+      }))
+    }
     return
   }
   // An old read or a predecessor's completion cannot settle a successor.
@@ -2475,7 +2537,8 @@ export function reconcileNativeSessionRuntime(snapshot: SessionRuntimeSnapshot):
   }
   patchSession(sessionId, prev => ({ ...(!prev.activeTurnId ? { runtimeEvidence: { status: snapshot.status,
       activeFlags: snapshot.activeFlags || [], outcomePending: false } } : {}),
-    turnStatuses: { ...prev.turnStatuses, [turn.id]: turn.status } }))
+    turnStatuses: { ...prev.turnStatuses, [turn.id]: turn.status },
+    ...(!prev.running && prev.history !== null && !prev.turnStatuses[turn.id] ? { historyStale: true } : {}) }))
 }
 
 export function reconcileSessionWorking(sessionId: string, isWorking: boolean): Promise<void> {
