@@ -141,6 +141,16 @@ export const DEFAULT_BOT_LOOK_AROUND: BotLookAroundConfig = {
 
 export type BotSuggestionStatus = 'open' | 'started' | 'dismissed' | 'replaced';
 
+export type BotLookAroundTrigger = 'scheduled' | 'manual';
+
+export interface BotManualLookOutcome {
+  runId: string;
+  status: 'succeeded' | 'failed';
+  at: number;
+  addedCount: number;
+  timedOut?: boolean;
+}
+
 export interface BotSuggestion {
   id: string;
   title: string;
@@ -154,11 +164,13 @@ export interface BotSuggestion {
 
 export interface BotUpNextState {
   running: boolean;
+  runningTrigger?: BotLookAroundTrigger;
   runSessionId?: string;
   lastLookedAt?: number;
   tookMs?: number;
   nextAt?: number | null;
   error?: string | null;
+  lastManualOutcome?: BotManualLookOutcome | null;
   seenAt: number;
   consecutiveFailures?: number;
 }

@@ -426,7 +426,8 @@ describe('Bot channel session routing and right-panel projection', () => {
 
     store.syncBotPanelSurfaceState('bot-home', true)
     const panelHtml = renderToStaticMarkup(<BotRightPanel />)
-    expect(panelHtml).toContain('正在后台巡检…')
+    expect(panelHtml).toContain('巡检中 · 停止')
+    expect(panelHtml).not.toContain('正在后台巡检…')
   })
 
   test('dispatched worker sessions and automations keep right-panel Coordinating badge without spinning the sidebar Bot row when home chat is idle', async () => {

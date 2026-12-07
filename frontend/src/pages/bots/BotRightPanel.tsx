@@ -40,6 +40,7 @@ import {
   confirmAndDeleteBot,
   confirmAndDissolveBotGroup,
   deleteBotItem,
+  dismissBotManualLookFeedback,
   dismissBotSuggestion,
   findBotByHomeSessionId,
   findBotById,
@@ -259,6 +260,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [lookEvery, setLookEvery] = useState<BotLookAroundCadence>(initialLook.every)
   const [lookWeekdaysOnly, setLookWeekdaysOnly] = useState<boolean>(Boolean(initialLook.weekdaysOnly))
   const [lookFocus, setLookFocus] = useState<string>(initialLook.focus ?? '')
+  const [lookBusy, setLookBusy] = useState(false)
   const [tidyOn, setTidyOn] = useState<boolean>(Boolean(initialTidy.on))
   const [tidyEvery, setTidyEvery] = useState<BotTidyUpCadence>(initialTidy.every)
   const [tidyBusy, setTidyBusy] = useState(false)
@@ -275,6 +277,16 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const focusedFieldRef = useRef<string | null>(null)
   const composingFieldRef = useRef<string | null>(null)
 
+  const liveUpNextState = snap.activityByBotId[botId]?.upNext?.state
+  const lookRunning = lookBusy || Boolean(liveUpNextState?.running)
+  const lookScheduleParts = [
+    liveUpNextState?.lastLookedAt
+      ? t('bots_up_next_last_checked').replace('{time}', formatRelativeShort(liveUpNextState.lastLookedAt, locale))
+      : null,
+    lookOn && liveUpNextState?.nextAt && !bot.paused
+      ? t('bots_up_next_next_slot').replace('{time}', formatSlotTime(liveUpNextState.nextAt, locale))
+      : null,
+  ].filter((part): part is string => Boolean(part))
   const liveTidyState = snap.activityByBotId[botId]?.tidyUp
   const tidyRunning = tidyBusy || Boolean(liveTidyState?.running)
 
@@ -854,7 +866,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
 
         <section className={styles.configGroup}>
           <div className={styles.configGroupHeading}>{t('bots_config_group_automation')}</div>
-          <div className={styles.compactSwitchCard}>
+          <div className={styles.compactSwitchCard} data-bot-look-card={bot.id}>
             <div className={styles.compactSwitchHead}>
               <div className={styles.labelWithInfo}>
                 <span className={styles.label}>{t('bots_look_settings_title')}</span>
@@ -944,6 +956,30 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                 />
               </div>
             )}
+
+            <div className={styles.needsYouFoot}>
+              <button
+                type="button"
+                className={styles.panelSubtleBtn}
+                disabled={bot.paused && !lookRunning}
+                data-bot-look-action={lookRunning ? 'stop' : 'run'}
+                onClick={() => {
+                  if (lookRunning) {
+                    void stopBotLookRun(bot.id).finally(() => setLookBusy(false))
+                    return
+                  }
+                  setLookBusy(true)
+                  void triggerBotLookNow(bot.id).finally(() => setLookBusy(false))
+                }}
+              >
+                {lookRunning ? t('bots_up_next_stop') : t('bots_up_next_look_now')}
+              </button>
+              {lookRunning ? (
+                <span className={styles.panelMetaTime}>{t('bots_up_next_looking')}</span>
+              ) : lookScheduleParts.length > 0 ? (
+                <span className={styles.panelMetaTime}>{lookScheduleParts.join(' · ')}</span>
+              ) : null}
+            </div>
           </div>
 
           <div className={styles.compactSwitchCard} data-bot-tidy-card={bot.id}>
@@ -1233,7 +1269,6 @@ function UpNextSection({
   upNext: BotUpNextSnapshot | undefined
 }) {
   const t = useT()
-  const locale = currentLocaleKind()
   const snap = useBotsState()
   const [actingId, setActingId] = useState<string | null>(null)
 
@@ -1242,9 +1277,8 @@ function UpNextSection({
     [upNext?.items],
   )
   const running = Boolean(upNext?.state.running)
-  const lastRunAt = upNext?.state.lastLookedAt ?? null
-  const nextSlotAt = upNext?.state.nextAt ?? null
   const lookOn = Boolean(bot.lookAround?.on)
+  const manualFeedback = snap.manualLookFeedbackByBotId[bot.id]
 
   useEffect(() => {
     if (!snap.panelOpen || snap.panelMode !== 'bot-home' || !upNext) return
@@ -1274,46 +1308,64 @@ function UpNextSection({
           )}
         </div>
 
-        {running ? (
-          <button
-            type="button"
-            className={styles.panelActionLink}
-            onClick={() => void stopBotLookRun(bot.id)}
-          >
-            <span className={styles.miniSpinRing} aria-hidden="true" />
-            <span>{t('bots_up_next_stop')}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            className={styles.panelActionLink}
-            disabled={bot.paused}
-            onClick={() => void triggerBotLookNow(bot.id)}
-          >
-            <span>{t('bots_up_next_look_now')}</span>
-          </button>
-        )}
+        <div className={styles.upNextHeadActions}>
+          {!running && manualFeedback?.kind === 'up_to_date' && (
+            <span className={styles.upNextTransientHint} role="status">
+              {t('bots_up_next_manual_up_to_date')}
+            </span>
+          )}
+          {running ? (
+            <button
+              type="button"
+              className={styles.panelActionLink}
+              onClick={() => void stopBotLookRun(bot.id)}
+            >
+              <span className={styles.miniSpinRing} aria-hidden="true" />
+              <span>{t('bots_up_next_running_stop')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.panelActionLink}
+              disabled={bot.paused}
+              onClick={() => void triggerBotLookNow(bot.id)}
+            >
+              <span>{t('bots_up_next_look_now')}</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className={styles.upNextMetaRow}>
-        {running ? (
-          <span>{t('bots_up_next_looking')}</span>
-        ) : (
-          <>
-            {lastRunAt ? (
-              <span>{t('bots_up_next_last_checked').replace('{time}', formatRelativeShort(lastRunAt, locale))}</span>
-            ) : !lookOn ? (
-              <span>{t('bots_up_next_disabled_hint')}</span>
-            ) : null}
-            {lookOn && nextSlotAt && !bot.paused && (
-              <span>· {t('bots_up_next_next_slot').replace('{time}', formatSlotTime(nextSlotAt, locale))}</span>
-            )}
-          </>
-        )}
-      </div>
+      {!running && manualFeedback?.kind === 'failed' && (
+        <div className={styles.upNextManualNotice} role="status" data-up-next-manual-notice="failed">
+          <span className={styles.upNextManualNoticeText}>
+            {t(manualFeedback.timedOut ? 'bots_up_next_manual_timeout' : 'bots_up_next_manual_failed')}
+          </span>
+          <div className={styles.upNextManualNoticeActions}>
+            <button
+              type="button"
+              className={styles.panelSubtleBtn}
+              disabled={bot.paused}
+              onClick={() => void triggerBotLookNow(bot.id)}
+            >
+              {t('bots_up_next_manual_retry')}
+            </button>
+            <button
+              type="button"
+              className={styles.panelMiniIconBtn}
+              aria-label={t('bots_up_next_manual_close')}
+              onClick={() => dismissBotManualLookFeedback(bot.id)}
+            >
+              <Icon name="row-close-x" size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {openItems.length === 0 ? (
-        <div className={styles.panelQuietEmpty}>{t('bots_up_next_empty')}</div>
+        <div className={styles.panelQuietEmpty}>
+          {t(lookOn ? 'bots_up_next_empty' : 'bots_up_next_empty_off')}
+        </div>
       ) : (
         <div className={styles.panelStack}>
           {openItems.map(sug => (

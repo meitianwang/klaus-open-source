@@ -82,6 +82,10 @@ export interface BotGroupComposerDraft {
   attachments: BotGroupAttachmentDraft[]
 }
 
+export type BotManualLookFeedback =
+  | { kind: 'up_to_date'; runId: string }
+  | { kind: 'failed'; runId: string; timedOut: boolean }
+
 export interface BotsClientState {
   loaded: boolean
   bots: BotDetail[]
@@ -100,6 +104,7 @@ export interface BotsClientState {
   homeSessionStatusById: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
   ackTaskUnreadByBotId: Record<string, Record<string, number>>
   activityByBotId: Record<string, BotActivitySnapshot>
+  manualLookFeedbackByBotId: Record<string, BotManualLookFeedback | undefined>
   panelMode: string
   panelOpen: boolean
   settingsOpenInPanel: boolean
@@ -164,6 +169,7 @@ let state: BotsClientState = {
   homeSessionStatusById: {},
   ackTaskUnreadByBotId: loadStoredBotAckTaskUnread(),
   activityByBotId: {},
+  manualLookFeedbackByBotId: {},
   panelMode: 'bot-home',
   panelOpen: false,
   settingsOpenInPanel: false,
@@ -213,6 +219,16 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
   for (const [id, map] of Object.entries(state.ackTaskUnreadByBotId)) {
     if (validIds.has(id)) nextAckUnread[id] = map
   }
+  const nextManualFeedback: Record<string, BotManualLookFeedback | undefined> = {}
+  for (const [id, fb] of Object.entries(state.manualLookFeedbackByBotId)) {
+    if (validIds.has(id) && fb) nextManualFeedback[id] = fb
+  }
+  for (const id of [...manualLookWatchByBotId.keys()]) {
+    if (!validIds.has(id)) clearManualLookTimersAndWatch(id)
+  }
+  for (const id of [...manualLookFeedbackTimers.keys()]) {
+    if (!validIds.has(id)) clearManualLookTimersAndWatch(id)
+  }
   const syncSummaryMembers = (group: BotGroupSummary): BotGroupSummary => ({
     ...group,
     memberSnapshots: group.memberSnapshots.map(ms => {
@@ -253,6 +269,7 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
     activeTarget: nextTarget,
     ackTaskUnreadByBotId: nextAckUnread,
     activityByBotId: nextActivity,
+    manualLookFeedbackByBotId: nextManualFeedback,
     ...(snapshot.bots.length === 0 && state.subMode !== 'create' ? { subMode: 'create' as const } : {}),
   }
   for (const bot of snapshot.bots) {
@@ -438,6 +455,97 @@ export async function loadBotGroupRoom(
 }
 
 const activityInflight = new Map<string, Promise<BotActivitySnapshot | null>>()
+const MANUAL_LOOK_UP_TO_DATE_TTL_MS = 5000
+const manualLookWatchByBotId = new Map<string, { baselineRunId: string | null; baselineLookedAt: number }>()
+const manualLookFeedbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearManualLookFeedbackTimer(botId: string): void {
+  const existing = manualLookFeedbackTimers.get(botId)
+  if (existing !== undefined) {
+    clearTimeout(existing)
+    manualLookFeedbackTimers.delete(botId)
+  }
+}
+
+function clearManualLookTimersAndWatch(botId: string): void {
+  clearManualLookFeedbackTimer(botId)
+  manualLookWatchByBotId.delete(botId)
+}
+
+function scheduleManualUpToDateExpiry(botId: string, runId: string): void {
+  clearManualLookFeedbackTimer(botId)
+  const timer = setTimeout(() => {
+    manualLookFeedbackTimers.delete(botId)
+    const current = state.manualLookFeedbackByBotId[botId]
+    if (current?.kind === 'up_to_date' && current.runId === runId) {
+      state = {
+        ...state,
+        manualLookFeedbackByBotId: {
+          ...state.manualLookFeedbackByBotId,
+          [botId]: undefined,
+        },
+      }
+      emit()
+    }
+  }, MANUAL_LOOK_UP_TO_DATE_TTL_MS)
+  ;(timer as any).unref?.()
+  manualLookFeedbackTimers.set(botId, timer)
+}
+
+function computeNextManualLookFeedback(
+  botId: string,
+  upNext: BotUpNextSnapshot | undefined,
+): BotManualLookFeedback | undefined {
+  const current = state.manualLookFeedbackByBotId[botId]
+  if (!upNext) return current
+  if (upNext.state.running) {
+    clearManualLookFeedbackTimer(botId)
+    return undefined
+  }
+  const watch = manualLookWatchByBotId.get(botId)
+  const outcome = upNext.state.lastManualOutcome
+  if (watch && outcome && outcome.runId !== watch.baselineRunId) {
+    manualLookWatchByBotId.delete(botId)
+    clearManualLookFeedbackTimer(botId)
+    if (outcome.status === 'failed') {
+      return {
+        kind: 'failed',
+        runId: outcome.runId,
+        timedOut: Boolean(outcome.timedOut),
+      }
+    }
+    if (outcome.addedCount === 0) {
+      scheduleManualUpToDateExpiry(botId, outcome.runId)
+      return {
+        kind: 'up_to_date',
+        runId: outcome.runId,
+      }
+    }
+    return undefined
+  }
+  if (
+    current?.kind === 'failed'
+    && !upNext.state.error
+    && (upNext.state.lastLookedAt ?? 0) > 0
+    && !outcome
+  ) {
+    return undefined
+  }
+  return current
+}
+
+export function dismissBotManualLookFeedback(botId: string): void {
+  clearManualLookTimersAndWatch(botId)
+  if (!state.manualLookFeedbackByBotId[botId]) return
+  state = {
+    ...state,
+    manualLookFeedbackByBotId: {
+      ...state.manualLookFeedbackByBotId,
+      [botId]: undefined,
+    },
+  }
+  emit()
+}
 
 export async function refreshBotActivity(botId: string | null | undefined): Promise<BotActivitySnapshot | null> {
   if (!botId || !win()?.klaus?.bots?.activity) return null
@@ -446,11 +554,16 @@ export async function refreshBotActivity(botId: string | null | undefined): Prom
   const promise = win().klaus.bots.activity({ id: botId })
     .then((activity: BotActivitySnapshot) => {
       if (!activity || !state.bots.some(b => b.id === botId)) return null
+      const nextFeedback = computeNextManualLookFeedback(botId, activity.upNext)
       state = {
         ...state,
         activityByBotId: {
           ...state.activityByBotId,
           [botId]: activity,
+        },
+        manualLookFeedbackByBotId: {
+          ...state.manualLookFeedbackByBotId,
+          [botId]: nextFeedback,
         },
       }
       const liveBot = findBotById(botId)
@@ -479,6 +592,7 @@ function applyUpNextForBot(botId: string, upNext: BotUpNextSnapshot): void {
     void refreshBotActivity(botId)
     return
   }
+  const nextFeedback = computeNextManualLookFeedback(botId, upNext)
   state = {
     ...state,
     activityByBotId: {
@@ -487,6 +601,10 @@ function applyUpNextForBot(botId: string, upNext: BotUpNextSnapshot): void {
         ...existing,
         upNext,
       },
+    },
+    manualLookFeedbackByBotId: {
+      ...state.manualLookFeedbackByBotId,
+      [botId]: nextFeedback,
     },
   }
   const liveBot = findBotById(botId)
@@ -499,11 +617,55 @@ function applyUpNextForBot(botId: string, upNext: BotUpNextSnapshot): void {
 
 export async function triggerBotLookNow(botId: string): Promise<void> {
   if (!win()?.klaus?.bots?.lookNow) return
-  const upNext = await win().klaus.bots.lookNow({ botId })
-  applyUpNextForBot(botId, upNext)
+  const prevUpNext = state.activityByBotId[botId]?.upNext
+  clearManualLookFeedbackTimer(botId)
+  manualLookWatchByBotId.set(botId, {
+    baselineRunId: prevUpNext?.state.lastManualOutcome?.runId ?? null,
+    baselineLookedAt: prevUpNext?.state.lastLookedAt ?? 0,
+  })
+  if (state.manualLookFeedbackByBotId[botId]) {
+    state = {
+      ...state,
+      manualLookFeedbackByBotId: {
+        ...state.manualLookFeedbackByBotId,
+        [botId]: undefined,
+      },
+    }
+    emit()
+  }
+  try {
+    const upNext = await win().klaus.bots.lookNow({ botId })
+    applyUpNextForBot(botId, upNext)
+  } catch (error: any) {
+    clearManualLookTimersAndWatch(botId)
+    const msg = String(error?.message || error || '')
+    state = {
+      ...state,
+      manualLookFeedbackByBotId: {
+        ...state.manualLookFeedbackByBotId,
+        [botId]: {
+          kind: 'failed',
+          runId: `look-err-${Date.now()}`,
+          timedOut: /timed out/i.test(msg),
+        },
+      },
+    }
+    emit()
+  }
 }
 
 export async function stopBotLookRun(botId: string): Promise<void> {
+  clearManualLookTimersAndWatch(botId)
+  if (state.manualLookFeedbackByBotId[botId]) {
+    state = {
+      ...state,
+      manualLookFeedbackByBotId: {
+        ...state.manualLookFeedbackByBotId,
+        [botId]: undefined,
+      },
+    }
+    emit()
+  }
   if (!win()?.klaus?.bots?.stopLook) return
   const upNext = await win().klaus.bots.stopLook({ botId })
   applyUpNextForBot(botId, upNext)

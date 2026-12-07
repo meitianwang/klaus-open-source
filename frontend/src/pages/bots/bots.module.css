@@ -1619,13 +1619,44 @@
   color: var(--accent);
 }
 
-.upNextMetaRow {
-  display: flex;
+.upNextHeadActions {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.upNextTransientHint {
   font-size: 11px;
   color: var(--fg-tertiary);
+  white-space: nowrap;
+}
+
+.upNextManualNotice {
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--status-attn, #d97706) 28%, var(--border));
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.upNextManualNoticeText {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  line-height: 1.4;
+}
+
+.upNextManualNoticeActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .miniSpinRing {

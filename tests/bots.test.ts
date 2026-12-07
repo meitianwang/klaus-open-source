@@ -465,6 +465,7 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     const homeSent: Array<{ sessionId: string; text: string }> = [];
     const lookLogs: string[] = [];
     let failNextLook = false;
+    let holdNextLookSessionId: string | null = null;
 
     // 1. Pure slot math: never fires overnight (before 08:00 or after 20:00), skips weekends when weekdaysOnly=true,
     //    and arming at 13:30 does NOT catch up the 12:00 slot.
@@ -544,6 +545,10 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
         return { id };
       },
       async send(sessionId) {
+        if (holdNextLookSessionId === '__arm__') {
+          holdNextLookSessionId = sessionId;
+          return { ok: true };
+        }
         if (failNextLook) {
           failNextLook = false;
           queueMicrotask(() => {
@@ -615,6 +620,12 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     const secondSnap = lookService.snapshotForBot(bots.get(devBot.id)!);
     const openTitles = secondSnap.items.filter(i => i.status === 'open').map(i => i.title);
     assert.deepEqual(openTitles, ['Clean up merged release branch']);
+    assert.deepEqual(secondSnap.state.lastManualOutcome, {
+      runId: ephemeralSessions[1]!.id,
+      status: 'succeeded',
+      at: secondSnap.state.lastLookedAt!,
+      addedCount: 0,
+    });
 
     // Accepting ("Start") sends `ask` to the Bot's home session.
     const toStart = secondSnap.items.find(i => i.status === 'open')!;
@@ -623,7 +634,8 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     assert.equal(homeSent.length, 1);
     assert.match(homeSent[0]!.text, /Delete the stale release\/0\.7\.29 branch/);
 
-    // A failed look-around logs internally and preserves the previous successful lastLookedAt timestamp.
+    // A failed manual look-around logs internally, preserves the previous successful lastLookedAt timestamp,
+    // and records structured manual failure metadata so the UI can distinguish manual vs scheduled checks.
     const lastSuccessAt = secondSnap.state.lastLookedAt;
     assert.ok(typeof lastSuccessAt === 'number' && lastSuccessAt > 0);
     fakeNow += 30 * 60_000;
@@ -633,7 +645,30 @@ test('BotLookAroundService enforces daytime slots, since-arming guard, read-only
     const afterFailureSnap = lookService.snapshotForBot(bots.get(devBot.id)!);
     assert.equal(afterFailureSnap.state.lastLookedAt, lastSuccessAt);
     assert.equal(afterFailureSnap.state.error, 'Look-around timed out');
+    assert.equal(afterFailureSnap.state.lastManualOutcome?.status, 'failed');
+    assert.equal(afterFailureSnap.state.lastManualOutcome?.timedOut, true);
     assert.ok(lookLogs.some(line => line.includes('Look-around timed out')));
+
+    // Stopping an in-flight manual look-around neither updates lastLookedAt nor emits a manual failure outcome.
+    fakeNow += 10 * 60_000;
+    holdNextLookSessionId = '__arm__';
+    const whileRunningSnap = await lookService.lookNow(devBot.id);
+    assert.equal(whileRunningSnap.state.running, true);
+    assert.equal(whileRunningSnap.state.runningTrigger, 'manual');
+    const afterStoppedSnap = await lookService.stopLook(devBot.id);
+    holdNextLookSessionId = null;
+    assert.equal(afterStoppedSnap.state.running, false);
+    assert.equal(afterStoppedSnap.state.lastLookedAt, lastSuccessAt);
+    assert.equal(afterStoppedSnap.state.lastManualOutcome, null);
+
+    // A subsequent scheduled background failure stays silent (lastManualOutcome remains null).
+    fakeNow += 2 * 3600_000;
+    failNextLook = true;
+    lookService.tick(fakeNow);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const afterScheduledFailSnap = lookService.snapshotForBot(bots.get(devBot.id)!);
+    assert.equal(afterScheduledFailSnap.state.lastLookedAt, lastSuccessAt);
+    assert.equal(afterScheduledFailSnap.state.lastManualOutcome, null);
 
     await lookService.close();
   });

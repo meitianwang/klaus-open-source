@@ -363,9 +363,12 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     const inputCount = (html.match(/<input\b/g) ?? []).length
     expect(inputCount).toBe(1)
 
-    // Up Next keeps rendering open suggestions without exposing internal look-around errors
+    // Up Next keeps rendering open suggestions without exposing internal look-around errors or schedule telemetry
     expect(html).toContain('Verify pending release notes')
     expect(html).not.toContain('Look-around timed out')
+    expect(html).not.toContain('巡检过')
+    expect(html).not.toContain('下次：')
+    expect(html).not.toContain('日间自动巡检已关闭')
 
     // Sidebar tooltip policy holds (zero title / data-klaus-tip attributes)
     expect(html).not.toContain(' title=')
@@ -374,5 +377,200 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     // Reset mockActivity so subsequent tests stay clean
     mockActivity = null
     ;(globalThis as any).window.klaus.bots.activity = previousActivityFn
+  })
+
+  test('separates manual Check now feedback from silent background runs and moves schedule telemetry to Configuration', async () => {
+    const {
+      applyBotsSnapshot,
+      dismissBotManualLookFeedback,
+      refreshBotActivity,
+      setBotSettingsOpenInPanel,
+      stopBotLookRun,
+      syncBotPanelSurfaceState,
+      syncBotSessionsProjection,
+      triggerBotLookNow,
+    } = await import('./store')
+    const { BotRightPanel } = await import('./BotRightPanel')
+
+    const previousBotsApi = { ...(globalThis as any).window.klaus.bots }
+    const nextSlotTs = new Date(2026, 11, 7, 16, 0, 0).getTime()
+    const baseSuggestion = {
+      id: 'sug-keep',
+      title: '补发微信视频号',
+      why: '其余平台已完成发布，扫码即可补齐。',
+      ask: '继续补发微信视频号。',
+      createdAt: 100,
+      status: 'open' as const,
+    }
+
+    let currentUpNext: NonNullable<BotActivitySnapshot['upNext']> = {
+      state: {
+        running: false,
+        nextAt: nextSlotTs,
+        error: 'Look-around timed out',
+        lastManualOutcome: {
+          runId: 'stale-manual-run-from-previous-boot',
+          status: 'failed',
+          at: 90,
+          addedCount: 0,
+          timedOut: true,
+        },
+        seenAt: 100,
+      },
+      items: [baseSuggestion],
+    }
+
+    ;(globalThis as any).window.klaus.bots.activity = async () => ({
+      botId: 'bot-look-ux',
+      paused: false,
+      items: [],
+      automations: [],
+      channels: [],
+      connectors: [],
+      channelSessions: [],
+      upNext: currentUpNext,
+    })
+
+    try {
+      applyBotsSnapshot({
+        seededDefault: true,
+        order: ['bot-look-ux'],
+        bots: [
+          {
+            id: 'bot-look-ux',
+            name: '剪辑 Bot',
+            glyph: 'video',
+            tone: 'ember',
+            description: '视频制作统筹',
+            skills: [],
+            autonomy: 'ask',
+            workerModel: null,
+            paused: false,
+            boundChannels: [],
+            disabledConnectors: [],
+            lookAround: { on: true, every: 'every-4h', weekdaysOnly: true, focus: '' },
+            homeSessionId: 'home-bot-look-ux',
+            createdAt: 1,
+            updatedAt: 2,
+            soulMarkdown: 'Stay concise.',
+            botDir: '/tmp/bot-look-ux',
+            memoryPath: '/tmp/bot-look-ux/MEMORY.md',
+          },
+        ],
+      })
+      syncBotSessionsProjection({
+        currentSessionId: 'home-bot-look-ux',
+        homeStatus: { 'home-bot-look-ux': { working: false, waiting: false, unread: false, updatedAt: 20 } },
+        dispatched: [],
+      })
+      await refreshBotActivity('bot-look-ux')
+
+      // 1. Cold boot in Items tab: neither stale manual errors, background timeouts, nor schedule telemetry appear.
+      syncBotPanelSurfaceState('bot-items', true)
+      setBotSettingsOpenInPanel(false)
+      const coldItemsHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(coldItemsHtml).toContain('补发微信视频号')
+      expect(coldItemsHtml).toContain('立即巡检')
+      expect(coldItemsHtml).not.toContain('Look-around timed out')
+      expect(coldItemsHtml).not.toContain('本次巡检超时')
+      expect(coldItemsHtml).not.toContain('下次：')
+      expect(coldItemsHtml).not.toContain('巡检过')
+
+      // 2. Configuration -> Automation card shows next slot WITHOUT an orphaned leading middot when lastLookedAt is empty.
+      syncBotPanelSurfaceState('bot-persona', true)
+      setBotSettingsOpenInPanel(true)
+      const configFirstRunHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(configFirstRunHtml).toContain('下次：16:00')
+      expect(configFirstRunHtml).not.toContain('· 下次：16:00')
+
+      // When lastLookedAt is also present, Configuration joins both cleanly with ' · '.
+      currentUpNext = {
+        ...currentUpNext,
+        state: {
+          ...currentUpNext.state,
+          lastLookedAt: Date.now() - 2 * 3600_000,
+        },
+      }
+      await refreshBotActivity('bot-look-ux')
+      const configBothHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(configBothHtml).toContain('巡检过 · 下次：16:00')
+
+      // 3. Running state in Items tab uses a single header button ('巡检中 · 停止') with no extra status row.
+      syncBotPanelSurfaceState('bot-items', true)
+      setBotSettingsOpenInPanel(false)
+      ;(globalThis as any).window.klaus.bots.lookNow = async () => {
+        currentUpNext = {
+          ...currentUpNext,
+          state: {
+            ...currentUpNext.state,
+            running: true,
+            runningTrigger: 'manual',
+          },
+        }
+        return currentUpNext
+      }
+      await triggerBotLookNow('bot-look-ux')
+      const runningHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(runningHtml).toContain('巡检中 · 停止')
+      expect(runningHtml).not.toContain('正在后台巡检…')
+
+      // 4. When that user-initiated manual check times out, a localized dismissible notice is shown.
+      currentUpNext = {
+        ...currentUpNext,
+        state: {
+          ...currentUpNext.state,
+          running: false,
+          error: 'Look-around timed out',
+          lastManualOutcome: {
+            runId: 'manual-timeout-1',
+            status: 'failed',
+            at: Date.now(),
+            addedCount: 0,
+            timedOut: true,
+          },
+        },
+      }
+      await refreshBotActivity('bot-look-ux')
+      const manualTimeoutHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(manualTimeoutHtml).toContain('本次巡检超时，建议列表未变更。')
+      expect(manualTimeoutHtml).toContain('重试')
+      expect(manualTimeoutHtml).toContain('aria-label="关闭提示"')
+      expect(manualTimeoutHtml).not.toContain('Look-around timed out')
+      expect(manualTimeoutHtml).not.toContain(' title=')
+      expect(manualTimeoutHtml).not.toContain('data-klaus-tip')
+
+      // Dismissing clears the manual notice immediately.
+      dismissBotManualLookFeedback('bot-look-ux')
+      const afterDismissHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(afterDismissHtml).not.toContain('本次巡检超时，建议列表未变更。')
+
+      // 5. Manual check finishing with 0 newly added items displays a subtle inline '暂无新增建议' confirmation.
+      ;(globalThis as any).window.klaus.bots.lookNow = async () => {
+        currentUpNext = {
+          ...currentUpNext,
+          state: {
+            ...currentUpNext.state,
+            running: false,
+            error: null,
+            lastManualOutcome: {
+              runId: 'manual-ok-zero',
+              status: 'succeeded',
+              at: Date.now(),
+              addedCount: 0,
+            },
+          },
+        }
+        return currentUpNext
+      }
+      await triggerBotLookNow('bot-look-ux')
+      const upToDateHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(upToDateHtml).toContain('暂无新增建议')
+      expect(upToDateHtml).not.toContain(' title=')
+
+      ;(globalThis as any).window.klaus.bots.stopLook = async () => currentUpNext
+      await stopBotLookRun('bot-look-ux')
+    } finally {
+      Object.assign((globalThis as any).window.klaus.bots, previousBotsApi)
+    }
   })
 })

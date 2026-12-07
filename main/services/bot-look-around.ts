@@ -13,6 +13,8 @@ import {
   suggestionDedupeKey,
   type BotDetail,
   type BotItem,
+  type BotLookAroundTrigger,
+  type BotManualLookOutcome,
   type BotSuggestion,
   type BotUpNextSnapshot,
 } from '../../shared/bots';
@@ -71,8 +73,10 @@ interface StoredLookRun {
   sessionId: string;
   startedAt: number;
   endedAt?: number;
+  status?: 'done' | 'stopped' | 'failed';
+  addedCount?: number;
   error?: string | null;
-  trigger: 'scheduled' | 'manual';
+  trigger: BotLookAroundTrigger;
 }
 
 interface StoredSuggestionEntry extends BotSuggestion {
@@ -198,10 +202,21 @@ export class BotLookAroundService {
               const startedAt = Number(r?.startedAt ?? 0);
               if (!sid || !Number.isFinite(startedAt) || startedAt <= 0) return [];
               this.knownSessionIds.add(sid);
+              const rawStatus = r?.status;
+              const status: StoredLookRun['status'] =
+                rawStatus === 'done' || rawStatus === 'stopped' || rawStatus === 'failed'
+                  ? rawStatus
+                  : undefined;
+              const addedCount =
+                typeof r?.addedCount === 'number' && Number.isFinite(r.addedCount) && r.addedCount >= 0
+                  ? Math.floor(r.addedCount)
+                  : undefined;
               return [{
                 sessionId: sid,
                 startedAt,
                 ...(typeof r?.endedAt === 'number' && Number.isFinite(r.endedAt) ? { endedAt: r.endedAt } : {}),
+                ...(status ? { status } : {}),
+                ...(addedCount !== undefined ? { addedCount } : {}),
                 ...(typeof r?.error === 'string' && r.error ? { error: r.error } : {}),
                 trigger: r?.trigger === 'manual' ? 'manual' as const : 'scheduled' as const,
               }];
@@ -334,6 +349,7 @@ export class BotLookAroundService {
       for (const run of rec.runs) {
         if (run.endedAt === undefined) {
           run.endedAt = now;
+          run.status = 'stopped';
           run.error = 'Application restarted during look-around';
           changed = true;
         }
@@ -370,11 +386,33 @@ export class BotLookAroundService {
     const rec = this.recordFor(bot.id, now);
     const active = this.runningByBot.get(bot.id);
     const latestFinished = [...rec.runs].reverse().find(r => r.endedAt !== undefined);
-    const latestSuccessful = [...rec.runs].reverse().find(r => r.endedAt !== undefined && !r.error);
+    const latestSuccessful = [...rec.runs].reverse().find(
+      r => r.endedAt !== undefined && (r.status ? r.status === 'done' : !r.error),
+    );
     const lastStartedAt = rec.runs.at(-1)?.startedAt;
     const nextAt = bot.paused || !bot.lookAround.on
       ? null
       : computeNextLookAroundSlot(bot.lookAround, now, lastStartedAt);
+    let lastManualOutcome: BotManualLookOutcome | null = null;
+    if (!active && latestFinished && latestFinished.trigger === 'manual' && latestFinished.endedAt !== undefined) {
+      const effectiveStatus = latestFinished.status ?? (latestFinished.error ? 'failed' : 'done');
+      if (effectiveStatus === 'done') {
+        lastManualOutcome = {
+          runId: latestFinished.sessionId,
+          status: 'succeeded',
+          at: latestFinished.endedAt,
+          addedCount: latestFinished.addedCount ?? 0,
+        };
+      } else if (effectiveStatus === 'failed') {
+        lastManualOutcome = {
+          runId: latestFinished.sessionId,
+          status: 'failed',
+          at: latestFinished.endedAt,
+          addedCount: 0,
+          timedOut: /timed out/i.test(latestFinished.error ?? ''),
+        };
+      }
+    }
     const openItems: BotSuggestion[] = rec.suggestions
       .filter(s => s.status === 'open')
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -382,6 +420,7 @@ export class BotLookAroundService {
     return {
       state: {
         running: Boolean(active),
+        ...(active ? { runningTrigger: active.trigger } : {}),
         ...(active?.sessionId ? { runSessionId: active.sessionId } : {}),
         ...(latestSuccessful?.endedAt ? { lastLookedAt: latestSuccessful.endedAt } : {}),
         ...(latestSuccessful?.endedAt && latestSuccessful.startedAt
@@ -389,6 +428,7 @@ export class BotLookAroundService {
           : {}),
         nextAt,
         error: !active && latestFinished?.error ? latestFinished.error : null,
+        lastManualOutcome,
         seenAt: rec.seenAt,
         consecutiveFailures: rec.consecutiveFailures,
       },
@@ -771,6 +811,7 @@ export class BotLookAroundService {
       const runEntry = latestRec.runs.find(r => r.sessionId === createdSessionId);
       if (runEntry) {
         runEntry.endedAt = finishedAt;
+        runEntry.status = outcome.status;
         runEntry.error = outcome.error;
       }
 
@@ -793,9 +834,13 @@ export class BotLookAroundService {
           }
           return { ...existing, status: 'replaced' as const, resolvedAt: finishedAt };
         });
+        const newlyAdded = [...incomingByKey.values()];
+        if (runEntry) {
+          runEntry.addedCount = newlyAdded.length;
+        }
         latestRec.suggestions = [
           ...updatedExisting,
-          ...incomingByKey.values(),
+          ...newlyAdded,
         ].slice(-MAX_STORED_SUGGESTIONS);
       } else if (outcome.status === 'failed') {
         this.deps.log?.(`look-around failed for ${bot.id} (${trigger}): ${outcome.error || 'unknown error'}`);
@@ -818,11 +863,12 @@ export class BotLookAroundService {
       const runEntry = createdSessionId ? latestRec.runs.find(r => r.sessionId === createdSessionId) : undefined;
       if (runEntry) {
         runEntry.endedAt = finishedAt;
+        runEntry.status = 'failed';
         runEntry.error = msg;
       } else {
         latestRec.runs = [
           ...latestRec.runs,
-          { sessionId: `failed-${startedAt}`, startedAt, endedAt: finishedAt, error: msg, trigger },
+          { sessionId: `failed-${startedAt}`, startedAt, endedAt: finishedAt, status: 'failed' as const, error: msg, trigger },
         ].slice(-MAX_STORED_RUNS);
       }
       if (trigger === 'scheduled') {
