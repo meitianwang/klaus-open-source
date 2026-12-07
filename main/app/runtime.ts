@@ -3027,6 +3027,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   registerImageHandlers(registry, new ImageActions({
     media,
+    remoteMedia: remoteDesktop ? {
+      grant: (hostId, path, sessionId) => remoteDesktop.grantMedia(hostId, path, sessionId),
+      respond: request => remoteDesktop.mediaResponse(request),
+    } : undefined,
     saveDialog: async name => {
       const result = await dialog.showSaveDialog(window, { defaultPath: name });
       return result.canceled ? undefined : result.filePath;

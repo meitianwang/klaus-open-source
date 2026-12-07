@@ -1686,6 +1686,27 @@ export class RemoteDesktopClient {
     return { ...row, url: localRoot + initialPath };
   }
 
+  private remoteArtifactFailureStatus(errorText: string): number {
+    if (errorText === 'file not found' || errorText === 'not a file') return 404;
+    if (/busy/i.test(errorText)) return 423;
+    if (/outside .*scope|outside session workspace|invalid path|invalid filePath|invalid sessionId|denied|forbidden|revoked/i.test(errorText)) return 403;
+    return 503;
+  }
+
+  async grantMedia(hostId: string, filePath: string, sessionId: string): Promise<string> {
+    if (!filePath || filePath.length > 8192 || filePath.includes('\0') || !sessionId || sessionId.length > 4096) {
+      throw Object.assign(new Error('The image is unavailable or outside this conversation'), { code: 'EACCES' });
+    }
+    if (!identifier(hostId)) throw new Error('The remote computer is unavailable');
+    this.requireAccount();
+    const grant = object(await this.invoke({ hostId, channel: 'artifacts:file-url', args: [{ filePath, sessionId }] }));
+    if (grant.ok === true && typeof grant.url === 'string') return grant.url;
+    const detail = string(grant.error) || 'The image could not be read';
+    const status = this.remoteArtifactFailureStatus(detail);
+    const code = status === 404 ? 'ENOENT' : status === 423 ? 'DIRECTORY_BUSY' : status === 403 ? 'EACCES' : undefined;
+    throw code ? Object.assign(new Error(detail), { code }) : new Error(detail);
+  }
+
   async mediaResponse(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     if (url.protocol !== 'klaus-media:') return null;
@@ -1695,20 +1716,28 @@ export class RemoteDesktopClient {
         const hostId = decodeURIComponent(parts[0] ?? '');
         const path = decodeURIComponent(parts[1] ?? '');
         const sessionId = url.searchParams.get('s');
+        const cacheToken = url.searchParams.get('v');
         if (parts.length !== 2 || !identifier(hostId) || !path || path.length > 8192 || path.includes('\0')
-          || !sessionId || sessionId.length > 4096 || [...url.searchParams.keys()].some(key => key !== 's')
-          || url.searchParams.getAll('s').length !== 1 || url.hash || url.port || url.username || url.password
+          || !sessionId || sessionId.length > 4096
+          || [...url.searchParams.keys()].some(key => key !== 's' && key !== 'v')
+          || url.searchParams.getAll('s').length !== 1 || url.searchParams.getAll('v').length > 1
+          || (cacheToken !== null && (!cacheToken || cacheToken.length > 128 || cacheToken.includes('\0')))
+          || url.hash || url.port || url.username || url.password
           || !['GET', 'HEAD'].includes(request.method)) {
           return new Response(null, { status: 404 });
         }
         this.requireAccount();
         const grant = object(await this.invoke({ hostId, channel: 'artifacts:file-url', args: [{ filePath: path, sessionId }] }));
-        if (grant.ok !== true || typeof grant.url !== 'string') return new Response(null, { status: 403 });
+        if (grant.ok !== true || typeof grant.url !== 'string') {
+          return new Response(null, { status: this.remoteArtifactFailureStatus(string(grant.error)) });
+        }
         return await this.mediaResponse(new Request(grant.url, { method: request.method, headers: request.headers }));
       } catch (error) {
         const code = error instanceof IpcHandlerError ? error.code : '';
         return new Response(null, {
-          status: ['account_required', 'account_changed', 'account_unauthorized'].includes(code) ? 401 : code === 'remote_host_not_found' ? 404 : 403,
+          status: ['account_required', 'account_changed', 'account_unauthorized'].includes(code) ? 401
+            : ['FORBIDDEN', 'remote_channel_forbidden'].includes(code) ? 403
+            : 503,
         });
       }
     }

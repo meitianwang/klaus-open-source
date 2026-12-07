@@ -527,4 +527,129 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       rmSync(prodDir, { recursive: true, force: true });
     }
   });
+
+  it('serves cache-stamped remote-source image URLs and classifies remote artifact grant failures accurately', async () => {
+    const clientDir = mkdtempSync(join(tmpdir(), 'klaus-rd-media-'));
+    const account = { token: 'tok-media-123', userId: 'user-media-1', email: 'u@example.invalid' };
+    const imageBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    let grantBehavior: 'ok' | 'missing' | 'denied' | 'busy' = 'ok';
+    let remoteResourceHeads = 0;
+    let remoteResourceGets = 0;
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [{
+            id: 'host-win-1',
+            relayId: 'relay-win-0001',
+            name: 'Windows Workstation',
+            platform: 'win32',
+            status: 'online',
+            appVersion: '0.8.5',
+            features: { desktopSessions: 1, desktopControlSafety: 1, desktopRemoteExecution: true },
+          }],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const relayWss = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      relayWss.handleUpgrade(req, socket, head, ws => {
+        ws.on('message', raw => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === 'desktop_connect') {
+            ws.send(JSON.stringify({
+              type: 'desktop_ready',
+              protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+              clientId: msg.clientId,
+              instanceId: 'win-peer-1',
+              nativeEpoch: 'epoch-win-1',
+              transportFeatures: { concurrentDispatch: 1, responseChunks: 1 },
+            }));
+            return;
+          }
+          if (msg.type === 'desktop_invoke') {
+            let value: unknown;
+            if (msg.channel === 'artifacts:file-url') {
+              const arg = (msg.args?.[0] ?? {}) as { filePath?: string; sessionId?: string };
+              value = grantBehavior === 'ok'
+                ? { ok: true, url: `klaus-media://file/${'a1b2c3'.repeat(8)}`, echoedPath: arg.filePath, echoedSession: arg.sessionId }
+                : grantBehavior === 'missing'
+                  ? { ok: false, error: 'file not found' }
+                  : grantBehavior === 'busy'
+                    ? { ok: false, error: 'directory busy' }
+                    : { ok: false, error: 'path outside preview scope' };
+            } else if (msg.channel === 'artifacts:remote-resource') {
+              const arg = (msg.args?.[0] ?? {}) as { method?: string };
+              if (arg.method === 'HEAD') {
+                remoteResourceHeads++;
+                value = { ok: true, status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': String(imageBytes.length) }, data: '' };
+              } else {
+                remoteResourceGets++;
+                value = { ok: true, status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': String(imageBytes.length) }, data: imageBytes.toString('base64') };
+              }
+            }
+            ws.send(JSON.stringify({ type: 'desktop_result', requestId: msg.requestId, operationSeq: msg.operationSeq, ok: true, value }));
+          }
+        });
+      });
+    });
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const relayPort = (httpServer.address() as { port: number }).port;
+
+    const client = new RemoteDesktopClient({
+      configRoot: clientDir,
+      serverURL: `http://127.0.0.1:${relayPort}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-mac-id',
+      prewarmLimit: 0,
+    });
+    try {
+      await client.hosts({});
+      const winPath = 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg';
+      const encodedPath = encodeURIComponent(winPath);
+      const stampedUrl = `klaus-media://remote-source/host-win-1/${encodedPath}?s=remote-sess-1&v=turn.42`;
+      const okRes = await client.mediaResponse(new Request(stampedUrl));
+      assert.ok(okRes);
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get('content-type'), 'image/jpeg');
+      assert.deepEqual(Buffer.from(await okRes.arrayBuffer()), imageBytes);
+      assert.equal(remoteResourceGets, 1);
+
+      // Unknown query keys remain rejected.
+      const extraParamRes = await client.mediaResponse(new Request(`${stampedUrl}&extra=1`));
+      assert.equal(extraParamRes?.status, 404);
+
+      const grantedUrl = await client.grantMedia('host-win-1', winPath, 'remote-sess-1');
+      assert.match(grantedUrl, /^klaus-media:\/\/remote\/[A-Za-z0-9_-]+\/file$/);
+      const headRes = await client.mediaResponse(new Request(grantedUrl, { method: 'HEAD' }));
+      assert.equal(headRes?.status, 200);
+      assert.equal(remoteResourceHeads, 2);
+      assert.equal(remoteResourceGets, 1);
+
+      grantBehavior = 'missing';
+      const missingRes = await client.mediaResponse(new Request(stampedUrl));
+      assert.equal(missingRes?.status, 404);
+      await assert.rejects(() => client.grantMedia('host-win-1', winPath, 'remote-sess-1'), (err: any) => err?.code === 'ENOENT');
+
+      grantBehavior = 'denied';
+      const deniedRes = await client.mediaResponse(new Request(stampedUrl));
+      assert.equal(deniedRes?.status, 403);
+      await assert.rejects(() => client.grantMedia('host-win-1', winPath, 'remote-sess-1'), (err: any) => err?.code === 'EACCES');
+
+      grantBehavior = 'busy';
+      const busyRes = await client.mediaResponse(new Request(stampedUrl));
+      assert.equal(busyRes?.status, 423);
+      await assert.rejects(() => client.grantMedia('host-win-1', winPath, 'remote-sess-1'), (err: any) => err?.code === 'DIRECTORY_BUSY');
+    } finally {
+      await client.close();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(clientDir, { recursive: true, force: true });
+    }
+  });
 });

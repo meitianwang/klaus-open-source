@@ -766,8 +766,8 @@ function updateWorkspaceFileChromeForTab(tab: WorkspaceTab | null) {
   if (tab.imageSource) {
     if (workspaceFileTitle) workspaceFileTitle.textContent = tab.name
     if (workspaceFilePath) workspaceFilePath.textContent = tab.imageSource.path || (/^https?:/i.test(tab.imageSource.src) ? tab.imageSource.src : '')
-    if (workspaceFileRevealBtn) workspaceFileRevealBtn.hidden = !tab.imageSource.path
-  } else if (workspaceFileRevealBtn) workspaceFileRevealBtn.hidden = false
+    if (workspaceFileRevealBtn) workspaceFileRevealBtn.hidden = !tab.imageSource.path || isRemoteScope(tab.imageSource.sessionId || tab.ownerSessionId)
+  } else if (workspaceFileRevealBtn) workspaceFileRevealBtn.hidden = isRemoteScope(tab.ownerSessionId || activeWorkspaceScopeId())
   workspaceFileTitle?.classList.toggle('is-dirty', !!tab.dirty)
   if (workspaceFileStatus) {
     let statusText = ''
@@ -1441,7 +1441,7 @@ async function handleWorkspaceMediaPlaybackError(
   if (!retried && requestSessionId && typeof klausApi()?.artifacts?.fileUrl === 'function') {
     try {
       let previewPath = tab.previewPath || filePath
-      if (typeof klausApi()?.artifacts?.authorizePreview === 'function') {
+      if (!isRemoteScope(requestSessionId) && typeof klausApi()?.artifacts?.authorizePreview === 'function') {
         const auth = await klausApi().artifacts.authorizePreview(requestSessionId, filePath)
         if (isStale()) return
         if (auth?.ok !== true || !auth.filePath) {
@@ -1628,10 +1628,13 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
   }
   const directKind = workspaceDirectPreviewKind(filePath)
   try {
-    const authorization = await klausApi().artifacts.authorizePreview(requestSessionId, filePath)
-    if (seq !== workspaceFileLoadSeq || requestSessionId !== activeWorkspaceScopeId()) return
-    if (authorization?.ok !== true || !authorization.filePath) throw new Error(authorization?.error || tt('artifacts_load_failed'))
-    const previewPath = authorization.filePath
+    let previewPath = filePath
+    if (!isRemoteScope(requestSessionId)) {
+      const authorization = await klausApi().artifacts.authorizePreview(requestSessionId, filePath)
+      if (seq !== workspaceFileLoadSeq || requestSessionId !== activeWorkspaceScopeId()) return
+      if (authorization?.ok !== true || !authorization.filePath) throw new Error(authorization?.error || tt('artifacts_load_failed'))
+      previewPath = authorization.filePath
+    }
     tab.previewPath = previewPath
     if (directKind === 'unsupported-media') {
       tab.loading = false

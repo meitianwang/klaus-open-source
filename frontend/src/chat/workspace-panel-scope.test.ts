@@ -14,6 +14,7 @@ let authorizePreview = async (_id: string, file: string): Promise<{ ok?: boolean
 let fileUrl = async (_id: string, file: string): Promise<{ ok?: boolean; url?: string; error?: string }> => ({ ok: true, url: `klaus-media://file/initial-${encodeURIComponent(file)}` })
 let host: HTMLElement
 let fileBody: HTMLElement
+let revealBtn: HTMLButtonElement
 const context = browser as unknown as { currentSessionId: string | null; klaus: unknown }
 let starts = 0
 
@@ -23,6 +24,7 @@ beforeAll(async () => {
     const value = key === 'window' ? browser : Reflect.get(browser, key)
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: typeof value === 'function' && /^[a-z]/.test(key) ? value.bind(browser) : value })
   }
+  ;(browser.HTMLCanvasElement.prototype as unknown as { getContext: unknown }).getContext = () => ({ font: '', measureText: () => ({ width: 8 }) })
   context.currentSessionId = null
   context.klaus = {
     session: { new: () => { starts++; throw new Error('Unexpected session creation') } },
@@ -33,11 +35,16 @@ beforeAll(async () => {
   }
   host = document.body.appendChild(document.createElement('div'))
   fileBody = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'workspace-file-body' }))
+  revealBtn = document.body.appendChild(Object.assign(document.createElement('button'), { id: 'workspace-file-reveal' }))
   panel = await import('./workspace-panel')
   panel.initWorkspacePanel({
     draftProjectWorkdir: () => project, draftWorkspaceId: () => group,
     expectedRootsForScope: () => [root], artifactsList: () => host,
     artifactsPanel: () => null, rememberWorkspaceRoot: () => {},
+    hideBtwPanel: () => {}, setCurrentNonChatView: () => {},
+    openArtifactsPanel: () => {}, setArtifactsPanelMode: () => {},
+    syncArtifactsToggleVisibility: () => {}, syncTopModeButtons: () => {},
+    renderSessionList: () => {},
   } as unknown as Parameters<typeof panel.initWorkspacePanel>[0])
 })
 
@@ -168,4 +175,41 @@ test('an undecodable media stream with a still-valid capability renders the unsu
   expect(grants).toBe(2)
   expect(fileBody.querySelector('video')).toBeNull()
   expect(fileBody.textContent).toContain('Built-in playback is not available for .mp4 media')
+})
+
+test('remote device conversations load workspace files and images without local authorizePreview and hide local file-manager reveal', async () => {
+  const remoteSessionId = 'device:host-win-1:remote-sess-1'
+  context.currentSessionId = remoteSessionId
+  authorizePreview = async () => {
+    throw new Error('This action is available on this computer, not on a remote computer.')
+  }
+  fileUrl = async (id, file) => ({
+    ok: true,
+    url: `klaus-media://remote/tok-1/file?session=${encodeURIComponent(id)}&file=${encodeURIComponent(file)}`,
+  })
+
+  await panel.loadWorkspaceFile('C:/tmp/vc_stinger_inspect/notes.txt')
+  expect(reads.at(-1)).toBe(remoteSessionId)
+  expect(revealBtn.hidden).toBe(true)
+
+  await panel.loadWorkspaceFile('C:/tmp/vc_stinger_inspect/test_3d_v2.jpg')
+  const img = fileBody.querySelector('img')
+  expect(img).not.toBeNull()
+  expect(img?.getAttribute('src')).toContain('klaus-media://remote/tok-1/file')
+  expect(revealBtn.hidden).toBe(true)
+
+  panel.openWorkspaceImageTab({
+    src: 'klaus-media://remote-source/host-win-1/C%3A%2Ftmp%2Fvc_stinger_inspect%2Ftest_3d_v2.jpg?s=remote-sess-1',
+    path: 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg',
+    sessionId: remoteSessionId,
+    name: 'test_3d_v2.jpg',
+  })
+  expect(revealBtn.hidden).toBe(true)
+
+  // Local conversations continue revealing in the local file manager.
+  context.currentSessionId = 'local-session-1'
+  authorizePreview = async (_id, file) => ({ ok: true, filePath: file })
+  await panel.loadWorkspaceFile(`${root}/local.txt`)
+  expect(revealBtn.hidden).toBe(false)
+  await new Promise(resolve => setTimeout(resolve, 30))
 })

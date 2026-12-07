@@ -31,9 +31,15 @@ export function normalizeMediaCacheToken(cacheKey?: string): string {
 }
 
 export function appendLocalMediaCacheKey(url: string, cacheKey?: string): string {
-  if (!url.startsWith('klaus-media://localhost/') && !url.startsWith('http://klaus-media.localhost/')) return url;
+  const isRemoteSource = url.startsWith('klaus-media://remote-source/');
+  if (!isRemoteSource && !url.startsWith('klaus-media://localhost/') && !url.startsWith('http://klaus-media.localhost/')) return url;
   const token = normalizeMediaCacheToken(cacheKey);
   if (!token) return url;
+  if (isRemoteSource) {
+    const encoded = encodeURIComponent(token);
+    if (/(?:[?&])v=[^&#]*/.test(url)) return url.replace(/([?&])v=[^&#]*/, `$1v=${encoded}`);
+    return `${url}${url.includes('?') ? '&' : '?'}v=${encoded}`;
+  }
   try {
     const parsed = new URL(url);
     parsed.searchParams.set('v', token);
@@ -45,6 +51,6 @@ export function appendLocalMediaCacheKey(url: string, cacheKey?: string): string
 
 export function stampLocalMediaHtml(html: string, cacheKey?: string): string {
   if (!html || !cacheKey || !html.includes('klaus-media')) return html;
-  return html.replace(/(\s)(src|data-media-src)="((?:klaus-media:\/\/localhost\/|http:\/\/klaus-media\.localhost\/)[^"]+)"/g,
+  return html.replace(/(\s)(src|data-media-src)="((?:klaus-media:\/\/(?:localhost|remote-source)\/|http:\/\/klaus-media\.localhost\/)[^"]+)"/g,
     (_, space: string, attr: string, url: string) => `${space}${attr}="${appendLocalMediaCacheKey(url.replaceAll('&amp;', '&'), cacheKey).replaceAll('&', '&amp;')}"`);
 }

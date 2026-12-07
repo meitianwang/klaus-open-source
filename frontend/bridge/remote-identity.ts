@@ -1,18 +1,6 @@
-const PREFIX = 'device:'
+import { deviceIdentity, parseDeviceIdentity } from '../../contracts/desktop-remote'
 
-export function deviceIdentity(hostId: string, id: string): string {
-  return `${PREFIX}${encodeURIComponent(hostId)}:${encodeURIComponent(id)}`
-}
-
-export function parseDeviceIdentity(value: unknown): { hostId: string; id: string } | null {
-  if (typeof value !== 'string' || !value.startsWith(PREFIX)) return null
-  const parts = value.slice(PREFIX.length).split(':')
-  if (parts.length !== 2) return null
-  try {
-    const hostId = decodeURIComponent(parts[0]!), id = decodeURIComponent(parts[1]!)
-    return hostId && id ? { hostId, id } : null
-  } catch { return null }
-}
+export { deviceIdentity, parseDeviceIdentity }
 
 const ID_FIELDS = new Set(['sessionId', 'parentSessionId', 'childSessionId', 'threadId', 'forkedFrom', 'workspaceId', 'requestId'])
 export interface IdentitySchema {

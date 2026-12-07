@@ -1,6 +1,24 @@
 /** Named desktop capabilities available to computers on the same Klaus account or direct peer link. */
 export const DESKTOP_REMOTE_PROTOCOL_VERSION = 1;
 
+const DEVICE_IDENTITY_PREFIX = 'device:';
+
+export function deviceIdentity(hostId: string, id: string): string {
+  return `${DEVICE_IDENTITY_PREFIX}${encodeURIComponent(hostId)}:${encodeURIComponent(id)}`;
+}
+
+export function parseDeviceIdentity(value: unknown): { hostId: string; id: string } | null {
+  if (typeof value !== 'string' || !value.startsWith(DEVICE_IDENTITY_PREFIX)) return null;
+  const parts = value.slice(DEVICE_IDENTITY_PREFIX.length).split(':');
+  if (parts.length !== 2) return null;
+  try {
+    const hostId = decodeURIComponent(parts[0]!), id = decodeURIComponent(parts[1]!);
+    return hostId && id ? { hostId, id } : null;
+  } catch {
+    return null;
+  }
+}
+
 export const DESKTOP_REMOTE_CHANNELS = [
   'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:fork',
   'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',

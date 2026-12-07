@@ -1,5 +1,5 @@
 {
-  "reason": "Image copy acknowledges success only after the platform clipboard write finishes, and preserves an asynchronous write failure in its result. Scoped metadata inspection uses HEAD and reports missing, denied, busy and invalid references without transferring image bytes. Recognized image signatures determine MIME for display and saved filenames even when a capture has a mislabeled suffix.",
+  "reason": "Image copy acknowledges success only after the platform clipboard write finishes, and preserves an asynchronous write failure in its result. Scoped metadata inspection uses HEAD and reports missing, denied, busy and invalid references without transferring image bytes. Recognized image signatures determine MIME for display and saved filenames even when a capture has a mislabeled suffix. Device-qualified remote conversations fetch scoped capabilities and bytes from the remote host while executing save dialogs and clipboard writes locally and refusing local file-manager reveal.",
   "copySuccess": {
     "ok": true
   },
@@ -21,5 +21,11 @@
       "unavailable"
     ],
     "retryUsesNewScopedCapability": true
+  },
+  "remoteConversation": {
+    "sessionIdentity": "device:remote-host:remote-session",
+    "remoteFilePath": "C:/tmp/vc_stinger_inspect/test_3d_v2.jpg",
+    "localActions": ["read", "save", "copy"],
+    "revealAllowed": false
   }
 }

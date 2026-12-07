@@ -11,7 +11,14 @@ import { assert, assertDeepEqual, assertEqual, assertRejects, Harness } from './
 
 const h = new Harness(), roots: string[] = [];
 const imageActions = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/image-actions.json'), 'utf8')) as {
-  copySuccess: { ok: boolean }; copyFailure: { ok: boolean; error: string };
+  copySuccess: { ok: boolean };
+  copyFailure: { ok: boolean; error: string };
+  remoteConversation: {
+    sessionIdentity: string;
+    remoteFilePath: string;
+    localActions: string[];
+    revealAllowed: boolean;
+  };
 };
 const revocation = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/media-revocation.json'), 'utf8')) as {
   actions: Array<'session' | 'close'>; revokedResponseStatus: number; grantLimit: number;
@@ -322,6 +329,86 @@ h.test('closing an idle live session preserves conversation video grants while r
   } finally {
     media.close();
   }
+});
+
+h.test('remote conversation image actions inspect, read, save, and copy locally while refusing local reveal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'klaus-remote-img-'));
+  roots.push(dir);
+  const localMedia = new MediaFiles(async () => false);
+  const pngBytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+  let headCount = 0, getCount = 0, grantCount = 0, revealed = '', copiedBytes: Buffer | null = null, savedDefaultName = '';
+  let remoteMode: 'ok' | 'missing' | 'denied' | 'busy' = 'ok';
+  const actions = new ImageActions({
+    media: localMedia,
+    remoteMedia: {
+      grant: async (hostId, filePath, sessionId) => {
+        grantCount++;
+        assertEqual(hostId, 'remote-host', 'parsed remote host identity');
+        assertEqual(sessionId, 'remote-session', 'parsed remote session identity');
+        if (remoteMode === 'missing') throw Object.assign(new Error('file not found'), { code: 'ENOENT' });
+        if (remoteMode === 'denied') throw Object.assign(new Error('path outside preview scope'), { code: 'EACCES' });
+        if (remoteMode === 'busy') throw Object.assign(new Error('directory busy'), { code: 'DIRECTORY_BUSY' });
+        return `klaus-media://remote/tok-${grantCount}/file?target=${encodeURIComponent(filePath)}`;
+      },
+      respond: async request => {
+        const headers = { 'content-type': 'image/png', 'content-length': String(pngBytes.length) };
+        if (request.method === 'HEAD') {
+          headCount++;
+          return new Response(null, { status: 200, headers });
+        }
+        getCount++;
+        return new Response(new Uint8Array(pngBytes), { status: 200, headers });
+      },
+    },
+    saveDialog: async name => {
+      savedDefaultName = name;
+      return join(dir, name);
+    },
+    copyImage: async bytes => {
+      copiedBytes = bytes;
+    },
+    reveal: path => {
+      revealed = path;
+    },
+  });
+
+  const remoteSessionId = imageActions.remoteConversation.sessionIdentity;
+  const remoteFilePath = imageActions.remoteConversation.remoteFilePath;
+
+  const inspected = await actions.read({ sessionId: remoteSessionId, filePath: remoteFilePath, inspect: true });
+  assertEqual(inspected.ok, true, 'remote metadata inspection succeeds');
+  assertEqual(getCount, 0, 'remote metadata inspection uses HEAD without transferring image bytes');
+  assertEqual(headCount, 1, 'remote metadata inspection issues one HEAD check');
+  assertEqual(inspected.mimeType, 'image/png', 'recognized signature MIME preserved');
+  assertEqual(inspected.name, 'test_3d_v2.png', 'mislabeled jpg suffix normalized to actual PNG signature');
+
+  const backslashRead = await actions.read({ sessionId: remoteSessionId, filePath: 'C:\\tmp\\vc_stinger_inspect\\capture.png' });
+  assertEqual(backslashRead.ok, true, 'Windows backslash remote path reads cleanly');
+  assertEqual(backslashRead.name, 'capture.png', 'Windows backslash basename extracted cleanly');
+  assertEqual(backslashRead.data, PNG_FIXTURE_BASE64, 'remote bytes returned as base64');
+
+  const saved = await actions.save({ sessionId: remoteSessionId, filePath: remoteFilePath });
+  assertEqual(saved.ok, true, 'remote image saves to local destination');
+  assertEqual(savedDefaultName, 'test_3d_v2.png', 'save dialog receives normalized remote filename');
+  assertDeepEqual(readFileSync(String(saved.filePath)), pngBytes, 'saved local file matches remote bytes');
+
+  const copied = await actions.copy({ sessionId: remoteSessionId, filePath: remoteFilePath });
+  assertEqual(copied.ok, true, 'remote image copies to local clipboard');
+  assertDeepEqual(copiedBytes, pngBytes, 'clipboard receives remote image bytes');
+
+  const grantsBeforeReveal = grantCount;
+  const revealResult = await actions.reveal({ sessionId: remoteSessionId, filePath: remoteFilePath });
+  assertEqual(revealResult.ok, imageActions.remoteConversation.revealAllowed, 'remote image refuses local file-manager reveal');
+  assertEqual(revealed, '', 'local file-manager reveal not invoked for remote path');
+  assertEqual(grantCount, grantsBeforeReveal, 'remote reveal refusal does not fetch remote grant or bytes');
+
+  remoteMode = 'missing';
+  assertEqual((await actions.read({ sessionId: remoteSessionId, filePath: remoteFilePath, inspect: true })).reason, 'not-found', 'remote missing file classified as not-found');
+  remoteMode = 'denied';
+  assertEqual((await actions.read({ sessionId: remoteSessionId, filePath: remoteFilePath, inspect: true })).reason, 'denied', 'remote out-of-scope file classified as denied');
+  remoteMode = 'busy';
+  assertEqual((await actions.read({ sessionId: remoteSessionId, filePath: remoteFilePath, inspect: true })).reason, 'busy', 'remote busy directory classified as busy');
+  localMedia.close();
 });
 
 void (async () => {

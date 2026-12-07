@@ -2,6 +2,7 @@ import { tt } from '../app/i18n'
 import { showToast } from '../app/ui-shared'
 import './image-preview.css'
 import { icon } from '../icons/registry'
+import { parseDeviceIdentity } from '../../bridge/remote-identity'
 
 export interface PreviewImage {
   src: string
@@ -57,7 +58,7 @@ export function imageMenuActions(image: PreviewImage, capabilities: { copy: bool
   if (/^https?:/i.test(image.src)) result.push('address')
   if (capabilities.add && image.isAnimated !== true) result.push('add')
   if (capabilities.copy && image.isAnimated !== true) result.push('copy')
-  if (image.path) result.push('reveal')
+  if (image.path && !parseDeviceIdentity(image.sessionId)) result.push('reveal')
   result.push('save')
   return result
 }
@@ -251,20 +252,26 @@ export function mountImageViewer(host: HTMLElement, gallery: PreviewImage[], ind
   }
   let disposed = false
   let loadEpoch = 0
-  const load = (next: number) => {
+  let retriedRemoteGrant = false
+  const load = (next: number, forceInspect = false) => {
     const epoch = ++loadEpoch
+    retriedRemoteGrant = false
     for (const pointer of pointers.keys()) if (stage.hasPointerCapture(pointer)) stage.releasePointerCapture(pointer)
     pointers.clear()
     pinch = undefined; drag = undefined
     current = Math.min(Math.max(0, next), gallery.length - 1)
     ready = false; x = y = 0; scale = 1; fitted = true
     const source = gallery[current]
+    const isRemote = !!parseDeviceIdentity(source.sessionId)
     image.alt = source.alt || nameOf(source)
     caption.textContent = (gallery.length > 1 ? (current + 1) + ' / ' + gallery.length + ' · ' : '') + (source.alt || nameOf(source))
     status.textContent = tt('image_loading'); status.hidden = false; image.hidden = true
     retry.hidden = true
     image.removeAttribute('src'); update()
-    if (!source.path || typeof mediaApi()?.readImage !== 'function') { image.src = source.src; return }
+    if (!source.path || typeof mediaApi()?.readImage !== 'function' || (isRemote && !!source.src && !forceInspect)) {
+      image.src = source.src
+      return
+    }
     void mediaApi().readImage({ ...localPayload(source), inspect: true }).then((result: any) => {
       if (disposed || epoch !== loadEpoch) return
       if (result?.ok && result.url) image.src = result.url
@@ -306,12 +313,19 @@ export function mountImageViewer(host: HTMLElement, gallery: PreviewImage[], ind
     if (!source.path || typeof mediaApi()?.readImage !== 'function') return
     void mediaApi().readImage({ ...localPayload(source), inspect: true, loadFailed: true }).then((result: any) => {
       if (disposed || epoch !== loadEpoch || ready) return
+      if (parseDeviceIdentity(source.sessionId) && !retriedRemoteGrant && result?.ok && typeof result.url === 'string' && result.url !== image.getAttribute('src')) {
+        retriedRemoteGrant = true
+        status.textContent = tt('image_loading'); retry.hidden = true
+        image.src = result.url
+        return
+      }
       status.textContent = imageFailureText(result?.ok ? undefined : result?.reason)
+      retry.hidden = false
     }).catch(() => { /* Keep the generic failure and explicit retry if inspection fails. */ })
   })
   const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'image-preview-retry'
-  retry.textContent = tt('image_retry'); retry.addEventListener('click', () => load(current))
-  status.addEventListener('click', () => { if (!ready) load(current) })
+  retry.textContent = tt('image_retry'); retry.addEventListener('click', () => load(current, true))
+  status.addEventListener('click', () => { if (!ready) load(current, true) })
   // Loading failures retain navigation and explicit retry, without exposing invalid pixels.
   const retryUpdate = () => { retry.hidden = ready || status.textContent === tt('image_loading') }
   image.addEventListener('load', retryUpdate); image.addEventListener('error', retryUpdate)

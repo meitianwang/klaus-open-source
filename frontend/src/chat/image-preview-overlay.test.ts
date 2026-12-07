@@ -24,7 +24,7 @@ function makeElement(tag: string): any {
         return want
       },
     },
-    setAttribute() {}, removeAttribute() {}, getAttribute() { return null },
+    setAttribute() {}, removeAttribute() { if ('src' in el) el.src = '' }, getAttribute(name: string) { return name === 'src' ? (el.src || null) : null },
     appendChild(child: any) { el.children.push(child); child.parentNode = el; return child },
     append(...kids: any[]) { for (const kid of kids) el.appendChild(kid) },
     remove() {
@@ -96,6 +96,120 @@ test('the image preview suspends native child views while open and resumes on cl
       cb({ key: 'Escape', defaultPrevented: false, isComposing: false, preventDefault() {}, stopPropagation() {}, target: body })
     }
     expect(counts).toEqual({ browserSuspend: 2, browserResume: 2, canvasSuspend: 2, canvasResume: 2, prototypeSuspend: 2, prototypeResume: 2, videoSuspend: 2, videoResume: 2 })
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor)
+      else Reflect.deleteProperty(globalThis, name)
+    }
+  }
+})
+
+test('remote conversation images reuse loaded thumbnail URLs without local path preflight, omit local reveal, and recover or report remote errors', async () => {
+  const names = ['window', 'document', 'ResizeObserver'] as const
+  const previous = names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const)
+  const body = makeElement('body')
+  const readCalls: Array<Record<string, unknown>> = []
+  let nextReadResult: Record<string, unknown> = { ok: true, url: 'klaus-media://remote/fresh-tok/file' }
+  const values = {
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      klaus: {
+        media: {
+          readImage: async (payload: Record<string, unknown>) => {
+            readCalls.push(payload)
+            return nextReadResult
+          },
+          copyImage: async () => ({ ok: true }),
+          saveImage: async () => ({ ok: true }),
+          revealImage: async () => ({ ok: false }),
+        },
+      },
+    },
+    document: {
+      body,
+      hidden: false,
+      activeElement: null,
+      createElement: (tag: string) => makeElement(tag),
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+  }
+  const findNodes = (root: any, match: (node: any) => boolean): any[] => {
+    const out: any[] = []
+    const visit = (node: any) => {
+      if (match(node)) out.push(node)
+      for (const child of node.children || []) visit(child)
+    }
+    visit(root)
+    return out
+  }
+  try {
+    for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: values[name] })
+    const moduleId = './image-preview?suite=remote'
+    const surface = (await import(moduleId)) as typeof import('./image-preview')
+    const remoteImage = {
+      src: 'klaus-media://remote-source/host-win-1/C%3A%2Ftmp%2Fvc_stinger_inspect%2Ftest_3d_v2.jpg?s=sess-1&v=turn.1',
+      path: 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg',
+      sessionId: 'device:host-win-1:sess-1',
+      name: 'test_3d_v2.jpg',
+    }
+    const localImage = {
+      src: 'klaus-media://localhost/L3RtcC9hLnBuZw?s=local-1',
+      path: '/tmp/a.png',
+      sessionId: 'local-1',
+      name: 'a.png',
+    }
+
+    expect(surface.imageMenuActions(remoteImage, { copy: true, add: true, tab: true })).toEqual(['open', 'add', 'copy', 'save'])
+    expect(surface.imageMenuActions(localImage, { copy: true, add: true, tab: true })).toEqual(['open', 'add', 'copy', 'reveal', 'save'])
+
+    const host = makeElement('div')
+    const viewer = surface.mountImageViewer(host, [remoteImage], 0)
+    const img = findNodes(host, node => node.tagName === 'img')[0]
+    const status = findNodes(host, node => node.className === 'image-preview-status')[0]
+    const retry = findNodes(host, node => node.className === 'image-preview-retry')[0]
+
+    // Opening a remote image assigns its existing remote-source URL immediately without a local preflight round-trip.
+    expect(readCalls).toHaveLength(0)
+    expect(img.src).toBe(remoteImage.src)
+
+    // When a stale capability fails once while the remote file still exists, error inspection mints a fresh capability URL automatically.
+    img.dispatch('error')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(readCalls).toHaveLength(1)
+    expect(readCalls[0]).toMatchObject({
+      sessionId: 'device:host-win-1:sess-1',
+      filePath: 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg',
+      inspect: true,
+      loadFailed: true,
+    })
+    expect(img.src).toBe('klaus-media://remote/fresh-tok/file')
+
+    // If the refreshed capability also fails because the remote file was deleted, the viewer reports not-found and exposes explicit retry.
+    nextReadResult = { ok: false, reason: 'not-found' }
+    img.dispatch('error')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(status.textContent).toBe(surface.imageFailureText('not-found'))
+    expect(retry.hidden).toBe(false)
+
+    // Clicking Retry forces a new remote capability request instead of reusing the failed URL.
+    nextReadResult = { ok: true, url: 'klaus-media://remote/recovered-tok/file' }
+    retry.dispatch('click')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(readCalls).toHaveLength(3)
+    expect(readCalls[2]).toMatchObject({
+      sessionId: 'device:host-win-1:sess-1',
+      filePath: 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg',
+      inspect: true,
+    })
+    expect(img.src).toBe('klaus-media://remote/recovered-tok/file')
+    viewer.dispose()
   } finally {
     for (const [name, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor)
