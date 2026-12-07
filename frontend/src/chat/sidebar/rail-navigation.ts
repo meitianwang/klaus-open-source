@@ -104,6 +104,86 @@ export interface PrimaryRailClickDecision {
   unreadSessionId: string | null
 }
 
+export interface RememberedChatsDraftTarget {
+  workdir: string | null
+  projectRoot: string | null
+  workspaceId: string | null
+  customSectionId: string | null
+  hostId: string | null
+  activeProjectWorkdir: string | null
+  welcomeWorkMode: 'orchestrate' | 'ultra' | 'off' | null
+}
+
+export type RememberedChatsTarget =
+  | { kind: 'session'; sessionId: string; wasArchived?: boolean }
+  | { kind: 'pending-submission'; submissionId: string; viewId: string; draft: RememberedChatsDraftTarget }
+  | { kind: 'draft'; draft: RememberedChatsDraftTarget }
+
+export type PendingChatsSubmissionStatus =
+  | { status: 'promoted'; sessionId: string }
+  | { status: 'active'; viewId: string }
+  | { status: 'missing' }
+
+export type RestoredChatsSurfaceDecision =
+  | { action: 'switch-session'; sessionId: string }
+  | { action: 'restore-draft'; draft: RememberedChatsDraftTarget }
+  | { action: 'new-chat-default' }
+
+export function promoteRememberedChatsTarget(
+  remembered: RememberedChatsTarget | null,
+  submissionId: string,
+  promotedSessionId: string,
+): RememberedChatsTarget | null {
+  if (
+    remembered?.kind === 'pending-submission'
+    && remembered.submissionId === submissionId
+    && promotedSessionId
+  ) {
+    return { kind: 'session', sessionId: promotedSessionId, wasArchived: false }
+  }
+  return remembered
+}
+
+export function recycleRememberedChatsSessionToDraft(
+  remembered: RememberedChatsTarget | null,
+  recycledSessionId: string,
+  draft: RememberedChatsDraftTarget,
+): RememberedChatsTarget | null {
+  if (remembered?.kind === 'session' && remembered.sessionId === recycledSessionId) {
+    return { kind: 'draft', draft }
+  }
+  return remembered
+}
+
+export function resolveRestoredChatsSurface(input: {
+  remembered: RememberedChatsTarget | null
+  canRestoreSession: (sessionId: string, allowArchived: boolean) => boolean
+  resolvePendingSubmission?: (submissionId: string) => PendingChatsSubmissionStatus
+  fallbackSessionId: string | null
+}): RestoredChatsSurfaceDecision {
+  const { remembered, canRestoreSession, resolvePendingSubmission, fallbackSessionId } = input
+  if (remembered?.kind === 'session') {
+    if (canRestoreSession(remembered.sessionId, Boolean(remembered.wasArchived))) {
+      return { action: 'switch-session', sessionId: remembered.sessionId }
+    }
+  } else if (remembered?.kind === 'pending-submission') {
+    const pending = resolvePendingSubmission?.(remembered.submissionId) ?? { status: 'missing' as const }
+    if (pending.status === 'promoted' && canRestoreSession(pending.sessionId, false)) {
+      return { action: 'switch-session', sessionId: pending.sessionId }
+    }
+    if (pending.status === 'active' && pending.viewId) {
+      return { action: 'switch-session', sessionId: pending.viewId }
+    }
+    return { action: 'restore-draft', draft: remembered.draft }
+  } else if (remembered?.kind === 'draft') {
+    return { action: 'restore-draft', draft: remembered.draft }
+  }
+  if (fallbackSessionId) {
+    return { action: 'switch-session', sessionId: fallbackSessionId }
+  }
+  return { action: 'new-chat-default' }
+}
+
 export function decidePrimaryRailClick<T extends { id: string; updatedAt?: number }>(input: {
   clicked: PrimaryRailSection
   currentSection: PrimaryRailSection

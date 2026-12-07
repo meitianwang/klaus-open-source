@@ -243,10 +243,15 @@ import {
   decidePrimaryRailClick,
   extensionButtonIdForView,
   isExtensionSubView,
+  promoteRememberedChatsTarget,
   railSectionTitleKey,
+  recycleRememberedChatsSessionToDraft,
   resolvePrimaryRailSection,
+  resolveRestoredChatsSurface,
   type ExtensionSubView,
   type PrimaryRailSection,
+  type RememberedChatsDraftTarget,
+  type RememberedChatsTarget,
   type SessionModuleOwner,
 } from './sidebar/rail-navigation'
 import {
@@ -1411,6 +1416,11 @@ let pendingBotHomeSessionId: string | null = null
 let activeBotGroupRoomId: string | null = null
 let leavingBotGroupScopeForSessionSwitch: string | null = null
 let activeChatPanelSurfacePreservedForOverlay = false
+let activePrimaryRailSection: PrimaryRailSection = 'chats'
+let lastChatsSurfaceTarget: RememberedChatsTarget | null = null
+let lastChatsSidebarScrollTop = 0
+let chatsSidebarRevealDepth = 0
+let chatsSidebarScrollRestoringDepth = 0
 
 function delay(ms: number) {
   return new Promise((resolve: (v?: unknown) => void) => setTimeout(resolve, ms))
@@ -5149,6 +5159,15 @@ function initSidebarScrollbars() {
   if (!scroller || (scroller as HTMLElement).dataset.scrollbarInitialized === '1') return
   ;(scroller as HTMLElement).dataset.scrollbarInitialized = '1'
   scroller.addEventListener('scroll', () => {
+    if (
+      activePrimaryRailSection === 'chats'
+      && !sidebarCollapsed
+      && chatsSidebarRevealDepth === 0
+      && chatsSidebarScrollRestoringDepth === 0
+      && (scroller as HTMLElement).clientHeight > 0
+    ) {
+      lastChatsSidebarScrollTop = (scroller as HTMLElement).scrollTop
+    }
     scroller.classList.add('is-scrolling')
     window.clearTimeout(sidebarScrollHideTimer)
     sidebarScrollHideTimer = window.setTimeout(() => {
@@ -5703,12 +5722,13 @@ function canEditProjectForCurrentConversation() {
 
 function newChatTargetFromCurrentSelection(): { workdir: string | null; workspaceId?: string | null } {
   if (currentNonChatView) return { workdir: null }
+  if (activeBotGroupRoomId || pendingBotHomeNavigation) return { workdir: null }
   if (window.currentSessionId) {
     const session = findKnownSession(window.currentSessionId)
-    // A friend task conversation lives in its friendship's scratch home, which
-    // is not a project identity: a new chat drafted from it starts untargeted
-    // instead of inheriting the scratch directory as its run location.
-    if (session?.friendGroupId) return { workdir: null }
+    // A friend task conversation or resident Bot home conversation lives in its
+    // own internal directory, which is not a user project identity: a new chat
+    // drafted from it starts untargeted instead of inheriting that directory.
+    if (session?.friendGroupId || isBotHomeSession(window.currentSessionId, session)) return { workdir: null }
     return {
       workdir: sessionWorkdir(window.currentSessionId),
       ...(session?.workspaceId ? { workspaceId: session.workspaceId } : {}),
@@ -11140,7 +11160,14 @@ async function switchSession(id: string) {
   if (sessionDeletePending.has(id)) return
   const pending = [...pendingComposerSubmissions.values()].find(pending => !pending.sessionId && pending.viewId === id)
   if (pending) {
-    if (window.currentSessionId === null && visiblePendingSubmissionId === pending.id) return
+    if (
+      window.currentSessionId === null
+      && visiblePendingSubmissionId === pending.id
+      && !(typeof leavingBotGroupScopeForSessionSwitch !== 'undefined' && leavingBotGroupScopeForSessionSwitch)
+      && !(typeof activeChatPanelSurfacePreservedForOverlay !== 'undefined' && activeChatPanelSurfacePreservedForOverlay)
+      && !(typeof activeBotGroupRoomId !== 'undefined' && activeBotGroupRoomId)
+      && (typeof currentNonChatView === 'undefined' || currentNonChatView === null)
+    ) return
     const keepFilesOpen = artifactsPanel?.getAttribute('data-mode') === 'workspace' && !artifactsPanel.classList.contains('collapsed')
     enterNewChatState({ workdir: pending.workdir, workspaceId: pending.workspaceId, deferWorkspaceLoad: keepFilesOpen })
     visiblePendingSubmissionId = pending.id
@@ -11179,6 +11206,7 @@ async function switchSession(id: string) {
   if (typeof window.hideChannelsView === 'function') window.hideChannelsView()
   if (typeof window.hideMemoryView === 'function') window.hideMemoryView()
   window.hideFriendsView?.()
+  if (typeof captureCurrentChatsSurfaceTarget === 'function') captureCurrentChatsSurfaceTarget()
   const leavingGroupScope = clearActiveBotGroupRoomSurface() ?? leavingBotGroupScopeForSessionSwitch
   leavingBotGroupScopeForSessionSwitch = null
   if (document.getElementById('settings-view')?.classList.contains('active')) toggleSettings()
@@ -11475,7 +11503,6 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   if (!options.retainSettings && document.getElementById('settings-view')?.classList.contains('active')) toggleSettings()
   hideBtwPanel()
   setCurrentNonChatView(null)
-  restoreArtifactsPanelForChatView()
   closeAllSubagentTabs()
   window.KlausBackgroundProcessPanel?.closeAll?.()
 
@@ -11502,7 +11529,10 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   if (typeof pendingNewChatCustomSectionId !== 'undefined') pendingNewChatCustomSectionId = null
 
   parkOrchestratorFallbackPrompts(null)
+  if (typeof pendingBotHomeNavigation !== 'undefined') pendingBotHomeNavigation = false
+  if (typeof pendingBotHomeSessionId !== 'undefined') pendingBotHomeSessionId = null
   window.currentSessionId = null
+  restoreArtifactsPanelForChatView()
   void refreshWorktreeAvailability(null)
   composerSpecEnabled = false
   setComposerGoalEnabled(false)
@@ -11628,6 +11658,9 @@ function discardSessionWithKnownHistory(
   })) return false
 
   if (sessionDeletePending.has(sessionId)) return true
+  if (typeof noteDiscardedEmptyChatsSession === 'function') {
+    noteDiscardedEmptyChatsSession(sessionId, session)
+  }
   sessionDeletePending.add(sessionId)
   void klausApi.session.delete(sessionId).then((result: any) => {
     if (result?.ok === false || result?.error) throw new Error(result?.error || tt('session_cleanup_failed'))
@@ -14189,6 +14222,9 @@ function promotePendingComposerSubmission(pending: PendingComposerSubmission, se
   })
   if (pending.userRenamed && pending.provisionalTitle && typeof commitSessionRename === 'function') {
     void commitSessionRename(sessionId, pending.provisionalTitle)
+  }
+  if (typeof notePromotedPendingChatsSubmission === 'function') {
+    notePromotedPendingChatsSubmission(pending.id, sessionId)
   }
 }
 
@@ -20524,14 +20560,230 @@ function effectiveRailSessionId(): string | null {
   return activeBotGroupScope() ?? pendingBotHomeSessionId ?? switchingTargetSessionId ?? window.currentSessionId ?? null
 }
 
-function detectSessionModuleOwner(sessionId: string | null | undefined): SessionModuleOwner {
-  if (pendingBotHomeNavigation || activeBotGroupRoomId) return 'bots'
+function detectIntrinsicSessionModuleOwner(sessionId: string | null | undefined): SessionModuleOwner {
   if (!sessionId) return 'chats'
   const known = findKnownSession(sessionId)
   if (isBotHomeSession(sessionId, known)) return 'bots'
   const owner = classifySessionModuleOwner(known, !!detectChannelPrefix(sessionId, known))
   if (owner === 'friends' && (!getFriendsFeatureEnabled() || !known?.friendGroupId || !isSidebarFriendSessionVisible(known))) return 'chats'
   return owner
+}
+
+function detectSessionModuleOwner(sessionId: string | null | undefined): SessionModuleOwner {
+  if (pendingBotHomeNavigation || activeBotGroupRoomId) return 'bots'
+  return detectIntrinsicSessionModuleOwner(sessionId)
+}
+
+function isConnectedOrLocalSidebarSession(sessionId: string): boolean {
+  const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(sessionId) : null
+  if (!remote) return true
+  return connectedRemoteHostsForSidebar().some(h => h.id === remote.hostId)
+}
+
+function currentChatsDraftSnapshot(): RememberedChatsDraftTarget {
+  return {
+    workdir: normalizeProjectWorkdir(pendingNewChatWorkdir),
+    projectRoot: normalizeProjectWorkdir(pendingNewChatProjectRoot),
+    workspaceId: pendingNewChatWorkspaceId || null,
+    customSectionId: typeof pendingNewChatCustomSectionId !== 'undefined' ? pendingNewChatCustomSectionId : null,
+    hostId: typeof getDraftDevice === 'function' ? getDraftDevice() : null,
+    activeProjectWorkdir: normalizeProjectWorkdir(activeProjectWorkdir),
+    welcomeWorkMode: typeof welcomeWorkMode !== 'undefined' ? welcomeWorkMode : null,
+  }
+}
+
+function captureCurrentChatsSurfaceTarget(opts?: { ignoreSettingsActive?: boolean }): void {
+  if (activePrimaryRailSection !== 'chats') return
+  if (pendingBotHomeNavigation || activeBotGroupRoomId || currentNonChatView !== null) return
+  if (!opts?.ignoreSettingsActive && document.getElementById('settings-view')?.classList.contains('active')) return
+  if (switchingTargetSessionId) {
+    if (detectIntrinsicSessionModuleOwner(switchingTargetSessionId) === 'chats') {
+      const known = findKnownSession(switchingTargetSessionId)
+      lastChatsSurfaceTarget = {
+        kind: 'session',
+        sessionId: switchingTargetSessionId,
+        wasArchived: Boolean(known?.archived),
+      }
+    }
+    return
+  }
+  if (window.currentSessionId) {
+    if (detectIntrinsicSessionModuleOwner(window.currentSessionId) === 'chats') {
+      const known = findKnownSession(window.currentSessionId)
+      lastChatsSurfaceTarget = {
+        kind: 'session',
+        sessionId: window.currentSessionId,
+        wasArchived: Boolean(known?.archived),
+      }
+    }
+    return
+  }
+  if (visiblePendingSubmissionId) {
+    const pending = pendingComposerSubmissions.get(visiblePendingSubmissionId)
+    if (pending && !pending.cancelled) {
+      if (pending.sessionId) {
+        if (detectIntrinsicSessionModuleOwner(pending.sessionId) === 'chats') {
+          lastChatsSurfaceTarget = {
+            kind: 'session',
+            sessionId: pending.sessionId,
+            wasArchived: false,
+          }
+        }
+      } else {
+        lastChatsSurfaceTarget = {
+          kind: 'pending-submission',
+          submissionId: pending.id,
+          viewId: pending.viewId,
+          draft: {
+            ...currentChatsDraftSnapshot(),
+            workdir: normalizeProjectWorkdir(pending.workdir),
+            projectRoot: normalizeProjectWorkdir(pending.projectRoot),
+            workspaceId: pending.workspaceId || null,
+          },
+        }
+      }
+      return
+    }
+  }
+  lastChatsSurfaceTarget = {
+    kind: 'draft',
+    draft: currentChatsDraftSnapshot(),
+  }
+}
+
+function notePromotedPendingChatsSubmission(submissionId: string, sessionId: string): void {
+  lastChatsSurfaceTarget = promoteRememberedChatsTarget(lastChatsSurfaceTarget, submissionId, sessionId)
+}
+
+function noteDiscardedEmptyChatsSession(sessionId: string, session: SessionInfo | undefined): void {
+  lastChatsSurfaceTarget = recycleRememberedChatsSessionToDraft(lastChatsSurfaceTarget, sessionId, {
+    workdir: normalizeProjectWorkdir(session?.workdir),
+    projectRoot: normalizeProjectWorkdir(session?.projectRoot ?? session?.workdir),
+    workspaceId: session?.workspaceId || null,
+    customSectionId: null,
+    hostId: typeof parseDeviceIdentity === 'function' ? (parseDeviceIdentity(sessionId)?.hostId ?? null) : null,
+    activeProjectWorkdir: normalizeProjectWorkdir(activeProjectWorkdir),
+    welcomeWorkMode: null,
+  })
+}
+
+function canRestoreChatsSession(sessionId: string, allowArchived: boolean): boolean {
+  if (!sessionId || sessionDeletePending.has(sessionId)) return false
+  if (!isConnectedOrLocalSidebarSession(sessionId)) return false
+  const known = findKnownSession(sessionId)
+  if (!known) return false
+  if (known.archived && !allowArchived) return false
+  return isChatOwnedSidebarSession(known) && detectIntrinsicSessionModuleOwner(sessionId) === 'chats'
+}
+
+function firstFallbackChatsSessionId(): string | null {
+  const next = regularLocalSessions().find(s =>
+    !s.archived
+    && isConnectedOrLocalSidebarSession(s.id)
+    && isChatOwnedSidebarSession(s)
+    && detectIntrinsicSessionModuleOwner(s.id) === 'chats',
+  )
+  return next?.id ?? null
+}
+
+function restoreChatsSidebarScrollPosition(): void {
+  const apply = () => {
+    if (activePrimaryRailSection !== 'chats') return
+    if (chatsSidebarRevealDepth > 0) return
+    const scroller = document.getElementById('sidebar-scroll')
+    if (scroller && scroller.clientHeight > 0) {
+      scroller.scrollTop = lastChatsSidebarScrollTop
+    }
+  }
+  chatsSidebarScrollRestoringDepth++
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    chatsSidebarScrollRestoringDepth = Math.max(0, chatsSidebarScrollRestoringDepth - 1)
+  }
+  apply()
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      apply()
+      requestAnimationFrame(release)
+    })
+  } else {
+    release()
+  }
+}
+
+function finishChatsSidebarSessionReveal(sessionId: string): void {
+  const settle = () => {
+    scrollSidebarSessionRowIntoView(sessionId)
+    const winRef = window as unknown as { __klausPendingSidebarReveal?: PendingSidebarReveal | null }
+    if (winRef.__klausPendingSidebarReveal?.module === 'chats') {
+      winRef.__klausPendingSidebarReveal = null
+    }
+    const scroller = document.getElementById('sidebar-scroll')
+    if (activePrimaryRailSection === 'chats' && !sidebarCollapsed && scroller && scroller.clientHeight > 0) {
+      lastChatsSidebarScrollTop = scroller.scrollTop
+    }
+    chatsSidebarRevealDepth = Math.max(0, chatsSidebarRevealDepth - 1)
+  }
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(settle)
+  else settle()
+}
+
+function restoreRememberedChatsSurface(remembered: RememberedChatsTarget | null): void {
+  chatsSidebarScrollRestoringDepth++
+  let outerReleased = false
+  const releaseOuter = () => {
+    if (outerReleased) return
+    outerReleased = true
+    chatsSidebarScrollRestoringDepth = Math.max(0, chatsSidebarScrollRestoringDepth - 1)
+  }
+  returnToConversationsView({ deferArtifactsPanelRestore: true })
+  const decision = resolveRestoredChatsSurface({
+    remembered,
+    canRestoreSession: canRestoreChatsSession,
+    resolvePendingSubmission: (submissionId) => {
+      const pending = pendingComposerSubmissions.get(submissionId)
+      if (!pending || pending.cancelled) return { status: 'missing' }
+      if (pending.sessionId) return { status: 'promoted', sessionId: pending.sessionId }
+      return { status: 'active', viewId: pending.viewId }
+    },
+    fallbackSessionId: firstFallbackChatsSessionId(),
+  })
+  if (decision.action === 'switch-session') {
+    void switchSession(decision.sessionId).finally(() => {
+      restoreChatsSidebarScrollPosition()
+      releaseOuter()
+    })
+    return
+  }
+  if (decision.action === 'restore-draft') {
+    const draft = decision.draft
+    if (typeof getDraftDevice === 'function' && typeof setDraftDevice === 'function' && getDraftDevice() !== draft.hostId) {
+      setDraftDevice(draft.hostId)
+      deviceLocationController?.draftChanged(true, draft.hostId)
+    }
+    enterNewChatState({ workdir: draft.workdir, workspaceId: draft.workspaceId })
+    pendingNewChatProjectRoot = draft.projectRoot ?? projectIdentityForWorkdir(pendingNewChatWorkdir)
+    if (typeof pendingNewChatCustomSectionId !== 'undefined') {
+      pendingNewChatCustomSectionId = draft.customSectionId
+    }
+    if (!draft.workspaceId && !draft.workdir && !draft.hostId && draft.activeProjectWorkdir !== normalizeProjectWorkdir(activeProjectWorkdir)) {
+      setActiveProjectWorkdir(draft.activeProjectWorkdir, { render: false, refreshWorkdir: false })
+    }
+    if (draft.welcomeWorkMode !== null) {
+      welcomeWorkMode = draft.welcomeWorkMode
+      updateWorkModeBadges()
+    }
+    renderSessionList()
+    refreshWorkdirButton()
+    restoreChatsSidebarScrollPosition()
+    releaseOuter()
+    return
+  }
+  enterNewChatState()
+  restoreChatsSidebarScrollPosition()
+  releaseOuter()
 }
 
 function currentPrimaryRailSection(): PrimaryRailSection {
@@ -20561,6 +20813,13 @@ function unreadCandidatesForRailModule(module: SessionModuleOwner): SessionInfo[
     return activeSessions.filter(s => classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'channels'
       && (isSidebarSessionWaiting(s.id) || channelSessionUnreadCount(s.id) > 0))
   }
+  if (module === 'chats') {
+    return activeSessions.filter(s =>
+      isConnectedOrLocalSidebarSession(s.id)
+      && isChatOwnedSidebarSession(s)
+      && classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats'
+      && (isSidebarSessionWaiting(s.id) || isSidebarSessionCompleteUnread(s.id)))
+  }
   return activeSessions.filter(s => classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === module
     && (isSidebarSessionWaiting(s.id) || isSidebarSessionCompleteUnread(s.id)))
 }
@@ -20575,10 +20834,12 @@ function scrollSidebarSessionRowIntoView(sessionId: string) {
 }
 
 function jumpToModuleUnreadSession(module: SessionModuleOwner, sessionId: string) {
+  const revealingChats = module === 'chats'
+  if (revealingChats) chatsSidebarRevealDepth++
   returnToConversationsView({ deferArtifactsPanelRestore: true })
   closeSidebarActivityView()
   setSidebarCollapsedExplicit(false)
-  if (module === 'chats') {
+  if (revealingChats) {
     const target = findKnownSession(sessionId)
     if (target && isPinnedSession(target)) setSidebarSectionCollapsed('pinned', false)
     else if (target && !target.workspaceId && !sessionProjectKey(target)) setSidebarSectionCollapsed('recent', false)
@@ -20590,7 +20851,8 @@ function jumpToModuleUnreadSession(module: SessionModuleOwner, sessionId: string
   void switchSession(sessionId).finally(() => {
     syncPrimaryRailState()
     reveal()
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollSidebarSessionRowIntoView(sessionId))
+    if (revealingChats) finishChatsSidebarSessionReveal(sessionId)
+    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollSidebarSessionRowIntoView(sessionId))
     else scrollSidebarSessionRowIntoView(sessionId)
   })
 }
@@ -20603,9 +20865,26 @@ function syncPrimaryRailState() {
     settingsOpen,
     detectSessionModuleOwner(railSessionId),
   )
+  const prevSection = activePrimaryRailSection
+  if (prevSection === 'chats' && section !== 'chats') {
+    if (section === 'settings') {
+      captureCurrentChatsSurfaceTarget({ ignoreSettingsActive: true })
+    }
+    const chatsScroller = document.getElementById('sidebar-scroll')
+    if (chatsScroller && chatsScroller.clientHeight > 0) {
+      lastChatsSidebarScrollTop = chatsScroller.scrollTop
+    }
+  }
+  activePrimaryRailSection = section
   const sidebar = document.getElementById('sidebar')
   sidebar?.setAttribute('data-rail-section', section)
   document.body.setAttribute('data-rail-section', section)
+  if (section === 'chats') {
+    captureCurrentChatsSurfaceTarget()
+    if (prevSection !== 'chats') {
+      restoreChatsSidebarScrollPosition()
+    }
+  }
   const topTitleEl = document.getElementById('sidebar-top-title')
   if (topTitleEl) {
     const titleKey = railSectionTitleKey(section)
@@ -20673,6 +20952,7 @@ function returnToConversationsView(opts?: { deferArtifactsPanelRestore?: boolean
 // 新状态决定要不要画 active。diff/workspace 是会话级详情页，不走这个全局状态。
 function setCurrentNonChatView(view: string | null) {
   if (view !== null) {
+    captureCurrentChatsSurfaceTarget()
     if (view !== 'bots') clearPendingBotHomeNavigation()
     if (activeBotGroupRoomId) {
       clearActiveBotGroupRoomSurface()
@@ -20725,18 +21005,25 @@ btnNewChat.addEventListener('click', () => {
 })
 
 document.getElementById('btn-rail-chats')?.addEventListener('click', () => {
+  const currentSection = currentPrimaryRailSection()
   const prevOwner = detectSessionModuleOwner(effectiveRailSessionId())
+  const openSessionId = activeOpenChatSessionId()
+  const targetToRestore = lastChatsSurfaceTarget
+  const hadPendingGroupScope = Boolean(activeBotGroupRoomId || leavingBotGroupScopeForSessionSwitch)
+  const decision = decidePrimaryRailClick({
+    clicked: 'chats',
+    currentSection,
+    sidebarCollapsed,
+    openChatSessionId: openSessionId,
+    unreadCandidates: unreadCandidatesForRailModule('chats'),
+  })
   clearPendingBotHomeNavigation()
-  const decision = decidePrimaryRailClick({ clicked: 'chats', currentSection: currentPrimaryRailSection(), sidebarCollapsed, openChatSessionId: activeOpenChatSessionId(), unreadCandidates: unreadCandidatesForRailModule('chats') })
   if (decision.kind === 'jump-unread' && decision.unreadSessionId) {
     jumpToModuleUnreadSession('chats', decision.unreadSessionId)
     return
   }
-  if (prevOwner !== 'chats') {
-    returnToConversationsView({ deferArtifactsPanelRestore: true })
-    const nextRegular = regularLocalSessions().filter(s => !s.archived && !isBotHomeSession(s.id, s) && classifySessionModuleOwner(s, !!detectChannelPrefix(s.id, s)) === 'chats')[0]
-    if (nextRegular) void switchSession(nextRegular.id)
-    else enterNewChatState()
+  if (prevOwner !== 'chats' || currentSection === 'bots' || hadPendingGroupScope) {
+    restoreRememberedChatsSurface(targetToRestore)
   } else {
     returnToConversationsView()
   }
@@ -20744,8 +21031,10 @@ document.getElementById('btn-rail-chats')?.addEventListener('click', () => {
 })
 
 function openBotsOverlaySurface() {
+  captureCurrentChatsSurfaceTarget()
   clearPendingBotHomeNavigation()
   if (!activeBotGroupRoomId && currentNonChatView === null && !document.getElementById('settings-view')?.classList.contains('active')) {
+    persistComposerDraft()
     if (window.currentSessionId && !activeChatPanelSurfacePreservedForOverlay) {
       saveArtifactsStateFor(window.currentSessionId)
     }
@@ -20767,6 +21056,8 @@ function openBotsOverlaySurface() {
   preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona',
 ) => {
   if (!groupId) return
+  captureCurrentChatsSurfaceTarget()
+  persistComposerDraft()
   const leavingOpenId = activeOpenChatSessionId()
   if (leavingOpenId && !parseDeviceIdentity(leavingOpenId) && isSessionOpenInChatView(leavingOpenId)) {
     const leavingBot = findBotByHomeSessionId(leavingOpenId)
@@ -20813,6 +21104,7 @@ function openBotsOverlaySurface() {
   syncArtifactsToggleVisibility()
 }
 ;(window as any).klausBeginBotHomeNavigation = (sessionId: string | null) => {
+  captureCurrentChatsSurfaceTarget()
   const leavingGroupScope = clearActiveBotGroupRoomSurface()
   if (!leavingGroupScope && window.currentSessionId && !activeChatPanelSurfacePreservedForOverlay) {
     saveArtifactsStateFor(window.currentSessionId)
@@ -20846,6 +21138,7 @@ function openBotsOverlaySurface() {
   document.getElementById('btn-channels')?.click()
 }
 ;(window as any).klausOpenBotChatSession = (sessionId: string, preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace') => {
+  captureCurrentChatsSurfaceTarget()
   pendingBotHomeNavigation = true
   pendingBotHomeSessionId = sessionId
   updateWorkModeBadges()
@@ -20855,27 +21148,33 @@ function openBotsOverlaySurface() {
   returnToConversationsView({ deferArtifactsPanelRestore: true })
   setSidebarCollapsedExplicit(false)
   void switchSession(sessionId).finally(() => {
-    clearPendingBotHomeNavigation()
+    if (pendingBotHomeSessionId === sessionId) {
+      clearPendingBotHomeNavigation()
+    }
     if (window.currentSessionId === sessionId) {
       if (preferredMode === 'workspace') {
         showWorkspaceMainView({ openPanel: true })
       } else if (preferredMode) {
         ;(window as any).klausOpenBotPanelTab?.(preferredMode, { preserveSettings: true })
       }
+      syncPrimaryRailState()
+      syncSecondarySidebarModulePanes()
+      syncTitlebarSessionTitle()
+    } else {
+      syncPrimaryRailState()
     }
-    syncPrimaryRailState()
-    syncSecondarySidebarModulePanes()
-    syncTitlebarSessionTitle()
   })
 }
 ;(window as any).klausJumpToChatSessionFromBot = (sessionId: string) => {
   clearPendingBotHomeNavigation()
+  const target = sessions.find(s => s.id === sessionId)
+  const rawOwner = detectIntrinsicSessionModuleOwner(sessionId)
+  const targetModule: SessionModuleOwner = rawOwner === 'bots' ? 'chats' : rawOwner
+  const revealingChats = targetModule === 'chats'
+  if (revealingChats) chatsSidebarRevealDepth++
   returnToConversationsView({ deferArtifactsPanelRestore: true })
   setSidebarCollapsedExplicit(false)
-  const target = sessions.find(s => s.id === sessionId)
-  const rawOwner = detectSessionModuleOwner(sessionId)
-  const targetModule: SessionModuleOwner = rawOwner === 'bots' ? 'chats' : rawOwner
-  if (targetModule === 'chats') {
+  if (revealingChats) {
     const remoteTarget = parseDeviceIdentity(sessionId)
     const rawWsId = target ? (parseDeviceIdentity(target.workspaceId)?.id ?? target.workspaceId) : null
     const pk = rawWsId
@@ -20894,11 +21193,13 @@ function openBotsOverlaySurface() {
     syncPrimaryRailState()
     syncTitlebarSessionTitle()
     reveal()
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollSidebarSessionRowIntoView(sessionId))
+    if (revealingChats) finishChatsSidebarSessionReveal(sessionId)
+    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollSidebarSessionRowIntoView(sessionId))
   })
 }
 
 document.getElementById('btn-rail-bots')?.addEventListener('click', () => {
+  captureCurrentChatsSurfaceTarget()
   const alreadyOnBots = document.getElementById('sidebar')?.getAttribute('data-rail-section') === 'bots'
   setSidebarCollapsedExplicit(false)
   const snap = getBotsState()
@@ -20917,14 +21218,23 @@ document.getElementById('btn-rail-bots')?.addEventListener('click', () => {
     return
   }
   pendingBotHomeNavigation = true
+  syncPrimaryRailState()
   const targetBotId = (alreadyOnBots ? attnBotId : null) ?? snap.activeBotId ?? attnBotId ?? snap.bots[0]?.id ?? 'default'
-  void openBotHomeChat(targetBotId, attnBotId && targetBotId === attnBotId ? { panelTab: 'bot-home' } : undefined).catch(() => {
-    clearPendingBotHomeNavigation()
-    openBotsOverlaySurface()
-  })
+  void openBotHomeChat(targetBotId, attnBotId && targetBotId === attnBotId ? { panelTab: 'bot-home' } : undefined)
+    .catch(() => {
+      clearPendingBotHomeNavigation()
+      openBotsOverlaySurface()
+    })
+    .finally(() => {
+      if (pendingBotHomeNavigation && !pendingBotHomeSessionId) {
+        clearPendingBotHomeNavigation()
+        syncPrimaryRailState()
+      }
+    })
 })
 
 document.getElementById('btn-rail-settings')?.addEventListener('click', () => {
+  captureCurrentChatsSurfaceTarget()
   setSidebarCollapsedExplicit(false)
   openSettings()
 })
