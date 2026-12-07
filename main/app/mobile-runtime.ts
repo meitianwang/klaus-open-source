@@ -147,7 +147,8 @@ export function createMobileRuntime(deps: {
   desktopExecution?: Pick<import('../services/remote-execution-host').RemoteExecutionHost, 'attach' | 'detach' | 'invoke'>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
-  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean }) => boolean;
+  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean; turnId?: string }) => boolean;
+  suppressSessionUnread?: (sessionId: string, options?: { turnId?: string }) => boolean;
   sessionTitle?: (sessionId: string) => string | undefined;
 }): MobileBridgeService {
   const withCatalogOwner = async <T>(context: MobileCallContext, operation: () => Promise<T>): Promise<T> => {
@@ -178,6 +179,7 @@ export function createMobileRuntime(deps: {
     unreadChanged: deps.unreadChanged,
     isDesktopViewingSession: deps.isDesktopViewingSession,
     suppressPushNotice: deps.suppressPushNotice,
+    suppressSessionUnread: deps.suppressSessionUnread,
     sessionTitle: deps.sessionTitle,
     log: deps.log,
     diagnosticsEnabled: deps.diagnosticsEnabled,

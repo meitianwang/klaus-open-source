@@ -111,7 +111,7 @@ export interface ExtensionFailureEvent extends SessionScoped {
   message: string
   scope?: string
 }
-export interface DoneEvent extends SessionScoped { type: 'done'; usage?: TurnUsage; stopReason?: string; turnId?: string }
+export interface DoneEvent extends SessionScoped { type: 'done'; usage?: TurnUsage; stopReason?: string; turnId?: string; suppressNotification?: boolean }
 export interface InterruptedEvent extends SessionScoped { type: 'interrupted'; turnId?: string }
 export interface ApiErrorEvent extends SessionScoped {
   type: 'api_error'
@@ -119,6 +119,7 @@ export interface ApiErrorEvent extends SessionScoped {
   kind?: string
   turnId?: string
   terminal?: boolean
+  suppressNotification?: boolean
   status?: number
   requestId?: string
   retryAfterMs?: number

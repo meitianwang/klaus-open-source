@@ -8,6 +8,10 @@ import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
 import type { PowerSaveSnapshot } from '../../../../contracts/power-save'
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../../../shared/sidebar-preferences'
+import {
+  NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY,
+  isBotTaskSessionDuplicateNotificationEnabled,
+} from '../../../../shared/notification-preferences'
 import { useSettingsSnapshot } from './settings-snapshot'
 import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { TITLE_FEATURE_MODEL_ROW } from './feature-models-state'
@@ -79,6 +83,7 @@ interface PrefsData {
   notifyDesktop: boolean
   notifySound: boolean
   notifyFriendToast: boolean
+  notifyBotTaskDuplicate: boolean
   followUpMode: string
   promoteOnReply: boolean
   outputStyles: OutputStyle[]
@@ -116,12 +121,13 @@ export function PreferencesTab() {
       try {
         const settingsApi = w().settingsApi
         const followUpModeHelper = w().KlausFollowUp
-        const [keepAwakeConfig, loginItemConfig, notifyDesktopRaw, notifySoundRaw, notifyFriendToastRaw, followUpRaw, promoteOnReplyRaw, outputStyleData, excludes, predictionsRaw, providerTraceRaw] = await Promise.all([
+        const [keepAwakeConfig, loginItemConfig, notifyDesktopRaw, notifySoundRaw, notifyFriendToastRaw, notifyBotTaskDuplicateRaw, followUpRaw, promoteOnReplyRaw, outputStyleData, excludes, predictionsRaw, providerTraceRaw] = await Promise.all([
           w().klaus.powerSave.snapshot(),
           w().klaus.app.loginItem.get(),
           settingsApi.kv.get('notification.desktop'),
           settingsApi.kv.get('notification.sound'),
           settingsApi.kv.get('notification.friendToast'),
+          settingsApi.kv.get(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY),
           settingsApi.kv.get(followUpModeHelper?.FOLLOW_UP_QUEUE_MODE_KEY || 'follow_up_queue_mode'),
           settingsApi.kv.get(SIDEBAR_PROMOTE_ON_REPLY_KEY),
           settingsApi.outputStyles?.list ? settingsApi.outputStyles.list() : Promise.resolve(null),
@@ -155,6 +161,7 @@ export function PreferencesTab() {
           notifyDesktop: notifyDesktopRaw !== 'off',
           notifySound: notifySoundRaw !== 'off',
           notifyFriendToast: notifyFriendToastRaw !== 'off',
+          notifyBotTaskDuplicate: isBotTaskSessionDuplicateNotificationEnabled(notifyBotTaskDuplicateRaw),
           followUpMode: followUpModeHelper?.normalizeMode(followUpRaw) || 'queue',
           promoteOnReply: isSidebarPromoteOnReplyEnabled(promoteOnReplyRaw),
           outputStyles,
@@ -176,7 +183,11 @@ export function PreferencesTab() {
       if (current) setPredictionReason(reply.available || reply.reason === 'disabled' ? '' : reply.reason || 'unavailable')
     }).catch(() => { if (current) setPredictionReason('unavailable') })
     const off = w().klaus.on.appPreferencesChanged?.(({ key }: { key: string }) => {
-      if (key === 'composer_predictions_enabled' || key === SIDEBAR_PROMOTE_ON_REPLY_KEY) setReloadSequence(value => value + 1)
+      if (
+        key === 'composer_predictions_enabled'
+        || key === SIDEBAR_PROMOTE_ON_REPLY_KEY
+        || key === NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY
+      ) setReloadSequence(value => value + 1)
     })
     return () => { current = false; off?.() }
   }, [reloadSequence])
@@ -386,6 +397,18 @@ export function PreferencesTab() {
             try {
               if (!await kvSet('notification.friendToast', checked ? 'on' : 'off')) {
                 setData(prev => prev && { ...prev, notifyFriendToast: !checked })
+              }
+            } finally {
+              setBusyKey('')
+            }
+          })}
+          {toggleRow('pref-notify-bot-task-duplicate', t('pref_notify_bot_task_duplicate'), t('pref_notify_bot_task_duplicate_desc'), data.notifyBotTaskDuplicate, async (checked) => {
+            if (busyKey) return
+            setBusyKey('notify-bot-task-duplicate')
+            setData(prev => prev && { ...prev, notifyBotTaskDuplicate: checked })
+            try {
+              if (!await kvSet(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, checked ? 'on' : 'off')) {
+                setData(prev => prev && { ...prev, notifyBotTaskDuplicate: !checked })
               }
             } finally {
               setBusyKey('')

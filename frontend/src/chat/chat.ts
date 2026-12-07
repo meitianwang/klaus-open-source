@@ -10122,7 +10122,7 @@ function syncSidebarToolbar() {
     const owned = activeSessions.filter(s => ownerOf(s) === module)
     const isBotInitiated = (s: SessionInfo) => Boolean(s.initiatedByBotId || s.hostMetadata?.initiatedByBotId)
     const waiting = owned.filter(s => isSidebarSessionWaiting(s.id) && (module !== 'chats' || !isBotInitiated(s))).length
-    const unread = owned.filter(s => !isSidebarSessionWaiting(s.id) && isSidebarSessionCompleteUnread(s.id) && (module !== 'chats' || !isBotInitiated(s))).length
+    const unread = owned.filter(s => !isSidebarSessionWaiting(s.id) && isSidebarSessionCompleteUnread(s.id)).length
     paintRailBadge(`rail-${module}-badge`, waiting + unread, waiting > 0)
     return waiting + unread > 0
   }
@@ -19568,7 +19568,19 @@ function handleChatEvent(event: ChatEvent) {
       // the turn settles; the snapshot decision keeps any fresher push.
       void refreshTasksForSession(event.sessionId)
       if (event.type === 'done' || (event.type === 'api_error' && event.terminal === true)) {
-        markSidebarSessionCompleted(event.sessionId)
+        if (event.suppressNotification !== true) {
+          markSidebarSessionCompleted(event.sessionId)
+        } else if (isSessionOpenInChatView(event.sessionId)) {
+          if (typeof sharedChannelUnread === 'function') sharedChannelUnread().noteTurnAborted(event.sessionId)
+          const hadChannelUnread = typeof sharedChannelUnread === 'function' && sharedChannelUnread().countOf(event.sessionId) > 0
+          if (sidebarCompletedSessions.has(event.sessionId) || hadChannelUnread) markSidebarSessionSeen(event.sessionId)
+        } else {
+          const dispatchedOwner = typeof resolveDispatchedOwnerBot === 'function' ? resolveDispatchedOwnerBot(event.sessionId) : null
+          if (dispatchedOwner?.bot.homeSessionId && isSessionOpenInChatView(dispatchedOwner.bot.homeSessionId) && !dispatchedOwner.isChannel) {
+            if (sidebarCompletedSessions.has(event.sessionId)) markSidebarSessionSeen(event.sessionId)
+            if (typeof acknowledgeBotHomeSeen === 'function') acknowledgeBotHomeSeen(dispatchedOwner.bot.id, { notify: true })
+          }
+        }
         // The host pushes a fresh `client_queue_snapshot` after dispatching, and a
         // session switch pulls one too, so an off-screen `done` needs no polling.
       }

@@ -19,6 +19,7 @@ function fixture(rendererId: (id: string) => string | undefined = id => id === '
   const mobile: Array<{ id: string; turnId: string; failed: boolean }> = [];
   const mobileDetails: Array<{ id: string; turnId: string; failed: boolean; options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean } }> = [];
   let focused = false, background = false, failDisplay = false, pending = false;
+  let suppressOutcomeFn: ((id: string, turnId?: string) => boolean) | undefined;
   const pendingReads: Array<{ id: string; turnId: string }> = [];
   const service = new DesktopNotifications({ focused: () => focused, setting: key => settings.get(key),
     rendererId, isBackground: () => background, isPrivate: id => id === 'private-thread',
@@ -26,12 +27,14 @@ function fixture(rendererId: (id: string) => string | undefined = id => id === '
     broadcast: (channel, payload) => broadcasts.push({ channel, payload }),
     mobileOutcome: (id, turnId, failed, options) => { mobile.push({ id, turnId, failed }); mobileDetails.push({ id, turnId, failed, options }); },
     pendingPresentation: (id, turnId) => { pendingReads.push({ id, turnId }); return pending; },
+    suppressOutcome: (id, turnId) => suppressOutcomeFn?.(id, turnId) ?? false,
   });
   const start = (submission = 'submission', turn = 'actual', goalId?: string) => service.observeEngine({ type: 'productEvent', method: 'turn/started', params: { sessionId: 'engine', submissionId: submission, detail: { turnId: turn, ...(goalId ? { goalContinuation: true, inputOrigin: 'automatic', goalId } : {}) } } });
   const finish = (reason = 'completed', text = 'Finished work', id = 'submission', disposition?: TerminalNotificationDisposition) => service.observeEngine({ type: 'turnCompleted', params: { sessionId: 'engine', turnId: id, ...(disposition ? { terminalNotificationDisposition: disposition } : {}), result: { stopReason: reason, finalText: text } } });
   const decision = (value: { decisionId: string; priorSubmissionId: string; sessionId?: string; goalId?: string; successorSubmissionId?: string; pending: boolean; continued?: boolean; priorCompletionNotificationDisposition?: TerminalNotificationDisposition }) => service.observeEngine({ type: 'productEvent', method: 'goal.continuation', params: { sessionId: 'engine',
     ...(!value.pending ? { priorCompletionNotificationDisposition: value.continued ? 'suppress' : 'inherit' } : {}), ...value } });
   return { service, notices, sounds, mobile, mobileDetails, logs, settings, broadcasts, start, finish, decision, pendingReads, pending: (value: boolean) => { pending = value; },
+    suppressOutcome: (fn: (id: string, turnId?: string) => boolean) => { suppressOutcomeFn = fn; },
     focus: (value: boolean) => { focused = value; }, background: (value: boolean) => { background = value; }, failDisplay: () => { failDisplay = true; } };
 }
 h.test('live task outcome uses its persisted title and one Unicode-safe summary', () => {
@@ -618,5 +621,37 @@ h.test('friend banners respect the desktop gate and bound their text', () => {
   const preview = String(object(long.broadcasts[0]!.payload).preview ?? '');
   assert([...preview].length <= 120 && preview.endsWith('…'), 'broadcast preview bounded at 120 chars');
   assert([...long.notices[0]!.body].length <= 80 && long.notices[0]!.body.endsWith('…'), 'banner body bounded at 80 chars');
+});
+h.test('Bot-routed turn suppression silences duplicate desktop banners and sounds while keeping mobile push fences and auth alerts', () => {
+  const f = fixture();
+  let botTurns = new Set(['bot-turn-1', 'auth-turn']);
+  let duplicateAllowed = false;
+  f.suppressOutcome((_id, turnId) => Boolean(turnId && botTurns.has(turnId)) && !duplicateAllowed);
+
+  // Suppressed Bot-routed turn: skips desktop banner & sound, still invokes mobileOutcome so relay writes resolved fence.
+  f.start('bot-turn-1', 'actual-bot-1');
+  f.finish('completed', 'Installed office app', 'bot-turn-1');
+  assertEqual(f.notices.length, 0, 'duplicate desktop banner suppressed for Bot-routed turn');
+  assertEqual(f.sounds.length, 0, 'duplicate completion sound suppressed for Bot-routed turn');
+  assertEqual(f.mobile.length, 1, 'mobileOutcome still runs to record resolved push fence');
+  assert(f.logs.some(entry => entry.includes('"reason":"bot-routed-task"')), 'suppression reason is logged');
+
+  // Auth failures still surface so the user can re-authenticate the affected chat.
+  f.start('auth-turn', 'actual-auth-1');
+  f.finish('auth_failed', '', 'auth-turn');
+  assertEqual(f.notices.length, 1, 'auth_failed bypasses Bot-turn completion suppression');
+
+  // User direct turn in the same session: notifies normally.
+  f.start('user-turn-2', 'actual-user-2');
+  f.finish('completed', 'User direct request finished', 'user-turn-2');
+  assertEqual(f.notices.length, 2, 'direct user turn in the same session delivers banner');
+  assertDeepEqual(f.sounds, ['input', 'done'], 'direct user turn plays completion sound');
+
+  // When duplicate session alerts for Bot tasks are explicitly enabled, Bot-routed turns also notify.
+  duplicateAllowed = true;
+  botTurns = new Set(['bot-turn-3']);
+  f.start('bot-turn-3', 'actual-bot-3');
+  f.finish('completed', 'Bot task with duplicate enabled', 'bot-turn-3');
+  assertEqual(f.notices.length, 3, 'enabling duplicate alerts delivers session banner for Bot turn');
 });
 void h.finish(join(__dirname, 'notifications-result.json'), 'notifications').then(code => { process.exitCode = code; });

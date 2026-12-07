@@ -46,12 +46,13 @@ export class ChatEventForwarder {
   private timer?: NodeJS.Timeout;
   private closed = false;
 
-  constructor(private readonly emit: Emit, private readonly observe?: (events: Json[]) => void) {}
+  constructor(private readonly emit: Emit, private readonly observe?: (events: Json[]) => Json[] | void) {}
 
   enqueue(events: Json[]): void {
     if (this.closed || !events.length) return;
-    this.observe?.(events);
-    for (const event of events) {
+    const projected = this.observe?.(events);
+    const outgoing = Array.isArray(projected) ? projected : events;
+    for (const event of outgoing) {
       const merged = this.pending.length ? tryCoalesceToolProgress(this.pending[this.pending.length - 1], event) : undefined;
       if (merged !== undefined) {
         this.pending[this.pending.length - 1] = merged;

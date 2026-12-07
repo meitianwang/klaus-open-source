@@ -306,6 +306,8 @@ export const botsEn: Record<string, string> = {
   bots_create_soul_replaced_notice: 'Replaced with "{template}" template instructions',
   bots_create_soul_undo: 'Undo',
   bots_group_select_min_hint: 'Select at least 2 Bot members to create a group.',
+  pref_notify_bot_task_duplicate: 'Duplicate session alerts for Bot tasks',
+  pref_notify_bot_task_duplicate_desc: 'Still notify and mark the target chat unread after a Bot-routed task notifies its Bot',
 }
 
 export const botsZh: Record<string, string> = {
@@ -616,4 +618,6 @@ export const botsZh: Record<string, string> = {
   bots_create_soul_replaced_notice: '已替换为「{template}」模板的职责说明',
   bots_create_soul_undo: '撤销',
   bots_group_select_min_hint: '请至少选择 2 位 Bot 成员',
+  pref_notify_bot_task_duplicate: 'Bot 路由任务会话重复通知',
+  pref_notify_bot_task_duplicate_desc: 'Bot 派发或路由的任务通知 Bot 后，原会话仍重复发送通知并标记未读',
 }

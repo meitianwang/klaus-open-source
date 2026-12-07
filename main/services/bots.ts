@@ -660,19 +660,38 @@ export class BotsService {
       || this.groups.isGroupMemberSession(sessionId);
   }
 
+  private hydratedExistingWorkerLedgers = false;
+
+  private ensureExistingWorkerLedgersHydrated(): void {
+    if (this.hydratedExistingWorkerLedgers) return;
+    this.hydratedExistingWorkerLedgers = true;
+    const botIds = this.readAllRecordsRaw().map(bot => bot.id);
+    if (botIds.length > 0) {
+      this.workerLifecycle.hydrateBots(botIds);
+    }
+  }
+
   /**
    * True when `sessionId` is currently running (or just settled) as a Bot-dispatched
-   * Worker turn whose completion will wake its coordinator Bot to summarize back to
-   * the owner. Suppresses redundant standalone mobile outcome pushes for that turn
-   * while still allowing approval/question/auth-required alerts through.
+   * or Bot-routed Worker turn whose completion wakes its coordinator Bot to summarize
+   * back to the owner.
    */
-  isBotManagedWorkerTurn(sessionId: string | null | undefined): boolean {
+  isBotManagedWorkerTurn(sessionId: string | null | undefined, turnId?: string | null): boolean {
     if (!sessionId) return false;
-    if (this.workerLifecycle.isBotManagedWorkerTurn(sessionId)) return true;
-    for (const bot of this.readAllRecordsRaw()) {
-      this.workerLifecycle.listWorkers(bot.id);
-    }
-    return this.workerLifecycle.isBotManagedWorkerTurn(sessionId);
+    this.ensureExistingWorkerLedgersHydrated();
+    return this.workerLifecycle.isBotManagedWorkerTurn(sessionId, turnId);
+  }
+
+  noteEngineTurnStarted(sessionId: string | null | undefined, turnAliases: Iterable<string>): void {
+    if (!sessionId) return;
+    this.ensureExistingWorkerLedgersHydrated();
+    this.workerLifecycle.noteEngineTurnStarted(sessionId, turnAliases);
+  }
+
+  noteDirectUserTurnStarted(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    this.ensureExistingWorkerLedgersHydrated();
+    this.workerLifecycle.noteDirectUserTurnStarted(sessionId);
   }
 
   /**
@@ -2406,6 +2425,7 @@ export class BotsService {
     ) {
       this.noteSessionWaitingUser(string(object(value)?.sessionId), true);
     }
+    this.ensureExistingWorkerLedgersHydrated();
     const outcome = this.workerLifecycle.observeWorkerInteractionChannel(channel, value, this.isChineseLocale());
     if (outcome.statusChange) {
       this.handleWorkerStatusChange(outcome.statusChange);
@@ -2416,6 +2436,7 @@ export class BotsService {
   }
 
   observeChatEvents(events: Json[]): void {
+    this.ensureExistingWorkerLedgersHydrated();
     this.lookAround.observeChatEvents(events);
     this.memoryTidyUp.observeChatEvents(events);
     this.groups.observeChatEvents(events);

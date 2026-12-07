@@ -37,6 +37,7 @@ import { applyModelPreference, MobileModelConfigProjection, modelConfigSession, 
 import { mobileNewChatBranch, mobileNewChatContext, mobileNewChatRun, type MobileNewChatRun } from './new-chat';
 import { FOLLOW_UP_MODE_KEY, followUpMode, followUpPayload, uploadFollowUpMedia, mobileFollowUpIntent, MobileFollowUpControls, payloadFingerprint, type MobileFollowUpIntent } from './follow-ups';
 import { COMPOSER_PREDICTIONS_ACCEPTED_KEY, COMPOSER_PREDICTIONS_ENABLED_KEY, type ComposerPredictions } from '../composer-predictions';
+import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
 import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory } from './transcript-compact';
 
 export interface MobileThreadContext {
@@ -81,7 +82,8 @@ export interface MobileBridgeDeps {
   botsRequest?: (op: string, payload: JsonObject, context: MobileCallContext) => Promise<JsonObject>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
-  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean }) => boolean;
+  suppressPushNotice?: (sessionId: string, kind: MobilePushKind, options?: { authFailed?: boolean; channelDelivered?: boolean; turnId?: string }) => boolean;
+  suppressSessionUnread?: (sessionId: string, options?: { turnId?: string }) => boolean;
   sessionTitle?: (sessionId: string) => string | undefined;
 }
 interface TaskFollowState { snapshotting: boolean; revision: number; pending: JsonObject[]; pendingBytes: number; generation: number }
@@ -1475,7 +1477,7 @@ export class MobileBridgeService {
       if (run && owner) this.scheduleState(run, owner);
       return;
     }
-    if (key === FOLLOW_UP_MODE_KEY || key === COMPOSER_PREDICTIONS_ENABLED_KEY || key === COMPOSER_PREDICTIONS_ACCEPTED_KEY) {
+    if (key === FOLLOW_UP_MODE_KEY || key === COMPOSER_PREDICTIONS_ENABLED_KEY || key === COMPOSER_PREDICTIONS_ACCEPTED_KEY || key === NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY) {
       const run = this.run, owner = this.deps.engineOwner();
       if (run) {
         for (const peer of run.peers) if (peer.ready) this.scheduleComposer(run, peer);
@@ -1539,9 +1541,11 @@ export class MobileBridgeService {
     const followMode = payload.followUpMode === undefined ? undefined : followUpMode(payload.followUpMode);
     const predictionsEnabled = payload.composerPredictionsEnabled;
     const predictionsAccepted = payload.composerPredictionsAccepted;
+    const botTaskNotificationsEnabled = payload.botTaskSessionNotificationsEnabled;
     if (payload.outputStyle !== undefined && !style) throw badRequest('outputStyle is invalid');
     if (predictionsEnabled !== undefined && typeof predictionsEnabled !== 'boolean') throw badRequest('composerPredictionsEnabled must be a boolean');
     if (predictionsAccepted !== undefined && typeof predictionsAccepted !== 'boolean') throw badRequest('composerPredictionsAccepted must be a boolean');
+    if (botTaskNotificationsEnabled !== undefined && typeof botTaskNotificationsEnabled !== 'boolean') throw badRequest('botTaskSessionNotificationsEnabled must be a boolean');
     const changesModel = model !== undefined || level !== undefined;
     const sessionId = changesModel || Object.hasOwn(payload, 'sessionId') ? modelConfigSession(payload.sessionId, true) : null;
     if (sessionId) await this.knownSession(call, sessionId);
@@ -1567,6 +1571,10 @@ export class MobileBridgeService {
     if (predictionsAccepted !== undefined) {
       const saved = await call('settings:kv:set', { key: COMPOSER_PREDICTIONS_ACCEPTED_KEY, value: predictionsAccepted ? 'on' : 'off' });
       if (saved !== true && object(saved).ok !== true) throw new MobileError(409, 'runtime_configuration_rejected', 'Desktop did not accept the prediction hint state');
+    }
+    if (botTaskNotificationsEnabled !== undefined) {
+      const saved = await call('settings:kv:set', { key: NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, value: botTaskNotificationsEnabled ? 'on' : 'off' });
+      if (saved !== true && object(saved).ok !== true) throw new MobileError(409, 'runtime_configuration_rejected', 'Desktop did not accept the Bot task notification preference');
     }
     if (style) {
       const answer = object(await call('settings:output-styles:set', { style }));
@@ -2986,7 +2994,7 @@ export class MobileBridgeService {
     this.clearUnreadSessions([id]);
   }
   publishTaskNotice(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
-    this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId, false, options);
+    this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId, false, { ...options, ...(turnId ? { turnId } : {}) });
   }
   private rememberTitle(sessionId: string, rawTitle: unknown): void {
     const cleaned = sanitizeMobilePushLabel(rawTitle, 120);
@@ -3016,7 +3024,7 @@ export class MobileBridgeService {
   private shouldSuppressPushNotice(
     sessionId: string,
     kind: MobilePushKind,
-    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean },
+    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean; turnId?: string },
   ): boolean {
     return this.deps.isDesktopViewingSession?.(sessionId, true) === true
       || this.deps.suppressPushNotice?.(sessionId, kind, options) === true;
@@ -3026,7 +3034,7 @@ export class MobileBridgeService {
     kind: MobilePushKind,
     key: string,
     resolved = false,
-    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean },
+    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean; turnId?: string },
   ): void {
     const run = this.run, current = this.deps.account();
     if (!run?.relay || !run.config.enabled || !run.account || run.account.userId !== current?.userId || run.account.token !== current.token
@@ -3069,11 +3077,14 @@ export class MobileBridgeService {
     const completedUnreadCandidate = type === 'done' || (type === 'api_error' && event.terminal === true);
     if (id && settled) {
       const wasRemote = this.isRemoteOriginSession(id);
+      const turnId = nonempty(event.turnId) ?? undefined;
+      const suppressUnread = event.suppressNotification === true
+        || this.deps.suppressSessionUnread?.(id, turnId ? { turnId } : undefined) === true;
       this.working.delete(id);
       this.clearRemoteOrigin(id);
       for (const [key, entry] of this.questions) if (entry.sessionId === id) this.questions.delete(key);
       this.syncAwaitingSession(id);
-      if (completedUnreadCandidate && this.deps.catalogVisible?.(id) !== false && !this.deps.isDesktopViewingSession?.(id, wasRemote)) {
+      if (completedUnreadCandidate && !suppressUnread && this.deps.catalogVisible?.(id) !== false && !this.deps.isDesktopViewingSession?.(id, wasRemote)) {
         this.addUnreadSession(id);
       }
     }
@@ -3085,8 +3096,9 @@ export class MobileBridgeService {
         const noticeKind: MobilePushKind = type === 'done' ? 'done' : 'failed';
         const turnId = nonempty(event.turnId);
         const eventId = turnId ? `${noticeKind}:${id}:${turnId}` : undefined;
-        const suppressNotification = (eventId !== undefined && this.suppressedNotices.has(eventId))
-          || this.shouldSuppressPushNotice(id, noticeKind, { authFailed: type === 'auth_required' });
+        const suppressNotification = (type !== 'auth_required' && event.suppressNotification === true)
+          || (eventId !== undefined && this.suppressedNotices.has(eventId))
+          || this.shouldSuppressPushNotice(id, noticeKind, { authFailed: type === 'auth_required', ...(turnId ? { turnId } : {}) });
         if (suppressNotification) {
           broadcastEvent = { ...compactedEvent, suppressNotification: true };
         }

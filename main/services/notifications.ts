@@ -18,6 +18,7 @@ export interface NotificationDeps {
   broadcast?(channel: string, payload: Json): void;
   mobileOutcome?(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void;
   pendingPresentation?(sessionId: string, terminalId: string): boolean;
+  suppressOutcome?(sessionId: string, turnId?: string): boolean;
 }
 
 const NOTIFICATION_SUMMARY_CHARS = 180;
@@ -174,11 +175,21 @@ export class DesktopNotifications {
     if (!summary) return;
     const resolvedTitle = title || this.titles.get(id);
     if (turnId) this.mobileOutcome(id, turnId, failed, { ...(resolvedTitle ? { title: resolvedTitle } : {}), ...(channelDelivered ? { channelDelivered: true } : {}) });
+    if (!channelDelivered && this.suppressOutcome(id, turnId)) return;
     this.deliver({ sessionId: id,
       title: notificationSummary(resolvedTitle || `${this.chinese() ? '任务' : 'Task'} ${id.slice(0, 8)}`, NOTIFICATION_TITLE_CHARS),
       subtitle: failed ? (this.chinese() ? '任务失败' : 'Task failed') : (this.chinese() ? '任务完成' : 'Task completed'),
       body: summary,
     }, failed ? 'input' : 'done', background || failed);
+  }
+  private suppressOutcome(id: string, turnId?: string): boolean {
+    try {
+      const suppressed = this.deps.suppressOutcome?.(id, turnId) ?? false;
+      if (suppressed) this.deps.log(`Notification delivery ${JSON.stringify({ sessionId: id, turnId, reason: 'bot-routed-task' })}`);
+      return suppressed;
+    } catch {
+      return false;
+    }
   }
   private mobileOutcome(id: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
     try { this.deps.mobileOutcome?.(id, turnId, failed, options); } catch { this.deps.log('Mobile outcome notification failed'); }

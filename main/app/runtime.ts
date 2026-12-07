@@ -35,6 +35,10 @@ import {
 } from '../updater/quit-state';
 import type { UpdateStatus } from '../updater/service';
 import { UPDATER_AUTO_DOWNLOAD_KEY, isUpdaterAutoDownloadEnabled } from '../../shared/updater-preferences';
+import {
+  NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY,
+  shouldSuppressBotRoutedSessionCompletion,
+} from '../../shared/notification-preferences';
 import { ActiveTurnRecoveryStore } from '../sessions/active-turn-store';
 import { ResumeLedger } from '../sessions/resume-ledger';
 import { runStartupResumeRecovery } from '../sessions/resume-recovery';
@@ -506,6 +510,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const artifactPaths = new SessionArtifactPaths({
     canonicalize: path => realpathSync(path), publishedImageRoot: join(configRoot, 'artifacts'),
   });
+  const shouldSuppressBotRoutedCompletion = (sessionId: string, turnId?: string | null): boolean => {
+    const rawSetting = kvGet(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, configRoot);
+    return shouldSuppressBotRoutedSessionCompletion(
+      bots?.isBotManagedWorkerTurn(sessionId, turnId) ?? false,
+      isFailure(rawSetting) ? undefined : rawSetting,
+    );
+  };
   const chat = new ChatEventForwarder(emit, events => {
     for (const event of events) recordArtifactPathsFromChatEvent(artifactPaths, event);
     for (const event of events) {
@@ -525,9 +536,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     cronRuntime?.observeChat(events);
     dream?.observeChat(events);
     bots?.observeChatEvents(events);
-    if (mobile) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of events) mobile.publishEngineEvent(object(event) ?? {}, owner); }
-    computerUse?.observe(events);
-    try { pip?.observe(events); } catch (error) { log.write('pip-events', String(error)); }
+    const projectedEvents = events.map(event => {
+      const value = object(event);
+      if (!value) return event;
+      const isCompletionOutcome = value.type === 'done' || (value.type === 'api_error' && value.terminal === true);
+      if (!isCompletionOutcome || typeof value.sessionId !== 'string' || !value.sessionId) return event;
+      const turnId = typeof value.turnId === 'string' ? value.turnId : undefined;
+      if (!shouldSuppressBotRoutedCompletion(value.sessionId, turnId)) return event;
+      return { ...value, suppressNotification: true };
+    });
+    if (mobile) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of projectedEvents) mobile.publishEngineEvent(object(event) ?? {}, owner); }
+    computerUse?.observe(projectedEvents);
+    try { pip?.observe(projectedEvents); } catch (error) { log.write('pip-events', String(error)); }
+    return projectedEvents;
   });
   const push = (channel: string, value?: Json): void => {
     if (channel === 'chat:event' && value !== undefined) chat.enqueue([value]);
@@ -851,8 +872,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     observe: (event, generation) => {
       if (event.type === 'productEvent' && event.method === 'turn/started') {
-        const rendererId = state.bindings().find(binding => binding.engineId === string(object(event.params)?.sessionId))?.rendererId;
-        if (rendererId) channelTurns?.noteDirectTurnStarted(rendererId);
+        const params = object(event.params);
+        const detail = object(params?.detail);
+        const rendererId = state.bindings().find(binding => binding.engineId === string(params?.sessionId))?.rendererId;
+        if (rendererId) {
+          channelTurns?.noteDirectTurnStarted(rendererId);
+          const aliases = [params?.submissionId, params?.turnId, detail?.turnId]
+            .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+          bots?.noteEngineTurnStarted(rendererId, aliases);
+        }
       }
       notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
     },
@@ -1020,7 +1048,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (previous !== row.archived) powerRuntime?.changed();
       }
     },
-    onInput: id => threadWaitSignals.input(id),
+    onInput: id => {
+      bots?.noteDirectUserTurnStarted(id);
+      threadWaitSignals.input(id);
+    },
     pushChatEvents: list => chat.enqueue(list),
     hostCapabilitiesRevision: () => mcpRevision,
     hostCapabilities: async (id, cwd, configValues) => {
@@ -2812,10 +2843,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if ((kind === 'done' || kind === 'failed') && !options?.authFailed) {
         if (options?.channelDelivered) return true;
         if (channelTurns?.isChannelTurn(sessionId)) return true;
-        if (bots?.isBotManagedWorkerTurn(sessionId)) return true;
+        if (shouldSuppressBotRoutedCompletion(sessionId, options?.turnId)) return true;
       }
       return false;
     },
+    suppressSessionUnread: (sessionId, options) => shouldSuppressBotRoutedCompletion(sessionId, options?.turnId),
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
@@ -2901,6 +2933,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isBackground: id => (cronRuntime?.isRunSession(id) ?? false) || (bots?.isCatalogHiddenSession(id) ?? false),
     isPrivate: id => retiredPrivateSessions.isPrivateThread(id),
     pendingPresentation: (id, terminalId) => sessions.hasPendingNotificationWork(id, terminalId, events.agentTasks.activeConversations()),
+    suppressOutcome: (id, turnId) => shouldSuppressBotRoutedCompletion(id, turnId),
     show: options.notificationFixture?.show ?? (notice => nativeNotifications.show(notice)),
     sound: kind => emit('notify:sound', kind), log: message => log.write('notification', message),
     broadcast: (channel, payload) => emit(channel, payload),

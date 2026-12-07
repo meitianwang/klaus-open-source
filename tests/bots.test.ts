@@ -1568,6 +1568,143 @@ test('BotsService routes Worker completion wakeups back to outbound messaging ch
   });
 });
 
+test('BotsService tracks Bot-routed vs user-direct turns per task across user-created chats, mid-turn user approvals, and cross-Bot handoffs', async () => {
+  await withTempEnv(async configRoot => {
+    const {
+      NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY,
+      isBotTaskSessionDuplicateNotificationEnabled,
+      shouldSuppressBotRoutedSessionCompletion,
+    } = await import('../shared/notification-preferences');
+    assert.equal(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, 'notification.botTaskSessionDuplicate');
+    assert.equal(isBotTaskSessionDuplicateNotificationEnabled(undefined), false);
+    assert.equal(isBotTaskSessionDuplicateNotificationEnabled('off'), false);
+    assert.equal(isBotTaskSessionDuplicateNotificationEnabled('on'), true);
+
+    let seq = 0;
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    let fakeClock = 1_760_000_000_000;
+    const bots = new BotsService({
+      configRoot,
+      now: () => fakeClock,
+      sessions: {
+        async newSession() {
+          return { id: `bot-home-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation(targetId, request) {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async send() {
+          return null;
+        },
+        async interrupt() {
+          return null;
+        },
+      },
+    });
+
+    const { bot: botA } = await bots.create({ name: 'Coordinator A', tone: 'cobalt', glyph: 'bot' });
+    const { bot: botB } = await bots.create({ name: 'Coordinator B', tone: 'emerald', glyph: 'code' });
+
+    // Case 1: Bot-created conversation (`create_thread`) is Bot-managed for that turn.
+    bots.recordDispatchedThread(botA.id, {
+      callerSessionId: botA.homeSessionId!,
+      threadId: 'bot-created-chat',
+      title: 'Install office suite',
+      prompt: 'Install the office package.',
+    });
+    bots.noteEngineTurnStarted('bot-created-chat', ['sub-bot-1', 'turn-bot-1']);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-bot-1'), true);
+    assert.equal(shouldSuppressBotRoutedSessionCompletion(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-bot-1'), undefined), true);
+    assert.equal(shouldSuppressBotRoutedSessionCompletion(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-bot-1'), 'on'), false);
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'bot-created-chat', turnId: 'turn-bot-1', messageId: 'm1', phase: 'final_answer', text: 'Installed cleanly.' },
+      { type: 'done', sessionId: 'bot-created-chat', turnId: 'turn-bot-1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.targetId, botA.homeSessionId);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-bot-1'), true);
+
+    // Case 2: User immediately sends their own direct message 500ms later in that Bot-created chat,
+    // hits a tool approval mid-turn, approves it, and finishes. It must NOT be hijacked into a Bot turn!
+    fakeClock += 500;
+    bots.noteDirectUserTurnStarted('bot-created-chat');
+    bots.noteEngineTurnStarted('bot-created-chat', ['sub-user-1', 'turn-user-1']);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-user-1'), false);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat'), false);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-bot-1'), true);
+
+    bots.observePushChannel('permission:request', {
+      sessionId: 'bot-created-chat',
+      requestId: 'req-user-perm-1',
+      toolName: 'bash',
+      message: 'Run user-requested verification script',
+    });
+    bots.observePushChannel('permission:resolved', {
+      sessionId: 'bot-created-chat',
+      requestId: 'req-user-perm-1',
+    });
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-user-1'), false);
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'bot-created-chat', turnId: 'turn-user-1', messageId: 'm2', phase: 'final_answer', text: 'User follow-up done.' },
+      { type: 'done', sessionId: 'bot-created-chat', turnId: 'turn-user-1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    assert.equal(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-user-1'), false);
+    assert.equal(shouldSuppressBotRoutedSessionCompletion(bots.isBotManagedWorkerTurn('bot-created-chat', 'turn-user-1'), 'off'), false);
+
+    // Case 3: A user-created conversation (`user-own-chat`) receives a task routed by Bot A (`send_message_to_thread`).
+    bots.recordWorkerFollowUp(botA.id, {
+      callerSessionId: botA.homeSessionId!,
+      threadId: 'user-own-chat',
+      prompt: 'Coordinate task A in existing project chat.',
+      title: 'Existing project chat',
+    });
+    bots.noteEngineTurnStarted('user-own-chat', ['turn-routed-a']);
+    assert.equal(bots.isBotManagedWorkerTurn('user-own-chat', 'turn-routed-a'), true);
+    assert.equal(shouldSuppressBotRoutedSessionCompletion(bots.isBotManagedWorkerTurn('user-own-chat', 'turn-routed-a'), 'off'), true);
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'user-own-chat', turnId: 'turn-routed-a', messageId: 'm3', phase: 'final_answer', text: 'Routed task A complete.' },
+      { type: 'done', sessionId: 'user-own-chat', turnId: 'turn-routed-a' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[1]?.targetId, botA.homeSessionId);
+
+    // Case 4: Once Bot A's routed turn has settled, Bot B can route a new task into the same user conversation.
+    fakeClock += 2_000;
+    bots.recordWorkerFollowUp(botB.id, {
+      callerSessionId: botB.homeSessionId!,
+      threadId: 'user-own-chat',
+      prompt: 'Coordinate task B in existing project chat.',
+      title: 'Existing project chat',
+    });
+    bots.noteEngineTurnStarted('user-own-chat', ['turn-routed-b']);
+    assert.equal(bots.isBotManagedWorkerTurn('user-own-chat', 'turn-routed-b'), true);
+
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: 'user-own-chat', turnId: 'turn-routed-b', messageId: 'm4', phase: 'final_answer', text: 'Routed task B complete.' },
+      { type: 'done', sessionId: 'user-own-chat', turnId: 'turn-routed-b' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 3);
+    assert.equal(deliveries[2]?.targetId, botB.homeSessionId);
+
+    await bots.close();
+  });
+});
+
 test('Coordinator PreToolUse command hook physically blocks external project reads, edits, patches, symlinks, and shell commands while allowing Bot home files and read-only uploads', async () => {
   await withTempEnv(async configRoot => {
     const repoPath = join(configRoot, 'external-project-repo');

@@ -1,6 +1,7 @@
 import { VOICE_SELECTABLE_SOURCES } from '../../../shared/voice-input';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../../../shared/sidebar-preferences';
 import { UPDATER_AUTO_DOWNLOAD_KEY } from '../../../shared/updater-preferences';
+import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
 import type { Json } from '../../ipc/contract';
 import { DEFAULT_WEB_SEARCH_SOURCE, WEB_SEARCH_SOURCES } from '../../../contracts/web-search-settings';
 
@@ -20,6 +21,7 @@ export const PREFERENCES: Preference[] = [
   pref('notifications', 'notification.desktop', switchValue, 'on', 'preferences', 'Notify on completion, failure, input requests and channel disconnection.'),
   pref('notificationSound', 'notification.sound', switchValue, 'on', 'preferences', 'Play a completion sound while the user is away.'),
   pref('friendToast', 'notification.friendToast', switchValue, 'on', 'preferences', 'Show an in-app toast when a friend message arrives while a window is focused.'),
+  pref('botTaskSessionNotifications', NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, switchValue, 'off', 'preferences', 'Also send session notifications and mark the target conversation unread when a Bot-routed task finishes and notifies its Bot.'),
   pref('mutedFriends', 'notification.mutedFriends', { kind: 'csv' }, 'nobody muted', 'preferences', 'Friend ids whose inbound messages never raise a desktop banner; open windows still count them as unread.'),
   pref('followUpMode', 'follow_up_queue_mode', choice('queue', 'steer'), 'queue', 'preferences', 'The default for messages sent during an active turn.'),
   pref('promoteSessionOnReply', SIDEBAR_PROMOTE_ON_REPLY_KEY, switchValue, 'on', 'preferences', 'Move a conversation to the top of its sidebar group when a final reply finishes; when off, completed replies leave its position unchanged.'),
