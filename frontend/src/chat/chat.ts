@@ -6714,7 +6714,7 @@ function attachSidebarSubmenu(
   trigger.setAttribute('aria-haspopup', 'menu')
   trigger.setAttribute('aria-expanded', 'false')
   if (options.dataSubmenu) trigger.setAttribute('data-submenu', options.dataSubmenu)
-  trigger.className = (options.itemClassName || 'project-menu-item') + ' sidebar-submenu-trigger'
+  trigger.className = ((options.itemClassName ?? 'project-menu-item') + ' sidebar-submenu-trigger').trim()
   trigger.innerHTML = `${options.iconHtml !== undefined ? `<span class="menu-item-icon">${options.iconHtml}</span>` : ''}<span class="menu-item-label">${escapeHtml(label)}</span><span class="sidebar-submenu-chevron" aria-hidden="true">${klausIcon('chevron-right', { size: 12 })}</span>`
 
   let panel: HTMLDivElement | null = null
@@ -6757,14 +6757,17 @@ function attachSidebarSubmenu(
       }
       const btn = document.createElement('button')
       btn.type = 'button'
+      btn.className = 'sidebar-submenu-item' + (entry.danger ? ' danger' : '')
       btn.setAttribute('role', entry.checked !== undefined ? 'menuitemradio' : 'menuitem')
       if (entry.checked !== undefined) btn.setAttribute('aria-checked', entry.checked ? 'true' : 'false')
-      if (entry.danger) btn.className = 'danger'
       if (entry.disabled) btn.disabled = true
       if (entry.dataAttr) {
         for (const [k, v] of Object.entries(entry.dataAttr)) btn.setAttribute(k, v)
       }
-      btn.textContent = entry.label
+      const labelSpan = document.createElement('span')
+      labelSpan.className = 'sidebar-submenu-item-label'
+      labelSpan.textContent = entry.label
+      btn.appendChild(labelSpan)
       btn.addEventListener('click', async (ev) => {
         ev.preventDefault()
         ev.stopPropagation()
@@ -6779,12 +6782,15 @@ function attachSidebarSubmenu(
     panel.addEventListener('pointerleave', scheduleHide)
     document.body.appendChild(panel)
     const rect = trigger.getBoundingClientRect()
+    const hostRect = (trigger.parentElement ?? parentMenu).getBoundingClientRect()
+    const anchorLeft = hostRect.width > 0 ? hostRect.left : rect.left
+    const anchorRight = hostRect.width > 0 ? hostRect.right : rect.right
     const panelRect = panel.getBoundingClientRect()
     const margin = 8
-    const rightLimit = effectiveViewportRight(rect.right)
-    const leftPos = rect.right + 4 + panelRect.width <= rightLimit - margin
-      ? rect.right + 4
-      : Math.max(margin, rect.left - panelRect.width - 4)
+    const rightLimit = effectiveViewportRight(anchorRight)
+    const leftPos = anchorRight + 4 + panelRect.width <= rightLimit - margin
+      ? anchorRight + 4
+      : Math.max(margin, anchorLeft - panelRect.width - 4)
     const topPos = Math.max(margin, Math.min(rect.top - 4, window.innerHeight - panelRect.height - margin))
     panel.style.left = `${leftPos}px`
     panel.style.top = `${topPos}px`
@@ -6875,6 +6881,7 @@ function moveThreadToSidebarSection(
   sessionId: string,
   targetSection: 'pinned' | 'recent' | CustomSectionKey,
   beforeItemId?: string | null,
+  options: { fromDrag?: boolean } = {},
 ) {
   const session = sessions.find(s => s.id === sessionId)
   if (!session) return
@@ -6889,9 +6896,24 @@ function moveThreadToSidebarSection(
     setSidebarSectionCollapsed(targetSection, false)
   } else if (targetSection === 'pinned') {
     setSidebarSectionCollapsed('pinned', false)
+  } else if (targetSection === 'recent') {
+    setSidebarSectionCollapsed('recent', false)
+  }
+  const unpinPromise = moved.pinned !== isPinnedSession(session)
+    ? toggleSessionPinned(session)
+    : Promise.resolve()
+  if (
+    options.fromDrag
+    && targetSection === 'recent'
+    && activeSidebarOrganizeMode() === 'project'
+    && !parseDeviceIdentity(session.id)
+    && (Boolean(session.workspaceId) || Boolean(sessionProjectKey(session)))
+  ) {
+    void unpinPromise.then(() => moveSessionToProjectInteractive(sessionId, null))
+    return
   }
   if (moved.pinned !== isPinnedSession(session)) {
-    void toggleSessionPinned(session)
+    void unpinPromise
   } else {
     renderSessionList()
   }
@@ -6996,18 +7018,23 @@ async function archiveSessionsInGroup(groupName: string, sessionIds: string[]) {
   })
   if (!ok) return
   const archivedSet = new Set<string>()
+  const newlyArchived: SessionInfo[] = []
   for (const s of activeSessions) {
     try {
-      const remote = typeof parseDeviceIdentity === 'function' ? parseDeviceIdentity(s.id) : null
-      if (remote) await callOnDevice(remote.hostId, 'session:archive', { sessionId: remote.id, archived: true })
-      else await klausApi.session.archive(s.id, true)
-      archivedSet.add(s.id)
+      const persistedTitle = !isPlaceholderSessionTitle(s.title) ? s.title : undefined
+      const result = await klausApi.session.archive(s.id, persistedTitle)
+      if (result?.ok) {
+        archivedSet.add(s.id)
+        newlyArchived.push({ ...s, archived: true, updatedAt: Date.now() })
+        forgetSessionLocalState(s.id, false)
+      }
     } catch (err) {
       console.warn('[sidebar] batch archive failed for', s.id, err)
     }
   }
   if (archivedSet.size === 0) return
   sessions = sessions.filter(s => !archivedSet.has(s.id))
+  archivedSessions = [...newlyArchived, ...archivedSessions.filter(s => !archivedSet.has(s.id))]
   if (window.currentSessionId && archivedSet.has(window.currentSessionId)) {
     enterNewChatState({ workdir: null, workspaceId: null, discardLeavingDraft: true })
   } else {
@@ -7068,7 +7095,7 @@ function openCustomSectionModal(
         </div>
       </div>
       <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end">
-        <button type="button" class="kls-modal-close" data-cancel style="width:auto;padding:0 12px">${escapeHtml(tt('sidebar_section_cancel'))}</button>
+        <button type="button" class="kls-submit-btn kls-submit-secondary" data-cancel>${escapeHtml(tt('sidebar_section_cancel'))}</button>
         <button type="button" class="kls-submit-btn" id="custom-section-submit">${escapeHtml(isEdit ? tt('sidebar_section_save_submit') : tt('sidebar_section_create_submit'))}</button>
       </div>
     </div>`
@@ -7189,8 +7216,8 @@ async function promptMissingFoldersConfirmation(
           </div>
         </div>
         <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-          <button type="button" class="kls-modal-close" data-choice="cancel" style="width:auto;padding:0 12px">${escapeHtml(tt('sidebar_section_cancel'))}</button>
-          <button type="button" class="kls-modal-close" data-choice="without" style="width:auto;padding:0 12px">${escapeHtml(tt('session_move_without_adding'))}</button>
+          <button type="button" class="kls-submit-btn kls-submit-secondary" data-choice="cancel">${escapeHtml(tt('sidebar_section_cancel'))}</button>
+          <button type="button" class="kls-submit-btn kls-submit-secondary" data-choice="without">${escapeHtml(tt('session_move_without_adding'))}</button>
           <button type="button" class="kls-submit-btn" data-choice="add">${escapeHtml(tt('session_move_add_and_move'))}</button>
         </div>
       </div>`
@@ -7206,13 +7233,18 @@ async function promptMissingFoldersConfirmation(
   })
 }
 
-async function moveSessionToProjectInteractive(sessionId: string, targetProjectKey: string | null): Promise<boolean> {
+async function moveSessionToProjectInteractive(
+  sessionId: string,
+  targetProjectKey: string | null,
+  options: { fromDrag?: boolean } = {},
+): Promise<boolean> {
   if (!sessionId || typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(sessionId)) return false
   try {
-    let res = await klausApi.session.moveToProject({
-      sessionId,
-      targetProjectKey,
+    const known = findKnownSession(sessionId)
+    const fallbackWorkdir = normalizeProjectWorkdir(known?.workdir) ?? null
+    let res = await klausApi.session.moveToProject(sessionId, targetProjectKey, {
       addMissingFolders: false,
+      fallbackWorkdir,
     })
     if (res && res.ok === false && res.needsFolderConfirmation && Array.isArray(res.missingFolders) && res.missingFolders.length > 0) {
       const choice = await promptMissingFoldersConfirmation(
@@ -7220,11 +7252,10 @@ async function moveSessionToProjectInteractive(sessionId: string, targetProjectK
         res.missingFolders,
       )
       if (choice === 'cancel') return false
-      res = await klausApi.session.moveToProject({
-        sessionId,
-        targetProjectKey,
+      res = await klausApi.session.moveToProject(sessionId, targetProjectKey, {
         addMissingFolders: choice === 'add',
         confirmWithoutAddingFolders: choice === 'without',
+        fallbackWorkdir,
       })
     }
     if (!res || res.ok === false) {
@@ -7232,15 +7263,22 @@ async function moveSessionToProjectInteractive(sessionId: string, targetProjectK
       showToast(`${tt('session_move_failed')}: ${msg}`)
       return false
     }
-    if (res.targetProjectKey) {
-      removeThreadFromAllCustomSections(sessionId)
+    const resolvedProjectKey = (typeof res.projectKey === 'string' && res.projectKey)
+      ? res.projectKey
+      : ((typeof res.targetProjectKey === 'string' && res.targetProjectKey) ? res.targetProjectKey : targetProjectKey)
+    removeThreadFromAllCustomSections(sessionId)
+    const currentKnown = findKnownSession(sessionId)
+    if (options.fromDrag && currentKnown && isPinnedSession(currentKnown)) {
+      await toggleSessionPinned(currentKnown)
     }
     await Promise.all([
       refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
       updateSessionInList(),
     ])
-    if (res.targetProjectKey) {
-      revealSidebarTargetFor({ hostId: null, projectKey: res.targetProjectKey })
+    if (resolvedProjectKey) {
+      revealSidebarTargetFor({ hostId: null, projectKey: resolvedProjectKey })
+    } else {
+      setSidebarSectionCollapsed('recent', false)
     }
     renderSessionList()
     void refreshWorkdirButton()
@@ -7764,19 +7802,18 @@ async function openProjectEditorModal(
           </div>
           <div class="kls-field">
             <label class="kls-field-label">${escapeHtml(tt('project_modal_folders_label'))}</label>
-            <div class="kls-field-hint">${escapeHtml(tt('project_modal_folders_hint'))}</div>
+            <div class="kls-field-hint" style="margin-bottom:8px">${escapeHtml(tt('project_modal_folders_hint'))}</div>
             ${selectedHtml ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">${selectedHtml}</div>` : ''}
             <div class="kls-project-modal-dropzone" id="project-modal-dropzone">
-              <div>${escapeHtml(selected.length === 0 ? tt('project_modal_no_folders') : tt('project_modal_drop_hint'))}</div>
-              <div style="margin-top:8px">
-                <button type="button" class="kls-field-add-btn" id="project-modal-add-folder">${escapeHtml(tt('project_modal_add_folder'))}</button>
-              </div>
+              <div class="kls-project-modal-empty">${escapeHtml(selected.length === 0 ? tt('project_modal_no_folders') : tt('project_modal_drop_hint'))}</div>
+              <button type="button" class="kls-submit-btn kls-submit-secondary kls-project-add-folder-btn" id="project-modal-add-folder">${escapeHtml(tt('project_modal_add_folder'))}</button>
             </div>
             ${availableHtml ? `<div class="project-picker-section-label" style="margin-top:8px">${escapeHtml(tt('workspace_available_label'))}</div><div class="project-picker-list">${availableHtml}</div>` : ''}
           </div>
         </div>
-        <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end">
-          ${isEdit ? `<button type="button" class="kls-modal-close" id="project-modal-delete" style="width:auto;padding:0 12px">${escapeHtml(tt('project_menu_remove'))}</button>` : ''}
+        <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end;align-items:center">
+          ${isEdit ? `<button type="button" class="kls-submit-btn kls-submit-danger-ghost" id="project-modal-delete" style="margin-right:auto">${escapeHtml(tt('project_menu_remove'))}</button>` : ''}
+          <button type="button" class="kls-submit-btn kls-submit-secondary" data-close>${escapeHtml(tt('sidebar_section_cancel'))}</button>
           <button type="button" class="kls-submit-btn" id="project-modal-submit">${escapeHtml(isEdit ? tt('project_modal_save_submit') : tt('project_modal_create_submit'))}</button>
         </div>
       </div>`
@@ -7784,7 +7821,7 @@ async function openProjectEditorModal(
     modal.querySelector<HTMLInputElement>('#project-modal-name')?.addEventListener('input', (e) => {
       name = (e.target as HTMLInputElement).value
     })
-    modal.querySelector('[data-close]')?.addEventListener('click', close)
+    modal.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', close))
     modal.querySelectorAll<HTMLButtonElement>('[data-folder-select]').forEach((btn) => btn.addEventListener('click', () => {
       const root = normalizeProjectWorkdir(btn.getAttribute('data-folder-select') || '')
       if (root && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(root))) {
@@ -9531,10 +9568,10 @@ const sidebarApi = mountSidebar({
     reorderSections: (keys: TopLevelSidebarSectionKey[]) => commitSidebarSectionOrder(keys),
     moveSection: (section: TopLevelSidebarSectionKey, delta: -1 | 1) => moveSidebarSection(section, delta),
     moveThreadToProject: (sessionId: string, targetProjectKey: string | null) => {
-      void moveSessionToProjectInteractive(sessionId, targetProjectKey)
+      void moveSessionToProjectInteractive(sessionId, targetProjectKey, { fromDrag: true })
     },
     moveThreadToSection: (sessionId: string, targetSection: 'pinned' | 'recent' | CustomSectionKey, beforeItemId?: string | null) => {
-      moveThreadToSidebarSection(sessionId, targetSection, beforeItemId)
+      moveThreadToSidebarSection(sessionId, targetSection, beforeItemId, { fromDrag: true })
     },
     moveProjectToSection: (projectKey: string, targetSection: 'pinned' | 'projects' | CustomSectionKey, beforeItemId?: string | null) => {
       moveProjectToSidebarSection(projectKey, targetSection, beforeItemId)
@@ -11162,24 +11199,20 @@ function showSessionContextMenu(
       },
     ]
 
-    const holder = document.createDocumentFragment()
-    const tempParent = document.createElement('div')
-    const moveProjBtn = attachSidebarSubmenu(tempParent, tt('session_menu_move_to_project'), projectEntries, closeSessionContextMenu, {
+    const moveProjBtn = attachSidebarSubmenu(menu, tt('session_menu_move_to_project'), projectEntries, closeSessionContextMenu, {
       iconHtml: projectFolderIconSvg(),
       itemClassName: '',
       dataSubmenu: 'session-move-project',
     })
-    const moveSecBtn = attachSidebarSubmenu(tempParent, tt('session_menu_move_to_section'), sectionEntries, closeSessionContextMenu, {
-      iconHtml: sessionMenuItemIconSvg('pin'),
+    const moveSecBtn = attachSidebarSubmenu(menu, tt('session_menu_move_to_section'), sectionEntries, closeSessionContextMenu, {
+      iconHtml: klausIcon('tc-cover-bookmark'),
       itemClassName: '',
       dataSubmenu: 'session-move-section',
     })
-    holder.appendChild(moveProjBtn)
-    holder.appendChild(moveSecBtn)
     if (pinAnchor && pinAnchor.nextSibling) {
-      menu.insertBefore(holder, pinAnchor.nextSibling)
-    } else {
-      menu.appendChild(holder)
+      const ref = pinAnchor.nextSibling
+      menu.insertBefore(moveProjBtn, ref)
+      menu.insertBefore(moveSecBtn, ref)
     }
   }
 

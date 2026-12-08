@@ -820,6 +820,7 @@ function SessionRowContainer({ className, row, rowKey, dragItemId, isRenaming, a
       aria-current={row.active ? 'page' : undefined}
       data-waiting={row.waitingCount > 0 ? row.waitingKind : undefined}
       onPointerDown={onPointerDown}
+      onDragStart={(e) => e.preventDefault()}
       onClick={(e) => {
         if (dragCtx?.suppressRowClickRef.current) {
           dragCtx.suppressRowClickRef.current = false
@@ -1074,6 +1075,7 @@ function ProjectRow({
         onPointerDown={drag.row.onPointerDown ?? (itemDragCtx && sectionKey !== 'projects'
           ? (e) => itemDragCtx.startStandaloneProjectDrag(e, project, { sectionKey, itemId: effectiveDragItemId })
           : undefined)}
+        onDragStart={(e) => e.preventDefault()}
         className={styles['project-sb-item'] + (project.active ? ' active' : '') + (isDropTarget ? ' is-drop-target' : '')}
         data-project-key={project.key}
         data-drag-item-id={effectiveDragItemId}
@@ -1613,6 +1615,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
 
     const onMove = (ev: PointerEvent) => {
       if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return
+      if (!dragging) window.getSelection?.()?.removeAllRanges?.()
       dragging = true
       suppressRowClickRef.current = true
       evaluateMove(ev.clientX, ev.clientY)
@@ -1697,6 +1700,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
 
     const onMove = (ev: PointerEvent) => {
       if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return
+      if (!dragging) window.getSelection?.()?.removeAllRanges?.()
       dragging = true
       suppressRowClickRef.current = true
       evaluateMove(ev.clientX, ev.clientY)

@@ -963,6 +963,41 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assertEqual(object(decorated[0]).projectless, true, 'decorated row marks explicit projectless assignment');
       assertEqual(object(decorated[0]).projectRoot, null, 'decorated row clears projectRoot while preserving cwd');
       assertEqual(object(decorated[0]).workdir, folderB, 'underlying session folder remains intact');
+
+      // Re-moving a projectless session back into a single-folder project clears `projectless`
+      // and decorates `projectRoot` immediately for the sidebar snapshot.
+      const folderC = join(root, 'folder-c');
+      await mkdir(folderC);
+      f.workspaces.projectsAdd({ path: folderC, label: 'ProjC' });
+      const rebound = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a',
+        targetProjectKey: folderC,
+        confirmWithoutAddingFolders: true,
+      }));
+      assertEqual(rebound.ok, true, 're-assigning a projectless chat to a project succeeds');
+      assertEqual(rebound.projectKey, folderC, 're-assigned project key returned');
+      const decoratedRebound = object(f.workspaces.decorateSessionRows([{ id: 'chat-a', title: 'Chat A', workdir: folderA }])[0]);
+      assertEqual(decoratedRebound.projectless, undefined, 'projectless flag cleared after moving into project');
+      assertEqual(decoratedRebound.projectRoot, folderC, 'decorated projectRoot reflects target project even when raw engine workdir differed');
+
+      // Moving a session whose cwd is only present on the rollout row (`fallbackWorkdir`) detects missing folders,
+      // and moving an already-assigned session onto its own project returns `{ ok: true, projectKey, unchanged: true }`.
+      const gateFallback = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'rollout-only-chat',
+        targetProjectKey: folderC,
+        fallbackWorkdir: folderA,
+      }));
+      assertEqual(gateFallback.ok, false, 'fallbackWorkdir triggers missing-folder confirmation');
+      assertEqual(gateFallback.needsFolderConfirmation, true, 'needsFolderConfirmation set for fallbackWorkdir');
+      assertDeepEqual(gateFallback.missingFolders, [folderA], 'fallbackWorkdir reported in missingFolders');
+
+      const sameProj = object(await invoke(f.registry, 'session:move-to-project', {
+        sessionId: 'chat-a',
+        targetProjectKey: folderC,
+      }));
+      assertEqual(sameProj.ok, true, 'moving onto current project succeeds so custom-section removal still completes');
+      assertEqual(sameProj.unchanged, true, 'unchanged flag returned');
+      assertEqual(sameProj.projectKey, folderC, 'projectKey returned on unchanged move');
     } finally { f.files.close(); }
   });
 }

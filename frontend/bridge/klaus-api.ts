@@ -490,15 +490,37 @@ expose('klaus', {
     /** Move a conversation to a saved project (`ws:<id>` or registered `<path>`),
      *  or remove it from its project (`targetProjectKey = null`). */
     moveToProject: (
-      sessionId: string,
-      targetProjectKey: string | null,
-      options?: { addMissingFolders?: boolean; fallbackWorkdir?: string | null },
-    ) => call('session:move-to-project', {
-      sessionId,
-      targetProjectKey,
-      ...(options?.addMissingFolders ? { addMissingFolders: true } : {}),
-      ...(options?.fallbackWorkdir ? { fallbackWorkdir: options.fallbackWorkdir } : {}),
-    }),
+      sessionIdOrPayload:
+        | string
+        | {
+            sessionId: string;
+            targetProjectKey: string | null;
+            addMissingFolders?: boolean;
+            confirmWithoutAddingFolders?: boolean;
+            fallbackWorkdir?: string | null;
+          },
+      targetProjectKey?: string | null,
+      options?: {
+        addMissingFolders?: boolean;
+        confirmWithoutAddingFolders?: boolean;
+        fallbackWorkdir?: string | null;
+      },
+    ) => {
+      const normalized = sessionIdOrPayload && typeof sessionIdOrPayload === 'object'
+        ? sessionIdOrPayload
+        : {
+            sessionId: sessionIdOrPayload,
+            targetProjectKey: targetProjectKey ?? null,
+            ...options,
+          };
+      return call('session:move-to-project', {
+        sessionId: normalized.sessionId,
+        targetProjectKey: normalized.targetProjectKey ?? null,
+        ...(normalized.addMissingFolders !== undefined ? { addMissingFolders: normalized.addMissingFolders } : {}),
+        ...(normalized.confirmWithoutAddingFolders !== undefined ? { confirmWithoutAddingFolders: normalized.confirmWithoutAddingFolders } : {}),
+        ...(normalized.fallbackWorkdir !== undefined ? { fallbackWorkdir: normalized.fallbackWorkdir } : {}),
+      });
+    },
     /** Per-session main model picker. With no session, reads or writes the
      *  remembered default used when the next conversation is created. */
     getMainModel: (sessionId?: string | null, options?: { resolve?: boolean }): Promise<MainModelSelection> =>
