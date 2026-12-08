@@ -70,6 +70,8 @@ export interface MobileBridgeDeps {
   catalogPage?: (cursor: string | undefined, context: MobileCallContext) => Promise<CatalogSourcePage>;
   catalogRow?: (sessionId: string, context: MobileCallContext, priority?: 'interactive' | 'background') => Promise<JsonObject | null>;
   catalogVisible?: (sessionId: string) => boolean;
+  /** True for active Bot group member coordinator sessions so mobile group turns can preview read-only media. */
+  isGroupMemberSession?: (sessionId: string) => boolean;
   threadRequest?: (name: RemoteThreadOperation, payload: JsonObject, context: MobileThreadContext) => Promise<JsonObject>;
   mediaPreview?: (sessionId: string, path: string, signal: AbortSignal, options?: { offset?: unknown; length?: unknown }) => Promise<JsonObject>;
   inlineVisualizationPreview?: (sessionId: string, path: string) => Promise<JsonObject>;
@@ -1049,7 +1051,9 @@ export class MobileBridgeService {
       return result(200, { sessionId: id, ...state });
     }
     if (method !== 'POST' || action === 'history' || action === 'summary' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
-    await this.knownSession(call, id);
+    const allowHiddenGroupPreview = (action === 'media' || action === 'inline-visualization' || action === 'file-preview')
+      && this.deps.isGroupMemberSession?.(id) === true;
+    if (!allowHiddenGroupPreview) await this.knownSession(call, id);
     if (action === 'media') {
       if (!this.deps.mediaPreview) throw new MobileError(501, 'media_preview_unavailable', 'Media preview is unavailable');
       const options = payload.offset !== undefined || payload.length !== undefined

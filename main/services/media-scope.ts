@@ -11,6 +11,32 @@ export interface ConversationMediaScopeDeps {
   resolveSessionDirectory: (sessionId: string) => string;
   extraRoots: (sessionId: string) => string[];
   producedBySession: (path: string, sessionId: string) => boolean;
+  /**
+   * Host-recorded execution conversations whose workspace roots and artifact
+   * ledgers a coordinator conversation (such as a Bot or Bot group member) may
+   * render as read-only media.
+   */
+  associatedSessions?: (sessionId: string) => readonly string[] | Promise<readonly string[]>;
+}
+
+async function pathMatchesRoots(path: string, roots: readonly string[]): Promise<boolean> {
+  for (const root of roots) {
+    if (!root || root.startsWith('ssh://')) continue;
+    try { if (pathInside(path, await realpath(root))) return true; } catch { /* Optional roots may not exist yet. */ }
+  }
+  return false;
+}
+
+function candidateAssociatedRoots(deps: ConversationMediaScopeDeps, associatedId: string): string[] {
+  const roots = [
+    goalOwnedRoot(deps.configRoot, associatedId),
+    remotePreviewSessionDir(deps.configRoot, associatedId),
+    join(deps.configRoot, 'widgets', associatedId),
+    sessionVisualizationsDir(deps.configRoot, associatedId),
+  ];
+  try { roots.push(deps.resolveSessionDirectory(associatedId)); } catch { /* Unbound or malformed IDs add no root. */ }
+  try { roots.push(...deps.extraRoots(associatedId)); } catch { /* Optional extra roots may be absent. */ }
+  return roots;
 }
 
 /** The single authorization policy used by every klaus-media file request. */
@@ -21,17 +47,14 @@ export function createConversationMediaScope(deps: ConversationMediaScopeDeps) {
       try {
         roots = [deps.resolveSessionDirectory(sessionId), ...deps.extraRoots(sessionId), remotePreviewSessionDir(deps.configRoot, sessionId)];
       } catch { return false; }
-      for (const root of roots) {
-        if (root.startsWith('ssh://')) continue;
-        try { if (pathInside(path, await realpath(root))) return true; } catch { /* Optional roots may not exist yet. */ }
-      }
-      return false;
+      return pathMatchesRoots(path, roots);
     }
     const roots = [join(deps.configRoot, 'media')];
     // Goal submissions copy their attachments into a per-conversation owned
     // directory; the owning conversation may show those images back.
     if (sessionId) roots.push(goalOwnedRoot(deps.configRoot, sessionId));
-    if (sessionId && await deps.prepareSessionMedia(sessionId)) {
+    const primaryPrepared = Boolean(sessionId) && await deps.prepareSessionMedia(sessionId);
+    if (primaryPrepared) {
       roots.push(
         deps.resolveSessionDirectory(sessionId),
         ...deps.extraRoots(sessionId),
@@ -45,13 +68,22 @@ export function createConversationMediaScope(deps: ConversationMediaScopeDeps) {
       );
       if (path.endsWith('.digram.json')) roots.push(join(deps.configRoot, 'digram'));
     }
-    for (const root of roots) {
-      try { if (pathInside(path, await realpath(root))) return true; } catch { /* Optional roots may not exist yet. */ }
-    }
+    if (await pathMatchesRoots(path, roots)) return true;
     // Tool paths and files selected in the trusted viewer remain showable outside
     // the roots. Each ledger entry is one canonical file, so no directory or write
     // capability is widened by it.
-    return !!sessionId && deps.producedBySession(path, sessionId);
+    if (sessionId && deps.producedBySession(path, sessionId)) return true;
+    if (primaryPrepared && deps.associatedSessions) {
+      const seen = new Set<string>([sessionId]);
+      for (const associatedId of await deps.associatedSessions(sessionId)) {
+        if (!associatedId || seen.has(associatedId) || isDraftWorkspaceScopeId(associatedId)) continue;
+        seen.add(associatedId);
+        const matchesAssociated = deps.producedBySession(path, associatedId)
+          || await pathMatchesRoots(path, candidateAssociatedRoots(deps, associatedId));
+        if (matchesAssociated && await deps.prepareSessionMedia(associatedId)) return true;
+      }
+    }
+    return false;
   };
 }
 
@@ -73,12 +105,19 @@ export interface ConversationMediaLifecycle {
 
 export function createConversationMediaLifecycle(
   media: { revokeSession: (sessionId: string) => void },
+  options?: { dependentSessions?: (sessionId: string) => readonly string[] },
 ): ConversationMediaLifecycle {
+  const revokeWithDependents = (sessionId: string): void => {
+    media.revokeSession(sessionId);
+    for (const dependentId of options?.dependentSessions?.(sessionId) ?? []) {
+      if (dependentId && dependentId !== sessionId) media.revokeSession(dependentId);
+    }
+  };
   return {
     onSessionClosed: () => {},
-    onSessionDeleted: sessionId => media.revokeSession(sessionId),
-    onSessionWorkdirChanged: sessionId => media.revokeSession(sessionId),
-    onDirectoryDetached: sessionId => media.revokeSession(sessionId),
+    onSessionDeleted: revokeWithDependents,
+    onSessionWorkdirChanged: revokeWithDependents,
+    onDirectoryDetached: revokeWithDependents,
   };
 }
 

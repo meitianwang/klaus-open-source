@@ -2,8 +2,11 @@ import { kvSet } from '../main/services/settings';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BotsService } from '../main/services/bots';
 import { MediaFiles } from '../main/services/media-files';
-import { createConversationMediaScope } from '../main/services/media-scope';
+import { createConversationMediaLifecycle, createConversationMediaScope } from '../main/services/media-scope';
+import { mobileMediaPreview } from '../main/services/mobile/previews';
+import { mobileFixture } from './mobile-fixture';
 import { sessionVisualizationsDir } from '../main/services/visualizations';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerFileHandlers } from '../main/ipc/handlers/files';
@@ -99,6 +102,212 @@ h.test('draft media uses registered roots without preparing a conversation', asy
     assertEqual(await scope(join(project, 'image.png'), `__draft_project__:${f.root}`), false, 'unregistered project');
     assertEqual(await scope(join(project, 'image.png'), '__draft_workspace__:unknown'), false, 'unknown group');
   } finally { f.media.close(); }
+});
+
+h.test('Bot coordinator chats and group rooms serve associated Worker media across desktop and mobile without widening arbitrary local access', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-bot-worker-media-'))); roots.push(root);
+  const bytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+  const workerWorktree = join(root, 'worktrees', 'wt-worker-1');
+  const workerDistDir = join(workerWorktree, 'apps', 'desktop', 'dist', 'bot-empty-home-logs');
+  await mkdir(workerDistDir, { recursive: true });
+  const workerShot = join(workerDistDir, 'dom-verify-chats-panel.png');
+  await writeFile(workerShot, bytes);
+
+  const workerVisDir = sessionVisualizationsDir(root, 'worker-1');
+  await mkdir(workerVisDir, { recursive: true });
+  const workerVisShot = join(workerVisDir, 'summary-chart.png');
+  await writeFile(workerVisShot, bytes);
+
+  const externalProducedShot = join(root, 'external-produced', 'probe.png');
+  await mkdir(join(root, 'external-produced'), { recursive: true });
+  await writeFile(externalProducedShot, bytes);
+
+  const unrelatedWorktree = join(root, 'worktrees', 'wt-unrelated');
+  await mkdir(unrelatedWorktree, { recursive: true });
+  const unrelatedShot = join(unrelatedWorktree, 'foreign-chat.png');
+  await writeFile(unrelatedShot, bytes);
+
+  const secretFile = join(root, 'private-secrets', 'secret.png');
+  await mkdir(join(root, 'private-secrets'), { recursive: true });
+  await writeFile(secretFile, bytes);
+  const symlinkEscape = join(workerWorktree, 'escape-secret.png');
+  await symlink(secretFile, symlinkEscape);
+
+  const liveSessions = new Set<string>(['worker-1', 'worker-2', 'unrelated-chat']);
+  let seq = 0;
+  const workspaces = new WorkspaceStore({
+    configRoot: root,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  workspaces.bindSession('worker-1', { workdir: workerWorktree });
+  const siblingWorktree = join(root, 'worktrees', 'wt-worker-2');
+  await mkdir(siblingWorktree, { recursive: true });
+  const siblingShot = join(siblingWorktree, 'sibling.png');
+  await writeFile(siblingShot, bytes);
+  workspaces.bindSession('worker-2', { workdir: siblingWorktree });
+  workspaces.bindSession('unrelated-chat', { workdir: unrelatedWorktree });
+
+  const makeBots = () => new BotsService({
+    configRoot: root,
+    sessions: {
+      async newSession(options) {
+        const id = `bot-coord-${++seq}`;
+        liveSessions.add(id);
+        if (options.localWorkdir) workspaces.bindSession(id, { workdir: options.localWorkdir });
+        return { id };
+      },
+      async rename() { return null; },
+      async retireSession(id) { liveSessions.delete(id); return null; },
+      async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+    },
+    bindSessionWorkdir(id: string, dir: string) { workspaces.bindSession(id, { workdir: dir }); },
+  });
+
+  let bots = makeBots();
+  const createdDev = await bots.create({ name: 'Dev Bot', tagline: 'Frontend verification' });
+  const devHome = (await bots.ensureHomeSession(createdDev.bot.id)).sessionId;
+  const createdPeer = await bots.create({ name: 'Review Bot', tagline: 'UI review' });
+  await bots.ensureHomeSession(createdPeer.bot.id);
+  const createdOther = await bots.create({ name: 'Unrelated Bot', tagline: 'Separate domain' });
+  const otherHome = (await bots.ensureHomeSession(createdOther.bot.id)).sessionId;
+
+  bots.recordDispatchedThread(createdDev.bot.id, {
+    callerSessionId: devHome,
+    threadId: 'worker-1',
+    title: 'DOM verify chats panel',
+    workdir: workerWorktree,
+    prompt: 'Run headless verification',
+  });
+  bots.recordDispatchedThread(createdDev.bot.id, {
+    callerSessionId: devHome,
+    threadId: 'worker-2',
+    title: 'Second task',
+    workdir: siblingWorktree,
+    prompt: 'Run second check',
+  });
+  // Unverified item links supplied via board management must never widen media scope.
+  bots.upsertItem({
+    botId: createdDev.bot.id,
+    title: 'Injected link attempt',
+    status: 'active',
+    linkedSessionIds: ['unrelated-chat'],
+  });
+
+  const groupCreated = await bots.createGroup({
+    name: 'Product Squad',
+    botIds: [createdDev.bot.id, createdPeer.bot.id],
+  });
+  const room = bots.getGroupRoom({ id: groupCreated.group.id });
+  const devGroupSession = room.group.members.find(m => m.botId === createdDev.bot.id)?.sessionId ?? '';
+  const peerGroupSession = room.group.members.find(m => m.botId === createdPeer.bot.id)?.sessionId ?? '';
+  assert(Boolean(devGroupSession && peerGroupSession), 'group member sessions are registered');
+
+  // Simulate cold restart where in-memory maps are empty and only persisted Bot files remain.
+  bots = makeBots();
+
+  const producedByWorker = new Set<string>([await realpath(externalProducedShot)]);
+  const scope = createConversationMediaScope({
+    configRoot: root,
+    prepareSessionMedia: async id => liveSessions.has(id),
+    resolveSessionDirectory: id => workspaces.resolveSessionDirectory(id),
+    extraRoots: id => workspaces.extraRoots(id),
+    producedBySession: (path, id) => id === 'worker-1' && producedByWorker.has(path),
+    associatedSessions: id => bots.associatedMediaSessions(id),
+  });
+  const media = new MediaFiles(scope);
+  const lifecycle = createConversationMediaLifecycle(media, {
+    dependentSessions: id => bots.coordinatorSessionsForAssociatedMedia(id),
+  });
+  const files = registerFileHandlers(new ChannelRegistry(), {
+    workspaces, push: () => {}, openPath: async () => {}, revealPath: async () => {}, trashPath: async () => {},
+    openPreviewWindow: async () => {}, requestSession: async () => ({}),
+    mediaScope: scope, toFileUrl: (path, sessionId) => media.grant(path, sessionId),
+  });
+  const mediaUrl = (path: string, sessionId: string) =>
+    `klaus-media://localhost/${Buffer.from(path).toString('base64url')}?s=${encodeURIComponent(sessionId)}`;
+
+  try {
+    // 1. Primary Bot chat renders Worker worktree screenshots, Worker visualizations, and Worker artifact ledger paths.
+    const homeWorktreeResp = await media.respond(new Request(mediaUrl(workerShot, devHome)));
+    assertEqual(homeWorktreeResp.status, 200, 'Bot home chat reads its dispatched Worker worktree screenshot');
+    assert(Buffer.from(await homeWorktreeResp.arrayBuffer()).equals(bytes), 'Bot home chat receives exact screenshot bytes');
+
+    assertEqual((await media.respond(new Request(mediaUrl(workerVisShot, devHome)))).status, 200, 'Bot home chat reads Worker visualization image');
+    assertEqual((await media.respond(new Request(mediaUrl(externalProducedShot, devHome)))).status, 200, 'Bot home chat reads exact file produced in Worker ledger');
+
+    // File preview and mobile bridge share the exact same authorization.
+    const previewGrant = await files.artifactFileUrl({ sessionId: devHome, filePath: workerShot }) as { ok?: boolean; url?: string; error?: string };
+    assert(previewGrant.ok && previewGrant.url, `Bot file preview accepts Worker screenshot: ${previewGrant.error || 'missing URL'}`);
+    assertEqual((await media.respond(new Request(previewGrant.url!))).status, 200, 'minted capability URL serves bytes');
+
+    const mobileHome = await mobileMediaPreview(media, devHome, workerShot, new AbortController().signal);
+    assertEqual(mobileHome.mimeType, 'image/png', 'mobile bridge serves Worker screenshot to Bot home chat');
+    assertEqual(mobileHome.data, PNG_FIXTURE_BASE64, 'mobile bridge returns exact base64 image payload');
+
+    // 2. Multi-Bot group room member turns (both dispatcher Bot and peer Bot in the same group) can render Worker screenshots.
+    assertEqual((await media.respond(new Request(mediaUrl(workerShot, devGroupSession)))).status, 200, 'group dispatcher member turn reads Worker screenshot');
+    assertEqual((await media.respond(new Request(mediaUrl(workerShot, peerGroupSession)))).status, 200, 'peer member turn in same group reads Worker screenshot');
+    const mobileGroup = await mobileMediaPreview(media, peerGroupSession, workerShot, new AbortController().signal);
+    assertEqual(mobileGroup.data, PNG_FIXTURE_BASE64, 'mobile bridge serves Worker screenshot in Bot group room');
+
+    // 3. Security boundaries remain intact against arbitrary local paths, foreign sessions, other Bots, symlink escapes, and lateral Worker reads.
+    assertEqual((await media.respond(new Request(mediaUrl(secretFile, devHome)))).status, 403, 'arbitrary outside file stays blocked');
+    assertEqual((await media.respond(new Request(mediaUrl(unrelatedShot, devHome)))).status, 403, 'unrelated non-dispatched chat worktree stays blocked even if linked on an item');
+    assertEqual((await media.respond(new Request(mediaUrl(workerShot, otherHome)))).status, 403, 'an unrelated Bot cannot read another Bot Worker screenshot');
+    assertEqual((await media.respond(new Request(mediaUrl(symlinkEscape, devHome)))).status, 403, 'symlink inside Worker worktree cannot escape to outside secret');
+    assertEqual((await media.respond(new Request(mediaUrl(siblingShot, 'worker-1')))).status, 403, 'Workers do not inherit sibling Worker directories');
+
+    const deniedFilePreview = await files.artifactFileUrl({ sessionId: devHome, filePath: secretFile }) as { ok?: boolean };
+    assert(!deniedFilePreview.ok, 'file preview refuses arbitrary local files in Bot chat');
+
+    let mobileRejected = false;
+    try {
+      await mobileMediaPreview(media, devHome, secretFile, new AbortController().signal);
+    } catch (err) {
+      mobileRejected = String((err as { code?: string }).code ?? err).includes('media_unavailable');
+    }
+    assert(mobileRejected, 'mobile bridge refuses arbitrary local files in Bot chat');
+
+    // 4. Deleting the Worker conversation immediately revokes capability URLs minted under the coordinator Bot chat.
+    liveSessions.delete('worker-1');
+    lifecycle.onSessionDeleted('worker-1');
+    assertEqual((await media.respond(new Request(previewGrant.url!))).status, 404, 'minted Bot capability token is purged when Worker is deleted');
+    assertEqual((await media.respond(new Request(mediaUrl(workerShot, devHome)))).status, 403, 'deleted Worker worktree is no longer readable from Bot chat');
+  } finally {
+    files.close();
+    media.close();
+  }
+});
+
+h.test('MobileBridgeService allows read-only media previews for catalog-hidden Bot group member turns without exposing mutation endpoints', async () => {
+  const bytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+  let customMedia: MediaFiles | undefined;
+  const fixture = await mobileFixture({
+    catalogRow: async sessionId => (sessionId === 's1' ? { id: 's1', title: 'One' } : null),
+    isGroupMemberSession: sessionId => sessionId === 'group-member-1',
+    mediaPreview: (sessionId, path, signal, range) => mobileMediaPreview(customMedia!, sessionId, path, signal, range),
+  });
+  try {
+    const workerShot = join(fixture.root, 'worker-shot.png');
+    await writeFile(workerShot, bytes);
+    customMedia = new MediaFiles(async (path, sessionId) => sessionId === 'group-member-1' && path === workerShot);
+    await fixture.enable();
+
+    const preview = await fixture.request('POST', '/api/mobile/sessions/group-member-1/media', { path: workerShot });
+    assertEqual(preview.status, 200, 'mobile HTTP route serves media preview for active group member turn');
+    assertEqual(preview.body.data, PNG_FIXTURE_BASE64, 'mobile HTTP route returns PNG bytes');
+
+    const blockedMutation = await fixture.request('POST', '/api/mobile/sessions/group-member-1/messages', { text: 'hi' });
+    assertEqual(blockedMutation.status, 404, 'mutating endpoints stay blocked for catalog-hidden group member sessions');
+
+    const unknownHidden = await fixture.request('POST', '/api/mobile/sessions/unknown-hidden/media', { path: workerShot });
+    assertEqual(unknownHidden.status, 404, 'non-member hidden sessions still fail session lookup');
+  } finally {
+    customMedia?.close();
+    await fixture.close();
+  }
 });
 
 void (async () => {

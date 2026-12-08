@@ -851,9 +851,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     resolveSessionDirectory: id => workspaces.resolveSessionDirectory(id),
     extraRoots: id => workspaces.extraRoots(id),
     producedBySession: (path, id) => artifactPaths.has(id, path),
+    associatedSessions: id => bots?.associatedMediaSessions(id) ?? [],
   });
   const media = new MediaFiles(mediaScope);
-  const mediaLifecycle = createConversationMediaLifecycle(media);
+  const mediaLifecycle = createConversationMediaLifecycle(media, {
+    dependentSessions: id => bots?.coordinatorSessionsForAssociatedMedia(id) ?? [],
+  });
   protocol.handle(MEDIA_SCHEME, async request => await remoteDesktop?.mediaResponse(request) ?? media.respond(request));
   early.add(() => { media.close(); protocol.unhandle(MEDIA_SCHEME); });
   const attachments = new AttachmentService(workspaces);

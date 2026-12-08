@@ -8,6 +8,7 @@ import { resolveDeferredSend } from '../../chat/composer/deferred-send'
 import { resolveFileCardBadge } from '../../chat/composer/file-card-visuals'
 import { isLargePastedText, PASTE_RESTORE_CHAR_LIMIT, pastedTextPreview } from '../../chat/composer/pasted-text'
 import { applyComposerSubmitState, composerSubmitState } from '../../chat/composer/submit-state'
+import { imagePreviewOptionsFromElement, openImagePreview } from '../../chat/image-preview'
 import { renderMarkdownHtml } from '../../chat/markdown'
 import { icon as klausIcon } from '../../icons/registry'
 import { useT } from '../../i18n'
@@ -541,10 +542,14 @@ function handleMarkdownBodyClick(e: React.MouseEvent<HTMLDivElement>): void {
     return
   }
 
-  const img = target.closest<HTMLImageElement>('img')
+  const figure = target.closest<HTMLElement>('[data-media-figure="1"]')
+  const img = figure?.querySelector<HTMLImageElement>('img') ?? target.closest<HTMLImageElement>('img')
   if (img && img.src) {
     e.preventDefault()
-    ;(window as any).openImageLightbox?.(img.src)
+    openImagePreview(
+      img.currentSrc || img.src,
+      figure ? imagePreviewOptionsFromElement(figure, e.currentTarget) : { source: { alt: img.alt || undefined } },
+    )
     return
   }
 
@@ -562,11 +567,13 @@ function GroupMemberTurnBubble({
   groupId,
   messageId,
   turn,
+  fallbackSessionId,
   onMentionBot,
 }: {
   groupId: string
   messageId: string
   turn: BotGroupTurnRecord
+  fallbackSessionId?: string
   onMentionBot: (botName: string) => void
 }) {
   const t = useT()
@@ -578,9 +585,10 @@ function GroupMemberTurnBubble({
     return stripThreadDirectives(turn.text)
   }, [turn.status, turn.text])
   const copyCodeLabel = t('bots_group_turn_copy')
+  const mediaSessionId = turn.sessionId || fallbackSessionId || liveBot?.homeSessionId || `group-${groupId}`
   const html = useMemo(
-    () => (cleanedText ? enhanceGroupMarkdownHtml(renderMarkdownHtml(cleanedText, turn.sessionId || `group-${groupId}`), copyCodeLabel) : ''),
-    [cleanedText, turn.sessionId, groupId, copyCodeLabel],
+    () => (cleanedText ? enhanceGroupMarkdownHtml(renderMarkdownHtml(cleanedText, mediaSessionId), copyCodeLabel) : ''),
+    [cleanedText, mediaSessionId, copyCodeLabel],
   )
 
   if (turn.status === 'passed') return null
@@ -1937,7 +1945,13 @@ function BotGroupRoomStageBody() {
                                   src={mediaUrl}
                                   alt={fileName}
                                   className={styles.groupHumanAttachmentImg}
-                                  onClick={() => (window as any).openImageLightbox?.(mediaUrl)}
+                                  onClick={() => openImagePreview(mediaUrl, {
+                                    source: {
+                                      path: attPath,
+                                      sessionId: group.members[0]?.sessionId,
+                                      alt: fileName,
+                                    },
+                                  })}
                                 />
                               )
                             }
@@ -1974,6 +1988,7 @@ function BotGroupRoomStageBody() {
                           groupId={group.id}
                           messageId={msg.id}
                           turn={turn}
+                          fallbackSessionId={group.members.find(m => m.botId === turn.botId)?.sessionId || group.members[0]?.sessionId}
                           onMentionBot={insertMemberChipMention}
                         />
                       ))}
@@ -2159,7 +2174,12 @@ function BotGroupRoomStageBody() {
                         <img
                           src={att.previewUrl}
                           alt={att.name}
-                          onClick={() => (window as any).openImageLightbox?.(att.previewUrl)}
+                          onClick={() => openImagePreview(att.previewUrl!, {
+                            source: {
+                              path: att.path,
+                              alt: att.name,
+                            },
+                          })}
                         />
                         {removeBtn}
                       </div>

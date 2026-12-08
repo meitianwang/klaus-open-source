@@ -216,6 +216,7 @@ export function createMobileRuntime(deps: {
       return row;
     }),
     catalogVisible: id => deps.sessions.isCatalogVisible(id) && !deps.bots?.isCatalogHiddenSession(id),
+    isGroupMemberSession: id => deps.bots?.isGroupMemberSession(id) === true,
     followSession: async (sessionId, { signal, owner, onHistory, priority }) => {
       const current = deps.sessions.engine();
       const assertCurrent = (): void => {

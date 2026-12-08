@@ -1154,6 +1154,103 @@ export class BotsService {
     return null;
   }
 
+  /**
+   * Host-verified Worker and Bot-owned scheduled run conversations whose media
+   * output may be rendered inside `sessionId` when `sessionId` is a Bot
+   * coordinator conversation (primary Bot chat, bound channel chat, or Bot
+   * group room member turn).
+   */
+  associatedMediaSessions(sessionId: string | null | undefined): string[] {
+    if (!sessionId || this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId)) return [];
+    const directBot = this.coordinatorBotForSession(sessionId);
+    const groupBotIds = this.groups.memberBotIdsForSession(sessionId);
+    const targetBotIds = [...new Set([
+      ...(directBot ? [directBot.id] : []),
+      ...groupBotIds,
+    ])].filter(botId => Boolean(this.get(botId)));
+    if (targetBotIds.length === 0) return [];
+
+    const targetSet = new Set(targetBotIds);
+    const seen = new Set<string>([sessionId]);
+    const out: string[] = [];
+    const pushCandidate = (candidate: string | null | undefined): void => {
+      if (!candidate || seen.has(candidate) || this.isInternalThread(candidate)) return;
+      seen.add(candidate);
+      out.push(candidate);
+    };
+
+    for (const botId of targetBotIds) {
+      for (const worker of this.workerLifecycle.listWorkers(botId)) {
+        pushCandidate(worker.threadId);
+      }
+    }
+    for (const [workerThreadId, owner] of this.workerOwnerBySession) {
+      if (targetSet.has(owner.botId)) pushCandidate(workerThreadId);
+    }
+    if (this.deps.cronStore) {
+      const tasks = this.deps.cronStore.listTasks().filter(task => targetSet.has(string(task.botId)));
+      for (const task of tasks) {
+        const taskId = string(task.id);
+        if (!taskId) continue;
+        for (const rawRun of this.deps.cronStore.listRuns({ taskId, limit: 10 })) {
+          pushCandidate(string(object(rawRun)?.sessionId));
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Coordinator conversations that inherit read-only media scope from
+   * `workerSessionId`, so deleting or rebinding that Worker revokes cached
+   * media capabilities minted under its coordinator chats too.
+   */
+  coordinatorSessionsForAssociatedMedia(workerSessionId: string | null | undefined): string[] {
+    if (!workerSessionId || this.isInternalThread(workerSessionId)) return [];
+    const ownerBotIds = new Set<string>();
+    const memOwner = this.workerOwnerBySession.get(workerSessionId)?.botId;
+    if (memOwner) ownerBotIds.add(memOwner);
+    const records = this.readAllRecordsRaw();
+    for (const raw of records) {
+      this.workerLifecycle.listWorkers(raw.id);
+    }
+    const lifecycleOwner = this.workerLifecycle.ownerForWorker(workerSessionId)?.botId;
+    if (lifecycleOwner) ownerBotIds.add(lifecycleOwner);
+    if (this.deps.cronStore) {
+      for (const task of this.deps.cronStore.listTasks()) {
+        const botId = string(task.botId);
+        const taskId = string(task.id);
+        if (!botId || !taskId) continue;
+        const matched = this.deps.cronStore.listRuns({ taskId, limit: 10 })
+          .some(rawRun => string(object(rawRun)?.sessionId) === workerSessionId);
+        if (matched) ownerBotIds.add(botId);
+      }
+    }
+    if (ownerBotIds.size === 0) return [];
+
+    const seen = new Set<string>([workerSessionId]);
+    const out: string[] = [];
+    const pushCoordinator = (sid: string | null | undefined): void => {
+      if (!sid || seen.has(sid)) return;
+      seen.add(sid);
+      out.push(sid);
+    };
+    for (const botId of ownerBotIds) {
+      const bot = this.get(botId);
+      if (!bot) continue;
+      for (const sid of this.allCoordinatorSessionsForBot(bot.id, bot.homeSessionId)) {
+        pushCoordinator(sid);
+      }
+      for (const sid of this.groups.memberSessionIdsSharingGroupWithBot(bot.id)) {
+        pushCoordinator(sid);
+      }
+      for (const [sid, mappedBotId] of this.coordinatorSessionToBot) {
+        if (mappedBotId === bot.id) pushCoordinator(sid);
+      }
+    }
+    return out;
+  }
+
   hasTargetablePeerBotForSession(sessionId?: string | null): boolean {
     const records = this.readAllRecordsRaw();
     if (records.length === 0) return false;

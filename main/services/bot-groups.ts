@@ -984,6 +984,32 @@ export class BotGroupsService {
     return null;
   }
 
+  memberBotIdsForSession(sessionId: string | null | undefined): string[] {
+    if (!sessionId) return [];
+    for (const record of this.readAllRecordsRaw()) {
+      if (record.members.some(m => m.sessionId === sessionId)) {
+        return [...new Set(record.members.map(m => m.botId).filter(Boolean))];
+      }
+    }
+    return [];
+  }
+
+  memberSessionIdsSharingGroupWithBot(botId: string): string[] {
+    if (!botId) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const record of this.readAllRecordsRaw()) {
+      if (!record.members.some(m => m.botId === botId)) continue;
+      for (const member of record.members) {
+        if (member.sessionId && !seen.has(member.sessionId)) {
+          seen.add(member.sessionId);
+          out.push(member.sessionId);
+        }
+      }
+    }
+    return out;
+  }
+
   deliverWorkerOutcomeToGroup(args: {
     groupId: string;
     botId: string;
