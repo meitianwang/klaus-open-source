@@ -1510,13 +1510,21 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
             ? event.startedAtMs : undefined
           const startedAt = submittedAt ?? inspectedStart ?? (changed || modernPending ? Date.now() : prev.turnStartedAt || Date.now())
           const continuation = turnId && beginTaskTurn(sessionId, { turnId, goalContinuation: event.goalContinuation, inputOrigin: event.inputOrigin, goalId: event.goalId })
+          const clearStaleLiveTurn = !prev.activeTurnId
+          const resetSettledResidue = !prev.running && !prev.activeTurnId
           return {
             running: true,
             goalContinuationId: continuation ? event.goalId : null,
             streamMode: prev.streamMode === 'idle' ? 'requesting' : prev.streamMode,
             activityVisible: !prev.thinkingActive,
             activeTurnId: turnId || prev.activeTurnId,
-            liveTurnId: turnId || prev.liveTurnId,
+            liveTurnId: turnId || (clearStaleLiveTurn ? null : prev.liveTurnId),
+            ...(resetSettledResidue ? {
+              currentInference: null,
+              interruptedLiveTurn: null,
+              lastTerminalStatus: null,
+              stopRequestedAt: null,
+            } : {}),
             turnStartedAt: startedAt,
             ...(turnId && submittedAt != null ? { turnWorkStartedAtMs: { ...prev.turnWorkStartedAtMs, [turnId]: submittedAt } } : {}),
           }
@@ -2295,6 +2303,7 @@ export function ingestLocalUserTurn(sessionId: string, payload: LocalUserTurnPay
   }
   patchSession(sessionId, prev => ({
     running: true,
+    liveTurnId: null,
     currentInference: null,
     activityVisible: true,
     turnStartedAt: Date.now(),
@@ -2303,6 +2312,102 @@ export function ingestLocalUserTurn(sessionId: string, payload: LocalUserTurnPay
     stopRequestedAt: null,
     liveUnits: [...sealTail(prev.liveUnits), localUserUnit(payload)],
   }))
+}
+
+export interface ProgrammaticSessionMessageHandle {
+  clientMessageId: string
+  readonly wasSteered: boolean
+  settleAccepted: (actualSessionId?: string | null) => void
+  upgradeToSteer: () => void
+  rollback: () => void
+}
+
+/**
+ * Stage an optimistic user bubble for a side-panel or programmatic session send
+ * (for example Bot Up Next suggestions or Needs You item replies) so the open
+ * transcript renders the user row immediately and deduplicates against the
+ * host/engine canonical message via `clientMessageId`.
+ */
+export function stageProgrammaticUserMessage(
+  sessionId: string,
+  text: string,
+  clientMessageId: string,
+): ProgrammaticSessionMessageHandle {
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  if (!targetId || !text || !clientMessageId) {
+    return {
+      clientMessageId,
+      wasSteered: false,
+      settleAccepted: () => {},
+      upgradeToSteer: () => {},
+      rollback: () => {},
+    }
+  }
+  const timestamp = Date.now()
+  const current = chatStreamStore.getState().sessions[targetId]
+  let steered = Boolean(current?.running)
+  if (steered) {
+    ingestLocalUserTurn(targetId, {
+      uuid: clientMessageId,
+      clientMessageId,
+      text,
+      displayText: text,
+      steered: true,
+      targetTurnId: current?.activeTurnId || undefined,
+      timestamp,
+    })
+  } else {
+    beginPendingUserTurn(targetId, {
+      uuid: clientMessageId,
+      clientMessageId,
+      text,
+      displayText: text,
+      timestamp,
+    })
+  }
+  return {
+    clientMessageId,
+    get wasSteered() {
+      return steered
+    },
+    settleAccepted: (actualSessionId?: string | null) => {
+      if (steered) return
+      const resolvedId = typeof actualSessionId === 'string' && actualSessionId.trim()
+        ? actualSessionId.trim()
+        : targetId
+      if (resolvedId !== targetId) {
+        movePendingUserTurn(targetId, resolvedId, clientMessageId)
+      }
+      finishPendingUserTurn(resolvedId, clientMessageId, 'accepted')
+    },
+    upgradeToSteer: () => {
+      if (steered) return
+      finishPendingUserTurn(targetId, clientMessageId, 'cancelled')
+      steered = true
+      const latest = chatStreamStore.getState().sessions[targetId]
+      ingestLocalUserTurn(targetId, {
+        uuid: clientMessageId,
+        clientMessageId,
+        text,
+        displayText: text,
+        steered: true,
+        targetTurnId: latest?.activeTurnId || undefined,
+        timestamp,
+      })
+    },
+    rollback: () => {
+      if (steered) {
+        retractLocalUserMessage(targetId, clientMessageId)
+      } else {
+        finishPendingUserTurn(targetId, clientMessageId, 'cancelled')
+      }
+    },
+  }
+}
+
+;(globalThis as any).__klausStageProgrammaticUserMessage = stageProgrammaticUserMessage
+if (typeof window !== 'undefined') {
+  ;(window as any).__klausStageProgrammaticUserMessage = stageProgrammaticUserMessage
 }
 
 /** A confirmed refusal retracts only its own optimistic input, never canonical work. */
@@ -2550,6 +2655,7 @@ export function reconcileSessionWorking(sessionId: string, isWorking: boolean): 
       running: true,
       streamMode: prev.streamMode === 'idle' ? 'requesting' : prev.streamMode,
       activityVisible: !prev.thinkingActive,
+      ...(!prev.activeTurnId ? { liveTurnId: null } : {}),
     }))
     return Promise.resolve()
   }

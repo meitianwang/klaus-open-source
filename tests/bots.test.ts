@@ -4288,5 +4288,135 @@ test('Multi-item Worker completion, idempotent activity/startup item reconciliat
   }
 });
 
+test('startSuggestion forwards clientMessageId + clean displayText, steers via followUp when home chat is busy, and preserves open status on delivery failure', async () => {
+  const { IpcHandlerError } = await import('../main/ipc/registry');
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-suggestion-delivery-'));
+  let seq = 0;
+  let sendMode: 'ok' | 'busy' | 'fail' = 'ok';
+  const sendCalls: Array<{ id: string; prompt: string; displayMetadata?: Record<string, Json> }> = [];
+  const followUpCalls: Array<{ id: string; prompt: string; displayMetadata?: Record<string, Json> }> = [];
+  let activeLookSessionId: string | null = null;
 
+  try {
+    const bots = new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession(options) {
+          const id = `sess-${++seq}`;
+          if ((options as { runtimePolicyOverride?: { sandboxMode?: string } } | undefined)?.runtimePolicyOverride?.sandboxMode === 'read-only') {
+            activeLookSessionId = id;
+          }
+          return { id };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async send(id, prompt, displayMetadata) {
+          if (id === activeLookSessionId) {
+            queueMicrotask(() => {
+              bots.lookAround.executeSuggestTool({
+                title: 'Audit stability',
+                why: 'Follow up on reliability report',
+                ask: 'Investigate long-horizon stability and automatic retry coverage.',
+              }, id, () => {});
+              bots.lookAround.executeSuggestTool({
+                title: 'Benchmark compaction',
+                why: 'Measure context window headroom',
+                ask: 'Benchmark session compaction latency across large transcripts.',
+              }, id, () => {});
+              bots.observeChatEvents([{ type: 'done', sessionId: id }]);
+            });
+            return null;
+          }
+          sendCalls.push({ id, prompt, displayMetadata });
+          if (sendMode === 'busy') {
+            throw new IpcHandlerError('TURN_IN_PROGRESS', 'A turn is already running');
+          }
+          if (sendMode === 'fail') {
+            throw new IpcHandlerError('ENGINE_DISCONNECTED', 'Engine unavailable');
+          }
+          return null;
+        },
+        async followUp(id, prompt, displayMetadata) {
+          followUpCalls.push({ id, prompt, displayMetadata });
+          return { ok: true, messageId: String(displayMetadata?.steerMessageId ?? 'steer-1') };
+        },
+      },
+    });
 
+    const { bot } = await bots.create({
+      name: 'Research Bot',
+      tone: 'plum',
+      glyph: 'compass',
+      lookAround: { on: true, every: 'every-4h', weekdaysOnly: false, focus: '' },
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+    // Seed two open suggestions via a look-around run.
+    await bots.lookNow({ botId: bot.id });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const openItems = (await bots.activity({ id: bot.id })).upNext?.items ?? [];
+    assert.equal(openItems.length, 2);
+    const [first, second] = openItems;
+
+    // 1. Hard delivery failure keeps the suggestion open so it is never silently lost.
+    sendMode = 'fail';
+    await assert.rejects(
+      () => bots.startSuggestion({
+        botId: bot.id,
+        suggestionId: first!.id,
+        sendImmediately: true,
+        clientMessageId: '11111111-2222-4333-8444-555555555555',
+      }),
+      /Engine unavailable/,
+    );
+    const afterFailActivity = await bots.activity({ id: bot.id });
+    assert.equal(
+      (afterFailActivity.upNext?.items ?? []).some(item => item.id === first!.id && item.status === 'open'),
+      true,
+      'failed delivery must leave suggestion open',
+    );
+
+    // 2. Idle home session forwards caller `clientMessageId` and clean `displayText`.
+    sendMode = 'ok';
+    sendCalls.length = 0;
+    const explicitClientId = '22222222-3333-4444-8555-666666666666';
+    const res1 = await bots.startSuggestion({
+      botId: bot.id,
+      suggestionId: first!.id,
+      sendImmediately: true,
+      clientMessageId: explicitClientId,
+    });
+    assert.equal(res1.sessionId, homeId);
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0]?.displayMetadata?.clientMessageId, explicitClientId);
+    assert.equal(sendCalls[0]?.displayMetadata?.displayText, first!.ask);
+
+    // 3. Busy home session (`TURN_IN_PROGRESS`) steers via `followUp` with shared UUID identity.
+    sendMode = 'busy';
+    followUpCalls.length = 0;
+    const busyClientId = '33333333-4444-4555-8666-777777777777';
+    const res2 = await bots.startSuggestion({
+      botId: bot.id,
+      suggestionId: second!.id,
+      sendImmediately: true,
+      clientMessageId: busyClientId,
+    });
+    assert.equal(res2.sessionId, homeId);
+    assert.equal(followUpCalls.length, 1);
+    assert.equal(followUpCalls[0]?.displayMetadata?.clientMessageId, busyClientId);
+    assert.equal(followUpCalls[0]?.displayMetadata?.steerMessageId, busyClientId);
+    assert.equal(followUpCalls[0]?.displayMetadata?.displayText, second!.ask);
+
+    await bots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

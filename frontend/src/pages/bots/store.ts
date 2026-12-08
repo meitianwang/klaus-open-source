@@ -678,9 +678,80 @@ export async function dismissBotSuggestion(botId: string, suggestionId: string):
   applyUpNextForBot(botId, upNext)
 }
 
+function nextClientMessageUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0')
+  return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-8${hex().slice(1)}-${hex()}${hex()}${hex()}`
+}
+
+interface StagedOptimisticSessionMessage {
+  clientMessageId: string
+  readonly wasSteered: boolean
+  settleAccepted: (actualSessionId?: string | null) => void
+  upgradeToSteer: () => void
+  rollback: () => void
+}
+
+function stageOptimisticSessionUserMessage(
+  sessionId: string | null | undefined,
+  text: string,
+): StagedOptimisticSessionMessage {
+  const clientMessageId = nextClientMessageUuid()
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  const stageBridge = win()?.__klausStageProgrammaticUserMessage
+    ?? (globalThis as any).__klausStageProgrammaticUserMessage
+  if (!targetId || !text || typeof stageBridge !== 'function') {
+    return {
+      clientMessageId,
+      wasSteered: false,
+      settleAccepted: () => {},
+      upgradeToSteer: () => {},
+      rollback: () => {},
+    }
+  }
+  const handle: StagedOptimisticSessionMessage = stageBridge(targetId, text, clientMessageId)
+  win()?.klausSyncTranscriptChromeForSession?.(targetId)
+  return {
+    clientMessageId: handle.clientMessageId,
+    get wasSteered() {
+      return handle.wasSteered
+    },
+    settleAccepted: (actualSessionId?: string | null) => {
+      handle.settleAccepted(actualSessionId)
+    },
+    upgradeToSteer: () => {
+      handle.upgradeToSteer()
+      win()?.klausSyncTranscriptChromeForSession?.(targetId)
+    },
+    rollback: () => {
+      handle.rollback()
+      win()?.klausSyncTranscriptChromeForSession?.(targetId)
+    },
+  }
+}
+
 export async function acceptBotSuggestion(botId: string, suggestionId: string): Promise<void> {
   if (!win()?.klaus?.bots?.startSuggestion) return
-  const res = await win().klaus.bots.startSuggestion({ botId, suggestionId, sendImmediately: true })
+  const bot = state.bots.find(b => b.id === botId) ?? null
+  const suggestion = state.activityByBotId[botId]?.upNext?.items?.find(
+    item => item.id === suggestionId && item.status === 'open',
+  ) ?? null
+  const staged = stageOptimisticSessionUserMessage(bot?.homeSessionId ?? null, suggestion?.ask ?? '')
+  let res: { suggestion: unknown; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }
+  try {
+    res = await win().klaus.bots.startSuggestion({
+      botId,
+      suggestionId,
+      sendImmediately: true,
+      clientMessageId: staged.clientMessageId,
+    })
+  } catch (error) {
+    staged.rollback()
+    throw error
+  }
+  staged.settleAccepted(res.sessionId)
   applyUpNextForBot(botId, res.upNext)
   await openBotHomeChat(botId)
 }
@@ -1551,15 +1622,38 @@ export async function replyToBotNeedsYouItem(
 
   if (targetSessionId && win()?.klaus?.chat?.send) {
     const messageText = `[Re: ${item.title}] ${trimmed}`
+    const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
+    const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
     try {
-      await win().klaus.chat.send(targetSessionId, messageText)
-    } catch (error) {
-      if (isTurnInProgressError(error) && typeof win()?.klaus?.chat?.followUp === 'function') {
-        const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText)
+      if (staged.wasSteered && typeof win()?.klaus?.chat?.followUp === 'function') {
+        const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText, undefined, {
+          ...displayMetadata,
+          steerMessageId: staged.clientMessageId,
+        })
         if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
           throw new Error(typeof followUpResult.error === 'string' && followUpResult.error ? followUpResult.error : 'Follow-up delivery failed')
         }
       } else {
+        await win().klaus.chat.send(targetSessionId, messageText, undefined, displayMetadata)
+        staged.settleAccepted(targetSessionId)
+      }
+    } catch (error) {
+      if (!staged.wasSteered && isTurnInProgressError(error) && typeof win()?.klaus?.chat?.followUp === 'function') {
+        staged.upgradeToSteer()
+        try {
+          const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText, undefined, {
+            ...displayMetadata,
+            steerMessageId: staged.clientMessageId,
+          })
+          if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
+            throw new Error(typeof followUpResult.error === 'string' && followUpResult.error ? followUpResult.error : 'Follow-up delivery failed')
+          }
+        } catch (followUpError) {
+          staged.rollback()
+          throw followUpError
+        }
+      } else {
+        staged.rollback()
         throw error
       }
     }

@@ -21277,7 +21277,37 @@ function openBotsOverlaySurface() {
 ;(window as any).klausOpenChannelsModule = () => {
   document.getElementById('btn-channels')?.click()
 }
+;(window as any).klausSyncTranscriptChromeForSession = (sessionId: string | null | undefined) => {
+  if (!sessionId) return
+  if (window.currentSessionId === sessionId) {
+    mainScrollController.prepareLatestTurnPlacement(sessionId)
+    syncMainTranscriptChrome()
+    syncBusyForCurrentSession()
+  }
+  renderSessionList()
+}
 ;(window as any).klausOpenBotChatSession = (sessionId: string, preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace') => {
+  if (isSessionOpenInChatView(sessionId)) {
+    if (preferredMode !== 'workspace') {
+      if (typeof window.hideDiffView === 'function') window.hideDiffView()
+      if (typeof window.hideWorkspaceMainView === 'function') window.hideWorkspaceMainView()
+    }
+    if (preferredMode === 'workspace') {
+      artifactsStateBySession.set(sessionId, { mode: preferredMode, collapsed: false })
+      showWorkspaceMainView({ openPanel: true })
+    } else if (preferredMode) {
+      artifactsStateBySession.set(sessionId, { mode: preferredMode, collapsed: false })
+      ;(window as any).klausOpenBotPanelTab?.(preferredMode, { preserveSettings: true })
+    }
+    setSidebarCollapsedExplicit(false)
+    syncMainTranscriptChrome()
+    syncBusyForCurrentSession()
+    syncPrimaryRailState()
+    syncSecondarySidebarModulePanes()
+    syncTitlebarSessionTitle()
+    renderSessionList()
+    return
+  }
   captureCurrentChatsSurfaceTarget()
   pendingBotHomeNavigation = true
   pendingBotHomeSessionId = sessionId

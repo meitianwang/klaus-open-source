@@ -119,6 +119,48 @@ h.test('a host-authored send pushes the user frame no composer owns', async () =
   assert(!pushed.some(event => (event as Record<string, Json>).type === 'user_message'), 'renderer-authored sends keep their own optimistic bubble');
 });
 
+h.test('botTurnContext system-reminder suffix stays out of persisted displayText and host-authored user frames', async () => {
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'bot-context-live' })
+    .replySubmit('start-if-idle', 'bot-context-sub-1')
+    .replySubmit('steer');
+  const { service, pushed } = serviceWith(client, freshRoot(), undefined, {
+    botTurnContext: () => '<system-reminder>\n# 职责说明\nCoordinator internal directive\n</system-reminder>',
+  });
+  const session = await service.newSession() as Record<string, Json>;
+  const id = String(session.id);
+
+  // 1. Host-authored send without explicit `displayText` preserves clean `displayText` in both engine options and pushed user_message frame.
+  await service.send(
+    id,
+    { text: 'Compare long-horizon recovery strategies', displayMetadata: { clientMessageId: 'bot-msg-uuid-1' } },
+    undefined,
+    undefined,
+    { frame: true },
+  );
+  const startCall = rowAt(client.sentSubmit('start-if-idle'), 0, 'bot start submit');
+  const startModelText = String(startCall.input ?? '');
+  assert(startModelText.includes('<system-reminder>') && startModelText.includes('Coordinator internal directive'), 'model input receives botTurnContext reminder');
+  const startDisplayMeta = (startCall.options as Record<string, any>)?.displayMetadata as Record<string, Json> | undefined;
+  assertEqual(startDisplayMeta?.displayText, 'Compare long-horizon recovery strategies', 'persisted displayMetadata hides the system-reminder suffix');
+  assertEqual(startDisplayMeta?.clientMessageId, 'bot-msg-uuid-1', 'persisted displayMetadata retains clientMessageId');
+
+  const userFrame = pushed.find(event => (event as Record<string, Json>).type === 'user_message') as Record<string, any> | undefined;
+  assert(userFrame, 'host-authored bot send emits user_message frame');
+  assertEqual(userFrame.message.clientMessageId, 'bot-msg-uuid-1', 'live frame carries clientMessageId');
+  assertEqual(userFrame.message.message.content, 'Compare long-horizon recovery strategies', 'live frame content omits system-reminder');
+  assertEqual(userFrame.message.message.localRender.displayText, 'Compare long-horizon recovery strategies', 'live frame localRender preserves clean displayText');
+
+  // 2. Mid-turn `followUp` without explicit `displayMetadata` also preserves clean `displayText`.
+  await service.followUp(id, { text: '[Re: Rollout] Keep 10% canary for 30 minutes' });
+  const steerCall = rowAt(client.sentSubmit('steer'), 0, 'bot steer submit');
+  const steerModelText = String(steerCall.input ?? '');
+  assert(steerModelText.includes('<system-reminder>'), 'steered model input receives botTurnContext reminder');
+  const steerDisplayMeta = steerCall.displayMetadata as Record<string, Json> | undefined;
+  assertEqual(steerDisplayMeta?.displayText, '[Re: Rollout] Keep 10% canary for 30 minutes', 'steered displayMetadata hides system-reminder suffix');
+  await service.shutdown();
+});
+
 h.test('mobile sends and mid-turn steers push live desktop user frames with client identity and attachments', async () => {
   const root = byoRoot();
   const imagePath = join(root, 'capture.jpg');

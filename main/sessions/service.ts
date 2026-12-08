@@ -4623,10 +4623,16 @@ export class SessionService {
     }
     const engineId = await this.resolveLiveSession(rendererId);
     const client = await this.client();
-    const input = queuedNotice ? await this.clientQueue.preparedInput(rendererId, queuedNotice.id) : await this.turnInput(rendererId, payload);
+    const prepared = queuedNotice ? null : await this.prepareTurnInputWithContext(rendererId, payload);
+    const input = queuedNotice ? await this.clientQueue.preparedInput(rendererId, queuedNotice.id) : prepared!.input;
     const side = this.sideTasks.get(rendererId);
-    const metadata = object(payload.displayMetadata);
-    const titleText = queuedDisplayText ?? (typeof metadata?.displayText === 'string' ? metadata.displayText : typeof payload.text === 'string' ? payload.text : '');
+    const rawText = typeof payload.text === 'string' ? payload.text : '';
+    const rawMetadata = object(payload.displayMetadata);
+    const metadata = prepared?.contextAppended && rawMetadata?.botWorkerWakeup !== true && rawMetadata?.displayText === undefined
+      ? { ...(rawMetadata ?? {}), displayText: rawText }
+      : rawMetadata;
+    const effectivePayload = metadata && metadata !== rawMetadata ? { ...payload, displayMetadata: metadata } : payload;
+    const titleText = queuedDisplayText ?? (typeof metadata?.displayText === 'string' ? metadata.displayText : rawText);
     // Normalize before admission: an accepted turn must never become a failed send
     // because its display label could not be parsed.
     const title = side && !side.firstTurnAccepted ? sideTaskTitle(titleText) : undefined;
@@ -4644,7 +4650,7 @@ export class SessionService {
     let startedTurnId: string;
     {
       try {
-        startedTurnId = await this.startTurn(client, rendererId, engineId, input, displayOptions(payload), undefined, submissionId, title, observation);
+        startedTurnId = await this.startTurn(client, rendererId, engineId, input, displayOptions(effectivePayload), undefined, submissionId, title, observation);
       } catch (error) {
         // The engine can refuse a turn start for a session it already forgot
         // (a close that outlived its deadline receipt). The refusal marks the
@@ -4654,7 +4660,7 @@ export class SessionService {
         this.deps.log?.('session-send-rebuilt-after-refusal', JSON.stringify({ sessionId: rendererId, engineId }));
         const rebuilt = await this.resolveLiveSession(rendererId);
         this.ensureCurrentClient(client);
-        startedTurnId = await this.startTurn(client, rendererId, rebuilt, input, displayOptions(payload), undefined, submissionId, title, observation);
+        startedTurnId = await this.startTurn(client, rendererId, rebuilt, input, displayOptions(effectivePayload), undefined, submissionId, title, observation);
       }
       announce();
     }
@@ -4664,20 +4670,24 @@ export class SessionService {
       // with NO user row until history reloads at turn end. Same contract as the
       // delegation and channel paths' admission push, including the display
       // snapshot the engine persists as its provider-invisible metadata row.
-      const metadata = object(payload.displayMetadata) ?? {};
-      const localRender = withInputPresentation(metadata, 'turn');
+      const frameMetadata = object(effectivePayload.displayMetadata) ?? {};
+      const localRender = withInputPresentation(frameMetadata, 'turn');
       const media = Array.isArray(payload.media) ? payload.media : [];
-      this.pushHostAuthoredTurnFrames(rendererId, startedTurnId, typeof payload.text === 'string' ? payload.text : '', localRender, media);
+      this.pushHostAuthoredTurnFrames(rendererId, startedTurnId, rawText, localRender, media);
     }
     // This is the human composer path, so it ends a `wait_threads` this
     // conversation may be running. `deliverDelegation` reaches `startTurn`
     // directly and deliberately does NOT fire this: a delegated turn is authored
     // by another model, not by the person who started the wait.
     this.deps.onInput?.(rendererId);
-    this.rememberTitleInput(rendererId, payload);
+    this.rememberTitleInput(rendererId, effectivePayload);
     return null;
   }
   private async turnInput(rendererId: string, payload: Record<string, Json>): Promise<Json> {
+    return (await this.prepareTurnInputWithContext(rendererId, payload)).input;
+  }
+
+  private async prepareTurnInputWithContext(rendererId: string, payload: Record<string, Json>): Promise<{ input: Json; contextAppended: boolean }> {
     let text = typeof payload.text === 'string' ? payload.text : '';
     const friendContext = this.deps.friendContext ? await this.deps.friendContext(text, object(payload.displayMetadata) ?? {}, rendererId) : '';
     // A friend's words never expand into owner resources: neither a delivered
@@ -4700,7 +4710,7 @@ export class SessionService {
     if (payload.media != null && !Array.isArray(payload.media)) throw new IpcHandlerError('BAD_REQUEST', 'media must be an array');
     const media = Array.isArray(payload.media) ? payload.media : [];
     const input = await this.materializeMessageInput(rendererId, text, media);
-    return friendAuthored ? input : withAttachedMediaPaths(input, media);
+    return { input: friendAuthored ? input : withAttachedMediaPaths(input, media), contextAppended: Boolean(friendContext || botTurnContext) };
   }
 
   private async materializeMessageInput(rendererId: string, text: string, media: Json[]): Promise<Json> {
@@ -4784,30 +4794,38 @@ export class SessionService {
       combined.throwIfAborted();
       const engineId = await this.resolveLiveSession(rendererId), client = await this.client();
       combined.throwIfAborted();
-      const input = await this.turnInput(rendererId, payload), submissionId = `channel-${randomMessageId()}`;
+      const prepared = await this.prepareTurnInputWithContext(rendererId, payload), input = prepared.input, submissionId = `channel-${randomMessageId()}`;
+      const rawText = typeof payload.text === 'string' ? payload.text : '';
+      const rawMetadata = object(payload.displayMetadata);
+      const effectiveMetadata = prepared.contextAppended && rawMetadata?.botWorkerWakeup !== true && rawMetadata?.displayText === undefined
+        ? { ...(rawMetadata ?? {}), displayText: rawText }
+        : rawMetadata;
+      const effectivePayload = effectiveMetadata && effectiveMetadata !== rawMetadata
+        ? { ...payload, displayMetadata: effectiveMetadata }
+        : payload;
       combined.throwIfAborted();
       Object.assign(entry, { client, engineId, submissionId });
       return collectTurnReply({ client, sessionId: engineId, turnId: submissionId, signal: combined,
         start: async (turnSignal, admitted) => {
-          await this.startTurn(client, rendererId, engineId, input, displayOptions(payload), {
+          await this.startTurn(client, rendererId, engineId, input, displayOptions(effectivePayload), {
             token: entry.token, submissionId, signal: turnSignal,
             admitted: () => {
               entry.complete = false; admitted();
               // The frame carries the same display snapshot the engine persists as its
               // provider-invisible metadata row, so the live bubble and history replay
               // render one human-facing text; a channel envelope must not leak into it.
-              const metadata = object(payload.displayMetadata) ?? {};
+              const metadata = object(effectivePayload.displayMetadata) ?? {};
               const localRender = withInputPresentation(metadata, 'turn');
               this.pushHostAuthoredTurnFrames(
                 rendererId,
                 submissionId,
-                typeof payload.text === 'string' ? payload.text : '',
+                rawText,
                 localRender,
                 Array.isArray(payload.media) ? payload.media : [],
               );
             },
           });
-          if (payload.preserveTitle !== true) this.rememberTitleInput(rendererId, payload);
+          if (payload.preserveTitle !== true) this.rememberTitleInput(rendererId, effectivePayload);
         },
         interrupt: async () => {
           this.ensureCurrentClient(client);
@@ -4967,12 +4985,14 @@ export class SessionService {
     // immediately and lets `turn/started` stamp the real engine turn UUID onto the
     // trigger bubble when preparation finishes.
     const suppressUserFrame = object(localRender)?.botWorkerWakeup === true;
+    const currentRunningTurnId = this.deps.state.runningTurnId(rendererId);
+    const knownCoreTurnId = currentRunningTurnId && currentRunningTurnId !== submissionId ? currentRunningTurnId : null;
     if (this.deps.state.isWorking(rendererId) && this.deps.state.runningSubmissionId(rendererId) === submissionId) {
       events.push({
         type: 'session_runtime_status',
         sessionId: rendererId,
         status: 'active',
-        turnId: suppressUserFrame ? submissionId : null,
+        turnId: suppressUserFrame ? submissionId : knownCoreTurnId,
         startedAtMs: now,
         inputOrigin: 'user',
         ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
@@ -4982,6 +5002,7 @@ export class SessionService {
       events.push({
         type: 'user_message',
         sessionId: rendererId,
+        ...(knownCoreTurnId ? { turnId: knownCoreTurnId } : {}),
         message: {
           type: 'user',
           uuid: randomMessageId(),
@@ -5519,6 +5540,7 @@ export class SessionService {
     }
     this.requireTurnAuthorization(rendererId);
     let input: Json;
+    let followUpContextAppended = false;
     try {
       if (typeof payload.queueOwnerId === 'string') input = await this.clientQueue.preparedInput(rendererId, payload.queueOwnerId);
       else {
@@ -5536,6 +5558,7 @@ export class SessionService {
           ? await Promise.resolve(this.deps.botTurnContext(expanded, metadata ?? {}, rendererId)).catch(() => '')
           : '';
         const combinedContext = [context, botTurnContext].filter(Boolean).join('\n\n');
+        followUpContextAppended = Boolean(combinedContext);
         input = await this.materializeMessageInput(rendererId, combinedContext ? expanded + '\n\n' + combinedContext : expanded, media);
         if (!friendAuthored) input = withAttachedMediaPaths(input, media);
       }
@@ -5551,7 +5574,13 @@ export class SessionService {
       this.assertFollowUpBinding(rendererId, engineId, client);
       this.requireTurnAuthorization(rendererId);
       if (!this.deps.state.isWorking(rendererId) || this.deps.state.runningSubmissionId(rendererId) !== targetTurnId) return { ok: false, error: 'The turn ended or changed before the follow-up could be steered.' };
-      const originalDisplayMetadata = object(payload.displayMetadata) ?? (browserTabReferencesIn(text).length ? { displayText: text } : undefined);
+      const rawMetadata = object(payload.displayMetadata);
+      const needsCleanDisplayText = (followUpContextAppended || browserTabReferencesIn(text).length > 0)
+        && rawMetadata?.botWorkerWakeup !== true
+        && rawMetadata?.displayText === undefined;
+      const originalDisplayMetadata = needsCleanDisplayText
+        ? { ...(rawMetadata ?? {}), displayText: text }
+        : rawMetadata;
       this.deps.onUserAttachments?.(rendererId, originalDisplayMetadata);
       const displayMetadata = withInputPresentation(originalDisplayMetadata, 'steer');
       const submittedClientId = clientMessageId(displayMetadata) ?? messageId;

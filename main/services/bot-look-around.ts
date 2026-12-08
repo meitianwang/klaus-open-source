@@ -139,7 +139,7 @@ export interface BotLookAroundDeps {
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
   retireSession?(sessionId: string): Promise<unknown>;
-  sendToHomeSession(sessionId: string, text: string): Promise<unknown>;
+  sendToHomeSession(sessionId: string, text: string, displayMetadata?: JsonObject): Promise<unknown>;
   listProjectsSummary?(): Promise<string> | string;
   isChineseLocale(): boolean;
   emitChanged(): void;
@@ -527,7 +527,7 @@ export class BotLookAroundService {
   async startSuggestion(
     botId: string,
     suggestionId: string,
-    options?: { sendImmediately?: boolean },
+    options?: { sendImmediately?: boolean; clientMessageId?: string },
   ): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }> {
     const bot = this.deps.getBot(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
@@ -537,16 +537,22 @@ export class BotLookAroundService {
     if (!target) {
       throw new IpcHandlerError('NOT_FOUND', 'Suggestion is no longer open');
     }
-    target.status = 'started';
-    target.resolvedAt = now;
-    rec.seenAt = now;
-    this.saveStore();
 
     const { sessionId } = await this.deps.ensureBotHomeSession(bot.id);
     const sendImmediately = options?.sendImmediately !== false;
     if (sendImmediately) {
-      await this.deps.sendToHomeSession(sessionId, target.ask);
+      const clientMessageId = typeof options?.clientMessageId === 'string' && options.clientMessageId.trim()
+        ? options.clientMessageId.trim()
+        : randomUUID();
+      await this.deps.sendToHomeSession(sessionId, target.ask, {
+        clientMessageId,
+        displayText: target.ask,
+      });
     }
+    target.status = 'started';
+    target.resolvedAt = now;
+    rec.seenAt = now;
+    this.saveStore();
     this.deps.emitChanged();
     const { runSessionId: _r, key: _k, ...publicSuggestion } = target;
     return {

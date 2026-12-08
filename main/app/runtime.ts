@@ -2757,17 +2757,49 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       listSessions: () => sessions.listSessions() as unknown as Promise<Json>,
       threadRow: id => sessions.threadRow(id),
       setArchived: (id, archived) => sessions.setArchived(id, archived),
-      send: (id, prompt, displayMetadata, mediaPaths) => sessions.send(
-        id,
-        {
-          text: prompt,
-          ...(displayMetadata ? { displayMetadata } : {}),
-          ...(mediaPaths && mediaPaths.length > 0 ? { mediaPaths } : {}),
-        },
-        undefined,
-        undefined,
-        { frame: true },
-      ),
+      send: (id, prompt, displayMetadata, mediaPaths) => {
+        const metadata = displayMetadata?.botWorkerWakeup === true
+          ? displayMetadata
+          : {
+              ...(displayMetadata ?? {}),
+              ...(typeof displayMetadata?.clientMessageId === 'string' && displayMetadata.clientMessageId
+                ? {}
+                : { clientMessageId: randomUUID() }),
+              ...(displayMetadata?.displayText !== undefined ? {} : { displayText: prompt }),
+            };
+        return sessions.send(
+          id,
+          {
+            text: prompt,
+            displayMetadata: metadata,
+            ...(mediaPaths && mediaPaths.length > 0 ? { mediaPaths } : {}),
+          },
+          undefined,
+          undefined,
+          { frame: true },
+        );
+      },
+      followUp: (id, prompt, displayMetadata) => {
+        const messageId = typeof displayMetadata?.steerMessageId === 'string' && displayMetadata.steerMessageId
+          ? displayMetadata.steerMessageId
+          : randomUUID();
+        const metadata = {
+          ...(displayMetadata ?? {}),
+          clientMessageId: typeof displayMetadata?.clientMessageId === 'string' && displayMetadata.clientMessageId
+            ? displayMetadata.clientMessageId
+            : messageId,
+          steerMessageId: messageId,
+          ...(displayMetadata?.displayText !== undefined ? {} : { displayText: prompt }),
+        };
+        return sessions.followUp(
+          id,
+          {
+            text: prompt,
+            displayMetadata: metadata,
+          },
+          { frame: true },
+        );
+      },
       interrupt: id => sessions.interrupt(id, undefined, 'system'),
       readStoredHistory: id => sessions.storedHistory(id),
       isSessionWorking: id => state.isWorking(id),
@@ -3383,11 +3415,26 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const text = value.text + (value.replyTo ? '\n\nReplying to ' + value.replyTo.role + ':\n' + value.replyTo.text : '')
         + files.filter(file => file.context).map(file => '\n\n' + appshotContextText(file.context!)).join('')
         + (references.length ? '\n\nAttached:\n' + references.map(file => '- ' + file.path).join('\n') : '');
-      const payload = { text, media: inline, displayMetadata: { displayText: value.text, attachments: files, ...(value.replyTo ? { replyTo: value.replyTo } : {}) } } as unknown as Record<string, Json>;
+      const petMessageId = randomUUID();
+      const payload = {
+        text,
+        media: inline,
+        displayMetadata: {
+          clientMessageId: petMessageId,
+          displayText: value.text,
+          attachments: files,
+          ...(value.replyTo ? { replyTo: value.replyTo } : {}),
+        },
+      } as unknown as Record<string, Json>;
       if (state.isWorking(id)) {
-        const reply = object(await sessions.followUp(id, { ...payload, expectedTurnId: state.runningSubmissionId(id) ?? null }));
+        const steerPayload = {
+          ...payload,
+          displayMetadata: { ...(object(payload.displayMetadata) ?? {}), steerMessageId: petMessageId },
+          expectedTurnId: state.runningSubmissionId(id) ?? null,
+        };
+        const reply = object(await sessions.followUp(id, steerPayload, { frame: true }));
         if (reply?.ok === false) throw new Error(string(reply.error, 'The message could not be delivered'));
-      } else await sessions.send(id, payload);
+      } else await sessions.send(id, payload, undefined, undefined, { frame: true });
       return { sessionId: id, ...(state.runningTurnId(id) ? { turnId: state.runningTurnId(id) } : {}) };
     },
     conversation: {

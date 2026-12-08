@@ -229,6 +229,7 @@ export interface BotsServiceDeps {
     threadRow?(id: string): Promise<{ archived?: boolean } | undefined>;
     setArchived?(id: string, archived: boolean): Promise<Json>;
     send?(id: string, prompt: string, displayMetadata?: JsonObject, mediaPaths?: string[]): Promise<unknown>;
+    followUp?(id: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
     interrupt?(id: string): Promise<unknown>;
     readStoredHistory?(id: string): Promise<Json>;
     isSessionWorking?(id: string): boolean;
@@ -500,9 +501,30 @@ export class BotsService {
         await deps.sessions.interrupt(id);
       },
       retireSession: deps.sessions.retireSession ? id => deps.sessions.retireSession!(id) : undefined,
-      sendToHomeSession: async (sessionId, text) => {
+      sendToHomeSession: async (sessionId, text, displayMetadata) => {
         if (!deps.sessions.send) throw new Error('Session send capability unavailable');
-        return deps.sessions.send(sessionId, text);
+        try {
+          return await deps.sessions.send(sessionId, text, displayMetadata);
+        } catch (error) {
+          if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS' && deps.sessions.followUp) {
+            const steerId = typeof displayMetadata?.clientMessageId === 'string'
+              && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(displayMetadata.clientMessageId)
+              ? displayMetadata.clientMessageId
+              : randomUUID();
+            const reply = object(await deps.sessions.followUp(sessionId, text, {
+              ...(displayMetadata ?? {}),
+              clientMessageId: typeof displayMetadata?.clientMessageId === 'string' && displayMetadata.clientMessageId
+                ? displayMetadata.clientMessageId
+                : steerId,
+              steerMessageId: steerId,
+            }) as Json);
+            if (reply?.ok === false) {
+              throw new Error(typeof reply.error === 'string' && reply.error ? reply.error : 'Follow-up delivery failed');
+            }
+            return reply;
+          }
+          throw error;
+        }
       },
       listProjectsSummary: deps.projectsSummary,
       isChineseLocale: () => this.isChineseLocale(),
@@ -3297,7 +3319,10 @@ export class BotsService {
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : '';
     const suggestionId = typeof payload.suggestionId === 'string' ? payload.suggestionId.trim() : '';
     const sendImmediately = payload.sendImmediately !== false;
-    return this.lookAround.startSuggestion(botId, suggestionId, { sendImmediately });
+    const clientMessageId = typeof payload.clientMessageId === 'string' && payload.clientMessageId.trim()
+      ? payload.clientMessageId.trim()
+      : undefined;
+    return this.lookAround.startSuggestion(botId, suggestionId, { sendImmediately, clientMessageId });
   }
 
   listGroups(): BotGroupListSnapshot {
