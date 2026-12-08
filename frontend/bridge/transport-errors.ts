@@ -9,5 +9,13 @@ export function transportErrorMessage(raw: any, translate?: (key: string) => str
     const message = translate?.('device_remote_disabled')
     return message && message !== 'device_remote_disabled' ? message : 'Remote execution is turned off on the selected computer. Enable it in Settings → Remote Control there.'
   }
-  return raw?.error?.message || raw?.message || (typeof raw === 'string' ? raw : JSON.stringify(raw))
+  const wireMessage = raw?.error?.message || raw?.message
+  if (
+    String(wireMessage || '').includes('Invalid remote desktop invocation')
+    || String(raw?.details || '').includes('Invalid remote desktop invocation')
+  ) {
+    const message = translate?.('device_action_unavailable')
+    return message && message !== 'device_action_unavailable' ? message : 'This action is not supported on the selected computer. Update Klaus there and reconnect.'
+  }
+  return wireMessage || (typeof raw === 'string' ? raw : JSON.stringify(raw))
 }

@@ -200,7 +200,13 @@ export function initializeRemoteDesktopBridge(): void {
   void bootstrapRemoteDesktopCache()
 }
 
-export function setDraftDevice(hostId: string | null): void { draftDevice = hostId }
+export function setDraftDevice(hostId: string | null): void {
+  if (draftDevice === hostId) return
+  draftDevice = hostId
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('klaus:draft-device-changed', { detail: { hostId } }))
+  }
+}
 export function getDraftDevice(): string | null { return draftDevice }
 export function currentDevice(): string | null {
   return (window as any).currentSessionId ? parseDeviceIdentity((window as any).currentSessionId)?.hostId ?? null : draftDevice
@@ -236,7 +242,7 @@ export function syncRemoteDeviceDisconnected(hostId: string, forget = true): voi
     }
     cachedProjectsByHost.delete(hostId)
     sessionCatalog.evictHost(hostId)
-    if (draftDevice === hostId) draftDevice = null
+    if (draftDevice === hostId) setDraftDevice(null)
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('klaus:devices-changed', { detail: cachedDevices() }))
     }
@@ -606,6 +612,7 @@ const REMOTE_READ_CHANNELS = new Set<string>([
   'planning-input:pending', 'plan:get',
   'spec:read-doc', 'spec:capabilities',
   'chat:pasted-text-read',
+  'usage:subscriptions',
 ])
 
 /** Cancel the owned IPC read when its budget, account or caller changes. */
@@ -716,7 +723,7 @@ export function call(channel: string, ...args: unknown[]): Promise<any> {
     ? clientRequestDevices.get(requestId)! : target.explicit ? target.hostId : localTerminal ? null : currentDevice()
   if (hostId && channel === 'chat:upload-path') return callLocal('remote-desktop:upload-path', { hostId, path: (args[0] as any)?.path })
   if (hostId && remoteChannels.has(channel)) return callOnDevice(hostId, channel, ...args)
-  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|digram:|model3d:|prototype:|video-editing:|ppt:|design:|photo-editing:|motion-graphics:|equity-research:|composer-predictions:|spec:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
+  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|digram:|model3d:|prototype:|video-editing:|ppt:|design:|photo-editing:|motion-graphics:|equity-research:|composer-predictions:|spec:|usage:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
     return Promise.reject(unavailableAction(channel))
   }
   return callLocal(channel, ...args)

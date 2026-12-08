@@ -32,6 +32,7 @@ const reads = new Set([
   'trae-auth:status', 'trae-auth:models',
   'workbuddy-auth:status', 'workbuddy-auth:models',
   'zhipu-auth:status', 'zhipu-auth:models',
+  'usage:subscriptions',
 ]);
 
 const controls = new Set([
@@ -73,6 +74,7 @@ const coalescableReadChannels = new Set([
   'trae-auth:status', 'trae-auth:models',
   'workbuddy-auth:status', 'workbuddy-auth:models',
   'zhipu-auth:status', 'zhipu-auth:models',
+  'usage:subscriptions',
 ]);
 
 export function desktopRemotePolicy(channel: string, args: readonly unknown[] = []): DesktopRemotePolicy {

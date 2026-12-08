@@ -6,6 +6,11 @@ export function registerUsageHandlers(registry: ChannelRegistry, service: UsageS
   registry.register('usage:subscriptions', ctx => {
     const arg = object(ctx.args[0]);
     const sessionId = string(arg.sessionId) || undefined;
-    return arg.force === true ? service.query(sessionId, { force: true }) : service.query(sessionId);
+    const force = arg.force === true;
+    // Headless remote and mobile callers must not open interactive renewal tabs on this machine.
+    const allowRenewal = ctx.role !== 'mobile';
+    return force || !allowRenewal
+      ? service.query(sessionId, { ...(force ? { force: true } : {}), ...(!allowRenewal ? { allowRenewal: false } : {}) })
+      : service.query(sessionId);
   }, 'usage');
 }

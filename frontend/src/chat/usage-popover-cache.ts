@@ -19,8 +19,8 @@ export interface UsageStorageLike {
 }
 
 export interface UsageSnapshotCache<TSnapshot extends UsageSnapshotBase = UsageSnapshotBase> {
-  get(mode: string, now?: number): UsageCacheEntry<TSnapshot> | null
-  put(snapshot: TSnapshot, now?: number): void
+  get(mode: string, now?: number, scope?: string): UsageCacheEntry<TSnapshot> | null
+  put(snapshot: TSnapshot, now?: number, scope?: string): void
   clear(): void
 }
 
@@ -40,6 +40,16 @@ export function isCacheableUsageSnapshot(snapshot: UsageSnapshotBase | null | un
   return false
 }
 
+function cacheEntryKey(mode: string, scope = ''): string {
+  return scope ? `device:${encodeURIComponent(scope)}:${mode}` : mode
+}
+
+function modeFromCacheEntryKey(key: string): string {
+  if (!key.startsWith('device:')) return key
+  const secondColon = key.indexOf(':', 'device:'.length)
+  return secondColon > 'device:'.length ? key.slice(secondColon + 1) : ''
+}
+
 export function createUsageSnapshotCache<TSnapshot extends UsageSnapshotBase = UsageSnapshotBase>(
   storage?: UsageStorageLike | null,
 ): UsageSnapshotCache<TSnapshot> {
@@ -55,11 +65,13 @@ export function createUsageSnapshotCache<TSnapshot extends UsageSnapshotBase = U
       if (!raw) return
       const parsed = JSON.parse(raw) as Record<string, { snapshot?: TSnapshot; cachedAt?: number }>
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
-      for (const [mode, item] of Object.entries(parsed)) {
+      for (const [key, item] of Object.entries(parsed)) {
+        const expectedMode = modeFromCacheEntryKey(key)
+        if (!expectedMode) continue
         if (!item || typeof item.cachedAt !== 'number' || !Number.isFinite(item.cachedAt)) continue
         if (now < item.cachedAt || now - item.cachedAt >= USAGE_SNAPSHOT_MAX_AGE_MS) continue
-        if (!item.snapshot || item.snapshot.mode !== mode || !isCacheableUsageSnapshot(item.snapshot)) continue
-        entries.set(mode, { snapshot: item.snapshot, cachedAt: item.cachedAt })
+        if (!item.snapshot || item.snapshot.mode !== expectedMode || !isCacheableUsageSnapshot(item.snapshot)) continue
+        entries.set(key, { snapshot: item.snapshot, cachedAt: item.cachedAt })
       }
     } catch {
       // Ignore malformed local storage entries.
@@ -85,26 +97,28 @@ export function createUsageSnapshotCache<TSnapshot extends UsageSnapshotBase = U
   }
 
   return {
-    get(mode: string, now = Date.now()) {
+    get(mode: string, now = Date.now(), scope = '') {
       if (!mode) return null
       hydrate(now)
-      const entry = entries.get(mode)
+      const key = cacheEntryKey(mode, scope)
+      const entry = entries.get(key)
       if (!entry) return null
       if (now < entry.cachedAt || now - entry.cachedAt >= USAGE_SNAPSHOT_MAX_AGE_MS) {
-        entries.delete(mode)
+        entries.delete(key)
         persist()
         return null
       }
       return entry
     },
-    put(snapshot: TSnapshot, now = Date.now()) {
+    put(snapshot: TSnapshot, now = Date.now(), scope = '') {
       if (!snapshot || typeof snapshot.mode !== 'string' || !snapshot.mode) return
       hydrate(now)
+      const key = cacheEntryKey(snapshot.mode, scope)
       if (isCacheableUsageSnapshot(snapshot)) {
-        entries.set(snapshot.mode, { snapshot, cachedAt: now })
+        entries.set(key, { snapshot, cachedAt: now })
         persist()
       } else if (snapshot.provider?.state === 'signed_out') {
-        if (entries.delete(snapshot.mode)) persist()
+        if (entries.delete(key)) persist()
       }
     },
     clear() {
@@ -121,6 +135,7 @@ export function createUsageSnapshotCache<TSnapshot extends UsageSnapshotBase = U
 
 interface PopoverBodyState<TSnapshot extends UsageSnapshotBase> {
   revision: number
+  displayedScope: string
   displayedMode: string | null
   displayedSnapshot: TSnapshot | null
 }
@@ -130,7 +145,7 @@ const bodyStates = new WeakMap<HTMLElement, PopoverBodyState<UsageSnapshotBase>>
 function stateFor<TSnapshot extends UsageSnapshotBase>(body: HTMLElement): PopoverBodyState<TSnapshot> {
   let state = bodyStates.get(body) as PopoverBodyState<TSnapshot> | undefined
   if (!state) {
-    state = { revision: 0, displayedMode: null, displayedSnapshot: null }
+    state = { revision: 0, displayedScope: '', displayedMode: null, displayedSnapshot: null }
     bodyStates.set(body, state as PopoverBodyState<UsageSnapshotBase>)
   }
   return state
@@ -163,6 +178,8 @@ export interface DriveUsageDashboardOptions<TSnapshot extends UsageSnapshotBase>
   refreshBtn?: HTMLElement | null
   sessionId: string | null | undefined
   currentSessionId: () => string | null | undefined
+  scope?: string
+  currentScope?: () => string
   expectedMode: string | null
   reason: UsageLoadReason
   cache: UsageSnapshotCache<TSnapshot>
@@ -173,7 +190,7 @@ export interface DriveUsageDashboardOptions<TSnapshot extends UsageSnapshotBase>
   renderSnapshot: (snapshot: TSnapshot) => string
   renderLoading: () => string
   renderError: (message: string) => string
-  onResolvedMode?: (sessionId: string | null | undefined, mode: string) => void
+  onResolvedMode?: (sessionId: string | null | undefined, mode: string, scope: string) => void
   now?: () => number
 }
 
@@ -194,6 +211,8 @@ export async function driveUsageDashboardLoad<TSnapshot extends UsageSnapshotBas
     renderError,
     onResolvedMode,
   } = options
+  const scope = options.scope ?? ''
+  const currentScope = options.currentScope ?? (() => scope)
   const now = options.now ?? Date.now
   const state = stateFor<TSnapshot>(body)
   const revision = ++state.revision
@@ -201,17 +220,21 @@ export async function driveUsageDashboardLoad<TSnapshot extends UsageSnapshotBas
 
   if (reason === 'auth-change') {
     cache.clear()
+    state.displayedScope = scope
     state.displayedMode = null
     state.displayedSnapshot = null
   }
 
   const nowMs = now()
-  const cached = expectedMode && reason !== 'auth-change' ? cache.get(expectedMode, nowMs) : null
+  const cached = expectedMode && reason !== 'auth-change' ? cache.get(expectedMode, nowMs, scope) : null
+  const sameDisplayedTarget =
+    Boolean(expectedMode)
+    && state.displayedScope === scope
+    && state.displayedMode === expectedMode
 
   if (
     reason === 'session-change'
-    && expectedMode
-    && state.displayedMode === expectedMode
+    && sameDisplayedTarget
     && cached
     && nowMs - cached.cachedAt < USAGE_SESSION_SWITCH_FRESH_MS
   ) {
@@ -219,20 +242,25 @@ export async function driveUsageDashboardLoad<TSnapshot extends UsageSnapshotBas
     return
   }
 
-  if (expectedMode && state.displayedMode === expectedMode && state.displayedSnapshot) {
+  if (sameDisplayedTarget && state.displayedSnapshot) {
     // Keep the currently visible snapshot in place while revalidating.
   } else if (cached) {
     body.innerHTML = renderSnapshot(cached.snapshot)
+    state.displayedScope = scope
     state.displayedMode = cached.snapshot.mode
     state.displayedSnapshot = cached.snapshot
   } else {
     body.innerHTML = renderLoading()
+    state.displayedScope = scope
     state.displayedMode = null
     state.displayedSnapshot = null
   }
 
   const isCurrent = () =>
-    body.isConnected && state.revision === revision && sessionId === currentSessionId()
+    body.isConnected
+    && state.revision === revision
+    && sessionId === currentSessionId()
+    && scope === currentScope()
 
   setRefreshBusy(refreshBtn, true)
   try {
@@ -240,9 +268,10 @@ export async function driveUsageDashboardLoad<TSnapshot extends UsageSnapshotBas
     if (!isCurrent()) return
     setRefreshBusy(refreshBtn, false)
     if (!res?.ok || !res.snapshot) throw new Error(res?.error || 'unavailable')
-    cache.put(res.snapshot, now())
-    onResolvedMode?.(sessionId, res.snapshot.mode)
+    cache.put(res.snapshot, now(), scope)
+    onResolvedMode?.(sessionId, res.snapshot.mode, scope)
     body.innerHTML = renderSnapshot(res.snapshot)
+    state.displayedScope = scope
     state.displayedMode = res.snapshot.mode
     state.displayedSnapshot = res.snapshot
   } catch (err) {

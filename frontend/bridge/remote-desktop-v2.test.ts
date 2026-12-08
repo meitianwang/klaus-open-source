@@ -49,6 +49,7 @@ describe('desktop remote contract vectors', () => {
     expect(desktopRemotePolicy('session:history')).toBe('read')
     expect(desktopRemotePolicy('chat:pasted-text-read')).toBe('read')
     expect(desktopRemotePolicy('chat:pasted-text-create')).toBe('mutation')
+    expect(desktopRemotePolicy('usage:subscriptions')).toBe('read')
     expect(desktopRemotePolicy('chat:send')).toBe('mutation')
     expect(desktopRemotePolicy('terminal:write')).toBe('stream')
     expect(vector.routing.directHeadStartMs).toBe(DESKTOP_DIRECT_HEAD_START_MS)
@@ -272,6 +273,60 @@ it('keeps the local registry isolated and retries unsupported calls after reconn
       expect(removeFallback).toEqual({ ok: true })
     } finally {
       fakeWindow.__KLAUS_DESKTOP__.core.invoke = prevInvoke
+    }
+
+    // Verify usage:subscriptions routing for remote session, remote draft, local draft, and legacy peer fallback.
+    const draftEvents: Array<string | null> = []
+    ;(fakeWindow as any).tt = (key: string) => key === 'device_action_unavailable' ? 'LOCALIZED_DEVICE_ACTION_UNAVAILABLE' : key
+    ;(fakeWindow as any).dispatchEvent = (ev: CustomEvent) => {
+      if (ev?.type === 'klaus:draft-device-changed') draftEvents.push(ev.detail?.hostId ?? null)
+      return true
+    }
+
+    fakeWindow.currentSessionId = 'device:remote-host:sess-99'
+    setDraftDevice(null)
+    await call('usage:subscriptions', { sessionId: 'device:remote-host:sess-99', force: true })
+    expect(calls.at(-1)).toMatchObject({
+      channel: 'remote-desktop:invoke',
+      args: [{ hostId: 'remote-host', channel: 'usage:subscriptions', args: [{ sessionId: 'sess-99', force: true }] }],
+    })
+
+    fakeWindow.currentSessionId = ''
+    setDraftDevice('remote-host')
+    setDraftDevice('remote-host') // idempotent: should not emit duplicate draft-device-changed
+    expect(draftEvents).toEqual([null, 'remote-host'])
+    await call('usage:subscriptions', {})
+    expect(calls.at(-1)).toMatchObject({
+      channel: 'remote-desktop:invoke',
+      args: [{ hostId: 'remote-host', channel: 'usage:subscriptions', args: [{}] }],
+    })
+
+    setDraftDevice(null)
+    expect(draftEvents).toEqual([null, 'remote-host', null])
+    await call('usage:subscriptions', {})
+    expect(calls.at(-1)).toMatchObject({
+      channel: 'usage:subscriptions',
+      args: [{}],
+    })
+
+    // Legacy remote host rejecting usage:subscriptions translates error message while preserving unsupported detection.
+    const { isUnsupportedRemoteInvocationError } = await import('./ipc')
+    const prevInvokeUsage = fakeWindow.__KLAUS_DESKTOP__.core.invoke
+    fakeWindow.__KLAUS_DESKTOP__.core.invoke = async (_: string, payload: any) => {
+      calls.push(payload)
+      if (payload.channel === 'remote-desktop:invoke' && payload.args[0].channel === 'usage:subscriptions') {
+        throw { error: { code: 'bad_request', message: 'Invalid remote desktop invocation' } }
+      }
+      return {}
+    }
+    try {
+      fakeWindow.currentSessionId = 'device:legacy-host:sess-1'
+      const legacyErr = await call('usage:subscriptions', { sessionId: 'device:legacy-host:sess-1' }).catch(err => err)
+      expect(legacyErr).toBeInstanceOf(Error)
+      expect(legacyErr.message).toBe('LOCALIZED_DEVICE_ACTION_UNAVAILABLE')
+      expect(isUnsupportedRemoteInvocationError(legacyErr)).toBe(true)
+    } finally {
+      fakeWindow.__KLAUS_DESKTOP__.core.invoke = prevInvokeUsage
     }
   } finally {
     setDraftDevice(null)

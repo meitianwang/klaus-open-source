@@ -287,4 +287,126 @@ describe('usage popover stale-while-revalidate cache', () => {
     expect(cache.get('subscription', 4_000)).toBeNull()
     expect(storage.dump()).toEqual({})
   })
+
+  test('isolates cached quota snapshots by host scope across local and remote computers', async () => {
+    let now = 10_000
+    let activeSession: string | null = 's-local'
+    let activeScope = ''
+    const storage = createMemoryStorage()
+    const cache = createUsageSnapshotCache<TestSnapshot>(storage)
+    const body = createFakeElement()
+    const btn = createFakeElement()
+    let fetchCount = 0
+
+    // 1. Load local computer quota (scope '').
+    await driveUsageDashboardLoad<TestSnapshot>({
+      body,
+      refreshBtn: btn,
+      sessionId: activeSession,
+      currentSessionId: () => activeSession,
+      scope: activeScope,
+      currentScope: () => activeScope,
+      expectedMode: 'antigravity',
+      reason: 'open',
+      cache,
+      fetchSnapshot: async () => {
+        fetchCount++
+        return { ok: true, snapshot: { mode: 'antigravity', provider: { state: 'ok', usedPercent: 15 } } }
+      },
+      renderSnapshot: snap => `bars:${snap.mode}:${snap.provider.usedPercent}`,
+      renderLoading: () => 'LOADING',
+      renderError: msg => `ERR:${msg}`,
+      now: () => now,
+    })
+    expect(body.innerHTML).toBe('bars:antigravity:15')
+    expect(fetchCount).toBe(1)
+
+    // 2. Switch immediately (within 30s) to a remote computer session using the same mode.
+    // It must NOT reuse or stick on the local computer's cached snapshot.
+    now += 2_000
+    activeSession = 'device:home-win:s-remote'
+    activeScope = 'home-win'
+    const remoteDeferred = deferred<{ ok: boolean; snapshot: TestSnapshot }>()
+    const remoteLoad = driveUsageDashboardLoad<TestSnapshot>({
+      body,
+      refreshBtn: btn,
+      sessionId: activeSession,
+      currentSessionId: () => activeSession,
+      scope: activeScope,
+      currentScope: () => activeScope,
+      expectedMode: 'antigravity',
+      reason: 'session-change',
+      cache,
+      fetchSnapshot: () => {
+        fetchCount++
+        return remoteDeferred.promise
+      },
+      renderSnapshot: snap => `bars:${snap.mode}:${snap.provider.usedPercent}`,
+      renderLoading: () => 'LOADING',
+      renderError: msg => `ERR:${msg}`,
+      now: () => now,
+    })
+    expect(body.innerHTML).toBe('LOADING')
+    expect(fetchCount).toBe(2)
+    remoteDeferred.resolve({
+      ok: true,
+      snapshot: { mode: 'antigravity', provider: { state: 'ok', usedPercent: 72 } },
+    })
+    await remoteLoad
+    expect(body.innerHTML).toBe('bars:antigravity:72')
+
+    // Both local and remote snapshots coexist across storage hydration without overwriting each other.
+    const hydrated = createUsageSnapshotCache<TestSnapshot>(storage)
+    expect(hydrated.get('antigravity', now, '')?.snapshot.provider.usedPercent).toBe(15)
+    expect(hydrated.get('antigravity', now, 'home-win')?.snapshot.provider.usedPercent).toBe(72)
+
+    // 3. Cold failure on another remote computer surfaces its error instead of keeping local bars.
+    activeSession = 'device:legacy-win:s-old'
+    activeScope = 'legacy-win'
+    await driveUsageDashboardLoad<TestSnapshot>({
+      body,
+      refreshBtn: btn,
+      sessionId: activeSession,
+      currentSessionId: () => activeSession,
+      scope: activeScope,
+      currentScope: () => activeScope,
+      expectedMode: 'antigravity',
+      reason: 'session-change',
+      cache,
+      fetchSnapshot: async () => { throw new Error('Update Klaus on that computer') },
+      renderSnapshot: snap => `bars:${snap.mode}:${snap.provider.usedPercent}`,
+      renderLoading: () => 'LOADING',
+      renderError: msg => `ERR:${msg}`,
+      now: () => now,
+    })
+    expect(body.innerHTML).toBe('ERR:Update Klaus on that computer')
+
+    // 4. Draft device switch while in-flight discards the stale scope reply.
+    activeSession = null
+    activeScope = 'home-win'
+    const staleDraft = deferred<{ ok: boolean; snapshot: TestSnapshot }>()
+    const inFlight = driveUsageDashboardLoad<TestSnapshot>({
+      body,
+      refreshBtn: btn,
+      sessionId: null,
+      currentSessionId: () => activeSession,
+      scope: 'home-win',
+      currentScope: () => activeScope,
+      expectedMode: null,
+      reason: 'open',
+      cache,
+      fetchSnapshot: () => staleDraft.promise,
+      renderSnapshot: snap => `bars:${snap.mode}:${snap.provider.usedPercent}`,
+      renderLoading: () => 'LOADING',
+      renderError: msg => `ERR:${msg}`,
+      now: () => now,
+    })
+    activeScope = ''
+    staleDraft.resolve({
+      ok: true,
+      snapshot: { mode: 'antigravity', provider: { state: 'ok', usedPercent: 99 } },
+    })
+    await inFlight
+    expect(body.innerHTML).toBe('LOADING')
+  })
 })

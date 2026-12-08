@@ -766,15 +766,16 @@ export class UsageService {
       try { await this.collect(undefined, mode); } catch { /* the next tick retries */ }
     }
   }
-  query(sessionId?: string, options?: { force?: boolean }): Promise<Json> {
+  query(sessionId?: string, options?: { force?: boolean; allowRenewal?: boolean }): Promise<Json> {
     if (this.closed) return Promise.reject(new Error('Usage service closed'));
     const force = options?.force === true;
+    const allowRenewal = options?.allowRenewal !== false;
     const mode = this.deps.authMode(sessionId);
     const pending = mode === 'subscription'
       ? this.claudeQuery(force)
       : mode === 'antigravity'
         ? this.antigravityQuery(force)
-        : this.collect(sessionId, mode);
+        : this.collect(sessionId, mode, force, allowRenewal);
     this.jobs.add(pending); void pending.catch(() => {}).finally(() => this.jobs.delete(pending)); return pending;
   }
   /** Authentication mutations invalidate completed reads and pending writes together. */
@@ -901,7 +902,7 @@ export class UsageService {
       return await this.deps.request('qwenwork/usage', {}, this.abort.signal);
     }
   }
-  private async collect(sessionId?: string, forcedMode?: string, forceRefresh = false): Promise<Json> {
+  private async collect(sessionId?: string, forcedMode?: string, forceRefresh = false, allowRenewal = true): Promise<Json> {
     const mode = forcedMode ?? this.deps.authMode(sessionId); let provider: JsonObject;
     try {
       switch (mode) {
@@ -934,7 +935,7 @@ export class UsageService {
           const answer = object(await this.deps.request('bailian/usage', {}, this.abort.signal));
           const renewal = string(answer.renewalUrl);
           provider = bailianUsage(answer);
-          if (renewal && this.deps.onRenewal) this.deps.onRenewal(renewal);
+          if (allowRenewal && renewal && this.deps.onRenewal) this.deps.onRenewal(renewal);
           break;
         }
         case 'minimax': provider = minimaxUsage(await this.deps.request('minimax/usage', {}, this.abort.signal)); break;

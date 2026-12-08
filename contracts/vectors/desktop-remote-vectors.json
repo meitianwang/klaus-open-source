@@ -1,5 +1,5 @@
 {
-  "reason": "Desktop remote execution dispatches headless session, attachment/pasted-text transfer, and engine-backed workspace, git, search, and PTY capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay without window-owned panel forwarding.",
+  "reason": "Desktop remote execution dispatches headless session, attachment/pasted-text transfer, active-source usage, and engine-backed workspace, git, search, and PTY capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay without window-owned panel forwarding.",
   "protocolVersion": 1,
   "feature": {
     "desktopSessions": 1
@@ -38,7 +38,8 @@
     "engine:workspaceFileSearch",
     "engine:workspaceFileSearchSessionStart",
     "engine:workspaceFileSearchSessionQuery",
-    "engine:workspaceFileSearchSessionStop"
+    "engine:workspaceFileSearchSessionStop",
+    "usage:subscriptions"
   ],
   "requiredEvents": [
     "chat:event:batch",

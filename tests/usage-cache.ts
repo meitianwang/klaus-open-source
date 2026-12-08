@@ -2,9 +2,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
+import { ChannelRegistry } from '../main/ipc/registry';
+import { registerUsageHandlers } from '../main/ipc/handlers/usage';
+import { RemoteExecutionHost } from '../main/services/remote-execution-host';
 import { object, type JsonObject } from '../main/services/service-types';
 import { SubscriptionAuthService } from '../main/services/subscription-auth';
 import { antigravityUsageCacheKey, claudeUsageCacheKey, codexWindows, cursorUsage, qoderUsage, UsageService, type UsageDeps } from '../main/services/usage';
+import { WorkspaceStore } from '../main/services/workspaces';
 import { assert, assertDeepEqual, assertEqual, type Harness } from './harness';
 
 function testJwt(claims: JsonObject): string {
@@ -568,6 +572,78 @@ export function registerUsageCacheTests(h: Harness): void {
       assertDeepEqual(legacySynced, { accessToken: workspaceAccess, accountId: 'ws-team' }, 'legacy entry without source follows newer workspace token for the same user');
     } finally {
       await auth.close();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  h.test('remote desktop execution exposes usage:subscriptions as a headless read without opening renewal browser tabs', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'klaus-remote-usage-'));
+    const openedRenewals: string[] = [];
+    const seenSessions: Array<string | undefined> = [];
+    const seenForce: boolean[] = [];
+    let currentMode = 'antigravity';
+    const usage = service({
+      authMode: sid => {
+        seenSessions.push(sid);
+        return currentMode;
+      },
+      onRenewal: url => { openedRenewals.push(url); },
+      request: async (method, params) => {
+        if (method === 'antigravity/usage') {
+          seenForce.push(object(params).force === true);
+          return {
+            signedIn: true,
+            accounts: [{ id: 'ag-win', label: 'win@example.test', isCurrent: true, state: 'ok', windows: [{ id: 'five-hour', groupLabel: 'Gemini Models', source: 'summary', windowKind: 'duration', windowToken: '5h', usedPercent: 24 }] }],
+          };
+        }
+        if (method === 'bailian/usage') {
+          return { state: 'expired', renewalUrl: 'https://bailian.console.example/renew' };
+        }
+        return {};
+      },
+    });
+    const registry = new ChannelRegistry();
+    registerUsageHandlers(registry, usage);
+    const workspaces = new WorkspaceStore({
+      configRoot: temp,
+      onSessionWorkdirChanged: () => {},
+      push: () => {},
+      pickDirectory: async () => null,
+    });
+    const host = new RemoteExecutionHost({
+      configRoot: temp,
+      workspaces,
+      headlessRegistry: registry,
+      requestEngine: async () => ({}),
+      push: () => {},
+      sideQuestion: async () => ({ response: '' }),
+    });
+    try {
+      const controller = new AbortController();
+      const remoteResult = await host.invoke('usage:subscriptions', [{ sessionId: 'sess-win-1', force: true }], {
+        owner: { engine: {}, generation: 1 },
+        signal: controller.signal,
+        desktopClientId: 'mac-client-1',
+      });
+      assertEqual(object(remoteResult).ok, true, 'remote usage:subscriptions returns ok envelope');
+      assertEqual(snapshot(remoteResult).mode, 'antigravity', 'remote usage snapshot carries active mode');
+      assertDeepEqual(seenSessions, ['sess-win-1'], 'unwrapped sessionId reaches remote UsageService');
+      assertDeepEqual(seenForce, [true], 'force refresh flag reaches remote UsageService');
+
+      currentMode = 'bailian';
+      await host.invoke('usage:subscriptions', [{ sessionId: 'sess-win-1' }], {
+        owner: { engine: {}, generation: 1 },
+        signal: controller.signal,
+        desktopClientId: 'mac-client-1',
+      });
+      assertDeepEqual(openedRenewals, [], 'remote headless usage query must not open browser tabs on the remote host');
+
+      const localHandler = registry.lookup('usage:subscriptions')!;
+      await localHandler({ role: 'main', senderId: 1, channel: 'usage:subscriptions', args: [{ sessionId: 'sess-local-1' }] });
+      assertDeepEqual(openedRenewals, ['https://bailian.console.example/renew'], 'local main-window usage query still triggers console renewal');
+    } finally {
+      await host.close();
+      await usage.close();
       rmSync(temp, { recursive: true, force: true });
     }
   });

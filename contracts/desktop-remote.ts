@@ -71,6 +71,7 @@ export const DESKTOP_REMOTE_CHANNELS = [
   'trae-auth:status', 'trae-auth:models',
   'workbuddy-auth:status', 'workbuddy-auth:models',
   'zhipu-auth:status', 'zhipu-auth:models',
+  'usage:subscriptions',
 ] as const;
 
 export const DESKTOP_REMOTE_EVENTS = [

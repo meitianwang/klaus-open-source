@@ -19165,6 +19165,7 @@ permissionSelectApi = mountPermissionSelect(permissionSelectRoot)
 
 type ComposerPreferencesSnapshot = {
   sessionId: string | null
+  hostId?: string | null
   source: string
   items: MainModelItem[]
   mode: string
@@ -19376,7 +19377,7 @@ async function refreshComposerPreferences() {
     // (max, through a model with no ladder, came back as high for good).
     const normalizedPermission = permission ? permissionPresetFromResponse(permission)
       : composerPreferencesSnapshot?.sessionId === sessionId ? composerPreferencesSnapshot.permissionMode : null
-    composerPreferencesSnapshot = { sessionId, source, items, mode, unavailable, thinkingLevel, ultraMode: ultraMode.enabled, orchestrationMode: orchestrationMode.enabled, fastMode: fastMode.enabled, fastModeSupported: fastMode.supported, fastModeBilling: fastMode.billing, permissionMode: normalizedPermission,
+    composerPreferencesSnapshot = { sessionId, hostId, source, items, mode, unavailable, thinkingLevel, ultraMode: ultraMode.enabled, orchestrationMode: orchestrationMode.enabled, fastMode: fastMode.enabled, fastModeSupported: fastMode.supported, fastModeBilling: fastMode.billing, permissionMode: normalizedPermission,
       permissionAvailable: permission !== null }
     cacheComposerPreferences(composerPreferencesSnapshot)
     if (catalogItems && saved?.mode) void reconcileUnavailableComposerModel(sessionId, source, saved.mode, mode, items)
@@ -19386,8 +19387,8 @@ async function refreshComposerPreferences() {
     if (revision !== composerPreferencesRevision) return
     // Keep the last known rows for this source: a failed refresh must not blank
     // a picker the cache can still serve.
-    const keep = composerPreferencesSnapshot?.sessionId === sessionId ? composerPreferencesSnapshot : null
-    composerPreferencesSnapshot = keep ?? { sessionId, source: '', items: [], mode: '', unavailable: true, thinkingLevel: 'medium', ultraMode: false, orchestrationMode: false, fastMode: false, permissionMode: null, permissionAvailable: false }
+    const keep = composerPreferencesSnapshot?.sessionId === sessionId && (composerPreferencesSnapshot.hostId ?? null) === hostId ? composerPreferencesSnapshot : null
+    composerPreferencesSnapshot = keep ?? { sessionId, hostId, source: '', items: [], mode: '', unavailable: true, thinkingLevel: 'medium', ultraMode: false, orchestrationMode: false, fastMode: false, permissionMode: null, permissionAvailable: false }
     applyComposerPreferences(composerPreferencesSnapshot)
   }
 }
@@ -22413,30 +22414,42 @@ type UsageSnapshotPayload = Parameters<typeof renderUsageSnapshot>[0]
 const usageSnapshotCache = createUsageSnapshotCache<UsageSnapshotPayload>(typeof localStorage !== 'undefined' ? localStorage : null)
 const sessionUsageModes = new Map<string, string>()
 
-function resolveExpectedUsageMode(sessionId: string | null | undefined): string | null {
+function usageSessionModeKey(sessionId: string | null | undefined, scope: string): string {
+  return `${scope}::${sessionId || ''}`
+}
+
+function resolveExpectedUsageMode(sessionId: string | null | undefined, scope: string): string | null {
   const key = sessionId || ''
-  if (composerPreferencesSnapshot && (composerPreferencesSnapshot.sessionId || '') === key && composerPreferencesSnapshot.source) {
+  if (
+    composerPreferencesSnapshot
+    && (composerPreferencesSnapshot.sessionId || '') === key
+    && (composerPreferencesSnapshot.hostId || '') === scope
+    && composerPreferencesSnapshot.source
+  ) {
     return composerPreferencesSnapshot.source
   }
-  return sessionUsageModes.get(key) ?? null
+  return sessionUsageModes.get(usageSessionModeKey(sessionId, scope)) ?? null
 }
 
 async function loadUsageDashboardInto(body: HTMLElement, popover?: HTMLElement | null, reason: UsageLoadReason = 'open') {
   const sessionId = window.currentSessionId
+  const scope = currentComposerHostId(sessionId) || ''
   const refreshBtn = (popover ?? body.closest('.usage-popover'))?.querySelector<HTMLElement>('[data-refresh]') ?? null
   await driveUsageDashboardLoad({
     body,
     refreshBtn,
     sessionId,
     currentSessionId: () => window.currentSessionId,
-    expectedMode: resolveExpectedUsageMode(sessionId),
+    scope,
+    currentScope: () => currentComposerHostId(window.currentSessionId) || '',
+    expectedMode: resolveExpectedUsageMode(sessionId, scope),
     reason,
     cache: usageSnapshotCache,
     fetchSnapshot: (sid, opts) => klausApi.usage?.subscriptions?.(sid, opts),
     renderSnapshot: renderUsageSnapshot,
     renderLoading: () => (window as { klsLoading?: { render: () => string } }).klsLoading!.render(),
     renderError: message => `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))} · ${escapeHtml(message)}</div>`,
-    onResolvedMode: (sid, mode) => { sessionUsageModes.set(sid || '', mode) },
+    onResolvedMode: (sid, mode, resolvedScope) => { sessionUsageModes.set(usageSessionModeKey(sid, resolvedScope), mode) },
   })
 }
 
@@ -22483,6 +22496,7 @@ function openUsageDashboard(anchorBtn: HTMLElement) {
     document.removeEventListener('click', onDocClick)
     window.removeEventListener('klaus:auth-mode-changed', onAuthChange)
     window.removeEventListener('klaus:session-change', onSessionChange)
+    window.removeEventListener('klaus:draft-device-changed', onSessionChange)
     unsubscribePreferences?.()
   }
   registerOverlay('usage-popover', close)
@@ -22493,6 +22507,7 @@ function openUsageDashboard(anchorBtn: HTMLElement) {
   document.addEventListener('click', onDocClick)
   window.addEventListener('klaus:auth-mode-changed', onAuthChange)
   window.addEventListener('klaus:session-change', onSessionChange)
+  window.addEventListener('klaus:draft-device-changed', onSessionChange)
   pop.querySelector('[data-refresh]')?.addEventListener('click', (e) => { e.stopPropagation(); void loadUsageDashboardInto(body, pop, 'refresh') })
   void loadUsageDashboardInto(body, pop, 'open')
 }
