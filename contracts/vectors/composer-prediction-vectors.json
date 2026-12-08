@@ -9,10 +9,10 @@
     ]
   },
   "configuration": {
-    "reason": "The prompt source is chosen per request. A stored subscription credential on the plan that covers these calls keeps the provider-configured prompt, reasoning effort, kill switch, and model blacklist without client-side sampling suppression; every other account runs the prompt this app ships. A covered account never silently falls back to the bundled prompt when its configuration read fails.",
+    "reason": "The prompt source is chosen per request. A stored subscription credential on the covered tier uses the provider-configured prompt, reasoning effort, and model blacklist when the configuration endpoint returns an enabled configuration without client-side sampling suppression; every other account, or any remote configuration failure or disablement, runs the prompt this app ships so suggestions never fail on subscription configuration.",
     "paths": {
       "subscription": {
-        "selectedWhen": "stored Codex credential present and its token tier is pro",
+        "selectedWhen": "stored Codex credential present, its token tier is pro, and the configuration endpoint returns an enabled configuration",
         "modelSource": "any",
         "promptSource": "provider configuration endpoint",
         "promptVersion": "from configuration",
@@ -21,11 +21,10 @@
         "cacheScope": "account and user, permitting token refresh",
         "sampling": false,
         "modelBlacklist": "unsupported_models",
-        "serverKillSwitch": "is_enabled",
-        "configurationFailure": "configuration_unavailable, never the bundled prompt"
+        "configurationFailure": "falls back to the bundled prompt and caches the outcome for cacheMs"
       },
       "bundled": {
-        "selectedWhen": "no stored credential, or a tier other than pro",
+        "selectedWhen": "no readable stored credential, a tier other than pro, or any rejected, rate-limited, unreachable, malformed, or disabled remote configuration",
         "promptSource": "bundled",
         "promptVersion": "5",
         "effort": "high",
@@ -52,9 +51,9 @@
     "modelSwitch": "preserve settled and in-flight suggestions for the same turn; retry only model-dependent failures when the model or source changes"
   },
   "generation": {
-    "context": "full parent conversation",
+    "context": "full parent conversation when running on the conversation's main model (reusing its prompt cache), or compact visible conversation when routed to a distinct configured feature_models.prediction target",
     "sideTaskContext": "visible side-task conversation only; inherited parent prefix is excluded and a side task without its own human work has no source turn",
-    "model": "parent model",
+    "model": "feature_models.prediction when ready, defaulting and falling back to the parent conversation model",
     "liveOffscreen": true,
     "tools": false,
     "hooks": false,

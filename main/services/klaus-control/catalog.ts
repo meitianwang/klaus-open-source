@@ -3529,7 +3529,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "featureModels",
-    "about": "The auxiliary task models (辅助任务模型): one global pick each for chat title generation, memory and dream maintenance, and the text refinement of dictation. Every slot defaults to an empty pick meaning the task follows the calling chat's main model; a slot can instead name an explicit source:modelId, possibly from another source than the chat's. Composer message predictions always run on the conversation's main model to reuse its prompt cache and expose only the enable switch in Settings → Preferences → Editor (the legacy prediction field on the bridge is retained for wire compatibility and ignored by prediction routing). title/memory are engine-bound: they publish to sessions as feature targets, and a configured target whose source or model became unavailable degrades silently to the chat's main model instead of failing the maintenance path. voiceRefinement never enters engine configuration; the host reads it when a dictation refinement starts, and a failed refinement keeps the recognizer text. In the UI title generation lives in Settings → Preferences → Conversation, speech refinement in Settings → Voice, and the memory slot in Settings → Dream. Engine-bound changes apply from the next call of running chats; the speech pick applies at the next dictation.",
+    "about": "The auxiliary task models (辅助任务模型): one global pick each for chat title generation, composer message predictions, memory and dream maintenance, and the text refinement of dictation. Every slot defaults to an empty pick meaning the task follows the calling chat's main model (reusing its prompt cache for message predictions); a slot can instead name an explicit source:modelId, possibly from another source than the chat's. title/prediction/memory are engine-bound: they publish to sessions as feature targets, and a configured target whose source or model became unavailable degrades silently to the chat's main model instead of failing the auxiliary task. voiceRefinement never enters engine configuration; the host reads it when a dictation refinement starts, and a failed refinement keeps the recognizer text. In the UI message predictions live in Settings → Preferences → Editor, title generation in Settings → Preferences → Conversation, speech refinement in Settings → Voice, and the memory slot in Settings → Dream. Engine-bound changes apply from the next call of running chats; the speech pick applies at the next dictation.",
     "reads": [
       {
         "action": "get",
@@ -3543,7 +3543,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "set",
         "channel": "settings:feature-models:set",
-        "args": "{ title?: string, prediction?: string, memory?: string, voiceRefinement?: string } — a partial patch; each supplied value is '' (follow the chat's main model) or 'source:modelId' where source is one of subscription|custom|codex|cursor|qoder|qwenwork|workbuddy|antigravity|trae|kiro|kimi|bailian|minimax|zhipu|ark and modelId names a model of that source. An invalid reference rejects the whole patch with feature_model_invalid. Changes to title/memory republish running sessions and apply from the next call; voiceRefinement applies at the next dictation refinement without a republish; prediction is retained only for wire compatibility while composer predictions always use the chat's main model.",
+        "args": "{ title?: string, prediction?: string, memory?: string, voiceRefinement?: string } — a partial patch; each supplied value is '' (follow the chat's main model) or 'source:modelId' where source is one of subscription|custom|codex|cursor|qoder|qwenwork|workbuddy|antigravity|trae|kiro|kimi|bailian|minimax|zhipu|ark and modelId names a model of that source. An invalid reference rejects the whole patch with feature_model_invalid. Changes to title/prediction/memory republish running sessions and apply from the next call; voiceRefinement applies at the next dictation refinement without a republish.",
         "confirm": false,
         "currentSession": false
       }
@@ -3806,7 +3806,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   'profile:activity': 'Owner profile dashboard projection of aggregate activity across conversation history; current-chat provider allowance remains available through account.usage.',
   'composer:prediction': 'Owner composer suggestion transport tied to the visible session, turn and renderer; agents use the existing conversation tools.',
   'composer:prediction:source': 'Owner composer discovery of the active suggestion turn and source; an agent cannot acquire the renderer-bound suggestion lifecycle.',
-  'composer:prediction:availability': 'The composer suggestion UI reads the editor preference, engine capability and, for a covered subscription account, that account\'s own suggestion readiness; this creates no model-control capability.',
+  'composer:prediction:availability': 'The composer suggestion UI reads the editor preference and engine capability; this creates no model-control capability.',
   'composer:prediction:cancel': 'Owner composer lifecycle cancellation for its renderer-bound suggestion request.',
   ...Object.fromEntries([
     ...DESKTOP_PET_CHANNELS,

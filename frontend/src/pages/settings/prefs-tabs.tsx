@@ -14,7 +14,7 @@ import {
 } from '../../../../shared/notification-preferences'
 import { useSettingsSnapshot } from './settings-snapshot'
 import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
-import { TITLE_FEATURE_MODEL_ROW } from './feature-models-state'
+import { PREDICTION_FEATURE_MODEL_ROW, TITLE_FEATURE_MODEL_ROW } from './feature-models-state'
 import { RuntimeSettingsTab } from './runtime-tab'
 
 const w = () => window as any
@@ -103,7 +103,6 @@ export function PreferencesTab() {
   const [reloadSequence, setReloadSequence] = useState(0)
   const [busyKey, setBusyKey] = useState('')
   const [busyStyles, setBusyStyles] = useState(false)
-  const [predictionReason, setPredictionReason] = useState('')
   const wsAreaRef = useRef<HTMLTextAreaElement>(null)
   useSettingsDraftSync(data?.wsExcludes ?? '', wsAreaRef)
   const powerRef = useRef<PowerSaveSnapshot | null>(null)
@@ -178,10 +177,6 @@ export function PreferencesTab() {
   }, [reloadSequence, t, beginRead])
 
   useEffect(() => {
-    let current = true
-    void w().klaus.composerPredictions.availability().then((reply: any) => {
-      if (current) setPredictionReason(reply.available || reply.reason === 'disabled' ? '' : reply.reason || 'unavailable')
-    }).catch(() => { if (current) setPredictionReason('unavailable') })
     const off = w().klaus.on.appPreferencesChanged?.(({ key }: { key: string }) => {
       if (
         key === 'composer_predictions_enabled'
@@ -189,8 +184,8 @@ export function PreferencesTab() {
         || key === NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY
       ) setReloadSequence(value => value + 1)
     })
-    return () => { current = false; off?.() }
-  }, [reloadSequence])
+    return () => { off?.() }
+  }, [])
 
 
   if (!data) {
@@ -229,7 +224,7 @@ export function PreferencesTab() {
               if (!(await kvSet('composer_predictions_enabled', checked ? 'on' : 'off'))) setData(prev => prev && { ...prev, predictions: previous })
             } finally { setBusyKey('') }
           })}
-          {predictionReason && <p className={styles['prediction-notice']} role="status">{t(`composer_prediction_${['engine_unavailable', 'configuration_unavailable', 'configuration_disabled'].includes(predictionReason) ? predictionReason : 'unavailable'}`)}</p>}
+          <FeatureModelRow row={PREDICTION_FEATURE_MODEL_ROW} model={featureModels} />
         </div>
       </div>
       <div className="settings-section">

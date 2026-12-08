@@ -11,6 +11,12 @@ export const TITLE_FEATURE_MODEL_ROW = {
   labelKey: 'feature_model_title',
 } as const
 
+export const PREDICTION_FEATURE_MODEL_ROW = {
+  slot: 'prediction',
+  field: 'prediction',
+  labelKey: 'feature_model_prediction',
+} as const
+
 export const MEMORY_FEATURE_MODEL_ROW = {
   slot: 'memory',
   field: 'memory',
@@ -27,6 +33,7 @@ export const FEATURE_MODEL_ROWS = [TITLE_FEATURE_MODEL_ROW] as const
 
 export const ALL_FEATURE_MODEL_ROWS = [
   TITLE_FEATURE_MODEL_ROW,
+  PREDICTION_FEATURE_MODEL_ROW,
   MEMORY_FEATURE_MODEL_ROW,
   VOICE_REFINEMENT_FEATURE_MODEL_ROW,
 ] as const
@@ -36,7 +43,7 @@ export type FeatureModelSlot = FeatureModelRow['slot']
 export type FeatureModelField = FeatureModelRow['field']
 export type FeatureModelValues = Record<FeatureModelField, string>
 
-export const EMPTY_FEATURE_MODEL_VALUES: FeatureModelValues = { title: '', memory: '', voiceRefinement: '' }
+export const EMPTY_FEATURE_MODEL_VALUES: FeatureModelValues = { title: '', prediction: '', memory: '', voiceRefinement: '' }
 
 /** Parse a stored "source:modelId" pick; anything else means "follow the chat model". */
 export function parseFeatureModelReference(stored: string): ModelTierReference | null {

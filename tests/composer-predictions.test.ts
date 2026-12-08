@@ -121,9 +121,11 @@ void (async () => {
     assert.notEqual(f.calls[0]?.prompt, predictionPrompt(), 'the bundled prompt must not replace provider configuration');
     await f.service.close();
   });
-  await h.test('a covered subscription keeps the server kill switch and its model blacklist', async () => {
+  await h.test('a covered subscription enforces its active model blacklist and falls back to the bundled prompt when remote configuration is disabled', async () => {
     const disabled = fixture(); disabled.state.config.is_enabled = false;
-    assert.equal((await disabled.predict()).reason, 'disabled'); assert.equal(disabled.calls.length, 0);
+    assert.deepEqual(await disabled.predict(), { suggestion: 'Continue with the next step.' });
+    assert.equal(disabled.calls[0]?.prompt, predictionPrompt());
+    assert.equal(disabled.calls[0]?.effort, PREDICTION_EFFORT);
     await disabled.service.close();
     const blocked = fixture(); Object.assign(blocked.state.config, { unsupported_models: ['model-a'] });
     assert.equal((await blocked.predict()).reason, 'unsupported_model'); assert.equal(blocked.calls.length, 0);
@@ -135,19 +137,65 @@ void (async () => {
     assert.equal((await otherModel.predict()).suggestion, 'Continue with the next step.');
     await otherModel.service.close();
   });
-  await h.test('a covered subscription never falls back to the bundled prompt when configuration fails', async () => {
+  await h.test('a covered subscription falls back to the bundled prompt and caches the failure when remote configuration fails', async () => {
     let fetches = 0;
     const f = fixture({ fetch: (async () => { fetches++; throw new Error('private configuration diagnostic'); }) as typeof fetch });
-    assert.equal((await f.predict()).reason, 'configuration_unavailable');
-    assert.equal((await f.predict()).reason, 'configuration_unavailable');
-    assert.equal(f.calls.length, 0, 'no inference may run without provider configuration');
-    assert.equal(fetches, 1, 'a failure is cached until the entry expires');
-    assert(!JSON.stringify(await f.predict()).includes('private'), 'the cause must not leak');
+    assert.deepEqual(await f.predict(), { suggestion: 'Continue with the next step.' });
+    assert.equal(f.calls[0]?.prompt, predictionPrompt());
+    assert.equal(f.calls[0]?.effort, PREDICTION_EFFORT);
+    f.state.context.turnId = 'turn-b';
+    await f.service.invalidateSession('session-a');
+    assert.deepEqual(await f.predict(), { suggestion: 'Continue with the next step.' });
+    assert.equal(fetches, 1, 'a failed configuration probe is cached until the entry expires');
     await f.service.close();
     const malformed = fixture({ fetch: (async () => new Response('{}')) as typeof fetch });
-    assert.equal((await malformed.predict()).reason, 'configuration_unavailable');
-    assert.equal(malformed.calls.length, 0, 'a malformed configuration must not fall back either');
+    assert.deepEqual(await malformed.predict(), { suggestion: 'Continue with the next step.' });
+    assert.equal(malformed.calls[0]?.prompt, predictionPrompt());
     await malformed.service.close();
+    for (const status of [429, 500, 503]) {
+      const serverFailure = fixture({ fetch: (async () => new Response('{"detail":"error"}', { status })) as typeof fetch });
+      assert.deepEqual(await serverFailure.predict(), { suggestion: 'Continue with the next step.' }, `HTTP ${status}`);
+      assert.equal(serverFailure.calls[0]?.prompt, predictionPrompt());
+      await serverFailure.service.close();
+    }
+  });
+  await h.test('a stale pro token whose account is no longer covered on the server takes the bundled path', async () => {
+    for (const status of [401, 403, 404]) {
+      let fetches = 0;
+      const f = fixture({
+        fetch: (async () => {
+          fetches++;
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      });
+      Object.assign(f.state.context, { provider: 'qwen', source: 'qoder' });
+      assert.deepEqual(await f.service.availability(), { available: true }, `HTTP ${status} availability`);
+      assert.deepEqual(await f.predict(), { suggestion: 'Continue with the next step.' }, `HTTP ${status} predict`);
+      assert.equal(f.calls[0]?.prompt, predictionPrompt());
+      assert.equal(f.calls[0]?.effort, PREDICTION_EFFORT);
+      f.state.context.turnId = 'turn-b';
+      await f.service.invalidateSession('session-a');
+      assert.deepEqual(await f.predict(), { suggestion: 'Continue with the next step.' });
+      assert.equal(fetches, 1, `HTTP ${status} uncovered result is cached for the configuration TTL`);
+      f.state.now = 300_000;
+      f.state.context.turnId = 'turn-c';
+      await f.service.invalidateSession('session-a');
+      await f.predict();
+      assert.equal(fetches, 2, `HTTP ${status} rechecks coverage after TTL expiry`);
+      await f.service.close();
+    }
+  });
+  await h.test('an unreadable or expired subscription credential does not block the bundled path', async () => {
+    const f = fixture({
+      codexAccessToken: async () => { throw new Error('Codex token refresh failed (HTTP 401)'); },
+    });
+    Object.assign(f.state.context, { provider: 'gemini', source: 'antigravity' });
+    assert.deepEqual(await f.service.availability(), { available: true });
+    assert.deepEqual(await f.predict(), { suggestion: 'Continue with the next step.' });
+    assert.equal(f.calls[0]?.prompt, predictionPrompt());
+    assert.equal(f.calls[0]?.effort, PREDICTION_EFFORT);
+    assert.equal(f.requests.length, 0);
+    await f.service.close();
   });
   await h.test('a covered subscription ignores provider sample rates and always generates when enabled', async () => {
     const f = fixture();
@@ -243,22 +291,23 @@ void (async () => {
       await f.service.close();
     }
   });
-  await h.test('availability reports provider readiness only for a covered subscription', async () => {
+  await h.test('availability depends only on the editor preference and engine capability without probing subscription configuration', async () => {
     const shipped = bundled({ context: () => { throw new Error('availability must not read conversation context'); } });
     assert.deepEqual(await shipped.service.availability(), { available: true });
     assert.equal(shipped.requests.length, 0); await shipped.service.close();
     const plus = fixture({ codexAccessToken: uncovered('plus') });
     assert.deepEqual(await plus.service.availability(), { available: true });
-    assert.equal(plus.requests.length, 0, 'an uncovered tier must not read provider configuration');
+    assert.equal(plus.requests.length, 0, 'availability must not read provider configuration');
     await plus.service.close();
-    const covered = fixture();
+    let credentialReads = 0;
+    const covered = fixture({
+      codexAccessToken: () => { credentialReads++; return { accessToken: token(), accountId: 'account-a' }; },
+      fetch: (async () => new Response('{"detail":"quota"}', { status: 429 })) as typeof fetch,
+    });
     assert.deepEqual(await covered.service.availability(), { available: true });
-    assert.equal(covered.requests[0]?.url, PREDICTIONS_CONFIG_URL);
+    assert.equal(credentialReads, 0, 'availability must not touch subscription credentials');
+    assert.equal(covered.requests.length, 0, 'availability must not probe the remote configuration endpoint');
     await covered.service.close();
-    const off = fixture({ fetch: (async () => new Response(JSON.stringify({ is_enabled: false, prompt: 'p', prompt_version: 'v', prediction_reasoning_effort: '' }))) as typeof fetch });
-    assert.deepEqual(await off.service.availability(), { available: false, reason: 'configuration_disabled' }); await off.service.close();
-    const unreachable = fixture({ fetch: (async () => new Response('{}')) as typeof fetch });
-    assert.deepEqual(await unreachable.service.availability(), { available: false, reason: 'configuration_unavailable' }); await unreachable.service.close();
     const switched = fixture({ enabled: () => false });
     assert.deepEqual(await switched.service.availability(), { available: false, reason: 'disabled' }); await switched.service.close();
   });
@@ -444,15 +493,18 @@ void (async () => {
     const closing = pending.service.close().then(() => { drained = true; }); await flush(); assert(signal.aborted); assert.equal(drained, false);
     gate.resolve({ suggestion: 'late result' }); await closing; assert.equal((await prediction).reason, 'closed'); assert.equal((await pending.predict()).reason, 'closed');
   });
-  await h.test('closing availability aborts a pending configuration read and prevents later requests', async () => {
+  await h.test('closing aborts a pending configuration or credential read and prevents later requests', async () => {
     const fetchGate = deferred<Response>(); let fetchSignal!: AbortSignal;
     const f = fixture({ fetch: (async (_url, init) => { fetchSignal = init?.signal as AbortSignal; return fetchGate.promise; }) as typeof fetch });
-    const availability = f.service.availability(); await flush(); let drained = false;
+    const prediction = f.predict(); await flush(); let drained = false;
     const closing = f.service.close().then(() => { drained = true; }); await flush(); assert(fetchSignal.aborted); assert.equal(drained, false);
-    fetchGate.resolve(new Response(JSON.stringify(f.state.config))); await closing; assert.deepEqual(await availability, { available: false, reason: 'closed' });
+    fetchGate.resolve(new Response(JSON.stringify(f.state.config))); await closing;
+    assert.equal((await prediction).reason, 'closed');
+    assert.deepEqual(await f.service.availability(), { available: false, reason: 'closed' });
     const credentials = deferred<PredictionCredentials | null>(); const pending = fixture({ codexAccessToken: () => credentials.promise });
-    const status = pending.service.availability(); await flush(); await pending.service.close(); credentials.resolve(pending.state.credentials);
-    assert.deepEqual(await status, { available: false, reason: 'closed' }); assert.equal(pending.requests.length, 0);
+    const inFlight = pending.predict(); await flush(); await pending.service.close(); credentials.resolve(pending.state.credentials);
+    assert.equal((await inFlight).reason, 'closed');
+    assert.deepEqual(await pending.service.availability(), { available: false, reason: 'closed' }); assert.equal(pending.requests.length, 0);
   });
   await h.test('closing while a capability read is pending resolves as closed and prevents later requests', async () => {
     const gate = deferred<boolean>(); let started = false;

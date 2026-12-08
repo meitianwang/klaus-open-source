@@ -51,7 +51,10 @@ w.settingsApi = {
   models: {
     tierOptions: async () => ({
       ok: true,
-      sources: [{ source: 'codex', status: 'ready', options: [{ modelId: 'gpt-5', label: 'GPT-5', value: 'gpt-5' }] }],
+      sources: [
+        { source: 'codex', status: 'ready', options: [{ modelId: 'gpt-5', label: 'GPT-5', value: 'gpt-5' }] },
+        { source: 'qoder', status: 'ready', options: [{ modelId: 'qfmodel', label: 'Qwen3.8-Flash', value: 'qfmodel' }] },
+      ],
     }),
   },
 }
@@ -110,23 +113,23 @@ async function mount() {
   w.showToast = (message: string) => { toasts.push(message) }
   root.render(<PreferencesTab />)
   await until(() => document.querySelector('#pref-predictions') && !toggle().disabled, 'preferences loaded')
+  await until(() => (document.querySelector('#feature-model-prediction-source') as any)?.__klsSelect, 'prediction model row bound')
   await until(() => (document.querySelector('#feature-model-title-source') as any)?.__klsSelect, 'title model row bound')
   await settle()
 }
-async function notice(reason: string, expected: string) {
-  availability = { available: false, reason }
-  publish()
-  await until(() => document.querySelector('[role="status"]')?.textContent === expected, reason)
-  assert(toggle().checked && !toggle().disabled, `${reason} leaves the persisted editor preference enabled and editable`)
-  assert(document.querySelector('[role="status"]')?.textContent === expected, `${reason} has an explicit localized availability notice`)
-}
 async function run() {
+  featureModels.prediction = 'qoder:qfmodel'
   await mount()
   assert(toggle().checked, 'An absent editor preference defaults to enabled')
   assert(find('#pref-predictions-label').textContent === 'Show predictions', 'English prediction label is exact')
-  assert(find('#pref-predictions-desc').textContent === 'Predict your next message based on the conversation.', 'English prediction description is exact')
+  assert(find('#pref-predictions-desc').textContent === 'Suggest your next message in the input box based on the conversation', 'English prediction description is exact')
   assert(toggle().getAttribute('aria-labelledby') === 'pref-predictions-label' && toggle().getAttribute('aria-describedby') === 'pref-predictions-desc', 'The production switch exposes its visible label and description accessibly')
-  assert(!document.querySelector('#feature-model-prediction-label') && !document.querySelector('#feature-model-prediction-source') && !document.querySelector('#feature-model-prediction-model'), 'Preferences → Editor exposes only the enable switch without a prediction model selector')
+  assert(find('#feature-model-prediction-label').textContent === 'Message predictions', 'English prediction model row label is exact')
+  assert(find('#feature-model-prediction-label').closest('.settings-section')?.querySelector('.settings-section-title')?.textContent === 'Editor', 'The prediction model row lives in Preferences → Editor')
+  assert(find('#feature-model-prediction-source').closest('.pref-row')?.previousElementSibling?.querySelector('#pref-predictions'), 'The prediction model row sits directly below the Show predictions toggle')
+  assert((find('#feature-model-prediction-source') as any).__klsSelect.getValue() === 'qoder', 'A stored prediction model pick restores its selected source')
+  assert((find('#feature-model-prediction-model') as any).__klsSelect.getValue() === 'qfmodel', 'A stored prediction model pick restores its selected model')
+  assert(!document.querySelector('[role="status"]'), 'Preferences → Editor renders no subscription configuration status notice')
   assert(find('#feature-model-title-label').closest('.settings-section')?.querySelector('.settings-section-title')?.textContent === 'Conversation', 'The title model row lives in Preferences → Conversation')
   assert(find('#feature-model-title-source').closest('.pref-row')?.previousElementSibling?.querySelector('#pref-output-style'), 'The title model row follows the reply style row')
   assert(!document.querySelector('#runtime-search'), 'Merged runtime settings omit the web search row')
@@ -137,9 +140,20 @@ async function run() {
   window.dispatchEvent(new Event('klaus:lang-change'))
   await until(() => find('#pref-predictions-label').textContent === '显示预测内容', 'Chinese preference label')
   assert(find('#pref-predictions-label').textContent === '显示预测内容', 'Chinese prediction label is exact')
-  assert(find('#pref-predictions-desc').textContent === '根据对话内容预测你的下一条消息', 'Chinese prediction description is exact')
-  assert(!document.querySelector('#feature-model-prediction-label') && !document.querySelector('#feature-model-prediction-source'), 'Chinese Preferences → Editor also omits any prediction model selector')
+  assert(find('#pref-predictions-desc').textContent === '根据当前对话，在输入框中提供下一条消息建议', 'Chinese prediction description is exact')
+  assert(find('#feature-model-prediction-label').textContent === '消息推荐', 'Chinese prediction model row label is exact')
   await native({ capture: 'prediction-settings-zh' })
+
+  ;(find('#feature-model-prediction-source') as any).__klsSelect.setValue('codex', { silent: false })
+  await until(() => featureModels.prediction === '' && (find('#feature-model-prediction-model') as any)?.__klsSelect?.getValue() === '', 'selecting another prediction source prepares its model picker')
+  await settle(40)
+  ;(find('#feature-model-prediction-model') as any).__klsSelect.setValue('gpt-5', { silent: false })
+  await until(() => featureModels.prediction === 'codex:gpt-5', 'selecting a prediction model persists source:modelId')
+  assert(JSON.stringify(featureModelWrites.at(-1)) === JSON.stringify({ prediction: 'codex:gpt-5' }), 'Selecting a prediction model writes feature_models.prediction')
+  await settle(40)
+  ;(find('#feature-model-prediction-source') as any).__klsSelect.setValue('', { silent: false })
+  await until(() => featureModels.prediction === '', 'selecting follow-main clears feature_models.prediction')
+  assert(JSON.stringify(featureModelWrites.at(-1)) === JSON.stringify({ prediction: '' }), 'Selecting follow-main clears feature_models.prediction')
 
   toggle().focus()
   await native({ key: 'Space' })
@@ -164,24 +178,12 @@ async function run() {
   publish()
   await until(() => toggle().checked && !toggle().disabled, 'external enabled preference')
   assert(writes.length === priorWrites, 'An external preference notification refreshes the checkbox without writing it back')
-  await notice('engine_unavailable', '当前运行的应用暂不支持预测内容，请更新后重新启动。')
-  await native({ capture: 'prediction-settings-engine-unavailable' })
-  // Only a covered subscription reads provider configuration, so these two reach
-  // the page for that account alone.
-  await notice('configuration_unavailable', '无法获取订阅服务的预测配置，请稍后重试。')
-  await native({ capture: 'prediction-settings-configuration-unavailable' })
-  await notice('configuration_disabled', '订阅服务暂未启用预测内容。')
-  await native({ capture: 'prediction-settings-configuration-disabled' })
-  await notice('unavailable', '预测内容暂不可用，请检查模型来源是否已连接。')
-  await native({ capture: 'prediction-settings-unavailable' })
-  // availability() never reads conversation context, so per-turn reasons such as
-  // plan_mode cannot reach this page; an unrecognized reason still needs copy.
-  await notice('some_future_reason', '预测内容暂不可用，请检查模型来源是否已连接。')
-  await native({ capture: 'prediction-settings-unknown-reason' })
-  availability = { available: true }
-  publish()
-  await until(() => !document.querySelector('[role="status"]'), 'available configuration clears notice')
-  assert(toggle().checked && !document.querySelector('[role="status"]'), 'Restored availability removes the notice and retains the editor preference')
-  w.predictionSettingsResults = { passed: checks.length, checks, writes, toasts }
+  for (const reason of ['configuration_unavailable', 'configuration_disabled', 'engine_unavailable', 'unavailable']) {
+    availability = { available: false, reason }
+    publish()
+    await settle(40)
+    assert(!document.querySelector('[role="status"]'), `${reason} never displays a subscription configuration error notice in Preferences → Editor`)
+  }
+  w.predictionSettingsResults = { passed: checks.length, checks, writes, toasts, featureModelWrites }
 }
 w.predictionSettingsReady = run().catch(error => { w.predictionSettingsError = error?.stack || String(error); throw error })

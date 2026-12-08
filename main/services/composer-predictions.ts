@@ -14,18 +14,15 @@ export const PREDICTION_RESPONSE_SCHEMA = {
 /**
  * Two ways to obtain a suggestion prompt, chosen per request rather than per build.
  *
- * `subscription` keeps the provider-configured behaviour for a signed-in account on
- * the plan that already covers these calls: the prompt, its reasoning effort, and the
- * model blacklist come from that account's own configuration endpoint without
- * client-side sampling suppression.
- * `bundled` runs the prompt shipped with this app, for every other account.
- *
- * Which path a request takes depends on the stored credential and its tier alone.
- * The model source this conversation happens to use is irrelevant to that choice:
- * a covered account gets the provider configuration whatever the session runs on.
- *
- * A covered account must NOT silently fall back to the bundled path when its
- * configuration read fails: a configuration failure stays a failure.
+ * `subscription` uses the provider-configured prompt, reasoning effort, and model
+ * blacklist when a signed-in account on the covered tier returns an active
+ * configuration from that account's own configuration endpoint without client-side
+ * sampling suppression.
+ * `bundled` runs the prompt shipped with this app whenever no covered credential is
+ * stored or whenever the remote subscription configuration cannot be used (expired
+ * entitlement, quota or rate limit, transport failure, malformed payload, or
+ * disabled remote configuration), so suggestions never stall on remote subscription
+ * configuration errors.
  */
 export type PredictionPlan = 'subscription' | 'bundled';
 /** The stored subscription tier whose plan covers these suggestion calls. */
@@ -81,7 +78,12 @@ interface SubscriptionSource {
   plan: 'subscription'; context: PredictionContext; credentials: PredictionCredentials; principal: string; fingerprint: string;
 }
 interface BundledSource { plan: 'bundled'; context: PredictionContext; fingerprint: string }
-interface ConfigEntry { controller: AbortController; expiresAt: number; value: Promise<PredictionConfig | null> }
+type ConfigOutcome =
+  | { status: 'covered'; config: PredictionConfig }
+  | { status: 'uncovered' }
+  | { status: 'unavailable' };
+interface ConfigEntry { controller: AbortController; expiresAt: number; value: Promise<ConfigOutcome> }
+const uncoveredConfigStatuses = new Set([401, 403, 404]);
 interface SourceRead {
   sessionId: string; ownerId: number; controller: AbortController; promise: Promise<unknown>;
 }
@@ -196,15 +198,9 @@ export class ComposerPredictions {
       if (revision !== this.revision) return { available: false, reason: 'cancelled' };
       if (this.deps.supported && !(await this.deps.supported())) return { available: false, reason: 'engine_unavailable' };
       if (this.closed || revision !== this.revision) return { available: false, reason: this.closed ? 'closed' : 'cancelled' };
-      const credentials = await this.deps.codexAccessToken();
-      if (this.closed || revision !== this.revision) return { available: false, reason: this.closed ? 'closed' : 'cancelled' };
-      // Without a covered subscription this app ships its own prompt, so nothing
-      // else can make suggestions unavailable account-wide.
-      if (!this.coversPredictions(credentials)) return { available: true };
-      const config = await this.getConfig({ credentials: credentials!, principal: principalOf(credentials!) });
-      if (this.closed || revision !== this.revision) return { available: false, reason: this.closed ? 'closed' : 'cancelled' };
-      return !config ? { available: false, reason: 'configuration_unavailable' }
-        : config.is_enabled ? { available: true } : { available: false, reason: 'configuration_disabled' };
+      // This app always ships its own bundled prompt fallback, so remote subscription
+      // configuration or credential state never makes suggestions unavailable account-wide.
+      return { available: true };
     } catch { return { available: false, reason: 'unavailable' }; }
   }
 
@@ -362,6 +358,15 @@ export class ComposerPredictions {
     } catch { return empty(signal?.aborted ? 'cancelled' : 'unavailable'); }
   }
 
+  private async readCredentials(signal?: AbortSignal): Promise<PredictionCredentials | null> {
+    try {
+      return (await readUntilCancelled(() => this.deps.codexAccessToken(), signal)) ?? null;
+    } catch (error) {
+      if (this.closed || signal?.aborted) throw error;
+      return null;
+    }
+  }
+
   /**
    * Resolve the turn identity and which prompt source owns it in one read, so every
    * caller agrees on the plan and the fingerprint. The plan turns only on the stored
@@ -371,7 +376,7 @@ export class ComposerPredictions {
     try {
       const context = await this.readContext(sessionId, turnId, signal, requireModel);
       if ('suggestion' in context) return context;
-      const credentials = await readUntilCancelled(() => this.deps.codexAccessToken(), signal);
+      const credentials = await this.readCredentials(signal);
       if (this.coversPredictions(credentials)) {
         const principal = principalOf(credentials);
         return { plan: 'subscription', context, credentials, principal, fingerprint: fingerprintOf(context, principal) };
@@ -380,20 +385,29 @@ export class ComposerPredictions {
     } catch { return empty(signal?.aborted ? 'cancelled' : 'unavailable'); }
   }
 
-  private getConfig(source: Pick<SubscriptionSource, 'credentials' | 'principal'>): Promise<PredictionConfig | null> {
-    if (this.closed) return Promise.resolve(null);
+  private getConfig(source: Pick<SubscriptionSource, 'credentials' | 'principal'>): Promise<ConfigOutcome> {
+    if (this.closed) return Promise.resolve({ status: 'unavailable' });
     const now = this.deps.now?.() ?? Date.now(), existing = this.configs.get(source.principal);
     if (existing && now < existing.expiresAt) return existing.value;
     const controller = new AbortController();
-    const entry: ConfigEntry = { controller, expiresAt: Infinity, value: Promise.resolve(null) };
-    entry.value = (async () => {
+    const entry: ConfigEntry = { controller, expiresAt: Infinity, value: Promise.resolve({ status: 'unavailable' }) };
+    entry.value = (async (): Promise<ConfigOutcome> => {
       const timer = setTimeout(() => controller.abort(), this.deps.configTimeoutMs ?? 15_000);
       try {
         const response = await (this.deps.fetch ?? globalThis.fetch)(PREDICTIONS_CONFIG_URL, {
           method: 'GET', headers: { Authorization: `Bearer ${source.credentials.accessToken}`, 'ChatGPT-Account-Id': source.credentials.accountId }, signal: controller.signal,
         });
-        return response.ok ? parsePredictionConfig(await response.json()) : null;
-      } catch { return null; }
+        if (uncoveredConfigStatuses.has(response.status)) {
+          await response.body?.cancel().catch(() => {});
+          return { status: 'uncovered' };
+        }
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return { status: 'unavailable' };
+        }
+        const config = parsePredictionConfig(await response.json());
+        return config ? { status: 'covered', config } : { status: 'unavailable' };
+      } catch { return { status: 'unavailable' }; }
       finally { clearTimeout(timer); entry.expiresAt = (this.deps.now?.() ?? Date.now()) + CONFIG_TTL_MS; }
     })();
     this.configs.set(source.principal, entry);
@@ -405,12 +419,16 @@ export class ComposerPredictions {
     let prompt: string, effort: string | null, config: PredictionConfig | null = null;
     if (job.source.plan === 'subscription') {
       const covered: SubscriptionSource = job.source;
-      config = await readUntilCancelled(() => this.getConfig(covered), job.controller.signal);
+      const outcome = await readUntilCancelled(() => this.getConfig(covered), job.controller.signal);
       if (job.controller.signal.aborted) return empty('cancelled');
-      if (!config) return empty('configuration_unavailable');
-      if (!config.is_enabled) return empty('disabled');
-      prompt = withSchema(config.prompt);
-      effort = config.prediction_reasoning_effort;
+      if (outcome.status === 'covered' && outcome.config.is_enabled) {
+        config = outcome.config;
+        prompt = withSchema(config.prompt);
+        effort = config.prediction_reasoning_effort;
+      } else {
+        prompt = predictionPrompt();
+        effort = PREDICTION_EFFORT;
+      }
     } else {
       prompt = predictionPrompt();
       effort = PREDICTION_EFFORT;

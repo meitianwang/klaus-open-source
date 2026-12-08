@@ -30,7 +30,7 @@ const harnessSource = transpileModule([
   extractFunction('invalidateComposerPreferenceReads'),
   extractFunction('refreshCatalogSource'),
   extractFunction('applyComposerPreferences'),
-  extractBetween('const COMPOSER_PREFERENCE_KEYS = new Set([', '// Friend folders rename themselves'),
+  extractBetween('const COMPOSER_PREFERENCE_KEYS = new Set([', 'const settleOpenUnreadSession = () => {'),
 ].join('\n'), { compilerOptions: { target: ScriptTarget.ES2022 } }).outputText
 
 describe('composer prediction preservation across model and mode switches', () => {
@@ -43,11 +43,15 @@ describe('composer prediction preservation across model and mode switches', () =
       PREDICTIONS_ACCEPTED_KEY,
       SIDEBAR_PROJECT_EXPANDED_KEY: 'sidebar_project_expanded',
       SIDEBAR_SECTIONS_COLLAPSED_KEY: 'sidebar_sections_collapsed',
+      SIDEBAR_PREFERENCES_KEY: 'sidebar_preferences',
+      SIDEBAR_UNREAD_SESSIONS_KEY: 'sidebar.unread_sessions',
       SIDEBAR_PROJECT_ORDER_CHANGED_KEY: 'sidebar_project_order',
       followUpModeHelper: { FOLLOW_UP_QUEUE_MODE_KEY: 'follow_up_queue_mode' },
       isFastModePreferenceKey: (key: string) => key.startsWith('fast_mode:'),
+      refreshCronTasksForSidebar: async () => {},
       loadFollowUpQueueMode: async () => {},
       applyRemoteSidebarCollapseChange: async () => {},
+      applyRemoteSidebarUnreadChange: async () => {},
       applyRemoteSidebarProjectOrder: async () => {},
       composerPreferencesRevision: 0,
       usageSnapshotCache: new Map(),
