@@ -1,6 +1,6 @@
 import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { canonicalQuestionMap } from '../../../contracts/user-questions'
-import { isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../contracts/thread-delegation'
+import { extractToolResultDelegations, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../contracts/thread-delegation'
 import { forgetApprovalReviewSession, replaceApprovalReviewHistory, type DeniedApprovalReview } from './approval-review-state'
 import type { SessionRuntimeSnapshot } from '../../../contracts/session-runtime'
 import { clientMessageId, sameUserMessage } from '../../../contracts/message-identity'
@@ -311,6 +311,19 @@ interface PendingUserTurn {
   accepted: boolean
 }
 const pendingUserTurns = new Map<string, Map<string, PendingUserTurn>>()
+const hydratedActiveTurns = new Map<string, Set<string>>()
+
+function markHydratedActiveTurns(sessionId: string, turnIds: Iterable<string>): void {
+  let seen = hydratedActiveTurns.get(sessionId)
+  for (const id of turnIds) {
+    if (!id) continue
+    if (!seen) {
+      seen = new Set<string>()
+      hydratedActiveTurns.set(sessionId, seen)
+    }
+    seen.add(id)
+  }
+}
 
 function pendingRuntime(state: SessionStreamState): PendingRuntime {
   const { running, streamMode, currentInference, activityVisible, activeTurnId, liveTurnId,
@@ -615,6 +628,7 @@ function removeStreamFamily(sessionId: string, retired: boolean): void {
     savedHistoryViewports.delete(id)
     queuedHistoryRetention.delete(id)
     historyToolResults.delete(id)
+    hydratedActiveTurns.delete(id)
     pendingEditedTurns.delete(id)
     pendingUserTurns.delete(id)
     subagentHistorySources.delete(id)
@@ -1651,6 +1665,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         }
         return { ...thinkingPatch, ...completedWorkClock(prev, units, event.turnId || prev.activeTurnId || prev.liveTurnId), liveUnits: units, activityVisible: false, goalContinuationId: null }
       })
+      scheduleMidTurnPrefixHydration(sessionId)
       break
     case 'thinking_delta':
       patchSession(sessionId, prev => ({
@@ -1665,6 +1680,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         // thinking 前收口上一段 text（对齐 thinkingUI.show 里的 finalizeStream）。
         liveUnits: prev.thinkingActive ? prev.liveUnits : sealTail(prev.liveUnits),
       }))
+      scheduleMidTurnPrefixHydration(sessionId)
       break
     case 'stream_mode':
       patchSession(sessionId, prev => {
@@ -1748,6 +1764,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
           activityVisible: prev.running,
         }
       })
+      scheduleMidTurnPrefixHydration(sessionId)
       break
     }
     case 'tool_input_delta':
@@ -2034,7 +2051,9 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         && (event.displayMetadata as Record<string, unknown>).botWorkerWakeup === true
       const key = `follow-up-status-${messageId}`
       patchSession(sessionId, prev => {
-        const liveUnits = prev.liveUnits.filter(unit => unit.key !== key)
+        const liveUnits = prev.liveUnits.filter(unit => unit.key !== key
+          && !(event.state === 'removed' && unit.type === 'live-user' && unit.msg?.steered
+            && (unit.msg?.uuid === messageId || clientMessageId(unit.msg) === messageId)))
         if (!isWorkerWakeup && (event.state === 'pending' || event.state === 'unconfirmed')) {
           const text = event.state === 'pending' ? t('follow_up_engine_pending_notice') : t('follow_up_unconfirmed_notice')
           liveUnits.push({ type: 'live-notice', key, text })
@@ -2502,14 +2521,32 @@ export function commitEditedUserTurn(sessionId: string, snapshot: EditedUserTurn
       .flatMap(unit => (unit as { order?: string[] }).order ?? []))
     const tools = Object.fromEntries(Object.entries(prev.tools)
       .filter(([toolCallId]) => !droppedToolIds.has(toolCallId)))
-    const alreadyHasUser = historyOwnsReplacement || kept.some(unit => unit.type === 'live-user'
-      && replacementTurnId && unit.turnId === replacementTurnId && !unit.msg.steered)
+    const local = localUserUnit(payload)
+    const existingIndex = kept.findIndex(unit => unit.type === 'live-user'
+      && (sameUserMessage(unit.msg, local.msg) || (!!replacementTurnId && unit.turnId === replacementTurnId && !unit.msg.steered)))
+    const nextLiveUnits = historyOwnsReplacement
+      ? kept
+      : existingIndex >= 0
+      ? kept.map((unit, index) => index === existingIndex && unit.type === 'live-user'
+        ? {
+            ...unit,
+            optimisticUser: false,
+            turnId: unit.turnId || replacementTurnId || undefined,
+            msg: {
+              ...unit.msg,
+              ...local.msg,
+              timestamp: local.msg.timestamp ?? unit.msg.timestamp,
+              localRender: { ...unit.msg.localRender, ...local.msg.localRender },
+            },
+          }
+        : unit)
+      : [{ ...local, turnId: replacementTurnId || undefined }, ...kept]
     if (historyOwnsReplacement) pendingEditedTurns.delete(sessionId)
     return {
       history: historyOwnsReplacement
-        ? mergeSubmittedUserHistory(history!, [{ ...localUserUnit(payload), turnId: replacementTurnId || undefined }], [])
+        ? mergeSubmittedUserHistory(history!, [{ ...local, turnId: replacementTurnId || undefined }], [])
         : history,
-      liveUnits: alreadyHasUser ? kept : [{ ...localUserUnit(payload), turnId: replacementTurnId || undefined }, ...kept],
+      liveUnits: nextLiveUnits,
       tools,
       // The host may ACK before any events, or after the replacement already
       // terminated. Only initialize runtime state when it has not started yet.
@@ -3040,6 +3077,7 @@ function liveLayerOwnsTurn(state: SessionStreamState): boolean {
 function liveOwnedTurnIds(state: SessionStreamState): Set<string> {
   const ids = new Set<string>()
   if (typeof state.liveTurnId === 'string' && state.liveTurnId) ids.add(state.liveTurnId)
+  if (state.running && typeof state.activeTurnId === 'string' && state.activeTurnId) ids.add(state.activeTurnId)
   const interrupted = state.interruptedLiveTurn?.turnId
   if (typeof interrupted === 'string' && interrupted) ids.add(interrupted)
   return ids
@@ -3048,6 +3086,260 @@ function liveOwnedTurnIds(state: SessionStreamState): Set<string> {
 /** Identity of the Turns the live layer owns; empty when ownership is unknown. */
 function frozenTurnKey(state: SessionStreamState): string {
   return [...liveOwnedTurnIds(state)].sort().join('\u0000')
+}
+
+function isOpeningLiveUserUnit(unit: LiveUnit, turnId: string): boolean {
+  return unit.type === 'live-user'
+    && (!unit.turnId || unit.turnId === turnId)
+    && !unit.msg?.steered
+    && !unit.msg?.questionAnswer
+    && unit.msg?.localRender?.externalFriendMessage !== true
+}
+
+function liveTurnHasOpeningInput(state: SessionStreamState, turnId: string): boolean {
+  if (state.goalContinuationId != null) return true
+  if (state.liveUnits.some(unit => isOpeningLiveUserUnit(unit, turnId))) return true
+  const firstForTurn = state.liveUnits.find(unit => !unit.turnId || unit.turnId === turnId)
+  return firstForTurn?.type === 'live-delegation'
+}
+
+function historyHasTurnRows(history: any[] | null | undefined, turnId: string): boolean {
+  return Array.isArray(history) && history.some(row => row?.turnId === turnId && row?.kind !== 'agent-event')
+}
+
+/**
+ * True when `liveUnits` holds only a mid-turn suffix (no opening input) or
+ * `history` already holds an earlier persisted prefix of `turnId` from a
+ * mid-turn attach or reconnect.
+ */
+function liveTurnNeedsHistoryPrefix(state: SessionStreamState, turnId: string): boolean {
+  if (!turnId) return false
+  return historyHasTurnRows(state.history, turnId) || !liveTurnHasOpeningInput(state, turnId)
+}
+
+function needsInitialActiveTurnPrefixHydration(sessionId: string, state: SessionStreamState): boolean {
+  if (!liveLayerOwnsTurn(state) || unadmittedUserTurn(sessionId)) return false
+  const seen = hydratedActiveTurns.get(sessionId)
+  for (const id of liveOwnedTurnIds(state)) {
+    if (!liveTurnHasOpeningInput(state, id) && !historyHasTurnRows(state.history, id) && !seen?.has(id)) {
+      return true
+    }
+  }
+  return false
+}
+
+function scheduleMidTurnPrefixHydration(sessionId: string): void {
+  const current = chatStreamStore.getState().sessions[sessionId]
+  if (!current || current.history === null || current.historyLoading || !current.running) return
+  if (subagentHistorySources.has(sessionId) || !needsInitialActiveTurnPrefixHydration(sessionId, current)) return
+  queueMicrotask(() => {
+    if (isSessionStreamRetired(sessionId)) return
+    const latest = chatStreamStore.getState().sessions[sessionId]
+    if (!latest || latest.history === null || latest.historyLoading || !latest.running) return
+    if (needsInitialActiveTurnPrefixHydration(sessionId, latest)) void loadSessionHistory(sessionId)
+  })
+}
+
+function seedActiveTurnSettledToolResults(
+  sessionId: string,
+  rows: readonly any[],
+  sharedTurnIds: ReadonlySet<string>,
+  tools: Record<string, ToolCardState>,
+): void {
+  if (sharedTurnIds.size === 0) return
+  let stored = historyToolResults.get(sessionId)
+  for (const row of rows) {
+    if (typeof row?.turnId !== 'string' || !sharedTurnIds.has(row.turnId) || !Array.isArray(row.contentBlocks)) continue
+    for (const block of row.contentBlocks) {
+      if (block?.type !== 'tool_use' || typeof block.id !== 'string' || block.__result != null) continue
+      const card = tools[block.id]
+      if (!card || card.status === 'running' || card.status === 'awaiting-approval') continue
+      if (!stored) {
+        stored = new Map()
+        historyToolResults.set(sessionId, stored)
+      }
+      if (!stored.has(block.id)) {
+        stored.set(block.id, {
+          turnId: row.turnId,
+          result: {
+            content: [
+              { type: 'text', text: typeof card.content === 'string' ? card.content : '' },
+              ...(Array.isArray(card.media) ? card.media.filter((item: any) => typeof item?.path === 'string').map((item: any) => ({ type: 'image', ...item })) : []),
+            ],
+            is_error: card.status === 'error' || card.status === 'interrupted',
+            ...(card.artifact ? { artifact: card.artifact } : {}),
+          },
+        })
+      }
+    }
+  }
+}
+
+/**
+ * When saved history and the live stream jointly render an active turn (because
+ * the client attached or reconnected mid-turn), sweep the persisted prefix out
+ * of `liveUnits` while keeping unpersisted streaming items and pending cards.
+ */
+function sweepPersistedActiveTurnLiveUnits(
+  savedRows: readonly any[],
+  sharedTurnIds: ReadonlySet<string>,
+  liveUnits: LiveUnit[],
+  tools: Record<string, ToolCardState>,
+  running: boolean,
+): { liveUnits: LiveUnit[]; tools: Record<string, ToolCardState> } {
+  if (sharedTurnIds.size === 0 || liveUnits.length === 0) return { liveUnits, tools }
+  let currentUnits = liveUnits
+  const allSavedToolIds = new Set<string>()
+  for (const turnId of sharedTurnIds) {
+    const turnRows = savedRows.filter(row => row?.turnId === turnId)
+    if (turnRows.length === 0) continue
+    const savedAssistantUuids = new Set<string>()
+    const savedAssistantTexts = new Set<string>()
+    const savedThinkingTexts = new Set<string>()
+    const savedToolIds = new Set<string>()
+    const savedApprovalReviewIds = new Set<string>()
+    const savedGoalIds = new Set<string>()
+    const savedDelegationInputs = new Set<string>()
+    let savedCompactionCount = 0
+    for (const row of turnRows) {
+      if (row?.kind === 'compaction') savedCompactionCount++
+      if (row?.kind === 'approval-review' && typeof row.approvalReview?.reviewId === 'string') {
+        savedApprovalReviewIds.add(row.approvalReview.reviewId)
+      }
+      if (row?.role === 'assistant') {
+        if (typeof row.uuid === 'string' && row.uuid) savedAssistantUuids.add(row.uuid)
+        if (typeof row.text === 'string' && row.text.trim()) savedAssistantTexts.add(row.text.trim())
+      }
+      if (Array.isArray(row?.contentBlocks)) {
+        for (const block of row.contentBlocks) {
+          if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id) {
+            savedToolIds.add(block.id)
+            allSavedToolIds.add(block.id)
+            const resultContent = Array.isArray(block.__result?.content) ? block.__result.content : []
+            for (const delegation of extractToolResultDelegations(resultContent).delegations) {
+              if (typeof delegation.input === 'string' && delegation.input) savedDelegationInputs.add(delegation.input)
+            }
+          } else if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
+            savedThinkingTexts.add(block.thinking.trim())
+          } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            savedAssistantTexts.add(block.text.trim())
+          } else if (block?.type === 'goal_completion' && typeof block.goal?.goalId === 'string') {
+            savedGoalIds.add(block.goal.goalId)
+          }
+        }
+      }
+    }
+    const matchesSavedUser = (msg: any): boolean => turnRows.some(row => row?.role === 'user'
+      && row.kind !== 'compaction'
+      && (sameUserMessage(row, msg)
+        || (!clientMessageId(row) && !clientMessageId(msg)
+          && typeof row.text === 'string' && row.text.trim().length > 0
+          && row.text.trim() === String(msg?.text ?? '').trim())))
+    const belongsToTurn = (unit: LiveUnit): boolean =>
+      unit.turnId === turnId || (!unit.turnId && sharedTurnIds.size === 1)
+    const isInteractivePending = (unit: LiveUnit): boolean =>
+      (unit.type === 'live-planning-question' && unit.request.status === 'pending')
+      || ('req' in unit && unit.resolved === null
+        && (unit.type !== 'live-ask' || unit.req.responseChannel !== 'async-question' || !savedToolIds.has(unit.req.toolCallId)))
+      || (unit.type === 'live-compaction' && unit.state === 'running')
+      || unit.type === 'live-auth'
+
+    const dropUnit = new Array<boolean>(currentUnits.length).fill(false)
+    const shrunkUnit = new Map<number, LiveUnit>()
+    let lastMatchedIndex = -1
+    for (let index = 0; index < currentUnits.length; index++) {
+      const unit = currentUnits[index]!
+      if (!belongsToTurn(unit) || isInteractivePending(unit)) continue
+      if (unit.type === 'live-user') {
+        if (matchesSavedUser(unit.msg)) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-tools') {
+        const hasSaved = unit.order.some(id => savedToolIds.has(id))
+        if (hasSaved) {
+          lastMatchedIndex = index
+          const remaining = unit.order.filter(id => !savedToolIds.has(id))
+          if (remaining.length === 0) dropUnit[index] = true
+          else shrunkUnit.set(index, { ...unit, order: remaining })
+        }
+      } else if (unit.type === 'live-text') {
+        const matched = unit.messageId
+          ? savedAssistantUuids.has(unit.messageId)
+          : (!unit.streaming && savedAssistantTexts.has(unit.text.trim()))
+        if (matched) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-thinking-done') {
+        if (savedThinkingTexts.has(unit.text.trim())) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-approval-review') {
+        if (savedApprovalReviewIds.has(unit.review.reviewId)) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-goal-completion') {
+        if (savedGoalIds.has(unit.goal.goalId)) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-delegation') {
+        if (savedDelegationInputs.has(unit.delegation.input)) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      }
+    }
+
+    const tailIsCompaction = turnRows.at(-1)?.kind === 'compaction'
+    let sweptCompactions = 0
+    const nextTurnUnits: LiveUnit[] = []
+    for (let index = 0; index < currentUnits.length; index++) {
+      const unit = currentUnits[index]!
+      if (!belongsToTurn(unit) || isInteractivePending(unit)) {
+        nextTurnUnits.push(unit)
+        continue
+      }
+      const shrunk = shrunkUnit.get(index)
+      if (shrunk) {
+        nextTurnUnits.push(shrunk)
+        continue
+      }
+      if (dropUnit[index]) continue
+      if (unit.type === 'live-compaction' && unit.state === 'completed') {
+        if (index < lastMatchedIndex || (tailIsCompaction && sweptCompactions < savedCompactionCount)) {
+          sweptCompactions++
+          continue
+        }
+        nextTurnUnits.push(unit)
+        continue
+      }
+      if (index < lastMatchedIndex) {
+        if (unit.type === 'live-user' || unit.type === 'live-error' || unit.type === 'live-turn-status') {
+          nextTurnUnits.push(unit)
+        }
+        continue
+      }
+      nextTurnUnits.push(unit)
+    }
+    currentUnits = nextTurnUnits
+  }
+
+  let nextTools = tools
+  if (allSavedToolIds.size > 0) {
+    let removed = false
+    const filtered: Record<string, ToolCardState> = {}
+    for (const [id, card] of Object.entries(tools)) {
+      if (allSavedToolIds.has(id)) removed = true
+      else filtered[id] = card
+    }
+    if (removed) nextTools = filtered
+  }
+  nextTools = pruneLiveTools(nextTools, liveUnits, currentUnits, running)
+  return { liveUnits: currentUnits, tools: nextTools }
 }
 
 export interface HistoryFreezeGateInput {
@@ -3207,6 +3499,7 @@ function handoffSettledTurnsInPartialRead(params: {
   prev: SessionStreamState
   committedRows: any[]
   excluded: ReadonlySet<string>
+  sharedActiveTurns?: ReadonlySet<string>
   turnStartedAtMs: Record<string, number>
   agentTimeline: AgentTimelineRecord[]
   reconcile: boolean
@@ -3218,10 +3511,10 @@ function handoffSettledTurnsInPartialRead(params: {
   liveTurnId: string | null
   retainedUnsettled: number
 } {
-  const { sessionId, prev, committedRows, excluded, turnStartedAtMs, agentTimeline, reconcile, tailOpen } = params
+  const { sessionId, prev, committedRows, excluded, sharedActiveTurns, turnStartedAtMs, agentTimeline, reconcile, tailOpen } = params
   const settledTurnIds = new Set<string>()
   for (const row of committedRows) {
-    if (typeof row?.turnId === 'string' && row.turnId && !excluded.has(row.turnId)) {
+    if (typeof row?.turnId === 'string' && row.turnId && !excluded.has(row.turnId) && !sharedActiveTurns?.has(row.turnId)) {
       settledTurnIds.add(row.turnId)
     }
   }
@@ -3250,7 +3543,7 @@ function handoffSettledTurnsInPartialRead(params: {
     ? mergeSubmittedUserHistory(reviewHandoff.history, settledUserUnits.filter(unit => clientMessageId(unit.msg)), [], turnStartClock)
     : mergeSubmittedUserHistory(reviewHandoff.history, settledUserUnits, prev.history || [], turnStartClock)
   const settledTimeline = liveStillOwnsTurn || excluded.size > 0
-    ? agentTimeline.filter(item => typeof item.turnId === 'string' && settledTurnIds.has(item.turnId))
+    ? agentTimeline.filter(item => typeof item.turnId === 'string' && (settledTurnIds.has(item.turnId) || !!sharedActiveTurns?.has(item.turnId)))
     : agentTimeline
   const history = mergeAgentTimeline(settledRows, settledTimeline)
   const savedUserIds = new Set(settledRows.filter(row => row.role === 'user' && row.uuid).map(row => row.uuid))
@@ -3376,12 +3669,15 @@ export function loadSessionHistory(sessionId: string, options: {
   if (options.savedPage && !options.savedPage.current()) return Promise.resolve()
   const current = getSessionStream(sessionId)
   if (current.provisional || unadmittedUserTurn(sessionId)) return Promise.resolve()
-  // 冻结期该不该发这次读取，由 shouldReadHistoryDuringFreeze 单一裁定（契约向量钉住）。
-  if (!options.reconcile && !options.savedPage && !shouldReadHistoryDuringFreeze({
-    liveLayerOwnsTurn: liveLayerOwnsTurn(current),
-    historyLoaded: current.history !== null,
-    liveTurnIdCount: liveOwnedTurnIds(current).size,
-  })) return Promise.resolve()
+  // 冻结期该不该发这次读取，由 shouldReadHistoryDuringFreeze 单一裁定（契约向量钉住）；
+  // 若当前在途回合缺失起始用户消息（如中途打开远程活跃会话），放行一次性前缀补齐。
+  if (!options.reconcile && !options.savedPage
+    && !needsInitialActiveTurnPrefixHydration(sessionId, current)
+    && !shouldReadHistoryDuringFreeze({
+      liveLayerOwnsTurn: liveLayerOwnsTurn(current),
+      historyLoaded: current.history !== null,
+      liveTurnIdCount: liveOwnedTurnIds(current).size,
+    })) return Promise.resolve()
   const readSeq = nextSeq()
   const readRevision = current.liveRevision
   // A read issued while the live layer holds a Turn is sliced by Turn id, so
@@ -3613,41 +3909,62 @@ export function loadSessionHistory(sessionId: string, options: {
         // A rewind already removed this tail from the screen. Keeping the stopped
         // layer, or applying a snapshot that still names it, draws the undone turn again.
         if (covers && liveLayerOwnsTurn(prev) && !discardedInterruptedTurn && !liveCut && options.rewoundLiveTail !== true) {
-          // Frozen period: the live layer keeps the active/interrupted turn, while
-          // history takes strictly earlier settled turns and sweeps their units out
-          // of liveUnits so consecutive turns never render in both layers at once.
-          const excluded = liveOwnedTurnIds(prev)
+          // Frozen period: the live layer keeps the active/interrupted turn when it
+          // captured that turn from its opening input, while history takes strictly
+          // earlier settled turns. When the client attached or reconnected mid-turn
+          // (so `liveUnits` lacks the turn opener or `history` already holds an
+          // earlier persisted prefix), keep the active turn's saved prefix in
+          // `history` and sweep only that persisted prefix from `liveUnits`.
+          const rawOwned = liveOwnedTurnIds(prev)
+          const prefixCheckedTurns: string[] = []
+          const sharedActiveTurns = new Set<string>()
+          for (const id of rawOwned) {
+            if (liveTurnNeedsHistoryPrefix(prev, id)) {
+              prefixCheckedTurns.push(id)
+              if (rows.some(row => row?.turnId === id)) sharedActiveTurns.add(id)
+            }
+          }
+          if (prefixCheckedTurns.length > 0) markHydratedActiveTurns(sessionId, prefixCheckedTurns)
+          const excluded = new Set<string>([...rawOwned].filter(id => !sharedActiveTurns.has(id)))
           const lagging = laggingCompletedTurnIds(prev, rows, options.reconcile)
           for (const id of lagging) excluded.add(id)
-          // The saved page also names a running Turn as a shell (identity and
-          // lifecycle, rows withheld). Keeping it hands the history layer an
-          // empty frame for a Turn it does not own: its start time is withheld
-          // below, so the transcript placed that frame before every older Turn
-          // and the running Turn drew at the top, out of view. Drop it exactly
-          // like its rows; the handoff read after the Turn ends restores it.
-          // A stopped Turn keeps its saved entry: a later item read uses it to
-          // tell a rewound Turn from one that still exists.
           const runningTurns = prev.running && typeof prev.liveTurnId === 'string' && excluded.has(prev.liveTurnId) ? [prev.liveTurnId] : []
           const withheldTurns = [...new Set([...runningTurns, ...lagging])]
-          const frozenSaved = nextSaved ? savedTranscriptWithoutTurns(nextSaved, withheldTurns) ?? nextSaved : null
+          const frozenSaved = withheldTurns.length && nextSaved ? savedTranscriptWithoutTurns(nextSaved, withheldTurns) ?? nextSaved : nextSaved
           const frozenShells = (shells: readonly TranscriptTurnShell[]) => shells.filter(shell => !withheldTurns.includes(shell.id))
           const priorRowCount = options.reconcile ? null : Array.isArray(prev.history)
             ? prev.history.filter(row => row?.kind !== 'agent-event').length : null
           const liveHasSettledTurn = prev.liveUnits.some(unit => typeof unit.turnId === 'string'
-            && !!unit.turnId && !excluded.has(unit.turnId) && rows.some(row => row?.turnId === unit.turnId))
+            && !!unit.turnId && !excluded.has(unit.turnId) && !sharedActiveTurns.has(unit.turnId)
+            && rows.some(row => row?.turnId === unit.turnId))
           const savedPageClean = options.savedPage !== undefined && frozenSaved !== null
             && !rows.some(message => excluded.has(message.turnId))
             && !savedTurns(frozenSaved).some(turn => excluded.has(turn.id))
-          const boundary = options.reconcile ? rows.findIndex(message => excluded.has(message.turnId)) : -1
-          const slice = boundary === 0
-            ? { apply: true as const, rows: [] }
-            : savedPageClean
-            ? { apply: true as const, rows: savedRows(frozenSaved) }
-            : frozenHistorySlice({
-              liveTurnIds: [...excluded],
-              rows,
-              ownedRowCount: liveHasSettledTurn ? null : priorRowCount,
-            })
+          const boundary = options.reconcile && excluded.size > 0 ? rows.findIndex(message => excluded.has(message.turnId)) : -1
+          const hydratingNewTurnPrefix = [...sharedActiveTurns].some(id => !historyHasTurnRows(prev.history, id))
+          let slice: { apply: true; rows: readonly any[] } | FrozenHistorySlice
+          if (excluded.size === 0 && sharedActiveTurns.size > 0) {
+            const candidateRows = savedPageClean && frozenSaved ? savedRows(frozenSaved) : rows
+            const unattributable = candidateRows.some(row => typeof row?.turnId !== 'string' || !row.turnId)
+            if (unattributable) {
+              slice = { apply: false, reason: 'unattributable-rows' }
+            } else if (!options.reconcile && !options.savedPage && !hydratingNewTurnPrefix && !liveHasSettledTurn
+              && priorRowCount !== null && priorRowCount >= candidateRows.length) {
+              slice = { apply: false, reason: 'no-new-rows' }
+            } else {
+              slice = { apply: true, rows: candidateRows }
+            }
+          } else {
+            slice = boundary === 0
+              ? { apply: true as const, rows: [] }
+              : savedPageClean
+              ? { apply: true as const, rows: savedRows(frozenSaved!) }
+              : frozenHistorySlice({
+                liveTurnIds: [...excluded],
+                rows,
+                ownedRowCount: liveHasSettledTurn || hydratingNewTurnPrefix ? null : priorRowCount,
+              })
+          }
           if (!slice.apply) {
             if (readRevision !== prev.liveRevision && !sameFrozenTurn) {
               refreshAfterSettled = true
@@ -3659,6 +3976,7 @@ export function loadSessionHistory(sessionId: string, options: {
             } : {}) }
           }
           const earlier = [...slice.rows]
+          seedActiveTurnSettledToolResults(sessionId, earlier, sharedActiveTurns, prev.tools)
           const delivered = Array.isArray(result?.agentNotifications) ? result.agentNotifications.flatMap((notification: any) => {
             const activity = agentNotificationActivity(notification, prev.agentTasks)
             return activity ? [{ ...activity, key: `agent-notification:${notification.notificationId}` }] : []
@@ -3669,17 +3987,45 @@ export function loadSessionHistory(sessionId: string, options: {
             prev,
             committedRows: earlier,
             excluded,
+            sharedActiveTurns,
             turnStartedAtMs,
             agentTimeline,
             reconcile: !!options.reconcile,
             tailOpen,
           })
+          const sweptActive = sweepPersistedActiveTurnLiveUnits(
+            earlier,
+            sharedActiveTurns,
+            partialHandoff.liveUnits,
+            partialHandoff.tools,
+            prev.running,
+          )
           const modernTurnIds = new Set([...prev.liveUnits.flatMap(unit => unit.type === 'live-user'
             && clientMessageId(unit.msg) && unit.turnId ? [unit.turnId] : []),
           ...(prev.history || []).flatMap(row => row.role === 'user' && clientMessageId(row) && row.turnId ? [row.turnId] : [])])
           const modernTerminals = Object.fromEntries(Object.entries(prev.turnStatuses).filter(([id, status]) => modernTurnIds.has(id)
             && ['completed', 'interrupted', 'failed'].includes(status)))
           const staleRemaining = lagging.size > 0 || partialHandoff.retainedUnsettled > 0
+          const activeRunningId = prev.running ? (prev.activeTurnId || prev.liveTurnId) : null
+          const preservedStatusTurns = new Set<string>(excluded)
+          if (prev.interruptedLiveTurn?.turnId && sharedActiveTurns.has(prev.interruptedLiveTurn.turnId)) {
+            preservedStatusTurns.add(prev.interruptedLiveTurn.turnId)
+          }
+          const nextStatuses = withoutInferredInterrupt(
+            preservingLiveTurns({ ...modernTerminals, ...projectTurnStatuses }, prev.turnStatuses, preservedStatusTurns),
+            tailOpen,
+          )
+          const nextFinishedAtMs = preservingLiveTurns(turnFinishedAtMs, prev.turnFinishedAtMs, excluded)
+          const nextDurations = preservingLiveTurns(turnDurations, prev.turnDurations, excluded)
+          const nextStartedAtMs = preservingLiveTurns(turnStartedAtMs, prev.turnStartedAtMs, excluded)
+          if (activeRunningId && sharedActiveTurns.has(activeRunningId) && prev.interruptedLiveTurn?.turnId !== activeRunningId) {
+            if (nextStatuses[activeRunningId] === 'interrupted') delete nextStatuses[activeRunningId]
+            delete nextFinishedAtMs[activeRunningId]
+            delete nextDurations[activeRunningId]
+            if (nextStartedAtMs[activeRunningId] == null && prev.turnStartedAtMs[activeRunningId] != null) {
+              nextStartedAtMs[activeRunningId] = prev.turnStartedAtMs[activeRunningId]
+            }
+          }
           return {
             agentTimeline,
             history: partialHandoff.history,
@@ -3692,17 +4038,17 @@ export function loadSessionHistory(sessionId: string, options: {
               turnShells: frozenSaved ? savedShells(frozenSaved) : { ...prev.turnShells, ...shellEntries(frozenShells(pageMeta.shells)) },
               ...(frozenSaved ? { savedTranscript: frozenSaved } : {}),
             } : {}),
-            turnStatuses: withoutInferredInterrupt(preservingLiveTurns({ ...modernTerminals, ...projectTurnStatuses }, prev.turnStatuses, excluded), tailOpen),
-            liveUnits: partialHandoff.liveUnits,
-            tools: partialHandoff.tools,
+            turnStatuses: nextStatuses,
+            liveUnits: sweptActive.liveUnits,
+            tools: sweptActive.tools,
             liveTurnId: partialHandoff.liveTurnId,
             ...(tailOpen ? {
               ...resumeOpenChild,
               activeTurnId: prev.activeTurnId || tailOpen,
             } : {}),
-            turnStartedAtMs: preservingLiveTurns(turnStartedAtMs, prev.turnStartedAtMs, excluded),
-            turnFinishedAtMs: preservingLiveTurns(turnFinishedAtMs, prev.turnFinishedAtMs, excluded),
-            turnDurations: preservingLiveTurns(turnDurations, prev.turnDurations, excluded),
+            turnStartedAtMs: nextStartedAtMs,
+            turnFinishedAtMs: nextFinishedAtMs,
+            turnDurations: nextDurations,
             turnErrors: preservingLiveTurns(projectTurnErrors, prev.turnErrors, excluded),
             turnErrorKinds: preservingLiveTurns(projectTurnErrorKinds, prev.turnErrorKinds, excluded),
             turnErrorDetails: preservingLiveTurns(projectTurnErrorDetails, prev.turnErrorDetails, excluded),
@@ -3775,7 +4121,10 @@ export function loadSessionHistory(sessionId: string, options: {
           pendingEditedTurns.delete(sessionId)
         }
         const savedUserIds = new Set(settledHistory.filter(message => message.role === 'user' && message.uuid).map(message => message.uuid))
-        if (!prev.running) historyToolResults.delete(sessionId)
+        if (!prev.running) {
+          historyToolResults.delete(sessionId)
+          if (!prev.interruptedLiveTurn) hydratedActiveTurns.delete(sessionId)
+        }
         // Turn-keyed takeover, the store-level half of the alignment: saved rows
         // own their turn's live units the moment they land, and until then the
         // live layer stays that turn's only source. The merge no longer
@@ -3851,9 +4200,18 @@ export function loadSessionHistory(sessionId: string, options: {
           ? laggingCompletedTurnIds(prev, rows, options.reconcile)
           : new Set<string>()
         const crossingExcluded = new Set<string>(laggingCrossing)
+        const crossingSharedTurns = new Set<string>()
         const crossingRunningTurns: string[] = [...laggingCrossing]
         if (!covers && !liveCut && options.rewoundLiveTail !== true && liveLayerOwnsTurn(prev) && !discardedInterruptedTurn) {
-          for (const id of ownedTurns) crossingExcluded.add(id)
+          for (const id of ownedTurns) {
+            if (liveTurnNeedsHistoryPrefix(prev, id) && rows.some(row => row?.turnId === id)) {
+              crossingSharedTurns.add(id)
+              markHydratedActiveTurns(sessionId, [id])
+            } else {
+              crossingExcluded.add(id)
+              if (liveTurnNeedsHistoryPrefix(prev, id)) refreshAfterSettled = true
+            }
+          }
           if (prev.running && typeof prev.liveTurnId === 'string' && crossingExcluded.has(prev.liveTurnId)) {
             crossingRunningTurns.push(prev.liveTurnId)
           } else if (ownedTurns.size === 0 && prev.running && prev.liveUnits.some(unit => unit.type === 'live-user' && !unit.turnId)) {
@@ -3870,17 +4228,25 @@ export function loadSessionHistory(sessionId: string, options: {
         const committedSaved = crossingRunningTurns.length && nextSaved
           ? savedTranscriptWithoutTurns(nextSaved, crossingRunningTurns) ?? nextSaved
           : nextSaved
+        const crossingCommittedRows = rows.filter(row => typeof row.turnId !== 'string' || !crossingExcluded.has(row.turnId))
+        if (crossingSharedTurns.size > 0) {
+          seedActiveTurnSettledToolResults(sessionId, crossingCommittedRows, crossingSharedTurns, prev.tools)
+        }
         const crossingHandoff = !covers && !liveCut
           ? handoffSettledTurnsInPartialRead({
             sessionId,
             prev,
-            committedRows: rows.filter(row => typeof row.turnId !== 'string' || !crossingExcluded.has(row.turnId)),
+            committedRows: crossingCommittedRows,
             excluded: crossingExcluded,
+            sharedActiveTurns: crossingSharedTurns,
             turnStartedAtMs,
             agentTimeline,
             reconcile: !!options.reconcile,
             tailOpen,
           })
+          : null
+        const crossingSwept = crossingHandoff && crossingSharedTurns.size > 0
+          ? sweepPersistedActiveTurnLiveUnits(crossingCommittedRows, crossingSharedTurns, crossingHandoff.liveUnits, crossingHandoff.tools, prev.running)
           : null
         const committedHistory = crossingExcluded.size > 0
           ? settledHistory.filter(row => typeof row.turnId !== 'string' || !crossingExcluded.has(row.turnId))
@@ -3916,9 +4282,17 @@ export function loadSessionHistory(sessionId: string, options: {
               : { ...prev.turnShells, ...shellEntries(crossingRunningTurns.length ? pageMeta.shells.filter(shell => !crossingRunningTurns.includes(shell.id)) : pageMeta.shells) },
             ...(committedSaved ? { savedTranscript: committedSaved } : {}),
           } : {}),
-          turnStatuses: crossingExcluded.size > 0
-            ? withoutInferredInterrupt(preservingLiveTurns({ ...modernTerminals, ...restoredStatuses }, prev.turnStatuses, crossingExcluded), tailOpen)
-            : { ...modernTerminals, ...restoredStatuses },
+          turnStatuses: (() => {
+            const base = { ...modernTerminals, ...restoredStatuses }
+            for (const id of crossingSharedTurns) {
+              if (prev.running && prev.interruptedLiveTurn?.turnId !== id && base[id] === 'interrupted') {
+                delete base[id]
+              }
+            }
+            return crossingExcluded.size > 0
+              ? withoutInferredInterrupt(preservingLiveTurns(base, prev.turnStatuses, crossingExcluded), tailOpen)
+              : base
+          })(),
           turnStartedAtMs: crossingExcluded.size > 0 ? preservingLiveTurns(turnStartedAtMs, prev.turnStartedAtMs, crossingExcluded) : turnStartedAtMs,
           turnFinishedAtMs: crossingExcluded.size > 0 ? preservingLiveTurns(turnFinishedAtMs, prev.turnFinishedAtMs, crossingExcluded) : turnFinishedAtMs,
           turnDurations: crossingExcluded.size > 0 ? preservingLiveTurns(turnDurations, prev.turnDurations, crossingExcluded) : turnDurations,
@@ -3934,10 +4308,12 @@ export function loadSessionHistory(sessionId: string, options: {
           // transcript history. A late history read must not erase a recovered card.
           ...(covers || liveCut ? { liveUnits: withoutOpenStopRow(sweptLiveUnits ?? handoffBase, tailOpen),
             tools: covers ? {} : prev.tools,
-            liveTurnId: tailOpen && !(liveCut && (!prev.liveTurnId || liveCut.turnIds.includes(prev.liveTurnId)))
-              ? (prev.liveTurnId || tailOpen)
+            liveTurnId: restoredTurnId && !(liveCut && (!prev.liveTurnId || liveCut.turnIds.includes(prev.liveTurnId)))
+              ? (prev.liveTurnId || restoredTurnId)
               : (covers || (liveCut && (!prev.liveTurnId || liveCut.turnIds.includes(prev.liveTurnId))) ? null : prev.liveTurnId) }
-            : { liveUnits: crossingHandoff!.liveUnits, tools: crossingHandoff!.tools, liveTurnId: crossingHandoff!.liveTurnId }),
+            : { liveUnits: crossingSwept ? crossingSwept.liveUnits : crossingHandoff!.liveUnits,
+                tools: crossingSwept ? crossingSwept.tools : crossingHandoff!.tools,
+                liveTurnId: crossingHandoff!.liveTurnId }),
           ...resumeOpenChild,
         }
       })
@@ -3967,7 +4343,8 @@ export function loadSessionHistory(sessionId: string, options: {
     // A frozen read that was still invalidated retries only while no earlier
     // Turn is on screen; otherwise the Turn's end performs the handoff read.
     if (valid && refreshAfterSettled && (!liveLayerOwnsTurn(settled)
-      || settled.history === null && !settled.historyLoading && liveOwnedTurnIds(settled).size > 0)) {
+      || (settled.history === null || needsInitialActiveTurnPrefixHydration(sessionId, settled))
+        && !settled.historyLoading && liveOwnedTurnIds(settled).size > 0)) {
       queueMicrotask(() => { if (!isSessionStreamRetired(sessionId)) void loadSessionHistory(sessionId) })
     }
   }

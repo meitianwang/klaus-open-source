@@ -2564,7 +2564,7 @@ export class SessionService {
     // The renderer draws its own bubble optimistically only when IT sends; a row
     // the host delivers needs the same bubble, with the metadata it was stored with.
     if (running) {
-      const result = object(await this.followUp(rendererId, { text, ...(media ? { media } : {}), ...(expectedTurnId ? { expectedTurnId } : {}), queueOwnerId: row.id, retryUnconfirmed, ...(typeof item.displayText === 'string' ? { displayText: item.displayText } : {}), ...(item.displayMetadata != null ? { displayMetadata: item.displayMetadata as Json } : {}), ...(Array.isArray(item.mobileAttachments) ? { mobileAttachments: item.mobileAttachments } : Array.isArray(item.media) ? { mobileAttachments: item.media } : {}) })) ?? {};
+      const result = object(await this.followUp(rendererId, { text, ...(media ? { media } : {}), ...(expectedTurnId ? { expectedTurnId } : {}), queueOwnerId: row.id, retryUnconfirmed, ...(typeof item.displayText === 'string' ? { displayText: item.displayText } : {}), ...(item.displayMetadata != null ? { displayMetadata: item.displayMetadata as Json } : {}), ...(Array.isArray(item.mobileAttachments) ? { mobileAttachments: item.mobileAttachments } : Array.isArray(item.media) ? { mobileAttachments: item.media } : {}) }, { frame: true })) ?? {};
       if (result.removed === true) return result;
       if (result.ok !== true && result.unconfirmed !== true) throw new Error(typeof result.error === 'string' && result.error ? result.error : 'The running turn rejected this queued message');
       if (result.unconfirmed === true) return result;
@@ -2574,7 +2574,7 @@ export class SessionService {
     }
     const payload: Record<string, Json> = { text, ...(media ? { media } : {}) };
     if (item.displayMetadata !== undefined && item.displayMetadata !== null) payload.displayMetadata = item.displayMetadata as Json;
-    await this.send(rendererId, payload, typeof item.displayText === 'string' ? item.displayText : undefined, { id: row.id, item, retryUnconfirmed });
+    await this.send(rendererId, payload, typeof item.displayText === 'string' ? item.displayText : undefined, { id: row.id, item, retryUnconfirmed }, { frame: true });
   }
 
   /** Called only after the engine confirms session/removeQueued. */
@@ -3873,7 +3873,7 @@ export class SessionService {
     return { ok: true, ...prepare } as Json;
   }
 
-  async editMessage(rendererId: string, messageUuid: string, text: string, displayMetadata?: Json, media?: Json[], turnId?: string): Promise<Json> {
+  async editMessage(rendererId: string, messageUuid: string, text: string, displayMetadata?: Json, media?: Json[], turnId?: string, hostAuthored?: { frame?: boolean }): Promise<Json> {
     return this.directories.run(async () => this.resourceRoots(rendererId), () => this.mutate(rendererId, async () => {
       // Each refusal names its reason and, where the user's words are at stake, hands
       // the edited text back so the caller can refill the composer instead of dropping
@@ -3919,7 +3919,11 @@ export class SessionService {
         // just rewrote, and re-draw chips whose attachments they removed.
         ? displayMetadata ?? null
         : displayMetadata !== undefined && displayMetadata !== null ? displayMetadata : plan.displayMetadata;
-      await this.startTurnLocked(client, rendererId, engineId, input, displayOptions({ displayMetadata: metadata }));
+      const startedTurnId = await this.startTurnLocked(client, rendererId, engineId, input, displayOptions({ displayMetadata: metadata }));
+      if (hostAuthored?.frame) {
+        const localRender = withInputPresentation(object(metadata) ?? {}, 'turn');
+        this.pushHostAuthoredTurnFrames(rendererId, startedTurnId, text, localRender, Array.isArray(media) ? media : []);
+      }
       // The replacement turn rewrites the rollout's tail: the pre-edit capture is gone.
       this.threadHistoryCache.invalidateSession(rendererId);
       return { ok: true } as Json;
@@ -4673,7 +4677,7 @@ export class SessionService {
       const frameMetadata = object(effectivePayload.displayMetadata) ?? {};
       const localRender = withInputPresentation(frameMetadata, 'turn');
       const media = Array.isArray(payload.media) ? payload.media : [];
-      this.pushHostAuthoredTurnFrames(rendererId, startedTurnId, rawText, localRender, media);
+      this.pushHostAuthoredTurnFrames(rendererId, startedTurnId, rawText, localRender, media, queuedNotice?.id);
     }
     // This is the human composer path, so it ends a `wait_threads` this
     // conversation may be running. `deliverDelegation` reaches `startTurn`
@@ -4975,7 +4979,7 @@ export class SessionService {
     return [...(text ? [{ type: 'text', text }] : []), ...mediaBlocks];
   }
 
-  private pushHostAuthoredTurnFrames(rendererId: string, submissionId: string, text: string, localRender: Json | undefined, media: Json[] = []): void {
+  private pushHostAuthoredTurnFrames(rendererId: string, submissionId: string, text: string, localRender: Json | undefined, media: Json[] = [], messageUuid?: string): void {
     const now = Date.now();
     const submittedClientId = clientMessageId(localRender);
     const events: Json[] = [];
@@ -4983,16 +4987,20 @@ export class SessionService {
     // servers finish initializing and before `turn/started` names the engine turn
     // UUID. Opening the running state with `turnId: null` freezes the live layer
     // immediately and lets `turn/started` stamp the real engine turn UUID onto the
-    // trigger bubble when preparation finishes.
+    // trigger bubble when preparation finishes. If `turn/started` already arrived
+    // while `turn/submit` was in flight, bind directly to that engine turn UUID.
     const suppressUserFrame = object(localRender)?.botWorkerWakeup === true;
-    const currentRunningTurnId = this.deps.state.runningTurnId(rendererId);
-    const knownCoreTurnId = currentRunningTurnId && currentRunningTurnId !== submissionId ? currentRunningTurnId : null;
-    if (this.deps.state.isWorking(rendererId) && this.deps.state.runningSubmissionId(rendererId) === submissionId) {
+    const isCurrentSubmission = this.deps.state.isWorking(rendererId)
+      && this.deps.state.runningSubmissionId(rendererId) === submissionId;
+    const currentRunningTurnId = isCurrentSubmission ? this.deps.state.runningTurnId(rendererId) : undefined;
+    const knownEngineTurnId = typeof currentRunningTurnId === 'string' && currentRunningTurnId && currentRunningTurnId !== submissionId
+      ? currentRunningTurnId : undefined;
+    if (isCurrentSubmission && !knownEngineTurnId) {
       events.push({
         type: 'session_runtime_status',
         sessionId: rendererId,
         status: 'active',
-        turnId: suppressUserFrame ? submissionId : knownCoreTurnId,
+        turnId: suppressUserFrame ? submissionId : null,
         startedAtMs: now,
         inputOrigin: 'user',
         ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
@@ -5002,10 +5010,10 @@ export class SessionService {
       events.push({
         type: 'user_message',
         sessionId: rendererId,
-        ...(knownCoreTurnId ? { turnId: knownCoreTurnId } : {}),
+        ...(knownEngineTurnId ? { turnId: knownEngineTurnId } : {}),
         message: {
           type: 'user',
-          uuid: randomMessageId(),
+          uuid: messageUuid || randomMessageId(),
           ...(submittedClientId ? { clientMessageId: submittedClientId } : {}),
           timestamp: new Date(now).toISOString(),
           message: {

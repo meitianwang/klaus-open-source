@@ -4142,6 +4142,7 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
   })
   const running = useChatStream(state => state.sessions[sessionId]?.running ?? false)
   const activeTurnId = useChatStream(state => state.sessions[sessionId]?.activeTurnId ?? null)
+  const liveTurnId = useChatStream(state => state.sessions[sessionId]?.liveTurnId ?? null)
   const turnStatuses = useChatStream(state => selectSessionStream(state, sessionId).turnStatuses)
   const { startedAtMs: turnStartedAtMs, completedAtMs: turnWorkCompletedAtMs } = useTurnWorkTimes(sessionId)
   const turnFinishedAtMs = useChatStream(state => selectSessionStream(state, sessionId).turnFinishedAtMs)
@@ -4304,8 +4305,9 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
       const turn = savedTranscript?.entitiesByKey[island.entries[0]?.value]?.id
       return turn ? [turn] : []
     })), [savedTranscript])
-  const foldedTurnGroups = useMemo(() => foldTurnGroups(historyUnits, running && activeTurnId ? { turnId: activeTurnId } : null, turnStatuses, turnCollapseOverrides, turnErrors, turnDurations, turnCancelledTools, livePlanReviewIds, turnErrorKinds, worktreeRowStatus !== 'running' ? worktreeRowStatus : null, artifactAnchors, turnErrorDetails, turnStartedAtMs, shellTurnIds, turnWorkCompletedAtMs, goalCompletionByTurn, friendReplyBoundaries),
-    [historyUnits, running, activeTurnId, turnStatuses, turnCollapseOverrides, turnErrors, turnDurations, turnCancelledTools, livePlanReviewIds, turnErrorKinds, worktreeRowStatus, artifactAnchors, turnErrorDetails, turnStartedAtMs, subagentsRevision, shellTurnIds, turnWorkCompletedAtMs, goalCompletionByTurn, friendReplyBoundaries])
+  const activeInProgressTurnId = running ? (activeTurnId || liveTurnId) : null
+  const foldedTurnGroups = useMemo(() => foldTurnGroups(historyUnits, activeInProgressTurnId ? { turnId: activeInProgressTurnId } : null, turnStatuses, turnCollapseOverrides, turnErrors, turnDurations, turnCancelledTools, livePlanReviewIds, turnErrorKinds, worktreeRowStatus !== 'running' ? worktreeRowStatus : null, artifactAnchors, turnErrorDetails, turnStartedAtMs, shellTurnIds, turnWorkCompletedAtMs, goalCompletionByTurn, friendReplyBoundaries),
+    [historyUnits, activeInProgressTurnId, turnStatuses, turnCollapseOverrides, turnErrors, turnDurations, turnCancelledTools, livePlanReviewIds, turnErrorKinds, worktreeRowStatus, artifactAnchors, turnErrorDetails, turnStartedAtMs, subagentsRevision, shellTurnIds, turnWorkCompletedAtMs, goalCompletionByTurn, friendReplyBoundaries])
   const turnGroups = useMemo(() => {
     const groups = [...foldedTurnGroups]
     for (const island of savedTranscript?.islands ?? []) {
@@ -5529,10 +5531,11 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
   const foldDurationMs = !fold?.running
     ? savedFold?.durationMs ?? liveFold?.durationMs ?? liveProps?.durationMs ?? terminalDuration ?? terminalUnitDuration
     : undefined
+  const combinedMessageCount = (savedFold?.messageCount ?? 0) + (liveFold?.messageCount ?? 0)
   const label = fold ? <TurnWorkLabel interrupted={foldInterrupted}
     startedAtMs={fold.running || fold.completedAtMs != null ? fold.startedAtMs ?? null : null}
     completedAtMs={fold.completedAtMs} durationMs={foldDurationMs}
-    fallback={fold.running ? undefined : t('activity_previous_messages').replace('{count}', String(fold.messageCount))} /> : null
+    fallback={fold.running ? undefined : t('activity_previous_messages').replace('{count}', String(combinedMessageCount || fold.messageCount))} /> : null
   const sections = new Map<string, ActivityDisclosureSection>()
   let openerKey: string | undefined
   const add = (key: string, persistent: boolean, content: ReactNode, follows = true) => {

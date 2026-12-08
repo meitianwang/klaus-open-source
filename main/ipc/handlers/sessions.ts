@@ -185,7 +185,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       if (value.turnId != null && typeof value.turnId !== 'string') throw new IpcHandlerError('BAD_REQUEST', 'turnId must be a string');
       return sessions.editMessage(requiredString(value, 'sessionId'), typeof value.messageUuid === 'string' ? value.messageUuid : '',
         text, value.displayMetadata as Json | undefined, Array.isArray(value.media) ? value.media as Json[] : undefined,
-        typeof value.turnId === 'string' ? value.turnId : undefined);
+        typeof value.turnId === 'string' ? value.turnId : undefined, { frame: true });
     },
     'session:delete': context => {
       const value = payload(context);
@@ -199,7 +199,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
         value,
         undefined,
         undefined,
-        context.role === 'mobile' ? { frame: true, allowFriendDispatch: true } : undefined,
+        { frame: true, allowFriendDispatch: true },
       );
     },
     'chat:continue': context => sessions.continueTurn(requiredString(payload(context), 'sessionId')),
@@ -219,7 +219,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       return sessions.followUp(
         requiredString(value, 'sessionId'),
         value,
-        context.role === 'mobile' ? { frame: true } : undefined,
+        { frame: true },
       );
     },
     'chat:interrupt': context => {

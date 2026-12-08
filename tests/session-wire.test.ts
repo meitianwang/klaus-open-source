@@ -231,6 +231,100 @@ h.test('mobile sends and mid-turn steers push live desktop user frames with clie
   assertEqual(steerFrame.message.message.localRender.inputPresentation.kind, 'steer', 'steered frame carries steer input presentation');
 });
 
+h.test('main-window sends, mid-turn steers and message edits push live user frames for remote and mobile peers', async () => {
+  const root = byoRoot();
+  const imagePath = join(root, 'local-capture.jpg');
+  writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'main-peer-sync-live' })
+    .replySubmit('start-if-idle', 'main-submission-1')
+    .replySubmit('steer')
+    .reply('session/history', {
+      history: [{ type: 'user', uuid: 'u-original', content: [{ type: 'text', text: 'initial prompt' }] }],
+      historyTurnIds: { 'u-original': 'main-core-turn-1' },
+    })
+    .replyAcknowledged('session/rewind', {
+      rewound: { scope: 'conversation', droppedTurns: 1, remainingTurns: 0, filesRestored: false },
+    })
+    .replySubmit('start-if-idle', 'main-edit-submission');
+  settleRewindOnReply(client);
+  const { service, state, pushed } = serviceWith(client, root);
+  const registry = new ChannelRegistry();
+  registerSessionHandlers(registry, {
+    sessions: service, state, events: {} as SessionEventPump, configRoot: root, chooseExportPath: async () => undefined,
+  });
+  const session = await service.newSession() as Record<string, Json>;
+  const id = String(session.id);
+
+  // 1. Main-window `chat:send` pushes a canonical `user_message` frame carrying `clientMessageId`.
+  await registry.lookup('chat:send')!({
+    channel: 'chat:send',
+    role: 'main',
+    senderId: 1,
+    args: [{
+      sessionId: id,
+      text: 'Implement cheat system',
+      media: [{ type: 'image', path: imagePath, name: 'local-capture.jpg', mimeType: 'image/jpeg' }],
+      displayMetadata: {
+        clientMessageId: 'main-client-msg-1',
+        displayText: 'Implement cheat system',
+      },
+    }],
+  });
+  const sendFrame = pushed.find(event => (event as Record<string, Json>).type === 'user_message') as Record<string, any> | undefined;
+  assert(sendFrame, 'main-window turn start broadcasts user_message for watching remote and mobile peers');
+  assertEqual(sendFrame.message.clientMessageId, 'main-client-msg-1', 'main send frame preserves clientMessageId for local optimistic deduplication');
+  assertEqual(sendFrame.message.message.localRender.inputPresentation.kind, 'turn', 'main send frame marks turn input presentation');
+
+  // 2. Main-window `chat:follow-up` pushes an inline steered `user_message` bound to the active turn.
+  pushed.length = 0;
+  state.markTurnRunning(id, 'main-core-turn-1', 'main-submission-1');
+  const steerReply = object(await registry.lookup('chat:follow-up')!({
+    channel: 'chat:follow-up',
+    role: 'main',
+    senderId: 1,
+    args: [{
+      sessionId: id,
+      text: 'Keep provenance neutral',
+      displayText: 'Keep provenance neutral',
+      displayMetadata: { clientMessageId: 'main-client-steer-1' },
+      expectedTurnId: 'main-submission-1',
+    }],
+  }))!;
+  assertEqual(steerReply.ok, true, 'main-window steer succeeds');
+  const mainSteerFrame = pushed.find(event => (event as Record<string, Json>).type === 'user_message') as Record<string, any> | undefined;
+  assert(mainSteerFrame, 'main-window steer broadcasts user_message for watching peers');
+  assertEqual(mainSteerFrame.turnId, 'main-core-turn-1', 'main steer frame binds to the active engine turn');
+  assertEqual(mainSteerFrame.message.clientMessageId, 'main-client-steer-1', 'main steer frame carries clientMessageId');
+  assertEqual(mainSteerFrame.message.message.steered, true, 'main steer frame is marked steered');
+
+  // 3. Main-window `chat:edit-message` rewinds and broadcasts the replacement `user_message`.
+  pushed.length = 0;
+  state.clearTurnRunning(id);
+  const editReply = object(await registry.lookup('chat:edit-message')!({
+    channel: 'chat:edit-message',
+    role: 'main',
+    senderId: 1,
+    args: [{
+      sessionId: id,
+      messageUuid: 'u-original',
+      text: 'Implement full cheat system',
+      displayMetadata: {
+        clientMessageId: 'main-client-edit-1',
+        displayText: 'Implement full cheat system',
+      },
+      media: [],
+      turnId: 'main-core-turn-1',
+    }],
+  }))!;
+  assertEqual(editReply.ok, true, 'main-window edit succeeds');
+  const editFrame = pushed.find(event => (event as Record<string, Json>).type === 'user_message') as Record<string, any> | undefined;
+  assert(editFrame, 'main-window edit broadcasts replacement user_message for watching peers');
+  assertEqual(editFrame.message.clientMessageId, 'main-client-edit-1', 'edit frame carries replacement clientMessageId');
+  assertEqual(editFrame.message.message.content, 'Implement full cheat system', 'edit frame carries updated text');
+  assertEqual(editFrame.message.message.localRender.inputPresentation.kind, 'turn', 'edit frame marks turn input presentation');
+});
+
 h.test('browser tab references reach normal and mid-turn input through the named facade while keeping display metadata', async () => {
   const client = new FakeClient().reply('session/start', { sessionId: 'browser-mention-live' }).replySubmit('start-if-idle', 'browser-mention-turn').replySubmit('steer');
   const root = byoRoot();
