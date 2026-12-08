@@ -1,7 +1,7 @@
 {
   "summary": {
     "invokeDeclared": 853,
-    "pushDeclared": 96
+    "pushDeclared": 97
   },
   "rows": [
     {
@@ -3426,6 +3426,10 @@
     },
     {
       "channel": "app:preferences-changed",
+      "kind": "push"
+    },
+    {
+      "channel": "app:window-focused",
       "kind": "push"
     },
     {

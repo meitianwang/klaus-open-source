@@ -7,13 +7,14 @@
   },
   "summary": {
     "registeredInvoke": 853,
-    "registeredPush": 96,
+    "registeredPush": 97,
     "roles": 15
   },
   "pushChannels": [
     "agents:progress",
     "app:navigate",
     "app:preferences-changed",
+    "app:window-focused",
     "background-process:changed",
     "bot-groups:event",
     "bots:changed",
@@ -974,6 +975,7 @@
         "agents:progress",
         "app:navigate",
         "app:preferences-changed",
+        "app:window-focused",
         "background-process:changed",
         "bot-groups:event",
         "bots:changed",

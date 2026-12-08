@@ -449,5 +449,31 @@ void (async () => {
       await f.close();
     }
   });
+  await h.test('resolveMissing caches hits and orphan misses, deduplicates concurrent reads, and honors targeted invalidation', async () => {
+    const s = source(3);
+    const catalog = new MobileCatalog(s.api, { now: s.now });
+    try {
+      const [firstBatch, concurrentBatch] = await Promise.all([
+        catalog.resolveMissing(['s2', 's2', 'orphan-missing']),
+        catalog.resolveMissing(['s2', 'orphan-missing']),
+      ]);
+      assert.deepEqual(firstBatch.map(row => row.id), ['s2']);
+      assert.deepEqual(concurrentBatch.map(row => row.id), ['s2']);
+      assert.deepEqual(s.reads.sort(), ['orphan-missing', 's2']);
+
+      s.reads.length = 0;
+      const repeated = await catalog.resolveMissing(['s2', 'orphan-missing']);
+      assert.deepEqual(repeated.map(row => row.id), ['s2']);
+      assert.deepEqual(s.reads, []);
+
+      s.rows.set('orphan-missing', { id: 'orphan-missing', title: 'Restored', updatedAt: 99 });
+      catalog.invalidate('orphan-missing');
+      const afterTargetedInvalidate = await catalog.resolveMissing(['s2', 'orphan-missing']);
+      assert.deepEqual(afterTargetedInvalidate.map(row => row.id), ['s2', 'orphan-missing']);
+      assert.deepEqual(s.reads, ['orphan-missing']);
+    } finally {
+      await catalog.close();
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'mobile-catalog.result.json'), 'mobile-catalog');
 })().catch(error => { console.error(error); process.exitCode = 1; });

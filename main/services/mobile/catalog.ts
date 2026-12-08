@@ -82,6 +82,8 @@ export class MobileCatalog {
   private persistFailed = false;
   private readonly rowBytes = new WeakMap<JsonObject, number>();
   private readonly maintenance?: NodeJS.Timeout;
+  private readonly pointCache = new Map<string, { row: JsonObject | null; at: number }>();
+  private readonly pointInFlight = new Map<string, Promise<JsonObject | null>>();
 
   constructor(private readonly source: CatalogSource, private readonly options: CatalogOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -100,10 +102,43 @@ export class MobileCatalog {
   }
 
   async resolveMissing(ids: readonly string[]): Promise<JsonObject[]> {
-    const candidates = ids.filter(id => id && !this.controller.signal.aborted && this.source.visible(id));
+    await this.loaded;
+    if (this.controller.signal.aborted) return [];
+    const candidates = [...new Set(ids.filter(id => Boolean(id) && this.source.visible(id)))];
     if (!candidates.length) return [];
-    const resolved = await Promise.all(candidates.map(id => this.source.row(id, this.controller.signal).catch(() => null)));
+    const resolved = await Promise.all(candidates.map(id => this.resolvePoint(id)));
     return resolved.filter((row): row is JsonObject => row !== null && this.source.visible(string(row.id)));
+  }
+
+  private resolvePoint(id: string): Promise<JsonObject | null> {
+    const existing = this.entries.get(id);
+    if (existing) {
+      this.pointCache.delete(id);
+      return Promise.resolve(existing.row);
+    }
+    const now = this.now();
+    const cached = this.pointCache.get(id);
+    if (cached && now - cached.at < FRESH_MS) return Promise.resolve(cached.row);
+    const pending = this.pointInFlight.get(id);
+    if (pending) return pending;
+    const lookup = this.source.row(id, this.controller.signal).then(
+      row => {
+        if (!this.controller.signal.aborted) {
+          this.pointCache.delete(id);
+          if (this.pointCache.size >= 1024) {
+            const oldest = this.pointCache.keys().next().value;
+            if (oldest !== undefined) this.pointCache.delete(oldest);
+          }
+          this.pointCache.set(id, { row, at: this.now() });
+        }
+        return row;
+      },
+      () => null,
+    ).finally(() => {
+      if (this.pointInFlight.get(id) === lookup) this.pointInFlight.delete(id);
+    });
+    this.pointInFlight.set(id, lookup);
+    return lookup;
   }
 
   private visibleRows(): JsonObject[] {
@@ -113,7 +148,13 @@ export class MobileCatalog {
   invalidate(id?: string): void {
     if (this.controller.signal.aborted) return;
     const generation = ++this.generation;
-    if (id) this.dirty.set(id, generation); else this.fullGeneration = generation;
+    if (id) {
+      this.pointCache.delete(id);
+      this.dirty.set(id, generation);
+    } else {
+      this.pointCache.clear();
+      this.fullGeneration = generation;
+    }
     this.queuedAt ??= this.now();
     if (this.timer) clearTimeout(this.timer);
     const delay = Math.max(0, Math.min(DEBOUNCE_MS, MAX_DEBOUNCE_MS - (this.now() - this.queuedAt)));
@@ -232,6 +273,7 @@ export class MobileCatalog {
     if (totalBytes > MAX_CACHE_BYTES - 4096) throw new Error('Catalog metadata exceeded its safety bound');
     for (const id of this.entries.keys()) if (!next.has(id)) { removed.push(id); bytes += Buffer.byteLength(JSON.stringify(id)); }
     this.entries = next; this.membership = membership; this.metadata = metadata; this.watermark = watermark; this.complete = true;
+    for (const id of next.keys()) this.pointCache.delete(id);
     if (scanSource) this.lastSourceSuccess = this.now();
     this.reconciledFullGeneration = fullCut;
     for (const [id, generation] of this.dirty) if (generation <= cut) this.dirty.delete(id);

@@ -420,10 +420,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   ipcMain.on(HOST_CHANNELS.deliveryAck, acknowledge);
   early.add(() => { ipcMain.removeListener(HOST_CHANNELS.deliveryAck, acknowledge); });
+  let onListenerStateChanged: ((senderId: number, role: string, channel: string, active: boolean) => void) | undefined;
   const listenerState = (event: Electron.IpcMainEvent, raw: unknown): void => {
     const caller = attributeCaller(event, windows.resolver()), value = object(raw);
     if (caller.ok && typeof value?.channel === 'string' && typeof value.active === 'boolean'
-      && roles.mayListen(caller.identity.role, value.channel)) subscriptions.set(caller.identity.senderId, value.channel, value.active);
+      && roles.mayListen(caller.identity.role, value.channel)) {
+      subscriptions.set(caller.identity.senderId, value.channel, value.active);
+      onListenerStateChanged?.(caller.identity.senderId, caller.identity.role, value.channel, value.active);
+    }
   };
   ipcMain.on(HOST_CHANNELS.listenerState, listenerState);
   early.add(() => { ipcMain.removeListener(HOST_CHANNELS.listenerState, listenerState); });
@@ -1649,6 +1653,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const sendToMainWindow = (owner: BrowserWindow, channel: string, value?: Json): void => {
     if (owner.isDestroyed() || owner.webContents.isDestroyed() || !roles.mayListen('main', channel)) return;
     owner.webContents.send(pushEventName(channel), pushPayload(value));
+  };
+  const emitMainWindowFocused = (owner: BrowserWindow): void => {
+    if (owner.isDestroyed()) return;
+    sendToMainWindow(owner, 'app:window-focused', {
+      focused: owner.isVisible() && !owner.isMinimized() && owner.isFocused(),
+    });
+  };
+  onListenerStateChanged = (senderId, role, channel, active) => {
+    if (!active || role !== 'main' || channel !== 'app:window-focused') return;
+    const owner = mainWindows.get(senderId);
+    if (owner) emitMainWindowFocused(owner);
   };
   const deliverToFocusedMain = async (channel: string, value: Json, signal?: AbortSignal): Promise<void> => {
     const owner = focusedMainWindow(), targetId = owner.webContents.id;
@@ -3719,9 +3734,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       void teamCollaboration?.detachOwner(id).catch(error => log.write('collaboration-draft-owner', String(error)));
       dropCameraLease(id);
     };
-    owner.on('hide', () => voicePresentation?.changed());
-    owner.on('blur', () => voicePresentation?.changed());
-    owner.on('focus', () => voicePresentation?.changed());
+    owner.on('hide', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
+    owner.on('minimize', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
+    owner.on('restore', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
+    owner.on('blur', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
+    owner.on('focus', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
     owner.on('closed', () => {
       closeTextContextMenu(); textContextMenusByWindow.delete(id);
       detachQuestions(); subscriptions.clearOwner(id); delivery.closeOwner(id); windows.unregister(id); broadcaster.removeTarget(id);

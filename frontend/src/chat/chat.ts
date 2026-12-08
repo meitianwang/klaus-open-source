@@ -1608,7 +1608,10 @@ function isSidebarSessionWorking(sessionId: string) {
   })
 }
 
+let hostMainWindowFocused: boolean | null = null
+
 function isChatWindowFocused() {
+  if (hostMainWindowFocused !== null) return hostMainWindowFocused
   return typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()
 }
 
@@ -1640,7 +1643,12 @@ function sidebarSessionStatusKind(sessionId: string) {
 
 let sidebarUnreadRevision = 0
 const hydratedRemoteUnreadHosts = new Set<string>()
+const inFlightRemoteUnreadHosts = new Set<string>()
 const remoteUnreadRevisionByHost = new Map<string, number>()
+
+function isRemoteHostConnected(hostId: string): boolean {
+  return Boolean(hostId && cachedDevices().hosts.some(host => host.id === hostId && host.connected === true))
+}
 
 function writeSidebarCompletedMirror() {
   persistLocalValue(SIDEBAR_COMPLETED_MIRROR_KEY, serializeSidebarUnreadSessions(sidebarCompletedSessions))
@@ -1666,7 +1674,7 @@ function replaceScopedSidebarCompletedSessions(hostId: string | null, scopedIds:
 }
 
 function applyRemoteHostUnreadSessions(hostId: string, rawIds: Iterable<string>) {
-  if (!hostId) return
+  if (!hostId || !isRemoteHostConnected(hostId)) return
   const parsed = parseSidebarUnreadSessions([...rawIds]).filter(id => parseDeviceIdentity(id)?.hostId === hostId)
   const openId = window.currentSessionId || ''
   const openOnHost = Boolean(openId && parseDeviceIdentity(openId)?.hostId === hostId && isSessionActivelyViewedInFocusedChat(openId))
@@ -1693,12 +1701,19 @@ function applyRemoteHostUnreadSessions(hostId: string, rawIds: Iterable<string>)
 }
 
 async function refreshRemoteHostUnreadSessions(hostId: string) {
-  if (!hostId) return
+  if (!hostId || !isRemoteHostConnected(hostId) || inFlightRemoteUnreadHosts.has(hostId)) return
+  inFlightRemoteUnreadHosts.add(hostId)
   const rev = (remoteUnreadRevisionByHost.get(hostId) ?? 0) + 1
   remoteUnreadRevisionByHost.set(hostId, rev)
   let reply: { unreadSessionIds?: string[] } | undefined
-  try { reply = await klausApi.session?.unreadList?.({ hostId }) } catch { return }
-  if ((remoteUnreadRevisionByHost.get(hostId) ?? 0) !== rev) return
+  try {
+    reply = await klausApi.session?.unreadList?.({ hostId })
+  } catch {
+    return
+  } finally {
+    inFlightRemoteUnreadHosts.delete(hostId)
+  }
+  if ((remoteUnreadRevisionByHost.get(hostId) ?? 0) !== rev || !isRemoteHostConnected(hostId)) return
   hydratedRemoteUnreadHosts.add(hostId)
   applyRemoteHostUnreadSessions(hostId, Array.isArray(reply?.unreadSessionIds) ? reply.unreadSessionIds : [])
 }
@@ -18503,7 +18518,7 @@ window.addEventListener('klaus:device-status', (event) => {
     hydratedRemoteUnreadHosts.delete(hostId)
     return
   }
-  if (!prev || prev !== 'online' || !hydratedRemoteUnreadHosts.has(hostId)) {
+  if (isRemoteHostConnected(hostId) && (!prev || prev !== 'online' || !hydratedRemoteUnreadHosts.has(hostId))) {
     void refreshRemoteHostUnreadSessions(hostId)
   }
   if (prev && prev !== 'online') {
@@ -19366,7 +19381,7 @@ klausApi.on.appPreferencesChanged?.(({ key }: { key?: string }) => {
 })
 klausApi.on.sessionUnreadChanged?.((payload: { unreadSessionIds?: string[]; hostId?: string }) => {
   const hostId = typeof payload?.hostId === 'string' ? payload.hostId.trim() : ''
-  if (!hostId) return
+  if (!hostId || !isRemoteHostConnected(hostId)) return
   remoteUnreadRevisionByHost.set(hostId, (remoteUnreadRevisionByHost.get(hostId) ?? 0) + 1)
   hydratedRemoteUnreadHosts.add(hostId)
   applyRemoteHostUnreadSessions(hostId, Array.isArray(payload?.unreadSessionIds) ? payload.unreadSessionIds : [])
@@ -19384,6 +19399,11 @@ const settleOpenUnreadSession = () => {
     if (openBot) acknowledgeBotHomeSeen(openBot.id, { notify: true })
   }
 }
+klausApi.on.appWindowFocused?.((payload: { focused?: boolean }) => {
+  if (typeof payload?.focused !== 'boolean') return
+  hostMainWindowFocused = payload.focused
+  if (payload.focused) settleOpenUnreadSession()
+})
 window.addEventListener('focus', settleOpenUnreadSession)
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') settleOpenUnreadSession()
@@ -19496,7 +19516,7 @@ function showFriendArrivalToast(payload: FriendArrivalPayload) {
 }
 klausApi.on.friendMessageArrived?.((payload: FriendArrivalPayload) => {
   if (!payload || typeof payload.sessionId !== 'string' || !payload.sessionId || !getFriendsFeatureEnabled()) return
-  const viewing = isSessionOpenInChatView(payload.sessionId) && document.hasFocus()
+  const viewing = isSessionOpenInChatView(payload.sessionId) && isChatWindowFocused()
   if (!viewing) {
     sharedFriendUnread().add(payload.sessionId, 1, payload.wantReply === true)
     renderSessionList()
@@ -19504,7 +19524,7 @@ klausApi.on.friendMessageArrived?.((payload: FriendArrivalPayload) => {
     syncApprovalBadge()
     if (!findKnownSession(payload.sessionId)) { void updateSessionInList({ reorder: true }) }
   }
-  if (!viewing && !payload.muted && friendToastPref !== 'off' && document.hasFocus()) showFriendArrivalToast(payload)
+  if (!viewing && !payload.muted && friendToastPref !== 'off' && isChatWindowFocused()) showFriendArrivalToast(payload)
 })
 
 // Surface an in-app toast when a background cron run fails (system notifications

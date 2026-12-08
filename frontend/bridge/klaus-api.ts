@@ -2124,6 +2124,8 @@ expose('klaus', {
      */
     appPreferencesChanged: (cb: (payload: { key: string }) => void): Unsubscribe =>
       subscribe('app:preferences-changed', (payload: { key: string }) => cb(payload)),
+    appWindowFocused: (cb: (payload: { focused: boolean }) => void): Unsubscribe =>
+      subscribe('app:window-focused', (payload: { focused: boolean }) => cb(payload)),
     sessionUnreadChanged: (cb: (payload: { unreadSessionIds: string[]; hostId?: string }) => void): Unsubscribe =>
       subscribe('session:unread-changed', (payload: { unreadSessionIds: string[]; hostId?: string }) => cb(payload)),
     /**
