@@ -308,6 +308,10 @@ export const botsEn: Record<string, string> = {
   bots_group_select_min_hint: 'Select at least 2 Bot members to create a group.',
   pref_notify_bot_task_duplicate: 'Duplicate session alerts for Bot tasks',
   pref_notify_bot_task_duplicate_desc: 'Still notify and mark the target chat unread after a Bot-routed task notifies its Bot',
+  bots_home_empty_default_desc: 'Persistent coordinator with dedicated instructions and long-term memory.',
+  bots_home_empty_prompt_hint: 'Send a message below to assign work. Dispatched conversations and scheduled runs appear here and in the right panel.',
+  bots_home_empty_recent_title: 'Recent Activity',
+  bots_home_empty_auto_quiet_ok: 'Last check succeeded',
 }
 
 export const botsZh: Record<string, string> = {
@@ -620,4 +624,8 @@ export const botsZh: Record<string, string> = {
   bots_group_select_min_hint: '请至少选择 2 位 Bot 成员',
   pref_notify_bot_task_duplicate: 'Bot 路由任务会话重复通知',
   pref_notify_bot_task_duplicate_desc: 'Bot 派发或路由的任务通知 Bot 后，原会话仍重复发送通知并标记未读',
+  bots_home_empty_default_desc: '拥有独立的常驻职责与长期记忆，负责协调与跟进关联工作。',
+  bots_home_empty_prompt_hint: '在下方输入消息即可直接交代任务；派发的会话与定时运行记录会汇总在此处与右侧面板。',
+  bots_home_empty_recent_title: '最近动态',
+  bots_home_empty_auto_quiet_ok: '最近一次运行正常',
 }

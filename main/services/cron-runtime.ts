@@ -21,6 +21,7 @@ interface Outcome { status: 'success' | 'failed' | 'stopped'; error: string | nu
 interface Running {
   task: JsonObject; runId: number; sessionId: string; startedAt: number; trigger: string;
   bound: boolean; cancelled: boolean; terminal: boolean; softError: string | null; reply: string;
+  selfArchiveRequested: boolean;
   settle(outcome: Outcome): void; outcome: Promise<Outcome>; done: Promise<void>;
   ready: Promise<void>; readyResolve(): void; readyReject(error: unknown): void; interrupting?: Promise<void>;
 }
@@ -47,6 +48,7 @@ export interface CronRuntimeDeps {
   push: ServicePush;
   log(message: string): void;
   deliver?(binding: Json, text: string): Promise<void>;
+  archiveSession?(sessionId: string): Promise<void>;
   finished?(sessionId: string): void;
   notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void;
   resolveBot?(botId: string): { id: string; name: string; tone: string; glyph: string; paused: boolean; botDir: string } | null;
@@ -101,6 +103,13 @@ export class CronRuntime {
     }
     return false;
   }
+  requestSelfArchive(sessionId: string, archived: boolean): boolean {
+    if (!sessionId) return false;
+    const entry = [...this.running.values()].find(run => run.bound && run.sessionId === sessionId && !run.terminal);
+    if (!entry) return false;
+    entry.selfArchiveRequested = archived;
+    return true;
+  }
   tick(): void {
     if (this.closed) return;
     const now = this.now(), from = this.lastTick;
@@ -149,7 +158,7 @@ export class CronRuntime {
     const ready = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
     void ready.catch(() => {});
     const entry: Running = { task, ...row, startedAt: this.now(), trigger, bound: false, cancelled: false,
-      terminal: false, softError: null, reply: '', settle, outcome, done: Promise.resolve(), ready, readyResolve, readyReject };
+      terminal: false, softError: null, reply: '', selfArchiveRequested: false, settle, outcome, done: Promise.resolve(), ready, readyResolve, readyReject };
     this.running.set(taskId, entry);
     // Runs carry no wall-clock deadline: a scheduled run lives until its session
     // settles (turn done, interrupt, terminal api error, auth failure or engine
@@ -275,11 +284,22 @@ export class CronRuntime {
       if (result.error && !(entry.trigger === 'manual' && !entry.bound)) this.deps.push('cron:failed', { sessionId: entry.sessionId, taskId, taskName,
         detail: result.error.split('\n')[0] ?? '', soft: result.status === 'success',
         ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}) });
-      this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}`);
-      if (!this.closed && result.status !== 'stopped') this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply,
-        notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,
-        hasChannelBinding: Boolean(entry.task.channelBinding) });
-      if (entry.task.channelBinding && result.status !== 'stopped') {
+      let selfArchived = false;
+      if (entry.selfArchiveRequested && entry.bound && result.status === 'success' && !result.error) {
+        try {
+          await this.deps.archiveSession?.(entry.sessionId);
+          selfArchived = true;
+        } catch (error) {
+          this.deps.log(`run ${entry.runId} self-archive failed: ${errorMessage(error)}`);
+        }
+      }
+      this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}${selfArchived ? ' archived=true' : ''}`);
+      if (!this.closed && result.status !== 'stopped' && !selfArchived) {
+        this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply,
+          notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,
+          hasChannelBinding: Boolean(entry.task.channelBinding) });
+      }
+      if (entry.task.channelBinding && result.status !== 'stopped' && !selfArchived) {
         const text = result.status === 'failed' ? `Scheduled task ${taskName} failed: ${result.error}` : entry.reply.trim();
         if (text && this.deps.deliver) await this.deps.deliver(entry.task.channelBinding, text);
         else if (text) this.deps.log(`run ${entry.runId}: messaging channel delivery is unavailable`);

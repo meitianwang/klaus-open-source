@@ -509,6 +509,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let dream: DreamService | undefined;
   let memorySnapshots: MemorySnapshotService | undefined;
   const cronStore = new CronStore(configRoot);
+  const pendingSelfArchives = new Set<string>();
   // Paths this conversation touched or the user selected, so the viewer can SHOW
   // them even when they sit outside the session's roots. Filled from the engine's
   // own events here and re-filled from a projected history on reopen; consulted
@@ -545,13 +546,35 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     cronRuntime?.observeChat(events);
     dream?.observeChat(events);
     bots?.observeChatEvents(events);
+    const selfArchivingDoneSessions = new Set<string>();
+    if (pendingSelfArchives.size > 0) {
+      for (const event of events) {
+        const value = object(event);
+        const sid = typeof value?.sessionId === 'string' ? value.sessionId : '';
+        if (!sid || !pendingSelfArchives.has(sid)) continue;
+        const terminal = value?.type === 'done' || value?.type === 'interrupted' || (value?.type === 'api_error' && value.terminal === true);
+        if (!terminal) continue;
+        pendingSelfArchives.delete(sid);
+        if (value?.type === 'done') {
+          selfArchivingDoneSessions.add(sid);
+          setImmediate(() => {
+            void sessions.setArchived(sid, true).then(res => {
+              if (object(res)?.ok === true) emitStorageChatsChanged({ kind: 'archived', sessionIds: [sid] });
+            }).catch(error => log.write('self-archive', String(error)));
+          });
+        }
+      }
+    }
     const projectedEvents = events.map(event => {
       const value = object(event);
       if (!value) return event;
       const isCompletionOutcome = value.type === 'done' || (value.type === 'api_error' && value.terminal === true);
       if (!isCompletionOutcome || typeof value.sessionId !== 'string' || !value.sessionId) return event;
       const turnId = typeof value.turnId === 'string' ? value.turnId : undefined;
-      if (!shouldSuppressBotRoutedCompletion(value.sessionId, turnId)) return event;
+      if (
+        !shouldSuppressBotRoutedCompletion(value.sessionId, turnId)
+        && !(value.type === 'done' && selfArchivingDoneSessions.has(value.sessionId))
+      ) return event;
       return { ...value, suppressNotification: true };
     });
     if (mobile) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of projectedEvents) mobile.publishEngineEvent(object(event) ?? {}, owner); }
@@ -1225,6 +1248,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
     isHiddenTargetThread: id => Boolean(bots?.isInternalThread(id)),
+    deferSelfArchive: (id, archived) => {
+      if (cronRuntime?.requestSelfArchive(id, archived)) return true;
+      if (state.isWorking(id)) {
+        if (archived) pendingSelfArchives.add(id);
+        else pendingSelfArchives.delete(id);
+        return true;
+      }
+      return false;
+    },
+    onThreadArchived: (id, archived) => {
+      if (archived) emitStorageChatsChanged({ kind: 'archived', sessionIds: [id] });
+    },
     botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
     resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId) => {
       const preferredSource = callerSessionId
@@ -1415,6 +1450,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     rendererId: id => state.bindings().find(binding => binding.engineId === id)?.rendererId,
     finished: id => configuration.markChanged(id),
     notifyOutcome: value => notifications?.cronOutcome(value),
+    archiveSession: async id => {
+      const result = await sessions.setArchived(id, true);
+      if (object(result)?.ok === true) emitStorageChatsChanged({ kind: 'archived', sessionIds: [id] });
+    },
     deliver: async (binding, text) => { if (!await channels.deliverToBinding(object(binding) ?? {}, text)) throw new Error('The messaging channel did not confirm scheduled delivery'); },
     resolveBot: botId => {
       const found = bots?.get(botId);

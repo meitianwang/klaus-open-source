@@ -57,6 +57,7 @@ export interface BotDispatchedSessionInfo {
   workdir: string | null
   gitBranch: string | null
   isWorktree: boolean
+  isAutomation?: boolean
   updatedAt: number
   working: boolean
   waiting: boolean
@@ -897,6 +898,15 @@ export function syncBotSessionsProjection(input: {
   homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
   currentSessionId: string | null
 }): void {
+  const prevById = new Map<string, BotDispatchedSessionInfo>()
+  for (const prev of state.dispatchedSessions) prevById.set(prev.id, prev)
+  const botsNeedingActivityRefresh = new Set<string>()
+  for (const row of input.dispatched) {
+    const prev = prevById.get(row.id)
+    if (prev && ((prev.working && !row.working) || prev.waiting !== row.waiting)) {
+      botsNeedingActivityRefresh.add(row.botId)
+    }
+  }
   const matchedBot = input.currentSessionId && state.subMode === 'chat'
     ? state.bots.find(b => b.homeSessionId === input.currentSessionId)
     : null
@@ -924,7 +934,10 @@ export function syncBotSessionsProjection(input: {
   }
   emit()
   if (botSwitched && matchedBot) {
-    void refreshBotActivity(matchedBot.id)
+    botsNeedingActivityRefresh.add(matchedBot.id)
+  }
+  for (const botId of botsNeedingActivityRefresh) {
+    void refreshBotActivity(botId)
   }
 }
 
@@ -959,8 +972,9 @@ export function isBotHomeSession(
   session?: { threadSource?: string | null; botRole?: string | null; hostMetadata?: Record<string, unknown> | null; workdir?: string | null } | null,
 ): boolean {
   if (parseBotGroupScopeId(sessionId)) return true
-  if (session?.threadSource === 'bot' || session?.hostMetadata?.threadSource === 'bot') return true
-  if (session?.threadSource === 'automation' || session?.threadSource === 'channel') return false
+  const effectiveSource = session?.threadSource ?? (typeof session?.hostMetadata?.threadSource === 'string' ? session.hostMetadata.threadSource : null)
+  if (effectiveSource === 'bot') return true
+  if (effectiveSource === 'automation' || effectiveSource === 'channel' || Boolean(session?.hostMetadata?.automation)) return false
   if (sessionId && state.bots.some(bot => bot.homeSessionId === sessionId)) return true
   if (isInternalBotMemberOrLookSession(sessionId, session)) return true
   const workdir = typeof session?.workdir === 'string' && session.workdir.trim()
@@ -1095,7 +1109,13 @@ export async function openBotHomeChat(
     openBotCreateView()
     return
   }
-  const preferredTab = options?.panelTab ?? (options?.openSettings ? 'bot-persona' : undefined)
+  const preMetrics = computeBotMetrics(target, state)
+  const homeHadUnread = Boolean(target.homeSessionId && state.homeSessionStatusById[target.homeSessionId]?.unread)
+  const autoChatsTab: BotPanelTabMode | undefined =
+    preMetrics.waitingCount === 0 && preMetrics.unreadCount > 0 && !homeHadUnread
+      ? 'bot-chats'
+      : undefined
+  const preferredTab = options?.panelTab ?? (options?.openSettings ? 'bot-persona' : autoChatsTab)
   state = {
     ...state,
     activeBotId: target.id,
@@ -1103,6 +1123,7 @@ export async function openBotHomeChat(
     subMode: 'chat',
     settingsOpenInPanel: false,
     railSection: 'bots',
+    ...(preferredTab ? { panelMode: preferredTab, panelOpen: true } : {}),
   }
   emit()
   acknowledgeBotHomeSeen(target.id)

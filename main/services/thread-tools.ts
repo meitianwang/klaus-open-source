@@ -79,6 +79,13 @@ export interface ThreadToolsDeps {
   isPrivateThread(threadId: string): boolean;
   isHiddenTargetThread?(threadId: string): boolean;
   /**
+   * Defer archiving a conversation that is currently inside its own active turn
+   * until that turn finishes, avoiding mid-turn self-interruption.
+   */
+  deferSelfArchive?(threadId: string, archived: boolean): boolean;
+  /** Notify local UI listeners when a host tool archives or unarchives a conversation. */
+  onThreadArchived?(threadId: string, archived: boolean): void;
+  /**
    * Facts about THIS computer for `list_hosts`: its platform and app version.
    * Injected rather than read from `process` so a test can pin the entry, and so
    * the version stays the one the app reports everywhere else (`app.getVersion()`).
@@ -1421,11 +1428,18 @@ export class ThreadToolsService {
     check();
     const caller = context.sessionId;
     const attribution = this.deps.botAttribution?.(caller) ?? null;
-    // Scheduled runs have nobody to answer an approval prompt, so mutations are
-    // refused by default; the sole narrow exception is a Bot scheduled run sending
-    // a bounded follow-up to a local Worker previously dispatched by that same Bot.
+    // Scheduled runs have nobody to answer an approval prompt, so cross-thread
+    // mutations are refused by default. Self-targeted archive/title updates on
+    // the scheduled run's own conversation are permitted (monitoring runs use
+    // `set_thread_archived` to retire quiet healthy checks), alongside bounded
+    // follow-ups to a local Worker previously dispatched by the same Bot.
     if (context.unattended) {
-      if (args.tool === 'send_message_to_thread' && attribution && this.deps.authorizeBotUnattendedFollowUp) {
+      const isSelfArchiveOrTitle =
+        (args.tool === 'set_thread_archived' || args.tool === 'set_thread_title')
+        && (args.threadId ?? caller) === caller;
+      if (isSelfArchiveOrTitle) {
+        // Permitted: mutates only the calling scheduled conversation itself.
+      } else if (args.tool === 'send_message_to_thread' && attribution && this.deps.authorizeBotUnattendedFollowUp) {
         const verdict = this.deps.authorizeBotUnattendedFollowUp(attribution.botId, caller, args.threadId);
         if (!verdict.allowed) {
           throw new Error(verdict.reason || 'A scheduled run cannot change another conversation. Report the finding and let the user act on it from an attended conversation.');
@@ -1485,8 +1499,12 @@ export class ThreadToolsService {
       case 'set_thread_archived': {
         const target = args.threadId ?? caller;
         if (target !== caller) this.assertTarget(target, caller);
+        if (target === caller && this.deps.deferSelfArchive?.(caller, args.archived)) {
+          return { ok: true, threadId: target, archived: args.archived };
+        }
         const result = object(await this.deps.sessions.setArchived(target, args.archived));
         if (result.error !== undefined) throw new Error(string(result.error));
+        this.deps.onThreadArchived?.(target, args.archived);
         return { ok: true, threadId: target, archived: args.archived };
       }
       case 'set_thread_title': {

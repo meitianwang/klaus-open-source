@@ -833,6 +833,43 @@ h.test('CronCreate tool persists reuseSession for recurring tasks and disables i
   assertEqual(tasks[1]?.reuseSession, false, 'one-shot task forces reuseSession=false');
   await f.runtime.close();
 });
+h.test('self-archived monitoring run archives conversation after turn completion and suppresses quiet success notifications while preserving failure alerts', async () => {
+  const archivedIds: string[] = [];
+  const outcomes: Array<{ sessionId: string; status: string; error: string | null }> = [];
+  let deliveries = 0;
+  let seq = 0;
+  const f = fixture({
+    newSession: async () => ({ id: `patrol-sess-${++seq}` }),
+    archiveSession: async id => { archivedIds.push(id); },
+    notifyOutcome: value => { outcomes.push({ sessionId: value.sessionId, status: value.status, error: value.error }); },
+    deliver: async () => { deliveries++; },
+  });
+  f.add('health-patrol', {
+    notificationPolicy: 'all_runs',
+    channelBinding: { channelId: 'fixture', targetId: 'ops' },
+  });
+
+  // 1. Healthy run requests self-archive mid-turn -> archived on turn `done`, zero notifications or channel noise.
+  const r1 = await f.runtime.runNow('health-patrol');
+  assertEqual(r1.ok, true, 'healthy patrol started');
+  assertEqual(f.runtime.requestSelfArchive('patrol-sess-1', true), true, 'active cron run accepts deferred self-archive');
+  f.runtime.observeChat([{ type: 'done', sessionId: 'patrol-sess-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'healthy patrol settled');
+  assertDeepEqual(archivedIds, ['patrol-sess-1'], 'session archived after turn settled');
+  assertEqual(outcomes.length, 0, 'self-archived healthy monitoring run suppresses completion notification');
+  assertEqual(deliveries, 0, 'self-archived healthy monitoring run suppresses channel message');
+
+  // 2. Failed run that previously requested self-archive does NOT hide the failure or archive the diagnostic transcript.
+  const r2 = await f.runtime.runNow('health-patrol');
+  assertEqual(r2.ok, true, 'failing patrol started');
+  assertEqual(f.runtime.requestSelfArchive('patrol-sess-2', true), true, 'self-archive requested before failure');
+  f.runtime.observeChat([{ type: 'api_error', terminal: true, error: 'SSH timeout', sessionId: 'patrol-sess-2' }]);
+  await waitFor(() => outcomes.length === 1, 1000, 'failure outcome delivered');
+  assertDeepEqual(archivedIds, ['patrol-sess-1'], 'failed run is kept unarchived for inspection');
+  assertEqual(outcomes[0]?.status, 'failed', 'failure notification still delivered');
+  assertEqual(deliveries, 1, 'failure channel alert still delivered');
+  await f.runtime.close();
+});
 void (async () => {
   const failed = await h.finish(join(__dirname, 'cron-runtime-result.json'), 'cron-runtime');
   for (const root of roots) rmSync(root, { recursive: true, force: true });

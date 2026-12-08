@@ -16,6 +16,7 @@ import { projectMemorySlugForPath } from '../shared/bots';
 import { BotLookAroundService } from '../main/services/bot-look-around';
 import { BotGroupsService } from '../main/services/bot-groups';
 import { ChannelTurns } from '../main/services/channels/turns';
+import { CronStore } from '../main/services/cron-store';
 import {
   botThreadCoordinationDirective,
   hostCapabilityDirectives,
@@ -4096,6 +4097,192 @@ test('Worker lifecycle fixes: manual stop syncs board item, home reset retargets
     await restartedBots.delete({ id: bot.id });
     assert.equal(interruptedIds.includes(wResumed), true, 'Deleting Bot must interrupt its running Workers');
     await restartedBots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Multi-item Worker completion, idempotent activity/startup item reconciliation, and unattended scheduled self-archive close all stale-item and false-unread gaps', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-reconcile-selfarchive-'));
+  let seq = 0;
+  let nowMs = 1_700_000_000_000;
+  const runningSessions = new Set<string>();
+  const deferredArchives: Array<{ id: string; archived: boolean }> = [];
+  const immediateArchives: Array<{ id: string; archived: boolean }> = [];
+  try {
+    const cronStore = new CronStore(root);
+    const sessionsMock = {
+      async request() { throw new Error('unexpected engine/readThread'); },
+      async listSessions() { return []; },
+      async listArchivedSessions() { return []; },
+      async newSession() { return { id: `home-rec-${++seq}` }; },
+      async forkSession() { return { id: `fork-rec-${++seq}` }; },
+      async rename() { return null; },
+      async setPinned() { return { ok: true }; },
+      async setArchived(id: string, archived: boolean) {
+        immediateArchives.push({ id, archived });
+        return { ok: true };
+      },
+      async directory() { return root; },
+      async retireSession() { return null; },
+      isSessionWorking(id: string) { return runningSessions.has(id); },
+      async deliverDelegation() {
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      },
+    };
+
+    const bots = new BotsService({
+      configRoot: root,
+      now: () => nowMs,
+      cronStore,
+      cronRuntime: { status: () => ({ running: [], nextRuns: {} }) },
+      sessions: sessionsMock,
+    });
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      deferSelfArchive: (id, archived) => {
+        if (runningSessions.has(id)) {
+          deferredArchives.push({ id, archived });
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const { bot } = await bots.create({
+      name: 'Ops Bot',
+      tone: 'moss',
+      glyph: 'ops',
+      autonomy: 'auto',
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+    // 1. Two board items linked to the same Worker BOTH transition to `done` on completion,
+    //    while a third item that ALSO links a still-running sibling Worker stays `working`.
+    const sharedWorker = 'worker-shared-1';
+    const siblingWorker = 'worker-sibling-2';
+    runningSessions.add(sharedWorker);
+    runningSessions.add(siblingWorker);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: sharedWorker, title: 'Shared check', prompt: 'Run check' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: siblingWorker, title: 'Sibling check', prompt: 'Run sibling' });
+
+    const itemDup1 = bots.upsertItem({
+      botId: bot.id,
+      title: 'Health check pass A',
+      status: 'working',
+      linkedSessionIds: [sharedWorker],
+    }).item;
+    const itemDup2 = bots.upsertItem({
+      botId: bot.id,
+      title: 'Health check pass B',
+      status: 'working',
+      linkedSessionIds: [sharedWorker],
+    }).item;
+    const itemMulti = bots.upsertItem({
+      botId: bot.id,
+      title: 'Combined cluster rollout',
+      status: 'working',
+      linkedSessionIds: [sharedWorker, siblingWorker],
+    }).item;
+
+    runningSessions.delete(sharedWorker);
+    nowMs += 1_000;
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: sharedWorker, turnId: 't-s1', messageId: 'm-s1', phase: 'final_answer', text: 'All nodes healthy.' },
+      { type: 'done', sessionId: sharedWorker, turnId: 't-s1' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(bots.listItems(bot.id).find(i => i.id === itemDup1.id)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(i => i.id === itemDup2.id)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(i => i.id === itemMulti.id)?.status, 'working', 'Multi-session item waits for active sibling');
+
+    // Finish siblingWorker -> itemMulti now transitions to `done`.
+    runningSessions.delete(siblingWorker);
+    nowMs += 1_000;
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: siblingWorker, turnId: 't-s2', messageId: 'm-s2', phase: 'final_answer', text: 'Sibling rollout complete.' },
+      { type: 'done', sessionId: siblingWorker, turnId: 't-s2' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.listItems(bot.id).find(i => i.id === itemMulti.id)?.status, 'done');
+
+    // 2. Idempotent `activity()` reconciliation repairs stale `working` items whose linked Worker
+    //    or scheduled run has already finished, while respecting an in-flight coordinator turn.
+    nowMs += 1_000;
+    const staleDoneItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Late-linked settled worker',
+      status: 'working',
+      linkedSessionIds: [sharedWorker],
+    }).item;
+
+    cronStore.upsertTask({
+      id: 'cron-ops-health',
+      name: 'Daily Health Patrol',
+      schedule: '30 9 * * *',
+      prompt: 'Check health',
+      enabled: true,
+      permissionPreset: 'bypassPermissions',
+      botId: bot.id,
+    });
+    const finishedCronRun = cronStore.createRun('cron-ops-health', 'Daily Health Patrol', 'schedule');
+    cronStore.bindSession(finishedCronRun.runId, 'cron-sess-finished');
+    cronStore.finishRun(finishedCronRun.runId, 'success', 4200, null);
+    const staleCronItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Scheduled patrol ledger row',
+      status: 'working',
+      linkedSessionIds: ['cron-sess-finished'],
+      linkedAutomationIds: ['cron-ops-health'],
+    }).item;
+
+    // While coordinator turn is actively running and updated the item AFTER the worker finished,
+    // reconciliation leaves the item untouched so two-step coordinator follow-ups are never clobbered.
+    runningSessions.add(homeId);
+    const duringCoordActivity = await bots.activity({ id: bot.id });
+    assert.equal(duringCoordActivity.items.find(i => i.id === staleDoneItem.id)?.status, 'working');
+
+    // Once coordinator turn settles, `activity()` reconciles both stale items to `done` and persists them.
+    runningSessions.delete(homeId);
+    const settledActivity = await bots.activity({ id: bot.id });
+    assert.equal(settledActivity.items.find(i => i.id === staleDoneItem.id)?.status, 'done');
+    assert.equal(settledActivity.items.find(i => i.id === staleCronItem.id)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(i => i.id === staleDoneItem.id)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(i => i.id === staleCronItem.id)?.status, 'done');
+
+    // 3. Unattended scheduled runs CAN self-archive their own conversation (deferred until turn end)
+    //    and update their own title, while cross-thread unattended archive remains refused.
+    const cronCaller = 'cron-patrol-self-1';
+    runningSessions.add(cronCaller);
+    bots.registerCoordinatorSession(cronCaller, bot.id);
+
+    const crossArchiveRes = await threadTools.execute(
+      'set_thread_archived',
+      { threadId: homeId, archived: true },
+      { sessionId: cronCaller, unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(crossArchiveRes.success, false);
+    assert.match(crossArchiveRes.contentItems[0]!.text, /scheduled run cannot change another conversation/);
+
+    const selfArchiveRes = await threadTools.execute(
+      'set_thread_archived',
+      { archived: true },
+      { sessionId: cronCaller, unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success?: boolean; contentItems: Array<{ text: string }> };
+    assert.notEqual(selfArchiveRes.success, false);
+    assert.deepEqual(JSON.parse(selfArchiveRes.contentItems[0]!.text), {
+      ok: true,
+      threadId: cronCaller,
+      archived: true,
+    });
+    assert.deepEqual(deferredArchives, [{ id: cronCaller, archived: true }]);
+    assert.deepEqual(immediateArchives, [], 'Active turn must defer self-archive instead of closing live session mid-turn');
+
+    await bots.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

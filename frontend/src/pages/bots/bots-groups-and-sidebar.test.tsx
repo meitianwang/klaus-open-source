@@ -46,6 +46,7 @@ import {
   BotsSecondaryPane,
   parseBotsSidebarSectionsCollapse,
 } from '../../chat/sidebar/secondary-module-panes'
+import { syncBotsProjectionOnly } from '../../chat/sidebar/module-sessions-bridge'
 
 let hadWindow = false
 let prevWindow: unknown
@@ -1415,6 +1416,120 @@ test('group composer aligns with single-Bot / session composer chrome, mention t
     expect(runningSubmitHtml).toContain('data-group-send-mode="running-submit"')
   } finally {
     win.currentLang = prevLang
+  }
+})
+
+test('Bot-bound scheduled run in internal botDir groups under localized Scheduled Runs, routes unread open to Chats tab, and triggers activity refresh on completion', async () => {
+  const win = window as any
+  const prevLang = win.currentLang
+  const prevKlaus = win.klaus
+  const prevOpen = win.klausOpenBotChatSession
+  const activityCalls: string[] = []
+  win.currentLang = 'zh'
+  win.klausOpenBotChatSession = () => {}
+  win.klaus = {
+    ...prevKlaus,
+    bots: {
+      ...(prevKlaus?.bots ?? {}),
+      ensureHomeSession: async () => ({ sessionId: 'home-ops-empty' }),
+      activity: async ({ id }: { id: string }) => {
+        activityCalls.push(id)
+        return {
+          botId: id,
+          items: [],
+          automations: [],
+          channels: [],
+          connectors: [],
+          upNext: { automations: [], snoozedItems: [], lookAround: null, suggestions: [] },
+        }
+      },
+    },
+  }
+
+  try {
+    applyBotsSnapshot({
+      seededDefault: true,
+      order: ['bot-27499e7a'],
+      bots: [
+        {
+          id: 'bot-27499e7a',
+          name: '运维 Bot',
+          glyph: 'ops',
+          tone: 'moss',
+          description: '集群健康监控',
+          skills: [],
+          autonomy: 'auto',
+          paused: false,
+          boundChannels: [],
+          disabledConnectors: [],
+          lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+          homeSessionId: null,
+          botDir: '/Users/test/.klaus/bots/bot-27499e7a',
+          memoryPath: '/Users/test/.klaus/bots/bot-27499e7a/MEMORY.md',
+          soulMarkdown: '',
+          createdAt: 1,
+          updatedAt: 10,
+        },
+      ],
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // 1. Automation session running in `botDir` with `hostMetadata.threadSource = 'automation'`
+    //    is NOT misclassified as a Bot home session and does NOT leak raw `bot-27499e7a` as `projectName`.
+    const patrolSession: any = {
+      id: 'patrol-run-1',
+      title: '每日服务健康巡检',
+      workdir: '/Users/test/.klaus/bots/bot-27499e7a',
+      updatedAt: 200,
+      hostMetadata: {
+        threadSource: 'automation',
+        initiatedByBotId: 'bot-27499e7a',
+        initiatedByBotName: '运维 Bot',
+        automation: { taskId: 'cron-1', taskName: '每日服务健康巡检', runId: 1, triggerType: 'schedule' },
+      },
+    }
+    expect(isBotHomeSession(patrolSession.id, patrolSession)).toBe(false)
+
+    let patrolWorking = true
+    let patrolUnread = false
+    const projectPatrol = () => {
+      syncBotsProjectionOnly({
+        sessions: [patrolSession],
+        activeSessionId: null,
+        sidebarSessionWait: () => ({ count: 0, kind: null, snooze: null }),
+        isSidebarSessionWorking: id => id === 'patrol-run-1' && patrolWorking,
+        isSidebarSessionCompleteUnread: id => id === 'patrol-run-1' && patrolUnread,
+        sessionDisplayTitle: s => s.title || s.id,
+        isWorktreeSessionWorkdir: () => false,
+      })
+    }
+
+    projectPatrol()
+    expect(getBotsState().dispatchedSessions[0]?.isAutomation).toBe(true)
+    expect(getBotsState().dispatchedSessions[0]?.projectName).toBeNull()
+
+    // 2. Transitioning `patrol-run-1` from working -> completed+unread refreshes Bot activity automatically.
+    activityCalls.length = 0
+    patrolWorking = false
+    patrolUnread = true
+    projectPatrol()
+    expect(activityCalls).toContain('bot-27499e7a')
+
+    // 3. Clicking the unread Bot (whose unread came from the background scheduled run rather than its empty home chat)
+    //    automatically switches the right panel to `bot-chats` and renders localized `定时任务运行记录` instead of `bot-27499e7a`.
+    syncBotPanelSurfaceState('bot-home', true)
+    await openBotHomeChat('bot-27499e7a')
+    expect(getBotsState().panelMode).toBe('bot-chats')
+
+    const rightPanelHtml = renderToStaticMarkup(<BotRightPanel />)
+    expect(rightPanelHtml).toContain('定时任务运行记录')
+    expect(rightPanelHtml).toContain('每日服务健康巡检')
+    expect(rightPanelHtml).not.toContain('>bot-27499e7a<')
+  } finally {
+    win.currentLang = prevLang
+    win.klaus = prevKlaus
+    win.klausOpenBotChatSession = prevOpen
+    syncBotSessionsProjection({ dispatched: [], homeStatus: {}, currentSessionId: null })
   }
 })
 

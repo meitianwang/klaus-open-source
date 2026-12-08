@@ -1725,7 +1725,10 @@ function BotChatsTabContent({
   const groupedDispatched = useMemo(() => {
     const groups = new Map<string, BotDispatchedSessionInfo[]>()
     for (const row of filteredDispatched) {
-      const key = row.channelName || row.projectName || t('bots_card_regular_chat')
+      const key = row.channelName
+        || (row.isAutomation && !row.projectName ? t('bots_chats_group_automations') : null)
+        || row.projectName
+        || t('bots_card_regular_chat')
       const list = groups.get(key) ?? []
       list.push(row)
       groups.set(key, list)

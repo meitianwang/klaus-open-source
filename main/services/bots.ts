@@ -595,30 +595,32 @@ export class BotsService {
     let totalReconciled = 0;
     for (const bot of this.readAllRecordsRaw()) {
       const reconciled = this.workerLifecycle.reconcileInterruptedWorkers(bot.id, isWorking, isChinese);
-      if (reconciled.length === 0) continue;
-      totalReconciled += reconciled.length;
-      const items = this.listItems(bot.id);
-      for (const worker of reconciled) {
-        const linkedItems = items.filter(
-          item => item.linkedSessionIds.includes(worker.threadId)
-            && (item.status === 'working' || item.status === 'needs_you'),
-        );
-        for (const linked of linkedItems) {
-          const anotherActive = linked.linkedSessionIds.some(
-            sid => sid !== worker.threadId && (isWorking(sid) || this.workerLifecycle.ownerForWorker(sid)?.status === 'working'),
+      if (reconciled.length > 0) {
+        totalReconciled += reconciled.length;
+        const items = this.listItems(bot.id);
+        for (const worker of reconciled) {
+          const linkedItems = items.filter(
+            item => item.linkedSessionIds.includes(worker.threadId)
+              && (item.status === 'working' || item.status === 'needs_you'),
           );
-          if (anotherActive) continue;
-          this.upsertItem({
-            botId: bot.id,
-            id: linked.id,
-            status: 'canceled',
-            question: null,
-            snoozedUntil: null,
-            note: isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart',
-            noteRole: 'system',
-          });
+          for (const linked of linkedItems) {
+            const anotherActive = linked.linkedSessionIds.some(
+              sid => sid !== worker.threadId && (isWorking(sid) || this.workerLifecycle.ownerForWorker(sid)?.status === 'working'),
+            );
+            if (anotherActive) continue;
+            this.upsertItem({
+              botId: bot.id,
+              id: linked.id,
+              status: 'canceled',
+              question: null,
+              snoozedUntil: null,
+              note: isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart',
+              noteRole: 'system',
+            });
+          }
         }
       }
+      this.reconcileBotItems(bot.id);
     }
     if (totalReconciled > 0) {
       this.notifyChanged();
@@ -2547,19 +2549,145 @@ export class BotsService {
 
     if (clearedAllPendingRequests && worker.status === 'working') {
       const items = this.listItems(bot.id);
-      const linked = items.find(item => item.linkedSessionIds.includes(worker.threadId));
-      if (linked && (linked.status === 'needs_you' || linked.status === 'waiting')) {
-        this.upsertItem({
-          botId: bot.id,
-          id: linked.id,
-          status: 'working',
-          question: null,
-          snoozedUntil: null,
-        });
+      const linkedItems = items.filter(
+        item => item.linkedSessionIds.includes(worker.threadId)
+          && (item.status === 'needs_you' || item.status === 'waiting'),
+      );
+      if (linkedItems.length > 0) {
+        for (const linked of linkedItems) {
+          this.upsertItem({
+            botId: bot.id,
+            id: linked.id,
+            status: 'working',
+            question: null,
+            snoozedUntil: null,
+          });
+        }
       } else {
         this.notifyChanged();
       }
     }
+  }
+
+  private isLinkedSessionActiveOrWaiting(sessionId: string): boolean {
+    if (this.deps.sessions.isSessionWorking?.(sessionId)) return true;
+    const tracked = this.workerLifecycle.ownerForWorker(sessionId);
+    return tracked?.status === 'working' || tracked?.status === 'needs_input' || tracked?.status === 'waiting';
+  }
+
+  private isCoordinatorWorkingForBot(bot: BotDetail): boolean {
+    const isWorking = (sid: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    if (bot.homeSessionId && isWorking(bot.homeSessionId)) return true;
+    for (const [sid, ownerId] of this.coordinatorSessionToBot.entries()) {
+      if (ownerId === bot.id && isWorking(sid)) return true;
+    }
+    return false;
+  }
+
+  reconcileBotItems(botId: string): BotItem[] {
+    const bot = this.get(botId);
+    if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
+    const items = this.listItems(bot.id);
+    if (!items.some(item => item.status === 'working' && (item.linkedSessionIds.length > 0 || item.linkedAutomationIds.length > 0))) {
+      return items;
+    }
+
+    const isWorking = (sid: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    const coordinatorWorking = this.isCoordinatorWorkingForBot(bot);
+    const cronStatus = this.deps.cronRuntime?.status() ?? {};
+    const runningAutomations = new Set(Array.isArray(cronStatus.running) ? cronStatus.running.map(String) : []);
+    const isChinese = this.isChineseLocale();
+    let changed = false;
+
+    for (const item of items) {
+      if (item.status !== 'working') continue;
+      if (item.linkedAutomationIds.some(aid => runningAutomations.has(aid))) continue;
+      if (item.linkedSessionIds.length === 0) continue;
+      if (item.linkedSessionIds.some(sid => isWorking(sid))) continue;
+
+      type TerminalSessionVerdict = { kind: 'done' | 'failed' | 'stopped'; updatedAt: number; summary: string | null };
+      const verdicts: TerminalSessionVerdict[] = [];
+      let allKnownTerminal = true;
+
+      for (const sid of item.linkedSessionIds) {
+        const tracked = this.workerLifecycle.ownerForWorker(sid);
+        if (tracked) {
+          if (tracked.status === 'working' || tracked.status === 'waiting' || tracked.status === 'needs_input') {
+            allKnownTerminal = false;
+            break;
+          }
+          verdicts.push({
+            kind: tracked.status,
+            updatedAt: tracked.updatedAt,
+            summary: tracked.lastSummary,
+          });
+          continue;
+        }
+        const cronRuns = this.deps.cronStore?.listRuns({ limit: 50 }) ?? [];
+        const matchedRun = cronRuns.map(r => object(r)).find(r => string(r?.sessionId) === sid);
+        if (matchedRun && typeof matchedRun.finishedAt === 'number') {
+          const runStatus = string(matchedRun.status);
+          if (runStatus === 'success' || runStatus === 'failed' || runStatus === 'stopped') {
+            verdicts.push({
+              kind: runStatus === 'success' ? 'done' : runStatus,
+              updatedAt: matchedRun.finishedAt,
+              summary: typeof matchedRun.error === 'string' && matchedRun.error ? matchedRun.error : null,
+            });
+            continue;
+          }
+        }
+        allKnownTerminal = false;
+        break;
+      }
+
+      if (!allKnownTerminal || verdicts.length === 0) continue;
+      const latestTerminalAt = Math.max(...verdicts.map(v => v.updatedAt));
+      if (coordinatorWorking && latestTerminalAt < item.updatedAt) continue;
+
+      const failed = verdicts.find(v => v.kind === 'failed');
+      const allStopped = verdicts.every(v => v.kind === 'stopped');
+      const latestVerdict = verdicts.reduce((best, cur) => (cur.updatedAt >= best.updatedAt ? cur : best), verdicts[0]!);
+      const summaryText = (failed?.summary ?? latestVerdict.summary ?? '').trim();
+      const lastNoteText = item.notes[item.notes.length - 1]?.text ?? '';
+      const noteCandidate = summaryText
+        ? summaryText.slice(0, 240)
+        : allStopped
+          ? (isChinese ? '任务会话已停止' : 'Worker conversation stopped')
+          : '';
+      const shouldAppendNote = Boolean(noteCandidate && !lastNoteText.startsWith(noteCandidate.slice(0, 60)));
+
+      if (failed) {
+        this.upsertItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'needs_you',
+          question: (failed.summary || (isChinese ? '关联会话执行出错' : 'Linked conversation failed')).slice(0, 300),
+          snoozedUntil: null,
+          ...(shouldAppendNote ? { note: noteCandidate, noteRole: 'system' } : {}),
+        });
+      } else if (allStopped) {
+        this.upsertItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'canceled',
+          question: null,
+          snoozedUntil: null,
+          ...(shouldAppendNote ? { note: noteCandidate, noteRole: 'system' } : {}),
+        });
+      } else {
+        this.upsertItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'done',
+          question: null,
+          snoozedUntil: null,
+          ...(shouldAppendNote ? { note: noteCandidate, noteRole: 'system' } : {}),
+        });
+      }
+      changed = true;
+    }
+
+    return changed ? this.listItems(bot.id) : items;
   }
 
   private handleWorkerWakeupSignal(signal: WorkerWakeupSignal): void {
@@ -2579,37 +2707,48 @@ export class BotsService {
     if (!bot) return;
 
     const items = this.listItems(bot.id);
-    const linked = items.find(item => item.linkedSessionIds.includes(worker.threadId));
-    if (linked && linked.status !== 'canceled') {
-      if (kind === 'done') {
-        this.upsertItem({
-          botId: bot.id,
-          id: linked.id,
-          status: 'done',
-          question: null,
-          note: detail.slice(0, 240),
-          noteRole: 'system',
-        });
-      } else if (kind === 'usage_limit') {
-        this.upsertItem({
-          botId: bot.id,
-          id: linked.id,
-          status: 'waiting',
-          summary: detail.slice(0, 400),
-          question: null,
-          note: detail.slice(0, 240),
-          noteRole: 'system',
-        });
-      } else {
-        this.upsertItem({
-          botId: bot.id,
-          id: linked.id,
-          status: 'needs_you',
-          question: detail.slice(0, 300),
-          note: detail.slice(0, 240),
-          noteRole: 'system',
-        });
+    const linkedItems = items.filter(
+      item => item.linkedSessionIds.includes(worker.threadId) && item.status !== 'canceled',
+    );
+    if (linkedItems.length > 0) {
+      let updatedAny = false;
+      for (const linked of linkedItems) {
+        if (kind === 'done') {
+          const anotherActive = linked.linkedSessionIds.some(
+            sid => sid !== worker.threadId && this.isLinkedSessionActiveOrWaiting(sid),
+          );
+          this.upsertItem({
+            botId: bot.id,
+            id: linked.id,
+            ...(anotherActive ? {} : { status: 'done', question: null, snoozedUntil: null }),
+            note: detail.slice(0, 240),
+            noteRole: 'system',
+          });
+          updatedAny = true;
+        } else if (kind === 'usage_limit') {
+          this.upsertItem({
+            botId: bot.id,
+            id: linked.id,
+            status: 'waiting',
+            summary: detail.slice(0, 400),
+            question: null,
+            note: detail.slice(0, 240),
+            noteRole: 'system',
+          });
+          updatedAny = true;
+        } else {
+          this.upsertItem({
+            botId: bot.id,
+            id: linked.id,
+            status: 'needs_you',
+            question: detail.slice(0, 300),
+            note: detail.slice(0, 240),
+            noteRole: 'system',
+          });
+          updatedAny = true;
+        }
       }
+      if (!updatedAny) this.notifyChanged();
     } else {
       this.notifyChanged();
     }
@@ -2824,20 +2963,28 @@ export class BotsService {
       return;
     }
     if (outcome.status === 'success') {
-      const recovered = this.listItems(bot.id).find(
-        item => item.linkedAutomationIds.includes(outcome.taskId) && item.status === 'needs_you',
+      const recoveredItems = this.listItems(bot.id).filter(
+        item => item.linkedAutomationIds.includes(outcome.taskId)
+          && (item.status === 'needs_you' || item.status === 'working'),
       );
-      if (recovered) {
+      let updatedAny = false;
+      for (const recovered of recoveredItems) {
+        const anotherActive = recovered.linkedSessionIds.some(
+          sid => sid !== outcome.sessionId && this.isLinkedSessionActiveOrWaiting(sid),
+        );
+        if (anotherActive) continue;
         this.upsertItem({
           botId: bot.id,
           id: recovered.id,
           status: 'done',
           question: null,
+          snoozedUntil: null,
           note: 'Scheduled run succeeded.',
           noteRole: 'system',
         });
-        return;
+        updatedAny = true;
       }
+      if (updatedAny) return;
     }
     this.notifyChanged();
   }
@@ -2875,7 +3022,7 @@ export class BotsService {
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
-    const items = this.listItems(bot.id);
+    const items = this.reconcileBotItems(bot.id);
     const allBots = this.list().bots;
 
     const automations: BotAutomationSummary[] = [];

@@ -45,7 +45,7 @@ import { intlLocale, useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
-import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
+import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, refreshBotActivity, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
@@ -4393,6 +4393,17 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
             ? <TurnWorkDivider startedAtMs={node.startedAtMs} completedAtMs={node.completedAtMs} key={node.key} />
             : <UnitView unit={node.unit} key={node.unit.key} {...unitProps} />
 
+  const showBotHomeEmptyState =
+    !readOnly
+    && scroll === 'main'
+    && !nothingToRender
+    && !showHistorySkeleton
+    && !historyLoadFailed
+    && turnGroups.length === 0
+    && liveUnitCount === 0
+    && !running
+    && !hasPendingTurnStart(sessionId)
+
   return (
     <MediaCacheEpochContext.Provider value={mediaCacheEpoch}>
       <AgentEntranceProvider units={[...historyUnits, ...selectSessionStream(chatStreamStore.getState(), sessionId).liveUnits]} readOnly={readOnly}>
@@ -4406,6 +4417,7 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
             </button>
           </div>
         ) : null}
+        {showBotHomeEmptyState ? <BotHomeEmptyState sessionId={sessionId} /> : null}
         <LiveTail sessionId={sessionId} unitProps={unitProps} scroll={scroll} container={container}
           timeline={{ groups: turnGroups, controller: scroll !== 'none' ? controller : null, renderNode }} />
         {!readOnly && <FriendTaskApproval sessionId={sessionId} skipPending={inlineApprovalRequests} />}
@@ -4443,6 +4455,109 @@ export function BranchBanner({ sessionId }: { sessionId: string }) {
       <Icon name="session-branch" size={14} />
       <span className={styles['branch-banner-label']}>{label}</span>
     </button>
+  )
+}
+
+function BotHomeEmptyState({ sessionId }: { sessionId: string }) {
+  const t = useT()
+  const botsState = useBotsState()
+  const bot = botsState.bots.find(b => b.homeSessionId === sessionId) ?? null
+  const activity = bot ? botsState.activityByBotId[bot.id] : undefined
+  const hasActivity = Boolean(activity)
+
+  useEffect(() => {
+    if (bot && !hasActivity) {
+      void refreshBotActivity(bot.id)
+    }
+  }, [bot?.id, hasActivity])
+
+  if (!bot) return null
+
+  const recentSessions = botsState.dispatchedSessions
+    .filter(row => row.botId === bot.id)
+    .slice(0, 4)
+  const visibleIds = new Set(recentSessions.map(row => row.id))
+  const extraAutomations = (activity?.automations ?? [])
+    .filter(auto => !auto.lastRun?.sessionId || !visibleIds.has(auto.lastRun.sessionId))
+    .slice(0, Math.max(0, 4 - recentSessions.length))
+  const description = bot.description?.trim() || t('bots_home_empty_default_desc')
+
+  return (
+    <div className={styles['bot-empty-home']} data-bot-empty-home={bot.id}>
+      <div className={styles['bot-empty-home-hero']}>
+        <BotAvatar tone={bot.tone} glyph={bot.glyph} size={44} avatarUrl={bot.avatarDataUrl} />
+        <h2 className={styles['bot-empty-home-title']}>{bot.name}</h2>
+        <p className={styles['bot-empty-home-desc']}>{description}</p>
+        <p className={styles['bot-empty-home-hint']}>{t('bots_home_empty_prompt_hint')}</p>
+      </div>
+      {(recentSessions.length > 0 || extraAutomations.length > 0) ? (
+        <div className={styles['bot-empty-home-recent']}>
+          <div className={styles['bot-empty-home-recent-label']}>{t('bots_home_empty_recent_title')}</div>
+          <div className={styles['bot-empty-home-recent-list']}>
+            {recentSessions.map(row => {
+              const scopeLabel = row.channelName
+                || (row.isAutomation && !row.projectName ? t('bots_chats_group_automations') : null)
+                || row.projectName
+                || t('bots_card_regular_chat')
+              const statusLabel = row.waiting
+                ? t('bots_card_status_waiting')
+                : row.working
+                  ? t('bots_card_status_working')
+                  : t('bots_card_status_done')
+              const statusTone = row.waiting ? 'waiting' : row.working ? 'working' : 'done'
+              return (
+                <button
+                  key={row.id}
+                  type="button"
+                  className={styles['bot-empty-home-row']}
+                  data-bot-recent-session={row.id}
+                  onClick={() => jumpFromBotToSession(row.id, bot.id)}
+                >
+                  <div className={styles['bot-empty-home-row-main']}>
+                    <span className={styles['bot-empty-home-row-title']}>{row.title}</span>
+                    <span className={styles['bot-empty-home-row-sub']}>{scopeLabel}</span>
+                  </div>
+                  <span className={`${styles['bot-empty-home-badge']} ${styles[`bot-empty-home-badge-${statusTone}`]}`}>
+                    {statusLabel}
+                  </span>
+                </button>
+              )
+            })}
+            {extraAutomations.map(auto => {
+              const statusLabel = auto.running
+                ? t('bots_card_status_working')
+                : auto.lastRun?.status === 'success'
+                  ? t('bots_home_empty_auto_quiet_ok')
+                  : auto.lastRun?.status === 'failed'
+                    ? t('bots_item_status_needs_you')
+                    : auto.enabled
+                      ? t('bots_up_next_scheduled')
+                      : t('bots_paused_badge')
+              const statusTone = auto.running
+                ? 'working'
+                : auto.lastRun?.status === 'failed'
+                  ? 'waiting'
+                  : 'done'
+              return (
+                <div
+                  key={auto.id}
+                  className={`${styles['bot-empty-home-row']} ${styles['bot-empty-home-row-static']}`}
+                  data-bot-recent-automation={auto.id}
+                >
+                  <div className={styles['bot-empty-home-row-main']}>
+                    <span className={styles['bot-empty-home-row-title']}>{auto.name}</span>
+                    <span className={styles['bot-empty-home-row-sub']}>{auto.scheduleLabel}</span>
+                  </div>
+                  <span className={`${styles['bot-empty-home-badge']} ${styles[`bot-empty-home-badge-${statusTone}`]}`}>
+                    {statusLabel}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
   )
 }
 

@@ -294,8 +294,24 @@ export function syncBotsProjectionOnly(ctx: Pick<
     const botId = s.initiatedByBotId || s.hostMetadata?.initiatedByBotId || parentBot?.id || null
     if (!botId) continue
     const knownBot = findBotById(botId)
-    const projRoot = s.projectRoot || (s.workdir && !ctx.isWorktreeSessionWorkdir(s.workdir) ? s.workdir : null)
-    const projName = projRoot ? projRoot.split(/[\\/]/).filter(Boolean).pop() || null : null
+    const isAutomation = Boolean(
+      s.threadSource === 'automation'
+      || s.hostMetadata?.threadSource === 'automation'
+      || s.automation
+      || (s.hostMetadata as Record<string, unknown> | undefined)?.automation,
+    )
+    const rawProjRoot = s.projectRoot || (s.workdir && !ctx.isWorktreeSessionWorkdir(s.workdir) ? s.workdir : null)
+    const normalizedProjRoot = rawProjRoot ? rawProjRoot.trim().replace(/[\\/]+$/, '') : null
+    const normalizedBotDir = knownBot?.botDir ? knownBot.botDir.trim().replace(/[\\/]+$/, '') : null
+    const isInternalBotDir = Boolean(
+      normalizedProjRoot && (
+        (normalizedBotDir && normalizedProjRoot === normalizedBotDir)
+        || /[\\/]\.klaus[\\/]bots(?:[\\/][^\\/]+)?$/i.test(normalizedProjRoot)
+      ),
+    )
+    const projName = normalizedProjRoot && !isInternalBotDir
+      ? normalizedProjRoot.split(/[\\/]/).filter(Boolean).pop() || null
+      : null
     dispatched.push({
       id: s.id,
       botId,
@@ -308,6 +324,7 @@ export function syncBotsProjectionOnly(ctx: Pick<
       workdir: s.workdir || null,
       gitBranch: s.gitBranch || null,
       isWorktree: ctx.isWorktreeSessionWorkdir(s.workdir),
+      isAutomation,
       updatedAt: s.updatedAt || 0,
       working,
       waiting: wait.count > 0,
