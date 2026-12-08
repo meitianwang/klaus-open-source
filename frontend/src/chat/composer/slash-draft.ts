@@ -79,6 +79,7 @@ export function selectedSlashCommandFromDraft(value: unknown): ComposerSlashSele
 }
 
 export function hasComposerDraftContent(draft: ComposerDraft): boolean {
+  if (draft.text.length > 0) return true
   const document = restoreComposerDocument(draft.document)
-  return draft.text.length > 0 || !!(document && composerDocumentText(document).length)
+  return !!(document && composerDocumentText(document).length)
 }

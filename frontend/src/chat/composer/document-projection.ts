@@ -10,8 +10,16 @@ interface Piece {
   atomic?: boolean
 }
 
-/** Maps the editor's tree positions to the legacy UTF-16 text interface. */
-export function projectComposerDocument(document: DocumentNode) {
+interface ComputedProjection {
+  text: string
+  tokens: InlineTokenSnapshot[]
+  documentPosition: (rawOffset: number, bias?: number) => number
+  textOffset: (position: number, bias?: number) => number
+}
+
+const projectionCache = new WeakMap<DocumentNode, ComputedProjection>()
+
+function computeComposerDocumentProjection(document: DocumentNode): ComputedProjection {
   const pieces: Piece[] = []
   const tokens: InlineTokenSnapshot[] = []
   const boundaries: Array<{ position: number; offset: number }> = []
@@ -64,4 +72,19 @@ export function projectComposerDocument(document: DocumentNode) {
     return nearest?.offset ?? 0
   }
   return { text, tokens, documentPosition, textOffset }
+}
+
+/** Maps the editor's tree positions to the legacy UTF-16 text interface. */
+export function projectComposerDocument(document: DocumentNode) {
+  let cached = projectionCache.get(document)
+  if (!cached) {
+    cached = computeComposerDocumentProjection(document)
+    projectionCache.set(document, cached)
+  }
+  return {
+    text: cached.text,
+    tokens: cached.tokens.map(token => ({ ...token })),
+    documentPosition: cached.documentPosition,
+    textOffset: cached.textOffset,
+  }
 }

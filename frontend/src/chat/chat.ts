@@ -1460,10 +1460,38 @@ const sessionDrafts = (() => {
     return new Map(Object.entries(stored).map(([id, draft]) => [id, normalizeComposerDraft(draft)]))
   } catch { return new Map<string, ComposerDraft>() }
 })()
+let persistDraftsTimer: ReturnType<typeof setTimeout> | null = null
+let pendingWelcomeDraftFlush: (() => void) | null = null
 function persistDrafts() {
+  if (persistDraftsTimer !== null) {
+    clearTimeout(persistDraftsTimer)
+    persistDraftsTimer = null
+  }
   const obj = {}
   for (const [k, v] of sessionDrafts) (obj as Record<string, unknown>)[k] = v
   persistLocalValue(windowStateKey('klaus_session_drafts'), JSON.stringify(obj))
+}
+function schedulePersistDrafts() {
+  if (persistDraftsTimer !== null) return
+  persistDraftsTimer = setTimeout(() => {
+    persistDraftsTimer = null
+    persistDrafts()
+  }, 250)
+}
+function flushPendingDraftPersistence() {
+  if (persistDraftsTimer !== null) persistDrafts()
+  if (pendingWelcomeDraftFlush) {
+    const flush = pendingWelcomeDraftFlush
+    pendingWelcomeDraftFlush = null
+    flush()
+  }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushPendingDraftPersistence)
+  window.addEventListener('beforeunload', flushPendingDraftPersistence)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingDraftPersistence()
+  })
 }
 
 // Recall is scoped to the current chat, including a separate new-chat bucket.
@@ -1491,14 +1519,15 @@ function navigateHistory(direction: -1 | 1, sessionId: string | null): boolean {
   try { inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length) } catch {}
   return true
 }
-function setDraft(sessionId: string | null, value: ComposerDraft | string) {
+function setDraft(sessionId: string | null, value: ComposerDraft | string, options?: { debounceStorage?: boolean }) {
   if (!sessionId) return
   const draft = normalizeComposerDraft(value)
   const hasText = hasComposerDraftContent(draft)
   const had = sessionDrafts.has(sessionId)
   if (hasText) sessionDrafts.set(sessionId, draft)
   else sessionDrafts.delete(sessionId)
-  persistDrafts()
+  if (options?.debounceStorage) schedulePersistDrafts()
+  else persistDrafts()
   // presence 变化时才重渲染侧栏，避免每个按键都 repaint
   if (had !== hasText) renderSessionList()
 }
@@ -1539,10 +1568,17 @@ function setWelcomeDraft(value: ComposerDraft | string) {
 }
 // composer 内容的统一持久化入口：有会话实体写 per-session 草稿，
 // 虚拟新对话（currentSessionId === null）写 welcome 草稿。
-function persistComposerDraft() {
-  if (window.currentSessionId) setDraft(window.currentSessionId, composedInputDraft())
-  else setWelcomeDraft(composedInputDraft())
-  persistQueuedEditDraft(window.currentSessionId, composedInputDraft(), pendingFiles)
+function persistComposerDraft(options?: { debounceStorage?: boolean }) {
+  const draft = composedInputDraft()
+  if (window.currentSessionId) setDraft(window.currentSessionId, draft, options)
+  else if (options?.debounceStorage) {
+    pendingWelcomeDraftFlush = () => setWelcomeDraft(draft)
+    schedulePersistDrafts()
+  } else {
+    pendingWelcomeDraftFlush = null
+    setWelcomeDraft(draft)
+  }
+  persistQueuedEditDraft(window.currentSessionId, draft, pendingFiles)
 }
 let userMenuOpen = false
 
@@ -3313,8 +3349,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
 
   function sideAutoResize() {
     if (!sideInput) return
-    sideInput.style.height = 'auto'
-    sideInput.style.height = `${Math.min(sideInput.scrollHeight, 160)}px`
+    if (sideInput.tagName === 'TEXTAREA') { sideInput.style.height = 'auto'; sideInput.style.height = `${Math.min(sideInput.scrollHeight, 160)}px` } else if (sideInput.style.height) sideInput.style.height = ''
     // Same caret-into-view rule as the main composer: a programmatic value
     // rewrite (shift+Enter, paste, draft restore) does not scroll on its own once
     // the box is capped, so keep the caret in the visible area.
@@ -4819,6 +4854,7 @@ function updateComposerQuoteOffsets() {
 }
 
 function composedInputText() {
+  if (mainComposerControl) return String(mainComposerControl.serializeSubmission().text || '')
   return composedInputDraft().text
 }
 
@@ -19713,9 +19749,10 @@ function handleChatEvent(event: ChatEvent) {
       // A successful Continue stays visibly pending until an engine event proves
       // that the new Turn really started. Releasing it on the IPC acknowledgement
       // reopened the button before this event and allowed duplicate empty Turns.
-      continuingSessions.delete(event.sessionId)
-      updateSendBtn()
-      if (event.sessionId === window.currentSessionId) syncComposerContextRowVisibility()
+      if (continuingSessions.delete(event.sessionId)) updateSendBtn()
+      if (event.sessionId === window.currentSessionId && composerContextRowEl && !composerContextRowEl.hidden) {
+        syncComposerContextRowVisibility()
+      }
     }
   }
 
@@ -20175,8 +20212,7 @@ async function updateSessionInList({ reorder = false }: { reorder?: boolean } = 
 // escapeHtml 收编至 app/ui-shared（workspace-panel 等模块共享）。
 function autoResize() {
   refreshSlashCommandPlaceholderWidth()
-  inputEl.style.height = 'auto'
-  inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + 'px'
+  if (inputEl.tagName === 'TEXTAREA') { inputEl.style.height = 'auto'; inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + 'px' } else if (inputEl.style.height) inputEl.style.height = ''
   // Once the box is capped, an edit the app wrote itself (shift+Enter, paste,
   // draft restore, undo) leaves the caret wherever the selection landed instead
   // of scrolling it into view the way Chromium does for its own edits. Bring it
@@ -20512,21 +20548,24 @@ inputEl.addEventListener('keydown', (e) => {
 inputEl.addEventListener('input', async (rawEvent: Event) => {
   const event = rawEvent as InputEvent
   resetHistoryBrowsing()
-  const editorTokens = mainComposerControl?.readTokens()
-  if (editorTokens) composerReferenceTokens = referencesFromEditor(inputEl.value, editorTokens)
-  const completedReference = event.inputType === 'insertText' && /\s/.test(event.data || '')
-    && configuredAgentReferences(inputEl.value).some(reference => reference.range.end === inputEl.value.length - 1)
-  if (completedReference) mainComposerControl?.refreshTokens()
-  renderPreviews()
-  normalizeComposerTokenSelection()
-  renderSelectedSlashCommand()
+  const composing = Boolean(event.isComposing || mainComposerControl?.composing)
+  if (!composing) {
+    const editorTokens = mainComposerControl?.readTokens()
+    if (editorTokens) composerReferenceTokens = referencesFromEditor(inputEl.value, editorTokens)
+    const completedReference = event.inputType === 'insertText' && /\s/.test(event.data || '')
+      && configuredAgentReferences(inputEl.value).some(reference => reference.range.end === inputEl.value.length - 1)
+    if (completedReference) mainComposerControl?.refreshTokens()
+    renderPreviews()
+    normalizeComposerTokenSelection()
+    renderSelectedSlashCommand()
+  }
   autoResize(); updateSendBtn()
   // 欢迎屏打字不再 eager promote session 实体（旧行为的 prewarm 会让引擎
   // 把空 rollout 落盘，重启后变成零消息的 "Chat" 幽灵会话）。草稿存
   // localStorage，切走/重启都能恢复；实体由 send()/addFiles 的
   // ensureSession 懒创建。
-  if (event.isComposing || mainComposerControl?.composing) return
-  persistComposerDraft()
+  if (composing) return
+  persistComposerDraft({ debounceStorage: true })
   handleSlashMenu()
   handleWorkspaceMentionMenu()
 })
@@ -20551,6 +20590,7 @@ inputEl.addEventListener('select', () => {
   handleWorkspaceMentionMenu()
 })
 inputEl.addEventListener('blur', () => {
+  flushPendingDraftPersistence()
   if (inputEl.ownerDocument.hasFocus()) hideSlashMenu(true)
 })
 /**

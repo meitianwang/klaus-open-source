@@ -3428,12 +3428,32 @@ function HistoryActivityTool({ tool, sessionId, stateSessionId, turnKey, suppres
   </>
 }
 
-function FoldItems({ items, sessionId, unitProps }: {
+const PROGRESSIVE_FOLD_ITEMS_BATCH = 48
+
+function FoldItems({ items, sessionId, unitProps, progressive = false }: {
   items: FoldItem[]
   sessionId: string
   unitProps: UnitProps
+  progressive?: boolean
 }) {
-  return <>{items.map(item => item.kind === 'unit'
+  const [limit, setLimit] = useState<number>(() => (
+    progressive && items.length > PROGRESSIVE_FOLD_ITEMS_BATCH && typeof requestAnimationFrame === 'function'
+      ? PROGRESSIVE_FOLD_ITEMS_BATCH
+      : Number.POSITIVE_INFINITY
+  ))
+  useEffect(() => {
+    if (!progressive || items.length <= PROGRESSIVE_FOLD_ITEMS_BATCH || typeof requestAnimationFrame !== 'function') {
+      if (limit !== Number.POSITIVE_INFINITY) setLimit(Number.POSITIVE_INFINITY)
+      return
+    }
+    if (limit >= items.length) return
+    const frame = requestAnimationFrame(() => {
+      setLimit(prev => (prev + PROGRESSIVE_FOLD_ITEMS_BATCH >= items.length ? Number.POSITIVE_INFINITY : prev + PROGRESSIVE_FOLD_ITEMS_BATCH))
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [progressive, items.length, limit])
+  const visibleItems = limit >= items.length ? items : items.slice(0, limit)
+  return <>{visibleItems.map(item => item.kind === 'unit'
     ? <UnitView unit={item.unit} key={item.unit.key} {...unitProps} />
     : <TurnAgentRows key={item.key} tools={item.tools} sessionId={sessionId} turnInterrupted={item.turnInterrupted} />)}</>
 }
@@ -3570,9 +3590,10 @@ function ActivityFold({ node, onToggle, sessionId, ...unitProps }: UnitProps & {
   onToggle: () => void
   sessionId: string
 }) {
-  return <ActivityDisclosure enabled={node.mode === 'summary'} open={node.open} onToggle={onToggle} label={<ActivityHeader node={node} />}>
-    <FoldItems items={node.items} sessionId={sessionId} unitProps={{ ...unitProps, sessionId }} />
-  </ActivityDisclosure>
+  const startedClosedRef = useRef(!node.open)
+  if (!node.open) startedClosedRef.current = true
+  return <ActivityDisclosure enabled={node.mode === 'summary'} open={node.open} onToggle={onToggle} label={<ActivityHeader node={node} />}
+    renderChildren={() => <FoldItems items={node.items} sessionId={sessionId} unitProps={{ ...unitProps, sessionId }} progressive={startedClosedRef.current} />} />
 }
 
 function ProcessNodeView({ node, onToggle, sessionId, unitProps }: {
@@ -5316,11 +5337,10 @@ function LiveActivityNodeView({ node, ...props }: LiveActivityRenderProps & { no
         fallback={node.running ? undefined : t('activity_previous_messages').replace('{count}', String(node.messageCount))} />
   if (node.kind === 'turn') return <ActivityDisclosure variant="turn" open={open} onToggle={() => props.onToggleFold(foldKey, open)} label={label}
     sections={node.items.map(item => ({ key: item.key, persistent: node.persistent.includes(item), content: <LiveActivityNodeView node={item} {...props} /> }))} />
-  return <ActivityDisclosure enabled={node.mode === 'summary'} open={open} onToggle={() => props.onToggleFold(foldKey, open)} label={label}>
-    {node.units.map(unit => <LiveUnitView unit={unit} tools={props.tools} sessionId={props.sessionId} unitProps={props.unitProps}
+  return <ActivityDisclosure enabled={node.mode === 'summary'} open={open} onToggle={() => props.onToggleFold(foldKey, open)} label={label}
+    renderChildren={() => node.units.map(unit => <LiveUnitView unit={unit} tools={props.tools} sessionId={props.sessionId} unitProps={props.unitProps}
       mediaPaths={props.mediaPaths} mediaAliases={props.mediaAliases} figurePaths={props.figurePaths} isLastText={isFinalLiveText(unit, props.lastLiveText)}
-      endResourceTurn={props.endResourceTurn} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} key={unit.key} />)}
-  </ActivityDisclosure>
+      endResourceTurn={props.endResourceTurn} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} key={unit.key} />)} />
 }
 
 // Keep the section parent stable before final text, during folding, and after

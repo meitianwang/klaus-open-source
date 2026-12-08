@@ -113,6 +113,8 @@ export function composerDocumentText(document: DocumentNode, clipboard: boolean 
   return render(document)
 }
 
+const serializedByDocument = new WeakMap<DocumentNode, { text: string; tokens: InlineTokenSnapshot[] }>()
+
 export function snapshotComposerDocument(document: DocumentNode): ComposerDocumentSnapshot {
   document.check()
   return { version: 1, content: document.toJSON() }
@@ -133,6 +135,8 @@ export function restoreComposerDocument(value: unknown): DocumentNode | null {
 
 /** Submission serializes formatting while collecting each inline target's authored offset. */
 export function serializeComposerDocument(document: DocumentNode): { text: string; tokens: InlineTokenSnapshot[] } {
+  const cached = serializedByDocument.get(document)
+  if (cached) return { text: cached.text, tokens: cached.tokens.map(token => ({ ...token })) }
   const tokens: InlineTokenSnapshot[] = []
   const occurrences: Array<{ marker: string; token: ComposerDocumentToken }> = []
   let prefix = 'KLSDOCTOKEN'
@@ -175,5 +179,7 @@ export function serializeComposerDocument(document: DocumentNode): { text: strin
     tokens.push({ start, end: text.length, value: token.value, ...(data == null ? {} : { data }) })
     cursor = index + marker.length
   }
-  return { text: text + marked.slice(cursor), tokens }
+  const result = { text: text + marked.slice(cursor), tokens }
+  serializedByDocument.set(document, result)
+  return { text: result.text, tokens: result.tokens.map(token => ({ ...token })) }
 }

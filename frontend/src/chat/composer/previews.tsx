@@ -131,14 +131,33 @@ function PreviewsList({ store, actions, container }: {
   )
 }
 
+function previewEntrySame(a: PreviewEntry, b: PreviewEntry): boolean {
+  return a.file === b.file
+    && a.objectUrl === b.objectUrl
+    && a.uploadPath === b.uploadPath
+    && a.sourcePath === b.sourcePath
+    && a.uploading === b.uploading
+    && a.kind === b.kind
+    && a.text === b.text
+    && a.previewText === b.previewText
+    && a.quoteId === b.quoteId
+    && a.source === b.source
+    && a.specAnnotation === b.specAnnotation
+}
+
 export function mountPreviews(container: HTMLElement | null, actions: PreviewsActions): PreviewsApi | null {
   if (!container) return null
   const store = createStore<{ entries: PreviewEntry[] }>(() => ({ entries: [] })) as StoreApi<{ entries: PreviewEntry[] }>
   const root = createRoot(container)
+  let previousSnapshots: PreviewEntry[] = []
   root.render(<PreviewsList store={store} actions={actions} container={container} />)
   return {
     dispose() { root.unmount() },
     render(entries) {
+      if (entries.length === previousSnapshots.length && entries.every((entry, idx) => previewEntrySame(entry, previousSnapshots[idx]!))) {
+        return
+      }
+      previousSnapshots = entries.map(entry => ({ ...entry }))
       store.setState({ entries: [...entries] })
     },
   }

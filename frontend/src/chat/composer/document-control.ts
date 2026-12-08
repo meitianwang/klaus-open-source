@@ -94,7 +94,7 @@ export function installDocumentControl(root: HTMLElement, resolveTokens: TokenRe
     }
     view.updateState(result.state)
     if (changed && !silent) {
-      const before = composerDocumentText(previous.doc), after = composerDocumentText(result.state.doc)
+      const before = projectComposerDocument(previous.doc).text, after = projectComposerDocument(result.state.doc).text
       let start = 0, oldEnd = before.length, newEnd = after.length
       while (start < oldEnd && start < newEnd && before[start] === after[start]) start++
       while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd-- }

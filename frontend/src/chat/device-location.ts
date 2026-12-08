@@ -191,18 +191,43 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     availabilityRow.hidden = false
   }
 
+  let lastButtonLabel = ''
+  let lastButtonOffline: boolean | null = null
+  let lastButtonDisabled: boolean | null = null
+  let lastButtonAria = ''
+
   function refresh(): void {
     const { remote, hostId, host } = selectedState()
     const name = remote ? (host?.name || hostId || t('device_this')) : t('device_this')
     const offlineSuffix = remote && (!host || host.status !== 'online')
       ? ` · ${t(host?.status === 'reconnecting' || (hostId && reconnectingHosts.has(hostId)) ? 'device_reconnecting_short' : 'device_offline')}`
       : ''
-    location.innerHTML = `${rawIconHtml('run-mode-local', { cls: 'branch-icon', size: 14 })}<span class="branch-label">${escapeHtml(name + offlineSuffix)}</span>${rawIconHtml('workdir-caret', { cls: 'branch-caret', size: 12 })}`
-    location.classList.toggle('is-offline', Boolean(remote && (!host || host.status !== 'online')))
-    location.disabled = hooks.locked()
-    location.setAttribute('aria-label', t('device_work_location'))
+    const nextLabel = name + offlineSuffix
+    const nextOffline = Boolean(remote && (!host || host.status !== 'online'))
+    const nextDisabled = hooks.locked()
+    const nextAria = t('device_work_location')
+    const changed = nextLabel !== lastButtonLabel
+      || nextOffline !== lastButtonOffline
+      || nextDisabled !== lastButtonDisabled
+      || nextAria !== lastButtonAria
+    if (nextLabel !== lastButtonLabel || lastButtonOffline === null) {
+      lastButtonLabel = nextLabel
+      location.innerHTML = `${rawIconHtml('run-mode-local', { cls: 'branch-icon', size: 14 })}<span class="branch-label">${escapeHtml(nextLabel)}</span>${rawIconHtml('workdir-caret', { cls: 'branch-caret', size: 12 })}`
+    }
+    if (nextOffline !== lastButtonOffline) {
+      lastButtonOffline = nextOffline
+      location.classList.toggle('is-offline', nextOffline)
+    }
+    if (nextDisabled !== lastButtonDisabled) {
+      lastButtonDisabled = nextDisabled
+      location.disabled = nextDisabled
+    }
+    if (nextAria !== lastButtonAria) {
+      lastButtonAria = nextAria
+      location.setAttribute('aria-label', nextAria)
+    }
     syncAvailabilityBanner()
-    if (menu) renderMenu()
+    if (menu && changed) renderMenu()
   }
 
   function positionMenu(): void {
