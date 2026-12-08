@@ -139,7 +139,7 @@ export interface BotLookAroundDeps {
   send(sessionId: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
   interrupt(sessionId: string): Promise<unknown>;
   retireSession?(sessionId: string): Promise<unknown>;
-  sendToHomeSession(sessionId: string, text: string, displayMetadata?: JsonObject): Promise<unknown>;
+  sendToHomeSession(sessionId: string, text: string, displayMetadata?: JsonObject): Promise<{ queued?: boolean } | unknown>;
   listProjectsSummary?(): Promise<string> | string;
   isChineseLocale(): boolean;
   emitChanged(): void;
@@ -528,7 +528,7 @@ export class BotLookAroundService {
     botId: string,
     suggestionId: string,
     options?: { sendImmediately?: boolean; clientMessageId?: string },
-  ): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }> {
+  ): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; queued?: boolean; upNext: BotUpNextSnapshot }> {
     const bot = this.deps.getBot(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     const now = this.now();
@@ -540,14 +540,16 @@ export class BotLookAroundService {
 
     const { sessionId } = await this.deps.ensureBotHomeSession(bot.id);
     const sendImmediately = options?.sendImmediately !== false;
+    let queued = false;
     if (sendImmediately) {
       const clientMessageId = typeof options?.clientMessageId === 'string' && options.clientMessageId.trim()
         ? options.clientMessageId.trim()
         : randomUUID();
-      await this.deps.sendToHomeSession(sessionId, target.ask, {
+      const sendOutcome = object(await this.deps.sendToHomeSession(sessionId, target.ask, {
         clientMessageId,
         displayText: target.ask,
-      });
+      }) as Json);
+      queued = sendOutcome?.queued === true;
     }
     target.status = 'started';
     target.resolvedAt = now;
@@ -559,6 +561,7 @@ export class BotLookAroundService {
       suggestion: publicSuggestion,
       sessionId,
       sent: sendImmediately,
+      ...(queued ? { queued: true } : {}),
       upNext: this.snapshotForBot(this.deps.getBot(bot.id) ?? bot, this.now()),
     };
   }

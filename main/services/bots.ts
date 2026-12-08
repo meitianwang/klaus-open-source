@@ -229,6 +229,7 @@ export interface BotsServiceDeps {
     threadRow?(id: string): Promise<{ archived?: boolean } | undefined>;
     setArchived?(id: string, archived: boolean): Promise<Json>;
     send?(id: string, prompt: string, displayMetadata?: JsonObject, mediaPaths?: string[]): Promise<unknown>;
+    enqueueFollowUp?(id: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
     followUp?(id: string, prompt: string, displayMetadata?: JsonObject): Promise<unknown>;
     interrupt?(id: string): Promise<unknown>;
     readStoredHistory?(id: string): Promise<Json>;
@@ -502,11 +503,15 @@ export class BotsService {
       },
       retireSession: deps.sessions.retireSession ? id => deps.sessions.retireSession!(id) : undefined,
       sendToHomeSession: async (sessionId, text, displayMetadata) => {
-        if (!deps.sessions.send) throw new Error('Session send capability unavailable');
-        try {
-          return await deps.sessions.send(sessionId, text, displayMetadata);
-        } catch (error) {
-          if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS' && deps.sessions.followUp) {
+        const enqueueBusyFollowUp = async (): Promise<{ queued: true }> => {
+          if (deps.sessions.enqueueFollowUp) {
+            const reply = object(await deps.sessions.enqueueFollowUp(sessionId, text, displayMetadata) as Json);
+            if (reply?.ok === false) {
+              throw new Error(typeof reply.error === 'string' && reply.error ? reply.error : 'Follow-up queue delivery failed');
+            }
+            return { queued: true };
+          }
+          if (deps.sessions.followUp) {
             const steerId = typeof displayMetadata?.clientMessageId === 'string'
               && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(displayMetadata.clientMessageId)
               ? displayMetadata.clientMessageId
@@ -521,7 +526,24 @@ export class BotsService {
             if (reply?.ok === false) {
               throw new Error(typeof reply.error === 'string' && reply.error ? reply.error : 'Follow-up delivery failed');
             }
-            return reply;
+            return { queued: true };
+          }
+          throw new IpcHandlerError('TURN_IN_PROGRESS', 'Use a follow-up while a turn is running');
+        };
+        if (deps.sessions.isSessionWorking?.(sessionId) === true && deps.sessions.enqueueFollowUp) {
+          return enqueueBusyFollowUp();
+        }
+        if (!deps.sessions.send) throw new Error('Session send capability unavailable');
+        try {
+          await deps.sessions.send(sessionId, text, displayMetadata);
+          return { queued: false };
+        } catch (error) {
+          if (
+            error instanceof IpcHandlerError
+            && error.code === 'TURN_IN_PROGRESS'
+            && (deps.sessions.enqueueFollowUp || deps.sessions.followUp)
+          ) {
+            return enqueueBusyFollowUp();
           }
           throw error;
         }
@@ -3314,7 +3336,7 @@ export class BotsService {
     return this.lookAround.dismissSuggestion(botId, suggestionId);
   }
 
-  async startSuggestion(raw: Json): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }> {
+  async startSuggestion(raw: Json): Promise<{ suggestion: BotSuggestion; sessionId: string; sent: boolean; queued?: boolean; upNext: BotUpNextSnapshot }> {
     const payload = object(raw) ?? {};
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : '';
     const suggestionId = typeof payload.suggestionId === 'string' ? payload.suggestionId.trim() : '';

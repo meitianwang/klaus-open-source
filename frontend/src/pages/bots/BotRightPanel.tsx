@@ -1087,6 +1087,14 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   )
 }
 
+function notifyBotPanelActionError(error: unknown): void {
+  const message = error instanceof Error && error.message.trim()
+    ? error.message.trim()
+    : String(error ?? '').trim()
+  if (!message || typeof window === 'undefined') return
+  ;(window as any).showToast?.(message)
+}
+
 function NeedsYouCard({
   bot,
   item,
@@ -1118,6 +1126,8 @@ function NeedsYouCard({
         return
       }
       setReply('')
+    } catch (error) {
+      notifyBotPanelActionError(error)
     } finally {
       setSending(false)
     }
@@ -1293,6 +1303,8 @@ function UpNextSection({
     setActingId(suggestionId)
     try {
       await acceptBotSuggestion(bot.id, suggestionId)
+    } catch (error) {
+      notifyBotPanelActionError(error)
     } finally {
       setActingId(null)
     }

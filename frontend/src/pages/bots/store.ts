@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { isTurnInProgressRefusal } from '../../chat/send-refusal'
 import { t as tGlobal } from '../../i18n'
 import { dismissActiveFieldInfo } from './FieldInfoButton'
 import type {
@@ -732,26 +733,117 @@ function stageOptimisticSessionUserMessage(
   }
 }
 
+function isTargetSessionCurrentlyRunning(sessionId: string | null | undefined): boolean {
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  if (!targetId) return false
+  if (state.homeSessionStatusById[targetId]?.working === true) return true
+  if (typeof win()?.klausIsSessionBusy === 'function' && win().klausIsSessionBusy(targetId) === true) {
+    return true
+  }
+  const streamRunningBridge = win()?.__klausIsProgrammaticTargetSessionRunning
+    ?? (globalThis as any).__klausIsProgrammaticTargetSessionRunning
+  if (typeof streamRunningBridge === 'function' && streamRunningBridge(targetId) === true) {
+    return true
+  }
+  return false
+}
+
+function canEnqueueSessionFollowUp(): boolean {
+  return (
+    typeof win()?.klausQueueProgrammaticFollowUp === 'function'
+    || typeof win()?.klaus?.chat?.clientQueueAdd === 'function'
+    || typeof win()?.klaus?.chat?.followUp === 'function'
+  )
+}
+
+async function enqueueSessionFollowUp(
+  sessionId: string,
+  messageText: string,
+  clientMessageId?: string,
+): Promise<void> {
+  if (typeof win()?.klausQueueProgrammaticFollowUp === 'function') {
+    await win().klausQueueProgrammaticFollowUp(sessionId, messageText, { clientMessageId })
+    return
+  }
+  if (typeof win()?.klaus?.chat?.clientQueueAdd === 'function') {
+    const id = typeof clientMessageId === 'string' && clientMessageId.trim()
+      ? clientMessageId.trim()
+      : nextClientMessageUuid()
+    const displayMetadata = { clientMessageId: id, displayText: messageText }
+    const queueItem = {
+      id,
+      source: 'local' as const,
+      editing: false,
+      text: messageText,
+      finalText: messageText,
+      displayText: messageText,
+      media: [],
+      liveAttachments: [],
+      selectedTextAttachments: [],
+      pastedCards: [],
+      clientMessageId: id,
+      displayMetadata,
+      createdAt: Date.now(),
+    }
+    const queueResult = await win().klaus.chat.clientQueueAdd(sessionId, id, queueItem)
+    if (queueResult && typeof queueResult === 'object' && queueResult.ok === false) {
+      throw new Error(
+        typeof queueResult.error === 'string' && queueResult.error
+          ? queueResult.error
+          : tGlobal('follow_up_failed'),
+      )
+    }
+    return
+  }
+  if (typeof win()?.klaus?.chat?.followUp === 'function') {
+    const steerId = typeof clientMessageId === 'string' && clientMessageId.trim()
+      ? clientMessageId.trim()
+      : nextClientMessageUuid()
+    const followUpResult = await win().klaus.chat.followUp(sessionId, messageText, undefined, {
+      clientMessageId: steerId,
+      displayText: messageText,
+      steerMessageId: steerId,
+    })
+    if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
+      throw new Error(
+        typeof followUpResult.error === 'string' && followUpResult.error
+          ? followUpResult.error
+          : tGlobal('follow_up_failed'),
+      )
+    }
+    return
+  }
+  throw new Error(tGlobal('follow_up_failed'))
+}
+
 export async function acceptBotSuggestion(botId: string, suggestionId: string): Promise<void> {
   if (!win()?.klaus?.bots?.startSuggestion) return
   const bot = state.bots.find(b => b.id === botId) ?? null
   const suggestion = state.activityByBotId[botId]?.upNext?.items?.find(
     item => item.id === suggestionId && item.status === 'open',
   ) ?? null
-  const staged = stageOptimisticSessionUserMessage(bot?.homeSessionId ?? null, suggestion?.ask ?? '')
-  let res: { suggestion: unknown; sessionId: string; sent: boolean; upNext: BotUpNextSnapshot }
+  const homeBusy = isTargetSessionCurrentlyRunning(bot?.homeSessionId ?? null)
+  const staged = homeBusy
+    ? null
+    : stageOptimisticSessionUserMessage(bot?.homeSessionId ?? null, suggestion?.ask ?? '')
+  const clientMessageId = staged?.clientMessageId ?? nextClientMessageUuid()
+  let res: { suggestion: unknown; sessionId: string; sent: boolean; queued?: boolean; upNext: BotUpNextSnapshot }
   try {
     res = await win().klaus.bots.startSuggestion({
       botId,
       suggestionId,
       sendImmediately: true,
-      clientMessageId: staged.clientMessageId,
+      clientMessageId,
     })
   } catch (error) {
-    staged.rollback()
+    staged?.rollback()
     throw error
   }
-  staged.settleAccepted(res.sessionId)
+  if (res.queued === true) {
+    staged?.rollback()
+  } else {
+    staged?.settleAccepted(res.sessionId)
+  }
   applyUpNextForBot(botId, res.upNext)
   await openBotHomeChat(botId)
 }
@@ -1592,17 +1684,17 @@ export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem 
   return res.item
 }
 
-function isTurnInProgressError(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error ?? '')
-  return /TURN_IN_PROGRESS|turn(?:\s+is)?\s+(?:already\s+)?in\s+progress|active\s+turn/i.test(text)
-}
-
 export async function replyToBotNeedsYouItem(
   bot: Pick<BotDetail, 'id' | 'homeSessionId'>,
   item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'>,
   replyText: string,
   linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
-): Promise<{ targetSessionId: string | null; sentToWorker: boolean; requiresSessionInteraction?: boolean }> {
+): Promise<{
+  targetSessionId: string | null
+  sentToWorker: boolean
+  requiresSessionInteraction?: boolean
+  queued?: boolean
+}> {
   const trimmed = replyText.trim()
   if (!trimmed) return { targetSessionId: null, sentToWorker: false }
   const linkedSessionId = item.linkedSessionIds[0] ?? null
@@ -1620,42 +1712,30 @@ export async function replyToBotNeedsYouItem(
     void refreshBotsList()
   }
 
-  if (targetSessionId && win()?.klaus?.chat?.send) {
+  let queued = false
+  if (targetSessionId && (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp())) {
     const messageText = `[Re: ${item.title}] ${trimmed}`
-    const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
-    const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
-    try {
-      if (staged.wasSteered && typeof win()?.klaus?.chat?.followUp === 'function') {
-        const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText, undefined, {
-          ...displayMetadata,
-          steerMessageId: staged.clientMessageId,
-        })
-        if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
-          throw new Error(typeof followUpResult.error === 'string' && followUpResult.error ? followUpResult.error : 'Follow-up delivery failed')
-        }
-      } else {
+    if (isTargetSessionCurrentlyRunning(targetSessionId) && canEnqueueSessionFollowUp()) {
+      await enqueueSessionFollowUp(targetSessionId, messageText)
+      queued = true
+    } else if (typeof win()?.klaus?.chat?.send === 'function') {
+      const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
+      const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
+      try {
         await win().klaus.chat.send(targetSessionId, messageText, undefined, displayMetadata)
         staged.settleAccepted(targetSessionId)
-      }
-    } catch (error) {
-      if (!staged.wasSteered && isTurnInProgressError(error) && typeof win()?.klaus?.chat?.followUp === 'function') {
-        staged.upgradeToSteer()
-        try {
-          const followUpResult = await win().klaus.chat.followUp(targetSessionId, messageText, undefined, {
-            ...displayMetadata,
-            steerMessageId: staged.clientMessageId,
-          })
-          if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
-            throw new Error(typeof followUpResult.error === 'string' && followUpResult.error ? followUpResult.error : 'Follow-up delivery failed')
-          }
-        } catch (followUpError) {
-          staged.rollback()
-          throw followUpError
-        }
-      } else {
+      } catch (error) {
         staged.rollback()
-        throw error
+        if (isTurnInProgressRefusal(error) && canEnqueueSessionFollowUp()) {
+          await enqueueSessionFollowUp(targetSessionId, messageText, staged.clientMessageId)
+          queued = true
+        } else {
+          throw error
+        }
       }
+    } else {
+      await enqueueSessionFollowUp(targetSessionId, messageText)
+      queued = true
     }
   }
 
@@ -1669,7 +1749,7 @@ export async function replyToBotNeedsYouItem(
     noteRole: 'user',
     replyTargetSessionId: null,
   })
-  return { targetSessionId, sentToWorker: false }
+  return { targetSessionId, sentToWorker: false, ...(queued ? { queued: true } : {}) }
 }
 
 export async function deleteBotItem(botId: string, itemId: string): Promise<void> {

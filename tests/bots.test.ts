@@ -4288,12 +4288,14 @@ test('Multi-item Worker completion, idempotent activity/startup item reconciliat
   }
 });
 
-test('startSuggestion forwards clientMessageId + clean displayText, steers via followUp when home chat is busy, and preserves open status on delivery failure', async () => {
+test('startSuggestion forwards clientMessageId + clean displayText, queues via enqueueFollowUp when home chat is busy, and preserves open status on delivery failure', async () => {
   const { IpcHandlerError } = await import('../main/ipc/registry');
   const root = mkdtempSync(join(tmpdir(), 'klaus-bots-suggestion-delivery-'));
   let seq = 0;
   let sendMode: 'ok' | 'busy' | 'fail' = 'ok';
+  let homeSessionWorking = false;
   const sendCalls: Array<{ id: string; prompt: string; displayMetadata?: Record<string, Json> }> = [];
+  const enqueueFollowUpCalls: Array<{ id: string; prompt: string; displayMetadata?: Record<string, Json> }> = [];
   const followUpCalls: Array<{ id: string; prompt: string; displayMetadata?: Record<string, Json> }> = [];
   let activeLookSessionId: string | null = null;
 
@@ -4317,6 +4319,9 @@ test('startSuggestion forwards clientMessageId + clean displayText, steers via f
         async deliverDelegation() {
           return { ok: true, route: 'turn', archived: false, overridesApplied: false };
         },
+        isSessionWorking(id) {
+          return id !== activeLookSessionId && homeSessionWorking;
+        },
         async send(id, prompt, displayMetadata) {
           if (id === activeLookSessionId) {
             queueMicrotask(() => {
@@ -4330,18 +4335,27 @@ test('startSuggestion forwards clientMessageId + clean displayText, steers via f
                 why: 'Measure context window headroom',
                 ask: 'Benchmark session compaction latency across large transcripts.',
               }, id, () => {});
+              bots.lookAround.executeSuggestTool({
+                title: 'Review subtitle render',
+                why: 'Verify bilingual subtitle export',
+                ask: 'Review bilingual subtitle render output and publish checklist.',
+              }, id, () => {});
               bots.observeChatEvents([{ type: 'done', sessionId: id }]);
             });
             return null;
           }
           sendCalls.push({ id, prompt, displayMetadata });
           if (sendMode === 'busy') {
-            throw new IpcHandlerError('TURN_IN_PROGRESS', 'A turn is already running');
+            throw new IpcHandlerError('TURN_IN_PROGRESS', 'Use a follow-up while a turn is running');
           }
           if (sendMode === 'fail') {
             throw new IpcHandlerError('ENGINE_DISCONNECTED', 'Engine unavailable');
           }
           return null;
+        },
+        async enqueueFollowUp(id, prompt, displayMetadata) {
+          enqueueFollowUpCalls.push({ id, prompt, displayMetadata });
+          return { ok: true, snapshot: { revision: enqueueFollowUpCalls.length, interrupted: false, items: [] } };
         },
         async followUp(id, prompt, displayMetadata) {
           followUpCalls.push({ id, prompt, displayMetadata });
@@ -4358,13 +4372,13 @@ test('startSuggestion forwards clientMessageId + clean displayText, steers via f
     });
     const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
 
-    // Seed two open suggestions via a look-around run.
+    // Seed three open suggestions via a look-around run.
     await bots.lookNow({ botId: bot.id });
     await new Promise(resolve => setTimeout(resolve, 30));
 
     const openItems = (await bots.activity({ id: bot.id })).upNext?.items ?? [];
-    assert.equal(openItems.length, 2);
-    const [first, second] = openItems;
+    assert.equal(openItems.length, 3);
+    const [first, second, third] = openItems;
 
     // 1. Hard delivery failure keeps the suggestion open so it is never silently lost.
     sendMode = 'fail';
@@ -4395,25 +4409,51 @@ test('startSuggestion forwards clientMessageId + clean displayText, steers via f
       clientMessageId: explicitClientId,
     });
     assert.equal(res1.sessionId, homeId);
+    assert.equal(res1.queued, undefined);
     assert.equal(sendCalls.length, 1);
     assert.equal(sendCalls[0]?.displayMetadata?.clientMessageId, explicitClientId);
     assert.equal(sendCalls[0]?.displayMetadata?.displayText, first!.ask);
 
-    // 3. Busy home session (`TURN_IN_PROGRESS`) steers via `followUp` with shared UUID identity.
-    sendMode = 'busy';
+    // 3a. Already-working home session skips `send` and enqueues directly via `enqueueFollowUp` (`queued: true`).
+    homeSessionWorking = true;
+    sendCalls.length = 0;
+    enqueueFollowUpCalls.length = 0;
     followUpCalls.length = 0;
-    const busyClientId = '33333333-4444-4555-8666-777777777777';
+    const knownBusyClientId = '33333333-4444-4555-8666-777777777777';
     const res2 = await bots.startSuggestion({
       botId: bot.id,
       suggestionId: second!.id,
       sendImmediately: true,
-      clientMessageId: busyClientId,
+      clientMessageId: knownBusyClientId,
     });
     assert.equal(res2.sessionId, homeId);
-    assert.equal(followUpCalls.length, 1);
-    assert.equal(followUpCalls[0]?.displayMetadata?.clientMessageId, busyClientId);
-    assert.equal(followUpCalls[0]?.displayMetadata?.steerMessageId, busyClientId);
-    assert.equal(followUpCalls[0]?.displayMetadata?.displayText, second!.ask);
+    assert.equal(res2.queued, true);
+    assert.equal(sendCalls.length, 0);
+    assert.equal(followUpCalls.length, 0);
+    assert.equal(enqueueFollowUpCalls.length, 1);
+    assert.equal(enqueueFollowUpCalls[0]?.displayMetadata?.clientMessageId, knownBusyClientId);
+    assert.equal(enqueueFollowUpCalls[0]?.displayMetadata?.displayText, second!.ask);
+
+    // 3b. Race into `TURN_IN_PROGRESS` on `send` falls back to `enqueueFollowUp` (`queued: true`) rather than mid-turn steer.
+    homeSessionWorking = false;
+    sendMode = 'busy';
+    sendCalls.length = 0;
+    enqueueFollowUpCalls.length = 0;
+    followUpCalls.length = 0;
+    const raceBusyClientId = '44444444-5555-4666-8777-888888888888';
+    const res3 = await bots.startSuggestion({
+      botId: bot.id,
+      suggestionId: third!.id,
+      sendImmediately: true,
+      clientMessageId: raceBusyClientId,
+    });
+    assert.equal(res3.sessionId, homeId);
+    assert.equal(res3.queued, true);
+    assert.equal(sendCalls.length, 1);
+    assert.equal(followUpCalls.length, 0);
+    assert.equal(enqueueFollowUpCalls.length, 1);
+    assert.equal(enqueueFollowUpCalls[0]?.displayMetadata?.clientMessageId, raceBusyClientId);
+    assert.equal(enqueueFollowUpCalls[0]?.displayMetadata?.displayText, third!.ask);
 
     await bots.close();
   } finally {

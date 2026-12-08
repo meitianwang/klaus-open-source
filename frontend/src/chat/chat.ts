@@ -21283,6 +21283,50 @@ function openBotsOverlaySurface() {
   }
   renderSessionList()
 }
+;(window as any).klausIsSessionBusy = (sessionId: string | null | undefined): boolean => {
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  if (!targetId) return false
+  return runningSessions.has(targetId) || getSessionStream(targetId).running
+}
+;(window as any).klausQueueProgrammaticFollowUp = async (
+  sessionId: string | null | undefined,
+  text: string,
+  options?: { clientMessageId?: string },
+): Promise<{ ok: boolean; id: string; clientMessageId: string }> => {
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  if (!targetId || !text) {
+    throw new Error('Missing target conversation or message text')
+  }
+  const payload = buildOutgoingPayload(text, [], null, targetId, [])
+  if (typeof options?.clientMessageId === 'string' && options.clientMessageId.trim()) {
+    payload.clientMessageId = options.clientMessageId.trim()
+  }
+  const queued = await queueFollowUp(targetId, payload)
+  if (queued.status === 'refused') {
+    forgetPendingQueueAddition(targetId, queued.id)
+    throw new Error(tt('follow_up_failed'))
+  }
+  if (
+    queued.status === 'queued'
+    && !runningSessions.has(targetId)
+    && !getSessionStream(targetId).running
+    && clientQueueSnapshotFor(targetId)?.interrupted !== true
+    && clientQueueFor(targetId).some(row => row.id === queued.id)
+  ) {
+    try {
+      const reply = await klausApi.chat.clientQueueDeliver(targetId, queued.id, {
+        expectedRevision: clientQueueSnapshotFor(targetId)?.revision,
+      })
+      if (reply?.snapshot) {
+        applyClientQueueSnapshot(targetId, reply.snapshot)
+        repaintQueueIslands(targetId)
+      }
+    } catch {
+      // Leave the row in the durable follow-up queue if a concurrent turn started.
+    }
+  }
+  return { ok: true, id: queued.id, clientMessageId: payload.clientMessageId || queued.id }
+}
 ;(window as any).klausOpenBotChatSession = (sessionId: string, preferredMode?: 'bot-home' | 'bot-chats' | 'bot-persona' | 'workspace') => {
   if (isSessionOpenInChatView(sessionId)) {
     if (preferredMode !== 'workspace') {

@@ -19,6 +19,7 @@ let historyResponse: (sessionId: string) => Promise<any> = async () => ({
 })
 let startSuggestionImpl: (args: any) => Promise<any> = async () => ({})
 let chatSendImpl: (sessionId: string, text: string, media?: any[], displayMetadata?: any) => Promise<any> = async () => null
+let chatQueueAddImpl: (sessionId: string, id: string, item: any) => Promise<any> = async () => ({ ok: true })
 let chatFollowUpImpl: (sessionId: string, text: string, media?: any[], displayMetadata?: any) => Promise<any> = async () => ({ ok: true })
 const openedBotSessions: Array<{ sessionId: string; preferredTab?: string }> = []
 const syncedTranscriptSessions: string[] = []
@@ -74,6 +75,8 @@ beforeAll(async () => {
       chat: {
         send: (sessionId: string, text: string, media?: any[], displayMetadata?: any) =>
           chatSendImpl(sessionId, text, media, displayMetadata),
+        clientQueueAdd: (sessionId: string, id: string, item: any) =>
+          chatQueueAddImpl(sessionId, id, item),
         followUp: (sessionId: string, text: string, media?: any[], displayMetadata?: any) =>
           chatFollowUpImpl(sessionId, text, media, displayMetadata),
       },
@@ -497,7 +500,7 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     expect(liveText.indexOf('思考中')).toBeGreaterThan(liveText.indexOf(turn2Text))
   })
 
-  test('replyToBotNeedsYouItem stages an immediate user bubble when idle, steers cleanly on TURN_IN_PROGRESS without duplication, and rolls back on failure', async () => {
+  test('replyToBotNeedsYouItem stages an immediate user bubble when idle, queues cleanly when running or on TURN_IN_PROGRESS without polluting the active turn, and rolls back on failure', async () => {
     const homeSessionId = 'home-needs-you-open-1'
     const baseMessages = [
       { uuid: 'u-prev', role: 'user', text: '准备发版检查单', turnId: 'turn-prev', timestamp: 10_000 },
@@ -584,8 +587,10 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     const settledReply1Text = parse(settledReply1Html).textContent
     expect(countOccurrences(settledReply1Text, expectedText)).toBe(1)
 
-    // 2. Race into TURN_IN_PROGRESS -> upgrades to steer (`chat.followUp`) and deduplicates against canonical steered user_message frame!
-    let followUpMetadata: any = null
+    // 2. Race into host `TURN_IN_PROGRESS` ("Use a follow-up while a turn is running") ->
+    //    rolls back the optimistic pending bubble from the running turn, enqueues into `clientQueueAdd`,
+    //    and renders as Turn 3's user bubble once `queued_follow_up_dispatched` fires after Turn 2 completes!
+    const queuedItems: Array<{ sessionId: string; id: string; item: any }> = []
     chatSendImpl = async () => {
       streamStore.ingestChatEvent({
         type: 'session_runtime_status',
@@ -593,59 +598,61 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
         status: 'active',
         turnId: 'turn-busy-2',
       })
-      throw new Error('TURN_IN_PROGRESS: active turn is already running')
-    }
-    chatFollowUpImpl = async (_sid, text, _media, metadata) => {
-      followUpMetadata = metadata
-      streamStore.ingestChatEvent({
-        type: 'user_message',
-        sessionId: homeSessionId,
-        turnId: 'turn-busy-2',
-        message: {
-          type: 'user',
-          uuid: metadata.steerMessageId,
-          clientMessageId: metadata.clientMessageId,
-          timestamp: new Date().toISOString(),
-          message: {
-            role: 'user',
-            content: text,
-            steered: true,
-            localRender: metadata,
-          },
+      const err = new Error('Use a follow-up while a turn is running')
+      ;(err as any).data = {
+        ok: false,
+        error: {
+          code: 'TURN_IN_PROGRESS',
+          message: 'Use a follow-up while a turn is running',
         },
-      })
-      return { ok: true, messageId: metadata.steerMessageId }
+      }
+      throw err
+    }
+    chatQueueAddImpl = async (sid, id, item) => {
+      queuedItems.push({ sessionId: sid, id, item })
+      return { ok: true, snapshot: { revision: queuedItems.length, interrupted: false, items: [{ id, item }] } }
     }
 
-    const steeredText = '[Re: 回滚阈值] 错误率超过 1% 自动回滚'
-    await botsStore.replyToBotNeedsYouItem(
+    const queuedRaceText = '[Re: 回滚阈值] 错误率超过 1% 自动回滚'
+    const raceOutcome = await botsStore.replyToBotNeedsYouItem(
       { id: 'bot-ops', homeSessionId },
       { id: 'item-rollback', title: '回滚阈值', linkedSessionIds: [] },
       '错误率超过 1% 自动回滚',
       null,
     )
-    expect(typeof followUpMetadata?.steerMessageId).toBe('string')
-    expect(followUpMetadata?.clientMessageId).toBe(followUpMetadata?.steerMessageId)
-    const afterSteerHtml = renderTranscriptHtml(homeSessionId)
-    const afterSteerText = parse(afterSteerHtml).textContent
-    expect(countOccurrences(afterSteerText, steeredText)).toBe(1)
+    expect(raceOutcome).toEqual({ targetSessionId: homeSessionId, sentToWorker: false, queued: true })
+    expect(queuedItems).toHaveLength(1)
+    expect(queuedItems[0]?.item?.finalText).toBe(queuedRaceText)
 
-    // Settle busy turn, then verify a hard network failure rolls back its optimistic user bubble cleanly.
+    // While `turn-busy-2` is still running, the queued message must NOT appear inside the running turn's transcript!
+    const whileBusyHtml = renderTranscriptHtml(homeSessionId)
+    const whileBusyText = parse(whileBusyHtml).textContent
+    expect(whileBusyText).not.toContain(queuedRaceText)
+
+    // 2b. While `turn-busy-2` is already known to be running in `chatStreamStore`, a second right-panel reply
+    //     skips `chat.send` altogether and appends directly to the follow-up queue!
+    let sendCalledWhileKnownRunning = false
+    chatSendImpl = async () => {
+      sendCalledWhileKnownRunning = true
+      return null
+    }
+    const queuedDirectText = '[Re: 双语字幕英文成片验收] 是'
+    const directBusyOutcome = await botsStore.replyToBotNeedsYouItem(
+      { id: 'bot-ops', homeSessionId },
+      { id: 'item-video-10', title: '双语字幕英文成片验收', linkedSessionIds: [] },
+      '是',
+      null,
+    )
+    expect(directBusyOutcome).toEqual({ targetSessionId: homeSessionId, sentToWorker: false, queued: true })
+    expect(sendCalledWhileKnownRunning).toBe(false)
+    expect(queuedItems).toHaveLength(2)
+    expect(queuedItems[1]?.item?.finalText).toBe(queuedDirectText)
+    expect(parse(renderTranscriptHtml(homeSessionId)).textContent).not.toContain(queuedDirectText)
+
+    // Settle `turn-busy-2`, then simulate `queued_follow_up_dispatched` -> `ingestLocalUserTurn` for the queued reply!
     historyResponse = async () =>
       buildHistoryPage(
-        [
-          ...settledAfterReply1,
-          {
-            uuid: followUpMetadata.steerMessageId,
-            role: 'user',
-            text: steeredText,
-            steered: true,
-            clientMessageId: followUpMetadata.clientMessageId,
-            localRender: followUpMetadata,
-            turnId: 'turn-busy-2',
-            timestamp: 30_000,
-          },
-        ],
+        settledAfterReply1,
         [
           { id: 'turn-prev', status: 'completed', startedAtMs: 10_000, finishedAtMs: 15_000 },
           { id: 'turn-reply-1', status: 'completed', startedAtMs: 20_000, finishedAtMs: 24_000 },
@@ -653,6 +660,42 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
         ],
       )
     streamStore.ingestChatEvent({ type: 'done', sessionId: homeSessionId, turnId: 'turn-busy-2' })
+    await streamStore.loadSessionHistory(homeSessionId)
+
+    const dispatchedItem = queuedItems[0]!.item
+    streamStore.ingestLocalUserTurn(homeSessionId, {
+      uuid: queuedItems[0]!.id,
+      clientMessageId: dispatchedItem.clientMessageId,
+      text: dispatchedItem.finalText,
+      displayText: dispatchedItem.displayText,
+      timestamp: 33_000,
+    })
+    const afterDispatchText = parse(renderTranscriptHtml(homeSessionId)).textContent
+    expect(countOccurrences(afterDispatchText, queuedRaceText)).toBe(1)
+
+    // Settle dispatched turn into authoritative history and confirm zero duplication, then test hard send failure rollback!
+    historyResponse = async () =>
+      buildHistoryPage(
+        [
+          ...settledAfterReply1,
+          {
+            uuid: 'persisted-queued-1',
+            role: 'user',
+            text: queuedRaceText,
+            clientMessageId: dispatchedItem.clientMessageId,
+            localRender: dispatchedItem.displayMetadata,
+            turnId: 'turn-dispatched-3',
+            timestamp: 33_000,
+          },
+        ],
+        [
+          { id: 'turn-prev', status: 'completed', startedAtMs: 10_000, finishedAtMs: 15_000 },
+          { id: 'turn-reply-1', status: 'completed', startedAtMs: 20_000, finishedAtMs: 24_000 },
+          { id: 'turn-busy-2', status: 'completed', startedAtMs: 28_000, finishedAtMs: 32_000 },
+          { id: 'turn-dispatched-3', status: 'completed', startedAtMs: 33_000, finishedAtMs: 35_000 },
+        ],
+      )
+    streamStore.ingestChatEvent({ type: 'done', sessionId: homeSessionId, turnId: 'turn-dispatched-3' })
     await streamStore.loadSessionHistory(homeSessionId)
 
     chatSendImpl = async () => {
@@ -674,7 +717,7 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     const afterRollbackHtml = renderTranscriptHtml(homeSessionId)
     const afterRollbackText = parse(afterRollbackHtml).textContent
     expect(countOccurrences(afterRollbackText, expectedText)).toBe(1)
-    expect(countOccurrences(afterRollbackText, steeredText)).toBe(1)
+    expect(countOccurrences(afterRollbackText, queuedRaceText)).toBe(1)
     expect(afterRollbackText).not.toContain('这条发送失败不应残留气泡')
   })
 })

@@ -2779,6 +2779,38 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           { frame: true },
         );
       },
+      enqueueFollowUp: (id, prompt, displayMetadata) => {
+        const queueId = typeof displayMetadata?.clientMessageId === 'string' && displayMetadata.clientMessageId
+          ? displayMetadata.clientMessageId
+          : randomUUID();
+        const displayText = typeof displayMetadata?.displayText === 'string'
+          ? displayMetadata.displayText
+          : prompt;
+        const metadata = {
+          ...(displayMetadata ?? {}),
+          clientMessageId: queueId,
+          displayText,
+        };
+        return sessions.clientQueueAdd(id, {
+          id: queueId,
+          item: {
+            id: queueId,
+            source: 'local',
+            editing: false,
+            text: displayText,
+            finalText: prompt,
+            displayText,
+            media: [],
+            liveAttachments: [],
+            selectedTextAttachments: [],
+            pastedCards: [],
+            clientMessageId: queueId,
+            displayMetadata: metadata,
+            createdAt: Date.now(),
+          },
+          dispatchIfIdle: true,
+        });
+      },
       followUp: (id, prompt, displayMetadata) => {
         const messageId = typeof displayMetadata?.steerMessageId === 'string' && displayMetadata.steerMessageId
           ? displayMetadata.steerMessageId

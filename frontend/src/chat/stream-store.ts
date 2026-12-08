@@ -2405,9 +2405,17 @@ export function stageProgrammaticUserMessage(
   }
 }
 
+export function isProgrammaticTargetSessionRunning(sessionId: string | null | undefined): boolean {
+  const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  if (!targetId) return false
+  return Boolean(chatStreamStore.getState().sessions[targetId]?.running)
+}
+
 ;(globalThis as any).__klausStageProgrammaticUserMessage = stageProgrammaticUserMessage
+;(globalThis as any).__klausIsProgrammaticTargetSessionRunning = isProgrammaticTargetSessionRunning
 if (typeof window !== 'undefined') {
   ;(window as any).__klausStageProgrammaticUserMessage = stageProgrammaticUserMessage
+  ;(window as any).__klausIsProgrammaticTargetSessionRunning = isProgrammaticTargetSessionRunning
 }
 
 /** A confirmed refusal retracts only its own optimistic input, never canonical work. */

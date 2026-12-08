@@ -8,6 +8,7 @@ let hadWindow = false
 const eventLog: string[] = []
 const upsertCalls: BotItemUpsertInput[] = []
 const chatSendCalls: Array<{ sessionId: string; text: string }> = []
+const chatQueueAddCalls: Array<{ sessionId: string; id: string; item: any }> = []
 const chatFollowUpCalls: Array<{ sessionId: string; text: string }> = []
 let ensureHomeCalls = 0
 let nextSendBehavior: 'ok' | 'turn_in_progress' | 'network_error' = 'ok'
@@ -57,11 +58,25 @@ beforeAll(() => {
           eventLog.push(`send:${sessionId}`)
           chatSendCalls.push({ sessionId, text })
           if (nextSendBehavior === 'turn_in_progress') {
-            throw new Error('TURN_IN_PROGRESS: active turn is already running')
+            // Exact rejection envelope produced by frontend/bridge/ipc.ts when SessionService throws IpcHandlerError('TURN_IN_PROGRESS', ...)
+            const err = new Error('Use a follow-up while a turn is running')
+            ;(err as any).data = {
+              ok: false,
+              error: {
+                code: 'TURN_IN_PROGRESS',
+                message: 'Use a follow-up while a turn is running',
+              },
+            }
+            throw err
           }
           if (nextSendBehavior === 'network_error') {
             throw new Error('Engine disconnected')
           }
+        },
+        clientQueueAdd: async (sessionId: string, id: string, item: any) => {
+          eventLog.push(`queueAdd:${sessionId}`)
+          chatQueueAddCalls.push({ sessionId, id, item })
+          return { ok: true, snapshot: { revision: 1, interrupted: false, items: [{ id, item }] } }
         },
         followUp: async (sessionId: string, text: string) => {
           eventLog.push(`followUp:${sessionId}`)
@@ -82,6 +97,7 @@ beforeEach(() => {
   eventLog.length = 0
   upsertCalls.length = 0
   chatSendCalls.length = 0
+  chatQueueAddCalls.length = 0
   chatFollowUpCalls.length = 0
   ensureHomeCalls = 0
   nextSendBehavior = 'ok'
@@ -107,8 +123,8 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     expect(upsertCalls).toHaveLength(0)
   })
 
-  test('routes coordinator questions to Bot home chat, sends before updating board state, and falls back to followUp when busy', async () => {
-    const { replyToBotNeedsYouItem } = await import('./store')
+  test('routes coordinator questions to Bot home chat, sends before updating board state, and enqueues into follow-up queue when busy', async () => {
+    const { replyToBotNeedsYouItem, syncBotSessionsProjection } = await import('./store')
 
     // 1. Linked Worker already finished (`waiting: false`) -> routes to Bot `homeSessionId` and sends BEFORE upserting item
     const coordinatorOutcome = await replyToBotNeedsYouItem(
@@ -139,7 +155,33 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       text: '[Re: Release checklist] Approved',
     })
 
-    // 3. When Bot home chat is currently running (`TURN_IN_PROGRESS`), steers via `chat.followUp` instead of failing
+    // 3a. When Bot home chat is ALREADY known to be running in the UI, skips doomed `chat.send` and enqueues directly
+    syncBotSessionsProjection({
+      dispatched: [],
+      homeStatus: { 'bot-home-1': { working: true, waiting: false, unread: false, updatedAt: 100 } },
+      currentSessionId: 'bot-home-1',
+    })
+    const sendCountBeforeKnownBusy = chatSendCalls.length
+    const knownBusyOutcome = await replyToBotNeedsYouItem(
+      { id: 'bot-dev', homeSessionId: 'bot-home-1' },
+      { id: 'item-3a', title: 'Video subtitle review', linkedSessionIds: [] },
+      '是',
+      null,
+    )
+    expect(knownBusyOutcome).toEqual({ targetSessionId: 'bot-home-1', sentToWorker: false, queued: true })
+    expect(chatSendCalls).toHaveLength(sendCountBeforeKnownBusy)
+    expect(chatFollowUpCalls).toHaveLength(0)
+    expect(chatQueueAddCalls).toHaveLength(1)
+    expect(chatQueueAddCalls[0]?.sessionId).toBe('bot-home-1')
+    expect(chatQueueAddCalls[0]?.item?.finalText).toBe('[Re: Video subtitle review] 是')
+    expect(chatQueueAddCalls[0]?.item?.displayText).toBe('[Re: Video subtitle review] 是')
+    syncBotSessionsProjection({
+      dispatched: [],
+      homeStatus: {},
+      currentSessionId: 'bot-home-1',
+    })
+
+    // 3b. Race into host `TURN_IN_PROGRESS` ("Use a follow-up while a turn is running") -> enqueues into follow-up queue instead of failing or steering mid-turn
     nextSendBehavior = 'turn_in_progress'
     const busyOutcome = await replyToBotNeedsYouItem(
       { id: 'bot-dev', homeSessionId: 'bot-home-1' },
@@ -147,12 +189,12 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       'Proceed with 10%',
       null,
     )
-    expect(busyOutcome).toEqual({ targetSessionId: 'bot-home-1', sentToWorker: false })
-    expect(chatFollowUpCalls).toEqual([{
-      sessionId: 'bot-home-1',
-      text: '[Re: Canary rollout] Proceed with 10%',
-    }])
-    expect(upsertCalls).toHaveLength(3)
+    expect(busyOutcome).toEqual({ targetSessionId: 'bot-home-1', sentToWorker: false, queued: true })
+    expect(chatFollowUpCalls).toHaveLength(0)
+    expect(chatQueueAddCalls).toHaveLength(2)
+    expect(chatQueueAddCalls[1]?.sessionId).toBe('bot-home-1')
+    expect(chatQueueAddCalls[1]?.item?.finalText).toBe('[Re: Canary rollout] Proceed with 10%')
+    expect(upsertCalls).toHaveLength(4)
 
     // 4. Hard send failure keeps the `needs_you` card intact (does NOT prematurely mark it `working`)
     nextSendBehavior = 'network_error'
@@ -168,7 +210,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       caughtError = error
     }
     expect(caughtError instanceof Error ? caughtError.message : String(caughtError)).toContain('Engine disconnected')
-    expect(upsertCalls).toHaveLength(3)
+    expect(upsertCalls).toHaveLength(4)
   })
 
   test('BotRightPanel renders Open-to-approve/respond actions instead of broken inline inputs for waiting Workers, keeps inline input for coordinator items, and labels canceled items Stopped', async () => {
@@ -393,7 +435,9 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     const { BotRightPanel } = await import('./BotRightPanel')
 
     const previousBotsApi = { ...(globalThis as any).window.klaus.bots }
-    const nextSlotTs = new Date(2026, 11, 7, 16, 0, 0).getTime()
+    const todaySlot = new Date()
+    todaySlot.setHours(16, 0, 0, 0)
+    const nextSlotTs = todaySlot.getTime()
     const baseSuggestion = {
       id: 'sug-keep',
       title: '补发微信视频号',
