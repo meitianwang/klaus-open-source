@@ -351,6 +351,22 @@ export async function callOnDevice(hostId: string | null, channel: string, ...ar
     return mapped
   } catch (error) {
     rememberUnsupportedRemoteChannel(hostId, channel, error)
+    if (isUnsupportedRemoteInvocationError(error)) {
+      if (channel === 'chat:pasted-text-create') {
+        const text = typeof (args[0] as any)?.text === 'string' ? (args[0] as any).text : ''
+        const uploaded = await callOnDevice(hostId, 'chat:upload', {
+          name: 'pasted-text.txt',
+          type: 'text/plain',
+          buffer: new TextEncoder().encode(text),
+        })
+        return uploaded?.path
+          ? { ok: true, path: uploaded.path, characterCount: text.length }
+          : { ok: false, error: 'upload_failed' }
+      }
+      if (channel === 'chat:pasted-text-read') return { ok: false, error: 'pasted_text_unavailable' }
+      if (channel === 'chat:pasted-text-remove') return { ok: true }
+      if (channel === 'chat:pasted-text-release') return null
+    }
     if (
       (channel === 'session:history' || (channel === 'session:history-page' && !nativeArgs?.[0]?.cursor))
       && typeof nativeArgs?.[0]?.sessionId === 'string'
@@ -589,6 +605,7 @@ const REMOTE_READ_CHANNELS = new Set<string>([
   'agents:snapshot', 'agents:history', 'permission:pending', 'elicit:pending', 'question:pending',
   'planning-input:pending', 'plan:get',
   'spec:read-doc', 'spec:capabilities',
+  'chat:pasted-text-read',
 ])
 
 /** Cancel the owned IPC read when its budget, account or caller changes. */

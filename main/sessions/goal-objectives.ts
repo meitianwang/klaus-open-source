@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, realpath, rename, rm, type FileHandle } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { GoalObjectiveInput, PreparedGoalObjective } from '../../contracts/planning-goals';
 import { IpcHandlerError } from '../ipc/registry';
+import { pathInside } from '../services/workspaces';
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_FILES = 256;
@@ -181,10 +182,10 @@ export class GoalObjectives {
   }
   private async readPaste(input: string): Promise<string> {
     const root = resolve(this.configRoot, 'pasted-text'), path = resolve(input);
-    const relative = path.slice(root.length + 1);
-    if (!isAbsolute(input) || !path.startsWith(root + '/') || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/pasted-text\.txt$/u.test(relative)) throw new IpcHandlerError('BAD_REQUEST', 'Not an owned pasted text attachment');
+    const rel = relative(root, path);
+    if (!isAbsolute(input) || !pathInside(path, root) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/pasted-text\.txt$/u.test(rel.replaceAll('\\', '/'))) throw new IpcHandlerError('BAD_REQUEST', 'Not an owned pasted text attachment');
     const actualRoot = await realpath(root), actual = await realpath(path);
-    if (actualRoot !== join(await realpath(this.configRoot), 'pasted-text') || actual !== join(actualRoot, relative)) throw new IpcHandlerError('BAD_REQUEST', 'Pasted text reference escapes its owned directory');
+    if (actualRoot !== join(await realpath(this.configRoot), 'pasted-text') || actual !== join(actualRoot, rel)) throw new IpcHandlerError('BAD_REQUEST', 'Pasted text reference escapes its owned directory');
     const handle = await open(actual, READ_FLAGS);
     try { return new TextDecoder('utf-8', { fatal: true }).decode(await boundedRead(handle)); }
     finally { await handle.close(); }

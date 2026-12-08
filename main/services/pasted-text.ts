@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { object, string, type JsonObject } from './service-types';
-import type { WorkspaceStore } from './workspaces';
+import { pathInside, type WorkspaceStore } from './workspaces';
 
 /**
  * Large pastes become host-owned text files instead of riding inside the
@@ -88,8 +88,8 @@ export class PastedTextService {
   private assertOwned(path: string): string {
     const root = resolve(this.root);
     const resolved = resolve(path);
-    const relative = resolved.slice(root.length + 1).split(/[\\/]/);
-    if (!resolved.startsWith(root + '/') || relative.length !== 2 || !DIRECTORY_RE.test(relative[0]!) || relative[1] !== PASTED_TEXT_FILE_NAME) {
+    const parts = relative(root, resolved).split(/[\\/]/);
+    if (!pathInside(resolved, root) || parts.length !== 2 || !DIRECTORY_RE.test(parts[0]!) || parts[1] !== PASTED_TEXT_FILE_NAME) {
       throw new IpcHandlerError('BAD_REQUEST', 'Not a pasted text attachment');
     }
     return resolved;

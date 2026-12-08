@@ -324,7 +324,7 @@ import { executionModeFlags, resolveSessionExecutionMode, runContextControls, ru
 import { deviceIdentity, parseDeviceIdentity } from '../../bridge/remote-identity'
 import { cachedDevices, callOnDevice, desktopDevices, getDraftDevice, initializeRemoteDesktopBridge, isUnsupportedRemoteInvocationError, setDraftDevice } from '../../bridge/ipc'
 import { mountDeviceLocation, sortDevicesDeterministically, type DeviceLocationController } from './device-location'
-import { DeviceDraftRevision, prepareDeviceDraftFiles, retainLocalDeviceSessions } from './device-draft-selection'
+import { DeviceDraftRevision, prepareDeviceDraftFiles, retainLocalDeviceSessions, transferDeviceDraftAttachment } from './device-draft-selection'
 import {
   allRemoteHostWorkspaces,
   clearRemoteDeviceRegistries,
@@ -3192,19 +3192,20 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     refreshSideAttachmentPanes(entry)
   }
   function addSideFiles(files: FileList | File[]) {
+    const remoteHost = typeof parseDeviceIdentity === 'function' ? (parseDeviceIdentity(sideSurfaceSessionId)?.hostId ?? null) : null
     let attachedInPlace = false
     for (const f of files) {
       const rawPath = klausApi.chat?.localFilePath?.(f) || ''
       const localPath = rawPath && !rawPath.includes('\0') ? rawPath : ''
-      if (rejectOversizedAttachment(f.name, f.size, f.type, localPath)) continue
-      if (localPath && !isInlineImage(f.name, f.type)) {
+      if (rejectOversizedAttachment(f.name, f.size, f.type, remoteHost ? null : localPath)) continue
+      if (!remoteHost && localPath && !isInlineImage(f.name, f.type)) {
         if (!sidePendingFiles.some(candidate => candidate.uploadPath === localPath)) {
-          sidePendingFiles.push({ file: f, objectUrl: null, uploadPath: localPath, sourcePath: localPath, uploading: false })
+          sidePendingFiles.push({ file: f, sourceFile: f, objectUrl: null, uploadPath: localPath, sourcePath: localPath, uploading: false })
           attachedInPlace = true
         }
         continue
       }
-      const entry: PendingFileEntry = { file: f, objectUrl: null, uploadPath: null, uploading: true }
+      const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, ...(localPath ? { sourcePath: localPath } : {}), uploading: true }
       if (isInlineImage(f.name, f.type)) entry.objectUrl = URL.createObjectURL(f)
       sidePendingFiles.push(entry)
       sideUpload(entry)
@@ -14716,7 +14717,6 @@ async function sendMessage(options: ComposerSendOptions = {}) {
   const files = [...pendingFiles]
   const runningDraftCurrent = () => JSON.stringify(composedInputDraft()) === JSON.stringify(draft)
     && pendingFiles.length === files.length && pendingFiles.every((file, index) => file === files[index])
-  const goalPayloadFiles = files.map(file => ({ ...file }))
   if (!text.trim() && pendingFiles.length === 0) return
   const btwQuestion = pendingFiles.length === 0 ? parseBtwSlashInput(text) : null
   if (btwQuestion !== null) {
@@ -14755,44 +14755,41 @@ async function sendMessage(options: ComposerSendOptions = {}) {
         }
       }
     }
-    if (!hasUploadInFlight(files) && files.some(file => file.uploadPath && (file.uploadHostId ?? null) !== targetHostId)) {
-      const keepCurrent = deviceSelectionRevision.capture()
-      try {
-        const transferred = await prepareDeviceDraftFiles(
-          files,
-          targetHostId,
-          async entry => {
-            if (entry.sourceFile) {
-              const buffer = await entry.sourceFile.arrayBuffer()
-              return callOnDevice(targetHostId, 'chat:upload', entry.file.name, entry.file.type, buffer)
-            }
-            if (entry.kind === 'pasted-text' && entry.text) {
-              return callOnDevice(targetHostId, 'chat:pasted-text:create', entry.text)
-            }
-            const localPath = typeof entry.sourcePath === 'string' && entry.sourcePath
-              ? entry.sourcePath
-              : (typeof entry.uploadPath === 'string' ? entry.uploadPath : '')
-            if (localPath) {
-              const readRes = await window.klaus?.workspace?.readBinary?.(localPath).catch(() => null) as { bytes?: Uint8Array } | null
-              if (readRes?.bytes) {
-                return callOnDevice(targetHostId, 'chat:upload', entry.file.name, entry.file.type, readRes.bytes.buffer)
-              }
-            }
-            throw new Error('device_attachment_transfer_failed')
-          },
-          keepCurrent,
-        )
-        for (let idx = 0; idx < files.length; idx++) {
-          files[idx].uploadPath = transferred[idx].uploadPath
-          files[idx].uploadHostId = targetHostId
-        }
-      } catch (err) {
-        const code = (err as Error | null)?.message || ''
-        showToast(tt(code === 'device_reattach_files' ? 'device_reattach_files' : 'device_attachment_transfer_failed'))
-        return
+  }
+  if (!hasUploadInFlight(files) && files.some(file => file.uploadPath && (file.uploadHostId ?? null) !== targetHostId)) {
+    const keepCurrent = deviceSelectionRevision.capture()
+    let failedEntry: PendingFileEntry | null = null
+    try {
+      const transferred = await prepareDeviceDraftFiles(
+        files,
+        targetHostId,
+        async entry => {
+          failedEntry = entry
+          return transferDeviceDraftAttachment(entry, targetHostId, {
+            invokeDevice: callOnDevice,
+            isInlineImage,
+            maxBytes: maxAttachmentBytes,
+          })
+        },
+        keepCurrent,
+      )
+      for (let idx = 0; idx < files.length; idx++) {
+        files[idx].uploadPath = transferred[idx].uploadPath
+        files[idx].uploadHostId = targetHostId
       }
+    } catch (err) {
+      if ((err as { name?: string } | null)?.name === 'AbortError') return
+      const code = (err as Error | null)?.message || ''
+      if (code === 'file_too_large' && failedEntry) {
+        const oversized = failedEntry as PendingFileEntry
+        showToast(tt('file_too_large').replace('{size}', formatFileSize(maxAttachmentBytes(oversized.file.name, oversized.file.type))) + oversized.file.name)
+      } else {
+        showToast(tt(code === 'device_reattach_files' ? 'device_reattach_files' : 'device_attachment_transfer_failed'))
+      }
+      return
     }
   }
+  const goalPayloadFiles = files.map(file => ({ ...file }))
   const pending = !runningAtSubmit && !hasUploadInFlight(files)
     ? beginPendingComposerSubmission(draft, files, sentSlashCommand, goalInteractionToken, goalMode) : null
   if (pending) pending.hostId = targetHostId
@@ -22678,17 +22675,18 @@ function rejectOversizedAttachment(name: string, size: number, mimeType?: string
 }
 
 function addFiles(files: File[]) {
+  const remoteHost = typeof currentComposerHostId === 'function' ? currentComposerHostId() : null
   for (const f of files) {
     const rawPath = klausApi.chat?.localFilePath?.(f) || ''
     const localPath = rawPath && !rawPath.includes('\0') ? rawPath : ''
-    if (rejectOversizedAttachment(f.name, f.size, f.type, localPath)) continue
-    if (localPath && !isInlineImage(f.name, f.type)) {
+    if (rejectOversizedAttachment(f.name, f.size, f.type, remoteHost ? null : localPath)) continue
+    if (!remoteHost && localPath && !isInlineImage(f.name, f.type)) {
       if (!pendingFiles.some(candidate => candidate.uploadPath === localPath)) {
         pendingFiles.push({ file: f, sourceFile: f, objectUrl: null, uploadPath: localPath, uploadHostId: null, sourcePath: localPath, uploading: false })
       }
       continue
     }
-    const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, uploadHostId: null, uploading: true }
+    const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, uploadHostId: null, ...(localPath ? { sourcePath: localPath } : {}), uploading: true }
     if (isInlineImage(f.name, f.type)) entry.objectUrl = URL.createObjectURL(f)
     pendingFiles.push(entry)
     // Upload via IPC — saves to ~/.klaus/uploads/
@@ -22769,18 +22767,22 @@ function buildPastedReferenceEntry(reference: { path: string; preview: string; c
 }
 
 async function createPastedTextAttachment(text: string, current: () => boolean = () => true): Promise<PendingFileEntry | null> {
+  const uploadHost = typeof currentComposerHostId === 'function' ? currentComposerHostId() : null
   try {
     const result = await klausApi.chat.pastedTextCreate(text) as { ok?: boolean; path?: string; characterCount?: number; error?: string } | null
     if (!result?.ok || !result.path) {
       if (current()) showToast(tt(result?.error === 'pasted_text_too_large' ? 'pasted_text_too_large' : 'pasted_text_restore_error'))
       return null
     }
-    return buildPastedReferenceEntry({
-      path: result.path,
-      preview: pastedTextPreview(text),
-      characterCount: Number.isFinite(result.characterCount) ? Number(result.characterCount) : text.length,
-      text,
-    })
+    return {
+      ...buildPastedReferenceEntry({
+        path: result.path,
+        preview: pastedTextPreview(text),
+        characterCount: Number.isFinite(result.characterCount) ? Number(result.characterCount) : text.length,
+        text,
+      }),
+      uploadHostId: uploadHost,
+    }
   } catch {
     if (current()) showToast(tt('pasted_text_restore_error'))
     return null
@@ -23022,13 +23024,13 @@ function editMessageFailure(reason: unknown): string {
 }
 
 async function uploadAttachment(entry: PendingFileEntry) {
-  if (entry.sourcePath) {
+  if (entry.sourcePath && !entry.sourceFile) {
     const inlineImage = isInlineImage(entry.file.name, entry.file.type)
     const result = await klausApi.chat.uploadFilePath(entry.sourcePath, inlineImage ? undefined : { reference: true })
-    if (!result?.ok) throw new Error(result?.error || 'upload_failed')
+    if (result?.ok === false || !result?.path) throw new Error(result?.error || 'upload_failed')
     return result
   }
-  const buffer = await (entry.file as File).arrayBuffer()
+  const buffer = await ((entry.sourceFile || entry.file) as File).arrayBuffer()
   return klausApi.chat.uploadFile(entry.file.name, entry.file.type, buffer)
 }
 
@@ -23045,7 +23047,7 @@ function removeMainAttachment(entry: PendingFileEntry) {
 }
 
 async function uploadFileEntry(entry: PendingFileEntry) {
-  const uploadHost = currentComposerHostId()
+  const uploadHost = typeof currentComposerHostId === 'function' ? currentComposerHostId() : null
   try {
     const result = await uploadAttachment(entry)
     entry.uploadPath = result.path
@@ -23151,7 +23153,7 @@ function handleComposerFileDrop(e: DragEvent) {
   const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
   if (target?.closest('.inline-user-edit')) return
   const { files, directories, orderedFiles } = droppedFileEntries(e.dataTransfer)
-  const botGroupHost = document.querySelector<HTMLElement>('#bot-group-room-host:not([hidden])')
+  const botGroupHost = document.querySelector?.<HTMLElement>('#bot-group-room-host:not([hidden])') ?? null
   if (botGroupHost) {
     if (files.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: files }))
     return
@@ -23169,7 +23171,7 @@ function handleComposerFileDrop(e: DragEvent) {
     } else if (ordinary.has(file)) addFiles([file])
   }
   if (!sideComposer && ready.size) { renderPreviews(); updateSendBtn() }
-  if (!sideComposer && orderedFiles.length > 0 && maximizedComposer?.isEligible()) {
+  if (!sideComposer && orderedFiles.length > 0 && typeof maximizedComposer !== 'undefined' && maximizedComposer?.isEligible()) {
     maximizedComposer.expand({ focusInput: true })
   }
 }

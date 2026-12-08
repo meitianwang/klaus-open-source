@@ -1,5 +1,5 @@
 {
-  "reason": "Desktop remote execution dispatches headless session and engine-backed workspace, git, search, and PTY capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay without window-owned panel forwarding.",
+  "reason": "Desktop remote execution dispatches headless session, attachment/pasted-text transfer, and engine-backed workspace, git, search, and PTY capabilities concurrently over pinned direct LAN/VPN TLS sockets or the authenticated account relay without window-owned panel forwarding.",
   "protocolVersion": 1,
   "feature": {
     "desktopSessions": 1
@@ -20,6 +20,8 @@
     "session:set-collaboration-mode",
     "chat:send",
     "chat:upload",
+    "chat:pasted-text-create",
+    "chat:pasted-text-read",
     "permission:respond",
     "elicit:respond",
     "question:answer",

@@ -258,3 +258,29 @@ test('pasting native file paths forwards reference mode for non-images and uploa
     ['/shots/frame.png', undefined],
   ])
 })
+
+test('dropping a local non-image file while targeting a remote computer uploads bytes instead of keeping a local-only path', async () => {
+  const f = fixture()
+  f.context.currentComposerHostId = () => 'home-windows'
+  const pdf = { name: 'report.pdf', type: 'application/pdf', size: 128, arrayBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer }
+  f.context.klausApi.chat.localFilePath = () => '/local/docs/report.pdf'
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 30,
+    clientY: 80,
+    dataTransfer: {
+      types: ['Files'],
+      files: [pdf],
+      items: [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: false, name: 'report.pdf' }), getAsFile: () => pdf }],
+    },
+  })
+  expect(f.context.pendingFiles).toHaveLength(1)
+  expect(f.context.pendingFiles[0].uploading).toBe(true)
+  expect(f.context.pendingFiles[0].sourcePath).toBe('/local/docs/report.pdf')
+  f.upload.resolve({ path: 'C:\\remote\\.klaus\\uploads\\report.pdf', size: 128 })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(f.context.pendingFiles[0].uploading).toBe(false)
+  expect(f.context.pendingFiles[0].uploadPath).toBe('C:\\remote\\.klaus\\uploads\\report.pdf')
+  expect(f.context.pendingFiles[0].uploadHostId).toBe('home-windows')
+})

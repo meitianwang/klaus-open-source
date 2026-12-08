@@ -1654,11 +1654,12 @@ export class RemoteDesktopClient {
     const bytes = await readFile(uploaded.path);
     this.checkAccount(account);
     if (bytes.length !== uploaded.size) throw fail('remote_upload_changed', 'The local attachment changed while uploading.');
-    return this.invoke({
+    const remote = object(await this.invoke({
       hostId: payload.hostId!,
       channel: 'chat:upload',
       args: [{ name: uploaded.name!, type: uploaded.type!, buffer: { __klausBinary: bytes.toString('base64') } }],
-    });
+    }));
+    return { ok: true, ...remote };
   }
 
   private localMediaValue(hostId: string, request: string, value: Json): Json {

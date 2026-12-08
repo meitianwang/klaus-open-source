@@ -47,6 +47,8 @@ describe('desktop remote contract vectors', () => {
       expect(desktopRemotePriority(control)).toBe('critical')
     }
     expect(desktopRemotePolicy('session:history')).toBe('read')
+    expect(desktopRemotePolicy('chat:pasted-text-read')).toBe('read')
+    expect(desktopRemotePolicy('chat:pasted-text-create')).toBe('mutation')
     expect(desktopRemotePolicy('chat:send')).toBe('mutation')
     expect(desktopRemotePolicy('terminal:write')).toBe('stream')
     expect(vector.routing.directHeadStartMs).toBe(DESKTOP_DIRECT_HEAD_START_MS)
@@ -241,6 +243,36 @@ it('keeps the local registry isolated and retries unsupported calls after reconn
     listeners.get('ipc:remote-desktop:status')!({ payload: { args: [{ hostId: 'remote-host', status: 'online' }] } })
     await pending()
     expect(attempts()).toBe(4)
+
+    // Legacy remote host rejecting chat:pasted-text-* falls back seamlessly to chat:upload.
+    const prevInvoke = fakeWindow.__KLAUS_DESKTOP__.core.invoke
+    fakeWindow.__KLAUS_DESKTOP__.core.invoke = async (_: string, payload: any) => {
+      calls.push(payload)
+      if (payload.channel === 'remote-desktop:invoke' && payload.args[0].channel.startsWith('chat:pasted-text-')) {
+        throw { error: { code: 'bad_request', message: 'Invalid remote desktop invocation' } }
+      }
+      if (payload.channel === 'remote-desktop:invoke' && payload.args[0].channel === 'chat:upload') {
+        const uploadArg = payload.args[0].args[0]
+        expect(uploadArg.name).toBe('pasted-text.txt')
+        expect(typeof uploadArg.buffer?.__klausBinary).toBe('string')
+        return { path: 'C:\\remote\\.klaus\\uploads\\pasted-text.txt', name: 'pasted-text.txt', type: 'text/plain' }
+      }
+      return {}
+    }
+    try {
+      const created = await callOnDevice('legacy-win', 'chat:pasted-text-create', { text: 'hello windows' })
+      expect(created).toEqual({
+        ok: true,
+        path: 'C:\\remote\\.klaus\\uploads\\pasted-text.txt',
+        characterCount: 13,
+      })
+      const readFallback = await callOnDevice('legacy-win', 'chat:pasted-text-read', { path: created.path })
+      expect(readFallback).toEqual({ ok: false, error: 'pasted_text_unavailable' })
+      const removeFallback = await callOnDevice('legacy-win', 'chat:pasted-text-remove', { path: created.path })
+      expect(removeFallback).toEqual({ ok: true })
+    } finally {
+      fakeWindow.__KLAUS_DESKTOP__.core.invoke = prevInvoke
+    }
   } finally {
     setDraftDevice(null)
     if (previous) Object.defineProperty(globalThis, 'window', previous)

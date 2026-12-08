@@ -6,7 +6,7 @@ import {
   parseDeviceProjectKey,
   parseDeviceWorkspaceKey,
 } from './device-location-model'
-import { prepareDeviceDraftFiles, retainLocalDeviceSessions } from './device-draft-selection'
+import { prepareDeviceDraftFiles, retainLocalDeviceSessions, transferDeviceDraftAttachment } from './device-draft-selection'
 import {
   clearRemoteDeviceRegistries,
   remoteProjectRowsForHost,
@@ -138,5 +138,128 @@ describe('per-device project registry isolation & lazy attachment transfer', () 
         { id: 'device:remote-mac:remote-123' },
       ]),
     ).toEqual([{ id: 'local-abc' }])
+  })
+
+  it('sends host-native payload objects when transferring file, path, and pasted-text attachments across computers', async () => {
+    const invocations: Array<{ hostId: string | null; channel: string; args: unknown[] }> = []
+    const invokeDevice = async (hostId: string | null, channel: string, ...args: unknown[]) => {
+      invocations.push({ hostId, channel, args })
+      if (channel === 'chat:upload') {
+        const payload = args[0] as { name?: unknown; type?: unknown; buffer?: unknown } | undefined
+        if (args.length !== 1 || !payload || typeof payload !== 'object' || !(payload.buffer instanceof ArrayBuffer)) {
+          throw new Error('BAD_REQUEST: A valid binary buffer within the upload limit is required')
+        }
+        return {
+          path: `C:\\remote\\.klaus\\uploads\\${String(payload.name)}`,
+          name: String(payload.name),
+          type: String(payload.type || ''),
+          size: payload.buffer.byteLength,
+        }
+      }
+      if (channel === 'chat:pasted-text-create') {
+        const payload = args[0] as { text?: unknown } | undefined
+        if (args.length !== 1 || typeof payload?.text !== 'string') {
+          throw new Error('BAD_REQUEST: Missing text payload')
+        }
+        return {
+          ok: true,
+          path: hostId ? 'C:\\remote\\.klaus\\pasted-text\\id\\pasted-text.txt' : '/local/.klaus/pasted-text/id/pasted-text.txt',
+          characterCount: payload.text.length,
+        }
+      }
+      if (channel === 'chat:upload-path') {
+        const payload = args[0] as { path?: string; reference?: boolean } | undefined
+        if (!payload?.path) throw new Error('BAD_REQUEST: Missing path')
+        return {
+          ok: true,
+          path: hostId ? `C:\\remote\\.klaus\\uploads\\from-path-${payload.path.split('/').pop()}` : payload.path,
+        }
+      }
+      throw new Error(`Unexpected channel: ${channel}`)
+    }
+
+    const transport = {
+      invokeDevice,
+      isInlineImage: (name: string) => name.endsWith('.png'),
+      maxBytes: (name: string) => (name.endsWith('.png') ? 10 * 1024 * 1024 : 45 * 1024 * 1024),
+    }
+
+    const draftFiles = [
+      {
+        file: { name: 'screenshot.png', type: 'image/png', size: 4 },
+        sourceFile: { arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer },
+        uploadPath: '/local/.klaus/uploads/screenshot.png',
+        uploadHostId: null as string | null,
+        uploading: false,
+      },
+      {
+        kind: 'pasted-text' as const,
+        file: { name: 'pasted text', type: 'text/plain', size: 6000 },
+        text: 'a'.repeat(6000),
+        uploadPath: '/local/.klaus/pasted-text/1/pasted-text.txt',
+        uploadHostId: null as string | null,
+        uploading: false,
+      },
+      {
+        file: { name: 'notes.md', type: 'text/markdown', size: 120 },
+        sourcePath: '/local/docs/notes.md',
+        uploadPath: '/local/docs/notes.md',
+        uploadHostId: null as string | null,
+        uploading: false,
+      },
+    ]
+
+    const toRemote = await prepareDeviceDraftFiles(
+      draftFiles,
+      'home-windows',
+      entry => transferDeviceDraftAttachment(entry, 'home-windows', transport),
+      () => true,
+    )
+    expect(toRemote.map(item => item.uploadPath)).toEqual([
+      'C:\\remote\\.klaus\\uploads\\screenshot.png',
+      'C:\\remote\\.klaus\\pasted-text\\id\\pasted-text.txt',
+      'C:\\remote\\.klaus\\uploads\\from-path-notes.md',
+    ])
+    expect(toRemote.every(item => item.uploadHostId === 'home-windows')).toBe(true)
+
+    // Switching back from remote to This computer restores local paths and re-creates local uploads.
+    const backToLocal = await prepareDeviceDraftFiles(
+      toRemote,
+      null,
+      entry => transferDeviceDraftAttachment(entry, null, transport),
+      () => true,
+    )
+    expect(backToLocal[1]!.uploadPath).toBe('/local/.klaus/pasted-text/id/pasted-text.txt')
+    expect(backToLocal[2]!.uploadPath).toBe('/local/docs/notes.md')
+    expect(invocations.at(-1)).toEqual({
+      hostId: null,
+      channel: 'chat:upload-path',
+      args: [{ path: '/local/docs/notes.md', reference: true }],
+    })
+
+    // Oversized local in-place files reject immediately before allocating an ArrayBuffer for remote upload.
+    let readAttempted = false
+    let oversizedCode = ''
+    try {
+      await prepareDeviceDraftFiles(
+        [
+          {
+            file: { name: 'recording.mp4', type: 'video/mp4', size: 120 * 1024 * 1024 },
+            sourceFile: { arrayBuffer: async () => { readAttempted = true; return new ArrayBuffer(0) } },
+            sourcePath: '/local/videos/recording.mp4',
+            uploadPath: '/local/videos/recording.mp4',
+            uploadHostId: null,
+            uploading: false,
+          },
+        ],
+        'home-windows',
+        entry => transferDeviceDraftAttachment(entry, 'home-windows', transport),
+        () => true,
+      )
+    } catch (err: any) {
+      oversizedCode = String(err?.message || err)
+    }
+    expect(oversizedCode).toBe('file_too_large')
+    expect(readAttempted).toBe(false)
   })
 })

@@ -70,6 +70,58 @@ export interface DeviceFileUpload {
   error?: unknown
 }
 
+export interface DeviceAttachmentTransferTransport {
+  invokeDevice(hostId: string | null, channel: string, ...args: unknown[]): Promise<DeviceFileUpload>
+  isInlineImage?(name: string, mimeType?: string | null): boolean
+  maxBytes?(name: string, mimeType?: string | null): number
+}
+
+/** Transfer a single draft attachment to the destination computer using host-native channel payload shapes. */
+export async function transferDeviceDraftAttachment(
+  entry: DeviceDraftFile,
+  targetHostId: string | null,
+  transport: DeviceAttachmentTransferTransport,
+): Promise<DeviceFileUpload> {
+  if (entry.kind === 'pasted-text') {
+    if (typeof entry.text === 'string' && entry.text.length > 0) {
+      return transport.invokeDevice(targetHostId, 'chat:pasted-text-create', { text: entry.text })
+    }
+    if ((entry.uploadHostId ?? null) === null && typeof entry.uploadPath === 'string' && entry.uploadPath.length > 0) {
+      return transport.invokeDevice(targetHostId, 'chat:upload-path', { path: entry.uploadPath })
+    }
+    throw new Error('device_attachment_transfer_failed')
+  }
+  const sourcePath = typeof entry.sourcePath === 'string' && entry.sourcePath ? entry.sourcePath : ''
+  const localOwnedPath = (entry.uploadHostId ?? null) === null && typeof entry.uploadPath === 'string' ? entry.uploadPath : ''
+  const localPath = sourcePath || localOwnedPath
+  if (targetHostId === null && sourcePath) {
+    const inlineImage = transport.isInlineImage?.(entry.file.name, entry.file.type) ?? false
+    return transport.invokeDevice(null, 'chat:upload-path', {
+      path: sourcePath,
+      ...(inlineImage ? {} : { reference: true }),
+    })
+  }
+  if (targetHostId && transport.maxBytes && Number(entry.file.size) > transport.maxBytes(entry.file.name, entry.file.type)) {
+    throw new Error('file_too_large')
+  }
+  if (entry.sourceFile) {
+    const buffer = await entry.sourceFile.arrayBuffer()
+    return transport.invokeDevice(targetHostId, 'chat:upload', {
+      name: entry.file.name,
+      type: entry.file.type,
+      buffer,
+    })
+  }
+  if (localPath) {
+    const inlineImage = transport.isInlineImage?.(entry.file.name, entry.file.type) ?? false
+    return transport.invokeDevice(targetHostId, 'chat:upload-path', {
+      path: localPath,
+      ...(!targetHostId && !inlineImage ? { reference: true } : {}),
+    })
+  }
+  throw new Error('device_attachment_transfer_failed')
+}
+
 export function deviceDraftFilesOwnedBy(files: readonly DeviceDraftFile[], hostId: string | null): boolean {
   return files.every(file => !file.uploadPath || (file.uploadHostId ?? null) === hostId)
 }
@@ -91,7 +143,10 @@ export async function prepareDeviceDraftFiles<T extends DeviceDraftFile>(
       if (!original.sourceFile && !original.sourcePath && !original.text && !hasLocalPath) throw new Error('device_reattach_files')
       const result = await upload(original)
       if (!current()) throw new DOMException('Device selection cancelled', 'AbortError')
-      if (result.ok === false || result.error || !result.path) throw new Error('device_attachment_transfer_failed')
+      if (result.ok === false || result.error || !result.path) {
+        if (result.error === 'file_too_large') throw new Error('file_too_large')
+        throw new Error('device_attachment_transfer_failed')
+      }
       entry.uploadPath = result.path
       entry.uploadHostId = to
       entry.uploading = false

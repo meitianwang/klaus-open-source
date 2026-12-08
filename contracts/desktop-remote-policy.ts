@@ -9,7 +9,7 @@ const reads = new Set([
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:get-fast-mode', 'session:get-ultra-mode', 'session:get-orchestration-mode',
   'session:get-collaboration-mode', 'session:get-permission-mode', 'session:get-spec-mode',
-  'chat:queue-snapshot', 'chat:queued-follow-ups', 'chat:client-queue-snapshot', 'chat:undo-turn-files-preview',
+  'chat:queue-snapshot', 'chat:queued-follow-ups', 'chat:client-queue-snapshot', 'chat:undo-turn-files-preview', 'chat:pasted-text-read',
   'permission:pending', 'elicit:pending', 'question:pending', 'planning-input:pending',
   'plan:get', 'plan:read-document', 'agents:snapshot', 'agents:history',
   'agents:background-summaries', 'agents:teammate-messages', 'agents:load-tasks', 'tasks:list', 'side-task:list',

@@ -7,6 +7,7 @@ import { join, normalize } from 'node:path';
 import { describe, it } from 'node:test';
 import WebSocket, { WebSocketServer } from 'ws';
 import { DESKTOP_REMOTE_PROTOCOL_VERSION, desktopRemoteChannelAllowed, desktopRemoteEventAllowed } from '../contracts/desktop-remote';
+import { DESKTOP_TRANSPORT_FEATURES } from '../contracts/desktop-remote-policy';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerSessionHandlers } from '../main/ipc/handlers/sessions';
 import { kvGet, kvSet } from '../main/services/settings';
@@ -571,7 +572,7 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
               clientId: msg.clientId,
               instanceId: 'win-peer-1',
               nativeEpoch: 'epoch-win-1',
-              transportFeatures: { concurrentDispatch: 1, responseChunks: 1 },
+              transportFeatures: DESKTOP_TRANSPORT_FEATURES,
             }));
             return;
           }
@@ -586,6 +587,17 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
                   : grantBehavior === 'busy'
                     ? { ok: false, error: 'directory busy' }
                     : { ok: false, error: 'path outside preview scope' };
+            } else if (msg.channel === 'chat:upload') {
+              const arg = (msg.args?.[0] ?? {}) as { name?: string; type?: string; buffer?: { __klausBinary?: string } };
+              const decoded = Buffer.from(String(arg.buffer?.__klausBinary ?? ''), 'base64');
+              value = {
+                path: `C:\\remote\\.klaus\\uploads\\${arg.name ?? 'upload.bin'}`,
+                id: 'up-1',
+                name: arg.name ?? 'upload.bin',
+                type: arg.type ?? 'application/octet-stream',
+                size: decoded.length,
+                lineCount: null,
+              };
             } else if (msg.channel === 'artifacts:remote-resource') {
               const arg = (msg.args?.[0] ?? {}) as { method?: string };
               if (arg.method === 'HEAD') {
@@ -604,6 +616,8 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
     await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
     const relayPort = (httpServer.address() as { port: number }).port;
 
+    const localUploadFile = join(clientDir, 'sample.png');
+    writeFileSync(localUploadFile, imageBytes);
     const client = new RemoteDesktopClient({
       configRoot: clientDir,
       serverURL: `http://127.0.0.1:${relayPort}`,
@@ -611,10 +625,23 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       enabled: () => true,
       push: () => {},
       machineIdentifier: async () => 'local-mac-id',
+      attachments: {
+        uploadPath: async ({ path }) => ({
+          ok: true,
+          path: String(path ?? ''),
+          name: 'sample.png',
+          type: 'image/png',
+          size: imageBytes.length,
+        }),
+      },
       prewarmLimit: 0,
     });
     try {
       await client.hosts({});
+      const uploadedRemote = await client.uploadPath({ hostId: 'host-win-1', path: localUploadFile }) as Record<string, unknown>;
+      assert.equal(uploadedRemote.ok, true);
+      assert.equal(uploadedRemote.path, 'C:\\remote\\.klaus\\uploads\\sample.png');
+      assert.equal(uploadedRemote.size, imageBytes.length);
       const winPath = 'C:/tmp/vc_stinger_inspect/test_3d_v2.jpg';
       const encodedPath = encodeURIComponent(winPath);
       const stampedUrl = `klaus-media://remote-source/host-win-1/${encodedPath}?s=remote-sess-1&v=turn.42`;
