@@ -16,7 +16,7 @@ const suites = [
   'skill-watcher', 'skill-reload-live',
   'git-diff', 'git-review-actions', 'last-turn-changes', 'browser-tab-mention', 'site-open', 'end-resource-open', 'chrome-tab-mentions', 'chrome-relay', 'chrome-setup',
   'team-collaboration', 'bots', 'bot-groups-concurrency',
-  'feature-gates', 'desktop-edition', 'desktop-regional-profile',
+  'feature-gates', 'desktop-edition', 'desktop-regional-profile', 'headless-browser-protocol',
   'resume-recovery',
   'mobile-transport', 'mobile-load-diagnostics', 'mobile-predictions',
   'system-trust', 'pending-turns', 'friends', 'friends-async', 'friend-conversation-groups', 'friends-receiver-lifecycle', 'friends-interactions', 'remote-thread-client', 'remote-thread-tools', 'mobile-catalog', 'mobile-push',

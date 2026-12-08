@@ -57,3 +57,38 @@ export function normalizeHeadlessBrowserArgs(rawArgs: readonly string[]): Normal
   if (!hasDebuggingPort) electronArgs.push('--remote-debugging-port=0');
   return { pipeMode, electronArgs, userDataDir };
 }
+
+export interface ParentLivenessProbe {
+  platform: NodeJS.Platform;
+  initialParentPid: number;
+  currentParentPid: () => number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+export function isProcessPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+/**
+ * Whether the caller process that launched `headless-browser-launcher` is still
+ * alive. Automation clients in `--remote-debugging-port` mode often spawn the
+ * browser with `detached: true`; watching the launcher's parent PID ensures the
+ * hidden Electron browser tears down cleanly if the caller crashes or is killed
+ * with SIGKILL without sending `Browser.close`.
+ */
+export function isLauncherParentAlive(probe: ParentLivenessProbe): boolean {
+  const { platform, initialParentPid, currentParentPid, isPidAlive = isProcessPidAlive } = probe;
+  if (!Number.isInteger(initialParentPid) || initialParentPid <= 1) {
+    return false;
+  }
+  if (platform !== 'win32' && currentParentPid() !== initialParentPid) {
+    return false;
+  }
+  return isPidAlive(initialParentPid);
+}

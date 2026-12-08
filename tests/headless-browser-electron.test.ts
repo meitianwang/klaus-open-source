@@ -4,12 +4,13 @@
 // isolated context/target creation, H.264/AAC codec availability, and clean teardown.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import WebSocket from 'ws';
+import { isProcessPidAlive } from '../main/browser/headless-browser-protocol';
 import { desktopEngineEnvironment } from '../main/services/desktop-edition';
 
 const { assertElectronGuiAvailable } = require('../../scripts/electron-test-preflight.cjs') as typeof import('../scripts/electron-test-preflight.cjs');
@@ -143,6 +144,160 @@ async function verifyPipeTransport(browserShim: string): Promise<void> {
   }
 }
 
+async function waitForPidExit(pid: number, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessPidAlive(pid)) return true;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  return !isProcessPidAlive(pid);
+}
+
+function findDirectChildPids(parentPid: number): number[] {
+  if (process.platform === 'win32') return [];
+  const raw = execFileSync('ps', ['-ax', '-o', 'pid=,ppid='], { encoding: 'utf8' });
+  const pids: number[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    if (Number.isInteger(pid) && pid > 1 && ppid === parentPid) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+async function verifyPortTransportWithIgnoredStdin(browserShim: string): Promise<void> {
+  const userDataDir = mkdtempSync(join(tmpdir(), 'klaus-headless-null-stdin-'));
+  const child = spawn(browserShim, [`--user-data-dir=${userDataDir}`, '--remote-debugging-port=0'], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+
+  try {
+    const wsUrl = await new Promise<string>((resolve, reject) => {
+      let stderr = '';
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for DevTools endpoint: ${stderr}`)), 15_000);
+      child.once('exit', code => {
+        clearTimeout(timer);
+        reject(new Error(`Headless browser exited prematurely when stdin was ignored (code ${code}): ${stderr}`));
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+    });
+
+    // Wait past at least one parent-watchdog interval to prove `/dev/null` stdin never triggers false exit.
+    await new Promise(resolve => setTimeout(resolve, 750));
+    assert.equal(child.exitCode, null, 'Headless browser stays alive while caller is alive even with stdio[0]="ignore"');
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    const exited = new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
+    ws.send(JSON.stringify({ id: 1, method: 'Browser.close', params: {} }));
+    const code = await exited;
+    assert.equal(code, 0, 'Ignored-stdin port browser exits cleanly on Browser.close');
+  } finally {
+    child.kill('SIGKILL');
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
+async function verifyDetachedCallerCrashCleanup(browserShim: string, electronBinary: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  const scratchTmp = mkdtempSync(join(tmpdir(), 'klaus-headless-orphan-tmp-'));
+  const driverScript = `
+    const { spawn } = require('node:child_process');
+    const browser = spawn(process.argv[1], ['--headless=new', '--remote-debugging-port=0'], {
+      detached: true,
+      stdio: ['pipe', 'ignore', 'pipe'],
+      env: { ...process.env, TMPDIR: process.argv[2] },
+    });
+    let stderr = '';
+    browser.stderr.on('data', chunk => {
+      stderr += chunk.toString('utf8');
+      const m = stderr.match(/DevTools listening on (ws:\\/\\/[^\\s]+)/);
+      if (m) {
+        process.stdout.write(JSON.stringify({ callerPid: process.pid, launcherPid: browser.pid, wsUrl: m[1] }) + '\\n');
+      }
+    });
+    setInterval(() => {}, 10000);
+  `;
+
+  const caller = spawn(electronBinary, ['-e', driverScript, browserShim, scratchTmp], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let launcherPid = 0;
+  let innerBrowserPids: number[] = [];
+  try {
+    const ready = await new Promise<{ callerPid: number; launcherPid: number; wsUrl: string }>((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => reject(new Error(`Timed out starting detached caller: ${stderr}`)), 15_000);
+      caller.stderr.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
+      caller.stdout.on('data', (c: Buffer) => {
+        stdout += c.toString('utf8');
+        const nl = stdout.indexOf('\n');
+        if (nl >= 0) {
+          clearTimeout(timer);
+          resolve(JSON.parse(stdout.slice(0, nl)) as { callerPid: number; launcherPid: number; wsUrl: string });
+        }
+      });
+      caller.once('exit', code => {
+        clearTimeout(timer);
+        reject(new Error(`Detached caller exited unexpectedly (${code}): ${stderr}`));
+      });
+    });
+
+    launcherPid = ready.launcherPid;
+    innerBrowserPids = findDirectChildPids(launcherPid);
+    assert.ok(launcherPid > 1 && isProcessPidAlive(launcherPid), 'Detached headless browser launcher is running');
+    assert.ok(innerBrowserPids.length >= 1, 'Inner headless Electron browser process is running');
+    const tempProfilesBefore = readdirSync(scratchTmp).filter(name => name.startsWith('klaus-headless-browser-'));
+    assert.equal(tempProfilesBefore.length, 1, 'Ephemeral profile directory was created under scratch TMPDIR');
+
+    // Simulate an abrupt caller crash (SIGKILL) where no JS cleanup hooks run.
+    process.kill(ready.callerPid, 'SIGKILL');
+    await new Promise<void>(resolve => caller.once('exit', () => resolve()));
+
+    assert.equal(
+      await waitForPidExit(launcherPid, 5_000),
+      true,
+      `Detached headless-browser-launcher (${launcherPid}) must self-terminate after caller SIGKILL`,
+    );
+    for (const innerPid of innerBrowserPids) {
+      assert.equal(
+        await waitForPidExit(innerPid, 5_000),
+        true,
+        `Inner headless Electron process (${innerPid}) must terminate with launcher after caller SIGKILL`,
+      );
+    }
+
+    const tempProfilesAfter = readdirSync(scratchTmp).filter(name => name.startsWith('klaus-headless-browser-'));
+    assert.deepEqual(tempProfilesAfter, [], 'Ephemeral profile directory is cleaned up when orphaned browser exits');
+  } finally {
+    try { caller.kill('SIGKILL'); } catch { /* Already dead. */ }
+    if (launcherPid > 1) {
+      try { process.kill(launcherPid, 'SIGKILL'); } catch { /* Already dead. */ }
+    }
+    for (const innerPid of innerBrowserPids) {
+      try { process.kill(innerPid, 'SIGKILL'); } catch { /* Already dead. */ }
+    }
+    rmSync(scratchTmp, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   assertElectronGuiAvailable();
   const electronBinary = require('electron') as string;
@@ -152,8 +307,10 @@ async function main(): Promise<void> {
     const browserShim = envEntries.KLAUS_BROWSER_EXECUTABLE;
     assert.ok(browserShim, 'desktopEngineEnvironment exports KLAUS_BROWSER_EXECUTABLE');
     await verifyPortTransport(browserShim);
+    await verifyPortTransportWithIgnoredStdin(browserShim);
     await verifyPipeTransport(browserShim);
-    process.stdout.write('headless-browser-electron: PASS (port + pipe + codecs)\n');
+    await verifyDetachedCallerCrashCleanup(browserShim, electronBinary);
+    process.stdout.write('headless-browser-electron: PASS (port + ignored-stdin + pipe + orphan-cleanup + codecs)\n');
   } finally {
     rmSync(profile, { recursive: true, force: true });
   }
