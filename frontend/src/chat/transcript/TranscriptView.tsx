@@ -1510,8 +1510,12 @@ export function segmentsFromBlocks(blocks: any[], thinkingDurationMs: number | u
       flushText()
       // AskUserQuestion 历史卡：独立顶层卡，保持 blocks 序位（旧版 rebuild 在
       // 循环内原位 append 并重置工具容器）。
-      if (isQuestionTool(b.name) && Array.isArray(b.input?.questions) && !normalizeToolResultForReplay(b.__result)?.isError) {
-        segments.push({ kind: 'ask-user', block: b })
+      const unwrappedQuestion = unwrapIndirectToolCall(String(b.name ?? ''), b.input)
+      if (isQuestionTool(unwrappedQuestion.toolName) && Array.isArray((unwrappedQuestion.args as any)?.questions) && !normalizeToolResultForReplay(b.__result)?.isError) {
+        segments.push({
+          kind: 'ask-user',
+          block: unwrappedQuestion.toolName === b.name ? b : { ...b, name: unwrappedQuestion.toolName, input: unwrappedQuestion.args },
+        })
         currentTools = null
         continue
       }
@@ -2246,7 +2250,7 @@ function goalSourcesFromLive(live: readonly LiveUnit[], tools: Record<string, To
     if (unit.type !== 'live-tools') continue
     for (const id of unit.order) {
       const card = tools[id]
-      if (!card || card.status !== 'ok' || card.toolName.toLowerCase() !== 'update_goal') continue
+      if (!card || card.status !== 'ok' || unwrapIndirectToolCall(card.toolName, card.args).toolName.toLowerCase() !== 'update_goal') continue
       const completion = workflowRecordFromTool({ ...card, state: card.status })
       if (completion?.kind === 'goal-completed') sources.push({ turnId: unit.turnId, completion })
     }

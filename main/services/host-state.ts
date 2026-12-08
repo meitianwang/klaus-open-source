@@ -98,7 +98,7 @@ export interface PendingReverse {
   /** The engine's own tool name for the pending request's diagnostics. */
   toolName: string;
   /** The responder that settles the engine's request. */
-  request: Pick<ReverseRequest, 'outstanding' | 'respond' | 'respondError'> & Partial<Pick<ReverseRequest, 'id' | 'method' | 'params'>>;
+  request: Pick<ReverseRequest, 'outstanding' | 'respond' | 'respondError'> & Partial<Pick<ReverseRequest, 'id' | 'method' | 'params' | 'dismiss'>>;
 }
 
 /**

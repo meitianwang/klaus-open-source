@@ -85,6 +85,8 @@ export interface ReverseRequest {
   outstanding: boolean;
   respond(response: Json): Promise<void>;
   respondError(code: number, message: string): Promise<void>;
+  /** Retire a server-withdrawn request locally without echoing a wire reply. */
+  dismiss?(): void;
 }
 
 /** Error code the unanswered-reverse-request path uses (`rpc.rs:129`). */

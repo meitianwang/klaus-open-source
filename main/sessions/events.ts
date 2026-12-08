@@ -226,6 +226,28 @@ export class SessionEventPump {
       const params = object(event.params) ?? {}, envelope = object(params.event) ?? params;
       const sessionId = this.rendererId(typeof params.sessionId === 'string' ? params.sessionId : '');
       if (sessionId) this.mcp.receive(this.deps.state.liveSession(sessionId)!, sessionId, envelope, generation);
+      if (sessionId) {
+        const approvalCancelled = object(envelope.approvalCancelled);
+        if (typeof approvalCancelled?.requestId === 'string' && approvalCancelled.requestId) {
+          const key = `${generation}:approval:${approvalCancelled.requestId}`;
+          const pending = this.deps.state.takePending(key);
+          if (pending) {
+            pending.request.dismiss?.();
+            pending.request.outstanding = false;
+            this.deps.forwarder.enqueue([cancelledEvent(true, key, pending.sessionId)]);
+          }
+        }
+        const elicitationCancelled = object(envelope.elicitationCancelled);
+        if (typeof elicitationCancelled?.requestId === 'string' && elicitationCancelled.requestId) {
+          const key = `${generation}:elicit:${elicitationCancelled.requestId}`;
+          const pending = this.deps.state.takePending(key);
+          if (pending) {
+            pending.request.dismiss?.();
+            pending.request.outstanding = false;
+            this.deps.forwarder.enqueue([cancelledEvent(false, key, pending.sessionId)]);
+          }
+        }
+      }
       if (sessionId && !envelope.submissionId) {
         const queue = object(envelope.queueSnapshot);
         const installed = queue && this.deps.state.installQueueSnapshot(sessionId, queue);
@@ -247,6 +269,11 @@ export class SessionEventPump {
           const question = planningInputRequest(elicitation, workflowId);
           if (question) this.publishPlanningInput(question);
           else this.deps.log('planning-input-protocol-error', 'Invalid structured planning question');
+        }
+        const elicitationCancelled = object(envelope.elicitationCancelled);
+        if (typeof elicitationCancelled?.requestId === 'string' && elicitationCancelled.requestId) {
+          const question = this.planningQuestions.get(JSON.stringify([workflowId, elicitationCancelled.requestId]));
+          if (question) this.publishPlanningInput({ ...question, status: 'cancelled' });
         }
       }
       if (workflowId && !workflowId.startsWith('__') && !this.deps.isPrivateThread?.(workflowId) && !envelope.submissionId) {

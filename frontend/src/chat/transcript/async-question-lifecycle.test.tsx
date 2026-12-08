@@ -376,6 +376,32 @@ describe('asynchronous question lifecycle', () => {
     expect(expanded).not.toContain('Answer question')
     expect(expanded.indexOf('Three bullets')).toBeLessThan(expanded.indexOf('Final result'))
   })
+  test('saved transcript replay unwraps indirect call_mcp_tool ask_user and ask_user_async blocks', () => {
+    const request = begin()
+    const messages = [
+      { role: 'assistant', uuid: 'bridged', turnId: request.turnId, contentBlocks: [
+        {
+          type: 'tool_use',
+          id: request.toolCallId,
+          name: 'call_mcp_tool',
+          input: { name: 'ask_user_async', arguments: request.toolInput },
+          __result: { content: JSON.stringify({ requestId: request.requestId, turnId: request.turnId, status: 'pending' }) },
+        },
+        {
+          type: 'tool_use',
+          id: 'blocking-ask-tool',
+          name: 'call_mcp_tool',
+          input: { name: 'ask_user', arguments: request.toolInput },
+          __result: { content: JSON.stringify({ answers: { 'Which format?': 'Markdown' } }) },
+        },
+      ] },
+    ]
+    const units = transcript.unitsFromMessages(messages)
+    const askUnits = units.filter(unit => unit.type === 'ask-user')
+    expect(askUnits.map(unit => unit.block?.name)).toEqual(['ask_user_async', 'ask_user'])
+    expect(askUnits[0]?.block?.input).toEqual(request.toolInput)
+    expect(askUnits[1]?.block?.input).toEqual(request.toolInput)
+  })
 })
 
 describe('sidebar waiting state follows the async question lifecycle', () => {

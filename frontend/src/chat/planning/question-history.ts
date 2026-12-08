@@ -1,3 +1,4 @@
+import { unwrapIndirectToolCall } from '../transcript/activity-semantic'
 import type { PlanningQuestion, PlanningQuestionAnswers, PlanningQuestionRequest, PlanningQuestionStatus } from './questions-state'
 
 export interface PlanningQuestionHistoryRecord {
@@ -9,7 +10,8 @@ export interface PlanningQuestionHistoryRecord {
 }
 
 /** Decode the saved tool result without inventing a live elicitation identity. */
-export function planningQuestionHistory(block: { id: string; requestId?: string; input?: { questions?: PlanningQuestion[] }; __result?: unknown }): PlanningQuestionHistoryRecord {
+export function planningQuestionHistory(block: { id: string; name?: string; requestId?: string; input?: unknown; __result?: unknown }): PlanningQuestionHistoryRecord {
+  const unwrappedInput = (block.name ? unwrapIndirectToolCall(block.name, block.input).args : block.input) as { questions?: PlanningQuestion[] } | undefined
   const result = block.__result as { content?: unknown; text?: string; answers?: unknown; status?: unknown } | string | undefined
   let value: { answers?: unknown; status?: unknown } | undefined
   if (result && typeof result === 'object' && (result.answers !== undefined
@@ -21,7 +23,7 @@ export function planningQuestionHistory(block: { id: string; requestId?: string;
       : typeof result === 'object' ? result?.text : undefined
     try { if (text) value = JSON.parse(text) } catch { /* Non-answer tool errors remain unresolved history. */ }
   }
-  const questions = block.input?.questions ?? []
+  const questions = unwrappedInput?.questions ?? []
   const ids = new Set(questions.map(question => question.id))
   const incoming = value?.answers
   const answers = incoming && typeof incoming === 'object' && !Array.isArray(incoming)
@@ -35,8 +37,9 @@ export function planningQuestionHistory(block: { id: string; requestId?: string;
 }
 
 /** Saved history owns the original chronological position of this tool call. */
-export function planningQuestionHistoryOwns(history: readonly { turnId?: string; contentBlocks?: Array<{ type?: string; name?: string; id?: string; turnId?: string }> }[] | null, request: Pick<PlanningQuestionRequest, 'turnId' | 'toolCallId'>): boolean {
+export function planningQuestionHistoryOwns(history: readonly { turnId?: string; contentBlocks?: Array<{ type?: string; name?: string; id?: string; turnId?: string; input?: unknown }> }[] | null, request: Pick<PlanningQuestionRequest, 'turnId' | 'toolCallId'>): boolean {
   return !!history?.some(message => message.contentBlocks?.some(block => block.type === 'tool_use'
-    && block.name === 'request_user_input' && block.id === request.toolCallId
+    && unwrapIndirectToolCall(String(block.name ?? ''), block.input).toolName === 'request_user_input'
+    && block.id === request.toolCallId
     && (message.turnId ?? block.turnId) === request.turnId))
 }

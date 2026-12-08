@@ -7877,6 +7877,181 @@ h.test('newSession runs beforeInit before buildInit and rolls back on startup fa
   }
 });
 
+h.test('engine prompt withdrawal closes pending permission and question cards once and rejects late answers', async () => {
+  const state = new HostState();
+  state.rememberSession('ui-session', 'engine-live', {});
+  const forwarded: Json[] = [];
+  const emitted: Array<{ channel: string; payload: Json }> = [];
+  const forwarder = new ChatEventForwarder((_channel, events) => forwarded.push(...(events as Json[])));
+  const pump = new SessionEventPump({
+    state,
+    currentGeneration: () => 3,
+    emit: (channel, payload) => emitted.push({ channel, payload: payload as Json }),
+    log: () => {},
+    forwarder,
+  });
+
+  const reverseAnswers: Array<{ label: string; response: unknown }> = [];
+  const dismissed: string[] = [];
+  const makeReverse = (
+    label: string,
+    method: 'approval/request' | 'elicitation/request',
+    id: number,
+    params: Record<string, Json>,
+  ): ReverseRequest => {
+    const req: ReverseRequest = {
+      method,
+      params,
+      id,
+      outstanding: true,
+      respond: async (response) => {
+        req.outstanding = false;
+        reverseAnswers.push({ label, response });
+      },
+      respondError: async () => {
+        req.outstanding = false;
+      },
+      dismiss: () => {
+        req.outstanding = false;
+        dismissed.push(label);
+      },
+    };
+    return req;
+  };
+
+  const approvalReq = makeReverse('approval', 'approval/request', 101, {
+    sessionId: 'engine-live',
+    request: {
+      id: 'call-approve-1',
+      toolName: 'write',
+      input: { path: 'x.txt', content: 'y' },
+      message: 'Allow write?',
+      suggestions: [{ type: 'toolAlwaysAllow', tool: 'write' }],
+    },
+  });
+  const elicitReq = makeReverse('elicit', 'elicitation/request', 102, {
+    sessionId: 'engine-live',
+    elicitation: {
+      requestId: 'elicit-ask-1',
+      request: {
+        prompt: 'Pick one',
+        questions: [{
+          question: 'Pick one',
+          header: 'Pick',
+          options: [
+            { label: 'One', description: 'First' },
+            { label: 'Two', description: 'Second' },
+          ],
+          multiSelect: false,
+        }],
+      },
+    },
+  });
+
+  pump.receive({ type: 'reverseRequest', request: approvalReq }, 3);
+  pump.receive({ type: 'reverseRequest', request: elicitReq }, 3);
+  pump.receive({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 'engine-live',
+      event: {
+        submissionId: 'sub-plan-1',
+        elicitation: {
+          requestId: 'plan-q-1',
+          request: {
+            prompt: 'Choose plan option',
+            metadata: { kind: 'request_user_input', turnId: 'turn-plan-1', toolCallId: 'tool-plan-1' },
+            questions: [{
+              id: 'plan_choice',
+              header: 'Plan',
+              question: 'Choose plan option',
+              options: [
+                { label: 'Fast (Recommended)', description: 'Quick path' },
+                { label: 'Thorough', description: 'Deep path' },
+              ],
+            }],
+          },
+        },
+      },
+    },
+  }, 3);
+
+  assertEqual(state.pendingApprovalCards('ui-session').length, 1, 'approval card is parked');
+  assertEqual(state.pendingElicitCards('ui-session').length, 1, 'elicitation card is parked');
+  assertEqual(emitted.filter(row => row.channel === 'planning-input:requested').length, 1, 'planning question is requested');
+
+  // Engine withdraws all three prompts; duplicate rawSessionEvent + sessionEvent frames must settle each card once.
+  for (const type of ['rawSessionEvent', 'sessionEvent'] as const) {
+    pump.receive({
+      type,
+      params: {
+        sessionId: 'engine-live',
+        event: { submissionId: 'sub-1', approvalCancelled: { requestId: 'call-approve-1' } },
+      },
+    }, 3);
+    pump.receive({
+      type,
+      params: {
+        sessionId: 'engine-live',
+        event: { submissionId: 'sub-1', elicitationCancelled: { requestId: 'elicit-ask-1' } },
+      },
+    }, 3);
+    pump.receive({
+      type,
+      params: {
+        sessionId: 'engine-live',
+        event: { submissionId: 'sub-plan-1', elicitationCancelled: { requestId: 'plan-q-1' } },
+      },
+    }, 3);
+  }
+  forwarder.flush();
+
+  assertEqual(state.pendingCount(), 0, 'all withdrawn reverse requests are removed from host state');
+  assertEqual(approvalReq.outstanding, false, 'approval reverse handle is closed locally');
+  assertEqual(elicitReq.outstanding, false, 'elicitation reverse handle is closed locally');
+  assertDeepEqual(dismissed, ['approval', 'elicit'], 'both reverse handles are dismissed once');
+  assertEqual(reverseAnswers.length, 0, 'engine-initiated withdrawal does not echo redundant reverse replies');
+
+  const permCancelled = forwarded.map(object).filter(row => row?.type === 'permission_cancelled');
+  const elicitCancelled = forwarded.map(object).filter(row => row?.type === 'elicit_cancelled');
+  assertDeepEqual(permCancelled, [{
+    type: 'permission_cancelled',
+    sessionId: 'ui-session',
+    requestId: '3:approval:call-approve-1',
+  }], 'renderer receives permission_cancelled once with the generation-scoped id');
+  assertDeepEqual(elicitCancelled, [{
+    type: 'elicit_cancelled',
+    sessionId: 'ui-session',
+    requestId: '3:elicit:elicit-ask-1',
+  }], 'renderer receives elicit_cancelled once with the generation-scoped id');
+
+  const planResolved = emitted.filter(row => row.channel === 'planning-input:resolved');
+  assertEqual(planResolved.length, 1, 'planning question resolves once across raw and subscribed streams');
+  assertEqual(object(planResolved[0]?.payload)?.status, 'cancelled', 'planning question status transitions to cancelled');
+
+  const lateApprovalErr = await assertRejects(
+    () => pump.respond({
+      requestId: '3:approval:call-approve-1',
+      decision: 'allow',
+      acceptedSuggestionIndices: [0],
+    }, true),
+    'late approval response after engine withdrawal',
+  ) as { code?: string };
+  assertEqual(lateApprovalErr.code, 'UNKNOWN_REQUEST', 'late approval response is rejected as unknown');
+
+  const lateElicitErr = await assertRejects(
+    () => pump.respond({
+      requestId: '3:elicit:elicit-ask-1',
+      action: 'accept',
+      answers: { 'Pick one': 'One' },
+    }, false),
+    'late elicitation response after engine withdrawal',
+  ) as { code?: string };
+  assertEqual(lateElicitErr.code, 'UNKNOWN_REQUEST', 'late elicitation response is rejected as unknown');
+  assertEqual(reverseAnswers.length, 0, 'late renderer clicks never reach the closed reverse transport');
+  forwarder.close();
+});
+
 void (async () => {
   const failed = await h.finish(join(__dirname, 'session-wire-result.json'), 'session-wire');
   for (const root of roots) {

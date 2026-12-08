@@ -184,6 +184,11 @@ export class AppServerClient extends EventEmitter {
         self.reverse.delete(key);
         await self.writeFrame({ id, error: { code, message } });
       },
+      dismiss(): void {
+        answered = true;
+        request.outstanding = false;
+        self.reverse.delete(key);
+      },
     };
     this.reverse.set(key, request);
     return request;

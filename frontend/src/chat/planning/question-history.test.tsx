@@ -94,3 +94,22 @@ test('an early history read preserves a pending question until its tool call is 
     expect(stream.getSessionStream(source.sessionId).liveUnits.filter(unit => unit.type === 'live-planning-question')).toHaveLength(0)
   } finally { (window as any).klaus = previous }
 })
+
+test('indirect call_mcp_tool blocks unwrap request_user_input questions and ownership', () => {
+  const bridgedBlock = {
+    type: 'tool_use',
+    name: 'call_mcp_tool',
+    id: 'bridged-question-tool',
+    input: { name: 'request_user_input', arguments: { questions } },
+  }
+  const value = { status: 'answered' as const, answers }
+  expect(planningQuestionHistory({ ...bridgedBlock, __result: value })).toEqual({
+    toolCallId: 'bridged-question-tool',
+    requestId: undefined,
+    questions,
+    ...value,
+  })
+  const source = request('bridged-history', { toolCallId: 'bridged-question-tool' })
+  const history = [{ role: 'assistant', turnId: source.turnId, contentBlocks: [bridgedBlock] }]
+  expect(planningQuestionHistoryOwns(history, source)).toBe(true)
+})

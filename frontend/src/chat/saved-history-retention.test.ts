@@ -85,9 +85,13 @@ describe('saved item retention boundaries', () => {
     const turn = savedTurn(fixture(1, 1), 't0')!
     for (const block of [{ type: 'proposed_plan' }, { type: 'goal_completion' },
       { type: 'tool_use', name: 'ask_user_async', __result: {} },
+      { type: 'tool_use', name: 'call_mcp_tool', input: { name: 'ask_user_async', arguments: {} }, __result: {} },
+      { type: 'tool_use', name: 'call_mcp_tool', input: { name: 'ask_user', arguments: {} }, __result: {} },
+      { type: 'tool_use', name: 'call_mcp_tool', input: { name: 'request_user_input', arguments: {} }, __result: {} },
       { type: 'tool_use', name: 'TaskUpdate', __result: {} }, { type: 'tool_use', name: 'read' }]) {
       expect(canEvictSavedItem(turn, { ...item(0, 0), contentBlocks: [{ type: 'text', text: 'Done' }, block] })).toBe(false)
     }
     expect(canEvictSavedItem(turn, { ...item(0, 0), contentBlocks: [{ type: 'tool_use', name: 'read', __result: {} }] })).toBe(true)
+    expect(canEvictSavedItem(turn, { ...item(0, 0), contentBlocks: [{ type: 'tool_use', name: 'call_mcp_tool', input: { name: 'mcp__docs__read', arguments: {} }, __result: {} }] })).toBe(true)
   })
 })

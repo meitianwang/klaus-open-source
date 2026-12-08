@@ -1,5 +1,6 @@
 import { savedRowId, savedTurns, type SavedTranscript, type SavedTurn } from './saved-transcript'
 import { isTaskMutationTool } from './task-state'
+import { unwrapIndirectToolCall } from './transcript/activity-semantic'
 
 export interface SavedHistoryViewport {
   oldestRenderedTurnId: string
@@ -24,7 +25,7 @@ export function canEvictSavedItem(turn: SavedTurn, item: any): boolean {
     for (const block of item.contentBlocks) {
       if (!block || typeof block !== 'object') return false
       if (block.type === 'tool_use') {
-        const name = String(block.name ?? '')
+        const name = unwrapIndirectToolCall(String(block.name ?? ''), block.input).toolName
         if (isTaskMutationTool(name) || protectedTools.has(name.toLowerCase()) || block.__result == null) return false
       } else if (!['text', 'thinking', 'redacted_thinking', 'image', 'tool_result'].includes(block.type)) return false
     }

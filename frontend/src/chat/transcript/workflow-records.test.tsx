@@ -191,4 +191,13 @@ describe('workflow visibility in transcript folding', () => {
     expect(nodes.filter(node => node.kind === 'workflow-record' || node.kind === 'unit' && node.unit.type === 'live-goal-completion')).toEqual([])
     expect(unitsFromMessages([...messages, ...messages]).filter(unit => unit.type === 'goal-completion')).toHaveLength(1)
   })
+  test('indirect call_mcp_tool goal updates produce identical completion records', () => {
+    const bridged = success('call_mcp_tool', { name: 'update_goal', arguments: { status: 'complete' } }, JSON.stringify({ ok: true, goal: completed }), 'bridged-complete')
+    expect(workflowRecordFromTool(bridged)).toEqual({
+      kind: 'goal-completed',
+      toolCallId: 'bridged-complete',
+      goalId: completed.goalId,
+      durationSeconds: 61,
+    })
+  })
 })

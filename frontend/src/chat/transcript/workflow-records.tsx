@@ -1,4 +1,5 @@
 import { PlanReviewCard } from './approval-cards'
+import { unwrapIndirectToolCall } from './activity-semantic'
 export { formatWorkflowDuration } from './goal-completion'
 
 export type WorkflowRecord =
@@ -36,13 +37,14 @@ function seconds(value: unknown): number | null {
 export function workflowRecordFromTool(tool: WorkflowTool): WorkflowRecord | null {
   if (!tool.toolCallId || !['ok', 'done'].includes(tool.state) || tool.output?.isError) return null
   if (tool.state !== 'ok' && !tool.output) return null
-  const name = tool.toolName.toLowerCase()
+  const unwrapped = unwrapIndirectToolCall(tool.toolName, tool.args)
+  const name = unwrapped.toolName.toLowerCase()
   // `create_plan` is the live name; the `exit_plan_mode` variants stay so records
   // written before the rename still resolve to a settled Spec review card.
   const isPlanApproval = name === 'create_plan' || name === 'createplan'
     || name === 'exit_plan_mode' || name === 'exitplanmode'
   if (!isPlanApproval && name !== 'update_goal') return null
-  const input = object(tool.args)
+  const input = object(unwrapped.args)
   const text = tool.content ?? tool.output?.text ?? ''
   const payload = object(text)
   if (payload?.ok === false || payload?.isError === true || payload?.is_error === true) return null
