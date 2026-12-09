@@ -11917,13 +11917,16 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 .msg-group.user [data-external-sender-col],
 .msg-group.user [data-agent-sender-col] { right: 100%; margin-right: 6px; }
 .msg-group.user [data-owner-sender-col] { left: 100%; margin-left: 6px; }
-/* A Bot turn's face hangs on the same left gutter as an incoming sender. The
-   anchor sits directly above the turn's first line (its time header or the
-   reply itself), so the face lines up with that line rather than the row top. */
-[data-turn-speaker-col] { position: absolute; top: 9px; right: 100%; margin-right: 6px; }
+/* An assistant turn's speaker avatar hangs on the same left gutter as an
+   incoming sender. The anchor sits directly above the turn's first assistant
+   line (its time header/divider or the reply itself), so the face lines up with
+   that line rather than the row top. */
+[data-turn-speaker-col] { position: absolute; top: 9px; right: 100%; margin-right: 6px; display: flex; }
 [data-turn-speaker-lead="header"] > [data-turn-speaker-col] { top: 6px; }
 /* Leading the list, the header's top margin collapses through the empty anchor. */
 [data-turn-speaker-lead="header-first"] > [data-turn-speaker-col] { top: -2px; }
+[data-turn-speaker-lead="divider"] > [data-turn-speaker-col] { top: 22px; }
+[data-turn-speaker-lead="divider-first"] > [data-turn-speaker-col] { top: 14px; }
 [data-turn-speaker-lead="flush"] > [data-turn-speaker-col] { top: 1px; }
 @container (max-width: 844px) {
   .msg-group.user [data-external-sender-col],

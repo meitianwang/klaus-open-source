@@ -5521,6 +5521,46 @@ export function turnOpensWithMessage(saved?: HistoryTurnGroup, live?: LiveTurnSe
   return liveLead?.kind === 'unit' && (liveLead.unit.type === 'live-user' || liveLead.unit.type === 'live-delegation')
 }
 
+const NON_ASSISTANT_HISTORY_SPEAKER_UNITS: ReadonlySet<Unit['type']> = new Set([
+  'user',
+  'delegation',
+  'fork',
+  'teammate',
+  'notice',
+  'compaction',
+  'compact-file-restore',
+  'compact-summary',
+  'fail-hint',
+  'goal-completion',
+])
+
+function isAssistantHistorySpeakerNode(node: RenderNode): boolean {
+  if (node.kind === 'worktree-init' || node.kind === 'history-gap' || node.kind === 'turn-changes') return false
+  if (node.kind === 'unit') {
+    if (node.unit.msg?.role === 'system') return false
+    return !NON_ASSISTANT_HISTORY_SPEAKER_UNITS.has(node.unit.type)
+  }
+  return true
+}
+
+const NON_ASSISTANT_LIVE_SPEAKER_UNITS: ReadonlySet<LiveUnit['type']> = new Set([
+  'live-user',
+  'live-delegation',
+  'live-notice',
+  'live-compaction',
+  'live-error',
+  'live-retry',
+  'live-congestion',
+  'live-auth',
+  'live-goal-completion',
+])
+
+function isAssistantLiveSpeakerNode(node: LiveActivityNode): boolean {
+  if (node.kind === 'worktree-init') return false
+  if (node.kind === 'unit') return !NON_ASSISTANT_LIVE_SPEAKER_UNITS.has(node.unit.type)
+  return true
+}
+
 /** Saved and streamed projections share the same section parents and user rows. */
 const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, identity, saved, live, liveProps, renderHistoryNode, unitProps }: {
   renderKey: string
@@ -5569,18 +5609,20 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
     completedAtMs={fold.completedAtMs} durationMs={foldDurationMs}
     fallback={fold.running ? undefined : t('activity_previous_messages').replace('{count}', String(combinedMessageCount || fold.messageCount))} /> : null
   const sections = new Map<string, ActivityDisclosureSection>()
+  const assistantSectionKeys = new Set<string>()
   let openerKey: string | undefined
-  const add = (key: string, persistent: boolean, content: ReactNode, follows = true) => {
+  const add = (key: string, persistent: boolean, content: ReactNode, follows = true, assistant = false) => {
+    if (assistant) assistantSectionKeys.add(key)
     if (!sections.has(key)) sections.set(key, { key, persistent, content: follows ? <div data-latest-turn-follow-content="">{content}</div> : content })
   }
   // Both projections contribute to one turn. Keep its time header at the first
   // observed position, with any process disclosure replacing the placeholder.
   const addWorkHeader = () => add('turn-work-header', true, !fold && divider
-    ? <TurnWorkDivider startedAtMs={divider.startedAtMs} completedAtMs={divider.completedAtMs} /> : null, false)
+    ? <TurnWorkDivider startedAtMs={divider.startedAtMs} completedAtMs={divider.completedAtMs} /> : null, false, Boolean(fold || divider))
   const addTerminalStatus = () => {
     if (fold) return
     add('turn-terminal-status', true,
-      <TurnTerminalStatus durationMs={terminalDuration} startedAt={terminalUnit?.startedAt} finishedAt={terminalUnit?.finishedAt} />, false)
+      <TurnTerminalStatus durationMs={terminalDuration} startedAt={terminalUnit?.startedAt} finishedAt={terminalUnit?.finishedAt} />, false, true)
   }
   const addUser = (unit: Unit, sourceKey: string, opener: boolean, persistent: boolean) => {
     const key = identity.message(renderKey, unit.msg, sourceKey, opener)
@@ -5592,7 +5634,7 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
     if (node.kind === 'unit' && node.unit.type === 'user') addUser(node.unit, node.unit.key, savedUsers++ === 0, persistent)
     else if (node.kind === 'work-divider') addWorkHeader()
     else if (node.kind === 'unit' && node.unit.type === 'turn-status') addTerminalStatus()
-    else add(`saved:${node.kind === 'unit' ? node.unit.key : node.key}`, persistent, renderHistoryNode(node))
+    else add(`saved:${node.kind === 'unit' ? node.unit.key : node.key}`, persistent, renderHistoryNode(node), true, isAssistantHistorySpeakerNode(node))
   }
   for (const node of saved?.nodes || []) {
     if (node.kind === 'turn-fold') {
@@ -5620,7 +5662,7 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
       }
     } else if (node.kind === 'work-divider') addWorkHeader()
     else if (node.kind === 'unit' && node.unit.type === 'live-turn-status') addTerminalStatus()
-    else if (liveProps) add(`live:${node.key}`, persistent, <LiveActivityNodeView node={node} {...liveProps} />)
+    else if (liveProps) add(`live:${node.key}`, persistent, <LiveActivityNodeView node={node} {...liveProps} />, true, isAssistantLiveSpeakerNode(node))
   }
   for (const node of live?.nodes || []) {
     if (node.kind === 'turn') {
@@ -5634,19 +5676,28 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
     if (index > 0) orderedSections.unshift(...orderedSections.splice(index, 1))
   }
   const opensWithMessage = turnOpensWithMessage(saved, live)
-  // A Bot's home chat puts the Bot's face where its turn begins, so two reports
-  // that arrive back to back read as two replies instead of one long answer.
+  // Hang the speaker avatar in the left gutter where assistant output begins:
+  // a Bot home chat uses that Bot's avatar, while ordinary chats use the
+  // official mascot face. Pure system notices, compaction dividers, and user
+  // or delegation rows without assistant output have no assistant section and
+  // therefore receive no turn-speaker anchor.
   const speakerBot = findBotByHomeSessionId(owner)
-  const speakerIndex = opensWithMessage ? 1 : 0
-  if (speakerBot && orderedSections.length > speakerIndex) {
-    // The face aligns with the first line that follows it: the turn's time
-    // header, or the reply itself (flush when nothing precedes it).
-    const lead = orderedSections[speakerIndex]?.key === 'turn-work-header' && fold ? (speakerIndex === 0 ? 'header-first' : 'header')
+  const speakerIndex = orderedSections.findIndex(section => assistantSectionKeys.has(section.key))
+  if (speakerIndex >= 0) {
+    // The face aligns with the first assistant line that follows it: the turn's
+    // time header/divider, or the reply itself (flush when nothing precedes it).
+    const leadKey = orderedSections[speakerIndex]?.key
+    const lead = leadKey === 'turn-work-header' && fold ? (speakerIndex === 0 ? 'header-first' : 'header')
+      : !fold && (leadKey === 'turn-work-header' || leadKey === 'turn-terminal-status') ? (speakerIndex === 0 ? 'divider-first' : 'divider')
       : speakerIndex === 0 && !fold ? 'flush' : 'content'
     orderedSections.splice(speakerIndex, 0, { key: 'turn-speaker', persistent: true, bare: true, content: (
       <div className={styles['turn-speaker-anchor']} data-turn-speaker-lead={lead}>
         <div className={styles['turn-speaker-col']} data-turn-speaker-col="" aria-hidden="true">
-          <BotAvatar tone={speakerBot.tone} glyph={speakerBot.glyph} avatarUrl={speakerBot.avatarDataUrl} size={28} />
+          {speakerBot
+            ? <BotAvatar tone={speakerBot.tone} glyph={speakerBot.glyph} avatarUrl={speakerBot.avatarDataUrl} size={28} />
+            : <span className={styles['transcript-avatar']} data-agent-turn-avatar="">
+                <img src="agent-avatar.png" alt="" referrerPolicy="no-referrer" data-media-figure="" data-media-thumb="" />K
+              </span>}
         </div>
       </div>
     ) })

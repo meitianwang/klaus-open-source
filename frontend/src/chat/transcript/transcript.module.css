@@ -2333,10 +2333,11 @@
   color: var(--fg-tertiary);
 }
 
-/* The Bot's face at the start of each turn in its home chat. The anchor is a
-   zero-height box inside the reading column, so the column keeps its exact
-   geometry; the face itself hangs in the left gutter (global stylesheet,
-   keyed on data-turn-speaker-col, beside the other sender columns). */
+/* Speaker avatar at the start of each assistant turn (BotAvatar in a Bot home
+   chat, agent-avatar.png in ordinary chats). The anchor is a zero-height box
+   inside the reading column, so the column keeps its exact geometry; the face
+   itself hangs in the left gutter (global stylesheet, keyed on
+   data-turn-speaker-col, beside the other sender columns). */
 .turn-speaker-anchor {
   position: relative;
   max-width: 720px;
