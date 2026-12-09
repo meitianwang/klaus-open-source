@@ -3200,9 +3200,14 @@ function sweepPersistedActiveTurnLiveUnits(
     const savedApprovalReviewIds = new Set<string>()
     const savedGoalIds = new Set<string>()
     const savedDelegationInputs = new Set<string>()
+    const savedNoticeCounts = new Map<string, number>()
     let savedCompactionCount = 0
     for (const row of turnRows) {
       if (row?.kind === 'compaction') savedCompactionCount++
+      if (row?.kind === 'notice' && typeof row.text === 'string' && row.text.trim()) {
+        const trimmed = row.text.trim()
+        savedNoticeCounts.set(trimmed, (savedNoticeCounts.get(trimmed) ?? 0) + 1)
+      }
       if (row?.kind === 'approval-review' && typeof row.approvalReview?.reviewId === 'string') {
         savedApprovalReviewIds.add(row.approvalReview.reviewId)
       }
@@ -3288,6 +3293,14 @@ function sweepPersistedActiveTurnLiveUnits(
         }
       } else if (unit.type === 'live-delegation') {
         if (savedDelegationInputs.has(unit.delegation.input)) {
+          dropUnit[index] = true
+          lastMatchedIndex = index
+        }
+      } else if (unit.type === 'live-notice') {
+        const trimmed = unit.text.trim()
+        const remaining = savedNoticeCounts.get(trimmed) ?? 0
+        if (remaining > 0) {
+          savedNoticeCounts.set(trimmed, remaining - 1)
           dropUnit[index] = true
           lastMatchedIndex = index
         }
@@ -3547,6 +3560,14 @@ function handoffSettledTurnsInPartialRead(params: {
     : agentTimeline
   const history = mergeAgentTimeline(settledRows, settledTimeline)
   const savedUserIds = new Set(settledRows.filter(row => row.role === 'user' && row.uuid).map(row => row.uuid))
+  const settledNoticeCounts = new Map<string, number>()
+  for (const row of settledRows) {
+    if (row?.kind === 'notice' && typeof row.text === 'string' && row.text.trim()
+      && (!row.turnId || settledTurnIds.has(row.turnId))) {
+      const trimmed = row.text.trim()
+      settledNoticeCounts.set(trimmed, (settledNoticeCounts.get(trimmed) ?? 0) + 1)
+    }
+  }
   const savedOwnsSubmission = (uuid: string) => settledRows.some(row => row.role === 'user'
     && (row.uuid === uuid || clientMessageId(row) === uuid))
   const keptCards = new Set(reviewHandoff.liveUnits.filter(unit => unit.type === 'live-planning-question' && unit.request.status === 'pending'
@@ -3602,6 +3623,14 @@ function handoffSettledTurnsInPartialRead(params: {
         }
       }
       continue
+    }
+    if (unit.type === 'live-notice') {
+      const trimmed = unit.text.trim()
+      const remaining = settledNoticeCounts.get(trimmed) ?? 0
+      if (remaining > 0) {
+        settledNoticeCounts.set(trimmed, remaining - 1)
+        continue
+      }
     }
     const owner = unitOwnerTurn(unit)
     if (owner && settledTurnIds.has(owner)) continue

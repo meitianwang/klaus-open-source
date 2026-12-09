@@ -1588,7 +1588,7 @@ export interface Unit {
   friendReplyInProcess?: boolean
   /** The completed turn whose resources this final reply presents. */
   endResourceTurn?: { turnId: string; status: string } | null
-  type: 'agent-event' | 'compaction' | 'compact-file-restore' | 'compact-summary' | 'turn-status' | 'fail-hint' | 'user' | 'fork' | 'teammate' | 'delegation' | 'thinking' | 'text' | 'tools' | 'ask-user' | 'proposed-plan' | 'goal-completion' | 'approval-review' | 'workflow-record'
+  type: 'agent-event' | 'compaction' | 'compact-file-restore' | 'compact-summary' | 'turn-status' | 'fail-hint' | 'user' | 'fork' | 'teammate' | 'delegation' | 'notice' | 'thinking' | 'text' | 'tools' | 'ask-user' | 'proposed-plan' | 'goal-completion' | 'approval-review' | 'workflow-record'
   key: string
   approvalReview?: ApprovalReview
   workflowRecord?: WorkflowRecord
@@ -1744,6 +1744,10 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
     if (msg.kind === 'agent-event' && msg.agentEvent) { units.push({ type: 'agent-event', key: base, msg, agentEvent: msg.agentEvent, turnId: tid }); return }
     // Received agent communication is model context, not a conversation message.
     if (msg.kind === 'agent-message') return
+    if (msg.kind === 'notice') {
+      if (typeof msg.text === 'string' && msg.text.trim()) units.push({ type: 'notice', key: base, msg, turnId: tid })
+      return
+    }
     if (msg.kind === 'compaction') { units.push({ type: 'compaction', key: base, msg, turnId: tid }); return }
     if (msg.kind === 'compact-file-restore') {
       const previous = units[units.length - 1]
@@ -1931,7 +1935,7 @@ function isAnswerToTurn(msg: any, turnId?: string): boolean {
 function isPersistentTurnNode(node: RenderNode): boolean {
   return node.kind === 'unit' && !node.unit.friendReplyInProcess
     && !(node.unit.type === 'user' && node.unit.msg?.questionAnswer && node.unit.hasFollowingFinalAnswer)
-    && (['user', 'delegation', 'workflow-record', 'proposed-plan', 'goal-completion', 'approval-review'].includes(node.unit.type)
+    && (['user', 'delegation', 'notice', 'workflow-record', 'proposed-plan', 'goal-completion', 'approval-review'].includes(node.unit.type)
     || node.unit.type === 'ask-user' && !isSettledAskUserUnit(node.unit)
     // A partial answer is stable answer text that may be followed by more
     // output or tool calls: it stays visible when the turn's process
@@ -3346,6 +3350,15 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     )
   }
   if (unit.type === 'approval-review' && unit.approvalReview) return <ApprovalReviewCard review={unit.approvalReview} />
+  if (unit.type === 'notice') {
+    const text = String(msg?.text ?? '')
+    const multiline = text.includes('\n')
+    return (
+      <div className={`msg-group ${styles['notice']}${multiline ? ' multiline' : ''}`} data-uuid={msg?.uuid || undefined}>
+        <div className={`msg ${styles['notice']}${multiline ? ' multiline' : ''}`}>{text}</div>
+      </div>
+    )
+  }
   if (unit.type === 'goal-completion') return null
   if (unit.type === 'proposed-plan' && unit.segment?.plan) return <ProposedPlanView plan={unit.segment.plan} sessionId={sessionId || streamSessionId || unit.segment.plan.threadId} />
   if (unit.type === 'ask-user') {
@@ -5125,7 +5138,7 @@ function projectLiveTurn(
     const unit = before.shift()!
     leading.push({ kind: 'unit', key: unit.key, unit })
   }
-  const persistentTypes = new Set(['live-approval-review-notice', 'live-approval-review', 'live-goal-completion', 'live-planning-question', 'live-proposed-plan', 'live-user', 'live-delegation', 'live-permission', 'live-plan-review', 'live-execution-mode', 'live-elicit', 'live-ask', 'live-auth', 'live-plan', 'live-file', 'live-error', 'live-turn-status'])
+  const persistentTypes = new Set(['live-approval-review-notice', 'live-approval-review', 'live-goal-completion', 'live-planning-question', 'live-proposed-plan', 'live-user', 'live-delegation', 'live-notice', 'live-permission', 'live-plan-review', 'live-execution-mode', 'live-elicit', 'live-ask', 'live-auth', 'live-plan', 'live-file', 'live-error', 'live-turn-status'])
   // Same rule as the saved-history projection: friend sends keep their arrival
   // position inside the process disclosure.
   const foldedBefore = before

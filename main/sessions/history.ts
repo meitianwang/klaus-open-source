@@ -460,6 +460,25 @@ function buildHistoryMessages(
     const kind = str(message.type);
     if (kind === 'system' && str(message.subtype) === 'user_display') continue;
 
+    if (kind === 'system' && str(message.subtype) === 'hook_notice') {
+      const noticeText = str(message.text);
+      if (!noticeText.trim()) continue;
+      const row: JsonObject = {
+        id: `${sessionId}-${index}`,
+        uuid: optUuid(message),
+        role: 'system',
+        kind: 'notice',
+        text: noticeText,
+        timestamp: 0,
+      };
+      const noticeTurnId = turnIdFor(message, turnIds);
+      if (noticeTurnId !== undefined) row.turnId = noticeTurnId;
+      out.push(row);
+      index += 1;
+      immediatelyAfterBoundary = false;
+      continue;
+    }
+
     if (kind === 'compact_boundary') {
       const row: JsonObject = {
         id: `${sessionId}-${index}`,

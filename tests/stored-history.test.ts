@@ -256,4 +256,39 @@ h.test('saved execution stage expands into scoped inline replay blocks', () => {
   assertEqual((blocks[0]!.__result as Row).orchestratedStage, undefined, 'clean parent card');
 });
 
+h.test('persisted hook_notice system records project into transcript notice rows across allowed and blocked turns', () => {
+  const projected = projectSessionHistory({
+    history: [
+      { type: 'user', uuid: 'u-allow', content: [{ type: 'text', text: 'deploy preview' }] },
+      { type: 'system', uuid: 'hn-allow', subtype: 'hook_notice', text: 'Reminder: verify staging metrics' },
+      { type: 'system', uuid: 'hn-blank', subtype: 'hook_notice', text: '   ' },
+      { type: 'assistant', uuid: 'a-allow', content: [{ type: 'text', text: 'Deploying preview now.' }] },
+      { type: 'user', uuid: 'u-block', content: [{ type: 'text', text: 'drop production database' }] },
+      { type: 'system', uuid: 'hn-block', subtype: 'hook_notice', text: 'Prompt blocked by hook: destructive operation rejected' },
+    ],
+    historyTurnIds: {
+      'u-allow': 'turn-allow',
+      'hn-allow': 'turn-allow',
+      'hn-blank': 'turn-allow',
+      'a-allow': 'turn-allow',
+      'u-block': 'turn-block',
+      'hn-block': 'turn-block',
+    },
+    turnFinalMessageIds: { 'turn-allow': 'a-allow' },
+  }, 'renderer') as Row;
+
+  const rows = projected.messages as Row[];
+  assertDeepEqual(
+    rows.map(row => ({ uuid: row.uuid, role: row.role, kind: row.kind ?? null, turnId: row.turnId, text: row.text })),
+    [
+      { uuid: 'u-allow', role: 'user', kind: null, turnId: 'turn-allow', text: 'deploy preview' },
+      { uuid: 'hn-allow', role: 'system', kind: 'notice', turnId: 'turn-allow', text: 'Reminder: verify staging metrics' },
+      { uuid: 'a-allow', role: 'assistant', kind: null, turnId: 'turn-allow', text: 'Deploying preview now.' },
+      { uuid: 'u-block', role: 'user', kind: null, turnId: 'turn-block', text: 'drop production database' },
+      { uuid: 'hn-block', role: 'system', kind: 'notice', turnId: 'turn-block', text: 'Prompt blocked by hook: destructive operation rejected' },
+    ],
+    'non-empty hook notices retain chronological order and turn ownership while blank notices are omitted',
+  );
+});
+
 void h.finish(join(__dirname, 'stored-history-result.json'), 'stored-history').then(code => { process.exitCode = code; });
