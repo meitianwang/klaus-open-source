@@ -1635,7 +1635,7 @@ Klaus iOS 是 Klaus 的 iPhone 远程客户端。它让你离开电脑后继续�
 
 #### 使用前提
 
-1. iPhone 已通过 TestFlight 安装 Klaus iOS。当前尚未开放 App Store 公开下载。
+1. iPhone 或 iPad（iOS 16.0 及以上）已从美区等海外 App Store 安装 Klaus iOS（应用名 KlausAI，中国大陆区暂未上架）。
 2. 电脑已安装并运行 Klaus 桌面端。
 3. 手机与电脑登录同一个 Klaus 账号。
 4. 桌面端已开启「允许远程控制这台设备」，并保持联网。
@@ -1650,7 +1650,7 @@ Klaus iOS 是 Klaus 的 iPhone 远程客户端。它让你离开电脑后继续�
 
 #### 安装与登录
 
-Klaus iOS 当前通过 TestFlight 内测分发。获得测试资格后，在 iPhone 上用 TestFlight 安装或更新 Klaus，然后打开应用。
+Klaus iOS 已上架美区等海外 App Store（应用名 KlausAI，支持运行 iOS 16.0 及以上的 iPhone 与 iPad；中国大陆区暂未上架）。使用美区等非中国大陆地区 Apple ID 在 App Store 搜索 KlausAI 或从官网移动端页面跳转安装，然后打开应用。
 
 登录页支持三种方式：
 
