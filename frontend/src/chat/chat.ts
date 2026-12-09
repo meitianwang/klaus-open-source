@@ -11770,6 +11770,8 @@ function newChat(options: { workdir?: string | null; workspaceId?: string | null
 
 function discardEmptySessionOnLeave(sessionId: string, hasContent: boolean) {
   if (voiceChatUi?.controller.snapshot().open && voiceChatUi.controller.snapshot().targetSessionId === sessionId) return
+  const knownSession = sessions.find((candidate) => candidate.id === sessionId)
+  if (findBotByHomeSessionId(sessionId) || isBotHomeSession(sessionId, knownSession)) return
   // A submit still in flight owns this conversation: recycling it would delete
   // the target of a message the user already handed over.
   for (const entry of pendingComposerSubmissions.values()) {
@@ -11810,6 +11812,7 @@ function discardSessionWithKnownHistory(
 ) {
   if (voiceChatUi?.controller.snapshot().open && voiceChatUi.controller.snapshot().targetSessionId === sessionId) return false
   const session = sessions.find((candidate) => candidate.id === sessionId)
+  if (findBotByHomeSessionId(sessionId) || isBotHomeSession(sessionId, session)) return false
   if (!shouldDiscardEmptySessionOnLeave(session, {
     draftOnly: isDraftOnlySession(sessionId),
     history,

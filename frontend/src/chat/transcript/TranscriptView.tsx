@@ -4100,7 +4100,26 @@ function CompactSummaryCard({ text, sessionId }: { text: string; sessionId?: str
   )
 }
 
-// ==================== TranscriptView 容器 ====================
+// Every rollout file begins with a `session_meta` header that the engine's turn
+// index exposes as `<sessionId>-preamble`. Once its items are loaded
+// (`itemsView: 'full'` or `hasLoadedOldest`), any inherited pre-turn rows
+// already render from `history`, while an empty preamble has no rows at all and
+// must not materialize a phantom turn group that suppresses empty states.
+export function visibleShellTurnIds(
+  turnShells: Record<string, { itemsView?: string } | undefined> | null | undefined,
+  savedTranscript: Parameters<typeof savedTurn>[0],
+): Set<string> {
+  return new Set(
+    Object.entries(turnShells ?? {})
+      .filter(([id, shell]) => {
+        if (!id.endsWith('-preamble')) return true
+        const pagination = savedTurn(savedTranscript, id)?.itemsPagination
+        if (pagination) return !pagination.hasLoadedOldest
+        return shell?.itemsView !== 'full'
+      })
+      .map(([id]) => id),
+  )
+}
 
 // The host owns scroll intent; the main transcript owns measured virtual rows.
 export type TranscriptScrollMode = 'main' | 'simple' | 'none'
@@ -4120,7 +4139,7 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
   const historyLoadFailed = useChatStream(state => state.sessions[sessionId]?.historyLoadFailed ?? false)
   const turnShells = useChatStream(state => state.sessions[sessionId]?.turnShells)
   const savedTranscript = useChatStream(state => state.sessions[sessionId]?.savedTranscript)
-  const shellTurnIds = useMemo(() => new Set(Object.keys(turnShells ?? {})), [turnShells])
+  const shellTurnIds = useMemo(() => visibleShellTurnIds(turnShells, savedTranscript ?? null), [turnShells, savedTranscript])
   const liveUnitCount = useChatStream(state => state.sessions[sessionId]?.liveUnits?.length ?? 0)
   const liveAnswers = useChatStream(useShallow(state => (state.sessions[sessionId]?.liveUnits ?? EMPTY_LIVE)
     .filter(unit => unit.type === 'live-user' && unit.msg?.questionAnswer)))
