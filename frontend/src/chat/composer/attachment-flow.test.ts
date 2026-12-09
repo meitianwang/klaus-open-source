@@ -284,3 +284,91 @@ test('dropping a local non-image file while targeting a remote computer uploads 
   expect(f.context.pendingFiles[0].uploadPath).toBe('C:\\remote\\.klaus\\uploads\\report.pdf')
   expect(f.context.pendingFiles[0].uploadHostId).toBe('home-windows')
 })
+
+test('promised-file image drop recovers PNG bytes from native drag pasteboard when DataTransfer.files is empty', async () => {
+  const f = fixture()
+  const toasts: string[] = []
+  f.context.showToast = (msg: string) => toasts.push(msg)
+  f.context.isInlineImage = (name: string, mime?: string) => String(mime || '').startsWith('image/') || name.endsWith('.png')
+  f.context.URL.createObjectURL = () => 'blob:recovered-png'
+  f.context.klausApi.clipboard.readFilePaths = async (options?: { source?: string }) => {
+    if (options?.source === 'drag') {
+      return {
+        paths: [],
+        images: [{ name: 'dropped-image-1.png', type: 'image/png', base64: 'iVBORw0KGgo=', size: 8 }],
+        text: '',
+      }
+    }
+    return []
+  }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 30,
+    clientY: 80,
+    dataTransfer: { types: ['Files'], files: [], items: [], getData: () => '' },
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(f.context.pendingFiles).toHaveLength(1)
+  expect(f.context.pendingFiles[0].file.name).toBe('dropped-image-1.png')
+  expect(f.context.pendingFiles[0].objectUrl).toBe('blob:recovered-png')
+  expect(toasts).toEqual([])
+})
+
+test('HTML data-URI image drop and unreadable proprietary card drop surface expected attachment or toast', async () => {
+  const f = fixture()
+  const toasts: string[] = []
+  f.context.showToast = (msg: string) => toasts.push(msg)
+  f.context.isInlineImage = (_name: string, mime?: string) => String(mime || '').startsWith('image/')
+  f.context.URL.createObjectURL = () => 'blob:html-img'
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 30,
+    clientY: 80,
+    dataTransfer: {
+      types: ['text/html'],
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/html' ? '<img src="data:image/png;base64,iVBORw0KGgo=">' : '',
+    },
+  })
+  expect(f.context.pendingFiles).toHaveLength(1)
+  expect(f.context.pendingFiles[0].file.type).toBe('image/png')
+
+  // Proprietary card with Files type but zero files/images/text shows explicit feedback instead of failing silently.
+  const f2 = fixture()
+  const toasts2: string[] = []
+  f2.context.showToast = (msg: string) => toasts2.push(msg)
+  f2.context.klausApi.clipboard.readFilePaths = async () => ({ paths: [], images: [], text: '' })
+  f2.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 30,
+    clientY: 80,
+    dataTransfer: { types: ['Files'], files: [], items: [], getData: () => '' },
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(f2.context.pendingFiles).toEqual([])
+  expect(toasts2).toEqual(['drop_unreadable_item'])
+})
+
+test('uploadFileEntry hydrates media preview URL once host transcodes or promotes an opaque image', async () => {
+  const f = fixture()
+  f.context.isInlineImage = (_name: string, mime?: string) => mime === 'image/png' || mime === 'image/jpeg'
+  f.context.klausApi.media = { url: (path: string, sessionId?: string) => `klaus-media://asset?path=${encodeURIComponent(path)}&s=${sessionId || ''}` }
+  const entry: PendingFileEntry = {
+    file: { name: 'cache.pic_hd', type: '', size: 12 },
+    sourceFile: { name: 'cache.pic_hd', type: '', size: 12, arrayBuffer: async () => new Uint8Array(12).buffer } as unknown as File,
+    objectUrl: null,
+    uploadPath: null,
+    uploading: true,
+  }
+  f.context.pendingFiles.push(entry)
+  const pending = f.api.uploadFileEntry(entry)
+  f.upload.resolve({ path: '/uploads/promoted.jpg', name: 'cache.jpg', type: 'image/jpeg', size: 12 })
+  await pending
+  expect(entry.file.name).toBe('cache.jpg')
+  expect(entry.file.type).toBe('image/jpeg')
+  expect(entry.objectUrl).toBe('klaus-media://asset?path=%2Fuploads%2Fpromoted.jpg&s=one')
+})

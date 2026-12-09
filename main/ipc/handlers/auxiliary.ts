@@ -17,7 +17,7 @@ export function registerAuxiliaryHandlers(registry: ChannelRegistry, deps: {
     'quick-input:language': context => deps.quickInput.language(context.senderId),
     'quick-input:hide': context => deps.quickInput.hide(context.senderId, object(context.args[0]).activationId),
     'quick-input:submit': context => deps.quickInput.submit(context.senderId, object(context.args[0]).text),
-    'clipboard:read-file-paths': () => deps.clipboard.read(),
+    'clipboard:read-file-paths': context => object(context.args[0]).source === 'drag' ? deps.clipboard.readDrag() : deps.clipboard.read(),
     'clipboard:read-text': () => deps.textClipboard.readText(),
     'clipboard:write-text': async context => {
       const value = object(context.args[0]).text;

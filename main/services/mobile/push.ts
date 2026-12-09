@@ -3,7 +3,14 @@ import { mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 export type MobilePushKind = 'done' | 'failed' | 'permission' | 'elicitation' | 'question';
-export interface MobilePushNotice {
+export type MobilePushPermissionPreview = {
+  requestId: string;
+  toolName: string;
+  message?: string;
+  target?: string;
+  toolCallId?: string;
+};
+export type MobilePushNotice = {
   eventId: string;
   sessionId: string;
   kind: MobilePushKind;
@@ -11,11 +18,27 @@ export interface MobilePushNotice {
   resolved?: true;
   deviceName?: string;
   sessionTitle?: string;
-}
+  turnId?: string;
+  previewText?: string;
+  permissionPreview?: MobilePushPermissionPreview;
+};
 
 export function sanitizeMobilePushLabel(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== 'string') return undefined;
   const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length > maxLength ? chars.slice(0, maxLength - 1).join('') + '…' : cleaned;
+}
+
+export function sanitizeMobilePushPreviewText(value: unknown, maxLength = 240): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   if (!cleaned) return undefined;
   const chars = [...cleaned];
   return chars.length > maxLength ? chars.slice(0, maxLength - 1).join('') + '…' : cleaned;
@@ -92,10 +115,25 @@ function valid(value: unknown): value is MobilePushNotice {
   const row = value as MobilePushNotice;
   const validLabel = (label: unknown, maxLength: number): boolean =>
     label === undefined || (typeof label === 'string' && label.length > 0 && label.length <= maxLength && !/[\u0000-\u001f\u007f]/.test(label));
+  const validText = (text: unknown, maxLength: number): boolean =>
+    text === undefined || (typeof text === 'string' && text.length > 0 && [...text].length <= maxLength && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text));
+  const validPermissionPreview = (preview: unknown): boolean => {
+    if (preview === undefined) return true;
+    if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return false;
+    const p = preview as MobilePushPermissionPreview;
+    return typeof p.requestId === 'string' && p.requestId.length > 0 && p.requestId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(p.requestId)
+      && typeof p.toolName === 'string' && p.toolName.length > 0 && [...p.toolName].length <= 80 && !/[\u0000-\u001f\u007f]/.test(p.toolName)
+      && validLabel(p.message, 160)
+      && validLabel(p.target, 180)
+      && validLabel(p.toolCallId, 256);
+  };
   return typeof row.eventId === 'string' && row.eventId.length > 0 && row.eventId.length <= 512
     && typeof row.sessionId === 'string' && row.sessionId.length > 0 && row.sessionId.length <= 512
     && ['done', 'failed', 'permission', 'elicitation', 'question'].includes(row.kind)
     && Number.isFinite(row.occurredAt) && row.occurredAt > 0 && row.occurredAt <= Date.now() + 300_000
     && validLabel(row.deviceName, 80)
-    && validLabel(row.sessionTitle, 120);
+    && validLabel(row.sessionTitle, 120)
+    && validLabel(row.turnId, 256)
+    && validText(row.previewText, 240)
+    && validPermissionPreview(row.permissionPreview);
 }

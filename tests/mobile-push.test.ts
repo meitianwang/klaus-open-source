@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { MobilePushOutbox } from "../main/services/mobile/push.js";
 import { DesktopNotifications } from "../main/services/notifications.js";
+import { mobileFixture } from "./mobile-fixture.js";
+import { waitFor } from "./harness.js";
 
 const vector = JSON.parse(readFileSync(join(__dirname, "../../contracts/vectors/mobile-push-vectors.json"), "utf8"));
 
@@ -113,3 +115,90 @@ test("an unacknowledged durable push retries over the same healthy relay after t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("push outbox persists preview metadata and mobile bridge recovers pending permissions on both hello and zero-delta cursor replay", async () => {
+  const s1Row = { id: "s1", title: "One", updatedAt: 1 };
+  const scope = await mobileFixture({
+    catalogPage: async () => ({
+      rows: [s1Row],
+      sourceWatermarks: { s1: 1 },
+      membershipFingerprint: "m1",
+      metadataFingerprint: "d1",
+    }),
+    catalogRow: async id => (id === "s1" ? { ...s1Row } : null),
+    catalogVisible: () => true,
+  });
+  try {
+    scope.account({ userId: "account-preview", token: "token-preview" });
+    const pendingCard = {
+      sessionId: "s1",
+      requestId: "perm-req-42",
+      toolName: "bash",
+      message: "Execute workspace test command",
+      toolCallId: "call-42",
+      toolInput: { command: "npm test" },
+    };
+    scope.intercept(async (channel, payload) => {
+      if (channel === "permission:pending" && payload.sessionId === "s1") return [pendingCard];
+      return undefined;
+    });
+    await scope.enable();
+    await waitFor(() => scope.relays.length > 0, 3000, "Relay connection");
+
+    // 1. Desktop publishes permission request while phone is asleep: push_event carries permissionPreview.
+    scope.bridge.publishPermissionRequest(pendingCard, scope.owner());
+    await waitFor(() => scope.relays.some(r => r.frames.some(f => f.type === "push_event")), 3000, "Permission push_event");
+    const permPush = scope.relays.flatMap(r => r.frames).find(f => f.type === "push_event" && (f.event as { kind?: string })?.kind === "permission")!;
+    assert.deepEqual((permPush.event as { permissionPreview?: unknown }).permissionPreview, {
+      requestId: "perm-req-42",
+      toolName: "bash",
+      message: "Execute workspace test command",
+      target: "npm test",
+      toolCallId: "call-42",
+    });
+
+    // 2. Phone wakes and connects: `hello` immediately recovers `permission_pending` with suppressNotification: true.
+    const peer1 = await scope.connect(true);
+    await peer1.next("hello");
+    const helloRecovered = await peer1.next("permission_pending");
+    assert.equal(helloRecovered.requestId, "perm-req-42");
+    assert.equal(helloRecovered.suppressNotification, true);
+
+    // 3. Establish a snapshot cursor, then simulate cold wake reconnect using cursor replay (0 new stream deltas).
+    peer1.socket.send(JSON.stringify({ type: "follow_task", sessionId: "s1" }));
+    const snap = await peer1.next("task_snapshot");
+    await peer1.next("task_follow_ready");
+
+    const peer2 = await scope.connect(true);
+    await peer2.next("hello");
+    // Drain the hello-time recovery frame first so we isolate follow_task replay behavior.
+    await peer2.next("permission_pending");
+    peer2.socket.send(JSON.stringify({
+      type: "follow_task",
+      sessionId: "s1",
+      cursor: { streamId: snap.streamId, revision: snap.revision },
+    }));
+    const replayRecovered = await peer2.next("permission_pending");
+    const ready = await peer2.next("task_follow_ready");
+    assert.equal(ready.mode, "replay");
+    assert.equal(replayRecovered.requestId, "perm-req-42");
+    assert.equal(replayRecovered.suppressNotification, true);
+
+    // 4. Completion notice carries turnId and sanitized previewText.
+    scope.bridge.publishTaskNotice("s1", "turn-99", false, {
+      title: "One",
+      previewText: "All verification suites passed.",
+    });
+    await waitFor(
+      () => scope.relays.some(r => r.frames.some(f => f.type === "push_event" && (f.event as { kind?: string })?.kind === "done")),
+      3000,
+      "Completion push_event",
+    );
+    const donePush = scope.relays.flatMap(r => r.frames).find(f => f.type === "push_event" && (f.event as { kind?: string })?.kind === "done")!;
+    assert.equal((donePush.event as { turnId?: string }).turnId, "turn-99");
+    assert.equal((donePush.event as { previewText?: string }).previewText, "All verification suites passed.");
+  } finally {
+    await scope.close();
+  }
+});
+

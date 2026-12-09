@@ -22,7 +22,7 @@ import { DirectDesktopServer } from './direct-server';
 import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
 import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
 import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
-import { sanitizeMobilePushLabel, type MobilePushKind } from './push';
+import { sanitizeMobilePushLabel, sanitizeMobilePushPreviewText, type MobilePushKind, type MobilePushPermissionPreview } from './push';
 import { mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
 import { MobileTaskStreams, taskCursor } from './task-stream';
@@ -1638,6 +1638,15 @@ export class MobileBridgeService {
         if (peer.desktopClientId) { peer.outbound = []; peer.outboundBytes = 0; return; }
         for (const payload of peer.outbound) this.sendPeer(peer, payload);
         peer.outbound = []; peer.outboundBytes = 0;
+        const waitingSessionIds = [...this.awaitingInteraction];
+        if (waitingSessionIds.length > 0) {
+          this.track(run, (async () => {
+            for (const waitingId of waitingSessionIds) {
+              if (signal.aborted || peer.desktopClientId) return;
+              await this.sendActiveSessionInteractions(peer, waitingId, owner, call, () => !signal.aborted && !peer.desktopClientId);
+            }
+          })().catch(() => {}));
+        }
         // Connection readiness does not depend on provider catalogs or command discovery.
         this.scheduleComposer(run, peer);
       })().catch(error => { peer.ready = true; peer.outbound = []; peer.outboundBytes = 0; if (!peer.desktopClientId) this.socketError(peer, error); });
@@ -2181,6 +2190,8 @@ export class MobileBridgeService {
       if (peer.follows.get(sessionId) !== follow || follow.generation !== generation) return;
       if (replay) {
         for (const frame of replay) this.sendPeer(peer, frame);
+        await this.sendActiveSessionInteractions(peer, sessionId, owner, call, current);
+        if (!current()) return;
         follow.snapshotting = false;
         follow.revision = replay.length ? Number(replay.at(-1)!.revision) : cursor.revision;
         follow.pending = []; follow.pendingBytes = 0;
@@ -3037,7 +3048,7 @@ export class MobileBridgeService {
     this.syncAwaitingSession(id);
     if (this.clearUnreadSessions([id])) this.scheduleUnreadStateBroadcast();
   }
-  publishTaskNotice(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
+  publishTaskNotice(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; previewText?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
     this.publishPushNotice(sessionId, failed ? 'failed' : 'done', turnId, false, { ...options, ...(turnId ? { turnId } : {}) });
   }
   private rememberTitle(sessionId: string, rawTitle: unknown): void {
@@ -3078,7 +3089,14 @@ export class MobileBridgeService {
     kind: MobilePushKind,
     key: string,
     resolved = false,
-    options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean; turnId?: string },
+    options?: {
+      title?: string;
+      previewText?: string;
+      permissionPreview?: MobilePushPermissionPreview;
+      authFailed?: boolean;
+      channelDelivered?: boolean;
+      turnId?: string;
+    },
   ): void {
     const run = this.run, current = this.deps.account();
     if (!run?.relay || !run.config.enabled || !run.account || run.account.userId !== current?.userId || run.account.token !== current.token
@@ -3086,6 +3104,15 @@ export class MobileBridgeService {
     const eventId = `${kind}:${sessionId}:${key}`;
     const suppressed = !resolved && this.shouldSuppressPushNotice(sessionId, kind, options);
     if (suppressed) this.rememberSuppressedNotice(eventId);
+    const previewText = !(resolved || suppressed) && (kind === 'done' || kind === 'failed')
+      ? sanitizeMobilePushPreviewText(options?.previewText, 240)
+      : undefined;
+    const turnId = !(resolved || suppressed) && typeof options?.turnId === 'string' && options.turnId.length > 0 && options.turnId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(options.turnId)
+      ? options.turnId
+      : undefined;
+    const permissionPreview = !(resolved || suppressed) && kind === 'permission'
+      ? options?.permissionPreview
+      : undefined;
     // When desktop suppresses a notice (for example a Bot-managed Worker turn or an
     // actively focused desktop chat), send a `resolved: true` fence instead of dropping
     // it silently. Otherwise connected phones receiving the WebSocket `engine_event`
@@ -3095,7 +3122,14 @@ export class MobileBridgeService {
       kind,
       eventId,
       occurredAt: Date.now(),
-      ...(resolved || suppressed ? { resolved: true } : this.pushMetadata(sessionId, options?.title)),
+      ...(resolved || suppressed
+        ? { resolved: true }
+        : {
+            ...this.pushMetadata(sessionId, options?.title),
+            ...(turnId ? { turnId } : {}),
+            ...(previewText ? { previewText } : {}),
+            ...(permissionPreview ? { permissionPreview } : {}),
+          }),
     });
   }
   publishEngineEvent(event: JsonObject, owner: MobileEngineOwner): void {
@@ -3248,6 +3282,60 @@ export class MobileBridgeService {
     return { ...(kind === 'permission' ? { toolName: null, message: null } : {}), ...card, ...(kind === 'elicit' && card.type ? { elicitationType: card.type } : {}),
       type: kind + '_pending', sessionId, requestId, responseChannel: kind };
   }
+  private permissionPushPreview(frame: JsonObject): MobilePushPermissionPreview | undefined {
+    const rawTool = string(frame.toolName).trim();
+    if (!rawTool || ['AskUserQuestion', 'ask_user', 'ask_user_async', 'request_user_input'].includes(rawTool)) {
+      return undefined;
+    }
+    const requestId = nonempty(frame.requestId);
+    const toolName = sanitizeMobilePushLabel(rawTool, 80);
+    if (!requestId || requestId.length > 256 || /[\u0000-\u001f\u007f]/.test(requestId) || !toolName) return undefined;
+    const input = object(frame.toolInput);
+    const rawTarget = input.command ?? input.file_path ?? input.path ?? input.url ?? input.query ?? input.description;
+    const target = sanitizeMobilePushLabel(rawTarget, 180);
+    const message = sanitizeMobilePushLabel(frame.message, 160);
+    const rawToolCallId = nonempty(frame.toolCallId);
+    const toolCallId = rawToolCallId && rawToolCallId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(rawToolCallId)
+      ? rawToolCallId
+      : undefined;
+    return {
+      requestId,
+      toolName,
+      ...(message ? { message } : {}),
+      ...(target ? { target } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
+    };
+  }
+  private async sendActiveSessionInteractions(
+    peer: Peer,
+    sessionId: string,
+    owner: MobileEngineOwner,
+    call: (channel: typeof MOBILE_DISPATCH_CHANNELS[number], payload: Json) => Promise<Json>,
+    current: () => boolean,
+  ): Promise<void> {
+    if (this.deps.catalogVisible?.(sessionId) === false) return;
+    for (const kind of ['permission', 'elicit'] as const) {
+      const cards = await call((kind + ':pending') as 'permission:pending' | 'elicit:pending', { sessionId }).catch(() => []);
+      if (!current()) return;
+      if (Array.isArray(cards)) {
+        for (const card of cards) {
+          const frame = this.pendingFrame(object(card), owner, kind);
+          if (frame) this.sendPeer(peer, { ...frame, suppressNotification: true });
+        }
+      }
+    }
+    const pendingQuestions = await call('question:pending', { sessionId }).catch(() => []);
+    if (!current()) return;
+    const questionSnapshot = followQuestions(pendingQuestions, sessionId, []);
+    for (const interaction of questionSnapshot.interactions) {
+      this.sendPeer(peer, { ...interaction, suppressNotification: true });
+    }
+    for (const item of questionSnapshot.questions) {
+      const row = object(item), requestId = nonempty(row.requestId), turnId = nonempty(row.turnId);
+      if (requestId) this.questions.set(`${turnId ?? ''}:${requestId}`, { owner, sessionId });
+      this.sendPeer(peer, { type: 'engine_event', event: { ...row, type: 'question_requested', sessionId, suppressNotification: true } });
+    }
+  }
   private publishInteraction(card: JsonObject, owner: MobileEngineOwner, kind: InteractionKind): void {
     const run = this.run; if (!run) return;
     const cardSessionId = nonempty(card.sessionId);
@@ -3263,7 +3351,8 @@ export class MobileBridgeService {
     this.broadcast(run, outgoing, sessionId ?? undefined, () => true, true);
     if (sessionId) {
       this.taskStreams.publish(sessionId, outgoing);
-      this.publishPushNotice(sessionId, pushKind, string(frame.requestId));
+      const permissionPreview = kind === 'permission' ? this.permissionPushPreview(frame) : undefined;
+      this.publishPushNotice(sessionId, pushKind, string(frame.requestId), false, permissionPreview ? { permissionPreview } : undefined);
     }
   }
 }

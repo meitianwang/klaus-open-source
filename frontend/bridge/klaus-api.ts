@@ -368,7 +368,8 @@ expose('klaus', {
   // transient-activation sensitive on custom app origins, while Electron's native
   // clipboard has the exact desktop semantics the UI expects.
   clipboard: {
-    readFilePaths: () => call('clipboard:read-file-paths'),
+    readFilePaths: (options?: { source?: 'clipboard' | 'drag' }) =>
+      options ? call('clipboard:read-file-paths', options) : call('clipboard:read-file-paths'),
     readText: () => call('clipboard:read-text'),
     writeText: (text: string) => call('clipboard:write-text', { text }),
   },

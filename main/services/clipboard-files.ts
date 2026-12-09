@@ -1,13 +1,117 @@
+import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export interface FileClipboardItem {
   readonly types: readonly string[];
   getType(type: string): Promise<unknown>;
 }
+export type DragClipboardImage = {
+  readonly name: string;
+  readonly type: string;
+  readonly base64: string;
+  readonly size: number;
+};
+export type DragClipboardSnapshot = {
+  readonly changeCount: number;
+  readonly paths: string[];
+  readonly images: DragClipboardImage[];
+  readonly text: string;
+};
+export type DragClipboardResult = Omit<DragClipboardSnapshot, 'changeCount'>;
+
 interface Bytes { readonly size: number; arrayBuffer(): Promise<ArrayBuffer> }
 const MAX_BYTES = 2 * 1024 * 1024, MAX_ITEMS = 1024, MAX_PATHS = 4096;
+const MAX_DRAG_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAC_DRAG_PASTEBOARD_SCRIPT = `
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run(argv) {
+  const boardName = (!argv.length || argv[0] === "drag") ? $.NSPasteboardNameDrag : $(String(argv[0]));
+  const pb = $.NSPasteboard.pasteboardWithName(boardName);
+  if (!pb || pb.isNil()) return JSON.stringify({ changeCount: -1, paths: [], images: [], text: "" });
+  const changeCount = Number(pb.changeCount);
+  const items = pb.pasteboardItems;
+  const count = items && !items.isNil() ? Math.min(Number(items.count), 32) : 0;
+  const paths = [];
+  const images = [];
+  const texts = [];
+  for (let i = 0; i < count; i++) {
+    const it = items.objectAtIndex(i);
+    if (!it || it.isNil()) continue;
+    let hasFileUrl = false;
+    const fileUrlStr = it.stringForType($("public.file-url"));
+    if (fileUrlStr && !fileUrlStr.isNil()) {
+      const nsUrl = $.NSURL.URLWithString(fileUrlStr);
+      if (nsUrl && !nsUrl.isNil() && nsUrl.isFileURL) {
+        const filePathUrl = nsUrl.filePathURL;
+        const resolved = (filePathUrl && !filePathUrl.isNil()) ? filePathUrl : nsUrl;
+        const p = ObjC.unwrap(resolved.path);
+        if (typeof p === "string" && p.length > 0) {
+          paths.push(p);
+          hasFileUrl = true;
+        }
+      }
+    }
+    if (hasFileUrl) continue;
+    let imgData = it.dataForType($("public.png"));
+    let mime = "image/png", ext = "png";
+    if (!imgData || imgData.isNil()) {
+      const jpg = it.dataForType($("public.jpeg"));
+      if (jpg && !jpg.isNil()) {
+        imgData = jpg; mime = "image/jpeg"; ext = "jpg";
+      }
+    }
+    if (!imgData || imgData.isNil()) {
+      const tiff = it.dataForType($("public.tiff"));
+      if (tiff && !tiff.isNil() && Number(tiff.length) <= 40 * 1024 * 1024) {
+        const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+        if (rep && !rep.isNil()) {
+          imgData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+        }
+      }
+    }
+    if (imgData && !imgData.isNil()) {
+      const byteLen = Number(imgData.length);
+      if (byteLen > 0 && byteLen <= ${MAX_DRAG_IMAGE_BYTES}) {
+        const b64 = ObjC.unwrap(imgData.base64EncodedStringWithOptions(0));
+        if (typeof b64 === "string" && b64.length > 0) {
+          images.push({ name: "dropped-image-" + (images.length + 1) + "." + ext, type: mime, base64: b64, size: byteLen });
+          continue;
+        }
+      }
+    }
+    const plain = it.stringForType($("public.utf8-plain-text"));
+    if (plain && !plain.isNil()) {
+      const unwrapped = ObjC.unwrap(plain);
+      if (typeof unwrapped === "string" && unwrapped.trim()) texts.push(unwrapped);
+    }
+  }
+  return JSON.stringify({ changeCount, paths, images, text: texts.join("\\n") });
+}
+`;
+
+export async function readMacDragPasteboard(pasteboardName = 'drag'): Promise<DragClipboardSnapshot> {
+  const { stdout } = await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_DRAG_PASTEBOARD_SCRIPT, pasteboardName], {
+    timeout: 4000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const parsed = JSON.parse(stdout.trim() || '{}') as Partial<DragClipboardSnapshot>;
+  const changeCount = typeof parsed.changeCount === 'number' && Number.isFinite(parsed.changeCount) ? parsed.changeCount : -1;
+  const paths = Array.isArray(parsed.paths) ? parsed.paths.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
+  const images = Array.isArray(parsed.images)
+    ? parsed.images.filter((img): img is DragClipboardImage =>
+      !!img && typeof img.name === 'string' && typeof img.type === 'string'
+      && typeof img.base64 === 'string' && img.base64.length > 0
+      && typeof img.size === 'number' && img.size > 0 && img.size <= MAX_DRAG_IMAGE_BYTES)
+    : [];
+  const text = typeof parsed.text === 'string' ? parsed.text : '';
+  return { changeCount, paths, images, text };
+}
 
 /** Electron 44 maps native copied-file lists to text/uri-list on all three platforms. */
 export function clipboardPaths(text: string, platform: NodeJS.Platform = process.platform): string[] {
@@ -51,11 +155,14 @@ function fileFormat(type: string): boolean {
 /** Read only file formats; ordinary text, images and bookmark payloads are never opened. */
 export class ClipboardFiles {
   private active: Promise<string[]> | undefined;
+  private activeDrag: Promise<DragClipboardResult> | undefined;
+  private lastConsumedDragChangeCount: number | null = null;
   private closing = false;
   constructor(private readonly deps: {
     read(): Promise<readonly FileClipboardItem[]>;
     platform?: NodeJS.Platform;
     isFile?(path: string): Promise<boolean>;
+    readDragPasteboard?(): Promise<DragClipboardSnapshot>;
   }) {}
 
   read(): Promise<string[]> {
@@ -67,6 +174,50 @@ export class ClipboardFiles {
       return paths;
     }).finally(() => { if (this.active === done) this.active = undefined; });
     this.active = done; return done;
+  }
+
+  readDrag(): Promise<DragClipboardResult> {
+    if (this.closing) return Promise.reject(new Error('clipboard-service-closed'));
+    if (this.activeDrag) return this.activeDrag;
+    const done = this.collectDrag().then(result => {
+      if (this.closing) throw new Error('clipboard-service-closed');
+      return result;
+    }).finally(() => { if (this.activeDrag === done) this.activeDrag = undefined; });
+    this.activeDrag = done;
+    return done;
+  }
+
+  private async collectDrag(): Promise<DragClipboardResult> {
+    const platform = this.deps.platform ?? process.platform;
+    const reader = this.deps.readDragPasteboard ?? (platform === 'darwin' ? () => readMacDragPasteboard('drag') : undefined);
+    if (!reader) return { paths: [], images: [], text: '' };
+    let snapshot: DragClipboardSnapshot;
+    try {
+      snapshot = await reader();
+    } catch {
+      return { paths: [], images: [], text: '' };
+    }
+    if (this.closing) throw new Error('clipboard-service-closed');
+    if (snapshot.changeCount < 0 || snapshot.changeCount === this.lastConsumedDragChangeCount) {
+      return { paths: [], images: [], text: '' };
+    }
+    this.lastConsumedDragChangeCount = snapshot.changeCount;
+    const normalizedCandidates = snapshot.paths.length
+      ? clipboardPaths(snapshot.paths.join('\n'), platform)
+      : [];
+    const isFile = this.deps.isFile ?? (async (path: string) => (await stat(path)).isFile());
+    const validPaths: string[] = [];
+    for (let offset = 0; offset < normalizedCandidates.length; offset += 16) {
+      if (this.closing) throw new Error('clipboard-service-closed');
+      const part = normalizedCandidates.slice(offset, offset + 16);
+      const accepted = await Promise.all(part.map(path => isFile(path).catch(() => false)));
+      part.forEach((path, index) => { if (accepted[index]) validPaths.push(path); });
+    }
+    return {
+      paths: validPaths,
+      images: snapshot.images.slice(0, 20),
+      text: validPaths.length === 0 && snapshot.images.length === 0 ? snapshot.text.slice(0, MAX_BYTES) : '',
+    };
   }
   private async collect(): Promise<string[]> {
     const items = await this.deps.read();
@@ -106,10 +257,11 @@ export class ClipboardFiles {
   }
   async close(deadlineMs = 5000): Promise<void> {
     this.closing = true;
-    if (!this.active) return;
+    const pending = [this.active, this.activeDrag].filter(Boolean);
+    if (!pending.length) return;
     let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([this.active.catch(() => {}), new Promise<never>((_, reject) => {
+      await Promise.race([Promise.allSettled(pending), new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Clipboard access did not finish before the shutdown deadline')), deadlineMs);
       })]);
     } finally { if (timer) clearTimeout(timer); }

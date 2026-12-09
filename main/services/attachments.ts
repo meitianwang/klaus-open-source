@@ -1,9 +1,12 @@
 import { mediaInputMime, MEDIA_INPUT_FILE_LIMIT } from '../../shared/media-input';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, rm, type FileHandle } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, realpath, rename, rm, stat as fsStat, writeFile, type FileHandle } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { Json } from '../ipc/contract';
 import { BINARY_KEY, decodeBinary } from '../ipc/binary';
 import { IpcHandlerError } from '../ipc/registry';
@@ -12,26 +15,123 @@ import { managedPath } from './extensions/file-store';
 import { object, string, type JsonObject } from './service-types';
 import type { WorkspaceStore } from './workspaces';
 
+const execFileAsync = promisify(execFile);
+const nodeRequire = createRequire(__filename);
+
 export const IMAGE_UPLOAD_LIMIT = 10 * 1024 * 1024;
 export const FILE_UPLOAD_LIMIT = 45 * 1024 * 1024;
 const INLINE_TOTAL_LIMIT = 45 * 1024 * 1024;
 const IMAGE_TYPES: Record<string, string> = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp' };
 const IMAGE_ALIASES: Record<string, string> = { 'image/jpg': 'image/jpeg', 'image/x-png': 'image/png' };
+const TRANSCODABLE_IMAGE_TYPES: Record<string, string> = {
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  heic: 'image/heic',
+  heif: 'image/heif',
+};
+const TRANSCODABLE_IMAGE_ALIASES: Record<string, string> = {
+  'image/x-ms-bmp': 'image/bmp',
+};
+const CONTAINER_IMAGE_EXTENSIONS = new Set(['pic', 'pic_hd']);
 const TEXT_EXTENSIONS = new Set('md markdown txt log json jsonl csv tsv xml html htm js ts tsx jsx py rs java c cpp h yaml yml toml sh css'.split(' '));
 const mimeBase = (mime: string): string => mime.split(';', 1)[0]!.trim().toLowerCase();
 const extension = (name: string): string => extname(name.split(/[/\\]/).at(-1) ?? '').slice(1).toLowerCase();
 const imageMime = (mime: string): string | undefined => IMAGE_ALIASES[mime] ?? (Object.values(IMAGE_TYPES).includes(mime) ? mime : undefined);
+const transcodableImageMime = (mime: string): string | undefined =>
+  TRANSCODABLE_IMAGE_ALIASES[mime] ?? (Object.values(TRANSCODABLE_IMAGE_TYPES).includes(mime) ? mime : undefined);
+
+interface DetectedRasterFormat {
+  readonly mime: string;
+  readonly ext: string;
+  readonly transcode: boolean;
+}
+
+export function detectRasterMagic(header: Uint8Array): DetectedRasterFormat | undefined {
+  if (header.length >= 8
+      && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
+      && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) {
+    return { mime: 'image/png', ext: 'png', transcode: false };
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg', transcode: false };
+  }
+  if (header.length >= 6
+      && header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38
+      && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61) {
+    return { mime: 'image/gif', ext: 'gif', transcode: false };
+  }
+  if (header.length >= 12
+      && header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46
+      && header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50) {
+    return { mime: 'image/webp', ext: 'webp', transcode: false };
+  }
+  if (header.length >= 2 && header[0] === 0x42 && header[1] === 0x4d) {
+    return { mime: 'image/bmp', ext: 'bmp', transcode: true };
+  }
+  if (header.length >= 4
+      && ((header[0] === 0x49 && header[1] === 0x49 && header[2] === 0x2a && header[3] === 0x00)
+        || (header[0] === 0x4d && header[1] === 0x4d && header[2] === 0x00 && header[3] === 0x2a))) {
+    return { mime: 'image/tiff', ext: 'tiff', transcode: true };
+  }
+  if (header.length >= 12
+      && header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70) {
+    const brand = Buffer.from(header.subarray(8, 12)).toString('ascii').toLowerCase();
+    if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
+      return { mime: 'image/heic', ext: 'heic', transcode: true };
+    }
+  }
+  return undefined;
+}
+
+function replaceExtensionWith(name: string, nextExt: string): string {
+  const base = basename(name) || 'image';
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return `${stem}.${nextExt}`;
+}
+
+async function transcodeRasterToPng(sourcePath: string, outputPngPath: string): Promise<void> {
+  try {
+    const electron = nodeRequire('electron') as { nativeImage?: { createFromPath(path: string): { isEmpty(): boolean; toPNG(): Buffer } } };
+    if (electron && typeof electron === 'object' && electron.nativeImage?.createFromPath) {
+      const decoded = electron.nativeImage.createFromPath(sourcePath);
+      if (!decoded.isEmpty()) {
+        const pngBytes = decoded.toPNG();
+        if (pngBytes.length > 0) {
+          await writeFile(outputPngPath, pngBytes, { mode: 0o600 });
+          return;
+        }
+      }
+    }
+  } catch {
+    // Electron nativeImage is unavailable under bare Node test runners or lacks codec support (e.g. HEIC).
+  }
+  if (process.platform === 'darwin') {
+    await execFileAsync('/usr/bin/sips', ['-s', 'format', 'png', sourcePath, '--out', outputPngPath], {
+      timeout: 15_000,
+    });
+    await chmod(outputPngPath, 0o600);
+    return;
+  }
+  throw new IpcHandlerError('UNSUPPORTED_ATTACHMENT', 'Unable to transcode raster image format to PNG');
+}
+
 export function uploadMime(name: string, declared = ''): string {
   const type = mimeBase(declared);
-  if (type && type !== 'application/octet-stream') return type;
+  if (type && type !== 'application/octet-stream') return TRANSCODABLE_IMAGE_ALIASES[type] ?? type;
   const ext = extension(name);
-  if (type) return IMAGE_TYPES[ext] ?? type;
-  return IMAGE_TYPES[ext] ?? ({ svg: 'image/svg+xml', pdf: 'application/pdf', txt: 'text/plain', md: 'text/plain', log: 'text/plain',
+  if (type) return IMAGE_TYPES[ext] ?? TRANSCODABLE_IMAGE_TYPES[ext] ?? type;
+  return IMAGE_TYPES[ext] ?? TRANSCODABLE_IMAGE_TYPES[ext] ?? ({ svg: 'image/svg+xml', pdf: 'application/pdf', txt: 'text/plain', md: 'text/plain', log: 'text/plain',
     json: 'application/json', csv: 'text/csv', html: 'text/html', htm: 'text/html', xml: 'application/xml' } as Record<string, string>)[ext] ?? 'application/octet-stream';
 }
 export function uploadLimit(name: string, mime: string): number {
   const type = mimeBase(mime);
-  return (type ? imageMime(type) : IMAGE_TYPES[extension(name)]) ? IMAGE_UPLOAD_LIMIT : FILE_UPLOAD_LIMIT;
+  return (type
+    ? (imageMime(type) ?? transcodableImageMime(type))
+    : (IMAGE_TYPES[extension(name)] ?? TRANSCODABLE_IMAGE_TYPES[extension(name)]))
+    ? IMAGE_UPLOAD_LIMIT
+    : FILE_UPLOAD_LIMIT;
 }
 function textLike(name: string, mime: string): boolean {
   const type = mimeBase(mime);
@@ -209,8 +309,10 @@ export class AttachmentService {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const id = randomUUID(), ext = extension(name), fallback = Object.entries(IMAGE_TYPES).find(([, type]) => type === imageMime(mimeBase(mime)))?.[0] ?? (mimeBase(mime) === 'application/pdf' ? 'pdf' : '');
     const suffix = /^[\p{L}\p{N}_-]{1,24}$/u.test(ext) ? '.' + ext : fallback ? '.' + fallback : '';
-    const path = join(dir, id + suffix), temporary = join(dir, '.' + id + '.tmp'), output = await open(temporary, 'wx', 0o600);
+    const path = join(dir, id + suffix), temporary = join(dir, '.' + id + '.tmp'), pngTemporary = join(dir, '.' + id + '.png.tmp'), output = await open(temporary, 'wx', 0o600);
     let size = 0, lines = 0, last: number | undefined;
+    const header = Buffer.alloc(32);
+    let headerFilled = 0;
     const textual = textLike(name, mime);
     try {
       const before = source instanceof Uint8Array ? undefined : await source.stat();
@@ -225,6 +327,11 @@ export class AttachmentService {
           bytes = chunk.subarray(0, result.bytesRead);
         }
         if (!bytes.length) break;
+        if (headerFilled < header.length) {
+          const take = Math.min(header.length - headerFilled, bytes.length);
+          header.set(bytes.subarray(0, take), headerFilled);
+          headerFilled += take;
+        }
         size += bytes.length; if (size > limit) throw new IpcHandlerError('UPLOAD_TOO_LARGE', 'file_too_large');
         if (textual) lines = countLines(bytes, lines); last = bytes.at(-1);
         await output.writeFile(bytes);
@@ -233,10 +340,37 @@ export class AttachmentService {
         const after = await source.stat();
         if (size !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new IpcHandlerError('UPLOAD_CHANGED', 'The source file changed while uploading');
       }
-      await output.sync(); await output.close(); await rename(temporary, path);
+      await output.sync(); await output.close();
+      const baseMime = mimeBase(mime);
+      const magic = detectRasterMagic(header.subarray(0, headerFilled));
+      const declaredTranscodable = Boolean(transcodableImageMime(baseMime) || TRANSCODABLE_IMAGE_TYPES[ext]);
+      const isContainerCandidate = CONTAINER_IMAGE_EXTENSIONS.has(ext) && (!baseMime || baseMime === 'application/octet-stream');
+      if (declaredTranscodable || (isContainerCandidate && magic?.transcode)) {
+        if (size < 1) throw new IpcHandlerError('UNSUPPORTED_ATTACHMENT', 'Empty raster image cannot be transcoded');
+        await transcodeRasterToPng(temporary, pngTemporary);
+        const pngInfo = await fsStat(pngTemporary);
+        if (pngInfo.size < 1 || pngInfo.size > IMAGE_UPLOAD_LIMIT) {
+          throw new IpcHandlerError('UPLOAD_TOO_LARGE', 'file_too_large');
+        }
+        const pngPath = join(dir, id + '.png');
+        const pngName = replaceExtensionWith(name, 'png');
+        await rename(pngTemporary, pngPath);
+        await rm(temporary, { force: true });
+        await this.rememberUpload(pngPath, pngName, 'image/png');
+        return { path: pngPath, id, name: pngName, type: 'image/png', size: pngInfo.size, lineCount: null };
+      }
+      if (isContainerCandidate && magic && !magic.transcode) {
+        if (size > IMAGE_UPLOAD_LIMIT) throw new IpcHandlerError('UPLOAD_TOO_LARGE', 'file_too_large');
+        const promotedPath = join(dir, `${id}.${magic.ext}`);
+        const promotedName = replaceExtensionWith(name, magic.ext);
+        await rename(temporary, promotedPath);
+        await this.rememberUpload(promotedPath, promotedName, magic.mime);
+        return { path: promotedPath, id, name: promotedName, type: magic.mime, size, lineCount: null };
+      }
+      await rename(temporary, path);
       await this.rememberUpload(path, name, mime);
       return { path, id, name, type: mime, size, lineCount: textual ? size ? lines + (last === 10 ? 0 : 1) : 0 : null };
-    } finally { await output.close(); await rm(temporary, { force: true }); }
+    } finally { await output.close(); await rm(temporary, { force: true }); await rm(pngTemporary, { force: true }); }
   }
   upload(payload: JsonObject): Promise<Json> {
     const name = string(payload.name) || 'upload', mime = uploadMime(name, string(payload.type)), limit = uploadLimit(name, mime);
@@ -256,11 +390,27 @@ export class AttachmentService {
       return { path: /[/\\]$/.test(path) ? path : `${path}/`, name, type: 'inode/directory', size: 0, lineCount: null };
     }
     if (!info.isFile()) throw new Error('not_file');
-    const mime = uploadMime(name);
-    if (imageMime(mimeBase(mime))) {
+    const mime = uploadMime(name), base = mimeBase(mime), ext = extension(name);
+    if (imageMime(base) || transcodableImageMime(base)) {
       const source = await regularFile(path);
       try { return await this.store(name, mime, source); }
       finally { await source.close(); }
+    }
+    if (CONTAINER_IMAGE_EXTENSIONS.has(ext) && info.size >= 3 && info.size <= IMAGE_UPLOAD_LIMIT) {
+      const probe = await regularFile(path);
+      let isMagicRaster = false;
+      try {
+        const header = Buffer.alloc(32);
+        const { bytesRead } = await probe.read(header, 0, header.length, 0);
+        isMagicRaster = Boolean(detectRasterMagic(header.subarray(0, bytesRead)));
+      } finally {
+        await probe.close();
+      }
+      if (isMagicRaster) {
+        const source = await regularFile(path);
+        try { return await this.store(name, mime, source); }
+        finally { await source.close(); }
+      }
     }
     let lineCount: number | null = null;
     if (textLike(name, mime) && info.size <= 256 * 1024) {

@@ -16,7 +16,7 @@ export interface NotificationDeps {
   log(message: string): void;
   /** Renderer-facing broadcast; friend arrivals ride it so open windows can toast and count unread. */
   broadcast?(channel: string, payload: Json): void;
-  mobileOutcome?(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void;
+  mobileOutcome?(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; previewText?: string; authFailed?: boolean; channelDelivered?: boolean }): void;
   pendingPresentation?(sessionId: string, terminalId: string): boolean;
   suppressOutcome?(sessionId: string, turnId?: string): boolean;
 }
@@ -174,7 +174,11 @@ export class DesktopNotifications {
     const summary = notificationSummary(body);
     if (!summary) return;
     const resolvedTitle = title || this.titles.get(id);
-    if (turnId) this.mobileOutcome(id, turnId, failed, { ...(resolvedTitle ? { title: resolvedTitle } : {}), ...(channelDelivered ? { channelDelivered: true } : {}) });
+    if (turnId) this.mobileOutcome(id, turnId, failed, {
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      ...(body.trim() ? { previewText: body } : {}),
+      ...(channelDelivered ? { channelDelivered: true } : {}),
+    });
     if (!channelDelivered && this.suppressOutcome(id, turnId)) return;
     this.deliver({ sessionId: id,
       title: notificationSummary(resolvedTitle || `${this.chinese() ? '任务' : 'Task'} ${id.slice(0, 8)}`, NOTIFICATION_TITLE_CHARS),
@@ -191,7 +195,7 @@ export class DesktopNotifications {
       return false;
     }
   }
-  private mobileOutcome(id: string, turnId: string, failed: boolean, options?: { title?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
+  private mobileOutcome(id: string, turnId: string, failed: boolean, options?: { title?: string; previewText?: string; authFailed?: boolean; channelDelivered?: boolean }): void {
     try { this.deps.mobileOutcome?.(id, turnId, failed, options); } catch { this.deps.log('Mobile outcome notification failed'); }
   }
   private terminalOutcome(id: string, failed: boolean, body: string, turnId: string): void {

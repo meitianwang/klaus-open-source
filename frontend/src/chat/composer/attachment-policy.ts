@@ -12,17 +12,40 @@
 // each for File objects and for disk paths). Written out four times it drifts,
 // and it already had: the path-based entry point never checked size at all.
 
-/** Extensions the model can receive as an inline image content part. */
-const INLINE_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp']
+/** Extensions browsers can render directly via `URL.createObjectURL` without transcoding. */
+const BROWSER_PREVIEWABLE_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp']
 
-/** MIME types accepted as an inline image, including the legacy `x-png` spelling. */
-const INLINE_IMAGE_MIME_TYPES = [
+/** Raster image extensions accepted for inline delivery (host transcodes non-web formats to PNG). */
+const INLINE_IMAGE_EXTENSIONS = [
+  ...BROWSER_PREVIEWABLE_IMAGE_EXTENSIONS,
+  'bmp',
+  'tif',
+  'tiff',
+  'heic',
+  'heif',
+]
+
+/** Opaque cache extensions (such as desktop IM image caches) inspected by magic bytes on upload. */
+const INSPECTABLE_IMAGE_CONTAINER_EXTENSIONS = ['pic', 'pic_hd']
+
+/** MIME types browsers can preview directly before host upload finishes. */
+const BROWSER_PREVIEWABLE_IMAGE_MIME_TYPES = [
   'image/jpeg',
   'image/jpg',
   'image/png',
   'image/x-png',
   'image/gif',
   'image/webp',
+]
+
+/** MIME types accepted as an inline image, including formats transcoded to PNG by the host. */
+const INLINE_IMAGE_MIME_TYPES = [
+  ...BROWSER_PREVIEWABLE_IMAGE_MIME_TYPES,
+  'image/bmp',
+  'image/x-ms-bmp',
+  'image/tiff',
+  'image/heic',
+  'image/heif',
 ]
 
 /** Inlined bytes ride inside the message, so this cap is about the request. */
@@ -52,6 +75,23 @@ export function isInlineImage(name: string, mimeType?: string | null): boolean {
   const mime = String(mimeType || '').toLowerCase().split(';')[0].trim()
   if (mime) return INLINE_IMAGE_MIME_TYPES.includes(mime)
   return INLINE_IMAGE_EXTENSIONS.includes(extensionOf(name))
+}
+
+/** Whether the browser can render a local `blob:` preview before host transcoding completes. */
+export function isBrowserPreviewableImage(name: string, mimeType?: string | null): boolean {
+  const mime = String(mimeType || '').toLowerCase().split(';')[0].trim()
+  if (mime) return BROWSER_PREVIEWABLE_IMAGE_MIME_TYPES.includes(mime)
+  return BROWSER_PREVIEWABLE_IMAGE_EXTENSIONS.includes(extensionOf(name))
+}
+
+/**
+ * Whether an opaque cache file (such as `.pic` / `.pic_hd`) should be uploaded so the host
+ * can inspect its magic bytes and promote genuine raster images to inline image attachments.
+ */
+export function isInspectableImageContainer(name: string, mimeType?: string | null): boolean {
+  const mime = String(mimeType || '').toLowerCase().split(';')[0].trim()
+  if (mime && mime !== 'application/octet-stream') return false
+  return INSPECTABLE_IMAGE_CONTAINER_EXTENSIONS.includes(extensionOf(name))
 }
 
 /** Byte ceiling for this attachment, which depends on how it will be delivered. */

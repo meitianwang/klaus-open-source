@@ -479,6 +479,16 @@
             <span id="worktree-availability-message" class="composer-status-row-title"></span>
             <button id="worktree-availability-action" type="button" hidden></button>
           </div>
+          <div id="approval-return-bar" class="approval-return-bar composer-status-row" role="status" hidden>
+            <span id="approval-return-message" class="composer-status-row-title"></span>
+            <span class="approval-return-actions">
+              <button id="approval-return-action" class="approval-return-action" type="button">
+                <span id="approval-return-action-label" class="approval-return-action-label"></span>
+                <kbd id="approval-return-shortcut" class="approval-return-shortcut"></kbd>
+              </button>
+              <button id="approval-return-dismiss" class="approval-return-dismiss" type="button" aria-label="Dismiss">×</button>
+            </span>
+          </div>
           <div id="follow-up-queue" class="follow-up-queue" hidden></div>
         </div>
         <!-- Run context row ("运行于" strip): working directory,

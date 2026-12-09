@@ -6,19 +6,42 @@ import { describe, expect, test } from 'bun:test'
 import {
   attachmentSizeRejection,
   formatAttachmentSize,
+  isBrowserPreviewableImage,
   isInlineImage,
+  isInspectableImageContainer,
   maxAttachmentBytes,
   MAX_INLINE_IMAGE_BYTES,
   MAX_REFERENCED_FILE_BYTES,
 } from './attachment-policy'
 
 describe('isInlineImage', () => {
-  test('accepts the image types the model takes as a content part', () => {
+  test('accepts the image types the model takes as a content part (including host-transcoded raster formats)', () => {
     expect(isInlineImage('a.png')).toBe(true)
     expect(isInlineImage('a.JPG')).toBe(true)
     expect(isInlineImage('a.jpeg')).toBe(true)
     expect(isInlineImage('a.gif')).toBe(true)
     expect(isInlineImage('a.webp')).toBe(true)
+    expect(isInlineImage('a.tiff')).toBe(true)
+    expect(isInlineImage('a.tif')).toBe(true)
+    expect(isInlineImage('a.bmp')).toBe(true)
+    expect(isInlineImage('a.heic')).toBe(true)
+    expect(isInlineImage('a.heif')).toBe(true)
+    expect(isInlineImage('x', 'image/tiff')).toBe(true)
+    expect(isInlineImage('x', 'image/x-ms-bmp')).toBe(true)
+    expect(isInlineImage('x', 'image/heic')).toBe(true)
+  })
+
+  test('distinguishes browser-previewable images from host-transcoded and inspectable container formats', () => {
+    expect(isBrowserPreviewableImage('a.png')).toBe(true)
+    expect(isBrowserPreviewableImage('a.webp', 'image/webp')).toBe(true)
+    expect(isBrowserPreviewableImage('a.tiff')).toBe(false)
+    expect(isBrowserPreviewableImage('a.heic', 'image/heic')).toBe(false)
+    expect(isBrowserPreviewableImage('a.bmp', 'image/bmp')).toBe(false)
+
+    expect(isInspectableImageContainer('cache.pic')).toBe(true)
+    expect(isInspectableImageContainer('cache.pic_hd', 'application/octet-stream')).toBe(true)
+    expect(isInspectableImageContainer('cache.pic', 'text/plain')).toBe(false)
+    expect(isInspectableImageContainer('notes.txt')).toBe(false)
   })
 
   test('trusts the MIME type over the filename when one is present', () => {

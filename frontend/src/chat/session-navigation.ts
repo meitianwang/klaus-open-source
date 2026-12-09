@@ -12,6 +12,10 @@ export class SessionNavigation {
 
   canMove(delta: number): boolean { return this.index + delta >= 0 && this.index + delta < this.entries.length }
 
+  peek(delta: number): string | null | undefined {
+    return this.canMove(delta) ? this.entries[this.index + delta] : undefined
+  }
+
   move(delta: number): string | null | undefined {
     if (!this.canMove(delta)) return undefined
     this.index += delta

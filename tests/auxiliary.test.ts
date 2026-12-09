@@ -427,6 +427,74 @@ h.test('auxiliary registry owns native file and text clipboard channels with com
   await clipboard.close(); await f.runtime.shutdown();
 });
 
+h.test('drag pasteboard mode deduplicates changeCount and converts macOS TIFF drag items to PNG without touching general clipboard', async () => {
+  const f = quick(), registry = new ChannelRegistry();
+  let fakeSnapshot = {
+    changeCount: 7,
+    paths: ['/tmp/existing.png', '/tmp/missing.png'],
+    images: [{ name: 'dropped-image-1.png', type: 'image/png', base64: 'iVBORw0KGgo=', size: 8 }],
+    text: 'ignored when image exists',
+  };
+  const clipboard = new ClipboardFiles({
+    read: async () => [],
+    platform: 'darwin',
+    isFile: async path => path === '/tmp/existing.png',
+    readDragPasteboard: async () => fakeSnapshot,
+  });
+  const permissions = new SystemPermissions({ platform: 'linux', preferences: {} as Electron.SystemPreferences, openExternal: async () => {} });
+  registerAuxiliaryHandlers(registry, {
+    quickInput: f.runtime,
+    clipboard,
+    textClipboard: { readText: () => '', writeText: () => {} },
+    permissions,
+  });
+  const invoke = (value?: unknown) => registry.lookup('clipboard:read-file-paths')!({
+    role: 'main', senderId: 1, channel: 'clipboard:read-file-paths', args: value === undefined ? [] : [value] as never[],
+  });
+  assert.deepEqual(await invoke(), [], 'default invocation still reads regular file clipboard');
+  const firstDrag = await invoke({ source: 'drag' }) as { paths: string[]; images: unknown[]; text: string };
+  assert.deepEqual(firstDrag.paths, ['/tmp/existing.png']);
+  assert.equal(firstDrag.images.length, 1);
+  assert.equal(firstDrag.text, '');
+  const duplicateDrag = await invoke({ source: 'drag' }) as { paths: string[]; images: unknown[]; text: string };
+  assert.deepEqual(duplicateDrag, { paths: [], images: [], text: '' }, 'identical drag changeCount is never consumed twice');
+  fakeSnapshot = { changeCount: 8, paths: [], images: [], text: 'dragged note' };
+  assert.deepEqual(await invoke({ source: 'drag' }), { paths: [], images: [], text: 'dragged note' });
+
+  if (process.platform === 'darwin') {
+    const { execFileSync } = await import('node:child_process');
+    const { readMacDragPasteboard } = await import('../main/services/clipboard-files');
+    const boardName = `com.klaus.test.drag.${Date.now()}`;
+    try {
+      execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `
+        ObjC.import("AppKit");
+        function run(argv) {
+          const pb = $.NSPasteboard.pasteboardWithName($(argv[0]));
+          pb.clearContents;
+          const img = $.NSImage.alloc.initWithSize($.NSMakeSize(2, 2));
+          img.lockFocus; $.NSColor.blueColor.set; $.NSRectFill($.NSMakeRect(0, 0, 2, 2)); img.unlockFocus;
+          const item = $.NSPasteboardItem.alloc.init;
+          item.setDataForType(img.TIFFRepresentation, $("public.tiff"));
+          pb.writeObjects($.NSArray.arrayWithObject(item));
+        }
+      `, boardName]);
+      const live = await readMacDragPasteboard(boardName);
+      assert.equal(live.images.length, 1, 'live macOS pasteboard converts TIFF drag data to PNG');
+      assert.equal(live.images[0]!.type, 'image/png');
+      assert.equal(Buffer.from(live.images[0]!.base64, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    } finally {
+      execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `
+        ObjC.import("AppKit");
+        function run(argv) {
+          const pb = $.NSPasteboard.pasteboardWithName($(argv[0]));
+          pb.clearContents; pb.releaseGlobally;
+        }
+      `, boardName]);
+    }
+  }
+  await clipboard.close(); await f.runtime.shutdown();
+});
+
 void h.finish(join(root, 'result.json'), 'auxiliary').then(async code => {
   for (const runtime of runtimes) await runtime.shutdown(1000);
   if (code === 0) rmSync(root, { recursive: true, force: true }); else console.error(`auxiliary evidence: ${root}`);

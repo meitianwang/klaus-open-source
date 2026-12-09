@@ -16,6 +16,7 @@ import { configureInlineUserEditing, inlineUserEdits } from './transcript/inline
 import { inlineMessageEditFiles } from './composer/inline-message-edit'
 import { disposeAttachmentObjectUrl, pendingPastedTextEntry, settlePastedTextAttachment } from './composer/attachment-lifecycle'
 import { approvalReviewDenials } from './approval-review-state'
+import { ApprovalReturnTracker } from './approval-return'
 import { SessionNavigation } from './session-navigation'
 import { createAgentTaskSnapshotBuilder } from './agent-task-snapshot'
 import { createAgentTaskSaveGuard } from './agent-task-save-guard'
@@ -143,7 +144,14 @@ import { appendComposerHistory, composerHistoryScope, recalledHistoryIndex, rest
 import { decideComposerPaste } from './composer/clipboard-paste'
 import { composePastedTextRequest, isLargePastedText, pastedCardPreview, pastedReferenceSection, pastedTextPreview, PASTE_RESTORE_CHAR_LIMIT, type PastedTextCard } from './composer/pasted-text'
 import { focusComposerAfterTurn, focusComposerInput, installComposerFocusRecovery } from './composer/focus'
-import { attachmentSizeRejection, formatAttachmentSize, isInlineImage, maxAttachmentBytes } from './composer/attachment-policy'
+import {
+  attachmentSizeRejection,
+  formatAttachmentSize,
+  isBrowserPreviewableImage,
+  isInlineImage,
+  isInspectableImageContainer,
+  maxAttachmentBytes,
+} from './composer/attachment-policy'
 import { pendingEntriesFromPrepare, restoredMessageTextCards, type RestoredMessageDraft } from './composer/sent-message-edit'
 import { mountSlashMenu, type MentionEntry, type SlashMenuActions } from './composer/slash-menu'
 import { createManualCompactController, isManualCompactCommand, manualCompactPresentation, manualCompactQueryAllowed, parseManualCompactInput, withManualCompactCommand } from './composer/manual-compact-command'
@@ -3208,6 +3216,9 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       entry.uploadPath = result.path
       entry.file = { name: result.name || entry.file.name, type: result.type || entry.file.type || '', size: result.size ?? entry.file.size ?? 0 }
       entry.lineCount = result.lineCount ?? null
+      if (!entry.objectUrl && entry.uploadPath && isInlineImage(entry.file.name, entry.file.type)) {
+        entry.objectUrl = klausApi.media?.url?.(entry.uploadPath, sideSurfaceSessionId || undefined) || null
+      }
     } catch (err) {
       const active = sidePendingFiles.includes(entry)
       removeSideAttachment(entry)
@@ -3234,7 +3245,9 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       const rawPath = klausApi.chat?.localFilePath?.(f) || ''
       const localPath = rawPath && !rawPath.includes('\0') ? rawPath : ''
       if (rejectOversizedAttachment(f.name, f.size, f.type, remoteHost ? null : localPath)) continue
-      if (!remoteHost && localPath && !isInlineImage(f.name, f.type)) {
+      const bypassReference = isInlineImage(f.name, f.type)
+        || (typeof isInspectableImageContainer === 'function' && isInspectableImageContainer(f.name, f.type))
+      if (!remoteHost && localPath && !bypassReference) {
         if (!sidePendingFiles.some(candidate => candidate.uploadPath === localPath)) {
           sidePendingFiles.push({ file: f, sourceFile: f, objectUrl: null, uploadPath: localPath, sourcePath: localPath, uploading: false })
           attachedInPlace = true
@@ -3242,7 +3255,10 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
         continue
       }
       const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, ...(localPath ? { sourcePath: localPath } : {}), uploading: true }
-      if (isInlineImage(f.name, f.type)) entry.objectUrl = URL.createObjectURL(f)
+      const canPreviewBlob = typeof isBrowserPreviewableImage === 'function'
+        ? isBrowserPreviewableImage(f.name, f.type)
+        : isInlineImage(f.name, f.type)
+      if (canPreviewBlob) entry.objectUrl = URL.createObjectURL(f)
       sidePendingFiles.push(entry)
       sideUpload(entry)
     }
@@ -3304,6 +3320,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
   })
   sideInput?.addEventListener('paste', handleSideComposerPaste)
   clone.addEventListener('composer-attachment-drop', event => { addSideFiles((event as CustomEvent<File[]>).detail) })
+  clone.addEventListener('composer-file-paths-drop', event => { addSideFilePaths((event as CustomEvent<string[]>).detail) })
   clone.addEventListener('composer-directory-drop', event => {
     for (const entry of (event as CustomEvent<PendingFileEntry[]>).detail) {
       if (!sidePendingFiles.some(file => file.uploadPath === entry.uploadPath)) sidePendingFiles.push(entry)
@@ -9930,6 +9947,113 @@ async function navigateChatHistory(delta: number) {
   } finally { chatNavigationBusy = false; publishNativeMenuState() }
 }
 
+const approvalReturnTracker = new ApprovalReturnTracker()
+let approvalReturnBarBound = false
+
+function noteApprovalReturnSwitch(fromSessionId: string | null, fromHasNewChatDraft: boolean, toSessionId: string) {
+  const waitingCount = typeof sidebarSessionWait === 'function' ? sidebarSessionWait(toSessionId).count : 0
+  approvalReturnTracker.beginSwitch({
+    fromSessionId,
+    fromHasNewChatDraft,
+    toSessionId,
+    targetWaitingCount: waitingCount,
+  })
+}
+
+function clearApprovalReturnState(targetSessionId?: string | null) {
+  if (targetSessionId !== undefined) approvalReturnTracker.clearIfTarget(targetSessionId)
+  else approvalReturnTracker.clear()
+  syncApprovalReturnBar()
+}
+
+function returnToApprovalOrigin() {
+  const activeId = window.currentSessionId
+  const available = availableApprovalReturnSessions()
+  const banner = approvalReturnTracker.visibleBanner({
+    activeSessionId: activeId,
+    activeWaitingCount: activeId ? sidebarSessionWait(activeId).count : 0,
+    availableSessionIds: available,
+  })
+  approvalReturnTracker.clear()
+  syncApprovalReturnBar()
+  if (!banner) return
+  if (banner.origin.kind === 'new-chat') {
+    if (chatNavigation.peek(-1) === null) void navigateChatHistory(-1)
+    else enterNewChatState()
+    return
+  }
+  const returnId = banner.origin.sessionId
+  if (chatNavigation.peek(-1) === returnId) void navigateChatHistory(-1)
+  else void switchSession(returnId)
+}
+
+function availableApprovalReturnSessions(): Set<string> {
+  const ids = new Set<string>(sessions.map(s => s.id))
+  if (typeof getBotsState === 'function') {
+    for (const bot of getBotsState().bots) {
+      if (bot.homeSessionId) ids.add(bot.homeSessionId)
+    }
+  }
+  return ids
+}
+
+function approvalReturnOriginTitle(sessionId: string): string {
+  if (typeof findBotByHomeSessionId === 'function') {
+    const bot = findBotByHomeSessionId(sessionId)
+    if (bot?.name?.trim()) return bot.name.trim()
+  }
+  return sessionDisplayTitle(sessions.find(s => s.id === sessionId))
+}
+
+function syncApprovalReturnBar() {
+  if (typeof document === 'undefined') return
+  const barEl = document.getElementById('approval-return-bar')
+  if (!barEl) return
+  if (!approvalReturnBarBound) {
+    approvalReturnBarBound = true
+    document.getElementById('approval-return-action')?.addEventListener('click', () => {
+      returnToApprovalOrigin()
+    })
+    document.getElementById('approval-return-dismiss')?.addEventListener('click', () => {
+      clearApprovalReturnState()
+    })
+  }
+  if (
+    (typeof activeBotGroupRoomId !== 'undefined' && activeBotGroupRoomId)
+    || (typeof currentNonChatView !== 'undefined' && currentNonChatView !== null)
+  ) {
+    barEl.hidden = true
+    return
+  }
+  const activeId = window.currentSessionId
+  const activeWaitingCount = activeId ? sidebarSessionWait(activeId).count : 0
+  const banner = approvalReturnTracker.visibleBanner({
+    activeSessionId: activeId,
+    activeWaitingCount,
+    availableSessionIds: availableApprovalReturnSessions(),
+  })
+  if (!banner) {
+    barEl.hidden = true
+    return
+  }
+  const messageEl = document.getElementById('approval-return-message')
+  const actionLabelEl = document.getElementById('approval-return-action-label')
+  const shortcutEl = document.getElementById('approval-return-shortcut')
+  const dismissEl = document.getElementById('approval-return-dismiss')
+  if (messageEl) messageEl.textContent = tt('approval_return_ready')
+  if (actionLabelEl) {
+    actionLabelEl.textContent = banner.origin.kind === 'new-chat'
+      ? tt('approval_return_to_new_chat')
+      : tt('approval_return_to_session').replace('{title}', approvalReturnOriginTitle(banner.origin.sessionId))
+  }
+  if (shortcutEl) {
+    const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '')
+    shortcutEl.textContent = isMac ? '⌘[' : 'Ctrl+['
+  }
+  if (dismissEl) dismissEl.setAttribute('aria-label', tt('approval_return_dismiss'))
+  barEl.hidden = false
+}
+
 let lastNativeMenuState = ''
 function publishNativeMenuState() {
   const disabled = (id: string) => (document.getElementById(id) as HTMLButtonElement | null)?.disabled === true
@@ -10026,6 +10150,7 @@ function renderSessionList() {
   syncTitlebarSessionTitle()
   syncSidebarToolbar()
   if (sidebarActivityOpen) renderSidebarActivityView()
+  if (typeof syncApprovalReturnBar === 'function') syncApprovalReturnBar()
 }
 
 function syncBotsSidebarSessions() {
@@ -11400,6 +11525,15 @@ async function switchSession(id: string) {
   // renderSessionList，所以下面紧跟的那次 render 会覆盖到最新状态。
   // 附件同理按会话暂存——不然粘贴的图片会跟着用户跑进下一个会话。
   // stash 不限 id 是否相同：同 id 重入时下面的 restore 会原样取回。
+  const leavingSessionIdForReturn = window.currentSessionId
+  const leavingHasNewChatDraftForReturn = !leavingSessionIdForReturn
+    && (
+      (typeof composedInputDraft === 'function' && Boolean(composedInputDraft()?.text?.trim()))
+      || (typeof pendingFiles !== 'undefined' && Array.isArray(pendingFiles) && pendingFiles.length > 0)
+    )
+  if (leavingSessionIdForReturn !== id && typeof noteApprovalReturnSwitch === 'function') {
+    noteApprovalReturnSwitch(leavingSessionIdForReturn, leavingHasNewChatDraftForReturn, id)
+  }
   if (window.currentSessionId) {
     if (window.currentSessionId !== id) setDraft(window.currentSessionId, composedInputDraft())
     stashPendingFiles(window.currentSessionId)
@@ -11595,6 +11729,7 @@ async function switchSession(id: string) {
   if (hasContent) refreshContextStatsThrottled(id, 0)
   // 切会话立即从缓存重绘顶栏用量 chip（命中则秒出，未命中先隐藏等 fetch）。
   renderContextChip()
+  if (typeof syncApprovalReturnBar === 'function') syncApprovalReturnBar()
   } finally {
     if (turnNavigationLease) turnNavigationController?.resume(turnNavigationLease, window.currentSessionId)
   }
@@ -11606,6 +11741,7 @@ async function switchSession(id: string) {
 // `if (!currentSessionId) await newChat()` 触发 switchSession → 清空 inputEl
 // → finalText 为空气泡的 race。
 function enterNewChatState(options: { workdir?: string | null; workspaceId?: string | null; discardLeavingDraft?: boolean; retainSettings?: boolean; deferWorkspaceLoad?: boolean } = {}) {
+  if (typeof clearApprovalReturnState === 'function') clearApprovalReturnState()
   captureTranscriptViewport(messagesEl)
   visiblePendingSubmissionId = null
   goalInteractions.navigate()
@@ -13092,6 +13228,7 @@ function syncCurrentTranscriptChrome(
 chatStreamStore.subscribe(syncCurrentTranscriptChrome)
 
 async function submitTurnPayload(targetSessionId: string, payload: OutgoingPayload | FollowUpQueueItem, options: { quietError?: boolean; preserveDraft?: boolean; preserveQueueAnchor?: boolean; skipOptimistic?: boolean; pendingSubmission?: PendingComposerSubmission } = {}): Promise<string | null> {
+  if (typeof clearApprovalReturnState === 'function') clearApprovalReturnState(targetSessionId)
   payload.clientMessageId ||= `client:${crypto.randomUUID()}`
   draftOnlySessionIds.delete(targetSessionId)
   userInterruptedSessions.delete(targetSessionId)
@@ -22815,14 +22952,19 @@ function addFiles(files: File[]) {
     const rawPath = klausApi.chat?.localFilePath?.(f) || ''
     const localPath = rawPath && !rawPath.includes('\0') ? rawPath : ''
     if (rejectOversizedAttachment(f.name, f.size, f.type, remoteHost ? null : localPath)) continue
-    if (!remoteHost && localPath && !isInlineImage(f.name, f.type)) {
+    const bypassReference = isInlineImage(f.name, f.type)
+      || (typeof isInspectableImageContainer === 'function' && isInspectableImageContainer(f.name, f.type))
+    if (!remoteHost && localPath && !bypassReference) {
       if (!pendingFiles.some(candidate => candidate.uploadPath === localPath)) {
         pendingFiles.push({ file: f, sourceFile: f, objectUrl: null, uploadPath: localPath, uploadHostId: null, sourcePath: localPath, uploading: false })
       }
       continue
     }
     const entry: PendingFileEntry = { file: f, sourceFile: f, objectUrl: null, uploadPath: null, uploadHostId: null, ...(localPath ? { sourcePath: localPath } : {}), uploading: true }
-    if (isInlineImage(f.name, f.type)) entry.objectUrl = URL.createObjectURL(f)
+    const canPreviewBlob = typeof isBrowserPreviewableImage === 'function'
+      ? isBrowserPreviewableImage(f.name, f.type)
+      : isInlineImage(f.name, f.type)
+    if (canPreviewBlob) entry.objectUrl = URL.createObjectURL(f)
     pendingFiles.push(entry)
     // Upload via IPC — saves to ~/.klaus/uploads/
     uploadFileEntry(entry)
@@ -23160,8 +23302,9 @@ function editMessageFailure(reason: unknown): string {
 
 async function uploadAttachment(entry: PendingFileEntry) {
   if (entry.sourcePath && !entry.sourceFile) {
-    const inlineImage = isInlineImage(entry.file.name, entry.file.type)
-    const result = await klausApi.chat.uploadFilePath(entry.sourcePath, inlineImage ? undefined : { reference: true })
+    const inlineOrInspectable = isInlineImage(entry.file.name, entry.file.type)
+      || (typeof isInspectableImageContainer === 'function' && isInspectableImageContainer(entry.file.name, entry.file.type))
+    const result = await klausApi.chat.uploadFilePath(entry.sourcePath, inlineOrInspectable ? undefined : { reference: true })
     if (result?.ok === false || !result?.path) throw new Error(result?.error || 'upload_failed')
     return result
   }
@@ -23189,6 +23332,9 @@ async function uploadFileEntry(entry: PendingFileEntry) {
     entry.uploadHostId = uploadHost
     entry.file = { name: result.name || entry.file.name, type: result.type || entry.file.type || '', size: result.size ?? entry.file.size ?? 0 }
     entry.lineCount = result.lineCount ?? null
+    if (!entry.objectUrl && entry.uploadPath && isInlineImage(entry.file.name, entry.file.type)) {
+      entry.objectUrl = klausApi.media?.url?.(entry.uploadPath, window.currentSessionId || undefined) || null
+    }
   } catch (err) {
     const active = pendingFiles.includes(entry)
     removeMainAttachment(entry)
@@ -23276,39 +23422,205 @@ function renderPreviews() {
 }
 
 // Drag-drop
+let internalWindowDragActive = false
+document.addEventListener('dragstart', () => { internalWindowDragActive = true }, true)
+document.addEventListener('dragend', () => { internalWindowDragActive = false; dropOverlay.classList.remove('active') }, true)
 document.addEventListener('dragover', (e) => {
-  if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+  if (internalWindowDragActive) return
+  const types = Array.from(e.dataTransfer?.types || [])
+  if (!types.includes('Files') && !types.includes('text/uri-list')) return
   e.preventDefault(); dropOverlay.classList.add('active')
 })
 document.addEventListener('dragleave', (e) => { if (e.relatedTarget === null) dropOverlay.classList.remove('active') })
 function handleComposerFileDrop(e: DragEvent) {
   dropOverlay.classList.remove('active')
-  if (e.defaultPrevented || !Array.from(e.dataTransfer?.types || []).includes('Files')) return
-  e.preventDefault()
-  const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
-  if (target?.closest('.inline-user-edit')) return
-  const { files, directories, orderedFiles } = droppedFileEntries(e.dataTransfer)
-  const botGroupHost = document.querySelector?.<HTMLElement>('#bot-group-room-host:not([hidden])') ?? null
-  if (botGroupHost) {
-    if (files.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: files }))
+  const isInternalDrag = typeof internalWindowDragActive !== 'undefined' && internalWindowDragActive
+  if (isInternalDrag) {
+    internalWindowDragActive = false
     return
   }
-  const ready = directoryEntriesFromDrop(directories)
-  const ordinary = new Set(files)
-  const sideComposer = target?.closest('#side-input-wrapper')
-  for (const file of orderedFiles) {
-    const entry = ready.get(file)
+  const types = Array.from(e.dataTransfer?.types || [])
+  const hasFileType = types.includes('Files')
+  const hasUriType = types.includes('text/uri-list')
+  const hasHtmlType = types.includes('text/html')
+  if (e.defaultPrevented || (!hasFileType && !hasUriType && !hasHtmlType)) return
+  const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
+  if (target?.closest('.inline-user-edit')) return
+
+  const { files, directories, orderedFiles, hadZeroByteFile } = droppedFileEntries(e.dataTransfer)
+  if (!hasFileType && !files.length && !directories.length) {
+    // Only intercept non-Files drops when they actually carry local file:// URIs or inline data:image HTML.
+    const probePaths = filePathsFromClipboardData(e.dataTransfer)
+    const probeHtml = e.dataTransfer?.getData?.('text/html') || ''
+    const hasHtmlLocalOrDataImg = /<img\b[^>]*\bsrc=["'](?:file:\/\/|data:image\/[a-z0-9.+-]+;base64,)/i.test(probeHtml)
+    if (!probePaths.length && !hasHtmlLocalOrDataImg) return
+  }
+  e.preventDefault()
+
+  const botGroupHost = document.querySelector?.<HTMLElement>('#bot-group-room-host:not([hidden])') ?? null
+  const sideComposer = target?.closest('#side-input-wrapper') ?? null
+
+  const deliverRecoveredFilesAndPaths = (recoveredFiles: File[], recoveredPaths: string[]): boolean => {
+    if (!recoveredFiles.length && !recoveredPaths.length) return false
+    if (botGroupHost) {
+      if (recoveredFiles.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: recoveredFiles }))
+      return true
+    }
     if (sideComposer) {
-      if (entry) sideComposer.dispatchEvent(new CustomEvent('composer-directory-drop', { detail: [entry] }))
-      else if (ordinary.has(file)) sideComposer.dispatchEvent(new CustomEvent('composer-attachment-drop', { detail: [file] }))
-    } else if (entry) {
-      if (!pendingFiles.some(candidate => candidate.uploadPath === entry.uploadPath)) pendingFiles.push(entry)
-    } else if (ordinary.has(file)) addFiles([file])
+      if (recoveredFiles.length) sideComposer.dispatchEvent(new CustomEvent('composer-attachment-drop', { detail: recoveredFiles }))
+      if (recoveredPaths.length) sideComposer.dispatchEvent(new CustomEvent('composer-file-paths-drop', { detail: recoveredPaths }))
+      return true
+    }
+    if (recoveredFiles.length) addFiles(recoveredFiles)
+    if (recoveredPaths.length) addFilePaths(recoveredPaths)
+    if (typeof maximizedComposer !== 'undefined' && maximizedComposer?.isEligible()) {
+      maximizedComposer.expand({ focusInput: true })
+    }
+    return true
   }
-  if (!sideComposer && ready.size) { renderPreviews(); updateSendBtn() }
-  if (!sideComposer && orderedFiles.length > 0 && typeof maximizedComposer !== 'undefined' && maximizedComposer?.isEligible()) {
-    maximizedComposer.expand({ focusInput: true })
+
+  const decodeBase64ToFile = (b64: string, name: string, mime: string): File | null => {
+    try {
+      const clean = b64.replace(/[\s=]+/g, '')
+      if (!clean) return null
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+      const out: number[] = []
+      let acc = 0, bits = 0
+      for (let i = 0; i < clean.length; i++) {
+        const idx = alphabet.indexOf(clean[i]!)
+        if (idx < 0) return null
+        acc = (acc << 6) | idx
+        bits += 6
+        if (bits >= 8) {
+          bits -= 8
+          out.push((acc >> bits) & 0xff)
+        }
+      }
+      if (!out.length) return null
+      const bytes = new Uint8Array(out)
+      if (typeof File === 'function') return new File([bytes as unknown as BlobPart], name, { type: mime })
+      return {
+        name,
+        type: mime,
+        size: bytes.byteLength,
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      } as unknown as File
+    } catch {
+      return null
+    }
   }
+
+  if (files.length > 0 || directories.length > 0 || hadZeroByteFile) {
+    if (botGroupHost) {
+      if (files.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: files }))
+      return
+    }
+    const ready = directoryEntriesFromDrop(directories)
+    const ordinary = new Set(files)
+    for (const file of orderedFiles) {
+      const entry = ready.get(file)
+      if (sideComposer) {
+        if (entry) sideComposer.dispatchEvent(new CustomEvent('composer-directory-drop', { detail: [entry] }))
+        else if (ordinary.has(file)) sideComposer.dispatchEvent(new CustomEvent('composer-attachment-drop', { detail: [file] }))
+      } else if (entry) {
+        if (!pendingFiles.some(candidate => candidate.uploadPath === entry.uploadPath)) pendingFiles.push(entry)
+      } else if (ordinary.has(file)) addFiles([file])
+    }
+    if (!sideComposer && ready.size) { renderPreviews(); updateSendBtn() }
+    if (!sideComposer && orderedFiles.length > 0 && typeof maximizedComposer !== 'undefined' && maximizedComposer?.isEligible()) {
+      maximizedComposer.expand({ focusInput: true })
+    }
+    return
+  }
+
+  // Fallback 1: file:// paths in text/uri-list.
+  const uriPaths = filePathsFromClipboardData(e.dataTransfer)
+  if (deliverRecoveredFilesAndPaths([], uriPaths)) return
+
+  // Fallback 2: <img src="file://..."> or <img src="data:image/...;base64,..."> in text/html.
+  const html = e.dataTransfer?.getData?.('text/html') || ''
+  if (html) {
+    const htmlPaths: string[] = []
+    const htmlFiles: File[] = []
+    const imgRegex = /<img\b[^>]*\bsrc=["']([^"']+)["']/gi
+    let match: RegExpExecArray | null
+    while ((match = imgRegex.exec(html)) !== null && htmlPaths.length + htmlFiles.length < 20) {
+      const src = match[1] || ''
+      if (/^file:\/\//i.test(src)) {
+        try {
+          const decoded = decodeURIComponent(new URL(src).pathname)
+          if (decoded) htmlPaths.push(decoded)
+        } catch {}
+      } else {
+        const dataMatch = /^data:(image\/([a-z0-9.+-]+));base64,([A-Za-z0-9+/=\s]+)$/i.exec(src)
+        if (dataMatch) {
+          const mime = dataMatch[1]!.toLowerCase()
+          const rawExt = dataMatch[2]!.toLowerCase().replace(/^x-/, '')
+          const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace(/[^a-z0-9]/g, '') || 'png'
+          const file = decodeBase64ToFile(dataMatch[3]!, `dropped-image-${htmlFiles.length + 1}.${ext}`, mime)
+          if (file) htmlFiles.push(file)
+        }
+      }
+    }
+    if (deliverRecoveredFilesAndPaths(htmlFiles, htmlPaths)) return
+  }
+
+  // Fallback 3: Promised-file / desktop IM drag where Chromium saw `Files` but received 0 File objects.
+  if (!hasFileType) return
+  const plainTextFallback = (e.dataTransfer?.getData?.('text/plain') || '').replace(/\r\n?/g, '\n')
+  const deliverPlainTextOrNotice = (textValue: string) => {
+    const trimmed = textValue.trim()
+    if (!sideComposer && !botGroupHost && trimmed) {
+      if (typeof isLargePastedText === 'function' && isLargePastedText(textValue)) {
+        void attachMainPastedText(textValue)
+      } else if (mainComposerControl) {
+        const start = inputEl.selectionStart ?? inputEl.value.length
+        const end = inputEl.selectionEnd ?? start
+        mainComposerControl.replaceRange(start, end, textValue, 'insertText', 'literal')
+        updateSendBtn()
+        persistComposerDraft()
+      }
+      return
+    }
+    showToast(tt('drop_unreadable_item'))
+  }
+
+  const readDrag = klausApi.clipboard?.readFilePaths
+  if (typeof readDrag !== 'function') {
+    deliverPlainTextOrNotice(plainTextFallback)
+    return
+  }
+  void Promise.resolve(readDrag({ source: 'drag' } as never))
+    .catch(() => null)
+    .then((dragPayload: unknown) => {
+      if (dragPayload && typeof dragPayload === 'object' && !Array.isArray(dragPayload)) {
+        const record = dragPayload as {
+          paths?: string[]
+          images?: Array<{ name?: string; type?: string; base64?: string }>
+          text?: string
+        }
+        const dragPaths = Array.isArray(record.paths) ? record.paths.filter(Boolean) : []
+        const dragFiles: File[] = []
+        if (Array.isArray(record.images)) {
+          for (const img of record.images) {
+            if (!img?.base64) continue
+            const file = decodeBase64ToFile(
+              img.base64,
+              img.name || `dropped-image-${dragFiles.length + 1}.png`,
+              img.type || 'image/png',
+            )
+            if (file) dragFiles.push(file)
+          }
+        }
+        if (deliverRecoveredFilesAndPaths(dragFiles, dragPaths)) return
+        deliverPlainTextOrNotice(plainTextFallback || String(record.text || ''))
+        return
+      }
+      if (Array.isArray(dragPayload) && dragPayload.length > 0) {
+        if (deliverRecoveredFilesAndPaths([], dragPayload.filter((p): p is string => typeof p === 'string' && p.length > 0))) return
+      }
+      deliverPlainTextOrNotice(plainTextFallback)
+    })
 }
 document.addEventListener('drop', handleComposerFileDrop)
 
@@ -23329,22 +23641,28 @@ function directoryEntriesFromDrop(directories: Array<{ name: string; file: File 
 }
 
 // Entry identity distinguishes a directory from an unrelated same-name file.
-function droppedFileEntries(data: DataTransfer | null): { files: File[]; directories: Array<{ name: string; file: File | null }>; orderedFiles: File[] } {
+function droppedFileEntries(data: DataTransfer | null): { files: File[]; directories: Array<{ name: string; file: File | null }>; orderedFiles: File[]; hadZeroByteFile: boolean } {
   const files: File[] = [], directories: Array<{ name: string; file: File | null }> = [], orderedFiles: File[] = []
+  let hadZeroByteFile = false
   const items = Array.from(data?.items || []).filter(item => item.kind === 'file')
   if (!items.length) {
-    const fallback = Array.from(data?.files || []).filter(file => file.size !== 0)
-    return { files: fallback, directories, orderedFiles: fallback }
+    const rawFiles = Array.from(data?.files || [])
+    if (rawFiles.some(file => file.size === 0)) hadZeroByteFile = true
+    const fallback = rawFiles.filter(file => file.size !== 0)
+    return { files: fallback, directories, orderedFiles: fallback, hadZeroByteFile }
   }
   for (const item of items) {
     const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean; name?: string } | null })
       .webkitGetAsEntry?.()
     const file = item.getAsFile()
     if (entry?.isDirectory) directories.push({ name: entry.name || file?.name || '', file })
-    else if (file && file.size !== 0) files.push(file)
+    else if (file) {
+      if (file.size !== 0) files.push(file)
+      else hadZeroByteFile = true
+    }
     if (file) orderedFiles.push(file)
   }
-  return { files, directories, orderedFiles }
+  return { files, directories, orderedFiles, hadZeroByteFile }
 }
 
 function filesFromClipboardData(data: DataTransfer | null) {

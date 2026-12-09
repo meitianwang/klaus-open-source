@@ -125,6 +125,51 @@ h.test('reference-mode uploadPath handles large files in place, directories, tex
     assertEqual(pngResult.error, 'file_too_large', 'oversized image returns file_too_large');
   } finally { await f.attachments.close(); }
 });
+
+h.test('transcodes TIFF and BMP images to private PNG uploads and promotes magic-byte .pic/.pic_hd caches', async () => {
+  const f = await fixture();
+  try {
+    // 1. Magic-byte `.pic` / `.pic_hd` image cache files promote losslessly while non-image `.pic` stays a path reference.
+    const realPngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+      'base64',
+    );
+    const picHdPath = join(f.root, 'msg-cache.pic_hd');
+    await writeFile(picHdPath, realPngBytes);
+    const promoted = object(await f.attachments.uploadPath({ path: picHdPath, reference: true }));
+    assertEqual(promoted.ok, true, 'magic-byte .pic_hd succeeds');
+    assertEqual(promoted.type, 'image/png', '.pic_hd promotes to detected raster MIME');
+    assertEqual(promoted.name, 'msg-cache.png', '.pic_hd stem gets canonical extension');
+    assert((await readFile(String(promoted.path))).equals(realPngBytes), 'promoted .pic_hd preserves exact bytes');
+
+    const nonImagePic = join(f.root, 'program.pic');
+    await writeFile(nonImagePic, 'not an image header\nsecond line\n');
+    const keptReference = object(await f.attachments.uploadPath({ path: nonImagePic, reference: true }));
+    assertEqual(keptReference.ok, true, 'non-image .pic succeeds as reference');
+    assertEqual(keptReference.path, nonImagePic, 'non-image .pic keeps original path without copying');
+    assertEqual(keptReference.type, 'application/octet-stream', 'non-image .pic stays octet-stream');
+
+    if (process.platform === 'darwin') {
+      const { execFileSync } = await import('node:child_process');
+      const seedPng = join(f.root, 'seed.png');
+      await writeFile(seedPng, realPngBytes);
+      for (const [format, ext] of [['tiff', 'tiff'], ['bmp', 'bmp']] as const) {
+        const srcPath = join(f.root, `sample.${ext}`);
+        execFileSync('/usr/bin/sips', ['-s', 'format', format, seedPng, '--out', srcPath], { stdio: 'ignore' });
+        const transcoded = object(await f.attachments.uploadPath({ path: srcPath }));
+        assertEqual(transcoded.ok, true, `${ext} uploadPath succeeds`);
+        assertEqual(transcoded.type, 'image/png', `${ext} transcodes to image/png`);
+        assertEqual(transcoded.name, 'sample.png', `${ext} rewrites filename to .png`);
+        const savedBytes = await readFile(String(transcoded.path));
+        assertEqual(savedBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `${ext} output has valid PNG signature`);
+        assertEqual((await stat(String(transcoded.path))).mode & 0o777, 0o600, `${ext} output preserves 0600 permissions`);
+        const wire = await buildMessageInput('Inspect screenshot', [{ path: String(transcoded.path), name: String(transcoded.name), mimeType: String(transcoded.type) }]) as Array<{ type: string; mimeType?: string }>;
+        assertEqual(wire[1]?.type, 'image', `${ext} transcoded output is accepted by buildMessageInput`);
+        assertEqual(wire[1]?.mimeType, 'image/png', `${ext} wire part carries image/png`);
+      }
+    }
+  } finally { await f.attachments.close(); }
+});
 void (async () => {
   const failed = await h.finish(join(__dirname, 'attachments-result.json'), 'attachments');
   for (const root of roots) await rm(root, { recursive: true, force: true });
