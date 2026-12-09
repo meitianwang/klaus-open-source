@@ -135,13 +135,153 @@ static NSDictionary *SelectApplication(NSArray<NSDictionary *> *candidates, NSSt
     }
     return nil;
 }
+typedef struct {
+    uint32_t highLongOfPSN;
+    uint32_t lowLongOfPSN;
+} KlausProcessSerialNumber;
+
+typedef enum {
+    KlausWindowSpaceUnknown = 0,
+    KlausWindowSpaceActive = 1,
+    KlausWindowSpaceOther = 2,
+    KlausWindowSpaceUnordered = 3,
+} KlausWindowSpaceState;
+
+typedef uint32_t (*KlausMainConnectionIDFunction)(void);
+typedef CFArrayRef (*KlausCopySpacesForWindowsFunction)(uint32_t cid, int selector, CFArrayRef windowIds);
+typedef CFArrayRef (*KlausCopyManagedDisplaySpacesFunction)(uint32_t cid);
+typedef CFStringRef (*KlausCopyManagedDisplayForWindowFunction)(uint32_t cid, uint32_t windowId);
+typedef uint64_t (*KlausManagedDisplayGetCurrentSpaceFunction)(uint32_t cid, CFStringRef display);
+typedef CGError (*KlausWindowIsOrderedInFunction)(uint32_t cid, uint32_t windowId, uint8_t *orderedIn);
+typedef CGError (*KlausGetWindowOwnerFunction)(uint32_t cid, uint32_t windowId, uint32_t *ownerCid);
+typedef CGError (*KlausGetConnectionPSNFunction)(uint32_t cid, KlausProcessSerialNumber *psn);
+typedef CGError (*KlausSetFrontProcessWithOptionsFunction)(const KlausProcessSerialNumber *psn, uint32_t windowId, uint32_t mode);
+typedef CGError (*KlausPostEventRecordToFunction)(const KlausProcessSerialNumber *psn, uint8_t *bytes);
+typedef OSStatus (*KlausGetProcessForPIDFunction)(pid_t pid, KlausProcessSerialNumber *psn);
+typedef OSStatus (*KlausGetProcessPIDFunction)(const KlausProcessSerialNumber *psn, pid_t *pid);
+
+typedef struct {
+    void *handle;
+    KlausMainConnectionIDFunction mainConnectionId;
+    KlausCopySpacesForWindowsFunction copySpacesForWindows;
+    KlausCopyManagedDisplaySpacesFunction copyManagedDisplaySpaces;
+    KlausCopyManagedDisplayForWindowFunction copyManagedDisplayForWindow;
+    KlausManagedDisplayGetCurrentSpaceFunction managedDisplayGetCurrentSpace;
+    KlausWindowIsOrderedInFunction windowIsOrderedIn;
+    KlausGetWindowOwnerFunction getWindowOwner;
+    KlausGetConnectionPSNFunction getConnectionPsn;
+    KlausSetFrontProcessWithOptionsFunction setFrontProcessWithOptions;
+    KlausPostEventRecordToFunction postEventRecordTo;
+    KlausGetProcessForPIDFunction getProcessForPid;
+    KlausGetProcessPIDFunction getProcessPid;
+} KlausSkyLightSymbols;
+
+static BOOL PrivateSpiDisabled(void) {
+    return [NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DISABLE_PRIVATE_SPI"] isEqualToString:@"1"];
+}
+static BOOL SpaceSwitchDisabled(void) {
+    return PrivateSpiDisabled() || [NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DISABLE_SPACE_SWITCH"] isEqualToString:@"1"];
+}
+static void *ResolveDynamicSymbol(void *handle, const char *primary, const char *fallback) {
+    void *symbol = (handle && primary) ? dlsym(handle, primary) : NULL;
+    if (!symbol && handle && fallback) symbol = dlsym(handle, fallback);
+    if (!symbol && primary) symbol = dlsym(RTLD_DEFAULT, primary);
+    if (!symbol && fallback) symbol = dlsym(RTLD_DEFAULT, fallback);
+    return symbol;
+}
+static const KlausSkyLightSymbols *LoadSkyLightSymbols(void) {
+    static KlausSkyLightSymbols symbols;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        memset(&symbols, 0, sizeof(symbols));
+        void *handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
+        symbols.handle = handle;
+        symbols.mainConnectionId = (KlausMainConnectionIDFunction)ResolveDynamicSymbol(handle, "SLSMainConnectionID", "CGSMainConnectionID");
+        symbols.copySpacesForWindows = (KlausCopySpacesForWindowsFunction)ResolveDynamicSymbol(handle, "SLSCopySpacesForWindows", "CGSCopySpacesForWindows");
+        symbols.copyManagedDisplaySpaces = (KlausCopyManagedDisplaySpacesFunction)ResolveDynamicSymbol(handle, "SLSCopyManagedDisplaySpaces", "CGSCopyManagedDisplaySpaces");
+        symbols.copyManagedDisplayForWindow = (KlausCopyManagedDisplayForWindowFunction)ResolveDynamicSymbol(handle, "SLSCopyManagedDisplayForWindow", "CGSCopyManagedDisplayForWindow");
+        symbols.managedDisplayGetCurrentSpace = (KlausManagedDisplayGetCurrentSpaceFunction)ResolveDynamicSymbol(handle, "SLSManagedDisplayGetCurrentSpace", "CGSManagedDisplayGetCurrentSpace");
+        symbols.windowIsOrderedIn = (KlausWindowIsOrderedInFunction)ResolveDynamicSymbol(handle, "SLSWindowIsOrderedIn", "CGSWindowIsOrderedIn");
+        symbols.getWindowOwner = (KlausGetWindowOwnerFunction)ResolveDynamicSymbol(handle, "SLSGetWindowOwner", "CGSGetWindowOwner");
+        symbols.getConnectionPsn = (KlausGetConnectionPSNFunction)ResolveDynamicSymbol(handle, "SLSGetConnectionPSN", "CGSGetConnectionPSN");
+        symbols.setFrontProcessWithOptions = (KlausSetFrontProcessWithOptionsFunction)ResolveDynamicSymbol(handle, "_SLPSSetFrontProcessWithOptions", "SLPSSetFrontProcessWithOptions");
+        symbols.postEventRecordTo = (KlausPostEventRecordToFunction)ResolveDynamicSymbol(handle, "SLPSPostEventRecordTo", "_SLPSPostEventRecordTo");
+        symbols.getProcessForPid = (KlausGetProcessForPIDFunction)ResolveDynamicSymbol(NULL, "GetProcessForPID", NULL);
+        symbols.getProcessPid = (KlausGetProcessPIDFunction)ResolveDynamicSymbol(NULL, "GetProcessPID", NULL);
+    });
+    return &symbols;
+}
+static const KlausSkyLightSymbols *ActiveSkyLight(void) {
+    return PrivateSpiDisabled() ? NULL : LoadSkyLightSymbols();
+}
+static NSSet<NSNumber *> *ActiveSpaceIds(const KlausSkyLightSymbols *sl) {
+    if (!sl || !sl->mainConnectionId || !sl->copyManagedDisplaySpaces) return nil;
+    uint32_t cid = sl->mainConnectionId();
+    if (!cid) return nil;
+    CFArrayRef raw = sl->copyManagedDisplaySpaces(cid);
+    if (!raw) return nil;
+    NSArray *displays = CFBridgingRelease(raw);
+    if (![displays isKindOfClass:NSArray.class]) return nil;
+    NSMutableSet<NSNumber *> *active = [NSMutableSet set];
+    for (id entry in displays) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *display = entry;
+        id spaceId = Dict(display[@"Current Space"])[@"ManagedSpaceID"];
+        if ([spaceId isKindOfClass:NSNumber.class] && [spaceId unsignedLongLongValue] > 0) {
+            [active addObject:spaceId];
+        } else if (sl->managedDisplayGetCurrentSpace) {
+            NSString *identifier = Text(display[@"Display Identifier"]);
+            if (identifier.length) {
+                uint64_t current = sl->managedDisplayGetCurrentSpace(cid, (__bridge CFStringRef)identifier);
+                if (current > 0) [active addObject:@(current)];
+            }
+        }
+    }
+    return active.count ? active : nil;
+}
+static KlausWindowSpaceState QueryWindowSpaceState(const KlausSkyLightSymbols *sl, NSSet<NSNumber *> *activeSpaces, CGWindowID windowId) {
+    if (!sl || !sl->mainConnectionId || !sl->copySpacesForWindows || !activeSpaces.count || windowId == kCGNullWindowID) return KlausWindowSpaceUnknown;
+    uint32_t cid = sl->mainConnectionId();
+    if (!cid) return KlausWindowSpaceUnknown;
+    if (sl->windowIsOrderedIn) {
+        uint8_t orderedIn = 0;
+        if (sl->windowIsOrderedIn(cid, windowId, &orderedIn) == kCGErrorSuccess && !orderedIn) return KlausWindowSpaceUnordered;
+    }
+    CFArrayRef raw = sl->copySpacesForWindows(cid, 0x7, (__bridge CFArrayRef)@[@(windowId)]);
+    if (!raw) return KlausWindowSpaceUnknown;
+    NSArray *spaces = CFBridgingRelease(raw);
+    if (![spaces isKindOfClass:NSArray.class] || !spaces.count) return KlausWindowSpaceUnordered;
+    for (id item in spaces) if ([item isKindOfClass:NSNumber.class] && [activeSpaces containsObject:item]) return KlausWindowSpaceActive;
+    return KlausWindowSpaceOther;
+}
+static CGRect WindowServerBounds(NSDictionary *info) {
+    CGRect bounds;
+    return info && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &bounds) ? bounds : CGRectZero;
+}
+static NSDictionary *WindowInfoById(NSArray<NSDictionary *> *infos, CGWindowID windowId) {
+    if (windowId == kCGNullWindowID) return nil;
+    for (NSDictionary *info in infos) if ([info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == windowId) return info;
+    return nil;
+}
+
 static NSDictionary *Resolve(NSString *input) {
     if (!input.length || input.length > 4096) Fail(@"An application name or path is required");
     NSMutableArray *candidates = [NSMutableArray array];
     NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    const KlausSkyLightSymbols *sl = ActiveSkyLight();
+    NSSet<NSNumber *> *activeSpaces = ActiveSpaceIds(sl);
+    NSArray *allWindows = activeSpaces ? CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID)) : nil;
     for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
         NSMutableDictionary *candidate = [Identity(app, input) mutableCopy]; NSUInteger count = 0;
         for (NSDictionary *window in windows) if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == app.processIdentifier) count++;
+        if (!count && allWindows) {
+            for (NSDictionary *window in allWindows) {
+                if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != app.processIdentifier || [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+                CGRect frame = WindowServerBounds(window);
+                CGWindowID wid = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+                if (frame.size.width >= 60 && frame.size.height >= 40 && QueryWindowSpaceState(sl, activeSpaces, wid) == KlausWindowSpaceOther) count++;
+            }
+        }
         candidate[@"windowCount"] = @(count); candidate[@"regular"] = @(app.activationPolicy == NSApplicationActivationPolicyRegular);
         [candidates addObject:candidate];
     }
@@ -201,43 +341,6 @@ static BOOL GuardInteraction(NSDictionary *args) {
 static void Foreground(NSRunningApplication *app) {
     Check(); if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != app.processIdentifier) Fail(@"Approved application lost keyboard focus; read fresh app state");
 }
-static NSDictionary *Activate(NSDictionary *args) {
-    Permissions(NO); BOOL unlocked = NO; if ([args[@"inputAction"] boolValue]) unlocked = GuardInteraction(args);
-    NSDictionary *identity = Dict(args[@"app"]); NSRunningApplication *app = nil;
-    if (identity[@"pid"]) app = VerifiedApplication(identity);
-    else {
-        NSDictionary *fresh = Resolve(Text(identity[@"path"]));
-        if (![Text(fresh[@"path"]) isEqualToString:Text(identity[@"path"])] || ![Text(fresh[@"bundleId"]) isEqualToString:Text(identity[@"bundleId"])]) Fail(@"Application changed after approval");
-        __block BOOL finished = NO; __block NSError *failure = nil; __block NSRunningApplication *opened = nil;
-        NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration; configuration.activates = NO;
-        [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:identity[@"path"]] configuration:configuration completionHandler:^(NSRunningApplication *value, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ opened = value; failure = error; finished = YES; });
-        }];
-        WaitUntil(^BOOL { return finished; }, 5); if (failure || !opened) Fail(@"Approved application could not be opened"); app = opened;
-        NSMutableDictionary *running = [identity mutableCopy]; running[@"pid"] = @(app.processIdentifier); app = VerifiedApplication(running);
-    }
-    Check();
-    if (@available(macOS 14.0, *)) {
-        [NSApp yieldActivationToApplication:app];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-        AXUIElementRef target = AXUIElementCreateApplication(app.processIdentifier);
-        if (target) {
-            AXUIElementSetAttributeValue(target, kAXFrontmostAttribute, kCFBooleanTrue);
-            CFRelease(target);
-        }
-    } else [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-    BOOL inputAction = [args[@"inputAction"] boolValue];
-    WaitUntil(^BOOL {
-        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier
-            || (!inputAction && app.activationPolicy != NSApplicationActivationPolicyRegular && app.active);
-    }, 2);
-    if (!unlocked) return Identity(app, Text(identity[@"input"]));
-    NSMutableDictionary *activated = [Identity(app, Text(identity[@"input"])) mutableCopy];
-    activated[@"autoUnlocked"] = @YES; return activated;
-}
 static NSDictionary *SelectWindow(NSArray<NSDictionary *> *infos, pid_t pid, CGWindowID identifier, CGRect bounds) {
     NSMutableArray *matches = [NSMutableArray array];
     for (NSDictionary *info in infos) {
@@ -255,20 +358,20 @@ static NSDictionary *SelectWindow(NSArray<NSDictionary *> *infos, pid_t pid, CGW
 static CGWindowID WindowIdentifier(AXUIElementRef window) {
     // Prefer the OS window identity over bounds: dialogs and overlapping windows
     // can share a frame. Older systems retain the unique-frame fallback.
-    typedef AXError (*WindowIdFunction)(AXUIElementRef, CGWindowID *);
-    WindowIdFunction function = (WindowIdFunction)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
-    CGWindowID identifier = kCGNullWindowID;
-    if (function && function(window, &identifier) == kAXErrorSuccess) return identifier;
+    if (!PrivateSpiDisabled()) {
+        typedef AXError (*WindowIdFunction)(AXUIElementRef, CGWindowID *);
+        static WindowIdFunction function = NULL;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ function = (WindowIdFunction)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow"); });
+        CGWindowID identifier = kCGNullWindowID;
+        if (function && function(window, &identifier) == kAXErrorSuccess && identifier != kCGNullWindowID) return identifier;
+    }
     id number = CopyAttribute(window, CFSTR("AXWindowNumber"));
     return [number isKindOfClass:NSNumber.class] ? [number unsignedIntValue] : kCGNullWindowID;
 }
 static BOOL WithinFrameTolerance(CGRect a, CGRect b, double x, double y, double w, double h) {
     return fabs(a.origin.x - b.origin.x) <= x && fabs(a.origin.y - b.origin.y) <= y
         && fabs(a.size.width - b.size.width) <= w && fabs(a.size.height - b.size.height) <= h;
-}
-static CGRect WindowServerBounds(NSDictionary *info) {
-    CGRect bounds;
-    return info && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &bounds) ? bounds : CGRectZero;
 }
 static NSDictionary *ResolveAppWindow(NSArray<NSDictionary *> *infos, pid_t pid, CGWindowID identifier, CGRect axBounds, BOOL allowSingleWindowFallback) {
     if (identifier == kCGNullWindowID && !CGRectIsEmpty(axBounds)) {
@@ -294,34 +397,358 @@ static NSDictionary *ResolveAppWindow(NSArray<NSDictionary *> *infos, pid_t pid,
     NSArray *fallback = normal.count ? normal : large;
     return fallback.count == 1 ? fallback.firstObject : nil;
 }
-static NSDictionary *Window(AXUIElementRef app, pid_t pid, id *rootOut, BOOL allowAppearance) {
-    double limit = CFAbsoluteTimeGetCurrent() + (allowAppearance ? 1 : 0), lastTrace = 0;
+static NSArray *CollectAxWindows(AXUIElementRef app, NSArray **rawWindowsOut) {
+    NSArray *windows = Children(app, kAXWindowsAttribute);
+    if (rawWindowsOut) *rawWindowsOut = windows;
+    id focusedElement = CopyAttribute(app, kAXFocusedUIElementAttribute);
+    id focusedParent = IsElement(focusedElement) ? CopyAttribute((__bridge AXUIElementRef)focusedElement, kAXWindowAttribute) : nil;
+    NSMutableArray *axCandidates = [NSMutableArray array];
+    for (id candidate in @[CopyAttribute(app, kAXFocusedWindowAttribute) ?: NSNull.null, CopyAttribute(app, kAXMainWindowAttribute) ?: NSNull.null, focusedParent ?: NSNull.null]) {
+        if (IsElement(candidate) && ![axCandidates containsObject:candidate]) [axCandidates addObject:candidate];
+    }
+    for (id candidate in windows) if (IsElement(candidate) && ![axCandidates containsObject:candidate]) [axCandidates addObject:candidate];
+    NSMutableArray *resolved = [NSMutableArray array];
+    for (id candidate in axCandidates) {
+        for (id window in @[candidate, CopyAttribute((__bridge AXUIElementRef)candidate, kAXWindowAttribute) ?: NSNull.null]) {
+            if (!IsElement(window) || [resolved containsObject:window]) continue;
+            NSString *role = Attribute((__bridge AXUIElementRef)window, kAXRoleAttribute);
+            if ([role isEqualToString:@"AXMenuBar"] || [role isEqualToString:@"AXApplication"]) continue;
+            [resolved addObject:window];
+        }
+    }
+    return resolved;
+}
+static NSDictionary *ResolveOnScreenWindow(AXUIElementRef app, pid_t pid, NSArray<NSDictionary *> *infos, id *rootOut, NSArray **axWindowsOut, NSArray **rawWindowsOut) {
+    NSArray *axWindows = CollectAxWindows(app, rawWindowsOut);
+    if (axWindowsOut) *axWindowsOut = axWindows;
+    id root = nil;
+    NSDictionary *selected = nil;
+    for (id window in axWindows) {
+        AXUIElementRef axWindow = (__bridge AXUIElementRef)window;
+        if ([CopyAttribute(axWindow, kAXMinimizedAttribute) isEqual:@YES]) continue;
+        selected = ResolveAppWindow(infos, pid, WindowIdentifier(axWindow), ElementBounds(axWindow), NO);
+        if (selected) { root = window; break; }
+    }
+    if (!selected) {
+        selected = ResolveAppWindow(infos, pid, kCGNullWindowID, CGRectZero, YES);
+        root = axWindows.firstObject ?: (__bridge id)app;
+    }
+    if (selected && rootOut) *rootOut = root;
+    return selected;
+}
+static NSDictionary *ClassifyWindowAvailability(
+    NSArray<NSDictionary *> *onScreenInfos,
+    NSArray<NSDictionary *> *allInfos,
+    NSArray<NSDictionary *> *axDescriptors,
+    pid_t pid,
+    CGWindowID requestedWindowId,
+    KlausWindowSpaceState (^spaceClassifier)(CGWindowID windowId)
+) {
+    if (requestedWindowId != kCGNullWindowID) {
+        NSDictionary *onScreen = WindowInfoById(onScreenInfos, requestedWindowId);
+        if (onScreen && [onScreen[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && !CGRectIsEmpty(WindowServerBounds(onScreen))) {
+            return @{@"status": @"onScreen", @"windowId": @(requestedWindowId)};
+        }
+    }
+    NSDictionary *firstMinimized = nil;
+    for (NSDictionary *desc in axDescriptors) {
+        CGWindowID axWid = [desc[@"windowId"] unsignedIntValue];
+        if ([desc[@"minimized"] boolValue]) {
+            if (requestedWindowId == kCGNullWindowID || axWid == kCGNullWindowID || axWid == requestedWindowId) {
+                if (!firstMinimized) firstMinimized = desc;
+            }
+            continue;
+        }
+        if (requestedWindowId != kCGNullWindowID && axWid != kCGNullWindowID && axWid != requestedWindowId) continue;
+        CGRect axBounds = [desc[@"bounds"] isKindOfClass:NSDictionary.class] ? ReadRectangle(desc[@"bounds"]) : CGRectZero;
+        NSDictionary *visible = ResolveAppWindow(onScreenInfos, pid, axWid, axBounds, NO);
+        if (visible) {
+            CGWindowID visibleWid = [visible[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            if (requestedWindowId == kCGNullWindowID || visibleWid == requestedWindowId) {
+                return @{@"status": @"onScreen", @"windowId": @(visibleWid)};
+            }
+            continue;
+        }
+        NSDictionary *offInfo = ResolveAppWindow(allInfos, pid, axWid, axBounds, NO);
+        if (offInfo) {
+            CGWindowID wid = [offInfo[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            if (requestedWindowId != kCGNullWindowID && wid != requestedWindowId) continue;
+            if (![offInfo[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) {
+                KlausWindowSpaceState spaceState = spaceClassifier ? spaceClassifier(wid) : KlausWindowSpaceUnknown;
+                if (spaceState != KlausWindowSpaceActive) {
+                    NSMutableDictionary *found = [@{@"status": @"otherSpace", @"windowId": @(wid)} mutableCopy];
+                    if (desc[@"axWindow"]) found[@"axWindow"] = desc[@"axWindow"];
+                    return found;
+                }
+            }
+        } else if (requestedWindowId == kCGNullWindowID && axBounds.size.width >= 60 && axBounds.size.height >= 40) {
+            CGWindowID fallbackWid = axWid;
+            NSUInteger offScreenNormalCount = 0;
+            for (NSDictionary *info in allInfos) {
+                if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid) continue;
+                if ([info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+                NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+                if (alpha && alpha.doubleValue <= 0.01) continue;
+                CGRect frame = WindowServerBounds(info);
+                if (frame.size.width < 60 || frame.size.height < 40) continue;
+                offScreenNormalCount++;
+                if (fallbackWid == kCGNullWindowID) fallbackWid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            }
+            if (offScreenNormalCount > 0) {
+                NSMutableDictionary *found = [@{@"status": @"otherSpace", @"windowId": @(offScreenNormalCount == 1 ? fallbackWid : axWid)} mutableCopy];
+                if (desc[@"axWindow"]) found[@"axWindow"] = desc[@"axWindow"];
+                return found;
+            }
+        }
+    }
+    for (NSDictionary *info in allInfos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid) continue;
+        CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (requestedWindowId != kCGNullWindowID && wid != requestedWindowId) continue;
+        if ([info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) {
+            if (requestedWindowId != kCGNullWindowID && wid == requestedWindowId) return @{@"status": @"onScreen", @"windowId": @(wid)};
+            continue;
+        }
+        if ([info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+        NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.01) continue;
+        CGRect frame = WindowServerBounds(info);
+        if (frame.size.width < 60 || frame.size.height < 40) continue;
+        KlausWindowSpaceState spaceState = spaceClassifier ? spaceClassifier(wid) : KlausWindowSpaceUnknown;
+        if (spaceState == KlausWindowSpaceOther || (spaceState == KlausWindowSpaceUnknown && requestedWindowId != kCGNullWindowID && wid == requestedWindowId && !firstMinimized)) {
+            return @{@"status": @"otherSpace", @"windowId": @(wid)};
+        }
+    }
+    if (firstMinimized) {
+        NSMutableDictionary *minimized = [@{@"status": @"minimized", @"windowId": firstMinimized[@"windowId"] ?: @0} mutableCopy];
+        if (firstMinimized[@"axWindow"]) minimized[@"axWindow"] = firstMinimized[@"axWindow"];
+        return minimized;
+    }
+    return nil;
+}
+static NSString *UnavailableWindowErrorMessage(NSDictionary *availability, NSString *appName) {
+    NSString *status = Text(availability[@"status"]);
+    NSString *display = Clean(appName).length ? Clean(appName) : @"the approved application";
+    CGWindowID wid = [availability[@"windowId"] unsignedIntValue];
+    if ([status isEqualToString:@"otherSpace"]) {
+        if (wid != kCGNullWindowID) {
+            return [NSString stringWithFormat:@"Approved window %u of %@ is on another macOS Space (desktop or full-screen Space) and could not be switched to automatically. Switch to that Space or move the window to the current desktop, then retry", wid, display];
+        }
+        return [NSString stringWithFormat:@"Approved application %@ has its window on another macOS Space (desktop or full-screen Space) and could not be switched to automatically. Switch to that Space or move the window to the current desktop, then retry", display];
+    }
+    if ([status isEqualToString:@"minimized"]) {
+        return [NSString stringWithFormat:@"Approved application %@ only has minimized windows in the Dock; restore a window and read fresh app state", display];
+    }
+    return @"Approved window could not be identified uniquely; no desktop fallback was captured";
+}
+static NSDictionary *InspectUnavailableAppWindows(AXUIElementRef app, pid_t pid, CGWindowID requestedWindowId) {
+    NSArray *onScreen = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSArray *axWindows = CollectAxWindows(app, NULL);
+    NSMutableArray<NSDictionary *> *descriptors = [NSMutableArray array];
+    for (id window in axWindows) {
+        AXUIElementRef axWindow = (__bridge AXUIElementRef)window;
+        CGRect bounds = ElementBounds(axWindow);
+        BOOL minimized = [CopyAttribute(axWindow, kAXMinimizedAttribute) isEqual:@YES];
+        NSMutableDictionary *desc = [@{@"windowId": @(WindowIdentifier(axWindow)), @"minimized": @(minimized), @"axWindow": window} mutableCopy];
+        if (bounds.size.width > 0 && bounds.size.height > 0) desc[@"bounds"] = Rectangle(bounds);
+        [descriptors addObject:desc];
+    }
+    const KlausSkyLightSymbols *sl = ActiveSkyLight();
+    NSSet<NSNumber *> *activeSpaces = ActiveSpaceIds(sl);
+    return ClassifyWindowAvailability(onScreen, all, descriptors, pid, requestedWindowId, ^KlausWindowSpaceState(CGWindowID windowId) {
+        return QueryWindowSpaceState(sl, activeSpaces, windowId);
+    });
+}
+static BOOL ResolveProcessSerialNumber(const KlausSkyLightSymbols *sl, pid_t pid, CGWindowID windowId, KlausProcessSerialNumber *psnOut) {
+    if (!sl || !psnOut || pid <= 0) return NO;
+    KlausProcessSerialNumber psn = {0, 0};
+    BOOL found = NO;
+    if (windowId != kCGNullWindowID && sl->mainConnectionId && sl->getWindowOwner && sl->getConnectionPsn) {
+        uint32_t cid = sl->mainConnectionId(), ownerCid = 0;
+        if (cid && sl->getWindowOwner(cid, windowId, &ownerCid) == kCGErrorSuccess && ownerCid
+            && sl->getConnectionPsn(ownerCid, &psn) == kCGErrorSuccess) found = YES;
+    }
+    if (!found && sl->getProcessForPid && sl->getProcessForPid(pid, &psn) == noErr) found = YES;
+    if (!found) return NO;
+    if (sl->getProcessPid) {
+        pid_t resolvedPid = 0;
+        if (sl->getProcessPid(&psn, &resolvedPid) != noErr || resolvedPid != pid) return NO;
+    }
+    *psnOut = psn;
+    return YES;
+}
+static BOOL PostSkyLightKeyWindowRecord(const KlausSkyLightSymbols *sl, const KlausProcessSerialNumber *psn, uint32_t windowId, uint8_t kind) {
+    if (!sl || !sl->postEventRecordTo || !psn || !windowId) return NO;
+    uint8_t record[0xF8];
+    memset(record, 0, sizeof(record));
+    record[0x04] = 0xF8;
+    record[0x08] = kind;
+    record[0x3A] = 0x10;
+    uint32_t leWindowId = CFSwapInt32HostToLittle(windowId);
+    memcpy(record + 0x3C, &leWindowId, sizeof(leWindowId));
+    memset(record + 0x20, 0xFF, 0x10);
+    return sl->postEventRecordTo(psn, record) == kCGErrorSuccess;
+}
+static BOOL WaitForWindowOnCurrentSpace(NSRunningApplication *app, AXUIElementRef appAx, CGWindowID targetWindowId, double timeoutSeconds) {
+    const KlausSkyLightSymbols *sl = ActiveSkyLight();
+    double limit = CFAbsoluteTimeGetCurrent() + timeoutSeconds;
+    CGRect stableBounds = CGRectZero;
+    double stableSince = 0, spaceStableSince = CFAbsoluteTimeGetCurrent();
+    NSSet<NSNumber *> *lastSpaces = ActiveSpaceIds(sl);
+    while (CFAbsoluteTimeGetCurrent() < limit) {
+        Check();
+        double now = CFAbsoluteTimeGetCurrent();
+        NSSet<NSNumber *> *currentSpaces = ActiveSpaceIds(sl);
+        if (currentSpaces && (!lastSpaces || ![currentSpaces isEqualToSet:lastSpaces])) {
+            lastSpaces = currentSpaces;
+            spaceStableSince = now;
+        }
+        NSArray *onScreen = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSDictionary *matched = nil;
+        if (targetWindowId != kCGNullWindowID) {
+            NSDictionary *candidate = WindowInfoById(onScreen, targetWindowId);
+            if (candidate && [candidate[(__bridge NSString *)kCGWindowOwnerPID] intValue] == app.processIdentifier && !CGRectIsEmpty(WindowServerBounds(candidate))) {
+                matched = candidate;
+            }
+        } else {
+            id root = nil;
+            matched = ResolveOnScreenWindow(appAx, app.processIdentifier, onScreen, &root, NULL, NULL);
+        }
+        BOOL onActiveSpace = YES;
+        if (matched && currentSpaces.count) {
+            CGWindowID matchedWid = [matched[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            KlausWindowSpaceState spaceState = QueryWindowSpaceState(sl, currentSpaces, matchedWid);
+            onActiveSpace = (spaceState == KlausWindowSpaceActive || spaceState == KlausWindowSpaceUnknown);
+        }
+        BOOL inFront = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier
+            || (app.activationPolicy != NSApplicationActivationPolicyRegular && app.active);
+        if (matched && onActiveSpace && inFront) {
+            CGRect frame = WindowServerBounds(matched);
+            if (CGRectIsEmpty(stableBounds) || !SameRectangle(stableBounds, frame)) {
+                stableBounds = frame;
+                stableSince = now;
+            }
+            if (now - stableSince >= 0.16 && now - spaceStableSince >= 0.22) return YES;
+        } else {
+            stableBounds = CGRectZero;
+            stableSince = 0;
+        }
+        Pause(0.04);
+    }
+    return NO;
+}
+static BOOL TrySwitchToWindowSpace(NSRunningApplication *app, AXUIElementRef appAx, CGWindowID targetWindowId, id initialAxWindow, BOOL allowUnminimize) {
+    if (SpaceSwitchDisabled()) return NO;
+    const KlausSkyLightSymbols *sl = ActiveSkyLight();
+    BOOL postedFocus = NO;
+    if (targetWindowId != kCGNullWindowID && sl && sl->setFrontProcessWithOptions) {
+        KlausProcessSerialNumber psn = {0, 0};
+        if (ResolveProcessSerialNumber(sl, app.processIdentifier, targetWindowId, &psn)
+            && sl->setFrontProcessWithOptions(&psn, targetWindowId, 0x200) == kCGErrorSuccess) {
+            BOOL keyPosted = PostSkyLightKeyWindowRecord(sl, &psn, targetWindowId, 0x01);
+            BOOL mainPosted = PostSkyLightKeyWindowRecord(sl, &psn, targetWindowId, 0x02);
+            postedFocus = keyPosted || mainPosted;
+        }
+    }
+    double exposeLimit = CFAbsoluteTimeGetCurrent() + (postedFocus ? 0.5 : 0.12);
+    BOOL raised = NO;
     for (;;) {
         Check();
-        NSArray *windows = Children(app, kAXWindowsAttribute);
-        id focusedElement = CopyAttribute(app, kAXFocusedUIElementAttribute);
-        id focusedParent = IsElement(focusedElement) ? CopyAttribute((__bridge AXUIElementRef)focusedElement, kAXWindowAttribute) : nil;
-        NSMutableArray *axCandidates = [NSMutableArray array];
-        for (id candidate in @[CopyAttribute(app, kAXFocusedWindowAttribute) ?: NSNull.null, CopyAttribute(app, kAXMainWindowAttribute) ?: NSNull.null, focusedParent ?: NSNull.null]) {
-            if (IsElement(candidate)) [axCandidates addObject:candidate];
+        id targetElement = nil;
+        if (IsElement(initialAxWindow)) {
+            CGWindowID initialId = WindowIdentifier((__bridge AXUIElementRef)initialAxWindow);
+            if (targetWindowId == kCGNullWindowID || initialId == kCGNullWindowID || initialId == targetWindowId) targetElement = initialAxWindow;
         }
-        for (id candidate in windows) if (IsElement(candidate)) [axCandidates addObject:candidate];
-        NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-        id root = nil;
-        NSDictionary *selected = nil;
-        for (id candidate in axCandidates) {
-            for (id window in @[candidate, CopyAttribute((__bridge AXUIElementRef)candidate, kAXWindowAttribute) ?: NSNull.null]) {
-                if (!IsElement(window)) continue;
-                AXUIElementRef axWindow = (__bridge AXUIElementRef)window;
-                selected = ResolveAppWindow(infos, pid, WindowIdentifier(axWindow), ElementBounds(axWindow), NO);
-                if (selected) { root = window; break; }
+        if (!targetElement) {
+            NSArray *axWindows = CollectAxWindows(appAx, NULL);
+            for (id candidate in axWindows) {
+                CGWindowID candidateId = WindowIdentifier((__bridge AXUIElementRef)candidate);
+                if (targetWindowId == kCGNullWindowID || candidateId == targetWindowId) { targetElement = candidate; break; }
             }
-            if (selected) break;
+            if (!targetElement && targetWindowId == kCGNullWindowID) targetElement = axWindows.firstObject;
         }
-        if (!selected) {
-            selected = ResolveAppWindow(infos, pid, kCGNullWindowID, CGRectZero, YES);
-            root = axCandidates.firstObject ?: (__bridge id)app;
+        if (IsElement(targetElement)) {
+            AXUIElementRef axWin = (__bridge AXUIElementRef)targetElement;
+            if (allowUnminimize && [CopyAttribute(axWin, kAXMinimizedAttribute) isEqual:@YES]) {
+                AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanFalse);
+            }
+            AXUIElementSetAttributeValue(axWin, kAXMainAttribute, kCFBooleanTrue);
+            AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute, kCFBooleanTrue);
+            AXUIElementSetAttributeValue(appAx, kAXFrontmostAttribute, kCFBooleanTrue);
+            if (AXUIElementPerformAction(axWin, kAXRaiseAction) == kAXErrorSuccess) { raised = YES; break; }
         }
+        if (CFAbsoluteTimeGetCurrent() >= exposeLimit) break;
+        Pause(0.02);
+    }
+    if (!postedFocus && !raised) return NO;
+    return WaitForWindowOnCurrentSpace(app, appAx, targetWindowId, 2.4);
+}
+static NSDictionary *Activate(NSDictionary *args) {
+    Permissions(NO); BOOL unlocked = NO; if ([args[@"inputAction"] boolValue]) unlocked = GuardInteraction(args);
+    NSDictionary *identity = Dict(args[@"app"]); NSRunningApplication *app = nil;
+    if (identity[@"pid"]) app = VerifiedApplication(identity);
+    else {
+        NSDictionary *fresh = Resolve(Text(identity[@"path"]));
+        if (![Text(fresh[@"path"]) isEqualToString:Text(identity[@"path"])] || ![Text(fresh[@"bundleId"]) isEqualToString:Text(identity[@"bundleId"])]) Fail(@"Application changed after approval");
+        __block BOOL finished = NO; __block NSError *failure = nil; __block NSRunningApplication *opened = nil;
+        NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration; configuration.activates = NO;
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:identity[@"path"]] configuration:configuration completionHandler:^(NSRunningApplication *value, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ opened = value; failure = error; finished = YES; });
+        }];
+        WaitUntil(^BOOL { return finished; }, 5); if (failure || !opened) Fail(@"Approved application could not be opened"); app = opened;
+        NSMutableDictionary *running = [identity mutableCopy]; running[@"pid"] = @(app.processIdentifier); app = VerifiedApplication(running);
+    }
+    Check();
+    if (app.hidden) [app unhide];
+    if (@available(macOS 14.0, *)) {
+        [NSApp yieldActivationToApplication:app];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        AXUIElementRef target = AXUIElementCreateApplication(app.processIdentifier);
+        if (target) {
+            AXUIElementSetAttributeValue(target, kAXFrontmostAttribute, kCFBooleanTrue);
+            CFRelease(target);
+        }
+    } else [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    BOOL inputAction = [args[@"inputAction"] boolValue];
+    WaitUntil(^BOOL {
+        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier
+            || (!inputAction && app.activationPolicy != NSApplicationActivationPolicyRegular && app.active);
+    }, 2);
+    CGWindowID requestedWindowId = args[@"windowId"] ? (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX) : kCGNullWindowID;
+    AXUIElementRef appAx = AXUIElementCreateApplication(app.processIdentifier);
+    if (appAx) {
+        @try {
+            NSDictionary *availability = InspectUnavailableAppWindows(appAx, app.processIdentifier, requestedWindowId);
+            NSString *status = Text(availability[@"status"]);
+            if ([status isEqualToString:@"otherSpace"]) {
+                CGWindowID targetWid = [availability[@"windowId"] unsignedIntValue];
+                if (targetWid == kCGNullWindowID) targetWid = requestedWindowId;
+                TrySwitchToWindowSpace(app, appAx, targetWid, availability[@"axWindow"], !inputAction);
+            } else if ([status isEqualToString:@"minimized"] && !inputAction && IsElement(availability[@"axWindow"])) {
+                AXUIElementRef axWin = (__bridge AXUIElementRef)availability[@"axWindow"];
+                AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanFalse);
+                AXUIElementPerformAction(axWin, kAXRaiseAction);
+                WaitForWindowOnCurrentSpace(app, appAx, [availability[@"windowId"] unsignedIntValue], 1.2);
+            }
+        } @finally { CFRelease(appAx); }
+    }
+    if (!unlocked) return Identity(app, Text(identity[@"input"]));
+    NSMutableDictionary *activated = [Identity(app, Text(identity[@"input"])) mutableCopy];
+    activated[@"autoUnlocked"] = @YES; return activated;
+}
+static NSDictionary *Window(AXUIElementRef app, pid_t pid, id *rootOut, BOOL allowAppearance) {
+    double start = CFAbsoluteTimeGetCurrent(), limit = start + (allowAppearance ? 1 : 0), lastTrace = 0;
+    BOOL attemptedSpaceSwitch = NO;
+    for (;;) {
+        Check();
+        NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSArray *axCandidates = nil, *windows = nil;
+        id root = nil;
+        NSDictionary *selected = ResolveOnScreenWindow(app, pid, infos, &root, &axCandidates, &windows);
         if (selected) {
             *rootOut = root;
             NSNumber *identifier = selected[(__bridge NSString *)kCGWindowNumber];
@@ -343,6 +770,20 @@ static NSDictionary *Window(AXUIElementRef app, pid_t pid, id *rootOut, BOOL all
                 if (data) fprintf(stderr, "%s\n", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
                 lastTrace = CFAbsoluteTimeGetCurrent();
             }
+        }
+        NSDictionary *unavailable = InspectUnavailableAppWindows(app, pid, kCGNullWindowID);
+        NSString *status = Text(unavailable[@"status"]);
+        if (allowAppearance && !attemptedSpaceSwitch && [status isEqualToString:@"otherSpace"] && !SpaceSwitchDisabled()) {
+            NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (running) {
+                attemptedSpaceSwitch = YES;
+                if (TrySwitchToWindowSpace(running, app, [unavailable[@"windowId"] unsignedIntValue], unavailable[@"axWindow"], YES)) continue;
+            }
+        }
+        if (([status isEqualToString:@"otherSpace"] || [status isEqualToString:@"minimized"])
+            && (!allowAppearance || attemptedSpaceSwitch || CFAbsoluteTimeGetCurrent() - start >= 0.15)) {
+            NSString *appName = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].localizedName ?: @"";
+            Fail(UnavailableWindowErrorMessage(unavailable, appName));
         }
         if (CFAbsoluteTimeGetCurrent() >= limit) Fail(@"Approved window could not be identified uniquely; no desktop fallback was captured");
         // Only observations wait through window creation and focus transitions.
@@ -575,12 +1016,100 @@ static CGPoint InputPoint(NSDictionary *value, CGRect window) {
     CGPoint point = CGPointMake(Numeric(value[@"x"], -1000000, 1000000), Numeric(value[@"y"], -1000000, 1000000));
     if (!CGRectContainsPoint(window, point)) Fail(@"Input point is outside the approved window"); return point;
 }
-static void Mouse(NSRunningApplication *app, CGPoint point, NSString *button, NSUInteger count, CGEventFlags flags, double duration) {
+static CGPoint AppKitScreenPoint(CGPoint quartzPoint, CGFloat primaryDisplayHeight) {
+    CGFloat height = primaryDisplayHeight > 0 ? primaryDisplayHeight : CGDisplayBounds(CGMainDisplayID()).size.height;
+    if (height <= 0) height = NSScreen.screens.firstObject.frame.size.height;
+    return NSMakePoint(quartzPoint.x, height - quartzPoint.y);
+}
+static BOOL IsClickThroughHostOverlay(NSDictionary *info, pid_t hostPid, pid_t helperPid) {
+    if (!info) return NO;
+    pid_t ownerPid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+    if (helperPid > 0 && ownerPid == helperPid) return YES;
+    if (hostPid > 0 && ownerPid == hostPid) {
+        NSString *title = Clean(info[(__bridge NSString *)kCGWindowName]);
+        if ([title isEqualToString:@"Klaus Computer Use"] || [title isEqualToString:@"Klaus Computer Use Cursor"]) return YES;
+    }
+    return NO;
+}
+static NSString *DescribePointerObstruction(
+    NSArray<NSDictionary *> *onScreenInfos,
+    pid_t targetPid,
+    NSString *targetAppName,
+    CGWindowID targetWindowId,
+    CGWindowID hitWindowId,
+    NSString *hitBundleId,
+    pid_t hostPid
+) {
+    (void)targetWindowId;
+    if (hitWindowId == kCGNullWindowID) {
+        return @"Another window covers the requested point; read fresh app state";
+    }
+    NSDictionary *hitInfo = WindowInfoById(onScreenInfos, hitWindowId);
+    pid_t hitPid = hitInfo ? [hitInfo[(__bridge NSString *)kCGWindowOwnerPID] intValue] : 0;
+    NSString *ownerName = Clean(hitInfo[(__bridge NSString *)kCGWindowOwnerName]);
+    NSString *windowTitle = Clean(hitInfo[(__bridge NSString *)kCGWindowName]);
+    int layer = hitInfo ? [hitInfo[(__bridge NSString *)kCGWindowLayer] intValue] : 0;
+    NSString *detail = nil;
+    if ([hitBundleId isEqualToString:@"com.apple.dock"] || [ownerName isEqualToString:@"Dock"]) {
+        detail = @"Dock";
+    } else if (targetPid > 0 && hitPid == targetPid) {
+        NSString *appLabel = Clean(targetAppName).length ? Clean(targetAppName) : (ownerName.length ? ownerName : @"the target application");
+        detail = windowTitle.length
+            ? [NSString stringWithFormat:@"%@ — \"%@\", window %u", appLabel, windowTitle, hitWindowId]
+            : [NSString stringWithFormat:@"window %u of %@", hitWindowId, appLabel];
+    } else if (hostPid > 0 && hitPid == hostPid) {
+        detail = [NSString stringWithFormat:@"Klaus floating panel, window %u", hitWindowId];
+    } else if (ownerName.length && layer != 0) {
+        detail = [NSString stringWithFormat:@"floating window of %@, window %u", ownerName, hitWindowId];
+    } else if (ownerName.length) {
+        detail = [NSString stringWithFormat:@"%@, window %u", ownerName, hitWindowId];
+    } else {
+        detail = [NSString stringWithFormat:@"window %u", hitWindowId];
+    }
+    return [NSString stringWithFormat:@"Another window covers the requested point (%@); read fresh app state", detail];
+}
+static void VerifyPointerTarget(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect windowBounds, CGPoint point) {
+    Foreground(app);
+    if (expectedWindowId == kCGNullWindowID) return;
+    CGPoint probe = point;
+    if (!CGRectIsEmpty(windowBounds) && windowBounds.size.width >= 1 && windowBounds.size.height >= 1) {
+        probe.x = fmin(fmax(probe.x, CGRectGetMinX(windowBounds) + 0.25), CGRectGetMaxX(windowBounds) - 0.25);
+        probe.y = fmin(fmax(probe.y, CGRectGetMinY(windowBounds) + 0.25), CGRectGetMaxY(windowBounds) - 0.25);
+    }
+    NSPoint appKitPoint = AppKitScreenPoint(probe, CGDisplayBounds(CGMainDisplayID()).size.height);
+    NSArray<NSDictionary *> *onScreen = nil;
+    NSInteger below = 0;
+    pid_t helperPid = getpid();
+    for (NSUInteger depth = 0; depth < 16; depth++) {
+        NSInteger rawHit = [NSWindow windowNumberAtPoint:appKitPoint belowWindowWithWindowNumber:below];
+        if (rawHit <= 0) break;
+        CGWindowID hitWindowId = (CGWindowID)rawHit;
+        if (hitWindowId == expectedWindowId) return;
+        if (!onScreen) onScreen = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSDictionary *hitInfo = WindowInfoById(onScreen, hitWindowId);
+        if (IsClickThroughHostOverlay(hitInfo, Parent, helperPid)) {
+            below = rawHit;
+            continue;
+        }
+        pid_t hitPid = hitInfo ? [hitInfo[(__bridge NSString *)kCGWindowOwnerPID] intValue] : 0;
+        NSString *hitBundleId = hitPid > 0 ? ([NSRunningApplication runningApplicationWithProcessIdentifier:hitPid].bundleIdentifier ?: @"") : @"";
+        Fail(DescribePointerObstruction(onScreen, app.processIdentifier, app.localizedName ?: @"", expectedWindowId, hitWindowId, hitBundleId, Parent));
+    }
+    if (!onScreen) onScreen = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSDictionary *targetInfo = WindowInfoById(onScreen, expectedWindowId);
+    if (!targetInfo || !CGRectContainsPoint(WindowServerBounds(targetInfo), point)) {
+        Fail(@"Approved window changed; read fresh app state before sending input");
+    }
+    Fail(DescribePointerObstruction(onScreen, app.processIdentifier, app.localizedName ?: @"", expectedWindowId, kCGNullWindowID, @"", Parent));
+}
+static void Mouse(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect windowBounds, CGPoint point, NSString *button, NSUInteger count, CGEventFlags flags, double duration) {
     CGMouseButton btn = [button isEqualToString:@"right"] ? kCGMouseButtonRight : [button isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
     CGEventType down = btn == kCGMouseButtonRight ? kCGEventRightMouseDown : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
     CGEventType up = btn == kCGMouseButtonRight ? kCGEventRightMouseUp : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+    VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
     Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, btn), app);
     for (NSUInteger i = 0; i < count; i++) {
+        VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
         CGEventRef press = CGEventCreateMouseEvent(EventSource(), down, point, btn); CGEventSetFlags(press, flags); CGEventSetIntegerValueField(press, kCGMouseEventClickState, (int64_t)i + 1); Post(press, app);
         @try { Pause(duration); }
         @finally { CGEventRef release = CGEventCreateMouseEvent(EventSource(), up, point, btn); if (release) { CGEventSetFlags(release, flags); CGEventSetIntegerValueField(release, kCGMouseEventClickState, (int64_t)i + 1); CGEventSetIntegerValueField(release, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, release); CFRelease(release); PostedAt = NowMs(); } }
@@ -751,8 +1280,17 @@ static NSDictionary *Action(NSDictionary *args) {
     Permissions(NO); BOOL unlocked = GuardInteraction(args); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"])); Foreground(running);
     AXUIElementRef app = AXUIElementCreateApplication(running.processIdentifier);
     @try {
+        CGWindowID expectedWindowId = (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX);
         id root; NSDictionary *window = Window(app, running.processIdentifier, &root, NO); CGRect rect = ReadRectangle(window[@"bounds"]);
-        if (![window[@"windowId"] isEqual:args[@"windowId"]] || !SameRectangle(rect, ReadRectangle(Dict(args[@"windowBounds"])))) Fail(@"Approved window changed; read fresh app state before sending input");
+        if (![window[@"windowId"] isEqual:args[@"windowId"]]) {
+            NSDictionary *unavailable = InspectUnavailableAppWindows(app, running.processIdentifier, expectedWindowId);
+            NSString *status = Text(unavailable[@"status"]);
+            if ([status isEqualToString:@"otherSpace"] || [status isEqualToString:@"minimized"]) {
+                Fail(UnavailableWindowErrorMessage(unavailable, running.localizedName ?: Text(Dict(args[@"app"])[@"name"])));
+            }
+            Fail(@"Approved window changed; read fresh app state before sending input");
+        }
+        if (!SameRectangle(rect, ReadRectangle(Dict(args[@"windowBounds"])))) Fail(@"Approved window changed; read fresh app state before sending input");
         NSString *name = Text(args[@"name"]);
         id selected = args[@"element"] ? ResolveElement(app, root, Dict(args[@"element"]), window[@"path"], [name isEqualToString:@"set_value"]) : nil;
         AXUIElementRef element = selected ? (__bridge AXUIElementRef)selected : NULL;
@@ -778,9 +1316,10 @@ static NSDictionary *Action(NSDictionary *args) {
             }
             CGPoint point = element ? CGPointMake(CGRectGetMidX(ElementBounds(element)), CGRectGetMidY(ElementBounds(element))) : InputPoint(Dict(args[@"point"]), rect);
             if (!CGRectContainsPoint(rect, point)) Fail(@"Element click point is outside the approved window");
+            VerifyPointerTarget(running, expectedWindowId, rect, point);
             double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0.03;
-            if (args[@"key"]) HoldChord(running, Text(args[@"key"]), YES, ^(CGEventFlags flags) { Mouse(running, point, button, count, flags, duration); });
-            else Mouse(running, point, button, count, 0, duration);
+            if (args[@"key"]) HoldChord(running, Text(args[@"key"]), YES, ^(CGEventFlags flags) { Mouse(running, expectedWindowId, rect, point, button, count, flags, duration); });
+            else Mouse(running, expectedWindowId, rect, point, button, count, 0, duration);
         } else if ([name isEqualToString:@"perform_secondary_action"]) {
             if (!element) Fail(@"An accessibility element is required"); NSString *requested = Text(args[@"action"]);
             NSArray *actions = Describe(element, Text(args[@"element"][@"path"]), 0)[@"actions"];
@@ -808,6 +1347,7 @@ static NSDictionary *Action(NSDictionary *args) {
             if (element) { CGRect frame = ElementBounds(element); point = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame)); }
             else point = InputPoint(Dict(args[@"point"]), rect);
             if (!CGRectContainsPoint(rect, point)) Fail(@"Scroll target is outside the approved window");
+            VerifyPointerTarget(running, expectedWindowId, rect, point);
             double amount = Numeric(args[@"pages"], 0.1, 10) * 650; NSString *direction = Text(args[@"direction"]);
             int32_t dy = [direction isEqualToString:@"up"] ? (int32_t)amount : [direction isEqualToString:@"down"] ? -(int32_t)amount : 0;
             int32_t dx = [direction isEqualToString:@"left"] ? (int32_t)amount : [direction isEqualToString:@"right"] ? -(int32_t)amount : 0;
@@ -816,6 +1356,8 @@ static NSDictionary *Action(NSDictionary *args) {
             CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1); Post(event, running);
         } else if ([name isEqualToString:@"drag"]) {
             CGPoint from = InputPoint(Dict(args[@"from"]), rect), to = InputPoint(Dict(args[@"to"]), rect);
+            VerifyPointerTarget(running, expectedWindowId, rect, from);
+            VerifyPointerTarget(running, expectedWindowId, rect, to);
             Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDown, from, kCGMouseButtonLeft), running);
             @try { for (NSUInteger i = 1; i <= 12; i++) { double fraction = i / 12.0; CGPoint point = CGPointMake(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction);
                 Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDragged, point, kCGMouseButtonLeft), running); Pause(0.01); } }
@@ -1426,6 +1968,20 @@ static NSDictionary *ListApps(void) {
         CGRect frame = WindowServerBounds(info);
         NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
         if (owner && [info[(__bridge NSString *)kCGWindowLayer] intValue] == 0 && frame.size.width >= 80 && frame.size.height >= 60) [windowOwners addObject:owner];
+    }
+    const KlausSkyLightSymbols *sl = ActiveSkyLight();
+    NSSet<NSNumber *> *activeSpaces = ActiveSpaceIds(sl);
+    if (activeSpaces.count) {
+        NSArray *allInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *info in allInfos) {
+            NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
+            if (!owner || [windowOwners containsObject:owner] || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+            CGRect frame = WindowServerBounds(info);
+            CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            if (frame.size.width >= 80 && frame.size.height >= 60 && QueryWindowSpaceState(sl, activeSpaces, wid) == KlausWindowSpaceOther) {
+                [windowOwners addObject:owner];
+            }
+        }
     }
     for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
         if (!app.bundleURL || (app.activationPolicy != NSApplicationActivationPolicyRegular && ![windowOwners containsObject:@(app.processIdentifier)])) continue;

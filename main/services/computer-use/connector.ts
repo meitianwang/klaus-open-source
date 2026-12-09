@@ -529,7 +529,11 @@ export class ComputerUseConnector {
             entry => entry.turnId === turnId && sameApp(entry.snapshot.app, resolved),
           );
           if (action && (!cached || cached.turnId !== turnId)) throw new Error(`Call get_app_state for ${input} in this assistant turn before sending input`);
-          const activateResult = await native('activate', { app: resolved, inputAction: !!action });
+          const activateResult = await native('activate', {
+            app: resolved,
+            inputAction: !!action,
+            ...(action && cached ? { windowId: cached.snapshot.windowId } : {}),
+          });
           if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
           const active = appIdentity(activateResult);
           if (!sameApp(resolved, active)) throw new Error('Computer Use activated application identity changed');

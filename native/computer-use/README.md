@@ -53,29 +53,39 @@ error. Native AX and UI Automation objects exist only for the current process op
 
 On macOS, Accessibility supplies the current window and element tree, and
 ScreenCaptureKit captures that exact window. It never substitutes a full desktop
-image when window lookup fails. A fresh state read waits up to one second for a
-new window's opening animation to align its AX and WindowServer bounds, retaining
-the same accessibility window identity. Input and post-capture validation do not
-wait or retarget. A window move, changed path identity, missing
-element, ambiguous selection, lost foreground owner, locked desktop, recent
-physical input or missing permission fails explicitly. Blank one-child AXGroups
-are collapsed without changing the native path so native application wrappers
-do not consume the entire document depth budget. Tree text retains the existing
-state/diff format; the window screenshot remains mandatory and is JPEG-encoded
-(quality 0.8) so repeated per-turn frames stay small. The `appshot` attachment
-path keeps its lossless PNG contract. Secure AX text-field
-values are not read. Selection offsets use raw UTF-16 text, rather than the
-normalized display summary.
+image when window lookup fails. When the approved window resides on another macOS
+Space (virtual desktop or full-screen Space), `activate` attempts to focus that
+window and switch Spaces through dynamically loaded runtime symbols (`dlopen` +
+`dlsym`) and Accessibility raise actions, waiting for the Space transition and
+window bounds to settle. When those runtime symbols are unavailable or a Space
+transition cannot complete, public WindowServer and Accessibility inspection
+distinguishes an off-Space window (or minimized Dock window) from an unknown
+window and fails with an explicit Space or minimized-window message. A fresh
+state read waits up to one second for a new window's opening animation to align
+its AX and WindowServer bounds, retaining the same accessibility window identity.
+Input and post-capture validation do not wait or retarget. A window move, changed
+path identity, missing element, ambiguous selection, lost foreground owner,
+covering window at the pointer target, locked desktop, recent physical input or
+missing permission fails explicitly. Blank one-child AXGroups are collapsed
+without changing the native path so native application wrappers do not consume
+the entire document depth budget. Tree text retains the existing state/diff
+format; the window screenshot remains mandatory and is JPEG-encoded (quality 0.8)
+so repeated per-turn frames stay small. The `appshot` attachment path keeps its
+lossless PNG contract. Secure AX text-field values are not read. Selection
+offsets use raw UTF-16 text, rather than the normalized display summary.
 
 Keyboard events go to the verified application PID. Mouse and scroll events use
-WindowServer HID routing after the foreground PID, approved window bounds and
-presence checks; Chromium does not receive those pointer events through the
-direct-to-PID route. Keyboard and mouse releases are emitted when an entered
-sequence is cancelled. Unicode typing does not read or write the clipboard.
-`paste` is the only operation that touches the clipboard: it snapshots the prior
-contents, publishes the text with optional Markdown or HTML flavors, sends the
-platform paste chord and restores the snapshot even on failure. `scroll` targets
-an element or exact window coordinates.
+WindowServer HID routing after the foreground PID, approved window bounds,
+WindowServer pointer hit-testing and presence checks; click-through host
+overlays (`ignoresMouseEvents` border and cursor overlays) are never treated as
+obstructions, while any other interactive window covering the target point aborts
+before pointer events are posted. Chromium does not receive those pointer events
+through the direct-to-PID route. Keyboard and mouse releases are emitted when an
+entered sequence is cancelled. Unicode typing does not read or write the
+clipboard. `paste` is the only operation that touches the clipboard: it snapshots
+the prior contents, publishes the text with optional Markdown or HTML flavors,
+sends the platform paste chord and restores the snapshot even on failure.
+`scroll` targets an element or exact window coordinates.
 
 `recordAudio`, `watchEscape` and `watchLockedUse` are the long-lived multi-frame operations. On macOS the helper reads its
 request as the first newline-terminated stdin frame, announces a running capture

@@ -15,6 +15,13 @@ static NSDictionary *Info(int pid, int identifier, int layer, CGRect bounds) {
     return @{(__bridge NSString *)kCGWindowOwnerPID: @(pid), (__bridge NSString *)kCGWindowNumber: @(identifier),
         (__bridge NSString *)kCGWindowLayer: @(layer), (__bridge NSString *)kCGWindowBounds: CFBridgingRelease(CGRectCreateDictionaryRepresentation(bounds))};
 }
+static NSDictionary *DetailedInfo(int pid, int identifier, int layer, CGRect bounds, BOOL onscreen, NSString *ownerName, NSString *windowName) {
+    NSMutableDictionary *entry = [Info(pid, identifier, layer, bounds) mutableCopy];
+    entry[(__bridge NSString *)kCGWindowIsOnscreen] = @(onscreen);
+    if (ownerName) entry[(__bridge NSString *)kCGWindowOwnerName] = ownerName;
+    if (windowName) entry[(__bridge NSString *)kCGWindowName] = windowName;
+    return entry;
+}
 int main(void) {
     @autoreleasepool {
         Parent = getppid(); StartedAt = CFAbsoluteTimeGetCurrent();
@@ -61,6 +68,110 @@ int main(void) {
         Expect(privateState != kCGEventSourceStateHIDSystemState);
         Expect(privateState != kCGEventSourceStateCombinedSessionState);
         CFRelease(InputSource); InputSource = NULL;
+
+        CGPoint flippedPrimary = AppKitScreenPoint(CGPointMake(320, 180), 900);
+        Expect(fabs(flippedPrimary.x - 320) < 0.001 && fabs(flippedPrimary.y - 720) < 0.001);
+        CGPoint flippedUpperMonitor = AppKitScreenPoint(CGPointMake(-400, -540), 1080);
+        Expect(fabs(flippedUpperMonitor.x - (-400)) < 0.001 && fabs(flippedUpperMonitor.y - 1620) < 0.001);
+
+        NSDictionary *cuBorder = DetailedInfo(700, 901, 1000, bounds, YES, @"Klaus", @"Klaus Computer Use");
+        NSDictionary *cuCursor = DetailedInfo(700, 902, 1000, bounds, YES, @"Klaus", @"Klaus Computer Use Cursor");
+        NSDictionary *cuPip = DetailedInfo(700, 903, 1000, bounds, YES, @"Klaus", @"KlausPIPPanel");
+        NSDictionary *helperWin = DetailedInfo(701, 904, 1000, bounds, YES, @"klaus-computer-use-helper", @"");
+        NSDictionary *finderWin = DetailedInfo(800, 412, 0, bounds, YES, @"Finder", @"Downloads");
+        NSDictionary *floatingWin = DetailedInfo(801, 413, 3, bounds, YES, @"Spotlight", @"");
+        NSDictionary *sameAppModal = DetailedInfo(11, 414, 0, bounds, YES, @"Fixture", @"Preferences");
+        NSDictionary *sameAppUntitled = DetailedInfo(11, 415, 0, bounds, YES, @"Fixture", @"");
+        NSDictionary *dockWin = DetailedInfo(802, 416, 20, bounds, YES, @"Dock", @"Dock");
+        Expect(IsClickThroughHostOverlay(cuBorder, 700, 701));
+        Expect(IsClickThroughHostOverlay(cuCursor, 700, 701));
+        Expect(IsClickThroughHostOverlay(helperWin, 700, 701));
+        Expect(!IsClickThroughHostOverlay(cuPip, 700, 701));
+        Expect(!IsClickThroughHostOverlay(finderWin, 700, 701));
+
+        NSArray *hitWindows = @[cuBorder, cuPip, finderWin, floatingWin, sameAppModal, sameAppUntitled, dockWin];
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 412, @"com.apple.finder", 700)
+            isEqualToString:@"Another window covers the requested point (Finder, window 412); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 413, @"com.apple.Spotlight", 700)
+            isEqualToString:@"Another window covers the requested point (floating window of Spotlight, window 413); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 903, @"ai.klaus.desktop", 700)
+            isEqualToString:@"Another window covers the requested point (Klaus floating panel, window 903); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 414, @"test.fixture", 700)
+            isEqualToString:@"Another window covers the requested point (Fixture — \"Preferences\", window 414); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 415, @"test.fixture", 700)
+            isEqualToString:@"Another window covers the requested point (window 415 of Fixture); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 416, @"com.apple.dock", 700)
+            isEqualToString:@"Another window covers the requested point (Dock); read fresh app state"]);
+        Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 0, @"", 700)
+            isEqualToString:@"Another window covers the requested point; read fresh app state"]);
+
+        CGRect offBounds = CGRectMake(80, 90, 960, 640), cacheBounds = CGRectMake(100, 100, 500, 500);
+        NSDictionary *offSpaceWin = DetailedInfo(11, 501, 0, offBounds, NO, @"Fixture", @"Document");
+        NSDictionary *closedBackingWin = DetailedInfo(11, 502, 0, cacheBounds, NO, @"Fixture", @"");
+        NSDictionary *onScreenWin = DetailedInfo(11, 503, 0, offBounds, YES, @"Fixture", @"Visible");
+
+        NSDictionary *skyLightOther = ClassifyWindowAvailability(@[], @[closedBackingWin, offSpaceWin], @[], 11, 0, ^KlausWindowSpaceState(CGWindowID wid) {
+            return wid == 501 ? KlausWindowSpaceOther : KlausWindowSpaceUnordered;
+        });
+        Expect([skyLightOther[@"status"] isEqualToString:@"otherSpace"] && [skyLightOther[@"windowId"] unsignedIntValue] == 501);
+        Expect([[UnavailableWindowErrorMessage(skyLightOther, @"Fixture") lowercaseString] containsString:@"another macos space"]);
+        Expect([UnavailableWindowErrorMessage(skyLightOther, @"Fixture") containsString:@"window 501 of Fixture"]);
+
+        NSDictionary *unorderedOnly = ClassifyWindowAvailability(@[], @[closedBackingWin], @[], 11, 0, ^KlausWindowSpaceState(CGWindowID wid) {
+            (void)wid; return KlausWindowSpaceUnordered;
+        });
+        Expect(unorderedOnly == nil);
+
+        NSDictionary *publicFallbackWithAxBounds = ClassifyWindowAvailability(
+            @[],
+            @[closedBackingWin, offSpaceWin],
+            @[@{@"windowId": @0, @"minimized": @NO, @"bounds": Rectangle(offBounds)}],
+            11,
+            0,
+            ^KlausWindowSpaceState(CGWindowID wid) { (void)wid; return KlausWindowSpaceUnknown; }
+        );
+        Expect([publicFallbackWithAxBounds[@"status"] isEqualToString:@"otherSpace"] && [publicFallbackWithAxBounds[@"windowId"] unsignedIntValue] == 501);
+
+        NSDictionary *publicFallbackNoAxWindows = ClassifyWindowAvailability(@[], @[closedBackingWin], @[], 11, 0, ^KlausWindowSpaceState(CGWindowID wid) {
+            (void)wid; return KlausWindowSpaceUnknown;
+        });
+        Expect(publicFallbackNoAxWindows == nil);
+
+        NSDictionary *publicFallbackPinnedWindow = ClassifyWindowAvailability(@[], @[closedBackingWin, offSpaceWin], @[], 11, 501, ^KlausWindowSpaceState(CGWindowID wid) {
+            (void)wid; return KlausWindowSpaceUnknown;
+        });
+        Expect([publicFallbackPinnedWindow[@"status"] isEqualToString:@"otherSpace"] && [publicFallbackPinnedWindow[@"windowId"] unsignedIntValue] == 501);
+
+        NSDictionary *minimizedState = ClassifyWindowAvailability(
+            @[],
+            @[offSpaceWin],
+            @[@{@"windowId": @501, @"minimized": @YES, @"bounds": Rectangle(offBounds)}],
+            11,
+            0,
+            ^KlausWindowSpaceState(CGWindowID wid) { (void)wid; return KlausWindowSpaceUnknown; }
+        );
+        Expect([minimizedState[@"status"] isEqualToString:@"minimized"] && [minimizedState[@"windowId"] unsignedIntValue] == 501);
+        Expect([UnavailableWindowErrorMessage(minimizedState, @"Fixture") containsString:@"only has minimized windows in the Dock"]);
+
+        NSDictionary *onScreenState = ClassifyWindowAvailability(
+            @[onScreenWin],
+            @[onScreenWin],
+            @[@{@"windowId": @503, @"minimized": @NO, @"bounds": Rectangle(offBounds)}],
+            11,
+            0,
+            NULL
+        );
+        Expect([onScreenState[@"status"] isEqualToString:@"onScreen"] && [onScreenState[@"windowId"] unsignedIntValue] == 503);
+
+        const KlausSkyLightSymbols *loaded = LoadSkyLightSymbols();
+        Expect(loaded != NULL);
+        setenv("KLAUS_COMPUTER_USE_DISABLE_PRIVATE_SPI", "1", 1);
+        Expect(PrivateSpiDisabled() && SpaceSwitchDisabled() && ActiveSkyLight() == NULL);
+        unsetenv("KLAUS_COMPUTER_USE_DISABLE_PRIVATE_SPI");
+        setenv("KLAUS_COMPUTER_USE_DISABLE_SPACE_SWITCH", "1", 1);
+        Expect(!PrivateSpiDisabled() && SpaceSwitchDisabled() && ActiveSkyLight() != NULL);
+        unsetenv("KLAUS_COMPUTER_USE_DISABLE_SPACE_SWITCH");
+
         printf("{\"assertions\":%lu,\"realInputPosts\":0,\"realPrompts\":0}\n", (unsigned long)Assertions);
     }
     return 0;

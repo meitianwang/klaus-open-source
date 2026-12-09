@@ -1245,6 +1245,58 @@ h.test('the locked-use vector pins the watch protocol, wording and native trust 
   const runtime = readFileSync(join(__dirname, '../../main/app/computer-use-runtime.ts'), 'utf8');
   strict.ok(runtime.includes('setAllDisplays') && runtime.includes('onAutoUnlocked'), 'the runtime arms the all-display banner on auto-unlock');
 });
+h.test('pointer obstruction and cross-Space window diagnostics preserve no-input-sent safety and dynamic loading', async () => {
+  const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/computer-use-observation-vectors.json'), 'utf8')).windowTargetSafety;
+  let nextError: ( Error & { computerUseActionStarted?: boolean } ) | undefined;
+  const f = fixture(async request => {
+    if (request.method === 'resolve' || request.method === 'activate') return app;
+    if (request.method === 'state') {
+      if (nextError) { const err = nextError; nextError = undefined; throw err; }
+      return structuredClone(state());
+    }
+    if (request.method === 'action' && nextError) {
+      const err = nextError; nextError = undefined; throw err;
+    }
+    return { applied: true };
+  });
+  await f.read();
+  const initialActivate = f.requests.find(request => request.method === 'activate');
+  strict.equal(initialActivate?.args.windowId, undefined, 'initial observation activates the application without a cached window id');
+
+  const obstructed = Object.assign(
+    new Error(`${vector.obstructionPrefix} (Finder, window 412); read fresh app state`),
+    { computerUseActionStarted: false },
+  );
+  nextError = obstructed;
+  await strict.rejects(
+    f.connector.call('click', { app: app.input, x: 0.5, y: 0.5 }, f.context()),
+    (error: unknown) => error instanceof Error
+      && error.message.includes('No input was sent')
+      && error.message.includes('Finder, window 412'),
+  );
+  const inputActivate = [...f.requests].reverse().find(request => request.method === 'activate');
+  strict.equal(inputActivate?.args.windowId, 55, 'input activation carries the observed window id for cross-Space focus');
+
+  nextError = new Error('Approved window 55 of Fixture is on another macOS Space (desktop or full-screen Space) and could not be switched to automatically. Switch to that Space or move the window to the current desktop, then retry');
+  await strict.rejects(
+    f.read(f.context('a', 'turn2')),
+    (error: unknown) => error instanceof Error && error.message.includes(vector.offSpaceFallbackMarker),
+  );
+
+  const objc = readFileSync(join(__dirname, '../../native/computer-use/klaus-computer-use-helper.m'), 'utf8');
+  const buildScript = readFileSync(join(__dirname, '../../native/computer-use/build.mjs'), 'utf8');
+  strict.equal(buildScript.includes('SkyLight'), false, 'build script never hard-links private SkyLight framework');
+  for (const needle of [
+    'dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"',
+    vector.obstructionPrefix,
+    vector.offSpaceFallbackMarker,
+    vector.minimizedFallbackMarker,
+    ...vector.clickThroughHostOverlays,
+    ...vector.dynamicSpaceResolution.disableEnv,
+  ]) {
+    strict.ok(objc.includes(needle), `helper source carries ${needle}`);
+  }
+});
 
 void h.finish(join(temporary, 'result.json'), 'computer-use').then(async code => {
   for (const close of closing) await close(); rmSync(temporary, { recursive: true, force: true }); process.exit(code);
