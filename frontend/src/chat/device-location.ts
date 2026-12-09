@@ -68,6 +68,51 @@ export function sortDevicesDeterministically(hosts: readonly DesktopDevice[]): D
   return [...hosts].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 }
 
+export interface DeviceAvailabilityView {
+  visible: boolean
+  status: 'reconnecting' | 'offline' | null
+  message: string
+  showReconnectAction: boolean
+  reconnectLabel: string
+  showSwitchLocalAction: boolean
+  switchLocalLabel: string
+}
+
+export function resolveDeviceAvailabilityView(input: {
+  remote: boolean
+  hostId: string | null
+  host: DesktopDevice | undefined
+  reconnectingInFlight: boolean
+  locked: boolean
+  t: (key: string) => string
+}): DeviceAvailabilityView {
+  const { remote, hostId, host, reconnectingInFlight, locked, t } = input
+  if (!remote || !hostId || host?.status === 'online') {
+    return {
+      visible: false,
+      status: null,
+      message: '',
+      showReconnectAction: false,
+      reconnectLabel: '',
+      showSwitchLocalAction: false,
+      switchLocalLabel: '',
+    }
+  }
+  const name = host?.name || hostId
+  const reconnecting = reconnectingInFlight || host?.status === 'reconnecting'
+  const showReconnectAction = !reconnecting
+  const showSwitchLocalAction = !locked
+  return {
+    visible: true,
+    status: reconnecting ? 'reconnecting' : 'offline',
+    message: (reconnecting ? t('device_banner_reconnecting') : t('device_banner_offline')).replace('{device}', name),
+    showReconnectAction,
+    reconnectLabel: showReconnectAction ? t('device_reconnect_action') : '',
+    showSwitchLocalAction,
+    switchLocalLabel: showSwitchLocalAction ? t('device_switch_local_action') : '',
+  }
+}
+
 export function mountDeviceLocation(hooks: DeviceLocationHooks) {
   const button = document.getElementById('device-location-btn') as HTMLButtonElement | null
   if (!button) {
@@ -83,6 +128,7 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
   const location = button
   const availabilityRow = document.getElementById('device-availability') as HTMLElement | null
   const availabilityMessage = document.getElementById('device-availability-message') as HTMLElement | null
+  const availabilityActions = document.getElementById('device-availability-actions') as HTMLElement | null
   const availabilityReconnectBtn = document.getElementById('device-availability-reconnect') as HTMLButtonElement | null
   const availabilityLocalBtn = document.getElementById('device-availability-local') as HTMLButtonElement | null
 
@@ -168,25 +214,32 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
   function syncAvailabilityBanner(): void {
     if (!availabilityRow || !availabilityMessage) return
     const { remote, hostId, host } = selectedState()
-    if (!remote || !hostId) {
+    const view = resolveDeviceAvailabilityView({
+      remote,
+      hostId,
+      host,
+      reconnectingInFlight: Boolean(hostId && reconnectingHosts.has(hostId)),
+      locked: Boolean((window as any).currentSessionId && hooks.locked()),
+      t,
+    })
+    if (!view.visible || !view.status) {
       availabilityRow.hidden = true
+      delete availabilityRow.dataset.status
       return
     }
-    if (host && host.status === 'online') {
-      availabilityRow.hidden = true
-      return
-    }
-    const name = host?.name || hostId
-    const reconnecting = reconnectingHosts.has(hostId) || host?.status === 'reconnecting'
-    availabilityMessage.textContent = (reconnecting ? t('device_banner_reconnecting') : t('device_banner_offline')).replace('{device}', name)
+    availabilityRow.dataset.status = view.status
+    availabilityMessage.textContent = view.message
     if (availabilityReconnectBtn) {
-      availabilityReconnectBtn.hidden = false
-      availabilityReconnectBtn.disabled = reconnecting
-      availabilityReconnectBtn.textContent = reconnecting ? t('device_reconnecting') : t('device_reconnect_action')
+      availabilityReconnectBtn.hidden = !view.showReconnectAction
+      availabilityReconnectBtn.disabled = false
+      if (view.showReconnectAction) availabilityReconnectBtn.textContent = view.reconnectLabel
     }
     if (availabilityLocalBtn) {
-      availabilityLocalBtn.hidden = Boolean((window as any).currentSessionId && !hooks.locked() === false)
-      availabilityLocalBtn.textContent = t('device_switch_local_action')
+      availabilityLocalBtn.hidden = !view.showSwitchLocalAction
+      if (view.showSwitchLocalAction) availabilityLocalBtn.textContent = view.switchLocalLabel
+    }
+    if (availabilityActions) {
+      availabilityActions.hidden = !view.showReconnectAction && !view.showSwitchLocalAction
     }
     availabilityRow.hidden = false
   }

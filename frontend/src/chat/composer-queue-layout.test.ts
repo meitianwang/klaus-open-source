@@ -23,13 +23,24 @@ function cssRule(source: string, selector: string): string {
 describe('composer status layout', () => {
   test('keeps the queue inside the composer wrapper before the input card', () => {
     const wrapperStart = INDEX_HTML.search(/<div\b[^>]*\bid="input-wrapper"[^>]*>/)
+    const contextRow = INDEX_HTML.indexOf('<div id="composer-context-row"', wrapperStart)
+    const statusStack = INDEX_HTML.indexOf('<div id="composer-status-stack"', wrapperStart)
     const queue = INDEX_HTML.indexOf('<div id="follow-up-queue"', wrapperStart)
     const inputArea = INDEX_HTML.indexOf('<div id="input-area">', wrapperStart)
+    const deviceAvailability = INDEX_HTML.indexOf('<div id="device-availability"', wrapperStart)
+    const previews = INDEX_HTML.indexOf('<div id="previews">', wrapperStart)
     const wrapperEnd = INDEX_HTML.indexOf('</div>\n\n      <!-- Composer home anchor', wrapperStart)
 
     expect(wrapperStart).toBeGreaterThanOrEqual(0)
-    expect(queue).toBeGreaterThan(wrapperStart)
+    // Context row stays above the status stack so the stack's negative bottom join
+    // only ever tucks under `#input-area` and never overlaps the "Runs in" strip.
+    expect(contextRow).toBeGreaterThan(wrapperStart)
+    expect(statusStack).toBeGreaterThan(contextRow)
+    expect(queue).toBeGreaterThan(statusStack)
     expect(queue).toBeLessThan(inputArea)
+    // Device availability lives as the full-width top header strip inside `#input-area`.
+    expect(deviceAvailability).toBeGreaterThan(inputArea)
+    expect(deviceAvailability).toBeLessThan(previews)
     expect(inputArea).toBeLessThan(wrapperEnd)
   })
 

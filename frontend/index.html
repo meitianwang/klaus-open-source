@@ -457,40 +457,6 @@
           <span id="action-dots-host" style="display:contents"></span>
         </div>
         <div class="composer-content">
-        <!-- Attached status stack (`data-composer-rail`). Every row
-             that sits above the input — the goal indicator, the queued/steered
-             follow-ups — lives in ONE bordered container whose bottom edge is open,
-             so the stack and the input card below read as a single card instead of
-             separate widgets floating over the transcript. The container is the
-             queue's parent element, which is what `syncComposerStatusOrder` already
-             anchors on, so goal/spec insertion keeps working unchanged.
-             Visibility is pure CSS (`:has(> :not([hidden]))`): the queue owns its own
-             `hidden` from a React effect and the goal row is added/removed, so a JS
-             mirror of that state would race both. -->
-        <div id="composer-status-stack" class="composer-status-stack">
-          <div id="device-availability" class="worktree-availability composer-status-row" role="status" hidden>
-            <span id="device-availability-message" class="composer-status-row-title"></span>
-            <span class="device-availability-actions">
-              <button id="device-availability-reconnect" type="button" hidden></button>
-              <button id="device-availability-local" type="button" hidden></button>
-            </span>
-          </div>
-          <div id="worktree-availability" class="worktree-availability composer-status-row" role="status" hidden>
-            <span id="worktree-availability-message" class="composer-status-row-title"></span>
-            <button id="worktree-availability-action" type="button" hidden></button>
-          </div>
-          <div id="approval-return-bar" class="approval-return-bar composer-status-row" role="status" hidden>
-            <span id="approval-return-message" class="composer-status-row-title"></span>
-            <span class="approval-return-actions">
-              <button id="approval-return-action" class="approval-return-action" type="button">
-                <span id="approval-return-action-label" class="approval-return-action-label"></span>
-                <kbd id="approval-return-shortcut" class="approval-return-shortcut"></kbd>
-              </button>
-              <button id="approval-return-dismiss" class="approval-return-dismiss" type="button" aria-label="Dismiss">×</button>
-            </span>
-          </div>
-          <div id="follow-up-queue" class="follow-up-queue" hidden></div>
-        </div>
         <!-- Run context row ("运行于" strip): working directory,
              run mode (local / worktree) and branch picker live above the input
              card and travel with the composer between welcome and chat docks. -->
@@ -513,7 +479,41 @@
           </button>
         </div>
         <div id="question-composer-slot"></div>
+        <!-- Attached status stack (`data-composer-rail`). Every row
+             that sits directly above `#input-area` — the goal indicator, the
+             queued/steered follow-ups — lives in ONE bordered container whose
+             bottom edge is open, so the stack and the input card below read as
+             a single card instead of separate widgets floating over the
+             transcript. Placing it after `#composer-context-row` guarantees its
+             negative bottom join only ever tucks under `#input-area`. -->
+        <div id="composer-status-stack" class="composer-status-stack">
+          <div id="worktree-availability" class="worktree-availability composer-status-row" role="status" hidden>
+            <span id="worktree-availability-message" class="composer-status-row-title"></span>
+            <button id="worktree-availability-action" type="button" hidden></button>
+          </div>
+          <div id="approval-return-bar" class="approval-return-bar composer-status-row" role="status" hidden>
+            <span id="approval-return-message" class="composer-status-row-title"></span>
+            <span class="approval-return-actions">
+              <button id="approval-return-action" class="approval-return-action" type="button">
+                <span id="approval-return-action-label" class="approval-return-action-label"></span>
+                <kbd id="approval-return-shortcut" class="approval-return-shortcut"></kbd>
+              </button>
+              <button id="approval-return-dismiss" class="approval-return-dismiss" type="button" aria-label="Dismiss">×</button>
+            </span>
+          </div>
+          <div id="follow-up-queue" class="follow-up-queue" hidden></div>
+        </div>
         <div id="input-area">
+          <div id="device-availability" class="device-availability" role="status" hidden>
+            <span class="device-availability-main">
+              <span id="device-availability-indicator" class="device-availability-indicator" aria-hidden="true"></span>
+              <span id="device-availability-message" class="device-availability-message"></span>
+            </span>
+            <span id="device-availability-actions" class="device-availability-actions" hidden>
+              <button id="device-availability-reconnect" class="device-availability-btn" type="button" hidden></button>
+              <button id="device-availability-local" class="device-availability-btn" type="button" hidden></button>
+            </span>
+          </div>
           <div id="previews"></div>
           <!-- 语音实时预览条：录音/转写中显示流式 partial 文本 + 时长，final 上屏后隐藏。 -->
           <div id="voice-live-strip" hidden>

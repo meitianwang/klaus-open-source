@@ -3799,13 +3799,6 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 :is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-composer-status-stack, #left-side-composer-status-stack) > :not([hidden])) :is(#side-input-area, #left-side-input-area) {
   position: relative;
 }
-/* The run-context row only shows while the session has no messages, which is also
-   when nothing can be queued — but keep it out of the card's top edge anyway so a
-   future ordering change cannot leave a stray rounded corner mid-stack. */
-#input-wrapper:has(#composer-status-stack > :not([hidden])) #composer-context-row,
-:is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-composer-status-stack, #left-side-composer-status-stack) > :not([hidden])) :is(#side-composer-context-row, #left-side-composer-context-row) {
-  margin-bottom: 0;
-}
 
 .input-row {
   container: composer-footer / inline-size;
@@ -11725,8 +11718,10 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 #input-wrapper:has(#question-composer-slot > [data-question-mode="async"]) #input,
 :is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-question-composer-slot, #left-side-question-composer-slot) > [data-question-mode="async"]) :is(#side-input, #left-side-input) { min-height: calc(1.5em + 8px); }
 #input-wrapper:has(#question-composer-slot > [data-question-mode="required"]) .composer-content > #input-area,
+#input-wrapper:has(#question-composer-slot > [data-question-mode="required"]) .composer-content > #composer-status-stack,
 #input-wrapper:has(#question-composer-slot > [data-question-mode="required"]) .composer-content > #composer-context-row,
 :is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-question-composer-slot, #left-side-question-composer-slot) > [data-question-mode="required"]) .composer-content > :is(#side-input-area, #left-side-input-area),
+:is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-question-composer-slot, #left-side-question-composer-slot) > [data-question-mode="required"]) .composer-content > :is(#side-composer-status-stack, #left-side-composer-status-stack),
 :is(#side-input-wrapper, #left-side-input-wrapper):has(:is(#side-question-composer-slot, #left-side-question-composer-slot) > [data-question-mode="required"]) .composer-content > :is(#side-composer-context-row, #left-side-composer-context-row) { display: none; }
 
 /* ==================== sidebar activity view (priority threads) ==================== */

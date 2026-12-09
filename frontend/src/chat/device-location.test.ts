@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { formatDeviceSubtitle, sortDevicesDeterministically, supportsRemoteExecution } from './device-location'
+import {
+  formatDeviceSubtitle,
+  resolveDeviceAvailabilityView,
+  sortDevicesDeterministically,
+  supportsRemoteExecution,
+} from './device-location'
 import {
   deviceProjectKey,
   deviceWorkspaceKey,
@@ -20,6 +25,10 @@ const dict: Record<string, string> = {
   device_online: '在线',
   device_offline: '离线',
   device_reconnecting: '正在重连…',
+  device_reconnect_action: '重新连接',
+  device_switch_local_action: '切回本机',
+  device_banner_reconnecting: '正在重连「{device}」…',
+  device_banner_offline: '「{device}」当前离线，恢复连接后即可发送',
   device_execution_disabled: '该电脑已关闭跨电脑远程执行权限。',
   device_update_required: '请更新该电脑上的 Klaus 客户端后再发起远程会话。',
 }
@@ -59,6 +68,66 @@ describe('device-location presentation and ordering', () => {
     expect(supportsRemoteExecution({ id: 'a', name: 'A', status: 'online', features: { desktopSessions: 1 } })).toBe(true)
     expect(supportsRemoteExecution({ id: 'f', name: 'F', status: 'online', features: { desktopSessions: 0 } })).toBe(false)
     expect(supportsRemoteExecution({ id: 'g', name: 'G', status: 'online', features: { threadCommunication: 1 } })).toBe(false)
+  })
+
+  it('omits the duplicate reconnect button while reconnecting and restores it when offline', () => {
+    const draftReconnecting = resolveDeviceAvailabilityView({
+      remote: true,
+      hostId: 'home-win',
+      host: { id: 'home-win', name: 'HomeWindows', status: 'reconnecting', features: { desktopSessions: 1 } },
+      reconnectingInFlight: false,
+      locked: false,
+      t,
+    })
+    expect(draftReconnecting).toEqual({
+      visible: true,
+      status: 'reconnecting',
+      message: '正在重连「HomeWindows」…',
+      showReconnectAction: false,
+      reconnectLabel: '',
+      showSwitchLocalAction: true,
+      switchLocalLabel: '切回本机',
+    })
+
+    const lockedReconnecting = resolveDeviceAvailabilityView({
+      remote: true,
+      hostId: 'home-win',
+      host: { id: 'home-win', name: 'HomeWindows', status: 'offline', features: { desktopSessions: 1 } },
+      reconnectingInFlight: true,
+      locked: true,
+      t,
+    })
+    expect(lockedReconnecting.showReconnectAction).toBe(false)
+    expect(lockedReconnecting.showSwitchLocalAction).toBe(false)
+    expect(lockedReconnecting.status).toBe('reconnecting')
+
+    const draftOffline = resolveDeviceAvailabilityView({
+      remote: true,
+      hostId: 'home-win',
+      host: { id: 'home-win', name: 'HomeWindows', status: 'offline', features: { desktopSessions: 1 } },
+      reconnectingInFlight: false,
+      locked: false,
+      t,
+    })
+    expect(draftOffline).toEqual({
+      visible: true,
+      status: 'offline',
+      message: '「HomeWindows」当前离线，恢复连接后即可发送',
+      showReconnectAction: true,
+      reconnectLabel: '重新连接',
+      showSwitchLocalAction: true,
+      switchLocalLabel: '切回本机',
+    })
+
+    const online = resolveDeviceAvailabilityView({
+      remote: true,
+      hostId: 'home-win',
+      host: { id: 'home-win', name: 'HomeWindows', status: 'online', features: { desktopSessions: 1 } },
+      reconnectingInFlight: false,
+      locked: false,
+      t,
+    })
+    expect(online.visible).toBe(false)
   })
 })
 

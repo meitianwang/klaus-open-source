@@ -79,6 +79,7 @@
 .planning-document-editor > footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .planning-document-editor footer button { padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
 /* The implementation decision temporarily occupies the draft surface without consuming it. */
+#input-wrapper:has(#planning-decision-panel:not([hidden])) #composer-status-stack { display: none; }
 #input-wrapper:has(#planning-decision-panel:not([hidden])) #input-area { padding: 4px 8px; border: 0; background: transparent; box-shadow: none; }
 #input-wrapper:has(#planning-decision-panel:not([hidden])) #input-area > :not(.input-row) { display: none; }
 #input-wrapper:has(#planning-decision-panel:not([hidden])) .input-row > :not(#main-model-select, #execution-mode-select) { display: none; }

@@ -7660,10 +7660,25 @@ async function addProjectFromProjectPicker() {
 
 function applyRemoteDeviceSelection(hostId: string | null, target: { workdir?: string | null; workspaceId?: string | null } = {}) {
   deviceSelectionRevision.invalidate()
-  setDraftDevice(hostId)
-  deviceLocationController?.draftChanged(true, hostId)
   const nextWorkdir = normalizeProjectWorkdir(target.workdir)
   const nextWorkspaceId = target.workspaceId || null
+  if (
+    window.currentSessionId
+    && canEditProjectForCurrentConversation()
+    && (parseDeviceIdentity(window.currentSessionId)?.hostId ?? null) !== hostId
+  ) {
+    const draft = composedInputDraft()
+    const files = [...pendingFiles]
+    enterNewChatState({ workdir: nextWorkdir, workspaceId: nextWorkspaceId, retainSettings: true })
+    if (draft.text || draft.references.length || draft.slashCommand || draft.document || files.length) {
+      setWelcomeDraft(draft)
+      setComposerText(draft)
+      pendingFiles = files
+      renderPreviews()
+    }
+  }
+  setDraftDevice(hostId)
+  deviceLocationController?.draftChanged(true, hostId)
   if (hostId && (nextWorkdir || nextWorkspaceId)) {
     deviceLocationController?.rememberHostTarget(hostId, { workdir: nextWorkdir, workspaceId: nextWorkspaceId })
   }

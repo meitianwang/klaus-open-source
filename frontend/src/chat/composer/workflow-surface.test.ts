@@ -145,12 +145,22 @@ for (const owner of ['body', 'composer']) test(`turn completion retains ordinary
 
 
 test('a cloned composer cannot retain another conversation implementation decision', () => {
-  const ids = new Set(['side-planning-decision-panel', 'side-plan-mode-badge', 'side-input'])
+  const ids = new Set([
+    'side-planning-decision-panel',
+    'side-plan-mode-badge',
+    'side-device-availability',
+    'side-worktree-availability',
+    'side-approval-return-bar',
+    'side-input',
+  ])
   const root = { querySelectorAll(selector: string) {
     return selector.split(',').map(item => item.trim().slice(1)).filter(id => ids.has(id)).map(id => ({ remove() { ids.delete(id) } }))
   } } as unknown as ParentNode
   removeSideWorkflowControls(root)
   expect(ids.has('side-planning-decision-panel')).toBe(false)
   expect(ids.has('side-plan-mode-badge')).toBe(false)
+  expect(ids.has('side-device-availability')).toBe(false)
+  expect(ids.has('side-worktree-availability')).toBe(false)
+  expect(ids.has('side-approval-return-bar')).toBe(false)
   expect(ids.has('side-input')).toBe(true)
 })

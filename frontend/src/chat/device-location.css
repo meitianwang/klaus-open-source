@@ -138,9 +138,132 @@
 .device-menu-error:empty {
   display: none;
 }
+.device-availability[hidden],
+.device-availability-actions[hidden],
+.device-availability button[hidden] {
+  display: none !important;
+}
+.device-availability {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -16px -16px 2px;
+  padding: 7px 10px 7px 16px;
+  min-height: 36px;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--fg) 2.6%, var(--bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: var(--text-body-sm);
+  line-height: 18px;
+  -webkit-app-region: no-drag;
+}
+[data-theme="dark"] .device-availability {
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg-elevated));
+}
+.device-availability-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.device-availability-indicator {
+  flex: 0 0 auto;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--warning, #d97706);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--warning, #d97706) 15%, transparent);
+}
+.device-availability[data-status="reconnecting"] .device-availability-indicator {
+  width: 12px;
+  height: 12px;
+  background: transparent;
+  box-shadow: none;
+  box-sizing: border-box;
+  border: 1.5px solid color-mix(in srgb, var(--fg-tertiary) 32%, transparent);
+  border-top-color: var(--warning, #d97706);
+  animation: device-availability-spin 0.85s linear infinite;
+}
+@keyframes device-availability-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+:root[data-reduced-motion="true"] .device-availability[data-status="reconnecting"] .device-availability-indicator {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .device-availability[data-status="reconnecting"] .device-availability-indicator {
+    animation: none;
+  }
+}
+.device-availability-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+}
 .device-availability-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+.device-availability-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+}
+[data-theme="dark"] .device-availability-btn {
+  background: color-mix(in srgb, var(--fg) 5%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--fg) 10%, var(--border));
+}
+.device-availability-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--fg) 16%, var(--border));
+}
+.device-availability-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+@media (max-width: 900px) {
+  .device-availability {
+    margin: -18px -18px 2px;
+    padding: 8px 12px 8px 18px;
+  }
+}
+@media (max-width: 520px) {
+  .device-availability {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .device-availability-main {
+    flex: 1 1 220px;
+  }
+  .device-availability-message {
+    white-space: normal;
+  }
+  .device-availability-actions {
+    margin-left: auto;
+  }
 }
