@@ -546,6 +546,8 @@ export class BotLookAroundService {
         ? options.clientMessageId.trim()
         : randomUUID();
       const sendOutcome = object(await this.deps.sendToHomeSession(sessionId, target.ask, {
+        origin: 'bot-suggestion',
+        composerAuthored: false,
         clientMessageId,
         displayText: target.ask,
       }) as Json);

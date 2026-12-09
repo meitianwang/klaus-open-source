@@ -239,6 +239,50 @@ function withAttachedMediaPaths(input: Json, media: Json[]): Json {
   return [{ ...first, text: appendMediaFilePaths(first.text, media) }, ...input.slice(1)];
 }
 
+const INDIVIDUAL_SYSTEM_REMINDER_RE = /<system-reminder>(?:(?!<\/system-reminder>)[\s\S])*?<\/system-reminder>/gu;
+
+function splitSystemReminderBlocks(reminders: readonly (string | undefined | null)[]): string[] {
+  const out: string[] = [];
+  for (const raw of reminders) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    INDIVIDUAL_SYSTEM_REMINDER_RE.lastIndex = 0;
+    const matches = trimmed.match(INDIVIDUAL_SYSTEM_REMINDER_RE);
+    if (matches && matches.length > 0 && trimmed.replace(INDIVIDUAL_SYSTEM_REMINDER_RE, '').trim() === '') {
+      for (const block of matches) out.push(block.trim());
+    } else if (trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')) {
+      out.push(trimmed);
+    } else {
+      out.push(`<system-reminder>\n${trimmed}\n</system-reminder>`);
+    }
+  }
+  return out;
+}
+
+function appendSystemReminderBlocks(input: Json, reminders: readonly (string | undefined | null)[]): Json {
+  const blocks = splitSystemReminderBlocks(reminders);
+  if (blocks.length === 0) return input;
+  const reminderParts: JsonObject[] = blocks.map(text => ({
+    type: 'text',
+    text,
+    harnessEnvelope: 'system-reminder',
+  }));
+  if (typeof input === 'string') {
+    return [
+      ...(input ? [{ type: 'text', text: input }] : []),
+      ...reminderParts,
+    ];
+  }
+  if (Array.isArray(input)) {
+    return [
+      ...input.filter(part => object(part)?.harnessEnvelope !== 'system-reminder'),
+      ...reminderParts,
+    ];
+  }
+  return input;
+}
+
 export interface DelegationDeliveryRequest {
   attachments?: Array<DelegationAttachment & { size?: number }>;
   /** The first task of a conversation created on the owner's behalf. */
@@ -251,6 +295,10 @@ export interface DelegationDeliveryRequest {
   text: string;
   /** What the recipient's owner sees in its transcript and queue. */
   displayText?: string;
+  /** Optional model-only `<system-reminder>` notes delivered as isolated harness blocks. */
+  systemReminders?: string[];
+  /** Optional local peer Bot provenance for `send_message_to_bot` deliveries. */
+  senderBot?: { id: string; name: string };
   /**
    * The external person whose agent authored an `external` delivery. It rides
    * the display snapshot so the recipient's transcript can show the sender's
@@ -603,7 +651,11 @@ export class SessionService {
         this.ensureCurrentClient(client as EngineClientLike);
         if ((this.isSessionClosing(id) && method !== 'thread/queue/discard') || this.deleted.has(id) || id !== threadId) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation changed before its queue operation');
       },
-      prepare: (id, item) => this.turnInput(id, { text: typeof item.finalText === 'string' && item.finalText.trim() ? item.finalText : typeof item.text === 'string' ? item.text : '', ...(Array.isArray(item.media) ? { media: item.media } : {}), ...(item.displayMetadata ? { displayMetadata: item.displayMetadata } : {}) }),
+      prepare: async (id, item) => (await this.prepareTurnInputWithContext(id, {
+        text: typeof item.finalText === 'string' && item.finalText.trim() ? item.finalText : typeof item.text === 'string' ? item.text : '',
+        ...(Array.isArray(item.media) ? { media: item.media } : {}),
+        ...(item.displayMetadata ? { displayMetadata: item.displayMetadata } : {}),
+      }, { includeTurnContext: false })).input,
       publish: (id, snapshot) => this.publishClientQueue(id, snapshot),
     });
     this.followUps = new FollowUps(events => deps.pushChatEvents(events.flatMap(event => {
@@ -3901,8 +3953,15 @@ export class SessionService {
       // pipeline — instead of inheriting the original message's blocks. That is what
       // makes removing an attachment actually remove it.
       const input = plan.input !== null
-        ? plan.input
-        : await this.turnInput(rendererId, { text, media: media ?? [] });
+        ? appendSystemReminderBlocks(
+            plan.input,
+            [await this.resolveBotTurnContext(rendererId, text, object(displayMetadata ?? plan.displayMetadata) ?? {})],
+          )
+        : await this.turnInput(rendererId, {
+            text,
+            media: media ?? [],
+            ...(displayMetadata !== undefined ? { displayMetadata } : {}),
+          });
       const truncatedObject = object(await this.rewindLocked(rendererId, targetUuid, 'conversation'));
       // A refusal here leaves the conversation INTACT (rewind reports soft failures
       // before touching history), so the edited text goes back to the caller rather
@@ -4627,13 +4686,26 @@ export class SessionService {
     }
     const engineId = await this.resolveLiveSession(rendererId);
     const client = await this.client();
-    const prepared = queuedNotice ? null : await this.prepareTurnInputWithContext(rendererId, payload);
-    const input = queuedNotice ? await this.clientQueue.preparedInput(rendererId, queuedNotice.id) : prepared!.input;
-    const side = this.sideTasks.get(rendererId);
     const rawText = typeof payload.text === 'string' ? payload.text : '';
     const rawMetadata = object(payload.displayMetadata);
-    const metadata = prepared?.contextAppended && rawMetadata?.botWorkerWakeup !== true && rawMetadata?.displayText === undefined
-      ? { ...(rawMetadata ?? {}), displayText: rawText }
+    const prepared = queuedNotice ? null : await this.prepareTurnInputWithContext(rendererId, payload);
+    let input: Json;
+    let queuedContextAppended = false;
+    if (queuedNotice) {
+      const deferredBotContext = queuedNotice.retryUnconfirmed === true
+        ? ''
+        : await this.resolveBotTurnContext(rendererId, rawText, rawMetadata ?? {});
+      const queuedInput = await this.clientQueue.preparedInput(rendererId, queuedNotice.id, {
+        hydrateOmitted: Boolean(deferredBotContext),
+      });
+      input = deferredBotContext ? appendSystemReminderBlocks(queuedInput, [deferredBotContext]) : queuedInput;
+      queuedContextAppended = Boolean(deferredBotContext);
+    } else {
+      input = prepared!.input;
+    }
+    const side = this.sideTasks.get(rendererId);
+    const metadata = (prepared?.contextAppended || queuedContextAppended) && rawMetadata?.botWorkerWakeup !== true && rawMetadata?.displayText === undefined
+      ? { ...(rawMetadata ?? {}), displayText: queuedDisplayText ?? rawText }
       : rawMetadata;
     const effectivePayload = metadata && metadata !== rawMetadata ? { ...payload, displayMetadata: metadata } : payload;
     const titleText = queuedDisplayText ?? (typeof metadata?.displayText === 'string' ? metadata.displayText : rawText);
@@ -4691,14 +4763,28 @@ export class SessionService {
     return (await this.prepareTurnInputWithContext(rendererId, payload)).input;
   }
 
-  private async prepareTurnInputWithContext(rendererId: string, payload: Record<string, Json>): Promise<{ input: Json; contextAppended: boolean }> {
+  private async resolveBotTurnContext(rendererId: string, text: string, metadata: Record<string, Json>): Promise<string> {
+    const friendAuthored = metadata.externalFriendMessage === true
+      || typeof metadata.friendRequestHandoff === 'string';
+    if (friendAuthored || !this.deps.botTurnContext) return '';
+    return Promise.resolve(this.deps.botTurnContext(text, metadata, rendererId)).catch(() => '');
+  }
+
+  private async prepareTurnInputWithContext(
+    rendererId: string,
+    payload: Record<string, Json>,
+    options?: { includeTurnContext?: boolean },
+  ): Promise<{ input: Json; contextAppended: boolean }> {
     let text = typeof payload.text === 'string' ? payload.text : '';
-    const friendContext = this.deps.friendContext ? await this.deps.friendContext(text, object(payload.displayMetadata) ?? {}, rendererId) : '';
+    const metadata = object(payload.displayMetadata) ?? {};
+    const friendContext = options?.includeTurnContext === false || !this.deps.friendContext
+      ? ''
+      : await this.deps.friendContext(text, metadata, rendererId);
     // A friend's words never expand into owner resources: neither a delivered
     // friend message nor a request the owner handed to Klaus, whose text quotes
     // the friend verbatim.
-    const friendAuthored = object(payload.displayMetadata)?.externalFriendMessage === true
-      || typeof object(payload.displayMetadata)?.friendRequestHandoff === 'string';
+    const friendAuthored = metadata.externalFriendMessage === true
+      || typeof metadata.friendRequestHandoff === 'string';
     if (!friendAuthored) {
       if (this.deps.extensions) text = await this.deps.extensions.expandSlashCommand(await this.directory(rendererId), text) ?? text;
       text = await this.expandDeviceAddresses(text);
@@ -4706,15 +4792,18 @@ export class SessionService {
       text = await this.expandBotReferences(rendererId, text);
       text = await this.expandBrowserTabReferences(rendererId, text);
     }
-    const botTurnContext = !friendAuthored && this.deps.botTurnContext
-      ? await Promise.resolve(this.deps.botTurnContext(text, object(payload.displayMetadata) ?? {}, rendererId)).catch(() => '')
-      : '';
+    const botTurnContext = options?.includeTurnContext === false
+      ? ''
+      : await this.resolveBotTurnContext(rendererId, text, metadata);
     if (friendContext) text += '\n\n' + friendContext;
-    if (botTurnContext) text += '\n\n' + botTurnContext;
     if (payload.media != null && !Array.isArray(payload.media)) throw new IpcHandlerError('BAD_REQUEST', 'media must be an array');
     const media = Array.isArray(payload.media) ? payload.media : [];
     const input = await this.materializeMessageInput(rendererId, text, media);
-    return { input: friendAuthored ? input : withAttachedMediaPaths(input, media), contextAppended: Boolean(friendContext || botTurnContext) };
+    const withPaths = friendAuthored ? input : withAttachedMediaPaths(input, media);
+    return {
+      input: appendSystemReminderBlocks(withPaths, [botTurnContext]),
+      contextAppended: Boolean(friendContext || botTurnContext),
+    };
   }
 
   private async materializeMessageInput(rendererId: string, text: string, media: Json[]): Promise<Json> {
@@ -5330,6 +5419,13 @@ export class SessionService {
       return descriptor ? [descriptor] : [];
     });
     const attachmentMetadata: Record<string, Json> = displayAttachments.length ? { attachments: displayAttachments.map(item => ({ ...item })) } : {};
+    const peerBotMetadata: Record<string, Json> = request.senderBot?.id
+      ? {
+          origin: 'peer-bot',
+          senderBotId: request.senderBot.id,
+          ...(request.senderBot.name ? { senderBotName: request.senderBot.name } : {}),
+        }
+      : {};
     const { attachments: initialAttachments, ...initialMetadata } = initialDelegationMetadata(request.displayText ?? text, request.attachments);
     const deliveryMetadata: Record<string, Json> | undefined = request.external === true && typeof request.displayText === 'string'
       ? { externalFriendMessage: true, displayText: request.displayText, ...attachmentMetadata,
@@ -5341,8 +5437,11 @@ export class SessionService {
       : request.botWorkerWakeup === true
         ? { botWorkerWakeup: true, ...attachmentMetadata }
         : request.initialInput === true ? { ...initialMetadata,
+            ...peerBotMetadata,
             ...(initialAttachments?.length ? { attachments: initialAttachments.map(item => ({ ...item })) } : {}) }
-          : request.displayText !== undefined || displayAttachments.length ? { displayText: request.displayText ?? '', ...attachmentMetadata } : undefined;
+          : request.displayText !== undefined || displayAttachments.length || Object.keys(peerBotMetadata).length
+            ? { ...(request.displayText !== undefined ? { displayText: request.displayText } : {}), ...attachmentMetadata, ...peerBotMetadata }
+            : undefined;
     const overridesRequested = this.delegationOverridesRequested(request);
     const MAX_TURN_TRANSITION_ATTEMPTS = 4;
     let lead: string | undefined;
@@ -5350,7 +5449,7 @@ export class SessionService {
       if (this.closing) return { ok: false, error: 'The application is closing' };
       if (this.deps.state.isWorking(targetId)) {
         const priorTurnId = this.deps.state.runningSubmissionId(targetId);
-        const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia);
+        const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, request.systemReminders);
         if (steered.ok || steered.unconfirmed || steered.removed) {
           return delegatedSteerResult(steered, archived, overridesRequested, lead);
         }
@@ -5375,8 +5474,8 @@ export class SessionService {
         const botTurnContext = request.external !== true && this.deps.botTurnContext
           ? await Promise.resolve(this.deps.botTurnContext(text, { ...(deliveryMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
           : '';
-        const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
-        const input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
+        const baseInput = await this.materializeMessageInput(targetId, text, inlineMedia);
+        const input = appendSystemReminderBlocks(baseInput, [...(request.systemReminders ?? []), botTurnContext]);
         // The `delegation-` prefix tags this turn's identity, mirroring `channel-`
         // (IM turns) and `steer-` (follow-ups). A client-supplied submissionId
         // becomes the engine's turn id verbatim, so a delegated turn is then
@@ -5420,7 +5519,7 @@ export class SessionService {
       || typeof request.effort === 'string' && !!request.effort.trim();
   }
 
-  private async steerDelegation(targetId: string, text: string, displayText: string, displayMetadata?: Record<string, Json>, stableMessageId?: string, assertStillAuthorized?:()=>void, validateContinuation?:()=>Promise<boolean>, inlineMedia: Json[] = []): Promise<FollowUpReply> {
+  private async steerDelegation(targetId: string, text: string, displayText: string, displayMetadata?: Record<string, Json>, stableMessageId?: string, assertStillAuthorized?:()=>void, validateContinuation?:()=>Promise<boolean>, inlineMedia: Json[] = [], extraReminders?: readonly string[]): Promise<FollowUpReply> {
     assertStillAuthorized?.();
     const targetTurnId = this.deps.state.runningSubmissionId(targetId);
     if (!targetTurnId || !this.deps.state.isWorking(targetId)) return { ok: false, refusalCode: 'no-active-turn', error: 'The recipient turn ended before the message could be steered. Check queued messages before retrying.' };
@@ -5434,8 +5533,8 @@ export class SessionService {
       const botTurnContext = displayMetadata?.externalFriendMessage !== true && this.deps.botTurnContext
         ? await Promise.resolve(this.deps.botTurnContext(text, { ...(displayMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
         : '';
-      const modelText = botTurnContext ? `${text}\n\n${botTurnContext}` : text;
-      input = await this.materializeMessageInput(targetId, modelText, inlineMedia);
+      const baseInput = await this.materializeMessageInput(targetId, text, inlineMedia);
+      input = appendSystemReminderBlocks(baseInput, [...(extraReminders ?? []), botTurnContext]);
     }
     catch (error) { return { ok: false, error: sessionFailureMessage(error) }; }
     const messageId = stableMessageId ?? randomMessageId();
@@ -5550,8 +5649,30 @@ export class SessionService {
     let input: Json;
     let followUpContextAppended = false;
     try {
-      if (typeof payload.queueOwnerId === 'string') input = await this.clientQueue.preparedInput(rendererId, payload.queueOwnerId);
-      else {
+      if (typeof payload.queueOwnerId === 'string') {
+        const metadata = object(payload.displayMetadata) ?? {};
+        const deferredFriendContext = payload.retryUnconfirmed === true || !this.deps.friendContext
+          ? ''
+          : await this.deps.friendContext(text, metadata, rendererId);
+        const deferredBotContext = payload.retryUnconfirmed === true
+          ? ''
+          : await this.resolveBotTurnContext(rendererId, text, metadata);
+        let queuedInput = await this.clientQueue.preparedInput(rendererId, payload.queueOwnerId, {
+          hydrateOmitted: Boolean(deferredFriendContext || deferredBotContext),
+        });
+        if (deferredFriendContext && Array.isArray(queuedInput)) {
+          const idx = queuedInput.findIndex(part => object(part)?.type === 'text' && object(part)?.harnessEnvelope !== 'system-reminder');
+          if (idx >= 0) {
+            const currentPart = object(queuedInput[idx])!;
+            queuedInput = queuedInput.map((part, i) => i === idx ? { ...currentPart, text: `${String(currentPart.text ?? '')}\n\n${deferredFriendContext}` } : part);
+          } else {
+            queuedInput = [{ type: 'text', text: deferredFriendContext }, ...queuedInput];
+          }
+          followUpContextAppended = true;
+        }
+        if (deferredBotContext) followUpContextAppended = true;
+        input = deferredBotContext ? appendSystemReminderBlocks(queuedInput, [deferredBotContext]) : queuedInput;
+      } else {
         const context = this.deps.friendContext ? await this.deps.friendContext(text, object(payload.displayMetadata) ?? {}, rendererId) : '';
         const metadata = object(payload.displayMetadata);
         const friendAuthored = metadata?.externalFriendMessage === true || typeof metadata?.friendRequestHandoff === 'string';
@@ -5562,13 +5683,11 @@ export class SessionService {
           expanded = await this.expandBotReferences(rendererId, expanded);
           expanded = await this.expandBrowserTabReferences(rendererId, expanded);
         }
-        const botTurnContext = !friendAuthored && this.deps.botTurnContext
-          ? await Promise.resolve(this.deps.botTurnContext(expanded, metadata ?? {}, rendererId)).catch(() => '')
-          : '';
-        const combinedContext = [context, botTurnContext].filter(Boolean).join('\n\n');
-        followUpContextAppended = Boolean(combinedContext);
-        input = await this.materializeMessageInput(rendererId, combinedContext ? expanded + '\n\n' + combinedContext : expanded, media);
+        const botTurnContext = await this.resolveBotTurnContext(rendererId, expanded, metadata ?? {});
+        followUpContextAppended = Boolean(context || botTurnContext);
+        input = await this.materializeMessageInput(rendererId, context ? expanded + '\n\n' + context : expanded, media);
         if (!friendAuthored) input = withAttachedMediaPaths(input, media);
+        input = appendSystemReminderBlocks(input, [botTurnContext]);
       }
     }
     catch (error) { return { ok: false, error: sessionFailureMessage(error) }; }

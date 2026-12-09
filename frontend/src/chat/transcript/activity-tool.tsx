@@ -4,15 +4,19 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSP
 import { useShallow } from 'zustand/react/shallow'
 import { Icon } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
-import { I18N, intlLocale, useT } from '../../i18n'
+import { I18N, intlLocale, t as tGlobal, useT } from '../../i18n'
 import { EditActivityTool } from './activity-edit'
 import { AgentActionActivityTool } from './activity-agent-action'
 import { WidgetTool } from './activity-widget'
 import { isAgentActionToolName } from './activity-agent-action-model'
 import { ChatActivity, chatActivityCompleted, createdThreadCardId, dynamicActivityLabel, isChatListActivityTool, isCompactActivityTool, mcpActivitySourceName, skillActivityLabel, skillIdentifierFromPath } from './chat-activity'
-import { renderCreatedThreadCardHtml, renderDelegationBubbleHtml, renderDelegationLabelHtml, renderDelegationLabelParsedHtml } from './factories'
+import { renderCreatedThreadCardHtml, renderDelegationBubbleHtml, renderDelegationLabelHtml, renderDelegationLabelParsedHtml, renderDelegationSenderAvatarHtml } from './factories'
+import { installUserMessageDisclosure } from './user-message-disclosure'
+import { stripTrailingHostSystemReminders } from '../../../../contracts/thread-delegation'
+import { useBotsState } from '../../pages/bots/store'
 import { useChatStream, setTurnCollapsed } from '../stream-store'
 import styles from './activity-tool.module.css'
+import transcriptStyles from './transcript.module.css'
 import { writeClipboardText } from '../../clipboard'
 import { transcriptScrollControllerFor } from '../transcript-scroll-controller'
 import { mediaGenerationLabel } from './media-generation-activity'
@@ -349,9 +353,30 @@ export function delegatedToolOutput(
 /** Keep a tool-result delegation visible until history owns its user-message row. */
 function DelegatedToolOutputCard({ delegation, locale, sessionId }: { delegation: DelegationEnvelope; locale: string; sessionId?: string }) {
   void locale
-  return <div className="msg-group user delegation">
+  useBotsState()
+  const row = useRef<HTMLDivElement>(null)
+  const expansion = useRef<{ expandedText: string | null }>({ expandedText: null })
+  const cleanInput = stripTrailingHostSystemReminders(delegation.input)
+  const bubbleHtml = renderDelegationBubbleHtml(
+    cleanInput,
+    delegation.attachments,
+    path => (window as any).klaus?.media?.url?.(path, sessionId) || '',
+    sessionId,
+  )
+  useLayoutEffect(() => {
+    if (!row.current || !bubbleHtml) return
+    return installUserMessageDisclosure(row.current, cleanInput, expansion.current, {
+      more: tGlobal('chat_user_show_more'),
+      less: tGlobal('chat_user_show_less'),
+    })
+  }, [bubbleHtml, cleanInput])
+  return <div ref={row} className={`msg-group user delegation ${transcriptStyles['external-sender-row']}`} data-external-sender="true">
     <RawHtml
-      html={renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId) + renderDelegationBubbleHtml(delegation.input, delegation.attachments, path => (window as any).klaus?.media?.url?.(path, sessionId) || '')}
+      style={{ display: 'contents' }}
+      html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId)
+        + `<div class="${transcriptStyles['user-row-main']}">`
+        + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId)
+        + bubbleHtml + '</div>'}
       />
   </div>
 }

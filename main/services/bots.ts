@@ -3521,12 +3521,13 @@ export class BotsService {
     }
     const { sessionId: targetSessionId } = await this.ensureHomeSession(targetBot.id);
     check();
-    const peerContext = callerBot
-      ? `\n\n<system-reminder>\nPeer Bot request from ${callerBot.name} (botId: ${callerBot.id}).\n</system-reminder>`
-      : '';
     const delivered = await this.deps.sessions.deliverDelegation(targetSessionId, {
-      text: `${encodeDelegationEnvelope(prompt, callerSessionId)}${peerContext}`,
+      text: encodeDelegationEnvelope(prompt, callerSessionId),
       displayText: prompt,
+      ...(callerBot ? {
+        senderBot: { id: callerBot.id, name: callerBot.name },
+        systemReminders: [`Peer Bot request from ${callerBot.name} (botId: ${callerBot.id}).`],
+      } : {}),
     });
     if (!delivered.ok) {
       return toolText(JSON.stringify({ ok: false, botId: targetBot.id, error: delivered.error }), false);

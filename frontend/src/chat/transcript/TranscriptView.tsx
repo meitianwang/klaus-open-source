@@ -53,7 +53,7 @@ import { renderMarkdownHtml, stripMarkdownImagesForPaths, collectMarkdownImagePa
 import { parseCreatedThreadDirective } from '../../../../contracts/created-thread-directive'
 import { InlineVisualizationHtml, stripInlineVisLines } from './inline-visualization'
 import type { InlineVisFragment } from '../../../../contracts/inline-visualization'
-import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
+import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, stripTrailingHostSystemReminders, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
 import { hasPendingTurnStart, useChatStream, forgetRewoundTurn, loadSessionHistory, loadOlderHistoryPage, loadTurnHistoryItems, retryHistoryLoad, retainSessionStream, selectSessionStream, selectSubagentParentId, chatStreamStore, setTurnCollapsed, type LiveUnit as StoreLiveUnit, type ToolCardState } from '../stream-store'
 import { transcriptScrollControllerFor, type TranscriptScrollController } from '../transcript-scroll-controller'
 import { VirtualTranscript, latestTurnPhase } from './virtual-transcript'
@@ -84,6 +84,7 @@ import {
   extractSentFileCards, isInterruptMarkerText,
   normalizeToolResultForReplay, parseTeammateAttrs,
   delegationEnvelopeInput, renderAgentSenderAvatarHtml, renderCreatedThreadListHtml, renderDelegationBubbleHtml, renderDelegationLabelHtml, renderDelegationLabelParsedHtml, renderExternalSenderAvatarHtml, renderMediaFigureHtml, renderMsgActionsHtml, renderOwnerSenderAvatarHtml, renderResolvedAskUserCardHtml,
+  renderDelegationSenderAvatarHtml, shouldRenderUserBubbleMarkdown,
   renderSentFileCardHtml, renderSentPastedCardHtml, renderSentQuoteCardHtml, renderTurnUsageMetaHtml,
   renderUserAttachmentsHtml, teammateColorVar,
   externalMessageDisplay, externalMessageSender, userAttachmentsFromContentBlocks, userBubbleEditable, userCopyText,
@@ -1087,7 +1088,9 @@ export function buildUserBubbleHtml(msg: any, composerAuthored: boolean, session
     )
   )
   const parsedQuote = (hasLocalDisplaySnapshot || !composerAuthored) ? null : parseSelectedTextEnvelope(text)
-  let renderedText = parsedQuote?.message ?? text
+  let renderedText = typeof (parsedQuote?.message ?? text) === 'string'
+    ? stripTrailingHostSystemReminders(parsedQuote?.message ?? text)
+    : (parsedQuote?.message ?? text)
   // 历史路径的图只带 path（内容寻址池），在这里转成 klaus-media:// 的 src；
   // 本地乐观气泡的 attachments 已携 objectUrl，不动。
   const replayAttachments = userAttachmentsFromContentBlocks(msg.contentBlocks)
@@ -1136,6 +1139,9 @@ export function buildUserBubbleHtml(msg: any, composerAuthored: boolean, session
   let displayText = local && Object.prototype.hasOwnProperty.call(local, 'displayText')
     ? local.displayText
     : (referenceSection?.displayText ?? renderedText)
+  if (typeof displayText === 'string') {
+    displayText = stripTrailingHostSystemReminders(displayText)
+  }
   // Goal objectives name their owned images with Markdown reference lines so the
   // engine can grant read authority; the bubble shows thumbnails instead of the
   // internal paths, on the live snapshot and on replay alike.
@@ -1167,6 +1173,32 @@ export function buildUserBubbleHtml(msg: any, composerAuthored: boolean, session
     return { html: `<div class="sent-user-stack">${cardsHtml}${bubble}</div>`, navTurn: true, attachmentsHtml: cardsHtml,
       content: { beforeHtml: '', attachments, afterHtml: pastedCards.map(renderSentPastedCardHtml).filter(Boolean).join(''),
         bubble: documentBody.hasContent ? { className: `msg user ${styles['user-document']}`, html: documentBody.html } : null } }
+  }
+  if (!msg.questionAnswer && shouldRenderUserBubbleMarkdown(local, composerAuthored)) {
+    const markdownSource = typeof displayText === 'string' ? displayText : String(displayText ?? '')
+    const attachmentsHtml = renderUserAttachmentsHtml(attachments)
+    const cards = [
+      selectedTextAttachments.filter((quote: any) => !Number.isInteger(quote?.requestOffset)).map(renderSentQuoteCardHtml).filter(Boolean).join(''),
+      attachmentsHtml,
+      pastedCards.map(renderSentPastedCardHtml).filter(Boolean).join(''),
+    ].filter(Boolean).join('')
+    const cardsHtml = cards ? `<div class="kls-attach-row ${styles['sent-attachments']}">${cards}</div>` : ''
+    const mdInner = markdownSource.trim()
+      ? `<div class="md msg-user-md">${renderMarkdownHtml(markdownSource, sessionId)}</div>`
+      : ''
+    const bubbleHtml = mdInner ? `<div class="msg user">${mdInner}</div>` : ''
+    if (!bubbleHtml && !cardsHtml) return null
+    return {
+      html: `<div class="sent-user-stack">${cardsHtml}${bubbleHtml}</div>`,
+      navTurn: true,
+      attachmentsHtml: cardsHtml,
+      content: {
+        beforeHtml: selectedTextAttachments.filter((quote: any) => !Number.isInteger(quote?.requestOffset)).map(renderSentQuoteCardHtml).filter(Boolean).join(''),
+        attachments,
+        afterHtml: pastedCards.map(renderSentPastedCardHtml).filter(Boolean).join(''),
+        bubble: mdInner ? { className: 'msg user', html: mdInner } : null,
+      },
+    }
   }
   const authoredContent = [String(displayText), ...selectedTextAttachments.flatMap((quote: any) => [quote?.text, quote?.previewText])].join('\n')
   let markerPrefix = 'KLAUS_USER_TOKEN_'
@@ -3158,7 +3190,7 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   const automationLabel = automationMessageLabel(msg.localRender, t('chat_user_source_automation'))
   const channelLabel = channelMessageLabel(msg.localRender, t('chat_user_source_channel'))
   const sourceTagHtml = msg.localRender?.delegationKind === 'initial-input'
-    ? renderDelegationLabelHtml(msg.text)
+    ? renderDelegationLabelHtml(msg.text, msg.localRender)
     : automationLabel
     ? `<div class="${styles['automation-source-row']}">${rawIconHtml('cron-sb-task')}<span>${escapeHtml(automationLabel)}</span></div>`
     : channelLabel
@@ -3244,6 +3276,75 @@ function TranscriptErrorNotice({ text, children }: { text: string; children?: Re
   </div>
 }
 
+function DelegationMessageRow({
+  msg,
+  envelope,
+  archived,
+  running,
+  readOnly,
+  sessionId,
+}: {
+  msg: any
+  envelope: DelegationEnvelope
+  archived: boolean
+  running: boolean
+  readOnly: boolean
+  sessionId?: string
+}) {
+  useBotsState()
+  useDeviceNamesVersion()
+  const t = useT()
+  const row = useRef<HTMLDivElement>(null)
+  const expansion = useRef<{ expandedText: string | null }>({ expandedText: null })
+  const cleanInput = stripTrailingHostSystemReminders(envelope.input)
+  const attachments = delegationDisplayAttachments(envelope.attachments)
+  const localRender = {
+    ...msg.localRender,
+    displayText: cleanInput,
+    ...(!Array.isArray(msg.localRender?.attachments) && attachments.length ? { attachments } : {}),
+  }
+  const built = buildUserBubbleHtml({ ...msg, text: cleanInput, localRender }, false, sessionId)
+  const label = renderDelegationLabelHtml(msg.text, msg.localRender)
+  const copyText = cleanInput || (envelope.attachments?.map(item => item.name).join(', ') ?? '')
+  useLayoutEffect(() => {
+    if (!row.current || !built || !label) return
+    return installUserMessageDisclosure(row.current, copyText, expansion.current, {
+      more: t('chat_user_show_more'),
+      less: t('chat_user_show_less'),
+    })
+  }, [built?.content?.bubble?.html ?? built?.html, copyText, label, t])
+  if (!built || !label) return null
+  const actions = renderMsgActionsHtml({
+    ts: msg.timestamp,
+    copyText,
+    uuid: msg.uuid,
+    kind: 'user',
+    archived,
+    running,
+    readOnly,
+  })
+  const senderAvatarHtml = renderDelegationSenderAvatarHtml(
+    envelope.sourceHostId,
+    envelope.sourceThreadId,
+    msg.localRender,
+  )
+  return (
+    <div
+      ref={row}
+      className={`msg-group user delegation ${styles['external-sender-row']}`}
+      data-uuid={msg.uuid || undefined}
+      data-external-sender="true"
+    >
+      <RawHtml style={{ display: 'contents' }} html={senderAvatarHtml} />
+      <div className={styles['user-row-main']}>
+        <RawHtml style={{ display: 'contents' }} html={label} />
+        {built.content ? <SubmittedMessageContent content={built.content} /> : <RawHtml style={{ display: 'contents' }} html={built.html} />}
+        <RawHtml style={{ display: 'contents' }} html={actions} />
+      </div>
+    </div>
+  )
+}
+
 function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, running, composerAuthored, readOnly, sessionId, streamSessionId, editTarget, supersededFriendRequestIds }: UnitProps & {
   unit: Unit
 }) {
@@ -3308,21 +3409,20 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     // bubble, so nothing is ever swallowed.
     const envelope = parseDelegationEnvelope(msg.text)
     if (envelope) {
+      const cleanInput = stripTrailingHostSystemReminders(envelope.input)
       const attachments = delegationDisplayAttachments(envelope.attachments)
-      const localRender = { ...msg.localRender, displayText: envelope.input, ...(!Array.isArray(msg.localRender?.attachments) && attachments.length ? { attachments } : {}) }
-      const built = buildUserBubbleHtml({ ...msg, text: envelope.input, localRender }, false, sessionId)
-      const label = renderDelegationLabelHtml(msg.text)
-      if (built && label) {
-        // Copy takes the sender's prose, not the protocol wrapper — the same rule
-        // the bubble itself follows. The uuid stays on the row so the click
-        // delegate and any rewind lookup can still find the message.
-        const actions = renderMsgActionsHtml({ ts: msg.timestamp, copyText: envelope.input || (envelope.attachments?.map(item => item.name).join(', ') ?? ''), uuid: msg.uuid, kind: 'user', archived, running, readOnly })
-        // The sender column carries the agent's own avatar; the provenance
-        // line above the bubble keeps naming the sending chat or computer.
+      const hasContent = Boolean(cleanInput.trim() || attachments.length || (Array.isArray(msg.localRender?.attachments) && msg.localRender.attachments.length))
+      const label = renderDelegationLabelHtml(msg.text, msg.localRender)
+      if (hasContent && label) {
         return (
-          <RawHtml className={`msg-group user delegation ${styles['external-sender-row']}`} data-uuid={msg.uuid || undefined}
-            data-external-sender="true"
-            html={renderAgentSenderAvatarHtml() + `<div class="${styles['user-row-main']}">` + label + built.html + actions + '</div>'} />
+          <DelegationMessageRow
+            msg={msg}
+            envelope={envelope}
+            archived={archived}
+            running={running}
+            readOnly={Boolean(readOnly)}
+            sessionId={sessionId}
+          />
         )
       }
     }
@@ -4802,12 +4902,31 @@ function OverloadRetryRow({ sessionId, retryAfterMs }: { sessionId: string; retr
 }
 
 function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationEnvelope; sessionId?: string }) {
+  useBotsState()
   useDeviceNamesVersion()
-  return <RawHtml className={`msg-group user delegation ${styles['external-sender-row']}`} data-external-sender="true"
-    html={renderAgentSenderAvatarHtml()
-      + `<div class="${styles['user-row-main']}">`
-      + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId)
-      + renderDelegationBubbleHtml(delegation.input, delegation.attachments, path => mediaUrl(path, sessionId)) + '</div>'} />
+  const t = useT()
+  const row = useRef<HTMLDivElement>(null)
+  const expansion = useRef<{ expandedText: string | null }>({ expandedText: null })
+  const cleanInput = stripTrailingHostSystemReminders(delegation.input)
+  const bubbleHtml = renderDelegationBubbleHtml(cleanInput, delegation.attachments, path => mediaUrl(path, sessionId), sessionId)
+  useLayoutEffect(() => {
+    if (!row.current || !bubbleHtml) return
+    return installUserMessageDisclosure(row.current, cleanInput, expansion.current, {
+      more: t('chat_user_show_more'),
+      less: t('chat_user_show_less'),
+    })
+  }, [bubbleHtml, cleanInput, t])
+  return (
+    <div ref={row} className={`msg-group user delegation ${styles['external-sender-row']}`} data-external-sender="true">
+      <RawHtml
+        style={{ display: 'contents' }}
+        html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId)
+          + `<div class="${styles['user-row-main']}">`
+          + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId)
+          + bubbleHtml + '</div>'}
+      />
+    </div>
+  )
 }
 
 export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAliases, isLastText, endResourceTurn }: {

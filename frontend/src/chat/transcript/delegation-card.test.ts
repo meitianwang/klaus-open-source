@@ -17,7 +17,16 @@ import { readFileSync } from 'node:fs'
 
 ;(globalThis as any).window = { addEventListener: () => {}, currentLang: 'en', klaus: { media: { url: (p: string) => p } } }
 
-const { renderDelegationLabelHtml, delegationEnvelopeInput, renderDelegationBubbleHtml, primaryToolTarget } = await import('./factories')
+const {
+  renderDelegationLabelHtml,
+  delegationEnvelopeInput,
+  renderDelegationBubbleHtml,
+  renderDelegationSenderAvatarHtml,
+  shouldRenderUserBubbleMarkdown,
+  userCopyText,
+  primaryToolTarget,
+} = await import('./factories')
+const { applyBotsSnapshot, getBotsState } = await import('../../pages/bots/store')
 const { makeTranscriptClickHandler } = await import('./TranscriptView')
 const { encodeDelegationEnvelope, DELEGATION_TAG_OPEN, parseDelegationEnvelope, findEmbeddedDelegationEnvelopes } = await import('../../../../contracts/thread-delegation')
 const { chatActivitySentHead } = await import('./chat-activity')
@@ -302,5 +311,68 @@ describe('delegation attachments', () => {
 describe('embedded delegation extraction', () => {
   for (const item of envelopeVectors.embeddedExtraction) test(item.name, () => {
     expect(findEmbeddedDelegationEnvelopes(item.text).map(entry => entry.parsed)).toEqual(item.expectedParsed)
+  })
+})
+
+describe('structured non-human compact Markdown and peer Bot identity', () => {
+  test('shouldRenderUserBubbleMarkdown splits strictly by structured source identity without guessing prose', () => {
+    expect(shouldRenderUserBubbleMarkdown(undefined, true)).toBe(false)
+    expect(shouldRenderUserBubbleMarkdown({ composerDocument: { version: 1, content: [] } }, true)).toBe(false)
+    expect(shouldRenderUserBubbleMarkdown({ origin: 'channel', channelId: 'discord-1', composerAuthored: false }, false)).toBe(false)
+    expect(shouldRenderUserBubbleMarkdown({ externalFriendMessage: true, composerAuthored: false }, false)).toBe(false)
+
+    expect(shouldRenderUserBubbleMarkdown(undefined, false)).toBe(true)
+    expect(shouldRenderUserBubbleMarkdown({ delegationKind: 'initial-input' }, true)).toBe(true)
+    expect(shouldRenderUserBubbleMarkdown({ origin: 'bot-suggestion', composerAuthored: false }, true)).toBe(true)
+    expect(shouldRenderUserBubbleMarkdown({ origin: 'cron', composerAuthored: false }, true)).toBe(true)
+  })
+
+  test('delegation bubble renders compact Markdown inside .msg.user and strips trailing host system-reminder on copy', () => {
+    const markdownInput = '## 依据文档\n- 完整设计：`/tmp/handoff.md`\n- **加粗重点**'
+    const html = renderDelegationBubbleHtml(markdownInput, [], p => p, 'session-1')
+    expect(html).toContain('class="msg user"')
+    expect(html).toContain('class="md msg-user-md"')
+    expect(html).toContain('<h2>')
+    expect(html).toContain('<strong>加粗重点</strong>')
+    expect(html).toContain('<code>/tmp/handoff.md</code>')
+
+    const dirtyInspection = `${markdownInput}\n\n<system-reminder>\n### Active Tracked Items\n- item-1\n</system-reminder>`
+    expect(userCopyText({ text: dirtyInspection, localRender: { origin: 'bot-suggestion', composerAuthored: false } }, false)).toBe(markdownInput)
+  })
+
+  test('peer Bot sender resolves BotAvatar and Bot display name while ordinary chat falls back to agent-avatar.png', () => {
+    const prevState = getBotsState()
+    try {
+      applyBotsSnapshot({
+        bots: [{
+          id: 'bot-7557eced',
+          name: '调研 Bot',
+          tone: 'cobalt',
+          glyph: 'radar',
+          avatarUrl: null,
+          roleSummary: '',
+          homeSessionId: 'session-research-home',
+          paused: false,
+          createdAt: 1,
+          updatedAt: 1,
+        } as any],
+        order: ['bot-7557eced'],
+      } as any)
+      const botAvatar = renderDelegationSenderAvatarHtml(undefined, 'session-research-home')
+      expect(botAvatar).toContain('data-agent-sender-col')
+      expect(botAvatar).toContain('data-sender-bot-id="bot-7557eced"')
+      expect(botAvatar).toContain('<svg')
+      expect(botAvatar).not.toContain('agent-avatar.png')
+
+      const envelope = encodeDelegationEnvelope('Handoff 4 gaps', 'session-research-home')
+      const label = renderDelegationLabelHtml(envelope)
+      expect(label).toContain('调研 Bot')
+
+      const fallbackAvatar = renderDelegationSenderAvatarHtml(undefined, 'ordinary-thread-id')
+      expect(fallbackAvatar).toContain('data-agent-sender-col')
+      expect(fallbackAvatar).toContain('agent-avatar.png')
+    } finally {
+      applyBotsSnapshot({ bots: prevState.bots, order: prevState.order } as any)
+    }
   })
 })

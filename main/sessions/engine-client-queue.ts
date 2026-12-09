@@ -128,7 +128,11 @@ export class EngineClientFollowUpQueue {
   private project(rendererId: string, raw: EngineQueueEntry): ClientQueueRow {
     const id = typeof raw.clientUserMessageId === 'string' && raw.clientUserMessageId ? raw.clientUserMessageId : raw.id;
     const metadata = record(raw.clientMetadata), stored = record(metadata?.item);
-    const text = (raw.input ?? []).map(part => { const value = record(part); return value?.type === 'text' && typeof value.text === 'string' ? value.text : ''; }).filter(Boolean).join('\n');
+    const text = (raw.input ?? []).map(part => {
+      const value = record(part);
+      return value?.type === 'text' && value.harnessEnvelope !== 'system-reminder' && typeof value.text === 'string'
+        ? value.text : '';
+    }).filter(Boolean).join('\n');
     const item: JsonObject = stored ? { ...stored } : { text, finalText: text, displayText: text, media: [] };
     const dispatch = record(raw.dispatching), unknown = raw.pausedReason === 'admission-unknown';
     const claim = this.preparations.get(this.key(rendererId, id));
@@ -333,7 +337,7 @@ export class EngineClientFollowUpQueue {
     claim.messageId = messageId;
   }
   /** New rows already contain portable bytes. Only imported path-based rows prepare once. */
-  async preparedInput(rendererId: string, id: string): Promise<Json> {
+  async preparedInput(rendererId: string, id: string, options?: { hydrateOmitted?: boolean }): Promise<Json> {
     let view = await this.view(rendererId), entry = this.entry(view, id);
     const metadata = record(entry.clientMetadata);
     if (metadata?.legacyUnprepared === true) {
@@ -345,6 +349,26 @@ export class EngineClientFollowUpQueue {
       view = await this.view(rendererId); entry = this.entry(view, id);
       const claim = this.preparations.get(this.key(rendererId, id));
       if (claim) claim.entry = entry;
+    }
+    if (entry.inputOmitted && options?.hydrateOmitted) {
+      const index = view.snapshot.items.findIndex(item => item.id === id);
+      if (index >= 0) {
+        const full = await this.request(rendererId, 'thread/queue/list', {
+          cursor: view.snapshot.revision + ':' + index, limit: 1, includeInput: true,
+        });
+        if (full.revision !== view.snapshot.revision) {
+          throw new QueueMutationError('queue_revision_changed', 'The queue changed while hydrating its input');
+        }
+        if (Array.isArray(full.data) && full.data.length === 1) {
+          const restored = queueEntry(full.data[0]);
+          if (restored.id === entry.id && Array.isArray(restored.input)) {
+            entry = { ...entry, input: restored.input, inputOmitted: false };
+            view.entries.set(id, entry);
+            const claim = this.preparations.get(this.key(rendererId, id));
+            if (claim) claim.entry = entry;
+          }
+        }
+      }
     }
     // The app-server owns portable input. An omitted payload is not a replacement request.
     return entry.input ?? [];
@@ -365,7 +389,10 @@ export class EngineClientFollowUpQueue {
     }
     const input = parts(request.input);
     let revision = view.snapshot.revision;
-    if (!entry.inputOmitted && !isDeepStrictEqual(input, entry.input)) {
+    const knownInput = !entry.inputOmitted
+      ? entry.input
+      : (claim && !claim.entry.inputOmitted ? claim.entry.input : undefined);
+    if (knownInput !== undefined && !isDeepStrictEqual(input, knownInput)) {
       if (entry.dispatching) throw new QueueMutationError('queue_delivery_unknown', 'Unconfirmed queued input cannot be replaced before retry');
       const updated = await this.request(rendererId, 'thread/queue/update', { queuedSubmissionId: entry.id, input, expectedRevision: revision });
       if (!validRevision(updated.revision)) throw new QueueMutationError('queue_preparation_unconfirmed', 'The engine did not confirm queue input preparation');

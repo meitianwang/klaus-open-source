@@ -334,7 +334,9 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0]?.request.displayText, 'Check staging logs please.');
     assert.equal(parseDelegationEnvelope(deliveries[0]!.request.text)?.input, 'Check staging logs please.');
-    assert.match(deliveries[0]!.request.text, /<system-reminder>[\s\S]*Peer Bot request from/);
+    assert.equal(deliveries[0]!.request.text.includes('<system-reminder>'), false);
+    assert.deepEqual(deliveries[0]!.request.senderBot, { id: devBot.id, name: devBot.name });
+    assert.match(deliveries[0]!.request.systemReminders?.[0] ?? '', /Peer Bot request from/);
 
     // 7. Reply-driven promotion (`sidebar.promote_on_reply`) promotes the replying Bot when on,
     //    and preserves Bot order while still advancing `updatedAt` when off.

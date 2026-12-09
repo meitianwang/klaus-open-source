@@ -698,6 +698,7 @@ interface StagedOptimisticSessionMessage {
 function stageOptimisticSessionUserMessage(
   sessionId: string | null | undefined,
   text: string,
+  localRender?: Record<string, unknown>,
 ): StagedOptimisticSessionMessage {
   const clientMessageId = nextClientMessageUuid()
   const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
@@ -712,7 +713,7 @@ function stageOptimisticSessionUserMessage(
       rollback: () => {},
     }
   }
-  const handle: StagedOptimisticSessionMessage = stageBridge(targetId, text, clientMessageId)
+  const handle: StagedOptimisticSessionMessage = stageBridge(targetId, text, clientMessageId, localRender)
   win()?.klausSyncTranscriptChromeForSession?.(targetId)
   return {
     clientMessageId: handle.clientMessageId,
@@ -825,7 +826,10 @@ export async function acceptBotSuggestion(botId: string, suggestionId: string): 
   const homeBusy = isTargetSessionCurrentlyRunning(bot?.homeSessionId ?? null)
   const staged = homeBusy
     ? null
-    : stageOptimisticSessionUserMessage(bot?.homeSessionId ?? null, suggestion?.ask ?? '')
+    : stageOptimisticSessionUserMessage(bot?.homeSessionId ?? null, suggestion?.ask ?? '', {
+        origin: 'bot-suggestion',
+        composerAuthored: false,
+      })
   const clientMessageId = staged?.clientMessageId ?? nextClientMessageUuid()
   let res: { suggestion: unknown; sessionId: string; sent: boolean; queued?: boolean; upNext: BotUpNextSnapshot }
   try {

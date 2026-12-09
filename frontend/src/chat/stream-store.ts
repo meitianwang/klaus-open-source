@@ -2147,6 +2147,7 @@ export interface LocalUserTurnPayload {
   displayText?: unknown
   pastedCards?: any[]
   selectedTextAttachments?: any[]
+  localRender?: Record<string, unknown>
   timestamp?: number
   targetTurnId?: string
   targetTurnStartedAt?: number
@@ -2166,6 +2167,7 @@ function localUserUnit(payload: LocalUserTurnPayload): Extract<LiveUnit, { type:
       timestamp: typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp) && payload.timestamp > 0
         ? payload.timestamp : Date.now(),
       localRender: {
+        ...(payload.localRender ?? {}),
         ...(payload.clientMessageId ? { clientMessageId: payload.clientMessageId } : {}),
         attachments: payload.attachments || [],
         slashCommand: payload.slashCommand ?? null,
@@ -2351,6 +2353,7 @@ export function stageProgrammaticUserMessage(
   sessionId: string,
   text: string,
   clientMessageId: string,
+  localRender?: Record<string, unknown>,
 ): ProgrammaticSessionMessageHandle {
   const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
   if (!targetId || !text || !clientMessageId) {
@@ -2371,6 +2374,7 @@ export function stageProgrammaticUserMessage(
       clientMessageId,
       text,
       displayText: text,
+      ...(localRender ? { localRender } : {}),
       steered: true,
       targetTurnId: current?.activeTurnId || undefined,
       timestamp,
@@ -2381,6 +2385,7 @@ export function stageProgrammaticUserMessage(
       clientMessageId,
       text,
       displayText: text,
+      ...(localRender ? { localRender } : {}),
       timestamp,
     })
   }
@@ -2409,6 +2414,7 @@ export function stageProgrammaticUserMessage(
         clientMessageId,
         text,
         displayText: text,
+        ...(localRender ? { localRender } : {}),
         steered: true,
         targetTurnId: latest?.activeTurnId || undefined,
         timestamp,

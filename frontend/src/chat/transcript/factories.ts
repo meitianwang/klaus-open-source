@@ -16,8 +16,10 @@ import { unwrapIndirectToolCall } from './activity-semantic'
 import { deviceNameForHost, localDeviceId } from '../device-names'
 import { activityToolIconName } from './activity-tool-model'
 import { renderMarkdownHtml } from '../markdown'
-import { delegationDisplayAttachments, parseDelegationEnvelope, type DelegationAttachment } from '../../../../contracts/thread-delegation'
-import { findBotByHomeSessionId } from '../../pages/bots/store'
+import { delegationDisplayAttachments, parseDelegationEnvelope, stripTrailingHostSystemReminders, type DelegationAttachment } from '../../../../contracts/thread-delegation'
+import { findBotByHomeSessionId, findBotById } from '../../pages/bots/store'
+import { renderBotAvatarHtml } from '../../pages/bots/BotAvatar'
+import type { BotDetail } from '../../../../shared/bots'
 import { parseSelectedTextEnvelope, formatQuoteChipLabel, formatQuoteReaderText, quoteSourceIconName } from '../selected-text-envelope'
 import { stripGoalImageReferences } from '../goals/goal-image-references'
 import { formatWorkflowDuration, type GoalCompletionSummary } from './goal-completion'
@@ -695,12 +697,89 @@ function profileAvatarImg(): string {
   return url ? `<img src="${escapeHtml(url)}" alt="" referrerpolicy="no-referrer" data-media-figure data-media-thumb>` : ''
 }
 
+const MARKDOWN_USER_ORIGINS = new Set([
+  'automation',
+  'cron',
+  'goal',
+  'bot-suggestion',
+  'bot-panel',
+  'peer-bot',
+  'delegation',
+])
+
+/**
+ * Classify by structured message provenance whether a user-side gray bubble
+ * renders compact Markdown instead of literal composer plain text.
+ *
+ * Human-typed composer sends (desktop or mobile), queued/edited composer turns,
+ * and incoming IM channel messages stay literal plain text / composerDocument;
+ * delegated agent/Bot messages, Bot worker initial tasks, Bot patrol
+ * suggestion executions, and scheduled/background dispatches render compact
+ * Markdown.
+ */
+export function shouldRenderUserBubbleMarkdown(localRender: unknown, composerAuthored: boolean): boolean {
+  const local = localRender !== null && typeof localRender === 'object' && !Array.isArray(localRender)
+    ? localRender as Record<string, unknown>
+    : null
+  if (local) {
+    if (local.origin === 'channel' || (typeof local.channelId === 'string' && local.channelId.trim())) return false
+    if (local.externalFriendMessage === true || typeof local.friendRequestHandoff === 'string') return false
+    if (local.composerDocument != null) return false
+    if (local.delegationKind === 'initial-input') return true
+    if (local.composerAuthored === false) return true
+    if (typeof local.origin === 'string' && MARKDOWN_USER_ORIGINS.has(local.origin)) return true
+  }
+  return !composerAuthored
+}
+
+function isLocalDelegationHost(sourceHostId?: string | null): boolean {
+  const thisHost = localDeviceId()
+  return !sourceHostId || sourceHostId === 'local' || (!!thisHost && sourceHostId === thisHost)
+}
+
+export function resolveDelegationSenderBot(
+  sourceHostId?: string | null,
+  sourceThreadId?: string | null,
+  localRender?: unknown,
+): BotDetail | null {
+  if (!isLocalDelegationHost(sourceHostId)) return null
+  const local = localRender !== null && typeof localRender === 'object' && !Array.isArray(localRender)
+    ? localRender as Record<string, unknown>
+    : null
+  const senderBotId = typeof local?.senderBotId === 'string' && local.senderBotId.trim()
+    ? local.senderBotId.trim()
+    : null
+  if (senderBotId) {
+    const byId = findBotById(senderBotId)
+    if (byId) return byId
+  }
+  const source = typeof sourceThreadId === 'string' && sourceThreadId.trim() ? sourceThreadId.trim() : ''
+  return source ? findBotByHomeSessionId(source) : null
+}
+
 export function renderAgentSenderAvatarHtml(): string {
   // The agent's official face ships as a product asset, so a cross-conversation
   // or cross-device row reads as "the agent on my other chat/device" even on a
   // fresh profile with no uploaded avatar.
   return `<div class="${styles['external-sender-col']}" data-agent-sender-col aria-hidden="true">`
     + `<span class="${styles['transcript-avatar']}"><img src="agent-avatar.png" alt="" referrerpolicy="no-referrer" data-media-figure data-media-thumb>K</span>`
+    + `</div>`
+}
+
+export function renderDelegationSenderAvatarHtml(
+  sourceHostId?: string | null,
+  sourceThreadId?: string | null,
+  localRender?: unknown,
+): string {
+  const bot = resolveDelegationSenderBot(sourceHostId, sourceThreadId, localRender)
+  if (!bot) return renderAgentSenderAvatarHtml()
+  return `<div class="${styles['external-sender-col']}" data-agent-sender-col data-sender-bot-id="${escapeHtml(bot.id)}" aria-hidden="true">`
+    + renderBotAvatarHtml({
+      tone: bot.tone,
+      glyph: bot.glyph,
+      avatarUrl: bot.avatarDataUrl,
+      size: 28,
+    })
     + `</div>`
 }
 
@@ -738,12 +817,15 @@ export function userCopyText(msg: { text?: unknown; localRender?: unknown } | nu
     ? msg.localRender as Record<string, unknown> : null
   const document = restoreComposerDocument(local?.composerDocument)
   if (document) return composerDocumentText(document, composerTokenClipboardText)
-  if (local && typeof local.displayText === 'string') return stripGoalImageReferences(local.displayText)
+  if (local && typeof local.displayText === 'string') {
+    return stripGoalImageReferences(stripTrailingHostSystemReminders(local.displayText))
+  }
   const composed = (composerAuthored ? parseSelectedTextEnvelope(text)?.message : null) ?? text
   // The reference section is model-facing scaffolding; copying a row hands back
   // what the bubble shows, which is the body before that section. Goal image
   // reference lines are the same kind of scaffolding and stay out of the clip.
-  return stripGoalImageReferences(parsePastedReferenceSection(composed)?.displayText ?? composed)
+  const stripped = stripTrailingHostSystemReminders(composed)
+  return stripGoalImageReferences(parsePastedReferenceSection(stripped)?.displayText ?? stripped)
 }
 
 // Row order follows the bubble's alignment: user = time/rewind/branch/copy/edit;
@@ -948,21 +1030,28 @@ export function renderCreatedThreadListHtml(entries: readonly (string | CreatedT
  * wrapper that failed to parse, and `parseDelegationEnvelope` refuses anything
  * with surrounding prose.
  */
-export function renderDelegationLabelHtml(text: string): string {
+export function renderDelegationLabelHtml(text: string, localRender?: unknown): string {
   const envelope = parseDelegationEnvelope(text ?? '')
   if (!envelope) return ''
-  return renderDelegationLabelParsedHtml(envelope.sourceHostId, envelope.sourceThreadId)
+  return renderDelegationLabelParsedHtml(envelope.sourceHostId, envelope.sourceThreadId, localRender)
 }
 
 /** Keep navigation local: a remote thread id may collide with one on this computer. */
-export function renderDelegationLabelParsedHtml(sourceHostId?: string | null, sourceThreadId?: string | null): string {
-  const thisHost = localDeviceId()
-  const local = !sourceHostId || sourceHostId === 'local' || !!thisHost && sourceHostId === thisHost
+export function renderDelegationLabelParsedHtml(
+  sourceHostId?: string | null,
+  sourceThreadId?: string | null,
+  localRender?: unknown,
+): string {
+  const local = isLocalDelegationHost(sourceHostId)
   if (local) {
     const source = typeof sourceThreadId === 'string' && sourceThreadId.trim() ? sourceThreadId : ''
-    const sourceBot = source ? findBotByHomeSessionId(source) : null
+    const sourceBot = resolveDelegationSenderBot(sourceHostId, sourceThreadId, localRender)
+    const localObj = localRender !== null && typeof localRender === 'object' && !Array.isArray(localRender)
+      ? localRender as Record<string, unknown>
+      : null
+    const senderBotName = typeof localObj?.senderBotName === 'string' ? localObj.senderBotName.trim() : ''
     const known = source ? (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(source) : null) : null
-    const title = String(sourceBot?.name || known?.title || '').trim()
+    const title = String(sourceBot?.name || senderBotName || known?.title || '').trim()
     const named = title && !/^(?:新对话|New Chat)$/i.test(title)
     const label = named ? tGlobal('delegation_received_named_label').replace('{title}', title)
       : tGlobal('delegation_received_label')
@@ -1011,11 +1100,18 @@ export function delegationEnvelopeInput(text: string): string | null {
  * Returns '' when the input is not exactly one well-formed envelope, so the
  * caller renders the raw text instead of swallowing it.
  */
-export function renderDelegationBubbleHtml(input: string, attachments?: readonly DelegationAttachment[] | null, resolveMediaSrc?: (path: string) => string): string {
-  const prose = typeof input === 'string' ? input : ''
+export function renderDelegationBubbleHtml(
+  input: string,
+  attachments?: readonly DelegationAttachment[] | null,
+  resolveMediaSrc?: (path: string) => string,
+  sessionId?: string,
+): string {
+  const prose = typeof input === 'string' ? stripTrailingHostSystemReminders(input) : ''
   const display = delegationDisplayAttachments(attachments)
   if (!display.length && !prose.trim()) return ''
-  const bubble = prose.trim() ? `<div class="msg user">${escapeHtml(prose)}</div>` : ''
+  const bubble = prose.trim()
+    ? `<div class="msg user"><div class="md msg-user-md">${renderMarkdownHtml(prose, sessionId)}</div></div>`
+    : ''
   const cards = display.length ? `<div class="kls-attach-row ${styles['sent-attachments']}">${renderUserAttachmentsHtml(display.map(item => ({ ...item, ...(item.type === 'image' && resolveMediaSrc ? { src: resolveMediaSrc(item.path) } : {}) })))}</div>` : ''
   return `<div class="sent-user-stack">${cards}${bubble}</div>`
 }

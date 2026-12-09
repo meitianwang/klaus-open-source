@@ -139,8 +139,12 @@ h.test('botTurnContext system-reminder suffix stays out of persisted displayText
     { frame: true },
   );
   const startCall = rowAt(client.sentSubmit('start-if-idle'), 0, 'bot start submit');
-  const startModelText = String(startCall.input ?? '');
-  assert(startModelText.includes('<system-reminder>') && startModelText.includes('Coordinator internal directive'), 'model input receives botTurnContext reminder');
+  assert(Array.isArray(startCall.input), 'bot start submit isolates system-reminder into separate parts');
+  const startParts = startCall.input as Array<Record<string, Json>>;
+  assertEqual(startParts[0]?.text, 'Compare long-horizon recovery strategies', 'user text part stays free of system-reminder suffix');
+  assertEqual(startParts[0]?.harnessEnvelope, undefined, 'user text part carries no harnessEnvelope');
+  assertEqual(startParts[1]?.harnessEnvelope, 'system-reminder', 'botTurnContext travels as a system-reminder envelope part');
+  assert(String(startParts[1]?.text ?? '').includes('Coordinator internal directive'), 'system-reminder part carries botTurnContext directive');
   const startDisplayMeta = (startCall.options as Record<string, any>)?.displayMetadata as Record<string, Json> | undefined;
   assertEqual(startDisplayMeta?.displayText, 'Compare long-horizon recovery strategies', 'persisted displayMetadata hides the system-reminder suffix');
   assertEqual(startDisplayMeta?.clientMessageId, 'bot-msg-uuid-1', 'persisted displayMetadata retains clientMessageId');
@@ -154,10 +158,43 @@ h.test('botTurnContext system-reminder suffix stays out of persisted displayText
   // 2. Mid-turn `followUp` without explicit `displayMetadata` also preserves clean `displayText`.
   await service.followUp(id, { text: '[Re: Rollout] Keep 10% canary for 30 minutes' });
   const steerCall = rowAt(client.sentSubmit('steer'), 0, 'bot steer submit');
-  const steerModelText = String(steerCall.input ?? '');
-  assert(steerModelText.includes('<system-reminder>'), 'steered model input receives botTurnContext reminder');
+  assert(Array.isArray(steerCall.input), 'steered model input isolates system-reminder into separate parts');
+  const steerParts = steerCall.input as Array<Record<string, Json>>;
+  assertEqual(steerParts[0]?.text, '[Re: Rollout] Keep 10% canary for 30 minutes', 'steered user text part stays clean');
+  assertEqual(steerParts[1]?.harnessEnvelope, 'system-reminder', 'steered botTurnContext travels as a system-reminder envelope part');
+  assert(String(steerParts[1]?.text ?? '').includes('Coordinator internal directive'), 'steered system-reminder part carries directive');
   const steerDisplayMeta = steerCall.displayMetadata as Record<string, Json> | undefined;
   assertEqual(steerDisplayMeta?.displayText, '[Re: Rollout] Keep 10% canary for 30 minutes', 'steered displayMetadata hides system-reminder suffix');
+
+  // 3. Queuing while busy keeps the queued preview clean and defers botTurnContext until dequeue start.
+  let currentDirective = '<system-reminder>\n### Active Tracked Items\n- stale while queued\n</system-reminder>';
+  const dynamicClient = queueClient();
+  const { service: queuedSvc } = serviceWith(dynamicClient, freshRoot(), undefined, {
+    botTurnContext: () => currentDirective,
+  });
+  const queueSession = await queuedSvc.newSession() as Record<string, Json>;
+  const queueSessionId = String(queueSession.id);
+  const addedReply = await queuedSvc.clientQueueAdd(queueSessionId, {
+    id: 'q-bot-1',
+    item: queueItem('Inspect YouTube 12 episodes'),
+  }) as Record<string, any>;
+  assertEqual(addedReply.ok, true, 'queued row accepted');
+  assertEqual(addedReply.snapshot?.items?.[0]?.item?.displayText, 'Inspect YouTube 12 episodes', 'queued item preview never bakes system-reminder');
+  assertEqual(addedReply.snapshot?.items?.[0]?.item?.finalText, 'Inspect YouTube 12 episodes', 'queued item finalText never bakes system-reminder');
+  const addedCall = dynamicClient.calls.find(call => call.method === 'thread/queue/add');
+  const addedParts = (addedCall?.params as Record<string, any>)?.input as Array<Record<string, Json>>;
+  assertEqual(addedParts.length, 1, 'enqueue stores only the pure user text part without stale reminder');
+  assertEqual(addedParts[0]?.text, 'Inspect YouTube 12 episodes', 'enqueued text part is pure');
+  currentDirective = '<system-reminder>\n### Active Tracked Items\n- fresh at dequeue\n</system-reminder>';
+  const deliverReply = await queuedSvc.clientQueueDeliver(queueSessionId, 'q-bot-1') as Record<string, any>;
+  assertEqual(deliverReply.ok, true, 'queued row delivered cleanly');
+  assertEqual(dynamicClient.sentQueue('start-if-idle').length, 1, 'dequeued row issued thread/queue/start');
+  const updatedCall = dynamicClient.calls.findLast(call => call.method === 'thread/queue/update');
+  const dequeuedParts = (updatedCall?.params as Record<string, any>)?.input as Array<Record<string, Json>>;
+  assertEqual(dequeuedParts[0]?.text, 'Inspect YouTube 12 episodes', 'dequeued user text part remains pure');
+  assertEqual(dequeuedParts[1]?.harnessEnvelope, 'system-reminder', 'dequeued turn attaches fresh system-reminder part');
+  assert(String(dequeuedParts[1]?.text ?? '').includes('fresh at dequeue'), 'dequeued turn reads latest botTurnContext instead of stale enqueue snapshot');
+  await queuedSvc.shutdown();
   await service.shutdown();
 });
 
@@ -5602,8 +5639,11 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
     assertEqual(seenCalls.length, 1, 'botTurnContext consulted once on idle wakeup');
     assertEqual(seenCalls[0]?.delegatedTurn, true, 'delegatedTurn flag passed');
     assertEqual(seenCalls[0]?.sessionId, 'thread', 'target sessionId passed');
-    const startInput = String(rowAt(client.sentSubmit('start-if-idle'), 0, 'idle wakeup').input);
-    assert(startInput.includes(envelopeText) && startInput.includes('## Bot Live Update'), 'model input receives incremental Bot reminder');
+    const startParts = rowAt(client.sentSubmit('start-if-idle'), 0, 'idle wakeup').input as Array<Record<string, Json>>;
+    assert(Array.isArray(startParts), 'idle delegation sends separated WirePart blocks');
+    assertEqual(startParts[0]?.text, envelopeText, 'delegation envelope part stays pure');
+    assertEqual(startParts[1]?.harnessEnvelope, 'system-reminder', 'incremental Bot reminder uses system-reminder envelope');
+    assert(String(startParts[1]?.text ?? '').includes('## Bot Live Update'), 'model input receives incremental Bot reminder');
     const liveFrame = object(pushed.find(event => object(event)?.type === 'user_message'));
     const liveFrameContent = String(object(object(liveFrame?.message)?.message)?.content ?? '');
     assert(!liveFrameContent.includes('## Bot Live Update'), 'UI user_message frame excludes internal reminder');
@@ -5614,7 +5654,11 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
     assertEqual((await service.deliverDelegation('thread', { text: envelopeText, displayText })).ok, true, 'steer delegation admitted');
     assertEqual(seenCalls.length, 2, 'botTurnContext consulted on mid-turn steer');
     const steer = rowAt(client.sentSubmit('steer'), 0, 'steer wakeup');
-    assert(String(steer.input).includes('Memory updated'), 'steer input receives incremental Bot reminder');
+    const steerParts = steer.input as Array<Record<string, Json>>;
+    assert(Array.isArray(steerParts), 'steer delegation sends separated WirePart blocks');
+    assertEqual(steerParts[0]?.text, envelopeText, 'steered delegation envelope part stays pure');
+    assertEqual(steerParts[1]?.harnessEnvelope, 'system-reminder', 'steered reminder uses system-reminder envelope');
+    assert(String(steerParts[1]?.text ?? '').includes('Memory updated'), 'steer input receives incremental Bot reminder');
     client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: steer.submissionId, steered: { applied: true } } } });
     const applied = pushed.find(event => object(event)?.type === 'follow_up_status' && object(event)?.state === 'applied');
     assert(!String(object(applied)?.text ?? '').includes('Memory updated'), 'follow_up_status UI text excludes internal reminder');

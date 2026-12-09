@@ -395,7 +395,7 @@ describe('a delegation inside tool output is folded, not printed as protocol mar
   test('markup in the message is escaped by the renderer, not injected', () => {
     const hostile = encodeDelegationEnvelope('<img src=x onerror=alert(1)>', 'thread-sender')
     const html = render(tool({ output: `out\n${hostile}` }), true)
-    expect(html).not.toContain('<img')
+    expect(html).not.toContain('<img src=x')
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
   })
 
@@ -487,4 +487,3 @@ describe('indirect call_mcp_tool rows unwrap into the target tool action', () =>
     }
   })
 })
-

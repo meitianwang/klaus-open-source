@@ -291,4 +291,37 @@ h.test('persisted hook_notice system records project into transcript notice rows
   );
 });
 
+h.test('history projection omits system-reminder envelope parts and strips legacy trailing host reminders without touching user prose', () => {
+  const legacyDirty = '请对已上线 YouTube 的第 1–12 期视频做一次只读巡检。\n\n<system-reminder>\n### Active Tracked Items (`bot_manage_item`)\n- [working] `item-1` 等待入账\n</system-reminder>';
+  const genuineUserDiscussion = '为什么之前聊天气泡里会出现 <system-reminder> 标签？帮我查查原因。\n<system-reminder>这是我手打举的例子</system-reminder>';
+  const projected = projectSessionHistory({
+    history: [
+      {
+        type: 'user',
+        uuid: 'u-envelope',
+        content: [
+          { type: 'text', text: 'Run daily summary' },
+          { type: 'text', text: '<system-reminder>\n### Peer Bots\n- research\n</system-reminder>', harnessEnvelope: 'system-reminder' },
+        ],
+      },
+      {
+        type: 'user',
+        uuid: 'u-legacy',
+        content: [{ type: 'text', text: legacyDirty }],
+      },
+      {
+        type: 'user',
+        uuid: 'u-human',
+        content: [{ type: 'text', text: genuineUserDiscussion }],
+      },
+    ],
+  }, 'bot-home') as Row;
+  const rows = projected.messages as Row[];
+  assertEqual(rows.length, 3, 'all three user rows remain present');
+  assertEqual(rows[0]!.text, 'Run daily summary', 'system-reminder envelope block is omitted from projected text');
+  assertDeepEqual(rows[0]!.contentBlocks, [{ type: 'text', text: 'Run daily summary' }], 'system-reminder envelope block is omitted from contentBlocks');
+  assertEqual(rows[1]!.text, '请对已上线 YouTube 的第 1–12 期视频做一次只读巡检。', 'legacy trailing host system-reminder is stripped cleanly');
+  assertEqual(rows[2]!.text, genuineUserDiscussion, 'human prose discussing <system-reminder> is preserved verbatim');
+});
+
 void h.finish(join(__dirname, 'stored-history-result.json'), 'stored-history').then(code => { process.exitCode = code; });

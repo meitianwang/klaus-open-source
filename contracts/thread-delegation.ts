@@ -187,7 +187,54 @@ export function findEmbeddedDelegationEnvelopes(text: string): EmbeddedDelegatio
 
 const SYSTEM_REMINDER_BLOCK_SOURCE = '<system-reminder>(?:(?!</system-reminder>)[\\s\\S])*?</system-reminder>'
 const TRAILING_SYSTEM_REMINDER_RE = new RegExp(`(?:\\s*${SYSTEM_REMINDER_BLOCK_SOURCE})+\\s*$`, 'u')
+const SINGLE_TRAILING_SYSTEM_REMINDER_RE = /\s*<system-reminder>((?:(?!<\/system-reminder>)[\s\S])*?)<\/system-reminder>\s*$/u
 const ATTACHED_SYSTEM_REMINDER_RE = new RegExp(`^(?:(?:\\r?\\n)+[ \\t]*${SYSTEM_REMINDER_BLOCK_SOURCE})+`, 'u')
+
+export const HOST_SYSTEM_REMINDER_SIGNATURES = [
+  '### Active Tracked Items',
+  '### Dispatched Worker Conversations',
+  '### Peer Bots',
+  'Your Bot display name is now "',
+  'Your standing SOUL.md ',
+  'Your Bot role summary was updated',
+  '<updated-bot-instructions>',
+  'Preferred skills for your role were updated',
+  'Preferred role skills list was cleared',
+  'Autonomy preference updated:',
+  'Your persistent `MEMORY.md` changed',
+  'Your persistent MEMORY.md changed',
+  '<current-bot-memory>',
+  'Topic files under `memory/` in your Bot folder changed',
+  '<current-bot-topic-memory>',
+  'Bot persona / memory files updated',
+  'Active Worker routing context',
+  'Open `needs_you` board items',
+  'Open items waiting on the user',
+  'Existing active conversations in `Chats` matching',
+  'External project conversations exist',
+  'Peer Bot request from ',
+] as const
+
+export function isHostSystemReminderBody(body: string): boolean {
+  if (typeof body !== 'string' || !body.trim()) return false
+  return HOST_SYSTEM_REMINDER_SIGNATURES.some(signature => body.includes(signature))
+}
+
+/**
+ * Strip trailing `<system-reminder>` blocks ONLY when their body carries known
+ * host-injected runtime headers, leaving user-typed prose mentioning
+ * `<system-reminder>` untouched.
+ */
+export function stripTrailingHostSystemReminders(text: string): string {
+  if (typeof text !== 'string' || !text.includes('</system-reminder>')) return text
+  let current = text
+  while (current.includes('</system-reminder>')) {
+    const match = SINGLE_TRAILING_SYSTEM_REMINDER_RE.exec(current)
+    if (!match || !isHostSystemReminderBody(match[1] ?? '')) break
+    current = current.slice(0, match.index)
+  }
+  return current
+}
 
 const WORKER_WAKEUP_INPUT_RE = /^(?:任务「[^\r\n]+」(?:已完成本轮处理(?:：\r?\n\r?\n[\s\S]*|。)|因模型额度或限流暂时挂起等待(?:：\r?\n\r?\n[\s\S]*|恢复。)|执行出错(?:：\r?\n\r?\n[\s\S]*|，请打开该任务查看详情。)|正在等待你的确认(?:或补充信息：\r?\n\r?\n[\s\S]*|，请打开该任务卡片处理。))|Task "[^\r\n]+" (?:completed this turn|is paused waiting for usage or rate limits to reset|encountered an error|is waiting for your confirmation(?: or answer)?)(?::\r?\n\r?\n[\s\S]*|\.))$/u
 
@@ -228,7 +275,11 @@ export function extractToolResultDelegations<T>(blocks: readonly T[]): { content
     if (!block || typeof block !== 'object') break
     const proto = Object.getPrototypeOf(block)
     if (proto !== Object.prototype && proto !== null) break
-    const { type, text } = block as Record<string, unknown>
+    const { type, text, harnessEnvelope } = block as Record<string, unknown>
+    if (type === 'text' && harnessEnvelope === 'system-reminder') {
+      cutoff--
+      continue
+    }
     if (type !== 'text' || typeof text !== 'string') break
     const single = parseDelegationEnvelope(text)
     if (single) groups.push([single])

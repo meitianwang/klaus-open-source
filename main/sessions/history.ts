@@ -30,7 +30,7 @@ import { splitDynamicToolMedia } from '../services/tool-media';
 import { toolArtifactPaths } from '../services/tool-artifact-paths';
 import { attachInlineVisFragments } from '../services/inline-vis-read';
 import { presentUserInput } from '../../contracts/steer-marker';
-import { isBotWorkerWakeupMessage } from '../../contracts/thread-delegation';
+import { isBotWorkerWakeupMessage, stripTrailingHostSystemReminders } from '../../contracts/thread-delegation';
 import { subagentCommunication } from '../../contracts/subagent-communication';
 import { providerErrorDetails, providerErrorTextWithRequestId } from '../../contracts/provider-error-details';
 import { agentNotificationReceipt } from '../ipc/project';
@@ -82,15 +82,45 @@ function optUuid(message: JsonObject): Json {
  * only the `text` blocks. This is the row's `text` field — what the transcript shows when it
  * cannot or does not render `contentBlocks`.
  */
+function isSystemReminderBlock(block: Json | undefined): boolean {
+  const record = obj(block);
+  return str(record.type) === 'text' && str(record.harnessEnvelope) === 'system-reminder';
+}
+
+function sanitizeLegacyUserContentBlocks(blocks: Json[]): Json[] {
+  let lastTextIndex = -1;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (isSystemReminderBlock(blocks[i])) continue;
+    if (str(obj(blocks[i]).type) === 'text') {
+      lastTextIndex = i;
+      break;
+    }
+  }
+  return blocks
+    .filter(block => !isSystemReminderBlock(block))
+    .map((block, index) => {
+      const record = obj(block);
+      if (str(record.type) !== 'text') return block;
+      const raw = str(record.text);
+      const cleaned = index === lastTextIndex || lastTextIndex === -1
+        ? stripTrailingHostSystemReminders(raw)
+        : raw;
+      return cleaned === raw ? block : { ...record, text: cleaned };
+    });
+}
+
 function plainTextContent(message: JsonObject): string {
   const content = message.content !== undefined ? message.content : obj(message.message).content;
-  if (typeof content === 'string') return content;
+  const isUser = str(message.type) === 'user' || str(message.role) === 'user';
+  if (typeof content === 'string') return isUser ? stripTrailingHostSystemReminders(content) : content;
   if (!Array.isArray(content)) return '';
-  return content
+  const joined = content
     .filter((block): block is JsonObject => block !== null && typeof block === 'object' && !Array.isArray(block))
+    .filter((block) => !isSystemReminderBlock(block))
     .filter((block) => str(block.type) === 'text')
     .map((block) => str(block.text))
     .join('');
+  return isUser ? stripTrailingHostSystemReminders(joined) : joined;
 }
 
 /**
@@ -134,14 +164,15 @@ function toMediaBlock(kind: 'image' | 'document' | 'media', block: JsonObject, c
  */
 function normalizeOutputBlocks(blocks: Json[] | undefined, configRoot: string | undefined): Json[] {
   if (blocks === undefined) return [];
+  const visibleBlocks = blocks.filter(block => !isSystemReminderBlock(block));
   const saved: Array<{ path: string; exact: boolean }> = [];
-  for (const block of blocks) {
+  for (const block of visibleBlocks) {
     if (block !== null && typeof block === 'object' && !Array.isArray(block) && str((block as JsonObject).type) === 'text') {
       saved.push(...savedPathReferencesFromText(str((block as JsonObject).text)));
     }
   }
   let savedIndex = 0;
-  return blocks.map((block) => {
+  return visibleBlocks.map((block) => {
     if (block === null || typeof block !== 'object' || Array.isArray(block)) {
       return { type: 'text', text: JSON.stringify(block) };
     }
@@ -343,6 +374,7 @@ function toReplayBlock(
 ): Json | undefined {
   if (block === null || typeof block !== 'object' || Array.isArray(block)) return undefined;
   const record = block as JsonObject;
+  if (isSystemReminderBlock(record)) return undefined;
   switch (str(record.type)) {
     case 'text': {
       const out: JsonObject = { type: 'text', text: str(record.text) };
@@ -499,7 +531,7 @@ function buildHistoryMessages(
     }
 
     const presentation = presentUserInput(arr(message.content), kind === 'user' ? userDisplays.get(str(message.uuid)) ?? message.localRender : undefined);
-    const userContent = kind === 'user' ? presentation.content : arr(message.content);
+    const userContent = kind === 'user' ? sanitizeLegacyUserContentBlocks(presentation.content) : arr(message.content);
     const steered = kind === 'user' && presentation.steered;
     const communication = kind === 'user' ? subagentCommunication(userContent, message.isMeta === true || message.is_meta === true) : null;
     if (communication) {
@@ -544,7 +576,7 @@ function buildHistoryMessages(
       id: `${sessionId}-${index}`,
       uuid: optUuid(message),
       role: kind,
-      text: steered ? restoreText : plainTextContent(message),
+      text: kind === 'user' ? restoreText : plainTextContent(message),
       contentBlocks: blocks,
       timestamp: 0,
     };

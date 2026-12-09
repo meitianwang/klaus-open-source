@@ -7,7 +7,7 @@ import type { Json } from '../ipc/contract';
 import { object } from '../ipc/arguments';
 import { IpcHandlerError } from '../ipc/registry';
 
-import { DELEGATION_TAG_OPEN, parseDelegationEnvelope } from '../../contracts/thread-delegation';
+import { DELEGATION_TAG_OPEN, parseDelegationEnvelope, stripTrailingHostSystemReminders } from '../../contracts/thread-delegation';
 import { presentUserInput } from '../../contracts/steer-marker';
 
 export type RewindPlan = { numTurns: number; text: string; displayMetadata: Json };
@@ -133,7 +133,7 @@ export function editPrepareFromRow(uuid: string, row: Record<string, Json> | und
     attachments.push({ path, name: fileNameOf(path, name),
       ...(mimeType ? { mimeType } : {}), ...(originalPath ? { originalPath } : {}) });
   };
-  const rawText = typeof row?.text === 'string' ? row.text : '';
+  const rawText = stripTrailingHostSystemReminders(typeof row?.text === 'string' ? row.text : '');
   const recovered = peelAttachedReferences(rawText, true);
   const referenced = recovered.entries;
   const referenceNames = new Map(referenced.map(entry => [entry.path, entry.name]));
@@ -299,7 +299,10 @@ export function planEditResend(messages: Json[], uuid: string, text: string, med
   }).length;
   const displayMetadata = userDisplayMetadata(messages, uuid);
   const content = object(messages[index])?.content;
-  const original = Array.isArray(content) ? content : null;
+  const rawOriginal = Array.isArray(content)
+    ? content.filter(block => object(block)?.harnessEnvelope !== 'system-reminder')
+    : null;
+  const original = rawOriginal && rawOriginal.length > 0 ? rawOriginal : null;
   const textIndex = original ? original.findIndex(block => object(block)?.type === 'text') : -1;
   const input: Json | null = Array.isArray(media)
     ? null
@@ -326,8 +329,13 @@ export function renderThreadText(messages: Json[]): string {
 
 function exportMessageText(row: Record<string, Json>, metadata?: Json): string {
   const content = row.content ?? row.contentBlocks;
-  const stripped = (row.type ?? row.role) === 'user' ? presentUserInput(content, metadata ?? row.localRender).content : content;
-  return foldDelegationText(stripped !== undefined ? contentText(stripped) : typeof row.text === 'string' ? row.text : '').trim();
+  const isUser = (row.type ?? row.role) === 'user';
+  const rawStripped = isUser ? presentUserInput(content, metadata ?? row.localRender).content : content;
+  const stripped = Array.isArray(rawStripped)
+    ? rawStripped.filter(block => object(block)?.harnessEnvelope !== 'system-reminder')
+    : rawStripped;
+  const extracted = stripped !== undefined ? contentText(stripped) : typeof row.text === 'string' ? row.text : '';
+  return foldDelegationText(isUser ? stripTrailingHostSystemReminders(extracted) : extracted).trim();
 }
 
 /**
