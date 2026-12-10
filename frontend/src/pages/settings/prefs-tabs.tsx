@@ -35,6 +35,7 @@ function prefFallbackOutputStyles(defaultStyle = 'default'): OutputStyle[] {
     { id: defaultStyle, name: defaultStyle, source: 'built-in', isDefault: true },
     { id: 'Learning', name: 'Learning', source: 'built-in' },
     { id: 'Explanatory', name: 'Explanatory', source: 'built-in' },
+    { id: 'Academic', name: 'Academic', source: 'built-in' },
   ]
 }
 
@@ -43,6 +44,7 @@ function prefOutputStyleDisplayName(style: OutputStyle | undefined, defaultStyle
   if (id === defaultStyle || style?.isDefault) return tGlobal('output_style_normal')
   if (id === 'Learning') return tGlobal('output_style_learning')
   if (id === 'Explanatory') return tGlobal('output_style_explanatory')
+  if (id === 'Academic') return tGlobal('output_style_academic')
   return String(style?.name || id || tGlobal('composer_use_style'))
 }
 
@@ -50,6 +52,7 @@ function prefOutputStyleDescription(style: OutputStyle | undefined): string {
   if (style?.isDefault) return tGlobal('output_style_normal_desc')
   if (style?.id === 'Learning') return tGlobal('output_style_learning_desc')
   if (style?.id === 'Explanatory') return tGlobal('output_style_explanatory_desc')
+  if (style?.id === 'Academic') return tGlobal('output_style_academic_desc')
   const source = String(style?.source || '')
   const desc = String(style?.description || '').trim()
   if (desc) return desc
@@ -64,9 +67,10 @@ function prefSortOutputStyles(styles: OutputStyle[], defaultStyle: string): Outp
     if (style?.id === defaultStyle || style?.isDefault) return 0
     if (style?.id === 'Learning') return 1
     if (style?.id === 'Explanatory') return 2
-    if (style?.source === 'built-in') return 3
-    if (style?.source === 'plugin') return 4
-    return 5
+    if (style?.id === 'Academic') return 3
+    if (style?.source === 'built-in') return 4
+    if (style?.source === 'plugin') return 5
+    return 6
   }
   return [...(styles || [])].sort((a, b) => {
     const delta = rank(a) - rank(b)

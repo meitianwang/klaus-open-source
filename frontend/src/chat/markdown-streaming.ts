@@ -19,7 +19,7 @@ export function createStreamingMarkdownRenderer(buildPipeline: (sessionId: strin
       if (settled) { prefixes.delete(key); return parse(pipeline, source) }
       // Reference definitions can resolve links in earlier blocks. Reparse those
       // messages as a whole, including definitions nested in lists or quotes.
-      if (source.includes('$') || source.includes(']:')) { prefixes.delete(key); return parse(pipeline, source) }
+      if (source.includes('$') || source.includes('\\(') || source.includes('\\[') || source.includes(']:')) { prefixes.delete(key); return parse(pipeline, source) }
       const previous = prefixes.get(key)
       const state = previous && source.startsWith(previous.source) ? previous : { sessionId, source: '', html: '' }
       const tail = source.slice(state.source.length)

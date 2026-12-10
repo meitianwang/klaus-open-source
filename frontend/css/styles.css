@@ -2970,6 +2970,40 @@ The "Queue paused" header is separated from the rows under it. */
   color: var(--theme-diff-removed);
   background-color: var(--theme-diff-removed-bg);
 }
+/* Display math horizontal scrolling & flexible equation-number (.tag) layout */
+.katex-display,
+#app .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 2px 0;
+}
+.katex-display > .katex > .katex-html,
+#app .katex-display > .katex > .katex-html {
+  min-width: max-content;
+}
+.katex-display > .katex > .katex-html:has(> .tag),
+#app .katex-display > .katex > .katex-html:has(> .tag) {
+  display: flex;
+  align-items: baseline;
+  min-width: max-content;
+}
+.katex-display > .katex > .katex-html:has(> .tag)::before,
+#app .katex-display > .katex > .katex-html:has(> .tag)::before {
+  content: "";
+  flex: 0 1000 2.5em;
+}
+.katex-display > .katex > .katex-html:has(> .tag) > .base:first-of-type,
+#app .katex-display > .katex > .katex-html:has(> .tag) > .base:first-of-type {
+  margin-left: auto;
+}
+.katex-display > .katex > .katex-html:has(> .tag) > .tag,
+#app .katex-display > .katex > .katex-html:has(> .tag) > .tag {
+  position: static;
+  margin-left: auto;
+  padding-left: 16px;
+  flex-shrink: 0;
+}
 /* 流式三点：inline 跟在文字末尾，停笔后随 .msg 移除 .streaming class 隐藏 */
 .streaming-dots {
   display: inline-flex;

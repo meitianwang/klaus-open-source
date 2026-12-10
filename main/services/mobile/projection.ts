@@ -268,7 +268,7 @@ export class MobileProjection {
       for (const key of ['description', 'source']) { const text = optionText(row[key]); if (text) option[key] = text; }
       options.push(option);
     }
-    const rank = (row: JsonObject): number => row.value === defaultStyle || row.isDefault === true ? 0 : row.value === 'Learning' ? 1 : row.value === 'Explanatory' ? 2 : row.source === 'builtin' ? 3 : row.source === 'plugin' ? 4 : 5;
+    const rank = (row: JsonObject): number => row.value === defaultStyle || row.isDefault === true ? 0 : row.value === 'Learning' ? 1 : row.value === 'Explanatory' ? 2 : row.value === 'Academic' ? 3 : row.source === 'builtin' ? 4 : row.source === 'plugin' ? 5 : 6;
     options.sort((a, b) => rank(a) - rank(b) || string(a.label).toLowerCase().localeCompare(string(b.label).toLowerCase()));
     return { current, options };
   }

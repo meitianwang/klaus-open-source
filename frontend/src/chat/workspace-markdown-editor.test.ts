@@ -98,14 +98,39 @@ describe('live Markdown presentation', () => {
   })
 
   test('renders inline and display math without interpreting code or currency as math', () => {
-    const source = 'Inline $a+b$ and `$raw$`. Price $5 and $6.\n\n$$\nx^2 + y^2\n$$\n\n```tex\n$literal$\n```'
+    const source = 'Inline $a+b$, \\(c_1 + c_2\\), and `$raw$`. Price $5 and $6.\n\n$$\nx^2 + y^2\n$$\n\n\\[\nE = mc^2\n\\]\n\n```tex\n$literal$\n```'
     const maths = planMarkdownPresentation(source).filter(spec => spec.kind === 'math')
     expect(maths.map(spec => ({ value: spec.value, block: spec.block }))).toEqual([
       { value: 'a+b', block: false },
-      { value: '\nx^2 + y^2\n', block: true },
+      { value: 'c_1 + c_2', block: false },
+      { value: 'x^2 + y^2', block: true },
+      { value: 'E = mc^2', block: true },
     ])
     const from = source.indexOf('a+b')
-    expect(planMarkdownPresentation(source, [{ from, to: from }]).filter(spec => spec.kind === 'math')).toHaveLength(1)
+    expect(planMarkdownPresentation(source, [{ from, to: from }]).filter(spec => spec.kind === 'math')).toHaveLength(3)
+  })
+
+  test('preserves multi-subscript tensor math and suppresses nested emphasis or conceal decorations inside math', () => {
+    const source = '洛伦兹变换 $x\'^\\mu = \\Lambda^\\mu{}_\\nu x^\\nu + \\Lambda^\\nu{}_\\mu$ 与 **加粗 $p_\\mu p^\\mu = m^2$ 文字**，正则 `/\\(foo|bar\\)/g` 与 /\\(foo|bar\\)/g 及 \\[链接\\](https://example.com) 保持字面量。'
+    const specs = planMarkdownPresentation(source)
+    const maths = specs.filter(spec => spec.kind === 'math')
+    expect(maths.map(spec => ({ value: spec.value, block: spec.block }))).toEqual([
+      { value: 'x\'^\\mu = \\Lambda^\\mu{}_\\nu x^\\nu + \\Lambda^\\nu{}_\\mu', block: false },
+      { value: 'p_\\mu p^\\mu = m^2', block: false },
+    ])
+    for (const math of maths) {
+      const innerOverlaps = specs.filter(spec =>
+        spec !== math &&
+        (spec.kind === 'mark' || spec.kind === 'hide') &&
+        spec.from < math.to &&
+        spec.to > math.from &&
+        !(spec.kind === 'mark' && spec.from < math.from && spec.to > math.to),
+      )
+      expect(innerOverlaps).toEqual([])
+    }
+    const boldStart = source.indexOf('**加粗')
+    const boldEnd = source.indexOf('文字**') + 4
+    expect(specs.some(spec => spec.kind === 'mark' && spec.from === boldStart && spec.to === boldEnd)).toBe(true)
   })
 
   test('supports setext headings, quotes, strike-through, lists and thematic breaks', () => {

@@ -55,7 +55,34 @@ span.image { display: inline-block; vertical-align: middle; max-width: min(100%,
 .imageError { min-height: 28px; color: var(--fg-secondary); }
 .math { overflow-x: auto; }
 div.math { padding: 8px 0; }
-.math :global(.katex-display) { margin: .5em 0; }
+.math :global(.katex-display) {
+  margin: .5em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 2px 0;
+}
+.math :global(.katex-display > .katex > .katex-html) {
+  min-width: max-content;
+}
+.math :global(.katex-display > .katex > .katex-html:has(> .tag)) {
+  display: flex;
+  align-items: baseline;
+  min-width: max-content;
+}
+.math :global(.katex-display > .katex > .katex-html:has(> .tag))::before {
+  content: "";
+  flex: 0 1000 2.5em;
+}
+.math :global(.katex-display > .katex > .katex-html:has(> .tag) > .base:first-of-type) {
+  margin-left: auto;
+}
+.math :global(.katex-display > .katex > .katex-html:has(> .tag) > .tag) {
+  position: static;
+  margin-left: auto;
+  padding-left: 16px;
+  flex-shrink: 0;
+}
 .diagram { padding: 12px 0; margin: 0; box-sizing: border-box; }
 .diagramBody { padding: 16px; border: 1px solid var(--border); border-radius: 8px; text-align: center; }
 .diagram svg { max-width: 100%; height: auto; }

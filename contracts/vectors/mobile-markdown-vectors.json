@@ -241,6 +241,34 @@
       ]
     },
     {
+      "name": "bracket block formula",
+      "source": "\\[\n\\boxed{(i\\gamma^\\mu\\partial_\\mu - m)\\psi = 0} \\tag{8}\n\\]  ",
+      "types": [
+        "math"
+      ],
+      "formulas": [
+        "\\boxed{(i\\gamma^\\mu\\partial_\\mu - m)\\psi = 0} \\tag{8}"
+      ]
+    },
+    {
+      "name": "paragraph followed by math block without blank line",
+      "source": "代入克莱因-戈尔登算符可得：\n$$\n(\\Box + m^2)\\psi = 0\n$$\n进一步写成：\n\\[\np_\\mu p^\\mu = m^2 c^2\n\\]",
+      "types": [
+        "paragraph",
+        "math",
+        "paragraph",
+        "math"
+      ],
+      "paragraphs": [
+        "代入克莱因-戈尔登算符可得：",
+        "进一步写成："
+      ],
+      "formulas": [
+        "(\\Box + m^2)\\psi = 0",
+        "p_\\mu p^\\mu = m^2 c^2"
+      ]
+    },
+    {
       "name": "malformed visualization mixed with prose stays visible",
       "source": "::klaus-inline-vis{} explanation",
       "types": [

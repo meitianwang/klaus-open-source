@@ -14,6 +14,7 @@ import { gfmFromMarkdown } from 'mdast-util-gfm'
 import { diffLines } from 'diff'
 import katex from 'katex'
 import { renderMarkdownHtml } from './markdown'
+import { matchStandaloneBlockMath, scanMarkdownMathSpans } from './markdown-math'
 import { attachCodeMirrorToc, extractMarkdownHeadings, resolveMarkdownHeadingAnchor, type CodeMirrorTocBinding } from './markdown-toc'
 import styles from './workspace-markdown-editor.module.css'
 
@@ -79,6 +80,7 @@ export interface MarkdownPresentation {
   title?: string
   checked?: boolean
   block?: boolean
+  display?: boolean
   headingLevel?: number
 }
 
@@ -217,6 +219,27 @@ export function planMarkdownPresentation(source: string, selections: readonly So
         return
       }
     }
+    if (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableCell') {
+      const excluded: SourceRange[] = []
+      const collectExcluded = (child: MarkdownNode) => {
+        if (child.type === 'code' || child.type === 'inlineCode' || child.type === 'html' || child.type === 'link' || child.type === 'linkReference') {
+          const r = rangeOf(child)
+          if (r.to > r.from) excluded.push({ from: r.from - range.from, to: r.to - range.from })
+          return
+        }
+        child.children?.forEach(collectExcluded)
+      }
+      children.forEach(collectExcluded)
+      for (const span of scanMarkdownMathSpans(raw, { allowMultilineDisplay: true, excludedRanges: excluded })) {
+        const mathRange = { from: range.from + span.from, to: range.from + span.to }
+        if (!intersects(mathRange, selections)) {
+          const rawMath = source.slice(mathRange.from, mathRange.to)
+          const linesSlice = source.slice(lineRange(source, mathRange).from, lineRange(source, mathRange).to).replace(/^(?:[ \t]*>[ \t]?)/gm, '')
+          const isBlock = span.display && (rawMath.includes('\n') || matchStandaloneBlockMath(linesSlice) !== null)
+          add({ kind: 'math', ...mathRange, value: span.value, block: isBlock, display: span.display })
+        }
+      }
+    }
     if (node.type === 'heading') {
       decorateLines(range, `${styles.headingLine} ${styles['heading' + node.depth] ?? ''}`, node.depth)
       // Concealment is gated on the mark tokens themselves: a caret editing the
@@ -247,6 +270,23 @@ export function planMarkdownPresentation(source: string, selections: readonly So
     } else if (node.type === 'link' || node.type === 'linkReference') {
       const definition = node.type === 'linkReference' ? definitions.get(normalizeIdentifier(node.identifier ?? '')) : node
       const href = safeMarkdownHref(definition?.url ?? '')
+      if (children.length) {
+        const content = { from: rangeOf(children[0]).from, to: rangeOf(children[children.length - 1]).to }
+        const labelExcluded: SourceRange[] = []
+        const collectLabelExcluded = (child: MarkdownNode) => {
+          if (child.type === 'code' || child.type === 'inlineCode' || child.type === 'html') {
+            const r = rangeOf(child)
+            if (r.to > r.from) labelExcluded.push({ from: r.from - content.from, to: r.to - content.from })
+            return
+          }
+          child.children?.forEach(collectLabelExcluded)
+        }
+        children.forEach(collectLabelExcluded)
+        for (const span of scanMarkdownMathSpans(source.slice(content.from, content.to), { allowMultilineDisplay: false, excludedRanges: labelExcluded })) {
+          const mathRange = { from: content.from + span.from, to: content.from + span.to }
+          if (!intersects(mathRange, selections)) add({ kind: 'math', ...mathRange, value: span.value, block: false, display: span.display })
+        }
+      }
       if (href) {
         if (!active && children.length) {
           const content = { from: rangeOf(children[0]).from, to: rangeOf(children[children.length - 1]).to }
@@ -290,22 +330,27 @@ export function planMarkdownPresentation(source: string, selections: readonly So
           if (raw[index] === '\\' && punctuation.includes(raw[index + 1])) { hide(range.from + index, range.from + index + 1); index++ }
         }
       }
-      // Math is deliberately restricted to text nodes, excluding code, links,
-      // HTML and escaped dollars; ordinary currency stays ordinary text.
-      if (parent?.type !== 'link' && parent?.type !== 'linkReference') {
-        const math = /(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]+?)(?<!\s)\$(?![\d$])/g
-        for (const match of raw.matchAll(math)) {
-          const mathRange = { from: range.from + match.index!, to: range.from + match.index! + match[0].length }
-          if (!intersects(mathRange, selections)) add({ kind: 'math', ...mathRange, value: match[1] ?? match[2], block: match[1] !== undefined && /^\s*\$\$[\s\S]*\$\$\s*$/.test(source.slice(lineRange(source, mathRange).from, lineRange(source, mathRange).to)) })
-        }
-      }
     }
     children.forEach(child => visit(child, node))
   }
   visit(root)
-  // A block replacement must not overlap a nested inline decoration.
-  const replacements = specs.filter(spec => ['image', 'table', 'diagram', 'math'].includes(spec.kind) && spec.block)
-  const visible = specs.filter(spec => !replacements.some(block => block !== spec && spec.from >= block.from && spec.to <= block.to))
+  // Block replacements and math widgets must not overlap nested inline decorations.
+  const replacements = specs.filter(spec => (['image', 'table', 'diagram'].includes(spec.kind) && spec.block) || spec.kind === 'math')
+  const visible = specs.filter(spec => !replacements.some(replacement => {
+    if (replacement === spec) return false
+    if (replacement.kind === 'math') {
+      if (!replacement.block && (spec.kind === 'line' || spec.kind === 'task')) return false
+      if (!replacement.block && spec.kind === 'mark') {
+        const outerFormatting = spec.from < replacement.from && spec.to > replacement.to
+        const outerLink = Boolean(spec.href) && spec.from <= replacement.from && spec.to >= replacement.to
+        if (outerFormatting || outerLink) return false
+      }
+      if (spec.kind === 'mark' || spec.kind === 'hide') {
+        return spec.from < replacement.to && spec.to > replacement.from
+      }
+    }
+    return spec.from >= replacement.from && spec.to <= replacement.to
+  }))
   const concealed = visible.filter(spec => spec.kind === 'hide').sort((a, b) => a.from - b.from || b.to - a.to)
   const merged: MarkdownPresentation[] = []
   for (const spec of concealed) {
@@ -401,7 +446,7 @@ class RichWidget extends WidgetType {
       }))
       root.querySelectorAll<HTMLImageElement>('img[src]').forEach(image => this.resolveImage(image, image.getAttribute('src') ?? '', view))
     }
-    if (this.spec.kind === 'math') root.innerHTML = katex.renderToString(this.spec.value ?? '', { displayMode: !!this.spec.block, throwOnError: false, trust: false, strict: 'ignore' })
+    if (this.spec.kind === 'math') root.innerHTML = katex.renderToString(this.spec.value ?? '', { displayMode: Boolean(this.spec.block || this.spec.display), throwOnError: false, trust: false, strict: 'ignore' })
     if (this.spec.kind === 'diagram') this.renderDiagram(root, view)
     if (this.spec.kind === 'rule') root.appendChild(document.createElement('hr'))
     return root

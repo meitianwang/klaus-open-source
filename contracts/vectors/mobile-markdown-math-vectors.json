@@ -1,5 +1,5 @@
 {
-  "reason": "Pin the dollar Markdown math capability and escaped native-to-WebKit markup for the iOS transcript. Escaped TeX dollar signs remain formula content; paired backslashes retain the closing delimiter.",
+  "reason": "Pin dollar and LaTeX bracket Markdown math capability, five-fold lexical false-positive guards, inline display math, escaped TeX dollars, line-leading multiline math in containers, and escaped native-to-WebKit markup across desktop and iOS.",
   "inline": [
     {
       "name": "inlineDollar",
@@ -17,6 +17,16 @@
       "expected": [
         {
           "value": "\\frac{a}{b}",
+          "display": true
+        }
+      ]
+    },
+    {
+      "name": "inlineDisplayChineseProse",
+      "text": "式 (8) 简写为 $$E = mc^2$$。",
+      "expected": [
+        {
+          "value": "E = mc^2",
           "display": true
         }
       ]
@@ -68,7 +78,7 @@
     },
     {
       "name": "codeSpan",
-      "text": "`$x$` and `` $z$ `` then $y$",
+      "text": "`$x$` and `` \\(z\\) `` then $y$",
       "expected": [
         {
           "value": "y",
@@ -78,7 +88,7 @@
     },
     {
       "name": "linkDestination",
-      "text": "[file](https://example.test/$path$) and $x$",
+      "text": "[file](https://example.test/$path$/\\(a\\)) and $x$",
       "expected": [
         {
           "value": "x",
@@ -88,18 +98,99 @@
     },
     {
       "name": "linkLabel",
-      "text": "[value $x$](https://example.test)",
+      "text": "[value $x$ and \\(y\\)](https://example.test)",
       "expected": [
         {
           "value": "x",
+          "display": false
+        },
+        {
+          "value": "y",
           "display": false
         }
       ]
     },
     {
-      "name": "bracketNotDeclared",
-      "text": "\\(x\\) and \\[y\\]",
+      "name": "latexParenAndBracketPositive",
+      "text": "\\(x^2\\) and \\[y^2\\]",
+      "expected": [
+        {
+          "value": "x^2",
+          "display": false
+        },
+        {
+          "value": "y^2",
+          "display": true
+        }
+      ]
+    },
+    {
+      "name": "latexTightChineseAdjacency",
+      "text": "在自然单位下，式(8)简写为\\((i\\gamma^\\mu\\partial_\\mu - m)\\psi = 0\\)，且\\[p_\\mu p^\\mu = m^2 c^2\\]。",
+      "expected": [
+        {
+          "value": "(i\\gamma^\\mu\\partial_\\mu - m)\\psi = 0",
+          "display": false
+        },
+        {
+          "value": "p_\\mu p^\\mu = m^2 c^2",
+          "display": true
+        }
+      ]
+    },
+    {
+      "name": "guardEvenBackslashesLiteral",
+      "text": "\\\\(x\\\\) and \\\\[4pt]",
       "expected": []
+    },
+    {
+      "name": "guardOddTripleBackslashes",
+      "text": "\\\\\\(x + 1\\)",
+      "expected": [
+        {
+          "value": "x + 1",
+          "display": false
+        }
+      ]
+    },
+    {
+      "name": "guardWordPrefixBeforeParen",
+      "text": "foo\\(bar\\) and var_1\\[idx\\] and x^\\[2\\]",
+      "expected": []
+    },
+    {
+      "name": "guardRegexLiteralSlashAndFlags",
+      "text": "Match /\\(foo|bar\\)/g or \\(a\\)+ or \\(b\\)* or \\(c\\)? or \\(d\\){2} or \\(e\\)|f",
+      "expected": []
+    },
+    {
+      "name": "guardEscapedMarkdownLinkAndRef",
+      "text": "See \\[文本\\](https://example.test) and \\[ref\\]\\[1\\]",
+      "expected": []
+    },
+    {
+      "name": "guardWindowsPathBackslashes",
+      "text": "C:\\Users\\(admin)\\[2026]\\report.txt and D:\\[archive]\\file",
+      "expected": []
+    },
+    {
+      "name": "guardEmptyOrMultilineInlineParen",
+      "text": "\\(   \\) and \\[   \\] and \\(x\ny\\)",
+      "expected": []
+    },
+    {
+      "name": "multilineLineLeadingInContainer",
+      "text": "列表续行：\n$$\na + b\n$$\n以及：\n  \\[\n  c + d\n  \\]  ",
+      "expected": [
+        {
+          "value": "a + b",
+          "display": true
+        },
+        {
+          "value": "c + d",
+          "display": true
+        }
+      ]
     },
     {
       "name": "adjacent",
@@ -217,6 +308,21 @@
       "expected": "x"
     },
     {
+      "name": "trailingHorizontalSpacesOnClosingLine",
+      "text": "$$\n\\boxed{\\psi = 0}\n$$   \t\n",
+      "expected": "\\boxed{\\psi = 0}"
+    },
+    {
+      "name": "indentedUpToThreeSpaces",
+      "text": "   \\[\n   E = mc^2\n   \\]  ",
+      "expected": "E = mc^2"
+    },
+    {
+      "name": "fourSpacesIndentedNotStandaloneBlock",
+      "text": "    $$\n    E = mc^2\n    $$",
+      "expected": null
+    },
+    {
       "name": "incomplete",
       "text": "$$x",
       "expected": null
@@ -232,8 +338,18 @@
       "expected": null
     },
     {
-      "name": "bracketsNotDeclared",
+      "name": "bracketSameLine",
       "text": "\\[x\\]",
+      "expected": "x"
+    },
+    {
+      "name": "bracketMultiline",
+      "text": "\\[\n\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}\n\\]   ",
+      "expected": "\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}"
+    },
+    {
+      "name": "bracketTrailingProseRejected",
+      "text": "\\[x\\](https://example.test)",
       "expected": null
     },
     {

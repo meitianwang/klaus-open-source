@@ -2,6 +2,7 @@ import { Marked, Renderer } from 'marked'
 import hljs from 'highlight.js/lib/common'
 import katex from 'katex'
 import { isLocalPathLikeHref, matchFileCiteDirective, parseFileCitation, playableMediaKind, FILE_CITE_PREFIX, type FileCitation } from '../../../contracts/file-citation'
+import { matchMathAt, matchStandaloneBlockMath } from './markdown-math'
 import { normalizeImageHrefToPath } from './markdown-media'
 
 export interface MarkdownPipelineEnvironment {
@@ -126,10 +127,18 @@ export function createMarkdownPipeline(sessionId: string, { resolveImageSrc, fil
       {
         name: 'blockMath',
         level: 'block',
-        start(src: string) { const i = src.indexOf('$$'); return i < 0 ? undefined : i },
+        start(src: string) {
+          const re = /(?:^|\n)( {0,3}(?:\$\$|\\\[))/g
+          let match: RegExpExecArray | null
+          while ((match = re.exec(src)) !== null) {
+            const candidateIndex = match.index + (src[match.index] === '\n' ? 1 : 0)
+            if (matchStandaloneBlockMath(src.slice(candidateIndex))) return candidateIndex
+          }
+          return undefined
+        },
         tokenizer(src: string) {
-          const m = /^\$\$\s*([\s\S]+?)\s*\$\$(?:\n+|$)/.exec(src)
-          if (m) return { type: 'blockMath', raw: m[0], text: m[1] } as any
+          const matched = matchStandaloneBlockMath(src)
+          if (matched) return { type: 'blockMath', raw: matched.raw, text: matched.value } as any
           return undefined
         },
         renderer(token: any) { return renderTex(token.text, true) },
@@ -137,13 +146,20 @@ export function createMarkdownPipeline(sessionId: string, { resolveImageSrc, fil
       {
         name: 'inlineMath',
         level: 'inline',
-        start(src: string) { const i = src.indexOf('$'); return i < 0 ? undefined : i },
-        tokenizer(src: string) {
-          let m = /^\$\$([^\n]+?)\$\$/.exec(src)
-          if (m) return { type: 'inlineMath', raw: m[0], text: m[1].trim(), display: true } as any
-          m = /^\$(?![\s$])([^$\n]+?)(?<!\s)\$(?!\d)/.exec(src)
-          if (m) return { type: 'inlineMath', raw: m[0], text: m[1], display: false } as any
-          return undefined
+        start(src: string) {
+          const i = src.search(/\$|\\[([\]]/)
+          return i < 0 ? undefined : i
+        },
+        tokenizer(src: string, tokens: any[]) {
+          if (src[0] !== '$' && !(src[0] === '\\' && (src[1] === '(' || src[1] === '['))) return undefined
+          let prefix = ''
+          for (let i = Math.max(0, tokens.length - 4); i < tokens.length; i++) {
+            prefix += String(tokens[i]?.raw ?? '')
+          }
+          const matched = matchMathAt(prefix + src, prefix.length, { allowMultilineDisplay: true })
+          if (!matched) return undefined
+          const raw = src.slice(0, matched.to - prefix.length)
+          return { type: 'inlineMath', raw, text: matched.value, display: matched.display } as any
         },
         renderer(token: any) { return renderTex(token.text, token.display) },
       },

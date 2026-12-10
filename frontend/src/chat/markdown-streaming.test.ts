@@ -54,7 +54,7 @@ describe('streaming document correctness', () => {
     '> quote\n> continuation\n\nOutside.',
     '| A | B |\n| - | - |\n| 1 | 2 |\n\nAfter.',
     'Before.\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\nAfter.',
-    'Inline $x^2$ and $$y$$.\n\n$$\na + b\n\n+ c\n$$\n\nAfter.',
+    'Inline $x^2$, \\(y_1\\), and $$z$$.\n\n$$\na + b\n\n+ c\n$$\n\n\\[\np_\\mu p^\\mu = m^2\n\\]\n\nAfter.',
     '[reference][later]\n\nOther.\n\n[later]: https://example.com\n',
     ':klaus-file-cite[Result]{path="/tmp/a.ts#L3"}\n\nDone.',
     '<div>\n\nUntrusted <script>alert(1)</script>\n\n</div>',
