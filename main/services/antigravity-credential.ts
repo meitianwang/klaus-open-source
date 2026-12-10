@@ -86,9 +86,15 @@ async function readAntigravityFileCredential(home: string): Promise<JsonObject> 
       length += read.bytesRead;
     }
     if (length > MAX_CREDENTIAL_BYTES) throw new Error('antigravity_local_unreadable');
-    return credentialFromDocument(record(JSON.parse(buffer.subarray(0, length).toString('utf8'))));
+    const parsed = JSON.parse(buffer.subarray(0, length).toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('antigravity_local_unreadable');
+    const doc = parsed as Record<string, unknown>;
+    if ((doc.token === undefined || doc.token === null) && (doc.auth_method === undefined || doc.auth_method === 'consumer')) {
+      throw new Error('antigravity_local_not_found');
+    }
+    return credentialFromDocument(doc);
   } catch (error) {
-    if (error instanceof Error && error.message === 'antigravity_auth_method_unsupported') throw error;
+    if (error instanceof Error && (error.message === 'antigravity_auth_method_unsupported' || error.message === 'antigravity_local_not_found')) throw error;
     throw new Error('antigravity_local_unreadable');
   } finally { await file.close(); }
 }

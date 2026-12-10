@@ -536,9 +536,22 @@ fn local_import_prefers_the_existing_file_then_service_only_keychain() {
     assert_eq!(store.read_qwenwork_credential(), json!({"present":false}));
 }
 
+struct UnsupportedKeychain;
+impl Keychain for UnsupportedKeychain {
+    fn read(&self, _: &str, _: Option<&str>) -> Result<Option<Vec<u8>>> {
+        Err(error("credential_keychain_platform_unsupported"))
+    }
+    fn write(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+        Err(error("credential_keychain_platform_unsupported"))
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<()> {
+        Err(error("credential_keychain_platform_unsupported"))
+    }
+}
+
 #[test]
 fn antigravity_keychain_secret_reads_the_login_keychain_entry() {
-    let (_dir, store, keychain) = setup(Platform::MacOs);
+    let (dir, store, keychain) = setup(Platform::MacOs);
     assert_eq!(
         store.read_antigravity_keychain_secret(),
         json!({"present": false})
@@ -554,11 +567,77 @@ fn antigravity_keychain_secret_reads_the_login_keychain_entry() {
         store.read_antigravity_keychain_secret(),
         json!({"present": true, "raw": "go-keyring-base64:eyJ0b2tlbiI6e319"})
     );
+    let utf16_payload = r#"{"token":{"access_token":"ya29.win","refresh_token":"1//win"},"auth_method":"consumer"}"#;
+    let utf16_bytes: Vec<u8> = utf16_payload
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    keychain
+        .write("gemini", "antigravity", &utf16_bytes)
+        .unwrap();
+    assert_eq!(
+        store.read_antigravity_keychain_secret(),
+        json!({"present": true, "raw": utf16_payload})
+    );
     keychain.write("gemini", "antigravity", &[0xff]).unwrap();
     assert_eq!(
         store.read_antigravity_keychain_secret(),
         json!({"present": true, "error": "antigravity_local_unreadable"})
     );
+
+    let unsupported = CredentialStore::new(
+        config(dir.path(), Platform::Linux),
+        Arc::new(UnsupportedKeychain),
+    )
+    .unwrap();
+    assert_eq!(
+        unsupported.read_antigravity_keychain_secret(),
+        json!({"present": true, "error": "antigravity_local_platform_unsupported"})
+    );
+    let denied =
+        CredentialStore::new(config(dir.path(), Platform::Windows), Arc::new(Denied)).unwrap();
+    assert_eq!(
+        denied.read_antigravity_keychain_secret(),
+        json!({"present": true, "error": "antigravity_local_keychain_denied"})
+    );
+}
+
+#[test]
+fn windows_local_claude_import_falls_back_to_system_credential_store_and_qoder_roaming_path() {
+    let (dir, store, keychain) = setup(Platform::Windows);
+    assert_eq!(store.read_local_claude_credential(), json!({"present": false}));
+
+    let utf16_claude: Vec<u8> = r#"{"claudeAiOauth":{"accessToken":"win-credman-claude"}}"#
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    keychain
+        .write("Claude Code-credentials", "default", &utf16_claude)
+        .unwrap();
+    assert!(store.read_local_claude_credential()["raw"]
+        .as_str()
+        .unwrap()
+        .contains("win-credman-claude"));
+
+    let unsupported = CredentialStore::new(
+        config(dir.path(), Platform::Linux),
+        Arc::new(UnsupportedKeychain),
+    )
+    .unwrap();
+    assert_eq!(
+        unsupported.read_local_claude_credential(),
+        json!({"present": false})
+    );
+
+    let paths = store.config.qoder_candidate_paths();
+    assert!(paths.iter().any(|p| p.ends_with(
+        Path::new("AppData")
+            .join("Roaming")
+            .join("Qoder")
+            .join("User")
+            .join("globalStorage")
+            .join("state.vscdb")
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -863,3 +942,52 @@ fn macos_cli_managed_keychain_items_read_without_prompt_after_token_refresh() {
         Ok(None)
     );
 }
+
+#[tokio::test]
+async fn windows_credential_service_worker_dispatches_antigravity_and_claude_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FixtureKeychain::default());
+    let utf16le_antigravity: Vec<u8> = r#"{"token":{"access_token":"ya29.svc"}}"#
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    keychain
+        .write("gemini", "antigravity", &utf16le_antigravity)
+        .unwrap();
+    let utf16le_claude: Vec<u8> = r#"{"claudeAiOauth":{"accessToken":"sk-ant-svc"}}"#
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    keychain
+        .write("Claude Code-credentials", "default", &utf16le_claude)
+        .unwrap();
+
+    let store = CredentialStore::new(config(dir.path(), Platform::Windows), keychain).unwrap();
+    let service = CredentialService::new("credentials-windows".into(), store).unwrap();
+
+    let ag = service
+        .prepare("win-ag".into(), Action::ReadAntigravityKeychainSecret, 2000)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        ag["result"],
+        json!({"present": true, "raw": r#"{"token":{"access_token":"ya29.svc"}}"#})
+    );
+
+    let claude = service
+        .prepare("win-claude".into(), Action::ReadLocalClaudeCredential, 2000)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(claude["result"]["present"], true);
+    assert!(claude["result"]["raw"]
+        .as_str()
+        .unwrap()
+        .contains("sk-ant-svc"));
+
+    assert_eq!(service.shutdown(2000).unwrap().await["complete"], true);
+}
+

@@ -15,7 +15,7 @@ import { cursorErrorText } from '../../app/cursor-errors'
 import { knownTraeAuthErrorText } from '../../app/trae-errors'
 import { knownKiroAuthErrorText } from '../../app/kiro-errors'
 import { knownAntigravityErrorText } from '../../app/antigravity-errors'
-import { knownEngineSourceProseErrorText } from '../../app/model-source-errors'
+import { embeddedAuthCode, knownEngineSourceProseErrorText, resolveAuthErrorKey } from '../../app/model-source-errors'
 import { activateLocalModelSource, activateModelSource, KlsSelect } from './model-shared'
 import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
@@ -537,130 +537,6 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
   },
 }
 
-// Translate stable host error codes here instead of exposing internal identifiers.
-// Provider-specific codes for the same condition share the same user-facing text.
-const AUTH_ERROR_KEYS: Record<string, string> = {
-  antigravity_proxy_blocked: 'antigravity_proxy_blocked',
-  proxy_guard_blocked: 'proxy_guard_blocked',
-  antigravity_local_not_found: 'antigravity_local_not_found',
-  antigravity_local_unreadable: 'antigravity_local_unreadable',
-  antigravity_auth_method_unsupported: 'antigravity_auth_method_unsupported',
-  antigravity_local_keychain_denied: 'antigravity_local_keychain_denied',
-  antigravity_login_expired: 'antigravity_login_expired',
-  antigravity_refresh_unavailable: 'antigravity_refresh_unavailable',
-  antigravity_login_invalid_flow: 'antigravity_browser_login_expired',
-  antigravity_login_cancelled: 'antigravity_login_cancelled',
-  antigravity_login_denied: 'antigravity_login_denied',
-  antigravity_login_callback_invalid: 'antigravity_login_invalid_response',
-  antigravity_login_network_error: 'antigravity_login_network_error',
-  antigravity_login_invalid_response: 'antigravity_login_invalid_response',
-  antigravity_login_failed: 'antigravity_login_failed',
-  antigravity_login_store_failed: 'auth_err_store_write',
-  antigravity_login_random_failed: 'antigravity_login_unavailable',
-  antigravity_login_callback_unavailable: 'antigravity_login_unavailable',
-  antigravity_login_credential_changed: 'antigravity_login_credential_changed',
-  antigravity_login_endpoint_invalid: 'antigravity_login_unavailable',
-  antigravity_login_unconfigured: 'antigravity_login_unconfigured',
-  antigravity_login_url_invalid: 'antigravity_login_browser_failed',
-  antigravity_login_browser_failed: 'antigravity_login_browser_failed',
-  antigravity_account_not_found: 'auth_err_account_not_found',
-  antigravity_account_limit_reached: 'antigravity_account_limit_reached',
-  claude_cli_credentials_not_found: 'auth_err_local_not_found',
-  codex_cli_auth_not_found: 'auth_err_local_not_found',
-  // Qoder gets its own wording: two independent stores are consulted (the IDE's
-  // and the CLI's), so "no credential" has to say both were checked — users who
-  // are signed into the IDE otherwise read this as the check being broken.
-  qoder_client_credentials_not_found: 'auth_err_qoder_not_found',
-  qoder_ide_state_not_found: 'auth_err_qoder_not_found',
-  qoder_ide_not_signed_in: 'auth_err_ide_not_signed_in',
-  qoder_ide_secret_unreadable: 'auth_err_ide_unreadable',
-  qoder_ide_keychain_denied: 'auth_err_ide_keychain',
-  qoder_ide_platform_unsupported: 'auth_err_ide_unsupported',
-  qwenwork_client_credentials_not_found: 'auth_err_qwenwork_not_found',
-  qwenwork_local_not_signed_in: 'auth_err_qwenwork_not_signed_in',
-  qwenwork_local_secret_unreadable: 'auth_err_qwenwork_unreadable',
-  qwenwork_local_state_unreadable: 'auth_err_qwenwork_unreadable',
-  qwenwork_local_keychain_denied: 'auth_err_qwenwork_keychain',
-  qwenwork_local_platform_unsupported: 'auth_err_qwenwork_unsupported',
-  qwenwork_local_machine_id_missing: 'auth_err_qwenwork_machine_id',
-  qwenwork_local_pat_requires_sign_in: 'auth_err_qwenwork_pat',
-  // WorkBuddy has no keychain entry and no plaintext CLI cache: its one store is
-  // encrypted under a key inside its own binary, so "not found" here means the app
-  // is not installed, and the runtime codes say the delegated decryption failed.
-  workbuddy_local_credentials_unavailable: 'auth_err_workbuddy_not_found',
-  workbuddy_local_runtime_missing: 'auth_err_workbuddy_not_found',
-  workbuddy_local_not_signed_in: 'auth_err_workbuddy_not_signed_in',
-  workbuddy_local_secret_unreadable: 'auth_err_workbuddy_unreadable',
-  workbuddy_local_state_unreadable: 'auth_err_workbuddy_unreadable',
-  workbuddy_local_runtime_failed: 'auth_err_workbuddy_unreadable',
-  workbuddy_local_runtime_incompatible: 'auth_err_workbuddy_unsupported',
-  workbuddy_local_platform_unsupported: 'auth_err_workbuddy_unsupported',
-  // An imported login cannot be renewed by Klaus (see the engine's refusal), so
-  // the only way back is to copy the live token again.
-  workbuddy_adopted_credential_needs_reimport: 'auth_err_workbuddy_needs_reimport',
-  workbuddy_ip_limited: 'auth_err_workbuddy_ip_limited',
-  // Kimi: the codes a credential or a device flow can answer with. The catalog's
-  // signed-out and plan-too-low messages are prose by design — that path renders
-  // its message directly instead of mapping it — so only these are listed.
-  kimi_credential_rejected: 'auth_err_kimi_credential_rejected',
-  kimi_api_key_empty: 'auth_err_kimi_api_key_empty',
-  kimi_login_expired: 'auth_err_kimi_login_expired',
-  kimi_local_credentials_unavailable: 'auth_err_kimi_not_found',
-  kimi_login_expired_token: 'auth_err_kimi_login_expired',
-  kimi_login_access_denied: 'auth_err_kimi_login_denied',
-  // Bailian Token Plan. `bailian_key_not_a_plan_key` is the one that matters most:
-  // Coding Plan and Token Plan keys look alike (`sk-` vs `sk-sp-`) and are not
-  // interchangeable, so naming the mistake beats a generic "rejected".
-  bailian_key_rejected: 'auth_err_bailian_key_rejected',
-  bailian_key_not_a_plan_key: 'auth_err_bailian_not_a_plan_key',
-  bailian_api_key_empty: 'auth_err_bailian_api_key_empty',
-  // Only reachable from a caller that spells a site the picker does not offer, so
-  // it names the mistake rather than reporting a generic failure.
-  bailian_region_unknown: 'auth_err_bailian_region_unknown',
-  // MiniMax M Plan. `minimax_key_not_a_subscription_key` is the one that matters
-  // most: subscription keys (`sk-cp-`) and pay-as-you-go keys (`sk-api-`) look alike
-  // and spend different balances, so naming the mistake beats a generic "rejected".
-  minimax_key_rejected: 'auth_err_minimax_key_rejected',
-  minimax_key_not_a_subscription_key: 'auth_err_minimax_not_a_subscription_key',
-  minimax_api_key_empty: 'auth_err_minimax_api_key_empty',
-  minimax_region_unknown: 'auth_err_minimax_region_unknown',
-  // Zhipu Coding Plan. There is no "wrong key shape" code beside these: the plan
-  // publishes no key grammar, so the only verdict on a key is the service's own,
-  // which arrives as `zhipu_key_rejected`. A key minted on the other site fails
-  // here too, and the wording says so, because the two sites look like one product.
-  zhipu_key_rejected: 'auth_err_zhipu_key_rejected',
-  zhipu_api_key_empty: 'auth_err_zhipu_api_key_empty',
-  zhipu_region_unknown: 'auth_err_zhipu_region_unknown',
-  // Volcengine Ark Coding Plan. There is no "wrong key shape" code beside these: the
-  // plan publishes no key grammar, so the only verdict on a key is the service's own,
-  // which arrives as `ark_key_rejected` on a real 401.
-  ark_key_rejected: 'auth_err_ark_key_rejected',
-  ark_api_key_empty: 'auth_err_ark_api_key_empty',
-  ark_region_unknown: 'auth_err_ark_region_unknown',
-  claude_cli_credentials_invalid: 'auth_err_local_invalid',
-  codex_cli_auth_invalid: 'auth_err_local_invalid',
-  qoder_client_credentials_invalid: 'auth_err_local_invalid',
-  qwenwork_client_credentials_invalid: 'auth_err_local_invalid',
-  workbuddy_client_credentials_invalid: 'auth_err_local_invalid',
-  claude_cli_credentials_have_no_token: 'auth_err_local_no_token',
-  codex_cli_auth_has_no_tokens: 'auth_err_local_no_token',
-  qoder_client_credentials_have_no_token: 'auth_err_local_no_token',
-  qwenwork_client_credentials_have_no_token: 'auth_err_local_no_token',
-  workbuddy_client_credentials_have_no_token: 'auth_err_local_no_token',
-  credential_store_write_failed: 'auth_err_store_write',
-  credential_store_delete_failed: 'auth_err_store_delete',
-  claude_account_not_found: 'auth_err_account_not_found',
-}
-
-// The host wraps engine verdicts in transport noise before the renderer sees
-// them ("channel 'session:set-main-model' failed: app-server rpc error -32000:
-// <code>"); the trailing stable code is the part the tables below understand,
-// so peel the wrapper before falling back to the generic failure sentence.
-function embeddedAuthCode(raw: string): string | undefined {
-  const match = /(?:app-server rpc error -?\d+:\s*|failed:\s*)([a-z][a-z0-9_]*_[a-z0-9_]+)\s*$/u.exec(raw)
-  return match ? match[1] : undefined
-}
-
 function authCodeText(mode: string, code: string, name: string): string | undefined {
   if (mode === 'kiro') {
     const known = knownKiroAuthErrorText(code, tGlobal)
@@ -679,7 +555,7 @@ function authCodeText(mode: string, code: string, name: string): string | undefi
   // generic request-failed sentence, which would hide a missing local login file
   // or an unsupported login type behind "retry shortly" advice. The host also
   // wraps verdicts in transport noise, so consult the embedded stable code too.
-  const key = AUTH_ERROR_KEYS[code] ?? AUTH_ERROR_KEYS[embeddedAuthCode(code) ?? '']
+  const key = resolveAuthErrorKey(code) ?? resolveAuthErrorKey(embeddedAuthCode(code) ?? '')
   if (key) return tGlobal(key).replace(/\{name\}/g, name)
   const antigravity = knownAntigravityErrorText(code, tGlobal)
   if (antigravity) return antigravity

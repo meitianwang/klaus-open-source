@@ -1,12 +1,39 @@
+use super::qwenwork::{decrypt_windows_safe_storage, dpapi_unprotect, DpapiUnprotect};
 use super::{Keychain, Platform, MAX_RECORD_BYTES};
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 const USER_INFO_SECRET: &str = "secret://aicoding.auth.userInfo";
 const UNREADABLE: &str = "qoder_ide_secret_unreadable";
 
+pub(super) fn read_candidates(
+    paths: &[PathBuf],
+    platform: Platform,
+    keychain: &dyn Keychain,
+) -> Value {
+    for path in paths {
+        match path.try_exists() {
+            Ok(true) => return read_with_dpapi(path, platform, keychain, &dpapi_unprotect),
+            Ok(false) => continue,
+            Err(_) => return json!({"present": true, "error": "qoder_ide_state_unreadable"}),
+        }
+    }
+    json!({"present": false})
+}
+
+#[cfg(test)]
 pub(super) fn read(path: &Path, platform: Platform, keychain: &dyn Keychain) -> Value {
+    read_with_dpapi(path, platform, keychain, &dpapi_unprotect)
+}
+
+fn read_with_dpapi(
+    path: &Path,
+    platform: Platform,
+    keychain: &dyn Keychain,
+    unprotect: &DpapiUnprotect,
+) -> Value {
     match path.try_exists() {
         Ok(false) => return json!({"present": false}),
         Err(_) => return json!({"present": true, "error": "qoder_ide_state_unreadable"}),
@@ -14,26 +41,52 @@ pub(super) fn read(path: &Path, platform: Platform, keychain: &dyn Keychain) -> 
     }
     let load = || -> Result<Value, &'static str> {
         let blob = read_blob(path)?;
-        if platform != Platform::MacOs {
-            return Err("qoder_ide_platform_unsupported");
-        }
-        let bytes = keychain
-            .read("Qoder Safe Storage", Some("Qoder Key"))
-            .map_err(|_| "qoder_ide_keychain_denied")?
-            .ok_or("qoder_ide_keychain_denied")?;
-        let secret = std::str::from_utf8(&bytes)
-            .map_err(|_| "qoder_ide_keychain_denied")?
-            .trim();
-        if secret.is_empty() {
-            return Err("qoder_ide_keychain_denied");
-        }
-        let plain = decrypt_safe_storage(&blob, secret)?;
+        let plain: Zeroizing<Vec<u8>> = match platform {
+            Platform::MacOs => {
+                let bytes = keychain
+                    .read("Qoder Safe Storage", Some("Qoder Key"))
+                    .map_err(|_| "qoder_ide_keychain_denied")?
+                    .ok_or("qoder_ide_keychain_denied")?;
+                let secret = std::str::from_utf8(&bytes)
+                    .map_err(|_| "qoder_ide_keychain_denied")?
+                    .trim();
+                if secret.is_empty() {
+                    return Err("qoder_ide_keychain_denied");
+                }
+                Zeroizing::new(decrypt_safe_storage(&blob, secret)?)
+            }
+            Platform::Windows => {
+                let user_data = resolve_windows_user_data_dir(path)
+                    .ok_or("qoder_ide_state_unreadable")?;
+                decrypt_windows_safe_storage(user_data, &blob, unprotect).map_err(map_windows_error)?
+            }
+            Platform::Linux | Platform::Unsupported => {
+                return Err("qoder_ide_platform_unsupported");
+            }
+        };
         let ide: Value = serde_json::from_slice(&plain).map_err(|_| UNREADABLE)?;
         to_klaus_profile(&ide)
     };
     match load() {
         Ok(profile) => json!({"present": true, "userInfo": profile}),
         Err(error) => json!({"present": true, "error": error}),
+    }
+}
+
+fn resolve_windows_user_data_dir(state_db: &Path) -> Option<&Path> {
+    let parent = state_db.parent()?;
+    if parent.join("Local State").exists() {
+        return Some(parent);
+    }
+    parent.parent().and_then(Path::parent).or(Some(parent))
+}
+
+fn map_windows_error(code: &'static str) -> &'static str {
+    match code {
+        "qwenwork_local_not_signed_in" => "qoder_ide_not_signed_in",
+        "qwenwork_local_state_unreadable" => "qoder_ide_state_unreadable",
+        "qwenwork_local_platform_unsupported" => "qoder_ide_platform_unsupported",
+        _ => UNREADABLE,
     }
 }
 
@@ -229,5 +282,163 @@ mod tests {
             .write("Qoder Safe Storage", "Qoder Key", b"wrong-key")
             .unwrap();
         assert_eq!(read(&db, Platform::MacOs, &keychain)["error"], UNREADABLE);
+    }
+
+    #[test]
+    fn decrypts_windows_qoder_safe_storage_from_local_state_dpapi_key() {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_data = dir.path().join("AppData/Roaming/Qoder");
+        let global_storage = user_data.join("User/globalStorage");
+        std::fs::create_dir_all(&global_storage).unwrap();
+
+        let master_key = [0x42u8; 32];
+        let mut raw_key = b"DPAPI".to_vec();
+        raw_key.extend_from_slice(&master_key);
+        std::fs::write(
+            user_data.join("Local State"),
+            json!({ "os_crypt": { "encrypted_key": STANDARD.encode(raw_key) } }).to_string(),
+        )
+        .unwrap();
+
+        let ide = json!({
+            "id": "win-uid-9",
+            "token": "win-qoder-token",
+            "refreshToken": "win-qoder-refresh",
+            "expireTime": 1790000000
+        });
+        let nonce = [0x24u8; 12];
+        let cipher = Aes256Gcm::new_from_slice(&master_key).unwrap();
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), ide.to_string().as_bytes())
+            .unwrap();
+        let mut blob = b"v10".to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+
+        let db = global_storage.join("state.vscdb");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ItemTable VALUES (?1, ?2)",
+                rusqlite::params![
+                    USER_INFO_SECRET,
+                    json!({"type": "Buffer", "data": blob}).to_string()
+                ],
+            )
+            .unwrap();
+
+        let result = read_with_dpapi(
+            &db,
+            Platform::Windows,
+            &FixtureKeychain::default(),
+            &|protected| Ok(Zeroizing::new(protected.to_vec())),
+        );
+        assert_eq!(result["present"], true);
+        assert_eq!(result["userInfo"]["uid"], "win-uid-9");
+        assert_eq!(result["userInfo"]["security_oauth_token"], "win-qoder-token");
+        assert_eq!(result["userInfo"]["login_method"], "qoder-ide");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_roundtrips_qoder_local_state_and_sqlite_secret() {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows_sys::Win32::Security::Cryptography::{
+            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+
+        let master_key = [0x6bu8; 32];
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: master_key.len() as u32,
+            pbData: master_key.as_ptr() as *mut u8,
+        };
+        let mut protected = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                null_mut(),
+                null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut protected,
+            )
+        };
+        assert_ne!(ok, 0, "CryptProtectData failed");
+        let dpapi_bytes = unsafe {
+            std::slice::from_raw_parts(protected.pbData, protected.cbData as usize).to_vec()
+        };
+        unsafe {
+            if !protected.pbData.is_null() {
+                LocalFree(protected.pbData as HLOCAL);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_data = dir.path().join("AppData/Roaming/Qoder");
+        let global_storage = user_data.join("User/globalStorage");
+        std::fs::create_dir_all(&global_storage).unwrap();
+
+        let mut raw_key = b"DPAPI".to_vec();
+        raw_key.extend_from_slice(&dpapi_bytes);
+        std::fs::write(
+            user_data.join("Local State"),
+            json!({ "os_crypt": { "encrypted_key": STANDARD.encode(raw_key) } }).to_string(),
+        )
+        .unwrap();
+
+        let ide = json!({
+            "id": "dpapi-qoder-uid",
+            "token": "dpapi-qoder-token",
+            "refreshToken": "dpapi-qoder-refresh",
+            "expireTime": 1790000000
+        });
+        let nonce = [0x19u8; 12];
+        let cipher = Aes256Gcm::new_from_slice(&master_key).unwrap();
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), ide.to_string().as_bytes())
+            .unwrap();
+        let mut blob = b"v10".to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+
+        let db = global_storage.join("state.vscdb");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ItemTable VALUES (?1, ?2)",
+                rusqlite::params![
+                    USER_INFO_SECRET,
+                    json!({"type": "Buffer", "data": blob}).to_string()
+                ],
+            )
+            .unwrap();
+
+        let result = read(&db, Platform::Windows, &FixtureKeychain::default());
+        assert_eq!(result["present"], true);
+        assert_eq!(result["userInfo"]["uid"], "dpapi-qoder-uid");
+        assert_eq!(
+            result["userInfo"]["security_oauth_token"],
+            "dpapi-qoder-token"
+        );
     }
 }

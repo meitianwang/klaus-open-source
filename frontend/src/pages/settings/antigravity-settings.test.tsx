@@ -245,14 +245,30 @@ test('local Antigravity reuse failures keep their dedicated wording instead of t
   const previousWindow = target.window
   try {
     for (const language of ['en', 'zh'] as const) {
-      target.window = { currentLang: language }
-      for (const code of ['antigravity_local_not_found', 'antigravity_local_unreadable', 'antigravity_auth_method_unsupported', 'antigravity_local_keychain_denied']) {
+      target.window = { currentLang: language, navigator: { platform: 'MacIntel' } }
+      for (const code of ['antigravity_local_not_found', 'antigravity_local_unreadable', 'antigravity_auth_method_unsupported', 'antigravity_local_keychain_denied', 'antigravity_local_platform_unsupported'] as const) {
         expect(authErrorTextForMode('antigravity', code)).toBe(I18N[language][code])
         expect(authErrorTextForMode('antigravity', `channel 'antigravity-auth:import-local' failed: app-server rpc error -32000: ${code}`)).toBe(I18N[language][code])
       }
       // Engine service verdicts and unknown service tags keep their previous mapping.
       expect(authErrorTextForMode('antigravity', 'antigravity_quota_exhausted')).toBe(I18N[language].antigravity_quota_exhausted)
       expect(authErrorTextForMode('antigravity', 'antigravity_brand_new_service_tag')).toBe(I18N[language].antigravity_error_generic)
+
+      // Windows and Linux must never display macOS Keychain prompt wording when credential store access is refused or unsupported.
+      target.window = { currentLang: language, navigator: { platform: 'Win32' } }
+      expect(authErrorTextForMode('antigravity', 'antigravity_local_keychain_denied')).toBe(I18N[language].antigravity_local_keychain_denied_windows)
+      expect(authErrorTextForMode('antigravity', 'antigravity_local_keychain_denied')).not.toMatch(/macOS|钥匙串|keychain/i)
+      expect(authErrorTextForMode('qoder', 'qoder_ide_keychain_denied')).toBe(I18N[language].auth_err_ide_keychain_windows)
+      expect(authErrorTextForMode('qoder', 'qoder_ide_keychain_denied')).not.toMatch(/macOS|钥匙串|keychain/i)
+      expect(authErrorTextForMode('qwenwork', 'qwenwork_local_keychain_denied')).toBe(I18N[language].auth_err_qwenwork_keychain_windows)
+      expect(authErrorTextForMode('qwenwork', 'qwenwork_local_keychain_denied')).not.toMatch(/macOS|钥匙串|keychain/i)
+      expect(authErrorTextForMode('subscription', 'credential_keychain_denied')).not.toMatch(/macOS|钥匙串|keychain/i)
+      expect(authErrorTextForMode('subscription', 'credential_keychain_platform_unsupported')).not.toMatch(/macOS|钥匙串|keychain/i)
+
+      target.window = { currentLang: language, navigator: { platform: 'Linux x86_64' } }
+      expect(authErrorTextForMode('antigravity', 'antigravity_local_keychain_denied')).toBe(I18N[language].antigravity_local_keychain_denied_other)
+      expect(authErrorTextForMode('antigravity', 'antigravity_local_keychain_denied')).not.toMatch(/macOS|钥匙串|keychain/i)
+      expect(authErrorTextForMode('antigravity', 'antigravity_local_platform_unsupported')).toBe(I18N[language].antigravity_local_platform_unsupported)
     }
   } finally { target.window = previousWindow }
 })

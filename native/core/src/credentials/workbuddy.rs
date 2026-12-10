@@ -261,8 +261,18 @@ fn store_dir(home: &Path, platform: Platform) -> Option<PathBuf> {
     let root = match platform {
         Platform::MacOs => home.join("Library/Application Support/CodeBuddyExtension"),
         Platform::Windows => {
-            let app_data = std::env::var("LOCALAPPDATA").ok()?;
-            PathBuf::from(app_data).join("CodeBuddyExtension")
+            if super::qwenwork::same_directory_as_env(home, "USERPROFILE") {
+                if let Some(app_data) = std::env::var_os("LOCALAPPDATA") {
+                    if !app_data.is_empty() {
+                        return Some(
+                            PathBuf::from(app_data)
+                                .join("CodeBuddyExtension")
+                                .join("Data/Public/auth"),
+                        );
+                    }
+                }
+            }
+            home.join("AppData/Local/CodeBuddyExtension")
         }
         Platform::Linux => home.join(".local/share/CodeBuddyExtension"),
         Platform::Unsupported => return None,
@@ -306,18 +316,30 @@ fn runtime_path(home: &Path, platform: Platform, auth_id: &str) -> Option<PathBu
             )),
         ],
         Platform::Windows => {
-            let mut roots = Vec::new();
-            for key in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
-                if let Ok(value) = std::env::var(key) {
-                    if !value.trim().is_empty() {
-                        roots.push(PathBuf::from(value));
+            let exe = format!("{app_name}.exe");
+            let mut candidates = Vec::new();
+            if super::qwenwork::same_directory_as_env(home, "USERPROFILE") {
+                if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                    if !local_app_data.trim().is_empty() {
+                        let root = PathBuf::from(local_app_data);
+                        candidates.push(root.join("Programs").join(app_name).join(&exe));
+                        candidates.push(root.join(app_name).join(&exe));
                     }
                 }
             }
-            roots
-                .into_iter()
-                .map(|root| root.join(app_name).join(format!("{app_name}.exe")))
-                .collect()
+            candidates.push(home.join("AppData/Local/Programs").join(app_name).join(&exe));
+            candidates.push(home.join("AppData/Local").join(app_name).join(&exe));
+            for key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+                if let Ok(value) = std::env::var(key) {
+                    if !value.trim().is_empty() {
+                        let path = PathBuf::from(value).join(app_name).join(&exe);
+                        if !candidates.contains(&path) {
+                            candidates.push(path);
+                        }
+                    }
+                }
+            }
+            candidates
         }
         Platform::Linux => vec![
             PathBuf::from(format!("/opt/{app_name}/{app_name}")),
@@ -342,6 +364,12 @@ const AUTH_FILE_ENV: &str = "KLAUS_WORKBUDDY_AUTH_FILE";
 ///     the child, and that path is not ours — it comes from the machine's layout.
 fn spawn_command(candidate: &Candidate) -> Command {
     let mut command = Command::new(&candidate.electron);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .env("ELECTRON_RUN_AS_NODE", "1")
         .env(AUTH_FILE_ENV, &candidate.auth_file)
@@ -596,6 +624,12 @@ mod tests {
             ))
         );
         assert_eq!(
+            store_dir(home, Platform::Windows),
+            Some(PathBuf::from(
+                "/Users/someone/AppData/Local/CodeBuddyExtension/Data/Public/auth"
+            ))
+        );
+        assert_eq!(
             store_dir(home, Platform::Linux),
             Some(PathBuf::from(
                 "/Users/someone/.local/share/CodeBuddyExtension/Data/Public/auth"
@@ -715,7 +749,10 @@ mod tests {
     /// exercise the real spawn contract rather than a stubbed return value.
     #[cfg(windows)]
     fn write_stand_in_runtime(dir: &Path, mode: &str) -> PathBuf {
-        assert!(matches!(mode, "ok" | "not_signed_in" | "garbage" | "crash"));
+        assert!(matches!(
+            mode,
+            "store" | "ok" | "not_signed_in" | "garbage" | "crash"
+        ));
         static RUNTIME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         let bytes = RUNTIME.get_or_init(|| {
             // Keep only executable bytes in the cache so the compiler's private
@@ -917,6 +954,20 @@ exit 3
         let result = read(&home, Platform::MacOs, None);
         assert_eq!(result["present"], json!(true), "{result}");
         assert_eq!(result["machineId"], json!("fixture-uid-1234"), "{result}");
+
+        let win_file = store_dir(&home, Platform::Windows)
+            .expect("win store dir")
+            .join("workbuddy-desktop.info");
+        std::fs::create_dir_all(win_file.parent().expect("win store parent"))
+            .expect("win store parent created");
+        std::fs::write(&win_file, "{\"account\":{},\"auth\":{}}").expect("win store written");
+        let win_result = read(&home, Platform::Windows, None);
+        assert_eq!(win_result["present"], json!(true), "{win_result}");
+        assert_eq!(
+            win_result["machineId"],
+            json!("fixture-uid-1234"),
+            "{win_result}"
+        );
     }
 
     #[test]

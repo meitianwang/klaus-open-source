@@ -51,8 +51,8 @@ const IMPORT_ISSUE_LABEL_KEYS: Record<string, string> = {
   keychain_item_not_found: 'browser_import_passwords_locked',
   keychain_item_invalid: 'browser_import_passwords_locked',
   keychain_error: 'browser_import_passwords_locked',
-  key_derivation_failed: 'browser_import_passwords_locked',
-  test_key_missing: 'browser_import_passwords_locked',
+  key_derivation_failed: 'browser_import_passwords_key_unavailable',
+  test_key_missing: 'browser_import_passwords_key_unavailable',
 }
 
 export function importIssueLabelKey(code: string): string | null {

@@ -25,7 +25,7 @@ const MAX_LOCAL_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MACOS_KEYCHAIN_SERVICE: &str = "QwenWorkCN Safe Storage";
 const MACOS_KEYCHAIN_ACCOUNT: &str = "QwenWorkCN Key";
 
-type DpapiUnprotect = dyn Fn(&[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str>;
+pub(super) type DpapiUnprotect = dyn Fn(&[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str>;
 
 pub(super) fn read(home: &Path, platform: Platform, keychain: &dyn Keychain) -> Value {
     read_with_dpapi(home, platform, keychain, &dpapi_unprotect)
@@ -106,7 +106,7 @@ fn candidate_roots(home: &Path, platform: Platform) -> Vec<PathBuf> {
     }
 }
 
-fn same_directory_as_env(target: &Path, key: &str) -> bool {
+pub(super) fn same_directory_as_env(target: &Path, key: &str) -> bool {
     let Some(raw) = std::env::var_os(key) else {
         return false;
     };
@@ -124,8 +124,8 @@ fn same_directory_as_env(target: &Path, key: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-    let mut input = CRYPT_INTEGER_BLOB {
+pub(super) fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: blob.len() as u32,
         pbData: blob.as_ptr() as *mut u8,
     };
@@ -135,7 +135,7 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     };
     let ok = unsafe {
         CryptUnprotectData(
-            &mut input,
+            &input,
             null_mut(),
             std::ptr::null(),
             null_mut(),
@@ -158,11 +158,11 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+pub(super) fn dpapi_unprotect(_blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     Err("qwenwork_local_platform_unsupported")
 }
 
-fn decrypt_windows_safe_storage(
+pub(super) fn decrypt_windows_safe_storage(
     user_data: &Path,
     blob: &[u8],
     unprotect: &DpapiUnprotect,
@@ -538,7 +538,7 @@ mod tests {
         std::fs::create_dir_all(&user_data).unwrap();
 
         let master_key = [0x5au8; 32];
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: master_key.len() as u32,
             pbData: master_key.as_ptr() as *mut u8,
         };
@@ -548,7 +548,7 @@ mod tests {
         };
         let ok = unsafe {
             CryptProtectData(
-                &mut input,
+                &input,
                 std::ptr::null(),
                 std::ptr::null(),
                 null_mut(),

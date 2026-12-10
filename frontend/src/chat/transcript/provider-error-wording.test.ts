@@ -136,6 +136,29 @@ describe('Antigravity service refusal wording', () => {
       expect(text).not.toContain('antigravity_new_error')
     }
   })
+  test('local credential store denial selects platform-specific copy without macOS keychain prompts on Windows or Linux', () => {
+    const target = globalThis as any
+    const previousWindow = target.window
+    try {
+      for (const language of ['en', 'zh'] as const) {
+        const translate = (key: string) => I18N[language][key]
+        target.window = { addEventListener: () => {}, navigator: { platform: 'MacIntel' } }
+        expect(providerErrorText('antigravity_local_keychain_denied', 'auth', translate)).toBe(
+          translate('antigravity_local_keychain_denied'),
+        )
+        target.window = { addEventListener: () => {}, navigator: { platform: 'Win32' } }
+        const winText = providerErrorText('antigravity_local_keychain_denied', 'auth', translate)
+        expect(winText).toBe(translate('antigravity_local_keychain_denied_windows'))
+        expect(winText).not.toMatch(/macOS|钥匙串|keychain/i)
+        target.window = { addEventListener: () => {}, navigator: { platform: 'Linux x86_64' } }
+        const linuxText = providerErrorText('antigravity_local_keychain_denied', 'auth', translate)
+        expect(linuxText).toBe(translate('antigravity_local_keychain_denied_other'))
+        expect(linuxText).not.toMatch(/macOS|钥匙串|keychain/i)
+      }
+    } finally {
+      target.window = previousWindow
+    }
+  })
 })
 
 // A provider's raw refusal text is an upstream error document. It can carry

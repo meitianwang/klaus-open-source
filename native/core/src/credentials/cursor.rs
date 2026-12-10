@@ -32,10 +32,29 @@ pub(super) fn read(home: &Path, platform: Platform) -> Value {
                 PathBuf::from("/opt/cursor/resources/app/package.json"),
             ],
         ),
-        Platform::Windows => (
-            home.join("AppData/Roaming/Cursor/User/globalStorage"),
-            vec![home.join("AppData/Local/Programs/cursor/resources/app/package.json")],
-        ),
+        Platform::Windows => {
+            let roaming = if super::qwenwork::same_directory_as_env(home, "USERPROFILE") {
+                std::env::var_os("APPDATA")
+                    .map(|dir| PathBuf::from(dir).join("Cursor/User/globalStorage"))
+                    .filter(|dir| dir.join("state.vscdb").exists())
+                    .unwrap_or_else(|| home.join("AppData/Roaming/Cursor/User/globalStorage"))
+            } else {
+                home.join("AppData/Roaming/Cursor/User/globalStorage")
+            };
+            let mut versions = Vec::new();
+            if super::qwenwork::same_directory_as_env(home, "USERPROFILE") {
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    versions.push(
+                        PathBuf::from(local).join("Programs/cursor/resources/app/package.json"),
+                    );
+                }
+            }
+            let default_pkg = home.join("AppData/Local/Programs/cursor/resources/app/package.json");
+            if !versions.contains(&default_pkg) {
+                versions.push(default_pkg);
+            }
+            (roaming, versions)
+        }
         Platform::Unsupported => {
             return json!({"present": false, "error": "cursor_local_platform_unsupported"});
         }

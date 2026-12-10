@@ -1,7 +1,11 @@
 {
-  "version": 6,
-  "reason": "Service rejections and response-header timeouts remain specific localized turn failures. Explicit account suspension, eligibility restrictions, verification challenges, local egress unavailability, initial stream response-header timeouts after automatic retries, and unexplained permission denial must not be confused with expired credentials or network failures. Model access denial must not be presented as expired sign-in or a picker restriction; a NOT_FOUND verdict for a model the refreshed account catalog no longer lists reports the account offering; an identity the live catalog never carried reports a stale selection to re-resolve, not an account limitation. Unknown source tags fall back to a generic localized failure.",
+  "version": 7,
+  "reason": "Service rejections, local credential-store verdicts, and response-header timeouts remain specific localized failures. Explicit account suspension, eligibility restrictions, verification challenges, local egress unavailability, initial stream response-header timeouts after automatic retries, and unexplained permission denial must not be confused with expired credentials or network failures. Model access denial must not be presented as expired sign-in or a picker restriction; a NOT_FOUND verdict for a model the refreshed account catalog no longer lists reports the account offering; an identity the live catalog never carried reports a stale selection to re-resolve, not an account limitation. Unknown source tags fall back to a generic localized failure.",
   "cases": [
+    { "code": "antigravity_local_not_found", "expectedKey": "antigravity_local_not_found" },
+    { "code": "antigravity_local_unreadable", "expectedKey": "antigravity_local_unreadable" },
+    { "code": "antigravity_auth_method_unsupported", "expectedKey": "antigravity_auth_method_unsupported" },
+    { "code": "antigravity_local_platform_unsupported", "expectedKey": "antigravity_local_platform_unsupported" },
     { "code": "antigravity_model_access_denied", "expectedKey": "antigravity_model_access_denied" },
     { "code": "antigravity_model_not_offered", "expectedKey": "antigravity_model_not_offered" },
     { "code": "antigravity_model_unlisted", "expectedKey": "antigravity_model_unlisted" },

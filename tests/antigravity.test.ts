@@ -66,7 +66,15 @@ h.test('keychain store feeds local adoption and its refusals stay actionable', a
     assert.deepEqual(await readAntigravityCredential(f.root, read({ present: true, raw: envelope })), { accessToken: 'keychain-access', refreshToken: 'keychain-refresh', expiresAt: Date.parse('2026-11-19T01:00:00Z'), account: 'keychain@example.invalid', authMethod: 'consumer' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: true, raw: 'go-keyring-base64:not-base64!!' })), { message: 'antigravity_local_unreadable' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_keychain_denied' })), { message: 'antigravity_local_keychain_denied' });
+    await assert.rejects(readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_platform_unsupported' })), { message: 'antigravity_local_platform_unsupported' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: false })), { message: 'antigravity_local_not_found' });
+    // Bare UTF-8 JSON written by Windows Credential Manager (`wincred`) parses identically to the base64 envelope.
+    const bareWincredJson = JSON.stringify({ auth_method: 'consumer', token: { access_token: 'wincred-access', refresh_token: 'wincred-refresh', expiry: '2026-12-19T01:00:00Z' }, id_token_email: 'wincred@example.invalid' });
+    assert.deepEqual(await readAntigravityCredential(f.root, read({ present: true, raw: bareWincredJson })), { accessToken: 'wincred-access', refreshToken: 'wincred-refresh', expiresAt: Date.parse('2026-12-19T01:00:00Z'), account: 'wincred@example.invalid', authMethod: 'consumer' });
+    // Post-migration or signed-out metadata files without a `token` field behave as absent rather than corrupted.
+    await writeFile(f.path, JSON.stringify({ auth_method: 'consumer', project_id: 'kept-project' }));
+    await assert.rejects(readAntigravityCredential(f.root, read({ present: false })), { message: 'antigravity_local_not_found' });
+    await assert.rejects(readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_keychain_denied' })), { message: 'antigravity_local_keychain_denied' });
     await writeFile(f.path, JSON.stringify(document));
     assert.deepEqual(await readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_keychain_denied' })), { accessToken: 'fixture-access', refreshToken: 'fixture-refresh', expiresAt: Date.parse(document.token.expiry), account: 'user@example.invalid', authMethod: 'consumer' });
   } finally { await f.close(); }

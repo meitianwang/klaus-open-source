@@ -1,4 +1,8 @@
-import { knownAntigravityErrorText } from './antigravity-errors'
+import {
+  detectClientPlatform,
+  knownAntigravityErrorText,
+  type ClientPlatformFamily,
+} from './antigravity-errors'
 import { knownCursorErrorText } from './cursor-errors'
 import { knownKiroAuthErrorText } from './kiro-errors'
 import { knownTraeAuthErrorText, knownTraeErrorText } from './trae-errors'
@@ -12,6 +16,9 @@ export const AUTH_ERROR_KEYS: Record<string, string> = {
   antigravity_local_unreadable: 'antigravity_local_unreadable',
   antigravity_auth_method_unsupported: 'antigravity_auth_method_unsupported',
   antigravity_local_keychain_denied: 'antigravity_local_keychain_denied',
+  antigravity_local_platform_unsupported: 'antigravity_local_platform_unsupported',
+  antigravity_account_not_found: 'auth_err_account_not_found',
+  antigravity_account_limit_reached: 'antigravity_account_limit_reached',
   antigravity_login_expired: 'antigravity_login_expired',
   antigravity_refresh_unavailable: 'antigravity_refresh_unavailable',
   antigravity_login_invalid_flow: 'antigravity_browser_login_expired',
@@ -100,10 +107,50 @@ export const AUTH_ERROR_KEYS: Record<string, string> = {
   workbuddy_client_credentials_have_no_token: 'auth_err_local_no_token',
   credential_store_write_failed: 'auth_err_store_write',
   credential_store_delete_failed: 'auth_err_store_delete',
+  claude_account_not_found: 'auth_err_account_not_found',
+  credential_keychain_denied: 'auth_err_local_keychain_macos',
+  credential_keychain_platform_unsupported: 'auth_err_local_unsupported',
+  local_claude_credential_unreadable: 'auth_err_local_invalid',
+  credential_file_read_failed: 'auth_err_local_invalid',
+  credential_record_unreadable: 'auth_err_local_invalid',
+  credential_keychain_unreadable: 'auth_err_local_invalid',
+  credential_record_too_large: 'auth_err_local_invalid',
+}
+
+export { detectClientPlatform, type ClientPlatformFamily }
+
+const PLATFORM_AUTH_ERROR_KEYS: Record<string, Record<ClientPlatformFamily, string>> = {
+  antigravity_local_keychain_denied: {
+    macos: 'antigravity_local_keychain_denied',
+    windows: 'antigravity_local_keychain_denied_windows',
+    other: 'antigravity_local_keychain_denied_other',
+  },
+  qoder_ide_keychain_denied: {
+    macos: 'auth_err_ide_keychain',
+    windows: 'auth_err_ide_keychain_windows',
+    other: 'auth_err_ide_keychain_other',
+  },
+  qwenwork_local_keychain_denied: {
+    macos: 'auth_err_qwenwork_keychain',
+    windows: 'auth_err_qwenwork_keychain_windows',
+    other: 'auth_err_qwenwork_keychain_other',
+  },
+  credential_keychain_denied: {
+    macos: 'auth_err_local_keychain_macos',
+    windows: 'auth_err_local_keychain_windows',
+    other: 'auth_err_local_keychain_other',
+  },
+}
+
+export function resolveAuthErrorKey(code: string, platform?: ClientPlatformFamily): string | undefined {
+  const perPlatform = PLATFORM_AUTH_ERROR_KEYS[code]
+  if (perPlatform) return perPlatform[platform ?? detectClientPlatform()]
+  return AUTH_ERROR_KEYS[code]
 }
 
 const CODE_MODE_PREFIXES: Array<[string, string]> = [
   ['claude_cli_', 'subscription'],
+  ['local_claude_', 'subscription'],
   ['codex_cli_', 'codex'],
   ['qwenwork_', 'qwenwork'],
   ['workbuddy_', 'workbuddy'],
@@ -233,7 +280,7 @@ export function knownModelSourceErrorText(
       const known = knownCursorErrorText(candidate, translate)
       if (known) return known
     }
-    const key = AUTH_ERROR_KEYS[candidate]
+    const key = resolveAuthErrorKey(candidate)
     if (key) {
       return translate(key).replace(/\{name\}/g, sourceDisplayName(mode, translate))
     }

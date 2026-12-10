@@ -8,6 +8,7 @@ mod mcp;
 mod qoder;
 mod qwenwork;
 mod service;
+mod windows_credman;
 mod workbuddy;
 
 pub use mcp::McpKey;
@@ -122,15 +123,31 @@ impl CredentialConfig {
         self.config_root.join(".credentials.json")
     }
 
-    fn qoder_path(&self) -> PathBuf {
-        self.qoder_state_db.clone().unwrap_or_else(|| {
-            let root = if self.platform == Platform::MacOs {
-                self.user_home.join("Library/Application Support/Qoder")
-            } else {
-                self.user_home.join(".config/Qoder")
-            };
-            root.join("User/globalStorage/state.vscdb")
-        })
+    fn qoder_candidate_paths(&self) -> Vec<PathBuf> {
+        if let Some(explicit) = &self.qoder_state_db {
+            return vec![explicit.clone()];
+        }
+        let roots = match self.platform {
+            Platform::MacOs => vec![self.user_home.join("Library/Application Support/Qoder")],
+            Platform::Windows => {
+                let mut candidates = Vec::new();
+                if qwenwork::same_directory_as_env(&self.user_home, "USERPROFILE") {
+                    if let Some(app_data) = std::env::var_os("APPDATA") {
+                        candidates.push(PathBuf::from(app_data).join("Qoder"));
+                    }
+                }
+                let default_roaming = self.user_home.join("AppData/Roaming/Qoder");
+                if !candidates.contains(&default_roaming) {
+                    candidates.push(default_roaming);
+                }
+                candidates
+            }
+            Platform::Linux | Platform::Unsupported => vec![self.user_home.join(".config/Qoder")],
+        };
+        roots
+            .into_iter()
+            .map(|root| root.join("User/globalStorage/state.vscdb"))
+            .collect()
     }
 }
 
@@ -169,7 +186,22 @@ impl Keychain for SystemKeychain {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+impl Keychain for SystemKeychain {
+    fn read(&self, service: &str, account: Option<&str>) -> Result<Option<Vec<u8>>> {
+        windows_credman::read_generic_password(service, account)
+    }
+
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<()> {
+        windows_credman::write_generic_password(service, account, bytes)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<()> {
+        windows_credman::delete_generic_password(service, account)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl Keychain for SystemKeychain {
     fn read(&self, _service: &str, _account: Option<&str>) -> Result<Option<Vec<u8>>> {
         Err(error("credential_keychain_platform_unsupported"))
@@ -362,16 +394,16 @@ impl CredentialStore {
     pub fn read_local_claude_credential(&self) -> Value {
         let local = self.config.user_home.join(".claude/.credentials.json");
         match read_optional(&local) {
-            Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                Ok(raw) => return json!({"present": true, "raw": raw}),
-                Err(_) => {
+            Ok(Some(bytes)) => match windows_credman::decode_secret_text(&bytes) {
+                Some(raw) => return json!({"present": true, "raw": raw}),
+                None => {
                     return json!({"present": true, "error": "local_claude_credential_unreadable"})
                 }
             },
             Err(e) => return json!({"present": true, "error": e.code}),
             Ok(None) => {}
         }
-        if self.config.platform != Platform::MacOs {
+        if !matches!(self.config.platform, Platform::MacOs | Platform::Windows) {
             return json!({"present": false});
         }
         match self.keychain.read("Claude Code-credentials", None) {
@@ -380,13 +412,16 @@ impl CredentialStore {
                 Err(_) => json!({"present": true, "error": "local_claude_credential_unreadable"}),
             },
             Ok(None) => json!({"present": false}),
+            Err(e) if e.code == "credential_keychain_platform_unsupported" => {
+                json!({"present": false})
+            }
             Err(e) => json!({"present": true, "error": e.code}),
         }
     }
 
     pub fn read_qoder_ide_credential(&self) -> Value {
-        qoder::read(
-            &self.config.qoder_path(),
+        qoder::read_candidates(
+            &self.config.qoder_candidate_paths(),
             self.config.platform,
             self.keychain.as_ref(),
         )
@@ -526,10 +561,9 @@ pub fn parse_record(bytes: &[u8]) -> Result<Map<String, Value>> {
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(error("credential_record_too_large"));
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| error("credential_record_unreadable"))?
-        .trim_matches('\0')
-        .trim();
+    let decoded = windows_credman::decode_secret_text(bytes)
+        .ok_or_else(|| error("credential_record_unreadable"))?;
+    let text = decoded.trim_matches('\0').trim();
     if let Ok(Value::Object(record)) = serde_json::from_str(text) {
         return Ok(record);
     }

@@ -1,5 +1,41 @@
+export type ClientPlatformFamily = 'macos' | 'windows' | 'other'
+
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : undefined
+}
+
+export function detectClientPlatform(platformHint?: string): ClientPlatformFamily {
+  const win = (globalThis as {
+    window?: {
+      klausPlatform?: string
+      klaus?: { platform?: string }
+      navigator?: { platform?: string; userAgent?: string }
+    }
+  }).window
+  const raw = (
+    nonEmpty(platformHint)
+    ?? nonEmpty(win?.klausPlatform)
+    ?? nonEmpty(win?.klaus?.platform)
+    ?? nonEmpty(win?.navigator?.platform)
+    ?? nonEmpty(win?.navigator?.userAgent)
+    ?? nonEmpty(globalThis.navigator?.platform)
+    ?? nonEmpty(globalThis.navigator?.userAgent)
+    ?? nonEmpty((globalThis as { process?: { platform?: string } }).process?.platform)
+    ?? ''
+  ).toLowerCase()
+  if (raw.includes('win')) return 'windows'
+  if (raw.includes('mac') || raw.includes('darwin') || raw.includes('iphone') || raw.includes('ipad')) return 'macos'
+  return 'other'
+}
+
 const ANTIGRAVITY_ERROR_KEYS = new Set([
   'antigravity_proxy_blocked',
+  'antigravity_local_not_found',
+  'antigravity_local_unreadable',
+  'antigravity_auth_method_unsupported',
+  'antigravity_local_keychain_denied',
+  'antigravity_local_platform_unsupported',
   'antigravity_model_access_denied',
   'antigravity_model_not_offered',
   'antigravity_model_unlisted',
@@ -48,6 +84,16 @@ export function knownAntigravityErrorText(error: unknown, translate: (key: strin
   const raw = typeof error === 'string' ? error.trim() : ''
   const codes = raw.toLowerCase().match(/\b(antigravity_[a-z0-9_]+|model_context_window_exceeded)\b/g) ?? []
   const code = codes.find(value => ANTIGRAVITY_ERROR_KEYS.has(value))
+  if (code === 'antigravity_local_keychain_denied') {
+    const platform = detectClientPlatform()
+    return translate(
+      platform === 'windows'
+        ? 'antigravity_local_keychain_denied_windows'
+        : platform === 'macos'
+          ? 'antigravity_local_keychain_denied'
+          : 'antigravity_local_keychain_denied_other',
+    )
+  }
   if (code) return translate(code)
   // A service tag this build does not know yet must still read as a localized
   // Antigravity failure instead of leaking the machine code into the turn.
