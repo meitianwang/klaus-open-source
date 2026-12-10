@@ -2482,6 +2482,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "currentSession": false
       },
       {
+        "action": "region",
+        "channel": "klausAuth:region",
+        "args": "",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
         "action": "subscription",
         "channel": "klausAuth:subscription",
         "args": "",
@@ -2536,6 +2543,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "action": "logout",
         "channel": "klausAuth:logout",
         "args": "",
+        "confirm": true,
+        "currentSession": false
+      },
+      {
+        "action": "setRegion",
+        "channel": "klausAuth:setRegion",
+        "args": "{ region: 'domestic' | 'international' }",
         "confirm": true,
         "currentSession": false
       }

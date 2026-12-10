@@ -12,5 +12,10 @@
   "candidateWithEdition": "inherit",
   "crossEditionIndexMerge": "reject",
   "uploadWithoutExplicitHost": "reject-for-every-edition",
-  "_change": "No release host is built in; every edition names its SSH host explicitly."
+  "dualRegionFeeds": "signed-feeds-map-selects-domestic-or-international-unified-endpoint-by-active-region",
+  "transitionalAcceptedApplications": [
+    "ai.klaus.desktop.international",
+    "ai.klaus.desktop"
+  ],
+  "_change": "Unified packages carry signed dual-region feed endpoints, and the one-time transitional international bridge explicitly authorizes cross-application bundle migration into ai.klaus.desktop."
 }

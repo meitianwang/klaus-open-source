@@ -4,9 +4,11 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
+import { isServerRegion, systemRegionLocaleSignals, type ServerRegion } from '../../shared/cloud-region';
 import { configRootFrom } from './config-root';
+import { CloudRegionStore } from './cloud-region';
 import { currentDesktopEdition } from './desktop-edition';
-import { klausAuthStatus, readStoredAuth } from './auth';
+import { guestModeActive, klausAuthStatus, readStoredAuth } from './auth';
 import { writePrivateJson } from './account-files';
 import { type EngineRequest, type JsonObject, type ServicePush, object, string, errorMessage } from './service-types';
 import { SubscriptionAuthService, type SubscriptionAuthDeps, type SubscriptionCredentials } from './subscription-auth';
@@ -17,10 +19,14 @@ export interface AccountDeps extends OAuthWindowHooks {
   openExternal: (url: string) => Promise<void>;
   push: ServicePush;
   onAuthChanged: (change?: { signedOut?: boolean }) => void | Promise<void>;
+  onRegionChanged?: (region: ServerRegion) => void | Promise<void>;
   onSubscriptionAuthChanged?: (change?: { signedOut?: boolean }) => void | Promise<void>;
   fetch?: typeof fetch;
   subscriptionFetch?: SubscriptionAuthDeps['fetch'];
   serverUrl?: string;
+  regionUrls?: Partial<Record<ServerRegion, string>>;
+  locale?: () => string;
+  timeZone?: () => string;
   appVersion: string;
   loginWindow?: (active: boolean) => void | Promise<void>;
   beforeWipeLocal?: () => void | Promise<void>;
@@ -76,7 +82,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 export class AccountService {
   readonly subscriptions: SubscriptionAuthService;
   readonly configRoot: string;
-  readonly serverUrl: string;
+  readonly regions: CloudRegionStore;
   private readonly fetcher: typeof fetch;
   private readonly pending = new Set<AbortController>();
   private loginController?: AbortController;
@@ -85,8 +91,19 @@ export class AccountService {
   private wiping?: Promise<Json>;
   constructor(readonly deps: AccountDeps) {
     this.configRoot = deps.configRoot ?? configRootFrom();
-    const configured = deps.serverUrl ?? process.env.KLAUS_SERVER_URL;
-    this.serverUrl = (configured?.trim() ? configured : currentDesktopEdition().serverUrl).replace(/\/+$/, '');
+    this.regions = new CloudRegionStore({
+      configRoot: this.configRoot,
+      edition: currentDesktopEdition(),
+      explicitServerUrl: deps.serverUrl,
+      regionUrls: deps.regionUrls,
+      localeSignals: deps.locale || deps.timeZone
+        ? () => ({
+            ...systemRegionLocaleSignals(),
+            ...(deps.locale ? { locale: deps.locale() } : {}),
+            ...(deps.timeZone ? { timeZone: deps.timeZone() } : {}),
+          })
+        : undefined,
+    });
     this.fetcher = deps.fetch ?? fetch;
     this.subscriptions = new SubscriptionAuthService({
       ...deps,
@@ -95,6 +112,18 @@ export class AccountService {
       credentials: deps.subscriptionCredentials,
     });
   }
+  get serverUrl(): string { return this.regions.serverUrl(); }
+  get siteUrl(): string { return this.regions.siteUrl(); }
+  region(): ServerRegion { return this.regions.region(); }
+  regionStatus(): Json {
+    const current = this.regions.status();
+    return {
+      region: current.region,
+      manual: current.manual,
+      switchable: current.switchable,
+    };
+  }
+  scopeAccountId(accountId: string): string { return this.regions.scopeAccountId(accountId); }
   status(): Json { return klausAuthStatus(this.configRoot); }
   private stored(): JsonObject { return object(readStoredAuth(this.configRoot)); }
   private token(): string { return string(this.stored().token); }
@@ -110,7 +139,13 @@ export class AccountService {
   private active(epoch: number, signal?: AbortSignal): void {
     if (this.closed || epoch !== this.epoch || signal?.aborted) throw abortError();
   }
-  private async http(path: string, init: RequestInit = {}, timeoutMs = this.deps.requestTimeoutMs ?? 30_000, signal?: AbortSignal): Promise<HttpResult> {
+  private async http(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = this.deps.requestTimeoutMs ?? 30_000,
+    signal?: AbortSignal,
+    baseServerUrl = this.serverUrl,
+  ): Promise<HttpResult> {
     if (this.closed) throw new IpcHandlerError('HOST_CLOSED', 'Account service is closed');
     const controller = new AbortController();
     const cancel = (): void => controller.abort();
@@ -119,7 +154,7 @@ export class AccountService {
     this.pending.add(controller);
     const timer = setTimeout(cancel, timeoutMs);
     try {
-      const response = await this.fetcher(this.serverUrl + path, { ...init, signal: controller.signal });
+      const response = await this.fetcher(baseServerUrl + path, { ...init, signal: controller.signal });
       const text = await response.text();
       let body: Json = null;
       try { body = JSON.parse(text) as Json; } catch { /* Invalid response bodies are a protocol failure at the caller. */ }
@@ -136,10 +171,12 @@ export class AccountService {
     const epoch = this.epoch, controller = new AbortController();
     this.loginController = controller;
     const signal = controller.signal;
+    const targetRegion = this.regions.region();
+    const targetServerUrl = this.serverUrl;
     const state = randomBytes(24).toString('base64url');
     const verifier = randomBytes(32).toString('base64url');
     const challenge = createHash('sha256').update(verifier).digest('base64url');
-    const url = this.serverUrl + '/api/auth/desktop/authorize?state=' + state + '&code_challenge=' + challenge;
+    const url = targetServerUrl + '/api/auth/desktop/authorize?state=' + state + '&code_challenge=' + challenge;
     const deadline = Date.now() + (this.deps.loginTimeoutMs ?? 600_000);
     let failures = 0;
     try {
@@ -158,7 +195,7 @@ export class AccountService {
           response = await this.http('/api/auth/desktop/poll', {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ state, code_verifier: verifier, device_info: (process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : process.platform) + ' ' + (process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch) + ' klaus/' + this.deps.appVersion }),
-          }, Math.min(this.deps.requestTimeoutMs ?? 30_000, remaining), signal);
+          }, Math.min(this.deps.requestTimeoutMs ?? 30_000, remaining), signal, targetServerUrl);
         } catch (error) {
           this.active(epoch, signal);
           if (++failures >= MAX_CONSECUTIVE_LOGIN_FAILURES) {
@@ -188,7 +225,7 @@ export class AccountService {
             return { ok: false, error: 'login_invalid_payload' };
           }
           this.active(epoch, signal);
-          writePrivateJson(this.authPath(), { token, user, loggedInAt: Date.now() });
+          writePrivateJson(this.authPath(), { token, user, loggedInAt: Date.now(), region: targetRegion });
           rmSync(this.markerPath(), { force: true });
           await this.deps.onAuthChanged();
           this.deps.push('klausAuth:updated', { user });
@@ -201,6 +238,66 @@ export class AccountService {
     } finally {
       if (this.loginController === controller) this.loginController = undefined;
     }
+  }
+  async setRegion(rawRegion: string): Promise<Json> {
+    if (this.closed) throw new IpcHandlerError('HOST_CLOSED', 'Account service is closed');
+    if (!isServerRegion(rawRegion)) throw new IpcHandlerError('BAD_REQUEST', 'region must be domestic or international');
+    const next: ServerRegion = rawRegion;
+    if (!this.regions.switchable) {
+      if (next === this.regions.region()) {
+        const current = this.regions.status();
+        return { ok: true, region: current.region, manual: current.manual, switchable: current.switchable, signedOut: false };
+      }
+      return { ok: false, error: 'region_locked' };
+    }
+    const previousRegion = this.regions.region();
+    const previousServerUrl = this.serverUrl;
+    const token = this.token();
+    const wasLoggedIn = readStoredAuth(this.configRoot) !== undefined;
+    const wasInWorkbench = wasLoggedIn || guestModeActive(this.configRoot);
+    if (next === previousRegion) {
+      const committed = this.regions.setRegion(next);
+      return { ok: true, region: committed.region, manual: committed.manual, switchable: committed.switchable, signedOut: false };
+    }
+    this.invalidate();
+    if (wasLoggedIn) {
+      rmSync(this.authPath(), { force: true });
+      try {
+        mkdirSync(this.configRoot, { recursive: true });
+        writeFileSync(this.markerPath(), '1', { mode: 0o600 });
+      } catch {
+        // Guest marker write failure must not block clearing the old site's bearer token.
+      }
+      if (token) {
+        try {
+          await this.http(
+            '/api/auth/desktop/logout',
+            { method: 'POST', headers: { authorization: 'Bearer ' + token } },
+            Math.min(this.deps.requestTimeoutMs ?? 4_000, 4_000),
+            undefined,
+            previousServerUrl,
+          );
+        } catch {
+          // Local sign-out and region switch remain effective while offline.
+        }
+      }
+    }
+    const committed = this.regions.setRegion(next);
+    await this.deps.onRegionChanged?.(next);
+    await this.deps.onAuthChanged(wasLoggedIn ? { signedOut: true } : undefined);
+    this.deps.push('klausAuth:updated', {
+      user: null,
+      ...(wasInWorkbench ? { keepWorkbench: true } : {}),
+      ...(wasLoggedIn ? { signedOut: true } : {}),
+      region: committed.region,
+    });
+    return {
+      ok: true,
+      region: committed.region,
+      manual: committed.manual,
+      switchable: committed.switchable,
+      signedOut: wasLoggedIn,
+    };
   }
   guestEnter(): Json {
     if (readStoredAuth(this.configRoot) !== undefined) return { ok: false, error: 'sign out of the Klaus account before entering guest mode' };

@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 853,
+    "registeredInvoke": 855,
     "registeredPush": 97,
     "roles": 15
   },
@@ -533,6 +533,8 @@
         "klausAuth:login",
         "klausAuth:loginWindow",
         "klausAuth:logout",
+        "klausAuth:region",
+        "klausAuth:setRegion",
         "klausAuth:status",
         "klausAuth:subscription",
         "klausAuth:updateProfile",

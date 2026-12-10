@@ -22,10 +22,13 @@ export function relayURL(value: string): string {
   return normalized;
 }
 export class MobileSettingsStore {
-  constructor(readonly configRoot: string, private readonly defaultURL: string, private readonly env: NodeJS.ProcessEnv = process.env, private readonly defaultPort = 27189) {
+  constructor(readonly configRoot: string, private readonly defaultURL: string | (() => string), private readonly env: NodeJS.ProcessEnv = process.env, private readonly defaultPort = 27189) {
     if (!isAbsolute(configRoot)) throw new Error('Mobile configRoot must be absolute');
     if (!Number.isInteger(defaultPort) || defaultPort < 0 || defaultPort > 65535) throw new Error('Invalid mobile default port');
-    relayURL(defaultURL);
+    relayURL(typeof defaultURL === 'function' ? defaultURL() : defaultURL);
+  }
+  private resolveDefaultURL(): string {
+    return typeof this.defaultURL === 'function' ? this.defaultURL() : this.defaultURL;
   }
   read(update?: JsonObject, rotate = false): MobileSettings {
     return withSettingsTransaction(this.configRoot, db => {
@@ -47,7 +50,7 @@ export class MobileSettingsStore {
       };
       const override = normalizeURL(get('relay_url')) || normalizeURL(this.env.KLAUS_MOBILE_RELAY_URL || '');
       return { enabled: rawEnabled ? ['1', 'true'].includes(rawEnabled) : true, port: Number.isSafeInteger(port) && port <= 65535 ? port : this.defaultPort, token: mint('token', 32),
-        relayURL: relayURL(override || this.defaultURL), relayOverride: override || null, relayId: mint('relay_id', 18), relaySecret: mint('relay_secret', 32),
+        relayURL: relayURL(override || this.resolveDefaultURL()), relayOverride: override || null, relayId: mint('relay_id', 18), relaySecret: mint('relay_secret', 32),
         allowLockedComputerUse: flag('allow_locked_computer_use', false),
         allowDesktopRemoteExecution: flag('allow_desktop_remote', true) };
     });

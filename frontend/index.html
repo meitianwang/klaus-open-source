@@ -83,6 +83,23 @@
               <span id="login-btn-spinner" class="login-btn-spinner" aria-hidden="true"></span>
               <span id="login-btn-label" data-i18n="login_btn">登录</span>
             </button>
+            <div class="login-region-select" id="login-region-wrap">
+              <button id="login-region-btn" class="login-lang-trigger login-region-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                <span class="login-region-globe" data-kls-icon="login-region-globe" aria-hidden="true"></span>
+                <span id="login-region-label">国内站</span>
+                <span data-kls-icon="login-lang-caret" aria-hidden="true"></span>
+              </button>
+              <div id="login-region-menu" class="login-lang-menu login-region-menu hidden" role="listbox">
+                <button type="button" role="option" data-region="domestic" aria-selected="true">
+                  <span data-i18n="cloud_region_domestic">国内站</span>
+                  <span class="login-menu-check" data-kls-icon="login-menu-check" aria-hidden="true"></span>
+                </button>
+                <button type="button" role="option" data-region="international" aria-selected="false">
+                  <span data-i18n="cloud_region_international">国际站</span>
+                  <span class="login-menu-check" data-kls-icon="login-menu-check" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
             <div class="login-lang-select">
               <button id="login-lang-btn" class="login-lang-trigger" type="button">
                 <span id="login-lang-label">中文</span>

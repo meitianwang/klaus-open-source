@@ -60,20 +60,20 @@ void (async () => {
     assert.deepEqual(profileActivity, { days: [], totalTokens: 0, peakDailyTokens: 0, longestTaskMs: 0, longestStreakDays: 0, currentStreakDays: 0 });
     await window.webContents.executeJavaScript('document.getElementById("sidebar-profile").click()');
     await waitFor(() => window.webContents.executeJavaScript(`Boolean(document.querySelector('#settings-view.active #settings-content dl[aria-busy="false"]') && document.querySelectorAll('#settings-content dd').length === 5 && document.querySelector('#settings-content button:not(:disabled)'))`), 10_000, 'the sidebar settings profile entry renders real engine measurements');
-    await window.webContents.executeJavaScript('document.querySelector("#settings-content > div > div:first-child > button:not(:disabled)").click()');
+    await window.webContents.executeJavaScript('document.querySelector("#settings-content [data-profile-edit]:not(:disabled)").click()');
     await waitFor(() => window.webContents.executeJavaScript('Boolean(document.querySelector(\'[role="dialog"] input[name="displayName"]\'))'), 5000, 'the profile editor opens from the live page');
     await window.webContents.executeJavaScript('document.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",bubbles:true}))');
     await waitFor(() => window.webContents.executeJavaScript('!document.querySelector(\'[role="dialog"] input[name="displayName"]\')'), 5000, 'the profile editor closes with Escape');
     await window.webContents.executeJavaScript('window.openSettings("profile")');
-    await waitFor(() => window.webContents.executeJavaScript(`Boolean(document.querySelector('#settings-content dl[aria-busy="false"]') && document.querySelectorAll('#settings-content dd').length === 5 && document.querySelectorAll('#settings-content button[data-cell]').length === 364 && Boolean(document.querySelector('#settings-content > div > div:first-child > button:not(:disabled)')))`), 10_000, 'the settings profile entry renders real measurements and activity');
+    await waitFor(() => window.webContents.executeJavaScript(`Boolean(document.querySelector('#settings-content dl[aria-busy="false"]') && document.querySelectorAll('#settings-content dd').length === 5 && document.querySelectorAll('#settings-content button[data-cell]').length === 364 && Boolean(document.querySelector('#settings-content [data-profile-edit]:not(:disabled)')))`), 10_000, 'the settings profile entry renders real measurements and activity');
     assert.equal(await window.webContents.executeJavaScript('Boolean(document.getElementById("profile-name-input"))'), false);
-    await window.webContents.executeJavaScript('window.__auditProfileContent = document.getElementById("settings-content"); window.__auditProfileRemounts = 0; document.querySelector("#settings-content > div > div:first-child > button:not(:disabled)").click()');
+    await window.webContents.executeJavaScript('window.__auditProfileContent = document.getElementById("settings-content"); window.__auditProfileRemounts = 0; document.querySelector("#settings-content [data-profile-edit]:not(:disabled)").click()');
     await waitFor(() => window.webContents.executeJavaScript(`(() => {
       if (document.querySelector('[role="dialog"] input[name="displayName"]')) return true;
       const current = document.getElementById('settings-content');
       // A pending preference refresh may replace the page after the initial click.
       if (current !== window.__auditProfileContent && window.__auditProfileRemounts === 0) {
-        const button = current?.querySelector('div > div:first-child > button:not(:disabled)');
+        const button = current?.querySelector('[data-profile-edit]:not(:disabled)');
         if (button) {
           window.__auditProfileContent = current;
           window.__auditProfileRemounts++;

@@ -70,12 +70,14 @@ macTest('signed release identity rejects downgrade, cross-framework, wrong team 
     const value = receipt('1.0.1'); mutate(value);
     assert.throws(() => assertReleasePair(receipt('1.0.0'), value, policy('1.0.0'), policy('1.0.1')));
   }
-  for (const origin of ['http://127.0.0.1:29431', 'https://releases.example.com:29431', 'https://127.0.0.1', 'https://127.0.0.1:443', 'https://user:secret@127.0.0.1:29431']) {
+  for (const origin of ['http://127.0.0.1:29431', 'https://releases.example.com:29431', 'https://127.0.0.1', 'https://127.0.0.1:443', 'https://' + 'user:secret@127.0.0.1:29431']) {
     assert.throws(() => assertReleasePair(receipt('1.0.0'), receipt('1.0.1'), { ...policy('1.0.0'), feedUrl: `${origin}/releases/electron/stable/darwin/arm64/1.0.0` }, { ...policy('1.0.1'), feedUrl: `${origin}/releases/electron/stable/darwin/arm64/1.0.1` }));
   }
   assert.throws(() => assertReleasePair(receipt('1.0.0'), receipt('1.0.1'), { ...policy('1.0.0'), channel: 'preview' }, policy('1.0.1')), /feed identity/);
   assert.equal(assertReleasePair(receipt('1.0.0'), receipt('1.0.1'), policy('1.0.0'),
     { ...policy('1.0.1'), feedUrl: 'https://klaus-ai.cn/releases/electron/stable/darwin/arm64/1.0.1' }).origin, 'https://127.0.0.1:29431');
+  assert.equal(assertReleasePair(receipt('1.0.0'), receipt('1.0.1'), policy('1.0.0'),
+    { ...policy('1.0.1'), feedUrl: 'https://klaus-ai.cn/releases/unified/electron/stable/darwin/arm64/1.0.1' }).origin, 'https://127.0.0.1:29431');
 });
 const snapshot = () => ({ platform: 'darwin', username: 'update-fixture', uid: 502, home: '/Users/update-fixture', environmentHome: '/Users/update-fixture',
   paths: [], preferenceDomains: [], jobs: [], processes: [], inspectorBusy: false });

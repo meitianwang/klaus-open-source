@@ -10,7 +10,7 @@ import { bytesProof, indexEntries, mergeReleaseIndexes, parseRemoteIndex, receip
 import { createReleaseMetadata, releaseIdentity, signedJson } from './release-metadata.mjs';
 import { fileProof } from './release-io.mjs';
 import { publishRelease, SshReleaseStore } from './release-publish.mjs';
-import { renewReleaseMetadata } from './release-renew.mjs';
+import { renewReleaseMetadata, renewRemoteRelease } from './release-renew.mjs';
 
 const require = createRequire(import.meta.url), { updateFixture } = require('../dist/tests/updater-fixture.js');
 async function temporary(callback) { const root = await mkdtemp(join(tmpdir(), 'klaus-publish-fixture-')); try { await callback(root); } finally { await rm(root, { recursive: true, force: true }); } }
@@ -295,4 +295,123 @@ test('public route verification requires exact envelopes, artifact lengths and r
     else { await store.verifyHttp([verified]); assert.equal(urls.length, 10); }
     if (failure === 'oversized') assert.equal(canceled, true);
   }
+}));
+
+test('official release identity binds unified-transition feeds on the bridge and remote envelope renewal transfers zero installer binaries even after 30-day expiry', async () => temporary(async root => {
+  const unifiedId = releaseIdentity({ edition: 'domestic', platform: 'darwin', arch: 'arm64', version: '0.8.7', channel: 'stable', origin: 'https://klaus-ai.site' });
+  assert.equal(unifiedId.feedUrl, 'https://klaus-ai.site/releases/unified/electron/stable/darwin/arm64/0.8.7');
+  assert.deepEqual(unifiedId.feeds, {
+    domestic: 'https://klaus-ai.cn/releases/unified/electron/stable/darwin/arm64/0.8.7',
+    international: 'https://klaus-ai.site/releases/unified/electron/stable/darwin/arm64/0.8.7',
+  });
+  assert.equal(unifiedId.acceptedApplications, undefined);
+
+  const bridgeId = releaseIdentity({ edition: 'international', platform: 'darwin', arch: 'arm64', version: '0.8.7', channel: 'stable', origin: 'https://klaus-ai.site' });
+  assert.equal(bridgeId.feedUrl, 'https://klaus-ai.site/releases/unified-transition/electron/stable/darwin/arm64/0.8.7');
+  assert.deepEqual(bridgeId.feeds, {
+    domestic: 'https://klaus-ai.cn/releases/unified-transition/electron/stable/darwin/arm64/0.8.7',
+    international: 'https://klaus-ai.site/releases/unified-transition/electron/stable/darwin/arm64/0.8.7',
+  });
+  assert.deepEqual(bridgeId.acceptedApplications, ['ai.klaus.desktop.international', 'ai.klaus.desktop']);
+
+  // Seed an expired (45 days old) frozen international bridge release on a remote store.
+  const fixture = updateFixture();
+  const signer = { key: fixture.key, preflight: async () => {}, sign: async file => fixture.signed(await readFile(file)) };
+  const expiredPublishedAt = new Date(Date.now() - 45 * 86_400_000);
+  const bridgeSeed = join(root, 'bridge-seed');
+  await mkdir(bridgeSeed, { recursive: true });
+  let bridgeManifest = { schemaVersion: 2, framework: 'electron', edition: 'international', application: 'ai.klaus.desktop.international', channels: {} };
+  for (const target of releaseTargets) {
+    const [platform, arch] = target.split('-');
+    const identity = releaseIdentity({ edition: 'international', platform, arch, version: '0.8.7', channel: 'stable', origin: 'https://klaus-ai.site' });
+    const artifact = join(bridgeSeed, `Klaus-International-0.8.7-${target}${platform === 'darwin' ? '.zip' : '-setup.exe'}`);
+    const download = platform === 'darwin' ? join(bridgeSeed, `Klaus-International-0.8.7-${target}.dmg`) : artifact;
+    await writeFile(artifact, `frozen bridge ${target} update 0.8.7`);
+    if (download !== artifact) await writeFile(download, `frozen bridge ${target} download 0.8.7`);
+    const meta = await createReleaseMetadata({ identity, artifact, download, directory: bridgeSeed, signer, publishedAt: expiredPublishedAt });
+    const receipt = {
+      schemaVersion: 1,
+      kind: 'signed-package-receipt',
+      application: 'ai.klaus.desktop.international',
+      framework: 'electron',
+      buildKind: 'signed-release',
+      platform,
+      arch,
+      version: '0.8.7',
+      channel: 'stable',
+      unsigned: { source: { edition: 'international', application: 'ai.klaus.desktop.international', clientTreeDirty: false, clientCommit: 'a'.repeat(40), engineCommit: 'b'.repeat(40), recordedEngineCommit: 'b'.repeat(40), version: '0.8.7', target, buildKind: 'local-unsigned' } },
+      platformProof: { verified: true, platform },
+      ...(platform === 'darwin' ? { notarization: { status: 'Accepted', stapled: true, dmg: { status: 'Accepted', stapled: true } } } : {}),
+      artifacts: {
+        update: { ...await fileProof(artifact), signature: meta.release.artifact.signature },
+        download: { ...await fileProof(download), signature: (await readFile(`${download}.sig`, 'utf8')).trim() },
+      },
+    };
+    await signedJson(join(bridgeSeed, receiptName('stable', target, '0.8.7', 'international')), receipt, signer);
+    bridgeManifest = mergeReleaseIndexes(meta.manifest, bridgeManifest);
+  }
+  await writeFile(join(bridgeSeed, 'manifest.json'), JSON.stringify(bridgeManifest));
+
+  // Missing remote manifest returns skipped=true when ifPresent=true.
+  const emptyRemote = new FixtureStore();
+  const skipped = await renewRemoteRelease({ edition: 'international', ifPresent: true }, { remote: emptyRemote, signer, verify: verifier(fixture) });
+  assert.equal(skipped.skipped, true);
+  assert.deepEqual(emptyRemote.mutations, []);
+
+  // Load expired bridge onto remote, delete local seed binaries completely, and verify live freshness check fails due to expiry before renewal.
+  const remote = new FixtureStore();
+  await remote.load(bridgeSeed);
+  await rm(bridgeSeed, { recursive: true, force: true });
+  for (const item of indexEntries(parseRemoteIndex(await remote.read('manifest.json')))) {
+    await assert.rejects(
+      verifyReleaseEntry({
+        ...item,
+        edition: 'international',
+        read: name => remote.read(name),
+        proof: name => remote.proof(name),
+        key: fixture.key,
+        requireFresh: true,
+      }),
+      /expired/,
+    );
+  }
+
+  const remoteReads = [];
+  const origRead = remote.read.bind(remote);
+  remote.read = async name => { remoteReads.push(name); return origRead(name); };
+
+  const renewed = await renewRemoteRelease(
+    { edition: 'international', out: join(root, 'renewed-bridge'), skipRestart: true },
+    { remote, signer, verify: verifier(fixture) },
+  );
+  assert.equal(renewed.metadataRenewed, true);
+  assert.equal(renewed.artifactsChanged, false);
+  assert.equal(renewed.published, true);
+  assert.equal(remote.httpVerified, true);
+  assert.ok(!remote.mutations.includes('restart'), 'skipRestart avoids redundant service restart before unified publish');
+  assert.ok(
+    remoteReads.every(name => !/\.(?:dmg|zip|exe)$/.test(name)),
+    `remote renewal must never transfer large installer binaries over read(): ${remoteReads.join(', ')}`,
+  );
+  const publishedFiles = remote.mutations.filter(entry => entry.startsWith('publish:'));
+  assert.equal(publishedFiles.length, 2);
+  assert.ok(publishedFiles.every(entry => entry.endsWith('.update.json')));
+
+  // After metadata-only remote renewal, live freshness verification passes for a full new 30-day window.
+  for (const item of indexEntries(parseRemoteIndex(await remote.read('manifest.json')))) {
+    const freshEntry = await verifyReleaseEntry({
+      ...item,
+      edition: 'international',
+      read: name => remote.read(name),
+      proof: name => remote.proof(name),
+      key: fixture.key,
+      requireFresh: true,
+    });
+    assert.ok(Date.parse(freshEntry.release.expiresAt) > Date.now() + 29 * 86_400_000);
+  }
+  const freshCheck = await publishRelease(
+    { verifyOnly: true, edition: 'international' },
+    { remote, verify: verifier(fixture) },
+  );
+  assert.equal(freshCheck.verifiedFiles, 12);
 }));

@@ -1934,6 +1934,9 @@ expose('klaus', {
   // is a separate local entry that does not create or imitate a cloud account.
   klausAuth: {
     status: () => call('klausAuth:status'),
+    region: () => call('klausAuth:region'),
+    setRegion: (region: 'domestic' | 'international') =>
+      call('klausAuth:setRegion', { region }),
     login: () => call('klausAuth:login'),
     // Aborts a pending login: the shell's poll loop notices on its next tick.
     cancelLogin: () => call('klausAuth:cancelLogin'),

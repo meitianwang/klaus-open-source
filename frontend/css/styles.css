@@ -8804,7 +8804,21 @@ button.kls-market-open {
 }
 .login-link:hover { color: var(--fg); }
 
-.login-lang-select { position: relative; }
+.login-lang-select,
+.login-region-select { position: relative; flex-shrink: 0; }
+.login-region-select[hidden] { display: none; }
+.login-region-trigger {
+  padding: 0 12px;
+  white-space: nowrap;
+}
+.login-region-globe {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  color: var(--fg-secondary);
+}
+.login-lang-trigger:hover .login-region-globe { color: var(--fg); }
 .login-lang-menu {
   -webkit-app-region: no-drag;
   position: absolute;
@@ -8818,9 +8832,14 @@ button.kls-market-open {
   padding: 4px;
   z-index: 10;
 }
+.login-region-menu { min-width: 148px; }
 .login-lang-menu.hidden { display: none; }
 .login-lang-menu button {
   width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   text-align: left;
   background: transparent;
   border: none;
@@ -8830,8 +8849,22 @@ button.kls-market-open {
   font-family: var(--font);
   cursor: pointer;
   border-radius: var(--radius-xxs);
+  white-space: nowrap;
 }
 .login-lang-menu button:hover { background: var(--bg-hover); }
+.login-lang-menu button[aria-selected="true"] {
+  font-weight: var(--weight-medium);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.login-menu-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  color: var(--accent);
+  opacity: 0;
+}
+.login-lang-menu button[aria-selected="true"] .login-menu-check { opacity: 1; }
 
 /* Right column: ink-sky canvas panel. Fixed ink palette on purpose — it is the
    brand night sky in both light and dark themes. */

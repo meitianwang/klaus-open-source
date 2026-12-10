@@ -2,8 +2,7 @@ import definitions from '../../../contracts/desktop-editions.json'
 import { DEFAULT_DESKTOP_EDITION, isDesktopProtocol, parseDesktopEditionId, type DesktopDistribution } from '../../../shared/desktop-edition'
 
 // The committed public definitions only seed the value shown before the host
-// answers. The host owns the build's identity, which may be an edition that is
-// not part of the public definitions.
+// answers. The host owns the build's identity and active service region.
 const seed = definitions.editions[DEFAULT_DESKTOP_EDITION]
 let current: DesktopDistribution = Object.freeze({
   edition: DEFAULT_DESKTOP_EDITION,
@@ -16,6 +15,7 @@ let current: DesktopDistribution = Object.freeze({
   defaultLanguage: null,
 })
 let pending: Promise<DesktopDistribution> | undefined
+let subscribedHostEvents = false
 const listeners = new Set<() => void>()
 
 export function desktopDistribution(): DesktopDistribution {
@@ -23,6 +23,7 @@ export function desktopDistribution(): DesktopDistribution {
 }
 
 export function subscribeDesktopDistribution(listener: () => void): () => void {
+  ensureHostRegionSubscription()
   listeners.add(listener)
   return () => { listeners.delete(listener) }
 }
@@ -63,19 +64,63 @@ export function parseDesktopDistribution(value: unknown): DesktopDistribution {
   })
 }
 
+function ensureHostRegionSubscription(): void {
+  if (subscribedHostEvents) return
+  const events = (globalThis as any).window?.klaus?.on
+  if (!events) return
+  subscribedHostEvents = true
+  events.preferencesChanged?.((payload: { key?: string } | null | undefined) => {
+    if (payload?.key === 'server_region') {
+      void reloadDesktopDistribution().catch(() => {})
+    }
+  })
+  events.klausAuthUpdated?.((payload: { region?: string } | null | undefined) => {
+    if (payload && typeof payload.region === 'string') {
+      void reloadDesktopDistribution().catch(() => {})
+    }
+  })
+}
+
+function fetchDistribution(): Promise<DesktopDistribution> {
+  ensureHostRegionSubscription()
+  const reader = (globalThis as any).window?.klaus?.app?.distribution
+  if (typeof reader !== 'function') return Promise.resolve(current)
+  const request = Promise.resolve().then(() => reader()).then(raw => {
+    const next = parseDesktopDistribution(raw)
+    const changed = next.serverUrl !== current.serverUrl || next.siteUrl !== current.siteUrl || next.edition !== current.edition
+    current = next
+    if (changed) {
+      for (const listener of listeners) listener()
+    }
+    return current
+  }).catch(error => {
+    if (pending === request) pending = undefined
+    throw error
+  })
+  pending = request
+  return request
+}
+
 export async function loadDesktopDistribution(): Promise<DesktopDistribution> {
+  ensureHostRegionSubscription()
   if (pending) return pending
   const reader = (globalThis as any).window?.klaus?.app?.distribution
   if (typeof reader !== 'function') return current
-  pending = Promise.resolve().then(() => reader()).then(raw => {
+  const request = Promise.resolve().then(() => reader()).then(raw => {
     current = parseDesktopDistribution(raw)
     for (const listener of listeners) listener()
     return current
   }).catch(error => {
-    pending = undefined
+    if (pending === request) pending = undefined
     throw error
   })
-  return pending
+  pending = request
+  return request
+}
+
+export async function reloadDesktopDistribution(): Promise<DesktopDistribution> {
+  pending = undefined
+  return fetchDistribution()
 }
 
 export function desktopSiteUrl(path: string, distribution: DesktopDistribution = desktopDistribution()): string {

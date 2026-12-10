@@ -132,7 +132,7 @@ export function createMobileRuntime(deps: {
   friendConnected?: () => void;
   friendDisconnected?: () => void;
   registry: ChannelRegistry; router: IpcRouter; sessions: SessionService; configRoot: string;
-  relayURL: string; account(): MobileAccount | undefined; isClosing(): boolean; authorizationExpired?(): void;
+  relayURL: string | (() => string); account(): MobileAccount | undefined; isClosing(): boolean; authorizationExpired?(): void;
   hostname?: string;
   log?: (event: string, fields: JsonObject) => void;
   diagnosticsEnabled?: () => boolean;

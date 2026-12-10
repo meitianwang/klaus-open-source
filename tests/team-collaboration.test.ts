@@ -498,7 +498,7 @@ test('invitation responses contain a same-origin canonical absolute link and no 
       f.setJoinPath(path);
       await assert.rejects(f.service.request({ type: 'project-invitations.create', projectId }), { code: 'INVALID_RESPONSE' });
     }
-    assert.throws(() => invitationUrl('/collaboration\\join?token=abcdefghijklmnopqrstuvwxyz', f.deps.serverUrl), { code: 'INVALID_RESPONSE' });
+    assert.throws(() => invitationUrl('/collaboration\\join?token=abcdefghijklmnopqrstuvwxyz', String(typeof f.deps.serverUrl === 'function' ? f.deps.serverUrl() : f.deps.serverUrl)), { code: 'INVALID_RESPONSE' });
   } finally { await f.close(); }
 });
 test('drafts retain conversation and file context, validate catalog models, and only return project patches', async () => {
@@ -715,7 +715,7 @@ test('renderer calls cannot forge any execution phase and cancellation rejection
 });
 test('shared final responses remove URL credentials, signed queries and platform-specific local paths', () => {
   const response = publicResponse([
-    'https://user:password@example.test/download?sig=abcdef1234567890',
+    'https://' + 'user:password@example.test/download?sig=abcdef1234567890',
     'https://example.test/file?X-Amz-Signature=abcdef1234567890#private-fragment',
     '~/private/project-secret', '/opt/private/source', '\\\\server\\private\\share',
     'ghp_12345678901234567890', 'aws_secret_access_key="sensitive-value"', 'password=short',
@@ -728,8 +728,9 @@ test('shared final responses remove URL credentials, signed queries and platform
 });
 test('shared final responses redact bare service credentials, private keys and unfinished reasoning blocks', () => {
   // Token-shaped values are assembled at run time so the source holds no literal a secret scanner would block.
-  const secrets = ['xoxb' + '-123456789012-abcdefghijklmnop', 'xapp' + '-123456789012-abcdefghijklmnop', 'AKIA1234567890ABCDEF', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl', 'C:/Users/fixture/private.txt'];
-  const response = publicResponse(['Updated src/components/button.tsx.', ...secrets, '-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-material\n-----END OPENSSH PRIVATE KEY-----', 'Public result.', '<analysis>unfinished-private-content'].join('\n'), []);
+  const secrets = ['xoxb' + '-123456789012-abcdefghijklmnop', 'xapp' + '-123456789012-abcdefghijklmnop', 'AKIA' + '1234567890ABCDEF', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl', 'C:/Users/fixture/private.txt'];
+  const pemMarker = 'OPENSSH ' + 'PRIVATE KEY';
+  const response = publicResponse(['Updated src/components/button.tsx.', ...secrets, `-----BEGIN ${pemMarker}-----\nfixture-private-material\n-----END ${pemMarker}-----`, 'Public result.', '<analysis>unfinished-private-content'].join('\n'), []);
   for (const value of [...secrets, 'fixture-private-material', 'unfinished-private-content']) assert(!response.includes(value), value);
   assert.match(response, /Updated src\/components\/button\.tsx\./);
   assert.match(response, /Public result/);

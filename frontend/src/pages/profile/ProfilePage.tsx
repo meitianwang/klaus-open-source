@@ -1,6 +1,12 @@
 import { type CSSProperties, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { isServerRegion, type ServerRegion } from '../../../../shared/cloud-region'
+import { reloadDesktopDistribution } from '../../app/distribution'
+import { writeClipboardText } from '../../clipboard'
+import { accountLoginErrorText } from '../../chat/account-login-error'
+import { beginAccountLogin } from '../../chat/auth-screen'
 import { Icon } from '../../components/Icon'
 import { intlLocale, useT } from '../../i18n'
+import { FriendsDialog } from '../friends/FriendsDialog'
 import { sourceLabel } from '../settings/model-shared'
 import {
   ACTIVITY_WEEKS,
@@ -615,6 +621,17 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
   const [editing, setEditing] = useState(false)
   const [sequence, setSequence] = useState(0)
   const [visible, setVisible] = useState(true)
+  const [regionState, setRegionState] = useState<{ region: ServerRegion; switchable: boolean }>({
+    region: 'domestic',
+    switchable: false,
+  })
+  const [regionBusy, setRegionBusy] = useState(false)
+  const [confirmTargetRegion, setConfirmTargetRegion] = useState<ServerRegion | null>(null)
+  const [signingIn, setSigningIn] = useState(false)
+  const [pendingSignInUrl, setPendingSignInUrl] = useState('')
+  const [copiedSignInUrl, setCopiedSignInUrl] = useState(false)
+  const [accountActionError, setAccountActionError] = useState('')
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     ensureSettingsAccountListener()
@@ -679,10 +696,115 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
       .catch(() => {
         if (current()) setActivityError(t('profile_activity_error'))
       })
+    const regionReader = (window as any).klaus?.klausAuth?.region
+    if (typeof regionReader === 'function') {
+      void Promise.resolve(regionReader())
+        .then((status: { region?: unknown; switchable?: unknown } | null | undefined) => {
+          if (!current() || !status) return
+          setRegionState(prev => ({
+            region: isServerRegion(status.region) ? status.region : prev.region,
+            switchable: typeof status.switchable === 'boolean' ? status.switchable : prev.switchable,
+          }))
+        })
+        .catch(() => {})
+    }
     return () => {
       stale = true
     }
   }, [sequence, visible, t, beginIdentityRead, beginActivityRead])
+
+  useEffect(() => {
+    const events = (window as any).klaus?.on
+    const offPending = events?.klausAuthLoginPending?.((payload: { url?: string } | null | undefined) => {
+      setPendingSignInUrl(typeof payload?.url === 'string' ? payload.url : '')
+    })
+    const offAuth = events?.klausAuthUpdated?.((payload: { user?: unknown; region?: unknown } | null | undefined) => {
+      if (isServerRegion(payload?.region)) {
+        const nextRegion = payload.region
+        setRegionState(prev => ({ ...prev, region: nextRegion }))
+      }
+      setSigningIn(false)
+      setPendingSignInUrl('')
+      setConfirmTargetRegion(null)
+      setAccountActionError('')
+    })
+    const offPrefs = events?.preferencesChanged?.((payload: { key?: string; value?: unknown } | null | undefined) => {
+      if (payload?.key === 'server_region' && isServerRegion(payload.value)) {
+        const nextRegion = payload.value
+        setRegionState(prev => ({ ...prev, region: nextRegion }))
+      }
+    })
+    return () => {
+      if (typeof offPending === 'function') offPending()
+      if (typeof offAuth === 'function') offAuth()
+      if (typeof offPrefs === 'function') offPrefs()
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  const applyRegionSwitch = async (target: ServerRegion) => {
+    if (regionBusy || !regionState.switchable) return
+    const setter = (window as any).klaus?.klausAuth?.setRegion
+    if (typeof setter !== 'function') return
+    setRegionBusy(true)
+    setAccountActionError('')
+    try {
+      const res = await setter(target)
+      if (res && res.ok === false) {
+        setAccountActionError(String(res.error || t('settings_failed')))
+        return
+      }
+      const nextRegion: ServerRegion = isServerRegion(res?.region) ? res.region : target
+      setRegionState(prev => ({
+        region: nextRegion,
+        switchable: typeof res?.switchable === 'boolean' ? res.switchable : prev.switchable,
+      }))
+      setConfirmTargetRegion(null)
+      await reloadDesktopDistribution().catch(() => {})
+      if (res?.signedOut) {
+        refreshAccount('guest')
+      } else {
+        setSequence(value => value + 1)
+      }
+    } catch (error) {
+      setAccountActionError(error instanceof Error ? error.message : t('settings_failed'))
+    } finally {
+      setRegionBusy(false)
+    }
+  }
+
+  const startInPlaceSignIn = async () => {
+    if (signingIn || regionBusy) return
+    setSigningIn(true)
+    setPendingSignInUrl('')
+    setCopiedSignInUrl(false)
+    setAccountActionError('')
+    await reloadDesktopDistribution().catch(() => {})
+    const res = await beginAccountLogin()
+    setSigningIn(false)
+    setPendingSignInUrl('')
+    if (res?.ok) {
+      refreshAccount(null)
+      return
+    }
+    if (res?.error === 'login cancelled') return
+    setAccountActionError(t('login_failed_prefix') + accountLoginErrorText(res?.error, t, regionState.region))
+  }
+
+  const copyPendingUrl = async () => {
+    if (!pendingSignInUrl) return
+    try {
+      await writeClipboardText(pendingSignInUrl)
+      setCopiedSignInUrl(true)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null
+        setCopiedSignInUrl(false)
+      }, 1600)
+    } catch {
+      /* clipboard best-effort */
+    }
+  }
 
   const locale = intlLocale()
   const formatDays = (value: number) =>
@@ -750,21 +872,126 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
                     </span>
                   ) : null}
                 </div>
-                {identity?.handle ? <p className={styles.handle}>{'@' + identity.handle}</p> : null}
+                <div className={styles.identityMetaRow}>
+                  {identity?.handle ? <p className={styles.handle}>{'@' + identity.handle}</p> : null}
+                  {identity?.isGuest ? (
+                    <>
+                      {identity.handle ? <span className={styles.metaDot} aria-hidden="true">·</span> : null}
+                      <p className={styles.guestHint}>{t('profile_account_guest_hint')}</p>
+                    </>
+                  ) : identity ? (
+                    <>
+                      {identity.handle ? <span className={styles.metaDot} aria-hidden="true">·</span> : null}
+                      <span className={styles.regionBadge} data-profile-region={regionState.region}>
+                        <Icon name="cloud-region-globe" size={13} />
+                        <span>
+                          {t(
+                            regionState.region === 'international'
+                              ? 'cloud_region_international'
+                              : 'cloud_region_domestic',
+                          )}
+                        </span>
+                      </span>
+                      {regionState.switchable ? (
+                        <button
+                          type="button"
+                          className={styles.regionSwitchLink}
+                          data-profile-region-switch
+                          disabled={regionBusy}
+                          onClick={() =>
+                            setConfirmTargetRegion(
+                              regionState.region === 'international' ? 'domestic' : 'international',
+                            )
+                          }
+                        >
+                          {t('profile_region_switch')}
+                        </button>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
               </div>
             </>
           )}
         </header>
-        <button
-          type="button"
-          className={styles.editButton}
-          disabled={!identity}
-          onClick={() => setEditing(true)}
-        >
-          <Icon name="session-menu-rename" size={16} />
-          {t('profile_edit')}
-        </button>
+        <div className={styles.heroActions}>
+          {identity?.isGuest && regionState.switchable ? (
+            <div
+              className={styles.regionSegment}
+              role="group"
+              aria-label={t('cloud_region_label')}
+              data-profile-region-picker
+            >
+              <span className={styles.regionSegmentGlobe} aria-hidden="true">
+                <Icon name="cloud-region-globe" size={14} />
+              </span>
+              {(['domestic', 'international'] as const).map(option => {
+                const active = regionState.region === option
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={active}
+                    data-region-option={option}
+                    disabled={regionBusy || signingIn}
+                    className={`${styles.regionSegmentBtn} ${active ? styles.regionSegmentBtnActive : ''}`}
+                    onClick={() => {
+                      if (!active) void applyRegionSwitch(option)
+                    }}
+                  >
+                    {t(option === 'international' ? 'cloud_region_international' : 'cloud_region_domestic')}
+                  </button>
+                )
+              })}
+            </div>
+          ) : null}
+          {identity?.isGuest ? (
+            <>
+              <button
+                type="button"
+                className={styles.signInButton}
+                data-profile-signin
+                disabled={signingIn || regionBusy}
+                onClick={() => void startInPlaceSignIn()}
+              >
+                {signingIn ? <span className={styles.signInSpinner} aria-hidden="true" /> : null}
+                {t(signingIn ? 'profile_account_signin_waiting' : 'profile_account_signin')}
+              </button>
+              {signingIn ? (
+                <span className={styles.signInPendingActions}>
+                  {pendingSignInUrl ? (
+                    <button type="button" className="btn-sm" onClick={() => void copyPendingUrl()}>
+                      {t(copiedSignInUrl ? 'login_copy_link_done' : 'login_copy_link')}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => void (window as any).klaus?.klausAuth?.cancelLogin?.()}
+                  >
+                    {t('login_cancel')}
+                  </button>
+                </span>
+              ) : null}
+            </>
+          ) : null}
+          <button
+            type="button"
+            className={styles.editButton}
+            data-profile-edit
+            disabled={!identity}
+            onClick={() => setEditing(true)}
+          >
+            <Icon name="session-menu-rename" size={16} />
+            {t('profile_edit')}
+          </button>
+        </div>
       </div>
+      {accountActionError ? (
+        <div className={styles.error} role="alert">
+          {accountActionError}
+        </div>
+      ) : null}
 
       <div className={styles.content}>
         <dl className={styles.metrics} aria-busy={!activity && !activityError}>
@@ -856,6 +1083,43 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
         )}
       </div>
 
+      {confirmTargetRegion && (
+        <FriendsDialog
+          title={t(
+            confirmTargetRegion === 'international'
+              ? 'profile_region_switch_to_international_title'
+              : 'profile_region_switch_to_domestic_title',
+          )}
+          onClose={() => {
+            if (!regionBusy) setConfirmTargetRegion(null)
+          }}
+          closeDisabled={regionBusy}
+          footer={
+            <>
+              <button
+                type="button"
+                className="kls-btn kls-btn-secondary"
+                disabled={regionBusy}
+                onClick={() => setConfirmTargetRegion(null)}
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                data-initial-focus
+                data-confirm-region-switch
+                className="kls-btn kls-btn-primary"
+                disabled={regionBusy}
+                onClick={() => void applyRegionSwitch(confirmTargetRegion)}
+              >
+                {t(regionBusy ? 'profile_region_switching' : 'profile_region_switch_confirm_btn')}
+              </button>
+            </>
+          }
+        >
+          <p className={styles.regionConfirmBody}>{t('profile_region_switch_confirm_body')}</p>
+        </FriendsDialog>
+      )}
       {editing && identity && (
         <ProfileEditor
           identity={identity}

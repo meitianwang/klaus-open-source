@@ -65,27 +65,36 @@ export class CollaborationHttpError extends IpcHandlerError {
 
 export class CollaborationCloud {
   private currentAccount: CollaborationAccount | null = null;
+  private currentBaseUrl: string;
   private generation = new AbortController();
   private readonly requests = new Set<AbortController>();
   private readonly watches = new Map<string, Watch>();
   private closed = false;
   private readonly fetcher: typeof fetch;
-  readonly baseUrl: string;
   constructor(private readonly deps: TeamCollaborationDeps, private readonly store: CollaborationStore, private readonly changed: () => void,
     private readonly revoked: (projectId: string | null) => void = () => {}) {
     this.fetcher = deps.fetch ?? fetch;
-    const url = new URL(deps.serverUrl);
+    this.currentBaseUrl = this.resolveBaseUrl();
+  }
+  private resolveBaseUrl(): string {
+    const raw = typeof this.deps.serverUrl === 'function' ? this.deps.serverUrl() : this.deps.serverUrl;
+    const url = new URL(raw);
     if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Collaboration requires HTTPS (or a loopback test server)');
-    this.baseUrl = url.origin;
+    return url.origin;
+  }
+  get baseUrl(): string {
+    return this.resolveBaseUrl();
   }
   updateAccount(): void {
     const next = this.deps.account();
-    if (next?.id === this.currentAccount?.id && next?.token === this.currentAccount?.token) return;
+    const nextBaseUrl = this.resolveBaseUrl();
+    if (next?.id === this.currentAccount?.id && next?.token === this.currentAccount?.token && nextBaseUrl === this.currentBaseUrl) return;
     this.generation.abort();
     for (const pending of this.requests) pending.abort();
     for (const watch of this.watches.values()) watch.controller.abort();
     this.watches.clear();
     this.currentAccount = next;
+    this.currentBaseUrl = nextBaseUrl;
     this.generation = new AbortController();
     this.changed();
     this.publish({ kind: 'account', accountId: next?.id ?? null });

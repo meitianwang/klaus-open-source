@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configRootFrom, defaultConfigRootFrom, homeFrom, canonicalProfilePath } from '../main/services/config-root';
 import { getDesktopEdition, resolveDesktopEditionId } from '../main/services/desktop-edition';
+import { CloudRegionStore } from '../main/services/cloud-region';
+import { AccountService } from '../main/services/account-service';
+import { RemoteDeviceCacheStore } from '../main/services/remote-device-cache';
+import { FriendMessageStore } from '../main/services/friend-message-store';
+import { CollaborationStore } from '../main/services/team-collaboration/store';
+import {
+  migrateLegacyInternationalKeychain,
+  migrateLegacyInternationalProfile,
+  type KeychainCredentialPort,
+} from '../main/app/legacy-international-migration';
+import { mcpOAuthServerKey } from '../main/services/mcp/oauth-schema';
 import { instanceIdentity } from '../main/app/instance-identity';
 import { instanceActivation } from '../main/native/instance-guard';
 import { parseDeepLink, teamIssueDeepLink } from '../main/app/deep-links';
@@ -13,11 +24,15 @@ import { MobileSettingsStore } from '../main/services/mobile/settings';
 import { withSettingsTransaction } from '../main/services/settings';
 import { NativeSubscriptionCredentials } from '../main/native/credentials';
 import type { NativeAddon } from '../main/native/binding';
+import type { Json } from '../main/ipc/contract';
 import { Harness } from './harness';
 
 const h = new Harness();
 const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/desktop-regional-profile-vectors.json'), 'utf8')) as {
   editions: Array<{ id: string; application: string; configDirectory: string; protocol: string; mobilePort: number; keychainService: string }>;
+  dynamicCloudRegions: {
+    defaultLocaleCases: Array<{ locale: string; timeZone: string; expected: 'domestic' | 'international' }>;
+  };
 };
 function fixture(run: (root: string) => void): void {
   const root = mkdtempSync(join(tmpdir(), 'klaus-regional-profile-'));
@@ -149,6 +164,367 @@ h.test('international credentials reject legacy native addons before constructin
   fixture(root => {
     assert.throws(() => new NativeSubscriptionCredentials({ configRoot: root, userHome: root, keychainService: 'agent-engine-international', addon }), /CREDENTIALS_EDITION_UNSUPPORTED/);
     assert.equal(constructed, false);
+  });
+});
+
+async function asyncFixture(run: (root: string) => Promise<void>): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-regional-async-'));
+  try { await run(root); } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+h.test('dynamic cloud region store preserves signed-in accounts, enforces custom locks, and applies locale vectors', () => {
+  fixture(root => {
+    const edition = getDesktopEdition('domestic');
+    for (const [index, sample] of vector.dynamicCloudRegions.defaultLocaleCases.entries()) {
+      const store = new CloudRegionStore({
+        configRoot: join(root, `locale-${index}`),
+        edition,
+        env: {},
+        localeSignals: () => ({ locale: sample.locale, timeZone: sample.timeZone }),
+      });
+      assert.equal(store.region(), sample.expected, `locale=${sample.locale} tz=${sample.timeZone}`);
+      assert.equal(store.switchable, true);
+    }
+
+    // Signed-in accounts keep their bound region even when OS locale points elsewhere.
+    const signedInRoot = join(root, 'signed-in-intl');
+    mkdirSync(signedInRoot, { recursive: true });
+    writeFileSync(join(signedInRoot, 'klaus-auth.json'), JSON.stringify({
+      token: 'tok-intl',
+      user: { id: 'u-1', email: 'intl@example.test' },
+      serverUrl: 'https://klaus-ai.site',
+    }));
+    const signedInStore = new CloudRegionStore({
+      configRoot: signedInRoot,
+      edition,
+      env: {},
+      localeSignals: () => ({ locale: 'zh-CN', timeZone: 'Asia/Shanghai' }),
+    });
+    assert.equal(signedInStore.region(), 'international');
+    assert.equal(signedInStore.serverUrl(), 'https://klaus-ai.site');
+
+    // Manual unsigned selection persists across restarts.
+    const manualRoot = join(root, 'manual');
+    const first = new CloudRegionStore({
+      configRoot: manualRoot,
+      edition,
+      env: {},
+      localeSignals: () => ({ locale: 'zh-CN', timeZone: 'Asia/Shanghai' }),
+    });
+    assert.equal(first.region(), 'domestic');
+    assert.deepEqual(first.setRegion('international'), { region: 'international', manual: true, switchable: true });
+    const reopened = new CloudRegionStore({
+      configRoot: manualRoot,
+      edition,
+      env: {},
+      localeSignals: () => ({ locale: 'zh-CN', timeZone: 'Asia/Shanghai' }),
+    });
+    assert.equal(reopened.region(), 'international');
+    assert.equal(reopened.status().manual, true);
+
+    // Custom enterprise editions stay locked and unswitchable.
+    const customEdition = { ...edition, serverUrl: 'https://enterprise.example.internal' };
+    const locked = new CloudRegionStore({ configRoot: join(root, 'enterprise'), edition: customEdition, env: {} });
+    assert.equal(locked.switchable, false);
+    assert.equal(locked.serverUrl(), 'https://enterprise.example.internal');
+    assert.equal(locked.siteUrl(), 'https://enterprise.example.internal');
+  });
+});
+
+h.test('legacy ~/.klaus-international migration supports full adoption, non-destructive dual-profile merge, and idempotent keychain copy', async () => {
+  await asyncFixture(async root => {
+    const edition = getDesktopEdition('domestic');
+
+    // Case 1: Pure legacy international user -> full migration, pinned international region, prefixed SQLite rows, preserved backup.
+    const legacyFull = join(root, 'full-legacy');
+    const unifiedFull = join(root, 'full-unified');
+    mkdirSync(join(legacyFull, 'sessions', 's-intl-1'), { recursive: true });
+    mkdirSync(join(legacyFull, 'bots', 'bot-1'), { recursive: true });
+    writeFileSync(join(legacyFull, 'sessions', 's-intl-1', 'rollout.jsonl'), '{"event":"intl"}\n');
+    writeFileSync(join(legacyFull, 'bots', 'bot-1', 'bot.json'), '{"name":"IntlBot"}');
+    writeFileSync(join(legacyFull, 'klaus-auth.json'), JSON.stringify({
+      token: 'legacy-intl-token',
+      user: { id: 'user-42', email: 'legacy@example.test' },
+    }));
+    const legacyTeam = new CollaborationStore(legacyFull);
+    legacyTeam.bind('user-42', 'proj-1', '/work/intl-project');
+    const legacyDeviceCache = new RemoteDeviceCacheStore(legacyFull);
+    legacyDeviceCache.writeDevices('user-42', [{
+      id: 'host-1', name: 'Mac Studio', status: 'online', platform: 'darwin',
+      appVersion: '0.8.6', lastSeenAt: 100, features: {}, routeKind: null, rttMs: 12,
+    }]);
+
+    const firstFull = migrateLegacyInternationalProfile({
+      configRoot: unifiedFull,
+      legacyConfigRoot: legacyFull,
+      platform: 'darwin',
+    });
+    assert.equal(firstFull.mode, 'full');
+    assert.equal(firstFull.profileMigrated, true);
+    assert.equal(firstFull.keychainMigrated, false);
+    assert.equal(existsSync(join(legacyFull, 'sessions', 's-intl-1', 'rollout.jsonl')), true);
+    assert.equal(readFileSync(join(unifiedFull, 'sessions', 's-intl-1', 'rollout.jsonl'), 'utf8'), '{"event":"intl"}\n');
+
+    const migratedStore = new CloudRegionStore({
+      configRoot: unifiedFull,
+      edition,
+      env: {},
+      localeSignals: () => ({ locale: 'zh-CN', timeZone: 'Asia/Shanghai' }),
+    });
+    assert.equal(migratedStore.region(), 'international');
+    const migratedTeam = new CollaborationStore(unifiedFull, (id: string) => migratedStore.scopeAccountId(id));
+    assert.equal(migratedTeam.binding('user-42', 'proj-1'), '/work/intl-project');
+    const migratedCache = new RemoteDeviceCacheStore(unifiedFull, id => migratedStore.scopeAccountId(id));
+    assert.equal(migratedCache.readDevices('user-42')[0]?.name, 'Mac Studio');
+
+    // Idempotent repeat call returns recorded marker without re-copying.
+    const secondFull = migrateLegacyInternationalProfile({
+      configRoot: unifiedFull,
+      legacyConfigRoot: legacyFull,
+      platform: 'darwin',
+    });
+    assert.equal(secondFull.mode, 'full');
+
+    // Keychain additive copy brings over missing Claude accounts and MCP OAuth parts without overwriting existing ones.
+    const serverCfg = { transport: 'http', url: 'https://mcp.example.test/sse' };
+    const serverKey = mcpOAuthServerKey({ transport: 'http', url: 'https://mcp.example.test/sse' });
+    let currentAccounts: Json[] = [{ accountUuid: 'acc-domestic', email: 'dom@example.test' }];
+    const currentMcp = new Map<string, Json>([[`${serverKey}:client`, { clientId: 'keep-existing' }]]);
+    const makePort = (accountsRef: () => Json[], setAccounts: (next: Json[]) => void, mcpMap: Map<string, Json>): KeychainCredentialPort => ({
+      readClaudeAccounts: async () => ({ accounts: accountsRef() }),
+      readClaudeOAuth: async () => ({ value: null }),
+      writeClaudeAccounts: async next => { setAccounts(next); return { success: true }; },
+      readMcpOAuthRecord: async (k, part) => ({ value: mcpMap.get(`${k}:${part}`) ?? null }),
+      writeMcpOAuthRecord: async (k, part, val) => { mcpMap.set(`${k}:${part}`, val); return { success: true }; },
+    });
+    const legacyMcp = new Map<string, Json>([
+      [`${serverKey}:client`, { clientId: 'legacy-should-not-overwrite' }],
+      [`${serverKey}:tokens`, { accessToken: 'legacy-mcp-token' }],
+    ]);
+    const keychainResult = await migrateLegacyInternationalKeychain({
+      configRoot: unifiedFull,
+      legacyConfigRoot: legacyFull,
+      userHome: root,
+      platform: 'darwin',
+      serverConfigs: [serverCfg],
+      currentCredentials: makePort(() => currentAccounts, next => { currentAccounts = next; }, currentMcp),
+      legacyCredentials: makePort(
+        () => [
+          { accountUuid: 'acc-domestic', email: 'dom@example.test' },
+          { accountUuid: 'acc-intl', email: 'intl@example.test' },
+        ],
+        () => {},
+        legacyMcp,
+      ),
+    });
+    assert.equal(keychainResult.skipped, false);
+    assert.equal(keychainResult.migratedClaudeAccounts, 1);
+    assert.equal(keychainResult.migratedMcpRecords, 1);
+    assert.equal(currentAccounts.length, 2);
+    assert.deepEqual(currentMcp.get(`${serverKey}:client`), { clientId: 'keep-existing' });
+    assert.deepEqual(currentMcp.get(`${serverKey}:tokens`), { accessToken: 'legacy-mcp-token' });
+
+    const keychainRepeat = await migrateLegacyInternationalKeychain({
+      configRoot: unifiedFull,
+      legacyConfigRoot: legacyFull,
+      userHome: root,
+      platform: 'darwin',
+      currentCredentials: makePort(() => currentAccounts, () => {}, currentMcp),
+      legacyCredentials: makePort(() => [{ accountUuid: 'acc-third' }], () => {}, legacyMcp),
+    });
+    assert.equal(keychainRepeat.skipped, true);
+
+    // Case 2: Dual installation -> preserves domestic session and auth while merging non-conflicting international sessions.
+    const dualLegacy = join(root, 'dual-legacy');
+    const dualUnified = join(root, 'dual-unified');
+    mkdirSync(join(dualUnified, 'sessions', 'shared-session'), { recursive: true });
+    writeFileSync(join(dualUnified, 'sessions', 'shared-session', 'rollout.jsonl'), 'domestic-content');
+    writeFileSync(join(dualUnified, 'klaus-auth.json'), JSON.stringify({
+      token: 'domestic-token',
+      user: { id: 'dom-user', email: 'dom@example.test' },
+      region: 'domestic',
+    }));
+    mkdirSync(join(dualLegacy, 'sessions', 'shared-session'), { recursive: true });
+    mkdirSync(join(dualLegacy, 'sessions', 'intl-only-session'), { recursive: true });
+    writeFileSync(join(dualLegacy, 'sessions', 'shared-session', 'rollout.jsonl'), 'intl-should-not-overwrite');
+    writeFileSync(join(dualLegacy, 'sessions', 'intl-only-session', 'rollout.jsonl'), 'intl-preserved');
+
+    const merged = migrateLegacyInternationalProfile({
+      configRoot: dualUnified,
+      legacyConfigRoot: dualLegacy,
+      platform: 'linux',
+    });
+    assert.equal(merged.mode, 'merged');
+    assert.equal(readFileSync(join(dualUnified, 'sessions', 'shared-session', 'rollout.jsonl'), 'utf8'), 'domestic-content');
+    assert.equal(readFileSync(join(dualUnified, 'sessions', 'intl-only-session', 'rollout.jsonl'), 'utf8'), 'intl-preserved');
+    assert.equal((JSON.parse(readFileSync(join(dualUnified, 'klaus-auth.json'), 'utf8')) as { token: string }).token, 'domestic-token');
+  });
+});
+
+h.test('switching cloud regions cancels active login polling, logs out only the cloud token, and isolates SQLite account caches', async () => {
+  await asyncFixture(async root => {
+    const configRoot = join(root, 'profile');
+    mkdirSync(join(configRoot, 'sessions', 'local-chat'), { recursive: true });
+    writeFileSync(join(configRoot, 'sessions', 'local-chat', 'rollout.jsonl'), 'keep-local-chat');
+    writeFileSync(join(configRoot, 'klaus-auth.json'), JSON.stringify({
+      token: 'dom-bearer',
+      user: { id: 'same-uuid', email: 'user@example.test' },
+      region: 'domestic',
+    }));
+
+    const logoutUrls: string[] = [];
+    let authChangeCount = 0;
+    let regionChanges: string[] = [];
+    const pushes: Array<{ channel: string; payload: Json }> = [];
+    const account = new AccountService({
+      configRoot,
+      appVersion: '0.8.7',
+      pollIntervalMs: 30,
+      regionUrls: {
+        domestic: 'https://domestic.example.test',
+        international: 'https://international.example.test',
+      },
+      request: async () => null,
+      openExternal: async () => {},
+      push: (channel, payload) => { pushes.push({ channel, payload }); },
+      onAuthChanged: async () => { authChangeCount++; },
+      onRegionChanged: async region => { regionChanges.push(region); },
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/desktop/logout')) {
+          logoutUrls.push(url);
+          return new Response('{}', { status: 200 });
+        }
+        if (url.endsWith('/api/auth/desktop/poll')) {
+          return new Response(JSON.stringify({ status: 'pending' }), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch,
+    });
+
+    try {
+      assert.equal(account.region(), 'domestic');
+      assert.equal(account.scopeAccountId('same-uuid'), 'same-uuid');
+
+      const deviceCache = new RemoteDeviceCacheStore(configRoot, id => account.scopeAccountId(id));
+      const friendStore = new FriendMessageStore(configRoot, id => account.scopeAccountId(id));
+      const teamStore = new CollaborationStore(configRoot, (id: string) => account.scopeAccountId(id));
+
+      deviceCache.writeDevices('same-uuid', [{
+        id: 'cn-host', name: 'Beijing Mac', status: 'online', platform: 'darwin',
+        appVersion: '0.8.7', lastSeenAt: 1, features: {}, routeKind: null, rttMs: 5,
+      }]);
+      friendStore.queueSend('same-uuid', { requestId: 'req-1', text: 'domestic-outbox' });
+      teamStore.bind('same-uuid', 'proj-shared', '/cn/folder');
+
+      // Start an in-flight browser login poll, then switch to international mid-poll.
+      const loginPromise = account.login();
+      await new Promise(resolveWait => setTimeout(resolveWait, 15));
+      const switched = await account.setRegion('international') as { ok: boolean; region: string; signedOut: boolean };
+      const loginOutcome = await loginPromise as { ok: boolean; error?: string };
+
+      assert.equal(switched.ok, true);
+      assert.equal(switched.region, 'international');
+      assert.equal(switched.signedOut, true);
+      assert.equal(loginOutcome.ok, false);
+      assert.equal(loginOutcome.error, 'login cancelled');
+      assert.deepEqual(logoutUrls, ['https://domestic.example.test/api/auth/desktop/logout']);
+      assert.deepEqual(regionChanges, ['international']);
+      assert.ok(authChangeCount >= 1);
+      assert.equal(existsSync(join(configRoot, 'klaus-auth.json')), false);
+      assert.equal(existsSync(join(configRoot, 'klaus-guest-mode')), true, 'workbench stays in guest mode without shrinking window');
+      assert.equal(readFileSync(join(configRoot, 'sessions', 'local-chat', 'rollout.jsonl'), 'utf8'), 'keep-local-chat');
+
+      // International scope is isolated from domestic rows even when account UUIDs match, and domestic rows remain intact when switching back.
+      assert.equal(account.scopeAccountId('same-uuid'), 'international:same-uuid');
+      assert.deepEqual(deviceCache.readDevices('same-uuid'), []);
+      assert.deepEqual(friendStore.pendingSends('same-uuid'), []);
+      assert.equal(teamStore.binding('same-uuid', 'proj-shared'), null);
+
+      teamStore.bind('same-uuid', 'proj-shared', '/intl/folder');
+      assert.equal(teamStore.binding('same-uuid', 'proj-shared'), '/intl/folder');
+
+      await account.setRegion('domestic');
+      assert.equal(teamStore.binding('same-uuid', 'proj-shared'), '/cn/folder');
+      assert.equal(deviceCache.readDevices('same-uuid')[0]?.name, 'Beijing Mac');
+      assert.equal(friendStore.pendingSends('same-uuid').length, 1);
+      assert.ok(pushes.some(item => item.channel === 'klausAuth:updated' && (item.payload as { region?: string; keepWorkbench?: boolean }).region === 'international' && (item.payload as { keepWorkbench?: boolean }).keepWorkbench === true));
+      deviceCache.close();
+    } finally {
+      await account.close();
+    }
+  });
+});
+h.test('transitional bridge keeps dual-region switching active and never loses conversations created before or after initial profile migration', async () => {
+  await asyncFixture(async root => {
+    // 1. Verify that while running the 0.8.7 transitional bridge, CloudRegionStore defaults to international and remains switchable.
+    const bridgeLiveRoot = join(root, 'bridge-live', '.klaus-international');
+    mkdirSync(bridgeLiveRoot, { recursive: true });
+    const bridgeRegion = new CloudRegionStore({
+      configRoot: bridgeLiveRoot,
+      edition: getDesktopEdition('international'),
+      env: {},
+    });
+    assert.equal(bridgeRegion.region(), 'international');
+    assert.equal(bridgeRegion.status().switchable, true);
+
+    const legacyRoot = join(root, '.klaus-international');
+    const unifiedRoot = join(root, '.klaus');
+    mkdirSync(legacyRoot, { recursive: true });
+
+    // Subcase 1: Even if unified ~/.klaus previously wrote a mode='none' marker when ~/.klaus-international had no data,
+    // sessions and credentials created in the 0.8.7 transitional bridge still migrate in full once ~/.klaus-international has user data.
+    mkdirSync(unifiedRoot, { recursive: true });
+    const emptyCheck = migrateLegacyInternationalProfile({
+      configRoot: unifiedRoot,
+      legacyConfigRoot: legacyRoot,
+      platform: 'darwin',
+      now: () => 1_000,
+    });
+    assert.equal(emptyCheck.mode, 'none');
+
+    mkdirSync(join(legacyRoot, 'sessions', 's-bridge-1'), { recursive: true });
+    writeFileSync(join(legacyRoot, 'sessions', 's-bridge-1', 'rollout.jsonl'), '{"id":"bridge-chat-1"}\n');
+    mkdirSync(join(legacyRoot, 'bots', 'bot-bridge'), { recursive: true });
+    writeFileSync(join(legacyRoot, 'bots', 'bot-bridge', 'bot.json'), '{"name":"BridgeBot"}\n');
+    writeFileSync(join(legacyRoot, 'klaus-auth.json'), JSON.stringify({
+      token: 'intl-bridge-token',
+      user: { id: 'u-bridge', email: 'bridge@example.com' },
+      serverUrl: 'https://klaus-ai.site',
+    }));
+
+    const fullAfterNone = migrateLegacyInternationalProfile({
+      configRoot: unifiedRoot,
+      legacyConfigRoot: legacyRoot,
+      platform: 'darwin',
+      now: () => 2_000,
+    });
+    assert.equal(fullAfterNone.mode, 'full');
+    assert.equal(fullAfterNone.keychainMigrated, false, 'darwin keychain migration must remain armed after replacing mode=none');
+    assert.equal(readFileSync(join(unifiedRoot, 'sessions', 's-bridge-1', 'rollout.jsonl'), 'utf8'), '{"id":"bridge-chat-1"}\n');
+    assert.equal(readFileSync(join(unifiedRoot, 'bots', 'bot-bridge', 'bot.json'), 'utf8'), '{"name":"BridgeBot"}\n');
+
+    // Subcase 2: User deletes an already-migrated old session in ~/.klaus, then opens 0.8.7 bridge one last time
+    // and chats a new session + adds a new OAuth file -> incremental catch-up brings ONLY the newer session without resurrecting deleted history.
+    const oldSessionFile = join(legacyRoot, 'sessions', 's-bridge-1', 'rollout.jsonl');
+    utimesSync(oldSessionFile, 1.5, 1.5); // mtime = 1_500 ms (<= migratedAt 2_000 ms)
+    rmSync(join(unifiedRoot, 'sessions', 's-bridge-1'), { recursive: true, force: true });
+
+    mkdirSync(join(legacyRoot, 'sessions', 's-bridge-new'), { recursive: true });
+    const newSessionFile = join(legacyRoot, 'sessions', 's-bridge-new', 'rollout.jsonl');
+    writeFileSync(newSessionFile, '{"id":"bridge-chat-after-t1"}\n');
+    utimesSync(newSessionFile, 3.0, 3.0); // mtime = 3_000 ms (> migratedAt 2_000 ms)
+
+    const deltaCatchUp = migrateLegacyInternationalProfile({
+      configRoot: unifiedRoot,
+      legacyConfigRoot: legacyRoot,
+      platform: 'darwin',
+      now: () => 4_000,
+    });
+    assert.equal(deltaCatchUp.migratedAt, 4_000);
+    assert.equal(deltaCatchUp.keychainMigrated, false, 'incremental bridge delta re-arms additive keychain sync on darwin');
+    assert.equal(existsSync(join(unifiedRoot, 'sessions', 's-bridge-1')), false, 'previously migrated session deleted by user must not resurrect');
+    assert.equal(readFileSync(join(unifiedRoot, 'sessions', 's-bridge-new', 'rollout.jsonl'), 'utf8'), '{"id":"bridge-chat-after-t1"}\n');
   });
 });
 void h.finish(join(__dirname, 'desktop-regional-profile-result.json'), 'desktop-regional-profile').then(code => { process.exitCode = code; });

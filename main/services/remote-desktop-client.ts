@@ -43,7 +43,8 @@ import { object, string, type JsonObject } from './service-types';
 
 export interface RemoteDesktopClientDeps {
   configRoot: string;
-  serverURL: string;
+  serverURL: string | (() => string);
+  scopeAccount?: (accountId: string) => string;
   account(): MobileAccount | undefined;
   enabled(): boolean;
   push(channel: string, value: Json): void;
@@ -187,7 +188,6 @@ function verifyPinnedPeerCertificate(socket: WebSocket, expectedSha256: string):
 
 /** Account-authenticated multi-path peer supervisor with local SQLite caching and priority multiplexing. */
 export class RemoteDesktopClient {
-  private readonly serverURL: string;
   private readonly cache: RemoteDeviceCacheStore;
   private readonly ownsCache: boolean;
   private readonly stopped = new AbortController();
@@ -201,14 +201,19 @@ export class RemoteDesktopClient {
   private readonly accountWatch: NodeJS.Timeout;
   private inFlightDiscovery?: { userId: string; promise: Promise<Host[]> };
   private lastAccountId: string | null = null;
+  private lastServerURL: string;
   private closing?: Promise<void>;
 
   constructor(private readonly deps: RemoteDesktopClientDeps) {
-    this.serverURL = relayURL(deps.serverURL);
-    this.cache = deps.cache ?? new RemoteDeviceCacheStore(deps.configRoot);
+    this.lastServerURL = this.resolveServerURL();
+    this.cache = deps.cache ?? new RemoteDeviceCacheStore(deps.configRoot, deps.scopeAccount);
     this.ownsCache = !deps.cache;
     this.accountWatch = setInterval(() => this.refreshAccount(), 250);
     this.accountWatch.unref();
+  }
+
+  private resolveServerURL(): string {
+    return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
   }
 
   private overlayHostState(row: CachedRemoteDeviceRow, connectedSet?: ReadonlySet<string>): JsonObject {
@@ -876,13 +881,17 @@ export class RemoteDesktopClient {
   refreshAccount(): void {
     const current = this.deps.account();
     const currentId = current?.token && current.userId ? current.userId : null;
-    if (this.lastAccountId && this.lastAccountId !== currentId) {
+    const currentServerURL = this.resolveServerURL();
+    const serverChanged = currentServerURL !== this.lastServerURL;
+    if (serverChanged || (this.lastAccountId && this.lastAccountId !== currentId)) {
       this.knownHosts.clear();
       this.inFlightReads.clear();
+      this.inFlightDiscovery = undefined;
     }
     this.lastAccountId = currentId;
+    this.lastServerURL = currentServerURL;
     for (const connection of [...this.connections.values()]) {
-      if (!this.deps.enabled() || !sameAccount(connection.account, current)) {
+      if (serverChanged || !this.deps.enabled() || !sameAccount(connection.account, current)) {
         this.retire(connection, fail('account_changed', 'The account or remote access setting changed.'));
       }
     }
@@ -961,7 +970,7 @@ export class RemoteDesktopClient {
       const localMachine = localMachineIdentities(account.userId, platform, machineId);
       combined.throwIfAborted();
       this.checkAccount(account);
-      const response = await abortable((this.deps.fetch ?? fetch)(this.serverURL + '/api/mobile/devices', {
+      const response = await abortable((this.deps.fetch ?? fetch)(this.resolveServerURL() + '/api/mobile/devices', {
         headers: { authorization: 'Bearer ' + account.token, 'x-klaus-device-id': localId, accept: 'application/json' },
         redirect: 'error',
         signal: combined,
@@ -1118,7 +1127,7 @@ export class RemoteDesktopClient {
     const startRelay = (): Promise<DialedTransport> | null => {
       if (relayStarted || !host.relayId) return null;
       relayStarted = true;
-      const url = new URL(this.serverURL + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
+      const url = new URL(this.resolveServerURL() + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       return this.dialCandidate(connection, url, 'relay', undefined, combined, undefined, acquireNegotiationSlot);
     };

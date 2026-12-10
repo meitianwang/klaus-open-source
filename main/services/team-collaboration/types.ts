@@ -62,7 +62,8 @@ export type CollaborationUpdate =
 export interface CollaborationAccount { id: string; token: string }
 export interface TeamCollaborationDeps {
   configRoot: string;
-  serverUrl: string;
+  serverUrl: string | (() => string);
+  scopeAccount?: (accountId: string) => string;
   account(): CollaborationAccount | null;
   authorizationExpired(): Promise<void>;
   /** Server-controlled feature gate. When it returns false the whole surface

@@ -2,17 +2,50 @@ import type { App, AutoUpdater } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
+import { chmod, lstat, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { PendingUpdate, UpdateInstallPhase, UpdateInstaller } from './service';
-import { UPDATE_APPLICATION } from './policy';
+import { acceptedUpdateApplications, UPDATE_APPLICATION } from './policy';
 
 const execute = promisify(execFile);
+
+const CROSS_BUNDLE_MAC_SWAP_SCRIPT = [
+  'i=0',
+  'while kill -0 "$KLAUS_OLD_PID" 2>/dev/null; do',
+  '  i=$((i + 1))',
+  '  [ "$i" -ge 150 ] && exit 1',
+  '  /bin/sleep 0.2',
+  'done',
+  'TMP_TARGET="${KLAUS_TARGET_APP}.updating.$$"',
+  '/bin/rm -rf "$TMP_TARGET" 2>/dev/null || true',
+  '/usr/bin/ditto "$KLAUS_STAGE_APP" "$TMP_TARGET" || exit 1',
+  '/usr/bin/xattr -dr com.apple.quarantine "$TMP_TARGET" 2>/dev/null || true',
+  'if [ -e "$KLAUS_TARGET_APP" ]; then',
+  '  BACKUP_TARGET="${KLAUS_TARGET_APP}.previous.$$"',
+  '  /bin/mv "$KLAUS_TARGET_APP" "$BACKUP_TARGET" || { /bin/rm -rf "$TMP_TARGET"; exit 1; }',
+  '  if ! /bin/mv "$TMP_TARGET" "$KLAUS_TARGET_APP"; then',
+  '    /bin/mv "$BACKUP_TARGET" "$KLAUS_TARGET_APP" 2>/dev/null || true',
+  '    /bin/rm -rf "$TMP_TARGET" 2>/dev/null || true',
+  '    exit 1',
+  '  fi',
+  '  /bin/rm -rf "$BACKUP_TARGET" 2>/dev/null || true',
+  'else',
+  '  /bin/mv "$TMP_TARGET" "$KLAUS_TARGET_APP" || { /bin/rm -rf "$TMP_TARGET"; exit 1; }',
+  'fi',
+  'if [ "$KLAUS_OLD_APP" != "$KLAUS_TARGET_APP" ] && [ -e "$KLAUS_OLD_APP" ]; then',
+  '  /bin/rm -rf "$KLAUS_OLD_APP" 2>/dev/null || true',
+  'fi',
+  '/bin/rm -rf "$KLAUS_STAGE_ROOT" 2>/dev/null || true',
+  '/usr/bin/open -n "$KLAUS_TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$KLAUS_TARGET_APP" >/dev/null 2>&1',
+].join('\n');
+
 export interface PlatformIdentity {
   platform: 'darwin' | 'win32';
   executable: string;
   application?: string;
+  acceptedApplications?: readonly string[];
   teamId?: string;
   publisher?: string;
   windowsAuthenticode?: 'not-configured';
@@ -39,12 +72,27 @@ function defaultStatFile(path: string): FileIdentitySnapshot | null {
   }
 }
 
-export function assertMacApplicationSignature(details: string, identity: Pick<PlatformIdentity, 'teamId' | 'application'>): void {
+async function defaultExtractMacZip(zipPath: string, destinationDir: string, signal: AbortSignal): Promise<void> {
+  await execute('/usr/bin/ditto', ['-x', '-k', zipPath, destinationDir], {
+    signal,
+    timeout: 120_000,
+    maxBuffer: 1024 * 1024,
+  });
+}
+
+export function assertMacApplicationSignature(
+  details: string,
+  identity: Pick<PlatformIdentity, 'teamId' | 'application' | 'acceptedApplications'>,
+): void {
   const lines = details.split(/\r?\n/);
   if (!lines.includes(`TeamIdentifier=${identity.teamId}`) || !/^Authority=Developer ID Application: /m.test(details)) {
     throw new Error('The application is not signed by its pinned Developer ID team');
   }
-  if (!lines.includes(`Identifier=${identity.application ?? UPDATE_APPLICATION}`)) {
+  const accepted = acceptedUpdateApplications({
+    application: identity.application,
+    acceptedApplications: identity.acceptedApplications,
+  });
+  if (!accepted.some(appId => lines.includes(`Identifier=${appId}`))) {
     throw new Error('The application belongs to another desktop edition');
   }
 }
@@ -111,9 +159,11 @@ interface PreparedUpdateState {
   file: string;
   fileStat: FileIdentitySnapshot | null;
   macStaged: boolean;
+  macTransitionRoot?: string;
+  macTransitionBundle?: string;
 }
 
-/** Mac swaps belong to Squirrel.Mac; Windows runs the full, signed per-user NSIS installer. */
+/** Mac swaps belong to Squirrel.Mac (or verified ditto bundle swap across application IDs); Windows runs the full, signed per-user NSIS installer. */
 export class PlatformUpdateInstaller implements UpdateInstaller {
   private bridge?: Awaited<ReturnType<typeof serveVerifiedMacUpdate>>;
   private abort?: AbortController;
@@ -121,6 +171,7 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
   private prepared?: PreparedUpdateState;
   private readonly launchExeStat: FileIdentitySnapshot | null;
   private readonly statFile: (path: string) => FileIdentitySnapshot | null;
+  private readonly extractMacZip: (zipPath: string, destinationDir: string, signal: AbortSignal) => Promise<void>;
 
   constructor(private readonly options: {
     identity: PlatformIdentity;
@@ -134,8 +185,10 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
     verifySignature: typeof verifyPlatformSignature;
     spawnInstaller: typeof spawn;
     statFile?: (path: string) => FileIdentitySnapshot | null;
+    extractMacZip?: (zipPath: string, destinationDir: string, signal: AbortSignal) => Promise<void>;
   } = { verifySignature: verifyPlatformSignature, spawnInstaller: spawn }) {
     this.statFile = system.statFile ?? defaultStatFile;
+    this.extractMacZip = system.extractMacZip ?? defaultExtractMacZip;
     this.launchExeStat = this.statFile(options.identity.executable);
     // Electron exposes no cancel for a native Squirrel check. Keep one error
     // listener until app quit so a late cancellation error cannot be unhandled.
@@ -144,8 +197,28 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
     options.app.once('quit', () => options.autoUpdater.removeListener('error', logError));
   }
 
+  private removeTransitionStaging(root?: string): void {
+    if (!root || this.handingOff) return;
+    void rm(root, { recursive: true, force: true }).catch(() => {});
+  }
+
   clearPrepared(): void {
+    const previousRoot = this.prepared?.macTransitionRoot;
     this.prepared = undefined;
+    this.removeTransitionStaging(previousRoot);
+  }
+
+  private assertAcceptedTargetApplication(targetApplication: string): boolean {
+    const identity = this.options.identity;
+    const primary = identity.application ?? UPDATE_APPLICATION;
+    const accepted = acceptedUpdateApplications({
+      application: primary,
+      acceptedApplications: identity.acceptedApplications,
+    });
+    if (!accepted.includes(targetApplication)) {
+      throw new Error('The update belongs to another desktop edition');
+    }
+    return targetApplication !== primary;
   }
 
   private executableReplacedOnDisk(): boolean {
@@ -164,6 +237,46 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
     return current.size === this.prepared.fileStat.size
       && current.mtimeMs === this.prepared.fileStat.mtimeMs
       && current.ino === this.prepared.fileStat.ino;
+  }
+
+  private async stageCrossApplicationMacUpdate(
+    update: PendingUpdate,
+    targetApplication: string,
+    combined: AbortSignal,
+  ): Promise<{ root: string; bundle: string }> {
+    if (update.proof.release.artifact.kind !== 'mac-zip') {
+      throw new Error('Squirrel.Mac accepts only a verified Electron ZIP');
+    }
+    const stagingRoot = await mkdtemp(join(dirname(update.file), 'mac-transition-'));
+    try {
+      await chmod(stagingRoot, 0o700);
+      await this.extractMacZip(update.file, stagingRoot, combined);
+      combined.throwIfAborted();
+      const entries = await readdir(stagingRoot, { withFileTypes: true });
+      const appDirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && entry.name.endsWith('.app'));
+      if (appDirs.length !== 1) {
+        throw new Error('The macOS update archive must contain exactly one application bundle');
+      }
+      const bundlePath = join(stagingRoot, appDirs[0]!.name);
+      const stat = await lstat(bundlePath);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new Error('The macOS update bundle is not a regular directory');
+      }
+      await this.system.verifySignature(
+        bundlePath,
+        {
+          ...this.options.identity,
+          application: targetApplication,
+          acceptedApplications: [targetApplication],
+        },
+        combined,
+      );
+      combined.throwIfAborted();
+      return { root: stagingRoot, bundle: bundlePath };
+    } catch (error) {
+      await rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
   }
 
   private async stageMacUpdate(update: PendingUpdate, combined: AbortSignal): Promise<void> {
@@ -203,19 +316,23 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
     const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(this.options.timeoutMs ?? 5 * 60_000)]);
     try {
       const identity = this.options.identity;
-      if (update.proof.release.application !== (identity.application ?? UPDATE_APPLICATION)) {
-        throw new Error('The update belongs to another desktop edition');
-      }
+      const targetApplication = update.proof.release.application;
+      const isCrossApplication = this.assertAcceptedTargetApplication(targetApplication);
       const installedTarget = identity.platform === 'darwin'
         ? resolve(identity.executable, '../../..')
         : identity.executable;
-      await this.system.verifySignature(installedTarget, identity, combined);
+      await this.system.verifySignature(
+        installedTarget,
+        { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+        combined,
+      );
       combined.throwIfAborted();
 
       if (identity.platform === 'win32') {
         if (update.proof.release.artifact.kind !== 'nsis') throw new Error('Windows update is not a full NSIS installer');
         await this.system.verifySignature(update.file, identity, combined);
         combined.throwIfAborted();
+        this.clearPrepared();
         this.prepared = {
           digest: update.proof.digest,
           file: update.file,
@@ -225,7 +342,22 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         return;
       }
 
+      if (isCrossApplication) {
+        const transition = await this.stageCrossApplicationMacUpdate(update, targetApplication, combined);
+        this.clearPrepared();
+        this.prepared = {
+          digest: update.proof.digest,
+          file: update.file,
+          fileStat: this.statFile(update.file),
+          macStaged: false,
+          macTransitionRoot: transition.root,
+          macTransitionBundle: transition.bundle,
+        };
+        return;
+      }
+
       if (this.executableReplacedOnDisk()) {
+        this.clearPrepared();
         this.prepared = {
           digest: update.proof.digest,
           file: update.file,
@@ -237,6 +369,7 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
 
       await this.stageMacUpdate(update, combined);
       combined.throwIfAborted();
+      this.clearPrepared();
       this.prepared = {
         digest: update.proof.digest,
         file: update.file,
@@ -244,7 +377,7 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         macStaged: true,
       };
     } catch (error) {
-      this.prepared = undefined;
+      this.clearPrepared();
       this.options.log(`Background update preparation failed: ${error instanceof Error ? error.message : String(error)}`);
       throw error;
     } finally {
@@ -261,12 +394,15 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
     let preparing = false, staged = false;
     try {
       const identity = this.options.identity;
-      if (update.proof.release.application !== (identity.application ?? UPDATE_APPLICATION)) {
-        throw new Error('The update belongs to another desktop edition');
-      }
+      const targetApplication = update.proof.release.application;
+      const isCrossApplication = this.assertAcceptedTargetApplication(targetApplication);
 
-      if (identity.platform === 'darwin' && this.executableReplacedOnDisk()) {
-        await this.system.verifySignature(resolve(identity.executable, '../../..'), identity, combined);
+      if (identity.platform === 'darwin' && !isCrossApplication && this.executableReplacedOnDisk()) {
+        await this.system.verifySignature(
+          resolve(identity.executable, '../../..'),
+          { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+          combined,
+        );
         combined.throwIfAborted();
         onPhase?.('installing');
         preparing = true;
@@ -294,22 +430,86 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         await this.options.prepareToQuit();
         combined.throwIfAborted();
         onPhase?.('restarting');
-        // NSIS reads /D as the unquoted remainder of the command line. Keep it last
-        // and preserve its literal spaces instead of applying Windows argv quoting.
-        // It targets this Electron install
-        // from the running executable's own path, including custom install locations,
-        // instead of consulting a registry uninstall record that a previous client of this
-        // profile may have left behind.
-        const child = this.system.spawnInstaller(update.file, ['--updated', '--force-run', `/D=${dirname(identity.executable)}`], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true });
+        // Same-application updates pass `/D=<current-dir>` as the unquoted tail argument so custom
+        // install paths stay pinned. Cross-application transitions (`Klaus International` -> `Klaus`)
+        // omit `/D` so the unified NSIS installer lands in its canonical `%LOCALAPPDATA%\Programs\Klaus`
+        // directory while retiring the legacy international directory and shortcuts via `installer.nsh`.
+        const installerArgs = isCrossApplication
+          ? ['--updated', '--force-run']
+          : ['--updated', '--force-run', `/D=${dirname(identity.executable)}`];
+        const child = this.system.spawnInstaller(
+          update.file,
+          installerArgs,
+          { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: !isCrossApplication },
+        );
         await new Promise<void>((resolveSpawn, reject) => { child.once('spawn', resolveSpawn); child.once('error', reject); });
         child.on('error', error => this.options.log(`Update installer process error: ${error.message}`)); child.unref();
+        this.handingOff = true;
+        this.quitAfterHandoff(() => this.options.app.quit(), false);
+      } else if (isCrossApplication) {
+        const currentBundle = resolve(identity.executable, '../../..');
+        let transitionRoot = this.isPreparedFor(update) ? this.prepared?.macTransitionRoot : undefined;
+        let transitionBundle = this.isPreparedFor(update) ? this.prepared?.macTransitionBundle : undefined;
+        if (transitionRoot && transitionBundle) {
+          await this.system.verifySignature(
+            currentBundle,
+            { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+            combined,
+          );
+          combined.throwIfAborted();
+          await this.system.verifySignature(
+            transitionBundle,
+            { ...identity, application: targetApplication, acceptedApplications: [targetApplication] },
+            combined,
+          );
+          combined.throwIfAborted();
+        } else {
+          await this.system.verifySignature(
+            currentBundle,
+            { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+            combined,
+          );
+          combined.throwIfAborted();
+          const stagedTransition = await this.stageCrossApplicationMacUpdate(update, targetApplication, combined);
+          transitionRoot = stagedTransition.root;
+          transitionBundle = stagedTransition.bundle;
+        }
+        const targetBundle = join(dirname(currentBundle), basename(transitionBundle));
+        onPhase?.('installing');
+        preparing = true;
+        await this.options.prepareToQuit();
+        combined.throwIfAborted();
+        onPhase?.('restarting');
+        const child = this.system.spawnInstaller(
+          '/bin/sh',
+          ['-c', CROSS_BUNDLE_MAC_SWAP_SCRIPT],
+          {
+            detached: true,
+            stdio: 'ignore',
+            env: {
+              ...process.env,
+              KLAUS_OLD_PID: String(process.pid),
+              KLAUS_OLD_APP: currentBundle,
+              KLAUS_STAGE_ROOT: transitionRoot,
+              KLAUS_STAGE_APP: transitionBundle,
+              KLAUS_TARGET_APP: targetBundle,
+            },
+          },
+        );
+        await new Promise<void>((resolveSpawn, reject) => { child.once('spawn', resolveSpawn); child.once('error', reject); });
+        child.on('error', error => this.options.log(`Update bundle swap process error: ${error.message}`));
+        child.unref();
         this.handingOff = true;
         this.quitAfterHandoff(() => this.options.app.quit(), false);
       } else {
         if (this.isPreparedFor(update) && this.prepared?.macStaged) {
           staged = true;
         } else {
-          await this.system.verifySignature(resolve(identity.executable, '../../..'), identity, combined);
+          await this.system.verifySignature(
+            resolve(identity.executable, '../../..'),
+            { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+            combined,
+          );
           combined.throwIfAborted();
           await this.stageMacUpdate(update, combined);
           staged = true;
@@ -342,5 +542,12 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
       }
     });
   }
-  async dispose(): Promise<void> { if (!this.handingOff) this.abort?.abort(new Error('Application is shutting down')); await this.bridge?.close(); this.bridge = undefined; }
+  async dispose(): Promise<void> {
+    if (!this.handingOff) {
+      this.abort?.abort(new Error('Application is shutting down'));
+      this.clearPrepared();
+    }
+    await this.bridge?.close();
+    this.bridge = undefined;
+  }
 }

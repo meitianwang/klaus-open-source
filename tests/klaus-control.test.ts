@@ -298,7 +298,8 @@ void (async () => {
       // 850 adds the five `bots:up-next:*` proactive daytime look-around channels, nine `bots:groups:*` multi-Bot group room channels, and `updater:answer-install-confirm`, all owner-UI transports in CONTROL_EXCLUSIONS.
       // 851 adds `session:move-to-project`, the sidebar's cross-project move transport with owner folder-access confirmation (excluded in favour of the named move_thread_to_project tool).
       // 853 adds `session:unread-list` and `session:mark-read`, the cross-computer unread attention transports excluded in CONTROL_EXCLUSIONS.
-      assert.equal(channels.size, 853);
+      // 855 adds `klausAuth:region` and `klausAuth:setRegion` on the `account` control surface.
+      assert.equal(channels.size, 855);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

@@ -14,7 +14,10 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { configRootFrom } from '../services/config-root';
+import { CloudRegionStore } from '../services/cloud-region';
+import { systemRegionLocaleSignals } from '../../shared/cloud-region';
 import { currentDesktopEdition, desktopEngineEnvironment, publicDesktopDistribution } from '../services/desktop-edition';
+import { migrateLegacyInternationalKeychain } from './legacy-international-migration';
 import { ImageActions } from '../services/image-actions';
 import { registerImageHandlers } from '../ipc/handlers/images';
 import { SHOW_WIDGET_TOOL_SPEC, WidgetService } from '../services/widgets';
@@ -599,7 +602,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   let confirmBeforeInstall: ((version: string, signal: AbortSignal) => Promise<boolean>) | undefined;
   let clearAbortedInstallState: (() => void) | undefined;
+  const initialRegionStore = new CloudRegionStore({
+    configRoot,
+    edition,
+    localeSignals: () => ({ ...systemRegionLocaleSignals(), locale: app.getLocale() }),
+  });
   const updater = await createDesktopUpdater({ app, autoUpdater, resourcesRoot: resourceRoot(), configRoot, edition,
+    initialRegion: initialRegionStore.region(),
     autoDownload: readAutoDownloadUpdates,
     confirmInstall: (version, signal) => confirmBeforeInstall ? confirmBeforeInstall(version, signal) : Promise.resolve(true),
     emit: status => {
@@ -962,7 +971,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     botTurnContext: (text, metadata, sessionId) => bots ? bots.resolveTurnRoutingContextForSession(text, metadata, sessionId) : '',
     friendContext: (text, metadata, sessionId) => friends ? friends.composerContext(text, metadata, sessionId) : Promise.resolve(''),
     friendDispatch: (text, metadata, sessionId) => friends ? friends.dispatchComposer(text, metadata, sessionId) : Promise.resolve(false),
-    friendAccountId: () => communicationAccount()?.userId,
+    friendAccountId: () => {
+      const userId = communicationAccount()?.userId;
+      if (!userId) return undefined;
+      return accountReady ? account.scopeAccountId(userId) : initialRegionStore.scopeAccountId(userId);
+    },
     resolveBotHomeSession: (sessionId, cwd) => bots ? bots.resolveHomeSession(sessionId, cwd) : null,
     isBotCoordinatorSession: sessionId => Boolean(bots?.coordinatorBotForSession(sessionId) || bots?.isLookAroundSession(sessionId) || bots?.isTidyUpSession(sessionId)),
     onReplyCompleted: (sessionId, completedAt) => { bots?.onSessionReplyCompleted(sessionId, completedAt); },
@@ -2033,7 +2046,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     chromeExtensionRoot: join(resourceDirs[0]!, 'plugins-builtin', 'browser', 'chrome-extension'),
     // The managed-policy install points Chrome at this HTTPS update manifest;
     // the CRX beside it is published by scripts/package-chrome-extension.mjs.
-    chromePolicyUpdateManifestUrl: process.env.KLAUS_CHROME_EXT_MANIFEST ?? edition.serverUrl + '/ext/update_manifest.xml',
+    chromePolicyUpdateManifestUrl: process.env.KLAUS_CHROME_EXT_MANIFEST ?? initialRegionStore.serverUrl() + '/ext/update_manifest.xml',
     buildStamp: app.getVersion(),
     reportDiagnostic: message => log.write('chrome', message),
     beginOperation: id => pip?.service.beginOperation(id),
@@ -2092,6 +2105,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     } : {}),
   });
   early.add(() => credentials.close(2500));
+  if (resolve(configRoot) === resolve(join(homedir(), '.klaus'))) {
+    const userHome = options.externalAuthHomeDir ?? homedir();
+    await migrateLegacyInternationalKeychain({
+      configRoot,
+      legacyConfigRoot: join(userHome, '.klaus-international'),
+      userHome,
+      currentCredentials: credentials,
+      addon: native.addon,
+      log: (kind, detail) => log.write(kind, detail),
+    });
+  }
   mcpRuntime = createMcpRuntime(window, registry, {
     configRoot, sessions, state, workspaces, configuration: mcp, credentials,
     openExternal: options.openMcpAuthorizationUrl ?? (url => shell.openExternal(url)),
@@ -2495,6 +2519,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const account = registerAuthHandlers(registry, {
     homeDir: options.externalAuthHomeDir,
     configRoot, request, push: emit, appVersion: app.getVersion(),
+    locale: () => app.getLocale(),
     subscriptionCredentials: credentials, subscriptionFetch,
     checkSourceEgress: source => networkProxy.ensureSourceEgressAllowed(source),
     beforeWipeLocal: async () => {
@@ -2506,6 +2531,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       restarting = true; setImmediate(() => app.quit());
     }),
     openExternal: url => shell.openExternal(url),
+    onRegionChanged: region => {
+      updater.setRegion(region);
+      emit('app:preferences-changed', { key: 'server_region' });
+    },
     onAuthChanged: async change => {
       void composerPredictions?.invalidateAll().catch(error => log.write('prediction-auth-cleanup', String(error)));
       teamCollaboration?.refreshAccount();
@@ -2570,7 +2599,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     clientConfig: () => account.clientConfig(),
     accountId: () => {
       const user = object(object(readStoredAuth(configRoot))?.user);
-      return typeof user?.id === 'string' ? user.id : null;
+      if (typeof user?.id === 'string') return account.scopeAccountId(user.id);
+      return account.region() === 'international' ? 'international:__guest__' : null;
     },
     push: features => emit('feature-gates:updated', { features }),
     onChanged: () => teamCollaboration?.refreshGate(),
@@ -2586,7 +2616,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     clientConfig: () => account.clientConfig(),
     accountId: () => {
       const user = object(object(readStoredAuth(configRoot))?.user);
-      return typeof user?.id === 'string' ? user.id : null;
+      if (typeof user?.id === 'string') return account.scopeAccountId(user.id);
+      return account.region() === 'international' ? 'international:__guest__' : null;
     },
     push: config => emit('onboarding-guide:updated', { config: config as unknown as Json }),
     log: message => log.write('onboarding-guide', message),
@@ -2595,7 +2626,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   registerOnboardingGuideHandlers(registry, onboardingGuide);
   onboardingGuide.start();
   teamCollaboration = registerTeamCollaborationHandlers(registry, {
-    configRoot, serverUrl: account.serverUrl, sessions,
+    configRoot, serverUrl: () => account.serverUrl, scopeAccount: id => account.scopeAccountId(id), sessions,
     // Fail-closed: until the server resolves the gate for this account, the
     // collaboration surface stays dark (see services/feature-gates.ts).
     gateEnabled: () => featureGates?.enabled('teamCollaboration') ?? false,
@@ -2690,7 +2721,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   invalidateSubscriptionUsage = () => { usage.invalidateClaude(); usage.invalidateAntigravity(); };
   registerUsageHandlers(registry, usage);
   early.add(() => usage.close());
-  const feedback = new FeedbackService({ workspaces, appVersion: app.getVersion(), serverUrl: account.serverUrl,
+  const feedback = new FeedbackService({ workspaces, appVersion: app.getVersion(), serverUrl: () => account.serverUrl,
     token: () => { const token = object(readStoredAuth(configRoot))?.token; return typeof token === 'string' ? token : undefined; },
     ...createFeedbackWindowAdapter(id => windows.roleOf(id) === 'main' ? mainWindows.get(id) : undefined),
   });
@@ -2701,8 +2732,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return typeof auth?.token === 'string' && auth.token && typeof userId === 'string' && userId ? { token: auth.token, userId } : undefined;
   };
   const communicationAuthorizationExpired = () => { void account.authorizationExpired().catch(error => log.write('mobile-account-revoked', String(error))); };
-  const communicationSettings = new MobileSettingsStore(configRoot, account.serverUrl, process.env, edition.mobilePort);
-  friends = new FriendsService({ configRoot, serverURL: account.serverUrl, protocol: edition.protocol, account: communicationAccount, sessions,
+  const communicationSettings = new MobileSettingsStore(configRoot, () => account.serverUrl, process.env, edition.mobilePort);
+  friends = new FriendsService({ configRoot, serverURL: () => account.serverUrl, scopeAccount: id => account.scopeAccountId(id), protocol: edition.protocol, account: communicationAccount, sessions,
     pushMessage: (sessionId, message) => chat.enqueue([{type:'user_message',sessionId,message}]),
     appendDisplayMessage: (sessionId, messageId, text, metadata) => sessions.appendDisplayMessage(sessionId, messageId, text, metadata),
     enabled: () => communicationSettings.read().enabled, authorizationExpired: communicationAuthorizationExpired,
@@ -2899,14 +2930,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   registerBotsHandlers(registry, bots);
   early.add(() => bots?.close());
-  remoteThreads = new RemoteThreadClient({ configRoot, serverURL: account.serverUrl, account: communicationAccount,
+  remoteThreads = new RemoteThreadClient({ configRoot, serverURL: () => account.serverUrl, account: communicationAccount,
     enabled: () => threadToolsEnabled(configRoot) && communicationSettings.read().enabled,
     authorizationExpired: communicationAuthorizationExpired,
   });
   early.add(() => remoteThreads?.close());
   remoteDesktop = new RemoteDesktopClient({
     configRoot,
-    serverURL: account.serverUrl,
+    serverURL: () => account.serverUrl,
+    scopeAccount: id => account.scopeAccountId(id),
     account: communicationAccount,
     attachments,
     enabled: () => communicationSettings.read().enabled,
@@ -2978,7 +3010,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
-    composerPredictions, bots, configRoot, relayURL: account.serverUrl,
+    composerPredictions, bots, configRoot, relayURL: () => account.serverUrl,
     hostname: profileScopedDevice ? `${readDefaultMobileDeviceName()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),
@@ -3919,7 +3951,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (focusedMainWindow().webContents.id === context.senderId) refreshMenus();
       return null;
     },
-    'app:distribution': () => ({ ...publicDesktopDistribution(edition, account.serverUrl) }),
+    'app:distribution': () => ({ ...publicDesktopDistribution(edition, account.serverUrl, account.siteUrl) }),
     'app:openExternal': async context => {
       const value = payload(context);
       const url = requiredString(value, 'url');

@@ -6,6 +6,7 @@ import {
   initAuthScreen,
   isLoginScreenVisible,
   showLoginScreen,
+  type KlausRegionInfo,
   type KlausUser,
 } from './auth-screen'
 
@@ -61,6 +62,7 @@ class FakeElement {
   classList: FakeClassList
   private readonly attrs = new Map<string, string>()
   private readonly listeners = new Map<string, Listener[]>()
+  private readonly children: FakeElement[] = []
   parent: FakeElement | null = null
 
   constructor(id = '', classes: string[] = [], attrs: Record<string, string> = {}) {
@@ -73,6 +75,19 @@ class FakeElement {
         this.dataset[camel] = v
       }
     }
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    child.parent = this
+    this.children.push(child)
+    return child
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    if (selector === 'button[data-region]') {
+      return this.children.filter(c => typeof c.dataset.region === 'string')
+    }
+    return []
   }
 
   getAttribute(name: string): string | null {
@@ -118,6 +133,13 @@ class FakeElement {
         cur = cur.parent
       }
     }
+    if (selector === 'button[data-region]') {
+      let cur: FakeElement | null = this
+      while (cur) {
+        if (cur.dataset.region) return cur
+        cur = cur.parent
+      }
+    }
     return null
   }
 }
@@ -126,16 +148,20 @@ interface HarnessState {
   elements: Map<string, FakeElement>
   langOptEn: FakeElement
   langOptZh: FakeElement
+  regionOptDomestic: FakeElement
+  regionOptInternational: FakeElement
   loginWindowCalls: boolean[]
   guestEnterCalls: number
   cancelLoginCalls: number
+  setRegionCalls: string[]
   kvWrites: Array<[string, string]>
   enterWorkbenchCalls: number
   bootstrapProfileCalls: number
+  regionState: KlausRegionInfo
   loginImpl: () => Promise<{ ok?: boolean; error?: string; user?: KlausUser } | null>
   guestEnterImpl: () => Promise<{ ok?: boolean; error?: string } | null>
   emitPending: (url: string) => void
-  emitAuthUpdated: (user: KlausUser | null) => Promise<void>
+  emitAuthUpdated: (user: KlausUser | null, extra?: { keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void>
 }
 
 const prevWindow = (globalThis as any).window
@@ -171,25 +197,34 @@ function buildFakeDom(): HarnessState {
   add(new FakeElement('login-copy-link', ['login-link'], { 'data-i18n': 'login_copy_link' }))
   add(new FakeElement('login-cancel', ['login-link']))
   add(new FakeElement('login-guest', ['login-link', 'login-guest']))
+  add(new FakeElement('login-region-wrap', ['login-region-select']))
+  add(new FakeElement('login-region-btn', ['login-lang-trigger', 'login-region-trigger']))
+  const regionLabel = add(new FakeElement('login-region-label'))
+  regionLabel.textContent = 'China'
+  const regionMenu = add(new FakeElement('login-region-menu', ['login-lang-menu', 'login-region-menu', 'hidden']))
+  const regionOptDomestic = regionMenu.appendChild(new FakeElement('', [], { 'data-region': 'domestic', 'aria-selected': 'true' }))
+  const regionOptInternational = regionMenu.appendChild(new FakeElement('', [], { 'data-region': 'international', 'aria-selected': 'false' }))
   add(new FakeElement('login-lang-btn', ['login-lang-trigger']))
   const langLabel = add(new FakeElement('login-lang-label'))
   langLabel.textContent = 'English'
   const langMenu = add(new FakeElement('login-lang-menu', ['login-lang-menu', 'hidden']))
-  const langOptEn = new FakeElement('', [], { 'data-lang': 'en' })
-  langOptEn.parent = langMenu
-  const langOptZh = new FakeElement('', [], { 'data-lang': 'zh' })
-  langOptZh.parent = langMenu
+  const langOptEn = langMenu.appendChild(new FakeElement('', [], { 'data-lang': 'en' }))
+  const langOptZh = langMenu.appendChild(new FakeElement('', [], { 'data-lang': 'zh' }))
 
   return {
     elements,
     langOptEn,
     langOptZh,
+    regionOptDomestic,
+    regionOptInternational,
     loginWindowCalls: [],
     guestEnterCalls: 0,
     cancelLoginCalls: 0,
+    setRegionCalls: [],
     kvWrites: [],
     enterWorkbenchCalls: 0,
     bootstrapProfileCalls: 0,
+    regionState: { region: 'domestic', manual: false, switchable: true },
     loginImpl: async () => ({ ok: true }),
     guestEnterImpl: async () => ({ ok: true }),
     emitPending: () => {},
@@ -200,8 +235,8 @@ function buildFakeDom(): HarnessState {
 beforeAll(() => {
   const docListeners = new Map<string, Listener[]>()
   const winListeners = new Map<string, Listener[]>()
-  let pendingCb: ((payload: { url?: string }) => void) | null = null
-  let updatedCb: ((payload: { user?: KlausUser | null }) => Promise<void> | void) | null = null
+  const pendingCbs: Array<(payload: { url?: string }) => void> = []
+  const updatedCbs: Array<(payload: { user?: KlausUser | null; keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void> | void> = []
 
   harness = buildFakeDom()
 
@@ -258,6 +293,12 @@ beforeAll(() => {
         loginWindow: async (active: boolean) => {
           harness.loginWindowCalls.push(active)
         },
+        region: async () => ({ ...harness.regionState }),
+        setRegion: async (region: string) => {
+          harness.setRegionCalls.push(region)
+          harness.regionState = { ...harness.regionState, region, manual: true }
+          return { ok: true, ...harness.regionState }
+        },
       },
       settings: {
         kv: {
@@ -268,10 +309,10 @@ beforeAll(() => {
       },
       on: {
         klausAuthLoginPending: (cb: (payload: { url?: string }) => void) => {
-          pendingCb = cb
+          pendingCbs.push(cb)
         },
-        klausAuthUpdated: (cb: (payload: { user?: KlausUser | null }) => Promise<void> | void) => {
-          updatedCb = cb
+        klausAuthUpdated: (cb: (payload: { user?: KlausUser | null; keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void> | void) => {
+          updatedCbs.push(cb)
         },
       },
     },
@@ -287,9 +328,11 @@ beforeAll(() => {
   })
 
   const bindCallbacks = () => {
-    harness.emitPending = (url: string) => pendingCb?.({ url })
-    harness.emitAuthUpdated = async (user: KlausUser | null) => {
-      await updatedCb?.({ user })
+    harness.emitPending = (url: string) => {
+      for (const cb of pendingCbs) cb({ url })
+    }
+    harness.emitAuthUpdated = async (user: KlausUser | null, extra?: { keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => {
+      for (const cb of updatedCbs) await cb({ user, ...extra })
     }
   }
   bindCallbacks()
@@ -319,20 +362,29 @@ afterAll(() => {
 })
 
 describe('boot login screen static contract', () => {
-  test('index.html ships #login-screen hidden by default with sign-in, guest, language, and native-overlay suspend markers', () => {
+  test('index.html ships #login-screen hidden by default with sign-in, guest, globe region capsule, language, and zero raw domains', () => {
     expect(indexHtml).toContain('id="login-screen"')
     expect(indexHtml).toContain('data-klaus-native-suspend')
     expect(indexHtml).toContain('id="login-btn"')
     expect(indexHtml).toContain('id="login-guest"')
+    expect(indexHtml).toContain('id="login-region-btn"')
+    expect(indexHtml).toContain('data-kls-icon="login-region-globe"')
     expect(indexHtml).toContain('id="login-lang-btn"')
     expect(indexHtml).toContain('id="login-copy-link"')
     expect(indexHtml).toContain('id="login-cancel"')
     expect(indexHtml).toContain('id="login-visual-canvas"')
+    const loginSectionStart = indexHtml.indexOf('<div id="login-screen"')
+    const appSectionStart = indexHtml.indexOf('<div id="app"')
+    const loginScreenHtml = indexHtml.slice(loginSectionStart, appSectionStart)
+    expect(loginSectionStart).toBeGreaterThan(0)
+    expect(appSectionStart).toBeGreaterThan(loginSectionStart)
+    expect(loginScreenHtml).not.toContain('klaus-ai.cn')
+    expect(loginScreenHtml).not.toContain('klaus-ai.site')
     expect(stylesCss).toMatch(/\.login-screen\s*\{/)
     expect(stylesCss).toMatch(/\.login-screen\[hidden\]\s*\{\s*display:\s*none;\s*\}/)
   })
 
-  test('every login screen i18n key resolves in both English and Chinese', () => {
+  test('every login screen i18n key resolves in both English and Chinese without exposing raw domains', () => {
     const keys = [
       'login_welcome_title',
       'login_welcome_subtitle',
@@ -345,11 +397,22 @@ describe('boot login screen static contract', () => {
       'login_copy_link',
       'login_copy_link_done',
       'login_cancel',
+      'cloud_region_domestic',
+      'cloud_region_international',
+      'profile_region_switch_confirm_body',
     ] as const
     for (const key of keys) {
       expect(MESSAGES.en[key]).toBeTruthy()
       expect(MESSAGES.zh[key]).toBeTruthy()
+      expect(MESSAGES.en[key]).not.toContain('klaus-ai.cn')
+      expect(MESSAGES.en[key]).not.toContain('klaus-ai.site')
+      expect(MESSAGES.zh[key]).not.toContain('klaus-ai.cn')
+      expect(MESSAGES.zh[key]).not.toContain('klaus-ai.site')
     }
+    expect(MESSAGES.en.cloud_region_domestic).toBe('China')
+    expect(MESSAGES.en.cloud_region_international).toBe('International')
+    expect(MESSAGES.zh.cloud_region_domestic).toBe('国内站')
+    expect(MESSAGES.zh.cloud_region_international).toBe('国际站')
   })
 })
 
@@ -442,7 +505,13 @@ describe('boot login screen runtime behavior', () => {
     expect(harness.enterWorkbenchCalls).toBeGreaterThanOrEqual(1)
   })
 
-  test('logout broadcast returns to #login-screen and language switching updates waiting labels', async () => {
+  test('logout broadcast returns to #login-screen, while keepWorkbench region switch stays inside workbench', async () => {
+    await harness.emitAuthUpdated(null, { keepWorkbench: true, signedOut: true, region: 'international' })
+    expect(isLoginScreenVisible()).toBe(false)
+    expect(harness.kvWrites).toContainEqual(['display_name', ''])
+    expect(harness.kvWrites).toContainEqual(['email', ''])
+    expect(harness.bootstrapProfileCalls).toBeGreaterThanOrEqual(1)
+
     await harness.emitAuthUpdated(null)
     expect(isLoginScreenVisible()).toBe(true)
     expect(harness.loginWindowCalls).toEqual([true])
@@ -457,5 +526,33 @@ describe('boot login screen runtime behavior', () => {
     expect(harness.elements.get('login-lang-label')!.textContent).toBe('中文')
     expect(harness.elements.get('login-btn-label')!.textContent).toBe(MESSAGES.zh.login_btn)
     expect(harness.kvWrites).toContainEqual(['language', 'zh'])
+  })
+
+  test('region capsule switches service region, re-translates across language toggles, and hides when locked', async () => {
+    showLoginScreen()
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(harness.elements.get('login-region-wrap')!.hidden).toBe(false)
+    expect(harness.elements.get('login-region-label')!.textContent).toBe('China')
+
+    harness.elements.get('login-region-btn')!.click()
+    expect(harness.elements.get('login-region-menu')!.classList.contains('hidden')).toBe(false)
+
+    harness.elements.get('login-region-menu')!.dispatch('click', { target: harness.regionOptInternational })
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(harness.setRegionCalls).toEqual(['international'])
+    expect(harness.elements.get('login-region-menu')!.classList.contains('hidden')).toBe(true)
+    expect(harness.elements.get('login-region-label')!.textContent).toBe('International')
+    expect(harness.regionOptInternational.getAttribute('aria-selected')).toBe('true')
+    expect(harness.regionOptDomestic.getAttribute('aria-selected')).toBe('false')
+
+    ;(globalThis as any).window.setLanguage('zh')
+    expect(harness.elements.get('login-region-label')!.textContent).toBe('国际站')
+
+    harness.regionState = { region: 'domestic', manual: false, switchable: false }
+    showLoginScreen()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(harness.elements.get('login-region-wrap')!.hidden).toBe(true)
   })
 })

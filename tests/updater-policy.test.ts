@@ -116,7 +116,7 @@ void (async () => {
   });
   await h.test('production transport rejects HTTP, credentials and fixture-origin overrides', () => {
     const f = updateFixture();
-    for (const url of ['http://127.0.0.1/feed', 'http://example.com/feed', 'file:///update.zip', 'https://user:password@example.com/feed', 'https://example.com/feed#part']) throws(() => productionPolicy({ ...f.policy, feedUrl: url }));
+    for (const url of ['http://127.0.0.1/feed', 'http://example.com/feed', 'file:///update.zip', 'https://' + 'user:password@example.com/feed', 'https://example.com/feed#part']) throws(() => productionPolicy({ ...f.policy, feedUrl: url }));
     throws(() => productionPolicy({ ...f.policy, platform: 'darwin', arch: 'x64', feedUrl: 'https://updates.example.invalid/feed' }), /Unsupported installed Electron update target/);
     equal(updateUrl('http://127.0.0.1:43210/feed', { fixtureOrigin: 'http://127.0.0.1:43210' }).port, '43210');
     throws(() => updateUrl('http://127.0.0.1:43211/feed', { fixtureOrigin: 'http://127.0.0.1:43210' }));
@@ -130,6 +130,49 @@ void (async () => {
       await writeFile(path, Buffer.alloc(f.artifact.length)); await rejects(verifyMinisignFile(path, expected.signature, f.key, expected), /checksum/);
       await writeFile(path, f.artifact); await rejects(verifyMinisignFile(path, expected.signature, f.key, expected, AbortSignal.abort()), /abort/i);
     } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  await h.test('transitional cross-application allowlist permits same-version or newer unified transition without allowing same-app loops or downgrades', () => {
+    const f = updateFixture();
+    const bridgeApp = getDesktopEdition('international').application;
+    const unifiedApp = getDesktopEdition('domestic').application;
+    const bridgePolicy = {
+      ...productionPolicy({
+        application: bridgeApp,
+        acceptedApplications: [bridgeApp, unifiedApp],
+        platform: 'darwin',
+        arch: 'arm64',
+        currentVersion: '0.8.7',
+        channel: 'stable',
+        feedUrl: 'https://klaus-ai.site/releases/unified-transition/electron/stable/darwin/arm64/0.8.7',
+        feeds: {
+          domestic: 'https://klaus-ai.cn/releases/unified-transition/electron/stable/darwin/arm64/0.8.7',
+          international: 'https://klaus-ai.site/releases/unified-transition/electron/stable/darwin/arm64/0.8.7',
+        },
+      }),
+      key: f.key,
+    };
+    const sameVersionUnified = { ...f.release(), application: unifiedApp, version: '0.8.7' };
+    const newerUnified = { ...f.release(), application: unifiedApp, version: '0.8.8' };
+    const olderUnified = { ...f.release(), application: unifiedApp, version: '0.8.6' };
+    const sameVersionBridge = { ...f.release(), application: bridgeApp, version: '0.8.7' };
+    equal(parseReleaseEnvelope(f.envelope(sameVersionUnified), bridgePolicy).release.version, '0.8.7');
+    equal(parseReleaseEnvelope(f.envelope(newerUnified), bridgePolicy).release.version, '0.8.8');
+    throws(() => parseReleaseEnvelope(f.envelope(olderUnified), bridgePolicy), /newer compatible version/);
+    throws(() => parseReleaseEnvelope(f.envelope(sameVersionBridge), bridgePolicy), /newer compatible version/);
+
+    const unifiedPolicy = {
+      ...productionPolicy({
+        application: unifiedApp,
+        platform: 'darwin',
+        arch: 'arm64',
+        currentVersion: '0.8.7',
+        channel: 'stable',
+        feedUrl: 'https://klaus-ai.site/releases/unified/electron/stable/darwin/arm64/0.8.7',
+      }),
+      key: f.key,
+    };
+    throws(() => parseReleaseEnvelope(f.envelope(sameVersionUnified), unifiedPolicy), /newer compatible version/);
+    equal(parseReleaseEnvelope(f.envelope(newerUnified), unifiedPolicy).release.version, '0.8.8');
   });
   process.exitCode = await h.finish(join(__dirname, 'updater-policy.result.json'), 'updater-policy');
 })();

@@ -12,7 +12,7 @@ export const AUTH_CHANNELS = [
   'trae-auth:import-local', 'trae-auth:logout', 'trae-auth:models',
   'antigravity-auth:status', 'antigravity-auth:import-local', 'antigravity-auth:switch-account', 'antigravity-auth:logout', 'antigravity-auth:models',
   'antigravity-auth:start', 'antigravity-auth:poll', 'antigravity-auth:cancel',
-  'klausAuth:status', 'klausAuth:login', 'klausAuth:cancelLogin', 'klausAuth:logout', 'klausAuth:guestEnter',
+  'klausAuth:status', 'klausAuth:region', 'klausAuth:setRegion', 'klausAuth:login', 'klausAuth:cancelLogin', 'klausAuth:logout', 'klausAuth:guestEnter',
   'klausAuth:clientConfig', 'klausAuth:subscription', 'klausAuth:updateProfile', 'klausAuth:uploadAvatar',
   'codex-auth:status', 'codex-auth:models',
   'cursor-auth:status', 'cursor-auth:models', 'cursor-auth:start', 'cursor-auth:poll', 'cursor-auth:cancel', 'cursor-auth:import-local', 'cursor-auth:logout',
@@ -96,6 +96,8 @@ export function registerAuthHandlers(registry: ChannelRegistry, deps: AccountDep
     return service.subscriptions.workbuddyImportLocal(region);
   }, 'auth');
   registry.register('klausAuth:status', () => service.status(), 'auth');
+  registry.register('klausAuth:region', () => service.regionStatus(), 'auth');
+  registry.register('klausAuth:setRegion', ctx => service.setRegion(requiredString(object(ctx.args[0]).region, 'region')), 'auth');
   registry.register('klausAuth:login', () => service.login(), 'auth');
   registry.register('klausAuth:cancelLogin', () => service.cancelLogin(), 'auth');
   registry.register('klausAuth:guestEnter', () => service.guestEnter(), 'auth');

@@ -1,7 +1,8 @@
 import { assertElectronGuiAvailable, spawnElectronGuiSync } from './electron-test-preflight.cjs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -25,8 +26,7 @@ for (const args of [
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
-const fixtures = join(root, 'dist/fixtures'); mkdirSync(fixtures, { recursive: true });
-const profile = mkdtempSync(join(fixtures, 'channel-audit-'));
+const profile = mkdtempSync(join(tmpdir(), 'klaus-channel-audit-'));
 const env = { ...process.env, KLAUS_CHANNEL_AUDIT_PROFILE: profile }; delete env.ELECTRON_RUN_AS_NODE;
 try {
 delete env.KLAUS_CHANNEL_AUDIT_ENGINE_BINARY;

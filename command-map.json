@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 853,
+    "invokeDeclared": 855,
     "pushDeclared": 97
   },
   "rows": [
@@ -1618,6 +1618,14 @@
     },
     {
       "channel": "klausAuth:logout",
+      "kind": "invoke"
+    },
+    {
+      "channel": "klausAuth:region",
+      "kind": "invoke"
+    },
+    {
+      "channel": "klausAuth:setRegion",
       "kind": "invoke"
     },
     {

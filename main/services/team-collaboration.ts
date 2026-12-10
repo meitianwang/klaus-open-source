@@ -58,7 +58,7 @@ export class TeamCollaborationService {
   private recovery?: Promise<void>;
   private closing?: Promise<void>;
   constructor(private readonly deps: TeamCollaborationDeps) {
-    this.store = new CollaborationStore(deps.configRoot);
+    this.store = new CollaborationStore(deps.configRoot, deps.scopeAccount);
     this.cloud = new CollaborationCloud(deps, this.store, () => this.accountChanged(), projectId => {
       for (const job of this.executions.values()) if (projectId === null || job.row.projectId === projectId) this.stopExecution(job, true);
     });

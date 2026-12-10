@@ -265,5 +265,120 @@ void (async () => {
     ok(gitCalls.some(call => call.cwd.endsWith('wt-1') && call.args[1] === 'stop'));
     deepEqual(await stopWindowsGitFsMonitors(['/repo/main'], { platform: 'darwin' }), { checked: 0, stopped: 0, stillListening: [] });
   });
+  await h.test('cross-application transitional bridge replaces Klaus International.app with Klaus.app on macOS and omits /D on Windows', async () => {
+    const signed = updateFixture();
+    const macRelease = { ...signed.release(), application: 'ai.klaus.desktop' };
+    const macProof = parseReleaseEnvelope(signed.envelope(macRelease), {
+      ...signed.policy,
+      application: 'ai.klaus.desktop.international',
+      acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+    });
+    const directory = await mkdtemp(join(tmpdir(), 'klaus-updater-cross-app-'));
+    const zipFile = join(directory, 'update.zip');
+    await writeFile(zipFile, signed.artifact);
+    const macExec = join(directory, 'Applications/Klaus International.app/Contents/MacOS/Klaus International');
+    const verifiedTargets: Array<{ path: string; accepted: readonly string[] | undefined }> = [];
+    let spawnedFile = '';
+    let spawnedArgs: readonly string[] = [];
+    let spawnedEnv: NodeJS.ProcessEnv | undefined;
+    const order: string[] = [];
+    const native = Object.assign(new EventEmitter(), {
+      setFeedURL: () => { order.push('unexpected-squirrel-feed'); },
+      checkForUpdates: () => { order.push('unexpected-squirrel-stage'); },
+      quitAndInstall: () => { order.push('unexpected-squirrel-quit'); },
+    }) as unknown as AutoUpdater;
+    const app = Object.assign(new EventEmitter(), { quit: () => { order.push('quit'); } }) as unknown as Pick<App, 'quit' | 'once'>;
+    const macInstaller = new PlatformUpdateInstaller({
+      identity: {
+        platform: 'darwin',
+        executable: macExec,
+        application: 'ai.klaus.desktop.international',
+        acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+        teamId: '5TMKAXN7M6',
+      },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => { order.push('prepare'); },
+      installationFailedAfterPrepare: () => { order.push('failed'); },
+    }, {
+      verifySignature: async (targetPath, id) => {
+        verifiedTargets.push({ path: targetPath, accepted: id.acceptedApplications });
+      },
+      extractMacZip: async (_zipPath, destinationDir) => {
+        const { mkdir } = await import('node:fs/promises');
+        await mkdir(join(destinationDir, 'Klaus.app/Contents/MacOS'), { recursive: true });
+      },
+      spawnInstaller: ((file: string, args: readonly string[], options: SpawnOptions) => {
+        spawnedFile = file;
+        spawnedArgs = args;
+        spawnedEnv = options.env;
+        order.push('spawn-swap-script');
+        const child = Object.assign(new EventEmitter(), { unref: () => { order.push('unref'); } }) as unknown as ChildProcess;
+        queueMicrotask(() => child.emit('spawn'));
+        return child;
+      }) as typeof spawn,
+    });
+
+    // Also verify Windows cross-application upgrade omits `/D=` so NSIS lands in canonical `Klaus` directory.
+    const winRelease = {
+      ...signed.release(),
+      platform: 'win32' as const,
+      application: 'ai.klaus.desktop',
+      artifact: { ...signed.release().artifact, kind: 'nsis' as const, url: 'https://updates.example.invalid/Klaus-Setup-1.1.0-x64.exe' },
+    };
+    const winProof = parseReleaseEnvelope(signed.envelope(winRelease), {
+      ...signed.policy,
+      platform: 'win32',
+      application: 'ai.klaus.desktop.international',
+      acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+    });
+    const exeFile = join(directory, 'update.exe');
+    await writeFile(exeFile, signed.artifact);
+    let winSpawnArgs: readonly string[] = [];
+    const winInstaller = new PlatformUpdateInstaller({
+      identity: {
+        platform: 'win32',
+        executable: join(directory, 'Programs/Klaus International/Klaus International.exe'),
+        application: 'ai.klaus.desktop.international',
+        acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+        publisher: 'CN=Fixture',
+      },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => {},
+      installationFailedAfterPrepare: () => {},
+    }, {
+      verifySignature: async () => {},
+      spawnInstaller: ((_file: string, args: readonly string[]) => {
+        winSpawnArgs = args;
+        const child = Object.assign(new EventEmitter(), { unref: () => {} }) as unknown as ChildProcess;
+        queueMicrotask(() => child.emit('spawn'));
+        return child;
+      }) as typeof spawn,
+    });
+
+    try {
+      await macInstaller.prepare({ proof: macProof, file: zipFile }, new AbortController().signal);
+      await macInstaller.install({ proof: macProof, file: zipFile }, new AbortController().signal);
+      await turn();
+      equal(spawnedFile, '/bin/sh');
+      equal(spawnedArgs[0], '-c');
+      equal(spawnedEnv?.KLAUS_OLD_APP, join(directory, 'Applications/Klaus International.app'));
+      equal(spawnedEnv?.KLAUS_TARGET_APP, join(directory, 'Applications/Klaus.app'));
+      ok(verifiedTargets.some(item => item.path.endsWith('Klaus.app') && item.accepted?.includes('ai.klaus.desktop')));
+      deepEqual(order, ['prepare', 'spawn-swap-script', 'unref', 'quit']);
+
+      await winInstaller.install({ proof: winProof, file: exeFile }, new AbortController().signal);
+      await turn();
+      deepEqual(winSpawnArgs, ['--updated', '--force-run']);
+    } finally {
+      await macInstaller.dispose();
+      await winInstaller.dispose();
+      (app as unknown as EventEmitter).emit('quit');
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'updater-handoff.result.json'), 'updater-handoff');
 })();

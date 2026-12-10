@@ -64,18 +64,23 @@ export function currentDesktopEdition(env: NodeJS.ProcessEnv = process.env): Des
 export function publicDesktopDistribution(
   edition: DesktopEdition = currentDesktopEdition(),
   serverUrl: string = edition.serverUrl,
+  siteUrl: string = edition.serverUrl,
 ): DesktopDistribution {
   const address = new URL(serverUrl);
   if (!['https:', 'http:'].includes(address.protocol)) throw new Error('Invalid desktop service URL');
   address.username = '';
   address.password = '';
+  const publicSite = new URL(siteUrl);
+  if (!['https:', 'http:'].includes(publicSite.protocol)) throw new Error('Invalid desktop public site URL');
+  publicSite.username = '';
+  publicSite.password = '';
   return Object.freeze({
     edition: edition.id,
     application: edition.application,
     productName: edition.productName,
     protocol: edition.protocol,
     serverUrl: address.toString().replace(/\/+$/, ''),
-    siteUrl: edition.serverUrl,
+    siteUrl: publicSite.toString().replace(/\/+$/, ''),
     supportEmail: edition.supportEmail,
     defaultLanguage: edition.defaultLanguage,
   });

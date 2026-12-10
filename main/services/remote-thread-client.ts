@@ -19,7 +19,7 @@ export interface RemoteThreadHost {
   platform?: string | null; appVersion?: string | null; lastSeenAt?: number | null;
 }
 export interface RemoteThreadClientDeps {
-  configRoot: string; serverURL: string; account(): MobileAccount | undefined; enabled(): boolean;
+  configRoot: string; serverURL: string | (() => string); account(): MobileAccount | undefined; enabled(): boolean;
   fetch?: typeof fetch; platform?: NodeJS.Platform; machineIdentifier?: () => Promise<string | undefined>;
   requestTimeoutMs?: number; authorizationExpired?: () => void;
 }
@@ -64,11 +64,15 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 /** Routes same-account desktop calls exclusively through the configured cloud. */
 export class RemoteThreadClient {
-  private readonly serverURL: string;
   private readonly stopped = new AbortController();
   private readonly jobs = new Set<Promise<unknown>>();
   private closing?: Promise<void>;
-  constructor(private readonly deps: RemoteThreadClientDeps) { this.serverURL = relayURL(deps.serverURL); }
+  constructor(private readonly deps: RemoteThreadClientDeps) {
+    relayURL(typeof deps.serverURL === 'function' ? deps.serverURL() : deps.serverURL);
+  }
+  private resolveServerURL(): string {
+    return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
+  }
 
   discover(signal: AbortSignal): Promise<{ localHostId: string | null; hosts: RemoteThreadHost[] }> {
     return this.run<{ localHostId: string | null; hosts: RemoteThreadHost[] }>(signal, async context => {
@@ -194,7 +198,7 @@ export class RemoteThreadClient {
     context.check();
     const headers = new Headers({ authorization: 'Bearer ' + context.account.token, 'x-klaus-device-id': localHostId, accept: 'application/json' });
     if (init.body !== undefined) headers.set('content-type', 'application/json');
-    const fetched = (this.deps.fetch ?? fetch)(this.serverURL + path, { ...init, headers, redirect: 'error', signal: context.signal });
+    const fetched = (this.deps.fetch ?? fetch)(this.resolveServerURL() + path, { ...init, headers, redirect: 'error', signal: context.signal });
     void fetched.then(response => { if (context.signal.aborted) void response.body?.cancel().catch(() => {}); }, () => {});
     const response = await abortable(fetched, context.signal);
     context.check();

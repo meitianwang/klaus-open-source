@@ -51,7 +51,7 @@ export interface MobileBridgeDeps {
   friendRevoked?: (friendshipId: string) => Promise<void>;
   friendConnected?: () => void;
   friendDisconnected?: () => void;
-  configRoot: string; relayURL: string; dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
+  configRoot: string; relayURL: string | (() => string); dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
   ensureEngineOwner?: (signal: AbortSignal) => Promise<void>;
   account(): MobileAccount | undefined; env?: NodeJS.ProcessEnv; fetch?: typeof fetch; platform?: NodeJS.Platform;
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number;

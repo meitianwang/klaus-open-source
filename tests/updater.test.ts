@@ -725,5 +725,59 @@ void (async () => {
       await f.close();
     }
   });
+  await h.test('signed dual-region feeds route checks by active region, reset cached availability on region switch, and verify transitional cross-application envelopes', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-dual-feed-'));
+    const domesticUrl = 'https://updates.example.invalid/releases/unified/electron/domestic.json';
+    const internationalUrl = 'https://updates.example.invalid/releases/unified/electron/international.json';
+    const requestedFeeds: string[] = [];
+    const domesticRelease = { ...f.release(), version: '1.1.0' };
+    const internationalRelease = { ...f.release(), version: '1.2.0', application: 'ai.klaus.desktop' };
+    const policy = {
+      ...f.policy,
+      application: 'ai.klaus.desktop.international',
+      acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+      feedUrl: domesticUrl,
+      feeds: {
+        domestic: domesticUrl,
+        international: internationalUrl,
+      },
+    };
+    const service = new UpdateService({
+      currentVersion: '1.0.0',
+      cacheRoot: join(directory, 'cache'),
+      policy,
+      initialRegion: 'domestic',
+      autoDownload: () => false,
+      emit: () => {},
+      fetch: async input => {
+        const url = String(input);
+        requestedFeeds.push(url);
+        if (url === domesticUrl) return new Response(JSON.stringify(f.envelope(domesticRelease)), { status: 200 });
+        if (url === internationalUrl) return new Response(JSON.stringify(f.envelope(internationalRelease)), { status: 200 });
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+      installer: { install: async () => {}, dispose: async () => {} },
+    });
+    try {
+      equal(service.currentFeedUrl(), domesticUrl);
+      const first = await service.check();
+      equal(first.state, 'available');
+      equal(first.availableVersion, '1.1.0');
+
+      // Switching active region updates the active feed endpoint and resets the cached offer.
+      service.setRegion('international');
+      equal(service.currentFeedUrl(), internationalUrl);
+      equal(service.snapshot().state, 'idle');
+      equal(service.snapshot().availableVersion, null);
+
+      const second = await service.check();
+      equal(second.state, 'available');
+      equal(second.availableVersion, '1.2.0');
+      deepEqual(requestedFeeds, [domesticUrl, internationalUrl]);
+    } finally {
+      await service.dispose();
+      await cleanDirectory(directory);
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'updater.result.json'), 'updater');
 })();

@@ -19,7 +19,9 @@ export function assertReleasePair(first, second, firstPolicy, secondPolicy) {
   const team = first.platformProof.teamId;
   if (!/^[A-Z0-9]{10}$/.test(team ?? '') || second.platformProof.teamId !== team || firstPolicy.teamId !== team || secondPolicy.teamId !== team) throw new Error('The Apple signing team must remain the same');
   for (const [receipt, policy] of [[first, firstPolicy], [second, secondPolicy]]) {
-    if (policy.channel !== receipt.channel || new URL(policy.feedUrl).pathname !== `/releases/electron/${receipt.channel}/darwin/${receipt.arch}/${receipt.version}`) throw new Error('Signed policy feed identity differs from its receipt');
+    const suffix = `/electron/${receipt.channel}/darwin/${receipt.arch}/${receipt.version}`;
+    const validPaths = new Set([`/releases${suffix}`, `/releases/unified${suffix}`, `/releases/unified-transition${suffix}`]);
+    if (policy.channel !== receipt.channel || !validPaths.has(new URL(policy.feedUrl).pathname)) throw new Error('Signed policy feed identity differs from its receipt');
   }
   const origin = new URL(firstPolicy.feedUrl);
   if (origin.protocol !== 'https:' || !['127.0.0.1', 'localhost'].includes(origin.hostname) || !origin.port

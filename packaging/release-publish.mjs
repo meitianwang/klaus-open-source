@@ -1,11 +1,13 @@
 import { readFile, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
+import semver from 'semver';
 import { bytesProof, indexEntries, mergeReleaseIndexes, parseRemoteIndex, releaseTargets, verifyReleaseEntry } from './release-index.mjs';
 import { fileProof, plainFile, privateDirectory, runTool, writeImmutable } from './release-io.mjs';
 import { DEFAULT_DESKTOP_EDITION, desktopEdition, indexEdition } from './desktop-edition.mjs';
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const missing = error => error?.code === 'ENOENT';
+const OFFICIAL_UNIFIED_ORIGINS = new Set(['https://klaus-ai.cn', 'https://klaus-ai.site']);
 
 async function boundedJson(response, maximum = 128 * 1024) {
   if (!response.body) throw new Error('Published feed has no body');
@@ -23,7 +25,7 @@ async function boundedJson(response, maximum = 128 * 1024) {
 }
 
 /** Every validation and collision check finishes before the first remote mutation. */
-export async function publishRelease({ localDirectory, verifyOnly = false, requiredTargets = releaseTargets, onProgress, edition: id = DEFAULT_DESKTOP_EDITION }, { remote, verify = verifyReleaseEntry } = {}) {
+export async function publishRelease({ localDirectory, verifyOnly = false, requiredTargets = releaseTargets, replaceRemoteEdition = false, onProgress, edition: id = DEFAULT_DESKTOP_EDITION }, { remote, verify = verifyReleaseEntry } = {}) {
   const edition = desktopEdition(id);
   if (!remote) throw new Error('A release store is required');
   if (remote.edition !== undefined && remote.edition !== edition.id) throw new Error('Release store edition mismatch');
@@ -31,9 +33,20 @@ export async function publishRelease({ localDirectory, verifyOnly = false, requi
   if (indexEdition(local).id !== edition.id) throw new Error('Local release index edition mismatch');
   const originalBytes = await remote.read('manifest.json'), originalHash = bytesProof('manifest.json', originalBytes ?? Buffer.alloc(0)).sha256;
   const previous = parseRemoteIndex(originalBytes);
-  if (previous && indexEdition(previous).id !== edition.id) throw new Error('Remote release index edition mismatch');
+  let mergeBase = previous;
+  if (previous && indexEdition(previous).id !== edition.id) {
+    if (verifyOnly || !replaceRemoteEdition) throw new Error('Remote release index edition mismatch');
+    if (!requiredTargets.length) throw new Error('Replacing a remote release edition requires an explicit platform target set');
+    for (const { channel, target, entry } of indexEntries(local)) {
+      const priorVersion = previous.channels?.[channel]?.platforms?.[target]?.version;
+      if (priorVersion && semver.lt(entry.version, priorVersion)) {
+        throw new Error('Cannot downgrade or change bytes of a published Electron version');
+      }
+    }
+    mergeBase = undefined;
+  }
   if (verifyOnly && !previous) throw new Error('No published Electron release index exists');
-  const manifest = mergeReleaseIndexes(local, previous, requiredTargets), sources = new Map(), verified = [], records = new Map();
+  const manifest = mergeReleaseIndexes(local, mergeBase, requiredTargets), sources = new Map(), verified = [], records = new Map();
   const localEntries = new Set(indexEntries(local).map(({ channel, target }) => `${channel}/${target}`));
   async function read(name) {
     plainFile(name);
@@ -105,13 +118,16 @@ export async function publishRelease({ localDirectory, verifyOnly = false, requi
 }
 
 export class SshReleaseStore {
-  constructor({ host, edition = DEFAULT_DESKTOP_EDITION, directory = '/opt/klaus-release', environmentFile = '/etc/klaus.env', service = 'klaus', run = runTool, fetch = globalThis.fetch }) {
+  constructor({ host, edition = DEFAULT_DESKTOP_EDITION, directory = '/opt/klaus-release', environmentFile = '/etc/klaus.env', service = 'klaus', legacyBridge = false, run = runTool, fetch = globalThis.fetch }) {
     desktopEdition(edition);
     // Every edition names its release host explicitly; no deployment target is built in.
     if (!host) throw new Error('Release publication requires an explicit SSH host (--ssh-host or KLAUS_SSH_HOST)');
     if (!/^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(host) || !/^[A-Za-z0-9_.@-]+$/.test(service)) throw new Error('Invalid release SSH host or service');
     for (const path of [directory, environmentFile]) if (!/^\/[A-Za-z0-9_./-]+$/.test(path) || path.split('/').includes('..')) throw new Error('Remote release paths must be absolute simple paths');
-    Object.assign(this, { host, edition, directory, environmentFile, service, run, fetch });
+    if (legacyBridge && (edition !== 'international' || posix.basename(directory) !== 'legacy-international')) {
+      throw new Error('Legacy bridge publication requires --edition international and a .../legacy-international remote directory');
+    }
+    Object.assign(this, { host, edition, directory, environmentFile, service, legacyBridge, run, fetch });
   }
   path(name) {
     if (!/^\.(?:upload-|manifest-)/.test(name)) plainFile(name);
@@ -121,7 +137,7 @@ export class SshReleaseStore {
   async ssh(command, options) { return this.run('ssh', ['-n', this.host, command], options); }
   async read(name) {
     const script = 'import base64,json,os,stat,sys\np=sys.argv[1]\nif not os.path.lexists(p): print("null")\nelse:\n s=os.lstat(p)\n if not stat.S_ISREG(s.st_mode) or s.st_size>33554432: raise ValueError("invalid release metadata")\n print(json.dumps(base64.b64encode(open(p,"rb").read()).decode()))';
-    const { stdout } = await this.ssh(`python3 -c ${quote(script)} ${quote(this.path(name))}`, { maximumOutput: 46 * 1024 ** 2 });
+    const { stdout } = await this.ssh(`python3 -c ${quote(script)} ${quote(this.path(name))}`, { maximumOutput: 46 * 1024 ** 2, timeoutMs: 15 * 60_000 });
     const value = JSON.parse(stdout); return value === null ? undefined : Buffer.from(value, 'base64');
   }
   async proof(name) {
@@ -149,7 +165,8 @@ export class SshReleaseStore {
     await this.ssh(`flock -x ${quote(`${this.directory}/.manifest.lock`)} sh -c ${quote(command)}`);
   }
   async restart() {
-    await this.ssh(`set -e; if grep -q '^KLAUS_RELEASE_DIR=' ${quote(this.environmentFile)}; then grep -Fxq ${quote(`KLAUS_RELEASE_DIR=${this.directory}`)} ${quote(this.environmentFile)}; else printf '\n%s\n' ${quote(`KLAUS_RELEASE_DIR=${this.directory}`)} >> ${quote(this.environmentFile)}; fi; systemctl restart ${quote(this.service)}; systemctl is-active ${quote(this.service)}`);
+    const configuredRoot = this.legacyBridge ? posix.dirname(this.directory) : this.directory;
+    await this.ssh(`set -e; if grep -q '^KLAUS_RELEASE_DIR=' ${quote(this.environmentFile)}; then grep -Fxq ${quote(`KLAUS_RELEASE_DIR=${configuredRoot}`)} ${quote(this.environmentFile)}; else printf '\n%s\n' ${quote(`KLAUS_RELEASE_DIR=${configuredRoot}`)} >> ${quote(this.environmentFile)}; fi; systemctl restart ${quote(this.service)}; systemctl is-active ${quote(this.service)}`);
   }
   async verifyHttp(releases) {
     const request = async (url, status, options = {}) => {
@@ -162,18 +179,31 @@ export class SshReleaseStore {
       const origin = new URL(release.artifact.url).origin;
       if (!origin.startsWith('https://')) throw new Error('Published releases require HTTPS');
       origins.add(origin);
-      const route = `${origin}/releases/electron/${release.channel}/${release.platform}/${release.arch}`;
+      const isUnifiedOfficial = !this.legacyBridge && OFFICIAL_UNIFIED_ORIGINS.has(origin) && release.application === desktopEdition('domestic').application;
+      const feedPrefix = isUnifiedOfficial
+        ? '/releases/unified/electron'
+        : '/releases/electron';
+      const route = `${origin}${feedPrefix}/${release.channel}/${release.platform}/${release.arch}`;
       await request(`${route}/${release.version}`, 204);
       if (Date.parse(release.expiresAt) > Date.now()) {
         const response = await request(`${route}/0.0.0`, 200);
         const value = await boundedJson(response);
         if (value.payload !== envelope.payload || value.signature !== envelope.signature || Object.keys(value).sort().join(',') !== 'payload,signature') throw new Error('Published feed differs from the verified signed envelope');
+        if (isUnifiedOfficial) {
+          const transitionRoute = `${origin}/releases/unified-transition/electron/${release.channel}/${release.platform}/${release.arch}`;
+          const transitionResponse = await request(`${transitionRoute}/${release.version}`, 200);
+          const transitionValue = await boundedJson(transitionResponse);
+          if (transitionValue.payload !== envelope.payload || transitionValue.signature !== envelope.signature || Object.keys(transitionValue).sort().join(',') !== 'payload,signature') {
+            throw new Error('Published transition feed differs from the verified signed envelope');
+          }
+          await request(`${transitionRoute}/9999.0.0`, 204);
+        }
       } else await request(`${route}/0.0.0`, 204);
       for (const artifact of [receipt.artifacts.update, receipt.artifacts.download]) {
         const response = await request(`${origin}/releases/desktop/artifact/${artifact.file}`, 200, { method: 'HEAD' });
         if (Number(response.headers.get('content-length')) !== artifact.size) throw new Error('Public artifact size differs from the signed receipt');
       }
-      if (release.channel === 'stable') {
+      if (!this.legacyBridge && release.channel === 'stable') {
         const latest = release.platform === 'darwin'
           ? [[`/releases/latest/macos/${release.arch}/zip`, receipt.artifacts.update], [`/releases/latest/macos/${release.arch}/dmg`, receipt.artifacts.download]]
           : [['/releases/latest/windows/setup', receipt.artifacts.download]];

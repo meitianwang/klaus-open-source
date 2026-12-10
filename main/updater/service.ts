@@ -1,7 +1,8 @@
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseReleaseEnvelope, updateUrl, type UpdatePolicy, type VerifiedRelease } from './policy';
+import { parseReleaseEnvelope, resolvePolicyFeedUrl, updateUrl, type UpdatePolicy, type VerifiedRelease } from './policy';
 import { verifyMinisignFile } from './minisign';
+import { isServerRegion, type ServerRegion } from '../../shared/cloud-region';
 
 /** Why an attempt failed, so the interface can name the real problem. */
 export type UpdateFailure = 'check-unavailable' | 'check-rejected' | 'download-failed' | 'install-failed' | 'unsupported';
@@ -45,6 +46,7 @@ export interface UpdateServiceOptions {
   currentVersion: string;
   cacheRoot: string;
   policy?: UpdatePolicy;
+  initialRegion?: ServerRegion;
   unavailableReason?: string;
   installer: UpdateInstaller;
   emit: (status: UpdateStatus) => void;
@@ -104,11 +106,13 @@ export class UpdateService {
   private lastProgressBytes?: number;
   private smoothedBytesPerSecond?: number;
   private lastEmittedProgressAt?: number;
+  private activeRegion?: ServerRegion;
 
   constructor(private readonly options: UpdateServiceOptions) {
     this.fetcher = options.fetch ?? fetch;
     this.now = options.now ?? (() => Date.now());
     this.progressIntervalMs = options.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
+    this.activeRegion = options.initialRegion;
     this.status = {
       supported: Boolean(options.policy),
       state: options.unavailableReason ? 'error' : 'idle',
@@ -211,9 +215,28 @@ export class UpdateService {
     finally { reader.releaseLock(); }
     return consume ? Buffer.alloc(0) : Buffer.concat(chunks);
   }
+  currentFeedUrl(): string {
+    return resolvePolicyFeedUrl(this.options.policy!, this.activeRegion);
+  }
+  setRegion(region: ServerRegion): void {
+    if (!isServerRegion(region) || this.disposed || this.handingOff) return;
+    const previousFeed = this.options.policy ? this.currentFeedUrl() : '';
+    this.activeRegion = region;
+    const nextFeed = this.options.policy ? this.currentFeedUrl() : '';
+    if (!this.status.supported || previousFeed === nextFeed) return;
+    if (this.status.state === 'installing') return;
+    this.clearQueuedInstall();
+    this.controller?.abort(new Error('Update region changed'));
+    this.pending = undefined;
+    this.directory = undefined;
+    this.options.installer.clearPrepared?.();
+    if (this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
+      this.publish('idle', null, null);
+    }
+  }
   private async offer(signal: AbortSignal, timeoutMs?: number): Promise<VerifiedRelease | undefined> {
     const timeout = AbortSignal.timeout(timeoutMs ?? this.options.requestTimeoutMs ?? 30_000);
-    const bytes = await this.request(this.options.policy!.feedUrl, AbortSignal.any([signal, timeout]), 128 * 1024);
+    const bytes = await this.request(this.currentFeedUrl(), AbortSignal.any([signal, timeout]), 128 * 1024);
     return bytes ? parseReleaseEnvelope(JSON.parse(bytes.toString('utf8')), this.options.policy!) : undefined;
   }
   private artifactFileName(proof: VerifiedRelease): string {

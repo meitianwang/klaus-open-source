@@ -6,7 +6,7 @@ import { checkCancelled } from '../services/download';
 import { errorMessage, object, string, type JsonObject } from '../services/service-types';
 
 export interface FeedbackTransportDeps {
-  serverUrl: string;
+  serverUrl: string | (() => string);
   token: () => string | undefined | Promise<string | undefined>;
   environment?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
@@ -105,7 +105,8 @@ export class FeedbackTransport {
     let remoteError: unknown;
     try {
       checkCancelled(signal);
-      const base = (value(env, 'KLAUS_SUPPORT_SERVER_URL') || this.deps.serverUrl).replace(/\/+$/, ''), url = new URL(base + '/api/support/feedback');
+      const rawServerUrl = typeof this.deps.serverUrl === 'function' ? this.deps.serverUrl() : this.deps.serverUrl;
+      const base = (value(env, 'KLAUS_SUPPORT_SERVER_URL') || rawServerUrl).replace(/\/+$/, ''), url = new URL(base + '/api/support/feedback');
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid support endpoint');
       const response = await (this.deps.fetch ?? fetch)(url, { method: 'POST', redirect: 'error', signal: controller.signal,
         headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },

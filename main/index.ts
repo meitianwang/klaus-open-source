@@ -1,9 +1,10 @@
 import { app, dialog } from 'electron';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { configRootFrom } from './services/config-root';
 import { currentDesktopEdition } from './services/desktop-edition';
 import { claimDesktopProfileEdition } from './services/desktop-profile';
+import { migrateLegacyInternationalProfile } from './app/legacy-international-migration';
 import { nativeAddonPath } from './paths';
 import { registerAppScheme } from './app/protocol';
 import { describeStartupFailure } from './app/startup-failure';
@@ -88,6 +89,18 @@ if (notificationProbe) {
   void app.whenReady().then(async () => { app.exit((await runNotificationProbe()) ? 0 : 1); })
     .catch(error => { process.stderr.write(`notification probe failed: ${String(error)}\n`); app.exit(1); });
 } else if (guard) {
+  const activeConfigRoot = configRootFrom();
+  const defaultConfigRoot = join(userInfo().homedir, edition.configDirectory);
+  if (edition.legacyIdentity && resolve(activeConfigRoot) === resolve(defaultConfigRoot)) {
+    try {
+      migrateLegacyInternationalProfile({
+        configRoot: activeConfigRoot,
+        legacyConfigRoot: join(userInfo().homedir, '.klaus-international'),
+      });
+    } catch (error) {
+      console.error('Klaus legacy international profile migration:', error);
+    }
+  }
   let windowsProfile: WindowsProfileResult | undefined;
   if (process.platform === 'win32') {
     try { windowsProfile = prepareWindowsProfile({ configRoot: configRootFrom(), appData: app.getPath('appData'), legacyUserDataDir: process.env.KLAUS_USER_DATA_DIR, legacyMigration: edition.legacyIdentity }); }

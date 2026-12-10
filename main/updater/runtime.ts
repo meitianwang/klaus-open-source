@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import type { DesktopEdition } from '../../shared/desktop-edition';
+import type { ServerRegion } from '../../shared/cloud-region';
 import { currentDesktopEdition } from '../services/desktop-edition';
 import { productionPolicy } from './policy';
 import { PlatformUpdateInstaller, verifyPlatformSignature, type PlatformIdentity } from './platform';
@@ -17,6 +18,7 @@ export async function createDesktopUpdater(options: {
   resourcesRoot: string;
   configRoot: string;
   edition?: DesktopEdition;
+  initialRegion?: ServerRegion;
   emit: (status: UpdateStatus) => void;
   autoDownload?: () => boolean;
   confirmInstall?: (version: string, signal: AbortSignal) => Promise<boolean>;
@@ -27,7 +29,7 @@ export async function createDesktopUpdater(options: {
   const currentVersion = options.app.getVersion();
   const edition = options.edition ?? currentDesktopEdition();
   let unavailableReason: string | undefined;
-  const unsupported = () => new UpdateService({ currentVersion, cacheRoot: join(options.configRoot, 'electron/updates'), unavailableReason, emit: options.emit, autoDownload: options.autoDownload, installer: { install: async () => { throw new Error('updates_unavailable'); }, dispose: async () => {} } });
+  const unsupported = () => new UpdateService({ currentVersion, cacheRoot: join(options.configRoot, 'electron/updates'), initialRegion: options.initialRegion, unavailableReason, emit: options.emit, autoDownload: options.autoDownload, installer: { install: async () => { throw new Error('updates_unavailable'); }, dispose: async () => {} } });
   if (!options.app.isPackaged || !['darwin', 'win32'].includes(process.platform)) return unsupported();
   try {
     let text: string;
@@ -40,13 +42,34 @@ export async function createDesktopUpdater(options: {
       return unsupported();
     }
     const config = parseInstalledUpdateConfiguration(JSON.parse(text), { platform: process.platform, arch: process.arch, version: currentVersion, application: edition.application });
-    const policy = productionPolicy({ platform: config.platform, arch: config.arch, currentVersion, channel: config.channel, feedUrl: config.feedUrl, application: edition.application });
-    const identity: PlatformIdentity = { platform: config.platform, application: edition.application, executable: options.app.getPath('exe'), teamId: config.teamId, publisher: config.publisher, windowsAuthenticode: config.windowsAuthenticode };
-    await verifyPlatformSignature(config.platform === 'darwin' ? resolve(identity.executable, '../../..') : identity.executable, identity);
+    const policy = productionPolicy({
+      platform: config.platform,
+      arch: config.arch,
+      currentVersion,
+      channel: config.channel,
+      feedUrl: config.feedUrl,
+      feeds: config.feeds,
+      application: edition.application,
+      acceptedApplications: config.acceptedApplications,
+    });
+    const identity: PlatformIdentity = {
+      platform: config.platform,
+      application: edition.application,
+      acceptedApplications: policy.acceptedApplications,
+      executable: options.app.getPath('exe'),
+      teamId: config.teamId,
+      publisher: config.publisher,
+      windowsAuthenticode: config.windowsAuthenticode,
+    };
+    await verifyPlatformSignature(
+      config.platform === 'darwin' ? resolve(identity.executable, '../../..') : identity.executable,
+      { ...identity, acceptedApplications: [edition.application] },
+    );
     return new UpdateService({
       currentVersion,
       cacheRoot: join(options.configRoot, 'electron/updates'),
       policy,
+      initialRegion: options.initialRegion,
       emit: options.emit,
       autoDownload: options.autoDownload,
       confirmInstall: options.confirmInstall

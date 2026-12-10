@@ -1,14 +1,16 @@
 // Boot login screen, shared browser sign-in flow, and identity KV seeding.
 //
 // Fresh installs (neither `klaus-auth.json` nor `klaus-guest-mode` on disk) land
-// on `#login-screen` in a compact 900x600 window; users either sign in through
-// the browser or choose "Continue as guest" (`klausAuth.guestEnter`) to persist
-// the guest marker and enter the workbench. Guests who later decide to sign in
-// from inside the workbench use `sidebar/guest-signin.ts`, which shares
+// on `#login-screen` in a compact 900x600 window; users choose their service
+// region, sign in through the browser, or choose "Continue as guest"
+// (`klausAuth.guestEnter`) to persist the guest marker and enter the workbench.
+// Guests who later decide to sign in from inside the workbench use
+// `sidebar/guest-signin.ts` or `ProfilePage.tsx`, which share
 // `beginAccountLogin()` without shrinking the window or disturbing active turns.
 // Auto-update UI lives in `app/update`.
 
-import { loadDesktopDistribution, desktopServiceUrl } from '../app/distribution'
+import { isServerRegion, type ServerRegion } from '../../../shared/cloud-region'
+import { loadDesktopDistribution, reloadDesktopDistribution, desktopServiceUrl } from '../app/distribution'
 import { writeClipboardText } from '../clipboard'
 import { t as tt } from '../i18n'
 import { serializeIdentityWrite } from '../pages/profile/identity-store'
@@ -21,12 +23,27 @@ export interface KlausUser {
   avatarUrl?: string
 }
 
+export interface KlausRegionInfo {
+  region?: string
+  manual?: boolean
+  switchable?: boolean
+}
+
+interface KlausAuthUpdatedPayload {
+  user?: KlausUser | null
+  keepWorkbench?: boolean
+  signedOut?: boolean
+  region?: string
+}
+
 interface KlausAuthApi {
   klausAuth?: {
     login: () => Promise<{ ok?: boolean; error?: string; user?: KlausUser } | null>
     cancelLogin?: () => Promise<unknown>
     guestEnter?: () => Promise<{ ok?: boolean; error?: string } | null>
     loginWindow?: (active: boolean) => Promise<unknown>
+    region?: () => Promise<KlausRegionInfo | null>
+    setRegion?: (region: ServerRegion) => Promise<(KlausRegionInfo & { ok?: boolean; error?: string; signedOut?: boolean }) | null>
   }
   settings: {
     kv: {
@@ -35,7 +52,8 @@ interface KlausAuthApi {
   }
   on?: {
     klausAuthLoginPending?: (cb: (payload: { url?: string }) => void) => unknown
-    klausAuthUpdated?: (cb: (payload: { user?: KlausUser | null }) => void) => unknown
+    klausAuthUpdated?: (cb: (payload: KlausAuthUpdatedPayload) => void) => unknown
+    preferencesChanged?: (cb: (payload: { key?: string; value?: string }) => void) => unknown
   }
 }
 
@@ -55,6 +73,10 @@ interface LoginDom {
   loginCopyLinkBtn: HTMLButtonElement | null
   loginCancelBtn: HTMLButtonElement | null
   loginGuestBtn: HTMLButtonElement | null
+  loginRegionWrap: HTMLElement | null
+  loginRegionBtn: HTMLButtonElement | null
+  loginRegionLabel: HTMLElement | null
+  loginRegionMenu: HTMLElement | null
   loginLangBtn: HTMLButtonElement | null
   loginLangLabel: HTMLElement | null
   loginLangMenu: HTMLElement | null
@@ -75,6 +97,10 @@ function queryDom(): LoginDom {
     loginCopyLinkBtn: document.getElementById('login-copy-link') as HTMLButtonElement | null,
     loginCancelBtn: document.getElementById('login-cancel') as HTMLButtonElement | null,
     loginGuestBtn: document.getElementById('login-guest') as HTMLButtonElement | null,
+    loginRegionWrap: document.getElementById('login-region-wrap'),
+    loginRegionBtn: document.getElementById('login-region-btn') as HTMLButtonElement | null,
+    loginRegionLabel: document.getElementById('login-region-label'),
+    loginRegionMenu: document.getElementById('login-region-menu'),
     loginLangBtn: document.getElementById('login-lang-btn') as HTMLButtonElement | null,
     loginLangLabel: document.getElementById('login-lang-label'),
     loginLangMenu: document.getElementById('login-lang-menu'),
@@ -86,6 +112,8 @@ let loginScreenOpen = false
 let loginBusy = false
 let loginRetry = false
 let pendingLoginUrl = ''
+let currentLoginRegion: ServerRegion = 'domestic'
+let regionSwitchable = true
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
 let boundRoot: HTMLElement | null = null
 let globalListenersBound = false
@@ -149,6 +177,76 @@ function syncLoginLangLabel(): void {
   loginLangLabel.textContent = cur === 'zh' ? '中文' : 'English'
 }
 
+function syncLoginRegionUi(): void {
+  const { loginRegionWrap, loginRegionBtn, loginRegionLabel, loginRegionMenu } = queryDom()
+  if (loginRegionWrap) {
+    loginRegionWrap.hidden = !regionSwitchable
+  }
+  if (loginRegionLabel) {
+    loginRegionLabel.textContent = currentLoginRegion === 'international'
+      ? tt('cloud_region_international')
+      : tt('cloud_region_domestic')
+  }
+  if (loginRegionBtn && loginRegionMenu) {
+    const open = !loginRegionMenu.classList.contains('hidden')
+    loginRegionBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+  }
+  const options = loginRegionMenu?.querySelectorAll?.('button[data-region]')
+  if (options) {
+    for (const option of Array.from(options)) {
+      const region = (option as HTMLElement).dataset.region
+      option.setAttribute('aria-selected', region === currentLoginRegion ? 'true' : 'false')
+    }
+  }
+}
+
+async function refreshLoginRegion(): Promise<void> {
+  const reader = klausApi()?.klausAuth?.region
+  if (typeof reader !== 'function') {
+    syncLoginRegionUi()
+    return
+  }
+  try {
+    const status = await reader()
+    if (status && isServerRegion(status.region)) {
+      currentLoginRegion = status.region
+    }
+    if (status && typeof status.switchable === 'boolean') {
+      regionSwitchable = status.switchable
+    }
+  } catch {
+    // Keep last known region UI when IPC is unavailable in unit tests.
+  }
+  syncLoginRegionUi()
+}
+
+async function selectLoginRegion(region: ServerRegion): Promise<void> {
+  if (!regionSwitchable) return
+  currentLoginRegion = region
+  setLoginMessage('')
+  syncLoginRegionUi()
+  try {
+    const res = await klausApi()?.klausAuth?.setRegion?.(region)
+    if (res && isServerRegion(res.region)) {
+      currentLoginRegion = res.region
+    }
+    if (res && typeof res.switchable === 'boolean') {
+      regionSwitchable = res.switchable
+    }
+    await reloadDesktopDistribution().catch(() => {})
+  } catch {
+    // Region label settles back on next status read if the call failed.
+  }
+  syncLoginRegionUi()
+}
+
+function closeLoginMenus(): void {
+  const dom = queryDom()
+  dom.loginLangMenu?.classList.add('hidden')
+  dom.loginRegionMenu?.classList.add('hidden')
+  dom.loginRegionBtn?.setAttribute('aria-expanded', 'false')
+}
+
 export function showLoginScreen(): void {
   const dom = queryDom()
   if (!dom.loginScreen) return
@@ -165,7 +263,8 @@ export function showLoginScreen(): void {
   setLoginMessage('')
   syncLoginControls()
   syncLoginLangLabel()
-  dom.loginLangMenu?.classList.add('hidden')
+  syncLoginRegionUi()
+  closeLoginMenus()
   dom.loginScreen.hidden = false
   dom.loginScreen.style.display = 'flex'
   if (dom.appEl) dom.appEl.style.visibility = 'hidden'
@@ -174,6 +273,7 @@ export function showLoginScreen(): void {
     void klausApi()?.klausAuth?.loginWindow?.(true)?.catch?.(() => {})
   }
   startLoginVisual()
+  void refreshLoginRegion()
   void loadDesktopDistribution()
 }
 
@@ -188,7 +288,7 @@ export function hideLoginScreen(): void {
     clearTimeout(copyResetTimer)
     copyResetTimer = null
   }
-  dom.loginLangMenu?.classList.add('hidden')
+  closeLoginMenus()
   if (dom.loginScreen) {
     dom.loginScreen.hidden = true
     dom.loginScreen.style.display = 'none'
@@ -206,8 +306,8 @@ async function enterWorkbenchFromLogin(): Promise<void> {
 }
 
 // Shared account sign-in kernel: opens the browser authorization page and polls
-// the host until completion or cancellation. Used by both `#login-screen` and
-// `sidebar/guest-signin.ts`.
+// the host until completion or cancellation. Used by `#login-screen`,
+// `sidebar/guest-signin.ts`, and `ProfilePage.tsx`.
 export async function beginAccountLogin(): Promise<{ ok?: boolean; error?: string; user?: KlausUser } | null> {
   try {
     return (await klausApi()?.klausAuth?.login()) ?? null
@@ -223,7 +323,7 @@ async function startLoginFromScreen(): Promise<void> {
   loginRetry = false
   pendingLoginUrl = ''
   syncLoginControls()
-  await loadDesktopDistribution()
+  await reloadDesktopDistribution().catch(() => {})
   const res = await beginAccountLogin()
   if (res?.ok) {
     if (res.user) await seedIdentityKv(res.user)
@@ -240,7 +340,7 @@ async function startLoginFromScreen(): Promise<void> {
   }
   loginRetry = true
   syncLoginControls()
-  setLoginMessage(tt('login_failed_prefix') + accountLoginErrorText(res?.error, tt))
+  setLoginMessage(tt('login_failed_prefix') + accountLoginErrorText(res?.error, tt, currentLoginRegion))
 }
 
 async function enterAsGuest(): Promise<void> {
@@ -307,6 +407,22 @@ export async function seedIdentityKv(user: KlausUser | null | undefined): Promis
   })
 }
 
+export async function clearCloudIdentityKv(): Promise<void> {
+  return serializeIdentityWrite(async () => {
+    try {
+      const kv = klausApi()?.settings.kv
+      if (!kv) return
+      await Promise.all([
+        kv.set('display_name', ''),
+        kv.set('avatar_data_url', ''),
+        kv.set('email', ''),
+      ])
+    } catch {
+      /* kv best-effort */
+    }
+  })
+}
+
 function bindLoginDomControls(): void {
   const dom = queryDom()
   if (!dom.loginScreen || boundRoot === dom.loginScreen) return
@@ -316,8 +432,10 @@ function bindLoginDomControls(): void {
   // when the user switches languages mid-wait or on retry.
   dom.loginBtnLabel?.removeAttribute('data-i18n')
   dom.loginCopyLinkBtn?.removeAttribute('data-i18n')
+  dom.loginRegionLabel?.removeAttribute('data-i18n')
   syncLoginControls()
   syncLoginLangLabel()
+  syncLoginRegionUi()
 
   dom.loginBtn?.addEventListener('click', () => {
     if (dom.loginBtn?.disabled) return
@@ -332,21 +450,41 @@ function bindLoginDomControls(): void {
   dom.loginCancelBtn?.addEventListener('click', () => {
     void klausApi()?.klausAuth?.cancelLogin?.()
   })
+  dom.loginRegionBtn?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    const current = queryDom()
+    current.loginLangMenu?.classList.add('hidden')
+    const open = !(current.loginRegionMenu?.classList.toggle('hidden') ?? true)
+    current.loginRegionBtn?.setAttribute('aria-expanded', open ? 'true' : 'false')
+  })
+  dom.loginRegionMenu?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    const opt = (e.target as Element | null)?.closest?.('button[data-region]') as HTMLElement | null
+    if (!opt) return
+    const region = opt.dataset.region
+    closeLoginMenus()
+    if (!isServerRegion(region)) return
+    void selectLoginRegion(region)
+  })
   dom.loginLangBtn?.addEventListener('click', (e) => {
     e.stopPropagation()
-    queryDom().loginLangMenu?.classList.toggle('hidden')
+    const current = queryDom()
+    current.loginRegionMenu?.classList.add('hidden')
+    current.loginRegionBtn?.setAttribute('aria-expanded', 'false')
+    current.loginLangMenu?.classList.toggle('hidden')
   })
   dom.loginLangMenu?.addEventListener('click', (e) => {
     e.stopPropagation()
     const opt = (e.target as Element | null)?.closest?.('button[data-lang]') as HTMLElement | null
     if (!opt) return
     const lang = opt.dataset.lang
-    queryDom().loginLangMenu?.classList.add('hidden')
+    closeLoginMenus()
     if (!lang) return
     const setLanguage = (window as unknown as { setLanguage?: (code: string) => void }).setLanguage
     if (typeof setLanguage === 'function') setLanguage(lang)
     document.documentElement.lang = lang
     syncLoginLangLabel()
+    syncLoginRegionUi()
     syncLoginControls()
     void klausApi()?.settings.kv.set('language', lang)?.catch?.(() => {})
   })
@@ -358,19 +496,23 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
   w.seedIdentityKv = seedIdentityKv
   w.showLoginScreen = showLoginScreen
   w.hideLoginScreen = hideLoginScreen
+  currentLoginRegion = 'domestic'
+  regionSwitchable = true
 
   bindLoginDomControls()
+  void refreshLoginRegion()
 
   if (!globalListenersBound) {
     globalListenersBound = true
     document.addEventListener('click', () => {
-      queryDom().loginLangMenu?.classList.add('hidden')
+      closeLoginMenus()
     })
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') queryDom().loginLangMenu?.classList.add('hidden')
+      if (e.key === 'Escape') closeLoginMenus()
     })
     window.addEventListener('klaus:lang-change', () => {
       syncLoginLangLabel()
+      syncLoginRegionUi()
       syncLoginControls()
     })
 
@@ -380,7 +522,20 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
       syncLoginControls()
     })
 
-    klausApi()?.on?.klausAuthUpdated?.(async ({ user }) => {
+    klausApi()?.on?.preferencesChanged?.(({ key, value }) => {
+      if (key === 'server_region' && isServerRegion(value)) {
+        currentLoginRegion = value
+        syncLoginRegionUi()
+        void reloadDesktopDistribution().catch(() => {})
+      }
+    })
+
+    klausApi()?.on?.klausAuthUpdated?.(async ({ user, keepWorkbench, signedOut, region }) => {
+      if (isServerRegion(region)) {
+        currentLoginRegion = region
+        syncLoginRegionUi()
+      }
+      await reloadDesktopDistribution().catch(() => {})
       if (user) {
         await seedIdentityKv(user)
         const bootstrapProfile = (window as unknown as { bootstrapProfile?: () => Promise<void> }).bootstrapProfile
@@ -388,6 +543,12 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
         if (isLoginScreenVisible()) {
           await enterWorkbenchFromLogin()
         }
+      } else if (keepWorkbench) {
+        if (signedOut) {
+          await clearCloudIdentityKv()
+        }
+        const bootstrapProfile = (window as unknown as { bootstrapProfile?: () => Promise<void> }).bootstrapProfile
+        if (typeof bootstrapProfile === 'function') await bootstrapProfile()
       } else {
         showLoginScreen()
       }

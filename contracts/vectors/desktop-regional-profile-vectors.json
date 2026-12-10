@@ -11,5 +11,30 @@
   "windowsLegacyMigration": "legacy-identity-compatible-other-editions-disabled-by-trusted-option",
   "externalSubscriptionImport": "real-user-home-preserved-explicit-imports-unchanged",
   "mcpNamespace": "allow-only-the-agent-engine-namespace-family-without-cross-namespace-fallback-and-refuse-namespaces-an-older-addon-cannot-isolate",
-  "_change": "Editions became data: legacyIdentity and chromeDiscoveryName now carry the per-edition differences that were id comparisons, so an edition defined outside the repository needs no code change."
+  "dynamicCloudRegions": {
+    "signedInAccount": "highest-priority-preserves-bound-region",
+    "manualOverride": "persists-server-region-and-manual-flag",
+    "customEnterpriseEdition": "locked-to-edition-server-url-not-switchable",
+    "defaultLocaleCases": [
+      { "locale": "zh-CN", "timeZone": "Asia/Shanghai", "expected": "domestic" },
+      { "locale": "en-US", "timeZone": "America/New_York", "expected": "international" },
+      { "locale": "zh-SG", "timeZone": "Asia/Singapore", "expected": "international" },
+      { "locale": "zh-HK", "timeZone": "Asia/Hong_Kong", "expected": "international" },
+      { "locale": "zh-TW", "timeZone": "Asia/Taipei", "expected": "international" },
+      { "locale": "ja-JP", "timeZone": "Asia/Tokyo", "expected": "international" },
+      { "locale": "en-GB", "timeZone": "Europe/London", "expected": "international" },
+      { "locale": "zh", "timeZone": "Asia/Shanghai", "expected": "domestic" },
+      { "locale": "en", "timeZone": "Europe/Berlin", "expected": "international" }
+    ]
+  },
+  "legacyInternationalMigration": {
+    "fullMode": "copies-profile-pins-international-prefixes-sqlite-keeps-legacy-backup",
+    "mergedMode": "preserves-existing-domestic-sessions-and-auth-while-merging-missing-assets",
+    "keychainCopy": "idempotent-additive-copy-from-agent-engine-international-to-agent-engine"
+  },
+  "cloudAccountScoping": {
+    "domestic": "raw-account-id",
+    "international": "international:<accountId>"
+  },
+  "_change": "Unified single-package desktop runtime switches between domestic and international cloud regions dynamically, scopes SQLite account caches by region, and migrates legacy ~/.klaus-international profiles and keychain items non-destructively."
 }

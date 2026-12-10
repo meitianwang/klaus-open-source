@@ -632,6 +632,9 @@ export const LIBRARY: Record<string, string> = {
   // —— 静态骨架（index.html/artifact.html，由 static-mount 填入 [data-kls-icon] 槽位） ——
   // titlebar / 登录屏 / 右缘 rail
   'login-lang-caret': shell(caretDownSvg, { size: 10 }),
+  'login-region-globe': shell(globeSvg, { size: 14, cls: 'login-region-globe' }),
+  'login-menu-check': shell(checkSvg, { size: 13, cls: 'login-menu-check' }),
+  'cloud-region-globe': shell(globeSvg, { size: 14 }),
   'titlebar-sidebar-toggle': shell(sidebarSimpleSvg, { size: 18, cls: 'sidebar-toggle-icon-expanded' }),
   'titlebar-panel-toggle': shell(sidebarSimpleSvg, { size: 18 }),
   'titlebar-search': shell(magnifyingGlassSvg, { size: 18 }),

@@ -27,7 +27,11 @@ import { friendConversationGroupForSession, friendConversationGroups } from './f
 interface Context { account: MobileAccount; signal: AbortSignal; check(): void; }
 export interface FriendsDeps {
   protocol?: string;
-  configRoot: string; serverURL: string; account(): MobileAccount | undefined; enabled(): boolean;
+  configRoot: string;
+  serverURL: string | (() => string);
+  scopeAccount?: (accountId: string) => string;
+  account(): MobileAccount | undefined;
+  enabled(): boolean;
   sessions: Pick<SessionService, 'newSession' | 'deliverDelegation' | 'interrupt' | 'sendAndWait' | 'retireFriendTaskSession' | 'retireIdleFriendTaskSession' | 'threadRow'> & Partial<Pick<SessionService, 'friendTurnId' | 'deliverFriendFollowUp' | 'captureFriendContinuation' | 'send'>> & { canReuseFriendTaskSession?(id: string): boolean };
   /** Bind an existing conversation to the location a new approval chose, before
    *  its engine session is rebuilt; the paired conversation keeps serving the pair. */
@@ -168,13 +172,14 @@ export class FriendsService {
   private readonly directory=new Map<string,string>();
   constructor(private readonly deps: FriendsDeps) {
     if (deps.protocol !== undefined && !isDesktopProtocol(deps.protocol)) throw new Error('Invalid desktop protocol');
-    relayURL(deps.serverURL); this.tasks = new FriendTaskStore(deps.configRoot);
+    relayURL(typeof deps.serverURL === 'function' ? deps.serverURL() : deps.serverURL);
+    this.tasks = new FriendTaskStore(deps.configRoot, deps.scopeAccount);
     deactivateAllFriendSessions(deps.configRoot);
     // A reply that failed while this computer was off resumes its backoff here;
     // the first online observation then sends it without waiting for a timer.
     const account = deps.account();
     if (account) for (const task of this.tasks.list(account.userId)) if (task.replyError && !PERMANENT_REPLY_FAILURE.test(task.replyError)) this.armReplyRetry(task, 0);
-    this.messages = new FriendMessageStore(deps.configRoot);
+    this.messages = new FriendMessageStore(deps.configRoot, deps.scopeAccount);
     this.inboxTimer = setInterval(() => {
       // The friends switch pauses every background drain; queued state resumes when it returns.
       if (!friendsEnabled(this.deps.configRoot)) return;
@@ -182,6 +187,12 @@ export class FriendsService {
       const account = this.deps.account(); if (account) this.resumeAutoHandoffs(account.userId);
     }, 5000);
     this.inboxTimer.unref();
+  }
+  private resolveServerURL(): string {
+    return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
+  }
+  private scopedAccountId(accountId: string): string {
+    return this.deps.scopeAccount ? this.deps.scopeAccount(accountId) : accountId;
   }
   private now(): number { return this.deps.now?.() ?? Date.now(); }
   /** The newest message this friend sent into a conversation. A new message from
@@ -218,7 +229,7 @@ export class FriendsService {
     if (!account || !sessionId) return undefined;
     const task = this.tasks.list(account.userId).find(row => row.threadId === sessionId || row.ownerChatThreadId === sessionId);
     if (task?.friendId) return task.friendId;
-    return friendConversationGroupForSession(this.deps.configRoot, sessionId, account.userId)?.friendshipId;
+    return friendConversationGroupForSession(this.deps.configRoot, sessionId, this.scopedAccountId(account.userId))?.friendshipId;
   }
   /** The conversation id when it still exists, so a deleted one is never addressed. */
   private async liveThread(threadId: string | null | undefined): Promise<string | undefined> {
@@ -230,7 +241,7 @@ export class FriendsService {
    *  friend, which opens with a note saying where the earlier messages went. */
   private async replacementThread(context: Context, friend: FriendSummary, deleted: string, friendSource: string, arrivedAt?: number): Promise<string> {
     const session = object(await this.deps.sessions.newSession({
-      friendConversationGroup: { accountId: context.account.userId, friendshipId: friend.id, friendUserId: friend.userId },
+      friendConversationGroup: { accountId: this.scopedAccountId(context.account.userId), friendshipId: friend.id, friendUserId: friend.userId },
       hostMetadata: { friend: { friendshipId: friend.id, userId: friend.userId, displayName: friend.displayName } },
     }));
     const threadId = id(session.id, 'threadId');
@@ -1211,7 +1222,7 @@ export class FriendsService {
   }
   private avatarURL(value: unknown): string | null {
     if (typeof value !== 'string' || !value || value.length > 4096) return null;
-    try { const url = new URL(value, this.deps.serverURL); return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null; }
+    try { const url = new URL(value, this.resolveServerURL()); return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null; }
     catch { return null; }
   }
   /** The owner's own add-me card: the registered email is the only key the
@@ -1327,7 +1338,7 @@ export class FriendsService {
       if(scope&&(scope.accountId!==context.account.userId||scope.friendshipId!==friendId))failure('FRIEND_SCOPE_DENIED','The message does not belong to this friendship');
       const friend=await this.accepted(context,friendId,false);
       const session=object(await this.deps.sessions.newSession({
-        friendConversationGroup:{accountId:context.account.userId,friendshipId:friend.id,friendUserId:friend.userId},
+        friendConversationGroup:{accountId:this.scopedAccountId(context.account.userId),friendshipId:friend.id,friendUserId:friend.userId},
         hostMetadata:{friend:{friendshipId:friend.id,userId:friend.userId,displayName:friend.displayName}},
       }));
       context.check();
@@ -1647,7 +1658,7 @@ export class FriendsService {
       const paired=this.tasks.chatSession(context.account.userId,friend.id,message.sourceThreadId);
       const threadId=await this.liveThread(answered) ?? await this.liveThread(paired)
         ?? (answered||paired ? await this.replacementThread(context,friend,(answered||paired)!,message.sourceThreadId,message.sentAt) : id(object(await this.deps.sessions.newSession({
-          friendConversationGroup:{accountId:context.account.userId,friendshipId:friend.id,friendUserId:friend.userId},
+          friendConversationGroup:{accountId:this.scopedAccountId(context.account.userId),friendshipId:friend.id,friendUserId:friend.userId},
           hostMetadata:{friend:{friendshipId:friend.id,userId:friend.userId,displayName:friend.displayName}},
         })).id,'threadId'));
       this.tasks.saveChatSession(context.account.userId,friend.id,message.sourceThreadId,threadId);
@@ -1691,7 +1702,7 @@ export class FriendsService {
         ?? await this.liveThread(this.tasks.chatSession(context.account.userId, friend.id, message.sourceThreadId));
       if (paired) this.tasks.saveChatSession(context.account.userId, friend.id, message.sourceThreadId, paired);
       const incomingConversation = paired && (friendSessionScope(this.deps.configRoot, paired)
-        || withSettingsDb(this.deps.configRoot, db => friendConversationGroups(db, [paired], context.account.userId).get(paired)));
+        || withSettingsDb(this.deps.configRoot, db => friendConversationGroups(db, [paired], this.scopedAccountId(context.account.userId)).get(paired)));
       const ownerChat = paired && !incomingConversation && policy !== 'reject' ? paired : undefined;
       if (ownerChat) {
         this.tasks.update(context.account.userId, admitted.task.id, ['pending'], { ownerChatThreadId: ownerChat });
@@ -2043,7 +2054,7 @@ export class FriendsService {
     context.check();
     const deviceId = await (this.deps.deviceId?.(context.account.userId) ?? mobileDeviceId(this.deps.configRoot, context.account.userId, process.platform, () => readMobileMachineIdentifier(process.platform)));
     context.check();
-    const response = await (this.deps.fetch ?? fetch)(this.deps.serverURL.replace(/\/$/u, '') + '/api/friends/request', {
+    const response = await (this.deps.fetch ?? fetch)(this.resolveServerURL().replace(/\/$/u, '') + '/api/friends/request', {
       method: 'POST', headers: { authorization: 'Bearer ' + context.account.token, 'content-type': 'application/json', 'x-klaus-device-id': deviceId },
       body: JSON.stringify(args), signal: context.signal, redirect: 'error',
     });
