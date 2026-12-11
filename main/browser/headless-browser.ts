@@ -11,7 +11,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
-import { HEADLESS_DEVTOOLS_PREFIX, normalizeHeadlessBrowserArgs } from './headless-browser-protocol';
+import {
+  absorbPipeErrors,
+  HEADLESS_DEVTOOLS_PREFIX,
+  normalizeHeadlessBrowserArgs,
+  safePipeWrite,
+} from './headless-browser-protocol';
 
 interface TargetInfo {
   targetId: string;
@@ -58,6 +63,15 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
   const userDataDir = normalized.userDataDir ?? ownedProfileDir!;
 
   let exited = false;
+  // stderr is a pipe owned by the launcher, which can exit or close it at any
+  // moment. Without a listener, the asynchronous EPIPE from a late write becomes
+  // an uncaught exception, which this hidden Electron process would surface as a
+  // native modal error alert.
+  absorbPipeErrors(process.stderr);
+  absorbPipeErrors(process.stdout);
+  const writeStderr = (text: string): void => {
+    if (!exited) safePipeWrite(process.stderr, text);
+  };
   const cleanExit = (code: number): void => {
     if (exited) return;
     exited = true;
@@ -66,6 +80,12 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
     }
     app.exit(code);
   };
+
+  // A hidden background instance must never block on a modal error alert. A
+  // listener here replaces the default alert; the failure is reported on stderr.
+  process.on('uncaughtException', error => {
+    writeStderr(`headless browser uncaught exception: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  });
 
   if (app.dock) app.dock.hide();
   app.setPath('userData', userDataDir);
@@ -81,7 +101,7 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
   process.stdin.resume();
   process.stdin.once('end', () => cleanExit(0));
   process.stdin.once('close', () => cleanExit(0));
-  process.stdin.once('error', () => cleanExit(0));
+  process.stdin.on('error', () => cleanExit(0));
   process.on('SIGTERM', () => cleanExit(0));
   process.on('SIGINT', () => cleanExit(0));
 
@@ -89,7 +109,9 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
   app.on('window-all-closed', () => {});
 
   void app.whenReady().then(async () => {
+    if (exited) return;
     const { port: innerPort, wsPath } = await readDevToolsActivePort(userDataDir);
+    if (exited) return;
     const windowsByTarget = new Map<string, BrowserWindow>();
     const contextSessions = new Map<string, { sess: Session; seedWin: BrowserWindow }>();
     let targetChain: Promise<void> = Promise.resolve();
@@ -106,7 +128,13 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
       webPreferences: { sandbox: false, backgroundThrottling: false },
     });
     await initialWin.loadURL('about:blank');
+    if (exited) return;
 
+    const respondUpstreamFailure = (res: { destroyed: boolean; writableEnded: boolean; headersSent: boolean; writeHead(statusCode: number): unknown; end(): unknown }): void => {
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    };
     const server = createServer((req, res) => {
       const outerPort = (server.address() as AddressInfo | null)?.port ?? innerPort;
       const upstreamReq = httpRequest(
@@ -114,7 +142,9 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
         upstreamRes => {
           const chunks: Buffer[] = [];
           upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk));
+          upstreamRes.on('error', () => respondUpstreamFailure(res));
           upstreamRes.on('end', () => {
+            if (res.destroyed || res.writableEnded) return;
             const body = Buffer.concat(chunks).toString('utf8').replaceAll(`127.0.0.1:${innerPort}`, `127.0.0.1:${outerPort}`);
             res.writeHead(upstreamRes.statusCode ?? 200, {
               ...upstreamRes.headers,
@@ -124,11 +154,15 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
           });
         },
       );
-      upstreamReq.on('error', () => { res.writeHead(502); res.end(); });
+      req.on('error', () => upstreamReq.destroy());
+      res.on('error', () => upstreamReq.destroy());
+      upstreamReq.on('error', () => respondUpstreamFailure(res));
       req.pipe(upstreamReq);
     });
+    server.on('error', () => cleanExit(1));
 
     const wss = new WebSocketServer({ server });
+    wss.on('error', () => {});
     wss.on('connection', (clientWs: WebSocket, req: IncomingMessage) => {
       const upstream = new WebSocket(`ws://127.0.0.1:${innerPort}${req.url ?? wsPath}`);
       let internalSeq = 1_000_000_000;
@@ -351,20 +385,35 @@ export function runHeadlessBrowser(argv: readonly string[] = process.argv): void
         if (upstream.readyState === WebSocket.OPEN) upstream.send(text);
       });
 
-      clientWs.on('close', () => {
-        for (const waiter of pendingInternal.values()) waiter.reject(new Error('Client disconnected'));
+      const failPendingInternal = (reason: string): void => {
+        for (const waiter of pendingInternal.values()) waiter.reject(new Error(reason));
         pendingInternal.clear();
+      };
+      clientWs.on('close', () => {
+        failPendingInternal('Client disconnected');
         upstream.close();
       });
-      upstream.on('close', () => clientWs.close());
-      upstream.on('error', () => clientWs.close());
+      clientWs.on('error', () => {
+        failPendingInternal('Client socket error');
+        upstream.close();
+      });
+      upstream.on('close', () => {
+        failPendingInternal('Upstream DevTools closed');
+        clientWs.close();
+      });
+      upstream.on('error', () => {
+        failPendingInternal('Upstream DevTools socket error');
+        clientWs.close();
+      });
     });
 
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    if (exited) return;
     const outerPort = (server.address() as AddressInfo).port;
-    process.stderr.write(`\n${HEADLESS_DEVTOOLS_PREFIX}DevTools listening on ws://127.0.0.1:${outerPort}${wsPath}\n`);
+    writeStderr(`\n${HEADLESS_DEVTOOLS_PREFIX}DevTools listening on ws://127.0.0.1:${outerPort}${wsPath}\n`);
   }).catch(error => {
-    process.stderr.write(`headless browser startup failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    if (exited) return;
+    writeStderr(`headless browser startup failed: ${error instanceof Error ? error.message : String(error)}\n`);
     cleanExit(1);
   });
 }

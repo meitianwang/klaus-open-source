@@ -92,3 +92,49 @@ export function isLauncherParentAlive(probe: ParentLivenessProbe): boolean {
   }
   return isPidAlive(initialParentPid);
 }
+
+export interface PipeWritableLike {
+  readonly destroyed?: boolean;
+  readonly writable?: boolean;
+  readonly writableEnded?: boolean;
+  on?(event: 'error', listener: (error: NodeJS.ErrnoException) => void): unknown;
+  write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
+}
+
+const guardedPipeStreams = new WeakSet<object>();
+
+/**
+ * Attach an idempotent `'error'` listener so an asynchronous `EPIPE` or
+ * `ECONNRESET` on a closed parent or child pipe never surfaces as an unhandled
+ * main-process exception.
+ */
+export function absorbPipeErrors(
+  stream: { on?(event: 'error', listener: (error: NodeJS.ErrnoException) => void): unknown } | null | undefined,
+  onError?: (error: NodeJS.ErrnoException) => void,
+): void {
+  if (!stream || typeof stream.on !== 'function') return;
+  if (!onError) {
+    if (guardedPipeStreams.has(stream)) return;
+    guardedPipeStreams.add(stream);
+    stream.on('error', () => {});
+    return;
+  }
+  stream.on('error', onError);
+}
+
+/**
+ * Best-effort write to a stdio or debugging pipe whose peer may close
+ * asynchronously during startup or teardown.
+ */
+export function safePipeWrite(stream: PipeWritableLike | null | undefined, chunk: string | Uint8Array): boolean {
+  if (!stream || stream.destroyed || stream.writableEnded || stream.writable === false) {
+    return false;
+  }
+  absorbPipeErrors(stream);
+  try {
+    stream.write(chunk, () => {});
+    return true;
+  } catch {
+    return false;
+  }
+}

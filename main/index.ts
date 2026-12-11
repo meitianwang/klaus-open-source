@@ -17,7 +17,10 @@ import { DesktopInstanceGuard, instanceActivation, type InstanceActivation } fro
 import { ensureSystemFileAssociations } from './app/file-associations';
 import { notificationProbeRequested, runNotificationProbe } from './app/notifications';
 import { runHeadlessBrowser } from './browser/headless-browser';
-import { headlessBrowserRequested } from './browser/headless-browser-protocol';
+import { absorbPipeErrors, headlessBrowserRequested, safePipeWrite } from './browser/headless-browser-protocol';
+
+absorbPipeErrors(process.stdout);
+absorbPipeErrors(process.stderr);
 
 function startDesktopApplication(): void {
 const edition = currentDesktopEdition();
@@ -87,7 +90,7 @@ const notificationProbe = notificationProbeRequested();
 const guard = notificationProbe ? undefined : acquireInstance();
 if (notificationProbe) {
   void app.whenReady().then(async () => { app.exit((await runNotificationProbe()) ? 0 : 1); })
-    .catch(error => { process.stderr.write(`notification probe failed: ${String(error)}\n`); app.exit(1); });
+    .catch(error => { safePipeWrite(process.stderr, `notification probe failed: ${String(error)}\n`); app.exit(1); });
 } else if (guard) {
   const activeConfigRoot = configRootFrom();
   const defaultConfigRoot = join(userInfo().homedir, edition.configDirectory);

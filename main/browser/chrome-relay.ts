@@ -33,7 +33,11 @@ export class ChromeRelay extends EventEmitter {
           if (typeof message.id === 'number' && message.method === 'ping') {
             // The extension's liveness heartbeat reaches the app through the
             // native host; answering here is what proves the controller lives.
-            this.socket.write(chromeFrame({ jsonrpc: '2.0', id: message.id, result: 'pong' }));
+            if (!this.closed && !this.socket.destroyed && !this.socket.writableEnded && this.socket.writable) {
+              this.socket.write(chromeFrame({ jsonrpc: '2.0', id: message.id, result: 'pong' }), error => {
+                if (error) this.close(error);
+              });
+            }
             continue;
           }
           if (typeof message.id === 'number' && message.method === undefined) {
@@ -46,7 +50,8 @@ export class ChromeRelay extends EventEmitter {
         }
       } catch (error) { this.close(error instanceof Error ? error : new Error(String(error))); }
     });
-    socket.once('close', () => this.close()); socket.once('error', error => this.close(error));
+    socket.once('close', () => this.close());
+    socket.on('error', error => this.close(error));
   }
 
   static async connect(endpoint: string, timeout = 1500): Promise<ChromeRelay> {
@@ -71,18 +76,32 @@ export class ChromeRelay extends EventEmitter {
       socket.once('connect', () => { clearTimeout(timer); socket.removeListener('error', error); resolveConnect(); });
     });
     const relay = new ChromeRelay(socket);
-    if (token) socket.write(chromeFrame({ klausToken: token }));
+    if (token && !relay.isClosed() && !socket.destroyed && !socket.writableEnded && socket.writable) {
+      socket.write(chromeFrame({ klausToken: token }), error => {
+        if (error) relay.close(error);
+      });
+    }
     return relay;
   }
 
   request(method: string, params: BrowserObject = {}, timeout = 30_000): Promise<Json> {
-    if (this.closed) return Promise.reject(new BrowserError('unavailable', 'The Chrome relay disconnected.'));
+    if (this.closed || this.socket.destroyed || this.socket.writableEnded || !this.socket.writable) {
+      return Promise.reject(new BrowserError('unavailable', 'The Chrome relay disconnected.'));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.requests.delete(id); reject(new BrowserError('timeout', `Chrome ${method} timed out.`)); }, timeout);
       this.requests.set(id, { resolve, reject, timer });
-      try { this.socket.write(chromeFrame({ jsonrpc: '2.0', id, method, params })); }
-      catch (error) { clearTimeout(timer); this.requests.delete(id); reject(error); }
+      try {
+        this.socket.write(chromeFrame({ jsonrpc: '2.0', id, method, params }), error => {
+          if (error) this.close(new BrowserError('unavailable', error.message || 'The Chrome relay disconnected.'));
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        this.requests.delete(id);
+        this.close(error instanceof Error ? error : new Error(String(error)));
+        reject(error);
+      }
     });
   }
 

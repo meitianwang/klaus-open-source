@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { VideoEditingRuntime } from '../main/video-editing/runtime';
 import {
   normalizeVideoEditorLanguage,
   VideoEditingService,
@@ -236,6 +237,41 @@ h.test('VideoEditingService prepareToClose skips unloaded, crashed, and deleted 
 
     await service.dispose(true);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+h.test('a media runtime that dies before a write rejects in-flight work and restarts on the next request', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-video-runtime-pipe-'));
+  const uncaught: unknown[] = [];
+  const onUncaught = (error: unknown): void => { uncaught.push(error); };
+  process.on('uncaughtException', onUncaught);
+  const pluginRoot = join(root, 'plugin');
+  mkdirSync(join(pluginRoot, 'runtime', 'host'), { recursive: true });
+  writeFileSync(join(pluginRoot, 'runtime', 'host', 'worker.mjs'), [
+    "import { createInterface } from 'node:readline';",
+    'createInterface({ input: process.stdin }).on(\'line\', line => {',
+    '  const request = JSON.parse(line);',
+    '  process.stdout.write(JSON.stringify({ id: request.id, result: { pid: process.pid, method: request.method } }) + \'\\n\');',
+    '  if (request.method === \'close\') process.exit(0);',
+    '});',
+  ].join('\n'));
+  const runtime = new VideoEditingRuntime(pluginRoot, join(root, 'data'));
+  try {
+    const first = await runtime.request('ping', {}, 5_000);
+    const firstPid = Number(first.pid);
+    ok(firstPid > 0, 'the worker answered');
+    process.kill(firstPid, 'SIGKILL');
+    // Keep Node from observing the exit so the next write reaches a dead pipe.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    await rejects(() => runtime.request('ping', {}, 5_000), /video runtime|EPIPE|write|stream/i);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const restarted = await runtime.request('ping', {}, 5_000);
+    ok(Number(restarted.pid) > 0 && Number(restarted.pid) !== firstPid, 'a fresh worker serves the next request');
+    equal(uncaught.length, 0, 'no uncaught pipe error escaped');
+  } finally {
+    await runtime.close();
+    process.removeListener('uncaughtException', onUncaught);
     rmSync(root, { recursive: true, force: true });
   }
 });

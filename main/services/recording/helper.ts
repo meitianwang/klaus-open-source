@@ -70,6 +70,7 @@ export class RecordingHelper {
     this.child = spawn(options.command.executable, options.command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       env: options.command.env ?? process.env });
     this.child.stdin.on('error', error => { this.broken ??= error; this.terminate(error); });
+    this.child.stderr.on('error', () => {});
     // The native helper only emits bounded diagnostic codes on stderr, never event data.
     this.child.stderr.on('data', value => { if (this.stderr.length < 512) this.stderr += String(value).slice(0, 512 - this.stderr.length); });
     this.closed = new Promise(resolve => {
@@ -144,7 +145,9 @@ export class RecordingHelper {
     if (data.length > 64 * 1024 || this.writes >= 8) return Promise.reject(new Error('recording-helper-command-limit'));
     this.writes++;
     const task = this.writeTail.then(async () => {
-      if (this.closing || this.broken) throw this.broken ?? new Error('recording-helper-closed');
+      if (this.closing || this.broken || this.child.stdin.destroyed || this.child.stdin.writableEnded || !this.child.stdin.writable) {
+        throw this.broken ?? new Error('recording-helper-closed');
+      }
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => this.terminate(new Error('recording-helper-write-timeout')), 5000);
         this.child.stdin.write(data, error => { clearTimeout(timer); error ? reject(error) : resolve(); });

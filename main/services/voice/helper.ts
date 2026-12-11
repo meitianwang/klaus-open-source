@@ -38,6 +38,7 @@ export class SpeechHelper {
     this.child = spawn(options.command.executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       env: options.command.env ?? process.env });
     this.child.stdin.on('error', error => { this.inputFailure = error; });
+    this.child.stderr.on('error', () => {});
     // stderr is diagnostic only and must never block the recognizer or retain transcripts.
     this.child.stderr.resume();
     this.closed = new Promise(resolve => {
@@ -100,7 +101,9 @@ export class SpeechHelper {
     this.nextAudioSeq += 1; this.writes += 1; this.bytes += bytes.length;
     const data = Buffer.from(bytes);
     const task = this.writeTail.then(async () => {
-      if (this.closing || this.inputFailure) throw this.inputFailure ?? new Error('speech-session-closed');
+      if (this.closing || this.inputFailure || this.child.stdin.destroyed || this.child.stdin.writableEnded || !this.child.stdin.writable) {
+        throw this.inputFailure ?? new Error('speech-session-closed');
+      }
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { this.inputFailure = new Error('speech-write-timeout'); this.close(); }, 5000);
         this.child.stdin.write(data, error => { clearTimeout(timer); error ? reject(error) : resolve(); });
@@ -113,7 +116,7 @@ export class SpeechHelper {
     if (this.ended) return;
     this.ended = true; await this.writeTail;
     if (this.inputFailure) throw this.inputFailure;
-    if (this.closing) return;
+    if (this.closing || this.child.stdin.destroyed || this.child.stdin.writableEnded) return;
     await new Promise<void>((resolve, reject) => this.child.stdin.end((error?: Error | null) => error ? reject(error) : resolve()));
   }
   close(): void {

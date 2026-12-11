@@ -251,25 +251,31 @@ export class DirectDesktopServer {
       socket.once('close', () => this.sockets.delete(socket));
     });
     server.on('upgrade', (req, socket, head) => {
+      // The HTTP server detaches its own socket error handler on upgrade; a peer
+      // reset while authorization is pending must not become an uncaught error.
+      socket.on('error', () => {});
+      const rejectUpgrade = (statusLine: string): void => {
+        if (!socket.destroyed && !socket.writableEnded && socket.writable) {
+          socket.write(`${statusLine}\r\nConnection: close\r\n\r\n`);
+        }
+        socket.destroy();
+      };
       void (async () => {
         try {
           if (this.closed || !this.deps.enabled() || (this.deps.canAcceptSocket && !this.deps.canAcceptSocket())) {
-            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 403 Forbidden');
             return;
           }
           const url = new URL(req.url || '/', 'https://localhost');
           if (url.pathname !== DIRECT_DESKTOP_WS_PATH) {
-            socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 404 Not Found');
             return;
           }
           const account = this.deps.account();
           const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
           const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
           if (!account?.token || !constantTimeTokenMatch(bearer, account.token)) {
-            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 401 Unauthorized');
             return;
           }
           const expectedDeviceId = await this.deps.deviceId();
@@ -277,8 +283,7 @@ export class DirectDesktopServer {
             ? req.headers['x-klaus-target-device-id'].trim()
             : '';
           if (expectedDeviceId && targetHeader && !constantTimeTokenMatch(targetHeader, expectedDeviceId)) {
-            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 403 Forbidden');
             return;
           }
           ws.handleUpgrade(req, socket, head, client => {

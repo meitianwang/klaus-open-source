@@ -292,6 +292,7 @@ export class EngineManager extends EventEmitter {
       slot.stderrTail = ((slot.stderrTail ?? '') + chunk.toString('utf8')).slice(-8192);
       this.emit('stderr', { generation, key, chunk });
     });
+    child.stderr?.on('error', () => {});
     child.stdin.on('error', (error) => {
       // A broken pipe is how an engine that already exited presents; the client's
       // close path fails every pending request at once.

@@ -306,6 +306,36 @@ h.test('close enforces a bounded deadline for an unresponsive helper', async () 
   assertEqual(alive, false, 'helper process exited after the close deadline');
 });
 
+h.test('a helper that dies before a write rejects cleanly instead of raising an uncaught EPIPE', async () => {
+  const key = fixtureKey();
+  const uncaught: unknown[] = [];
+  const onUncaught = (error: unknown): void => { uncaught.push(error); };
+  process.on('uncaughtException', onUncaught);
+  const adapter = adapterFor(key);
+  try {
+    await adapter.start();
+    const pid = adapter.pid;
+    assert(pid, 'helper pid is available');
+    process.kill(pid!, 'SIGKILL');
+    // Block the event loop so the kernel closes the helper's stdin while Node
+    // has not yet observed the exit: the next write lands on a dead pipe.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    await rejectsWithAnyCode(
+      adapter.decrypt(v10('after-crash', key), { kind: 'password' }),
+      ['helper_write_failed', 'helper_exited', 'helper_closed'],
+    );
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await rejectsWithAnyCode(
+      adapter.decrypt(v10('after-crash-again', key), { kind: 'password' }),
+      ['helper_closed', 'helper_write_failed', 'helper_exited'],
+    );
+  } finally {
+    await adapter.close();
+    process.removeListener('uncaughtException', onUncaught);
+  }
+  assertEqual(uncaught.length, 0, 'no uncaught pipe error escaped');
+});
+
 h.test('timeout kills the helper and returns a structured error', async () => {
   const key = fixtureKey();
   await withAdapter(key, { timeoutMs: 50, testDelayMs: 500 }, async adapter => {

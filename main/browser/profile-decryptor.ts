@@ -144,6 +144,17 @@ export class MacBrowserProfileDecryptor implements BrowserPasswordDecryptor {
     this.exitPromise = new Promise<void>(resolve => {
       child.once('exit', () => resolve());
     });
+    child.stdin.on('error', () => {
+      if (this.state !== 'closing' && this.state !== 'closed') {
+        this.fail('helper_write_failed', 'The browser decryption helper request could not be sent.');
+      }
+    });
+    child.stdout.on('error', () => {
+      if (this.state !== 'closing' && this.state !== 'closed') {
+        this.fail('helper_exited', 'The browser decryption helper output stream closed unexpectedly.');
+      }
+    });
+    child.stderr.on('error', () => {});
     child.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderrBytes += chunk.length;
@@ -232,7 +243,7 @@ export class MacBrowserProfileDecryptor implements BrowserPasswordDecryptor {
     timeoutMs = this.timeoutMs,
     failOnTimeout = true,
   ): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.control.delete(operation);
         if (failOnTimeout) this.fail('helper_timeout', 'The browser decryption helper timed out.');
@@ -240,17 +251,27 @@ export class MacBrowserProfileDecryptor implements BrowserPasswordDecryptor {
       }, Math.max(1, timeoutMs));
       this.control.set(operation, { resolve, reject, timer });
     });
+    // A write failure can reject this control waiter before the caller reaches `await`;
+    // keep the rejection observed so it never escapes as unhandledRejection.
+    void promise.catch(() => undefined);
+    return promise;
   }
 
   private async writeLine(line: string): Promise<void> {
     const child = this.child;
-    if (!child || this.state === 'closed' || child.stdin.destroyed) {
+    if (!child || this.state === 'closed' || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
       throw helperError('helper_closed', 'The browser decryption helper is not available.');
     }
     await new Promise<void>((resolve, reject) => {
       child.stdin.write(`${line}\n`, error => {
-        if (error) reject(helperError('helper_write_failed', 'The browser decryption helper request could not be sent.'));
-        else resolve();
+        if (error) {
+          if (this.state !== 'closing' && this.state !== 'closed') {
+            this.fail('helper_write_failed', 'The browser decryption helper request could not be sent.');
+          }
+          reject(helperError('helper_write_failed', 'The browser decryption helper request could not be sent.'));
+        } else {
+          resolve();
+        }
       });
     });
   }

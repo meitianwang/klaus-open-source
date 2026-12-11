@@ -12,10 +12,12 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { appRoot } from '../paths';
 import {
+  absorbPipeErrors,
   HEADLESS_BROWSER_FLAG,
   HEADLESS_DEVTOOLS_PREFIX,
   isLauncherParentAlive,
   normalizeHeadlessBrowserArgs,
+  safePipeWrite,
 } from './headless-browser-protocol';
 
 const PARENT_WATCH_INTERVAL_MS = 500;
@@ -31,6 +33,10 @@ function isPackagedRoot(root: string): boolean {
 }
 
 function main(): void {
+  // The automation caller owns the read ends of these pipes and may exit first.
+  absorbPipeErrors(process.stderr);
+  absorbPipeErrors(process.stdout);
+
   const initialParentPid = process.ppid;
   const root = appRoot();
   const packaged = isPackagedRoot(root);
@@ -64,6 +70,8 @@ function main(): void {
     stdio: ['pipe', 'ignore', 'pipe', 'ignore', 'ignore'],
     windowsHide: true,
   });
+  absorbPipeErrors(child.stdin);
+  absorbPipeErrors(child.stderr);
 
   let shuttingDown = false;
   let parentWatchTimer: NodeJS.Timeout | undefined;
@@ -83,7 +91,9 @@ function main(): void {
     }
     // Close stdin and deliver SIGTERM first so `runHeadlessBrowser` exits
     // cooperatively before escalating to SIGKILL and removing scratch data.
-    try { child.stdin?.end(); } catch { /* Pipe may already be closed. */ }
+    if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      try { child.stdin.end(); } catch { /* Pipe may already be closed. */ }
+    }
     try { child.kill('SIGTERM'); } catch { /* Child may already be exiting. */ }
     const forceKillTimer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* Best-effort hard kill. */ }
@@ -113,9 +123,16 @@ function main(): void {
   let stderrRemainder = '';
 
   const bridgePipeTransport = (wsUrl: string): void => {
+    let pipeIn: Socket;
+    let pipeOut: Socket;
+    try {
+      pipeIn = new Socket({ fd: 3, readable: true, writable: false });
+      pipeOut = new Socket({ fd: 4, readable: false, writable: true });
+    } catch {
+      terminateChildAndExit(0);
+      return;
+    }
     const ws = new WebSocket(wsUrl);
-    const pipeIn = new Socket({ fd: 3, readable: true, writable: false });
-    const pipeOut = new Socket({ fd: 4, readable: false, writable: true });
     let pipeBuffer = '';
     const pendingFrames: string[] = [];
     let wsOpen = false;
@@ -130,12 +147,15 @@ function main(): void {
       terminateChildAndExit(code);
     };
 
+    absorbPipeErrors(pipeIn, () => shutdown(0));
+    absorbPipeErrors(pipeOut, () => shutdown(0));
+
     ws.on('open', () => {
       wsOpen = true;
       for (const frame of pendingFrames.splice(0)) ws.send(frame);
     });
     ws.on('message', data => {
-      if (!pipeOut.destroyed) pipeOut.write(data.toString('utf8') + '\0');
+      if (!closed) safePipeWrite(pipeOut, data.toString('utf8') + '\0');
     });
     ws.on('close', () => shutdown(0));
     ws.on('error', () => shutdown(1));
@@ -155,8 +175,6 @@ function main(): void {
       }
     });
     pipeIn.on('end', () => shutdown(0));
-    pipeIn.on('error', () => shutdown(0));
-    pipeOut.on('error', () => shutdown(0));
   };
 
   const handleStderrLine = (line: string): void => {
@@ -170,12 +188,12 @@ function main(): void {
           bridgePipeTransport(match[0]);
         }
       } else if (!pipeMode) {
-        process.stderr.write(devtoolsLine + '\n');
+        safePipeWrite(process.stderr, devtoolsLine + '\n');
       }
       return;
     }
     if (!line.includes('DevTools listening on ws://')) {
-      process.stderr.write(line + '\n');
+      safePipeWrite(process.stderr, line + '\n');
     }
   };
 
@@ -205,7 +223,7 @@ function main(): void {
 
   child.on('error', error => {
     if (parentWatchTimer) clearInterval(parentWatchTimer);
-    process.stderr.write(`headless browser launch error: ${error.message}\n`);
+    safePipeWrite(process.stderr, `headless browser launch error: ${error.message}\n`);
     finishAndExit(1);
   });
   child.on('exit', code => {

@@ -75,6 +75,8 @@ export class ChromeNativeHost {
 
   constructor(private readonly options: HostOptions = {}) {
     this.input = options.input ?? process.stdin; this.output = options.output ?? process.stdout;
+    this.input.on('error', error => this.close(error));
+    this.output.on('error', error => this.close(error));
     this.server = createServer(client => this.accept(client));
   }
 
@@ -110,25 +112,26 @@ export class ChromeNativeHost {
       catch (error) { this.close(error instanceof Error ? error : new Error(String(error))); }
     });
     this.input.once('end', () => this.close());
-    this.input.once('error', error => this.close(error));
-    this.output.once('error', error => this.close(error));
     this.server.on('error', error => this.close(error));
   }
 
   private sendClient(client: Socket, message: BrowserObject): void {
-    if (client.destroyed) return;
+    if (client.destroyed || client.writableEnded || !client.writable) return;
     try {
       const frame = chromeFrame(message);
       if (client.writableLength + frame.length > MAX_CHROME_FRAME * 2) { client.destroy(); return; }
-      client.write(frame);
+      client.write(frame, error => { if (error) client.destroy(); });
     } catch { client.destroy(); }
   }
 
   private sendBrowser(message: BrowserObject): void {
-    if (this.closed) throw new BrowserError('unavailable', 'Chrome native messaging has closed.');
+    const out = this.output as Writable & { destroyed?: boolean; writableEnded?: boolean };
+    if (this.closed || out.destroyed || out.writableEnded || out.writable === false) {
+      throw new BrowserError('unavailable', 'Chrome native messaging has closed.');
+    }
     const frame = chromeFrame(message, true, MAX_NATIVE_OUTBOUND);
     if (this.output.writableLength + frame.length > MAX_CHROME_FRAME * 2) throw new BrowserError('unavailable', 'Chrome native messaging is not consuming messages.');
-    this.output.write(frame);
+    this.output.write(frame, error => { if (error) this.close(error); });
   }
 
   private fromBrowser(message: BrowserObject): void {
@@ -141,7 +144,11 @@ export class ChromeNativeHost {
       const originalId = message.id;
       this.pendingFromBrowser.set(id, { originalId, timer: setTimeout(() => {
         if (!this.pendingFromBrowser.delete(id)) return;
-        this.sendBrowser({ jsonrpc: '2.0', id: originalId, error: { code: 1, message: 'Chrome relay liveness ping timed out.' } });
+        try {
+          this.sendBrowser({ jsonrpc: '2.0', id: originalId, error: { code: 1, message: 'Chrome relay liveness ping timed out.' } });
+        } catch {
+          /* Host closed before the timeout fired. */
+        }
       }, 5_000) });
       for (const client of this.clients) this.sendClient(client, { ...message, id });
       return;
@@ -276,6 +283,8 @@ export class ChromeNativeHost {
     if (this.endpointWatch) { clearInterval(this.endpointWatch); this.endpointWatch = null; }
     for (const pending of this.pending.values()) clearTimeout(pending.timer);
     this.pending.clear();
+    for (const pending of this.pendingFromBrowser.values()) clearTimeout(pending.timer);
+    this.pendingFromBrowser.clear();
     for (const client of this.sockets) client.destroy();
     this.clients.clear(); this.sockets.clear();
     // Closing the server reclaims its bound pathname before it returns, and it
@@ -327,17 +336,22 @@ export class ChromeNativeHost {
 }
 
 if (require.main === module) {
+  process.stderr?.on('error', () => {});
+  const writeStderr = (line: string): void => {
+    if (!process.stderr || process.stderr.destroyed || process.stderr.writableEnded || !process.stderr.writable) return;
+    try { process.stderr.write(line, () => {}); } catch { /* Pipe closed. */ }
+  };
   let parentExecutable: string | null = null;
   if (process.platform !== 'win32') {
     try { parentExecutable = execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8', timeout: 1500 }).trim() || null; } catch { /* The browser label is optional. */ }
   }
   const index = process.argv.indexOf('--discovery-directory');
   const directory = index === -1 ? undefined : process.argv[index + 1];
-  if (index !== -1 && (!directory || !isAbsolute(directory))) { process.stderr.write('Chrome relay discovery directory must be an absolute path.\n'); process.exit(1); }
+  if (index !== -1 && (!directory || !isAbsolute(directory))) { writeStderr('Chrome relay discovery directory must be an absolute path.\n'); process.exit(1); }
   const host = new ChromeNativeHost({ directory, parentExecutable, onClosed: error => {
-    if (error) process.stderr.write(`[klaus-chrome-host] ${error.message}\n`);
+    if (error) writeStderr(`[klaus-chrome-host] ${error.message}\n`);
     process.exit(error ? 1 : 0);
   } });
   process.once('SIGTERM', () => host.close()); process.once('SIGINT', () => host.close());
-  void host.start().catch(error => { process.stderr.write(`[klaus-chrome-host] ${String(error)}\n`); host.close(error instanceof Error ? error : new Error(String(error))); });
+  void host.start().catch(error => { writeStderr(`[klaus-chrome-host] ${String(error)}\n`); host.close(error instanceof Error ? error : new Error(String(error))); });
 }
