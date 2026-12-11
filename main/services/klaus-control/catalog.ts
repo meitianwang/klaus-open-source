@@ -2871,7 +2871,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "antigravityAuth",
-    "about": "Sign in to Antigravity through browser authorization or reuse the local account for cloud models, image generation, search and dictation. The source keeps a queue of several accounts: requests use the active head account, conversations stay sticky to their assigned account, and rate-limit/overload/allowance/auth refusals advance the queue automatically. Quota for the active account is in account.usage. Signing out removes only the Klaus credential.",
+    "about": "Sign in to Antigravity through browser authorization or reuse the local account for cloud models, image generation, search and dictation. The source keeps a queue of several accounts: requests use the active head account, conversations stay sticky to their assigned account, and rate-limit/overload/allowance/auth refusals advance the queue automatically. Per-account quota is in account.usage. Signing out removes only the Klaus credential.",
     "reads": [
       { "action": "status", "channel": "antigravity-auth:status", "args": "no arguments — answers { loggedIn, account, needsLogin, accounts: [{ id, email, displayName, isCurrent, needsLogin }] }", "confirm": false, "currentSession": false },
       { "action": "models", "channel": "antigravity-auth:models", "args": "", "confirm": false, "currentSession": false }

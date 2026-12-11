@@ -9250,6 +9250,8 @@ button.kls-market-open {
 .usage-provider { padding: 6px 0 2px; }
 .usage-provider-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; min-width: 0; }
 .usage-provider-name { font-size: var(--text-body-sm); font-weight: var(--weight-medium); color: var(--fg); }
+.usage-account + .usage-account { padding-top: 12px; border-top: 1px solid var(--border); }
+.usage-account .usage-provider-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .usage-plan-badge {
   font-size: var(--text-badge); font-weight: var(--weight-medium);
   text-transform: uppercase; letter-spacing: 0.04em;
