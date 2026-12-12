@@ -181,6 +181,47 @@ h.test('malformed result objects and invalid response statuses fail explicitly',
   } finally { await f.close(); }
 });
 
+h.test('a non-JSON error page from the account server reports its status instead of blaming the peer', async () => {
+  const f = await fixture(); try {
+    // What a network policy gateway returns when it refuses the account domain:
+    // a non-2xx status and a body that is not the JSON this transport expects.
+    const blocked = (): Response => new Response('Domain not permitted by policy.', { status: 403, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    const failure = async (promise: Promise<unknown>): Promise<{ code?: string; status?: number; message: string }> => {
+      try { await promise; } catch (error) {
+        const value = error as { code?: string; status?: number; message?: string };
+        return { code: value.code, status: value.status, message: value.message ?? '' };
+      }
+      throw new Error('expected the call to fail');
+    };
+
+    f.state.handler = () => blocked();
+    const discovered = await failure(f.client.discover(signal()));
+    assert.equal(discovered.code, 'account_server_http_error');
+    assert.equal(discovered.status, 403);
+    assert.match(discovered.message, /HTTP 403/u);
+    assert.match(discovered.message, /text\/html/u);
+    assert.match(discovered.message, /Domain not permitted by policy/u);
+    assert.ok(!discovered.message.includes('remote computer'), 'an intercepted account request must not blame the peer');
+
+    // The same interception on a relayed operation, where the peer was never reached.
+    f.state.handler = request => request.init.method === 'GET' ? json({ devices: f.state.devices }) : blocked();
+    const relayed = await failure(f.client.request('other-computer', 'read_thread', {}, 'caller', signal()));
+    assert.equal(relayed.code, 'account_server_http_error');
+    assert.equal(relayed.status, 403);
+
+    // A successful status carrying a body that is not JSON stays a malformed peer
+    // response: nothing intercepted it, so the peer really did answer.
+    f.state.handler = request => request.init.method === 'GET' ? json({ devices: f.state.devices }) : new Response('not json');
+    assert.equal((await failure(f.client.request('other-computer', 'read_thread', {}, 'caller', signal()))).code, 'invalid_remote_response');
+
+    // A non-2xx carrying valid JSON but no structured verdict keeps its own code.
+    f.state.handler = request => request.init.method === 'GET' ? json({ devices: f.state.devices }) : json({ ok: true }, 500);
+    const unstructured = await failure(f.client.request('other-computer', 'read_thread', {}, 'caller', signal()));
+    assert.equal(unstructured.code, 'remote_request_failed');
+    assert.match(unstructured.message, /HTTP 500/u);
+  } finally { await f.close(); }
+});
+
 h.test('remote errors are surfaced and failed writes are never automatically retried', async () => {
   const f = await fixture(); try {
     f.state.handler = request => request.init.method === 'GET' ? json({ devices: f.state.devices }) : json({ error: { type: 'thread_not_found', message: 'Thread is gone' } }, 404);

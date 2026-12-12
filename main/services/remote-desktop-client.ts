@@ -982,7 +982,10 @@ export class RemoteDesktopClient {
       }
       if (!response.ok || response.redirected) {
         void response.body?.cancel();
-        throw fail('remote_discovery_failed', 'Could not load the computers on your account.');
+        // Carry the status: a policy gateway refusing the account domain and an
+        // account server failing internally both land here, and only the status
+        // tells them apart.
+        throw fail('remote_discovery_failed', `Could not load the computers on your account (HTTP ${response.status}).`);
       }
       const raw = object(JSON.parse(await abortable(responseText(response, 512 * 1024), combined)));
       combined.throwIfAborted();

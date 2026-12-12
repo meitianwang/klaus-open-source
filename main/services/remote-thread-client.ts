@@ -33,6 +33,21 @@ const DEVICE_LIMIT = 64, DISCOVERY_BYTES = 512 * 1024, RESPONSE_BYTES = 1024 * 1
 const record = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);
 const identifier = (value: unknown, max: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\u0000-\u0020\u007f]/u.test(value);
 const invalidResponse = (): MobileError => new MobileError(502, 'invalid_remote_response', 'The remote computer returned an invalid response.');
+/** Flatten control characters and bound a value so it is safe to quote in an error. */
+const quoted = (value: string, max: number): string => {
+  const flat = value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  return flat.length > max ? flat.slice(0, max) + '…' : flat;
+};
+/** A status outside 2xx whose body is not the expected JSON means the account
+ *  server — or something intercepting the connection, such as a network policy
+ *  gateway answering with its own block page — replied instead of the requested
+ *  service. The peer computer was never reached, so report the status, the
+ *  content type and a bounded excerpt rather than a malformed peer response. */
+const accountStatusFailure = (status: number, contentType: string | null, text: string): MobileError => {
+  const kind = quoted(contentType ?? '', 80), excerpt = quoted(text, 200);
+  return new MobileError(status, 'account_server_http_error',
+    `The account server returned HTTP ${status}${kind ? ` with content-type ${kind}` : ''} instead of JSON${excerpt ? `: ${excerpt}` : '.'}`);
+};
 
 /** Bounds depth and value count in addition to the transport's byte budget. */
 function boundedObject(value: unknown): value is JsonObject {
@@ -218,14 +233,24 @@ export class RemoteThreadClient {
     const text = await abortable(responseText(new Response(stream ?? null), limit), context.signal);
     context.check();
     let body: unknown;
-    try { body = JSON.parse(text); } catch { throw invalidResponse(); }
+    try { body = JSON.parse(text); }
+    catch {
+      // The status is checked here rather than before the body is read because a
+      // relayed failure legitimately arrives as a non-2xx carrying the peer's own
+      // structured `error` verdict below. Only a body that is not JSON at all
+      // proves the answer came from the account server or an intercepting gateway
+      // rather than from the peer, so that is the case that must not be reported
+      // as a malformed peer response.
+      if (!response.ok) throw accountStatusFailure(response.status, response.headers.get('content-type'), text);
+      throw invalidResponse();
+    }
     if (!boundedObject(body)) throw invalidResponse();
     if (body.error !== undefined) {
       const error = body.error;
       if (!record(error) || !identifier(error.type, 128) || typeof error.message !== 'string' || !error.message.trim() || error.message.length > 4096) throw invalidResponse();
       throw new MobileError(response.status >= 400 ? response.status : 502, error.type, error.message);
     }
-    if (!response.ok) throw new MobileError(response.status, 'remote_request_failed', 'The remote computer request failed.');
+    if (!response.ok) throw new MobileError(response.status, 'remote_request_failed', `The account server returned HTTP ${response.status} without a result for this request.`);
     return body;
   }
 }
