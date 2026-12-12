@@ -49,7 +49,7 @@
   "terminalPersistence": {
     "_why": "A terminal notification must not precede the writer acknowledgement for its original messages and lifecycle record. Provider-free history reads remain read-only. Storage failures publish failure and preserve the original diagnostic and timing metadata.",
     "writerAcknowledgementBeforeTerminal": true,
-    "readOnlyMethods": ["engine/readThread", "engine/readThreadHistory", "engine/readThreadItems", "engine/readSubagentHistory"],
+    "readOnlyMethods": ["engine/readThread", "engine/readThreadHistory", "engine/readThreadItems", "engine/readSubagentHistory", "engine/readThreadHistoryHead"],
     "readOnlyMethodsMayFlushWriter": false,
     "persistenceFailure": {
       "status": "failed",

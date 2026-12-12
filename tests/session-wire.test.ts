@@ -7380,6 +7380,7 @@ function approvedFriendWireFixture(mode: FriendTaskGrant['mode'] = 'auto-edit') 
   const parent = freshRoot(), root = join(parent, 'profile'), resources = join(parent, 'resources');
   mkdirSync(root); mkdirSync(resources); mkdirSync(join(resources, 'read')); mkdirSync(join(resources, 'write'));
   kvSet('auth_mode', 'custom', root); kvSet('composer.permission_mode', 'bypassPermissions', root);
+  kvSet('friends.enabled', 'true', root);
   const store = new FriendTaskStore(root);
   const message: FriendMessage = { kind: 'task', requestId: 'wire-request', friendshipId: 'wire-friend', senderUserId: 'wire-peer', senderDisplayName: 'Peer', senderDeviceId: 'peer-device', sourceThreadId: 'peer-origin', prompt: 'Approved task', sentAt: Date.now() };
   const grant: FriendTaskGrant = { deviceId: 'local-device', mode, computerUse: false, apps: [], directories: [{ path: join(resources, 'read'), access: 'read' }, { path: join(resources, 'write'), access: 'write' }], remember: false, network: false };

@@ -9,10 +9,39 @@ import { goalTurnMetadataMap } from './workflow-snapshots';
 /** The largest turn page the engine accepts; one history read stays bounded by it. */
 const HISTORY_PAGE_LIMIT = 100;
 
+/**
+ * A saved-history capture plus the item revision that was live when its rows were
+ * read. `revision` is a proven single value shared by every page, `null` means the
+ * pages agreed on "unknown" (a legacy row without the field), and `false` means the
+ * pages DISAGREED — the transcript moved mid-walk and the assembled snapshot mixes
+ * two states, so it must not be cached or treated as one coherent revision. The
+ * distinction between "uniformly unknown" and "mixed" matters: only the latter
+ * invalidates the capture itself.
+ */
+export type ProvenRevision = string | null | false;
+
+export interface StoredHistoryCapture {
+  reply: Record<string, Json>;
+  revision: ProvenRevision;
+  /** True when pages disagreed: the caller must re-read instead of caching. */
+  changed(): boolean;
+}
+
 /** Read the original transcript without starting a provider or acquiring a writer. */
 export async function readStoredHistory(
   client: EngineClientLike, threadId: string, current: () => void, agentId?: string, scheduling?: RpcRequestOptions,
 ): Promise<Record<string, Json>> {
+  return (await captureStoredHistory(client, threadId, current, agentId, scheduling)).reply;
+}
+
+/**
+ * Read the original transcript and keep the per-page item revisions visible to the
+ * caller, so a cache can prove content identity across a later metadata-only read.
+ */
+export async function captureStoredHistory(
+  client: EngineClientLike, threadId: string, current: () => void, agentId?: string, scheduling?: RpcRequestOptions,
+  options: { itemsView?: 'full' | 'notLoaded' } = {},
+): Promise<StoredHistoryCapture> {
   // Pages arrive newest-first (each page's rows oldest-first inside it), so the
   // assembled transcript reverses the page order. A whole history therefore
   // crosses the wire as bounded frames instead of one reply sized by the
@@ -22,17 +51,26 @@ export async function readStoredHistory(
   // Paged reads carry the turn metadata of THEIR window only, so the assembled
   // whole merges every page's maps instead of keeping the last page's.
   const MERGED_TURN_FIELDS = ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds'] as const;
+  // A reuse capture starts from a retained full payload and refreshes ONLY these
+  // fields from the metadata-only read; item rows and everything else stay put.
+  const FRESH_METADATA_FIELDS = [...MERGED_TURN_FIELDS, 'turnErrorDetails', 'agentNotifications', 'goalCompletions', 'turnGoalMetadata'] as const;
   const mergedMaps: Record<string, Record<string, Json>> = Object.fromEntries(MERGED_TURN_FIELDS.map(field => [field, {}]));
   const mergedErrorDetails: Record<string, Json> = {};
   let sawErrorDetails = false;
   const savedNotifications: Json[] = [];
   const goalCompletions = new Map<string, Json>();
   const turnGoalMetadata: Record<string, Json> = Object.create(null);
+  // All pages of one capture must agree on a single revision value. Agreement on
+  // null is a uniformly unknown (legacy) engine; disagreement marks the whole
+  // assembled snapshot as mixed and unusable for reuse.
+  let revision: ProvenRevision = null;
+  let revisionsSeen = false;
   let cursor: string | undefined, reply: Record<string, Json> | undefined;
+  const itemsView = options.itemsView ?? 'full';
   for (let page = 0; page < 1024; page++) {
     const one = object(await client.requestWithTimeout(
       agentId === undefined ? 'engine/readThreadHistory' : 'engine/readSubagentHistory',
-      { threadId, ...(agentId === undefined ? { limit: HISTORY_PAGE_LIMIT, itemsView: 'full', ...(cursor ? { cursor } : {}) } : { agentId }) }, 30_000, scheduling,
+      { threadId, ...(agentId === undefined ? { limit: HISTORY_PAGE_LIMIT, itemsView, ...(cursor ? { cursor } : {}) } : { agentId }) }, 30_000, scheduling,
     ));
     current();
     if (one?.error != null) throw new IpcHandlerError('ENGINE_REQUEST_FAILED', typeof one.error === 'string' ? one.error : 'Stored conversation history is unavailable');
@@ -40,6 +78,11 @@ export async function readStoredHistory(
       throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned history for a different conversation');
     }
     pages.push(rawHistoryMessages(one));
+    // Every view reports the same durable token. A metadata-only walk relies on it
+    // exactly like a full capture does, so it is tracked for all items views.
+    const pageRevision = typeof one.itemsRevision === 'string' ? one.itemsRevision : null;
+    if (!revisionsSeen) { revision = pageRevision; revisionsSeen = true; }
+    else if (revision !== pageRevision) revision = false;
     for (const field of MERGED_TURN_FIELDS) {
       const value = object(one[field]);
       if (!value) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', `The engine omitted the stored history field ${field}`);
@@ -74,5 +117,5 @@ export async function readStoredHistory(
   }
   if (reply.turnErrorDetails !== undefined && !object(reply.turnErrorDetails)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned invalid saved error details');
   if (!Array.isArray(reply.agentNotifications)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine omitted saved agent notifications');
-  return reply;
+  return { reply, revision, changed: () => revision === false };
 }

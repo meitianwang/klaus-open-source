@@ -36,7 +36,7 @@ class Client extends EventEmitter implements EngineClientLike {
   readonly scheduling: { method: string; timeoutMs?: number; options?: RpcRequestOptions }[] = [];
   readonly promotions: { method: string; params: Json; priority: NonNullable<RpcRequestOptions['priority']> }[] = [];
   respond: (method: string, params: Json) => unknown = (method, params) => {
-    if (method === 'turn/interrupt') { this.emit('event', { type: 'rawSessionEvent', params: { sessionId: object(params).sessionId, event: { submissionId: 'control', turnInterrupt: { accepted: true } } } }); return { submissionId: 'control' }; }
+    if (method === 'turn/interrupt') return { accepted: true };
     return {};
   };
   isClosed(): boolean { return false; }
@@ -208,7 +208,7 @@ h.test('saved legacy collaboration migrates once while a newer explicit engine c
     withSettingsDb(config, db => db.prepare('INSERT INTO session_permission_modes VALUES(?,?,?)').run('thread', 'plan', 1));
     kvDel('migrated.collaboration_permission_v1', config); sessionSpecMode('thread', config);
     let current = { ...planning(0), mode: 'default', plans: [] };
-    const service = { seedGoalTitle: async () => undefined, assertGoalPursuitEligible: async () => {}, requestThreadWorkflow: async (_id: string, method: string, params: JsonObject) => {
+    const service = { isBotCoordinatorSession: () => false, seedGoalTitle: async () => undefined, assertGoalPursuitEligible: async () => {}, requestThreadWorkflow: async (_id: string, method: string, params: JsonObject) => {
       calls.push(method);
       if (method === 'session/setCollaborationMode') {
         assertEqual(params.expectedRevision, 0, 'only untouched state accepts the legacy seed');
@@ -1114,13 +1114,14 @@ h.test('system teardown confirms engine pause before host cleanup and closes bef
       onClosing: async () => { order.push('host cleanup'); if (hookFailure) throw new Error('Host cleanup failed'); } });
     state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:test' });
     state.workflows.installGoal('thread', { goal: goal() as never, goalRevision: 1 });
+    state.markTurnRunning('thread', 'core-turn');
     client.respond = (method, params) => {
       order.push(method);
       if (method === 'turn/interrupt') {
         assertEqual(object(params).origin, 'system', 'system teardown never invents user revocation');
         order.push('engine paused');
         client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: 'control', turnInterrupt: { accepted: true, ...(hookFailure ? { goalPauseError: 'Goal storage unavailable' } : {}) } } } });
-        return { submissionId: 'control' };
+        return { accepted: true, ...(hookFailure ? { goalPauseError: 'Goal storage unavailable' } : {}) };
       }
       return {};
     };
@@ -1143,7 +1144,7 @@ h.test('shutdown attempts core close after cleanup failure and records the proce
   state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:test' });
   client.respond = (method, params) => {
     order.push(method);
-    if (method === 'turn/interrupt') { client.emit('event', { type: 'rawSessionEvent', params: { sessionId: object(params).sessionId, event: { submissionId: 'control', turnInterrupt: { accepted: true } } } }); return { submissionId: 'control' }; }
+    if (method === 'turn/interrupt') return { accepted: true };
     if (method === 'session/close') throw new Error('Core close deadline expired');
     return {};
   };
@@ -1159,7 +1160,7 @@ h.test('fenced user Stop translates the captured facade reservation and reports 
     f.client.respond = (method, params) => {
       if (method === 'turn/interrupt') {
         f.client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: 'control', turnInterrupt: { accepted: true, goalPauseError: 'Conditional pause refused' } } } });
-        return { submissionId: 'control' };
+        return { accepted: true, goalPauseError: 'Conditional pause refused' };
       }
       return {};
     };
@@ -1178,7 +1179,7 @@ h.test('a delayed stale interruption never retries against the newer turn of the
     if (method === 'turn/interrupt') {
       if (object(params).origin === 'user-stop') f.state.markTurnRunning('thread', 'replacement');
       f.client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: 'control', turnInterrupt: { accepted: object(params).origin !== 'user-stop' } } } });
-      return { submissionId: 'control' };
+      return { accepted: object(params).origin !== 'user-stop' };
     }
     return {};
   };

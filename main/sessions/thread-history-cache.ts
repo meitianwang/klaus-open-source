@@ -15,6 +15,15 @@
 //   - a short time-to-live covers whatever no event announces (a writer flush that
 //     lands between events).
 //
+// The revision fast path relaxes the TTL for one situation: the transcript moved
+// only in turn METADATA (a status/timing write), not in item content. A cheap
+// metadata-only page read reports the engine's opaque itemsRevision; when it
+// equals the revision stored with the retained payload — and the capture is
+// unpoisoned and still within its freshness window — the full reply is answered
+// by merging the fresh metadata over the cached items instead of re-transferring
+// every row. Unknown revisions never authorize reuse, so an older engine or a
+// legacy projection behaves exactly like before this field existed.
+//
 // The lagging-flush guard is the correctness half: the rollout writer flushes
 // asynchronously, so a read can return FEWER rows than an earlier read of the same
 // session. Serving that shorter capture would make settled rows flicker out of the
@@ -28,9 +37,21 @@ export interface ThreadHistoryCacheMetrics {
   boundaryCount: number;
 }
 
+/**
+ * Opaque revision of the engine's persisted item payloads. It changes only when
+ * a history record changes, so an equal-revision pair of reads proves the item
+ * content is identical even though turn metadata (status/timing) moved. `null`
+ * is a real observation meaning "the engine cannot prove a revision" (legacy or
+ * lagging projection); it must never be confused with an unobserved value and
+ * can never authorize reuse.
+ */
+export type ItemsRevision = string | null;
+
 export interface ThreadHistoryCacheEntry extends ThreadHistoryCacheMetrics {
   reply: Record<string, Json>;
   capturedAt: number;
+  /** Revision observed at capture; absent means never observed (pre-upgrade engine). */
+  itemsRevision?: ItemsRevision;
 }
 
 /** Projected chat event types that prove the saved rollout moved past a capture. */
@@ -48,6 +69,8 @@ export const INVALIDATING_EVENT_TYPES = new Set([
 ]);
 
 const CACHE_TTL_MS = 30_000;
+/** Freshness bound for the revision-authorized metadata refresh past the plain TTL. */
+const REVISION_WINDOW_MS = 5 * 60_000;
 
 /** Row and boundary counts of a stored-history reply, for the lagging-flush guard. */
 export function threadHistoryMetrics(reply: Record<string, Json>): ThreadHistoryCacheMetrics {
@@ -63,6 +86,14 @@ export function threadHistoryMetrics(reply: Record<string, Json>): ThreadHistory
   return { rowCount: rows.length, boundaryCount };
 }
 
+/**
+ * The item revision a full capture reported. A missing field means an older
+ * engine that never publishes revisions — treated exactly like "unknown".
+ */
+export function threadHistoryRevision(reply: Record<string, Json>): ItemsRevision {
+  return typeof reply.itemsRevision === 'string' ? reply.itemsRevision : null;
+}
+
 export interface ThreadHistoryCacheOptions {
   maxEntries?: number;
   maxBytes?: number;
@@ -71,10 +102,34 @@ export interface ThreadHistoryCacheOptions {
 interface CaptureState {
   watermark?: ThreadHistoryCacheMetrics;
   poisoned: boolean;
+  /** Revision of the last STORED payload. undefined = never observed (older engine). */
+  revision?: ItemsRevision;
 }
 
 export interface ThreadHistoryCapture {
   current(): boolean;
+}
+
+/**
+ * Merge fresh turn metadata over a retained item payload. Item rows, their
+ * ordering, and every non-metadata field stay exactly as captured; only the
+ * per-turn maps (status/timing/errors/final identity) and the goal projections
+ * are replaced by the newer read's values — which is precisely what an
+ * equal-revision pair of reads proves safe to do, because those fields can move
+ * without any item content changing.
+ */
+export function mergeThreadHistoryMetadata(
+  cached: Record<string, Json>,
+  fresh: Record<string, Json>,
+): Record<string, Json> {
+  const merged: Record<string, Json> = { ...cached };
+  for (const field of ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds', 'turnErrorDetails']) {
+    if (fresh[field] !== undefined) merged[field] = fresh[field];
+  }
+  for (const field of ['agentNotifications', 'goalCompletions', 'turnGoalMetadata']) {
+    if (fresh[field] !== undefined) merged[field] = fresh[field];
+  }
+  return merged;
 }
 
 /** Estimate retained object/string storage without allocating another serialized transcript. */
@@ -132,7 +187,10 @@ export class ThreadHistoryCache {
   usable(rendererId: string, now: number, minRows: number): ThreadHistoryCacheEntry | undefined {
     const entry = this.entries.get(rendererId);
     if (!entry) return undefined;
-    if (now - entry.capturedAt > CACHE_TTL_MS) { this.dropPayload(rendererId); return undefined; }
+    if (now - entry.capturedAt > CACHE_TTL_MS) {
+      if (typeof entry.itemsRevision !== 'string' || now - entry.capturedAt > REVISION_WINDOW_MS) this.dropPayload(rendererId);
+      return undefined;
+    }
     if (this.captures.get(rendererId)?.poisoned || entry.rowCount < minRows) return undefined;
     this.touch(rendererId, entry);
     return entry;
@@ -150,7 +208,10 @@ export class ThreadHistoryCache {
     this.capture(rendererId);
     const state = this.captures.get(rendererId)!;
     state.watermark = { rowCount: entry.rowCount, boundaryCount: entry.boundaryCount };
+    state.revision = entry.itemsRevision ?? null;
     state.poisoned = false;
+    // The revision rides the retained payload only. A lightweight watermark is
+    // not evidence of content identity and must never authorize a merge.
     this.dropPayload(rendererId);
     for (const [id, cached] of this.entries) if (entry.capturedAt - cached.capturedAt > CACHE_TTL_MS) this.dropPayload(id);
     const bytes = retainedBytes(entry.reply);
@@ -179,6 +240,24 @@ export class ThreadHistoryCache {
     this.entries.clear();
     this.captures.clear();
     this.bytes = 0;
+  }
+
+  /** Whether the current capture is unpoisoned: a fresh entry's payload is still
+   * authoritative for CONTENT, so only turn metadata may need re-proving. */
+  captureFresh(rendererId: string): boolean {
+    const state = this.captures.get(rendererId);
+    return state !== undefined && !state.poisoned;
+  }
+
+  /** Whether a retained payload may still answer a metadata-only refresh: an
+   * unpoisoned capture whose stored revision was proven at the last publish. */
+  revisionBase(rendererId: string): { entry: ThreadHistoryCacheEntry; revision: string } | undefined {
+    const state = this.captures.get(rendererId);
+    const entry = this.entries.get(rendererId);
+    if (!state || state.poisoned || typeof state.revision !== 'string') return undefined;
+    if (!entry || entry.itemsRevision !== state.revision) return undefined;
+    if (Date.now() - entry.capturedAt > REVISION_WINDOW_MS) return undefined;
+    return { entry, revision: state.revision };
   }
 
   diagnostics(): { entries: number; retainedBytes: number; watermarks: number } {

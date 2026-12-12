@@ -59,8 +59,8 @@ import { requestAcknowledged } from '../engine/acknowledged';
 import type { ClientEvent } from '../engine/protocol';
 import type { RpcRequestOptions } from '../engine/request-scheduler';
 import { projectSessionHistory, projectSessionHistoryForRenderer } from './history';
-import { readStoredHistory } from './stored-history';
-import { ThreadHistoryCache, threadHistoryMetrics } from './thread-history-cache';
+import { readStoredHistory, captureStoredHistory, type ProvenRevision } from './stored-history';
+import { ThreadHistoryCache, type ThreadHistoryCacheEntry, threadHistoryMetrics, threadHistoryRevision, mergeThreadHistoryMetadata } from './thread-history-cache';
 import { SessionViewInterests } from './view-interests';
 import { configRootFrom } from '../services/config-root';
 import { IpcHandlerError } from '../ipc/registry';
@@ -134,6 +134,8 @@ const TURN_TIMEOUT_MS = 30_000;
 const READ_TIMEOUT_MS = 15_000;
 /** Reserve admission time around the browser grant poll; account labels load separately. */
 const CURSOR_LOGIN_POLL_TIMEOUT_MS = 40_000;
+/** Bounded rounds for the three-point revision refresh before falling to a full read. */
+const REVISION_REFRESH_ROUNDS = 2;
 /** Session teardown can drain for 90 seconds before the engine closes transport. */
 const SESSION_CLOSE_TIMEOUT_MS = 100_000;
 /** The engine's "no such live session" code (`wire.rs:28`, `UNKNOWN_SESSION`). */
@@ -1144,7 +1146,21 @@ export class SessionService {
     const bindings = this.deps.state.bindings(), client = this.attached?.client;
     if (!client || client.isClosed()) return;
     for (const [id, failure] of this.retirementFailures) {
-      if (failure.client !== client || !bindings.some(binding => binding.rendererId === id && binding.engineId === failure.engineId)) this.retirementFailures.delete(id);
+      if (failure.client !== client || (!this.pendingSessionCloses.has(id)
+        && !bindings.some(binding => binding.rendererId === id && binding.engineId === failure.engineId))) this.retirementFailures.delete(id);
+    }
+    for (const [id, pending] of this.pendingSessionCloses) {
+      const failure = this.retirementFailures.get(id);
+      if (failure?.client === client && this.retirementNow() >= failure.retryAt && !this.mutations.has(id)) {
+        await this.mutate(id, async () => {
+          if (this.pendingSessionCloses.get(id) !== pending) return;
+          try { await this.closeLiveSession(id); }
+          catch (error) {
+            this.deferRetirement(id, client, pending.engineId);
+            this.deps.log?.('idle-pending-session-close-failed', describeRetirementFailure(error));
+          }
+        });
+      }
     }
     const over = bindings.length - LIVE_SESSION_LIMIT;
     const sideQuestionIds = new Set([...this.sideQuestions.sessionIds(), ...this.predictionQueries.keys()]);
@@ -3643,6 +3659,28 @@ export class SessionService {
   }
 
   private async storedHistorySnapshot(rendererId: string, agentId?: string, scheduling?: RpcRequestOptions): Promise<{ reply: Record<string, Json>; current: () => void }> {
+    const captured = await this.storedHistoryCapture(rendererId, agentId, scheduling);
+    return { reply: captured.reply, current: captured.current };
+  }
+
+  /** One bounded metadata-only probe of the engine's durable history head. */
+  private async threadHistoryRevision(rendererId: string, current: () => void): Promise<string | null> {
+    try {
+      const reply = object(await this.request('engine/readThreadHistoryHead', { threadId: rendererId }));
+      current();
+      return typeof reply?.itemsRevision === 'string' ? reply.itemsRevision : null;
+    } catch {
+      // A store without indexed heads simply has no proven revision to offer.
+      current();
+      return null;
+    }
+  }
+
+  /** Same read as `storedHistorySnapshot`, additionally reporting the item revision. */
+  private async storedHistoryCapture(
+    rendererId: string, agentId?: string, scheduling?: RpcRequestOptions,
+    options?: { itemsView?: 'full' | 'notLoaded' },
+  ): Promise<{ reply: Record<string, Json>; revision: ProvenRevision; changed(): boolean; current: () => void }> {
     const current = (): void => {
       this.assertRequestOwner(); this.assertPublicThread(rendererId);
       // Side tasks persist their rollout like every other thread, and the engine
@@ -3659,8 +3697,8 @@ export class SessionService {
     current();
     const client = await this.client();
     const ensureCurrent = (): void => { this.ensureCurrentClient(client); current(); };
-    const reply = await readStoredHistory(client, rendererId, ensureCurrent, agentId, scheduling);
-    return { reply, current: ensureCurrent };
+    const capture = await captureStoredHistory(client, rendererId, ensureCurrent, agentId, scheduling, options);
+    return { ...capture, current: ensureCurrent };
   }
 
   private async storedHistoryAfterLiveFailure(
@@ -4530,6 +4568,19 @@ export class SessionService {
    * The lagging-flush guard compares against the capture last SERVED, not the cache's
    * newest entry: an expired or poisoned entry must still protect the rows already on
    * screen from a shorter read.
+   *
+   * The revision fast path turns a metadata-only move into a cheap refresh instead of
+   * a full re-transfer. When a retained payload is past its plain TTL but still inside
+   * the revision window, unpoisoned, and carrying a known revision, bounded
+   * `notLoaded` page reads (turn shells only, no item bodies) check the engine's
+   * opaque itemsRevision at three points: before the metadata walk, after it
+   * finishes, and against the retained capture. All three must be equal and
+   * non-null; anything else (a legacy engine field missing, an unknown/legacy token,
+   * a content change mid-flight, a poisoned or short-lived entry) falls back to the
+   * ordinary full re-read. The merge replaces ONLY turn metadata — statuses,
+   * timings, errors, notifications, goals come from the fresh read, never the stale
+   * capture — while the item rows stay exactly as captured. A failed refresh never
+   * rolls back or poisons the accepted result: the ordinary paths below still answer.
    */
   private async threadHistoryReply(rendererId: string, fallback: () => Promise<Json>): Promise<Record<string, Json>> {
     const capture = this.threadHistoryCache.capture(rendererId);
@@ -4542,7 +4593,20 @@ export class SessionService {
     const served = this.threadHistoryCache.peek(rendererId);
     const watermark = this.threadHistoryCache.watermark(rendererId);
     const cached = this.threadHistoryCache.usable(rendererId, Date.now(), watermark?.rowCount ?? 0);
-    if (cached !== undefined) return cached.reply;
+    let revisionBase: { entry: ThreadHistoryCacheEntry; revision: string } | undefined;
+    // A TTL-fresh, unpoisoned entry is authoritative for CONTENT but its turn
+    // metadata can still be stale (a settled status moved without any item change).
+    // The cheap head probe decides: an equal token answers from the retained payload
+    // immediately; a different token falls through to the bounded metadata-only
+    // refresh below so the user never sees stale status/timing. A failed or absent
+    // head keeps the conservative behavior: serve what was proven fresh just now.
+    if (cached !== undefined) {
+      const head = await this.threadHistoryRevision(rendererId, current);
+      if (head === null || threadHistoryRevision(cached.reply) === null) return cached.reply;
+      if (head === threadHistoryRevision(cached.reply)) {
+        revisionBase = { entry: cached, revision: head };
+      }
+    }
     const complete = (metrics: { rowCount: number; boundaryCount: number }): boolean => {
       const latest = this.threadHistoryCache.watermark(rendererId);
       return !latest || metrics.rowCount >= latest.rowCount || metrics.boundaryCount > latest.boundaryCount;
@@ -4552,20 +4616,92 @@ export class SessionService {
       if (latest && complete(latest)) return latest.reply;
       return served && complete(served) ? served.reply : undefined;
     };
+    // A stale-but-unpoisoned payload with a proven revision may answer with fresh
+    // metadata alone. The window is a freshness bound ON TOP of the plain TTL,
+    // never a replacement for it: a poisoned capture stays refused (the engine
+    // event ledger is authoritative), and any entry outside the window takes the
+    // ordinary full-read path below.
+    if (cached === undefined) {
+      const base = this.threadHistoryCache.revisionBase(rendererId);
+      revisionBase = base && base.entry.rowCount >= (watermark?.rowCount ?? 0) ? base : undefined;
+    }
     let storedError: unknown;
-    for (let attempt = 0; attempt < (served ? 1 : 3); attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const snapshot = await this.storedHistorySnapshot(rendererId);
+        for (let round = 0; round < REVISION_REFRESH_ROUNDS; round++) {
+          if (!revisionBase) break;
+          try {
+            // Point 1: the revision observed BEFORE any metadata row is consumed.
+            const beforeHead = await this.threadHistoryRevision(rendererId, current);
+            if (beforeHead === null || beforeHead !== revisionBase.revision) break;
+            // Points 2+3: one bounded metadata-only walk. Every page of the walk must
+            // carry the SAME revision as point 1 — pages that disagree produced a
+            // MIXED snapshot, which is never merged, never cached, and never silently
+            // treated as complete — and the head re-observed after the walk must still
+            // agree, proving nothing moved between the first read and the merge cut.
+            const metadata = await this.storedHistoryCapture(rendererId, undefined, undefined, { itemsView: 'notLoaded' });
+            metadata.current(); current();
+            if (metadata.changed()) {
+              // The transcript moved under the walk. One bounded retry of the whole
+              // three-point check; a second disagreement falls to the full read.
+              revisionBase = undefined;
+              continue;
+            }
+            if (metadata.revision !== beforeHead) break;
+            const afterHead = await this.threadHistoryRevision(rendererId, current);
+            if (afterHead !== beforeHead) break;
+            const merged = mergeThreadHistoryMetadata(revisionBase.entry.reply, metadata.reply);
+            const metrics = threadHistoryMetrics(merged);
+            if (metrics.rowCount >= (watermark?.rowCount ?? 0)) {
+              const refreshed = { ...merged, itemsRevision: afterHead };
+              this.threadHistoryCache.store(rendererId, {
+                reply: refreshed, capturedAt: Date.now(), itemsRevision: afterHead, ...metrics,
+              }, capture);
+              return refreshed;
+            }
+            break;
+          } catch (error) {
+            // A failed probe is a disagreement, not a session failure: it only means
+            // the fast path cannot prove identity, so THIS attempt continues into the
+            // honest full read below. Nothing was rolled back or poisoned by the miss.
+            current();
+            revisionBase = undefined;
+            storedError ??= error;
+            break;
+          }
+        }
+        // Any disagreement or degradation above fell out here: the honest full read.
+        // The revision is observed BEFORE the page walk and re-observed after it:
+        // a capture whose pages disagree (or whose head moved across the walk) is
+        // mixed and never cached or served as one coherent state.
+        const beforeHead = await this.threadHistoryRevision(rendererId, current);
+        const snapshot = await this.storedHistoryCapture(rendererId);
         snapshot.current(); current();
+        const afterHead = beforeHead === null ? null : await this.threadHistoryRevision(rendererId, current);
+        const torn = snapshot.changed() || (beforeHead !== null && (afterHead !== beforeHead || snapshot.revision !== beforeHead));
         const metrics = threadHistoryMetrics(snapshot.reply);
+        if (torn) {
+          // Pages disagreed on the revision: the assembled rows mix two states. A
+          // result already on screen stays protected by `retained()` below, but a
+          // fresh read retries once so the client converges on one coherent state
+          // instead of caching (or proving reuse against) a torn snapshot.
+          if (attempt + 1 < 3) continue;
+          const previous = retained();
+          if (previous) return previous;
+          throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The saved conversation is still being updated. Please retry.');
+        }
         if (complete(metrics)) {
-          this.threadHistoryCache.store(rendererId, { reply: snapshot.reply, capturedAt: Date.now(), ...metrics }, capture);
+          this.threadHistoryCache.store(rendererId, {
+            reply: snapshot.reply, capturedAt: Date.now(),
+            itemsRevision: typeof snapshot.revision === 'string' ? snapshot.revision : null, ...metrics,
+          }, capture);
           return snapshot.reply;
         }
         const previous = retained();
         if (previous) return previous;
       } catch (error) {
         current(); storedError = error;
+        if (attempt < 2) continue;
         break;
       }
     }
@@ -4593,9 +4729,20 @@ export class SessionService {
     this.assertPublicThread(rendererId);
     // Saved reads and provider initialization are independent. The saved capture finishes
     // before the ordered follow cut, so it can never include events newer than that cut.
-    const savedRead = onHistory ? this.storedHistorySnapshot(rendererId, undefined, scheduling).then(async snapshot => {
+    const coherentSavedCapture = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const snapshot = await this.storedHistoryCapture(rendererId, undefined, scheduling);
+        snapshot.current();
+        if (!snapshot.changed()) return snapshot;
+      }
+      throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The saved conversation changed while its follow snapshot was loading.');
+    };
+    const savedRead = onHistory ? coherentSavedCapture().then(async snapshot => {
+      // Re-cut torn item pages before pairing them with planning metadata. Replacing
+      // only the capture handle afterwards would still publish the old mixed rows.
       const captured = await this.capturePlanningHistory(rendererId, snapshot.reply, async () => {
-        const next = await this.storedHistorySnapshot(rendererId, undefined, scheduling); next.current(); return next.reply;
+        const next = await coherentSavedCapture();
+        return next.reply;
       }, snapshot.current, scheduling);
       return { ...snapshot, reply: captured.value, planning: captured.planning };
     }).catch(() => {

@@ -104,6 +104,7 @@
     "@types/yauzl": "3.4.0",
     "@vitejs/plugin-react": "^6.0.5",
     "@xterm/xterm": "6.0.0",
+    "cross-spawn": "^7.1.2",
     "electron": "44.2.0",
     "electron-builder": "26.15.3",
     "esbuild": "^0.28.2",

@@ -14,7 +14,10 @@
     "renderReadActivation": "none",
     "planningArtifactCapture": {
       "reason": "A bounded saved page must retain structured plan artifacts when it replaces live content. Artifact reads bracket the same page parameters, and a changed revision retries the entire cut without activating a model.",
-      "methods": ["engine/readThreadHistory", "engine/readThreadItems"],
+      "methods": [
+        "engine/readThreadHistory",
+        "engine/readThreadItems"
+      ],
       "revisionFence": "before-and-after",
       "preserveAcceptedPageMetadata": true
     },
@@ -32,8 +35,15 @@
     "reason": "Metadata changes must never move offsets in an existing history source. Page reads consume normalized committed payloads; byte offsets and ordinals are projection checkpoints only.",
     "canonicalSource": "append-only durable rollout",
     "metadataAuthority": "independent SQLite metadata rows",
-    "payloadIdentity": ["thread", "turn", "item_id"],
-    "writeOrder": ["durable append and flush", "eager materialized projection"],
+    "payloadIdentity": [
+      "thread",
+      "turn",
+      "item_id"
+    ],
+    "writeOrder": [
+      "durable append and flush",
+      "eager materialized projection"
+    ],
     "projectionFailure": "warn without rejecting a successful durable append; later writer flush retries from committed checkpoint",
     "batchSourceBytes": 1048576,
     "batchSteps": 256,
@@ -46,7 +56,13 @@
   },
   "rendererRecovery": {
     "reason": "A detail-page failure must retain summaries, accepted pages, and the retry cursor. Reconnect invalidates request owners while keeping the displayed transcript.",
-    "ownership": ["generation", "boundaryId", "progressKey", "handle", "pagination object identity"],
+    "ownership": [
+      "generation",
+      "boundaryId",
+      "progressKey",
+      "handle",
+      "pagination object identity"
+    ],
     "topology": "stable entities and ordered islands; overlap merges islands and exposes interior gaps",
     "previewConcurrency": 2,
     "failure": "release promise in settlement cleanup, preserve accepted data and cursor",
@@ -178,6 +194,101 @@
       "maxEstimatedBytes": 33554432,
       "expiredPayloadsReleased": true,
       "releaseOnLiveClose": true
+    },
+    "revisionReuse": {
+      "_why": "A retained full payload may answer a metadata-only move without re-transferring items, but ONLY on proven content identity. The engine publishes an opaque itemsRevision with every indexed page reply and through the bounded head read engine/readThreadHistoryHead; it changes when any persisted history line changes (append, rewind marker, or an equal-length in-place rewrite seen by the durable writer), and is absent/null when the projection cannot prove coverage (legacy rows, a checkpoint advanced without a token). The host proves identity at three points: the cheap head read BEFORE the notLoaded metadata walk, every page of the walk agreeing, and the head re-observed AFTER the walk — all equal to the retained payload's stored revision and non-null. Turn metadata (statuses, timings, errors, notifications, goals) always comes from the FRESH walk; item rows stay as captured. A plain-TTL-fresh entry is NOT exempt: its cheap head probe must still agree before its retained reply answers, so settled turn status never renders stale; a moved head routes into the same bounded metadata refresh. A missing field (older engine), a null/unknown revision, a poisoned capture, a plain-TTL-expired entry outside the revision window, or any mismatch falls back to the ordinary full re-read — never an error, never a silent reuse.",
+      "field": "itemsRevision",
+      "observations": [
+        "head-before-full-capture",
+        "head-after-full-capture",
+        "head-before-metadata-walk",
+        "every-metadata-page",
+        "head-after-metadata-walk",
+        "head-of-a-ttl-fresh-entry"
+      ],
+      "requirement": "all three non-null and equal to the retained payload revision",
+      "mergeFields": [
+        "historyTurnIds",
+        "turnFinalMessageIds",
+        "turnStatuses",
+        "turnStartedAtMs",
+        "turnFinishedAtMs",
+        "turnDurations",
+        "turnCancelledTools",
+        "turnErrors",
+        "turnErrorKinds",
+        "turnErrorDetails",
+        "agentNotifications",
+        "goalCompletions",
+        "turnGoalMetadata"
+      ],
+      "payloadRowsReplaced": false,
+      "unknownBehavior": "conservative full re-read; absence is never an error",
+      "poisonedCaptureOverride": true,
+      "windowMs": 300000,
+      "cases": [
+        {
+          "name": "stored unknown revision: no probe",
+          "entry": {
+            "itemsRevision": null
+          },
+          "expected": "full-read"
+        },
+        {
+          "name": "legacy engine without the field: no probe",
+          "entry": {
+            "itemsRevision": "absent"
+          },
+          "expected": "full-read"
+        },
+        {
+          "name": "three-point agreement: merge fresh metadata over cached rows",
+          "entry": {
+            "itemsRevision": "rev-1"
+          },
+          "probe": [
+            "rev-1",
+            "rev-1",
+            "rev-1"
+          ],
+          "expected": "reuse"
+        },
+        {
+          "name": "mid-walk change: discard and full-read once",
+          "entry": {
+            "itemsRevision": "rev-1"
+          },
+          "probe": [
+            "rev-1",
+            "rev-2"
+          ],
+          "expected": "full-read"
+        },
+        {
+          "name": "poisoned inside the window: event ledger wins",
+          "entry": {
+            "itemsRevision": "rev-1",
+            "poisoned": true
+          },
+          "expected": "full-read"
+        },
+        {
+          "name": "full capture with mixed page revisions: torn, retried, never cached",
+          "expected": "retry-then-coherent"
+        },
+        {
+          "name": "ttl-fresh entry with a moved head: metadata refreshed before answering",
+          "entry": {
+            "itemsRevision": "rev-1",
+            "fresh": true
+          },
+          "probe": [
+            "rev-2"
+          ],
+          "expected": "metadata-refresh"
+        }
+      ],
+      "mixedCapture": "pages or heads that disagree mark the capture torn: never cached, one bounded retry, then a coherent re-read or the retained result"
     }
   },
   "terminalGoalNotifications": [

@@ -106,6 +106,27 @@ function storedReply(rows: Json[], threadId: string): Json {
   };
 }
 
+h.test('follow saved history re-cuts mixed item pages before publishing rows', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    { ...storedReply([assistantRow('old-tail', 'stale tail')], 'conv') as Record<string, Json>, itemsRevision: 'one', page: { hasMore: true, nextCursor: 'older' } },
+    { ...storedReply([assistantRow('old-head', 'mixed head')], 'conv') as Record<string, Json>, itemsRevision: 'two', page: { hasMore: false } },
+    { ...storedReply([assistantRow('coherent', 'coherent replacement')], 'conv') as Record<string, Json>, itemsRevision: 'three', page: { hasMore: false } },
+  ]).reply('session/follow', {
+    streamId: 'stream', revision: 1, mode: 'snapshot',
+    snapshot: { ...storedReply([], 'conv') as Record<string, Json>, activeItems: [], coveredMessageIds: [] },
+  });
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  const visible: Json[] = [];
+  try {
+    await service.followHistory('conv', undefined, undefined, history => visible.push(history));
+    assertEqual(visible.length, 1, 'only the accepted saved cut reaches the renderer');
+    const messages = (visible[0] as Record<string, Json>).messages as Array<Record<string, Json>>;
+    assertDeepEqual(messages.map(message => message.text), ['coherent replacement'], 'replacing a capture also replaces its projected rows');
+    assertEqual(client.sent('engine/readThreadHistory').length, 3, 'one bounded re-cut replaces the two mixed pages');
+  } finally { await service.shutdown(); }
+});
+
 h.test('saved turn and item pages never activate a cold conversation', async () => {
   const turn = { id: 'saved-turn', status: 'completed' };
   const page = { hasMore: true, nextCursor: 'older-turn', backwardsCursor: null };
@@ -358,6 +379,134 @@ h.test('the engine snapshot answers only when the rollout is unreadable', async 
   const messages = projected.messages as Array<Record<string, Json>>;
   assertDeepEqual(messages.map(row => row.text), ['question after compaction', 'answer after compaction'], 'only the snapshot rows render');
   assertEqual(client.sent('session/history').length, 1, 'the snapshot is the fallback, not the source');
+  await service.shutdown();
+});
+
+// --- itemsRevision reuse -----------------------------------------------------
+// A metadata-only move (turn status/timing writes) must not force a full
+// re-transfer: the retained payload answers with FRESH metadata once the engine's
+// opaque revision agrees at all three observation points. Unknown revisions,
+// poisoned captures, and mid-flight content changes keep the conservative behavior.
+
+function storedReplyRev(rows: Json[], threadId: string, revision: string | null): Json {
+  const base = storedReply(rows, threadId) as Record<string, Json>;
+  if (revision !== null) base.itemsRevision = revision;
+  return base;
+}
+
+function notLoadedReply(threadId: string, revision: string | null, statuses: Record<string, Json>): Json {
+  return {
+    ...storedReply([], threadId) as Record<string, Json>,
+    turnStatuses: statuses,
+    page: { hasMore: false, nextCursor: null },
+    ...(revision !== null ? { itemsRevision: revision } : {}),
+  };
+}
+
+h.test('a metadata-only move refreshes the cached transcript without re-transferring items', async () => {
+  const client = new FakeClient();
+  // The cheap head probes bracket ONE metadata-only walk; no full re-read happens.
+  client.replySequence('engine/readThreadHistoryHead', [
+    { threadId: 'conv', itemsRevision: 'rev-1' }, // point 1 — agrees with the stored revision
+    { threadId: 'conv', itemsRevision: 'rev-1' }, // point 3 — nothing moved across the merge cut
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+  ]);
+  client.replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),                                  // cold full capture
+    notLoadedReply('conv', 'rev-1', { t1: 'completed', t2: 'completed' }),       // metadata walk
+  ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  assertEqual(client.sent('engine/readThreadHistory').length, 1, 'the first read is a full capture');
+  state.markTurnRunning('conv', 'active-metadata-turn');
+  // Expire the plain TTL WITHOUT poisoning: the revision window may still answer.
+  const cache = Reflect.get(service, 'threadHistoryCache') as ThreadHistoryCache;
+  Reflect.set(cache.peek('conv')!, 'capturedAt', Date.now() - 31_000);
+  const second = await service.history('conv') as Record<string, Json>;
+  assertDeepEqual((second.messages as Array<Record<string, Json>>).map(row => row.text).filter(Boolean),
+    ['question before compaction', 'answer before compaction', 'question after compaction', 'answer after compaction'],
+    'the item rows come from the retained payload, unchanged');
+  assertDeepEqual(second.turnStatuses, { t1: 'completed', t2: 'completed' }, 'turn metadata is the FRESH read, not the stale capture');
+  const reads = client.sent('engine/readThreadHistory') as Array<Record<string, Json>>;
+  assertEqual(reads.length, 2, 'two bounded head probes plus one metadata walk — no full re-read');
+  assertDeepEqual(reads.slice(1).map(call => call.itemsView), ['notLoaded'], 'the refresh transfers only turn shells');
+  assertEqual(client.sent('engine/readThreadHistoryHead').length, 4, 'the cold full capture and metadata refresh each bracket the item revision');
+  await service.shutdown();
+});
+
+h.test('an unknown stored revision never authorizes reuse and falls back to the full read', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', null), // a legacy engine reports no revision at all
+    storedReplyRev([...FULL_ROWS, assistantRow('a3', 'new item')], 'conv', null),
+  ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  const cache = Reflect.get(service, 'threadHistoryCache') as ThreadHistoryCache;
+  Reflect.set(cache.peek('conv')!, 'capturedAt', Date.now() - 31_000);
+  const second = await service.history('conv') as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 6, 'the honest full re-read serves the new row');
+  assertEqual(client.sent('engine/readThreadHistory').length, 2, 'no metadata-only probe is attempted without a proven revision');
+  await service.shutdown();
+});
+
+h.test('a revision that moved mid-walk aborts the merge and takes the full read once', async () => {
+  const client = new FakeClient()
+    .replySequence('engine/readThreadHistoryHead', [
+      { threadId: 'conv', itemsRevision: 'rev-1' }, // point 1 agrees with the retained payload
+      { threadId: 'conv', itemsRevision: 'rev-2' }, // content moved during the walk
+    ])
+    .replySequence('engine/readThreadHistory', [
+      storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),
+      notLoadedReply('conv', 'rev-1', { t1: 'completed' }),          // the single metadata walk
+      storedReplyRev([...FULL_ROWS, assistantRow('a3', 'settled now')], 'conv', 'rev-2'), // fallback full read
+    ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  const cache = Reflect.get(service, 'threadHistoryCache') as ThreadHistoryCache;
+  Reflect.set(cache.peek('conv')!, 'capturedAt', Date.now() - 31_000);
+  const second = await service.history('conv') as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 6, 'the mismatched walk is discarded and the fresh full capture answers');
+  const reads = client.sent('engine/readThreadHistory') as Array<Record<string, Json>>;
+  assertEqual(reads.length, 3, 'one wasted walk plus one full retry — no unbounded loop');
+  assertEqual(reads[2]!.itemsView, 'full', 'the retry is the honest complete read');
+  assertEqual(client.sent('engine/readThreadHistoryHead').length, 5, 'cold capture, rejected metadata refresh and fallback each recheck the head');
+  await service.shutdown();
+});
+
+h.test('a poisoned capture cannot use the revision window even when the token still matches', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),
+    storedReplyRev([...FULL_ROWS, assistantRow('a3', 'settled reply')], 'conv', 'rev-2'),
+  ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  client.emit('event', settledMessageEvent('a2')); // poisons the capture inside the window
+  const second = await service.history('conv') as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 6, 'the event-driven invalidation stays authoritative over any token');
+  assertEqual(client.sent('engine/readThreadHistory').length, 2, 'a poisoned read goes straight to the full capture');
+  await service.shutdown();
+});
+
+h.test('a failing revision probe falls back without shrinking or poisoning the accepted result', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),
+    storedReplyRev([...FULL_ROWS, assistantRow('a3', 'settled reply')], 'conv', 'rev-2'),
+  ]).failWith('engine/readThreadHistoryHead'); // the full capture cannot bracket its head either
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  const first = await service.history('conv') as Record<string, Json>;
+  assertEqual((first.messages as Json[]).length, 5, 'the cold capture renders');
+  const cache = Reflect.get(service, 'threadHistoryCache') as ThreadHistoryCache;
+  Reflect.set(cache.peek('conv')!, 'capturedAt', Date.now() - 31_000);
+  const second = await service.history('conv') as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 6, 'the full-read fallback still serves the longer transcript after the failed probe');
+  const third = await service.history('conv') as Record<string, Json>;
+  assertEqual((third.messages as Json[]).length, 6, 'the successful retry repopulated the cache — no lost rows on the next read');
   await service.shutdown();
 });
 
