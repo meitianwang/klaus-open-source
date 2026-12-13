@@ -12100,6 +12100,10 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 [data-turn-speaker-lead="divider"] > [data-turn-speaker-col] { top: 22px; }
 [data-turn-speaker-lead="divider-first"] > [data-turn-speaker-col] { top: 14px; }
 [data-turn-speaker-lead="flush"] > [data-turn-speaker-col] { top: 1px; }
+/* A message-less turn pads its top, which stops the divider's own top margin from
+   collapsing through the empty anchor: the anchor already sits on the divider's
+   top edge, so the face needs no compensation for that margin. */
+[data-klaus-transcript-turn][data-turn-opener="none"] [data-turn-speaker-lead="divider-first"] > [data-turn-speaker-col] { top: -2px; }
 @container (max-width: 844px) {
   .msg-group.user [data-external-sender-col],
   .msg-group.user [data-agent-sender-col],

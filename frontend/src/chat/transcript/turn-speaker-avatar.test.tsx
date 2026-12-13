@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { parse } from 'node-html-parser'
 import { encodeDelegationEnvelope } from '../../../../contracts/thread-delegation'
@@ -312,5 +313,23 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
     expect(dom.querySelectorAll('[data-turn-speaker-col] img[src="agent-avatar.png"]')).toHaveLength(1)
     expect(html.indexOf('开始执行')).toBeLessThan(html.indexOf('data-turn-speaker-col'))
     expect(html.indexOf('data-turn-speaker-col')).toBeLessThan(html.indexOf('data-work-divider='))
+  })
+  test('a running turn with no opening message anchors the face on the divider and pads its frame, so the gutter rule must cancel the divider margin', () => {
+    const html = renderSession('ordinary-chat-running-no-opener', {
+      history: [],
+      running: true,
+      activeTurnId: 't-bg',
+      liveTurnId: 't-bg',
+      turnStartedAt: 1000,
+      turnStartedAtMs: { 't-bg': 1000 },
+      liveUnits: [],
+    })
+    const dom = parse(html)
+    expect(dom.querySelectorAll('[data-turn-speaker-lead]').map(el => el.getAttribute('data-turn-speaker-lead'))).toEqual(['divider-first'])
+    expect(dom.querySelectorAll('[data-klaus-transcript-turn][data-turn-opener="none"]')).toHaveLength(1)
+    // Measured in a real layout (dist/live-tail-align-logs): the padded frame keeps the
+    // divider's top margin from collapsing through the anchor, so this lead needs top:-2px.
+    const css = readFileSync(new URL('../../../css/styles.css', import.meta.url), 'utf8')
+    expect(css).toContain('[data-klaus-transcript-turn][data-turn-opener="none"] [data-turn-speaker-lead="divider-first"] > [data-turn-speaker-col] { top: -2px; }')
   })
 })
