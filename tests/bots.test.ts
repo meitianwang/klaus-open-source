@@ -295,7 +295,8 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     const turnNote = service.turnRoutingContextForSession('Status check', {}, opsBot.homeSessionId!);
     assert.match(turnNote, /Approve staging deploy/);
 
-    // 5. Failed scheduled runs raise a `needs_you` item; succeeded runs resolve it.
+    // 5. Failed scheduled runs raise a `needs_you` item with `automation_failed` reason;
+    //    starting a retry clears `needs_you` -> `working` before send, and succeeded runs resolve it.
     service.onAutomationRunSettled(opsBot.id, {
       taskId: 'cron-nightly',
       taskName: 'Nightly health check',
@@ -305,6 +306,19 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     });
     const cronItem = service.listItems(opsBot.id).find(i => i.linkedAutomationIds.includes('cron-nightly'));
     assert.equal(cronItem?.status, 'needs_you');
+    assert.equal(cronItem?.needsYouReason, 'automation_failed');
+
+    service.onAutomationRunStarted(opsBot.id, {
+      taskId: 'cron-nightly',
+      taskName: 'Nightly health check',
+      sessionId: 'cron-session-2',
+      triggerType: 'manual',
+    });
+    const retryingCronItem = service.listItems(opsBot.id).find(i => i.linkedAutomationIds.includes('cron-nightly'));
+    assert.equal(retryingCronItem?.status, 'working');
+    assert.equal(retryingCronItem?.question, null);
+    assert.equal(retryingCronItem?.needsYouReason, undefined);
+    assert.deepEqual(retryingCronItem?.linkedSessionIds, ['cron-session-2']);
 
     service.onAutomationRunSettled(opsBot.id, {
       taskId: 'cron-nightly',
@@ -4261,6 +4275,36 @@ test('Multi-item Worker completion, idempotent activity/startup item reconciliat
     assert.equal(bots.listItems(bot.id).find(i => i.id === staleDoneItem.id)?.status, 'done');
     assert.equal(bots.listItems(bot.id).find(i => i.id === staleCronItem.id)?.status, 'done');
 
+    // 2b. `activity()` also infers `needsYouReason` on legacy persisted `needs_you` items and reconciles
+    //     stale failed automation items once a strictly newer successful run exists in cronStore.
+    const legacyCronFailItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Legacy failed cron without reason',
+      status: 'needs_you',
+      question: 'Transient auth error',
+      linkedSessionIds: ['cron-sess-old-fail'],
+      linkedAutomationIds: ['cron-ops-health'],
+      note: 'Scheduled run failed: Transient auth error',
+      noteRole: 'system',
+    }).item;
+    const legacyFailRun = cronStore.createRun('cron-ops-health', 'Daily Health Patrol', 'schedule');
+    cronStore.bindSession(legacyFailRun.runId, 'cron-sess-old-fail');
+    cronStore.finishRun(legacyFailRun.runId, 'failed', 1000, 'Transient auth error');
+    const inferredActivity = await bots.activity({ id: bot.id });
+    assert.equal(
+      inferredActivity.items.find(i => i.id === legacyCronFailItem.id)?.needsYouReason,
+      'automation_failed',
+    );
+
+    const newerSuccessRun = cronStore.createRun('cron-ops-health', 'Daily Health Patrol', 'schedule');
+    cronStore.bindSession(newerSuccessRun.runId, 'cron-sess-newer-ok');
+    cronStore.finishRun(newerSuccessRun.runId, 'success', 2000, null);
+    const reconciledNeedsYouActivity = await bots.activity({ id: bot.id });
+    assert.equal(
+      reconciledNeedsYouActivity.items.find(i => i.id === legacyCronFailItem.id)?.status,
+      'done',
+    );
+
     // 3. Unattended scheduled runs CAN self-archive their own conversation (deferred until turn end)
     //    and update their own title, while cross-thread unattended archive remains refused.
     const cronCaller = 'cron-patrol-self-1';
@@ -4691,4 +4735,199 @@ test('host-verified Resident Bot provenance distinguishes attended coordinators,
 
     await bots.close();
   });
+});
+
+test('needs_you structured options: bot_manage_item schema/normalization, legacy compat, clearing on status transition, and single-question Worker AskUserQuestion propagation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-needs-you-options-'));
+  let seq = 0;
+  try {
+    const createService = () => new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession() {
+          return { id: `sess-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Design Ops Bot', autonomy: 'ask' });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+    // 1. Tool schema advertises structured options + multiSelect.
+    const props = (BOT_MANAGE_ITEM_TOOL_SPEC.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+    assert.ok(props.options, 'BOT_MANAGE_ITEM_TOOL_SPEC must declare options');
+    assert.ok(props.multiSelect, 'BOT_MANAGE_ITEM_TOOL_SPEC must declare multiSelect');
+
+    // 2. bot_manage_item normalizes (Recommended) / （推荐） suffixes, deduplicates, and caps at 6 options.
+    const rawUpsert = await bots.executeManageItemTool(
+      {
+        action: 'upsert',
+        title: 'Choose deploy rollout strategy',
+        status: 'needs_you',
+        question: 'Which rollout strategy should we use for tonight?',
+        multiSelect: false,
+        options: [
+          { label: 'Canary 10% first (Recommended)', description: 'Route 10% traffic for 30m before full rollout.' },
+          { label: 'Canary 10% first', description: 'Duplicate should be dropped.' },
+          { label: 'Blue-green swap', description: 'Instant switch with fast rollback.' },
+          { label: 'Wait until Monday （推荐）', description: 'Skip weekend traffic.' },
+          { label: 'Option 4' },
+          { label: 'Option 5' },
+          { label: 'Option 6' },
+          { label: 'Option 7 (exceeds cap)' },
+        ],
+      },
+      homeId,
+      () => {},
+    ) as { contentItems: Array<{ text: string }> };
+    const parsedUpsert = JSON.parse(rawUpsert.contentItems[0]!.text) as { ok: boolean; item: import('../shared/bots').BotItem };
+    assert.equal(parsedUpsert.ok, true);
+    assert.equal(parsedUpsert.item.options?.length, 6);
+    assert.deepEqual(parsedUpsert.item.options?.[0], {
+      label: 'Canary 10% first',
+      description: 'Route 10% traffic for 30m before full rollout.',
+      recommended: true,
+    });
+    assert.deepEqual(parsedUpsert.item.options?.[1], {
+      label: 'Blue-green swap',
+      description: 'Instant switch with fast rollback.',
+    });
+    assert.deepEqual(parsedUpsert.item.options?.[2], {
+      label: 'Wait until Monday',
+      description: 'Skip weekend traffic.',
+      recommended: true,
+    });
+    assert.equal(parsedUpsert.item.multiSelect, undefined);
+
+    // Multi-select persists cleanly across reload and shows options in Bot context note.
+    const multiRes = bots.upsertItem({
+      botId: bot.id,
+      title: 'Select environments to refresh',
+      status: 'needs_you',
+      question: 'Which staging environments should be rebuilt?',
+      multiSelect: true,
+      options: [
+        { label: 'Staging CN', description: 'Hangzhou cluster' },
+        { label: 'Staging US', description: 'Oregon cluster' },
+      ],
+    });
+    assert.equal(multiRes.item.multiSelect, true);
+    assert.equal(multiRes.item.options?.length, 2);
+
+    // 3. Legacy items.json without options/multiSelect loads without error alongside new items.
+    const itemsFile = join(bot.botDir, 'items.json');
+    const existingDisk = JSON.parse(readFileSync(itemsFile, 'utf8')) as { version?: number; items: Array<Record<string, unknown>> };
+    existingDisk.items.push({
+      id: 'legacy-item-1',
+      botId: bot.id,
+      title: 'Legacy decision without options',
+      summary: 'Old summary',
+      status: 'needs_you',
+      question: 'Confirm legacy step?',
+      snoozedUntil: null,
+      linkedSessionIds: [],
+      linkedAutomationIds: [],
+      notes: [],
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    writeFileSync(itemsFile, JSON.stringify(existingDisk, null, 2), 'utf8');
+
+    await bots.close();
+    const reloaded = createService();
+    const reloadedItems = reloaded.listItems(bot.id);
+    const reloadedMulti = reloadedItems.find(i => i.id === multiRes.item.id);
+    const reloadedLegacy = reloadedItems.find(i => i.id === 'legacy-item-1');
+    assert.equal(reloadedMulti?.multiSelect, true);
+    assert.equal(reloadedMulti?.options?.length, 2);
+    assert.equal(reloadedLegacy?.options, undefined);
+    assert.equal(reloadedLegacy?.multiSelect, undefined);
+    assert.equal(reloadedLegacy?.question, 'Confirm legacy step?');
+
+    // 4. Transitioning out of `needs_you` clears stale `options` and `multiSelect`.
+    const movedToWorking = reloaded.upsertItem({
+      botId: bot.id,
+      id: multiRes.item.id,
+      status: 'working',
+      question: null,
+      note: 'Selected: Staging CN',
+      noteRole: 'user',
+    }).item;
+    assert.equal(movedToWorking.status, 'working');
+    assert.equal(movedToWorking.options, undefined);
+    assert.equal(movedToWorking.multiSelect, undefined);
+
+    // 5. Worker single-question AskUserQuestion propagates structured options to needs_you;
+    //    multi-question AskUserQuestion and permission approvals stay option-free.
+    const workerSingle = 'worker-ask-single';
+    reloaded.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: workerSingle, title: 'DB upgrade', prompt: 'Upgrade DB' });
+    reloaded.observePushChannel('permission:request', {
+      requestId: 'req-single-1',
+      sessionId: workerSingle,
+      toolName: 'AskUserQuestion',
+      toolInput: {
+        questions: [
+          {
+            id: 'q1',
+            question: 'Pick PostgreSQL target version',
+            multiSelect: false,
+            options: [
+              { label: 'PostgreSQL 16 (Recommended)', description: 'LTS with zero breaking changes' },
+              { label: 'PostgreSQL 17', description: 'Latest vacuum improvements' },
+            ],
+          },
+        ],
+      },
+    });
+    const singleItem = reloaded.listItems(bot.id).find(i => i.linkedSessionIds.includes(workerSingle));
+    assert.equal(singleItem?.status, 'needs_you');
+    assert.equal(singleItem?.question, 'Pick PostgreSQL target version');
+    assert.deepEqual(singleItem?.options, [
+      { label: 'PostgreSQL 16', description: 'LTS with zero breaking changes', recommended: true },
+      { label: 'PostgreSQL 17', description: 'Latest vacuum improvements' },
+    ]);
+
+    const workerMultiQ = 'worker-ask-multi-q';
+    reloaded.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: workerMultiQ, title: 'Setup wizard', prompt: 'Setup' });
+    reloaded.observePushChannel('permission:request', {
+      requestId: 'req-multi-q-1',
+      sessionId: workerMultiQ,
+      toolName: 'AskUserQuestion',
+      toolInput: {
+        questions: [
+          { id: 'q1', question: 'Q1?', options: [{ label: 'A' }, { label: 'B' }] },
+          { id: 'q2', question: 'Q2?', options: [{ label: 'C' }, { label: 'D' }] },
+        ],
+      },
+    });
+    const multiQItem = reloaded.listItems(bot.id).find(i => i.linkedSessionIds.includes(workerMultiQ));
+    assert.equal(multiQItem?.status, 'needs_you');
+    assert.equal(multiQItem?.options, undefined, 'Multi-question Worker ask keeps options undefined so user opens full wizard');
+
+    const workerPerm = 'worker-perm-bash';
+    reloaded.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: workerPerm, title: 'Run deploy script', prompt: 'Deploy' });
+    reloaded.observePushChannel('permission:request', {
+      requestId: 'req-perm-1',
+      sessionId: workerPerm,
+      toolName: 'Bash',
+      toolInput: { command: 'rm -rf /tmp/build' },
+    });
+    const permItem = reloaded.listItems(bot.id).find(i => i.linkedSessionIds.includes(workerPerm));
+    assert.equal(permItem?.status, 'needs_you');
+    assert.equal(permItem?.options, undefined, 'Tool permission approval must not carry options');
+
+    await reloaded.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

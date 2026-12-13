@@ -45,7 +45,7 @@ import { intlLocale, useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
-import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, refreshBotActivity, renderBotCreatedThreadListHtml, useBotsState } from '../../pages/bots'
+import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, refreshBotActivity, renderBotCreatedThreadListHtml, resolveDispatchedSessionDisplayStatus, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
@@ -4658,12 +4658,23 @@ function BotHomeEmptyState({ sessionId }: { sessionId: string }) {
                 || (row.isAutomation && !row.projectName ? t('bots_chats_group_automations') : null)
                 || row.projectName
                 || t('bots_card_regular_chat')
-              const statusLabel = row.waiting
+              const displayStatus = resolveDispatchedSessionDisplayStatus(row, botsState)
+              const statusLabel = displayStatus === 'waiting'
                 ? t('bots_card_status_waiting')
-                : row.working
-                  ? t('bots_card_status_working')
-                  : t('bots_card_status_done')
-              const statusTone = row.waiting ? 'waiting' : row.working ? 'working' : 'done'
+                : displayStatus === 'needs_you'
+                  ? t('bots_item_status_needs_you')
+                  : displayStatus === 'rate_waiting'
+                    ? t('bots_item_status_waiting')
+                    : displayStatus === 'working'
+                      ? t('bots_card_status_working')
+                      : displayStatus === 'canceled'
+                        ? t('bots_item_status_canceled')
+                        : t('bots_card_status_done')
+              const statusTone = displayStatus === 'waiting' || displayStatus === 'needs_you' || displayStatus === 'rate_waiting'
+                ? 'waiting'
+                : displayStatus === 'working'
+                  ? 'working'
+                  : 'done'
               return (
                 <button
                   key={row.id}

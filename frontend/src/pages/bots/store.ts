@@ -1,9 +1,12 @@
 import { useSyncExternalStore } from 'react'
+import { questionAnswerKey } from '../../../../contracts/user-questions'
+import { resolvePendingApprovalPrompt, type SessionPendingPromptItem } from '../../chat/approval-prompts-bridge'
 import { isTurnInProgressRefusal } from '../../chat/send-refusal'
 import { t as tGlobal } from '../../i18n'
 import { dismissActiveFieldInfo } from './FieldInfoButton'
 import type {
   BotActivitySnapshot,
+  BotAutomationSummary,
   BotCreateInput,
   BotDetail,
   BotGlyph,
@@ -931,6 +934,124 @@ export function findLinkedItemForDispatchedSession(
   return null
 }
 
+export type BotDispatchedSessionDisplayStatus =
+  | 'waiting'
+  | 'rate_waiting'
+  | 'needs_you'
+  | 'working'
+  | 'canceled'
+  | 'done'
+
+export function resolveDispatchedSessionDisplayStatus(
+  row: Pick<BotDispatchedSessionInfo, 'id' | 'botId' | 'working' | 'waiting'>,
+  s: BotsClientState = state,
+): BotDispatchedSessionDisplayStatus {
+  if (row.waiting) return 'waiting'
+  if (row.working) return 'working'
+  const linkedItem = findLinkedItemForDispatchedSession(row.id, s)
+  if (linkedItem) {
+    if (linkedItem.status === 'needs_you') return 'needs_you'
+    if (linkedItem.status === 'waiting') return 'rate_waiting'
+    if (linkedItem.status === 'canceled') return 'canceled'
+    if (linkedItem.status === 'done') return 'done'
+  }
+  const automations = s.activityByBotId[row.botId]?.automations ?? []
+  const matchingAuto = automations.find(a => a.lastRun?.sessionId === row.id) ?? null
+  if (matchingAuto?.lastRun?.status === 'failed') return 'needs_you'
+  if (matchingAuto?.lastRun?.status === 'stopped') return 'canceled'
+  return 'done'
+}
+
+export type BotNeedsYouQuickAction =
+  | { kind: 'open_session'; targetSessionId: string }
+  | { kind: 'retry_automation'; automation: BotAutomationSummary }
+  | { kind: 'retry_worker'; targetSessionId: string }
+  | { kind: 'confirm' }
+
+export function resolveNeedsYouQuickAction(
+  botId: string,
+  item: Pick<BotItem, 'linkedSessionIds'> & Partial<Pick<BotItem, 'linkedAutomationIds' | 'needsYouReason' | 'notes'>>,
+  linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
+  activity?: BotActivitySnapshot | null,
+): BotNeedsYouQuickAction {
+  const linkedSessionId = item.linkedSessionIds[0] ?? null
+  if (linkedSessionId && linkedInfo?.waiting === true) {
+    return { kind: 'open_session', targetSessionId: linkedSessionId }
+  }
+  const linkedAutomationIds = item.linkedAutomationIds ?? []
+  if (linkedAutomationIds.length > 0) {
+    const automations = activity?.automations ?? state.activityByBotId[botId]?.automations ?? []
+    const linkedAutomation = linkedAutomationIds
+      .map(id => automations.find(a => a.id === id))
+      .find((a): a is BotAutomationSummary => Boolean(a))
+      ?? null
+    const looksLikeAutomationFailure =
+      item.needsYouReason === 'automation_failed'
+      || linkedAutomation?.lastRun?.status === 'failed'
+      || Boolean(item.notes?.some(n => n.role === 'system' && n.text.startsWith('Scheduled run failed:')))
+    if (linkedAutomation && looksLikeAutomationFailure) {
+      return { kind: 'retry_automation', automation: linkedAutomation }
+    }
+  }
+  if (linkedSessionId && item.needsYouReason === 'worker_failed') {
+    return { kind: 'retry_worker', targetSessionId: linkedSessionId }
+  }
+  return { kind: 'confirm' }
+}
+
+export function formatNeedsYouOptionReply(
+  selectedLabels: readonly string[],
+  otherText = '',
+): string {
+  const labels = selectedLabels.map(s => s.trim()).filter(Boolean)
+  const note = otherText.trim()
+  if (labels.length === 0) return note
+  const isZh = (win()?.currentLang ?? 'en') === 'zh'
+  const joined = labels.join(isZh ? '、' : ', ')
+  const chosenPart = `${tGlobal('bots_home_options_selected_prefix')}${joined}`
+  if (!note) return chosenPart
+  return `${chosenPart}${isZh ? '；' : '; '}${tGlobal('bots_home_options_extra_prefix')}${note}`
+}
+
+export async function respondToLiveWorkerAskPrompt(
+  sessionId: string,
+  prompt: SessionPendingPromptItem,
+  selectedRawLabels: readonly string[],
+  otherText = '',
+): Promise<{ answered: true }> {
+  const rawQuestions = Array.isArray(prompt.req.toolInput?.questions) ? prompt.req.toolInput.questions : []
+  const firstQuestion = rawQuestions.length === 1 && rawQuestions[0] && typeof rawQuestions[0] === 'object'
+    ? (rawQuestions[0] as { id?: string; question?: string })
+    : null
+  if (!firstQuestion || typeof firstQuestion.question !== 'string' || !firstQuestion.question.trim()) {
+    throw new Error(tGlobal('bots_home_options_submit_failed'))
+  }
+  const parts = [...selectedRawLabels.map(s => s.trim()).filter(Boolean), otherText.trim()].filter(Boolean)
+  if (parts.length === 0) {
+    throw new Error(tGlobal('bots_home_options_submit_failed'))
+  }
+  const answerValue = parts.join(', ')
+  const answers: Record<string, string> = {
+    [questionAnswerKey({ id: firstQuestion.id, question: firstQuestion.question })]: answerValue,
+  }
+  const req = prompt.req
+  const result = req.responseChannel === 'elicit'
+    ? await win()?.klaus?.elicit?.respond?.(req.requestId, { kind: 'answers', answers })
+    : await win()?.klaus?.permission?.respond?.(req.requestId, 'allow', undefined, {
+        ...(req.toolInput ?? {}),
+        answers,
+      })
+  if (result?.ok === false) {
+    const errMsg = typeof result?.error === 'string' && result.error.trim()
+      ? `${tGlobal('bots_home_options_submit_failed')}${result.error.trim()}`
+      : tGlobal('bots_home_options_submit_failed')
+    throw new Error(errMsg)
+  }
+  win()?.untrackApprovalRequest?.(req.requestId)
+  resolvePendingApprovalPrompt(sessionId, req.requestId, { mode: 'submitted', answers })
+  return { answered: true }
+}
+
 export function syncBotPanelSurfaceState(mode: string, open: boolean): void {
   if (state.panelMode === mode && state.panelOpen === open) return
   state = { ...state, panelMode: mode, panelOpen: open }
@@ -1688,26 +1809,150 @@ export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem 
   return res.item
 }
 
+function isSessionNotFoundError(error: unknown): boolean {
+  const err = error as {
+    code?: unknown
+    message?: unknown
+    data?: { code?: unknown; error?: { code?: unknown; message?: unknown } } | null
+    error?: { code?: unknown; message?: unknown } | null
+  } | null | undefined
+  const code = typeof err?.code === 'string'
+    ? err.code
+    : typeof err?.data?.code === 'string'
+      ? err.data.code
+      : typeof err?.data?.error?.code === 'string'
+        ? err.data.error.code
+        : typeof err?.error?.code === 'string'
+          ? err.error.code
+          : ''
+  if (code === 'SESSION_NOT_FOUND' || code === 'UNKNOWN_SESSION' || code === 'NOT_FOUND') return true
+  const message = typeof error === 'string'
+    ? error
+    : typeof err?.message === 'string'
+      ? err.message
+      : typeof err?.data?.error?.message === 'string'
+        ? err.data.error.message
+        : ''
+  return /session .+ not found|unknown session/i.test(message)
+}
+
+async function deliverNeedsYouMessageToSession(
+  targetSessionId: string,
+  messageText: string,
+): Promise<{ queued: boolean }> {
+  if (isTargetSessionCurrentlyRunning(targetSessionId) && canEnqueueSessionFollowUp()) {
+    await enqueueSessionFollowUp(targetSessionId, messageText)
+    return { queued: true }
+  }
+  if (typeof win()?.klaus?.chat?.send === 'function') {
+    const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
+    const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
+    try {
+      await win().klaus.chat.send(targetSessionId, messageText, undefined, displayMetadata)
+      staged.settleAccepted(targetSessionId)
+      return { queued: false }
+    } catch (error) {
+      staged.rollback()
+      if (isTurnInProgressRefusal(error) && canEnqueueSessionFollowUp()) {
+        await enqueueSessionFollowUp(targetSessionId, messageText, staged.clientMessageId)
+        return { queued: true }
+      }
+      throw error
+    }
+  }
+  await enqueueSessionFollowUp(targetSessionId, messageText)
+  return { queued: true }
+}
+
 export async function replyToBotNeedsYouItem(
   bot: Pick<BotDetail, 'id' | 'homeSessionId'>,
-  item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'>,
-  replyText: string,
+  item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'> & Partial<Pick<BotItem, 'linkedAutomationIds' | 'needsYouReason' | 'notes' | 'options' | 'multiSelect'>>,
+  replyText = '',
   linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
+  selectedOptions?: readonly string[],
 ): Promise<{
   targetSessionId: string | null
   sentToWorker: boolean
   requiresSessionInteraction?: boolean
   queued?: boolean
+  retriedAutomationId?: string
 }> {
-  const trimmed = replyText.trim()
-  if (!trimmed) return { targetSessionId: null, sentToWorker: false }
-  const linkedSessionId = item.linkedSessionIds[0] ?? null
-  if (linkedSessionId && linkedInfo?.waiting === true) {
+  const quickAction = resolveNeedsYouQuickAction(bot.id, item, linkedInfo ?? null)
+  if (quickAction.kind === 'open_session') {
     // Active approval / interactive prompt cards on a running Worker cannot be
     // answered via `chat:send` (which rejects with TURN_IN_PROGRESS). Keep the
-    // item intact so the user opens the Worker conversation to respond directly.
-    return { targetSessionId: linkedSessionId, sentToWorker: false, requiresSessionInteraction: true }
+    // item intact so the user opens the Worker conversation (or answers a live
+    // single-question ask via `respondToLiveWorkerAskPrompt`).
+    return { targetSessionId: quickAction.targetSessionId, sentToWorker: false, requiresSessionInteraction: true }
   }
+
+  const chosenOptions = (selectedOptions ?? []).map(s => s.trim()).filter(Boolean)
+  const trimmed = replyText.trim()
+  const formattedUserChoice = chosenOptions.length > 0
+    ? formatNeedsYouOptionReply(chosenOptions, trimmed)
+    : trimmed
+
+  // One-click retry on a failed scheduled task triggers the task directly when
+  // no custom instruction or option choice was provided. Host `onAutomationRunStarted`
+  // transitions the item atomically before `send()` so immediate failures never
+  // race back to `working`.
+  if (!formattedUserChoice && quickAction.kind === 'retry_automation' && typeof win()?.klaus?.settings?.cron?.runNow === 'function') {
+    const res = await win().klaus.settings.cron.runNow(quickAction.automation.id)
+    if (!res || res.ok !== true) {
+      const errMsg = typeof res?.error === 'string' && res.error.trim()
+        ? res.error.trim()
+        : tGlobal('bots_home_retry_failed')
+      throw new Error(errMsg)
+    }
+    const newSessionId = typeof res.sessionId === 'string' && res.sessionId.trim()
+      ? res.sessionId.trim()
+      : null
+    await refreshBotActivity(bot.id)
+    return {
+      targetSessionId: newSessionId,
+      sentToWorker: false,
+      retriedAutomationId: quickAction.automation.id,
+    }
+  }
+
+  // One-click retry on a failed Worker session resumes that Worker directly and
+  // re-arms Bot wakeup tracking via `replyTargetSessionId`. If the Worker
+  // session was deleted, fall back cleanly to the Bot's home chat.
+  if (!formattedUserChoice && quickAction.kind === 'retry_worker') {
+    const retryPrompt = tGlobal('bots_home_default_retry_prompt')
+    if (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp()) {
+      try {
+        const { queued } = await deliverNeedsYouMessageToSession(quickAction.targetSessionId, retryPrompt)
+        await upsertBotItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'working',
+          question: null,
+          options: null,
+          multiSelect: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+          note: retryPrompt,
+          noteRole: 'user',
+          replyTargetSessionId: quickAction.targetSessionId,
+        })
+        return {
+          targetSessionId: quickAction.targetSessionId,
+          sentToWorker: true,
+          ...(queued ? { queued: true } : {}),
+        }
+      } catch (error) {
+        if (!isSessionNotFoundError(error)) {
+          throw error
+        }
+      }
+    }
+  }
+
+  const effectiveReply = formattedUserChoice
+    || (quickAction.kind === 'retry_automation' || quickAction.kind === 'retry_worker'
+      ? tGlobal('bots_home_default_retry_prompt')
+      : tGlobal('bots_home_default_confirm_prompt'))
 
   let targetSessionId: string | null = bot.homeSessionId ?? null
   if (!targetSessionId && win()?.klaus?.bots?.ensureHomeSession) {
@@ -1718,29 +1963,9 @@ export async function replyToBotNeedsYouItem(
 
   let queued = false
   if (targetSessionId && (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp())) {
-    const messageText = `[Re: ${item.title}] ${trimmed}`
-    if (isTargetSessionCurrentlyRunning(targetSessionId) && canEnqueueSessionFollowUp()) {
-      await enqueueSessionFollowUp(targetSessionId, messageText)
-      queued = true
-    } else if (typeof win()?.klaus?.chat?.send === 'function') {
-      const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
-      const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
-      try {
-        await win().klaus.chat.send(targetSessionId, messageText, undefined, displayMetadata)
-        staged.settleAccepted(targetSessionId)
-      } catch (error) {
-        staged.rollback()
-        if (isTurnInProgressRefusal(error) && canEnqueueSessionFollowUp()) {
-          await enqueueSessionFollowUp(targetSessionId, messageText, staged.clientMessageId)
-          queued = true
-        } else {
-          throw error
-        }
-      }
-    } else {
-      await enqueueSessionFollowUp(targetSessionId, messageText)
-      queued = true
-    }
+    const messageText = `[Re: ${item.title}] ${effectiveReply}`
+    const delivery = await deliverNeedsYouMessageToSession(targetSessionId, messageText)
+    queued = delivery.queued
   }
 
   await upsertBotItem({
@@ -1748,8 +1973,11 @@ export async function replyToBotNeedsYouItem(
     id: item.id,
     status: 'working',
     question: null,
+    options: null,
+    multiSelect: null,
+    needsYouReason: null,
     snoozedUntil: null,
-    note: trimmed,
+    note: effectiveReply,
     noteRole: 'user',
     replyTargetSessionId: null,
   })

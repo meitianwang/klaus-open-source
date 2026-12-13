@@ -20,10 +20,12 @@ import {
   botAvatarMimeForFilename,
   isBotAutonomy,
   isBotGlyph,
+  isBotItemNeedsYouReason,
   isBotItemStatus,
   isBotTone,
   isSafeBotAvatarFilename,
   normalizeBotIdArray,
+  normalizeBotItemOptions,
   normalizeBotLookAround,
   normalizeBotSkills,
   normalizeBotTidyUp,
@@ -49,7 +51,9 @@ import {
   type BotGroupRoomDetail,
   type BotGroupSummary,
   type BotItem,
+  type BotItemNeedsYouReason,
   type BotItemNote,
+  type BotItemOption,
   type BotItemStatus,
   type BotItemUpsertInput,
   type BotListSnapshot,
@@ -128,7 +132,7 @@ export const BOT_MANAGE_ITEM_TOOL_SPEC: JsonObject = {
   type: 'function',
   name: 'bot_manage_item',
   readOnly: false,
-  description: 'List, create, or update tracked coordination items on this Bot\'s board, or unbind the current conversation\'s active Worker (`action: "forget_work"`) when the user drops the current task and switches topics. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user a blocking question (`status: "needs_you"` with `question`), or mark finished items `done`.',
+  description: 'List, create, or update tracked coordination items on this Bot\'s board, or unbind the current conversation\'s active Worker (`action: "forget_work"`) when the user drops the current task and switches topics. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user for confirmation or a choice (`status: "needs_you"` with `question` and optional structured `options`), or mark finished items `done`. When presenting multiple concrete approaches for the user to choose from, pass 2-4 concise `options` (with optional `description`, `recommended`, and `multiSelect`) instead of embedding options only in plain text.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -156,7 +160,34 @@ export const BOT_MANAGE_ITEM_TOOL_SPEC: JsonObject = {
       },
       question: {
         type: 'string',
-        description: 'Concrete decision or input needed from the user when status is needs_you.',
+        description: 'Concrete decision, confirmation, or choice prompt needed from the user when status is needs_you.',
+      },
+      options: {
+        type: 'array',
+        description: 'Optional 2-4 structured candidate approaches when status is needs_you so the user can click to pick directly (with an inline custom-suggestion field always shown below).',
+        items: {
+          type: 'object',
+          properties: {
+            label: {
+              type: 'string',
+              description: 'Concise option label (1-8 words).',
+            },
+            description: {
+              type: 'string',
+              description: 'Optional brief trade-off or scope explanation for this option.',
+            },
+            recommended: {
+              type: 'boolean',
+              description: 'Set true on the recommended default choice when one option is clearly preferred.',
+            },
+          },
+          required: ['label'],
+          additionalProperties: false,
+        },
+      },
+      multiSelect: {
+        type: 'boolean',
+        description: 'Set true when the user may choose more than one option from `options` (default false = single choice).',
       },
       linkedSessionIds: {
         type: 'array',
@@ -398,6 +429,11 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
       const status: BotItemStatus = isBotItemStatus(row?.status) ? row.status : 'working';
       const summary = typeof row?.summary === 'string' ? row.summary.trim().slice(0, 2000) : '';
       const question = typeof row?.question === 'string' && row.question.trim() ? row.question.trim().slice(0, 1000) : null;
+      const needsYouReason: BotItemNeedsYouReason | null = status === 'needs_you' && isBotItemNeedsYouReason(row?.needsYouReason)
+        ? row.needsYouReason
+        : null;
+      const options: BotItemOption[] = status === 'needs_you' ? normalizeBotItemOptions(row?.options) : [];
+      const multiSelect = status === 'needs_you' && options.length > 0 && row?.multiSelect === true;
       const snoozedUntil = typeof row?.snoozedUntil === 'number' && Number.isFinite(row.snoozedUntil) ? row.snoozedUntil : null;
       const linkedSessionIds = normalizeBotIdArray(row?.linkedSessionIds, 32);
       const linkedAutomationIds = normalizeBotIdArray(row?.linkedAutomationIds, 32);
@@ -424,6 +460,9 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
         summary,
         status,
         question,
+        ...(needsYouReason ? { needsYouReason } : {}),
+        ...(options.length > 0 ? { options } : {}),
+        ...(multiSelect ? { multiSelect: true } : {}),
         snoozedUntil,
         linkedSessionIds,
         linkedAutomationIds,
@@ -1937,8 +1976,8 @@ export class BotsService {
     atomicWriteUtf8(this.itemsPath(botId), `${JSON.stringify({ version: 1, items }, null, 2)}\n`);
   }
 
-  upsertItem(raw: Json): { item: BotItem; items: BotItem[] } {
-    const payload = (object(raw) ?? {}) as Partial<BotItemUpsertInput>;
+  upsertItem(raw: BotItemUpsertInput | Json): { item: BotItem; items: BotItem[] } {
+    const payload = (object(raw as Json) ?? {}) as Partial<BotItemUpsertInput>;
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : '';
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
@@ -1966,6 +2005,27 @@ export class BotsService {
       : typeof payload.question === 'string'
         ? (payload.question.trim().slice(0, 1000) || null)
         : (nextStatus === 'needs_you' ? (existing?.question ?? null) : null);
+    const nextNeedsYouReason: BotItemNeedsYouReason | null = nextStatus !== 'needs_you'
+      ? null
+      : payload.needsYouReason === null
+        ? null
+        : isBotItemNeedsYouReason(payload.needsYouReason)
+          ? payload.needsYouReason
+          : (existing?.needsYouReason ?? null);
+    const nextOptions: BotItemOption[] = nextStatus !== 'needs_you'
+      ? []
+      : payload.options === null
+        ? []
+        : payload.options !== undefined
+          ? normalizeBotItemOptions(payload.options)
+          : (existing?.options ?? []);
+    const nextMultiSelect = nextStatus === 'needs_you' && nextOptions.length > 0
+      ? (payload.multiSelect === null
+        ? false
+        : typeof payload.multiSelect === 'boolean'
+          ? payload.multiSelect
+          : Boolean(existing?.multiSelect))
+      : false;
     const nextSnoozedUntil = payload.snoozedUntil === null
       ? null
       : typeof payload.snoozedUntil === 'number' && Number.isFinite(payload.snoozedUntil)
@@ -1998,6 +2058,9 @@ export class BotsService {
       summary: nextSummary,
       status: nextStatus,
       question: nextQuestion,
+      ...(nextNeedsYouReason ? { needsYouReason: nextNeedsYouReason } : {}),
+      ...(nextOptions.length > 0 ? { options: nextOptions } : {}),
+      ...(nextMultiSelect ? { multiSelect: true } : {}),
       snoozedUntil: nextSnoozedUntil,
       linkedSessionIds: nextLinkedSessions,
       linkedAutomationIds: nextLinkedAutomations,
@@ -2190,7 +2253,10 @@ export class BotsService {
         const latestNote = item.notes[item.notes.length - 1];
         const noteSuffix = latestNote ? ` — latest (${latestNote.role}): ${latestNote.text.slice(0, 160)}` : '';
         const qSuffix = item.question ? ` [question: ${item.question}]` : '';
-        return `- [${item.status}] \`${item.id}\` ${item.title}${qSuffix}${noteSuffix}`;
+        const optSuffix = item.options?.length
+          ? ` [options${item.multiSelect ? ' (multi)' : ''}: ${item.options.map(o => o.label).join(' | ')}]`
+          : '';
+        return `- [${item.status}] \`${item.id}\` ${item.title}${qSuffix}${optSuffix}${noteSuffix}`;
       }),
     ].join('\n');
   }
@@ -2278,7 +2344,7 @@ export class BotsService {
         '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on the same active or recently completed Worker task, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
         '  2. For any separate repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job — even in the same repository as an earlier task — call `list_projects` (when needed) and dispatch a fresh isolated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. If the user refers to an in-progress conversation or branch already open in `Chats` that is not in your dispatched Workers, check `list_threads` / `read_thread` before creating a duplicate. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
         `- **Automatic Worker wakeups**: When a \`${DELEGATION_TAG_OPEN}\` message arrives from one of your dispatched Workers reporting completion, an error, or a pending confirmation/question, summarize the result, key changes, or required user action clearly and concisely for the user. Include \`::created-thread{threadId="<source-thread-id>"}\` on its own line when the user needs to jump to that Worker (for example to approve a permission or answer a prompt), and **do NOT** send a thank-you or acknowledgment back to a completed Worker via \`send_message_to_thread\`.`,
-        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`). Whenever the user answers, approves, or cancels an open `needs_you` item in chat without triggering a linked Worker follow-up, update that item immediately via `bot_manage_item` (`status: "working" | "done" | "canceled"`, `question: null`) so resolved cards do not linger. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
+        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`; when the user needs to choose among 2–4 concrete approaches, pass structured `options` with optional `description`, `recommended`, and `multiSelect` instead of only writing choices in prose). Whenever the user answers, approves, or cancels an open `needs_you` item in chat without triggering a linked Worker follow-up, update that item immediately via `bot_manage_item` (`status: "working" | "done" | "canceled"`, `question: null`) so resolved cards do not linger. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
       ].join('\n'),
       bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
       memoryBlock,
@@ -2355,10 +2421,13 @@ export class BotsService {
       'Open `needs_you` board items awaiting the user\'s decision:',
       ...openNeedsYou.map(item => {
         const prompt = (item.question || item.summary || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+        const optionsHint = item.options?.length
+          ? ` [options${item.multiSelect ? ' (multi)' : ''}: ${item.options.map(o => o.label).join(' | ')}]`
+          : '';
         const linked = item.linkedSessionIds.length > 0
           ? `, linked Workers: ${item.linkedSessionIds.slice(0, 3).map(id => `\`${id}\``).join(', ')}`
           : '';
-        return `- \`${item.id}\` — "${item.title}"${prompt ? `: ${prompt}` : ''}${linked}`;
+        return `- \`${item.id}\` — "${item.title}"${prompt ? `: ${prompt}` : ''}${optionsHint}${linked}`;
       }),
       'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: forward to the linked waiting Worker via `send_message_to_thread` when a Worker is waiting on that answer, OR call `bot_manage_item({ action: "upsert", id: "<itemId>", status: "working" | "done" | "canceled", question: null, note: "<user decision>" })` in this turn so resolved `needs_you` cards are cleared immediately.',
       '</system-reminder>',
@@ -2730,7 +2799,13 @@ export class BotsService {
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     const items = this.listItems(bot.id);
-    if (!items.some(item => item.status === 'working' && (item.linkedSessionIds.length > 0 || item.linkedAutomationIds.length > 0))) {
+    const hasWorkingLinked = items.some(
+      item => item.status === 'working' && (item.linkedSessionIds.length > 0 || item.linkedAutomationIds.length > 0),
+    );
+    const hasNeedsYouAutomation = items.some(
+      item => item.status === 'needs_you' && item.linkedAutomationIds.length > 0,
+    );
+    if (!hasWorkingLinked && !hasNeedsYouAutomation) {
       return items;
     }
 
@@ -2742,12 +2817,48 @@ export class BotsService {
     let changed = false;
 
     for (const item of items) {
+      if (item.status === 'needs_you' && item.linkedAutomationIds.length > 0) {
+        if (item.linkedAutomationIds.some(aid => runningAutomations.has(aid))) continue;
+        if (item.linkedSessionIds.some(sid => this.isLinkedSessionActiveOrWaiting(sid))) continue;
+        if (this.deps.cronStore) {
+          let newerSuccessRun: { sessionId: string; finishedAt: number } | null = null;
+          for (const taskId of item.linkedAutomationIds) {
+            const latest = this.deps.cronStore.listRuns({ taskId, limit: 1 })[0];
+            const row = latest ? object(latest) : null;
+            if (
+              row
+              && string(row.status) === 'success'
+              && typeof row.finishedAt === 'number'
+              && row.finishedAt > item.updatedAt
+            ) {
+              newerSuccessRun = { sessionId: string(row.sessionId), finishedAt: row.finishedAt };
+              break;
+            }
+          }
+          if (newerSuccessRun) {
+            this.upsertItem({
+              botId: bot.id,
+              id: item.id,
+              status: 'done',
+              question: null,
+              needsYouReason: null,
+              snoozedUntil: null,
+              ...(newerSuccessRun.sessionId ? { linkedSessionIds: [newerSuccessRun.sessionId] } : {}),
+              note: 'Scheduled run succeeded.',
+              noteRole: 'system',
+            });
+            changed = true;
+          }
+        }
+        continue;
+      }
+
       if (item.status !== 'working') continue;
       if (item.linkedAutomationIds.some(aid => runningAutomations.has(aid))) continue;
       if (item.linkedSessionIds.length === 0) continue;
       if (item.linkedSessionIds.some(sid => isWorking(sid))) continue;
 
-      type TerminalSessionVerdict = { kind: 'done' | 'failed' | 'stopped'; updatedAt: number; summary: string | null };
+      type TerminalSessionVerdict = { kind: 'done' | 'failed' | 'stopped'; source: 'worker' | 'automation'; updatedAt: number; summary: string | null };
       const verdicts: TerminalSessionVerdict[] = [];
       let allKnownTerminal = true;
 
@@ -2760,6 +2871,7 @@ export class BotsService {
           }
           verdicts.push({
             kind: tracked.status,
+            source: 'worker',
             updatedAt: tracked.updatedAt,
             summary: tracked.lastSummary,
           });
@@ -2772,6 +2884,7 @@ export class BotsService {
           if (runStatus === 'success' || runStatus === 'failed' || runStatus === 'stopped') {
             verdicts.push({
               kind: runStatus === 'success' ? 'done' : runStatus,
+              source: 'automation',
               updatedAt: matchedRun.finishedAt,
               summary: typeof matchedRun.error === 'string' && matchedRun.error ? matchedRun.error : null,
             });
@@ -2804,6 +2917,9 @@ export class BotsService {
           id: item.id,
           status: 'needs_you',
           question: (failed.summary || (isChinese ? '关联会话执行出错' : 'Linked conversation failed')).slice(0, 300),
+          needsYouReason: failed.source === 'automation' && item.linkedAutomationIds.length > 0
+            ? 'automation_failed'
+            : 'worker_failed',
           snoozedUntil: null,
           ...(shouldAppendNote ? { note: noteCandidate, noteRole: 'system' } : {}),
         });
@@ -2884,6 +3000,9 @@ export class BotsService {
             id: linked.id,
             status: 'needs_you',
             question: detail.slice(0, 300),
+            needsYouReason: kind === 'failed' ? 'worker_failed' : 'worker_needs_input',
+            options: kind === 'needs_input' && signal.options?.length ? signal.options : null,
+            multiSelect: kind === 'needs_input' && signal.options?.length ? Boolean(signal.multiSelect) : null,
             note: detail.slice(0, 240),
             noteRole: 'system',
           });
@@ -3082,6 +3201,44 @@ export class BotsService {
     });
   }
 
+  onAutomationRunStarted(botId: string, run: { taskId: string; taskName: string; sessionId: string; triggerType: string }): void {
+    const bot = this.get(botId);
+    if (!bot) return;
+    const matchingItems = this.listItems(bot.id).filter(
+      item => item.linkedAutomationIds.includes(run.taskId)
+        && (item.status === 'needs_you' || item.status === 'working' || item.status === 'waiting'),
+    );
+    if (matchingItems.length === 0) {
+      this.notifyChanged();
+      return;
+    }
+    const isChinese = this.isChineseLocale();
+    const noteText = run.triggerType === 'manual'
+      ? (isChinese ? '已重新运行定时任务' : 'Retried scheduled task')
+      : (isChinese ? '定时任务已开始新一轮运行' : 'Started next scheduled run');
+    for (const item of matchingItems) {
+      const activeOtherSessions = item.linkedSessionIds.filter(
+        sid => sid !== run.sessionId && this.isLinkedSessionActiveOrWaiting(sid),
+      );
+      const nextLinkedSessions = run.sessionId
+        ? [run.sessionId, ...activeOtherSessions]
+        : item.linkedSessionIds;
+      this.upsertItem({
+        botId: bot.id,
+        id: item.id,
+        status: 'working',
+        ...(item.status === 'needs_you' && item.question && item.summary === item.question ? { summary: '' } : {}),
+        question: null,
+        needsYouReason: null,
+        snoozedUntil: null,
+        linkedSessionIds: nextLinkedSessions,
+        ...(item.status === 'needs_you'
+          ? { note: noteText, noteRole: run.triggerType === 'manual' ? 'user' : 'system' }
+          : {}),
+      });
+    }
+  }
+
   onAutomationRunSettled(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void {
     const bot = this.get(botId);
     if (!bot) return;
@@ -3097,6 +3254,7 @@ export class BotsService {
         summary: outcome.error.slice(0, 400),
         status: 'needs_you',
         question: outcome.error.slice(0, 300),
+        needsYouReason: 'automation_failed',
         linkedAutomationIds: [outcome.taskId],
         ...(outcome.sessionId ? { linkedSessionIds: [outcome.sessionId] } : {}),
         note: `Scheduled run failed: ${outcome.error.slice(0, 240)}`,
@@ -3291,10 +3449,28 @@ export class BotsService {
       channelSessions.sort((a, b) => b.updatedAt - a.updatedAt);
     }
 
+    const enrichedItems = items.map(item => {
+      if (item.status !== 'needs_you' || item.needsYouReason) return item;
+      const isFailedAutomation = item.linkedAutomationIds.length > 0 && (
+        automations.some(a => item.linkedAutomationIds.includes(a.id) && a.lastRun?.status === 'failed')
+        || item.notes.some(n => n.role === 'system' && n.text.startsWith('Scheduled run failed:'))
+      );
+      if (isFailedAutomation) {
+        return { ...item, needsYouReason: 'automation_failed' as const };
+      }
+      const hasFailedWorker = item.linkedSessionIds.some(
+        sid => this.workerLifecycle.ownerForWorker(sid)?.status === 'failed',
+      );
+      if (hasFailedWorker) {
+        return { ...item, needsYouReason: 'worker_failed' as const };
+      }
+      return item;
+    });
+
     return {
       botId: bot.id,
       paused: bot.paused,
-      items,
+      items: enrichedItems,
       automations,
       channels,
       connectors,
@@ -3472,7 +3648,10 @@ export class BotsService {
           ...(typeof args.title === 'string' ? { title: args.title } : {}),
           ...(typeof args.summary === 'string' ? { summary: args.summary } : {}),
           ...(typeof args.status === 'string' ? { status: args.status } : {}),
-          ...(typeof args.question === 'string' ? { question: args.question } : {}),
+          ...(args.status === 'needs_you' ? { needsYouReason: 'decision' as const } : {}),
+          ...(args.question === null ? { question: null } : typeof args.question === 'string' ? { question: args.question } : {}),
+          ...(args.options === null ? { options: null } : Array.isArray(args.options) ? { options: args.options } : {}),
+          ...(args.multiSelect === null ? { multiSelect: null } : typeof args.multiSelect === 'boolean' ? { multiSelect: args.multiSelect } : {}),
           ...(Array.isArray(args.linkedSessionIds) ? { linkedSessionIds: args.linkedSessionIds } : {}),
           ...(Array.isArray(args.linkedAutomationIds) ? { linkedAutomationIds: args.linkedAutomationIds } : {}),
           ...(typeof args.note === 'string' ? { note: args.note, noteRole: 'bot' } : {}),

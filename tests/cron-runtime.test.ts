@@ -870,6 +870,33 @@ h.test('self-archived monitoring run archives conversation after turn completion
   assertEqual(deliveries, 1, 'failure channel alert still delivered');
   await f.runtime.close();
 });
+h.test('onBotRunStarted fires before send so immediate send failures settle after run-start state transitions', async () => {
+  const events: string[] = [];
+  const f = fixture({
+    resolveBot: botId => ({ id: botId, name: 'Ops Bot', tone: 'moss', glyph: 'ops', paused: false, botDir: '/tmp/ops' }),
+    newSession: async () => ({ id: 'bot-retry-sess-1' }),
+    send: async () => {
+      events.push('send');
+      throw new Error('antigravity_verification_required');
+    },
+    onBotRunStarted: (botId, run) => {
+      events.push(`started:${botId}:${run.taskId}:${run.sessionId}:${run.triggerType}`);
+    },
+    onBotRunSettled: (botId, outcome) => {
+      events.push(`settled:${botId}:${outcome.taskId}:${outcome.status}`);
+    },
+  });
+  f.add('ops-health', { botId: 'bot-ops' });
+  const launched = await f.runtime.runNow('ops-health');
+  assertEqual(launched.ok, true, 'runNow resolves once session is bound');
+  await waitFor(() => events.some(e => e.startsWith('settled:')), 1000, 'immediate send failure settled');
+  assertDeepEqual(events, [
+    'started:bot-ops:ops-health:bot-retry-sess-1:manual',
+    'send',
+    'settled:bot-ops:ops-health:failed',
+  ], 'onBotRunStarted runs before send and before onBotRunSettled');
+  await f.runtime.close();
+});
 void (async () => {
   const failed = await h.finish(join(__dirname, 'cron-runtime-result.json'), 'cron-runtime');
   for (const root of roots) rmSync(root, { recursive: true, force: true });

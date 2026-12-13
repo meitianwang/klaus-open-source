@@ -33,6 +33,22 @@ export type BotTemplateId = 'dev' | 'video' | 'ops' | 'writing' | 'research' | '
 export const BOT_ITEM_STATUSES = ['needs_you', 'working', 'waiting', 'planned', 'done', 'canceled'] as const;
 export type BotItemStatus = typeof BOT_ITEM_STATUSES[number];
 
+export const BOT_ITEM_NEEDS_YOU_REASONS = [
+  'automation_failed',
+  'worker_failed',
+  'worker_needs_input',
+  'decision',
+] as const;
+export type BotItemNeedsYouReason = typeof BOT_ITEM_NEEDS_YOU_REASONS[number];
+
+export const BOT_ITEM_OPTIONS_MAX = 6;
+
+export interface BotItemOption {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
 export interface BotItemNote {
   id: string;
   role: 'user' | 'bot' | 'system';
@@ -47,6 +63,9 @@ export interface BotItem {
   summary: string;
   status: BotItemStatus;
   question: string | null;
+  needsYouReason?: BotItemNeedsYouReason | null;
+  options?: BotItemOption[];
+  multiSelect?: boolean;
   snoozedUntil: number | null;
   linkedSessionIds: string[];
   linkedAutomationIds: string[];
@@ -62,6 +81,9 @@ export interface BotItemUpsertInput {
   summary?: string;
   status?: BotItemStatus;
   question?: string | null;
+  needsYouReason?: BotItemNeedsYouReason | null;
+  options?: BotItemOption[] | null;
+  multiSelect?: boolean | null;
   snoozedUntil?: number | null;
   linkedSessionIds?: string[];
   linkedAutomationIds?: string[];
@@ -638,6 +660,10 @@ export function isBotItemStatus(value: unknown): value is BotItemStatus {
   return typeof value === 'string' && (BOT_ITEM_STATUSES as readonly string[]).includes(value);
 }
 
+export function isBotItemNeedsYouReason(value: unknown): value is BotItemNeedsYouReason {
+  return typeof value === 'string' && (BOT_ITEM_NEEDS_YOU_REASONS as readonly string[]).includes(value);
+}
+
 export function normalizeBotSkills(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -738,6 +764,44 @@ export function patchBotLookAround(
     focus: nextFocus,
     ...(nextSince !== undefined ? { since: nextSince } : {}),
   };
+}
+
+const RECOMMENDED_SUFFIX_RE = /\s*[（(](?:Recommended|推荐)[）)]$/i;
+
+export function stripBotOptionRecommendedSuffix(label: string): { label: string; hadSuffix: boolean } {
+  const trimmed = label.trim();
+  const stripped = trimmed.replace(RECOMMENDED_SUFFIX_RE, '').trim();
+  if (stripped && stripped !== trimmed) {
+    return { label: stripped, hadSuffix: true };
+  }
+  return { label: trimmed, hadSuffix: false };
+}
+
+export function normalizeBotItemOptions(raw: unknown, limit = BOT_ITEM_OPTIONS_MAX): BotItemOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BotItemOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const rawLabel = typeof obj.label === 'string' ? obj.label.trim() : '';
+    if (!rawLabel) continue;
+    const parsed = stripBotOptionRecommendedSuffix(rawLabel);
+    const label = parsed.label.slice(0, 120);
+    if (!label) continue;
+    const dedupeKey = label.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const rawDesc = typeof obj.description === 'string' ? obj.description.trim().slice(0, 240) : '';
+    const recommended = obj.recommended === true || parsed.hadSuffix;
+    out.push({
+      label,
+      ...(rawDesc ? { description: rawDesc } : {}),
+      ...(recommended ? { recommended: true } : {}),
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 export function startOfLocalDayMs(ts: number): number {

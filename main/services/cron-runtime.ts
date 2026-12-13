@@ -52,6 +52,7 @@ export interface CronRuntimeDeps {
   finished?(sessionId: string): void;
   notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void;
   resolveBot?(botId: string): { id: string; name: string; tone: string; glyph: string; paused: boolean; botDir: string } | null;
+  onBotRunStarted?(botId: string, run: { taskId: string; taskName: string; sessionId: string; triggerType: string }): void;
   onBotRunSettled?(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void;
   now?: () => number;
 }
@@ -258,6 +259,14 @@ export class CronRuntime {
       entry.bound = true;
       this.rememberRunSession(entry.sessionId);
       this.deps.store.bindSession(entry.runId, entry.sessionId);
+      if (rawBotId) {
+        this.deps.onBotRunStarted?.(rawBotId, {
+          taskId,
+          taskName,
+          sessionId: entry.sessionId,
+          triggerType: entry.trigger,
+        });
+      }
       entry.readyResolve();
       if (entry.cancelled || this.closed) await this.cancel(entry, { status: 'stopped', error: null });
       // The display snapshot rides the send so the turn's user row carries its

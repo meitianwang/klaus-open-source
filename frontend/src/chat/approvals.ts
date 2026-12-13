@@ -7,7 +7,7 @@
 // 后台会话入队点亮侧栏，前台会话转发 React 审批卡（ingestLiveApproval）。
 import { tt } from '../app/i18n'
 import { escapeHtml } from '../app/ui-shared'
-import { chatStreamStore, getSessionStream, ingestLiveApproval, ingestAsyncQuestion, ingestAsyncQuestionResolution, markToolAwaitingApproval, reopenAsyncQuestionsForSession, updateAsyncQuestionUi } from './stream-store'
+import { chatStreamStore, getSessionStream, ingestLiveApproval, ingestAsyncQuestion, ingestAsyncQuestionResolution, markToolAwaitingApproval, reopenAsyncQuestionsForSession, resolveLiveApproval, updateAsyncQuestionUi } from './stream-store'
 import { bindApprovalPromptsBridge, notifyApprovalPromptsChanged, subscribeSessionApprovalPrompts, type SessionPendingPromptItem } from './approval-prompts-bridge'
 import { retireAsyncQuestion, type AsyncQuestionRequest } from './transcript/async-question-state'
 import { createApprovalRecovery } from './approval-recovery'
@@ -505,6 +505,7 @@ export function initApprovals(injected: ApprovalsDeps): void {
   bindApprovalPromptsBridge({
     listForSessions: listPendingPromptsForSessions,
     subscribeExternal: listener => chatStreamStore.subscribe(listener),
+    resolveLiveApproval: (sessionId, requestId, resolution) => resolveLiveApproval(sessionId, requestId, resolution),
   })
   // 双轨垫片：React 审批卡（src/chat/transcript/approval-cards.tsx）经 window
   // 复用这些审批基础设施；审批/spec 域迁入组件树时随之收编。

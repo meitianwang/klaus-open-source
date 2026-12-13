@@ -21,6 +21,7 @@ export interface SessionPendingPromptItem {
 interface ApprovalPromptsBridgeBinding {
   listForSessions: (sessionIds: readonly string[]) => SessionPendingPromptItem[]
   subscribeExternal?: (listener: () => void) => () => void
+  resolveLiveApproval?: (sessionId: string, requestId: string, resolution: unknown) => void
 }
 
 let binding: ApprovalPromptsBridgeBinding | null = null
@@ -53,4 +54,8 @@ export function subscribeSessionApprovalPrompts(listener: () => void): () => voi
 export function listPendingPromptsForSessions(sessionIds: readonly string[]): SessionPendingPromptItem[] {
   if (!binding || !sessionIds || sessionIds.length === 0) return []
   return binding.listForSessions(sessionIds)
+}
+
+export function resolvePendingApprovalPrompt(sessionId: string, requestId: string, resolution: unknown): void {
+  binding?.resolveLiveApproval?.(sessionId, requestId, resolution)
 }

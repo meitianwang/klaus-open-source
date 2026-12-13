@@ -1,4 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  listPendingPromptsForSessions,
+  subscribeSessionApprovalPrompts,
+  type SessionPendingPromptItem,
+} from '../../chat/approval-prompts-bridge'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
@@ -8,6 +13,7 @@ import {
   BOT_TIDY_UP_CADENCES,
   DEFAULT_BOT_LOOK_AROUND,
   DEFAULT_BOT_TIDY_UP,
+  stripBotOptionRecommendedSuffix,
   type BotActivitySnapshot,
   type BotAutonomy,
   type BotDetail,
@@ -16,6 +22,7 @@ import {
   type BotGroupSummary,
   type BotGroupUpdateInput,
   type BotItem,
+  type BotItemOption,
   type BotItemStatus,
   type BotLookAroundCadence,
   type BotMemorySnapshot,
@@ -50,6 +57,9 @@ import {
   markBotUpNextSeen,
   refreshBotActivity,
   replyToBotNeedsYouItem,
+  resolveDispatchedSessionDisplayStatus,
+  resolveNeedsYouQuickAction,
+  respondToLiveWorkerAskPrompt,
   stopBotGroupExecution,
   stopBotLookRun,
   stopBotMemoryTidyRun,
@@ -1095,6 +1105,55 @@ function notifyBotPanelActionError(error: unknown): void {
   ;(window as any).showToast?.(message)
 }
 
+interface CardOptionEntry {
+  displayLabel: string
+  rawLabel: string
+  description?: string
+  recommended: boolean
+}
+
+function extractLiveSingleWorkerAsk(
+  prompts: readonly SessionPendingPromptItem[],
+): { prompt: SessionPendingPromptItem; questionText: string; options: CardOptionEntry[]; multiSelect: boolean } | null {
+  for (const prompt of prompts) {
+    if (prompt.kind !== 'ask') continue
+    if ((prompt.req.responseChannel as string | undefined) === 'async-question') continue
+    const rawQuestions = Array.isArray(prompt.req.toolInput?.questions) ? prompt.req.toolInput.questions : []
+    if (rawQuestions.length !== 1) continue
+    const q = rawQuestions[0] as { question?: unknown; options?: unknown[]; multiSelect?: unknown } | undefined
+    if (!q || typeof q.question !== 'string' || !q.question.trim() || !Array.isArray(q.options)) continue
+    const options: CardOptionEntry[] = []
+    for (const rawOpt of q.options) {
+      if (!rawOpt || typeof rawOpt !== 'object') continue
+      const o = rawOpt as { label?: unknown; description?: unknown; recommended?: unknown }
+      const rawLabel = typeof o.label === 'string' ? o.label.trim() : ''
+      if (!rawLabel) continue
+      const parsed = stripBotOptionRecommendedSuffix(rawLabel)
+      const description = typeof o.description === 'string' && o.description.trim() ? o.description.trim() : undefined
+      options.push({
+        displayLabel: parsed.label,
+        rawLabel,
+        description,
+        recommended: o.recommended === true || parsed.hadSuffix,
+      })
+    }
+    if (options.length === 0) continue
+    return {
+      prompt,
+      questionText: q.question.trim(),
+      options,
+      multiSelect: q.multiSelect === true,
+    }
+  }
+  return null
+}
+
+function initialSelectedOptionIndices(options: readonly CardOptionEntry[], multiSelect: boolean): number[] {
+  if (multiSelect || options.length === 0) return []
+  const recommendedIdx = options.findIndex(opt => opt.recommended)
+  return recommendedIdx >= 0 ? [recommendedIdx] : []
+}
+
 function NeedsYouCard({
   bot,
   item,
@@ -1108,6 +1167,8 @@ function NeedsYouCard({
 }) {
   const t = useT()
   const locale = currentLocaleKind()
+  const snap = useBotsState()
+  const activity = snap.activityByBotId[bot.id]
   const [reply, setReply] = useState('')
   const [sending, setSending] = useState(false)
   const linkedSessionId = item.linkedSessionIds[0] ?? null
@@ -1115,12 +1176,139 @@ function NeedsYouCard({
   const linkedWorkerWaiting = Boolean(linkedSessionId && linkedInfo?.waiting === true)
   const isApprovalWait = linkedInfo?.waitingKind === 'approval'
 
-  const handleReplyAndContinue = async () => {
-    const trimmed = reply.trim()
-    if (!trimmed || sending) return
+  // Subscribe to live pending approval/question prompts for a waiting linked Worker
+  // so a single-question AskUserQuestion can be answered directly inside the card.
+  const promptSigRef = useRef('')
+  const promptCacheRef = useRef<SessionPendingPromptItem[]>([])
+  const getLinkedPrompts = useCallback((): SessionPendingPromptItem[] => {
+    if (!linkedWorkerWaiting || !linkedSessionId) {
+      if (promptCacheRef.current.length > 0) {
+        promptSigRef.current = ''
+        promptCacheRef.current = []
+      }
+      return promptCacheRef.current
+    }
+    const list = listPendingPromptsForSessions([linkedSessionId])
+    const sig = list.map(p => `${p.kind}:${p.sessionId}:${p.req.requestId}`).join('|')
+    if (sig === promptSigRef.current) return promptCacheRef.current
+    promptSigRef.current = sig
+    promptCacheRef.current = list
+    return list
+  }, [linkedWorkerWaiting, linkedSessionId])
+  const linkedPrompts = useSyncExternalStore(subscribeSessionApprovalPrompts, getLinkedPrompts, getLinkedPrompts)
+  const liveWorkerAsk = useMemo(
+    () => (linkedWorkerWaiting && !isApprovalWait ? extractLiveSingleWorkerAsk(linkedPrompts) : null),
+    [linkedWorkerWaiting, isApprovalWait, linkedPrompts],
+  )
+
+  const itemOptions: CardOptionEntry[] = useMemo(
+    () => (item.options ?? []).map((opt: BotItemOption) => {
+      const parsed = stripBotOptionRecommendedSuffix(opt.label)
+      return {
+        displayLabel: parsed.label,
+        rawLabel: opt.label,
+        description: opt.description,
+        recommended: opt.recommended === true || parsed.hadSuffix,
+      }
+    }),
+    [item.options],
+  )
+
+  const effectiveOptions = liveWorkerAsk
+    ? liveWorkerAsk.options
+    : (!linkedWorkerWaiting ? itemOptions : [])
+  const effectiveMultiSelect = liveWorkerAsk
+    ? liveWorkerAsk.multiSelect
+    : Boolean(!linkedWorkerWaiting && item.multiSelect)
+  const hasOptions = effectiveOptions.length > 0
+  const showOpenSessionOnly = Boolean(linkedWorkerWaiting && linkedSessionId && !liveWorkerAsk)
+
+  const optionsKey = `${item.id}:${liveWorkerAsk?.prompt.req.requestId ?? ''}:${effectiveMultiSelect ? 'm' : 's'}:${effectiveOptions.map(o => `${o.rawLabel}:${o.recommended ? 1 : 0}`).join('|')}`
+  const [selectedIndices, setSelectedIndices] = useState<number[]>(() =>
+    initialSelectedOptionIndices(effectiveOptions, effectiveMultiSelect),
+  )
+  const prevOptionsKeyRef = useRef(optionsKey)
+  useEffect(() => {
+    if (prevOptionsKeyRef.current !== optionsKey) {
+      prevOptionsKeyRef.current = optionsKey
+      setSelectedIndices(initialSelectedOptionIndices(effectiveOptions, effectiveMultiSelect))
+    }
+  }, [optionsKey, effectiveOptions, effectiveMultiSelect])
+
+  const quickAction = resolveNeedsYouQuickAction(bot.id, item, linkedInfo ?? null, activity)
+  const isRetryAction = !hasOptions && (quickAction.kind === 'retry_automation' || quickAction.kind === 'retry_worker')
+  const trimmedReply = reply.trim()
+  const hasCustomReply = trimmedReply.length > 0
+  const hasSelectedOption = hasOptions && selectedIndices.some(idx => Boolean(effectiveOptions[idx]))
+  const isAutomationRunning = !hasOptions && !hasCustomReply && quickAction.kind === 'retry_automation' && quickAction.automation.running
+  const canSubmit = hasOptions
+    ? (hasSelectedOption || hasCustomReply)
+    : !isAutomationRunning
+
+  const toggleOption = (idx: number) => {
+    if (sending) return
+    setSelectedIndices(prev => {
+      if (effectiveMultiSelect) {
+        return prev.includes(idx)
+          ? prev.filter(i => i !== idx)
+          : [...prev, idx].sort((a, b) => a - b)
+      }
+      return prev.length === 1 && prev[0] === idx ? [] : [idx]
+    })
+  }
+
+  const primaryActionKind = liveWorkerAsk
+    ? 'answer_worker_ask'
+    : hasOptions
+      ? (hasSelectedOption ? 'confirm_options' : hasCustomReply ? 'reply' : 'confirm_options')
+      : (hasCustomReply ? 'reply' : quickAction.kind)
+
+  const primaryActionLabel = sending
+    ? t(
+      hasOptions
+        ? (hasSelectedOption ? 'bots_home_reply_confirming' : 'bots_home_reply_sending')
+        : hasCustomReply
+          ? 'bots_home_reply_sending'
+          : isRetryAction
+            ? 'bots_home_reply_retrying'
+            : 'bots_home_reply_confirming',
+    )
+    : isAutomationRunning
+      ? t('bots_auto_status_running')
+      : hasOptions
+        ? (hasSelectedOption || !hasCustomReply ? t('bots_home_reply_confirm') : t('bots_home_reply_send'))
+        : hasCustomReply
+          ? t('bots_home_reply_send')
+          : t(isRetryAction ? 'bots_home_reply_retry' : 'bots_home_reply_confirm')
+
+  const inputPlaceholder = hasOptions
+    ? t(hasSelectedOption ? 'bots_home_reply_placeholder_options' : 'bots_home_reply_placeholder_options_empty')
+    : t(isRetryAction ? 'bots_home_reply_placeholder_retry' : 'bots_home_reply_placeholder')
+
+  const handleSubmit = async () => {
+    if (sending || !canSubmit) return
     setSending(true)
     try {
-      const outcome = await replyToBotNeedsYouItem(bot, item, trimmed, linkedInfo ?? null)
+      if (liveWorkerAsk && linkedSessionId) {
+        const chosenRawLabels = selectedIndices
+          .map(idx => effectiveOptions[idx]?.rawLabel)
+          .filter((label): label is string => Boolean(label))
+        await respondToLiveWorkerAskPrompt(linkedSessionId, liveWorkerAsk.prompt, chosenRawLabels, trimmedReply)
+        setReply('')
+        return
+      }
+      const chosenLabels = hasOptions
+        ? selectedIndices
+            .map(idx => effectiveOptions[idx]?.displayLabel)
+            .filter((label): label is string => Boolean(label))
+        : undefined
+      const outcome = await replyToBotNeedsYouItem(
+        bot,
+        item,
+        trimmedReply,
+        linkedInfo ?? null,
+        chosenLabels,
+      )
       if (outcome.requiresSessionInteraction && outcome.targetSessionId) {
         jumpFromBotToSession(outcome.targetSessionId, bot.id)
         return
@@ -1132,6 +1320,13 @@ function NeedsYouCard({
       setSending(false)
     }
   }
+
+  const promptText = liveWorkerAsk?.questionText
+    || item.question
+    || item.summary
+    || (linkedWorkerWaiting
+      ? t(isApprovalWait ? 'bots_home_waiting_approval_hint' : 'bots_home_waiting_input_hint')
+      : '')
 
   return (
     <div className={styles.needsYouCard}>
@@ -1148,12 +1343,8 @@ function NeedsYouCard({
         )}
       </div>
 
-      {(item.question || item.summary || linkedWorkerWaiting) && (
-        <div className={styles.needsYouPrompt}>
-          {item.question
-            || item.summary
-            || t(isApprovalWait ? 'bots_home_waiting_approval_hint' : 'bots_home_waiting_input_hint')}
-        </div>
+      {promptText && (
+        <div className={styles.needsYouPrompt}>{promptText}</div>
       )}
 
       {linkedInfo && (
@@ -1163,13 +1354,18 @@ function NeedsYouCard({
             className={styles.sessionLinkChip}
             onClick={() => jumpFromBotToSession(linkedInfo.id, bot.id)}
           >
-            <span>{linkedInfo.projectName || t('bots_card_regular_chat')}</span>
+            <span>
+              {linkedInfo.channelName
+                || (linkedInfo.isAutomation && !linkedInfo.projectName ? t('bots_chats_group_automations') : null)
+                || linkedInfo.projectName
+                || t('bots_card_regular_chat')}
+            </span>
             <span>· {linkedInfo.title}</span>
           </button>
         </div>
       )}
 
-      {linkedWorkerWaiting && linkedSessionId ? (
+      {showOpenSessionOnly && linkedSessionId ? (
         <div className={styles.inlineReplyRow}>
           <button
             type="button"
@@ -1180,33 +1376,87 @@ function NeedsYouCard({
           </button>
         </div>
       ) : (
-        <div className={styles.inlineReplyRow}>
-          <input
-            type="text"
-            className={styles.inlineReplyInput}
-            value={reply}
-            placeholder={t('bots_home_reply_placeholder')}
-            onChange={e => setReply(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                void handleReplyAndContinue()
-              }
-            }}
-          />
-          <button
-            type="button"
-            className={styles.inlineReplyBtn}
-            disabled={!reply.trim() || sending}
-            onClick={() => void handleReplyAndContinue()}
-          >
-            {t('bots_home_reply_send')}
-          </button>
-        </div>
+        <>
+          {hasOptions && (
+            <div className={styles.needsYouOptionsWrap}>
+              {effectiveMultiSelect && (
+                <div className={styles.needsYouMultiHint}>{t('bots_home_options_multi_hint')}</div>
+              )}
+              <div
+                className={styles.needsYouOptions}
+                role={effectiveMultiSelect ? 'group' : 'radiogroup'}
+                aria-label={promptText || item.title}
+              >
+              {effectiveOptions.map((opt, idx) => {
+                const selected = selectedIndices.includes(idx)
+                return (
+                  <button
+                    key={`${opt.rawLabel}:${idx}`}
+                    type="button"
+                    role={effectiveMultiSelect ? 'checkbox' : 'radio'}
+                    aria-checked={selected}
+                    disabled={sending}
+                    data-needs-you-option={idx}
+                    data-selected={selected ? 'true' : 'false'}
+                    className={`${styles.needsYouOption} ${selected ? styles.needsYouOptionSelected : ''}`}
+                    onClick={() => toggleOption(idx)}
+                  >
+                    <span
+                      className={`${styles.needsYouOptionBadge} ${effectiveMultiSelect ? styles.needsYouOptionCheckbox : ''}`}
+                      aria-hidden="true"
+                    >
+                      {effectiveMultiSelect
+                        ? (selected ? <Icon name="check" size={11} /> : null)
+                        : idx + 1}
+                    </span>
+                    <span className={styles.needsYouOptionBody}>
+                      <span className={styles.needsYouOptionLabel}>
+                        <span>{opt.displayLabel}</span>
+                        {opt.recommended && (
+                          <span className={styles.needsYouOptionRec}>{t('bots_home_options_recommended')}</span>
+                        )}
+                      </span>
+                      {opt.description && (
+                        <span className={styles.needsYouOptionDesc}>{opt.description}</span>
+                      )}
+                    </span>
+                  </button>
+                )
+              })}
+              </div>
+            </div>
+          )}
+
+          <div className={styles.inlineReplyRow}>
+            <input
+              type="text"
+              className={styles.inlineReplyInput}
+              value={reply}
+              disabled={sending}
+              placeholder={inputPlaceholder}
+              onChange={e => setReply(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault()
+                  void handleSubmit()
+                }
+              }}
+            />
+            <button
+              type="button"
+              className={styles.inlineReplyBtn}
+              data-needs-you-action={primaryActionKind}
+              disabled={sending || !canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {primaryActionLabel}
+            </button>
+          </div>
+        </>
       )}
 
       <div className={styles.needsYouFoot}>
-        {linkedSessionId && !linkedWorkerWaiting && (
+        {linkedSessionId && !showOpenSessionOnly && (
           <button
             type="button"
             className={styles.panelSubtleBtn}
@@ -1218,17 +1468,21 @@ function NeedsYouCard({
         <button
           type="button"
           className={styles.panelSubtleBtn}
+          disabled={sending}
           onClick={() => void upsertBotItem({ botId: bot.id, id: item.id, snoozedUntil: Date.now() + 3600_000 })}
         >
           {t('bots_home_snooze')}
         </button>
-        <button
-          type="button"
-          className={styles.panelSubtleBtn}
-          onClick={() => void upsertBotItem({ botId: bot.id, id: item.id, status: 'done', snoozedUntil: null })}
-        >
-          {t('bots_home_mark_done')}
-        </button>
+        {!liveWorkerAsk && (
+          <button
+            type="button"
+            className={styles.panelSubtleBtn}
+            disabled={sending}
+            onClick={() => void upsertBotItem({ botId: bot.id, id: item.id, status: 'done', snoozedUntil: null })}
+          >
+            {t('bots_home_mark_done')}
+          </button>
+        )}
       </div>
     </div>
   )
@@ -1717,6 +1971,7 @@ function BotChatsTabContent({
 }) {
   const t = useT()
   const locale = currentLocaleKind()
+  const snap = useBotsState()
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'done'>('all')
 
@@ -1728,11 +1983,17 @@ function BotChatsTabContent({
 
   const filteredDispatched = useMemo(() => {
     return tasks.filter(row => {
-      if (statusFilter === 'active' && !row.working && !row.waiting) return false
-      if (statusFilter === 'done' && (row.working || row.waiting)) return false
+      const displayStatus = resolveDispatchedSessionDisplayStatus(row, snap)
+      const isActiveRow =
+        displayStatus === 'working'
+        || displayStatus === 'waiting'
+        || displayStatus === 'rate_waiting'
+        || displayStatus === 'needs_you'
+      if (statusFilter === 'active' && !isActiveRow) return false
+      if (statusFilter === 'done' && isActiveRow) return false
       return matchesText([row.title, row.channelName, row.projectName, row.gitBranch, row.botName])
     })
-  }, [tasks, statusFilter, normalizedQuery])
+  }, [tasks, statusFilter, normalizedQuery, snap])
 
   const groupedDispatched = useMemo(() => {
     const groups = new Map<string, BotDispatchedSessionInfo[]>()
@@ -1784,18 +2045,23 @@ function BotChatsTabContent({
               <div className={styles.chatGroupTitle}>{groupName}</div>
               <div className={styles.panelStackTight}>
                 {rows.map(row => {
-                  const linkedItem = findLinkedItemForDispatchedSession(row.id)
-                  const isRateWaiting = !row.waiting && linkedItem?.status === 'waiting'
-                  const statusLabel = row.waiting
+                  const linkedItem = findLinkedItemForDispatchedSession(row.id, snap)
+                  const displayStatus = resolveDispatchedSessionDisplayStatus(row, snap)
+                  const isRateWaiting = displayStatus === 'rate_waiting'
+                  const statusLabel = displayStatus === 'waiting'
                     ? t('bots_card_status_waiting')
-                    : isRateWaiting
-                      ? t('bots_item_status_waiting')
-                      : row.working
-                        ? t('bots_card_status_working')
-                        : t('bots_card_status_done')
-                  const statusCls = row.waiting || isRateWaiting
+                    : displayStatus === 'needs_you'
+                      ? t('bots_item_status_needs_you')
+                      : isRateWaiting
+                        ? t('bots_item_status_waiting')
+                        : displayStatus === 'working'
+                          ? t('bots_card_status_working')
+                          : displayStatus === 'canceled'
+                            ? t('bots_item_status_canceled')
+                            : t('bots_card_status_done')
+                  const statusCls = displayStatus === 'waiting' || displayStatus === 'needs_you' || isRateWaiting
                     ? styles.statusWaiting
-                    : row.working
+                    : displayStatus === 'working'
                       ? styles.statusWorking
                       : styles.statusDone
                   return (

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { basename, join, resolve } from 'node:path';
 
 import type { Json } from '../ipc/contract';
+import { normalizeBotItemOptions, type BotItemOption } from '../../shared/bots';
 import { object, string, type JsonObject } from './service-types';
 
 export type BotWorkerStatus = 'working' | 'waiting' | 'needs_input' | 'done' | 'failed' | 'stopped';
@@ -71,6 +72,8 @@ export interface WorkerWakeupSignal {
   detail: string;
   wakeupMessage: string;
   shouldWakeCoordinator: boolean;
+  options?: BotItemOption[];
+  multiSelect?: boolean;
 }
 
 export interface WorkerStatusChangeSignal {
@@ -385,6 +388,8 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
   sessionId: string;
   requestId: string;
   detail: string;
+  options?: BotItemOption[];
+  multiSelect?: boolean;
 } | null {
   if (
     channel !== 'permission:request'
@@ -402,18 +407,20 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
   if (!sessionId || !requestId) return null;
 
   let detail = '';
+  let extractedQuestions: Json[] = [];
   if (
     channel === 'planning-input:requested'
     || channel === 'planning-input:request'
     || channel === 'question:requested'
     || channel === 'question:request'
+    || channel === 'elicit:request'
   ) {
-    const questions = Array.isArray(value?.questions)
+    extractedQuestions = Array.isArray(value?.questions)
       ? value.questions
       : Array.isArray(object(value?.toolInput)?.questions)
         ? (object(value?.toolInput)!.questions as Json[])
         : [];
-    detail = questions
+    detail = extractedQuestions
       .map(q => string(object(q)?.question).trim())
       .filter(Boolean)
       .join(' / ');
@@ -422,6 +429,7 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
     const input = object(value?.toolInput);
     const questions = Array.isArray(input?.questions) ? input.questions : [];
     if (questions.length > 0) {
+      extractedQuestions = questions;
       detail = questions
         .map(q => string(object(q)?.question).trim())
         .filter(Boolean)
@@ -441,10 +449,24 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
       ? (isChinese ? '需要批准工具或命令权限' : 'Tool or command approval required')
       : (isChinese ? '需要回答问题以继续执行' : 'User answer required to continue');
   }
+  let options: BotItemOption[] | undefined;
+  let multiSelect: boolean | undefined;
+  if (extractedQuestions.length === 1) {
+    const firstQuestion = object(extractedQuestions[0]);
+    const normalized = normalizeBotItemOptions(firstQuestion?.options);
+    if (normalized.length > 0) {
+      options = normalized;
+      if (firstQuestion?.multiSelect === true) {
+        multiSelect = true;
+      }
+    }
+  }
   return {
     sessionId,
     requestId,
     detail: truncateCleanly(detail, 360),
+    ...(options ? { options } : {}),
+    ...(multiSelect ? { multiSelect } : {}),
   };
 }
 
@@ -1430,6 +1452,8 @@ export class BotWorkerLifecycleStore {
           isChinese,
         }),
         shouldWakeCoordinator,
+        ...(parsed.options ? { options: parsed.options } : {}),
+        ...(parsed.multiSelect ? { multiSelect: parsed.multiSelect } : {}),
       },
       statusChange: null,
     };

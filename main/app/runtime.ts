@@ -1477,6 +1477,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const found = bots?.get(botId);
       return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
     },
+    onBotRunStarted: (botId, run) => bots?.onAutomationRunStarted(botId, run),
     onBotRunSettled: (botId, outcome) => bots?.onAutomationRunSettled(botId, outcome),
     push, log: message => log.write('cron', message),
   });

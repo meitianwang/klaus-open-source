@@ -10,8 +10,13 @@ const upsertCalls: BotItemUpsertInput[] = []
 const chatSendCalls: Array<{ sessionId: string; text: string }> = []
 const chatQueueAddCalls: Array<{ sessionId: string; id: string; item: any }> = []
 const chatFollowUpCalls: Array<{ sessionId: string; text: string }> = []
+const cronRunNowCalls: string[] = []
+const permissionRespondCalls: Array<{ requestId: string; decision: string; message?: string; updatedInput?: unknown }> = []
+const elicitRespondCalls: Array<{ requestId: string; response: unknown }> = []
+const untrackCalls: string[] = []
 let ensureHomeCalls = 0
-let nextSendBehavior: 'ok' | 'turn_in_progress' | 'network_error' = 'ok'
+let nextSendBehavior: 'ok' | 'turn_in_progress' | 'network_error' | 'session_not_found_once' = 'ok'
+let nextCronRunNowResult: { ok: boolean; sessionId?: string; error?: string } = { ok: true, sessionId: 'cron-retry-session-1' }
 let mockActivity: BotActivitySnapshot | null = null
 
 beforeAll(() => {
@@ -22,7 +27,23 @@ beforeAll(() => {
     removeEventListener: () => {},
     dispatchEvent: () => true,
     currentLang: 'zh',
+    __klausIsProgrammaticTargetSessionRunning: () => false,
+    untrackApprovalRequest: (requestId: string) => {
+      untrackCalls.push(requestId)
+    },
     klaus: {
+      permission: {
+        respond: async (requestId: string, decision: string, message?: string, updatedInput?: unknown) => {
+          permissionRespondCalls.push({ requestId, decision, message, updatedInput })
+          return { ok: true }
+        },
+      },
+      elicit: {
+        respond: async (requestId: string, response: unknown) => {
+          elicitRespondCalls.push({ requestId, response })
+          return { ok: true }
+        },
+      },
       bots: {
         list: async () => ({ bots: [], order: [] }),
         activity: async () => mockActivity,
@@ -53,6 +74,15 @@ beforeAll(() => {
       botGroups: {
         list: async () => ({ groups: [], order: [] }),
       },
+      settings: {
+        cron: {
+          runNow: async (taskId: string) => {
+            eventLog.push(`cronRunNow:${taskId}`)
+            cronRunNowCalls.push(taskId)
+            return nextCronRunNowResult
+          },
+        },
+      },
       chat: {
         send: async (sessionId: string, text: string) => {
           eventLog.push(`send:${sessionId}`)
@@ -65,6 +95,18 @@ beforeAll(() => {
               error: {
                 code: 'TURN_IN_PROGRESS',
                 message: 'Use a follow-up while a turn is running',
+              },
+            }
+            throw err
+          }
+          if (nextSendBehavior === 'session_not_found_once') {
+            nextSendBehavior = 'ok'
+            const err = new Error(`Session ${sessionId} not found`)
+            ;(err as any).data = {
+              ok: false,
+              error: {
+                code: 'SESSION_NOT_FOUND',
+                message: `Session ${sessionId} not found`,
               },
             }
             throw err
@@ -99,8 +141,13 @@ beforeEach(() => {
   chatSendCalls.length = 0
   chatQueueAddCalls.length = 0
   chatFollowUpCalls.length = 0
+  cronRunNowCalls.length = 0
+  permissionRespondCalls.length = 0
+  elicitRespondCalls.length = 0
+  untrackCalls.length = 0
   ensureHomeCalls = 0
   nextSendBehavior = 'ok'
+  nextCronRunNowResult = { ok: true, sessionId: 'cron-retry-session-1' }
 })
 
 describe('Bot right-panel Needs You inline reply routing', () => {
@@ -213,6 +260,404 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     expect(upsertCalls).toHaveLength(4)
   })
 
+  test('supports one-click empty-input Retry for failed scheduled tasks and Workers, Continue for coordinator decisions, and consistent recent-session display status', async () => {
+    const {
+      applyBotsSnapshot,
+      refreshBotActivity,
+      replyToBotNeedsYouItem,
+      resolveDispatchedSessionDisplayStatus,
+      resolveNeedsYouQuickAction,
+      syncBotSessionsProjection,
+    } = await import('./store')
+
+    ;(globalThis as any).window.currentLang = 'zh'
+    const previousActivityFn = (globalThis as any).window.klaus.bots.activity
+    const opsActivity: BotActivitySnapshot = {
+      botId: 'bot-ops',
+      paused: false,
+      items: [
+        {
+          id: 'item-cron-fail',
+          botId: 'bot-ops',
+          title: 'prod-node-1 每日健康巡检',
+          summary: 'antigravity_verification_required [PERMISSION_DENIED]: Verify your account to continue.',
+          status: 'needs_you',
+          question: 'antigravity_verification_required [PERMISSION_DENIED]: Verify your account to continue.',
+          needsYouReason: 'automation_failed',
+          snoozedUntil: null,
+          linkedSessionIds: ['cron-fail-sess-1'],
+          linkedAutomationIds: ['auto-health-1'],
+          notes: [{ id: 'n1', role: 'system', text: 'Scheduled run failed: Verify your account', at: 100 }],
+          createdAt: 100,
+          updatedAt: 200,
+        },
+        {
+          id: 'item-worker-fail',
+          botId: 'bot-ops',
+          title: '修复 Nginx 证书脚本',
+          summary: 'Connection timed out',
+          status: 'needs_you',
+          question: 'Connection timed out',
+          needsYouReason: 'worker_failed',
+          snoozedUntil: null,
+          linkedSessionIds: ['worker-fail-1'],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: 100,
+          updatedAt: 200,
+        },
+        {
+          id: 'item-decision',
+          botId: 'bot-ops',
+          title: '切换备用节点',
+          summary: '',
+          status: 'needs_you',
+          question: '是否按默认方案切到备用节点？',
+          needsYouReason: 'decision',
+          snoozedUntil: null,
+          linkedSessionIds: [],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: 100,
+          updatedAt: 200,
+        },
+      ],
+      automations: [
+        {
+          id: 'auto-health-1',
+          name: 'prod-node-1 每日健康巡检',
+          schedule: '0 9 * * *',
+          scheduleLabel: '每天 09:00',
+          prompt: '巡检 prod-node-1',
+          enabled: true,
+          workdir: null,
+          nextRunAt: null,
+          running: false,
+          lastRun: {
+            id: 1,
+            sessionId: 'cron-fail-sess-1',
+            startedAt: 100,
+            finishedAt: 200,
+            durationMs: 100,
+            status: 'failed',
+            error: 'antigravity_verification_required',
+            triggerType: 'scheduled',
+          },
+          updatedAt: 200,
+        },
+      ],
+      channels: [],
+      connectors: [],
+      channelSessions: [],
+    }
+    ;(globalThis as any).window.klaus.bots.activity = async () => opsActivity
+
+    try {
+      applyBotsSnapshot({
+        seededDefault: true,
+        order: ['bot-ops'],
+        bots: [
+          {
+            id: 'bot-ops',
+            name: '运维 Bot',
+            glyph: 'ops',
+            tone: 'moss',
+            description: '运维巡检',
+            skills: [],
+            autonomy: 'ask',
+            workerModel: null,
+            paused: false,
+            boundChannels: [],
+            disabledConnectors: [],
+            lookAround: { on: false, every: 'every-4h', weekdaysOnly: false, focus: '' },
+            homeSessionId: 'ops-home-1',
+            createdAt: 1,
+            updatedAt: 2,
+            soulMarkdown: '',
+            botDir: '/tmp/bot-ops',
+            memoryPath: '/tmp/bot-ops/MEMORY.md',
+          },
+        ],
+      })
+      syncBotSessionsProjection({
+        currentSessionId: 'ops-home-1',
+        homeStatus: { 'ops-home-1': { working: false, waiting: false, unread: false, updatedAt: 200 } },
+        dispatched: [
+          {
+            id: 'cron-fail-sess-1',
+            botId: 'bot-ops',
+            botName: '运维 Bot',
+            botTone: 'moss',
+            botGlyph: 'ops',
+            title: 'prod-node-1 每日健康巡检',
+            projectName: null,
+            workdir: null,
+            gitBranch: null,
+            isWorktree: false,
+            isAutomation: true,
+            updatedAt: 200,
+            working: false,
+            waiting: false,
+            waitingKind: null,
+            unread: false,
+          },
+        ],
+      })
+      await refreshBotActivity('bot-ops')
+
+      const cronFailItem = opsActivity.items[0]!
+      const workerFailItem = opsActivity.items[1]!
+      const decisionItem = opsActivity.items[2]!
+
+      // 1. Recent session status does NOT mislabel a failed scheduled run as Done.
+      expect(
+        resolveDispatchedSessionDisplayStatus({
+          id: 'cron-fail-sess-1',
+          botId: 'bot-ops',
+          working: false,
+          waiting: false,
+        }),
+      ).toBe('needs_you')
+
+      // 2. Quick action classification distinguishes automation retry, worker retry, and coordinator confirm.
+      expect(resolveNeedsYouQuickAction('bot-ops', cronFailItem, null).kind).toBe('retry_automation')
+      expect(resolveNeedsYouQuickAction('bot-ops', workerFailItem, null).kind).toBe('retry_worker')
+      expect(resolveNeedsYouQuickAction('bot-ops', decisionItem, null).kind).toBe('confirm')
+
+      // 3. Empty-input click on failed scheduled task retries via cron.runNow (no empty chat bubble).
+      const cronRetryOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        cronFailItem,
+        '',
+        null,
+      )
+      expect(cronRetryOutcome).toEqual({
+        targetSessionId: 'cron-retry-session-1',
+        sentToWorker: false,
+        retriedAutomationId: 'auto-health-1',
+      })
+      expect(cronRunNowCalls).toEqual(['auto-health-1'])
+      expect(chatSendCalls).toHaveLength(0)
+
+      // 4. Failed cron.runNow startup throws without clearing needs_you.
+      nextCronRunNowResult = { ok: false, error: 'The bound conversation is currently busy.' }
+      let cronRetryErr: unknown = null
+      try {
+        await replyToBotNeedsYouItem(
+          { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+          cronFailItem,
+          '',
+          null,
+        )
+      } catch (err) {
+        cronRetryErr = err
+      }
+      expect(cronRetryErr instanceof Error ? cronRetryErr.message : String(cronRetryErr)).toContain('currently busy')
+      expect(upsertCalls).toHaveLength(0)
+
+      // 5. Typing custom text on a failed scheduled task still routes the custom decision to Bot home chat.
+      const cronCustomOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        cronFailItem,
+        '只检查 Nginx 和证书，跳过 Redis',
+        null,
+      )
+      expect(cronCustomOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
+      expect(chatSendCalls[0]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: prod-node-1 每日健康巡检] 只检查 Nginx 和证书，跳过 Redis',
+      })
+
+      // 6. Empty-input click on a failed Worker resumes the Worker directly and re-arms Bot wakeup tracking.
+      const workerRetryOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        workerFailItem,
+        '',
+        null,
+      )
+      expect(workerRetryOutcome).toEqual({ targetSessionId: 'worker-fail-1', sentToWorker: true })
+      expect(chatSendCalls[1]).toEqual({
+        sessionId: 'worker-fail-1',
+        text: '请重试并继续完成刚才中断的任务。',
+      })
+      expect(upsertCalls[1]?.replyTargetSessionId).toBe('worker-fail-1')
+      expect(upsertCalls[1]?.status).toBe('working')
+
+      // 7. If the failed Worker session was deleted (`SESSION_NOT_FOUND`), empty-input retry falls back to Bot home chat.
+      nextSendBehavior = 'session_not_found_once'
+      const fallbackOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        workerFailItem,
+        '',
+        null,
+      )
+      expect(fallbackOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
+      expect(chatSendCalls[2]).toEqual({
+        sessionId: 'worker-fail-1',
+        text: '请重试并继续完成刚才中断的任务。',
+      })
+      expect(chatSendCalls[3]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 修复 Nginx 证书脚本] 请重试并继续完成刚才中断的任务。',
+      })
+      expect(upsertCalls[2]?.replyTargetSessionId).toBeNull()
+
+      // 8. Empty-input click on a coordinator decision item sends a clear confirmation prompt and clears options.
+      const confirmOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        decisionItem,
+        '   ',
+        null,
+      )
+      expect(confirmOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
+      expect(chatSendCalls[4]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 切换备用节点] 已确认，请按当前方案继续推进。',
+      })
+      expect(upsertCalls[3]?.note).toBe('已确认，请按当前方案继续推进。')
+      expect(upsertCalls[3]?.status).toBe('working')
+      expect(upsertCalls[3]?.options).toBeNull()
+      expect(upsertCalls[3]?.multiSelect).toBeNull()
+
+      // 9. Multi-option submission supports: single option, multiple options + extra suggestion, and custom suggestion only.
+      const optionItem: BotItem = {
+        id: 'item-options',
+        botId: 'bot-ops',
+        title: '灰度发布方案',
+        summary: '',
+        status: 'needs_you',
+        question: '请选择本次灰度策略',
+        options: [
+          { label: '10% 灰度 30 分钟', description: '先观察错误率', recommended: true },
+          { label: '直接全量发布', description: '立即生效' },
+        ],
+        multiSelect: false,
+        needsYouReason: 'decision',
+        snoozedUntil: null,
+        linkedSessionIds: [],
+        linkedAutomationIds: [],
+        notes: [],
+        createdAt: 100,
+        updatedAt: 200,
+      }
+      await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        optionItem,
+        '',
+        null,
+        ['10% 灰度 30 分钟'],
+      )
+      expect(chatSendCalls[5]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟',
+      })
+      expect(upsertCalls[4]?.options).toBeNull()
+      expect(upsertCalls[4]?.multiSelect).toBeNull()
+
+      await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        optionItem,
+        '顺便开启告警静默 10 分钟',
+        null,
+        ['10% 灰度 30 分钟', '直接全量发布'],
+      )
+      expect(chatSendCalls[6]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟、直接全量发布；补充建议：顺便开启告警静默 10 分钟',
+      })
+
+      await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        optionItem,
+        '改成先发测试环境再说',
+        null,
+        [],
+      )
+      expect(chatSendCalls[7]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 灰度发布方案] 改成先发测试环境再说',
+      })
+    } finally {
+      ;(globalThis as any).window.klaus.bots.activity = previousActivityFn
+    }
+  })
+
+  test('respondToLiveWorkerAskPrompt submits single-question AskUserQuestion answers over permission or elicit IPC and clears tracking', async () => {
+    const { respondToLiveWorkerAskPrompt } = await import('./store')
+
+    await respondToLiveWorkerAskPrompt(
+      'worker-ask-1',
+      {
+        kind: 'ask',
+        sessionId: 'worker-ask-1',
+        startedAt: 100,
+        req: {
+          requestId: 'req-perm-1',
+          toolName: 'AskUserQuestion',
+          toolInput: {
+            questions: [
+              {
+                id: 'db_ver',
+                question: 'Pick database version',
+                options: [
+                  { label: 'PostgreSQL 16 (Recommended)', description: 'LTS' },
+                  { label: 'PostgreSQL 17' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      ['PostgreSQL 16 (Recommended)'],
+      'Keep existing port 5432',
+    )
+
+    expect(permissionRespondCalls).toHaveLength(1)
+    expect(permissionRespondCalls[0]?.requestId).toBe('req-perm-1')
+    expect(permissionRespondCalls[0]?.decision).toBe('allow')
+    expect((permissionRespondCalls[0]?.updatedInput as any)?.answers).toEqual({
+      db_ver: 'PostgreSQL 16 (Recommended), Keep existing port 5432',
+    })
+    expect(untrackCalls).toEqual(['req-perm-1'])
+
+    await respondToLiveWorkerAskPrompt(
+      'worker-ask-2',
+      {
+        kind: 'ask',
+        sessionId: 'worker-ask-2',
+        startedAt: 100,
+        req: {
+          requestId: 'req-elicit-2',
+          responseChannel: 'elicit',
+          toolName: 'AskUserQuestion',
+          toolInput: {
+            questions: [
+              {
+                question: 'Select target regions',
+                multiSelect: true,
+                options: [{ label: 'CN' }, { label: 'US' }],
+              },
+            ],
+          },
+        },
+      },
+      ['CN', 'US'],
+      '',
+    )
+    expect(elicitRespondCalls).toEqual([
+      {
+        requestId: 'req-elicit-2',
+        response: {
+          kind: 'answers',
+          answers: {
+            'Select target regions': 'CN, US',
+          },
+        },
+      },
+    ])
+    expect(untrackCalls).toEqual(['req-perm-1', 'req-elicit-2'])
+  })
+
   test('BotRightPanel renders Open-to-approve/respond actions instead of broken inline inputs for waiting Workers, keeps inline input for coordinator items, and labels canceled items Stopped', async () => {
     const {
       applyBotsSnapshot,
@@ -251,9 +696,25 @@ describe('Bot right-panel Needs You inline reply routing', () => {
           summary: '',
           status: 'needs_you',
           question: '要偏技术还是偏产品？',
+          needsYouReason: 'decision',
           snoozedUntil: null,
           linkedSessionIds: [],
           linkedAutomationIds: [],
+          notes: [],
+          createdAt: 10,
+          updatedAt: 20,
+        },
+        {
+          id: 'item-auto-failed',
+          botId: 'bot-ui',
+          title: 'Daily health patrol',
+          summary: 'antigravity_verification_required',
+          status: 'needs_you',
+          question: 'antigravity_verification_required',
+          needsYouReason: 'automation_failed',
+          snoozedUntil: null,
+          linkedSessionIds: ['cron-failed-1'],
+          linkedAutomationIds: ['auto-ui-1'],
           notes: [],
           createdAt: 10,
           updatedAt: 20,
@@ -287,7 +748,30 @@ describe('Bot right-panel Needs You inline reply routing', () => {
           updatedAt: 20,
         },
       ],
-      automations: [],
+      automations: [
+        {
+          id: 'auto-ui-1',
+          name: 'Daily health patrol',
+          schedule: '0 9 * * *',
+          scheduleLabel: '每天 09:00',
+          prompt: 'Check health',
+          enabled: true,
+          workdir: null,
+          nextRunAt: null,
+          running: false,
+          lastRun: {
+            id: 1,
+            sessionId: 'cron-failed-1',
+            startedAt: 10,
+            finishedAt: 20,
+            durationMs: 10,
+            status: 'failed',
+            error: 'antigravity_verification_required',
+            triggerType: 'scheduled',
+          },
+          updatedAt: 20,
+        },
+      ],
       channels: [],
       connectors: [],
       channelSessions: [],
@@ -379,6 +863,24 @@ describe('Bot right-panel Needs You inline reply routing', () => {
           unread: false,
           updatedAt: 20,
         },
+        {
+          id: 'cron-failed-1',
+          botId: 'bot-ui',
+          botName: '测试 Bot',
+          botTone: 'cobalt',
+          botGlyph: 'code',
+          title: 'Daily health patrol',
+          workdir: null,
+          projectName: null,
+          gitBranch: null,
+          isWorktree: false,
+          isAutomation: true,
+          working: false,
+          waiting: false,
+          waitingKind: null,
+          unread: false,
+          updatedAt: 20,
+        },
       ],
     })
     syncBotPanelSurfaceState('bot-items', true)
@@ -398,12 +900,154 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     expect(html).toContain('前往处理')
     expect(html).toContain('该任务正在会话内等待你的选择或确认。')
 
-    // Coordinator needs_you card STILL keeps the inline reply input + Send button
+    // Coordinator needs_you card without options keeps inline input and enables one-click Confirm when empty
     expect(html).toContain('Release note tone')
-    expect(html).toContain('发送并继续')
-    // Only ONE text <input> should exist across all three Needs You cards (the coordinator card only!)
+    expect(html).toContain('data-needs-you-action="confirm"')
+    expect(html).toContain('>确认</button>')
+    expect(html).toContain('其他建议（选填），或直接确认…')
+
+    // Failed scheduled task card shows Scheduled Runs chip and enabled one-click Retry when empty
+    expect(html).toContain('Daily health patrol')
+    expect(html).toContain('定时任务运行记录')
+    expect(html).toContain('data-needs-you-action="retry_automation"')
+    expect(html).toContain('>重试</button>')
+    expect(html).toContain('补充说明（选填），或直接重试…')
+
+    // Exactly TWO text <input> elements should exist (coordinator + failed scheduled task, NOT the waiting approval/input Workers)
     const inputCount = (html.match(/<input\b/g) ?? []).length
-    expect(inputCount).toBe(1)
+    expect(inputCount).toBe(2)
+
+    // Now also verify multi-option cards (single-select with recommended preselect, multi-select, and live single-question Worker ask)
+    const { bindApprovalPromptsBridge } = await import('../../chat/approval-prompts-bridge')
+    bindApprovalPromptsBridge({
+      listForSessions: ids => ids.includes('worker-live-ask')
+        ? [{
+            kind: 'ask',
+            sessionId: 'worker-live-ask',
+            startedAt: 100,
+            req: {
+              requestId: 'req-live-1',
+              toolName: 'AskUserQuestion',
+              toolInput: {
+                questions: [
+                  {
+                    id: 'deploy_mode',
+                    question: '请选择数据库迁移方式',
+                    multiSelect: false,
+                    options: [
+                      { label: '在线滚动迁移 (Recommended)', description: '零停机切换' },
+                      { label: '维护窗口停机迁移', description: '步骤更简单' },
+                    ],
+                  },
+                ],
+              },
+            },
+          }]
+        : [],
+    })
+    try {
+      mockActivity = {
+        ...mockActivity!,
+        items: [
+          {
+            id: 'item-single-options',
+            botId: 'bot-ui',
+            title: '选择发布策略',
+            summary: '',
+            status: 'needs_you',
+            question: '今晚生产环境采用哪种发布方案？',
+            options: [
+              { label: '先灰度 10% 观察', description: '降低影响面', recommended: true },
+              { label: '直接全量发布', description: '立刻全量生效' },
+            ],
+            multiSelect: false,
+            needsYouReason: 'decision',
+            snoozedUntil: null,
+            linkedSessionIds: [],
+            linkedAutomationIds: [],
+            notes: [],
+            createdAt: 10,
+            updatedAt: 20,
+          },
+          {
+            id: 'item-multi-options',
+            botId: 'bot-ui',
+            title: '选择需要重建的环境',
+            summary: '',
+            status: 'needs_you',
+            question: '请勾选要重建的测试集群：',
+            options: [
+              { label: '杭州测试集群', description: 'cn-hangzhou' },
+              { label: '新加坡预发集群', description: 'ap-southeast-1' },
+            ],
+            multiSelect: true,
+            needsYouReason: 'decision',
+            snoozedUntil: null,
+            linkedSessionIds: [],
+            linkedAutomationIds: [],
+            notes: [],
+            createdAt: 10,
+            updatedAt: 20,
+          },
+          {
+            id: 'item-live-worker-ask',
+            botId: 'bot-ui',
+            title: '数据库迁移',
+            summary: '',
+            status: 'needs_you',
+            question: '请选择数据库迁移方式',
+            snoozedUntil: null,
+            linkedSessionIds: ['worker-live-ask'],
+            linkedAutomationIds: [],
+            notes: [],
+            createdAt: 10,
+            updatedAt: 20,
+          },
+        ],
+      }
+      await refreshBotActivity('bot-ui')
+      syncBotSessionsProjection({
+        currentSessionId: 'home-bot-ui',
+        homeStatus: { 'home-bot-ui': { working: false, waiting: false, unread: false, updatedAt: 20 } },
+        dispatched: [
+          {
+            id: 'worker-live-ask',
+            botId: 'bot-ui',
+            botName: '测试 Bot',
+            botTone: 'cobalt',
+            botGlyph: 'code',
+            title: '数据库迁移 Worker',
+            workdir: '/tmp/repo',
+            projectName: 'repo',
+            gitBranch: 'main',
+            isWorktree: false,
+            working: true,
+            waiting: true,
+            waitingKind: 'input',
+            unread: false,
+            updatedAt: 20,
+          },
+        ],
+      })
+      const optionsHtml = renderToStaticMarkup(<BotRightPanel />)
+      expect(optionsHtml).toContain('role="radiogroup"')
+      expect(optionsHtml).toContain('role="group"')
+      expect(optionsHtml).toContain('可多选')
+      expect(optionsHtml).toContain('推荐')
+      expect(optionsHtml).toContain('先灰度 10% 观察')
+      expect(optionsHtml).toContain('降低影响面')
+      expect(optionsHtml).toContain('杭州测试集群')
+      expect(optionsHtml).toContain('data-needs-you-action="confirm_options"')
+      expect(optionsHtml).toContain('data-needs-you-action="answer_worker_ask"')
+      expect(optionsHtml).toContain('在线滚动迁移')
+      expect(optionsHtml).not.toContain('在线滚动迁移 (Recommended)')
+      expect(optionsHtml).toContain('其他建议（选填）…')
+      expect(optionsHtml).toContain('或输入其他建议…')
+      expect(optionsHtml).not.toContain(' title=')
+      expect(optionsHtml).not.toContain('data-klaus-tip')
+    } finally {
+      bindApprovalPromptsBridge(null)
+    }
 
     // Up Next keeps rendering open suggestions without exposing internal look-around errors or schedule telemetry
     expect(html).toContain('Verify pending release notes')
