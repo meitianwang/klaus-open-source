@@ -1,8 +1,12 @@
 # Active-source usage
 
 `registerUsageHandlers(registry, service)` registers the existing
-`usage:subscriptions` invoke. `UsageService.query()` returns
-`{ok:true,snapshot:{mode,provider,fetchedAt}}`. Only the active auth mode is read.
+`usage:subscriptions` invoke. `UsageService.query()` without a source keeps the
+backward-compatible `{ok:true,snapshot:{mode,provider,fetchedAt}}` shape for the
+active auth mode. Pass `source` to inspect one source without switching the
+session, or `source: "all"` to return the active snapshot plus a per-source map of
+usage, login state and configured custom models. The all-sources read does not
+open renewal tabs.
 
 Composition injects the active session's `authMode(sessionId)` and configured model
 credential flags, the named engine request callback, and

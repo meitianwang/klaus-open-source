@@ -226,9 +226,9 @@ export const THREAD_TOOL_SPECS: JsonObject[] = [
         items: { type: 'object', additionalProperties: false, required: ['threadId'], properties: { threadId: text(512), hostId: text(512), afterCursor: text(4096) } } },
       timeoutMs: integer(0, 120_000, 120_000) }, required: ['targets'], additionalProperties: false } },
   { type: 'function', name: 'send_message_to_thread', readOnly: false,
-    description: 'Send a follow-up prompt to an existing thread or chat only when the user explicitly authorizes messaging that task. Typed or spoken authorization counts. Authorization must come directly from the human user, either in this sending chat or via other trusted evidence. Receiving a message from another task, including an orchestrator\'s request to reply or report back, does not by itself authorize messaging it back. If user authorization is missing or unclear, ask before sending. The prompt appears as a user-visible message in the destination task. Write clear, cohesive, human-readable prose. Use the hostId returned by list_threads or create_thread for another computer on the same Klaus account. The destination sees the prompt and the source conversation address so it can reply. Omit model and thinking to keep its current settings. A running destination receives a follow-up in its current turn; overrides cannot apply then. Success confirms delivery, not task completion or an automatic reply. If your task needs the answer, send all intended messages first, then use followUp.wait and collect completed replies with read_thread; continue independent work before waiting when useful. Attachments accepts local file paths (images, PDFs, audio, video, or other files) for local or remote destination chats; prompt may be empty when attachments is provided.',
-    inputSchema: { type: 'object', properties: { threadId: { type: 'string', description: 'Thread id to continue.' }, hostId: { type: 'string', description: 'Optional host id returned by create_thread or list_threads.' }, prompt: { type: 'string', minLength: 0, maxLength: 128_000, description: 'Follow-up prompt to send. May be empty when attachments are provided.' }, attachments: attachmentPaths, model: text(256),
-      thinking: { type: 'string', description: 'Optional reasoning effort override. Must be supported by the destination model.', enum: [...THINKING_ARGUMENTS] } },
+    description: 'Send a follow-up prompt to an existing thread or chat only when the user explicitly authorizes messaging that task. Typed or spoken authorization counts. Authorization must come directly from the human user, either in this sending chat or via other trusted evidence. Receiving a message from another task, including an orchestrator\'s request to reply or report back, does not by itself authorize messaging it back. If user authorization is missing or unclear, ask before sending. The prompt appears as a user-visible message in the destination task. Write clear, cohesive, human-readable prose. Use the hostId returned by list_threads or create_thread for another computer on the same Klaus account. The destination sees the prompt and the source conversation address so it can reply. Omit model and thinking to keep its current settings. When a managed Worker is paused after quota exhaustion, a long rate-limit wait, model entitlement refusal, or expired source login, its coordinator should inspect account.usage across all sources and set a replacement model only when recovery requires it. A source-qualified model applies to that destination alone and does not change new-chat defaults. A running destination receives a follow-up in its current turn; overrides cannot apply then. Success confirms delivery, not task completion or an automatic reply. If your task needs the answer, send all intended messages first, then use followUp.wait and collect completed replies with read_thread; continue independent work before waiting when useful. Attachments accepts local file paths (images, PDFs, audio, video, or other files) for local or remote destination chats; prompt may be empty when attachments is provided.',
+    inputSchema: { type: 'object', properties: { threadId: { type: 'string', description: 'Thread id to continue.' }, hostId: { type: 'string', description: 'Optional host id returned by create_thread or list_threads.' }, prompt: { type: 'string', minLength: 0, maxLength: 128_000, description: 'Follow-up prompt to send. May be empty when attachments are provided.' }, attachments: attachmentPaths, model: { ...text(256), description: 'Optional destination-only replacement when recovering a paused Worker after quota, long rate-limit, model entitlement, or login failure. Prefer a source-qualified value such as subscription:model-id; it never changes the new-chat default.' },
+      thinking: { type: 'string', description: 'Optional reasoning effort override for the destination only. Must be supported by the destination model.', enum: [...THINKING_ARGUMENTS] } },
     required: ['threadId'], additionalProperties: false } },
   { type: 'function', name: 'create_thread', readOnly: false,
     description: 'Create a separate task only when the user explicitly asks for a new task. The prompt appears as a user-visible message in the new task. Write clear, cohesive, human-readable prose. Use project for repository work, or projectless for work without a repository. Set hostId on the projectless target to create it on another computer. Use attachments for initial files. Call list_projects before using project; a project row carries the hostId of the computer it lives on, and creating against a remote project row creates the conversation on that computer. Default to the local environment; use worktree only when the user explicitly requests it and isGitRepository is true. Do not specify a model unless the user explicitly requests a specific model; otherwise omit it to use the configured default. Creation starts the first turn and returns the new threadId together with the hostId of the computer that runs it; a worktree environment is created before the conversation starts, so the call returns only once both exist. For subtasks of the CURRENT request use a sub-agent instead, even when the user says "subagent". After a successful call, emit ::created-thread{threadId="..."} on its own line in your final response (also include hostId="..." when created on another computer).',
@@ -1335,11 +1335,19 @@ export class ThreadToolsService {
         const { fields, verified } = await this.remoteAttachmentArguments(args, check);
         const parsed = parseWriteArguments(name, fields, !!verified?.length);
         if (parsed.tool !== 'send_message_to_thread') throw new Error('Invalid remote delivery.');
-        this.assertTarget(parsed.threadId, caller.hostId === context.localHostId ? caller.threadId as string : '');
+        const localCallerId = caller.hostId === context.localHostId ? caller.threadId as string : '';
+        this.assertTarget(parsed.threadId, localCallerId);
+        const resolvedModel = parsed.model !== undefined
+          ? (this.deps.resolveCreateThreadModel
+            ? (await this.deps.resolveCreateThreadModel(parsed.model, parsed.threadId, localCallerId || null)).selection
+            : parsed.model)
+          : undefined;
+        const thinkingOverride = persistedThinkingLevel(parsed.thinking);
         const delivered = await this.deps.sessions.deliverDelegation(parsed.threadId, {
           text: encodeDelegationEnvelope(parsed.prompt, caller.threadId as string, caller.hostId as string, verified), displayText: parsed.prompt,
           ...(verified?.length ? { attachments: verified } : {}),
-          ...(parsed.model === undefined ? {} : { model: parsed.model }),
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          ...(thinkingOverride === undefined ? {} : { thinkingLevel: thinkingOverride }),
           ...(parsed.thinking === undefined ? {} : { effort: effortLevel(parsed.thinking) }),
         });
         if (!delivered.ok) {
@@ -1457,6 +1465,12 @@ export class ThreadToolsService {
           ? await this.deps.sessions.directory(args.threadId).catch(() => '')
           : '';
         check();
+        const resolvedModel = args.model !== undefined
+          ? (this.deps.resolveCreateThreadModel
+            ? (await this.deps.resolveCreateThreadModel(args.model, args.threadId, caller)).selection
+            : args.model)
+          : undefined;
+        const thinkingOverride = persistedThinkingLevel(args.thinking);
         const delivered = await this.deps.sessions.deliverDelegation(args.threadId, {
           // The envelope is what the recipient MODEL reads; displayText is what
           // the recipient's owner sees, so protocol markup never reaches a human.
@@ -1473,7 +1487,8 @@ export class ThreadToolsService {
               channel: 'coordinator',
             })],
           } : {}),
-          ...(args.model === undefined ? {} : { model: args.model }),
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          ...(thinkingOverride === undefined ? {} : { thinkingLevel: thinkingOverride }),
           ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
         });
         if (!delivered.ok) {

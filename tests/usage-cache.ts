@@ -647,4 +647,45 @@ export function registerUsageCacheTests(h: Harness): void {
       rmSync(temp, { recursive: true, force: true });
     }
   });
+
+  h.test('account usage can inspect every signed-in source without renewing or changing the active source', async () => {
+    let upstreamCalls = 0, codexFetchCalls = 0;
+    let activeMode = 'antigravity';
+    const queriedStatuses: string[] = [];
+    const usage = service({
+      authMode: () => activeMode,
+      codexAccessToken: async () => ({ accessToken: 'token', accountId: 'codex-account' }),
+      fetch: async () => {
+        codexFetchCalls++;
+        return new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 46 } } }), { status: 200 });
+      },
+      sourceStatus: async source => {
+        queriedStatuses.push(source);
+        return { loggedIn: ['subscription', 'codex', 'antigravity'].includes(source), account: `${source}-account` };
+      },
+      request: async method => {
+        upstreamCalls++;
+        if (method === 'antigravity/usage') return allowance('ag-account', 13);
+        if (method === 'claude/usage') return allowance('claude-account', 35);
+        if (method === 'codex/usage') return allowance('codex-account', 46);
+        return {};
+      },
+    });
+    try {
+      const result = object(await usage.query('active-chat', { source: 'all', allowRenewal: false }));
+      const sources = object(result.sources);
+      assertEqual(result.activeMode, 'antigravity', 'active mode remains the caller session source');
+      assertEqual(snapshot(result).mode, 'antigravity', 'backward-compatible active snapshot remains present');
+      assertEqual(object(object(sources.antigravity).provider).state, 'ok', 'Antigravity account allowance is included');
+      assertEqual(object(object(sources.subscription).provider).state, 'ok', 'Claude account allowance is included');
+      assertEqual(object(object(sources.codex).provider).state, 'ok', 'Codex account allowance is included');
+      assertEqual(object(sources.cursor).loggedIn, false, 'signed-out sources are returned explicitly');
+      assertEqual(object(object(sources.cursor).provider).state, 'signed_out', 'signed-out source state is clear');
+      assert(queriedStatuses.includes('cursor'), 'source login status is checked across sources');
+      assert(upstreamCalls + codexFetchCalls >= 3, 'live usage is requested for signed-in sources');
+      assertEqual(activeMode, 'antigravity', 'cross-source lookup does not mutate active auth mode');
+    } finally {
+      await usage.close();
+    }
+  });
 }

@@ -56,7 +56,7 @@ import { GENERATION_TOOL_SPECS } from '../main/services/media-generation/contrac
 import { SHOW_WIDGET_TOOL_SPEC } from '../main/services/widgets';
 import { THREAD_TOOL_SPECS } from '../main/services/thread-tools';
 import { CRON_TOOL_SPECS } from '../main/services/cron-tools';
-import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
+import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, readSessionThinkingLevel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
 import { ComposerService } from '../main/services/composer';
 import { kvGet, kvSet, withSettingsDb } from '../main/services/settings';
 import { recordCompletedSessionReply, recordInitialSessionRecency } from '../main/services/session-recency';
@@ -5506,6 +5506,32 @@ h.test('acknowledging a feature-discovery hint never marks a live session stale'
   // Deep comparison: assertEqual is referential, and two arrays holding the same
   // row names are still different objects.
   assertDeepEqual([...FEATURE_ONBOARDING_UI_STATE_KEYS], ['onboarding.feature_seen', 'onboarding.guide_seen', 'appearance.reading_mode'], 'the exempt rows are the ones the renderer writes');
+});
+
+h.test('delegated model override pins only the target session and configures its next turn without leaking a prefixed model option', async () => {
+  const root = byoRoot();
+  const client = modelChangeClient().reply('engine/readSessionSummary', { session: { id: 'thread' } });
+  const { service, state } = serviceWith(client, root);
+  const globalBefore = readSessionModel('', root);
+  await service.client();
+  state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:fixture' });
+  try {
+    const delivered = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Continue with the fallback model', 'coordinator'),
+      model: 'codex:gpt-6-luna',
+      thinkingLevel: 'xhigh',
+    });
+    assert(delivered.ok, `the waiting target starts a turn: ${JSON.stringify(delivered)}`);
+    assertEqual(delivered.overridesApplied, true, 'the session-scoped model override is acknowledged');
+    assertDeepEqual(readSessionModel('thread', root), { mode: 'codex:gpt-6-luna', source: 'codex' }, 'the target stores the canonical source and model');
+    assertDeepEqual(readSessionModel('', root), globalBefore, 'future conversations keep the same global model default');
+    const start = rowAt(client.sentSubmit('start-if-idle'), 0, 'delegated turn');
+    assertEqual(object(start.options)?.model, undefined, 'a source-qualified selection is not forwarded as a provider-local model id');
+    assertEqual(readSessionThinkingLevel('thread', root), 'xhigh', 'the requested thinking level is pinned to the target only');
+    assert(client.sent('session/reconfigureModel').length > 0, 'the live engine session receives its refreshed provider and model configuration');
+  } finally {
+    await service.shutdown();
+  }
 });
 
 h.test('retired model sources cannot replace a live BYO session or its saved preference', async () => {

@@ -681,6 +681,49 @@ export function inheritSessionModelPreferences(
   });
 }
 
+export interface SessionModelOverrideSnapshot {
+  modelRow: { mode: string; source: string; updated_at: number } | null;
+  thinkingRow: { level: string; updated_at: number } | null;
+}
+
+export function snapshotSessionModelOverrideState(configRoot: string, sessionId: string): SessionModelOverrideSnapshot {
+  return withSettingsDb(configRoot, db => {
+    ensureTables(db, configRoot);
+    const modelRow = db.prepare('SELECT mode, source, updated_at FROM session_main_models WHERE session_id = ?')
+      .get(sessionId) as { mode: string; source: string; updated_at: number } | undefined;
+    const thinkingRow = db.prepare('SELECT level, updated_at FROM session_thinking_levels WHERE session_id = ?')
+      .get(sessionId) as { level: string; updated_at: number } | undefined;
+    return {
+      modelRow: modelRow ? { ...modelRow } : null,
+      thinkingRow: thinkingRow ? { ...thinkingRow } : null,
+    };
+  });
+}
+
+export function restoreSessionModelOverrideState(
+  configRoot: string,
+  sessionId: string,
+  snapshot: SessionModelOverrideSnapshot,
+): void {
+  withSettingsTransaction(configRoot, db => {
+    ensureTables(db, configRoot);
+    if (snapshot.modelRow) {
+      db.prepare(
+        'INSERT INTO session_main_models (session_id, mode, source, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET mode = excluded.mode, source = excluded.source, updated_at = excluded.updated_at',
+      ).run(sessionId, snapshot.modelRow.mode, snapshot.modelRow.source, snapshot.modelRow.updated_at);
+    } else {
+      db.prepare('DELETE FROM session_main_models WHERE session_id = ?').run(sessionId);
+    }
+    if (snapshot.thinkingRow) {
+      db.prepare(
+        'INSERT INTO session_thinking_levels (session_id, level, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET level = excluded.level, updated_at = excluded.updated_at',
+      ).run(sessionId, snapshot.thinkingRow.level, snapshot.thinkingRow.updated_at);
+    } else {
+      db.prepare('DELETE FROM session_thinking_levels WHERE session_id = ?').run(sessionId);
+    }
+  });
+}
+
 /** Pin a host-owned conversation without changing the composer's future default. */
 export function pinSessionModel(configRoot: string, sessionId: string, mode: string): void {
   if (!validModelSelection(mode)) throw new IpcHandlerError('INVALID_MODEL', 'Select a valid model');

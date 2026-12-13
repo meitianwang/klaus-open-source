@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { antigravityPresentationFamily, latestAntigravityFamilyIds, type AntigravityPresentationFamily } from '../../shared/antigravity-presentation';
 import type { Json } from '../ipc/contract';
+import { IpcHandlerError } from '../ipc/registry';
+import { MODEL_SOURCES } from './session-store';
 import { object, string, type JsonObject } from './service-types';
 import { isQwenWorkRecoverable } from './subscription-auth';
 import { responseText } from './mobile/transport';
@@ -41,6 +43,8 @@ export interface UsageDeps {
   claudeCacheKey?: () => string | Promise<string>;
   /** Local Antigravity account queue order and credential generations; never embeds tokens. */
   antigravityCacheKey?: () => string | Promise<string>;
+  /** Local sign-in status lookup per model source, avoiding upstream probes for signed-out sources during cross-source inspection. */
+  sourceStatus?: (source: string) => Promise<Json>;
   /** Clock injection keeps cache and cooldown checks deterministic. */
   now?: () => number;
 }
@@ -730,6 +734,25 @@ interface ProviderUsagePending {
   promise: Promise<Json>;
 }
 
+const USAGE_SOURCE_ALIASES: Record<string, string> = {
+  claude: 'subscription',
+  anthropic: 'subscription',
+  'claude-subscription': 'subscription',
+  claude_subscription: 'subscription',
+  openai: 'codex',
+};
+
+function resolveUsageSource(raw: string): string {
+  const canonical = USAGE_SOURCE_ALIASES[raw] ?? raw;
+  if (!MODEL_SOURCES.includes(canonical)) {
+    throw new IpcHandlerError(
+      'INVALID_MODEL_SOURCE',
+      `Unknown model source "${raw}". Supported sources: all, ${MODEL_SOURCES.join(', ')}.`,
+    );
+  }
+  return canonical;
+}
+
 export class UsageService {
   private closed = false;
   private claudeGeneration = 0;
@@ -766,17 +789,153 @@ export class UsageService {
       try { await this.collect(undefined, mode); } catch { /* the next tick retries */ }
     }
   }
-  query(sessionId?: string, options?: { force?: boolean; allowRenewal?: boolean }): Promise<Json> {
+  query(sessionId?: string, options?: { force?: boolean; allowRenewal?: boolean; source?: string }): Promise<Json> {
     if (this.closed) return Promise.reject(new Error('Usage service closed'));
     const force = options?.force === true;
     const allowRenewal = options?.allowRenewal !== false;
-    const mode = this.deps.authMode(sessionId);
-    const pending = mode === 'subscription'
+    const rawSource = typeof options?.source === 'string' ? options.source.trim().toLowerCase() : '';
+    const pending = rawSource === 'all'
+      ? this.queryAllSources(sessionId, force)
+      : this.querySingleMode(
+        sessionId,
+        rawSource ? resolveUsageSource(rawSource) : this.deps.authMode(sessionId),
+        force,
+        allowRenewal,
+      );
+    this.jobs.add(pending); void pending.catch(() => {}).finally(() => this.jobs.delete(pending)); return pending;
+  }
+
+  private querySingleMode(sessionId: string | undefined, mode: string, force: boolean, allowRenewal: boolean): Promise<Json> {
+    return mode === 'subscription'
       ? this.claudeQuery(force)
       : mode === 'antigravity'
         ? this.antigravityQuery(force)
         : this.collect(sessionId, mode, force, allowRenewal);
-    this.jobs.add(pending); void pending.catch(() => {}).finally(() => this.jobs.delete(pending)); return pending;
+  }
+
+  private async queryAllSources(sessionId: string | undefined, force: boolean): Promise<Json> {
+    const activeMode = this.deps.authMode(sessionId);
+    const fetchedAt = this.now();
+    const sources: Record<string, Json> = {};
+    const signedOutSources: string[] = [];
+    const candidates = this.deps.sourceStatus
+      ? MODEL_SOURCES
+      : ['subscription', 'antigravity', 'codex', 'custom'];
+
+    await Promise.all(candidates.map(async src => {
+      if (src === 'custom') {
+        try {
+          const result = object(await this.querySingleMode(sessionId, 'custom', force, false));
+          const snap = object(result.snapshot);
+          const provider = object(snap.provider);
+          const models = Array.isArray(provider.models) ? provider.models : [];
+          if (provider.state === 'ok' && models.length > 0) {
+            sources.custom = { mode: 'custom', loggedIn: true, provider: snap.provider ?? { state: 'ok', models }, fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt };
+          } else {
+            signedOutSources.push('custom');
+            sources.custom = { mode: 'custom', loggedIn: false, provider: { state: 'signed_out' }, fetchedAt };
+          }
+        } catch (error) {
+          sources.custom = { mode: 'custom', loggedIn: false, provider: { state: 'error', error: error instanceof Error ? error.message : String(error) }, fetchedAt };
+        }
+        return;
+      }
+
+      if (this.deps.sourceStatus) {
+        let status: JsonObject = {};
+        try {
+          status = object(await this.deps.sourceStatus(src));
+        } catch (error) {
+          sources[src] = { mode: src, loggedIn: false, provider: { state: 'error', error: error instanceof Error ? error.message : String(error) }, fetchedAt };
+          return;
+        }
+        const loggedIn = status.loggedIn === true || status.logged_in === true || status.authenticated === true;
+        const hasStoredAccounts = Array.isArray(status.accounts) && status.accounts.length > 0;
+        const needsLogin = status.needsLogin === true || status.needsReimport === true;
+        if (!loggedIn) {
+          if (needsLogin || hasStoredAccounts) {
+            sources[src] = {
+              mode: src,
+              loggedIn: false,
+              needsLogin: true,
+              ...(hasStoredAccounts ? { accounts: status.accounts as Json[] } : {}),
+              provider: {
+                state: 'needs_login',
+                ...(string(status.error) ? { error: string(status.error) } : {}),
+              },
+              fetchedAt,
+            };
+          } else {
+            signedOutSources.push(src);
+            sources[src] = { mode: src, loggedIn: false, provider: { state: 'signed_out' }, fetchedAt };
+          }
+          return;
+        }
+        try {
+          const result = object(await this.querySingleMode(sessionId, src, force, false));
+          const snap = object(result.snapshot);
+          sources[src] = {
+            mode: src,
+            loggedIn: true,
+            ...(string(status.email) ? { email: string(status.email) } : {}),
+            ...(string(status.plan) ? { plan: string(status.plan) } : {}),
+            provider: snap.provider ?? { state: 'unavailable' },
+            fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt,
+          };
+        } catch (error) {
+          sources[src] = {
+            mode: src,
+            loggedIn: true,
+            provider: { state: 'error', error: error instanceof Error ? error.message : String(error) },
+            fetchedAt,
+          };
+        }
+        return;
+      }
+
+      try {
+        const result = object(await this.querySingleMode(sessionId, src, force, false));
+        const snap = object(result.snapshot);
+        const provider = object(snap.provider);
+        if (provider.state === 'signed_out') {
+          signedOutSources.push(src);
+          sources[src] = { mode: src, loggedIn: false, provider: snap.provider ?? { state: 'signed_out' }, fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt };
+        } else {
+          sources[src] = {
+            mode: src,
+            loggedIn: provider.state !== 'needs_login',
+            ...(provider.state === 'needs_login' ? { needsLogin: true } : {}),
+            provider: snap.provider ?? { state: 'unavailable' },
+            fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt,
+          };
+        }
+      } catch (error) {
+        sources[src] = {
+          mode: src,
+          loggedIn: false,
+          provider: { state: 'error', error: error instanceof Error ? error.message : String(error) },
+          fetchedAt,
+        };
+      }
+    }));
+
+    signedOutSources.sort();
+    const orderedSources: Record<string, Json> = {};
+    for (const key of MODEL_SOURCES) {
+      if (Object.hasOwn(sources, key)) orderedSources[key] = sources[key]!;
+    }
+    const activeEntry = object(orderedSources[activeMode]);
+    const activeSnapshot: JsonObject = Object.keys(activeEntry).length > 0
+      ? { mode: activeMode, provider: activeEntry.provider ?? { state: 'signed_out' }, fetchedAt: typeof activeEntry.fetchedAt === 'number' ? activeEntry.fetchedAt : fetchedAt }
+      : { mode: activeMode, provider: { state: 'signed_out' }, fetchedAt };
+    return {
+      ok: true,
+      activeMode,
+      snapshot: activeSnapshot,
+      sources: orderedSources,
+      signedOutSources,
+      fetchedAt,
+    };
   }
   /** Authentication mutations invalidate completed reads and pending writes together. */
   invalidateClaude(): void {

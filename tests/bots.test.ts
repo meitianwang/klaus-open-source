@@ -1111,6 +1111,8 @@ test('Bot coordinator tools and capability directives override thread tool guida
   assert.match(coordCreate.description, /Dispatch a dedicated Worker conversation/);
   assert.match(coordCreate.description, /end your turn immediately without calling wait_threads/);
   assert.match(coordSend.description, /authorized to forward owner follow-ups on the same task/);
+  assert.match(coordSend.description, /inspect account\.usage \{source:"all"\}/);
+  assert.match(coordSend.description, /do not change the global new-chat default/);
   assert.equal(hostCapabilityDirectives(coordinatorTools), botThreadCoordinationDirective());
 
   // Ensure canonical THREAD_TOOL_SPECS remain untouched in place.
@@ -1231,6 +1233,11 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
 
     const contextNoteBefore = bots.contextNoteForSession(homeSessionId);
     assert.match(contextNoteBefore, /Coordinator Operating Contract/);
+    assert.match(contextNoteBefore, /quota_exhausted/);
+    assert.match(contextNoteBefore, /source: "all"/);
+    assert.match(contextNoteBefore, /does not alter the new-chat default/);
+    assert.match(contextNoteBefore, /resume immediately from its checkpoint/);
+    assert.match(contextNoteBefore, /only if relevant signed-in sources\/accounts and equivalent models are exhausted/);
     assert.match(contextNoteBefore, /NEVER.*external project repositories inline/);
 
     // 1. Discover project via list_projects, then dispatch Worker via create_thread.
@@ -2892,6 +2899,21 @@ test('Worker model selection resolves explicit catalog targets, Bot workerModel 
     ) as { contentItems: Array<{ text: string }> };
     const worker5 = (JSON.parse(shorthandRes.contentItems[0]!.text) as { threadId: string }).threadId;
     assert.equal(readSessionModel(worker5, configRoot).source, 'codex');
+
+    // Existing Workers accept same-source and cross-source replacements through the same resolver.
+    await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: worker1, prompt: 'Resume on the healthy Codex model.', model: 'gpt-5.4-mini', thinking: 'high' },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    );
+    assert.equal(deliveries.at(-1)?.request.model, 'codex:gpt-5.4-mini', 'a bare model resolves in the recipient conversation source');
+    assert.equal(deliveries.at(-1)?.request.thinkingLevel, 'high', 'reasoning is pinned to the recipient conversation');
+    await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: worker1, prompt: 'Resume on the alternate source.', model: 'subscription:opus' },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    );
+    assert.equal(deliveries.at(-1)?.request.model, 'subscription:opus', 'source-qualified overrides can cross providers');
 
     // 4. Invalid / signed-out / ambiguous models fail BEFORE creating any worktree or session (zero orphans)!
     const wtBeforeRejects = worktreeCalls;

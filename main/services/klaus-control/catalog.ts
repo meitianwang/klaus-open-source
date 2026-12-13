@@ -404,7 +404,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setMainModel",
         "channel": "session:set-main-model",
-        "args": "{ mode: string (an id from mainModelOptions, or 'auto'), source?: 'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', sessionId?: string } — changes the model and source of one conversation atomically and updates the default for future conversations; omit sessionId to change only that default",
+        "args": "{ mode: string (an id from mainModelOptions, or 'auto'), source?: 'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', sessionId?: string, updateDefaults?: boolean } — changes the model and source of one conversation atomically (pass updateDefaults:false to leave the default for future conversations unchanged); omit sessionId to change only that default",
         "confirm": false,
         "currentSession": true
       },
@@ -2505,7 +2505,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "usage",
         "channel": "usage:subscriptions",
-        "args": "{ sessionId?: string } — defaults to this conversation; reports that chat's model source",
+        "args": "{ sessionId?: string, source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', force?: boolean } — defaults to this conversation's active model source; pass source:'all' to inspect sign-in health and remaining quota across every configured source and account pool on this computer, or a specific source name without switching models",
         "confirm": false,
         "currentSession": true
       }

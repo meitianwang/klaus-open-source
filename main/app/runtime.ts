@@ -2699,6 +2699,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     authMode: sessionId => readSessionModel(sessionId || '', configRoot).source,
     claudeCacheKey: async () => claudeUsageCacheKey(await account.subscriptions.claudeAccounts()),
     antigravityCacheKey: () => readAntigravityUsageCacheKey(configRoot),
+    sourceStatus: modelSourceStatus,
     fetch: subscriptionFetch,
     models: async signal => {
       signal?.throwIfAborted(); const client = await sessions.client(), rows = await engineSettings.listModels();
