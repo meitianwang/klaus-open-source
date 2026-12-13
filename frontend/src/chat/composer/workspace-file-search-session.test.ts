@@ -150,4 +150,17 @@ describe('WorkspaceFileSearchSession', () => {
     // must be able to render its error line.
     await rejects(session.search('app'), /SEARCH_LIMIT_EXCEEDED/)
   })
+
+  test('records truncated flag when start returns a partial snapshot', async () => {
+    const engine = {
+      workspaceFileSearchSessionStart: async () => ({ sessionId: 'fss-partial', truncated: true }),
+      workspaceFileSearchSessionQuery: async () => [{ rel: 'src/app.ts', name: 'app.ts', isDir: false }],
+      workspaceFileSearchSessionStop: async () => ({ ok: true }),
+    }
+    const session = new WorkspaceFileSearchSession(engine, 'chat-1')
+    expect(session.isTruncated).toBe(false)
+    expect(await session.search('app')).toEqual([{ rel: 'src/app.ts', name: 'app.ts', isDir: false }])
+    expect(session.isTruncated).toBe(true)
+    await session.close()
+  })
 })

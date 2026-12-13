@@ -1,5 +1,5 @@
 {
-  "reason": "The one-shot workspace file search is the only path the agent control surface (engine.fileSearch) and the packaging performance baseline both depend on, and the @-menu's persistent-session work changes native search semantics beside it. These vectors pin the one-shot contract first so every later change is a deliberate diff against a recorded baseline rather than a silent drift. The bare-array shape is load-bearing: wrapping it as {files:[...]} once made the mention menu render permanently empty. An unbound composer file picker may explicitly search its selected local workspace without creating a chat; invalid explicit roots must never redirect to a default directory.",
+  "reason": "The one-shot workspace file search is the only path the agent control surface (engine.fileSearch) and the packaging performance baseline both depend on, and the @-menu's persistent-session work changes native search semantics beside it. These vectors pin the one-shot contract first so every later change is a deliberate diff against a recorded baseline rather than a silent drift. The bare-array shape is load-bearing: wrapping it as {files:[...]} once made the mention menu render permanently empty. An unbound composer file picker may explicitly search its selected local workspace without creating a chat; invalid explicit roots must never redirect to a default directory. Updated to use a unified 30s deadline and preserve partial results when a search hits its entry/time bound instead of discarding collected hits with SEARCH_LIMIT_EXCEEDED.",
   "resultShape": {
     "bareArray": true,
     "fields": [
@@ -29,7 +29,7 @@
     "hostBusyCode": "BUSY",
     "sameOwnerSessionKeyIsExemptFromHostCap": true
   },
-  "deadlineMs": 15000,
+  "deadlineMs": 30000,
   "invalidLimit": {
     "code": "INVALID_LIMIT",
     "minExclusive": -2147483648,
@@ -37,8 +37,8 @@
     "defaultWhenOmitted": 40
   },
   "truncation": {
-    "code": "SEARCH_LIMIT_EXCEEDED",
-    "neverReturnsPartialListing": true,
+    "returnsPartialListing": true,
+    "sessionStartIncludesTruncatedFlag": true,
     "entryBound": 200000,
     "pathDataBoundBytes": 33554432
   },

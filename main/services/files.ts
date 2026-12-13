@@ -55,6 +55,26 @@ const READONLY_EXTENSIONS = new Set([
   ...UNSUPPORTED_VIDEO_EXTENSIONS,
 ]);
 const WRITE_LIMIT = 10 * 1024 * 1024, PREVIEW_LIMIT = 10 * 1024 * 1024, REMOTE_PREVIEW_LIMIT = 1024 * 1024;
+export const DEFAULT_FILE_LIST_TIMEOUT_MS = 30_000;
+const FILE_LIST_TIMEOUT = Symbol('file-list-timeout');
+
+async function withListDeadline<T>(promise: Promise<T>, deadlineAt: number): Promise<T | typeof FILE_LIST_TIMEOUT> {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) return FILE_LIST_TIMEOUT;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof FILE_LIST_TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(FILE_LIST_TIMEOUT), remaining);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 class FileRefusal extends Error {}
 interface WorkspaceWatcher { close(): void; on(event: 'error', listener: (error: Error) => void): unknown }
 
@@ -88,6 +108,8 @@ export interface FileDeps {
   /** Admit one canonical file selected in the trusted file viewer for preview reads. */
   authorizePreviewPath?: (path: string, sessionId: string) => void;
   log?: (message: string) => void;
+  /** Hard time budget (ms) for directory listing scans in `list()`. Defaults to 30s. */
+  listTimeoutMs?: number;
   watch?: boolean;
   watchDebounceMs?: number;
   createWatcher?: (root: string, listener: (kind: string, file: string | Buffer | null) => void) => WorkspaceWatcher;
@@ -501,11 +523,29 @@ export class FileService {
       const id = string(payload.sessionId); if (!id) return { error: 'invalid sessionId' };
       const remote = this.remoteOf(payload);
       if (remote) return this.remoteList(remote, string(payload.filePath));
-      const root = await this.deps.workspaces.sessionDirectory(id), realRoot = await realpath(root);
+      const timeoutMs = typeof this.deps.listTimeoutMs === 'number' && Number.isFinite(this.deps.listTimeoutMs) && this.deps.listTimeoutMs >= 0
+        ? this.deps.listTimeoutMs
+        : DEFAULT_FILE_LIST_TIMEOUT_MS;
+      const deadlineAt = Date.now() + timeoutMs;
+      let timedOut = false;
+      const bounded = async <T>(promise: Promise<T>): Promise<T | typeof FILE_LIST_TIMEOUT> => {
+        const value = await withListDeadline(promise, deadlineAt);
+        if (value === FILE_LIST_TIMEOUT) timedOut = true;
+        return value;
+      };
+      const root = await this.deps.workspaces.sessionDirectory(id);
+      const realRoot = await bounded(realpath(root));
+      if (realRoot === FILE_LIST_TIMEOUT) {
+        this.deps.log?.(`file list timed out after ${timeoutMs}ms while resolving ${root}; returning empty partial tree`);
+        return { root, roots: [root], directory: root, tree: [], childrenLoaded: false, truncated: true, timedOut: true };
+      }
       // A workspace session lists every member folder as a top-level node; a
       // plain session lists its own root alone.
       const extra = (await Promise.all(this.deps.workspaces.extraRoots(id).map(async path => {
-        try { return { path, real: await realpath(path) }; } catch { return null; }
+        try {
+          const resolved = await bounded(realpath(path));
+          return resolved === FILE_LIST_TIMEOUT ? null : { path, real: resolved };
+        } catch { return null; }
       }))).filter((entry): entry is { path: string; real: string } => entry !== null);
       const roots = [{ path: root, real: realRoot }, ...extra];
       const patterns = this.patterns();
@@ -524,23 +564,38 @@ export class FileService {
       this.startWatching(id, root);
       const seenDirs = new Set<string>(); let count = 0;
       const scan = async (dir: string, depth: number, base: string, realBase: string): Promise<{ tree: JsonObject[]; childrenLoaded: boolean; truncated: boolean }> => {
+        if (timedOut || Date.now() >= deadlineAt) { timedOut = true; return { tree: [], childrenLoaded: false, truncated: true }; }
         if (depth > 0 || count >= 3000) return { tree: [], childrenLoaded: false, truncated: false };
-        const realDir = await realpath(dir);
+        const realDir = await bounded(realpath(dir));
+        if (realDir === FILE_LIST_TIMEOUT) return { tree: [], childrenLoaded: false, truncated: true };
         if (!pathInside(realDir, realBase) || seenDirs.has(realDir)) return { tree: [], childrenLoaded: false, truncated: false };
         seenDirs.add(realDir);
+        const dirHandle = await bounded(opendir(dir));
+        if (dirHandle === FILE_LIST_TIMEOUT) return { tree: [], childrenLoaded: false, truncated: true };
         const candidates: string[] = []; let scanned = 0, truncated = false;
-        for await (const entry of await opendir(dir)) {
-          if (scanned >= 500 || count >= 3000) { truncated = true; break; }
-          scanned++; count++;
-          const path = join(dir, entry.name);
-          if (!workspaceExcluded(relative(base, path).replaceAll('\\', '/'), patterns)) candidates.push(path);
+        try {
+          while (true) {
+            if (scanned >= 500 || count >= 3000) { truncated = true; break; }
+            const entry = await bounded(dirHandle.read());
+            if (entry === FILE_LIST_TIMEOUT) { truncated = true; break; }
+            if (entry === null) break;
+            scanned++; count++;
+            const path = join(dir, entry.name);
+            if (!workspaceExcluded(relative(base, path).replaceAll('\\', '/'), patterns)) candidates.push(path);
+          }
+        } finally {
+          await dirHandle.close().catch(() => {});
         }
         const nodes: JsonObject[] = [];
         for (const path of candidates) {
+          if (timedOut || Date.now() >= deadlineAt) { timedOut = true; truncated = true; break; }
           try {
-            const realFile = await realpath(path);
+            const realFile = await bounded(realpath(path));
+            if (realFile === FILE_LIST_TIMEOUT) { truncated = true; break; }
             if (!pathInside(realFile, realBase)) continue;
-            const info = await stat(realFile), node = { name: basename(path), path, isDir: info.isDirectory(), mtimeMs: Math.floor(info.mtimeMs) };
+            const info = await bounded(stat(realFile));
+            if (info === FILE_LIST_TIMEOUT) { truncated = true; break; }
+            const node = { name: basename(path), path, isDir: info.isDirectory(), mtimeMs: Math.floor(info.mtimeMs) };
             if (info.isDirectory()) {
               const children = await scan(path, depth + 1, base, realBase);
               nodes.push({ ...node, children: children.tree, childrenLoaded: children.childrenLoaded, truncated: children.truncated });
@@ -548,22 +603,26 @@ export class FileService {
             else if (info.isFile()) nodes.push({ ...node, size: info.size });
           } catch (error) { if (!['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
         }
-        return { tree: nodes.sort((a, b) => Number(b.isDir) - Number(a.isDir) || string(a.name).toLowerCase().localeCompare(string(b.name).toLowerCase())), childrenLoaded: true, truncated };
+        return { tree: nodes.sort((a, b) => Number(b.isDir) - Number(a.isDir) || string(a.name).toLowerCase().localeCompare(string(b.name).toLowerCase())), childrenLoaded: true, truncated: truncated || timedOut };
       };
       if (checked) {
         // A scoped request lists exactly the requested directory, bounded by
         // the member folder that owns it.
-        return { root: owner.path, roots: roots.map(candidate => candidate.path), directory, ...await scan(directory, 0, owner.path, owner.real) };
+        const result = await scan(directory, 0, owner.path, owner.real);
+        if (timedOut) this.deps.log?.(`file list timed out after ${timeoutMs}ms for ${directory}; returning ${result.tree.length} partial entries`);
+        return { root: owner.path, roots: roots.map(candidate => candidate.path), directory, ...result, ...(timedOut ? { timedOut: true } : {}) };
       }
       const tree: JsonObject[] = [];
       let truncated = false;
       for (const [index, candidate] of roots.entries()) {
+        if (timedOut || Date.now() >= deadlineAt) { timedOut = true; truncated = true; break; }
         const result = await scan(candidate.path, 0, candidate.path, candidate.real);
         if (index === 0) { tree.push(...result.tree); truncated = result.truncated; }
         else tree.push({ name: basename(candidate.path), path: candidate.path, isDir: true, mtimeMs: 0, children: result.tree, childrenLoaded: result.childrenLoaded, truncated: result.truncated });
         truncated = truncated || result.truncated;
       }
-      return { root, roots: roots.map(candidate => candidate.path), directory, tree, childrenLoaded: true, truncated };
+      if (timedOut) this.deps.log?.(`file list timed out after ${timeoutMs}ms for ${directory}; returning ${tree.length} partial entries`);
+      return { root, roots: roots.map(candidate => candidate.path), directory, tree, childrenLoaded: true, truncated: truncated || timedOut, ...(timedOut ? { timedOut: true } : {}) };
     });
   }
   open(payload: JsonObject, reveal = false): Promise<Json> {

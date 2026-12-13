@@ -61,8 +61,8 @@ export class NativeCapabilities {
   /**
    * Open a persistent search session for a picker. The native side walks the
    * roots once here; later {@link NativeSearchSession.query} calls re-rank that
-   * snapshot. A truncated snapshot is refused rather than served, so the picker
-   * never offers a partial index — matching the one-shot path's rejection.
+   * snapshot. When the scan hits its entry/memory bound, the partial snapshot
+   * is kept usable and `info.truncated` surfaces that state to callers.
    */
   async openSearchSession(owner: string, roots: string[], deadlineMs: number, sessionId: string = randomUUID()): Promise<NativeSearchSession> {
     this.checkOwner(owner);
@@ -70,8 +70,8 @@ export class NativeCapabilities {
     const ownerLease = this.owners.get(owner);
     const info: SearchSessionInfo = await this.host.createSearchSession({ sessionId, roots, deadlineMs });
     // The walk can outlive the owner (a renderer that navigated away mid-create);
-    // refuse to register rather than adopt an orphan. Truncation is left to the
-    // caller to reject, mirroring the one-shot handler's SEARCH_LIMIT_EXCEEDED.
+    // refuse to register rather than adopt an orphan. Truncated snapshots remain
+    // open so callers can query partial results and display a truncation flag.
     if (this.closing || this.owners.get(owner) !== ownerLease) {
       this.host.stopSearchSession(sessionId);
       throw new Error('CLOSED: native owner is no longer active');

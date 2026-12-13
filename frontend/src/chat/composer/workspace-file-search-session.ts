@@ -28,18 +28,23 @@ import type { FileHitRow } from './mention-queries'
 export class WorkspaceFileSearchSession {
   private creation: Promise<string | null> | null = null
   private nativeSessionId: string | null = null
+  private truncated = false
   private token = 0
   private closing = false
 
   constructor(
     private readonly engine: {
-      workspaceFileSearchSessionStart(sessionId: string | undefined, deadlineMs?: number, root?: string): Promise<{ sessionId: string } | null>
+      workspaceFileSearchSessionStart(sessionId: string | undefined, deadlineMs?: number, root?: string): Promise<{ sessionId: string; truncated?: boolean } | null>
       workspaceFileSearchSessionQuery(searchSessionId: string, query: string, limit?: number, deadlineMs?: number): Promise<FileHitRow[] | null>
       workspaceFileSearchSessionStop(searchSessionId: string): Promise<unknown>
     },
     private readonly sessionId: string | null,
     private readonly root?: string,
   ) {}
+
+  get isTruncated(): boolean {
+    return this.truncated
+  }
 
   /** Open the native session once. Returns the native id, or null if refused. */
   private ensureOpen(): Promise<string | null> {
@@ -54,6 +59,7 @@ export class WorkspaceFileSearchSession {
           return null
         }
         this.nativeSessionId = info?.sessionId ?? null
+        this.truncated = Boolean(info?.truncated)
         return this.nativeSessionId
       })
     return this.creation

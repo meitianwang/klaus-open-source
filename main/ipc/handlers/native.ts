@@ -116,6 +116,9 @@ export function registerNativeHandlers(registry: ChannelRegistry, options: Nativ
     const query = typeof value.query === 'string' ? value.query : '';
     const limit = typeof value.limit === 'number' && Number.isFinite(value.limit) ? Math.trunc(value.limit) : 40;
     if (limit < -2147483648 || limit > 2147483647) throw new IpcHandlerError('INVALID_LIMIT', 'File-search limit exceeds the supported integer range');
+    const includeMeta = value.includeMeta === true;
+    const totalDeadlineMs = typeof value.deadlineMs === 'number' && Number.isFinite(value.deadlineMs) && value.deadlineMs > 0
+      ? Math.trunc(value.deadlineMs) : 30_000;
     const owner = nativeOwner(context.senderId);
     // One composer search per owner/session; a new query cancels every phase of its predecessor.
     const key = `${owner}:${typeof value.sessionId === 'string' ? value.sessionId : ''}`;
@@ -128,18 +131,42 @@ export function registerNativeHandlers(registry: ChannelRegistry, options: Nativ
     try {
       const roots = await options.resolveSearchRoots(context, value);
       const hits: FileHit[] = [];
+      let truncated = false;
+      let timedOut = false;
+      const deadlineAt = Date.now() + totalDeadlineMs;
       for (const [index, root] of [roots.root, ...(limit < 0 ? [] : roots.extraRoots)].entries()) {
-        if (cancelled) return [];
+        if (cancelled) return includeMeta ? { hits: [], truncated: false, timedOut: false } : [];
         if (limit >= 0 && hits.length >= limit) break;
-        const operation = options.capabilities.search(owner, { root, query, limit: limit < 0 ? limit : limit - hits.length, deadlineMs: 15_000 });
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          timedOut = true;
+          truncated = true;
+          break;
+        }
+        const operation = options.capabilities.search(owner, { root, query, limit: limit < 0 ? limit : limit - hits.length, deadlineMs: remainingMs });
         current = operation.cancel;
-        const result = await operation.result;
-        if (result.truncated) throw new IpcHandlerError('SEARCH_LIMIT_EXCEEDED', 'Workspace file listing exceeded its memory or entry bound');
-        hits.push(...result.hits.map((hit) => index === 0 ? hit : { ...hit, rel: path.join(root, hit.rel) }));
+        try {
+          const result = await operation.result;
+          if (result.truncated) truncated = true;
+          hits.push(...result.hits.map((hit) => index === 0 ? hit : { ...hit, rel: path.join(root, hit.rel) }));
+        } catch (error) {
+          if (cancelled) return includeMeta ? { hits: [], truncated: false, timedOut: false } : [];
+          const message = error instanceof Error ? error.message : String(error);
+          const isTimeout = message.includes('DEADLINE_EXCEEDED') || message.includes('TIMEOUT');
+          const isLimit = message.includes('SEARCH_LIMIT_EXCEEDED');
+          if ((isTimeout || isLimit) && hits.length > 0) {
+            truncated = true;
+            if (isTimeout) timedOut = true;
+            break;
+          }
+          throw error;
+        }
       }
-      return hits.map((hit) => ({ rel: hit.rel, name: hit.name, isDir: hit.isDir }));
+      const rows = hits.map((hit) => ({ rel: hit.rel, name: hit.name, isDir: hit.isDir }));
+      if (includeMeta) return { hits: rows, truncated, timedOut };
+      return rows;
     } catch (error) {
-      if (cancelled) return [];
+      if (cancelled) return includeMeta ? { hits: [], truncated: false, timedOut: false } : [];
       throw error;
     } finally { if (activeSearches.get(key) === cancel) activeSearches.delete(key); }
   }, 'native-files');
@@ -164,11 +191,12 @@ export function registerNativeHandlers(registry: ChannelRegistry, options: Nativ
     // it can rebase a secondary root's hit without the caller passing indexes.
     const sessionRoots = [roots.root, ...roots.extraRoots];
     const session = await options.capabilities.openSearchSession(owner, sessionRoots, deadlineMs);
-    if (session.info.truncated) {
-      await options.capabilities.closeSearchSession(owner, session.sessionId);
-      throw new IpcHandlerError('SEARCH_LIMIT_EXCEEDED', 'Workspace file listing exceeded its memory or entry bound');
-    }
-    return { sessionId: session.sessionId, roots: session.info.roots, scanned: session.info.scanned };
+    return {
+      sessionId: session.sessionId,
+      roots: session.info.roots,
+      scanned: session.info.scanned,
+      truncated: Boolean(session.info.truncated),
+    };
   }, 'native-files');
 
   registry.register('engine:workspaceFileSearchSessionQuery', async (context) => {

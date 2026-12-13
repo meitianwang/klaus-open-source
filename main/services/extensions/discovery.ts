@@ -10,6 +10,26 @@ import { hookInitFromRow, type HookRow } from './hooks-state';
 
 export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStop', 'PreCompact', 'PostCompact', 'Notification', 'SubagentStart', 'Setup', 'TaskCreated', 'TaskCompleted', 'WorktreeCreate', 'WorktreeRemove'];
 const PERMISSION_MODES = ['default', 'plan', 'acceptEdits', 'bypassPermissions', 'dontAsk'];
+export const DEFAULT_EXTENSION_SCAN_TIMEOUT_MS = 30_000;
+const SCAN_TIMEOUT = Symbol('extension-scan-timeout');
+
+async function withScanDeadline<T>(promise: Promise<T>, deadlineAt: number): Promise<T | typeof SCAN_TIMEOUT> {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) return SCAN_TIMEOUT;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof SCAN_TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(SCAN_TIMEOUT), remaining);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface DiscoveryDeps {
   configRoot: string;
   /** Read-only application skills; user and project definitions keep precedence. */
@@ -20,6 +40,8 @@ export interface DiscoveryDeps {
   diagnostic?: (path: string, error: unknown) => void;
   /** Trust gate for lifecycle hooks; absent means every declaration is inert. */
   hookTrust?: HookTrustGate;
+  /** Hard time budget (ms) for session-startup extension directory scans. Defaults to 30s. */
+  scanTimeoutMs?: number;
 }
 /** The slice of the trust ledger session injection consults. */
 export interface HookTrustGate {
@@ -166,24 +188,54 @@ export class ExtensionDiscovery {
     try { return await optionalDocument(await managedPath(root, relative)); }
     catch (error) { this.deps.diagnostic?.(join(root, relative), error); return undefined; }
   }
-  async skills(cwd: string, includeBuiltins = true, extraRoots: string[] = [], forceReload = false): Promise<JsonObject[]> {
+  private scanTimeoutMs(): number {
+    const configured = this.deps.scanTimeoutMs;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured >= 0
+      ? configured
+      : DEFAULT_EXTENSION_SCAN_TIMEOUT_MS;
+  }
+  private newDeadline(): number {
+    return Date.now() + this.scanTimeoutMs();
+  }
+  private warnTimeout(scope: string, target: string): void {
+    this.deps.diagnostic?.(target, new Error(`Extension ${scope} scan exceeded ${this.scanTimeoutMs()}ms timeout; returning partial results`));
+  }
+  async skills(cwd: string, includeBuiltins = true, extraRoots: string[] = [], forceReload = false, deadlineAt?: number): Promise<JsonObject[]> {
     const projectRoots = [...new Set([cwd, ...extraRoots].filter(root => root && !root.includes('://')).map(root => resolve(root)))];
     const key = JSON.stringify([resolve(this.deps.configRoot), projectRoots, includeBuiltins]);
     if (forceReload) this.invalidateSkills();
     let pending = this.skillCache.get(key);
     if (!pending) {
-      pending = this.loadSkills(projectRoots, includeBuiltins);
+      let timedOut = false;
+      const effectiveDeadline = deadlineAt ?? this.newDeadline();
+      pending = this.loadSkills(projectRoots, includeBuiltins, effectiveDeadline, () => { timedOut = true; });
       this.skillCache.set(key, pending);
       const owned = pending;
-      void pending.catch(() => { if (this.skillCache.get(key) === owned) this.skillCache.delete(key); });
+      void pending.then(
+        () => { if (timedOut && this.skillCache.get(key) === owned) this.skillCache.delete(key); },
+        () => { if (this.skillCache.get(key) === owned) this.skillCache.delete(key); },
+      );
     }
     return structuredClone(await pending);
   }
-  private async loadSkills(projectRoots: string[], includeBuiltins: boolean): Promise<JsonObject[]> {
+  private async loadSkills(projectRoots: string[], includeBuiltins: boolean, deadlineAt: number, onTimeout?: () => void): Promise<JsonObject[]> {
     const result: JsonObject[] = [], seen = new Set<string>();
+    let timedOut = false;
     for (const [root, relative] of [...projectRoots.map(root => [root, '.klaus/skills'] as const), [this.deps.configRoot, 'skills'] as const]) {
-      for (const name of await this.names(root, relative)) {
-        const relativePath = join(relative, name, 'SKILL.md'), raw = await this.document(root, relativePath);
+      const names = await withScanDeadline(this.names(root, relative), deadlineAt);
+      if (names === SCAN_TIMEOUT) {
+        timedOut = true;
+        this.warnTimeout('skills', join(root, relative));
+        break;
+      }
+      for (const name of names) {
+        const relativePath = join(relative, name, 'SKILL.md');
+        const raw = await withScanDeadline(this.document(root, relativePath), deadlineAt);
+        if (raw === SCAN_TIMEOUT) {
+          timedOut = true;
+          this.warnTimeout('skills', join(root, relativePath));
+          break;
+        }
         if (raw === undefined) continue;
         let skill: JsonObject | undefined;
         try { skill = skillFromMarkdown(raw, join(root, relativePath), name); }
@@ -193,18 +245,37 @@ export class ExtensionDiscovery {
           result.push(skill); seen.add(string(skill.name));
         }
       }
+      if (timedOut) break;
     }
-    if (includeBuiltins) for (const skill of [...(await this.bundledSkills()).filter(skill => this.skillEnabled(skill)), ...BUILTIN_SKILLS]) if (!seen.has(string(skill.name))) { result.push(structuredClone(skill)); seen.add(string(skill.name)); }
+    if (includeBuiltins) {
+      const bundled = timedOut ? [] : await this.bundledSkills(deadlineAt, () => { timedOut = true; });
+      for (const skill of [...bundled.filter(skill => this.skillEnabled(skill)), ...BUILTIN_SKILLS]) if (!seen.has(string(skill.name))) { result.push(structuredClone(skill)); seen.add(string(skill.name)); }
+    }
+    if (timedOut) onTimeout?.();
     return result;
   }
-  async bundledSkills(): Promise<JsonObject[]> {
+  async bundledSkills(deadlineAt = this.newDeadline(), onTimeout?: () => void): Promise<JsonObject[]> {
     const result: JsonObject[] = [];
     for (const root of this.deps.bundledSkillRoots ?? []) {
-      let names: string[];
-      try { names = await directoryNames(root); }
-      catch (error) { this.deps.diagnostic?.(root, error); continue; }
-      for (const name of names) {
-        const relativePath = join(name, 'SKILL.md'), raw = await this.document(root, relativePath);
+      const namesOrTimeout = await withScanDeadline(
+        directoryNames(root).catch(error => { this.deps.diagnostic?.(root, error); return [] as string[]; }),
+        deadlineAt,
+      );
+      if (namesOrTimeout === SCAN_TIMEOUT) {
+        this.warnTimeout('bundled-skills', root);
+        onTimeout?.();
+        break;
+      }
+      let timedOut = false;
+      for (const name of namesOrTimeout) {
+        const relativePath = join(name, 'SKILL.md');
+        const raw = await withScanDeadline(this.document(root, relativePath), deadlineAt);
+        if (raw === SCAN_TIMEOUT) {
+          this.warnTimeout('bundled-skills', join(root, relativePath));
+          onTimeout?.();
+          timedOut = true;
+          break;
+        }
         if (raw === undefined) continue;
         try {
           const skill = skillFromMarkdown(raw, join(root, relativePath), name);
@@ -214,6 +285,7 @@ export class ExtensionDiscovery {
           }
         } catch (error) { this.deps.diagnostic?.(join(root, relativePath), error); }
       }
+      if (timedOut) break;
     }
     return result;
   }
@@ -227,26 +299,41 @@ export class ExtensionDiscovery {
     }
     return true;
   }
-  async sessionSkills(cwd: string, extraRoots: string[] = []): Promise<JsonObject[]> {
-    return (await this.skills(cwd, true, extraRoots)).filter(skill => this.skillEnabled(skill));
+  async sessionSkills(cwd: string, extraRoots: string[] = [], deadlineAt?: number): Promise<JsonObject[]> {
+    return (await this.skills(cwd, true, extraRoots, false, deadlineAt)).filter(skill => this.skillEnabled(skill));
   }
-  async agents(): Promise<JsonObject[]> {
+  async agents(deadlineAt = this.newDeadline()): Promise<JsonObject[]> {
     const result: JsonObject[] = [];
-    for (const file of await this.names(this.deps.configRoot, 'agents')) {
+    const files = await withScanDeadline(this.names(this.deps.configRoot, 'agents'), deadlineAt);
+    if (files === SCAN_TIMEOUT) {
+      this.warnTimeout('agents', join(this.deps.configRoot, 'agents'));
+      return result;
+    }
+    for (const file of files) {
       if (!file.endsWith('.md')) continue;
-      const raw = await this.document(this.deps.configRoot, join('agents', file)); if (raw === undefined) continue;
+      const raw = await withScanDeadline(this.document(this.deps.configRoot, join('agents', file)), deadlineAt);
+      if (raw === SCAN_TIMEOUT) {
+        this.warnTimeout('agents', join(this.deps.configRoot, 'agents', file));
+        break;
+      }
+      if (raw === undefined) continue;
       const agent = agentFromMarkdown(raw, file); if (agent) result.push(agent);
     }
     return result;
   }
-  async commandHooks(cwd: string, extraRoots: string[] = []): Promise<JsonObject[]> {
+  async commandHooks(cwd: string, extraRoots: string[] = [], deadlineAt = this.newDeadline()): Promise<JsonObject[]> {
     const declarations: Array<{ scope: 'global' | 'project'; filePath: string; items: HookDeclaration[] }> = [];
     const projectRoots = [...(cwd && !cwd.startsWith('ssh://') ? [cwd] : []), ...extraRoots.filter(root => root && !root.startsWith('ssh://'))];
     for (const [scope, root, relative] of [
       ['global', this.deps.configRoot, 'hooks.json'] as const,
       ...projectRoots.map(project => ['project', project, '.klaus/hooks.json'] as const),
     ]) {
-      const raw = await this.document(root, relative); if (raw === undefined) continue;
+      const raw = await withScanDeadline(this.document(root, relative), deadlineAt);
+      if (raw === SCAN_TIMEOUT) {
+        this.warnTimeout('hooks', join(root, relative));
+        break;
+      }
+      if (raw === undefined) continue;
       let parsed: unknown;
       try { parsed = JSON.parse(raw); } catch (error) { this.deps.diagnostic?.(join(root, relative), error); continue; }
       try { declarations.push({ scope, filePath: join(root, relative), items: hookDeclarationsFromDocument(parsed) }); }
@@ -261,35 +348,78 @@ export class ExtensionDiscovery {
     for (const file of declarations) {
       // No gate wired (unit tests, non-desktop consumers): declarations run as declared.
       const rows = gate
-        ? await gate.rows(file.scope, file.filePath, file.items)
+        ? await withScanDeadline(gate.rows(file.scope, file.filePath, file.items), deadlineAt)
         : file.items.map(item => ({ ...item, key: '', filePath: file.filePath, scope: file.scope, hash: '', status: 'trusted' as const }));
+      if (rows === SCAN_TIMEOUT) {
+        this.warnTimeout('hooks', file.filePath);
+        break;
+      }
       for (const row of rows) if (row.status === 'trusted') hooks.push(hookInitFromRow(row));
     }
     return hooks;
   }
   async sessionExtensions(cwd: string, extraRoots: string[] = []): Promise<JsonObject> {
-    const [agents, skills, commandHooks] = await Promise.all([this.agents(), this.sessionSkills(cwd, extraRoots), this.commandHooks(cwd, extraRoots)]);
+    const deadlineAt = this.newDeadline();
+    const [agents, skills, commandHooks] = await Promise.all([
+      this.agents(deadlineAt),
+      this.sessionSkills(cwd, extraRoots, deadlineAt),
+      this.commandHooks(cwd, extraRoots, deadlineAt),
+    ]);
     const fields: JsonObject = {};
     for (const [key, value] of Object.entries({ agents, skills, commandHooks })) if (value.length) fields[key] = value;
     return fields;
   }
-  async commands(cwd: string, extraRoots: string[] = []): Promise<FileCommand[]> {
+  async commands(cwd: string, extraRoots: string[] = [], deadlineAt = this.newDeadline()): Promise<FileCommand[]> {
     const commands: FileCommand[] = [];
     const sources: Array<{ root: string; relative: string; scope: 'project' | 'global'; source: 'commands' | 'plugin' }> = [];
     for (const root of [...(cwd && !cwd.startsWith('ssh://') ? [cwd] : []), ...extraRoots.filter(item => item && !item.startsWith('ssh://'))]) {
       sources.push({ root, relative: '.klaus/commands', scope: 'project', source: 'commands' });
     }
     sources.push({ root: this.deps.configRoot, relative: 'commands', scope: 'global', source: 'commands' });
-    for (const path of await this.deps.pluginCommandSources?.() ?? []) sources.push({ root: path, relative: '.', scope: 'global', source: 'plugin' });
+    const pluginSources = this.deps.pluginCommandSources
+      ? await withScanDeadline(this.deps.pluginCommandSources(), deadlineAt)
+      : [];
+    if (pluginSources === SCAN_TIMEOUT) {
+      this.warnTimeout('commands', this.deps.configRoot);
+      return commands;
+    }
+    for (const path of pluginSources) sources.push({ root: path, relative: '.', scope: 'global', source: 'plugin' });
     for (const source of sources) {
-      const path = source.relative === '.' ? source.root : await managedPath(source.root, source.relative);
+      const resolvedPath = source.relative === '.'
+        ? source.root
+        : await withScanDeadline(managedPath(source.root, source.relative), deadlineAt);
+      if (resolvedPath === SCAN_TIMEOUT) {
+        this.warnTimeout('commands', join(source.root, source.relative));
+        break;
+      }
       let paths: string[];
-      if (source.source === 'plugin' && extname(path).toLowerCase() === '.md') paths = [path];
-      else paths = (await directoryNames(path)).filter(name => name.toLowerCase().endsWith('.md')).map(name => join(path, name));
+      if (source.source === 'plugin' && extname(resolvedPath).toLowerCase() === '.md') paths = [resolvedPath];
+      else {
+        const listed = await withScanDeadline(directoryNames(resolvedPath), deadlineAt);
+        if (listed === SCAN_TIMEOUT) {
+          this.warnTimeout('commands', resolvedPath);
+          break;
+        }
+        paths = listed.filter(name => name.toLowerCase().endsWith('.md')).map(name => join(resolvedPath, name));
+      }
+      let timedOut = false;
       for (const file of paths) {
         try {
-          if (source.source !== 'plugin') await managedPath(source.root, join(source.relative, basename(file)));
-          const raw = await readDocument(file), { data, body } = frontmatter(raw), name = basename(file).slice(0, -3);
+          if (source.source !== 'plugin') {
+            const checked = await withScanDeadline(managedPath(source.root, join(source.relative, basename(file))), deadlineAt);
+            if (checked === SCAN_TIMEOUT) {
+              this.warnTimeout('commands', file);
+              timedOut = true;
+              break;
+            }
+          }
+          const raw = await withScanDeadline(readDocument(file), deadlineAt);
+          if (raw === SCAN_TIMEOUT) {
+            this.warnTimeout('commands', file);
+            timedOut = true;
+            break;
+          }
+          const { data, body } = frontmatter(raw), name = basename(file).slice(0, -3);
           if (!name) continue;
           const row: FileCommand = { name, description: scalar(data.description)?.trim() || description(body, 'Custom command'), body,
             argumentNames: argumentNames(data.arguments), scope: source.scope, source: source.source, path: file };
@@ -297,6 +427,7 @@ export class ExtensionDiscovery {
           commands.push(row);
         } catch (error) { this.deps.diagnostic?.(file, error); }
       }
+      if (timedOut) break;
     }
     return commands;
   }
@@ -307,20 +438,21 @@ export class ExtensionDiscovery {
       || projectRoots().some(root => pathInside(path, join(root, '.klaus/skills')));
   }
   async slashCommands(cwd: string, promptRows?: JsonObject[], extraRoots: string[] = []): Promise<JsonObject[]> {
+    const deadlineAt = this.newDeadline();
     const rows: JsonObject[] = [], names = new Set<string>();
     // Preview authority is a request snapshot, refreshed on the next catalog
     // read so project registration changes never leave stale permissions.
     let previewRoots: string[] | undefined;
     const projectPreviewRoots = () => previewRoots ??= this.deps.skillPreviewRoots?.() ?? [];
     const add = (row: JsonObject) => { const name = string(row.name); if (name && !names.has(name)) { rows.push(row); names.add(name); } };
-    for (const skill of await this.skills(cwd, false, extraRoots)) {
+    for (const skill of await this.skills(cwd, false, extraRoots, false, deadlineAt)) {
       if (skill.userInvocable === false || !this.skillEnabled(skill)) continue;
       const ui = typeof skill.path === 'string' ? this.skillUiByPath.get(skill.path) : undefined;
       const row: JsonObject = { name: skill.name!, displayName: ui?.displayName || skill.name!, description: skill.description!, scope: [cwd, ...extraRoots].some(root => root && !root.startsWith('ssh://') && pathInside(string(skill.path), join(root, '.klaus/skills'))) ? 'project' : 'global', type: 'prompt', source: 'skills' };
       assign(row, 'nameZh', ui?.nameZh); assign(row, 'descriptionZh', ui?.descriptionZh);
       assign(row, 'argumentHint', skill.argumentHint); assign(row, 'path', skill.path); row.definitionPreview = this.canPreviewSkill(skill.path, projectPreviewRoots); add(row);
     }
-    for (const command of await this.commands(cwd, extraRoots)) {
+    for (const command of await this.commands(cwd, extraRoots, deadlineAt)) {
       const row: JsonObject = { name: command.name, displayName: command.name, description: command.description, scope: command.scope, type: 'prompt', source: command.source };
       assign(row, 'argumentHint', command.argumentHint); add(row);
     }
@@ -328,7 +460,7 @@ export class ExtensionDiscovery {
     for (const [name, text, hint] of [['compact', 'Clear conversation history but keep a summary in context.', '<optional custom summarization instructions>'], ['init', 'Initialize KLAUS.md for this project.', ''], ['init-verifiers', 'Create verifier skills for automated code-change checks.', '']]) {
       const row: JsonObject = { name: name!, displayName: name!, description: text!, scope: 'global', type: 'local' }; if (hint) row.argumentHint = hint; add(row);
     }
-    for (const skill of await this.bundledSkills()) {
+    for (const skill of await this.bundledSkills(deadlineAt)) {
       if (skill.userInvocable === false || !this.skillEnabled(skill)) continue;
       const ui = typeof skill.path === 'string' ? this.skillUiByPath.get(skill.path) : undefined;
       const row: JsonObject = { name: skill.name!, displayName: ui?.displayName || skill.name!, description: skill.description ?? '', scope: 'global', type: 'prompt', source: 'builtin-skill' };

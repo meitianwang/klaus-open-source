@@ -808,7 +808,9 @@ export class RemoteExecutionHost implements DesktopNativeTransport {
       throw new IpcHandlerError('INVALID_LIMIT', 'File-search limit exceeds the supported integer range');
     }
     const roots = await this.resolveConversationRoots(payload, signal);
+    const includeMeta = payload.includeMeta === true;
     const hits: Array<{ rel: string; name: string; isDir: boolean }> = [];
+    let truncated = false;
     for (const [index, root] of [roots.root, ...(limit < 0 ? [] : roots.extraRoots)].entries()) {
       if (limit >= 0 && hits.length >= limit) break;
       const res = object(await this.deps.requestEngine('workspace/fileSearch', {
@@ -816,9 +818,7 @@ export class RemoteExecutionHost implements DesktopNativeTransport {
         query,
         limit: limit < 0 ? limit : limit - hits.length,
       }, signal));
-      if (res.truncated === true) {
-        throw new IpcHandlerError('SEARCH_LIMIT_EXCEEDED', 'Workspace file listing exceeded its memory or entry bound');
-      }
+      if (res.truncated === true) truncated = true;
       const rows = Array.isArray(res.hits) ? res.hits : [];
       for (const rawHit of rows) {
         const hit = object(rawHit);
@@ -830,6 +830,7 @@ export class RemoteExecutionHost implements DesktopNativeTransport {
         });
       }
     }
+    if (includeMeta) return { hits, truncated, timedOut: false };
     return hits;
   }
 
@@ -841,16 +842,11 @@ export class RemoteExecutionHost implements DesktopNativeTransport {
       ownerTag: lease.ownerTag,
     }, signal));
     const searchSessionId = string(res.searchSessionId) || string(res.sessionId);
-    if (res.truncated === true) {
-      if (searchSessionId) {
-        await this.deps.requestEngine('workspace/fileSearchSessionStop', { searchSessionId, ownerTag: lease.ownerTag }).catch(() => undefined);
-      }
-      throw new IpcHandlerError('SEARCH_LIMIT_EXCEEDED', 'Workspace file listing exceeded its memory or entry bound');
-    }
     return {
       sessionId: searchSessionId,
       roots: Array.isArray(res.roots) ? (res.roots as Json[]) : sessionRoots,
       scanned: typeof res.scanned === 'number' ? res.scanned : 0,
+      truncated: res.truncated === true,
     };
   }
 
