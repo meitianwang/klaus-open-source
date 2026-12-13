@@ -2505,7 +2505,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "usage",
         "channel": "usage:subscriptions",
-        "args": "{ sessionId?: string, source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', force?: boolean } — defaults to this conversation's active model source; pass source:'all' to inspect sign-in health and remaining quota across every configured source and account pool on this computer, or a specific source name without switching models",
+        "args": "{ sessionId?: string, source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', force?: boolean } — defaults to this conversation's active model source; pass source:'all' or a specific source name for a strictly read-only inspection of sign-in health and remaining quota across configured sources without switching models or opening renewal tabs",
         "confirm": false,
         "currentSession": true
       }

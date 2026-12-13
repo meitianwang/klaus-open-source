@@ -53,7 +53,7 @@ import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirect
 import { ensureSessionVisualizationsDir } from '../services/visualizations';
 import { resolveModelTierTargets, type SessionProviderDeps } from '../services/session-provider';
 import { readModelTierMapping } from '../services/model-tier-settings';
-import { MODEL_SOURCES, applySessionOrchestrationSelection, applySessionRuntimePolicy, applySessionThinkingSelection, applySessionUltraSelection, bindSessionWorkdir, forgetEphemeralPreferences, inheritSessionComposerPreferences, inheritSessionModelPreferences, modelSource, pinSessionModel, readSessionModel, readSessionThinkingLevel, restoreSessionModelOverrideState, setSessionModel, setSessionThinkingLevel, sessionWorkdir, snapshotSessionModelOverrideState, validModelSelection } from '../services/session-store';
+import { MODEL_SOURCES, applySessionOrchestrationSelection, applySessionRuntimePolicy, applySessionThinkingSelection, applySessionUltraSelection, bindSessionWorkdir, forgetEphemeralPreferences, inheritSessionComposerPreferences, inheritSessionModelPreferences, modelSource, pinSessionModel, readSessionModel, readSessionThinkingLevel, restoreSessionModelOverrideState, setSessionModel, setSessionThinkingLevel, sessionWorkdir, snapshotSessionModelOverrideState, validModelSelection, validThinkingLevel } from '../services/session-store';
 import { applySessionAgent, assertSessionAgent, bindSessionAgent, sessionAgent, type SessionAgentProfile } from '../services/session-agent';
 import { requestAcknowledged } from '../engine/acknowledged';
 import type { ClientEvent } from '../engine/protocol';
@@ -5603,11 +5603,11 @@ export class SessionService {
         const priorTurnId = this.deps.state.runningSubmissionId(targetId);
         const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, deliveryReminders);
         if (steered.ok || steered.unconfirmed || steered.removed) {
-          return delegatedSteerResult(steered, archived, false, lead);
+          return delegatedSteerResult(steered, archived, overridesRequested, lead);
         }
         const retryableBoundaryRace = steered.refusalCode === 'no-active-turn' || steered.refusalCode === 'expected-turn-mismatch';
         if (!retryableBoundaryRace || attempt + 1 >= MAX_TURN_TRANSITION_ATTEMPTS) {
-          return delegatedSteerResult(steered, archived, false, lead);
+          return delegatedSteerResult(steered, archived, overridesRequested, lead);
         }
         // The active turn ended or rotated while steering was in flight. When host
         // state still lags the engine's refusal (turnCompleted not yet processed),
@@ -5620,10 +5620,17 @@ export class SessionService {
         }
         continue;
       }
-      const scopedModel = parseScopedDelegationModel(request.model);
+      const parsedModel = parseScopedDelegationModel(request.model);
+      if (parsedModel.invalid) {
+        return { ok: false, error: 'Select a valid model' };
+      }
+      const scopedModel = parsedModel.scoped;
       const thinkingLevelOverride = typeof request.thinkingLevel === 'string' && request.thinkingLevel.trim()
         ? request.thinkingLevel.trim()
         : undefined;
+      if (thinkingLevelOverride !== undefined && !validThinkingLevel(thinkingLevelOverride)) {
+        return { ok: false, error: 'Select a valid thinking level' };
+      }
       const priorOverrideSnapshot = (scopedModel || thinkingLevelOverride)
         ? snapshotSessionModelOverrideState(this.configRoot, targetId)
         : null;
@@ -5664,7 +5671,8 @@ export class SessionService {
         // turn-origin-aware surface. No admission token: a delegated turn does not
         // claim `hostedTurns` ownership the way an IM turn does.
         const submissionId = `delegation-${randomMessageId()}`;
-        const startedTurnId = await this.startTurn(client, targetId, engineId, input, delegationTurnOptions(request, deliveryMetadata), undefined, submissionId);
+        const turnOptions = delegationTurnOptions(request, deliveryMetadata);
+        const startedTurnId = await this.startTurn(client, targetId, engineId, input, turnOptions, undefined, submissionId);
         acceptedScopedTurn = true;
         // The engine starts this turn on its own admission, so no client typed the
         // message and no optimistic bubble exists: without this frame the live layer
@@ -5678,7 +5686,11 @@ export class SessionService {
         if (request.botWorkerWakeup !== true) {
           this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
         }
-        return { ok: true, route: 'turn', archived, overridesApplied: overridesRequested };
+        const appliedTurnOptions = object(turnOptions);
+        const overridesApplied = appliedScopedOverride
+          || typeof appliedTurnOptions?.model === 'string'
+          || typeof appliedTurnOptions?.effort === 'string';
+        return { ok: true, route: 'turn', archived, overridesApplied };
       } catch (error) {
         rollbackScopedOverride();
         if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS' && attempt + 1 < MAX_TURN_TRANSITION_ATTEMPTS) {
@@ -6428,12 +6440,15 @@ function steerRouteNotice(overridesRequested: boolean, lead?: string): string {
  * route has no equivalent (its wire carries no options), which is why
  * `deliverDelegation` reports `overridesApplied:false` for that route.
  */
-function parseScopedDelegationModel(raw?: string): { selection: string; source: string } | null {
+function parseScopedDelegationModel(raw?: string): { scoped: { selection: string; source: string } | null; invalid: boolean } {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
-  if (!trimmed) return null;
+  if (!trimmed) return { scoped: null, invalid: false };
   const source = modelSource(trimmed);
-  if (!source || !MODEL_SOURCES.includes(source) || !validModelSelection(trimmed)) return null;
-  return { selection: trimmed, source };
+  if (!source) return { scoped: null, invalid: false };
+  if (!MODEL_SOURCES.includes(source) || !validModelSelection(trimmed)) {
+    return { scoped: null, invalid: true };
+  }
+  return { scoped: { selection: trimmed, source }, invalid: false };
 }
 
 function delegationTurnOptions(request: DelegationDeliveryRequest, displayMetadata?: Record<string, Json>): Json {
@@ -6442,7 +6457,8 @@ function delegationTurnOptions(request: DelegationDeliveryRequest, displayMetada
   // `<source>:<modelId>` selections reconfigure the recipient session's saved model
   // and provider before `turn/submit`; only bare provider-local model identifiers
   // ride `options.model` directly.
-  if (model && !parseScopedDelegationModel(model)) options.model = model;
+  const parsedModel = parseScopedDelegationModel(model);
+  if (model && !parsedModel.scoped && !parsedModel.invalid) options.model = model;
   const effort = delegationEffort(request.effort);
   if (effort) options.effort = effort;
   if (displayMetadata) options.displayMetadata = displayMetadata;

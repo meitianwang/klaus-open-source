@@ -5,8 +5,10 @@
 backward-compatible `{ok:true,snapshot:{mode,provider,fetchedAt}}` shape for the
 active auth mode. Pass `source` to inspect one source without switching the
 session, or `source: "all"` to return the active snapshot plus a per-source map of
-usage, login state and configured custom models. The all-sources read does not
-open renewal tabs.
+usage, login state and configured custom models. Explicit `source` and `"all"`
+reads are strictly read-only: they never open renewal tabs, never switch the
+active model source, never trigger credential recovery mutations, and never enroll
+untouched sources into background keep-alive polling.
 
 Composition injects the active session's `authMode(sessionId)` and configured model
 credential flags, the named engine request callback, and

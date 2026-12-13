@@ -1107,12 +1107,16 @@ test('Bot coordinator tools and capability directives override thread tool guida
 
   const coordinatorTools = withBotToolsGate(combined, true, true, false);
   const coordCreate = coordinatorTools.find(t => (t as { name?: string }).name === 'create_thread') as { description: string };
-  const coordSend = coordinatorTools.find(t => (t as { name?: string }).name === 'send_message_to_thread') as { description: string };
+  const coordSend = coordinatorTools.find(t => (t as { name?: string }).name === 'send_message_to_thread') as { description: string; inputSchema: { properties: { model: { description: string } } } };
   assert.match(coordCreate.description, /Dispatch a dedicated Worker conversation/);
   assert.match(coordCreate.description, /end your turn immediately without calling wait_threads/);
   assert.match(coordSend.description, /authorized to forward owner follow-ups on the same task/);
-  assert.match(coordSend.description, /inspect account\.usage \{source:"all"\}/);
-  assert.match(coordSend.description, /do not change the global new-chat default/);
+  assert.match(coordSend.description, /account\.usage \{source:"all"\}/);
+  assert.match(coordSend.description, /SAME model/);
+  assert.match(coordSend.description, /NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model/);
+  assert.match(coordSend.description, /mark the work item needs_you/);
+  assert.match(coordSend.description, /never alters the global new-chat default/);
+  assert.match(coordSend.inputSchema.properties.model.description, /Never switch a Worker to a different model without explicit user authorization/);
   assert.equal(hostCapabilityDirectives(coordinatorTools), botThreadCoordinationDirective());
 
   // Ensure canonical THREAD_TOOL_SPECS remain untouched in place.
@@ -1235,9 +1239,11 @@ test('BotsService tracks dispatched Workers across restarts, injects follow-up r
     assert.match(contextNoteBefore, /Coordinator Operating Contract/);
     assert.match(contextNoteBefore, /quota_exhausted/);
     assert.match(contextNoteBefore, /source: "all"/);
-    assert.match(contextNoteBefore, /does not alter the new-chat default/);
-    assert.match(contextNoteBefore, /resume immediately from its checkpoint/);
-    assert.match(contextNoteBefore, /only if relevant signed-in sources\/accounts and equivalent models are exhausted/);
+    assert.match(contextNoteBefore, /Same model, different account/);
+    assert.match(contextNoteBefore, /Different model \(strict user approval required\)/);
+    assert.match(contextNoteBefore, /NEVER\*\* switch the Worker to another model on your own unless the user explicitly specified allowed fallback model/);
+    assert.match(contextNoteBefore, /mark the work item `needs_you`/);
+    assert.match(contextNoteBefore, /never alters the global new-chat default/);
     assert.match(contextNoteBefore, /NEVER.*external project repositories inline/);
 
     // 1. Discover project via list_projects, then dispatch Worker via create_thread.

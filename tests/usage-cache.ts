@@ -648,41 +648,86 @@ export function registerUsageCacheTests(h: Harness): void {
     }
   });
 
-  h.test('account usage can inspect every signed-in source without renewing or changing the active source', async () => {
-    let upstreamCalls = 0, codexFetchCalls = 0;
-    let activeMode = 'antigravity';
+  h.test('account usage source and all-sources probes are strictly read-only without renewing, recovering, or changing active source', async () => {
+    let upstreamCalls = 0, codexFetchCalls = 0, qwenRecoverCalls = 0;
+    const openedRenewals: string[] = [];
+    const activeMode = 'antigravity';
     const queriedStatuses: string[] = [];
     const usage = service({
       authMode: () => activeMode,
       codexAccessToken: async () => ({ accessToken: 'token', accountId: 'codex-account' }),
+      onRenewal: url => openedRenewals.push(url),
+      qwenworkRecover: async () => { qwenRecoverCalls++; return true; },
       fetch: async () => {
         codexFetchCalls++;
         return new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 46 } } }), { status: 200 });
       },
-      sourceStatus: async source => {
+      sourceStatus: async (source): Promise<Json> => {
         queriedStatuses.push(source);
+        if (source === 'bailian') return { signedIn: true };
+        if (source === 'qwenwork') return { loggedIn: true };
+        if (source === 'kimi') return { loggedIn: true };
+        if (source === 'trae') return { loggedIn: false, needsLogin: true, error: 'session_expired' };
         return { loggedIn: ['subscription', 'codex', 'antigravity'].includes(source), account: `${source}-account` };
       },
       request: async method => {
         upstreamCalls++;
         if (method === 'antigravity/usage') return allowance('ag-account', 13);
         if (method === 'claude/usage') return allowance('claude-account', 35);
-        if (method === 'codex/usage') return allowance('codex-account', 46);
+        if (method === 'bailian/usage') return { signedIn: true, subscriptionState: 'active', renewalUrl: 'https://bailian.console.example/renew' };
+        if (method === 'qwenwork/usage') throw new Error('qwenwork_login_expired');
+        if (method === 'kimi/usage') return { signedIn: false };
         return {};
       },
     });
     try {
-      const result = object(await usage.query('active-chat', { source: 'all', allowRenewal: false }));
+      // 1. Default call keeps the exact backward-compatible snapshot shape.
+      const defaultResult = object(await usage.query('active-chat'));
+      assertEqual(snapshot(defaultResult).mode, 'antigravity', 'default query returns active source snapshot');
+      assertEqual(defaultResult.sources, undefined, 'default query omits cross-source map for backward compatibility');
+
+      // 2. Explicit single-source probe is strictly read-only even when allowRenewal is omitted (e.g. main-role control caller).
+      const singleBailian = object(await usage.query('active-chat', { source: 'bailian' }));
+      assertEqual(snapshot(singleBailian).mode, 'bailian', 'single-source probe inspects requested source');
+      assertDeepEqual(openedRenewals, [], 'single-source probe never opens interactive renewal tabs');
+
+      const singleQwen = object(await usage.query('active-chat', { source: 'qwenwork' }));
+      assertEqual(object(snapshot(singleQwen).provider).state, 'error', 'single-source probe surfaces error without mutating credentials');
+      assertEqual(qwenRecoverCalls, 0, 'single-source probe never triggers qwenworkRecover mutation');
+
+      // 3. Invalid source rejects asynchronously rather than throwing synchronously.
+      let syncThrew = false;
+      let rejected = false;
+      try {
+        const promise = usage.query('active-chat', { source: 'no-such-source' });
+        await promise.catch(() => { rejected = true; });
+      } catch {
+        syncThrew = true;
+      }
+      assertEqual(syncThrew, false, 'unknown source does not throw synchronously');
+      assertEqual(rejected, true, 'unknown source rejects the returned promise');
+
+      // 4. source:"all" aggregates signed-in sources read-only, recognizes signedIn:true, and reconciles signed_out upstream.
+      const result = object(await usage.query('active-chat', { source: 'all' }));
       const sources = object(result.sources);
       assertEqual(result.activeMode, 'antigravity', 'active mode remains the caller session source');
       assertEqual(snapshot(result).mode, 'antigravity', 'backward-compatible active snapshot remains present');
       assertEqual(object(object(sources.antigravity).provider).state, 'ok', 'Antigravity account allowance is included');
       assertEqual(object(object(sources.subscription).provider).state, 'ok', 'Claude account allowance is included');
       assertEqual(object(object(sources.codex).provider).state, 'ok', 'Codex account allowance is included');
+      assertEqual(object(sources.bailian).loggedIn, true, 'signedIn:true source status is recognized as logged in');
+      assertEqual(object(object(sources.bailian).provider).state, 'ok', 'signed-in Bailian allowance snapshot is retained');
+      assertEqual(object(sources.trae).loggedIn, false, 'needsLogin source is reported as loggedIn:false');
+      assertEqual(object(sources.trae).needsLogin, true, 'needsLogin flag is preserved for expired source login');
+      assertEqual(object(object(sources.trae).provider).state, 'needs_login', 'needsLogin provider state is preserved');
+      assertEqual(object(sources.kimi).loggedIn, false, 'upstream signed_out reconciles loggedIn to false');
+      assertEqual(object(object(sources.kimi).provider).state, 'signed_out', 'upstream signed_out state is preserved');
       assertEqual(object(sources.cursor).loggedIn, false, 'signed-out sources are returned explicitly');
       assertEqual(object(object(sources.cursor).provider).state, 'signed_out', 'signed-out source state is clear');
       assert(queriedStatuses.includes('cursor'), 'source login status is checked across sources');
       assert(upstreamCalls + codexFetchCalls >= 3, 'live usage is requested for signed-in sources');
+      assertDeepEqual(openedRenewals, [], 'all-sources probe never opens interactive renewal tabs');
+      assertEqual(qwenRecoverCalls, 0, 'all-sources probe never runs credential recovery mutations');
       assertEqual(activeMode, 'antigravity', 'cross-source lookup does not mutate active auth mode');
     } finally {
       await usage.close();

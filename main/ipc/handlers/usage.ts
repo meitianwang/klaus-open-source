@@ -8,8 +8,9 @@ export function registerUsageHandlers(registry: ChannelRegistry, service: UsageS
     const sessionId = string(arg.sessionId) || undefined;
     const source = string(arg.source).trim() || undefined;
     const force = arg.force === true;
-    // Headless remote and mobile callers must not open interactive renewal tabs on this machine.
-    const allowRenewal = ctx.role !== 'mobile';
+    // Headless remote/mobile callers and explicit cross-source/single-source
+    // inspections are strictly read-only and must never open interactive renewal tabs.
+    const allowRenewal = ctx.role !== 'mobile' && source === undefined;
     return force || !allowRenewal || source !== undefined
       ? service.query(sessionId, {
         ...(force ? { force: true } : {}),

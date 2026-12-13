@@ -56,7 +56,7 @@ import { GENERATION_TOOL_SPECS } from '../main/services/media-generation/contrac
 import { SHOW_WIDGET_TOOL_SPEC } from '../main/services/widgets';
 import { THREAD_TOOL_SPECS } from '../main/services/thread-tools';
 import { CRON_TOOL_SPECS } from '../main/services/cron-tools';
-import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, readSessionThinkingLevel, setSessionModel, setSessionThinkingLevel } from '../main/services/session-store';
+import { applySessionOrchestrationSelection, bindSessionWorkdir, readSessionModel, readSessionThinkingLevel, setSessionModel, setSessionThinkingLevel, snapshotSessionModelOverrideState } from '../main/services/session-store';
 import { ComposerService } from '../main/services/composer';
 import { kvGet, kvSet, withSettingsDb } from '../main/services/settings';
 import { recordCompletedSessionReply, recordInitialSessionRecency } from '../main/services/session-recency';
@@ -5517,7 +5517,7 @@ h.test('delegated model override pins only the target session and configures its
   state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:fixture' });
   try {
     const delivered = await service.deliverDelegation('thread', {
-      text: encodeDelegationEnvelope('Continue with the fallback model', 'coordinator'),
+      text: encodeDelegationEnvelope('Continue with the user-chosen fallback model', 'coordinator'),
       model: 'codex:gpt-6-luna',
       thinkingLevel: 'xhigh',
     });
@@ -5529,6 +5529,76 @@ h.test('delegated model override pins only the target session and configures its
     assertEqual(object(start.options)?.model, undefined, 'a source-qualified selection is not forwarded as a provider-local model id');
     assertEqual(readSessionThinkingLevel('thread', root), 'xhigh', 'the requested thinking level is pinned to the target only');
     assert(client.sent('session/reconfigureModel').length > 0, 'the live engine session receives its refreshed provider and model configuration');
+  } finally {
+    await service.shutdown();
+  }
+});
+
+h.test('delegated model override rolls back all session model tables on failed turn start, warns on running steer, and rejects malformed overrides', async () => {
+  const root = byoRoot();
+  const client = modelChangeClient().reply('engine/readSessionSummary', { session: { id: 'thread' } });
+  const { service, state } = serviceWith(client, root);
+  const globalBefore = readSessionModel('', root);
+  await service.client();
+  state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:fixture' });
+  setSessionModel('thread', 'custom:fixture', 'custom', root, { thinkingLevel: 'medium', updateDefaults: false });
+  const snapshotBefore = snapshotSessionModelOverrideState(root, 'thread');
+  try {
+    // 1. Malformed source-qualified model and invalid thinking level are rejected before persistence.
+    const badModel = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Bad model prefix', 'coordinator'),
+      model: 'codex:',
+    });
+    assertEqual(badModel.ok, false, 'empty source-qualified model id is rejected');
+    assertDeepEqual(snapshotSessionModelOverrideState(root, 'thread'), snapshotBefore, 'malformed model leaves session tables untouched');
+
+    const badThinking = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Bad thinking level', 'coordinator'),
+      thinkingLevel: 'turbo',
+    });
+    assertEqual(badThinking.ok, false, 'invalid thinking level is rejected');
+    assertDeepEqual(snapshotSessionModelOverrideState(root, 'thread'), snapshotBefore, 'invalid thinking level leaves session tables untouched');
+
+    // 2. Unrecognized effort alone never falsely claims overridesApplied: true.
+    const ignoredEffort = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Unknown effort only', 'coordinator'),
+      effort: 'not-a-real-effort',
+    });
+    assert(ignoredEffort.ok, 'turn still starts when only an unknown effort is passed');
+    assertEqual(ignoredEffort.overridesApplied, false, 'unapplied effort is not reported as overridesApplied');
+    state.clearTurnRunning('thread');
+
+    // 3. Running-turn steer rejects model overrides honestly and includes the override notice.
+    client.replySubmit('steer');
+    state.markTurnRunning('thread', 'turn-running-1');
+    const steered = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Steer with requested model', 'coordinator'),
+      model: 'codex:gpt-6-luna',
+      thinkingLevel: 'high',
+    });
+    assert(steered.ok, `running target steers cleanly: ${JSON.stringify(steered)}`);
+    assertEqual(steered.route, 'steer', 'active turn uses steer route');
+    assertEqual(steered.overridesApplied, false, 'running steer never claims overrides applied');
+    assert(String(steered.notice ?? '').includes('could not apply to a turn already running'), 'running steer reports why requested overrides did not apply');
+    assertDeepEqual(snapshotSessionModelOverrideState(root, 'thread'), snapshotBefore, 'running steer does not mutate saved session model state');
+    state.clearTurnRunning('thread');
+
+    // 4. Failed startTurn atomically restores all 5 session model override tables and marks model changed for resync.
+    const originalRequest = client.requestWithTimeout.bind(client);
+    client.requestWithTimeout = async (method, params) => {
+      if (method === 'turn/submit' && (params as Record<string, Json>).mode === 'start-if-idle') {
+        throw new Error('simulated turn start failure');
+      }
+      return originalRequest(method, params);
+    };
+    const failed = await service.deliverDelegation('thread', {
+      text: encodeDelegationEnvelope('Fail after override', 'coordinator'),
+      model: 'codex:gpt-6-luna',
+      thinkingLevel: 'xhigh',
+    });
+    assertEqual(failed.ok, false, 'turn start failure surfaces as delivery failure');
+    assertDeepEqual(snapshotSessionModelOverrideState(root, 'thread'), snapshotBefore, 'all session model/thinking/selection/fast tables roll back cleanly');
+    assertDeepEqual(readSessionModel('', root), globalBefore, 'global defaults remain completely untouched across rollback');
   } finally {
     await service.shutdown();
   }

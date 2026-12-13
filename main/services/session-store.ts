@@ -684,6 +684,9 @@ export function inheritSessionModelPreferences(
 export interface SessionModelOverrideSnapshot {
   modelRow: { mode: string; source: string; updated_at: number } | null;
   thinkingRow: { level: string; updated_at: number } | null;
+  fastModeRow: { enabled: number; updated_at: number } | null;
+  sourceFastModeRows: Array<{ source: string; enabled: number; updated_at: number }>;
+  modelSelectionRows: Array<{ model_key: string; mode: string; thinking_level: string | null; updated_at: number }>;
 }
 
 export function snapshotSessionModelOverrideState(configRoot: string, sessionId: string): SessionModelOverrideSnapshot {
@@ -693,9 +696,18 @@ export function snapshotSessionModelOverrideState(configRoot: string, sessionId:
       .get(sessionId) as { mode: string; source: string; updated_at: number } | undefined;
     const thinkingRow = db.prepare('SELECT level, updated_at FROM session_thinking_levels WHERE session_id = ?')
       .get(sessionId) as { level: string; updated_at: number } | undefined;
+    const fastModeRow = db.prepare('SELECT enabled, updated_at FROM session_fast_modes WHERE session_id = ?')
+      .get(sessionId) as { enabled: number; updated_at: number } | undefined;
+    const sourceFastModeRows = db.prepare('SELECT source, enabled, updated_at FROM session_source_fast_modes WHERE session_id = ?')
+      .all(sessionId) as Array<{ source: string; enabled: number; updated_at: number }>;
+    const modelSelectionRows = db.prepare('SELECT model_key, mode, thinking_level, updated_at FROM session_model_selections WHERE session_id = ?')
+      .all(sessionId) as Array<{ model_key: string; mode: string; thinking_level: string | null; updated_at: number }>;
     return {
       modelRow: modelRow ? { ...modelRow } : null,
       thinkingRow: thinkingRow ? { ...thinkingRow } : null,
+      fastModeRow: fastModeRow ? { ...fastModeRow } : null,
+      sourceFastModeRows: sourceFastModeRows.map(row => ({ ...row })),
+      modelSelectionRows: modelSelectionRows.map(row => ({ ...row })),
     };
   });
 }
@@ -720,6 +732,25 @@ export function restoreSessionModelOverrideState(
       ).run(sessionId, snapshot.thinkingRow.level, snapshot.thinkingRow.updated_at);
     } else {
       db.prepare('DELETE FROM session_thinking_levels WHERE session_id = ?').run(sessionId);
+    }
+    if (snapshot.fastModeRow) {
+      db.prepare(
+        'INSERT INTO session_fast_modes (session_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at',
+      ).run(sessionId, snapshot.fastModeRow.enabled, snapshot.fastModeRow.updated_at);
+    } else {
+      db.prepare('DELETE FROM session_fast_modes WHERE session_id = ?').run(sessionId);
+    }
+    db.prepare('DELETE FROM session_source_fast_modes WHERE session_id = ?').run(sessionId);
+    for (const row of snapshot.sourceFastModeRows) {
+      db.prepare(
+        'INSERT INTO session_source_fast_modes (session_id, source, enabled, updated_at) VALUES (?, ?, ?, ?)',
+      ).run(sessionId, row.source, row.enabled, row.updated_at);
+    }
+    db.prepare('DELETE FROM session_model_selections WHERE session_id = ?').run(sessionId);
+    for (const row of snapshot.modelSelectionRows) {
+      db.prepare(
+        'INSERT INTO session_model_selections (session_id, model_key, mode, thinking_level, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(sessionId, row.model_key, row.mode, row.thinking_level, row.updated_at);
     }
   });
 }

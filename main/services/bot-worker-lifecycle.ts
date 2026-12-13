@@ -112,16 +112,18 @@ const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   'Dispatch a dedicated Worker conversation for repository work (feature implementation, bug fixes, codebase investigation or Q&A, code review, verification), media production, or multi-step tasks so this Bot coordinator conversation stays fast and responsive. '
   + 'Do not wait for the user to ask for a "new chat" — proactively dispatch Worker conversations instead of inspecting or editing project repositories inline. '
   + 'Call list_projects first when needed; prefer environment: { type: "worktree" } on Git repositories when making code changes so parallel Workers remain isolated, or { type: "local" } for read-only investigation or explicit main-checkout work. '
-  + 'Forward relevant user files in attachments. Omit model for routine dispatch unless the user explicitly requires one; when omitted, the Worker automatically uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model. For recovery from exhausted quota, long rate-limit waits, unavailable model entitlement, or expired login, inspect account.usage with {source:"all"}, the relevant *Auth.status, and model.tierOptions/session.mainModelOptions, then resume with send_message_to_thread after switching the Worker model if needed. '
+  + 'Forward relevant user files in attachments. Omit model for routine dispatch unless the user explicitly requires one; when omitted, the Worker automatically uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model. '
   + 'After a successful call, include ::created-thread{threadId="..."} on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input.';
 
 const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
-  'Omit model for routine dispatch unless the user explicitly requires one. For Worker recovery from exhausted quota, long rate-limit waits, model_unlisted/model entitlement refusal, or expired source login, you may switch that Worker directly by passing "<source>:<modelId>"; this changes only the target conversation and does not change the default for new conversations. Prefer another eligible account for the same model first; if none has quota, choose a signed-in, quota-healthy model with comparable capability. Resume immediately via send_message_to_thread.';
+  'Omit model for routine dispatch unless the user explicitly requires one. When switching a paused Worker to a different model via send_message_to_thread, pass "<source>:<modelId>" ONLY when the user explicitly chose that target model or previously authorized specific fallback models; this changes only the target conversation and never alters the default for new conversations. Never switch a Worker to a different model without explicit user authorization.';
 
 const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
   'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to continue). '
   + 'You are authorized to forward owner follow-ups on the same task (in-flight or recently completed) directly to your dispatched Worker without asking for separate confirmation first; if the user starts a separate, unrelated task — even in the same repository — dispatch a new isolated Worker with create_thread instead. Ask first only before discarding substantial in-progress work. '
-  + 'When a managed Worker pauses on quota_exhausted, a long rate-limit reset, model_unlisted/model entitlement refusal, or source login expiry, autonomously inspect account.usage {source:"all"}, source auth status, and model.tierOptions/session.mainModelOptions; first switch to an eligible account with remaining quota for the same model, then if none exists switch the Worker to a signed-in quota-healthy model of comparable capability (preserving required image/audio/PDF input or high-tier coding ability). Resume from its checkpoint immediately with send_message_to_thread, passing model:"<source>:<modelId>" when changing models; do not change the global new-chat default. Keep the work item working and briefly note the automatic switch. Mark needs_you only if all relevant signed-in sources/accounts and equivalent models are exhausted or logged out, or the user explicitly forbids model substitution. '
+  + 'When a managed Worker pauses on quota_exhausted, a long rate-limit reset, model_unlisted/model entitlement refusal, or source login expiry, inspect read-only availability first via account.usage {source:"all"}, relevant *Auth.status, and session.mainModelOptions/model.tierOptions (without changing the global active source or opening login tabs). '
+  + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via send_message_to_thread (omitting model). '
+  + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call send_message_to_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint. '
   + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. '
   + 'Delivery starts or steers the Worker turn and re-arms automatic completion and blocker notifications back to this Bot conversation, so finish your turn promptly without polling wait_threads.';
 
@@ -129,7 +131,7 @@ const BOT_COORDINATOR_ENVIRONMENT_DESCRIPTION =
   'Where the project Worker conversation should run. Prefer worktree when isGitRepository is true and the task modifies code so parallel Workers stay isolated; use local for read-only codebase questions or when the user asks to work directly in the saved checkout.';
 
 const USAGE_OR_RATE_LIMIT_RE =
-  /\b(?:usage[_ -]?limit|rate[_ -]?limit|quota\s+exceeded|insufficient[_ -]?quota|credit\s+balance|billing\s+limit|out\s+of\s+credits|too\s+many\s+requests)\b|额度.*(?:用尽|上限|不足|耗尽)|触发限流|请求过于频繁/i;
+  /\b(?:usage[_ -]?limit|rate[_ -]?limit|rate[_ -]?limited|quota[_ -]?exhausted|quota\s+exceeded|insufficient[_ -]?quota|credit\s+balance|billing\s+limit|out\s+of\s+credits|too\s+many\s+requests|antigravity_quota_exhausted|antigravity_rate_limited)\b|额度.*(?:用尽|上限|不足|耗尽)|触发限流|请求过于频繁/i;
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
   const dir = resolve(filePath, '..');
@@ -337,9 +339,21 @@ export function applyBotCoordinatorThreadToolOverrides(spec: Json): Json {
     };
   }
   if (name === 'send_message_to_thread') {
+    const schema = object(row.inputSchema);
+    const props = object(schema.properties);
+    const modelProp = object(props.model);
     return {
       ...row,
       description: BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION,
+      ...(Object.keys(modelProp).length ? {
+        inputSchema: {
+          ...schema,
+          properties: {
+            ...props,
+            model: { ...modelProp, description: BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION },
+          },
+        },
+      } : {}),
     };
   }
   return spec;

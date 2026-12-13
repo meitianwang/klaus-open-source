@@ -792,25 +792,44 @@ export class UsageService {
   query(sessionId?: string, options?: { force?: boolean; allowRenewal?: boolean; source?: string }): Promise<Json> {
     if (this.closed) return Promise.reject(new Error('Usage service closed'));
     const force = options?.force === true;
-    const allowRenewal = options?.allowRenewal !== false;
     const rawSource = typeof options?.source === 'string' ? options.source.trim().toLowerCase() : '';
+    // Explicit single-source and cross-source probes are strictly read-only:
+    // never open interactive renewal tabs, never mutate credentials, and never
+    // enroll untouched sources into background keep-alive polling.
+    const readOnlyProbe = rawSource.length > 0;
+    const allowRenewal = !readOnlyProbe && options?.allowRenewal !== false;
+    let resolvedSource: string | undefined;
+    if (readOnlyProbe && rawSource !== 'all') {
+      try {
+        resolvedSource = resolveUsageSource(rawSource);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
     const pending = rawSource === 'all'
       ? this.queryAllSources(sessionId, force)
       : this.querySingleMode(
         sessionId,
-        rawSource ? resolveUsageSource(rawSource) : this.deps.authMode(sessionId),
+        resolvedSource ?? this.deps.authMode(sessionId),
         force,
         allowRenewal,
+        readOnlyProbe,
       );
     this.jobs.add(pending); void pending.catch(() => {}).finally(() => this.jobs.delete(pending)); return pending;
   }
 
-  private querySingleMode(sessionId: string | undefined, mode: string, force: boolean, allowRenewal: boolean): Promise<Json> {
+  private querySingleMode(
+    sessionId: string | undefined,
+    mode: string,
+    force: boolean,
+    allowRenewal: boolean,
+    readOnly = false,
+  ): Promise<Json> {
     return mode === 'subscription'
-      ? this.claudeQuery(force)
+      ? this.claudeQuery(force, readOnly)
       : mode === 'antigravity'
-        ? this.antigravityQuery(force)
-        : this.collect(sessionId, mode, force, allowRenewal);
+        ? this.antigravityQuery(force, readOnly)
+        : this.collect(sessionId, mode, force, allowRenewal, readOnly);
   }
 
   private async queryAllSources(sessionId: string | undefined, force: boolean): Promise<Json> {
@@ -818,14 +837,18 @@ export class UsageService {
     const fetchedAt = this.now();
     const sources: Record<string, Json> = {};
     const signedOutSources: string[] = [];
-    const candidates = this.deps.sourceStatus
+    const baseCandidates = this.deps.sourceStatus
       ? MODEL_SOURCES
       : ['subscription', 'antigravity', 'codex', 'custom'];
+    const candidates = MODEL_SOURCES.includes(activeMode) && !baseCandidates.includes(activeMode)
+      ? [...baseCandidates, activeMode]
+      : baseCandidates;
 
     await Promise.all(candidates.map(async src => {
+      this.abort.signal.throwIfAborted();
       if (src === 'custom') {
         try {
-          const result = object(await this.querySingleMode(sessionId, 'custom', force, false));
+          const result = object(await this.querySingleMode(sessionId, 'custom', force, false, true));
           const snap = object(result.snapshot);
           const provider = object(snap.provider);
           const models = Array.isArray(provider.models) ? provider.models : [];
@@ -836,6 +859,7 @@ export class UsageService {
             sources.custom = { mode: 'custom', loggedIn: false, provider: { state: 'signed_out' }, fetchedAt };
           }
         } catch (error) {
+          if (this.abort.signal.aborted) throw error;
           sources.custom = { mode: 'custom', loggedIn: false, provider: { state: 'error', error: error instanceof Error ? error.message : String(error) }, fetchedAt };
         }
         return;
@@ -846,10 +870,15 @@ export class UsageService {
         try {
           status = object(await this.deps.sourceStatus(src));
         } catch (error) {
+          if (this.abort.signal.aborted) throw error;
           sources[src] = { mode: src, loggedIn: false, provider: { state: 'error', error: error instanceof Error ? error.message : String(error) }, fetchedAt };
           return;
         }
-        const loggedIn = status.loggedIn === true || status.logged_in === true || status.authenticated === true;
+        this.abort.signal.throwIfAborted();
+        const loggedIn = status.loggedIn === true
+          || status.signedIn === true
+          || status.logged_in === true
+          || status.authenticated === true;
         const hasStoredAccounts = Array.isArray(status.accounts) && status.accounts.length > 0;
         const needsLogin = status.needsLogin === true || status.needsReimport === true;
         if (!loggedIn) {
@@ -872,17 +901,31 @@ export class UsageService {
           return;
         }
         try {
-          const result = object(await this.querySingleMode(sessionId, src, force, false));
+          const result = object(await this.querySingleMode(sessionId, src, force, false, true));
           const snap = object(result.snapshot);
+          const provider = object(snap.provider);
+          if (provider.state === 'signed_out') {
+            signedOutSources.push(src);
+            sources[src] = {
+              mode: src,
+              loggedIn: false,
+              provider: snap.provider ?? { state: 'signed_out' },
+              fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt,
+            };
+            return;
+          }
+          const providerNeedsLogin = provider.state === 'needs_login';
           sources[src] = {
             mode: src,
-            loggedIn: true,
+            loggedIn: !providerNeedsLogin,
+            ...(providerNeedsLogin ? { needsLogin: true } : {}),
             ...(string(status.email) ? { email: string(status.email) } : {}),
             ...(string(status.plan) ? { plan: string(status.plan) } : {}),
             provider: snap.provider ?? { state: 'unavailable' },
             fetchedAt: typeof snap.fetchedAt === 'number' ? snap.fetchedAt : fetchedAt,
           };
         } catch (error) {
+          if (this.abort.signal.aborted) throw error;
           sources[src] = {
             mode: src,
             loggedIn: true,
@@ -894,7 +937,7 @@ export class UsageService {
       }
 
       try {
-        const result = object(await this.querySingleMode(sessionId, src, force, false));
+        const result = object(await this.querySingleMode(sessionId, src, force, false, true));
         const snap = object(result.snapshot);
         const provider = object(snap.provider);
         if (provider.state === 'signed_out') {
@@ -910,6 +953,7 @@ export class UsageService {
           };
         }
       } catch (error) {
+        if (this.abort.signal.aborted) throw error;
         sources[src] = {
           mode: src,
           loggedIn: false,
@@ -919,6 +963,7 @@ export class UsageService {
       }
     }));
 
+    this.abort.signal.throwIfAborted();
     signedOutSources.sort();
     const orderedSources: Record<string, Json> = {};
     for (const key of MODEL_SOURCES) {
@@ -967,7 +1012,7 @@ export class UsageService {
     const ok = provider.state === 'ok' || accounts.some(row => row.state === 'ok');
     return { durationMs: ok ? ANTIGRAVITY_USAGE_CACHE_MS : ANTIGRAVITY_USAGE_ERROR_CACHE_MS, rateLimited: false };
   }
-  private async claudeQuery(force = false): Promise<Json> {
+  private async claudeQuery(force = false, readOnly = false): Promise<Json> {
     // Source switches share one provider cache; account order and new logins do not.
     for (let attempt = 0; attempt < 3; attempt++) {
       const key = await this.deps.claudeCacheKey?.() ?? '';
@@ -980,7 +1025,7 @@ export class UsageService {
       if (cached) this.claudeCache = undefined;
       let pending = !force ? this.claudePending : undefined;
       if (!pending || pending.key !== key || pending.generation !== generation) {
-        pending = { key, generation, promise: this.collect(undefined, 'subscription') };
+        pending = { key, generation, promise: this.collect(undefined, 'subscription', false, false, readOnly) };
         if (!force) this.claudePending = pending;
       }
       try {
@@ -998,7 +1043,7 @@ export class UsageService {
     }
     throw new Error('Claude login changed; refresh the allowance again');
   }
-  private async antigravityQuery(force = false): Promise<Json> {
+  private async antigravityQuery(force = false, readOnly = false): Promise<Json> {
     for (let attempt = 0; attempt < 3; attempt++) {
       const key = await this.deps.antigravityCacheKey?.() ?? '';
       this.abort.signal.throwIfAborted();
@@ -1010,7 +1055,7 @@ export class UsageService {
       if (cached) this.antigravityCache = undefined;
       let pending = !force ? this.antigravityPending : undefined;
       if (!pending || pending.key !== key || pending.generation !== generation) {
-        pending = { key, generation, promise: this.collect(undefined, 'antigravity', force) };
+        pending = { key, generation, promise: this.collect(undefined, 'antigravity', force, false, readOnly) };
         if (!force) this.antigravityPending = pending;
       }
       try {
@@ -1051,17 +1096,23 @@ export class UsageService {
    * rereading the official store costs no refresh token, so the read retries
    * once against whatever that adoption lands before surfacing the failure.
    */
-  private async qwenworkUsage(): Promise<unknown> {
+  private async qwenworkUsage(allowRecovery = true): Promise<unknown> {
     try {
       return await this.deps.request('qwenwork/usage', {}, this.abort.signal);
     } catch (error) {
-      if (!isQwenWorkRecoverable(error)) throw error;
+      if (!allowRecovery || !isQwenWorkRecoverable(error)) throw error;
       const recovered = this.deps.qwenworkRecover ? await this.deps.qwenworkRecover().catch(() => false) : false;
       if (!recovered) throw error;
       return await this.deps.request('qwenwork/usage', {}, this.abort.signal);
     }
   }
-  private async collect(sessionId?: string, forcedMode?: string, forceRefresh = false, allowRenewal = true): Promise<Json> {
+  private async collect(
+    sessionId?: string,
+    forcedMode?: string,
+    forceRefresh = false,
+    allowRenewal = true,
+    readOnly = false,
+  ): Promise<Json> {
     const mode = forcedMode ?? this.deps.authMode(sessionId); let provider: JsonObject;
     try {
       switch (mode) {
@@ -1081,7 +1132,7 @@ export class UsageService {
         }
         case 'qoder': provider = qoderUsage(await this.deps.request('qoder/usage', {}, this.abort.signal)); break;
         case 'cursor': provider = cursorUsage(await this.deps.request('cursor/usage', {}, this.abort.signal)); break;
-        case 'qwenwork': provider = qoderUsage(await this.qwenworkUsage()); break;
+        case 'qwenwork': provider = qoderUsage(await this.qwenworkUsage(!readOnly)); break;
         // WorkBuddy's billing answers with the same credit-pool shape, so the one
         // projection serves them all; the engine normalizes its packages and the
         // enterprise `limit_num`/`used_num` pair into that shape.
@@ -1094,7 +1145,7 @@ export class UsageService {
           const answer = object(await this.deps.request('bailian/usage', {}, this.abort.signal));
           const renewal = string(answer.renewalUrl);
           provider = bailianUsage(answer);
-          if (allowRenewal && renewal && this.deps.onRenewal) this.deps.onRenewal(renewal);
+          if (!readOnly && allowRenewal && renewal && this.deps.onRenewal) this.deps.onRenewal(renewal);
           break;
         }
         case 'minimax': provider = minimaxUsage(await this.deps.request('minimax/usage', {}, this.abort.signal)); break;
@@ -1108,7 +1159,7 @@ export class UsageService {
         default: provider = { state: 'ok', models: [] };
       }
     } catch (error) { provider = { state: 'error', error: this.failure(error) }; }
-    this.lastRead.set(mode, this.now());
+    if (!readOnly) this.lastRead.set(mode, this.now());
     this.abort.signal.throwIfAborted(); return { ok: true, snapshot: { mode, provider, fetchedAt: this.now() } };
   }
   private failure(error: unknown): string {
