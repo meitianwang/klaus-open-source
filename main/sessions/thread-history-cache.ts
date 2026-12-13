@@ -211,7 +211,10 @@ export class ThreadHistoryCache {
     // The revision rides the retained payload only. A lightweight watermark is
     // not evidence of content identity and must never authorize a merge.
     this.dropPayload(rendererId);
-    for (const [id, cached] of this.entries) if (entry.capturedAt - cached.capturedAt > CACHE_TTL_MS) this.dropPayload(id);
+    for (const [id, cached] of this.entries) {
+      const maxAge = typeof cached.itemsRevision === 'string' ? REVISION_WINDOW_MS : CACHE_TTL_MS;
+      if (entry.capturedAt - cached.capturedAt > maxAge) this.dropPayload(id);
+    }
     const bytes = retainedBytes(entry.reply);
     if (this.maxEntries === 0 || bytes > this.maxBytes) return true;
     this.entries.set(rendererId, { ...entry, bytes });

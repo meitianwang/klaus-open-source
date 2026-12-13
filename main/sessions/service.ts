@@ -4603,9 +4603,10 @@ export class SessionService {
     // refresh below so the user never sees stale status/timing. A failed or absent
     // head cannot prove a revision-aware capture and falls back to a full read.
     if (cached !== undefined) {
+      const cachedRevision = threadHistoryRevision(cached.reply);
+      if (cachedRevision === null) return cached.reply;
       const head = await this.threadHistoryRevision(rendererId, current);
-      if (threadHistoryRevision(cached.reply) === null) return cached.reply;
-      if (head !== null && head === threadHistoryRevision(cached.reply)) {
+      if (head !== null && head === cachedRevision) {
         revisionBase = { entry: cached, revision: head };
       }
     }
@@ -4652,9 +4653,10 @@ export class SessionService {
             if (metadata.revision !== beforeHead) break;
             const afterHead = await this.threadHistoryRevision(rendererId, current);
             if (afterHead !== beforeHead) break;
+            if (!this.threadHistoryCache.captureFresh(rendererId)) break;
             const merged = mergeThreadHistoryMetadata(revisionBase.entry.reply, metadata.reply);
             const metrics = threadHistoryMetrics(merged);
-            if (metrics.rowCount >= (watermark?.rowCount ?? 0)) {
+            if (complete(metrics)) {
               const refreshed = { ...merged, itemsRevision: afterHead };
               this.threadHistoryCache.store(rendererId, {
                 reply: refreshed, capturedAt: Date.now(), itemsRevision: afterHead, ...metrics,

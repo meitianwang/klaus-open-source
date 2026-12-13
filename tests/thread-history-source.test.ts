@@ -422,7 +422,7 @@ h.test('saved page assembly preserves file changes from every page', async () =>
     { ...storedReply([], 'conv') as Record<string, Json>, fileChanges: [{ turnId: 'old' }], page: { hasMore: false } },
   ]);
   const capture = await captureStoredHistory(client, 'conv', () => {});
-  assertDeepEqual(capture.reply.fileChanges, [{ turnId: 'new' }, { turnId: 'old' }], 'no page overwrites another page metadata');
+  assertDeepEqual(capture.reply.fileChanges, [{ turnId: 'old' }, { turnId: 'new' }], 'pages preserve every turn file change in chronological oldest-first order');
 });
 
 h.test('a metadata-only move refreshes the cached transcript without re-transferring items', async () => {
@@ -547,6 +547,62 @@ h.test('a failing revision probe falls back without shrinking or poisoning the a
   assertEqual((second.messages as Json[]).length, 6, 'the full-read fallback still serves the longer transcript after the failed probe');
   const third = await service.history('conv') as Record<string, Json>;
   assertEqual((third.messages as Json[]).length, 6, 'the successful retry repopulated the cache — no lost rows on the next read');
+  await service.shutdown();
+});
+
+h.test('storing another session preserves a revision-reusable payload across the 5-minute window', () => {
+  const cache = new ThreadHistoryCache({ maxEntries: 8, maxBytes: 1024 * 1024 });
+  const now = 10_000;
+  cache.store('conv-rev', { reply: { history: [assistantRow('a1', 'kept')], itemsRevision: 'rev-1' }, capturedAt: now, rowCount: 1, boundaryCount: 0, itemsRevision: 'rev-1' });
+  cache.store('conv-plain', { reply: { history: [assistantRow('a2', 'plain')] }, capturedAt: now, rowCount: 1, boundaryCount: 0 });
+  cache.store('conv-other', { reply: { history: [assistantRow('a3', 'other')] }, capturedAt: now + 31_000, rowCount: 1, boundaryCount: 0 });
+  assert(cache.peek('conv-rev') !== undefined, 'a revision-reusable payload survives another chat store past the 30s plain TTL');
+  assertEqual(cache.peek('conv-plain'), undefined, 'a non-revisioned payload still expires after the 30s plain TTL');
+  cache.store('conv-later', { reply: { history: [assistantRow('a4', 'later')] }, capturedAt: now + 5 * 60_000 + 1, rowCount: 1, boundaryCount: 0 });
+  assertEqual(cache.peek('conv-rev'), undefined, 'a revision-reusable payload is evicted once it passes the 5-minute revision window');
+});
+
+h.test('a live event arriving mid-flight during a metadata-only walk aborts the merge and takes the full read', async () => {
+  const client = new FakeClient();
+  const updatedRows = [...FULL_ROWS, assistantRow('a3', 'arrived mid-walk')];
+  client.replySequence('engine/readThreadHistoryHead', [
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: 'rev-2' },
+    { threadId: 'conv', itemsRevision: 'rev-2' },
+  ]);
+  client.replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),
+    storedReplyRev(updatedRows, 'conv', 'rev-2'),
+  ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  const cache = Reflect.get(service, 'threadHistoryCache') as ThreadHistoryCache;
+  Reflect.set(cache.peek('conv')!, 'capturedAt', Date.now() - 31_000);
+  const heldWalk = client.holdNext('engine/readThreadHistory');
+  const pending = service.history('conv');
+  await heldWalk.started;
+  client.emit('event', settledMessageEvent('a3'));
+  heldWalk.release(notLoadedReply('conv', 'rev-1', { t1: 'completed', t2: 'completed' }));
+  const second = await pending as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 6, 'a mid-walk poison aborts metadata merge and falls back to the full read');
+  assertEqual(client.sent('engine/readThreadHistory').length, 3, 'cold read, poisoned metadata walk, and full fallback all ran');
+  await service.shutdown();
+});
+
+h.test('a fresh cached reply without an items revision returns without probing the history head', async () => {
+  const client = new FakeClient().reply('engine/readThreadHistory', storedReplyRev(FULL_ROWS, 'conv', null));
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  await service.history('conv');
+  const headCallsAfterCold = client.sent('engine/readThreadHistoryHead').length;
+  const second = await service.history('conv') as Record<string, Json>;
+  assertEqual((second.messages as Json[]).length, 5, 'fresh legacy cache hit returns retained rows');
+  assertEqual(client.sent('engine/readThreadHistory').length, 1, 'no second history read ran');
+  assertEqual(client.sent('engine/readThreadHistoryHead').length, headCallsAfterCold, 'legacy entries without a revision do not issue a head probe on cache hit');
   await service.shutdown();
 });
 
