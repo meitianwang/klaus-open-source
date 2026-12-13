@@ -261,6 +261,7 @@ export function parentMessageLabel(state: ActivityToolState, locale: string, mai
       done: ['Sent message to main conversation', '已向主会话发送消息'],
       error: ['Failed to message main conversation', '向主会话发送消息失败'],
       interrupted: ['Message to main conversation interrupted', '向主会话发送消息已中断'],
+      skipped: ['Skipped messaging main conversation', '已跳过向主会话发送消息'],
       'awaiting-approval': ['Message to main conversation awaiting approval', '向主会话发送消息等待批准'],
     }
     return labels[state][locale.startsWith('zh') ? 1 : 0]
@@ -270,6 +271,7 @@ export function parentMessageLabel(state: ActivityToolState, locale: string, mai
     done: ['Sent message to parent agent', '已向父代理发送消息'],
     error: ['Failed to message parent agent', '向父代理发送消息失败'],
     interrupted: ['Message to parent agent interrupted', '向父代理发送消息已中断'],
+    skipped: ['Skipped messaging parent agent', '已跳过向父代理发送消息'],
     'awaiting-approval': ['Message to parent agent awaiting approval', '向父代理发送消息等待批准'],
   }
   return labels[state][locale.startsWith('zh') ? 1 : 0]
@@ -294,6 +296,7 @@ const chineseVerbs: Record<AgentActionKind, [string, string, string]> = {
 export function agentActionLabel(action: AgentActionKind, state: ActivityToolState, locale: string, row = false, hasPrompt = false): string {
   const zh = locale.startsWith('zh')
   if (state === 'interrupted') return zh ? '已中断' : 'Interrupted'
+  if (state === 'skipped') return zh ? '已跳过' : 'Skipped'
   if (state === 'awaiting-approval') return zh ? '等待批准' : 'Awaiting approval'
   if (!zh && row && state === 'error') {
     if (action === 'message' && !hasPrompt) return 'Failed messaging'

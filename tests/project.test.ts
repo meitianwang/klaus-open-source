@@ -36,6 +36,7 @@ import { mapChatEvents, projectEngineEvent, type ChatEvent } from '../main/ipc/p
 import { notificationToEvent, type ClientEvent } from '../main/engine/protocol';
 import type { Json } from '../main/ipc/contract';
 import { projectSessionHistory } from '../main/sessions/history';
+import { compactMobileEngineEvent, compactMobileToolResult } from '../main/services/mobile/transcript-compact';
 
 const h = new Harness();
 
@@ -1123,6 +1124,66 @@ h.test('live orchestrate_execution tool_end omits duplicate items payload while 
   assertEqual(parsed.stepsUsed, 12, 'stepsUsed preserved');
   assertEqual(parsed.report, 'All tests pass.', 'report preserved');
   assertEqual('items' in parsed, false, 'duplicate items omitted from live tool_end');
+});
+
+h.test('skipped sibling tool calls retain neutral skipped state across live projection, history replay, and mobile compaction', () => {
+  const explanation = 'Skipped because an earlier tool paused for user input; this call was not executed and caused no side effects.';
+  const live = mapChatEvents({
+    type: 'productEvent',
+    method: 'item/completed',
+    params: {
+      sessionId: 'root',
+      turnId: 'turn-1',
+      item: {
+        type: 'tool_call',
+        id: 'tc-skip',
+        toolName: 'edit',
+        arguments: { path: 'src/app.ts', old_string: 'a', new_string: 'b' },
+        status: 'completed',
+        result: { skipped: true, message: explanation },
+      },
+    },
+  });
+  assertEqual(live.length, 1, 'live skipped tool emits one tool_end frame');
+  const liveEnd = frameAt(live, 0, 'skipped live tool_end');
+  assertEqual(liveEnd.type, 'tool_end', 'frame type is tool_end');
+  assertEqual(liveEnd.isError, false, 'skipped tool is not an error');
+  assertEqual(liveEnd.skipped, true, 'skipped flag is projected');
+  assertEqual(liveEnd.content, explanation, 'skipped message is readable text, not JSON');
+  assertDeepEqual(liveEnd.args, { path: 'src/app.ts', old_string: 'a', new_string: 'b' }, 'skipped tool_end retains arguments for card rendering');
+
+  const compactLive = compactMobileEngineEvent(liveEnd) as Record<string, Json>;
+  assertEqual(compactLive.skipped, true, 'mobile live compaction preserves skipped flag');
+  assertEqual(compactLive.isError, false, 'mobile live compaction preserves non-error state');
+  assertEqual(compactLive.content, explanation, 'mobile live compaction preserves explanation');
+
+  const history = projectSessionHistory({
+    history: [
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        content: [{ type: 'tool_use', id: 'tc-skip', name: 'edit', input: { path: 'src/app.ts', old_string: 'a', new_string: 'b' } }],
+      },
+      {
+        type: 'tool_result',
+        toolUseId: 'tc-skip',
+        isError: false,
+        skipped: true,
+        output: { skipped: true, message: explanation },
+        content: [{ type: 'text', text: explanation }],
+      },
+    ],
+  }, 'root') as Record<string, Json>;
+  const message = (history.messages as Record<string, Json>[])[0]!;
+  const block = (message.contentBlocks as Record<string, Json>[])[0]!;
+  const replayResult = block.__result as Record<string, Json>;
+  assertEqual(replayResult.is_error, false, 'history replay keeps is_error false');
+  assertEqual(replayResult.skipped, true, 'history replay preserves skipped flag');
+
+  const compactResult = compactMobileToolResult('edit', replayResult, 'tc-skip') as Record<string, Json>;
+  assertEqual(compactResult.skipped, true, 'mobile history compaction preserves skipped flag');
+  assertEqual(compactResult.is_error, false, 'mobile history compaction keeps non-error state');
+  assertEqual(compactResult.editedFiles, undefined, 'skipped edit does not advertise editedFiles');
 });
 
 // Drain the queue, then report.

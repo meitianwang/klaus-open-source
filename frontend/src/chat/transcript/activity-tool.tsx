@@ -55,48 +55,50 @@ export function activityToolSummary(presentation: ActivityToolPresentation, stat
   const active = state === 'running'
   const failed = state === 'error'
   const stopped = state === 'interrupted'
+  const skipped = state === 'skipped'
   if (kind === 'discovery') {
-    const verb = zh ? active ? '正在搜索工具' : stopped ? '已停止搜索工具' : failed ? '工具搜索失败' : '已搜索工具'
-      : active ? 'Searching tools' : stopped ? 'Stopped searching tools' : failed ? 'Tool search failed' : 'Searched tools'
+    const verb = zh ? active ? '正在搜索工具' : stopped ? '已停止搜索工具' : skipped ? '已跳过搜索工具' : failed ? '工具搜索失败' : '已搜索工具'
+      : active ? 'Searching tools' : stopped ? 'Stopped searching tools' : skipped ? 'Skipped searching tools' : failed ? 'Tool search failed' : 'Searched tools'
     return `${verb}${query ? zh ? `：${query}` : ` for ${query}` : ''}`
   }
   if (kind === 'image') {
-    if (!active && !stopped && !failed && presentation.imageNotFound) {
+    if (!active && !stopped && !skipped && !failed && presentation.imageNotFound) {
       return zh
         ? (path ? `未找到图像 ${path}` : '未找到图像')
         : (path ? `Image not found: ${path}` : 'Image not found')
     }
     const count = Math.max(1, presentation.imageCount || 1)
-    if (!active && !stopped && !failed && presentation.imageUnsupportedByModel) {
+    if (!active && !stopped && !skipped && !failed && presentation.imageUnsupportedByModel) {
       if (zh) return `已读取 ${count} 张图像（读取时模型不支持图像）`
       const noun = count === 1 ? 'image' : 'images'
       return `Read ${count} ${noun} (model lacked vision when read)`
     }
-    if (zh) return `${active ? '正在查看' : stopped ? '已停止查看' : failed ? '未能查看' : '已查看'} ${count} 张图像`
+    if (zh) return `${active ? '正在查看' : stopped ? '已停止查看' : skipped ? '已跳过查看' : failed ? '未能查看' : '已查看'} ${count} 张图像`
     const noun = count === 1 ? 'image' : 'images'
-    return `${active ? 'Viewing' : stopped ? 'Stopped viewing' : failed ? 'Failed to view' : 'Viewed'} ${count} ${noun}`
+    return `${active ? 'Viewing' : stopped ? 'Stopped viewing' : skipped ? 'Skipped viewing' : failed ? 'Failed to view' : 'Viewed'} ${count} ${noun}`
   }
   // The advisor row names the consultation itself; the question and the advice
   // live in the expanded card, so the headline stays a plain state sentence.
   if (isAdvisorToolName(name)) return advisorActivityLabel(state, locale)
   const normalizedName = (name || '').toLowerCase().replace(/^functions[._]/, '')
   if (normalizedName === 'yield') {
-    if (zh) return active ? '正在等待后台任务' : stopped ? '已停止等待后台任务' : failed ? '等待后台任务失败' : '已等待后台任务'
-    return active ? 'Waiting for background work' : stopped ? 'Stopped waiting for background work' : failed ? 'Failed waiting for background work' : 'Waited for background work'
+    if (zh) return active ? '正在等待后台任务' : stopped ? '已停止等待后台任务' : skipped ? '已跳过等待后台任务' : failed ? '等待后台任务失败' : '已等待后台任务'
+    return active ? 'Waiting for background work' : stopped ? 'Stopped waiting for background work' : skipped ? 'Skipped waiting for background work' : failed ? 'Failed waiting for background work' : 'Waited for background work'
   }
   if (presentation.shellTaskControl && ['task_stop', 'taskstop', 'interrupt_agent'].includes(normalizedName)) {
-    if (zh) return active ? '正在停止后台命令' : stopped ? '已中断停止命令' : failed ? '未能停止后台命令' : '已停止后台命令'
-    return active ? 'Stopping background command' : stopped ? 'Cancelled stopping command' : failed ? 'Failed to stop command' : 'Stopped background command'
+    if (zh) return active ? '正在停止后台命令' : stopped ? '已中断停止命令' : skipped ? '已跳过停止后台命令' : failed ? '未能停止后台命令' : '已停止后台命令'
+    return active ? 'Stopping background command' : stopped ? 'Cancelled stopping command' : skipped ? 'Skipped stopping background command' : failed ? 'Failed to stop command' : 'Stopped background command'
   }
   if (name.startsWith('mcp__')) {
     const label = presentation.source ? `${mcpActivitySourceName(presentation.source)} · ${activityToolDisplayName(name)}` : name
-    return failed || stopped ? `${zh ? stopped ? '已停止' : '未能完成' : stopped ? 'Stopped' : 'Failed'} ${label}` : label
+    return failed || stopped || skipped ? `${zh ? stopped ? '已停止' : skipped ? '已跳过' : '未能完成' : stopped ? 'Stopped' : skipped ? 'Skipped' : 'Failed'} ${label}` : label
   }
   if (kind === 'exec') {
     const time = elapsedLabel(elapsed, locale)
     if (active) return zh ? `${command ? `正在运行 ${command}` : '命令正在运行'}${time ? `，已运行 ${time}` : ''}`
       : `Running ${command || 'command'}${time ? ` for ${time}` : ''}`
     const target = open || !command ? (zh ? '命令' : 'command') : command
+    if (skipped) return zh ? `已跳过 ${target}` : `Skipped ${target}`
     if (stopped) return zh ? `已停止 ${target}${time ? `，用时 ${time}` : ''}` : `Stopped ${target}${time ? ` after ${time}` : ''}`
     if (failed) return zh ? `未能运行 ${target}${time ? `，用时 ${time}` : ''}` : `Failed to run ${target}${time ? ` after ${time}` : ''}`
     return zh ? (time ? `已在 ${time} 内运行 ${target}` : `已运行 ${target}`) : `Ran ${target}${time ? ` in ${time}` : ''}`
@@ -108,11 +110,11 @@ export function activityToolSummary(presentation: ActivityToolPresentation, stat
     const label = skillActivityLabel(translate, skillIdentifierFromPath(path), state)
     return zh ? label : label.charAt(0).toUpperCase() + label.slice(1)
   }
-  if (kind === 'read') return zh ? `${active ? '正在读取' : stopped ? '已停止读取' : failed ? '未能读取' : '已读取'}${path ? ` ${path}` : ''}` : `${active ? 'Reading' : stopped ? 'Stopped reading' : failed ? 'Failed to read' : 'Read'}${path ? ` ${path}` : ''}`
-  if (kind === 'list') return zh ? `${active ? '正在列出' : stopped ? '已停止列出' : failed ? '未能列出' : '已列出'}${path ? ` ${path} 中的` : ''}文件` : `${active ? 'Listing' : stopped ? 'Stopped listing' : failed ? 'Failed to list' : 'Listed'} files${path ? ` in ${path}` : ''}`
+  if (kind === 'read') return zh ? `${active ? '正在读取' : stopped ? '已停止读取' : skipped ? '已跳过读取' : failed ? '未能读取' : '已读取'}${path ? ` ${path}` : ''}` : `${active ? 'Reading' : stopped ? 'Stopped reading' : skipped ? 'Skipped reading' : failed ? 'Failed to read' : 'Read'}${path ? ` ${path}` : ''}`
+  if (kind === 'list') return zh ? `${active ? '正在列出' : stopped ? '已停止列出' : skipped ? '已跳过列出' : failed ? '未能列出' : '已列出'}${path ? ` ${path} 中的` : ''}文件` : `${active ? 'Listing' : stopped ? 'Stopped listing' : skipped ? 'Skipped listing' : failed ? 'Failed to list' : 'Listed'} files${path ? ` in ${path}` : ''}`
   if (kind === 'search') return zh
-    ? `${active ? '正在' : stopped ? '已停止' : failed ? '未能' : '已'}${path ? `${active ? ' ' : '在 '}${path} 中` : ''}${query ? `搜索“${query}”` : '搜索文件'}`
-    : `${active ? 'Searching' : stopped ? 'Stopped searching' : failed ? 'Failed to search' : 'Searched'}${query ? ` for ${query}` : ' for files'}${path ? ` in ${path}` : ''}`
+    ? `${active ? '正在' : stopped ? '已停止' : skipped ? '已跳过' : failed ? '未能' : '已'}${path ? `${active ? ' ' : '在 '}${path} 中` : ''}${query ? `搜索“${query}”` : '搜索文件'}`
+    : `${active ? 'Searching' : stopped ? 'Stopped searching' : skipped ? 'Skipped searching' : failed ? 'Failed to search' : 'Searched'}${query ? ` for ${query}` : ' for files'}${path ? ` in ${path}` : ''}`
   return genericActivityLabel(name, state, locale)
 }
 
@@ -283,9 +285,11 @@ function ShellCard({ tool, presentation, result, locale }: { tool: ActivityToolD
   const command = presentation.command
   const commandOpen = expandedCommand === command
   const running = tool.state === 'running'
-  const interrupted = tool.state === 'interrupted' || result.aborted
+  const skipped = tool.state === 'skipped'
+  const interrupted = !skipped && (tool.state === 'interrupted' || result.aborted)
   const success = tool.state === 'done' && result.exitCode === 0 && !result.timedOut && !interrupted
   const status = tool.state === 'awaiting-approval' ? copyText(locale, 'Awaiting approval', '等待批准')
+    : skipped ? copyText(locale, 'Skipped', '已跳过')
     : interrupted ? copyText(locale, 'Stopped', '已停止')
     : result.timedOut ? copyText(locale, 'Timed out', '已超时')
     : success ? copyText(locale, 'Success', '成功')
@@ -536,7 +540,7 @@ function OrdinaryToolCard({ tool, result, presentation, open, onToggle, locale, 
   tool: ActivityToolData; result: ActivityShellResult; presentation: ActivityToolPresentation; readOnly?: boolean
   open: boolean; onToggle: () => void; locale: string; elapsed: number | undefined; detailsId: string; summaryId: string
 }) {
-  const exceptional = tool.state === 'error' || tool.state === 'interrupted' || tool.state === 'awaiting-approval'
+  const exceptional = tool.state === 'error' || tool.state === 'interrupted' || tool.state === 'skipped' || tool.state === 'awaiting-approval'
   // Ordinary tools keep their real input and result inspectable, while successful
   // `Yield` cards only carry a placeholder notice header for the notice rail.
   // Specialized privacy-preserving and agent-action rows returned above retain their own UI.

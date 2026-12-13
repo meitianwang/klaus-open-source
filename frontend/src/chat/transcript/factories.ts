@@ -108,6 +108,7 @@ export interface ReplayTaskControl {
 export interface ReplayToolResult {
   text: string
   isError: boolean
+  skipped?: boolean
   media: ReplayToolMedia[]
   artifact?: VisualArtifact
   taskControl?: ReplayTaskControl
@@ -164,7 +165,8 @@ export function normalizeToolResultForReplay(result: any): ReplayToolResult | nu
     : []
   const text = sanitizeToolOutput(rawText)
   const isError = result.isError === true || result.is_error === true
-  const artifact = isError ? undefined : normalizeVisualArtifact(result.artifact)
+  const skipped = !isError && result.skipped === true
+  const artifact = isError || skipped ? undefined : normalizeVisualArtifact(result.artifact)
   const rawControl = result.taskControl && typeof result.taskControl === 'object' && !Array.isArray(result.taskControl)
     ? result.taskControl as Record<string, unknown>
     : null
@@ -177,8 +179,8 @@ export function normalizeToolResultForReplay(result: any): ReplayToolResult | nu
       }
     : undefined
   // Media or a structured artifact counts as a visible result even without text.
-  if (!text && !isError && media.length === 0 && !artifact) return null
-  return { text, isError, media, ...(artifact ? { artifact } : {}), ...(taskControl ? { taskControl } : {}) }
+  if (!text && !isError && !skipped && media.length === 0 && !artifact) return null
+  return { text, isError, ...(skipped ? { skipped: true } : {}), media, ...(artifact ? { artifact } : {}), ...(taskControl ? { taskControl } : {}) }
 }
 
 export function advisorToolArgsFromBlock(block: any): Record<string, unknown> {
@@ -251,6 +253,9 @@ export function renderToolStatus(state: string): string {
   }
   if (state === 'interrupted') {
     return `<span class="${styles['tool-status']} interrupted"><span class="${styles['tool-dot']}"></span><span>${escapeHtml(tGlobal('tool_interrupted') || 'Interrupted')}</span></span>`
+  }
+  if (state === 'skipped') {
+    return `<span class="${styles['tool-status']} skipped"><span class="${styles['tool-dot']}"></span><span>${escapeHtml(tGlobal('tool_skipped') || 'Skipped')}</span></span>`
   }
   if (state === 'error') {
     return `<span class="${styles['tool-status']} error" aria-label="${escapeHtml(tGlobal('tool_failed') || 'Failed')}" title="${escapeHtml(tGlobal('tool_failed') || 'Failed')}"><span class="${styles['tool-dot']}"></span></span>`

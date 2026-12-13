@@ -43,6 +43,7 @@ export interface ActivitySummary {
   dynamicTools: ChatActivityTool[]
   loadedTools: number
   unnamedMcp: number
+  skipped: number
   explorationKind?: 'read' | 'list' | 'search'
 }
 
@@ -63,7 +64,7 @@ export function describeActivity(name: string, input: unknown, status: string, o
   const args = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {}
   const normalized = name.toLowerCase().replace(/^functions[._]/, '')
   const tool: ChatActivityTool = { toolName: name, args: input, state: status, ...(output !== undefined ? { content: output } : {}), ...(media?.length ? { media } : {}) }
-  const toolState = status === 'error' ? 'error' : status === 'interrupted' ? 'interrupted' : status === 'running' || status === 'awaiting-approval' ? 'running' : 'done'
+  const toolState = status === 'error' ? 'error' : status === 'interrupted' ? 'interrupted' : status === 'skipped' ? 'skipped' : status === 'running' || status === 'awaiting-approval' ? 'running' : 'done'
   const presentation = activityToolPresentation({ toolCallId: '', toolName: name, args: input, state: toolState, media, output })
   let target = stringArg(args, 'file_path', 'notebook_path', 'path', 'pattern', 'query', 'q', 'command', 'cmd')
   let kind: ActivityKind = 'tool'
@@ -114,11 +115,12 @@ export function summarizeActivity<T>(entries: ActivityEntry<T>[]): ActivitySumma
   const tools = new Map<string, number>()
   const loaded = new Set<string>()
   const dynamicTools: ChatActivityTool[] = []
-  const summary: ActivitySummary = { images: 0, reads: 0, lists: 0, searches: 0, web: 0, edits: 0, commands: 0, advisors: 0, tools: [], sources: [], skills: 0, allTools: [], dynamicTools: [], loadedTools: 0, unnamedMcp: 0 }
+  const summary: ActivitySummary = { images: 0, reads: 0, lists: 0, searches: 0, web: 0, edits: 0, commands: 0, advisors: 0, tools: [], sources: [], skills: 0, allTools: [], dynamicTools: [], loadedTools: 0, unnamedMcp: 0, skipped: 0 }
   for (const entry of entries) {
     const action = entry.action
     if (!action) continue
     summary.allTools.push(action.tool)
+    if (action.tool.state === 'skipped') { summary.skipped++; continue }
     if (action.dynamic) { dynamicTools.push(action.tool); continue }
     if (action.discoveredNames) {
       for (const name of action.discoveredNames) loaded.add(name)

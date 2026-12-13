@@ -381,13 +381,15 @@
   padding: 1px 6px;
 }
 
-.tool-status:global(.interrupted) {
+.tool-status:global(.interrupted),
+.tool-status:global(.skipped) {
   color: var(--fg-quaternary);
   background: transparent;
   padding: 1px 6px;
 }
 
-.tool-status:global(.interrupted) .tool-dot {
+.tool-status:global(.interrupted) .tool-dot,
+.tool-status:global(.skipped) .tool-dot {
   animation: none;
 }
 

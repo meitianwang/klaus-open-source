@@ -350,8 +350,8 @@ export function semanticActivityLabel(activity: SemanticActivity, state: string,
     return (locale.startsWith('zh') ? chinese : english).replace('{name}', activity.target)
   }
   const label = locale.startsWith('zh')
-    ? state === 'running' ? `正在${zh}` : state === 'error' ? `${zh}失败` : state === 'interrupted' ? `已停止${zh}` : state === 'awaiting-approval' ? `等待批准${zh}` : `已${zh}`
-    : state === 'running' ? active : state === 'error' ? `Failed to ${verb}` : state === 'interrupted' ? `Stopped ${active.toLowerCase()}` : state === 'awaiting-approval' ? `Awaiting approval to ${verb}` : completed
+    ? state === 'running' ? `正在${zh}` : state === 'error' ? `${zh}失败` : state === 'interrupted' ? `已停止${zh}` : state === 'skipped' ? `已跳过${zh}` : state === 'awaiting-approval' ? `等待批准${zh}` : `已${zh}`
+    : state === 'running' ? active : state === 'error' ? `Failed to ${verb}` : state === 'interrupted' ? `Stopped ${active.toLowerCase()}` : state === 'skipped' ? `Skipped ${active.toLowerCase()}` : state === 'awaiting-approval' ? `Awaiting approval to ${verb}` : completed
   return activity.target ? `${label} · ${activity.target}` : label
 }
 
@@ -363,8 +363,8 @@ export function activityDisplayName(name: string): string {
 
 export function genericActivityLabel(name: string, state: string, locale: string): string {
   const label = upperFirst(lowerCase(name.replace(/^functions[._]/, '')))
-  if (locale.startsWith('zh')) return `${state === 'running' ? '正在调用工具' : state === 'error' ? '工具调用失败' : state === 'interrupted' ? '工具调用已停止' : state === 'awaiting-approval' ? '工具等待批准' : '工具调用已完成'} · ${label}`
-  return `${state === 'running' ? 'Running' : state === 'error' ? 'Failed' : state === 'interrupted' ? 'Stopped' : state === 'awaiting-approval' ? 'Awaiting approval' : 'Completed'} ${label}`
+  if (locale.startsWith('zh')) return `${state === 'running' ? '正在调用工具' : state === 'error' ? '工具调用失败' : state === 'interrupted' ? '工具调用已停止' : state === 'skipped' ? '工具调用已跳过' : state === 'awaiting-approval' ? '工具等待批准' : '工具调用已完成'} · ${label}`
+  return `${state === 'running' ? 'Running' : state === 'error' ? 'Failed' : state === 'interrupted' ? 'Stopped' : state === 'skipped' ? 'Skipped' : state === 'awaiting-approval' ? 'Awaiting approval' : 'Completed'} ${label}`
 }
 
 /** Decode text envelopes without executing or interpreting their contents as markup. */

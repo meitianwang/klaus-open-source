@@ -378,6 +378,7 @@ export function compactMobileToolResult(toolName: string, rawResult: unknown, to
   if (!result) return undefined;
   const lower = normalizedToolName(toolName);
   const isError = result.is_error === true || result.isError === true;
+  const skipped = !isError && result.skipped === true;
   if (QUESTION_TOOL_NAMES.has(lower)) {
     return result;
   }
@@ -401,6 +402,8 @@ export function compactMobileToolResult(toolName: string, rawResult: unknown, to
   }
   if (delegationText) {
     contentBlocks.push({ type: 'text', text: delegationText });
+  } else if (skipped && rawText) {
+    contentBlocks.push({ type: 'text', text: truncateScalar(rawText) });
   }
 
   const compact: JsonObject = {
@@ -408,6 +411,7 @@ export function compactMobileToolResult(toolName: string, rawResult: unknown, to
     ...(toolUseId || typeof result.tool_use_id === 'string' ? { tool_use_id: toolUseId ?? result.tool_use_id } : {}),
     content: contentBlocks,
     is_error: isError,
+    ...(skipped ? { skipped: true } : {}),
     compact: true,
   };
 
@@ -579,6 +583,8 @@ export function compactMobileEngineEvent(event: JsonObject): JsonObject | null {
   if (type === 'tool_end') {
     const toolName = string(event.toolName) || 'tool';
     const rawContent = typeof event.content === 'string' ? event.content : '';
+    const isError = event.isError === true;
+    const skipped = !isError && event.skipped === true;
     const shellEnvelope = parseJsonObject(rawContent);
     const delegationText = extractDelegationText(rawContent, shellEnvelope);
     const next: JsonObject = {
@@ -587,14 +593,16 @@ export function compactMobileEngineEvent(event: JsonObject): JsonObject | null {
       ...(typeof event.turnId === 'string' ? { turnId: event.turnId } : {}),
       ...(typeof event.toolCallId === 'string' ? { toolCallId: event.toolCallId } : {}),
       toolName,
-      isError: event.isError === true,
+      isError,
+      ...(skipped ? { skipped: true } : {}),
+      ...(skipped && event.args !== undefined ? { args: compactMobileToolInput(toolName, event.args) } : {}),
       compact: true,
-      content: QUESTION_TOOL_NAMES.has(normalizedToolName(toolName)) ? rawContent : delegationText,
+      content: QUESTION_TOOL_NAMES.has(normalizedToolName(toolName)) || skipped ? rawContent : delegationText,
     };
-    if (Array.isArray(event.media) && event.media.length > 0) next.media = event.media;
-    const singleArtifact = compactArtifact(event.artifact);
+    if (!skipped && Array.isArray(event.media) && event.media.length > 0) next.media = event.media;
+    const singleArtifact = skipped ? null : compactArtifact(event.artifact);
     if (singleArtifact) next.artifact = singleArtifact;
-    if (Array.isArray(event.artifacts)) {
+    if (!skipped && Array.isArray(event.artifacts)) {
       const artifacts = event.artifacts.map(compactArtifact).filter((item): item is JsonObject => item !== null);
       if (artifacts.length > 0) next.artifacts = artifacts;
     }
@@ -612,9 +620,9 @@ export function compactMobileEngineEvent(event: JsonObject): JsonObject | null {
       if (shellEnvelope.timedOut === true) next.timedOut = true;
       if (shellEnvelope.aborted === true) next.aborted = true;
     }
-    const edited = summarizeEditedFiles(toolName, null, shellEnvelope);
+    const edited = skipped ? [] : summarizeEditedFiles(toolName, null, shellEnvelope);
     if (edited.length > 0) next.editedFiles = edited as unknown as Json[];
-    if (normalizedToolName(toolName) === 'tool_search' || normalizedToolName(toolName) === 'toolsearch') {
+    if (!skipped && (normalizedToolName(toolName) === 'tool_search' || normalizedToolName(toolName) === 'toolsearch')) {
       const loaded = extractLoadedToolNames(rawContent);
       if (loaded.length > 0) next.loadedToolNames = loaded;
     }

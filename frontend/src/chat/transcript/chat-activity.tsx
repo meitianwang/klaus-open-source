@@ -460,7 +460,7 @@ export function createdThreadIdFromToolResult(result: unknown): string | null {
 export function createdThreadCardId(tool: { toolName: string; args?: unknown; state: string; output?: string | null }): string | null {
   const effectiveName = unwrapIndirectToolCall(tool.toolName, tool.args).toolName
   if (effectiveName !== 'create_thread') return null
-  if (!chatActivityCompleted(tool.state) || chatActivityFailed(tool.state)) return null
+  if (!chatActivityCompleted(tool.state) || chatActivityFailed(tool.state) || tool.state === 'skipped') return null
   return createdThreadIdFromToolResult(tool.output)
 }
 
@@ -607,7 +607,7 @@ export function skillIdentifierFromPath(path: string): string {
  * leading-capitalization rule.
  */
 export function skillActivityLabel(translate: (key: string) => string, identifier: string, state: string): string {
-  const key = state === 'error' ? 'failed' : state === 'interrupted' ? 'stopped' : state === 'running' || state === 'awaiting-approval' ? 'active' : 'completed'
+  const key = state === 'error' ? 'failed' : state === 'interrupted' ? 'stopped' : state === 'skipped' ? 'skipped' : state === 'running' || state === 'awaiting-approval' ? 'active' : 'completed'
   const raw = identifier.trim()
   // A streaming call carries no name yet; the unnamed wording stays honest
   // instead of showing a bare tool name or an empty slot.
@@ -625,23 +625,31 @@ export function dynamicActivityLabel(translate: (key: string) => string, tool: C
   const semantic = semanticActivity(tool.toolName, tool.args, typeof tool.content === 'string' ? tool.content : undefined)
   if (semantic) return follow(semanticActivityLabel(semantic, effectiveState, locale))
   const kind = chatActivityKind(tool.toolName, tool.args)
-  if (kind) return resolveChatActivityLabel(translate, kind, chatActivityState(tool.state, leading), leading)
+  if (kind) {
+    if (tool.state === 'skipped') {
+      const base = resolveChatActivityLabel(translate, kind, 'active', false)
+      return follow(locale.startsWith('zh') ? `已跳过${base.replace(/^正在/, '')}` : `Skipped ${base}`)
+    }
+    return resolveChatActivityLabel(translate, kind, chatActivityState(tool.state, leading), leading)
+  }
   if (tool.toolName === 'skill') {
     const label = skillActivityLabel(translate, String(record(tool.args)?.name ?? ''), tool.state)
     return leading ? upperFirst(label) : label
   }
   if (tool.toolName === 'klaus_query') {
     const query = klausQueryActivity(tool.args, completed)
-    const state = tool.state === 'error' ? 'failed' : tool.state === 'interrupted' ? 'stopped' : completed ? 'completed' : 'active'
+    const state = tool.state === 'error' ? 'failed' : tool.state === 'interrupted' ? 'stopped' : tool.state === 'skipped' ? 'skipped' : completed ? 'completed' : 'active'
     const label = translate(`chat_query_${state === 'active' || state === 'completed' ? query.verb + '_' : ''}${state}`)
       .replace('{target}', translate(`chat_query_target_${query.target}`))
     return leading ? upperFirst(label) : label
   }
   if (tool.toolName === 'read_thread_terminal') {
+    if (tool.state === 'skipped') return follow(locale.startsWith('zh') ? '已跳过读取终端输出' : 'Skipped reading terminal output')
     const state = !completed ? 'active' : leading ? 'completed' : 'completed_following'
     return translate(`chat_activity_terminal_${state}`)
   }
   if (tool.toolName === 'read_computer_history') {
+    if (tool.state === 'skipped') return follow(locale.startsWith('zh') ? '已跳过读取电脑使用记录' : 'Skipped reading computer history')
     const state = !completed ? 'active' : leading ? 'completed' : 'completed_following'
     return translate(`chat_activity_computer_history_${state}`)
   }
@@ -771,7 +779,7 @@ export function ChatActivity({ tool, variant = 'row', leading = true, navigate }
   const target = chatActivityTarget(tool.toolName, tool.args, variant)
   const // Only settled send rows name the destination. Other chat actions and
     // summary lines use their localized lifecycle wording.
-    targetTitle = variant === 'row' && kind === 'send' && completed && !chatActivityFailed(tool.state) ? chatActivityTargetTitle(tool.toolName, tool.args) : ''
+    targetTitle = variant === 'row' && kind === 'send' && completed && !chatActivityFailed(tool.state) && tool.state !== 'skipped' ? chatActivityTargetTitle(tool.toolName, tool.args) : ''
   const // The message opening rides on EVERY settled send row, local or remote,
     // including a failed one (it says what did not get through): dropping it when
     // the destination cannot be named (a remote chat this device has never

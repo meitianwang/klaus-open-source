@@ -1,5 +1,6 @@
 .editActivity { --edit-muted: var(--fg-activity); display: flex; min-width: 0; flex-direction: column; gap: var(--conversation-patch-file-gap, var(--conversation-grouped-item-gap, 4px)); color: var(--edit-muted); font-size: var(--activity-font-size, var(--text-body)); line-height: 1.5; }
 .fileEntry { min-width: 0; }
+.fileEntry[data-edit-state='skipped'] { color: var(--fg-tertiary); }
 .header { position: relative; display: inline-flex; align-items: center; max-width: 100%; min-width: 0; gap: 6px; padding: 0; vertical-align: top; }
 .toggle { position: absolute; inset: 0; border: 0; padding: 0; border-radius: var(--radius-xs); background: transparent; cursor: pointer; }
 .summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }

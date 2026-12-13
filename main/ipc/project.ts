@@ -252,6 +252,8 @@ function toolCallTerminalEvent(sessionId: string, item: Json, splitToolMedia?: T
   const errorField = field(item, 'error');
   const hasError = errorField !== undefined && errorField !== null;
   const isError = failed || hasError;
+  const resultField = field(item, 'result');
+  const skipped = !isError && field(resultField, 'skipped') === true;
 
   let content = '';
   let media: Json[] = [];
@@ -265,8 +267,11 @@ function toolCallTerminalEvent(sessionId: string, item: Json, splitToolMedia?: T
         : typeof errorField === 'string'
           ? errorField
           : jsonText(errorField as Json);
+  } else if (skipped) {
+    const message = strOpt(resultField, 'message');
+    content = message !== undefined ? message : typeof resultField === 'string' ? resultField : jsonText(resultField as Json);
   } else {
-    const result = compactLiveToolResult(str(item, 'toolName'), field(item, 'result'));
+    const result = compactLiveToolResult(str(item, 'toolName'), resultField);
     const split = splitToolMedia?.(result);
     if (split) { content = split.content; media = split.media; }
     else content = result === undefined ? '' : typeof result === 'string' ? result : jsonText(result);
@@ -278,22 +283,24 @@ function toolCallTerminalEvent(sessionId: string, item: Json, splitToolMedia?: T
     toolName: orNull(field(item, 'toolName')),
     toolCallId: orNull(field(item, 'id')),
     isError,
+    ...(skipped ? { skipped: true } : {}),
+    ...(skipped && field(item, 'arguments') !== undefined ? { args: field(item, 'arguments') as Json } : {}),
     content,
     ...(media.length ? { media } : {}),
   };
 
-  if (!isError) {
-    const paths = toolArtifactPaths(str(item, 'toolName'), field(item, 'result'), field(item, 'arguments'));
+  if (!isError && !skipped) {
+    const paths = toolArtifactPaths(str(item, 'toolName'), resultField, field(item, 'arguments'));
     if (paths.length) event.artifactPaths = paths;
-    const artifact = visualArtifact(str(item, 'toolName'), field(item, 'result'), field(item, 'arguments'));
+    const artifact = visualArtifact(str(item, 'toolName'), resultField, field(item, 'arguments'));
     if (artifact) event.artifact = { ...artifact };
     // `result._meta.klaus.computerUse` when it is an object (main.rs:4865-4873).
-    const computerUse = obj(field(field(field(item, 'result'), '_meta'), 'klaus'))['computerUse'];
+    const computerUse = obj(field(field(resultField, '_meta'), 'klaus'))['computerUse'];
     if (computerUse !== undefined && typeof computerUse === 'object' && computerUse !== null && !Array.isArray(computerUse)) {
       event.computerUse = computerUse;
     }
   }
-  const completed = !isError ? completedGoalResult(str(item, 'toolName'), field(item, 'result')) : undefined;
+  const completed = !isError && !skipped ? completedGoalResult(str(item, 'toolName'), resultField) : undefined;
   return completed ? [event, { type: 'goal_completion', sessionId, goal: completed as unknown as Json }] : [event];
 }
 

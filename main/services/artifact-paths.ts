@@ -283,7 +283,7 @@ export function recordArtifactPathsFromChatEvent(ledger: SessionArtifactPaths, e
     return;
   }
   if (row.type !== 'tool_end') return;
-  if (row.isError === true) return;
+  if (row.isError === true || row.skipped === true) return;
   ledger.recordMany(sessionId, Array.isArray(row.artifactPaths) ? row.artifactPaths : []);
   for (const item of Array.isArray(row.media) ? row.media : []) ledger.record(sessionId, object(item)?.path);
   ledger.recordMany(sessionId, toolArtifactPaths(typeof row.toolName === 'string' ? row.toolName : '', row.content));
@@ -332,9 +332,10 @@ export function recordArtifactPathsFromHistory(ledger: SessionArtifactPaths, ses
       if (!record) continue;
       if (record.type === 'image' || record.type === 'document' || record.type === 'media' || record.type === 'file') { if (typeof record.path === 'string' && !/[/\\]$/.test(record.path)) ledger.record(sessionId, record.path); continue; }
       if (record.type !== 'tool_use') continue;
+      const result = object(record.__result as Json);
+      if (result?.skipped === true) continue;
       ledger.recordMany(sessionId, shellToolInputPaths(typeof record.name === 'string' ? record.name : '', record.input));
       ledger.recordMany(sessionId, toolInputFilePaths(typeof record.name === 'string' ? record.name : '', record.input));
-      const result = object(record.__result as Json);
       if (!result) continue;
       if (result.is_error === true) continue;
       ledger.recordMany(sessionId, Array.isArray(result.artifactPaths) ? result.artifactPaths : []);

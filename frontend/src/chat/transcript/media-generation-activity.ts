@@ -20,6 +20,7 @@ export function mediaGenerationLabel(kind: MediaGenerationKind, state: string, l
     if (state === 'running') return `正在生成${noun}`
     if (state === 'error') return `${noun}生成失败`
     if (state === 'interrupted') return `已停止生成${noun}`
+    if (state === 'skipped') return `已跳过生成${noun}`
     return `已生成${noun}`
   }
   const noun = { image: 'image', video: 'video', audio: 'audio', music: 'music' }[kind]
@@ -27,10 +28,11 @@ export function mediaGenerationLabel(kind: MediaGenerationKind, state: string, l
   if (state === 'running') return `Generating ${noun}`
   if (state === 'error') return `Failed to generate ${noun}`
   if (state === 'interrupted') return `Stopped generating ${noun}`
+  if (state === 'skipped') return `Skipped generating ${noun}`
   return `Generated ${noun}`
 }
 
 /** A grouped event must not report success when any of its calls failed. */
 export function mediaGenerationSummaryState(states: string[]): string {
-  return ['awaiting-approval', 'running', 'error', 'interrupted'].find(state => states.includes(state)) ?? 'done'
+  return ['awaiting-approval', 'running', 'error', 'interrupted', 'skipped'].find(state => states.includes(state)) ?? 'done'
 }

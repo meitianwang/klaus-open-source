@@ -1573,7 +1573,7 @@ export function segmentsFromBlocks(blocks: any[], thinkingDurationMs: number | u
         toolName: b.name || '',
         toolCallId: b.id || '',
         args: b.input,
-        state: result?.isError ? 'error' : 'done',
+        state: result?.isError ? 'error' : result?.skipped ? 'skipped' : 'done',
         output: agent ? null : result,
         agent,
         activityKind,
@@ -3534,7 +3534,7 @@ function HistoryActivityTool({ tool, sessionId, stateSessionId, turnKey, suppres
   }
   const data: ActivityToolData = { ...tool, sessionId, parentAgentId, output: tool.output?.text, media: tool.output?.media,
     ...(tool.output?.taskControl?.task_type ? { taskType: tool.output.taskControl.task_type } : {}),
-    state: tool.state === 'running' || tool.state === 'error' || tool.state === 'interrupted' || tool.state === 'awaiting-approval' ? tool.state : 'done' }
+    state: tool.state === 'running' || tool.state === 'error' || tool.state === 'interrupted' || tool.state === 'skipped' || tool.state === 'awaiting-approval' ? tool.state : 'done' }
   const media = activityToolPresentation(data).kind === 'image' ? [] : (tool.output?.media || []).filter(item => !suppressFigurePaths?.has(item.path))
   return <><ActivityTool tool={data} open={open} onToggle={toggle} readOnly={readOnly} />
     {media.length ? <RawHtml className={styles['media-figures']} html={renderMediaFigureHtml(media.map(item => ({ path: item.path, sessionId, src: appendLocalMediaCacheKey(mediaUrl(item.path, sessionId), mediaCacheKey), name: basenameFromPath(item.path) })))} /> : null}
@@ -3616,6 +3616,7 @@ function activitySummaryParts(t: (key: string) => string, summary: ActivitySumma
   web.forEach(semanticPart)
   if (summary.dynamicTools.length) parts.push(chatActivitySummaryLabel(t, summary.dynamicTools, parts.length === 0))
   summary.tools.filter(tool => !web.includes(tool)).forEach(semanticPart)
+  if (summary.skipped) add('skipped', summary.skipped)
   return parts.length ? parts : [t('activity_completed')]
 }
 
@@ -4752,7 +4753,7 @@ function liveActivityTool(card: ToolCardState): SegmentTool {
     toolName: card.toolName,
     toolCallId: card.toolCallId,
     args: card.args,
-    state: card.status === 'error' ? 'error' : card.status === 'ok' ? 'done' : card.status === 'interrupted' ? 'interrupted' : 'running',
+    state: card.status === 'error' ? 'error' : card.status === 'ok' ? 'done' : card.status === 'interrupted' ? 'interrupted' : card.status === 'skipped' ? 'skipped' : 'running',
     output: null,
     agent: true,
     activityKind: subagentActivityKind(card.toolName),

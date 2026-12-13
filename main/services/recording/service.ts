@@ -202,7 +202,7 @@ export class RecordingService {
   async observe(sessionId: string, events: RecordingRow[]): Promise<void> {
     const resource = this.active;
     if (!resource || resource.sessionId !== sessionId || resource.finished || resource.state?.state !== 'recording') return;
-    if (events.some(event => event.type === 'tool_end' && event.toolName === 'mcp__computer-use__event_stream_start' && event.isError !== true)) {
+    if (events.some(event => event.type === 'tool_end' && event.toolName === 'mcp__computer-use__event_stream_start' && event.isError !== true && event.skipped !== true)) {
       // Native start already owns panel creation. Await its result instead of opening
       // another window from a delayed engine event after the recording has ended.
       await resource.start;

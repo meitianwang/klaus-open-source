@@ -36,6 +36,7 @@ export function editActivityStatus(file: EditActivityFile, state: ActivityToolSt
   if (state === 'awaiting-approval') return ''
   if (state === 'error') return text(locale, 'Edit failed', '更改失败')
   if (state === 'interrupted') return file.kind === 'add' ? text(locale, 'Stopped creating', '已停止创建') : file.kind === 'delete' ? text(locale, 'Stopped deleting', '已停止删除') : text(locale, 'Stopped editing', '已停止编辑')
+  if (state === 'skipped') return file.kind === 'add' ? text(locale, 'Skipped creating', '已跳过创建') : file.kind === 'delete' ? text(locale, 'Skipped deleting', '已跳过删除') : text(locale, 'Skipped editing', '已跳过编辑')
   if (state === 'running') return file.kind === 'add' ? text(locale, 'Creating', '正在创建') : file.kind === 'delete' ? text(locale, 'Deleting', '正在删除') : text(locale, 'Editing', '正在编辑')
   if (file.kind === 'add') return open ? text(locale, 'Created file', '文件已创建') : text(locale, 'Created', '已创建')
   if (file.kind === 'delete') return open ? text(locale, 'Deleted file', '文件已删除') : text(locale, 'Deleted', '已删除')
@@ -92,10 +93,12 @@ function DiffCard({ file, state, cwd, locale }: { file: EditActivityFile; state:
   return <div className={styles.diffCard}>
     <div className={styles.diffHeader}>
       <button type="button" className={styles.fileLink} onClick={event => { event.stopPropagation(); openFile(path, cwd) }}>{path}</button>
-      <Counts file={file} locale={locale} />
+      {state !== 'skipped' ? <Counts file={file} locale={locale} /> : null}
       {file.diff ? <CopyButton value={file.diff} locale={locale} /> : null}
     </div>
-    {file.requested ? <div className={styles.previewLabel}>{file.exact === false ? text(locale, 'Requested changes; the applied result was adjusted', '请求的更改；实际应用内容经过调整') : text(locale, 'Requested changes', '请求的更改')}</div> : null}
+    {state === 'skipped'
+      ? <div className={styles.previewLabel}>{text(locale, 'Skipped changes (not applied)', '已跳过的更改（未应用）')}</div>
+      : file.requested ? <div className={styles.previewLabel}>{file.exact === false ? text(locale, 'Requested changes; the applied result was adjusted', '请求的更改；实际应用内容经过调整') : text(locale, 'Requested changes', '请求的更改')}</div> : null}
     {file.lines.length ? <div className={styles.diffScroll} data-pending={state === 'awaiting-approval' || undefined} tabIndex={0} role="region" aria-label={text(locale, `Diff for ${path}`, `${path} 的差异`)}>
       <div className={styles.diffLines}>
         {file.lines.map((line, index) => line.kind === 'hunk' || line.kind === 'notice'
@@ -129,8 +132,8 @@ function FileEntry({ file, state, cwd, locale, open, onToggle, emphasis = true }
           {file.movePath ? <span className={styles.rename}> → <button className={styles.fileLink} type="button" data-agent-activity-file-link onClick={event => { event.stopPropagation(); openFile(path, cwd) }}>{basename(file.movePath)}</button></span> : null}
         </> : null}
       </span>
-      {!completedExpanded ? <Counts file={file} locale={locale} /> : null}
-      {!completedExpanded && file.kind !== 'update' ? <span className={styles.kindDot} data-kind={file.kind} aria-label={file.kind === 'add' ? text(locale, 'New file', '新文件') : text(locale, 'Deleted file', '删除的文件')} /> : null}
+      {!completedExpanded && state !== 'skipped' ? <Counts file={file} locale={locale} /> : null}
+      {!completedExpanded && state !== 'skipped' && file.kind !== 'update' ? <span className={styles.kindDot} data-kind={file.kind} aria-label={file.kind === 'add' ? text(locale, 'New file', '新文件') : text(locale, 'Deleted file', '删除的文件')} /> : null}
       {state === 'awaiting-approval' ? <span className={styles.srOnly}>{text(locale, 'Awaiting approval', '等待批准')}</span> : null}
       <span className={styles.chevron} data-open={open || undefined} aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
     </div>
@@ -152,7 +155,7 @@ export function EditActivityTool({ tool, open, onToggle, locale, expandedFiles: 
   const fallbackId = useId()
   const anyOpen = model.files.some(file => expandedFiles[file.key] ?? open)
   const single = model.files.length === 1
-  const fallbackLabel = tool.state === 'error' ? text(locale, 'Edit failed', '更改失败') : tool.state === 'interrupted' ? text(locale, 'Stopped editing', '已停止编辑') : tool.state === 'awaiting-approval' ? text(locale, 'Awaiting approval', '等待批准') : tool.state === 'running' ? text(locale, 'Editing files', '正在编辑文件') : text(locale, 'Edited files', '已编辑文件')
+  const fallbackLabel = tool.state === 'error' ? text(locale, 'Edit failed', '更改失败') : tool.state === 'interrupted' ? text(locale, 'Stopped editing', '已停止编辑') : tool.state === 'skipped' ? text(locale, 'Skipped editing', '已跳过编辑') : tool.state === 'awaiting-approval' ? text(locale, 'Awaiting approval', '等待批准') : tool.state === 'running' ? text(locale, 'Editing files', '正在编辑文件') : text(locale, 'Edited files', '已编辑文件')
   return <div className={styles.editActivity} data-edit-tool-id={tool.toolCallId}>
     {model.files.length ? model.files.map((file, index) => <FileEntry key={file.key} file={file} state={tool.state} cwd={model.cwd} locale={locale}
       // One sweep per turn: every file row shares this tool's

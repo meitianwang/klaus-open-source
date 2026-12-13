@@ -168,6 +168,9 @@
   .header[data-expandable]:hover:not(:has(.fileLink:hover)) .chevron { opacity: 1; }
 }
 
+.activityTool[data-tool-state='skipped'] {
+  color: var(--fg-tertiary);
+}
 .errorIndicator { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--status-error); }
 
 .disclosure {

@@ -4,7 +4,7 @@ import { isAgentActionToolName, isShellTaskControl } from './activity-agent-acti
 import { mediaGenerationKind, MEDIA_GENERATION_ICONS, type MediaGenerationKind } from './media-generation-activity'
 import { activityDisplayName, activityResultObjects, browserActivityToolName, semanticActivity, unwrapIndirectToolCall, type SemanticActivity } from './activity-semantic'
 
-export type ActivityToolState = 'running' | 'done' | 'error' | 'interrupted' | 'awaiting-approval'
+export type ActivityToolState = 'running' | 'done' | 'error' | 'interrupted' | 'skipped' | 'awaiting-approval'
 
 export interface ActivityToolData {
   approvalReviews?: ApprovalReview[]
@@ -382,12 +382,15 @@ export function advisorActivityLabel(state: string, locale: string, leading = tr
   const active = state === 'running'
   const failed = state === 'error'
   const stopped = state === 'interrupted'
+  const skipped = state === 'skipped'
   const awaiting = state === 'awaiting-approval'
   if (zh) {
     if (awaiting) return '等待批准咨询顾问'
+    if (skipped) return '已跳过咨询顾问'
     return active ? '正在咨询顾问' : stopped ? '已停止咨询顾问' : failed ? '顾问咨询失败' : '已咨询顾问'
   }
   const label = awaiting ? 'Awaiting approval to consult advisor'
+    : skipped ? 'Skipped consulting advisor'
     : active ? 'Consulting advisor'
     : stopped ? 'Stopped consulting advisor'
     : failed ? 'Advisor consultation failed'

@@ -234,12 +234,13 @@ function collectToolResults(message: JsonObject, results: Map<string, Json>, con
   if (str(message.type) !== 'tool_result') return;
   const id = strOpt(message.toolUseId);
   if (id === undefined || id.length === 0) return;
-  const inspected = message.isError === true ? undefined : splitDynamicToolMedia(message.output, configRoot);
-  const artifactPaths = message.isError === true ? [] : toolArtifactPaths(toolName, message.output ?? { content: message.content ?? [] }, toolInput);
+  const skipped = message.isError !== true && message.skipped === true;
+  const inspected = message.isError === true || skipped ? undefined : splitDynamicToolMedia(message.output, configRoot);
+  const artifactPaths = message.isError === true || skipped ? [] : toolArtifactPaths(toolName, message.output ?? { content: message.content ?? [] }, toolInput);
   const normalized = normalizeOutputBlocks(inspected?.media.length ? arr(message.content).filter(block => obj(block).type !== 'image') : arr(message.content), configRoot);
   // A read result carries its original path outside the image block. Preserve
   // that identity when replay stores the returned bytes in the media pool.
-  if (obj(message.output).found === true && obj(message.output).kind === 'image' && artifactPaths.length === 1) {
+  if (!skipped && obj(message.output).found === true && obj(message.output).kind === 'image' && artifactPaths.length === 1) {
     const images = normalized.filter(block => obj(block).type === 'image');
     if (images.length === 1 && obj(images[0]).path !== artifactPaths[0]) obj(images[0]).sourcePath = artifactPaths[0]!;
   }
@@ -248,7 +249,7 @@ function collectToolResults(message: JsonObject, results: Map<string, Json>, con
   // call still proves which source those bytes came from. This is an identity alias
   // for the pooled copy, not a new file-read grant.
   const sourcePath = readImageSourcePath(toolName, toolInput);
-  if (message.isError !== true && sourcePath !== undefined) {
+  if (message.isError !== true && !skipped && sourcePath !== undefined) {
     const images = normalized.filter(block => obj(block).type === 'image');
     if (images.length === 1 && obj(images[0]).path !== sourcePath && obj(images[0]).sourcePath === undefined) obj(images[0]).sourcePath = sourcePath;
   }
@@ -265,6 +266,7 @@ function collectToolResults(message: JsonObject, results: Map<string, Json>, con
     tool_use_id: id,
     content,
     is_error: message.isError === true,
+    ...(skipped ? { skipped: true } : {}),
     ...(artifactPaths.length ? { artifactPaths } : {}),
     ...(out.kind === 'orchestrated_stage' && Array.isArray(out.items)
       ? { orchestratedStage: { description: str(out.description), items: out.items } } : {}),
@@ -280,7 +282,7 @@ function collectToolResults(message: JsonObject, results: Map<string, Json>, con
           },
         }
       : {}),
-    ...(message.isError !== true && out.ok === true && obj(out.goal).status === 'complete' ? { goalCompletion: out.goal! } : {}),
+    ...(message.isError !== true && !skipped && out.ok === true && obj(out.goal).status === 'complete' ? { goalCompletion: out.goal! } : {}),
   });
 }
 
@@ -310,16 +312,19 @@ function expandOrchestratedStageItems(stageCallId: string, items: Json[], config
       ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
     } : item.result ?? null;
     const isError = item.status === 'failed' || Boolean(item.error) || (command && typeof item.exitCode === 'number' && item.exitCode !== 0);
+    const skipped = !isError && !command && obj(item.result).skipped === true;
     const errorText = item.error == null ? undefined
       : strOpt(obj(item.error).message) ?? (typeof item.error === 'string' ? item.error : JSON.stringify(item.error));
+    const skippedText = skipped ? strOpt(obj(item.result).message) : undefined;
     const content = errorText !== undefined ? [{ type: 'text', text: errorText }]
+      : skippedText !== undefined ? [{ type: 'text', text: skippedText }]
       : command || typeof output === 'string' ? [{ type: 'text', text: command ? str(item.aggregatedOutput) : output }]
       : Array.isArray(obj(output).content) ? arr(obj(output).content)
       : output != null ? [{ type: 'text', text: JSON.stringify(output) }] : [];
     const results = new Map<string, Json>();
-    collectToolResults({ type: 'tool_result', toolUseId: id, output, content, isError }, results, configRoot, name, input);
+    collectToolResults({ type: 'tool_result', toolUseId: id, output, content, isError, ...(skipped ? { skipped: true } : {}) }, results, configRoot, name, input);
     const result = obj(results.get(id));
-    const artifact = visualArtifact(name, result, input);
+    const artifact = skipped ? undefined : visualArtifact(name, result, input);
     return [{ type: 'tool_use', id, name, input, __result: {
       ...result, ...(command ? obj(output) : {}), ...(artifact ? { artifact: { ...artifact } } : {}),
     } }];
@@ -420,7 +425,7 @@ function toReplayBlock(
       const result = results.get(id);
       if (result !== undefined) {
         const replayResult = { ...(result as JsonObject) };
-        const artifact = visualArtifact(name, replayResult, record.input);
+        const artifact = replayResult.skipped === true ? undefined : visualArtifact(name, replayResult, record.input);
         if (artifact) replayResult.artifact = { ...artifact };
         out.__result = replayResult;
       }

@@ -53,7 +53,7 @@ export function isSpecExecuteShortcut(event: {
   return event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.isComposing
 }
 
-export type SpecReviewToolStatus = 'running' | 'awaiting-approval' | 'ok' | 'error' | 'interrupted'
+export type SpecReviewToolStatus = 'running' | 'awaiting-approval' | 'ok' | 'error' | 'interrupted' | 'skipped'
 
 /** An approval acknowledgement only releases the tool; its result is authoritative. */
 export function specReviewPhase(
@@ -62,7 +62,7 @@ export function specReviewPhase(
   if (decision && decision !== 'allow') return 'cancelled'
   if (toolStatus === 'ok') return 'ran'
   if (toolStatus === 'error') return 'failed'
-  if (toolStatus === 'interrupted') return 'cancelled'
+  if (toolStatus === 'interrupted' || toolStatus === 'skipped') return 'cancelled'
   if (decision === 'allow' && (phase === 'pending' || phase === 'starting')) return 'accepted'
   return phase
 }

@@ -55,7 +55,7 @@ export interface ToolCardState {
   // awaiting-approval：调用已发起但停在权限审批上，此刻什么都没在跑。tool_start
   // 先于引擎的权限判定发出，所以这一行会先出现、再被审批挂住；审批给出结果后回
   // 到 running，终态仍由 tool_end 决定。
-  status: 'running' | 'awaiting-approval' | 'ok' | 'error' | 'interrupted'
+  status: 'running' | 'awaiting-approval' | 'ok' | 'error' | 'interrupted' | 'skipped'
   // The failing result landed inside the stop window, so the row is shown as
   // stopped straight away rather than flashing a red failure. The Turn's own
   // terminal event settles it: `interrupted` keeps it, `done` puts the failure
@@ -1792,6 +1792,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       break
     case 'tool_end':
       patchSession(sessionId, prev => {
+        const skipped = event.isError !== true && event.skipped === true
         const card = prev.tools[event.toolCallId]
         if (!card) {
           // A reopened conversation owns earlier calls in history. Settle that
@@ -1803,19 +1804,58 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
               ...(Array.isArray(event.media) ? event.media.filter((item: any) => typeof item?.path === 'string').map((item: any) => ({ type: 'image', ...item })) : []),
             ],
             is_error: event.isError === true,
-            ...(event.artifact ? { artifact: event.artifact } : {}),
+            ...(skipped ? { skipped: true } : {}),
+            ...(event.artifact && !skipped ? { artifact: event.artifact } : {}),
           } })
           historyToolResults.set(sessionId, results)
           const history = mergeHistoryToolResults(sessionId, prev.history)
-          return { ...(history !== prev.history ? { history } : {}), activityVisible: prev.running }
+          if (history !== prev.history || !skipped || isTaskMutationTool(event.toolName)) {
+            return { ...(history !== prev.history ? { history } : {}), activityVisible: prev.running }
+          }
+          // A skipped sibling tool never started (no `tool_start`), so publish a
+          // settled neutral card directly into liveUnits for the active turn.
+          const explicitTurnId = typeof event.turnId === 'string' && event.turnId ? event.turnId : undefined
+          const thinkingPatch = finalizeThinking(prev, explicitTurnId)
+          let units = sealTailText((thinkingPatch.liveUnits as LiveUnit[]) || prev.liveUnits)
+          const name = (event.toolName || '').toLowerCase()
+          const agent = /agent/i.test(event.toolName || '')
+            || name === 'task'
+            || name === 'task_stop'
+            || name === 'taskstop'
+            || name === 'send_input'
+            || name === 'send_message'
+          const skippedCard: ToolCardState = {
+            toolCallId: event.toolCallId,
+            inference: inferenceSnapshot(event.inference) || prev.currentInference || undefined,
+            toolName: event.toolName,
+            args: event.args,
+            argsDelta: '',
+            progress: [],
+            status: 'skipped',
+            ...(typeof event.content === 'string' ? { content: event.content } : {}),
+            agent,
+            bgTask: !!(event.args?.run_in_background || event.args?.persistent),
+          }
+          const last = units[units.length - 1]
+          if (last?.type === 'live-tools' && !last.sealed) {
+            units = [...units.slice(0, -1), { ...last, ...(last.turnId || !explicitTurnId ? {} : { turnId: explicitTurnId }), order: [...last.order, event.toolCallId] }]
+          } else {
+            units = [...units, { type: 'live-tools', key: nextKey('tc'), order: [event.toolCallId], sealed: false, ...(explicitTurnId ? { turnId: explicitTurnId } : {}) }]
+          }
+          return {
+            ...thinkingPatch,
+            liveUnits: units,
+            tools: { ...prev.tools, [event.toolCallId]: skippedCard },
+            activityVisible: prev.running,
+          }
         }
-        const runtime = activityShellResult({ toolCallId: card.toolCallId, toolName: card.toolName, args: card.args, state: 'done', output: event.content, durationMs: event.durationMs, exitCode: event.exitCode })
-        const media = Array.isArray(event.media)
+        const runtime = activityShellResult({ toolCallId: card.toolCallId, toolName: card.toolName, args: card.args, state: skipped ? 'skipped' : 'done', output: event.content, durationMs: event.durationMs, exitCode: event.exitCode })
+        const media = !skipped && Array.isArray(event.media)
           ? event.media.filter((entry: any) => entry && typeof entry.path === 'string' && entry.path)
           : []
         // One normalization rule, shared with the replay path (factories.ts), so a
         // live card and a reloaded card for the same tool result cannot diverge.
-        const artifact = event.isError ? undefined : normalizeVisualArtifact(event.artifact)
+        const artifact = event.isError || skipped ? undefined : normalizeVisualArtifact(event.artifact)
         return {
           tools: {
             ...prev.tools,
@@ -1823,7 +1863,9 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
               ...card,
               status: event.isError
                 ? (interruptAttributed(prev) ? 'interrupted' : 'error')
-                : 'ok',
+                : skipped
+                  ? 'skipped'
+                  : 'ok',
               // Only a request still awaiting its verdict is provisional. Once the
               // Turn is confirmed interrupted the attribution is already final.
               ...(event.isError && prev.stopRequestedAt != null && prev.interruptedLiveTurn == null
@@ -1832,8 +1874,8 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
               ...(typeof event.content === 'string'
                 ? { content: event.content, progress: [], progressText: undefined }
                 : {}),
-              ...(typeof runtime.exitCode === 'number' ? { exitCode: runtime.exitCode } : {}),
-              ...(typeof runtime.durationMs === 'number' ? { durationMs: runtime.durationMs } : card.startedAtMs ? { durationMs: Math.max(0, Date.now() - card.startedAtMs) } : {}),
+              ...(!skipped && typeof runtime.exitCode === 'number' ? { exitCode: runtime.exitCode } : {}),
+              ...(!skipped && typeof runtime.durationMs === 'number' ? { durationMs: runtime.durationMs } : !skipped && card.startedAtMs ? { durationMs: Math.max(0, Date.now() - card.startedAtMs) } : {}),
               ...(media.length ? { media } : {}),
               ...(artifact ? { artifact } : {}),
             },
