@@ -7,6 +7,7 @@ import { object, string, type JsonObject } from './service-types';
 
 export type BotWorkerStatus = 'working' | 'waiting' | 'needs_input' | 'done' | 'failed' | 'stopped';
 export type WorkerWakeupKind = 'done' | 'failed' | 'needs_input' | 'usage_limit';
+export type HeldWorkerWakeupReason = 'paused' | 'delivery_failed';
 
 export interface TrackedBotWorker {
   threadId: string;
@@ -42,6 +43,12 @@ export interface HeldWorkerWakeup {
   originGroupId: string | null;
   originChannelBinding: JsonObject | null;
   queuedAt: number;
+  reason?: HeldWorkerWakeupReason;
+  attempts?: number;
+  lastError?: string | null;
+  nextRetryAt?: number | null;
+  lastAttemptAt?: number | null;
+  workerTurnGeneration?: number | null;
 }
 
 interface PersistedWorkerLedger {
@@ -602,6 +609,24 @@ export class BotWorkerLifecycleStore {
         const originSessionId = string(obj?.originSessionId).trim();
         const wakeupMessage = string(obj?.wakeupMessage).trim();
         if (!workerThreadId || !originSessionId || !wakeupMessage) continue;
+        const reason: HeldWorkerWakeupReason = obj?.reason === 'delivery_failed' ? 'delivery_failed' : 'paused';
+        const attempts = typeof obj?.attempts === 'number' && Number.isFinite(obj.attempts) && obj.attempts >= 0
+          ? Math.floor(obj.attempts)
+          : 0;
+        const lastError = typeof obj?.lastError === 'string' && obj.lastError.trim()
+          ? obj.lastError.trim().slice(0, 240)
+          : null;
+        const nextRetryAt = typeof obj?.nextRetryAt === 'number' && Number.isFinite(obj.nextRetryAt) && obj.nextRetryAt > 0
+          ? Math.round(obj.nextRetryAt)
+          : null;
+        const lastAttemptAt = typeof obj?.lastAttemptAt === 'number' && Number.isFinite(obj.lastAttemptAt) && obj.lastAttemptAt > 0
+          ? Math.round(obj.lastAttemptAt)
+          : null;
+        const workerTurnGeneration = typeof obj?.workerTurnGeneration === 'number'
+          && Number.isFinite(obj.workerTurnGeneration)
+          && obj.workerTurnGeneration >= 0
+          ? Math.floor(obj.workerTurnGeneration)
+          : null;
         parsedHeld.push({
           workerThreadId,
           workerTitle: string(obj?.workerTitle).trim() || workerThreadId,
@@ -614,6 +639,12 @@ export class BotWorkerLifecycleStore {
             ? (obj.originChannelBinding as JsonObject)
             : null,
           queuedAt: typeof obj?.queuedAt === 'number' && Number.isFinite(obj.queuedAt) ? obj.queuedAt : this.now(),
+          reason,
+          attempts,
+          lastError,
+          nextRetryAt,
+          lastAttemptAt,
+          workerTurnGeneration,
         });
         if (parsedHeld.length >= MAX_HELD_WAKEUPS_PER_BOT) break;
       }
@@ -759,18 +790,55 @@ export class BotWorkerLifecycleStore {
     this.persist(botId);
   }
 
+  clearHeldWakeupForWorker(botId: string, workerThreadId: string): boolean {
+    this.ensureLoaded(botId);
+    const existing = this.heldWakeupsByBot.get(botId) ?? [];
+    if (!existing.some(item => item.workerThreadId === workerThreadId)) return false;
+    this.heldWakeupsByBot.set(
+      botId,
+      existing.filter(item => item.workerThreadId !== workerThreadId),
+    );
+    this.persist(botId);
+    return true;
+  }
+
+  isHeldWakeupSuperseded(entry: HeldWorkerWakeup): boolean {
+    const current = this.workerByThreadId.get(entry.workerThreadId);
+    if (!current) return false;
+    if (
+      typeof entry.workerTurnGeneration === 'number'
+      && Number.isFinite(entry.workerTurnGeneration)
+      && current.turnGeneration > entry.workerTurnGeneration
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   listHeldWakeups(botId: string): HeldWorkerWakeup[] {
     this.ensureLoaded(botId);
     return [...(this.heldWakeupsByBot.get(botId) ?? [])];
   }
 
-  drainHeldWakeups(botId: string): HeldWorkerWakeup[] {
+  drainHeldWakeups(botId: string, predicate?: (entry: HeldWorkerWakeup) => boolean): HeldWorkerWakeup[] {
     this.ensureLoaded(botId);
     const current = this.heldWakeupsByBot.get(botId) ?? [];
     if (current.length === 0) return [];
-    this.heldWakeupsByBot.set(botId, []);
+    if (!predicate) {
+      this.heldWakeupsByBot.set(botId, []);
+      this.persist(botId);
+      return [...current];
+    }
+    const drained: HeldWorkerWakeup[] = [];
+    const remaining: HeldWorkerWakeup[] = [];
+    for (const entry of current) {
+      if (predicate(entry)) drained.push(entry);
+      else remaining.push(entry);
+    }
+    if (drained.length === 0) return [];
+    this.heldWakeupsByBot.set(botId, remaining);
     this.persist(botId);
-    return [...current];
+    return drained;
   }
 
   retargetOriginSession(botId: string, previousSessionId: string, nextSessionId: string): number {
@@ -907,6 +975,13 @@ export class BotWorkerLifecycleStore {
       this.activeWorkerByBotOrigin.set(args.botId, origins);
     }
     origins.set(args.callerSessionId, args.threadId);
+    const held = this.heldWakeupsByBot.get(args.botId);
+    if (held && held.some(item => item.workerThreadId === args.threadId)) {
+      this.heldWakeupsByBot.set(
+        args.botId,
+        held.filter(item => item.workerThreadId !== args.threadId),
+      );
+    }
     this.streamingByWorker.delete(args.threadId);
     this.persist(args.botId);
     return worker;
@@ -991,6 +1066,17 @@ export class BotWorkerLifecycleStore {
         this.activeWorkerByBotOrigin.set(args.botId, origins);
       }
       origins.set(originSessionId, args.threadId);
+    }
+    const held = this.heldWakeupsByBot.get(args.botId);
+    if (held && held.some(item => item.workerThreadId === args.threadId)) {
+      this.heldWakeupsByBot.set(
+        args.botId,
+        held.filter(item => item.workerThreadId !== args.threadId),
+      );
+    }
+    const existingStream = this.streamingByWorker.get(args.threadId);
+    if (existingStream?.turnId) {
+      this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, args.threadId, existingStream.turnId, now);
     }
     this.streamingByWorker.delete(args.threadId);
     this.persist(args.botId);
@@ -1285,6 +1371,15 @@ export class BotWorkerLifecycleStore {
       worker.usageLimitResetAt = null;
       worker.lastSummary = isChinese ? '已手动停止' : 'Stopped by user';
       worker.updatedAt = this.now();
+      if (wasActive) {
+        const held = this.heldWakeupsByBot.get(worker.botId);
+        if (held && held.some(item => item.workerThreadId === sessionId)) {
+          this.heldWakeupsByBot.set(
+            worker.botId,
+            held.filter(item => item.workerThreadId !== sessionId),
+          );
+        }
+      }
       this.streamingByWorker.delete(sessionId);
       this.persist(worker.botId);
       return {

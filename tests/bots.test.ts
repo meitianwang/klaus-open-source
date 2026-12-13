@@ -4931,3 +4931,307 @@ test('needs_you structured options: bot_manage_item schema/normalization, legacy
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Worker wakeup delivery failures persist, retry with bounded backoff and recovery triggers, deliver once, drop superseded entries, and survive restart', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    let failCount = 0;
+    let alwaysFail = false;
+    let failureError = 'antigravity_model_unavailable';
+    const attemptsLog: Array<{ targetId: string; text: string; ok: boolean }> = [];
+    const deliveredWakeups: Array<{ targetId: string; text: string }> = [];
+    const serviceLogs: string[] = [];
+
+    const createService = () => new BotsService({
+      configRoot,
+      wakeupRetryBackoffMs: [25, 45],
+      log: message => serviceLogs.push(message),
+      sessions: {
+        async newSession() {
+          return { id: `home-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation(targetId, request) {
+          if (alwaysFail || failCount > 0) {
+            if (failCount > 0) failCount -= 1;
+            attemptsLog.push({ targetId, text: request.text, ok: false });
+            return { ok: false, error: failureError };
+          }
+          attemptsLog.push({ targetId, text: request.text, ok: true });
+          deliveredWakeups.push({ targetId, text: request.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Wakeup Resilience Bot' });
+    const homeId = (await bots.ensureHomeSession(bot.id)).sessionId;
+
+    // 1. Round 1 succeeds normally, then Round 2 follow-up completes while coordinator hits transient `antigravity_model_unavailable`.
+    const workerId = 'worker-wakeup-retry';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      title: 'Fix card UX',
+      workdir: '/tmp/repo-ux',
+      prompt: 'Fix card UX round 1',
+    });
+    const item = bots.listItems(bot.id).find(entry => entry.linkedSessionIds.includes(workerId))!;
+    assert.equal(item.status, 'working');
+
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Round 1 done.', turnId: 'turn-r1' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(deliveredWakeups.length, 1);
+    assert.match(deliveredWakeups[0]!.text, /Round 1 done/);
+
+    // Round 2 follow-up re-arms Worker; initial wakeup + first retry fail with `antigravity_model_unavailable`, second retry succeeds!
+    bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      prompt: 'Round 2 follow-up changes',
+    });
+    assert.equal(bots.listItems(bot.id).find(entry => entry.id === item.id)?.status, 'working');
+
+    failCount = 2;
+    failureError = 'antigravity_model_unavailable';
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Round 2 completed cleanly.', turnId: 'turn-r2' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    // Item ledger already recorded `done`, and failed wakeup is persisted in `workers.json` awaiting backoff retry.
+    assert.equal(bots.listItems(bot.id).find(entry => entry.id === item.id)?.status, 'done');
+    assert.equal(deliveredWakeups.length, 1);
+    const heldAfterFirstFail = bots.workerLifecycle.listHeldWakeups(bot.id);
+    assert.equal(heldAfterFirstFail.length, 1);
+    assert.equal(heldAfterFirstFail[0]?.reason, 'delivery_failed');
+    assert.equal(heldAfterFirstFail[0]?.lastError, 'antigravity_model_unavailable');
+    assert.equal(heldAfterFirstFail[0]?.attempts, 1);
+    assert.equal(typeof heldAfterFirstFail[0]?.nextRetryAt, 'number');
+
+    // Wait for bounded backoff retries to succeed automatically (25ms + 45ms + margin).
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.equal(deliveredWakeups.length, 2, 'Transient antigravity_model_unavailable wakeup must automatically retry and deliver once');
+    assert.equal(deliveredWakeups[1]?.targetId, homeId);
+    assert.match(deliveredWakeups[1]!.text, /Round 2 completed cleanly/);
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+
+    // Extra recovery signals after successful delivery must never duplicate the wakeup.
+    bots.retryFailedWakeups('catalog-changed');
+    bots.observeChatEvents([{ sessionId: homeId, type: 'model_update' }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveredWakeups.length, 2, 'No duplicate wakeup after successful retry');
+
+    // 2. Exhausted timed backoff stops cleanly (no infinite loop), then catalog/model recovery rescues the wakeup once.
+    bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      prompt: 'Round 3 follow-up',
+    });
+    alwaysFail = true;
+    attemptsLog.length = 0;
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Round 3 output.', turnId: 'turn-r3' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r3' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const attemptsAfterExhaustion = attemptsLog.length;
+    assert.equal(attemptsAfterExhaustion, 3, 'Initial attempt + 2 backoff retries only (no spin loop)');
+    const heldExhausted = bots.workerLifecycle.listHeldWakeups(bot.id);
+    assert.equal(heldExhausted.length, 1);
+    assert.equal(heldExhausted[0]?.nextRetryAt, null, 'Timed retry stops once backoff ladder is exhausted');
+
+    // Confirm no extra timed retries fire after exhaustion.
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(attemptsLog.length, attemptsAfterExhaustion, 'No further timer retries after backoff exhaustion');
+
+    // Once catalog/model recovers, event-driven recovery delivers Round 3 exactly once!
+    alwaysFail = false;
+    bots.retryFailedWakeups('catalog-changed');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveredWakeups.length, 3);
+    assert.match(deliveredWakeups[2]!.text, /Round 3 output/);
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+
+    // 3. A newer follow-up (`recordWorkerFollowUp`) supersedes and clears an obsolete failed wakeup.
+    bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      prompt: 'Round 4 follow-up',
+    });
+    alwaysFail = true;
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Stale Round 4 output.', turnId: 'turn-r4' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r4' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 1);
+
+    // User/Bot starts Round 5 before Round 4's retry fires -> stale Round 4 held wakeup must vanish.
+    alwaysFail = false;
+    bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      prompt: 'Round 5 follow-up',
+    });
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(deliveredWakeups.length, 3, 'Superseded Round 4 wakeup must never fire after Round 5 started');
+
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Fresh Round 5 output.', turnId: 'turn-r5' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r5' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveredWakeups.length, 4);
+    assert.match(deliveredWakeups[3]!.text, /Fresh Round 5 output/);
+    assert.doesNotMatch(deliveredWakeups[3]!.text, /Stale Round 4 output/);
+
+    // 4. Failed coalesced flush after unpausing preserves both individual entries cleanly (no loss, no nested headers).
+    await bots.update({ id: bot.id, paused: true });
+    const wA = 'worker-coalesce-a';
+    const wB = 'worker-coalesce-b';
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wA, title: 'Task Alpha', prompt: 'Task Alpha' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wB, title: 'Task Beta', prompt: 'Task Beta' });
+    bots.observeChatEvents([
+      { sessionId: wA, type: 'text_delta', text: 'Alpha finished', turnId: 'turn-a' },
+      { sessionId: wA, type: 'done', turnId: 'turn-a' },
+      { sessionId: wB, type: 'text_delta', text: 'Beta finished', turnId: 'turn-b' },
+      { sessionId: wB, type: 'done', turnId: 'turn-b' },
+    ]);
+    failCount = 1;
+    await bots.update({ id: bot.id, paused: false });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 2, 'Both coalesced entries remain held after flush failure');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(deliveredWakeups.length, 5);
+    assert.match(deliveredWakeups[4]!.text, /Alpha finished/);
+    assert.match(deliveredWakeups[4]!.text, /Beta finished/);
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+
+    // 5. Failed wakeup during app shutdown survives restart and delivers automatically on startup reconciliation.
+    bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      prompt: 'Round 6 before shutdown',
+    });
+    alwaysFail = true;
+    failureError = 'The application is closing';
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Round 6 finished right at shutdown.', turnId: 'turn-r6' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-r6' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 1);
+    await bots.close();
+
+    // Cold restart with healthy coordinator -> startup reconciliation delivers persisted Round 6 wakeup once.
+    alwaysFail = false;
+    const restarted = createService();
+    restarted.reconcileInterruptedWorkersOnStartup();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(deliveredWakeups.length, 6, 'Persisted failed wakeup must deliver after cold restart');
+    assert.match(deliveredWakeups[5]!.text, /Round 6 finished right at shutdown/);
+    assert.equal(restarted.workerLifecycle.listHeldWakeups(bot.id).length, 0);
+    await restarted.close();
+  });
+});
+
+test('send_message_to_thread resolves workdir before deliverDelegation so onBotThreadFollowUp re-arms synchronously before early worker events', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const callOrder: string[] = [];
+    const coordinatorWakeups: Array<{ targetId: string; text: string }> = [];
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() {
+          return { id: `home-${++seq}` };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation(targetId, request) {
+          coordinatorWakeups.push({ targetId, text: request.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+    const { bot } = await bots.create({ name: 'FollowUp Order Bot' });
+    const homeId = (await bots.ensureHomeSession(bot.id)).sessionId;
+    const workerId = 'worker-followup-order';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      title: 'Order test',
+      prompt: 'Initial prompt',
+    });
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'First turn done', turnId: 'turn-1' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(coordinatorWakeups.length, 1);
+
+    const threadTools = new ThreadToolsService({
+      sessions: {
+        async request() { return { turns: [] }; },
+        async listSessions() { return [{ id: workerId, title: 'Order test' }]; },
+        async listArchivedSessions() { return []; },
+        async deliverDelegation() {
+          callOrder.push('deliverDelegation');
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async newSession() { return { id: 'unused' }; },
+        async forkSession() { return { id: 'unused' }; },
+        async rename() { return null; },
+        async setPinned() { return null; },
+        async setArchived() { return null; },
+        async directory() {
+          await new Promise(resolve => setTimeout(resolve, 15));
+          callOrder.push('directory');
+          return '/tmp/repo-order';
+        },
+      },
+      isPrivateThread: () => false,
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      onBotThreadFollowUp: (botId, info) => {
+        callOrder.push('onBotThreadFollowUp');
+        bots.recordWorkerFollowUp(botId, info);
+      },
+    });
+
+    const result = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerId, prompt: 'Continue with step 2' },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean };
+    assert.equal(result.success, true);
+    assert.deepEqual(callOrder, ['directory', 'deliverDelegation', 'onBotThreadFollowUp']);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, true);
+
+    bots.observeChatEvents([
+      { sessionId: workerId, type: 'text_delta', text: 'Step 2 complete', turnId: 'turn-2' },
+      { sessionId: workerId, type: 'done', turnId: 'turn-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(coordinatorWakeups.length, 2);
+    assert.match(coordinatorWakeups[1]!.text, /Step 2 complete/);
+    assert.equal(bots.isBotManagedWorkerTurn(workerId, 'turn-2'), true);
+
+    await bots.close();
+  });
+});

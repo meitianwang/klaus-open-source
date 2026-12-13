@@ -85,6 +85,7 @@ import {
   applyBotCoordinatorThreadToolOverrides,
   BotWorkerLifecycleStore,
   extractUsageLimitInfo,
+  type HeldWorkerWakeup,
   type WorkerStatusChangeSignal,
   type WorkerWakeupSignal,
 } from './bot-worker-lifecycle';
@@ -92,6 +93,26 @@ import {
 const COORDINATOR_USAGE_LIMIT_MIN_COOLDOWN_MS = 60_000;
 const COORDINATOR_USAGE_LIMIT_DEFAULT_COOLDOWN_MS = 10 * 60_000;
 const COORDINATOR_USAGE_LIMIT_MAX_COOLDOWN_MS = 30 * 60_000;
+const DEFAULT_WAKEUP_RETRY_BACKOFF_MS = [
+  5_000,
+  15_000,
+  30_000,
+  60_000,
+  120_000,
+  300_000,
+  600_000,
+  600_000,
+] as const;
+const MAX_TOTAL_WAKEUP_ATTEMPTS = 20;
+const MAX_HELD_WAKEUP_AGE_MS = 24 * 60 * 60 * 1000;
+
+function isMissingConversationError(error: string): boolean {
+  return /conversation was not found|SESSION_NOT_FOUND|session not found/i.test(error);
+}
+
+function isPermanentWakeupDeliveryError(error: string): boolean {
+  return /needs a prompt/i.test(error) || isMissingConversationError(error);
+}
 
 const BOTS_SEEDED_KEY = 'bots.seeded_default';
 const BOTS_ORDER_KEY = 'bots.sidebar_order';
@@ -293,6 +314,7 @@ export interface BotsServiceDeps {
   emitGroupEvent?: (event: BotGroupPushEvent) => void;
   log?: (message: string) => void;
   now?: () => number;
+  wakeupRetryBackoffMs?: readonly number[];
 }
 
 function defaultBotSeedContent(isZh: boolean): { name: string; description: string; soulMarkdown: string } {
@@ -496,6 +518,8 @@ export class BotsService {
   private readonly boundHomeWorkdirs = new Set<string>();
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
   private readonly guardScriptPath: string;
+  private wakeupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
   readonly liveContext = new BotSessionLiveContextTracker();
   readonly workerLifecycle: BotWorkerLifecycleStore;
   readonly lookAround: BotLookAroundService;
@@ -664,6 +688,7 @@ export class BotsService {
   startBackgroundServices(): void {
     this.lookAround.start();
     this.memoryTidyUp.start();
+    this.scheduleWakeupRetryTimer();
   }
 
   /**
@@ -704,7 +729,14 @@ export class BotsService {
         }
       }
       this.reconcileBotItems(bot.id);
+      if (!bot.paused) {
+        const detail = this.get(bot.id);
+        if (detail) {
+          this.flushHeldWakeupsForBot(detail, { resetAttempts: true });
+        }
+      }
     }
+    this.scheduleWakeupRetryTimer();
     if (totalReconciled > 0) {
       this.notifyChanged();
       this.deps.log?.(`reconciled ${totalReconciled} stale Bot worker(s) on startup`);
@@ -713,6 +745,8 @@ export class BotsService {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    this.clearWakeupRetryTimer();
     await Promise.all([
       this.lookAround.close().catch(() => {}),
       this.memoryTidyUp.close().catch(() => {}),
@@ -1550,6 +1584,9 @@ export class BotsService {
       }
       if (options?.reset && previousSessionId && previousSessionId !== sessionId) {
         this.workerLifecycle.retargetOriginSession(botId, previousSessionId, sessionId);
+        if (latest && !latest.paused) {
+          this.retryFailedWakeups('home-reset', { botId, resetAttempts: true });
+        }
       }
       this.notifyChanged();
       return sessionId;
@@ -1760,7 +1797,7 @@ export class BotsService {
     const snapshot = this.list();
     this.notifyChanged(snapshot);
     if (existing.paused && !nextPaused) {
-      this.flushHeldWakeupsForBot(updated);
+      this.flushHeldWakeupsForBot(updated, { resetAttempts: true });
     }
     if (
       nextName !== existing.name
@@ -1797,6 +1834,7 @@ export class BotsService {
     this.memoryTidyUp.deleteBotState(botId);
     this.liveContext.forgetBot(botId);
     this.workerLifecycle.forgetBot(botId);
+    this.scheduleWakeupRetryTimer();
     this.avatarDataCache.delete(botId);
     for (const [sid, mappedBotId] of this.coordinatorSessionToBot) {
       if (mappedBotId === botId) this.coordinatorSessionToBot.delete(sid);
@@ -2710,6 +2748,10 @@ export class BotsService {
         }
       }
 
+      if (type === 'done' || type === 'model_update') {
+        this.retryFailedWakeups(type, { sessionId });
+      }
+
       const outcome = this.workerLifecycle.observeWorkerChatEvent(raw, isChinese);
       if (outcome.statusChange) {
         this.handleWorkerStatusChange(outcome.statusChange);
@@ -3016,18 +3058,26 @@ export class BotsService {
 
     if (!shouldWakeCoordinator) return;
 
+    const wakeupEntry: HeldWorkerWakeup = {
+      workerThreadId: worker.threadId,
+      workerTitle: worker.title,
+      kind,
+      detail,
+      wakeupMessage,
+      originSessionId: worker.originSessionId,
+      originGroupId: worker.originGroupId,
+      originChannelBinding: worker.originChannelBinding,
+      queuedAt: now,
+      reason: 'paused',
+      attempts: 0,
+      lastError: null,
+      nextRetryAt: null,
+      lastAttemptAt: null,
+      workerTurnGeneration: worker.turnGeneration,
+    };
+
     if (bot.paused) {
-      this.workerLifecycle.holdWakeup(bot.id, {
-        workerThreadId: worker.threadId,
-        workerTitle: worker.title,
-        kind,
-        detail,
-        wakeupMessage,
-        originSessionId: worker.originSessionId,
-        originGroupId: worker.originGroupId,
-        originChannelBinding: worker.originChannelBinding,
-        queuedAt: now,
-      });
+      this.workerLifecycle.holdWakeup(bot.id, wakeupEntry);
       return;
     }
 
@@ -3040,17 +3090,7 @@ export class BotsService {
         wakeupMessage,
       });
       if (groupStatus === 'paused') {
-        this.workerLifecycle.holdWakeup(bot.id, {
-          workerThreadId: worker.threadId,
-          workerTitle: worker.title,
-          kind,
-          detail,
-          wakeupMessage,
-          originSessionId: worker.originSessionId,
-          originGroupId: worker.originGroupId,
-          originChannelBinding: worker.originChannelBinding,
-          queuedAt: now,
-        });
+        this.workerLifecycle.holdWakeup(bot.id, wakeupEntry);
         return;
       }
       if (groupStatus === 'delivered') {
@@ -3070,20 +3110,134 @@ export class BotsService {
       }
     }
 
-    void this.deliverWorkerWakeupToCoordinatorSession(bot, worker.originGroupId ? null : worker.originSessionId, worker.originChannelBinding, worker.threadId, wakeupMessage);
+    void this.deliverWorkerWakeupToCoordinatorSession(
+      bot,
+      worker.originGroupId ? null : worker.originSessionId,
+      worker.originChannelBinding,
+      [wakeupEntry],
+    );
   }
 
-  private flushHeldWakeupsForBot(bot: BotDetail): void {
+  private wakeupRetryBackoffMs(): readonly number[] {
+    const custom = this.deps.wakeupRetryBackoffMs;
+    if (Array.isArray(custom) && custom.length > 0) {
+      return custom;
+    }
+    return DEFAULT_WAKEUP_RETRY_BACKOFF_MS;
+  }
+
+  private clearWakeupRetryTimer(): void {
+    if (this.wakeupRetryTimer) {
+      clearTimeout(this.wakeupRetryTimer);
+      this.wakeupRetryTimer = null;
+    }
+  }
+
+  private scheduleWakeupRetryTimer(): void {
+    this.clearWakeupRetryTimer();
+    if (this.closed) return;
+    const now = (this.deps.now ?? Date.now)();
+    let earliestRetryAt: number | null = null;
+    for (const bot of this.readAllRecordsRaw()) {
+      if (bot.paused) continue;
+      for (const entry of this.workerLifecycle.listHeldWakeups(bot.id)) {
+        if (entry.reason !== 'delivery_failed') continue;
+        if (typeof entry.nextRetryAt !== 'number' || !Number.isFinite(entry.nextRetryAt)) continue;
+        if (this.workerLifecycle.isHeldWakeupSuperseded(entry)) continue;
+        if (now - entry.queuedAt > MAX_HELD_WAKEUP_AGE_MS) continue;
+        if (earliestRetryAt === null || entry.nextRetryAt < earliestRetryAt) {
+          earliestRetryAt = entry.nextRetryAt;
+        }
+      }
+    }
+    if (earliestRetryAt === null) return;
+    const delayMs = Math.max(10, earliestRetryAt - now);
+    this.wakeupRetryTimer = setTimeout(() => {
+      this.wakeupRetryTimer = null;
+      this.flushDueFailedWakeups();
+    }, delayMs);
+    this.wakeupRetryTimer.unref?.();
+  }
+
+  private flushDueFailedWakeups(): void {
+    if (this.closed) return;
+    const now = (this.deps.now ?? Date.now)();
+    for (const record of this.readAllRecordsRaw()) {
+      if (record.paused) continue;
+      const due = this.workerLifecycle.drainHeldWakeups(
+        record.id,
+        entry => entry.reason === 'delivery_failed'
+          && typeof entry.nextRetryAt === 'number'
+          && Number.isFinite(entry.nextRetryAt)
+          && entry.nextRetryAt <= now + 5,
+      );
+      if (due.length === 0) continue;
+      const detail = this.get(record.id);
+      if (!detail || detail.paused) continue;
+      this.deliverHeldWakeupEntries(detail, due);
+    }
+    this.scheduleWakeupRetryTimer();
+  }
+
+  retryFailedWakeups(
+    trigger = 'recovery',
+    options?: { sessionId?: string; botId?: string; resetAttempts?: boolean },
+  ): number {
+    if (this.closed) return 0;
+    this.ensureExistingWorkerLedgersHydrated();
+    const targetSessionId = options?.sessionId?.trim() || '';
+    const targetBotId = options?.botId?.trim() || '';
+    const resetAttempts = options?.resetAttempts === true;
+    const records = targetBotId
+      ? this.readAllRecordsRaw().filter(record => record.id === targetBotId)
+      : this.readAllRecordsRaw();
+    let totalQueued = 0;
+    for (const record of records) {
+      if (record.paused) continue;
+      const held = this.workerLifecycle.listHeldWakeups(record.id);
+      if (!held.some(entry => entry.reason === 'delivery_failed')) continue;
+      const drained = this.workerLifecycle.drainHeldWakeups(record.id, entry => {
+        if (entry.reason !== 'delivery_failed') return false;
+        if (!resetAttempts && (entry.attempts ?? 0) >= MAX_TOTAL_WAKEUP_ATTEMPTS) return false;
+        if (!targetSessionId) return true;
+        const effectiveTarget = entry.originGroupId ? (record.homeSessionId ?? '') : (entry.originSessionId.trim() || record.homeSessionId || '');
+        return effectiveTarget === targetSessionId || record.homeSessionId === targetSessionId;
+      });
+      if (drained.length === 0) continue;
+      const detail = this.get(record.id);
+      if (!detail || detail.paused) continue;
+      const prepared = resetAttempts
+        ? drained.map(entry => ({ ...entry, attempts: 0, nextRetryAt: null }))
+        : drained;
+      totalQueued += prepared.length;
+      this.deps.log?.(`retrying ${prepared.length} failed bot worker wakeup(s) for ${detail.id} (${trigger})`);
+      this.deliverHeldWakeupEntries(detail, prepared);
+    }
+    this.scheduleWakeupRetryTimer();
+    return totalQueued;
+  }
+
+  private flushHeldWakeupsForBot(bot: BotDetail, options?: { resetAttempts?: boolean }): void {
     const held = this.workerLifecycle.drainHeldWakeups(bot.id);
     if (held.length === 0) return;
+    const prepared = options?.resetAttempts
+      ? held.map(entry => ({ ...entry, attempts: 0, nextRetryAt: null }))
+      : held;
+    this.deliverHeldWakeupEntries(bot, prepared);
+    this.scheduleWakeupRetryTimer();
+  }
 
+  private deliverHeldWakeupEntries(bot: BotDetail, entries: HeldWorkerWakeup[]): void {
+    const now = (this.deps.now ?? Date.now)();
     const pendingByTarget = new Map<string, {
       preferredSessionId: string | null;
       channelBinding: JsonObject | null;
-      entries: typeof held;
+      entries: HeldWorkerWakeup[];
     }>();
 
-    for (const entry of held) {
+    for (const entry of entries) {
+      if (this.workerLifecycle.isHeldWakeupSuperseded(entry)) continue;
+      if (now - entry.queuedAt > MAX_HELD_WAKEUP_AGE_MS) continue;
       if (entry.originGroupId) {
         const groupStatus = this.groups.deliverWorkerOutcomeToGroup({
           groupId: entry.originGroupId,
@@ -3108,32 +3262,73 @@ export class BotsService {
       }
     }
 
-    const isChinese = this.isChineseLocale();
     for (const bucket of pendingByTarget.values()) {
-      if (bucket.entries.length === 1) {
-        const only = bucket.entries[0]!;
-        void this.deliverWorkerWakeupToCoordinatorSession(
-          bot,
-          bucket.preferredSessionId,
-          bucket.channelBinding,
-          only.workerThreadId,
-          only.wakeupMessage,
-        );
-        continue;
-      }
-      const latestEntry = bucket.entries[bucket.entries.length - 1]!;
-      const combinedHeader = isChinese
-        ? `以下 ${bucket.entries.length} 个后台任务在 Bot 暂停期间产生了更新，请一并汇总汇报给用户：`
-        : `The following ${bucket.entries.length} background tasks updated while this Bot was paused. Summarize them together for the user:`;
-      const combinedMessage = `${combinedHeader}\n\n${bucket.entries.map(item => item.wakeupMessage).join('\n\n---\n\n')}`;
       void this.deliverWorkerWakeupToCoordinatorSession(
         bot,
         bucket.preferredSessionId,
         bucket.channelBinding,
-        latestEntry.workerThreadId,
-        combinedMessage,
+        bucket.entries,
       );
     }
+  }
+
+  private formatWakeupEntriesMessage(entries: HeldWorkerWakeup[]): string {
+    if (entries.length === 1) {
+      return entries[0]!.wakeupMessage;
+    }
+    const isChinese = this.isChineseLocale();
+    const allPaused = entries.every(entry => entry.reason !== 'delivery_failed');
+    const combinedHeader = allPaused
+      ? (isChinese
+          ? `以下 ${entries.length} 个后台任务在 Bot 暂停期间产生了更新，请一并汇总汇报给用户：`
+          : `The following ${entries.length} background tasks updated while this Bot was paused. Summarize them together for the user:`)
+      : (isChinese
+          ? `以下 ${entries.length} 个后台任务产生了待同步的更新，请一并汇总汇报给用户：`
+          : `The following ${entries.length} background tasks have pending updates to report. Summarize them together for the user:`);
+    return `${combinedHeader}\n\n${entries.map(item => item.wakeupMessage).join('\n\n---\n\n')}`;
+  }
+
+  private reholdFailedWakeupEntries(bot: BotDetail, entries: HeldWorkerWakeup[], errorText: string): void {
+    const now = (this.deps.now ?? Date.now)();
+    const backoff = this.wakeupRetryBackoffMs();
+    const liveEntries = entries.filter(
+      entry => !this.workerLifecycle.isHeldWakeupSuperseded(entry)
+        && now - entry.queuedAt <= MAX_HELD_WAKEUP_AGE_MS,
+    );
+    if (liveEntries.length === 0) return;
+
+    if (isPermanentWakeupDeliveryError(errorText)) {
+      this.deps.log?.(`bot worker wakeup delivery failed permanently (${bot.id}): ${errorText}`);
+      return;
+    }
+
+    let maxAttempts = 0;
+    let nextDelayMs: number | null = null;
+    for (const entry of liveEntries) {
+      const attempts = (entry.attempts ?? 0) + 1;
+      maxAttempts = Math.max(maxAttempts, attempts);
+      const delayMs = !bot.paused && !this.closed && attempts <= backoff.length
+        ? backoff[attempts - 1]!
+        : null;
+      if (delayMs !== null && (nextDelayMs === null || delayMs < nextDelayMs)) {
+        nextDelayMs = delayMs;
+      }
+      this.workerLifecycle.holdWakeup(bot.id, {
+        ...entry,
+        reason: bot.paused ? 'paused' : 'delivery_failed',
+        attempts,
+        lastError: errorText.slice(0, 240),
+        lastAttemptAt: now,
+        nextRetryAt: delayMs !== null ? now + delayMs : null,
+      });
+    }
+    const retryNote = bot.paused
+      ? 'held until Bot resumes'
+      : nextDelayMs !== null
+        ? `retry scheduled in ${nextDelayMs}ms`
+        : 'timed retries exhausted, awaiting coordinator recovery';
+    this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}, attempt ${maxAttempts}): ${errorText}; ${retryNote}`);
+    this.scheduleWakeupRetryTimer();
   }
 
   private enqueueCoordinatorWakeupDelivery(targetKey: string, task: () => Promise<void>): Promise<void> {
@@ -3152,51 +3347,83 @@ export class BotsService {
     bot: BotDetail,
     preferredSessionId: string | null,
     channelBinding: JsonObject | null,
-    workerThreadId: string,
-    wakeupMessage: string,
+    entries: HeldWorkerWakeup[],
   ): Promise<void> {
     const queueKey = preferredSessionId?.trim() || bot.homeSessionId || `bot:${bot.id}`;
     return this.enqueueCoordinatorWakeupDelivery(queueKey, async () => {
+      const now = (this.deps.now ?? Date.now)();
+      const activeEntries = entries.filter(
+        entry => !this.workerLifecycle.isHeldWakeupSuperseded(entry)
+          && now - entry.queuedAt <= MAX_HELD_WAKEUP_AGE_MS,
+      );
+      if (activeEntries.length === 0) return;
+
       let armedTarget: string | null = null;
       try {
         const latestBot = this.get(bot.id);
         if (!latestBot) return;
+        if (latestBot.paused) {
+          for (const entry of activeEntries) {
+            this.workerLifecycle.holdWakeup(latestBot.id, {
+              ...entry,
+              reason: 'paused',
+              nextRetryAt: null,
+            });
+          }
+          return;
+        }
         const primaryTarget = preferredSessionId?.trim() || latestBot.homeSessionId || (await this.ensureHomeSession(latestBot.id)).sessionId;
         if (!primaryTarget) return;
-        if (channelBinding) {
-          this.workerLifecycle.armPendingChannelWakeup(primaryTarget, channelBinding);
-          armedTarget = primaryTarget;
-        }
+        const latestEntry = activeEntries[activeEntries.length - 1]!;
+        const wakeupMessage = this.formatWakeupEntriesMessage(activeEntries);
         const payload: DelegationDeliveryRequest = {
-          text: encodeDelegationEnvelope(wakeupMessage, workerThreadId),
+          text: encodeDelegationEnvelope(wakeupMessage, latestEntry.workerThreadId),
           botWorkerWakeup: true,
         };
-        let delivered = await this.deps.sessions.deliverDelegation(primaryTarget, payload);
-        if (!delivered.ok) {
-          if (channelBinding && armedTarget) {
+
+        const attemptDelivery = async (targetSessionId: string): Promise<DelegationDeliveryResult> => {
+          if (channelBinding) {
+            this.workerLifecycle.armPendingChannelWakeup(targetSessionId, channelBinding);
+            armedTarget = targetSessionId;
+          }
+          const result = await this.deps.sessions.deliverDelegation(targetSessionId, payload);
+          if (!result.ok && channelBinding && armedTarget) {
             this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
             armedTarget = null;
           }
-          if (preferredSessionId && latestBot.homeSessionId && preferredSessionId !== latestBot.homeSessionId) {
-            if (channelBinding) {
-              this.workerLifecycle.armPendingChannelWakeup(latestBot.homeSessionId, channelBinding);
-              armedTarget = latestBot.homeSessionId;
-            }
-            delivered = await this.deps.sessions.deliverDelegation(latestBot.homeSessionId, payload);
-            if (!delivered.ok && channelBinding && armedTarget) {
-              this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
-              armedTarget = null;
-            }
+          return result;
+        };
+
+        const attemptedTargets = new Set<string>([primaryTarget]);
+        let delivered = await attemptDelivery(primaryTarget);
+        if (!delivered.ok && preferredSessionId && latestBot.homeSessionId && !attemptedTargets.has(latestBot.homeSessionId)) {
+          attemptedTargets.add(latestBot.homeSessionId);
+          delivered = await attemptDelivery(latestBot.homeSessionId);
+        }
+        if (!delivered.ok && isMissingConversationError(delivered.error) && this.deps.sessions.threadRow) {
+          const ensured = await this.ensureHomeSession(latestBot.id);
+          if (ensured.sessionId && !attemptedTargets.has(ensured.sessionId)) {
+            attemptedTargets.add(ensured.sessionId);
+            this.workerLifecycle.retargetOriginSession(latestBot.id, primaryTarget, ensured.sessionId);
+            delivered = await attemptDelivery(ensured.sessionId);
           }
         }
         if (!delivered.ok) {
-          this.deps.log?.(`bot worker wakeup delivery failed (${latestBot.id}): ${delivered.error}`);
+          const postFailBot = this.get(bot.id);
+          if (postFailBot) {
+            this.reholdFailedWakeupEntries(postFailBot, activeEntries, delivered.error);
+          }
         }
       } catch (error) {
         if (channelBinding && armedTarget) {
           this.workerLifecycle.disarmPendingChannelWakeup(armedTarget, channelBinding);
         }
-        this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);
+        const postFailBot = this.get(bot.id);
+        if (postFailBot) {
+          this.reholdFailedWakeupEntries(postFailBot, activeEntries, String(error));
+        } else {
+          this.deps.log?.(`bot worker wakeup delivery failed (${bot.id}): ${String(error)}`);
+        }
       }
     });
   }

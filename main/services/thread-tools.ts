@@ -1453,6 +1453,10 @@ export class ThreadToolsService {
         this.assertTarget(args.threadId, caller);
         const staged = context.verifiedAttachments ?? await this.stageLocalAttachments(args.attachments, caller, check);
         check();
+        const targetWorkdir = attribution
+          ? await this.deps.sessions.directory(args.threadId).catch(() => '')
+          : '';
+        check();
         const delivered = await this.deps.sessions.deliverDelegation(args.threadId, {
           // The envelope is what the recipient MODEL reads; displayText is what
           // the recipient's owner sees, so protocol markup never reaches a human.
@@ -1477,7 +1481,6 @@ export class ThreadToolsService {
           throw new Error(delivered.error);
         }
         if (attribution) {
-          const targetWorkdir = await this.deps.sessions.directory(args.threadId).catch(() => '');
           this.deps.onBotThreadFollowUp?.(attribution.botId, {
             callerSessionId: caller,
             threadId: args.threadId,

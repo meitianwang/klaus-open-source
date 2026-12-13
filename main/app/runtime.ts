@@ -1044,7 +1044,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         setImmediate(() => {
           if (closing) return;
           void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error)));
-          if (changedSource) void sessions.retryCatalogModelUpdates(changedSource).catch(error => log.write('catalog-model-update-retry', String(error)));
+          if (changedSource) {
+            void sessions.retryCatalogModelUpdates(changedSource).catch(error => log.write('catalog-model-update-retry', String(error)));
+            bots?.retryFailedWakeups('catalog-changed');
+          }
         });
       }
       if (event.type === 'streamClosed') {
@@ -1066,6 +1069,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // engine connection is what retires a reconnecting/error state, never a
       // timer or a turn boundary.
       emit('engine:status', { status: 'ok' });
+      bots?.retryFailedWakeups('engine-attached');
       setImmediate(scheduleWorktreeCleanup);
       setImmediate(() => {
         if (!closing && accountReady) {
@@ -2566,6 +2570,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await configuration.markInferenceChanged(undefined, signedOut ? 'signed-out' : 'credential-changed');
       mobile?.notePreferencesChanged('auth_mode');
       setImmediate(() => { if (!closing) void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error))); });
+      if (!signedOut) setImmediate(() => { if (!closing) bots?.retryFailedWakeups('credential-changed'); });
       setImmediate(() => { if (!closing) void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error))); });
       setImmediate(() => { if (!closing) { void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); } });
     },
