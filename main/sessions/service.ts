@@ -299,8 +299,8 @@ export interface DelegationDeliveryRequest {
   displayText?: string;
   /** Optional model-only `<system-reminder>` notes delivered as isolated harness blocks. */
   systemReminders?: string[];
-  /** Optional local peer Bot provenance for `send_message_to_bot` deliveries. */
-  senderBot?: { id: string; name: string };
+  /** Optional local Resident Bot provenance for coordinator and peer-Bot deliveries. */
+  senderBot?: { id: string; name: string; role?: 'coordinator' | 'peer-bot' };
   /**
    * The external person whose agent authored an `external` delivery. It rides
    * the display snapshot so the recipient's transcript can show the sender's
@@ -5568,11 +5568,12 @@ export class SessionService {
     const attachmentMetadata: Record<string, Json> = displayAttachments.length ? { attachments: displayAttachments.map(item => ({ ...item })) } : {};
     const peerBotMetadata: Record<string, Json> = request.senderBot?.id
       ? {
-          origin: 'peer-bot',
+          origin: request.senderBot.role === 'coordinator' ? 'delegation' : 'peer-bot',
           senderBotId: request.senderBot.id,
           ...(request.senderBot.name ? { senderBotName: request.senderBot.name } : {}),
         }
       : {};
+    const deliveryReminders = request.external === true ? [] : (request.systemReminders ?? []);
     const { attachments: initialAttachments, ...initialMetadata } = initialDelegationMetadata(request.displayText ?? text, request.attachments);
     const deliveryMetadata: Record<string, Json> | undefined = request.external === true && typeof request.displayText === 'string'
       ? { externalFriendMessage: true, displayText: request.displayText, ...attachmentMetadata,
@@ -5596,7 +5597,7 @@ export class SessionService {
       if (this.closing) return { ok: false, error: 'The application is closing' };
       if (this.deps.state.isWorking(targetId)) {
         const priorTurnId = this.deps.state.runningSubmissionId(targetId);
-        const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, request.systemReminders);
+        const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, deliveryReminders);
         if (steered.ok || steered.unconfirmed || steered.removed) {
           return delegatedSteerResult(steered, archived, overridesRequested, lead);
         }
@@ -5622,7 +5623,7 @@ export class SessionService {
           ? await Promise.resolve(this.deps.botTurnContext(text, { ...(deliveryMetadata ?? {}), delegatedTurn: true }, targetId)).catch(() => '')
           : '';
         const baseInput = await this.materializeMessageInput(targetId, text, inlineMedia);
-        const input = appendSystemReminderBlocks(baseInput, [...(request.systemReminders ?? []), botTurnContext]);
+        const input = appendSystemReminderBlocks(baseInput, [...deliveryReminders, botTurnContext]);
         // The `delegation-` prefix tags this turn's identity, mirroring `channel-`
         // (IM turns) and `steer-` (follow-ups). A client-supplied submissionId
         // becomes the engine's turn id verbatim, so a delegated turn is then

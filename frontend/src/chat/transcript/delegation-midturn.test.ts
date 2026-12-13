@@ -11,7 +11,7 @@ import { describe, expect, test } from 'bun:test'
 ;(globalThis as any).window = { addEventListener: () => {}, currentLang: 'en', klaus: { media: { url: (p: string) => p } } }
 
 const { unitsFromMessages, foldUnits, segmentsFromBlocks, editTargetFor } = await import('./TranscriptView')
-const { encodeDelegationEnvelope, parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupMessage } = await import('../../../../contracts/thread-delegation')
+const { encodeDelegationEnvelope, parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupMessage, buildBotDelegationProvenanceReminder, stripTrailingHostSystemReminders } = await import('../../../../contracts/thread-delegation')
 const { deviceNameForHost, ensureDeviceNamesLoaded, requestDeviceName, setDeviceNamesForTest } = await import('../device-names')
 const { renderDelegationLabelHtml, renderDelegationLabelParsedHtml } = await import('./factories')
 
@@ -332,6 +332,64 @@ describe('Bot coordinator wakeups and trailing system reminders', () => {
     ])
     expect(flatUnits.filter(u => u.type === 'delegation')).toHaveLength(0)
     expect(flatUnits.find(u => u.type === 'tools')?.segment?.tools?.[0]?.output?.text).toBe('file-a.mp4')
+  })
+
+  test('host-verified Resident Bot and scheduled Bot provenance reminders are stripped cleanly on both structured and legacy flat delegation paths', () => {
+    const attendedReminder = buildBotDelegationProvenanceReminder({
+      botId: 'bot-media',
+      botName: '内容与自媒体 Bot',
+      sourceThreadId: 'bot-home-media',
+      unattended: false,
+      channel: 'coordinator',
+    })
+    const scheduledReminder = buildBotDelegationProvenanceReminder({
+      botId: 'bot-media',
+      botName: '内容与自媒体 Bot',
+      sourceThreadId: 'bot-cron-media',
+      unattended: true,
+      channel: 'coordinator',
+    })
+    const prompt = '主人已拍板，这个直接发布吧。'
+    const envelope = encodeDelegationEnvelope(prompt, 'bot-home-media')
+
+    // 1. Structured mid-turn tool result with isolated `harnessEnvelope: 'system-reminder'` block.
+    const structuredUnits = unitsFromMessages([
+      replayMessage([
+        {
+          type: 'tool_use',
+          id: 'call-render-1',
+          name: 'bash',
+          input: { command: 'echo ok' },
+          __result: {
+            content: [
+              { type: 'text', text: 'render done' },
+              { type: 'text', text: envelope },
+              { type: 'text', text: `<system-reminder>\n${attendedReminder}\n</system-reminder>`, harnessEnvelope: 'system-reminder' },
+            ],
+          },
+        },
+      ]),
+    ])
+    const structuredDelegations = structuredUnits.filter(u => u.type === 'delegation')
+    expect(structuredDelegations).toHaveLength(1)
+    expect(structuredDelegations[0]?.delegation?.input).toBe(prompt)
+    expect(structuredDelegations[0]?.msg?.text).not.toContain('[Host-Verified Resident Bot Coordinator]')
+    expect(structuredUnits.find(u => u.type === 'tools')?.segment?.tools?.[0]?.output?.text).toBe('render done')
+
+    // 2. Legacy flattened text with trailing `<system-reminder>` for both attended and scheduled Bot provenance.
+    const flatAttended = `${envelope}\n\n<system-reminder>\n${attendedReminder}\n</system-reminder>`
+    const flatScheduled = `${encodeDelegationEnvelope('定时巡检状态', 'bot-cron-media')}\n\n<system-reminder>\n${scheduledReminder}\n</system-reminder>`
+    expect(parseDelegationEnvelope(flatAttended)).toEqual({ sourceThreadId: 'bot-home-media', input: prompt })
+    expect(parseDelegationEnvelope(flatScheduled)).toEqual({ sourceThreadId: 'bot-cron-media', input: '定时巡检状态' })
+    expect(stripTrailingHostSystemReminders(`正文\n\n<system-reminder>\n${attendedReminder}\n</system-reminder>`)).toBe('正文')
+    expect(stripTrailingHostSystemReminders(`正文\n\n<system-reminder>\n${scheduledReminder}\n</system-reminder>`)).toBe('正文')
+
+    // 3. `renderDelegationLabelParsedHtml` resolves Bot name from explicit `localRender.senderBotName`.
+    const labelHtml = renderDelegationLabelParsedHtml(undefined, 'bot-group-session', {
+      senderBotId: 'bot-media',
+      senderBotName: '内容与自媒体 Bot',
+    })
+    expect(labelHtml).toContain('内容与自媒体 Bot')
   })
 })
 

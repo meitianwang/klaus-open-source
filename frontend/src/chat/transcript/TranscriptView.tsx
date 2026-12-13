@@ -4901,7 +4901,7 @@ function OverloadRetryRow({ sessionId, retryAfterMs }: { sessionId: string; retr
   )
 }
 
-function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationEnvelope; sessionId?: string }) {
+function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationEnvelope & { senderBotId?: string; senderBotName?: string }; sessionId?: string }) {
   useBotsState()
   useDeviceNamesVersion()
   const t = useT()
@@ -4920,9 +4920,9 @@ function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationE
     <div ref={row} className={`msg-group user delegation ${styles['external-sender-row']}`} data-external-sender="true">
       <RawHtml
         style={{ display: 'contents' }}
-        html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId)
+        html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId, delegation)
           + `<div class="${styles['user-row-main']}">`
-          + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId)
+          + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId, delegation)
           + bubbleHtml + '</div>'}
       />
     </div>

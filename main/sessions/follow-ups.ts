@@ -73,7 +73,17 @@ export function followUpDelegationPayload(request: Pick<FollowUpRequest, 'delive
   if (object(request.displayMetadata)?.botWorkerWakeup === true) return undefined;
   const envelope = parseDelegationEnvelope(request.text);
   if (!envelope || isBotWorkerWakeupEnvelope(envelope)) return undefined;
-  return { input: envelope.input, sourceThreadId: envelope.sourceThreadId, ...(envelope.sourceHostId ? { sourceHostId: envelope.sourceHostId } : {}), ...(envelope.attachments?.length ? { attachments: envelope.attachments.map(item => ({ ...item })) } : {}) };
+  const meta = object(request.displayMetadata);
+  const senderBotId = typeof meta?.senderBotId === 'string' && meta.senderBotId.trim() ? meta.senderBotId.trim() : undefined;
+  const senderBotName = typeof meta?.senderBotName === 'string' && meta.senderBotName.trim() ? meta.senderBotName.trim() : undefined;
+  return {
+    input: envelope.input,
+    sourceThreadId: envelope.sourceThreadId,
+    ...(envelope.sourceHostId ? { sourceHostId: envelope.sourceHostId } : {}),
+    ...(envelope.attachments?.length ? { attachments: envelope.attachments.map(item => ({ ...item })) } : {}),
+    ...(senderBotId ? { senderBotId } : {}),
+    ...(senderBotName ? { senderBotName } : {}),
+  };
 }
 
 /** One bounded observer per engine connection; uncertainty never discards a late receipt. */

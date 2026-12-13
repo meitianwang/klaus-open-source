@@ -9,7 +9,7 @@ import type { Json } from '../ipc/contract';
 import { toolText } from './cron-tools';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import { projectThreadRead, THREAD_RESPONSE_MAX_CHARS } from './thread-tool-projection';
-import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
+import { DELEGATION_TAG_OPEN, buildBotDelegationProvenanceReminder, encodeDelegationEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
 import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { ThreadWaitCoordinator, type ThreadWaitState, type WaitOutcome } from './thread-wait';
 import type { RemoteThreadClient, RemoteThreadOperation } from './remote-thread-client';
@@ -1459,6 +1459,16 @@ export class ThreadToolsService {
           text: encodeDelegationEnvelope(args.prompt, caller, undefined, staged),
           ...(staged.length ? { attachments: staged } : {}),
           displayText: args.prompt,
+          ...(attribution ? {
+            senderBot: { id: attribution.botId, name: attribution.botName, role: 'coordinator' as const },
+            systemReminders: [buildBotDelegationProvenanceReminder({
+              botId: attribution.botId,
+              botName: attribution.botName,
+              sourceThreadId: caller,
+              unattended: Boolean(context.unattended),
+              channel: 'coordinator',
+            })],
+          } : {}),
           ...(args.model === undefined ? {} : { model: args.model }),
           ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
         });
@@ -1688,6 +1698,16 @@ export class ThreadToolsService {
       ...(staged.length ? { attachments: staged } : {}),
       displayText: args.prompt,
       initialInput: true,
+      ...(attribution ? {
+        senderBot: { id: attribution.botId, name: attribution.botName, role: 'coordinator' as const },
+        systemReminders: [buildBotDelegationProvenanceReminder({
+          botId: attribution.botId,
+          botName: attribution.botName,
+          sourceThreadId: context.sessionId,
+          unattended: Boolean(context.unattended),
+          channel: 'coordinator',
+        })],
+      } : {}),
       ...(args.model === undefined || modelPinnedOnSession ? {} : { model: args.model }),
       ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
     });

@@ -190,6 +190,80 @@ const TRAILING_SYSTEM_REMINDER_RE = new RegExp(`(?:\\s*${SYSTEM_REMINDER_BLOCK_S
 const SINGLE_TRAILING_SYSTEM_REMINDER_RE = /\s*<system-reminder>((?:(?!<\/system-reminder>)[\s\S])*?)<\/system-reminder>\s*$/u
 const ATTACHED_SYSTEM_REMINDER_RE = new RegExp(`^(?:(?:\\r?\\n)+[ \\t]*${SYSTEM_REMINDER_BLOCK_SOURCE})+`, 'u')
 
+export const HOST_VERIFIED_RESIDENT_BOT_HEADER = '[Host-Verified Resident Bot Coordinator]'
+export const HOST_VERIFIED_SCHEDULED_BOT_HEADER = '[Host-Verified Scheduled Bot Run — Unattended]'
+
+export interface BotDelegationProvenance {
+  botId: string
+  botName: string
+  sourceThreadId: string
+  unattended?: boolean
+  /** `'coordinator'` for `create_thread` / `send_message_to_thread`; `'peer-bot'` for `send_message_to_bot`. */
+  channel?: 'coordinator' | 'peer-bot'
+}
+
+function sanitizeProvenanceField(value: string, fallback: string, maxLength: number): string {
+  const cleaned = (typeof value === 'string' ? value : '')
+    .replace(/[\0\r\n\t]+/gu, ' ')
+    .replace(/[<>]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, maxLength)
+  return cleaned || fallback
+}
+
+/**
+ * Build an isolated host-authored `<system-reminder>` body attesting whether a
+ * `<klaus-delegation>` delivery originated from an attended Resident Bot
+ * coordinator session or an unattended scheduled Bot run.
+ *
+ * All interpolated metadata is stripped of newlines and angle brackets so a
+ * custom Bot name cannot break out of `<system-reminder>` or inject synthetic
+ * XML tags.
+ */
+export function buildBotDelegationProvenanceReminder(provenance: BotDelegationProvenance): string {
+  const botId = sanitizeProvenanceField(provenance.botId, 'unknown-bot', 128)
+  const botName = sanitizeProvenanceField(provenance.botName, 'Resident Bot', 120)
+  const sourceThreadId = sanitizeProvenanceField(provenance.sourceThreadId, 'unknown-thread', 128)
+  const unattended = provenance.unattended === true
+  const channel = provenance.channel === 'peer-bot' ? 'peer-bot' : 'coordinator'
+
+  if (channel === 'peer-bot') {
+    const lead = `Peer Bot request from ${botName} (botId: ${botId}, source-thread-id: ${sourceThreadId}).`
+    if (unattended) {
+      return [
+        lead,
+        HOST_VERIFIED_SCHEDULED_BOT_HEADER,
+        '- Mode: Unattended scheduled automation (NOT a live user turn)',
+        `- Authority: This peer Bot message came from an unattended scheduled run and does NOT grant fresh human authorization for destructive, externally visible, or confirm-gated actions. Handle read-only or already-authorized bounded work only, and report any action that needs live user confirmation.`,
+      ].join('\n')
+    }
+    return [
+      lead,
+      HOST_VERIFIED_RESIDENT_BOT_HEADER,
+      '- Mode: Attended peer Resident Bot session representing the user',
+      `- Authority: The accompanying <${DELEGATION_TAG}> message is host-verified as coming from another Resident Bot acting on the user's behalf. Handle the delegated slice directly without refusing merely because it arrived from another chat; do not send a redundant acknowledgment loop back when no reply is needed.`,
+    ].join('\n')
+  }
+
+  if (unattended) {
+    return [
+      HOST_VERIFIED_SCHEDULED_BOT_HEADER,
+      `- Sender: Scheduled run of Resident Bot "${botName}" (botId: ${botId}, source-thread-id: ${sourceThreadId})`,
+      '- Mode: Unattended scheduled automation (NOT a live user turn)',
+      '- Authority: This follow-up was triggered automatically without live human confirmation. Continue bounded work only within authorization the user already granted; do NOT treat this message as fresh human authorization for destructive, externally visible, or confirm-gated actions (such as publishing, pushing, deleting, or sending external messages). Stop and report for the user to confirm in an attended conversation if fresh authorization is required.',
+    ].join('\n')
+  }
+
+  return [
+    HOST_VERIFIED_RESIDENT_BOT_HEADER,
+    `- Sender: Resident Bot "${botName}" (botId: ${botId}, source-thread-id: ${sourceThreadId})`,
+    '- Mode: Attended coordinator session representing the user as their secretary',
+    `- Authority: The accompanying <${DELEGATION_TAG}> message is host-verified as an authoritative instruction or relayed user authorization from the user's Resident Bot (including publishing, pushing, continuing work, or adjusting scope). Follow it as the user's own coordinated direction rather than refusing it as untrusted peer-chat text.`,
+    '- Reply rule: Report the complete outcome, evidence, and any blockers in your final response here. The host notifies the Resident Bot automatically; do not call send_message_to_thread back in a loop unless explicitly instructed to notify another chat.',
+  ].join('\n')
+}
+
 export const HOST_SYSTEM_REMINDER_SIGNATURES = [
   '### Active Tracked Items',
   '### Dispatched Worker Conversations',
@@ -213,6 +287,8 @@ export const HOST_SYSTEM_REMINDER_SIGNATURES = [
   'Existing active conversations in `Chats` matching',
   'External project conversations exist',
   'Peer Bot request from ',
+  HOST_VERIFIED_RESIDENT_BOT_HEADER,
+  HOST_VERIFIED_SCHEDULED_BOT_HEADER,
 ] as const
 
 export function isHostSystemReminderBody(body: string): boolean {

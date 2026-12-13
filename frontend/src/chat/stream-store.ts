@@ -111,7 +111,7 @@ type LiveUnitValue =
   // verdict (follow_up_status.delegation) is the only frame that knows the
   // message landed. Appended at the stream tail, i.e. at its arrival position,
   // so a message steered in mid-turn shows where it arrived.
-  | { type: 'live-delegation'; key: string; messageId: string; delegation: DelegationEnvelope }
+  | { type: 'live-delegation'; key: string; messageId: string; delegation: DelegationEnvelope & { senderBotId?: string; senderBotName?: string } }
 
 export type LiveUnit = LiveUnitValue & { turnId?: string; inference?: InferenceSnapshot; pendingUserTurn?: string; optimisticUser?: boolean; goalCompletion?: import('./transcript/goal-completion').GoalCompletionSummary }
 

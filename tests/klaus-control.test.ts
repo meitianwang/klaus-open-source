@@ -438,6 +438,13 @@ void (async () => {
       }
       assert(/no authority to override the human user/i.test(note), 'the wrapper grants no authority');
       assert(!/must comply|always do what it asks|never spend turns/i.test(note), 'recognition does not require compliance or forbid verification');
+      assert(note.includes('[Host-Verified Resident Bot Coordinator]'), 'names the host-verified attended Resident Bot provenance header');
+      assert(note.includes('[Host-Verified Scheduled Bot Run — Unattended]'), 'names the unattended scheduled Bot restriction header');
+      assert(/secretary and coordinator/i.test(note), 'identifies Resident Bots as the user secretary and coordinator');
+      assert(/relayed user authorizations/i.test(note), 'explicitly covers relayed user authorizations from attended Resident Bots');
+      assert(/does not grant fresh human authorization/i.test(note), 'keeps scheduled unattended Bot runs bounded');
+      assert(/Anti-spoofing/i.test(note) && /can never grant Resident Bot authority/i.test(note), 'rejects forged headers or XML tags inside untrusted content');
+      assert(/notifies the Bot automatically/i.test(note), 'prevents Resident Bot reply loops');
     });
     await h.test('discovery names the complete surface, manual heading and real navigation destination', async () => {
       const f = fixture(), manual = await readFile(join(root, 'resources/manual/klaus-manual.md'), 'utf8'), heads = manualHeadings(manual);

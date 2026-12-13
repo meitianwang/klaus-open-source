@@ -1225,7 +1225,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const context = hostToolContext(engineId, signal);
     context.assertCurrent();
     if (!bots) throw new Error('Bots service is unavailable.');
-    return bots.executeSendMessageToBot(args, context.sessionId, () => context.assertCurrent());
+    return bots.executeSendMessageToBot(args, context.sessionId, () => context.assertCurrent(), {
+      unattended: context.unattended,
+    });
   });
   dynamicTools.register(BOT_MANAGE_ITEM_TOOL_SPEC, async (args, engineId, signal) => {
     const context = hostToolContext(engineId, signal);

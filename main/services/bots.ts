@@ -6,7 +6,7 @@ import type { BotReference } from '../../shared/composer-reference-scan';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
-import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope } from '../../contracts/thread-delegation';
+import { DELEGATION_TAG_OPEN, buildBotDelegationProvenanceReminder, encodeDelegationEnvelope } from '../../contracts/thread-delegation';
 import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { cronToolScheduleLabel, toolText } from './cron-tools';
 import { object, string, type JsonObject } from './service-types';
@@ -1379,6 +1379,7 @@ export class BotsService {
     workerModel: string | null;
     homeSessionId: string | null;
   } | null {
+    if (this.isLookAroundSession(callerSessionId) || this.isTidyUpSession(callerSessionId)) return null;
     const bot = this.coordinatorBotForSession(callerSessionId);
     if (!bot) return null;
     return {
@@ -3493,7 +3494,12 @@ export class BotsService {
     return toolText('Unsupported action. Expected list, upsert, delete, or forget_work.', false);
   }
 
-  async executeSendMessageToBot(rawArgs: Json, callerSessionId: string, check: () => void): Promise<Json> {
+  async executeSendMessageToBot(
+    rawArgs: Json,
+    callerSessionId: string,
+    check: () => void,
+    options?: { unattended?: boolean },
+  ): Promise<Json> {
     check();
     const args = object(rawArgs);
     const targetBotId = typeof args?.botId === 'string' ? args.botId.trim() : '';
@@ -3506,7 +3512,9 @@ export class BotsService {
       const available = this.list().bots.map(item => `${item.id} (${item.name})`).join(', ');
       return toolText(`Unknown botId "${targetBotId}". Available Bots: ${available || 'none'}.`, false);
     }
-    const callerBot = this.coordinatorBotForSession(callerSessionId);
+    const callerBot = (this.isLookAroundSession(callerSessionId) || this.isTidyUpSession(callerSessionId))
+      ? null
+      : this.coordinatorBotForSession(callerSessionId);
     if (callerBot?.id === targetBot.id || targetBot.homeSessionId === callerSessionId) {
       return toolText('A Bot cannot call send_message_to_bot on itself.', false);
     }
@@ -3526,7 +3534,13 @@ export class BotsService {
       displayText: prompt,
       ...(callerBot ? {
         senderBot: { id: callerBot.id, name: callerBot.name },
-        systemReminders: [`Peer Bot request from ${callerBot.name} (botId: ${callerBot.id}).`],
+        systemReminders: [buildBotDelegationProvenanceReminder({
+          botId: callerBot.id,
+          botName: callerBot.name,
+          sourceThreadId: callerSessionId,
+          unattended: Boolean(options?.unattended),
+          channel: 'peer-bot',
+        })],
       } : {}),
     });
     if (!delivered.ok) {
