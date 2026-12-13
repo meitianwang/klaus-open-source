@@ -65,7 +65,7 @@ async function buildInstaller({ bundle, source, output, identity, edition, work,
     if (nsisArchive) {
       if (platform !== 'win32') throw new Error('NSIS archive is only used for Windows');
       nsis = prepareNsisBundle(nsisArchive, output);
-      process.env.ELECTRON_BUILDER_NSIS_DIR = nsis.directory; process.env.ELECTRON_BUILDER_NSIS_RESOURCES_DIR = nsis.directory;
+      process.env.ELECTRON_BUILDER_NSIS_DIR = nsis.builderDir; process.env.ELECTRON_BUILDER_NSIS_RESOURCES_DIR = nsis.directory;
     }
     return await build({ projectDir: desktopRoot, prepackaged: bundle, targets: (platform === 'darwin' ? Platform.MAC : Platform.WINDOWS).createTarget(platform === 'darwin' ? 'dmg' : 'nsis', arch === 'arm64' ? Arch.arm64 : Arch.x64), publish: 'never', config });
   } finally {

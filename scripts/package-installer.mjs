@@ -40,7 +40,7 @@ try {
   if (values['nsis-archive']) {
     if (platform !== 'win32') throw new Error('--nsis-archive is only used for Windows installers');
     nsis = prepareNsisBundle(resolve(values['nsis-archive']), stage);
-    process.env.ELECTRON_BUILDER_NSIS_DIR = nsis.directory;
+    process.env.ELECTRON_BUILDER_NSIS_DIR = nsis.builderDir;
     process.env.ELECTRON_BUILDER_NSIS_RESOURCES_DIR = nsis.directory;
   }
   const artifacts = await build({ projectDir: app, prepackaged: bundle, targets: (platform === 'darwin' ? Platform.MAC : Platform.WINDOWS).createTarget(platform === 'darwin' ? 'zip' : 'nsis', arch === 'arm64' ? Arch.arm64 : Arch.x64), publish: 'never', config });

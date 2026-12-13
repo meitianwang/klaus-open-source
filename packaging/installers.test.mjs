@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { deepEqual, equal, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { ELECTRON_NSIS_GUID, FIXTURE_NSIS_GUID, installerConfiguration, macDmgConfiguration, prepareNsisBundle } from './installers.mjs';
+import { ELECTRON_NSIS_GUID, FIXTURE_NSIS_GUID, installerConfiguration, macDmgConfiguration, nsisBuilderLayout, prepareNsisBundle } from './installers.mjs';
 
 const input = { version: '1.2.3', electronVersion: '44.2.0', output: '/fixture/out', assets: '/fixture/assets' };
 test('macOS updates use a versioned architecture-specific Electron ZIP', () => {
@@ -87,5 +87,21 @@ test('an offline installer toolset cannot bypass the pinned official checksum', 
   try {
     const archive = join(directory, 'fake.tar.gz'); writeFileSync(archive, 'untrusted executable');
     throws(() => prepareNsisBundle(archive, directory), /pinned official toolset/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+test('the builder toolset directory resolves to the direct makensis executable layout', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'klaus-nsis-layout-'));
+  try {
+    writeFileSync(join(directory, 'makensis.cmd'), '@echo off\r\n');
+    writeFileSync(join(directory, 'elevate.exe'), 'elevate');
+    mkdirSync(join(directory, 'windows', 'Bin'), { recursive: true });
+    mkdirSync(join(directory, 'windows', 'Plugins'), { recursive: true });
+    writeFileSync(join(directory, 'windows', 'Bin', 'makensis.exe'), 'makensis');
+    equal(nsisBuilderLayout(directory), join(directory, 'windows'));
+    equal(existsSync(join(directory, 'windows', 'elevate.exe')), true, 'elevate.exe is copied beside the builder directory');
+    rmSync(join(directory, 'windows', 'Bin', 'makensis.exe'));
+    throws(() => nsisBuilderLayout(directory), /direct makensis executable layout/);
+    rmSync(join(directory, 'makensis.cmd'));
+    throws(() => nsisBuilderLayout(directory), /documented toolset layout/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

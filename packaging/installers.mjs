@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { readFileSync, mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, existsSync, writeFileSync, copyFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { requireTarget } from './resources.mjs';
@@ -81,6 +81,27 @@ export function prepareInstallerInclude({ directory, assets, edition: id = DEFAU
 
 export const NSIS_TOOLSET = { version: '1.2.1', file: 'nsis-bundle-3.12.tar.gz', sha256: '56997fdefe25e7928a1a68b4583d08b240b66cf660234053b20131a74cc082f4', url: 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%401.2.1/nsis-bundle-3.12.tar.gz' };
 
+/**
+ * Resolve the extracted toolset directory that the builder's NSIS environment
+ * must point at. The builder prefers a legacy layout (`<dir>/Bin/makensis.exe`
+ * with `NSISDIR=<dir>`) and otherwise falls back to the bundle root's
+ * `makensis.cmd` entrypoint. That batch wrapper forwards `%*` to the real
+ * executable, and under the current cross-spawn batch escaping the embedded
+ * quotes of `-XVIAddVersionKey ... "..."` commands arrive doubled, which the
+ * NSIS command-line parser rejects as an unterminated string. The `windows/`
+ * subtree is the legacy layout (Bin/, Include/, Stubs/, Plugins/), so pointing
+ * the builder there spawns `makensis.exe` directly with backslash-escaped
+ * quotes it parses correctly. `elevate.exe` only exists at the bundle root;
+ * copy it beside the builder directory to keep that resolution intact.
+ */
+export function nsisBuilderLayout(directory) {
+  if (!existsSync(join(directory, 'makensis.cmd')) || !existsSync(join(directory, 'windows/Plugins'))) throw new Error('NSIS archive does not contain the documented toolset layout');
+  const builderDir = join(directory, 'windows');
+  if (!existsSync(join(builderDir, 'Bin', 'makensis.exe'))) throw new Error('NSIS archive does not contain the direct makensis executable layout');
+  if (existsSync(join(directory, 'elevate.exe')) && !existsSync(join(builderDir, 'elevate.exe'))) copyFileSync(join(directory, 'elevate.exe'), join(builderDir, 'elevate.exe'));
+  return builderDir;
+}
+
 /** Public offline toolset override, only after the pinned official archive checksum passes. */
 export function prepareNsisBundle(archive, parent) {
   if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== NSIS_TOOLSET.sha256) throw new Error('NSIS archive differs from the pinned official toolset');
@@ -91,7 +112,7 @@ export function prepareNsisBundle(archive, parent) {
     // normal filesystem meaning, independent of the caller's PATH.
     const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
     execFileSync(tar, ['-xzf', archive, '-C', directory, '--strip-components=1'], { stdio: 'pipe' });
-    if (!existsSync(join(directory, 'makensis.cmd')) || !existsSync(join(directory, 'windows/Plugins'))) throw new Error('NSIS archive does not contain the documented toolset layout');
-    return { directory, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
+    const builderDir = nsisBuilderLayout(directory);
+    return { directory, builderDir, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
   } catch (error) { rmSync(directory, { recursive: true, force: true }); throw error; }
 }
