@@ -220,8 +220,11 @@
         "turnErrorDetails",
         "agentNotifications",
         "goalCompletions",
-        "turnGoalMetadata"
+        "turnGoalMetadata",
+        "fileChanges"
       ],
+      "removedOptionalMetadata": "delete the previous field when the fresh capture omits it",
+      "fileChangePagination": "retain metadata from every page",
       "payloadRowsReplaced": false,
       "unknownBehavior": "conservative full re-read; absence is never an error",
       "poisonedCaptureOverride": true,

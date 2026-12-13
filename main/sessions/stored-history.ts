@@ -53,13 +53,14 @@ export async function captureStoredHistory(
   const MERGED_TURN_FIELDS = ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds'] as const;
   // A reuse capture starts from a retained full payload and refreshes ONLY these
   // fields from the metadata-only read; item rows and everything else stay put.
-  const FRESH_METADATA_FIELDS = [...MERGED_TURN_FIELDS, 'turnErrorDetails', 'agentNotifications', 'goalCompletions', 'turnGoalMetadata'] as const;
   const mergedMaps: Record<string, Record<string, Json>> = Object.fromEntries(MERGED_TURN_FIELDS.map(field => [field, {}]));
   const mergedErrorDetails: Record<string, Json> = {};
   let sawErrorDetails = false;
   const savedNotifications: Json[] = [];
   const goalCompletions = new Map<string, Json>();
   const turnGoalMetadata: Record<string, Json> = Object.create(null);
+  const fileChanges: Json[] = [];
+  let sawFileChanges = false;
   // All pages of one capture must agree on a single revision value. Agreement on
   // null is a uniformly unknown (legacy) engine; disagreement marks the whole
   // assembled snapshot as mixed and unusable for reuse.
@@ -98,6 +99,11 @@ export async function captureStoredHistory(
     }
     if (!Array.isArray(one.agentNotifications)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine omitted saved agent notifications');
     savedNotifications.push(...(Array.isArray(one.agentNotifications) ? one.agentNotifications : []));
+    if (one.fileChanges !== undefined) {
+      if (!Array.isArray(one.fileChanges)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned invalid saved file changes');
+      sawFileChanges = true;
+      fileChanges.push(...one.fileChanges);
+    }
     Object.assign(turnGoalMetadata, goalTurnMetadataMap(one.turnGoalMetadata));
     if (one.goalCompletions !== undefined && !Array.isArray(one.goalCompletions)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned invalid saved goal completions');
     for (const value of Array.isArray(one.goalCompletions) ? one.goalCompletions : []) {
@@ -111,7 +117,7 @@ export async function captureStoredHistory(
     cursor = next;
   }
   if (!reply) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned no history page');
-  reply = { ...reply, history: pages.reverse().flat(), ...mergedMaps, ...(sawErrorDetails ? { turnErrorDetails: mergedErrorDetails } : {}), agentNotifications: savedNotifications, ...(Object.keys(turnGoalMetadata).length ? { turnGoalMetadata } : {}), ...(goalCompletions.size ? { goalCompletions: [...goalCompletions.values()] } : {}) };
+  reply = { ...reply, history: pages.reverse().flat(), ...mergedMaps, ...(sawErrorDetails ? { turnErrorDetails: mergedErrorDetails } : {}), agentNotifications: savedNotifications, ...(Object.keys(turnGoalMetadata).length ? { turnGoalMetadata } : {}), ...(goalCompletions.size ? { goalCompletions: [...goalCompletions.values()] } : {}), ...(sawFileChanges ? { fileChanges } : {}) };
   for (const field of ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds']) {
     if (!object(reply[field])) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', `The engine omitted the stored history field ${field}`);
   }

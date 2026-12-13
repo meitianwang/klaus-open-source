@@ -123,11 +123,9 @@ export function mergeThreadHistoryMetadata(
   fresh: Record<string, Json>,
 ): Record<string, Json> {
   const merged: Record<string, Json> = { ...cached };
-  for (const field of ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds', 'turnErrorDetails']) {
+  for (const field of ['historyTurnIds', 'turnFinalMessageIds', 'turnStatuses', 'turnStartedAtMs', 'turnFinishedAtMs', 'turnDurations', 'turnCancelledTools', 'turnErrors', 'turnErrorKinds', 'turnErrorDetails', 'agentNotifications', 'goalCompletions', 'turnGoalMetadata', 'fileChanges']) {
     if (fresh[field] !== undefined) merged[field] = fresh[field];
-  }
-  for (const field of ['agentNotifications', 'goalCompletions', 'turnGoalMetadata']) {
-    if (fresh[field] !== undefined) merged[field] = fresh[field];
+    else delete merged[field];
   }
   return merged;
 }

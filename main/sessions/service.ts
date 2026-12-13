@@ -4599,11 +4599,11 @@ export class SessionService {
     // The cheap head probe decides: an equal token answers from the retained payload
     // immediately; a different token falls through to the bounded metadata-only
     // refresh below so the user never sees stale status/timing. A failed or absent
-    // head keeps the conservative behavior: serve what was proven fresh just now.
+    // head cannot prove a revision-aware capture and falls back to a full read.
     if (cached !== undefined) {
       const head = await this.threadHistoryRevision(rendererId, current);
-      if (head === null || threadHistoryRevision(cached.reply) === null) return cached.reply;
-      if (head === threadHistoryRevision(cached.reply)) {
+      if (threadHistoryRevision(cached.reply) === null) return cached.reply;
+      if (head !== null && head === threadHistoryRevision(cached.reply)) {
         revisionBase = { entry: cached, revision: head };
       }
     }

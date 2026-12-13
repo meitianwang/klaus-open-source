@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { SessionService, type EngineAttacherLike, type EngineClientLike } from '../main/sessions/service';
 import { HostState } from '../main/services/host-state';
-import { ThreadHistoryCache, threadHistoryMetrics, INVALIDATING_EVENT_TYPES } from '../main/sessions/thread-history-cache';
+import { ThreadHistoryCache, threadHistoryMetrics, INVALIDATING_EVENT_TYPES, mergeThreadHistoryMetadata } from '../main/sessions/thread-history-cache';
+import { captureStoredHistory } from '../main/sessions/stored-history';
 import { Harness, assert, assertDeepEqual, assertEqual, assertRejects, waitFor } from './harness';
 
 const h = new Harness();
@@ -403,6 +404,27 @@ function notLoadedReply(threadId: string, revision: string | null, statuses: Rec
   };
 }
 
+h.test('metadata refresh clears removed optional fields and replaces file changes', () => {
+  const rows = [assistantRow('a', 'retained body')];
+  const cached: Record<string, Json> = { history: rows, turnErrorDetails: { t: { message: 'old error' } },
+    goalCompletions: [{ goal: { goalId: 'old' } }], turnGoalMetadata: { t: { goalId: 'old' } }, fileChanges: [{ turnId: 'old' }] };
+  const fresh = storedReply([], 'conv') as Record<string, Json>;
+  fresh.fileChanges = [{ turnId: 'new' }];
+  const merged = mergeThreadHistoryMetadata(cached, fresh);
+  assertEqual(merged.history, rows, 'proven item payload retains its identity');
+  for (const field of ['turnErrorDetails', 'goalCompletions', 'turnGoalMetadata']) assertEqual(field in merged, false, field + ' is cleared rather than resurrected');
+  assertDeepEqual(merged.fileChanges, [{ turnId: 'new' }], 'file metadata comes from the fresh capture');
+});
+
+h.test('saved page assembly preserves file changes from every page', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    { ...storedReply([], 'conv') as Record<string, Json>, fileChanges: [{ turnId: 'new' }], page: { hasMore: true, nextCursor: 'older' } },
+    { ...storedReply([], 'conv') as Record<string, Json>, fileChanges: [{ turnId: 'old' }], page: { hasMore: false } },
+  ]);
+  const capture = await captureStoredHistory(client, 'conv', () => {});
+  assertDeepEqual(capture.reply.fileChanges, [{ turnId: 'new' }, { turnId: 'old' }], 'no page overwrites another page metadata');
+});
+
 h.test('a metadata-only move refreshes the cached transcript without re-transferring items', async () => {
   const client = new FakeClient();
   // The cheap head probes bracket ONE metadata-only walk; no full re-read happens.
@@ -490,6 +512,24 @@ h.test('a poisoned capture cannot use the revision window even when the token st
   assertEqual((second.messages as Json[]).length, 6, 'the event-driven invalidation stays authoritative over any token');
   assertEqual(client.sent('engine/readThreadHistory').length, 2, 'a poisoned read goes straight to the full capture');
   await service.shutdown();
+});
+
+h.test('an unknown current head cannot reuse a revision-aware payload inside its TTL', async () => {
+  const client = new FakeClient().replySequence('engine/readThreadHistory', [
+    storedReplyRev(FULL_ROWS, 'conv', 'rev-1'),
+    storedReplyRev([...FULL_ROWS, assistantRow('a3', 'new durable item')], 'conv', 'rev-2'),
+  ]).replySequence('engine/readThreadHistoryHead', [
+    { threadId: 'conv', itemsRevision: 'rev-1' }, { threadId: 'conv', itemsRevision: 'rev-1' },
+    { threadId: 'conv', itemsRevision: null }, { threadId: 'conv', itemsRevision: null },
+  ]);
+  const { service, state } = serviceWith(client, freshRoot());
+  state.rememberSession('conv', 'engine-1', {});
+  try {
+    await service.history('conv');
+    const reply = await service.history('conv') as Record<string, Json>;
+    assertEqual((reply.messages as Json[]).length, 6, 'unknown freshness must expose the newly persisted item');
+    assertEqual(client.sent('engine/readThreadHistory').length, 2, 'the TTL cannot replace missing revision evidence');
+  } finally { await service.shutdown(); }
 });
 
 h.test('a failing revision probe falls back without shrinking or poisoning the accepted result', async () => {
