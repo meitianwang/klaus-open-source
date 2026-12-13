@@ -603,6 +603,42 @@ fn antigravity_keychain_secret_reads_the_login_keychain_entry() {
 }
 
 #[test]
+fn antigravity_keychain_secret_prefers_unified_account_over_legacy_entry() {
+    let (_dir, store, keychain) = setup(Platform::MacOs);
+    keychain
+        .write(
+            "gemini",
+            "antigravity",
+            b"go-keyring-base64:eyJsZWdhY3kiOnRydWV9",
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_antigravity_keychain_secret(),
+        json!({"present": true, "raw": "go-keyring-base64:eyJsZWdhY3kiOnRydWV9"})
+    );
+
+    keychain
+        .write(
+            "gemini",
+            "antigravity-unified",
+            b"go-keyring-base64:eyJ1bmlmaWVkIjp0cnVlfQ==",
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_antigravity_keychain_secret(),
+        json!({"present": true, "raw": "go-keyring-base64:eyJ1bmlmaWVkIjp0cnVlfQ=="})
+    );
+
+    keychain
+        .write("gemini", "antigravity-unified", &[0xff])
+        .unwrap();
+    assert_eq!(
+        store.read_antigravity_keychain_secret(),
+        json!({"present": true, "error": "antigravity_local_unreadable"})
+    );
+}
+
+#[test]
 fn windows_local_claude_import_falls_back_to_system_credential_store_and_qoder_roaming_path() {
     let (dir, store, keychain) = setup(Platform::Windows);
     assert_eq!(store.read_local_claude_credential(), json!({"present": false}));

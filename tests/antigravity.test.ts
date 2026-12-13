@@ -64,6 +64,8 @@ h.test('keychain store feeds local adoption and its refusals stay actionable', a
   try {
     await rm(f.path);
     assert.deepEqual(await readAntigravityCredential(f.root, read({ present: true, raw: envelope })), { accessToken: 'keychain-access', refreshToken: 'keychain-refresh', expiresAt: Date.parse('2026-11-19T01:00:00Z'), account: 'keychain@example.invalid', authMethod: 'consumer' });
+    const unifiedEnvelope = `go-keyring-base64:${Buffer.from(JSON.stringify({ auth_method: 'consumer', unified: true, token: { access_token: 'unified-access', token_type: 'Bearer', refresh_token: 'unified-refresh', expiry: '2026-12-19T01:00:00+08:00' }, id_token_email: 'unified@example.invalid', writer_id: 'writer-fixture' })).toString('base64')}`;
+    assert.deepEqual(await readAntigravityCredential(f.root, read({ present: true, raw: unifiedEnvelope })), { accessToken: 'unified-access', refreshToken: 'unified-refresh', expiresAt: Date.parse('2026-12-19T01:00:00+08:00'), account: 'unified@example.invalid', authMethod: 'consumer' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: true, raw: 'go-keyring-base64:not-base64!!' })), { message: 'antigravity_local_unreadable' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_keychain_denied' })), { message: 'antigravity_local_keychain_denied' });
     await assert.rejects(readAntigravityCredential(f.root, read({ present: true, error: 'antigravity_local_platform_unsupported' })), { message: 'antigravity_local_platform_unsupported' });
