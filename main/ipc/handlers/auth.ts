@@ -114,8 +114,11 @@ export function registerAuthHandlers(registry: ChannelRegistry, deps: AccountDep
     return service.uploadAvatar(mime, bytes);
   }, 'auth');
   registry.register('codex-auth:status', () => service.codexStatus(), 'auth');
-  registry.register('codex-auth:models', async () => {
-    try { return object(await deps.request('codex/models', {})); }
+  registry.register('codex-auth:models', async ctx => {
+    const forceRefresh = object(ctx.args[0]).forceRefresh === true;
+    try {
+      return object(await deps.request('codex/models', forceRefresh ? { read: 'warm', forceRefresh: true } : {}));
+    }
     catch (error) { return { ok: false, error: errorMessage(error), models: [] }; }
   }, 'auth');
   registry.register('cursor-auth:status', async () => object(await deps.request('cursor/status', {})), 'auth');

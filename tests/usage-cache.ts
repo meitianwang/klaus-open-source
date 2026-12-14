@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
@@ -731,6 +731,142 @@ export function registerUsageCacheTests(h: Harness): void {
       assertEqual(activeMode, 'antigravity', 'cross-source lookup does not mutate active auth mode');
     } finally {
       await usage.close();
+    }
+  });
+
+  h.test('UsageService notifies onUsageRefreshed on live ok reads without firing on signed_out, errors, or cache hits', async () => {
+    const refreshed: Array<{ mode: string; force: boolean }> = [];
+    let codexStatus = 200;
+    let signedIn = true;
+    const usage = service({
+      authMode: () => 'codex',
+      codexAccessToken: async () => (signedIn ? { accessToken: 'tok', accountId: 'acct-1' } : undefined),
+      fetch: async () => new Response(
+        codexStatus === 200
+          ? JSON.stringify({ rate_limit: { primary_window: { used_percent: 12 } } })
+          : '{}',
+        { status: codexStatus },
+      ),
+      request: async method => {
+        if (method === 'antigravity/usage') {
+          return {
+            signedIn: true,
+            accounts: [{ id: 'ag-1', label: 'ag@example.test', isCurrent: true, state: 'ok', windows: [{ id: 'five-hour', usedPercent: 10 }] }],
+          };
+        }
+        return {};
+      },
+      onUsageRefreshed: (mode, options) => {
+        refreshed.push({ mode, force: options.force });
+        if (mode === 'codex' && options.force) throw new Error('background listener error must be swallowed');
+      },
+    });
+    try {
+      const okForced = provider(await usage.query(undefined, { force: true }));
+      assertEqual(okForced.state, 'ok', 'throwing onUsageRefreshed never breaks quota result');
+      assertDeepEqual(refreshed, [{ mode: 'codex', force: true }], 'forced ok read notifies listener with force:true');
+
+      codexStatus = 500;
+      const errored = provider(await usage.query(undefined, { force: true }));
+      assertEqual(errored.state, 'error', 'upstream 500 yields error state');
+      assertEqual(refreshed.length, 1, 'error quota read does not trigger catalog refresh');
+
+      signedIn = false;
+      const signedOut = provider(await usage.query(undefined, { force: true }));
+      assertEqual(signedOut.state, 'signed_out', 'signed out yields signed_out state');
+      assertEqual(refreshed.length, 1, 'signed_out quota read does not trigger catalog refresh');
+
+      const agFirst = provider(await usage.query(undefined, { source: 'antigravity' }));
+      assertEqual(agFirst.state, 'ok', 'initial Antigravity usage read succeeds');
+      const agCached = provider(await usage.query(undefined, { source: 'antigravity' }));
+      assertEqual(agCached.state, 'ok', 'second Antigravity usage read hits cache');
+      const agForced = provider(await usage.query(undefined, { source: 'antigravity', force: true }));
+      assertEqual(agForced.state, 'ok', 'forced Antigravity usage read bypasses cache');
+      assertDeepEqual(
+        refreshed.slice(1),
+        [{ mode: 'antigravity', force: false }, { mode: 'antigravity', force: true }],
+        'cache hit does not re-notify while live and forced reads notify with accurate force flag',
+      );
+    } finally {
+      await usage.close();
+    }
+  });
+
+  h.test('Codex auth lifecycle tags source:"codex", notifies on plan change during refresh, and cleans catalog cache on logout', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'klaus-codex-logout-'));
+    const configRoot = join(temp, 'config');
+    const homeDir = join(temp, 'home');
+    mkdirSync(configRoot, { recursive: true });
+    mkdirSync(join(homeDir, '.codex'), { recursive: true });
+    const events: Array<{ signedOut?: boolean; source?: string } | undefined> = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idToken = testJwt({
+      sub: 'user-plan',
+      email: 'plan@example.test',
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-same', chatgpt_user_id: 'user-plan', chatgpt_plan_type: 'free' },
+    });
+    const expiredFreeAccess = testJwt({
+      sub: 'user-plan',
+      iat: nowSec - 7200,
+      exp: nowSec - 60,
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-same', chatgpt_user_id: 'user-plan', chatgpt_plan_type: 'free' },
+    });
+    const upgradedProliteAccess = testJwt({
+      sub: 'user-plan',
+      iat: nowSec,
+      exp: nowSec + 7200,
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-same', chatgpt_user_id: 'user-plan', chatgpt_plan_type: 'prolite' },
+    });
+    writeFileSync(join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+      tokens: {
+        access_token: expiredFreeAccess,
+        refresh_token: 'rt-plan-1',
+        id_token: idToken,
+        account_id: 'acct-same',
+      },
+    }));
+    const catalogCachePath = join(configRoot, 'codex-model-catalog.json');
+    writeFileSync(catalogCachePath, JSON.stringify({ schemaVersion: 5, accountId: 'acct-same', clientVersion: '0.177.4', models: [] }));
+
+    const auth = new SubscriptionAuthService({
+      configRoot,
+      homeDir,
+      codexAuthUrl: 'https://auth.example.test',
+      request: async () => ({}),
+      openExternal: async () => {},
+      onAuthChanged: change => { events.push(change); },
+      fetch: async () => new Response(JSON.stringify({
+        access_token: upgradedProliteAccess,
+        refresh_token: 'rt-plan-2',
+        id_token: idToken,
+        expires_in: 7200,
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    try {
+      const imported = object(await auth.codexImportLocal());
+      assertEqual(imported.ok, true, 'import succeeds');
+      assertDeepEqual(events, [{ source: 'codex' }], 'import notifies with source:"codex"');
+
+      const refreshed = await auth.codexAccessToken();
+      assertEqual(refreshed?.accountId, 'acct-same', 'refresh keeps same accountId');
+      assertDeepEqual(
+        events,
+        [{ source: 'codex' }, { source: 'codex' }],
+        'plan upgrade on OAuth refresh notifies auth listeners even when accountId stays identical',
+      );
+
+      assertEqual(existsSync(catalogCachePath), true, 'disk catalog cache exists prior to logout');
+      const loggedOut = object(await auth.codexLogout());
+      assertEqual(loggedOut.ok, true, 'logout succeeds');
+      assertEqual(existsSync(catalogCachePath), false, 'logout removes stale codex-model-catalog.json');
+      assertDeepEqual(
+        events[events.length - 1],
+        { signedOut: true, source: 'codex' },
+        'logout notifies with signedOut:true and source:"codex"',
+      );
+    } finally {
+      await auth.close();
+      rmSync(temp, { recursive: true, force: true });
     }
   });
 }

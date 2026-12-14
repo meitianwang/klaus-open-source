@@ -39,6 +39,12 @@ export interface UsageDeps {
    * 30 minutes; tests shrink it.
    */
   keepAliveIntervalMs?: number;
+  /**
+   * Optional fire-and-forget hook triggered after a live quota read succeeds
+   * so the host can refresh the corresponding source's model catalog in the
+   * background without delaying the usage response.
+   */
+  onUsageRefreshed?: (mode: string, options: { force: boolean }) => void;
   /** Local account order and login generation; never used as authentication. */
   claudeCacheKey?: () => string | Promise<string>;
   /** Local Antigravity account queue order and credential generations; never embeds tokens. */
@@ -786,7 +792,7 @@ export class UsageService {
     const horizon = this.now() - 2 * this.keepAliveIntervalMs;
     for (const mode of ['bailian']) {
       if ((this.lastRead.get(mode) ?? 0) < horizon) continue;
-      try { await this.collect(undefined, mode); } catch { /* the next tick retries */ }
+      try { await this.collect(undefined, mode, false, true, false, true); } catch { /* the next tick retries */ }
     }
   }
   query(sessionId?: string, options?: { force?: boolean; allowRenewal?: boolean; source?: string }): Promise<Json> {
@@ -1112,6 +1118,7 @@ export class UsageService {
     forceRefresh = false,
     allowRenewal = true,
     readOnly = false,
+    fromKeepAlive = false,
   ): Promise<Json> {
     const mode = forcedMode ?? this.deps.authMode(sessionId); let provider: JsonObject;
     try {
@@ -1160,6 +1167,10 @@ export class UsageService {
       }
     } catch (error) { provider = { state: 'error', error: this.failure(error) }; }
     if (!readOnly) this.lastRead.set(mode, this.now());
+    if (!fromKeepAlive && provider.state === 'ok') {
+      try { this.deps.onUsageRefreshed?.(mode, { force: forceRefresh }); }
+      catch { /* background catalog refresh must never fail quota reads */ }
+    }
     this.abort.signal.throwIfAborted(); return { ok: true, snapshot: { mode, provider, fetchedAt: this.now() } };
   }
   private failure(error: unknown): string {

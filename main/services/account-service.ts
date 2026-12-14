@@ -20,7 +20,7 @@ export interface AccountDeps extends OAuthWindowHooks {
   push: ServicePush;
   onAuthChanged: (change?: { signedOut?: boolean }) => void | Promise<void>;
   onRegionChanged?: (region: ServerRegion) => void | Promise<void>;
-  onSubscriptionAuthChanged?: (change?: { signedOut?: boolean }) => void | Promise<void>;
+  onSubscriptionAuthChanged?: (change?: { signedOut?: boolean; source?: string }) => void | Promise<void>;
   fetch?: typeof fetch;
   subscriptionFetch?: SubscriptionAuthDeps['fetch'];
   serverUrl?: string;

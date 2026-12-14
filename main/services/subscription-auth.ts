@@ -1,6 +1,6 @@
 import type { OAuthWindowHooks } from './oauth-login-window';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import { homedir, release } from 'node:os';
 import { join } from 'node:path';
@@ -34,7 +34,7 @@ export interface SubscriptionAuthDeps extends OAuthWindowHooks {
   request: EngineRequest;
   openExternal: (url: string) => Promise<void>;
   credentials?: SubscriptionCredentials;
-  onAuthChanged: (change?: { signedOut?: boolean }) => void | Promise<void>;
+  onAuthChanged: (change?: { signedOut?: boolean; source?: string }) => void | Promise<void>;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   requestTimeoutMs?: number;
   loginTimeoutMs?: number;
@@ -126,6 +126,13 @@ function codexUserIdentity(input: { accessToken?: string; idToken?: string; emai
     || string(idClaims.sub)
     || string(accessClaims.sub)
     || (input.email ?? '').trim().toLowerCase();
+}
+function codexAccountPlanType(account: JsonObject): string {
+  const accessClaims = decodeTokenClaims(string(account.accessToken));
+  const idClaims = decodeTokenClaims(string(account.idToken));
+  const raw = string(object(accessClaims['https://api.openai.com/auth']).chatgpt_plan_type)
+    || string(object(idClaims['https://api.openai.com/auth']).chatgpt_plan_type);
+  return raw.trim().toLowerCase();
 }
 function tokenExpiry(tokens: JsonObject, accessToken: string, now = Date.now()): number | null {
   const duration = tokens.expires_in, exp = decodeTokenClaims(accessToken).exp;
@@ -562,10 +569,12 @@ export class SubscriptionAuthService {
       const accounts = object(store.accounts);
       if (nextId !== initial.key && Object.hasOwn(accounts, nextId)) throw new Error('Codex refresh conflicts with another stored account');
       delete accounts[initial.key];
-      accounts[nextId] = { ...account, accountId: nextId, ...(email ? { email } : {}), refreshToken: string(tokens.refresh_token) || refresh, accessToken, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(tokens, accessToken), updatedAt: Date.now() };
+      const prevPlan = codexAccountPlanType(account);
+      const nextAccount: JsonObject = { ...account, accountId: nextId, ...(email ? { email } : {}), refreshToken: string(tokens.refresh_token) || refresh, accessToken, ...(idToken ? { idToken } : {}), accessTokenExpiresAt: tokenExpiry(tokens, accessToken), updatedAt: Date.now() };
+      accounts[nextId] = nextAccount;
       this.check('codex', epoch); signal?.throwIfAborted();
       writePrivateJson(this.codexPath(), { ...store, accounts, defaultAccountId: nextId });
-      if (nextId !== accountId) await this.deps.onAuthChanged();
+      if (nextId !== accountId || prevPlan !== codexAccountPlanType(nextAccount)) await this.deps.onAuthChanged({ source: 'codex' });
       return { accessToken, accountId: nextId };
     });
   }
@@ -574,7 +583,7 @@ export class SubscriptionAuthService {
     try {
       this.check('codex', epoch);
       const configured = process.env.KLAUS_CODEX_CLIENT_VERSION?.trim() ?? '';
-      const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(configured) ? configured : '0.173.0';
+      const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(configured) ? configured : '0.177.4';
       const os = process.platform === 'darwin' ? 'Mac OS' : process.platform === 'win32' ? 'Windows' : process.platform === 'linux' ? 'Linux' : process.platform;
       const response = await this.post(this.codexUrl() + '/api/accounts/deviceauth/usercode', { client_id: CODEX_CLIENT_ID }, undefined, { 'User-Agent': `codex_cli_rs/${version} (${os} ${release()}; ${process.arch})` });
       this.check('codex', epoch);
@@ -631,7 +640,7 @@ export class SubscriptionAuthService {
   private storeCodex(tokens: JsonObject, epoch: number, imported: boolean): Promise<Json> {
     return this.writes.run(async (): Promise<Json> => {
       const published = this.publishCodex(tokens, epoch, imported);
-      await this.deps.onAuthChanged();
+      await this.deps.onAuthChanged({ source: 'codex' });
       return published;
     });
   }
@@ -672,7 +681,7 @@ export class SubscriptionAuthService {
         if (!localIsNewer) return undefined;
       }
       this.publishCodex(tokens, epoch, true, currentKey);
-      await this.deps.onAuthChanged();
+      await this.deps.onAuthChanged({ source: 'codex' });
       return this.currentCodexToken();
     } catch { return undefined; }
   }
@@ -692,7 +701,7 @@ export class SubscriptionAuthService {
       const exp = Number(decodeTokenClaims(access).exp) * 1000;
       if (!access || !Number.isFinite(exp) || exp <= Date.now() + 60_000) return false;
       this.publishCodex(tokens, epoch, true, previousKey);
-      await this.deps.onAuthChanged();
+      await this.deps.onAuthChanged({ source: 'codex' });
       return true;
     } catch { return false; }
   }
@@ -723,7 +732,8 @@ export class SubscriptionAuthService {
         const id = string(store.defaultAccountId) || (Object.keys(accounts).length === 1 ? Object.keys(accounts)[0]! : '');
         if (id) { delete accounts[id]; if (store.defaultAccountId === id) delete store.defaultAccountId; }
         writePrivateJson(this.codexPath(), { ...store, accounts });
-        await this.deps.onAuthChanged({ signedOut: true }); return { ok: true };
+        try { rmSync(join(this.configRoot, 'codex-model-catalog.json'), { force: true }); } catch { /* best-effort cache cleanup */ }
+        await this.deps.onAuthChanged({ signedOut: true, source: 'codex' }); return { ok: true };
       } catch (error) { return { ok: false, error: errorMessage(error) }; }
     });
   }

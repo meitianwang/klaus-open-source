@@ -2529,6 +2529,43 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   composer = composerService;
   let invalidateSubscriptionUsage = (): void => {};
+  const CATALOG_REFRESH_COOLDOWN_MS = 60_000;
+  const catalogRefreshInflight = new Map<string, Promise<void>>();
+  const catalogRefreshLastAt = new Map<string, number>();
+  const FORCE_CATALOG_REFRESH_SOURCES = new Set(['codex', 'cursor', 'antigravity']);
+  const WARM_CATALOG_REFRESH_SOURCES = new Set(['qoder', 'qwenwork', 'workbuddy', 'kimi', 'bailian', 'minimax', 'zhipu', 'ark', 'kiro', 'trae']);
+  const refreshSourceModelCatalogInBackground = (
+    rawSource: string,
+    refreshOptions?: { force?: boolean; signedOut?: boolean },
+  ): void => {
+    if (closing) return;
+    const source = rawSource.trim().toLowerCase();
+    const force = refreshOptions?.force === true;
+    const signedOut = refreshOptions?.signedOut === true;
+    const supportsForce = FORCE_CATALOG_REFRESH_SOURCES.has(source);
+    const supportsWarm = WARM_CATALOG_REFRESH_SOURCES.has(source);
+    if (!supportsForce && (!supportsWarm || signedOut)) return;
+    if (catalogRefreshInflight.has(source)) return;
+    const now = Date.now();
+    if (!force && now - (catalogRefreshLastAt.get(source) ?? 0) < CATALOG_REFRESH_COOLDOWN_MS) return;
+    catalogRefreshLastAt.set(source, now);
+    const method = `${source}/models`;
+    const params: Json = supportsForce
+      ? { read: signedOut ? 'cached' : 'warm', forceRefresh: true }
+      : { read: 'warm' };
+    const task = (async () => {
+      try {
+        await request(method, params);
+      } catch (error) {
+        if (!closing && !signedOut) {
+          log.write('model-catalog-refresh', JSON.stringify({ source, error: String(error) }));
+        }
+      } finally {
+        catalogRefreshInflight.delete(source);
+      }
+    })();
+    catalogRefreshInflight.set(source, task);
+  };
   const account = registerAuthHandlers(registry, {
     homeDir: options.externalAuthHomeDir,
     configRoot, request, push: emit, appVersion: app.getVersion(),
@@ -2573,6 +2610,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // background; sessions that fail under the new credential state settle
       // quietly rather than popping a model-selection toast.
       const signedOut = change?.signedOut === true;
+      if (change?.source === 'codex') {
+        setImmediate(() => refreshSourceModelCatalogInBackground('codex', { force: true, signedOut }));
+      }
       await configuration.markInferenceChanged(undefined, signedOut ? 'signed-out' : 'credential-changed');
       mobile?.notePreferencesChanged('auth_mode');
       setImmediate(() => { if (!closing) void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error))); });
@@ -2721,6 +2761,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onRenewal: url => {
       log.write('bailian-console-renewal', JSON.stringify({ outcome: 'opening' }));
       void shell.openExternal(url).catch(error => log.write('bailian-console-renewal', JSON.stringify({ outcome: 'failed', error: String(error) })));
+    },
+    onUsageRefreshed: (mode, refreshOptions) => {
+      refreshSourceModelCatalogInBackground(mode, { force: refreshOptions.force });
     },
     codexAccessToken: signal => account.subscriptions.codexAccessToken(signal),
     qwenworkRecover: () => account.subscriptions.qwenworkReadopt(),

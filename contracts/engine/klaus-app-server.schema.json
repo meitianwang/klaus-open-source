@@ -5533,6 +5533,24 @@
       },
       "result": true
     },
+    "engine/readThreadHistoryHead": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineReadThreadHistoryHeadParams",
+        "description": "Reads one thread's durable history head: inclusive backwards cursors plus the opaque item revision, without decoding any item payload.",
+        "type": "object",
+        "required": [
+          "threadId"
+        ],
+        "properties": {
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": true
+    },
     "engine/readThreadFileChanges": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -10534,6 +10552,11 @@
         "description": "`codex/models` params. Endpoint state like the Qoder ones: a settings page reads the catalog with no session bound.",
         "type": "object",
         "properties": {
+          "forceRefresh": {
+            "description": "Bypass warm memory and disk caches to fetch the live lineup immediately.",
+            "default": false,
+            "type": "boolean"
+          },
           "read": {
             "description": "Which freshness the caller needs; defaults to the picker's warm read.",
             "default": "warm",
@@ -11933,10 +11956,13 @@
     "antigravity/models": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "QoderModelsParams",
-        "description": "`qoder/models` and `qwenwork/models` params.",
+        "title": "AntigravityModelsParams",
         "type": "object",
         "properties": {
+          "forceRefresh": {
+            "default": false,
+            "type": "boolean"
+          },
           "read": {
             "default": "warm",
             "allOf": [
@@ -11952,6 +11978,7 @@
             ]
           }
         },
+        "additionalProperties": false,
         "definitions": {
           "QoderCatalogRead": {
             "description": "Which catalog read `qoder/models` or `qwenwork/models` performs. The reads are not interchangeable, so the caller states which one it needs rather than getting a cache-freshness knob and hoping.",
