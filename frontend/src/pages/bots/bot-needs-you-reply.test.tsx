@@ -221,7 +221,13 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     expect(chatQueueAddCalls).toHaveLength(1)
     expect(chatQueueAddCalls[0]?.sessionId).toBe('bot-home-1')
     expect(chatQueueAddCalls[0]?.item?.finalText).toBe('[Re: Video subtitle review] 是')
-    expect(chatQueueAddCalls[0]?.item?.displayText).toBe('[Re: Video subtitle review] 是')
+    expect(chatQueueAddCalls[0]?.item?.displayText).toBe('是')
+    expect(chatQueueAddCalls[0]?.item?.displayMetadata).toMatchObject({
+      origin: 'bot-needs-you',
+      itemTitle: 'Video subtitle review',
+      itemId: 'item-3a',
+      displayText: '是',
+    })
     syncBotSessionsProjection({
       dispatched: [],
       homeStatus: {},

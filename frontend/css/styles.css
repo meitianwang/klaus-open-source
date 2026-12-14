@@ -2614,7 +2614,7 @@ The "Queue paused" header is separated from the rows under it. */
 }
 .msg-group.user .sent-user-stack .msg.user {
   display: inline-block;
-  max-width: min(100%, 520px);
+  max-width: min(calc(100% - 48px), 520px);
   width: fit-content;
   min-width: 0;
   overflow: hidden;

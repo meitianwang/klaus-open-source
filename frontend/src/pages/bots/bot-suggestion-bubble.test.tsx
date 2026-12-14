@@ -519,15 +519,20 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
       buildHistoryPage(baseMessages, [{ id: 'turn-prev', status: 'completed', startedAtMs: 10_000, finishedAtMs: 15_000 }])
     await streamStore.loadSessionHistory(homeSessionId)
 
-    // 1. Idle reply: renders `[Re: ...]` bubble at frame 0 before `chat.send` resolves, then hands off without duplicating.
+    // 1. Idle reply: renders clean bubble + `回复 · 事项标题` source label at frame 0 before `chat.send` resolves,
+    //    while keeping `[Re: ...]` in the model-facing text and handing off to history replay with identical DOM.
     const sendGate = deferred<null>()
+    let sentText = ''
     let sentMetadata: any = null
-    chatSendImpl = async (_sid, _text, _media, metadata) => {
+    chatSendImpl = async (_sid, text, _media, metadata) => {
+      sentText = text
       sentMetadata = metadata
       return sendGate.promise
     }
 
-    const expectedText = '[Re: 灰度策略确认] 今晚保留 10% 灰度观察半小时'
+    const expectedModelText = '[Re: 灰度策略确认] 今晚保留 10% 灰度观察半小时'
+    const expectedDisplayText = '今晚保留 10% 灰度观察半小时'
+    const expectedSourceLabel = '回复 · 灰度策略确认'
     const replyPromise = botsStore.replyToBotNeedsYouItem(
       { id: 'bot-ops', homeSessionId },
       { id: 'item-canary', title: '灰度策略确认', linkedSessionIds: [] },
@@ -536,15 +541,24 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     )
 
     const duringSendHtml = renderTranscriptHtml(homeSessionId)
-    const duringSendText = parse(duringSendHtml).textContent
+    const duringSendRoot = parse(duringSendHtml)
+    const duringSendText = duringSendRoot.textContent
     expect(countOccurrences(duringSendText, '准备发版检查单')).toBe(1)
-    expect(countOccurrences(duringSendText, expectedText)).toBe(1)
-    expect(duringSendText.indexOf('思考中')).toBeGreaterThan(duringSendText.indexOf(expectedText))
+    expect(countOccurrences(duringSendText, expectedDisplayText)).toBe(1)
+    expect(countOccurrences(duringSendText, expectedSourceLabel)).toBe(1)
+    expect(duringSendText).not.toContain('[Re: 灰度策略确认]')
+    expect(duringSendRoot.querySelector('[data-needs-you-source="item-canary"]')?.textContent).toBe(expectedSourceLabel)
+    expect(duringSendText.indexOf(expectedSourceLabel)).toBeLessThan(duringSendText.indexOf(expectedDisplayText))
+    expect(duringSendText.indexOf('思考中')).toBeGreaterThan(duringSendText.indexOf(expectedDisplayText))
 
     sendGate.resolve(null)
     await replyPromise
+    expect(sentText).toBe(expectedModelText)
     expect(typeof sentMetadata?.clientMessageId).toBe('string')
-    expect(sentMetadata?.displayText).toBe(expectedText)
+    expect(sentMetadata?.displayText).toBe(expectedDisplayText)
+    expect(sentMetadata?.origin).toBe('bot-needs-you')
+    expect(sentMetadata?.itemTitle).toBe('灰度策略确认')
+    expect(sentMetadata?.itemId).toBe('item-canary')
 
     streamStore.ingestChatEvent({
       type: 'session_runtime_status',
@@ -558,9 +572,9 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
       {
         uuid: 'persisted-reply-1',
         role: 'user',
-        text: expectedText,
+        text: expectedModelText,
         clientMessageId: sentMetadata.clientMessageId,
-        localRender: { clientMessageId: sentMetadata.clientMessageId, displayText: expectedText },
+        localRender: sentMetadata,
         turnId: 'turn-reply-1',
         timestamp: 20_000,
       },
@@ -584,8 +598,12 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     await streamStore.loadSessionHistory(homeSessionId)
 
     const settledReply1Html = renderTranscriptHtml(homeSessionId)
-    const settledReply1Text = parse(settledReply1Html).textContent
-    expect(countOccurrences(settledReply1Text, expectedText)).toBe(1)
+    const settledReply1Root = parse(settledReply1Html)
+    const settledReply1Text = settledReply1Root.textContent
+    expect(countOccurrences(settledReply1Text, expectedDisplayText)).toBe(1)
+    expect(countOccurrences(settledReply1Text, expectedSourceLabel)).toBe(1)
+    expect(settledReply1Text).not.toContain('[Re: 灰度策略确认]')
+    expect(settledReply1Root.querySelector('[data-needs-you-source="item-canary"]')?.textContent).toBe(expectedSourceLabel)
 
     // 2. Race into host `TURN_IN_PROGRESS` ("Use a follow-up while a turn is running") ->
     //    rolls back the optimistic pending bubble from the running turn, enqueues into `clientQueueAdd`,
@@ -613,7 +631,9 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
       return { ok: true, snapshot: { revision: queuedItems.length, interrupted: false, items: [{ id, item }] } }
     }
 
-    const queuedRaceText = '[Re: 回滚阈值] 错误率超过 1% 自动回滚'
+    const queuedRaceModelText = '[Re: 回滚阈值] 错误率超过 1% 自动回滚'
+    const queuedRaceDisplayText = '错误率超过 1% 自动回滚'
+    const queuedRaceSourceLabel = '回复 · 回滚阈值'
     const raceOutcome = await botsStore.replyToBotNeedsYouItem(
       { id: 'bot-ops', homeSessionId },
       { id: 'item-rollback', title: '回滚阈值', linkedSessionIds: [] },
@@ -622,12 +642,16 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     )
     expect(raceOutcome).toEqual({ targetSessionId: homeSessionId, sentToWorker: false, queued: true })
     expect(queuedItems).toHaveLength(1)
-    expect(queuedItems[0]?.item?.finalText).toBe(queuedRaceText)
+    expect(queuedItems[0]?.item?.finalText).toBe(queuedRaceModelText)
+    expect(queuedItems[0]?.item?.displayText).toBe(queuedRaceDisplayText)
+    expect(queuedItems[0]?.item?.displayMetadata?.origin).toBe('bot-needs-you')
+    expect(queuedItems[0]?.item?.displayMetadata?.itemTitle).toBe('回滚阈值')
 
     // While `turn-busy-2` is still running, the queued message must NOT appear inside the running turn's transcript!
     const whileBusyHtml = renderTranscriptHtml(homeSessionId)
     const whileBusyText = parse(whileBusyHtml).textContent
-    expect(whileBusyText).not.toContain(queuedRaceText)
+    expect(whileBusyText).not.toContain(queuedRaceDisplayText)
+    expect(whileBusyText).not.toContain(queuedRaceSourceLabel)
 
     // 2b. While `turn-busy-2` is already known to be running in `chatStreamStore`, a second right-panel reply
     //     skips `chat.send` altogether and appends directly to the follow-up queue!
@@ -636,7 +660,7 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
       sendCalledWhileKnownRunning = true
       return null
     }
-    const queuedDirectText = '[Re: 双语字幕英文成片验收] 是'
+    const queuedDirectModelText = '[Re: 双语字幕英文成片验收] 是'
     const directBusyOutcome = await botsStore.replyToBotNeedsYouItem(
       { id: 'bot-ops', homeSessionId },
       { id: 'item-video-10', title: '双语字幕英文成片验收', linkedSessionIds: [] },
@@ -646,8 +670,11 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
     expect(directBusyOutcome).toEqual({ targetSessionId: homeSessionId, sentToWorker: false, queued: true })
     expect(sendCalledWhileKnownRunning).toBe(false)
     expect(queuedItems).toHaveLength(2)
-    expect(queuedItems[1]?.item?.finalText).toBe(queuedDirectText)
-    expect(parse(renderTranscriptHtml(homeSessionId)).textContent).not.toContain(queuedDirectText)
+    expect(queuedItems[1]?.item?.finalText).toBe(queuedDirectModelText)
+    expect(queuedItems[1]?.item?.displayText).toBe('是')
+    expect(queuedItems[1]?.item?.displayMetadata?.origin).toBe('bot-needs-you')
+    expect(queuedItems[1]?.item?.displayMetadata?.itemTitle).toBe('双语字幕英文成片验收')
+    expect(parse(renderTranscriptHtml(homeSessionId)).textContent).not.toContain('双语字幕英文成片验收')
 
     // Settle `turn-busy-2`, then simulate `queued_follow_up_dispatched` -> `ingestLocalUserTurn` for the queued reply!
     historyResponse = async () =>
@@ -668,10 +695,16 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
       clientMessageId: dispatchedItem.clientMessageId,
       text: dispatchedItem.finalText,
       displayText: dispatchedItem.displayText,
+      localRender: dispatchedItem.displayMetadata,
       timestamp: 33_000,
     })
-    const afterDispatchText = parse(renderTranscriptHtml(homeSessionId)).textContent
-    expect(countOccurrences(afterDispatchText, queuedRaceText)).toBe(1)
+    const afterDispatchHtml = renderTranscriptHtml(homeSessionId)
+    const afterDispatchRoot = parse(afterDispatchHtml)
+    const afterDispatchText = afterDispatchRoot.textContent
+    expect(countOccurrences(afterDispatchText, queuedRaceDisplayText)).toBe(1)
+    expect(countOccurrences(afterDispatchText, queuedRaceSourceLabel)).toBe(1)
+    expect(afterDispatchText).not.toContain('[Re: 回滚阈值]')
+    expect(afterDispatchRoot.querySelector('[data-needs-you-source="item-rollback"]')?.textContent).toBe(queuedRaceSourceLabel)
 
     // Settle dispatched turn into authoritative history and confirm zero duplication, then test hard send failure rollback!
     historyResponse = async () =>
@@ -681,7 +714,7 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
           {
             uuid: 'persisted-queued-1',
             role: 'user',
-            text: queuedRaceText,
+            text: queuedRaceModelText,
             clientMessageId: dispatchedItem.clientMessageId,
             localRender: dispatchedItem.displayMetadata,
             turnId: 'turn-dispatched-3',
@@ -716,8 +749,11 @@ describe('Bot right-panel user message injection on an already-open Bot home cha
 
     const afterRollbackHtml = renderTranscriptHtml(homeSessionId)
     const afterRollbackText = parse(afterRollbackHtml).textContent
-    expect(countOccurrences(afterRollbackText, expectedText)).toBe(1)
-    expect(countOccurrences(afterRollbackText, queuedRaceText)).toBe(1)
+    expect(countOccurrences(afterRollbackText, expectedDisplayText)).toBe(1)
+    expect(countOccurrences(afterRollbackText, expectedSourceLabel)).toBe(1)
+    expect(countOccurrences(afterRollbackText, queuedRaceDisplayText)).toBe(1)
+    expect(countOccurrences(afterRollbackText, queuedRaceSourceLabel)).toBe(1)
     expect(afterRollbackText).not.toContain('这条发送失败不应残留气泡')
+    expect(afterRollbackText).not.toContain('失败回滚测试')
   })
 })

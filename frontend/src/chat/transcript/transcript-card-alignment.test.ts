@@ -64,9 +64,15 @@ describe('transcript card alignment contract', () => {
     expect(stack).toContain('min-width: 0;')
 
     const bubble = ruleBody(styles, '.msg-group.user .sent-user-stack .msg.user')
-    expect(bubble).toContain('max-width: min(100%, 520px);')
+    expect(bubble).toContain('max-width: min(calc(100% - 48px), 520px);')
     expect(bubble).toContain('min-width: 0;')
     expect(bubble).toContain('overflow: hidden;')
+
+    const sentAttachments = ruleBody(transcript, '.sent-attachments')
+    expect(sentAttachments).toContain('max-width: min(calc(100% - 48px), 520px);')
+
+    const sourceRow = ruleBody(transcript, '.automation-source-row')
+    expect(sourceRow).toContain('max-width: min(calc(100% - 48px), 520px);')
 
     const reply = ruleBody(transcript, '.question-reply')
     expect(reply).toContain('min-width: 0;')

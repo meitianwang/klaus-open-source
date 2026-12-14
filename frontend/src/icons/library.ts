@@ -456,6 +456,7 @@ export const LIBRARY: Record<string, string> = {
   'tool-friends': shell(usersThreeSvg, { cls: 'tool-item-icon' }),
   'tool-friend-send': shell(chatCircleTextSvg, { cls: 'tool-item-icon' }),
   'tool-friend-reply': shell(arrowBendUpLeftSvg, { cls: 'tool-item-icon' }),
+  'chat-user-reply': shell(arrowBendUpLeftSvg),
   // Friend message action bar: send an answer back to the sender, or add the
   // information they asked for. Handing a message to this computer's Klaus uses
   // the Klaus mark (raw-glyphs `friend-handoff`).

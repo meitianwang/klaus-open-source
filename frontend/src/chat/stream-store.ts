@@ -2408,6 +2408,9 @@ export function stageProgrammaticUserMessage(
     }
   }
   const timestamp = Date.now()
+  const resolvedDisplayText = typeof localRender?.displayText === 'string'
+    ? localRender.displayText
+    : text
   const current = chatStreamStore.getState().sessions[targetId]
   let steered = Boolean(current?.running)
   if (steered) {
@@ -2415,7 +2418,7 @@ export function stageProgrammaticUserMessage(
       uuid: clientMessageId,
       clientMessageId,
       text,
-      displayText: text,
+      displayText: resolvedDisplayText,
       ...(localRender ? { localRender } : {}),
       steered: true,
       targetTurnId: current?.activeTurnId || undefined,
@@ -2426,7 +2429,7 @@ export function stageProgrammaticUserMessage(
       uuid: clientMessageId,
       clientMessageId,
       text,
-      displayText: text,
+      displayText: resolvedDisplayText,
       ...(localRender ? { localRender } : {}),
       timestamp,
     })
@@ -2455,7 +2458,7 @@ export function stageProgrammaticUserMessage(
         uuid: clientMessageId,
         clientMessageId,
         text,
-        displayText: text,
+        displayText: resolvedDisplayText,
         ...(localRender ? { localRender } : {}),
         steered: true,
         targetTurnId: latest?.activeTurnId || undefined,

@@ -113,7 +113,7 @@ import { normalizeComposerReferences, type ComposerReferenceToken } from '../com
 import { isWorktreeSessionWorkdir } from '../worktree-path'
 import { useDeviceNamesVersion } from '../device-names'
 import { attachFriendFollowUps, friendMessageActionsHtml, friendOutgoingForMessage, friendRequestTarget, friendStatusDisplay, isIncomingFriendRequest, renderFriendCardHtml, renderFriendOutgoingStatusHtml, resolveFriendIdentity } from './friend-presentation'
-import { automationMessageLabel, channelMessageLabel, channelSourceFromLocalRender } from './automation-source'
+import { automationMessageLabel, botNeedsYouReplyLabel, channelMessageLabel, channelSourceFromLocalRender } from './automation-source'
 import { placeFriendReplies } from './friend-reply-placement'
 import { friendsRuntimeSnapshot, subscribeFriendsRuntime } from '../../pages/friends/runtime-state'
 import { friendOutgoingActionPending, friendOutgoingActionsRevision, performFriendOutgoingAction, subscribeFriendOutgoingActions } from '../../pages/friends/outgoing-actions'
@@ -3189,12 +3189,15 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   // provenance above the bubble, the same shape as the delegation label row.
   const automationLabel = automationMessageLabel(msg.localRender, t('chat_user_source_automation'))
   const channelLabel = channelMessageLabel(msg.localRender, t('chat_user_source_channel'))
+  const needsYouLabel = botNeedsYouReplyLabel(msg.localRender, t('chat_user_source_needs_you'))
   const sourceTagHtml = msg.localRender?.delegationKind === 'initial-input'
     ? renderDelegationLabelHtml(msg.text, msg.localRender)
     : automationLabel
     ? `<div class="${styles['automation-source-row']}">${rawIconHtml('cron-sb-task')}<span>${escapeHtml(automationLabel)}</span></div>`
     : channelLabel
     ? `<div class="${styles['automation-source-row']}" data-channel-source="${escapeHtml(String(msg.localRender?.channelId || ''))}">${rawIconHtml('sb-nav-channels')}<span>${escapeHtml(channelLabel)}</span></div>`
+    : needsYouLabel
+    ? `<div class="${styles['automation-source-row']}" data-needs-you-source="${escapeHtml(String(msg.localRender?.itemId || ''))}">${rawIconHtml('chat-user-reply')}<span>${escapeHtml(needsYouLabel)}</span></div>`
     : ''
   const html = senderColumn + `<div class="${styles['user-row-main']}">` + sourceTagHtml + rowHtml + '</div>' + ownerColumn
   const contentHtml = sourceTagHtml + (built?.html || '')

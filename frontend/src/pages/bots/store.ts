@@ -760,27 +760,43 @@ function canEnqueueSessionFollowUp(): boolean {
   )
 }
 
+interface ProgrammaticMessageDisplayOptions {
+  displayText?: string
+  localRender?: Record<string, unknown>
+}
+
 async function enqueueSessionFollowUp(
   sessionId: string,
   messageText: string,
   clientMessageId?: string,
+  display?: ProgrammaticMessageDisplayOptions,
 ): Promise<void> {
+  const resolvedDisplayText = typeof display?.displayText === 'string' ? display.displayText : messageText
+  const extraLocalRender = display?.localRender
   if (typeof win()?.klausQueueProgrammaticFollowUp === 'function') {
-    await win().klausQueueProgrammaticFollowUp(sessionId, messageText, { clientMessageId })
+    await win().klausQueueProgrammaticFollowUp(sessionId, messageText, {
+      clientMessageId,
+      ...(typeof display?.displayText === 'string' ? { displayText: display.displayText } : {}),
+      ...(extraLocalRender ? { localRender: extraLocalRender } : {}),
+    })
     return
   }
   if (typeof win()?.klaus?.chat?.clientQueueAdd === 'function') {
     const id = typeof clientMessageId === 'string' && clientMessageId.trim()
       ? clientMessageId.trim()
       : nextClientMessageUuid()
-    const displayMetadata = { clientMessageId: id, displayText: messageText }
+    const displayMetadata = {
+      ...(extraLocalRender ?? {}),
+      clientMessageId: id,
+      displayText: resolvedDisplayText,
+    }
     const queueItem = {
       id,
       source: 'local' as const,
       editing: false,
       text: messageText,
       finalText: messageText,
-      displayText: messageText,
+      displayText: resolvedDisplayText,
       media: [],
       liveAttachments: [],
       selectedTextAttachments: [],
@@ -804,8 +820,9 @@ async function enqueueSessionFollowUp(
       ? clientMessageId.trim()
       : nextClientMessageUuid()
     const followUpResult = await win().klaus.chat.followUp(sessionId, messageText, undefined, {
+      ...(extraLocalRender ?? {}),
       clientMessageId: steerId,
-      displayText: messageText,
+      displayText: resolvedDisplayText,
       steerMessageId: steerId,
     })
     if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
@@ -1839,14 +1856,24 @@ function isSessionNotFoundError(error: unknown): boolean {
 async function deliverNeedsYouMessageToSession(
   targetSessionId: string,
   messageText: string,
+  display?: ProgrammaticMessageDisplayOptions,
 ): Promise<{ queued: boolean }> {
   if (isTargetSessionCurrentlyRunning(targetSessionId) && canEnqueueSessionFollowUp()) {
-    await enqueueSessionFollowUp(targetSessionId, messageText)
+    await enqueueSessionFollowUp(targetSessionId, messageText, undefined, display)
     return { queued: true }
   }
+  const resolvedDisplayText = typeof display?.displayText === 'string' ? display.displayText : messageText
+  const extraLocalRender = display?.localRender
   if (typeof win()?.klaus?.chat?.send === 'function') {
-    const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText)
-    const displayMetadata = { clientMessageId: staged.clientMessageId, displayText: messageText }
+    const optimisticLocalRender = extraLocalRender || resolvedDisplayText !== messageText
+      ? { ...(extraLocalRender ?? {}), displayText: resolvedDisplayText }
+      : undefined
+    const staged = stageOptimisticSessionUserMessage(targetSessionId, messageText, optimisticLocalRender)
+    const displayMetadata = {
+      ...(extraLocalRender ?? {}),
+      clientMessageId: staged.clientMessageId,
+      displayText: resolvedDisplayText,
+    }
     try {
       await win().klaus.chat.send(targetSessionId, messageText, undefined, displayMetadata)
       staged.settleAccepted(targetSessionId)
@@ -1854,13 +1881,13 @@ async function deliverNeedsYouMessageToSession(
     } catch (error) {
       staged.rollback()
       if (isTurnInProgressRefusal(error) && canEnqueueSessionFollowUp()) {
-        await enqueueSessionFollowUp(targetSessionId, messageText, staged.clientMessageId)
+        await enqueueSessionFollowUp(targetSessionId, messageText, staged.clientMessageId, display)
         return { queued: true }
       }
       throw error
     }
   }
-  await enqueueSessionFollowUp(targetSessionId, messageText)
+  await enqueueSessionFollowUp(targetSessionId, messageText, undefined, display)
   return { queued: true }
 }
 
@@ -1964,7 +1991,21 @@ export async function replyToBotNeedsYouItem(
   let queued = false
   if (targetSessionId && (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp())) {
     const messageText = `[Re: ${item.title}] ${effectiveReply}`
-    const delivery = await deliverNeedsYouMessageToSession(targetSessionId, messageText)
+    const trimmedItemTitle = item.title.trim()
+    const delivery = await deliverNeedsYouMessageToSession(
+      targetSessionId,
+      messageText,
+      trimmedItemTitle
+        ? {
+            displayText: effectiveReply,
+            localRender: {
+              origin: 'bot-needs-you',
+              itemTitle: trimmedItemTitle,
+              ...(item.id ? { itemId: item.id } : {}),
+            },
+          }
+        : undefined,
+    )
     queued = delivery.queued
   }
 

@@ -728,6 +728,7 @@ export function shouldRenderUserBubbleMarkdown(localRender: unknown, composerAut
     : null
   if (local) {
     if (local.origin === 'channel' || (typeof local.channelId === 'string' && local.channelId.trim())) return false
+    if (local.origin === 'bot-needs-you') return false
     if (local.externalFriendMessage === true || typeof local.friendRequestHandoff === 'string') return false
     if (local.composerDocument != null) return false
     if (local.delegationKind === 'initial-input') return true

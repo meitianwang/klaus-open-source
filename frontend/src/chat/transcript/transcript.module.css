@@ -27,7 +27,7 @@
    待发行同一份），这里只管行在气泡栈里的对齐：右对齐、不超过气泡宽。 */
 .sent-attachments {
   justify-content: flex-end;
-  max-width: min(100%, 520px);
+  max-width: min(calc(100% - 48px), 520px);
 }
 
 .user-image-thumb {
@@ -2192,7 +2192,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  max-width: 100%;
+  max-width: min(calc(100% - 48px), 520px);
   min-width: 0;
   padding: 0 1px 2px;
   font-size: var(--text-caption);

@@ -629,6 +629,7 @@ export interface OutgoingPayload {
   sentSlashCommand: SlashCommandInfo | null
   composerReferences: ComposerReferenceToken[]
   composerDocument?: ComposerDocumentSnapshot
+  displayMetadata?: Record<string, unknown>
   createdAt: number
 }
 

@@ -65,3 +65,30 @@ export function channelMessageLabel(localRender: unknown, channelLabelTemplate: 
   const sender = String(source.senderLabel ?? '').trim()
   return sender ? `${base} · ${sender}` : base
 }
+
+/** The display-snapshot fields a Bot Needs You reply stamps onto its user row. */
+export interface BotNeedsYouReplySource {
+  origin: 'bot-needs-you'
+  itemTitle?: string
+  itemId?: string
+}
+
+export function botNeedsYouReplySourceFromLocalRender(localRender: unknown): BotNeedsYouReplySource | null {
+  if (!localRender || typeof localRender !== 'object' || Array.isArray(localRender)) return null
+  const render = localRender as { origin?: unknown }
+  if (render.origin !== 'bot-needs-you') return null
+  return localRender as BotNeedsYouReplySource
+}
+
+/**
+ * `Reply · Confirm release` / `回复 · 确认发布` above a user reply bubble
+ * dispatched from a Bot Needs You card. Returns null when no item title is
+ * present or for rows authored outside that surface.
+ */
+export function botNeedsYouReplyLabel(localRender: unknown, replyLabel: string): string | null {
+  const source = botNeedsYouReplySourceFromLocalRender(localRender)
+  if (!source) return null
+  const itemTitle = String(source.itemTitle ?? '').trim()
+  if (!itemTitle) return null
+  return `${replyLabel} · ${itemTitle}`
+}

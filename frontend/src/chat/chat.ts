@@ -4554,9 +4554,13 @@ function sentUserDisplayMetadata(payload: OutgoingPayload | FollowUpQueueItem) {
   const command = payload.sentSlashCommand
   const source = String(command?.source || '').toLowerCase()
   const isSkill = !!command && (command.kind === 'skill' || source.includes('skill'))
-  if (!payload.clientMessageId && !payload.composerDocument && !isSkill && !(payload.pastedCards?.length) && !(payload.composerReferences?.length)
+  const extraMetadata = payload.displayMetadata && typeof payload.displayMetadata === 'object' && !Array.isArray(payload.displayMetadata)
+    ? payload.displayMetadata as Record<string, unknown>
+    : null
+  if (!extraMetadata && !payload.clientMessageId && !payload.composerDocument && !isSkill && !(payload.pastedCards?.length) && !(payload.composerReferences?.length)
     && !payload.media.some((attachment: any) => attachment.type === 'media')) return undefined
   return {
+    ...(extraMetadata ?? {}),
     ...(payload.clientMessageId ? { clientMessageId: payload.clientMessageId } : {}),
     displayText: payload.displayText,
     ...(payload.composerDocument ? { composerDocument: payload.composerDocument } : {}),
@@ -13044,6 +13048,9 @@ function renderLocalUserPayload(targetSessionId: string, payload: OutgoingPayloa
   // where the payload was built.
   noteCommandReference(targetSessionId, payload.sentSlashCommand ?? null, options.uuid || '')
   // 本地乐观气泡入 store（React transcript 消费）；旧 appendUserMsg 的 DOM 路径已退役。
+  const extraLocalRender = payload.displayMetadata && typeof payload.displayMetadata === 'object' && !Array.isArray(payload.displayMetadata)
+    ? payload.displayMetadata as Record<string, unknown>
+    : undefined
   const localPayload = {
     text: payload.finalText,
     uuid: options.uuid || payload.clientMessageId,
@@ -13053,6 +13060,7 @@ function renderLocalUserPayload(targetSessionId: string, payload: OutgoingPayloa
     ...(options.steered ? { steered: true } : {}),
     ...(options.targetTurnId !== undefined ? { targetTurnId: options.targetTurnId } : {}),
     ...(options.targetTurnStartedAt !== undefined ? { targetTurnStartedAt: options.targetTurnStartedAt } : {}),
+    ...(extraLocalRender ? { localRender: extraLocalRender } : {}),
     attachments: payload.liveAttachments,
     slashCommand: payload.sentSlashCommand,
     displayText: payload.displayText,
@@ -21520,13 +21528,23 @@ function openBotsOverlaySurface() {
 ;(window as any).klausQueueProgrammaticFollowUp = async (
   sessionId: string | null | undefined,
   text: string,
-  options?: { clientMessageId?: string },
+  options?: {
+    clientMessageId?: string
+    displayText?: string
+    localRender?: Record<string, unknown>
+  },
 ): Promise<{ ok: boolean; id: string; clientMessageId: string }> => {
   const targetId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
   if (!targetId || !text) {
     throw new Error('Missing target conversation or message text')
   }
-  const payload = buildOutgoingPayload(text, [], null, targetId, [])
+  const payload: OutgoingPayload = buildOutgoingPayload(text, [], null, targetId, [])
+  if (typeof options?.displayText === 'string') {
+    payload.displayText = options.displayText
+  }
+  if (options?.localRender && typeof options.localRender === 'object' && !Array.isArray(options.localRender)) {
+    payload.displayMetadata = { ...options.localRender }
+  }
   if (typeof options?.clientMessageId === 'string' && options.clientMessageId.trim()) {
     payload.clientMessageId = options.clientMessageId.trim()
   }
