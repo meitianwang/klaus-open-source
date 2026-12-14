@@ -46,16 +46,22 @@ export class WorkspaceDocument {
     this.schedule()
   }
 
-  syncExternal(content: string, mtimeMs: number | null): void {
+  syncExternal(content: string, mtimeMs: number | null, truncated = false): void {
     if (this.disposed) return
-    if (content === this.value.savedContent) {
+    if (content === this.value.savedContent && !truncated) {
       this.value.mtimeMs = mtimeMs
-    } else if (!this.dirty || content === this.value.content) {
+    } else if (!this.dirty || (content === this.value.content && !truncated)) {
       this.value = { ...this.value, content, savedContent: content, mtimeMs, conflict: null, error: '' }
     } else {
       this.clearTimer()
-      this.value.conflict = { content, mtimeMs }
+      this.value.conflict = { content, mtimeMs, ...(truncated ? { truncated: true } : {}) }
     }
+    this.emit()
+  }
+
+  noteExternalError(error: string): void {
+    if (this.disposed || !error) return
+    this.value.error = error
     this.emit()
   }
 

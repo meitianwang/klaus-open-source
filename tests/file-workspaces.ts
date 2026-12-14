@@ -123,11 +123,11 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assert(paths.includes(join(f.dir, 'hidden/match.ts')) && !paths.includes(join(f.dir, 'dist/match.ts')), 'changing exclusions invalidates the search snapshot');
     } finally { f.files.close(); }
   });
-  h.test('files/workspaces register 38 real channels and enforce duplicate ownership', async () => {
+  h.test('files/workspaces register 39 real channels and enforce duplicate ownership', async () => {
     const f = await fixture(freshRoot());
     try {
       assertDeepEqual(f.registry.channels(), [...FILE_CHANNELS, ...WORKSPACE_CHANNELS].sort(), 'actual registrations');
-      assertEqual(f.registry.size(), 38, 'registered channels');
+      assertEqual(f.registry.size(), 39, 'registered channels');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdir'), { path: null }, 'cancelled picker');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdirs'), { paths: [] }, 'cancelled multi picker');
       assertDeepEqual(await invoke(f.registry, 'workspace:list', {}), { error: 'invalid sessionId' }, 'invalid arguments reach service');
@@ -998,6 +998,143 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assertEqual(sameProj.ok, true, 'moving onto current project succeeds so custom-section removal still completes');
       assertEqual(sameProj.unchanged, true, 'unchanged flag returned');
       assertEqual(sameProj.projectKey, folderC, 'projectKey returned on unchanged move');
+    } finally { f.files.close(); }
+  });
+  h.test('preview watcher tracks outside-workspace overwrites, atomic renames, directory-self events, and cleans up on unwatch', async () => {
+    const root = freshRoot(), externalDir = join(root, 'outside-scripts');
+    await mkdir(externalDir, { recursive: true });
+    const target = join(externalDir, 'script.md');
+    const sibling = join(externalDir, 'notes.md');
+    const readyMarker = '.preview-watch-ready';
+    let observedReady = false;
+    await writeFile(target, '# Version 1\n');
+    await writeFile(sibling, '# Sibling 1\n');
+    const authorized = new Set<string>();
+    const f = await fixture(root, {
+      watch: true,
+      watchDebounceMs: 25,
+      authorizePreviewPath: (path, sessionId) => { authorized.add(`${sessionId}:${path}`); },
+      producedBySession: (path, sessionId) => authorized.has(`${sessionId}:${path}`),
+      createWatcher: (dir, listener) => watch(dir, { persistent: false }, (kind, file) => {
+        if (file != null && basename(String(file)) === readyMarker) { observedReady = true; return; }
+        listener(kind, file);
+      }),
+    });
+    const previewChangedEvents = () => f.pushes
+      .map(item => object(item))
+      .filter(item => item.type === 'workspace:changed' && item.sessionId === 's')
+      .flatMap(item => (Array.isArray(item.events) ? item.events : []).map(ev => object(ev)));
+    try {
+      const auth1 = object(await invoke(f.registry, 'artifacts:authorize-preview', { sessionId: 's', filePath: target }));
+      assertEqual(auth1.ok, true, 'outside-workspace file authorized for preview');
+      const canonicalTarget = String(auth1.filePath);
+      const read1 = object(await invoke(f.registry, 'artifacts:read', { sessionId: 's', filePath: canonicalTarget }));
+      assertEqual(read1.content, '# Version 1\n', 'initial read returns v1');
+      assertEqual(f.files.previewWatcherCount('s'), 1, 'external directory watcher attached');
+
+      // libuv registers macOS FSEvents asynchronously after watch() returns; establish
+      // stream readiness on a separate marker file before asserting real filesystem events.
+      const readyDeadline = Date.now() + 3000;
+      while (!observedReady && Date.now() < readyDeadline) {
+        await writeFile(join(externalDir, readyMarker), String(Date.now()));
+        await sleep(25);
+      }
+      assert(observedReady, 'native preview watcher observed readiness marker');
+      await sleep(50);
+
+      // In-place overwrite notifies the open preview tab.
+      f.pushes.length = 0;
+      await writeFile(target, '# Version 2\n');
+      await waitFor(() => previewChangedEvents().some(ev => ev.kind === 'change' && ev.path === canonicalTarget), 4000, 'in-place overwrite change event');
+
+      // Atomic temp-file + rename keeps watching across inode replacement.
+      f.pushes.length = 0;
+      const tmp = join(externalDir, '.script.md.tmp');
+      await writeFile(tmp, '# Version 3 atomic\n');
+      await rename(tmp, target);
+      await waitFor(() => previewChangedEvents().some(ev => ev.kind === 'change' && ev.path === canonicalTarget), 4000, 'atomic rename change event');
+
+      // A follow-up write after atomic rename still triggers the same directory watcher.
+      f.pushes.length = 0;
+      await writeFile(target, '# Version 4 after rename\n');
+      await waitFor(() => previewChangedEvents().some(ev => ev.kind === 'change' && ev.path === canonicalTarget), 4000, 'post-rename write change event');
+
+      // Watch a second file in the same directory; unwatching the first keeps the directory watcher active.
+      const auth2 = object(await invoke(f.registry, 'artifacts:authorize-preview', { sessionId: 's', filePath: sibling }));
+      const canonicalSibling = String(auth2.filePath);
+      await invoke(f.registry, 'artifacts:read', { sessionId: 's', filePath: canonicalSibling });
+      assertEqual(f.files.previewWatcherCount('s'), 1, 'same external directory reuses one watcher');
+
+      await invoke(f.registry, 'artifacts:unwatch-preview', { sessionId: 's', filePath: target, previewPath: canonicalTarget });
+      assertEqual(f.files.previewWatcherCount('s'), 1, 'watcher stays active while sibling tab remains open');
+
+      // Deleting the sibling before closing its tab still releases the directory watcher cleanly.
+      await rm(sibling);
+      await invoke(f.registry, 'artifacts:unwatch-preview', { sessionId: 's', filePath: sibling, previewPath: canonicalSibling });
+      assertEqual(f.files.previewWatcherCount('s'), 0, 'closing last tab in directory releases watcher handle');
+    } finally { f.files.close(); }
+  });
+  h.test('preview watcher flushes on directory-self events and never attaches local watchers for remote SSH scopes', async () => {
+    const root = freshRoot(), externalDir = join(root, 'fsevents-dir');
+    await mkdir(externalDir, { recursive: true });
+    const target = join(externalDir, 'draft.md');
+    await writeFile(target, 'draft v1');
+    const authorized = new Set<string>();
+    const listeners = new Map<string, (kind: string, file: string | Buffer | null) => void>();
+    const watchedRoots: string[] = [];
+    let closedWatchers = 0;
+    const f = await fixture(root, {
+      watch: true,
+      watchDebounceMs: 10,
+      authorizePreviewPath: (path, sessionId) => { authorized.add(`${sessionId}:${path}`); },
+      producedBySession: (path, sessionId) => authorized.has(`${sessionId}:${path}`),
+      createWatcher: (watchRoot, listener) => {
+        watchedRoots.push(watchRoot);
+        listeners.set(watchRoot, listener);
+        const emitter = new EventEmitter();
+        return {
+          close() { closedWatchers++; },
+          on(event: 'error', cb: (error: Error) => void) { emitter.on(event, cb); return this; },
+        };
+      },
+      sshOwner: id => id === 'ssh-sess' ? 1 : null,
+      sshFiles: {
+        stat: async () => ({ isFile: true, size: 9, mtimeMs: 1000 }),
+        read: async (_sender: number, _workdir: unknown, _path: string, offset: number, length: number) => {
+          const buf = Buffer.from('remote v1');
+          return { content: buf.subarray(offset, offset + length), size: buf.length, complete: offset + length >= buf.length };
+        },
+      } as unknown as FileDeps['sshFiles'],
+    });
+    try {
+      const auth = object(await invoke(f.registry, 'artifacts:authorize-preview', { sessionId: 's', filePath: target }));
+      const canonical = String(auth.filePath);
+      await invoke(f.registry, 'artifacts:read', { sessionId: 's', filePath: canonical });
+      const dir = watchedRoots[0];
+      assert(dir && listeners.has(dir), 'watcher created for external parent directory');
+
+      // Simulate macOS FSEvents naming the watched directory itself rather than the child filename.
+      f.pushes.length = 0;
+      listeners.get(dir)!('change', basename(dir));
+      await waitFor(() => f.pushes.some(item => {
+        const msg = object(item);
+        return msg.type === 'workspace:changed' && msg.sessionId === 's'
+          && Array.isArray(msg.events) && msg.events.some(ev => object(ev).path === canonical);
+      }), 2000, 'directory-self event flushes watched preview file');
+
+      await invoke(f.registry, 'artifacts:unwatch-preview', { sessionId: 's', filePath: target, previewPath: canonical });
+      assertEqual(closedWatchers, 1, 'unwatch closes the underlying watcher');
+      assertEqual(f.files.previewWatcherCount('s'), 0, 'preview watcher count returns to zero');
+
+      // Remote SSH session must never attach a local fs.watch.
+      f.workspaces.bindSession('ssh-sess', { workdir: 'ssh://user@example.test/srv/repo' });
+      const beforeWatches = watchedRoots.length;
+      const remoteRead = object(await invoke(f.registry, 'artifacts:read', { sessionId: 'ssh-sess', filePath: '/srv/repo/readme.md' }));
+      assertEqual(remoteRead.content, 'remote v1', 'remote read succeeds');
+      assertEqual(watchedRoots.length, beforeWatches, 'remote SSH read never attaches local fs.watch');
+      assertEqual(f.files.previewWatcherCount('ssh-sess'), 0, 'no preview watchers registered for SSH session');
+      const unwatchRemote = object(await invoke(f.registry, 'artifacts:unwatch-preview', { sessionId: 'ssh-sess', filePath: '/srv/repo/readme.md' }));
+      assertEqual(unwatchRemote.ok, true, 'unwatch on SSH session is a safe no-op');
     } finally { f.files.close(); }
   });
 }

@@ -353,7 +353,7 @@ import {
 import { initAuthScreen, hideBootScreen, showLoginScreen, hideLoginScreen, seedIdentityKv, beginAccountLogin } from './auth-screen'
 import { initGuestSignin, syncGuestSigninUi } from './sidebar/guest-signin'
 import { initFeatureGates, type FeatureGateController } from './sidebar/feature-gate'
-import { initWorkspacePanel, hideWorkspaceMainView, showWorkspaceMainView, isWorkspaceMainActive, loadWorkspace, loadArtifacts, loadWorkspaceFile, scheduleWorkspaceReload, selectedWorkspaceFile, shouldReloadWorkspaceFileForEvent, shouldReloadWorkspaceMediaForEvent, closeWorkspaceContextMenu, fileIconSvg, folderIconSvg, workspaceRelativePath, workspaceRootFor, setWorkspaceRoot, hasOpenWorkspaceTabs, openWorkspaceFilePath } from './workspace-panel'
+import { initWorkspacePanel, hideWorkspaceMainView, showWorkspaceMainView, isWorkspaceMainActive, loadWorkspace, loadArtifacts, loadWorkspaceFile, scheduleWorkspaceReload, selectedWorkspaceFile, handleWorkspaceChangeEvent, closeWorkspaceContextMenu, fileIconSvg, folderIconSvg, workspaceRelativePath, workspaceRootFor, setWorkspaceRoot, hasOpenWorkspaceTabs, openWorkspaceFilePath } from './workspace-panel'
 import composerStyles from './composer/composer.module.css'
 import { openImagePreview, configureImagePreview, type ImagePreviewOptions } from './image-preview'
 import sidebarStyles from './sidebar/sidebar.module.css'
@@ -19999,6 +19999,10 @@ function handleChatEvent(event: ChatEvent) {
       applySessionTitleUpdate(event.sessionId, event.title)
       return
     }
+    if (event.type === 'workspace:changed' || event.type === 'workspace:invalidated') {
+      handleWorkspaceChangeEvent(event)
+      return
+    }
     // 离屏会话的转录变化已由 store 全量镜像（liveUnits/historyStale），切回时
     // React 按数据重渲；旧 sessionDom-stale/liveStreamText 机制退役。
     if (event.type === 'done') {
@@ -20072,16 +20076,11 @@ function handleChatEvent(event: ChatEvent) {
     }
     case 'workspace:changed':
     case 'workspace:invalidated':
-      // Both events trigger the same debounced reload — chokidar already
-      // batched at 75ms + 200ms throttle in main, so a single 100ms debounce
-      // here just collapses any straggler events into one render pass.
+      // Both events trigger the same debounced tree reload and propagate to
+      // every matching open tab (active tabs reload immediately; background
+      // tabs are marked stale so switching back reads fresh disk state).
       scheduleWorkspaceReload(event.sessionId)
-      if (event.sessionId === window.currentSessionId && isWorkspaceMainActive() && selectedWorkspaceFile()) {
-        const selected = selectedWorkspaceFile()
-        if (shouldReloadWorkspaceFileForEvent(event, selected)) {
-          loadWorkspaceFile(selected, { force: true, reloadMedia: shouldReloadWorkspaceMediaForEvent(event, selected) })
-        }
-      }
+      handleWorkspaceChangeEvent(event)
       break
     case 'tool_input_delta': break
     case 'progress': break

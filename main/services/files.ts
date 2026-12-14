@@ -119,7 +119,12 @@ export interface FileDeps {
   sshOwner?: (sessionId: string) => number | null;
 }
 interface WatchEntry { root: string; watcher: WorkspaceWatcher; patterns: string[]; timer?: NodeJS.Timeout; changes: Map<string, string> }
-interface PreviewWatchEntry { watcher: WorkspaceWatcher; names: Map<string, string>; pending: Set<string>; timer?: NodeJS.Timeout }
+interface PreviewWatchEntry { watcher: WorkspaceWatcher; targets: Map<string, Set<string>>; pending: Set<string>; timer?: NodeJS.Timeout }
+
+function previewNameKey(name: string): string {
+  const normalized = name.normalize('NFC');
+  return process.platform === 'darwin' || process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
 
 export function workspaceExcluded(path: string, patterns: readonly string[]): boolean {
   return patterns.some(pattern => {
@@ -799,12 +804,25 @@ export class FileService {
    *  instead of leaving the panel stale. */
   private watchPreviewFile(sessionId: string, realPath: string, reportedPath: string): void {
     if (this.closed || this.deps.watch === false) return
-    const dir = dirname(realPath), name = basename(realPath)
+    if (!sessionId || sessionId.startsWith('device:') || !isAbsolute(realPath) || realPath.startsWith('ssh://')) return
+    const dir = dirname(realPath), dirKey = previewNameKey(basename(dir)), nameKey = previewNameKey(basename(realPath))
+    const addTargets = (entry: PreviewWatchEntry) => {
+      let paths = entry.targets.get(nameKey)
+      if (!paths) { paths = new Set(); entry.targets.set(nameKey, paths) }
+      paths.add(reportedPath)
+      if (realPath !== reportedPath) paths.add(realPath)
+    }
     let dirs = this.previewWatches.get(sessionId)
     if (!dirs) { dirs = new Map(); this.previewWatches.set(sessionId, dirs) }
     const scope = dirs
     const existing = scope.get(dir)
-    if (existing) { existing.names.set(name, reportedPath); return }
+    if (existing) {
+      addTargets(existing)
+      // Refresh LRU position so active directories are not evicted ahead of idle ones.
+      scope.delete(dir)
+      scope.set(dir, existing)
+      return
+    }
     while (scope.size >= 32) this.stopPreviewDir(scope, scope.keys().next().value!)
     try {
       const create = this.deps.createWatcher ?? ((root: string, listener: (kind: string, file: string | Buffer | null) => void) => watch(root, { persistent: false }, listener))
@@ -812,29 +830,83 @@ export class FileService {
       const watcher = create(dir, (_kind, file) => {
         const self = owned
         if (this.closed || !self || scope.get(dir) !== self) return
-        const names = file == null ? [...self.names.keys()] : [basename(String(file))]
-        for (const hit of names) {
-          const path = self.names.get(hit)
-          if (path) self.pending.add(path)
+        const rawName = file == null ? null : basename(String(file))
+        // FSEvents on macOS can emit the watched directory's own name instead of a child entry;
+        // treat that like a directory-level change and check every tracked file in this directory.
+        const hitKeys = rawName == null || previewNameKey(rawName) === dirKey
+          ? [...self.targets.keys()]
+          : [previewNameKey(rawName)]
+        for (const hit of hitKeys) {
+          const paths = self.targets.get(hit)
+          if (!paths) continue
+          for (const path of paths) self.pending.add(path)
         }
         if (self.pending.size && !self.timer) {
-          self.timer = setTimeout(() => { self.timer = undefined; void this.flushPreviewChanges(sessionId, self) }, this.deps.watchDebounceMs ?? 75)
+          self.timer = setTimeout(() => { self.timer = undefined; void this.flushPreviewChanges(sessionId, dir, self) }, this.deps.watchDebounceMs ?? 75)
           self.timer.unref()
         }
       })
       watcher.on('error', () => { const self = owned; if (self && scope.get(dir) === self) this.stopPreviewDir(scope, dir) })
-      owned = { watcher, names: new Map([[name, reportedPath]]), pending: new Set(), timer: undefined }
+      owned = { watcher, targets: new Map(), pending: new Set(), timer: undefined }
+      addTargets(owned)
       scope.set(dir, owned)
     } catch (error) { this.deps.log?.(`Preview watch unavailable for ${dir}: ${errorMessage(error)}`) }
   }
-  private async flushPreviewChanges(sessionId: string, entry: PreviewWatchEntry): Promise<void> {
+  private async flushPreviewChanges(sessionId: string, dir: string, entry: PreviewWatchEntry): Promise<void> {
+    const scope = this.previewWatches.get(sessionId)
+    if (this.closed || !scope || scope.get(dir) !== entry) return
     const pending = [...entry.pending]; entry.pending.clear()
     const events: Json[] = []
     for (const path of pending) {
       try { events.push({ kind: 'change', path, isDir: (await stat(path)).isDirectory() }) }
       catch { events.push({ kind: 'unlink', path, isDir: false }) }
     }
+    if (this.closed || this.previewWatches.get(sessionId)?.get(dir) !== entry) return
     if (events.length) this.changed(sessionId, events)
+  }
+  unwatchPreview(payload: JsonObject): Promise<Json> {
+    return this.run(payload, async (): Promise<Json> => {
+      if (this.remoteOf(payload)) return { ok: true }
+      const sessionId = string(payload.sessionId)
+      const filePath = string(payload.filePath)
+      const previewPath = string(payload.previewPath)
+      if (!sessionId || sessionId.startsWith('device:') || (!filePath && !previewPath)) return { ok: true }
+      const scope = this.previewWatches.get(sessionId)
+      if (!scope?.size) return { ok: true }
+      const candidates = new Set<string>()
+      for (const raw of [filePath, previewPath]) {
+        if (!raw || raw.startsWith('ssh://')) continue
+        candidates.add(raw)
+        if (isAbsolute(raw)) {
+          candidates.add(resolve(raw))
+          const canonical = await realpath(raw).catch(() => null)
+          if (canonical) candidates.add(canonical)
+        }
+      }
+      if (!candidates.size) return { ok: true }
+      const normalizedCandidates = new Set([...candidates].map(p => p.replace(/\\/g, '/').replace(/\/+$/, '')))
+      for (const [dir, entry] of [...scope.entries()]) {
+        for (const [key, paths] of [...entry.targets.entries()]) {
+          for (const tracked of [...paths]) {
+            const normTracked = tracked.replace(/\\/g, '/').replace(/\/+$/, '')
+            if (candidates.has(tracked) || normalizedCandidates.has(normTracked)) {
+              paths.delete(tracked)
+              entry.pending.delete(tracked)
+            }
+          }
+          if (paths.size === 0) entry.targets.delete(key)
+        }
+        if (entry.targets.size === 0) this.stopPreviewDir(scope, dir)
+      }
+      if (scope.size === 0) this.previewWatches.delete(sessionId)
+      return { ok: true }
+    })
+  }
+  previewWatcherCount(sessionId?: string): number {
+    if (sessionId) return this.previewWatches.get(sessionId)?.size ?? 0
+    let total = 0
+    for (const scope of this.previewWatches.values()) total += scope.size
+    return total
   }
   private stopPreviewDir(dirs: Map<string, PreviewWatchEntry>, dir: string): void {
     const entry = dirs.get(dir)

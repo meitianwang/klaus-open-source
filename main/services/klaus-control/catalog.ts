@@ -3817,6 +3817,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "worktree:configure": "owner global worktree retention settings can schedule cleanup",
   "worktree:storage-delete": "owner snapshot-backed maintenance can archive owning conversations",
   'artifacts:authorize-preview': 'Owner file-viewer selection grants a canonical single-file read capability. Model tools may read already scoped artifacts through artifact.read and artifact.fileUrl, but cannot grant themselves access to another file.',
+  'artifacts:unwatch-preview': 'Owner file-viewer tab lifecycle cleanup that releases local directory watchers when a preview tab closes.',
   'profile:activity': 'Owner profile dashboard projection of aggregate activity across conversation history; current-chat provider allowance remains available through account.usage.',
   'composer:prediction': 'Owner composer suggestion transport tied to the visible session, turn and renderer; agents use the existing conversation tools.',
   'composer:prediction:source': 'Owner composer discovery of the active suggestion turn and source; an agent cannot acquire the renderer-bound suggestion lifecycle.',

@@ -299,7 +299,8 @@ void (async () => {
       // 851 adds `session:move-to-project`, the sidebar's cross-project move transport with owner folder-access confirmation (excluded in favour of the named move_thread_to_project tool).
       // 853 adds `session:unread-list` and `session:mark-read`, the cross-computer unread attention transports excluded in CONTROL_EXCLUSIONS.
       // 855 adds `klausAuth:region` and `klausAuth:setRegion` on the `account` control surface.
-      assert.equal(channels.size, 855);
+      // 856 adds `artifacts:unwatch-preview`, the owner file-viewer tab lifecycle cleanup channel in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 856);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

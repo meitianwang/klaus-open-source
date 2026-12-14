@@ -92,4 +92,25 @@ describe('workspace document persistence', () => {
     expect(writes).toEqual(['automatic'])
     await document.dispose()
   })
+
+  test('truncated external updates create a truncated conflict without overwriting dirty drafts', async () => {
+    const document = new WorkspaceDocument({ content: 'base', mtimeMs: 1, delay: 60_000, onChange() {}, async write() { return { ok: true, mtimeMs: 3 } } })
+    document.update('unsaved local edit')
+    document.syncExternal('large disk preview', 2, true)
+    expect(document.snapshot.content).toBe('unsaved local edit')
+    expect(document.snapshot.conflict).toEqual({ content: 'large disk preview', mtimeMs: 2, truncated: true })
+    expect(await document.flush()).toBe(false)
+    await document.dispose(true)
+  })
+
+  test('external error notices preserve dirty drafts and saved content', async () => {
+    const document = new WorkspaceDocument({ content: 'base', mtimeMs: 1, delay: 60_000, onChange() {}, async write() { return { ok: true, mtimeMs: 2 } } })
+    document.update('unsaved draft')
+    document.noteExternalError('File no longer exists')
+    expect(document.snapshot.content).toBe('unsaved draft')
+    expect(document.snapshot.savedContent).toBe('base')
+    expect(document.snapshot.error).toBe('File no longer exists')
+    expect(document.dirty).toBe(true)
+    await document.dispose(true)
+  })
 })

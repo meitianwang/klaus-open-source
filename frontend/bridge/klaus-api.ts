@@ -764,6 +764,8 @@ expose('klaus', {
   // read / reveal / open / show-in-finder for arbitrary file paths.
   artifacts: {
     authorizePreview: (sessionId: string, filePath: string) => call('artifacts:authorize-preview', { sessionId, filePath }),
+    unwatchPreview: (sessionId: string, filePath: string, previewPath?: string) =>
+      call('artifacts:unwatch-preview', { sessionId, filePath, ...(previewPath ? { previewPath } : {}) }),
     read: (sessionId: string, filePath: string) => call('artifacts:read', { sessionId, filePath }),
     fileUrl: (sessionId: string, filePath: string) => call('artifacts:file-url', { sessionId, filePath }),
     widgetUrl: (sessionId: string, widgetId: string, revision: number, filePath: string) =>

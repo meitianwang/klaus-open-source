@@ -100,6 +100,8 @@ export interface WorkspaceTab {
   encoding: string
   dirty: boolean
   mtimeMs?: number | null
+  stale?: boolean
+  mediaStale?: boolean
 }
 export interface WorkspaceNode {
   path: string
@@ -137,6 +139,7 @@ interface KlausWorkspaceApi {
   }
   artifacts: {
     authorizePreview: (sessionId: string, path: string) => Promise<{ ok?: boolean; filePath?: string; error?: string } | null>
+    unwatchPreview?: (sessionId: string, path: string, previewPath?: string) => Promise<{ ok?: boolean; error?: string } | null>
     read: (sessionId: string | null, path: string) => Promise<{ ok?: boolean; error?: string; content?: string; office?: OfficePreviewPayload | null; officeWritable?: boolean; saveAsExt?: string; binary?: boolean; readonly?: boolean; encoding?: string; truncated?: boolean; mtimeMs?: number | null } | null>
     fileUrl: (sessionId: string | null, path: string) => Promise<{ ok?: boolean; url?: string; error?: string; officeError?: OfficePreviewPayload } | null>
     openDefault: (sessionId: string | null, path: string) => Promise<{ ok?: boolean; path?: string; error?: string } | null>
@@ -265,8 +268,12 @@ function workspaceDocumentFor(tab: WorkspaceTab): WorkspaceDocument {
     async write(content, expectedMtimeMs) {
       if (!workspaceTabIsEditable(tab)) return { ok: false, error: tt('workspace_file_readonly') }
       markWorkspaceSelfWrite(path)
+      if (tab.previewPath && tab.previewPath !== path) markWorkspaceSelfWrite(tab.previewPath)
       const result = await klausApi().workspace.write(owner, path, content, { expectedMtimeMs })
-      if (!result?.ok) clearWorkspaceSelfWrite(path)
+      if (!result?.ok) {
+        clearWorkspaceSelfWrite(path)
+        if (tab.previewPath && tab.previewPath !== path) clearWorkspaceSelfWrite(tab.previewPath)
+      }
       else scheduleWorkspaceReload(owner)
       return result ?? { ok: false, error: tt('workspace_file_save_failed') }
     },
@@ -404,7 +411,32 @@ function getWorkspaceTabs(sessionId = activeWorkspaceScopeId()) {
 }
 
 function findWorkspaceTab(filePath: string, sessionId = activeWorkspaceScopeId()) {
-  return getWorkspaceTabs(sessionId).find(tab => tab.path === filePath) || null
+  const tabs = getWorkspaceTabs(sessionId)
+  const exact = tabs.find(tab => tab.path === filePath)
+  if (exact) return exact
+  const normalized = normalizeWorkspacePath(filePath)
+  if (!normalized || filePath.startsWith('image:')) return null
+  return tabs.find(tab => !tab.imageSource && normalizeWorkspacePath(tab.path) === normalized) || null
+}
+
+function unwatchWorkspaceTabIfUnused(sessionId: string | null, tab: WorkspaceTab | null | undefined): void {
+  if (!sessionId || !tab || tab.imageSource || isRemoteScope(sessionId)) return
+  const targetPaths = new Set([tab.path, tab.previewPath].filter((p): p is string => !!p).map(normalizeWorkspacePath))
+  if (!targetPaths.size) return
+  const stillUsed = getWorkspaceTabs(sessionId).some(other =>
+    other !== tab
+    && !other.imageSource
+    && [other.path, other.previewPath].filter((p): p is string => !!p).some(p => targetPaths.has(normalizeWorkspacePath(p))),
+  )
+  if (stillUsed) return
+  void klausApi()?.artifacts?.unwatchPreview?.(sessionId, tab.path, tab.previewPath)?.catch?.(() => {})
+}
+
+function shouldRefreshTabOnActivate(tab: WorkspaceTab | null | undefined, scopeId: string | null): boolean {
+  if (!tab || tab.imageSource) return false
+  if (tab.stale || tab.error) return true
+  if (isRemoteScope(scopeId)) return false
+  return !tab.directKind
 }
 
 function getActiveWorkspaceTab(sessionId = activeWorkspaceScopeId()) {
@@ -932,7 +964,7 @@ async function closeWorkspaceTabs(paths: string[], options: { skipDirtyPrompt?: 
   if (closedAny) renderWorkspaceAfterTabClose()
 }
 
-async function closeWorkspaceTab(path: string, options: { skipDirtyPrompt?: boolean; preserveRender?: boolean } = {}) {
+export async function closeWorkspaceTab(path: string, options: { skipDirtyPrompt?: boolean; preserveRender?: boolean } = {}) {
   const sessionId = activeWorkspaceScopeId()
   if (!sessionId || !path) return false
   const tabs = getWorkspaceTabs(sessionId)
@@ -949,6 +981,7 @@ async function closeWorkspaceTab(path: string, options: { skipDirtyPrompt?: bool
   const currentIndex = tabs.indexOf(tab)
   if (currentIndex < 0) return false
   tabs.splice(currentIndex, 1)
+  unwatchWorkspaceTabIfUnused(sessionId, tab)
   if (wasActive) {
     const next = tabs[Math.min(index, tabs.length - 1)] || null
     if (next) workspaceSelectedFiles.set(sessionId, next.path)
@@ -961,19 +994,22 @@ async function closeWorkspaceTab(path: string, options: { skipDirtyPrompt?: bool
 function renderWorkspaceAfterTabClose() {
   renderWorkspaceTabs()
   const active = getActiveWorkspaceTab()
-  if (active) loadWorkspaceFile(active.path)
-  else renderWorkspaceFileEmpty()
+  if (active) {
+    const scopeId = activeWorkspaceScopeId()
+    void loadWorkspaceFile(active.path, { force: shouldRefreshTabOnActivate(active, scopeId), reloadMedia: Boolean(active.mediaStale) })
+  } else renderWorkspaceFileEmpty()
   renderWorkspaceSelection()
 }
 
 async function activateWorkspaceTab(path: string) {
-  if (!activeWorkspaceScopeId() || !path) return
+  const scopeId = activeWorkspaceScopeId()
+  if (!scopeId || !path) return
   const tab = ensureWorkspaceTab(path)
   if (!tab) return
-  workspaceSelectedFiles.set(activeWorkspaceScopeId() as string, path)
+  workspaceSelectedFiles.set(scopeId, path)
   renderWorkspaceTabs()
   renderWorkspaceSelection()
-  await loadWorkspaceFile(path)
+  await loadWorkspaceFile(path, { force: shouldRefreshTabOnActivate(tab, scopeId), reloadMedia: Boolean(tab.mediaStale) })
   if (selectedWorkspaceFile() === path) focusWorkspaceImage()
 }
 
@@ -1604,10 +1640,9 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     return
   }
 
-  if (!force && tab.loaded && !tab.loading) {
-    if (tab.error) {
-      renderWorkspaceFileMessage(tab.error)
-    } else if (tab.directKind === 'pdf' && tab.viewMode === 'source') {
+  const shouldReloadMedia = reloadMedia || Boolean(tab.mediaStale)
+  if (!force && tab.loaded && !tab.loading && !tab.stale && !tab.error) {
+    if (tab.directKind === 'pdf' && tab.viewMode === 'source') {
       await renderWorkspacePdfText(tab, requestSessionId)
     } else if (tab.directKind) {
       renderWorkspaceFileMedia(tab.mediaUrl, tab.directKind, tab.path, tab, false)
@@ -1618,11 +1653,13 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
   }
 
   tab.loading = true
-  tab.error = ''
+  tab.stale = false
+  tab.mediaStale = false
+  if (!tab.dirty) tab.error = ''
   syncWorkspaceActiveTabGlobals(tab)
   updateWorkspaceFileChromeForTab(tab)
   if (!tab.loaded) renderWorkspaceFileMessage(tt('artifacts_loading'))
-  if (workspaceFileTruncated) {
+  if (workspaceFileTruncated && !tab.dirty) {
     workspaceFileTruncated.hidden = true
     workspaceFileTruncated.textContent = ''
   }
@@ -1663,7 +1700,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
           renderWorkspaceFileContent()
           return
         }
-        tab.error = errMsg || tt('artifacts_load_failed')
+        tab.error = errMsg === 'file not found' ? tt('artifacts_file_missing') : (errMsg || tt('artifacts_load_failed'))
         renderWorkspaceFileMessage(tab.error)
         return
       }
@@ -1678,7 +1715,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
       syncWorkspaceActiveTabGlobals(tab)
       updateWorkspaceFileChromeForTab(tab)
       if (tab.directKind === 'pdf' && tab.viewMode === 'source') await renderWorkspacePdfText(tab, requestSessionId)
-      else renderWorkspaceFileMedia(tab.mediaUrl, tab.directKind, tab.path, tab, reloadMedia)
+      else renderWorkspaceFileMedia(tab.mediaUrl, tab.directKind, tab.path, tab, shouldReloadMedia)
       return
     }
     const documentRevision = workspaceDocumentRevisions.get(tab) ?? 0
@@ -1692,27 +1729,65 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     tab.loading = false
     const errMsg = (data && data.ok === false ? data.error : data?.error)
     if (errMsg) {
-      tab.error = errMsg === 'file not found' ? tt('artifacts_file_missing') : `${tt('artifacts_load_failed')}: ${errMsg}`
+      const displayErr = errMsg === 'file not found' ? tt('artifacts_file_missing') : `${tt('artifacts_load_failed')}: ${errMsg}`
+      if (tab.loaded && tab.dirty) {
+        workspaceDocuments.get(tab)?.noteExternalError(displayErr)
+        syncWorkspaceActiveTabGlobals(tab)
+        updateWorkspaceFileChromeForTab(tab)
+        return
+      }
+      tab.error = displayErr
       renderWorkspaceFileMessage(tab.error)
       return
     }
-    tab.binary = !!data?.binary
-    tab.office = data?.office && typeof data.office === 'object' ? data.office as OfficePreviewPayload : null
-    tab.officeWritable = typeof data?.officeWritable === 'boolean'
+    const incomingBinary = !!data?.binary
+    const incomingOffice = data?.office && typeof data.office === 'object' ? data.office as OfficePreviewPayload : null
+    const incomingOfficeWritable = typeof data?.officeWritable === 'boolean'
       ? data.officeWritable
-      : Boolean(tab.office && isInPlaceWritableOfficeExtension(filePath))
-    tab.savedOfficeJson = tab.office ? JSON.stringify(tab.office) : ''
-    tab.readonly = Boolean(data?.readonly) || (Boolean(tab.office) && !workspaceIsSpreadsheetText(filePath))
-    tab.encoding = data?.encoding || ''
-    const savedContent = tab.binary ? '' : (data?.content || '')
-    tab.truncated = !!data?.truncated
+      : Boolean(incomingOffice && isInPlaceWritableOfficeExtension(filePath))
+    const incomingReadonly = Boolean(data?.readonly) || (Boolean(incomingOffice) && !workspaceIsSpreadsheetText(filePath))
+    const incomingTruncated = !!data?.truncated
+    const savedContent = incomingBinary ? '' : (data?.content || '')
+    const keepDirtyOffice = Boolean(tab.loaded && tab.dirty && tab.office && !workspaceIsSpreadsheetText(filePath))
+    if (keepDirtyOffice) {
+      // Preserve unsaved binary Office edits when the file changes externally.
+      syncWorkspaceActiveTabGlobals(tab)
+      updateWorkspaceFileChromeForTab(tab)
+      renderWorkspaceFileContent(false)
+      return
+    }
     const existingDocument = workspaceDocuments.get(tab)
-    if (existingDocument) existingDocument.syncExternal(savedContent, data?.mtimeMs ?? null)
-    else {
-      tab.savedContent = savedContent
-      tab.mtimeMs = data?.mtimeMs ?? null
-      if (!tab.dirty) tab.draftContent = tab.savedContent
-      else tab.dirty = tab.draftContent !== tab.savedContent
+    if (tab.loaded && tab.dirty) {
+      const doc = existingDocument ?? workspaceDocumentFor(tab)
+      if (incomingBinary) {
+        doc.noteExternalError(tt('workspace_file_external_change'))
+      } else {
+        doc.syncExternal(savedContent, data?.mtimeMs ?? null, incomingTruncated)
+      }
+      if (!doc.snapshot.conflict && !incomingBinary) {
+        tab.binary = false
+        tab.office = incomingOffice
+        tab.officeWritable = incomingOfficeWritable
+        tab.savedOfficeJson = incomingOffice ? JSON.stringify(incomingOffice) : ''
+        tab.readonly = incomingReadonly
+        tab.encoding = data?.encoding || ''
+        tab.truncated = incomingTruncated
+      }
+    } else {
+      tab.binary = incomingBinary
+      tab.office = incomingOffice
+      tab.officeWritable = incomingOfficeWritable
+      tab.savedOfficeJson = incomingOffice ? JSON.stringify(incomingOffice) : ''
+      tab.readonly = incomingReadonly
+      tab.encoding = data?.encoding || ''
+      tab.truncated = incomingTruncated
+      if (existingDocument) existingDocument.syncExternal(savedContent, data?.mtimeMs ?? null, incomingTruncated)
+      else {
+        tab.savedContent = savedContent
+        tab.mtimeMs = data?.mtimeMs ?? null
+        tab.draftContent = tab.savedContent
+        tab.dirty = false
+      }
     }
     tab.directKind = ''
     tab.mediaUrl = ''
@@ -1723,11 +1798,19 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     if (workspaceTabIsEditable(tab)) workspaceDocumentFor(tab)
     syncWorkspaceActiveTabGlobals(tab)
     updateWorkspaceFileChromeForTab(tab)
-    renderWorkspaceFileContent(reloadMedia)
+    renderWorkspaceFileContent(shouldReloadMedia)
   } catch (err) {
     if (seq !== workspaceFileLoadSeq || requestSessionId !== activeWorkspaceScopeId()) return
     tab.loading = false
-    tab.error = `${tt('artifacts_load_failed')}: ${(err as Error | null)?.message || String(err)}`
+    const rawMsg = (err as Error | null)?.message || String(err)
+    const displayErr = rawMsg === 'file not found' ? tt('artifacts_file_missing') : `${tt('artifacts_load_failed')}: ${rawMsg}`
+    if (tab.loaded && tab.dirty) {
+      workspaceDocuments.get(tab)?.noteExternalError(displayErr)
+      syncWorkspaceActiveTabGlobals(tab)
+      updateWorkspaceFileChromeForTab(tab)
+      return
+    }
+    tab.error = displayErr
     renderWorkspaceFileMessage(tab.error)
   }
 }
@@ -1748,7 +1831,7 @@ export function hideWorkspaceMainView() {
   deps.syncTopModeButtons()
 }
 
-export function showWorkspaceMainView({ openPanel = true, revealAndFocus = false }: { openPanel?: boolean; revealAndFocus?: boolean } = {}) {
+export function showWorkspaceMainView({ openPanel = true, revealAndFocus = false, forceReload = false }: { openPanel?: boolean; revealAndFocus?: boolean; forceReload?: boolean } = {}) {
   if (!unbindWorkspaceImageMenu && workspaceFileBody) unbindWorkspaceImageMenu = bindImageContextMenu(workspaceFileBody)
   if (document.getElementById('settings-view')?.classList.contains('active')) toggleSettings()
   { const fn = (window as unknown as Record<string, unknown>).hideCronView; if (typeof fn === 'function') (fn as () => void)() }
@@ -1779,7 +1862,13 @@ export function showWorkspaceMainView({ openPanel = true, revealAndFocus = false
   }
   if (selected) {
     const container = activeWorkspaceScopeId()
-    void loadWorkspaceFile(selected).then(() => {
+    const tab = findWorkspaceTab(selected, container)
+    const shouldForce = Boolean(forceReload || shouldRefreshTabOnActivate(tab, container))
+    const shouldReloadMedia = Boolean(
+      tab?.mediaStale
+      || (forceReload && (tab?.stale || tab?.directKind === 'image' || tab?.directKind === 'pdf')),
+    )
+    void loadWorkspaceFile(selected, { force: shouldForce, reloadMedia: shouldReloadMedia }).then(() => {
       if (revealAndFocus && workspaceMainActive && container === activeWorkspaceScopeId() && selected === selectedWorkspaceFile()) focusWorkspaceImage()
     })
   } else renderWorkspaceFileEmpty()
@@ -1788,10 +1877,12 @@ export function showWorkspaceMainView({ openPanel = true, revealAndFocus = false
   deps.renderSessionList()
 }
 
-function selectWorkspaceFile(node: WorkspaceNode, { openMain = true, preview = false } = {}) {
-  if (!node?.path || node.isDir || !activeWorkspaceScopeId()) return
-  const tabs = getWorkspaceTabs()
-  const existing = findWorkspaceTab(node.path)
+function selectWorkspaceFile(node: WorkspaceNode, { openMain = true, preview = false, forceReload = false } = {}) {
+  const scopeId = activeWorkspaceScopeId()
+  if (!node?.path || node.isDir || !scopeId) return
+  const tabs = getWorkspaceTabs(scopeId)
+  const existing = findWorkspaceTab(node.path, scopeId)
+  const targetPath = existing?.path || node.path
   if (preview && !existing) {
     const index = tabs.findIndex(tab => tab.preview && !tab.dirty && !workspaceDocuments.get(tab)?.snapshot.saving)
     if (index >= 0) {
@@ -1799,15 +1890,19 @@ function selectWorkspaceFile(node: WorkspaceNode, { openMain = true, preview = f
       forgetWorkspaceDocument(replaced)
       workspaceEditorStates.delete(replaced)
       tabs.splice(index, 1)
+      unwatchWorkspaceTabIfUnused(scopeId, replaced)
     }
   }
-  const tab = ensureWorkspaceTab(node.path)
+  const tab = ensureWorkspaceTab(targetPath, scopeId)
   if (tab && (!existing || !preview)) tab.preview = preview
-  workspaceSelectedFiles.set(activeWorkspaceScopeId() as string, node.path)
+  workspaceSelectedFiles.set(scopeId, targetPath)
   renderWorkspaceTabs()
   renderWorkspaceSelection()
-  if (openMain) showWorkspaceMainView({ openPanel: true })
-  else if (workspaceMainActive) loadWorkspaceFile(node.path)
+  if (openMain) showWorkspaceMainView({ openPanel: true, forceReload })
+  else if (workspaceMainActive) void loadWorkspaceFile(targetPath, {
+    force: Boolean(forceReload || shouldRefreshTabOnActivate(tab, scopeId)),
+    reloadMedia: Boolean(tab?.mediaStale),
+  })
 }
 
 export function hasOpenWorkspaceTabs(sessionId: string | null, paths: readonly string[]): boolean {
@@ -1824,9 +1919,11 @@ export function openWorkspaceFilePath(path: string, options?: { line?: number })
     void (window as any).klaus?.canvas?.open?.(path)?.catch?.((error: Error) => (window as any).showToast?.(error.message))
     return
   }
+  const existing = findWorkspaceTab(path)
+  const targetPath = existing?.path || path
   workspacePendingLine = options?.line && options.line > 0 ? Math.floor(options.line) : undefined
-  workspacePendingLinePath = path
-  selectWorkspaceFile({ path })
+  workspacePendingLinePath = targetPath
+  selectWorkspaceFile({ path: targetPath }, { openMain: true, forceReload: true })
 }
 
 /** A citation's line, consumed by the next render of that same file. */
@@ -2064,8 +2161,8 @@ function clearWorkspaceSelfWrite(filePath: string) {
   workspaceSelfWrites.delete(normalizeWorkspacePath(filePath))
 }
 
-function workspaceReloadTargets(filePath: string, previewPath?: string) {
-  return [filePath, previewPath ?? findWorkspaceTab(filePath)?.previewPath].filter((path): path is string => !!path)
+function workspaceReloadTargets(filePath: string, previewPath?: string, sessionId = activeWorkspaceScopeId()) {
+  return [filePath, previewPath ?? findWorkspaceTab(filePath, sessionId)?.previewPath].filter((path): path is string => !!path)
 }
 
 function isRecentWorkspaceSelfWrite(normalizedPath: string) {
@@ -2080,13 +2177,34 @@ export function shouldSkipWorkspaceFileReloadForOwnWrite(event: WorkspaceChangeN
   return targets.some(path => isRecentWorkspaceSelfWrite(normalizeWorkspacePath(path)))
 }
 
-export function shouldReloadWorkspaceFileForEvent(event: WorkspaceChangeNotification, filePath: string, previewPath?: string) {
+export function shouldReloadWorkspaceFileForEvent(event: WorkspaceChangeNotification, filePath: string, previewPath?: string, sessionId = activeWorkspaceScopeId()) {
   pruneWorkspaceSelfWrites()
-  return shouldReloadWorkspaceFileOnChange(event, workspaceReloadTargets(filePath, previewPath), isRecentWorkspaceSelfWrite)
+  return shouldReloadWorkspaceFileOnChange(event, workspaceReloadTargets(filePath, previewPath, sessionId), isRecentWorkspaceSelfWrite)
 }
 
-export function shouldReloadWorkspaceMediaForEvent(event: WorkspaceChangeNotification, filePath: string, previewPath?: string) {
-  return shouldReloadWorkspaceMediaOnChange(event, workspaceReloadTargets(filePath, previewPath))
+export function shouldReloadWorkspaceMediaForEvent(event: WorkspaceChangeNotification, filePath: string, previewPath?: string, sessionId = activeWorkspaceScopeId()) {
+  return shouldReloadWorkspaceMediaOnChange(event, workspaceReloadTargets(filePath, previewPath, sessionId))
+}
+
+export function handleWorkspaceChangeEvent(event: WorkspaceChangeNotification): void {
+  const sessionId = event.sessionId
+  if (!sessionId) return
+  const tabs = workspaceOpenTabs.get(sessionId)
+  if (!tabs?.length) return
+  const isActiveScope = sessionId === activeWorkspaceScopeId()
+  const selected = isActiveScope ? selectedWorkspaceFile(sessionId) : ''
+  for (const tab of tabs) {
+    if (tab.imageSource && !tab.imageSource.path) continue
+    const targetPath = tab.imageSource?.path || tab.path
+    if (!shouldReloadWorkspaceFileForEvent(event, targetPath, tab.previewPath, sessionId)) continue
+    const reloadMedia = shouldReloadWorkspaceMediaForEvent(event, targetPath, tab.previewPath, sessionId)
+    if (isActiveScope && workspaceMainActive && selected === tab.path) {
+      void loadWorkspaceFile(tab.path, { force: true, reloadMedia })
+    } else {
+      tab.stale = true
+      if (reloadMedia) tab.mediaStale = true
+    }
+  }
 }
 
 export function workspaceRelativePath(filePath: string, sessionId = activeWorkspaceScopeId()) {
@@ -2184,9 +2302,11 @@ function removeWorkspaceTabsForPrefix(sessionId: string | null, oldPath: string)
   for (let i = tabs.length - 1; i >= 0; i -= 1) {
     const norm = normalizeWorkspacePath(tabs[i].path)
     if (norm === oldPrefix || norm.startsWith(oldPrefix + '/')) {
-      forgetWorkspaceDocument(tabs[i])
-      workspaceEditorStates.delete(tabs[i])
+      const removed = tabs[i]
+      forgetWorkspaceDocument(removed)
+      workspaceEditorStates.delete(removed)
       tabs.splice(i, 1)
+      unwatchWorkspaceTabIfUnused(sessionId, removed)
       changed = true
     }
   }
@@ -2461,9 +2581,36 @@ export function setWorkspaceRoot(sessionId: string, root: string): void {
   if (sessionId && root) workspaceRoots.set(sessionId, root)
 }
 
+const WORKSPACE_FOCUS_REFRESH_COOLDOWN_MS = 400
+let lastWorkspaceFocusRefreshAt = 0
+let workspaceFocusRefreshBound = false
+
+function refreshActiveWorkspaceTabOnFocus(): void {
+  if (!deps || !workspaceMainActive) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  const scopeId = activeWorkspaceScopeId()
+  if (!scopeId || isRemoteScope(scopeId)) return
+  const tab = getActiveWorkspaceTab(scopeId)
+  if (!tab || tab.imageSource || tab.loading) return
+  if (!shouldRefreshTabOnActivate(tab, scopeId)) return
+  const now = Date.now()
+  if (now - lastWorkspaceFocusRefreshAt < WORKSPACE_FOCUS_REFRESH_COOLDOWN_MS) return
+  lastWorkspaceFocusRefreshAt = now
+  void loadWorkspaceFile(tab.path, { force: true, reloadMedia: Boolean(tab.mediaStale) })
+}
+
 export function initWorkspacePanel(injected: WorkspacePanelDeps): void {
   deps = injected
   initializeWorkspaceTreeResize()
+  if (!workspaceFocusRefreshBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    workspaceFocusRefreshBound = true
+    window.addEventListener('focus', refreshActiveWorkspaceTabOnFocus)
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshActiveWorkspaceTabOnFocus()
+      })
+    }
+  }
 }
 
 workspaceFileBody?.addEventListener('click', event => {

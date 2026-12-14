@@ -12,6 +12,11 @@ let project: string | null = root, group: string | null = null
 let list = async (_id: string) => payload
 let authorizePreview = async (_id: string, file: string): Promise<{ ok?: boolean; filePath?: string; error?: string }> => ({ ok: true, filePath: file })
 let fileUrl = async (_id: string, file: string): Promise<{ ok?: boolean; url?: string; error?: string }> => ({ ok: true, url: `klaus-media://file/initial-${encodeURIComponent(file)}` })
+let readArtifact = async (id: string, _file: string): Promise<{ ok?: boolean; content?: string; error?: string; mtimeMs?: number; readonly?: boolean; truncated?: boolean; binary?: boolean }> => {
+  reads.push(id)
+  return { ok: true, content: 'fixture' }
+}
+const unwatched: Array<{ sessionId: string; path: string; previewPath?: string }> = []
 let host: HTMLElement
 let fileBody: HTMLElement
 let revealBtn: HTMLButtonElement
@@ -30,8 +35,12 @@ beforeAll(async () => {
     session: { new: () => { starts++; throw new Error('Unexpected session creation') } },
     workspace: { list: (id: string) => { calls.push(id); return list(id) } },
     artifacts: { authorizePreview: (id: string, file: string) => authorizePreview(id, file),
+      unwatchPreview: async (sessionId: string, file: string, previewPath?: string) => {
+        unwatched.push({ sessionId, path: file, previewPath })
+        return { ok: true }
+      },
       fileUrl: (id: string, file: string) => fileUrl(id, file),
-      read: async (id: string) => { reads.push(id); return { ok: true, content: 'fixture' } } },
+      read: (id: string, file: string) => readArtifact(id, file) },
   }
   host = document.body.appendChild(document.createElement('div'))
   fileBody = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'workspace-file-body' }))
@@ -55,10 +64,14 @@ beforeEach(() => {
   list = async () => payload
   authorizePreview = async (_id, file) => ({ ok: true, filePath: file })
   fileUrl = async (_id, file) => ({ ok: true, url: `klaus-media://file/initial-${encodeURIComponent(file)}` })
+  readArtifact = async (id, _file) => { reads.push(id); return { ok: true, content: 'fixture' } }
+  unwatched.length = 0
+  panel.hideWorkspaceMainView()
   fileBody.innerHTML = ''
 })
 
 afterAll(() => {
+  panel?.hideWorkspaceMainView()
   for (const [key, descriptor] of globals) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor)
     else Reflect.deleteProperty(globalThis, key)
@@ -212,4 +225,176 @@ test('remote device conversations load workspace files and images without local 
   await panel.loadWorkspaceFile(`${root}/local.txt`)
   expect(revealBtn.hidden).toBe(false)
   await new Promise(resolve => setTimeout(resolve, 30))
+})
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for condition')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+test('re-clicking an open outside-workspace Markdown link reloads updated disk content and jumps to the target line', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'bot-refresh-link'
+  const docPath = '/outside/scripts/script.md'
+  let diskContent = '# Version 1\nLine 2\nLine 3\nLine 4'
+  let diskMtime = 100
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const firstView = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)
+  expect(firstView?.state.sliceDoc()).toBe(diskContent)
+  expect(readCount).toBe(1)
+
+  // Overwrite the file externally and click a link pointing to line 10.
+  diskContent = Array.from({ length: 15 }, (_, idx) => `Updated line ${idx + 1}`).join('\n')
+  diskMtime = 200
+  panel.openWorkspaceFilePath(docPath, { line: 10 })
+  await waitUntil(() => readCount === 2 && firstView?.state.sliceDoc() === diskContent)
+  const activeLine = firstView!.state.doc.lineAt(firstView!.state.selection.main.head).number
+  expect(activeLine).toBe(10)
+})
+
+test('background workspace:changed marks off-screen tabs stale and reloads fresh content upon switching back', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'bot-bg-a'
+  const docPath = '/outside/scripts/bg-doc.md'
+  let diskContent = '# Original content'
+  let diskMtime = 100
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  expect(readCount).toBe(1)
+
+  // Switch away from the Files view and move to another conversation while disk updates.
+  panel.hideWorkspaceMainView()
+  context.currentSessionId = 'bot-bg-b'
+  diskContent = '# Updated while off-screen'
+  diskMtime = 250
+  panel.handleWorkspaceChangeEvent({
+    type: 'workspace:changed',
+    sessionId: 'bot-bg-a',
+    events: [{ kind: 'change', path: docPath }],
+  })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(readCount).toBe(1)
+
+  // Return to the original conversation and reopen the Files view.
+  context.currentSessionId = 'bot-bg-a'
+  panel.showWorkspaceMainView({ openPanel: true })
+  await waitUntil(() => readCount === 2 && Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)
+  expect(view?.state.sliceDoc()).toBe('# Updated while off-screen')
+})
+
+test('dirty editable tabs preserve unsaved edits on external overwrite and disk deletion', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'bot-dirty-guard'
+  const docPath = '/outside/scripts/dirty-doc.md'
+  let diskContent = '# Initial draft'
+  let diskMtime = 100
+  let missing = false
+  let readCount = 0
+  authorizePreview = async (_id, file) => missing ? { ok: false, error: 'file not found' } : { ok: true, filePath: file }
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    if (missing) return { ok: false, error: 'file not found' }
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  // Simulate user editing the document in place without saving yet.
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '# User unsaved local edits' } })
+  expect(view.state.sliceDoc()).toBe('# User unsaved local edits')
+
+  // External disk overwrite arrives: must NOT overwrite user edits, and must show external-change notice.
+  diskContent = '# External worker overwrite'
+  diskMtime = 200
+  panel.handleWorkspaceChangeEvent({
+    type: 'workspace:changed',
+    sessionId: 'bot-dirty-guard',
+    events: [{ kind: 'change', path: docPath }],
+  })
+  await waitUntil(() => readCount === 2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(view.state.sliceDoc()).toBe('# User unsaved local edits')
+  const notice = fileBody.previousElementSibling as HTMLElement | null
+  expect(notice?.getAttribute('role')).toBe('status')
+  expect(notice?.hidden).toBe(false)
+  expect(notice?.querySelectorAll('button').length).toBe(2)
+
+  // File disappears on disk while still dirty: editor stays mounted with local edits intact.
+  missing = true
+  panel.handleWorkspaceChangeEvent({
+    type: 'workspace:changed',
+    sessionId: 'bot-dirty-guard',
+    events: [{ kind: 'unlink', path: docPath }],
+  })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  expect(fileBody.querySelector('.cm-editor')).not.toBeNull()
+  expect(view.state.sliceDoc()).toBe('# User unsaved local edits')
+  expect(notice?.hidden).toBe(false)
+})
+
+test('closing a tab releases its preview watcher and window focus refreshes active local tabs only', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'bot-focus-close'
+  const docPath = '/outside/scripts/focus-doc.md'
+  let diskContent = '# Focus v1'
+  let diskMtime = 100
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  expect(view.state.sliceDoc()).toBe('# Focus v1')
+
+  // Window refocus revalidates the visible local tab.
+  diskContent = '# Focus v2'
+  diskMtime = 200
+  window.dispatchEvent(new Event('focus'))
+  await waitUntil(() => readCount === 2 && view.state.sliceDoc() === '# Focus v2')
+
+  // Closing the tab notifies the host to release its directory watcher.
+  const closed = await panel.closeWorkspaceTab(docPath, { skipDirtyPrompt: true })
+  expect(closed).toBe(true)
+  expect(unwatched).toEqual([{ sessionId: 'bot-focus-close', path: docPath, previewPath: docPath }])
+
+  // Remote device tabs are NOT re-read on every window focus event.
+  const remoteSessionId = 'device:host-win-1:remote-focus-sess'
+  context.currentSessionId = remoteSessionId
+  let remoteReads = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    remoteReads++
+    return { ok: true, content: 'remote v1', mtimeMs: 100, readonly: true }
+  }
+  panel.openWorkspaceFilePath('C:/tmp/remote-doc.md')
+  await waitUntil(() => remoteReads === 1)
+  await new Promise(resolve => setTimeout(resolve, 450))
+  window.dispatchEvent(new Event('focus'))
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(remoteReads).toBe(1)
 })

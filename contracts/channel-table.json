@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 855,
+    "registeredInvoke": 856,
     "registeredPush": 97,
     "roles": 15
   },
@@ -183,6 +183,7 @@
         "artifacts:reveal",
         "artifacts:save-copy",
         "artifacts:save-office-as",
+        "artifacts:unwatch-preview",
         "artifacts:widget-url",
         "artifacts:write-office",
         "auth:import-local",

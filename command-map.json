@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 855,
+    "invokeDeclared": 856,
     "pushDeclared": 97
   },
   "rows": [
@@ -194,6 +194,10 @@
     },
     {
       "channel": "artifacts:save-office-as",
+      "kind": "invoke"
+    },
+    {
+      "channel": "artifacts:unwatch-preview",
       "kind": "invoke"
     },
     {

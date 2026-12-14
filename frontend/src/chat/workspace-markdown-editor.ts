@@ -798,12 +798,13 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
   window.addEventListener('klaus:lang-change', refreshSearchLanguage)
   view.dom.classList.add(styles.editor)
   tocBinding?.updateFromDoc(view.state.sliceDoc(), presentation.readTree(view.state))
+  let programmaticNavigation = false
   if (options.initialState) {
     const { scrollTop, scrollLeft } = options.initialState
     view.requestMeasure({
       read: () => null,
       write: () => {
-        if (!scrollTo) {
+        if (!scrollTo && !programmaticNavigation) {
           view.scrollDOM.scrollTop = scrollTop
           view.scrollDOM.scrollLeft = scrollLeft
         }
@@ -834,6 +835,7 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
     }),
     goToLine(line) {
       if (destroyed) return
+      programmaticNavigation = true
       allowProgrammaticScroll()
       const target = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, Math.floor(line))))
       view.dispatch({ selection: EditorSelection.cursor(target.from), effects: [focusEffect.of(true), EditorView.scrollIntoView(target.from, { y: 'center' })] })
@@ -841,6 +843,7 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
     },
     scrollToAnchor(href) {
       if (destroyed) return false
+      programmaticNavigation = true
       allowProgrammaticScroll()
       if (tocBinding) return tocBinding.scrollToAnchor(href)
       const headings = extractMarkdownHeadings(view.state.sliceDoc(), presentation.readTree(view.state))

@@ -5,7 +5,7 @@ import { object } from '../../services/service-types';
 export const FILE_CHANNELS = [
   'workspace:list', 'workspace:search', 'workspace:open', 'workspace:reveal', 'workspace:rename', 'workspace:delete',
   'workspace:write', 'workspace:get-excludes', 'workspace:set-excludes', 'artifacts:read',
-  'artifacts:authorize-preview', 'artifacts:file-url', 'artifacts:widget-url', 'artifacts:reveal', 'artifacts:open-default',
+  'artifacts:authorize-preview', 'artifacts:unwatch-preview', 'artifacts:file-url', 'artifacts:widget-url', 'artifacts:reveal', 'artifacts:open-default',
   'artifacts:open-workspace', 'artifacts:open-window', 'artifacts:save-copy', 'artifacts:write-office', 'artifacts:save-office-as',
   'session:file-changes',
 ] as const;
@@ -26,6 +26,7 @@ export function registerFileHandlers(registry: ChannelRegistry, deps: FileDeps &
     if (ctx.role !== 'main') throw new IpcHandlerError('FORBIDDEN', 'Only the main file viewer can authorize a preview');
     return files.authorizeArtifactPreview(object(ctx.args[0]));
   }, 'files');
+  registry.register('artifacts:unwatch-preview', ctx => files.unwatchPreview(object(ctx.args[0])), 'files');
   registry.register('artifacts:file-url', ctx => files.artifactFileUrl(object(ctx.args[0])), 'files');
   registry.register('artifacts:widget-url', ctx => files.widgetUrl(object(ctx.args[0])), 'files');
   registry.register('artifacts:reveal', ctx => files.revealArtifact(object(ctx.args[0])), 'files');
