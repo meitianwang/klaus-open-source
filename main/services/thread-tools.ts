@@ -153,6 +153,7 @@ export interface ThreadToolsDeps {
     botGlyph: string;
     workerModel?: string | null;
     homeSessionId?: string | null;
+    role?: 'coordinator' | 'automation';
   } | null;
   /**
    * Resolve and validate an explicit model target (`"<source>:<modelId>"`, `"<source>"`,
@@ -913,7 +914,7 @@ export class ThreadToolsService {
         } else result = await this.mutateThread(args, context, check, creation ?? undefined);
         check();
         if (args.tool === 'send_message_to_thread' && result.ok === true) {
-          result.followUp = deliveryFollowUp(args.threadId, hostId, Boolean(botCaller));
+          result.followUp = deliveryFollowUp(args.threadId, hostId, Boolean(botCaller && (botCaller.role !== 'automation' || context.unattended)));
         }
         return toolText(JSON.stringify(result));
       }
@@ -1476,13 +1477,14 @@ export class ThreadToolsService {
         const thinkingOverride = resolvedModel && modelSource(resolvedModel)
           ? persistedThinkingLevel(args.thinking)
           : undefined;
+        const stampBotFollowUp = Boolean(attribution && (attribution.role !== 'automation' || context.unattended));
         const delivered = await this.deps.sessions.deliverDelegation(args.threadId, {
           // The envelope is what the recipient MODEL reads; displayText is what
           // the recipient's owner sees, so protocol markup never reaches a human.
           text: encodeDelegationEnvelope(args.prompt, caller, undefined, staged),
           ...(staged.length ? { attachments: staged } : {}),
           displayText: args.prompt,
-          ...(attribution ? {
+          ...(stampBotFollowUp && attribution ? {
             senderBot: { id: attribution.botId, name: attribution.botName, role: 'coordinator' as const },
             systemReminders: [buildBotDelegationProvenanceReminder({
               botId: attribution.botId,
@@ -1500,7 +1502,7 @@ export class ThreadToolsService {
           if (delivered.unconfirmed || delivered.removed) return { ...delivered, threadId: args.threadId, delivered: delivered.removed ? 'removed' : 'unconfirmed' };
           throw new Error(delivered.error);
         }
-        if (attribution) {
+        if (stampBotFollowUp && attribution) {
           this.deps.onBotThreadFollowUp?.(attribution.botId, {
             callerSessionId: caller,
             threadId: args.threadId,
@@ -1613,7 +1615,8 @@ export class ThreadToolsService {
     creation?: { hostId: string; path?: string; workspaceId?: string }): Promise<JsonObject> {
     check();
     const isLocalCaller = !context.sourceHostId;
-    const attribution = isLocalCaller ? (this.deps.botAttribution?.(context.sessionId) ?? null) : null;
+    const rawAttribution = isLocalCaller ? (this.deps.botAttribution?.(context.sessionId) ?? null) : null;
+    const attribution = rawAttribution?.role === 'automation' ? null : rawAttribution;
     const configuredBotWorkerModel = typeof attribution?.workerModel === 'string' && attribution.workerModel.trim()
       ? attribution.workerModel.trim()
       : null;
@@ -1852,7 +1855,8 @@ export class ThreadToolsService {
    */
   private async wait(args: WaitArguments, context: ThreadToolContext, signal: AbortSignal, check: () => void): Promise<JsonObject> {
     const caller = context.sessionId;
-    const isCoordinatorBotCaller = Boolean(caller && this.deps.botAttribution?.(caller));
+    const callerAttribution = caller ? (this.deps.botAttribution?.(caller) ?? null) : null;
+    const isCoordinatorBotCaller = Boolean(callerAttribution && callerAttribution.role !== 'automation');
     const requestedTimeoutMs = args.timeoutMs;
     const effectiveTimeoutMs = isCoordinatorBotCaller ? 0 : requestedTimeoutMs;
     const addressed = args.targets.some(target => target.hostId !== undefined);

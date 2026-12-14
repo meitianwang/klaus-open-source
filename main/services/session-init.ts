@@ -358,9 +358,12 @@ export function computerHistoryDirective(): string {
 }
 
 /** Keep host capability guidance coupled to the tools in this session. */
-export function hostCapabilityDirectives(tools: Json[]): string {
+export function hostCapabilityDirectives(
+  tools: Json[],
+  options?: { isBotCoordinator?: boolean },
+): string {
   const names = dynamicToolFunctionNames(tools);
-  const isBotCoordinator = names.has('bot_manage_item');
+  const isBotCoordinator = options?.isBotCoordinator ?? names.has('bot_manage_item');
   return [
     names.has('wait_threads') && names.has('create_thread')
       ? (isBotCoordinator ? botThreadCoordinationDirective() : threadCoordinationDirective())

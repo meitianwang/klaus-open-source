@@ -16,6 +16,7 @@ export interface GoalSurfaceSession {
 
 export function isBotCoordinatorSessionRecord(session: GoalSurfaceSession | null | undefined): boolean {
   if (!session) return false
+  if (session.threadSource === 'automation' || session.hostMetadata?.threadSource === 'automation') return false
   if (session.threadSource === 'bot' || session.hostMetadata?.threadSource === 'bot') return true
   if (session.botRole || session.hostMetadata?.botRole) return true
   return typeof session.hostMetadata?.botCoordinatorId === 'string' && session.hostMetadata.botCoordinatorId.trim().length > 0

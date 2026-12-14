@@ -244,7 +244,6 @@ export class CronRuntime {
               initiatedByBotName: ownerBot.name,
               initiatedByBotTone: ownerBot.tone,
               initiatedByBotGlyph: ownerBot.glyph,
-              botCoordinatorId: ownerBot.id,
             } : {}),
             automation: {
               taskId, taskName, runId: entry.runId, triggerType: entry.trigger, executionMode,

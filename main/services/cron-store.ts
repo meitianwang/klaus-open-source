@@ -316,6 +316,17 @@ export class CronStore {
       || db.prepare('SELECT 1 FROM cron_tasks WHERE session_id=? LIMIT 1').get(sessionId),
     ));
   }
+  botIdForSession(sessionId: string): string | null {
+    if (!sessionId) return null;
+    return this.operation(false, db => {
+      const bound = db.prepare("SELECT bot_id FROM cron_tasks WHERE session_id=? AND bot_id IS NOT NULL AND bot_id!='' LIMIT 1").get(sessionId);
+      if (bound && typeof bound.bot_id === 'string' && bound.bot_id.trim()) return bound.bot_id.trim();
+      const fromRun = db.prepare(
+        "SELECT t.bot_id FROM cron_runs r JOIN cron_tasks t ON t.id=r.task_id WHERE r.session_id=? AND t.bot_id IS NOT NULL AND t.bot_id!='' ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
+      ).get(sessionId);
+      return fromRun && typeof fromRun.bot_id === 'string' && fromRun.bot_id.trim() ? fromRun.bot_id.trim() : null;
+    });
+  }
   sessionSources(): JsonObject[] {
     return this.operation(false, db => db.prepare("SELECT id,task_id,task_name,session_id,trigger_type FROM cron_runs WHERE session_id!='' AND session_id NOT LIKE 'cron-run-%' ORDER BY started_at ASC,id ASC").all().map(row => ({ runId: Number(row.id), taskId: string(row.task_id), taskName: string(row.task_name), sessionId: string(row.session_id), triggerType: string(row.trigger_type) })));
   }

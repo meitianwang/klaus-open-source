@@ -493,17 +493,21 @@ h.test('Bot coordinator sessions are locked to default work, plan, and goal mode
   const reset = await planning.setMode(botSessionId, { mode: 'default' });
   assert.equal(object(reset.planning).mode, 'default');
 
-  // Session row projection marks Bot home and Bot-coordinated threads as goal-ineligible.
+  // Session row projection marks Bot home and Bot-coordinated channel threads as goal-ineligible,
+  // while ignoring legacy `botCoordinatorId` on `threadSource: 'automation'` sessions.
   const projected = projectSessionRows(
     [
       { id: botSessionId, hostMetadata: { threadSource: 'bot', botId: 'bot-1', botRole: 'home' } },
       { id: 'bot-chan-1', hostMetadata: { threadSource: 'channel', botCoordinatorId: 'bot-1' } },
+      { id: 'bot-cron-legacy-1', hostMetadata: { threadSource: 'automation', botCoordinatorId: 'bot-1', automation: { taskId: 't1', botId: 'bot-1' } } },
     ],
     state,
     (id: string) => (id === botSessionId ? { botId: 'bot-1' } : null),
   );
   assert.equal(object(projected[0]).goalPursuitEligible, false);
   assert.equal(object(projected[1]).goalPursuitEligible, false);
+  assert.equal(object(projected[2]).threadSource, 'automation');
+  assert.equal(object(projected[2]).goalPursuitEligible, undefined);
 });
 
 void h.finish(process.argv[2] ?? join(tmpdir(), 'orchestration-mode-result.json'), 'orchestration-mode').then(code => {

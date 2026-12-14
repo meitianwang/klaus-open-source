@@ -897,6 +897,54 @@ h.test('onBotRunStarted fires before send so immediate send failures settle afte
   ], 'onBotRunStarted runs before send and before onBotRunSettled');
   await f.runtime.close();
 });
+h.test('Bot-bound tasks omit botCoordinatorId from hostMetadata, preserve executionMode on reuse, and resolve botIdForSession', async () => {
+  const newSessionMetadata: JsonObject[] = [];
+  const newSessionModes: Array<{ orchestration: boolean; ultra: boolean }> = [];
+  const reusedConfigs: Array<{ id: string; orchestration: boolean; ultra: boolean; ownerBotId: string | null | undefined }> = [];
+  const f = fixture({
+    resolveBot: botId => ({ id: botId, name: 'Ops Bot', tone: 'moss', glyph: 'ops', paused: false, botDir: '/tmp/ops-bot' }),
+    newSession: async options => {
+      newSessionMetadata.push(options.hostMetadata);
+      newSessionModes.push({
+        orchestration: Boolean(options.orchestrationModeOverride),
+        ultra: Boolean(options.ultraModeOverride),
+      });
+      return { id: 'bot-reuse-sess-1' };
+    },
+    resolveReusableSession: async () => 'available',
+    prepareReusedSession: (id, config) => {
+      reusedConfigs.push({
+        id,
+        orchestration: config.orchestrationModeOverride,
+        ultra: config.ultraModeOverride,
+        ownerBotId: config.ownerBotId,
+      });
+    },
+  });
+  f.add('bot-patrol', { botId: 'bot-ops', reuseSession: true, executionMode: 'orchestrate' });
+  const r1 = await f.runtime.runNow('bot-patrol');
+  assertEqual(r1.ok, true, 'first bot run succeeds');
+  assertEqual('botCoordinatorId' in newSessionMetadata[0]!, false, 'automation hostMetadata omits botCoordinatorId');
+  assertEqual(newSessionMetadata[0]!.initiatedByBotId, 'bot-ops', 'automation hostMetadata preserves initiatedByBotId');
+  assertEqual(object(newSessionMetadata[0]!.automation).botId, 'bot-ops', 'automation payload preserves botId');
+  assertDeepEqual(newSessionModes[0], { orchestration: true, ultra: false }, 'first run passes orchestrate mode');
+  assertEqual(f.store.botIdForSession('bot-reuse-sess-1'), 'bot-ops', 'CronStore.botIdForSession resolves bound bot task');
+  assertEqual(f.store.botIdForSession('unknown-session'), null, 'CronStore.botIdForSession returns null for unknown session');
+
+  f.runtime.observeChat([{ type: 'done', sessionId: 'bot-reuse-sess-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'first bot run settled');
+
+  f.add('bot-patrol', { botId: 'bot-ops', reuseSession: true, executionMode: 'parallel' });
+  const r2 = await f.runtime.runNow('bot-patrol');
+  assertEqual(r2.ok, true, 'reused bot run succeeds');
+  assertDeepEqual(reusedConfigs, [
+    { id: 'bot-reuse-sess-1', orchestration: false, ultra: true, ownerBotId: 'bot-ops' },
+  ], 'reused bot run preserves parallel mode and ownerBotId');
+
+  f.runtime.observeChat([{ type: 'done', sessionId: 'bot-reuse-sess-1' }]);
+  await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'second bot run settled');
+  await f.runtime.close();
+});
 void (async () => {
   const failed = await h.finish(join(__dirname, 'cron-runtime-result.json'), 'cron-runtime');
   for (const root of roots) rmSync(root, { recursive: true, force: true });

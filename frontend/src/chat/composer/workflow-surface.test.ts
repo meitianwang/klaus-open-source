@@ -37,6 +37,13 @@ test('explicit Bot home flag hides Execution Mode, Plan, and Goal surfaces even 
 for (const session of [{ role: 'side_task' }, { archived: true }, { threadSource: 'automation' }]) test(`ineligible conversation has no Goal mutation surface: ${JSON.stringify(session)}`, () => {
   expect(goalSurfaceEligible(session, false)).toBe(false)
 })
+test('legacy automation sessions carrying botCoordinatorId are not classified as Bot coordinators', () => {
+  const legacyAutomation = { threadSource: 'automation', hostMetadata: { threadSource: 'automation', botCoordinatorId: 'bot-1' } }
+  expect(executionModeSurfaceEligible(legacyAutomation)).toBe(true)
+  expect(planSurfaceEligible(legacyAutomation)).toBe(true)
+  expect(goalSurfaceControlsAvailable(legacyAutomation, false)).toBe(false)
+  expect(goalSurfaceEligible(legacyAutomation, false)).toBe(false)
+})
 test('external-channel rows have no local Goal writer', () => { expect(goalSurfaceEligible({ role: 'main' }, true)).toBe(false) })
 
 for (const session of [{ threadSource: 'friend' }, { friendGroupId: 'friendship' }, { hostMetadata: { threadSource: 'friend' } }, { hostMetadata: { friendTask: { taskId: 'bounded-task' } } }, { goalPursuitEligible: false }]) test(`bounded goals retain legacy controls without pursuit: ${JSON.stringify(session)}`, () => {

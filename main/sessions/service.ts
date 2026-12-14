@@ -2131,7 +2131,10 @@ export class SessionService {
     // Ordinary sessions resolve tools from fresh settings; the identity still scopes friend tools.
     if (built.ok && !sideTask && this.deps.dynamicTools) built.init.dynamicTools = await this.deps.dynamicTools(undefined, options.rendererId);
     if (built.ok) {
-      const guidance = hostCapabilityDirectives(Array.isArray(built.init.dynamicTools) ? built.init.dynamicTools : []);
+      const guidance = hostCapabilityDirectives(
+        Array.isArray(built.init.dynamicTools) ? built.init.dynamicTools : [],
+        { isBotCoordinator: this.isBotCoordinatorSession(options.rendererId) },
+      );
       if (guidance) built.init.developerInstructions = [built.init.developerInstructions, guidance].filter(Boolean).join('\n\n');
     }
     if (built.ok && !sideTask && this.deps.extensions) {
@@ -2863,7 +2866,8 @@ export class SessionService {
       const row = await this.threadRow(rendererId), metadata = object(row.hostMetadata ?? row.host_metadata);
       if (
         row.threadSource === 'friend' || metadata?.threadSource === 'friend' || object(metadata?.friendTask)
-        || row.threadSource === 'bot' || metadata?.threadSource === 'bot' || typeof metadata?.botCoordinatorId === 'string'
+        || row.threadSource === 'bot' || metadata?.threadSource === 'bot'
+        || (row.threadSource !== 'automation' && metadata?.threadSource !== 'automation' && typeof metadata?.botCoordinatorId === 'string')
       ) throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
     } catch (error) {
       // A newly acknowledged lazy session can own its identity before its first rollout.
@@ -3468,7 +3472,9 @@ export class SessionService {
     }
     const isBotCoordinator = this.isBotCoordinatorSession(rendererId)
       || options.hostMetadata?.threadSource === 'bot'
-      || (typeof options.hostMetadata?.botCoordinatorId === 'string' && options.hostMetadata.botCoordinatorId.trim().length > 0);
+      || (options.hostMetadata?.threadSource !== 'automation'
+        && typeof options.hostMetadata?.botCoordinatorId === 'string'
+        && options.hostMetadata.botCoordinatorId.trim().length > 0);
     // A draft can carry a work mode picked before its conversation existed. Write
     // it as this conversation's own selection, before the init is built, so the
     // first turn and every later read see it without a second chain of writes.
@@ -6544,7 +6550,7 @@ export function projectSessionRows(
         projected.botRole = typeof metadata.botRole === 'string' && metadata.botRole ? metadata.botRole : 'home';
       }
     }
-    if (typeof metadata.botCoordinatorId === 'string' && metadata.botCoordinatorId) projected.goalPursuitEligible = false;
+    if (metadata.threadSource !== 'automation' && typeof metadata.botCoordinatorId === 'string' && metadata.botCoordinatorId) projected.goalPursuitEligible = false;
     if (typeof metadata.delegatedFrom === 'string' && metadata.delegatedFrom) projected.delegatedFrom = metadata.delegatedFrom;
     if (typeof metadata.initiatedByBotId === 'string' && metadata.initiatedByBotId) {
       projected.initiatedByBotId = metadata.initiatedByBotId;

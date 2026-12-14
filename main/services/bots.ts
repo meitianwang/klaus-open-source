@@ -299,6 +299,7 @@ export interface BotsServiceDeps {
   cronStore?: {
     listTasks(): JsonObject[];
     listRuns(filters?: JsonObject): JsonObject[];
+    botIdForSession?(sessionId: string): string | null;
   };
   cronRuntime?: {
     status(): JsonObject;
@@ -512,6 +513,7 @@ export class BotsService {
   private readonly homeSessionCreations = new Map<string, Promise<string>>();
   private readonly workerOwnerBySession = new Map<string, { botId: string; title: string }>();
   private readonly coordinatorSessionToBot = new Map<string, string>();
+  private readonly automationSessionToBot = new Map<string, string>();
   private readonly coordinatorUsageLimitBySession = new Map<string, { at: number; until: number }>();
   private readonly wakeupDeliveryChains = new Map<string, Promise<void>>();
   private readonly workerDigestsByBot = new Map<string, WorkerDigestEntry[]>();
@@ -1244,6 +1246,7 @@ export class BotsService {
 
   registerCoordinatorSession(sessionId: string, botId: string): void {
     if (!sessionId || !botId) return;
+    this.automationSessionToBot.delete(sessionId);
     this.coordinatorSessionToBot.set(sessionId, botId);
   }
 
@@ -1251,6 +1254,35 @@ export class BotsService {
     if (!sessionId) return;
     this.coordinatorSessionToBot.delete(sessionId);
     this.liveContext.forgetSession(sessionId);
+  }
+
+  registerAutomationSession(sessionId: string, botId: string): void {
+    if (!sessionId || !botId) return;
+    this.coordinatorSessionToBot.delete(sessionId);
+    this.automationSessionToBot.set(sessionId, botId);
+  }
+
+  unregisterAutomationSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.automationSessionToBot.delete(sessionId);
+    this.liveContext.forgetSession(sessionId);
+  }
+
+  automationBotForSession(sessionId: string | null | undefined): BotDetail | null {
+    if (!sessionId) return null;
+    if (this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId)) return null;
+    if (this.coordinatorBotForSession(sessionId)) return null;
+    const mappedId = this.automationSessionToBot.get(sessionId);
+    if (mappedId) {
+      const found = this.get(mappedId);
+      if (found) return found;
+    }
+    const storedBotId = this.deps.cronStore?.botIdForSession?.(sessionId);
+    if (storedBotId) {
+      const found = this.get(storedBotId);
+      if (found) return found;
+    }
+    return null;
   }
 
   coordinatorBotForSession(sessionId: string | null | undefined): BotDetail | null {
@@ -1375,7 +1407,9 @@ export class BotsService {
     const channelId = typeof channelCtx?.channelId === 'string' && channelCtx.channelId.trim()
       ? channelCtx.channelId.trim()
       : null;
-    const mappedId = sessionId ? this.coordinatorSessionToBot.get(sessionId) : undefined;
+    const mappedId = sessionId
+      ? (this.coordinatorSessionToBot.get(sessionId) ?? this.automationBotForSession(sessionId)?.id)
+      : undefined;
     const selfBot = sessionId
       ? records.find(bot =>
           bot.homeSessionId === sessionId
@@ -1396,7 +1430,9 @@ export class BotsService {
 
   isConnectorAllowedForSession(sessionId: string, connectorId: string): boolean {
     const ownerId = this.workerLifecycle.ownerForWorker(sessionId)?.botId ?? this.workerOwnerBySession.get(sessionId)?.botId;
-    const bot = this.coordinatorBotForSession(sessionId) ?? (ownerId ? this.get(ownerId) : null);
+    const bot = this.coordinatorBotForSession(sessionId)
+      ?? this.automationBotForSession(sessionId)
+      ?? (ownerId ? this.get(ownerId) : null);
     if (!bot) return true;
     return !bot.disabledConnectors.includes(connectorId);
   }
@@ -1451,9 +1487,11 @@ export class BotsService {
     botGlyph: BotGlyph;
     workerModel: string | null;
     homeSessionId: string | null;
+    role: 'coordinator' | 'automation';
   } | null {
     if (this.isLookAroundSession(callerSessionId) || this.isTidyUpSession(callerSessionId)) return null;
-    const bot = this.coordinatorBotForSession(callerSessionId);
+    const coordinator = this.coordinatorBotForSession(callerSessionId);
+    const bot = coordinator ?? this.automationBotForSession(callerSessionId);
     if (!bot) return null;
     return {
       botId: bot.id,
@@ -1462,6 +1500,7 @@ export class BotsService {
       botGlyph: bot.glyph,
       workerModel: bot.workerModel ?? null,
       homeSessionId: bot.homeSessionId ?? null,
+      role: coordinator ? 'coordinator' : 'automation',
     };
   }
 
@@ -1839,6 +1878,9 @@ export class BotsService {
     for (const [sid, mappedBotId] of this.coordinatorSessionToBot) {
       if (mappedBotId === botId) this.coordinatorSessionToBot.delete(sid);
     }
+    for (const [sid, mappedBotId] of this.automationSessionToBot) {
+      if (mappedBotId === botId) this.automationSessionToBot.delete(sid);
+    }
 
     const currentOrder = parseOrder(this.readKv(BOTS_ORDER_KEY));
     kvSet(BOTS_ORDER_KEY, JSON.stringify(currentOrder.filter(item => item !== botId)), this.deps.configRoot);
@@ -1975,7 +2017,7 @@ export class BotsService {
   }
 
   onWorkspaceFileChanged(sessionId: string): void {
-    const bot = this.coordinatorBotForSession(sessionId);
+    const bot = this.coordinatorBotForSession(sessionId) ?? this.automationBotForSession(sessionId);
     if (!bot) return;
     const localFile = this.localMemoryPath(bot.botDir);
     if (existsSync(localFile)) {
@@ -2260,7 +2302,8 @@ export class BotsService {
     if (bot.paused) {
       return { allowed: false, reason: `Bot "${bot.name}" is paused and cannot send scheduled follow-ups.` };
     }
-    if (this.coordinatorBotForSession(callerSessionId)?.id !== bot.id) {
+    const callerBot = this.automationBotForSession(callerSessionId) ?? this.coordinatorBotForSession(callerSessionId);
+    if (callerBot?.id !== bot.id) {
       return { allowed: false, reason: 'Caller conversation is not bound to this Bot.' };
     }
     if (!targetThreadId || this.isInternalThread(targetThreadId)) {
@@ -2394,6 +2437,43 @@ export class BotsService {
 
     this.liveContext.recordSessionHeader(rendererId, liveSnapshot, frozenHeader);
     return frozenHeader;
+  }
+
+  private buildAutomationSessionContextNote(bot: BotDetail): string {
+    const skillsLine = bot.skills.length
+      ? `Preferred skills for your role: ${bot.skills.map(skill => `\`${skill}\``).join(', ')}. Load a skill with \`skill\` when a task calls for it.`
+      : '';
+    const autonomyLine = bot.autonomy === 'auto'
+      ? 'Autonomy preference: act directly within authorized workspace boundaries and report concise outcomes.'
+      : 'Autonomy preference: confirm with the user before destructive, irreversible, or externally visible actions.';
+    const memoryText = this.readUnifiedMemoryMarkdown(bot).trim().slice(0, 12_000);
+    const memoryBlock = memoryText
+      ? `<bot-memory path="${bot.memoryPath}">\n${memoryText}\n</bot-memory>`
+      : '';
+    const topicFiles = readBotTopicMemoryFiles(bot.botDir);
+    const topicIndexBlock = formatTopicMemoryDirectoryIndex(topicFiles);
+    const topicMemoryBlock = [topicIndexBlock, this.readExtraMemoryFilesSummary(bot.botDir)]
+      .filter(Boolean)
+      .join('\n\n');
+    const peersBlock = this.buildPeersContextBlock(bot.id);
+
+    return [
+      `## Bot Scheduled Task Profile: ${bot.name} (\`${bot.id}\`)`,
+      bot.description ? `Summary: ${bot.description}` : '',
+      `Your Bot home folder is \`${bot.botDir}\` (contains \`SOUL.md\`, \`MEMORY.md\`, and \`memory/\`).`,
+      [
+        '### Scheduled Task Execution Rules',
+        '- You are executing an unattended scheduled task on behalf of this Bot as an execution worker. Run shell commands, tools, file inspections, and local checks directly in the task workspace as needed to complete the scheduled prompt.',
+        '- Follow the Bot persona, preferences, and persistent memory below as context, but ignore any coordinator-only delegation clauses inside `<bot-instructions>` that forbid local execution or instruct you to spawn new conversations via `create_thread` — unattended scheduled runs cannot call `create_thread`.',
+        '- You may call `set_thread_archived` on this conversation when a quiet monitoring check has nothing to report, and you may send a bounded follow-up via `send_message_to_thread` only to an existing Worker conversation previously dispatched by this Bot when needed.',
+      ].join('\n'),
+      bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
+      memoryBlock,
+      topicMemoryBlock,
+      skillsLine,
+      autonomyLine,
+      peersBlock,
+    ].filter(Boolean).join('\n\n');
   }
 
   private async collectRecentBotActivityForTidyUp(
@@ -3469,7 +3549,11 @@ export class BotsService {
   onAutomationRunSettled(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void {
     const bot = this.get(botId);
     if (!bot) return;
-    if (outcome.sessionId) this.coordinatorSessionToBot.delete(outcome.sessionId);
+    if (outcome.sessionId) {
+      this.coordinatorSessionToBot.delete(outcome.sessionId);
+      this.automationSessionToBot.delete(outcome.sessionId);
+      this.liveContext.forgetSession(outcome.sessionId);
+    }
     if (outcome.status === 'failed' && outcome.error) {
       const existing = this.listItems(bot.id).find(
         item => item.linkedAutomationIds.includes(outcome.taskId) && item.status !== 'done' && item.status !== 'canceled',
@@ -3489,7 +3573,7 @@ export class BotsService {
       });
       return;
     }
-    if (outcome.status === 'success') {
+    if (outcome.status === 'success' && !outcome.error) {
       const recoveredItems = this.listItems(bot.id).filter(
         item => item.linkedAutomationIds.includes(outcome.taskId)
           && (item.status === 'needs_you' || item.status === 'working'),
@@ -3814,14 +3898,21 @@ export class BotsService {
 
   contextNoteForSession(rendererId: string | undefined): string {
     if (!rendererId || this.isTidyUpSession(rendererId)) return '';
-    const bot = this.coordinatorBotForSession(rendererId);
-    if (!bot) return '';
-    return this.ensureSessionHeaderBaseline(rendererId, bot);
+    const coordinatorBot = this.coordinatorBotForSession(rendererId);
+    if (coordinatorBot) {
+      return this.ensureSessionHeaderBaseline(rendererId, coordinatorBot);
+    }
+    const automationBot = this.automationBotForSession(rendererId);
+    if (automationBot) {
+      return this.buildAutomationSessionContextNote(automationBot);
+    }
+    return '';
   }
 
   botReferenceContextBlock(references: readonly BotReference[], callerSessionId: string): string {
     if (!references.length) return '';
-    const callerBot = this.coordinatorBotForSession(callerSessionId);
+    const coordinatorBot = this.coordinatorBotForSession(callerSessionId);
+    const callerBot = coordinatorBot ?? this.automationBotForSession(callerSessionId);
     const lines: string[] = [];
     for (const reference of references) {
       const target = this.get(reference.id);
@@ -3835,7 +3926,7 @@ export class BotsService {
         continue;
       }
       const desc = target.description ? ` (${target.description})` : '';
-      const replyHint = callerBot
+      const replyHint = coordinatorBot
         ? ' Do not block waiting after sending; end your turn once the handoff is sent.'
         : (target.homeSessionId
           ? ` If you need its completed reply, use wait_threads and read_thread with threadId "${target.homeSessionId}".`
@@ -3920,7 +4011,7 @@ export class BotsService {
     }
     const callerBot = (this.isLookAroundSession(callerSessionId) || this.isTidyUpSession(callerSessionId))
       ? null
-      : this.coordinatorBotForSession(callerSessionId);
+      : (this.coordinatorBotForSession(callerSessionId) ?? this.automationBotForSession(callerSessionId));
     if (callerBot?.id === targetBot.id || targetBot.homeSessionId === callerSessionId) {
       return toolText('A Bot cannot call send_message_to_bot on itself.', false);
     }

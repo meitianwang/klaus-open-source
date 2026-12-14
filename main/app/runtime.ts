@@ -988,10 +988,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       // preference's own "applies the next time the feature runs" wording means,
       // and it is why ThreadToolsService ALSO guards at execution time.
       const isBotCoordinator = Boolean(rendererId && bots?.coordinatorBotForSession(rendererId));
+      const isBotAutomation = Boolean(rendererId && bots?.automationBotForSession(rendererId));
       const isBotLookAround = Boolean(rendererId && bots?.isLookAroundSession(rendererId));
       const isBotTidyUp = Boolean(rendererId && bots?.isTidyUpSession(rendererId));
       if (isBotTidyUp) return [];
-      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator) && !isBotLookAround);
+      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator || isBotAutomation) && !isBotLookAround);
       // The summary text has exactly one consumer: the pet surface on screen.
       // While that surface is hidden the tool stays out of the session, so no
       // call can be produced for a display nobody sees. Read per session init,
@@ -1130,6 +1131,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!options?.preserveFriendScope) { forgetFriendSession(configRoot, id); friends?.forgetConversation(id); }
       notifications?.forget(id); petActivity?.forget(id);
       cronStore.clearBoundSession(id);
+      bots?.unregisterAutomationSession(id);
       mobile?.forgetSession(id);
       dream?.forget(id); memorySnapshots?.forget(id);
       pip?.service.removeSession(id, true);
@@ -1414,7 +1416,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   for (const spec of CRON_TOOL_SPECS) dynamicTools.register(spec, (args, engineId, signal) => {
     const callerSessionId = state.bindings().find(binding => binding.engineId === engineId)?.rendererId;
     signal.throwIfAborted();
-    const callerBot = callerSessionId ? bots?.coordinatorBotForSession(callerSessionId) : null;
+    const callerBot = callerSessionId
+      ? (bots?.coordinatorBotForSession(callerSessionId) ?? bots?.automationBotForSession(callerSessionId))
+      : null;
     const name = String(object(spec)?.name);
     if (name === 'CronDelete') return executeCronTool(cronStore, name, args, async id =>
       (await deleteCronTaskWithSessions(cronStore, id, 'tool', cronCleanup)).deleted);
@@ -1428,7 +1432,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     store: cronStore, newSession: options => {
       const automation = object(options.hostMetadata?.automation) ?? {};
       const model = string(automation.model), thinking = string(automation.thinking);
-      const ownerBotId = string(options.hostMetadata?.botCoordinatorId || automation.botId);
+      const ownerBotId = string(automation.botId || options.hostMetadata?.initiatedByBotId);
       return sessions.newSession({
         ...options,
         orchestrationModeOverride: options.orchestrationModeOverride,
@@ -1436,10 +1440,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         ...(typeof options.workdir === 'string' && options.workdir ? { workdir: options.workdir } : {}),
         ...(model ? { modelOverride: model } : {}),
         ...(thinking ? { thinkingOverride: thinking } : {}),
-      }).then(created => {
-        const id = string(object(created)?.id);
-        if (id && ownerBotId) bots?.registerCoordinatorSession(id, ownerBotId);
-        return created;
+        ...(ownerBotId ? {
+          beforeInit: rendererId => {
+            bots?.registerAutomationSession(rendererId, ownerBotId);
+            return () => {
+              bots?.unregisterAutomationSession(rendererId);
+            };
+          },
+        } : {}),
       });
     },
     resolveReusableSession: async id => {
@@ -1457,15 +1465,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (config.model) pinSessionModel(configRoot, id, config.model);
       if (config.thinking) applySessionThinkingSelection(id, config.thinking, configRoot, undefined, { updateDefaults: false });
       if (config.ownerBotId) {
-        bots?.registerCoordinatorSession(id, config.ownerBotId);
-        applySessionOrchestrationSelection(id, false, configRoot, undefined, { updateDefaults: false });
-        readSessionModel(id, configRoot);
-        applySessionUltraSelection(id, false, configRoot, undefined, { updateDefaults: false });
+        bots?.registerAutomationSession(id, config.ownerBotId);
       } else {
-        applySessionOrchestrationSelection(id, config.orchestrationModeOverride, configRoot, undefined, { updateDefaults: false });
-        readSessionModel(id, configRoot);
-        applySessionUltraSelection(id, config.ultraModeOverride, configRoot, undefined, { updateDefaults: false });
+        bots?.unregisterAutomationSession(id);
       }
+      applySessionOrchestrationSelection(id, config.orchestrationModeOverride, configRoot, undefined, { updateDefaults: false });
+      readSessionModel(id, configRoot);
+      applySessionUltraSelection(id, config.ultraModeOverride, configRoot, undefined, { updateDefaults: false });
       configuration.markChanged(id);
     },
     send: (id, prompt, displayMetadata) => sessions.send(id, { text: prompt, ...(displayMetadata ? { displayMetadata } : {}) }, undefined, undefined, { frame: true }), interrupt: id => sessions.interrupt(id, undefined, 'system'),

@@ -151,6 +151,7 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
       botGlyph: 'code',
       workerModel: null,
       homeSessionId: devBot.homeSessionId,
+      role: 'coordinator',
     });
 
     // Isolated Bot MEMORY.md read/write and context note injection.
@@ -3280,8 +3281,13 @@ test('Coordinator routing unsticks same-repo tasks, retains recent completed Wor
     assert.equal(nonBotCronRes.success, false);
     assert.match(nonBotCronRes.contentItems[0]!.text, /scheduled run cannot change another conversation/);
 
-    // 2. Bot-owned scheduled session cannot call `create_thread` or message an unowned thread (`chat-billing-active`):
-    bots.registerCoordinatorSession('bot-cron-run-1', bot.id);
+    // 2. Bot-owned scheduled session runs as an automation worker (never a coordinator with physical guard),
+    //    and still cannot call `create_thread` or message an unowned thread (`chat-billing-active`):
+    bots.registerAutomationSession('bot-cron-run-1', bot.id);
+    assert.equal(bots.coordinatorBotForSession('bot-cron-run-1'), null);
+    assert.equal(bots.coordinatorCommandHooksForSession('bot-cron-run-1').length, 0);
+    assert.equal(bots.automationBotForSession('bot-cron-run-1')?.id, bot.id);
+    assert.equal(bots.coordinatorCommandHooksForSession(homeId).length, 1);
     const cronCreateRes = await threadTools.execute(
       'create_thread',
       {
@@ -3321,7 +3327,7 @@ test('Coordinator routing unsticks same-repo tasks, retains recent completed Wor
     assert.match(cronSameRunDup.contentItems[0]!.text, /already sent a follow-up/);
 
     // Second cron run succeeds (count = 2), third consecutive cron run hits hard loop cap!
-    bots.registerCoordinatorSession('bot-cron-run-2', bot.id);
+    bots.registerAutomationSession('bot-cron-run-2', bot.id);
     const cronFollow2 = await threadTools.execute(
       'send_message_to_thread',
       { threadId: workerA, prompt: 'Rebase onto latest main and re-run check.' },
@@ -3330,7 +3336,7 @@ test('Coordinator routing unsticks same-repo tasks, retains recent completed Wor
     assert.equal(cronFollow2.success, true);
     assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.unattendedFollowUpCount, 2);
 
-    bots.registerCoordinatorSession('bot-cron-run-3', bot.id);
+    bots.registerAutomationSession('bot-cron-run-3', bot.id);
     const cronFollow3Cap = await threadTools.execute(
       'send_message_to_thread',
       { threadId: workerA, prompt: 'Third unattended retry should stop.' },
@@ -3348,7 +3354,7 @@ test('Coordinator routing unsticks same-repo tasks, retains recent completed Wor
     assert.equal(bots.workerLifecycle.ownerForWorker(workerA)?.unattendedFollowUpCount, 0);
 
     await bots.update({ id: bot.id, paused: true });
-    bots.registerCoordinatorSession('bot-cron-run-4', bot.id);
+    bots.registerAutomationSession('bot-cron-run-4', bot.id);
     const cronWhilePaused = await threadTools.execute(
       'send_message_to_thread',
       { threadId: workerA, prompt: 'Should fail while paused.' },
@@ -4337,7 +4343,8 @@ test('Multi-item Worker completion, idempotent activity/startup item reconciliat
     //    and update their own title, while cross-thread unattended archive remains refused.
     const cronCaller = 'cron-patrol-self-1';
     runningSessions.add(cronCaller);
-    bots.registerCoordinatorSession(cronCaller, bot.id);
+    bots.registerAutomationSession(cronCaller, bot.id);
+    assert.equal(bots.coordinatorCommandHooksForSession(cronCaller).length, 0);
 
     const crossArchiveRes = await threadTools.execute(
       'set_thread_archived',
@@ -4654,7 +4661,8 @@ test('host-verified Resident Bot provenance distinguishes attended coordinators,
 
     // 4. Unattended scheduled Bot run receives `[Host-Verified Scheduled Bot Run — Unattended]`, never attended authority.
     deliveries.length = 0;
-    bots.registerCoordinatorSession('cron-run-media-1', mediaBot.id);
+    bots.registerAutomationSession('cron-run-media-1', mediaBot.id);
+    assert.equal(bots.coordinatorCommandHooksForSession('cron-run-media-1').length, 0);
     const unattendedRes = await threadTools.execute(
       'send_message_to_thread',
       { threadId: workerId, prompt: 'Scheduled check: collect latest render status.' },
@@ -5260,6 +5268,339 @@ test('send_message_to_thread resolves workdir before deliverDelegation so onBotT
     assert.match(coordinatorWakeups[1]!.text, /Step 2 complete/);
     assert.equal(bots.isBotManagedWorkerTurn(workerId, 'turn-2'), true);
 
+    await bots.close();
+  });
+});
+
+test('Bot scheduled tasks run as isolated automation workers across first run, reused runs, and legacy metadata recovery', async () => {
+  await withTempEnv(async configRoot => {
+    const { CronStore } = await import('../main/services/cron-store');
+    const { CronRuntime } = await import('../main/services/cron-runtime');
+    const { ThreadToolsService, THREAD_TOOL_SPECS } = await import('../main/services/thread-tools');
+    const { HOST_VERIFIED_RESIDENT_BOT_HEADER, HOST_VERIFIED_SCHEDULED_BOT_HEADER } = await import('../contracts/thread-delegation');
+    const cronStore = new CronStore(configRoot);
+
+    let seq = 0;
+    const deliveries: Array<{ targetId: string; request: { text: string; senderBot?: { id: string; name: string; role?: string }; systemReminders?: string[] } }> = [];
+    const createdHostMetadata: Array<Record<string, Json>> = [];
+    const initSnapshots: Array<{
+      phase: string;
+      sessionId: string;
+      isCoordinator: boolean;
+      automationBotId: string | null;
+      guardHooksCount: number;
+      contextNote: string;
+      directive: string;
+      connectorAllowed: boolean;
+      orchestrationModeOverride: boolean;
+      ultraModeOverride: boolean;
+    }> = [];
+
+    const createBotsService = () => new BotsService({
+      configRoot,
+      cronStore,
+      sessions: {
+        async newSession(options) {
+          const id = `bot-sess-${++seq}`;
+          const cleanup = options.beforeInit?.(id);
+          void cleanup;
+          return { id };
+        },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation(targetId, request) {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const bots = createBotsService();
+    const { bot } = await bots.create({
+      name: 'Ops Patrol Bot',
+      description: 'Runs infrastructure health checks',
+      soulMarkdown: '# Ops Persona\nMonitor production clusters.\n- In coordinator chat, never run bash inline; use create_thread.',
+      autonomy: 'auto',
+      disabledConnectors: ['slack-restricted'],
+    });
+    bots.writeMemory({
+      id: bot.id,
+      memoryMarkdown: '- Primary cluster: prod-east-1\n- Alert threshold: disk > 85%\n',
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+    const captureInitSnapshot = (
+      service: BotsService,
+      phase: string,
+      sessionId: string,
+      orchestrationModeOverride: boolean,
+      ultraModeOverride: boolean,
+    ) => {
+      const isCoordinator = Boolean(service.coordinatorBotForSession(sessionId));
+      const tools = withBotToolsGate(
+        [...THREAD_TOOL_SPECS, SEND_MESSAGE_TO_BOT_TOOL_SPEC, BOT_MANAGE_ITEM_TOOL_SPEC],
+        true,
+        isCoordinator,
+        false,
+        true,
+      );
+      initSnapshots.push({
+        phase,
+        sessionId,
+        isCoordinator,
+        automationBotId: service.automationBotForSession(sessionId)?.id ?? null,
+        guardHooksCount: service.coordinatorCommandHooksForSession(sessionId).length,
+        contextNote: service.contextNoteForSession(sessionId),
+        directive: hostCapabilityDirectives(tools, { isBotCoordinator: isCoordinator }),
+        connectorAllowed: service.isConnectorAllowedForSession(sessionId, 'slack-restricted'),
+        orchestrationModeOverride,
+        ultraModeOverride,
+      });
+    };
+
+    const cronRuntime = new CronRuntime({
+      store: cronStore,
+      resolveBot: botId => {
+        const found = bots.get(botId);
+        return found ? { id: found.id, name: found.name, tone: found.tone, glyph: found.glyph, paused: found.paused, botDir: found.botDir } : null;
+      },
+      newSession: async options => {
+        const id = `cron-exec-${++seq}`;
+        createdHostMetadata.push(options.hostMetadata);
+        const automation = (options.hostMetadata.automation ?? {}) as Record<string, Json>;
+        const ownerBotId = typeof automation.botId === 'string' ? automation.botId : '';
+        // Mirrors runtime.ts beforeInit registration prior to buildInit.
+        if (ownerBotId) bots.registerAutomationSession(id, ownerBotId);
+        captureInitSnapshot(
+          bots,
+          'newSession-beforeInit',
+          id,
+          Boolean(options.orchestrationModeOverride),
+          Boolean(options.ultraModeOverride),
+        );
+        return { id };
+      },
+      resolveReusableSession: async () => 'available',
+      prepareReusedSession: (id, config) => {
+        if (config.ownerBotId) bots.registerAutomationSession(id, config.ownerBotId);
+        else bots.unregisterAutomationSession(id);
+        captureInitSnapshot(
+          bots,
+          'prepareReusedSession',
+          id,
+          config.orchestrationModeOverride,
+          config.ultraModeOverride,
+        );
+      },
+      send: async () => ({ ok: true }),
+      interrupt: async () => ({ confirmed: true }),
+      rendererId: id => id,
+      push: () => {},
+      log: () => {},
+      onBotRunStarted: (botId, run) => bots.onAutomationRunStarted(botId, run),
+      onBotRunSettled: (botId, outcome) => bots.onAutomationRunSettled(botId, outcome),
+    });
+
+    // 1. One-shot / non-reused run (`reuseSession: false`): Turn 1 gets Bot persona, memory, connector isolation,
+    //    preserves `executionMode: 'orchestrate'`, and NEVER attaches coordinator guard or coordinator directives.
+    cronStore.upsertTask({
+      id: 'ops-oneshot',
+      name: 'One-shot Cluster Check',
+      schedule: '0 9 * * *',
+      prompt: 'Run df -h and inspect cluster health.',
+      enabled: true,
+      reuseSession: false,
+      executionMode: 'orchestrate',
+      permissionPreset: 'bypassPermissions',
+      botId: bot.id,
+    });
+    const run1 = await cronRuntime.runNow('ops-oneshot');
+    assert.equal(run1.ok, true);
+    const oneshotSessionId = String(run1.sessionId);
+    assert.equal('botCoordinatorId' in createdHostMetadata[0]!, false, 'automation hostMetadata must not set botCoordinatorId');
+    assert.equal(createdHostMetadata[0]!.initiatedByBotId, bot.id);
+
+    const snap1 = initSnapshots[0]!;
+    assert.equal(snap1.sessionId, oneshotSessionId);
+    assert.equal(snap1.isCoordinator, false);
+    assert.equal(snap1.automationBotId, bot.id);
+    assert.equal(snap1.guardHooksCount, 0);
+    assert.equal(snap1.connectorAllowed, false, 'disabled Bot connectors stay blocked in automation runs');
+    assert.equal(snap1.orchestrationModeOverride, true, 'orchestrate executionMode is preserved');
+    assert.equal(snap1.ultraModeOverride, false);
+    assert.match(snap1.contextNote, /Bot Scheduled Task Profile: Ops Patrol Bot/);
+    assert.match(snap1.contextNote, /Scheduled Task Execution Rules/);
+    assert.match(snap1.contextNote, /Monitor production clusters/);
+    assert.match(snap1.contextNote, /prod-east-1/);
+    assert.equal(snap1.contextNote.includes('Coordinator Operating Contract'), false);
+    assert.equal(snap1.directive, threadCoordinationDirective());
+
+    // Even if `bot_manage_item` were ever present in a tool list, explicit `{ isBotCoordinator: false }`
+    // prevents `botThreadCoordinationDirective()` from leaking into non-coordinator sessions.
+    assert.equal(
+      hostCapabilityDirectives([...THREAD_TOOL_SPECS, BOT_MANAGE_ITEM_TOOL_SPEC], { isBotCoordinator: false }),
+      threadCoordinationDirective(),
+    );
+
+    cronRuntime.observeChat([{ type: 'done', sessionId: oneshotSessionId }]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // 2. Reused session (`reuseSession: true`, Turn 1 + Turn 2) with `executionMode: 'parallel'`:
+    //    Both Turn 1 and Turn 2 stay free of `.coordinator-guard.cjs` and keep `parallel` execution mode.
+    cronStore.upsertTask({
+      id: 'ops-daily-reuse',
+      name: 'Daily Reuse Patrol',
+      schedule: '30 9 * * *',
+      prompt: 'Check services and logs.',
+      enabled: true,
+      reuseSession: true,
+      executionMode: 'parallel',
+      permissionPreset: 'bypassPermissions',
+      botId: bot.id,
+    });
+    const reuseRun1 = await cronRuntime.runNow('ops-daily-reuse');
+    assert.equal(reuseRun1.ok, true);
+    const reusedId = String(reuseRun1.sessionId);
+    cronRuntime.observeChat([{ type: 'done', sessionId: reusedId }]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // Simulate a legacy session previously stuck in coordinatorSessionToBot before Run 2 arrives.
+    bots.registerCoordinatorSession(reusedId, bot.id);
+    assert.equal(bots.coordinatorCommandHooksForSession(reusedId).length, 1);
+
+    const reuseRun2 = await cronRuntime.runNow('ops-daily-reuse');
+    assert.equal(reuseRun2.ok, true);
+    assert.equal(reuseRun2.sessionId, reusedId);
+    const snapReuse2 = initSnapshots.find(s => s.phase === 'prepareReusedSession' && s.sessionId === reusedId)!;
+    assert.ok(snapReuse2, 'prepareReusedSession captured Run 2 init snapshot');
+    assert.equal(snapReuse2.isCoordinator, false);
+    assert.equal(snapReuse2.automationBotId, bot.id);
+    assert.equal(snapReuse2.guardHooksCount, 0, 'Run 2 evicts any legacy coordinator lock and installs zero guard hooks');
+    assert.equal(snapReuse2.connectorAllowed, false);
+    assert.equal(snapReuse2.orchestrationModeOverride, false);
+    assert.equal(snapReuse2.ultraModeOverride, true, 'parallel executionMode is preserved across reused runs');
+    assert.match(snapReuse2.contextNote, /prod-east-1/);
+    assert.equal(snapReuse2.contextNote.includes('Coordinator Operating Contract'), false);
+    assert.equal(snapReuse2.directive, threadCoordinationDirective());
+
+    cronRuntime.observeChat([{ type: 'done', sessionId: reusedId }]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // 3. Restart / legacy recovery: a fresh BotsService with empty in-memory maps still identifies
+    //    historical and reused Bot cron sessions via CronStore.botIdForSession without coordinator lock.
+    const restartedBots = createBotsService();
+    assert.equal(restartedBots.coordinatorBotForSession(reusedId), null);
+    assert.equal(restartedBots.coordinatorCommandHooksForSession(reusedId).length, 0);
+    assert.equal(restartedBots.automationBotForSession(reusedId)?.id, bot.id);
+    assert.equal(restartedBots.automationBotForSession(oneshotSessionId)?.id, bot.id);
+    assert.equal(restartedBots.isConnectorAllowedForSession(reusedId, 'slack-restricted'), false);
+    assert.match(restartedBots.contextNoteForSession(reusedId), /Bot Scheduled Task Profile: Ops Patrol Bot/);
+    assert.equal(restartedBots.contextNoteForSession(reusedId).includes('Coordinator Operating Contract'), false);
+    // Home session keeps full coordinator guard and contract after restart.
+    assert.equal(restartedBots.coordinatorBotForSession(homeId)?.id, bot.id);
+    assert.equal(restartedBots.coordinatorCommandHooksForSession(homeId).length, 1);
+    assert.match(restartedBots.contextNoteForSession(homeId), /Coordinator Operating Contract/);
+
+    // 4. Unattended safety invariants remain intact, and manual follow-up in a past automation session
+    //    never escalates into attended Resident Bot Coordinator provenance.
+    const workerId = 'worker-ops-1';
+    restartedBots.recordDispatchedThread(bot.id, {
+      callerSessionId: homeId,
+      threadId: workerId,
+      title: 'Fix prod alert',
+      prompt: 'Investigate prod alert.',
+    });
+    const threadTools = new ThreadToolsService({
+      isPrivateThread: () => false,
+      sessions: {
+        request: async () => ({}),
+        listSessions: async () => [],
+        listArchivedSessions: async () => [],
+        directory: async () => configRoot,
+        newSession: async () => ({ id: 'created-chat-1' }),
+        forkSession: async () => ({ id: 'forked-1' }),
+        setPinned: async () => ({ ok: true }),
+        setArchived: async () => ({ ok: true }),
+        rename: async () => null,
+        deliverDelegation: async (targetId, request) => {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+      botAttribution: callerId => restartedBots.attributionForCaller(callerId),
+      authorizeBotUnattendedFollowUp: (botIdArg, callerId, targetId) =>
+        restartedBots.authorizeUnattendedWorkerFollowUp(botIdArg, callerId, targetId),
+      onBotThreadFollowUp: (botIdArg, info) => restartedBots.recordWorkerFollowUp(botIdArg, info),
+    });
+
+    restartedBots.registerAutomationSession(reusedId, bot.id);
+    const blockedCreate = await threadTools.execute(
+      'create_thread',
+      { prompt: 'Should stay blocked', target: { type: 'projectless' } },
+      { sessionId: reusedId, unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(blockedCreate.success, false);
+    assert.match(blockedCreate.contentItems[0]!.text, /scheduled run cannot change another conversation/);
+
+    deliveries.length = 0;
+    const allowedFollowUp = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerId, prompt: 'Latest metrics still show high disk usage.' },
+      { sessionId: reusedId, unattended: true, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean };
+    assert.equal(allowedFollowUp.success, true);
+    assert.ok((deliveries[0]!.request.systemReminders?.[0] ?? '').startsWith(HOST_VERIFIED_SCHEDULED_BOT_HEADER));
+
+    // Manual chat inside an old automation session (`unattended: false`) does not stamp Resident Bot Coordinator provenance.
+    deliveries.length = 0;
+    const manualInCron = await threadTools.execute(
+      'send_message_to_thread',
+      { threadId: workerId, prompt: 'Manual user follow-up from old cron transcript.' },
+      { sessionId: reusedId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { success: boolean };
+    assert.equal(manualInCron.success, true);
+    assert.equal(deliveries[0]!.request.systemReminders, undefined);
+    assert.equal(deliveries[0]!.request.senderBot, undefined);
+
+    // 5. Soft tool error on retry (`status: 'success', error: '...'`) does not clear an open `needs_you` card;
+    //    only a clean `status: 'success', error: null` auto-resolves it.
+    restartedBots.onAutomationRunSettled(bot.id, {
+      taskId: 'ops-daily-reuse',
+      taskName: 'Daily Reuse Patrol',
+      sessionId: reusedId,
+      status: 'failed',
+      error: 'SSH unreachable',
+    });
+    assert.equal(
+      restartedBots.listItems(bot.id).find(i => i.linkedAutomationIds.includes('ops-daily-reuse'))?.status,
+      'needs_you',
+    );
+    restartedBots.onAutomationRunSettled(bot.id, {
+      taskId: 'ops-daily-reuse',
+      taskName: 'Daily Reuse Patrol',
+      sessionId: reusedId,
+      status: 'success',
+      error: 'Bash: exit code 1',
+    });
+    assert.equal(
+      restartedBots.listItems(bot.id).find(i => i.linkedAutomationIds.includes('ops-daily-reuse'))?.status,
+      'needs_you',
+    );
+    restartedBots.onAutomationRunSettled(bot.id, {
+      taskId: 'ops-daily-reuse',
+      taskName: 'Daily Reuse Patrol',
+      sessionId: reusedId,
+      status: 'success',
+      error: null,
+    });
+    assert.equal(
+      restartedBots.listItems(bot.id).find(i => i.linkedAutomationIds.includes('ops-daily-reuse'))?.status,
+      'done',
+    );
+    assert.equal(HOST_VERIFIED_RESIDENT_BOT_HEADER.length > 0, true);
+
+    await cronRuntime.close();
+    await restartedBots.close();
     await bots.close();
   });
 });
