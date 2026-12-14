@@ -62,6 +62,9 @@ export interface BotDispatchedSessionInfo {
   gitBranch: string | null
   isWorktree: boolean
   isAutomation?: boolean
+  hostId?: string | null
+  hostName?: string | null
+  remoteOffline?: boolean
   updatedAt: number
   working: boolean
   waiting: boolean
@@ -552,6 +555,78 @@ export function dismissBotManualLookFeedback(botId: string): void {
   emit()
 }
 
+function projectNameFromRemoteWorkdir(workdir: string | null | undefined): string | null {
+  if (!workdir || !workdir.trim()) return null
+  const normalized = workdir.trim().replace(/[\\/]+$/, '')
+  if (!normalized || /[\\/]sessions[\\/][^\\/]+$/i.test(normalized) || /[\\/]bots[\\/][^\\/]+$/i.test(normalized)) {
+    return null
+  }
+  return normalized.split(/[\\/]/).filter(Boolean).pop() || null
+}
+
+function mergeTrackedRemoteWorkers(
+  baseDispatched: BotDispatchedSessionInfo[],
+  activityByBotId: Record<string, BotActivitySnapshot>,
+  bots: BotDetail[],
+): BotDispatchedSessionInfo[] {
+  const byId = new Map<string, BotDispatchedSessionInfo>()
+  for (const row of baseDispatched) byId.set(row.id, { ...row })
+  const botById = new Map<string, BotDetail>()
+  for (const bot of bots) botById.set(bot.id, bot)
+
+  for (const [botId, activity] of Object.entries(activityByBotId)) {
+    const workers = activity?.trackedWorkers
+    if (!Array.isArray(workers) || workers.length === 0) continue
+    const bot = botById.get(botId)
+    for (const worker of workers) {
+      if (!worker.hostId || worker.hostId === 'local') continue
+      const existing = byId.get(worker.id)
+      const workerWorking = worker.status === 'working'
+      const workerWaiting = worker.status === 'needs_input'
+      if (existing) {
+        byId.set(worker.id, {
+          ...existing,
+          hostId: worker.hostId,
+          hostName: worker.hostName ?? existing.hostName ?? null,
+          remoteOffline: Boolean(worker.remoteOffline),
+          title: existing.title || worker.title || existing.id,
+          projectName: existing.projectName ?? projectNameFromRemoteWorkdir(worker.workdir),
+          workdir: existing.workdir ?? worker.workdir ?? null,
+          working: existing.working || workerWorking,
+          waiting: existing.waiting || workerWaiting,
+          waitingKind: existing.waitingKind ?? (workerWaiting ? 'input' : null),
+          updatedAt: Math.max(existing.updatedAt || 0, worker.updatedAt || 0),
+        })
+        continue
+      }
+      byId.set(worker.id, {
+        id: worker.id,
+        botId,
+        botName: bot?.name || botId,
+        botTone: (bot?.tone || 'cobalt') as BotTone,
+        botGlyph: (bot?.glyph || 'bot') as BotGlyph,
+        botAvatarUrl: bot?.avatarDataUrl ?? null,
+        title: worker.title || worker.threadId,
+        projectName: projectNameFromRemoteWorkdir(worker.workdir),
+        workdir: worker.workdir ?? null,
+        gitBranch: null,
+        isWorktree: false,
+        hostId: worker.hostId,
+        hostName: worker.hostName ?? null,
+        remoteOffline: Boolean(worker.remoteOffline),
+        updatedAt: worker.updatedAt || 0,
+        working: workerWorking,
+        waiting: workerWaiting,
+        waitingKind: workerWaiting ? 'input' : null,
+        unread: false,
+        unreadCount: 0,
+      })
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+}
+
 export async function refreshBotActivity(botId: string | null | undefined): Promise<BotActivitySnapshot | null> {
   if (!botId || !win()?.klaus?.bots?.activity) return null
   const existing = activityInflight.get(botId)
@@ -560,12 +635,15 @@ export async function refreshBotActivity(botId: string | null | undefined): Prom
     .then((activity: BotActivitySnapshot) => {
       if (!activity || !state.bots.some(b => b.id === botId)) return null
       const nextFeedback = computeNextManualLookFeedback(botId, activity.upNext)
+      const nextActivityByBotId = {
+        ...state.activityByBotId,
+        [botId]: activity,
+      }
+      const nextDispatched = mergeTrackedRemoteWorkers(state.dispatchedSessions, nextActivityByBotId, state.bots)
       state = {
         ...state,
-        activityByBotId: {
-          ...state.activityByBotId,
-          [botId]: activity,
-        },
+        activityByBotId: nextActivityByBotId,
+        dispatchedSessions: nextDispatched,
         manualLookFeedbackByBotId: {
           ...state.manualLookFeedbackByBotId,
           [botId]: nextFeedback,
@@ -1216,11 +1294,12 @@ export function syncBotSessionsProjection(input: {
     ? state.bots.find(b => b.homeSessionId === input.currentSessionId)
     : null
   const botSwitched = Boolean(matchedBot && state.activeBotId !== matchedBot.id)
-  const clampedAck = clampAckTaskUnreadForProjection(input.dispatched, state.ackTaskUnreadByBotId)
+  const mergedDispatched = mergeTrackedRemoteWorkers(input.dispatched, state.activityByBotId, state.bots)
+  const clampedAck = clampAckTaskUnreadForProjection(mergedDispatched, state.ackTaskUnreadByBotId)
   if (clampedAck.changed) persistBotAckTaskUnread(clampedAck.next)
   state = {
     ...state,
-    dispatchedSessions: input.dispatched,
+    dispatchedSessions: mergedDispatched,
     homeSessionStatusById: input.homeStatus,
     ackTaskUnreadByBotId: clampedAck.next,
     ...(botSwitched && matchedBot

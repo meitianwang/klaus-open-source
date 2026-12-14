@@ -2,7 +2,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { basename, join, resolve } from 'node:path';
 
 import type { Json } from '../ipc/contract';
-import { normalizeBotItemOptions, type BotItemOption } from '../../shared/bots';
+import {
+  isRemoteWorkerHostId,
+  LOCAL_WORKER_HOST_ID,
+  normalizeBotItemOptions,
+  normalizeWorkerHostId,
+  parseWorkerSessionKey,
+  workerSessionKey,
+  type BotItemOption,
+} from '../../shared/bots';
 import { object, string, type JsonObject } from './service-types';
 
 export type BotWorkerStatus = 'working' | 'waiting' | 'needs_input' | 'done' | 'failed' | 'stopped';
@@ -11,6 +19,8 @@ export type HeldWorkerWakeupReason = 'paused' | 'delivery_failed';
 
 export interface TrackedBotWorker {
   threadId: string;
+  hostId: string;
+  hostName?: string | null;
   botId: string;
   originSessionId: string;
   originGroupId: string | null;
@@ -28,6 +38,8 @@ export interface TrackedBotWorker {
   forgottenOrigins?: string[];
   unattendedFollowUpCount?: number;
   unattendedFollowUpSessions?: string[];
+  remoteOffline?: boolean;
+  remoteOfflineSince?: number | null;
   turnGeneration: number;
   createdAt: number;
   updatedAt: number;
@@ -35,6 +47,8 @@ export interface TrackedBotWorker {
 
 export interface HeldWorkerWakeup {
   workerThreadId: string;
+  workerHostId?: string;
+  workerHostName?: string | null;
   workerTitle: string;
   kind: WorkerWakeupKind;
   detail: string;
@@ -49,6 +63,11 @@ export interface HeldWorkerWakeup {
   nextRetryAt?: number | null;
   lastAttemptAt?: number | null;
   workerTurnGeneration?: number | null;
+}
+
+export interface RemoteWorkerReadSnapshot {
+  thread?: JsonObject | null;
+  turns?: readonly Json[];
 }
 
 interface PersistedWorkerLedger {
@@ -113,7 +132,7 @@ const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   + 'Do not wait for the user to ask for a "new chat" — proactively dispatch Worker conversations instead of inspecting or editing project repositories inline. '
   + 'Call list_projects first when needed; prefer environment: { type: "worktree" } on Git repositories when making code changes so parallel Workers remain isolated, or { type: "local" } for read-only investigation or explicit main-checkout work. '
   + 'Forward relevant user files in attachments. Omit model for routine dispatch unless the user explicitly requires one; when omitted, the Worker automatically uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model. '
-  + 'After a successful call, include ::created-thread{threadId="..."} on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input.';
+  + 'After a successful call, include ::created-thread{threadId="..."} (or ::created-thread{threadId="..." hostId="..."} when dispatched on another computer) on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input (both locally and across connected computers).';
 
 const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
   'Omit model for routine dispatch unless the user explicitly requires one. When switching a paused Worker to a different model via send_message_to_thread, pass "<source>:<modelId>" ONLY when the user explicitly chose that target model or previously authorized specific fallback models; this changes only the target conversation and never alters the default for new conversations. Never switch a Worker to a different model without explicit user authorization.';
@@ -124,7 +143,7 @@ const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
   + 'When a managed Worker pauses on quota_exhausted, a long rate-limit reset, model_unlisted/model entitlement refusal, or source login expiry, inspect read-only availability first via account.usage {source:"all"}, relevant *Auth.status, and session.mainModelOptions/model.tierOptions (without changing the global active source or opening login tabs). '
   + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via send_message_to_thread (omitting model). '
   + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call send_message_to_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint. '
-  + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. '
+  + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. When targeting a Worker on another computer, always pass its hostId alongside threadId. '
   + 'Delivery starts or steers the Worker turn and re-arms automatic completion and blocker notifications back to this Bot conversation, so finish your turn promptly without polling wait_threads.';
 
 const BOT_COORDINATOR_ENVIRONMENT_DESCRIPTION =
@@ -359,13 +378,90 @@ export function applyBotCoordinatorThreadToolOverrides(spec: Json): Json {
   return spec;
 }
 
+function workerKeyOf(worker: Pick<TrackedBotWorker, 'threadId' | 'hostId'>): string {
+  return workerSessionKey(worker.threadId, worker.hostId);
+}
+
+function heldWakeupKeyOf(entry: Pick<HeldWorkerWakeup, 'workerThreadId' | 'workerHostId'>): string {
+  return workerSessionKey(entry.workerThreadId, entry.workerHostId);
+}
+
+function formatRemoteHostTag(
+  hostId: string | null | undefined,
+  hostName: string | null | undefined,
+  threadId: string | null | undefined,
+  isChinese: boolean,
+): string {
+  const normalizedHost = normalizeWorkerHostId(hostId);
+  if (!isRemoteWorkerHostId(normalizedHost)) return '';
+  const cleanName = typeof hostName === 'string' && hostName.trim() ? hostName.trim() : normalizedHost;
+  const hostDisplay = cleanName !== normalizedHost ? `${cleanName} (hostId: ${normalizedHost})` : normalizedHost;
+  const cleanThread = typeof threadId === 'string' && threadId.trim() ? threadId.trim() : '';
+  if (isChinese) {
+    return cleanThread
+      ? `[远程主机: ${hostDisplay} | threadId: ${cleanThread}]`
+      : `[远程主机: ${hostDisplay}]`;
+  }
+  return cleanThread
+    ? `[Remote computer: ${hostDisplay} | threadId: ${cleanThread}]`
+    : `[Remote computer: ${hostDisplay}]`;
+}
+
+function extractSnapshotAgentText(turn: JsonObject | null): string {
+  if (!turn || !Array.isArray(turn.items)) return '';
+  const orderedIds: string[] = [];
+  const messagesById = new Map<string, { phase: string; text: string }>();
+  let idx = 0;
+  for (const rawItem of turn.items) {
+    const item = object(rawItem);
+    if (string(item?.type) !== 'agentMessage') continue;
+    const text = string(item?.text);
+    if (!text.trim()) continue;
+    const id = string(item?.id).trim() || `snap-msg-${idx += 1}`;
+    if (!messagesById.has(id)) orderedIds.push(id);
+    messagesById.set(id, { phase: string(item?.phase).trim(), text });
+  }
+  return selectTurnFinalText(orderedIds, messagesById);
+}
+
+function isDirectManualRemoteUserMessage(ev: JsonObject): boolean {
+  const outer = object(ev.message);
+  const inner = object(outer?.message);
+  if (inner?.steered === true) return false;
+  const localRender = object(inner?.localRender);
+  if (typeof localRender?.delegationKind === 'string' && localRender.delegationKind.trim()) {
+    return false;
+  }
+  const content = inner?.content;
+  if (typeof content === 'string') {
+    return !content.includes('<klaus-delegation>');
+  }
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      const obj = object(part);
+      if (typeof obj?.text === 'string' && obj.text.includes('<klaus-delegation>')) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
 export function formatWorkerWakeupMessage(args: {
   kind: WorkerWakeupKind;
   title: string;
   detail: string;
   isChinese: boolean;
+  hostId?: string | null;
+  hostName?: string | null;
+  threadId?: string | null;
 }): string {
-  const body = truncateCleanly(args.detail, MAX_WAKEUP_DETAIL_CHARS);
+  const detailText = truncateCleanly(args.detail, MAX_WAKEUP_DETAIL_CHARS);
+  const remoteTag = formatRemoteHostTag(args.hostId, args.hostName, args.threadId, args.isChinese);
+  const body = remoteTag
+    ? (detailText ? `${remoteTag}\n\n${detailText}` : remoteTag)
+    : detailText;
   if (args.isChinese) {
     if (args.kind === 'done') {
       return body
@@ -543,10 +639,11 @@ export class BotWorkerLifecycleStore {
   forgetBot(botId: string): void {
     const list = this.workersByBot.get(botId) ?? [];
     for (const worker of list) {
-      if (this.workerByThreadId.get(worker.threadId)?.botId === botId) {
-        this.workerByThreadId.delete(worker.threadId);
+      const key = workerKeyOf(worker);
+      if (this.workerByThreadId.get(key)?.botId === botId) {
+        this.workerByThreadId.delete(key);
       }
-      this.streamingByWorker.delete(worker.threadId);
+      this.streamingByWorker.delete(key);
     }
     this.workersByBot.delete(botId);
     this.activeWorkerByBotOrigin.delete(botId);
@@ -568,13 +665,22 @@ export class BotWorkerLifecycleStore {
       const raw = object(JSON.parse(readFileSync(path, 'utf8')));
       const rows = Array.isArray(raw?.workers) ? raw.workers : [];
       const parsed: TrackedBotWorker[] = [];
+      const seenKeys = new Set<string>();
       for (const item of rows) {
         const obj = object(item);
-        const threadId = string(obj?.threadId).trim();
+        const rawThreadId = string(obj?.threadId).trim();
         const originSessionId = string(obj?.originSessionId).trim();
-        if (!threadId || !originSessionId) continue;
+        if (!rawThreadId || !originSessionId) continue;
+        const normalizedRef = parseWorkerSessionKey(rawThreadId, typeof obj?.hostId === 'string' ? obj.hostId : undefined);
+        const threadId = normalizedRef.threadId;
+        const hostId = normalizedRef.hostId;
+        const key = normalizedRef.sessionKey;
+        if (!threadId || !key || seenKeys.has(key)) continue;
+        seenKeys.add(key);
         const worker: TrackedBotWorker = {
           threadId,
+          hostId,
+          ...(typeof obj?.hostName === 'string' && obj.hostName.trim() ? { hostName: obj.hostName.trim() } : {}),
           botId,
           originSessionId,
           originGroupId: typeof obj?.originGroupId === 'string' && obj.originGroupId.trim() ? obj.originGroupId.trim() : null,
@@ -598,6 +704,10 @@ export class BotWorkerLifecycleStore {
             ? Math.floor(obj.unattendedFollowUpCount)
             : 0,
           unattendedFollowUpSessions: normalizeStringArray(obj?.unattendedFollowUpSessions, 8),
+          ...(obj?.remoteOffline === true ? { remoteOffline: true } : {}),
+          ...(typeof obj?.remoteOfflineSince === 'number' && Number.isFinite(obj.remoteOfflineSince) && obj.remoteOfflineSince > 0
+            ? { remoteOfflineSince: Math.round(obj.remoteOfflineSince) }
+            : {}),
           turnGeneration: typeof obj?.turnGeneration === 'number' && Number.isFinite(obj.turnGeneration) && obj.turnGeneration >= 0
             ? Math.floor(obj.turnGeneration)
             : 1,
@@ -605,25 +715,33 @@ export class BotWorkerLifecycleStore {
           updatedAt: typeof obj?.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : this.now(),
         };
         parsed.push(worker);
-        this.workerByThreadId.set(threadId, worker);
+        this.workerByThreadId.set(key, worker);
         if (parsed.length >= MAX_WORKERS_PER_BOT) break;
       }
       const originMap = new Map<string, string>();
       const rawOrigins = object(raw?.activeWorkerByOrigin);
-      const validThreadIds = new Set(parsed.map(w => w.threadId));
+      const validKeys = new Set(parsed.map(w => workerKeyOf(w)));
       for (const [originId, targetId] of Object.entries(rawOrigins ?? {})) {
-        if (typeof targetId === 'string' && validThreadIds.has(targetId)) {
-          originMap.set(originId, targetId);
+        if (typeof targetId !== 'string') continue;
+        const normalizedTarget = parseWorkerSessionKey(targetId).sessionKey;
+        if (validKeys.has(normalizedTarget)) {
+          originMap.set(originId, normalizedTarget);
         }
       }
       const parsedHeld: HeldWorkerWakeup[] = [];
       const rawHeld = Array.isArray(raw?.heldWakeups) ? raw.heldWakeups : [];
       for (const item of rawHeld) {
         const obj = object(item);
-        const workerThreadId = string(obj?.workerThreadId).trim();
+        const rawWorkerThreadId = string(obj?.workerThreadId).trim();
         const originSessionId = string(obj?.originSessionId).trim();
         const wakeupMessage = string(obj?.wakeupMessage).trim();
-        if (!workerThreadId || !originSessionId || !wakeupMessage) continue;
+        if (!rawWorkerThreadId || !originSessionId || !wakeupMessage) continue;
+        const normalizedHeldRef = parseWorkerSessionKey(
+          rawWorkerThreadId,
+          typeof obj?.workerHostId === 'string' ? obj.workerHostId : undefined,
+        );
+        const workerThreadId = normalizedHeldRef.threadId;
+        const workerHostId = normalizedHeldRef.hostId;
         const reason: HeldWorkerWakeupReason = obj?.reason === 'delivery_failed' ? 'delivery_failed' : 'paused';
         const attempts = typeof obj?.attempts === 'number' && Number.isFinite(obj.attempts) && obj.attempts >= 0
           ? Math.floor(obj.attempts)
@@ -644,6 +762,8 @@ export class BotWorkerLifecycleStore {
           : null;
         parsedHeld.push({
           workerThreadId,
+          ...(isRemoteWorkerHostId(workerHostId) ? { workerHostId } : {}),
+          ...(typeof obj?.workerHostName === 'string' && obj.workerHostName.trim() ? { workerHostName: obj.workerHostName.trim() } : {}),
           workerTitle: string(obj?.workerTitle).trim() || workerThreadId,
           kind: normalizeWakeupKind(obj?.kind),
           detail: string(obj?.detail).trim(),
@@ -690,8 +810,95 @@ export class BotWorkerLifecycleStore {
     }
   }
 
-  ownerForWorker(threadId: string): TrackedBotWorker | undefined {
-    return this.workerByThreadId.get(threadId);
+  ownerForWorker(threadIdOrSessionKey: string, hostId?: string | null): TrackedBotWorker | undefined {
+    const key = parseWorkerSessionKey(threadIdOrSessionKey, hostId).sessionKey;
+    if (!key) return undefined;
+    return this.workerByThreadId.get(key);
+  }
+
+  resolveWorkerSessionKeyForBot(botId: string, rawSessionId: string): string {
+    const parsed = parseWorkerSessionKey(rawSessionId);
+    if (!parsed.sessionKey) return '';
+    if (parsed.isRemote) return parsed.sessionKey;
+    this.ensureLoaded(botId);
+    if (this.workerByThreadId.get(parsed.sessionKey)?.botId === botId) {
+      return parsed.sessionKey;
+    }
+    const remoteMatches = (this.workersByBot.get(botId) ?? []).filter(
+      w => isRemoteWorkerHostId(w.hostId) && w.threadId === parsed.threadId,
+    );
+    if (remoteMatches.length === 1) {
+      return workerKeyOf(remoteMatches[0]!);
+    }
+    return parsed.sessionKey;
+  }
+
+  listActiveRemoteWorkers(hostId?: string | null): TrackedBotWorker[] {
+    const filterHost = typeof hostId === 'string' && hostId.trim() ? normalizeWorkerHostId(hostId) : null;
+    const out: TrackedBotWorker[] = [];
+    for (const workers of this.workersByBot.values()) {
+      for (const worker of workers) {
+        if (!isRemoteWorkerHostId(worker.hostId)) continue;
+        if (filterHost && worker.hostId !== filterHost) continue;
+        if (
+          worker.awaitingBotWakeup
+          || worker.status === 'working'
+          || worker.status === 'needs_input'
+          || worker.status === 'waiting'
+        ) {
+          out.push({ ...worker });
+        }
+      }
+    }
+    return out;
+  }
+
+  markRemoteHostConnectivity(hostId: string, offline: boolean): TrackedBotWorker[] {
+    const normalizedHost = normalizeWorkerHostId(hostId);
+    if (!isRemoteWorkerHostId(normalizedHost)) return [];
+    const now = this.now();
+    const changed: TrackedBotWorker[] = [];
+    const dirtyBots = new Set<string>();
+    for (const [botId, workers] of this.workersByBot.entries()) {
+      for (const worker of workers) {
+        if (worker.hostId !== normalizedHost) continue;
+        const isActive =
+          worker.awaitingBotWakeup
+          || worker.status === 'working'
+          || worker.status === 'needs_input'
+          || worker.status === 'waiting';
+        if (!isActive && !worker.remoteOffline) continue;
+        const nextOffline = isActive ? offline : false;
+        if (Boolean(worker.remoteOffline) === nextOffline) continue;
+        worker.remoteOffline = nextOffline;
+        worker.remoteOfflineSince = nextOffline ? (worker.remoteOfflineSince ?? now) : null;
+        worker.updatedAt = now;
+        dirtyBots.add(botId);
+        changed.push({ ...worker });
+      }
+    }
+    for (const botId of dirtyBots) {
+      this.persist(botId);
+    }
+    return changed;
+  }
+
+  updateRemoteHostName(hostId: string, hostName: string | null | undefined): void {
+    const normalizedHost = normalizeWorkerHostId(hostId);
+    const cleanName = typeof hostName === 'string' && hostName.trim() ? hostName.trim() : null;
+    if (!isRemoteWorkerHostId(normalizedHost) || !cleanName) return;
+    const dirtyBots = new Set<string>();
+    for (const [botId, workers] of this.workersByBot.entries()) {
+      for (const worker of workers) {
+        if (worker.hostId === normalizedHost && worker.hostName !== cleanName) {
+          worker.hostName = cleanName;
+          dirtyBots.add(botId);
+        }
+      }
+    }
+    for (const botId of dirtyBots) {
+      this.persist(botId);
+    }
   }
 
   private recordTurnOwnership(
@@ -715,30 +922,30 @@ export class BotWorkerLifecycleStore {
     }
   }
 
-  noteEngineTurnStarted(threadId: string, turnAliases: Iterable<string>): void {
-    const cleanThread = threadId.trim();
-    if (!cleanThread) return;
-    const worker = this.workerByThreadId.get(cleanThread);
+  noteEngineTurnStarted(threadId: string, turnAliases: Iterable<string>, hostId?: string | null): void {
+    const key = parseWorkerSessionKey(threadId, hostId).sessionKey;
+    if (!key) return;
+    const worker = this.workerByThreadId.get(key);
     const now = this.now();
     if (worker?.awaitingBotWakeup) {
       for (const alias of turnAliases) {
-        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, cleanThread, alias, now);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, alias, now);
       }
       return;
     }
-    this.lastWakeupAtByThread.delete(cleanThread);
+    this.lastWakeupAtByThread.delete(key);
     if (worker) {
       for (const alias of turnAliases) {
-        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, cleanThread, alias, now);
+        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, key, alias, now);
       }
     }
   }
 
-  noteDirectUserTurnStarted(threadId: string): void {
-    const cleanThread = threadId.trim();
-    if (!cleanThread) return;
-    this.lastWakeupAtByThread.delete(cleanThread);
-    const worker = this.workerByThreadId.get(cleanThread);
+  noteDirectUserTurnStarted(threadId: string, hostId?: string | null): void {
+    const key = parseWorkerSessionKey(threadId, hostId).sessionKey;
+    if (!key) return;
+    this.lastWakeupAtByThread.delete(key);
+    const worker = this.workerByThreadId.get(key);
     if (!worker) return;
     const hadState =
       worker.awaitingBotWakeup
@@ -754,39 +961,40 @@ export class BotWorkerLifecycleStore {
     worker.pendingRequestIds = [];
     worker.usageLimitResetAt = null;
     const held = this.heldWakeupsByBot.get(worker.botId);
-    if (held && held.some(item => item.workerThreadId === cleanThread && item.kind === 'needs_input')) {
+    if (held && held.some(item => heldWakeupKeyOf(item) === key && item.kind === 'needs_input')) {
       this.heldWakeupsByBot.set(
         worker.botId,
-        held.filter(item => !(item.workerThreadId === cleanThread && item.kind === 'needs_input')),
+        held.filter(item => !(heldWakeupKeyOf(item) === key && item.kind === 'needs_input')),
       );
     }
-    this.streamingByWorker.delete(cleanThread);
+    this.streamingByWorker.delete(key);
     if (hadState) {
       worker.updatedAt = this.now();
       this.persist(worker.botId);
     }
   }
 
-  isBotManagedWorkerTurn(threadId: string, turnId?: string | null, now = this.now()): boolean {
-    if (!threadId) return false;
+  isBotManagedWorkerTurn(threadId: string, turnId?: string | null, now = this.now(), hostId?: string | null): boolean {
+    const key = parseWorkerSessionKey(threadId, hostId).sessionKey;
+    if (!key) return false;
     const cleanTurn = typeof turnId === 'string' && turnId.trim() ? turnId.trim() : null;
     if (cleanTurn) {
-      const key = `${threadId}:${cleanTurn}`;
-      if (this.botManagedTurnIds.has(key)) return true;
-      if (this.directUserTurnIds.has(key)) return false;
+      const turnKey = `${key}:${cleanTurn}`;
+      if (this.botManagedTurnIds.has(turnKey)) return true;
+      if (this.directUserTurnIds.has(turnKey)) return false;
     }
-    const worker = this.workerByThreadId.get(threadId);
+    const worker = this.workerByThreadId.get(key);
     if (!worker) return false;
     if (worker.awaitingBotWakeup) {
       if (cleanTurn) {
-        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, threadId, cleanTurn, now);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, cleanTurn, now);
       }
       return true;
     }
-    const wokeAt = this.lastWakeupAtByThread.get(threadId);
+    const wokeAt = this.lastWakeupAtByThread.get(key);
     if (wokeAt !== undefined) {
       if (now - wokeAt < RECENT_WORKER_WAKEUP_GRACE_MS) return true;
-      this.lastWakeupAtByThread.delete(threadId);
+      this.lastWakeupAtByThread.delete(key);
     }
     return false;
   }
@@ -798,27 +1006,35 @@ export class BotWorkerLifecycleStore {
 
   holdWakeup(botId: string, entry: HeldWorkerWakeup): void {
     this.ensureLoaded(botId);
+    const normalizedRef = parseWorkerSessionKey(entry.workerThreadId, entry.workerHostId);
+    const normalizedEntry: HeldWorkerWakeup = {
+      ...entry,
+      workerThreadId: normalizedRef.threadId,
+      ...(normalizedRef.isRemote ? { workerHostId: normalizedRef.hostId } : { workerHostId: undefined }),
+    };
+    const entryKey = normalizedRef.sessionKey;
     const existing = this.heldWakeupsByBot.get(botId) ?? [];
-    const filtered = existing.filter(item => item.workerThreadId !== entry.workerThreadId);
-    const next = [...filtered, entry].slice(-MAX_HELD_WAKEUPS_PER_BOT);
+    const filtered = existing.filter(item => heldWakeupKeyOf(item) !== entryKey);
+    const next = [...filtered, normalizedEntry].slice(-MAX_HELD_WAKEUPS_PER_BOT);
     this.heldWakeupsByBot.set(botId, next);
     this.persist(botId);
   }
 
-  clearHeldWakeupForWorker(botId: string, workerThreadId: string): boolean {
+  clearHeldWakeupForWorker(botId: string, workerThreadId: string, workerHostId?: string | null): boolean {
     this.ensureLoaded(botId);
+    const targetKey = parseWorkerSessionKey(workerThreadId, workerHostId).sessionKey;
     const existing = this.heldWakeupsByBot.get(botId) ?? [];
-    if (!existing.some(item => item.workerThreadId === workerThreadId)) return false;
+    if (!existing.some(item => heldWakeupKeyOf(item) === targetKey)) return false;
     this.heldWakeupsByBot.set(
       botId,
-      existing.filter(item => item.workerThreadId !== workerThreadId),
+      existing.filter(item => heldWakeupKeyOf(item) !== targetKey),
     );
     this.persist(botId);
     return true;
   }
 
   isHeldWakeupSuperseded(entry: HeldWorkerWakeup): boolean {
-    const current = this.workerByThreadId.get(entry.workerThreadId);
+    const current = this.workerByThreadId.get(heldWakeupKeyOf(entry));
     if (!current) return false;
     if (
       typeof entry.workerTurnGeneration === 'number'
@@ -897,6 +1113,7 @@ export class BotWorkerLifecycleStore {
     const reconciled: TrackedBotWorker[] = [];
     const now = this.now();
     for (const worker of workers) {
+      if (isRemoteWorkerHostId(worker.hostId)) continue;
       if (worker.status !== 'working' && worker.status !== 'needs_input') continue;
       if (isSessionWorking(worker.threadId)) continue;
       worker.status = 'stopped';
@@ -906,7 +1123,7 @@ export class BotWorkerLifecycleStore {
       worker.usageLimitResetAt = null;
       worker.lastSummary = isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart';
       worker.updatedAt = now;
-      this.streamingByWorker.delete(worker.threadId);
+      this.streamingByWorker.delete(workerKeyOf(worker));
       reconciled.push({ ...worker });
     }
     if (reconciled.length > 0) {
@@ -951,15 +1168,22 @@ export class BotWorkerLifecycleStore {
     originGroupId?: string | null;
     originChannelBinding?: JsonObject | null;
     threadId: string;
+    hostId?: string | null;
+    hostName?: string | null;
     title: string;
     workdir?: string;
   }): TrackedBotWorker {
     this.ensureLoaded(args.botId);
     const now = this.now();
+    const ref = parseWorkerSessionKey(args.threadId, args.hostId);
+    const key = ref.sessionKey;
+    const hostName = typeof args.hostName === 'string' && args.hostName.trim() ? args.hostName.trim() : null;
     const list = this.workersByBot.get(args.botId) ?? [];
-    const existing = list.find(w => w.threadId === args.threadId);
+    const existing = list.find(w => workerKeyOf(w) === key);
     const worker: TrackedBotWorker = {
-      threadId: args.threadId,
+      threadId: ref.threadId,
+      hostId: ref.hostId,
+      ...(hostName ? { hostName } : (existing?.hostName ? { hostName: existing.hostName } : {})),
       botId: args.botId,
       originSessionId: args.callerSessionId,
       originGroupId: args.originGroupId ?? existing?.originGroupId ?? null,
@@ -977,27 +1201,29 @@ export class BotWorkerLifecycleStore {
       forgottenOrigins: (existing?.forgottenOrigins ?? []).filter(id => id !== args.callerSessionId),
       unattendedFollowUpCount: 0,
       unattendedFollowUpSessions: [],
+      remoteOffline: false,
+      remoteOfflineSince: null,
       turnGeneration: (existing?.turnGeneration ?? 0) + 1,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    const next = [worker, ...list.filter(w => w.threadId !== args.threadId)].slice(0, MAX_WORKERS_PER_BOT);
+    const next = [worker, ...list.filter(w => workerKeyOf(w) !== key)].slice(0, MAX_WORKERS_PER_BOT);
     this.workersByBot.set(args.botId, next);
-    this.workerByThreadId.set(args.threadId, worker);
+    this.workerByThreadId.set(key, worker);
     let origins = this.activeWorkerByBotOrigin.get(args.botId);
     if (!origins) {
       origins = new Map();
       this.activeWorkerByBotOrigin.set(args.botId, origins);
     }
-    origins.set(args.callerSessionId, args.threadId);
+    origins.set(args.callerSessionId, key);
     const held = this.heldWakeupsByBot.get(args.botId);
-    if (held && held.some(item => item.workerThreadId === args.threadId)) {
+    if (held && held.some(item => heldWakeupKeyOf(item) === key)) {
       this.heldWakeupsByBot.set(
         args.botId,
-        held.filter(item => item.workerThreadId !== args.threadId),
+        held.filter(item => heldWakeupKeyOf(item) !== key),
       );
     }
-    this.streamingByWorker.delete(args.threadId);
+    this.streamingByWorker.delete(key);
     this.persist(args.botId);
     return worker;
   }
@@ -1008,13 +1234,18 @@ export class BotWorkerLifecycleStore {
     originGroupId?: string | null;
     originChannelBinding?: JsonObject | null;
     threadId: string;
+    hostId?: string | null;
+    hostName?: string | null;
     fallbackTitle?: string;
     workdir?: string | null;
     preserveOrigin?: boolean;
     unattended?: boolean;
   }): TrackedBotWorker | null {
     this.ensureLoaded(args.botId);
-    const existingOwner = this.workerByThreadId.get(args.threadId);
+    const ref = parseWorkerSessionKey(args.threadId, args.hostId);
+    const key = ref.sessionKey;
+    const hostName = typeof args.hostName === 'string' && args.hostName.trim() ? args.hostName.trim() : null;
+    const existingOwner = this.workerByThreadId.get(key);
     if (existingOwner && existingOwner.botId !== args.botId) {
       const ownerStillActive =
         existingOwner.awaitingBotWakeup
@@ -1027,8 +1258,8 @@ export class BotWorkerLifecycleStore {
       const prevOrigins = this.activeWorkerByBotOrigin.get(existingOwner.botId);
       if (prevOrigins) {
         let detached = false;
-        for (const [originKey, targetThreadId] of prevOrigins.entries()) {
-          if (targetThreadId === args.threadId) {
+        for (const [originKey, targetKey] of prevOrigins.entries()) {
+          if (targetKey === key) {
             prevOrigins.delete(originKey);
             detached = true;
           }
@@ -1038,7 +1269,7 @@ export class BotWorkerLifecycleStore {
     }
     const now = this.now();
     const list = this.workersByBot.get(args.botId) ?? [];
-    const existing = list.find(w => w.threadId === args.threadId);
+    const existing = list.find(w => workerKeyOf(w) === key);
     if (args.unattended && !existing) {
       return null;
     }
@@ -1049,12 +1280,14 @@ export class BotWorkerLifecycleStore {
       ? [...prevUnattendedSessions.filter(id => id !== args.callerSessionId), args.callerSessionId].slice(-8)
       : [];
     const worker: TrackedBotWorker = {
-      threadId: args.threadId,
+      threadId: ref.threadId,
+      hostId: ref.hostId,
+      ...(hostName ? { hostName } : (existing?.hostName ? { hostName: existing.hostName } : {})),
       botId: args.botId,
       originSessionId,
       originGroupId: keepOrigin ? existing!.originGroupId : (args.originGroupId ?? existing?.originGroupId ?? null),
       originChannelBinding: keepOrigin ? existing!.originChannelBinding : (args.originChannelBinding ?? existing?.originChannelBinding ?? null),
-      title: existing?.title || args.fallbackTitle?.trim() || args.threadId,
+      title: existing?.title || args.fallbackTitle?.trim() || ref.threadId,
       workdir: existing?.workdir ?? (typeof args.workdir === 'string' && args.workdir.trim() ? args.workdir.trim() : null),
       status: 'working',
       awaitingBotWakeup: true,
@@ -1067,40 +1300,48 @@ export class BotWorkerLifecycleStore {
       forgottenOrigins: (existing?.forgottenOrigins ?? []).filter(id => id !== originSessionId),
       unattendedFollowUpCount: args.unattended ? (existing?.unattendedFollowUpCount ?? 0) + 1 : 0,
       unattendedFollowUpSessions: nextUnattendedSessions,
+      remoteOffline: false,
+      remoteOfflineSince: null,
       turnGeneration: (existing?.turnGeneration ?? 0) + 1,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    const next = [worker, ...list.filter(w => w.threadId !== args.threadId)].slice(0, MAX_WORKERS_PER_BOT);
+    const next = [worker, ...list.filter(w => workerKeyOf(w) !== key)].slice(0, MAX_WORKERS_PER_BOT);
     this.workersByBot.set(args.botId, next);
-    this.workerByThreadId.set(args.threadId, worker);
+    this.workerByThreadId.set(key, worker);
     if (!args.unattended) {
       let origins = this.activeWorkerByBotOrigin.get(args.botId);
       if (!origins) {
         origins = new Map();
         this.activeWorkerByBotOrigin.set(args.botId, origins);
       }
-      origins.set(originSessionId, args.threadId);
+      origins.set(originSessionId, key);
     }
     const held = this.heldWakeupsByBot.get(args.botId);
-    if (held && held.some(item => item.workerThreadId === args.threadId)) {
+    if (held && held.some(item => heldWakeupKeyOf(item) === key)) {
       this.heldWakeupsByBot.set(
         args.botId,
-        held.filter(item => item.workerThreadId !== args.threadId),
+        held.filter(item => heldWakeupKeyOf(item) !== key),
       );
     }
-    const existingStream = this.streamingByWorker.get(args.threadId);
+    const existingStream = this.streamingByWorker.get(key);
     if (existingStream?.turnId) {
-      this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, args.threadId, existingStream.turnId, now);
+      this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, existingStream.turnId, now);
     }
-    this.streamingByWorker.delete(args.threadId);
+    this.streamingByWorker.delete(key);
     this.persist(args.botId);
     return worker;
   }
 
-  authorizeUnattendedFollowUp(botId: string, callerSessionId: string, targetThreadId: string): { allowed: boolean; reason?: string } {
+  authorizeUnattendedFollowUp(
+    botId: string,
+    callerSessionId: string,
+    targetThreadId: string,
+    targetHostId?: string | null,
+  ): { allowed: boolean; reason?: string } {
     this.ensureLoaded(botId);
-    const worker = this.workerByThreadId.get(targetThreadId);
+    const key = parseWorkerSessionKey(targetThreadId, targetHostId).sessionKey;
+    const worker = this.workerByThreadId.get(key);
     if (!worker || worker.botId !== botId) {
       return {
         allowed: false,
@@ -1124,9 +1365,9 @@ export class BotWorkerLifecycleStore {
 
   activeWorkerForOrigin(originSessionId: string, botId: string): TrackedBotWorker | null {
     this.ensureLoaded(botId);
-    const targetId = this.activeWorkerByBotOrigin.get(botId)?.get(originSessionId);
-    if (!targetId) return null;
-    const worker = (this.workersByBot.get(botId) ?? []).find(w => w.threadId === targetId);
+    const targetKey = this.activeWorkerByBotOrigin.get(botId)?.get(originSessionId);
+    if (!targetKey) return null;
+    const worker = (this.workersByBot.get(botId) ?? []).find(w => workerKeyOf(w) === targetKey);
     if (!worker) return null;
     const isLive = worker.status === 'working' || worker.status === 'needs_input' || worker.status === 'waiting';
     if (!isLive && this.now() - worker.updatedAt > RECENT_FOLLOW_UP_WINDOW_MS) {
@@ -1142,13 +1383,14 @@ export class BotWorkerLifecycleStore {
   ): string {
     this.ensureLoaded(botId);
     const current = this.activeWorkerForOrigin(originSessionId, botId);
+    const currentKey = current ? workerKeyOf(current) : null;
     const now = this.now();
     const openItemThreadIds = options?.openItemThreadIds;
     const isLiveStatus = (status: BotWorkerStatus): boolean =>
       status === 'working' || status === 'waiting' || status === 'needs_input';
 
     const eligibleOthers = (this.workersByBot.get(botId) ?? []).filter(
-      w => w.threadId !== current?.threadId && !(w.forgottenOrigins ?? []).includes(originSessionId),
+      w => workerKeyOf(w) !== currentKey && !(w.forgottenOrigins ?? []).includes(originSessionId),
     );
     const liveOthers = eligibleOthers
       .filter(w => isLiveStatus(w.status))
@@ -1159,7 +1401,7 @@ export class BotWorkerLifecycleStore {
     const recentSettledOthers = eligibleOthers
       .filter(w => !isLiveStatus(w.status) && (
         now - w.updatedAt <= RECENT_COMPLETED_CANDIDATE_WINDOW_MS
-        || Boolean(openItemThreadIds?.has(w.threadId))
+        || Boolean(openItemThreadIds?.has(workerKeyOf(w)) || openItemThreadIds?.has(w.threadId))
       ))
       .sort((a, b) => b.updatedAt - a.updatedAt);
     const others = [...liveOthers, ...recentSettledOthers].slice(0, MAX_ROUTING_CANDIDATE_WORKERS);
@@ -1167,6 +1409,9 @@ export class BotWorkerLifecycleStore {
     if (!current && others.length === 0) return '';
 
     const describeWorker = (w: TrackedBotWorker): string => {
+      const hostLabel = isRemoteWorkerHostId(w.hostId)
+        ? `, host: ${w.hostName && w.hostName !== w.hostId ? `${w.hostName} (hostId: "${w.hostId}")` : `hostId: "${w.hostId}"`}${w.remoteOffline ? ' [offline]' : ''}`
+        : '';
       const repoLabel = w.workdir ? `, repo: ${basename(w.workdir)} (${w.workdir})` : '';
       const qNote = w.pendingQuestion ? `, waiting on: "${w.pendingQuestion.slice(0, 120)}"` : '';
       const limitNote = w.status === 'waiting' && w.usageLimitResetAt
@@ -1175,7 +1420,7 @@ export class BotWorkerLifecycleStore {
       const summaryPreview = !isLiveStatus(w.status) && w.lastSummary
         ? `, summary: "${truncateCleanly(w.lastSummary.replace(/\s+/g, ' '), 110)}"`
         : '';
-      return `\`${w.threadId}\` — "${w.title}" [status: ${w.status}${repoLabel}${qNote}${limitNote}${summaryPreview}]`;
+      return `\`${w.threadId}\` — "${w.title}" [status: ${w.status}${hostLabel}${repoLabel}${qNote}${limitNote}${summaryPreview}]`;
     };
 
     const lines = [
@@ -1189,13 +1434,20 @@ export class BotWorkerLifecycleStore {
       const prefix = isLiveStatus(other.status) ? 'Active Worker' : 'Recent completed Worker';
       lines.push(`- ${prefix}: ${describeWorker(other)}`);
     }
+    const anyRemote = Boolean((current && isRemoteWorkerHostId(current.hostId)) || others.some(w => isRemoteWorkerHostId(w.hostId)));
+    const remotePairReminder = anyRemote
+      ? ' Always pass the listed `hostId` alongside `threadId` whenever calling `send_message_to_thread`, `read_thread`, or `wait_threads` for a remote Worker.'
+      : '';
     if (current) {
+      const currentTargetArgs = isRemoteWorkerHostId(current.hostId)
+        ? `\`threadId: "${current.threadId}", hostId: "${current.hostId}"\``
+        : `\`threadId: "${current.threadId}"\``;
       lines.push(
-        `Routing rule: Forward with \`send_message_to_thread\` (\`threadId: "${current.threadId}"\`, or another listed Worker ID above when the user revisits that earlier task; pass any user-attached file paths in \`attachments\`) ONLY when the user's message continues, refines, clarifies, answers, or inspects that specific task ("${current.title}" or a listed task above), then finish your turn immediately without inspecting repository files yourself. Even when targeting the same repository${current.workdir ? ` (\`${basename(current.workdir)}\`)` : ''}, if the user starts a genuinely separate feature, bug fix, or unrelated investigation, dispatch a fresh isolated Worker with \`create_thread\` (prefer \`environment: { type: "worktree" }\` on Git repositories) rather than mixing unrelated work into an existing Worker. If the user asks to drop/forget the current task and switch topics without starting a Worker yet, call \`bot_manage_item\` with \`action: "forget_work"\`.`,
+        `Routing rule: Forward with \`send_message_to_thread\` (${currentTargetArgs}, or another listed Worker ID above when the user revisits that earlier task; pass any user-attached file paths in \`attachments\`) ONLY when the user's message continues, refines, clarifies, answers, or inspects that specific task ("${current.title}" or a listed task above), then finish your turn immediately without inspecting repository files yourself.${remotePairReminder} Even when targeting the same repository${current.workdir ? ` (\`${basename(current.workdir)}\`)` : ''}, if the user starts a genuinely separate feature, bug fix, or unrelated investigation, dispatch a fresh isolated Worker with \`create_thread\` (prefer \`environment: { type: "worktree" }\` on Git repositories) rather than mixing unrelated work into an existing Worker. If the user asks to drop/forget the current task and switch topics without starting a Worker yet, call \`bot_manage_item\` with \`action: "forget_work"\`.`,
       );
     } else {
       lines.push(
-        'Routing rule: Reuse a listed Worker above via `send_message_to_thread` ONLY when the user explicitly follows up on or refines that specific task; even in the same repository, dispatch a fresh isolated Worker via `create_thread` for any separate task — do NOT inspect external project files inline.',
+        `Routing rule: Reuse a listed Worker above via \`send_message_to_thread\` ONLY when the user explicitly follows up on or refines that specific task; even in the same repository, dispatch a fresh isolated Worker via \`create_thread\` for any separate task — do NOT inspect external project files inline.${remotePairReminder}`,
       );
     }
     lines.push('</system-reminder>');
@@ -1213,11 +1465,12 @@ export class BotWorkerLifecycleStore {
     const wasNeedsInput = worker.status === 'needs_input';
 
     if (clearedAll) {
+      const workerKey = workerKeyOf(worker);
       const held = this.heldWakeupsByBot.get(worker.botId);
-      if (held && held.some(item => item.workerThreadId === worker.threadId && item.kind === 'needs_input')) {
+      if (held && held.some(item => heldWakeupKeyOf(item) === workerKey && item.kind === 'needs_input')) {
         this.heldWakeupsByBot.set(
           worker.botId,
-          held.filter(item => !(item.workerThreadId === worker.threadId && item.kind === 'needs_input')),
+          held.filter(item => !(heldWakeupKeyOf(item) === workerKey && item.kind === 'needs_input')),
         );
       }
       if (wasNeedsInput) {
@@ -1256,17 +1509,24 @@ export class BotWorkerLifecycleStore {
     };
   }
 
-  observeWorkerChatEvent(raw: Json, isChinese: boolean): WorkerObservationOutcome {
+  observeWorkerChatEvent(raw: Json, isChinese: boolean, hostId?: string | null): WorkerObservationOutcome {
     const ev = object(raw);
     const sessionId = string(ev?.sessionId).trim();
     const type = string(ev?.type).trim();
     if (!sessionId || !type) return { wakeup: null, statusChange: null };
 
-    const worker = this.workerByThreadId.get(sessionId);
+    const workerKey = parseWorkerSessionKey(sessionId, hostId).sessionKey;
+    const worker = this.workerByThreadId.get(workerKey);
     if (!worker) return { wakeup: null, statusChange: null };
 
+    if (worker.remoteOffline) {
+      worker.remoteOffline = false;
+      worker.remoteOfflineSince = null;
+      this.persist(worker.botId);
+    }
+
     if (type === 'stream_mode' && string(ev?.mode) === 'requesting' && !worker.awaitingBotWakeup) {
-      this.lastWakeupAtByThread.delete(sessionId);
+      this.lastWakeupAtByThread.delete(workerKey);
     }
 
     if (
@@ -1282,7 +1542,7 @@ export class BotWorkerLifecycleStore {
       };
     }
 
-    let stream = this.streamingByWorker.get(sessionId);
+    let stream = this.streamingByWorker.get(workerKey);
     if (!stream) {
       stream = {
         turnId: null,
@@ -1291,26 +1551,53 @@ export class BotWorkerLifecycleStore {
         lastError: null,
         lastUsageLimit: null,
       };
-      this.streamingByWorker.set(sessionId, stream);
+      this.streamingByWorker.set(workerKey, stream);
     }
 
     const eventTurnId = string(ev?.turnId).trim() || null;
     if (eventTurnId) {
       if (worker.awaitingBotWakeup) {
-        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, sessionId, eventTurnId);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, workerKey, eventTurnId);
       } else if (worker.status !== 'waiting' && worker.status !== 'needs_input') {
-        if (!this.botManagedTurnIds.has(`${sessionId}:${eventTurnId}`)) {
-          this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, sessionId, eventTurnId);
+        if (!this.botManagedTurnIds.has(`${workerKey}:${eventTurnId}`)) {
+          this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, workerKey, eventTurnId);
         }
       }
     }
     if (type === 'user_message' || (type === 'stream_mode' && ev?.mode === 'requesting' && eventTurnId && stream.turnId && eventTurnId !== stream.turnId)) {
+      const manualRemoteTurn =
+        type === 'user_message'
+        && isRemoteWorkerHostId(worker.hostId)
+        && ev !== null
+        && isDirectManualRemoteUserMessage(ev);
       stream.turnId = eventTurnId;
       stream.orderedMessageIds = [];
       stream.messagesById.clear();
       stream.lastError = null;
       stream.lastUsageLimit = null;
+      if (manualRemoteTurn && !worker.awaitingBotWakeup) {
+        this.lastWakeupAtByThread.delete(workerKey);
+        if (eventTurnId) {
+          this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, workerKey, eventTurnId);
+        }
+      }
       if (worker.status === 'waiting' || worker.status === 'needs_input') {
+        if (manualRemoteTurn && !worker.awaitingBotWakeup) {
+          worker.status = 'working';
+          worker.pendingQuestion = null;
+          worker.pendingRequestIds = [];
+          worker.usageLimitResetAt = null;
+          worker.updatedAt = this.now();
+          this.persist(worker.botId);
+          return {
+            wakeup: null,
+            statusChange: {
+              reason: 'resumed_working',
+              worker: { ...worker },
+              clearedAllPendingRequests: true,
+            },
+          };
+        }
         return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
       }
       if (type === 'user_message' && (worker.status === 'stopped' || worker.status === 'done' || worker.status === 'failed')) {
@@ -1385,17 +1672,21 @@ export class BotWorkerLifecycleStore {
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
       worker.lastSummary = isChinese ? '已手动停止' : 'Stopped by user';
+      const interruptedTurnId = eventTurnId || stream.turnId;
+      if (interruptedTurnId && !worker.reportedTurnKeys.includes(interruptedTurnId)) {
+        worker.reportedTurnKeys = [...worker.reportedTurnKeys, interruptedTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+      }
       worker.updatedAt = this.now();
       if (wasActive) {
         const held = this.heldWakeupsByBot.get(worker.botId);
-        if (held && held.some(item => item.workerThreadId === sessionId)) {
+        if (held && held.some(item => heldWakeupKeyOf(item) === workerKey)) {
           this.heldWakeupsByBot.set(
             worker.botId,
-            held.filter(item => item.workerThreadId !== sessionId),
+            held.filter(item => heldWakeupKeyOf(item) !== workerKey),
           );
         }
       }
-      this.streamingByWorker.delete(sessionId);
+      this.streamingByWorker.delete(workerKey);
       this.persist(worker.botId);
       return {
         wakeup: null,
@@ -1416,7 +1707,7 @@ export class BotWorkerLifecycleStore {
 
     const explicitTurnId = eventTurnId || stream.turnId;
     if (explicitTurnId && worker.reportedTurnKeys.includes(explicitTurnId)) {
-      this.streamingByWorker.delete(sessionId);
+      this.streamingByWorker.delete(workerKey);
       return { wakeup: null, statusChange: null };
     }
 
@@ -1434,11 +1725,11 @@ export class BotWorkerLifecycleStore {
       const detail = formatUsageLimitSummary(errorDetail, limitInfo.resetAt, now, isChinese);
       const shouldWakeCoordinator = worker.awaitingBotWakeup;
       if (shouldWakeCoordinator) {
-        this.lastWakeupAtByThread.set(sessionId, now);
-        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, sessionId, explicitTurnId, now);
+        this.lastWakeupAtByThread.set(workerKey, now);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, workerKey, explicitTurnId, now);
       } else {
-        this.lastWakeupAtByThread.delete(sessionId);
-        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, sessionId, explicitTurnId, now);
+        this.lastWakeupAtByThread.delete(workerKey);
+        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, workerKey, explicitTurnId, now);
       }
       worker.status = 'waiting';
       worker.awaitingBotWakeup = false;
@@ -1451,7 +1742,7 @@ export class BotWorkerLifecycleStore {
         worker.reportedTurnKeys = [...worker.reportedTurnKeys, explicitTurnId].slice(-MAX_REPORTED_TURN_KEYS);
       }
       worker.updatedAt = now;
-      this.streamingByWorker.delete(sessionId);
+      this.streamingByWorker.delete(workerKey);
       this.persist(worker.botId);
       return {
         wakeup: {
@@ -1463,6 +1754,9 @@ export class BotWorkerLifecycleStore {
             title: worker.title,
             detail,
             isChinese,
+            hostId: worker.hostId,
+            hostName: worker.hostName,
+            threadId: worker.threadId,
           }),
           shouldWakeCoordinator,
         },
@@ -1477,11 +1771,11 @@ export class BotWorkerLifecycleStore {
 
     const shouldWakeCoordinator = worker.awaitingBotWakeup;
     if (shouldWakeCoordinator) {
-      this.lastWakeupAtByThread.set(sessionId, now);
-      this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, sessionId, explicitTurnId, now);
+      this.lastWakeupAtByThread.set(workerKey, now);
+      this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, workerKey, explicitTurnId, now);
     } else {
-      this.lastWakeupAtByThread.delete(sessionId);
-      this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, sessionId, explicitTurnId, now);
+      this.lastWakeupAtByThread.delete(workerKey);
+      this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, workerKey, explicitTurnId, now);
     }
     worker.status = kind;
     worker.awaitingBotWakeup = false;
@@ -1494,7 +1788,7 @@ export class BotWorkerLifecycleStore {
       worker.reportedTurnKeys = [...worker.reportedTurnKeys, explicitTurnId].slice(-MAX_REPORTED_TURN_KEYS);
     }
     worker.updatedAt = now;
-    this.streamingByWorker.delete(sessionId);
+    this.streamingByWorker.delete(workerKey);
     this.persist(worker.botId);
 
     return {
@@ -1507,6 +1801,9 @@ export class BotWorkerLifecycleStore {
           title: worker.title,
           detail: kind === 'done' ? capturedSummary : detail,
           isChinese,
+          hostId: worker.hostId,
+          hostName: worker.hostName,
+          threadId: worker.threadId,
         }),
         shouldWakeCoordinator,
       },
@@ -1514,11 +1811,21 @@ export class BotWorkerLifecycleStore {
     };
   }
 
-  observeWorkerInteractionChannel(channel: string, raw: Json, isChinese: boolean): WorkerObservationOutcome {
+  observeWorkerInteractionChannel(
+    channel: string,
+    raw: Json,
+    isChinese: boolean,
+    hostId?: string | null,
+  ): WorkerObservationOutcome {
     const resolved = extractInteractionResolutionDetail(channel, raw);
     if (resolved) {
-      const worker = this.workerByThreadId.get(resolved.sessionId);
+      const workerKey = parseWorkerSessionKey(resolved.sessionId, hostId).sessionKey;
+      const worker = this.workerByThreadId.get(workerKey);
       if (!worker) return { wakeup: null, statusChange: null };
+      if (worker.remoteOffline) {
+        worker.remoteOffline = false;
+        worker.remoteOfflineSince = null;
+      }
       return {
         wakeup: null,
         statusChange: this.clearPendingWorkerRequest(worker, resolved.requestId),
@@ -1527,8 +1834,13 @@ export class BotWorkerLifecycleStore {
 
     const parsed = extractInteractionPromptDetail(channel, raw, isChinese);
     if (!parsed) return { wakeup: null, statusChange: null };
-    const worker = this.workerByThreadId.get(parsed.sessionId);
+    const workerKey = parseWorkerSessionKey(parsed.sessionId, hostId).sessionKey;
+    const worker = this.workerByThreadId.get(workerKey);
     if (!worker) return { wakeup: null, statusChange: null };
+    if (worker.remoteOffline) {
+      worker.remoteOffline = false;
+      worker.remoteOfflineSince = null;
+    }
     if (!worker.awaitingBotWakeup && worker.status !== 'needs_input') {
       return { wakeup: null, statusChange: null };
     }
@@ -1560,6 +1872,9 @@ export class BotWorkerLifecycleStore {
           title: worker.title,
           detail: parsed.detail,
           isChinese,
+          hostId: worker.hostId,
+          hostName: worker.hostName,
+          threadId: worker.threadId,
         }),
         shouldWakeCoordinator,
         ...(parsed.options ? { options: parsed.options } : {}),
@@ -1567,6 +1882,364 @@ export class BotWorkerLifecycleStore {
       },
       statusChange: null,
     };
+  }
+
+  reconcileRemoteWorkerSnapshot(args: {
+    hostId: string;
+    threadId: string;
+    isChinese: boolean;
+    snapshot?: RemoteWorkerReadSnapshot | null;
+    pendingInteractions?: readonly { channel: string; payload: Json }[];
+    notFound?: boolean;
+  }): WorkerObservationOutcome {
+    const key = parseWorkerSessionKey(args.threadId, args.hostId).sessionKey;
+    const worker = this.workerByThreadId.get(key);
+    if (!worker || !isRemoteWorkerHostId(worker.hostId)) {
+      return { wakeup: null, statusChange: null };
+    }
+
+    const now = this.now();
+    if (args.notFound) {
+      const hadPending = worker.pendingRequestIds.length > 0 || worker.status === 'needs_input';
+      const wasActive =
+        worker.status === 'working'
+        || worker.status === 'needs_input'
+        || worker.status === 'waiting'
+        || worker.awaitingBotWakeup;
+      worker.status = 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.remoteOffline = false;
+      worker.remoteOfflineSince = null;
+      worker.lastSummary = args.isChinese ? '远端会话不存在或已被删除' : 'Remote conversation was not found or deleted';
+      worker.updatedAt = now;
+      const held = this.heldWakeupsByBot.get(worker.botId);
+      if (held && held.some(item => heldWakeupKeyOf(item) === key)) {
+        this.heldWakeupsByBot.set(
+          worker.botId,
+          held.filter(item => heldWakeupKeyOf(item) !== key),
+        );
+      }
+      this.streamingByWorker.delete(key);
+      this.persist(worker.botId);
+      return {
+        wakeup: null,
+        statusChange: wasActive
+          ? { reason: 'stopped', worker: { ...worker }, clearedAllPendingRequests: hadPending }
+          : null,
+      };
+    }
+
+    let clearedOffline = false;
+    if (worker.remoteOffline) {
+      worker.remoteOffline = false;
+      worker.remoteOfflineSince = null;
+      clearedOffline = true;
+    }
+
+    const pendingInteractions = args.pendingInteractions ?? [];
+    if (pendingInteractions.length > 0) {
+      for (const item of pendingInteractions) {
+        const outcome = this.observeWorkerInteractionChannel(item.channel, item.payload, args.isChinese, worker.hostId);
+        if (outcome.wakeup || outcome.statusChange) {
+          return outcome;
+        }
+      }
+      if (clearedOffline) {
+        worker.updatedAt = now;
+        this.persist(worker.botId);
+      }
+      return { wakeup: null, statusChange: null };
+    }
+
+    const thread = object(args.snapshot?.thread);
+    const statusObj = object(thread?.status);
+    const statusType = string(statusObj?.type).trim() || 'notLoaded';
+    const activeFlags = Array.isArray(statusObj?.activeFlags)
+      ? statusObj.activeFlags.filter((flag): flag is string => typeof flag === 'string')
+      : [];
+    const waitFlags = activeFlags.filter(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput');
+
+    const turns = Array.isArray(args.snapshot?.turns) ? args.snapshot.turns : [];
+    const newestTurn = turns.length > 0 ? object(turns[0]) : null;
+    const newestTurnId = string(newestTurn?.id).trim() || null;
+    const newestTurnStatus = string(newestTurn?.status).trim();
+
+    if (statusType === 'active' && waitFlags.length > 0) {
+      if (!worker.awaitingBotWakeup && worker.status !== 'needs_input') {
+        if (clearedOffline) this.persist(worker.botId);
+        return { wakeup: null, statusChange: null };
+      }
+      const syntheticRequestId = `reconcile:${newestTurnId || `gen-${worker.turnGeneration}`}:${[...waitFlags].sort().join(',')}`;
+      const detail = waitFlags.includes('waitingOnApproval')
+        ? (args.isChinese ? '远端会话正在等待操作审批' : 'Remote conversation is waiting for approval')
+        : (args.isChinese ? '远端会话正在等待你的输入或回答' : 'Remote conversation is waiting for user input');
+      if (!worker.pendingRequestIds.includes(syntheticRequestId)) {
+        worker.pendingRequestIds = [...worker.pendingRequestIds, syntheticRequestId].slice(-MAX_PENDING_REQUEST_IDS);
+      }
+      if (worker.reportedRequestIds.includes(syntheticRequestId)) {
+        if (clearedOffline) this.persist(worker.botId);
+        return { wakeup: null, statusChange: null };
+      }
+      const shouldWakeCoordinator = worker.awaitingBotWakeup;
+      worker.status = 'needs_input';
+      worker.usageLimitResetAt = null;
+      worker.pendingQuestion = detail;
+      worker.reportedRequestIds = [...worker.reportedRequestIds, syntheticRequestId].slice(-MAX_REPORTED_REQUEST_IDS);
+      worker.updatedAt = now;
+      this.persist(worker.botId);
+      return {
+        wakeup: {
+          kind: 'needs_input',
+          worker: { ...worker },
+          detail,
+          wakeupMessage: formatWorkerWakeupMessage({
+            kind: 'needs_input',
+            title: worker.title,
+            detail,
+            isChinese: args.isChinese,
+            hostId: worker.hostId,
+            hostName: worker.hostName,
+            threadId: worker.threadId,
+          }),
+          shouldWakeCoordinator,
+        },
+        statusChange: null,
+      };
+    }
+
+    if (statusType === 'active' || newestTurnStatus === 'inProgress') {
+      if (worker.status === 'needs_input' || worker.status === 'waiting') {
+        return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
+      }
+      if (clearedOffline) {
+        worker.updatedAt = now;
+        this.persist(worker.botId);
+      }
+      return { wakeup: null, statusChange: null };
+    }
+
+    if (!newestTurn) {
+      if (statusType === 'systemError') {
+        const errorDetail = args.isChinese ? '远端会话运行异常' : 'Remote conversation encountered a system error';
+        const shouldWakeCoordinator = worker.awaitingBotWakeup;
+        worker.status = 'failed';
+        worker.awaitingBotWakeup = false;
+        worker.pendingQuestion = null;
+        worker.pendingRequestIds = [];
+        worker.usageLimitResetAt = null;
+        worker.lastSummary = errorDetail;
+        worker.turnGeneration += 1;
+        worker.updatedAt = now;
+        this.streamingByWorker.delete(key);
+        this.persist(worker.botId);
+        return {
+          wakeup: {
+            kind: 'failed',
+            worker: { ...worker },
+            detail: errorDetail,
+            wakeupMessage: formatWorkerWakeupMessage({
+              kind: 'failed',
+              title: worker.title,
+              detail: errorDetail,
+              isChinese: args.isChinese,
+              hostId: worker.hostId,
+              hostName: worker.hostName,
+              threadId: worker.threadId,
+            }),
+            shouldWakeCoordinator,
+          },
+          statusChange: null,
+        };
+      }
+      if (clearedOffline) {
+        worker.updatedAt = now;
+        this.persist(worker.botId);
+      }
+      return { wakeup: null, statusChange: null };
+    }
+
+    if (newestTurnId && worker.reportedTurnKeys.includes(newestTurnId)) {
+      if (clearedOffline) {
+        worker.updatedAt = now;
+        this.persist(worker.botId);
+      }
+      return { wakeup: null, statusChange: null };
+    }
+
+    if (newestTurnStatus === 'interrupted') {
+      const hadPending = worker.pendingRequestIds.length > 0 || worker.status === 'needs_input';
+      const wasActive =
+        worker.status === 'working'
+        || worker.status === 'needs_input'
+        || worker.status === 'waiting'
+        || worker.awaitingBotWakeup;
+      worker.status = 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = args.isChinese ? '已在远端手动停止' : 'Stopped on remote computer';
+      if (newestTurnId) {
+        worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+      }
+      worker.updatedAt = now;
+      if (wasActive) {
+        const held = this.heldWakeupsByBot.get(worker.botId);
+        if (held && held.some(item => heldWakeupKeyOf(item) === key)) {
+          this.heldWakeupsByBot.set(
+            worker.botId,
+            held.filter(item => heldWakeupKeyOf(item) !== key),
+          );
+        }
+      }
+      this.streamingByWorker.delete(key);
+      this.persist(worker.botId);
+      return {
+        wakeup: null,
+        statusChange: wasActive
+          ? { reason: 'stopped', worker: { ...worker }, clearedAllPendingRequests: hadPending }
+          : null,
+      };
+    }
+
+    if (newestTurnStatus === 'failed' || statusType === 'systemError') {
+      const turnErr = object(newestTurn.error);
+      const errorDetail =
+        string(turnErr?.message).trim()
+        || string(turnErr?.additionalDetails).trim()
+        || (args.isChinese ? '远端任务会话执行失败' : 'Remote Worker conversation failed');
+      const limitInfo = extractUsageLimitInfo(turnErr ?? {}, errorDetail, now);
+      const shouldWakeCoordinator = worker.awaitingBotWakeup;
+      if (shouldWakeCoordinator) {
+        this.lastWakeupAtByThread.set(key, now);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, newestTurnId, now);
+      } else {
+        this.lastWakeupAtByThread.delete(key);
+        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, key, newestTurnId, now);
+      }
+      if (limitInfo.isUsageLimit) {
+        const detail = formatUsageLimitSummary(errorDetail, limitInfo.resetAt, now, args.isChinese);
+        worker.status = 'waiting';
+        worker.awaitingBotWakeup = false;
+        worker.pendingQuestion = null;
+        worker.pendingRequestIds = [];
+        worker.usageLimitResetAt = limitInfo.resetAt;
+        worker.lastSummary = detail;
+        worker.turnGeneration += 1;
+        if (newestTurnId) {
+          worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+        }
+        worker.updatedAt = now;
+        this.streamingByWorker.delete(key);
+        this.persist(worker.botId);
+        return {
+          wakeup: {
+            kind: 'usage_limit',
+            worker: { ...worker },
+            detail,
+            wakeupMessage: formatWorkerWakeupMessage({
+              kind: 'usage_limit',
+              title: worker.title,
+              detail,
+              isChinese: args.isChinese,
+              hostId: worker.hostId,
+              hostName: worker.hostName,
+              threadId: worker.threadId,
+            }),
+            shouldWakeCoordinator,
+          },
+          statusChange: null,
+        };
+      }
+      const detail = truncateCleanly(errorDetail, 400);
+      worker.status = 'failed';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = detail;
+      worker.turnGeneration += 1;
+      if (newestTurnId) {
+        worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+      }
+      worker.updatedAt = now;
+      this.streamingByWorker.delete(key);
+      this.persist(worker.botId);
+      return {
+        wakeup: {
+          kind: 'failed',
+          worker: { ...worker },
+          detail,
+          wakeupMessage: formatWorkerWakeupMessage({
+            kind: 'failed',
+            title: worker.title,
+            detail,
+            isChinese: args.isChinese,
+            hostId: worker.hostId,
+            hostName: worker.hostName,
+            threadId: worker.threadId,
+          }),
+          shouldWakeCoordinator,
+        },
+        statusChange: null,
+      };
+    }
+
+    if (newestTurnStatus === 'completed') {
+      const capturedSummary = extractSnapshotAgentText(newestTurn);
+      const detail = truncateCleanly(
+        capturedSummary || (args.isChinese ? '已完成本轮任务' : 'Worker turn completed'),
+        MAX_WORKER_SUMMARY_CHARS,
+      );
+      const shouldWakeCoordinator = worker.awaitingBotWakeup;
+      if (shouldWakeCoordinator) {
+        this.lastWakeupAtByThread.set(key, now);
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, newestTurnId, now);
+      } else {
+        this.lastWakeupAtByThread.delete(key);
+        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, key, newestTurnId, now);
+      }
+      worker.status = 'done';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = detail;
+      worker.turnGeneration += 1;
+      if (newestTurnId) {
+        worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+      }
+      worker.updatedAt = now;
+      this.streamingByWorker.delete(key);
+      this.persist(worker.botId);
+      return {
+        wakeup: {
+          kind: 'done',
+          worker: { ...worker },
+          detail,
+          wakeupMessage: formatWorkerWakeupMessage({
+            kind: 'done',
+            title: worker.title,
+            detail: capturedSummary,
+            isChinese: args.isChinese,
+            hostId: worker.hostId,
+            hostName: worker.hostName,
+            threadId: worker.threadId,
+          }),
+          shouldWakeCoordinator,
+        },
+        statusChange: null,
+      };
+    }
+
+    if (clearedOffline) {
+      worker.updatedAt = now;
+      this.persist(worker.botId);
+    }
+    return { wakeup: null, statusChange: null };
   }
 
   armPendingChannelWakeup(coordinatorSessionId: string, binding: JsonObject): void {

@@ -198,6 +198,7 @@ export class RemoteDesktopClient {
   private readonly admissions = new Map<string, AbortController>();
   private readonly jobs = new Set<Promise<unknown>>();
   private readonly media = new Map<string, { hostId: string; remoteRoot: string; localRoot: string; initialPath: string; directory: boolean }>();
+  private readonly backgroundWatchHosts = new Set<string>();
   private readonly accountWatch: NodeJS.Timeout;
   private inFlightDiscovery?: { userId: string; promise: Promise<Host[]> };
   private lastAccountId: string | null = null;
@@ -379,12 +380,103 @@ export class RemoteDesktopClient {
     );
   }
 
-  /** Only computers explicitly connected on this machine maintain background peer links. */
+  /**
+   * Maintain background peer connections for hosts with active Bot Workers
+   * without adding those hosts to the user's sidebar connected-hosts list.
+   */
+  setBackgroundWatchHosts(hostIds: readonly string[]): void {
+    const next = new Set<string>();
+    for (const raw of hostIds) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (id && id !== 'local' && identifier(id)) next.add(id);
+    }
+    const removed: string[] = [];
+    for (const prev of this.backgroundWatchHosts) {
+      if (!next.has(prev)) removed.push(prev);
+    }
+    this.backgroundWatchHosts.clear();
+    for (const id of next) this.backgroundWatchHosts.add(id);
+
+    if (this.stopped.signal.aborted || !this.deps.enabled()) return;
+    const account = this.deps.account();
+    if (!account?.token || !account.userId) return;
+    const connectedSet = this.cache.readConnectedHosts(account.userId);
+
+    for (const hostId of removed) {
+      if (connectedSet.has(hostId)) continue;
+      const conn = this.connections.get(hostId);
+      if (!conn) continue;
+      if (conn.pending.size === 0 && conn.jobs.size === 0 && conn.terminals.size === 0) {
+        this.retire(conn, fail('remote_disconnected', 'Background watch ended for this computer.'));
+      }
+    }
+
+    const missingDiscovery: string[] = [];
+    for (const hostId of this.backgroundWatchHosts) {
+      if (this.connections.has(hostId)) continue;
+      const known = this.knownHosts.get(hostId);
+      if (known && known.status === 'online' && known.features.desktopSessions === 1) {
+        this.ensureSupervisedConnection(account, known);
+      } else {
+        missingDiscovery.push(hostId);
+      }
+    }
+    if (missingDiscovery.length > 0) {
+      void this.track(
+        this.discover(account, this.stopped.signal, false)
+          .then(rows => {
+            if (this.stopped.signal.aborted || !sameAccount(account, this.deps.account()) || !this.deps.enabled()) return;
+            for (const row of rows) {
+              if (!this.backgroundWatchHosts.has(row.id) || this.connections.has(row.id)) continue;
+              if (row.status === 'online' && row.features.desktopSessions === 1) {
+                this.ensureSupervisedConnection(account, row);
+              }
+            }
+          })
+          .catch(() => {}),
+      );
+    }
+  }
+
+  hostConnectionStatus(hostId: string): 'online' | 'reconnecting' | 'offline' {
+    const conn = this.connections.get(hostId);
+    if (!conn) return 'offline';
+    if (conn.ready) return 'online';
+    if (conn.status === 'online' || conn.status === 'reconnecting' || conn.status === 'offline') {
+      return conn.status;
+    }
+    return 'reconnecting';
+  }
+
+  knownHostName(hostId: string): string | null {
+    const known = this.knownHosts.get(hostId)?.name;
+    if (known && known.trim()) return known.trim();
+    const connName = this.connections.get(hostId)?.hostMeta?.name;
+    if (connName && connName.trim()) return connName.trim();
+    const account = this.deps.account();
+    if (account?.userId) {
+      const cached = this.cache.readDevices(account.userId).find(row => row.id === hostId)?.name;
+      if (cached && cached.trim()) return cached.trim();
+    }
+    return null;
+  }
+
+  /** Computers explicitly connected on this machine or watched by active Bot Workers maintain background peer links. */
   private prewarmEligibleHosts(account: MobileAccount, rows: readonly Host[]): void {
     const limit = this.deps.prewarmLimit ?? 3;
-    if (limit <= 0 || this.stopped.signal.aborted || !this.deps.enabled()) return;
+    if (this.stopped.signal.aborted || !this.deps.enabled()) return;
     const connectedSet = this.cache.readConnectedHosts(account.userId);
-    if (connectedSet.size === 0) return;
+    for (const host of rows) {
+      if (
+        this.backgroundWatchHosts.has(host.id)
+        && host.status === 'online'
+        && host.features.desktopSessions === 1
+        && !this.connections.has(host.id)
+      ) {
+        this.ensureSupervisedConnection(account, host);
+      }
+    }
+    if (limit <= 0 || connectedSet.size === 0) return;
     const candidates = rows.filter(
       host => connectedSet.has(host.id) && host.status === 'online' && host.features.desktopSessions === 1 && !this.connections.has(host.id),
     );

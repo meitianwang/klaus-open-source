@@ -4,6 +4,9 @@ import { Icon } from '../../components/Icon'
 import { t as tGlobal, useT } from '../../i18n'
 import {
   BOT_TEMPLATES,
+  isRemoteWorkerHostId,
+  parseWorkerSessionKey,
+  workerSessionKey,
   type BotAutonomy,
   type BotGlyph,
   type BotListSnapshot,
@@ -540,17 +543,24 @@ function BotsOverlayPage() {
 
 export function BotInlineDispatchedCard({
   threadId,
+  hostId,
   botSessionId,
 }: {
   threadId: string
+  hostId?: string
   botSessionId?: string
 }) {
   const t = useT()
   const snap = useBotsState()
+  const parsed = parseWorkerSessionKey(threadId, hostId)
+  const sessionKey = parsed.sessionKey || threadId
   const ownerBot = findBotByHomeSessionId(botSessionId) ?? findBotById(snap.activeBotId)
-  const item = snap.dispatchedSessions.find(row => row.id === threadId)
-  const linkedItem = findLinkedItemForDispatchedSession(threadId, snap)
+  const item = snap.dispatchedSessions.find(row => row.id === sessionKey)
+    ?? (!parsed.isRemote ? snap.dispatchedSessions.find(row => row.id === threadId) : undefined)
+  const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
   const isRateWaiting = !item?.waiting && linkedItem?.status === 'waiting'
+  const resolvedHostId = parsed.isRemote ? parsed.hostId : (item?.hostId && isRemoteWorkerHostId(item.hostId) ? item.hostId : null)
+  const hostLabel = resolvedHostId ? (item?.hostName || resolvedHostId) : null
 
   const title = item?.title || t('bots_card_enter_session')
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
@@ -568,13 +578,20 @@ export function BotInlineDispatchedCard({
       : styles.statusDone
 
   return (
-    <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={threadId}>
+    <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={sessionKey}>
       <div className={styles.taskMain}>
         <div className={styles.taskTitleLine}>
           <span className={styles.taskTitle}>{title}</span>
           <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
         </div>
         <div className={styles.taskSubline}>
+          {hostLabel && (
+            <span>
+              {hostLabel}
+              {item?.remoteOffline ? ` (${t('bots_remote_host_offline')})` : ''}
+              {' · '}
+            </span>
+          )}
           <span>{projectLabel}</span>
           {item?.gitBranch && <span>· {item.gitBranch}</span>}
           {isRateWaiting && linkedItem?.summary && <span>· {linkedItem.summary}</span>}
@@ -584,10 +601,11 @@ export function BotInlineDispatchedCard({
         <button
           type="button"
           className={styles.primaryBtn}
-          data-created-thread-id={threadId}
+          data-created-thread-id={parsed.threadId || threadId}
+          {...(resolvedHostId ? { 'data-created-thread-host-id': resolvedHostId } : {})}
           onClick={e => {
             e.stopPropagation()
-            jumpFromBotToSession(threadId, ownerBot?.id ?? item?.botId ?? null)
+            jumpFromBotToSession(sessionKey, ownerBot?.id ?? item?.botId ?? null)
           }}
         >
           {item?.working && !item?.waiting ? t('bots_card_view_progress') : t('bots_card_enter_session')}
@@ -620,11 +638,23 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
   if (entries.length === 0) return ''
   const snap = getBotsState()
   return entries.map(entry => {
-    const threadId = typeof entry === 'string' ? entry : entry.threadId
-    const hostId = typeof entry === 'string' ? undefined : entry.hostId?.trim() || undefined
-    const item = snap.dispatchedSessions.find(d => d.id === threadId) ?? null
-    const linkedItem = findLinkedItemForDispatchedSession(threadId, snap)
-    const known = (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(threadId) : null) || null
+    const rawThreadId = typeof entry === 'string' ? entry : entry.threadId
+    const explicitHostId = typeof entry === 'string' ? undefined : entry.hostId?.trim() || undefined
+    const parsed = parseWorkerSessionKey(rawThreadId, explicitHostId)
+    const sessionKey = parsed.sessionKey || workerSessionKey(rawThreadId, explicitHostId)
+    const rawId = parsed.threadId || rawThreadId
+    const item = snap.dispatchedSessions.find(d => d.id === sessionKey)
+      ?? (!parsed.isRemote ? snap.dispatchedSessions.find(d => d.id === rawId) : null)
+      ?? null
+    const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
+      ?? (!parsed.isRemote ? findLinkedItemForDispatchedSession(rawId, snap) : null)
+    const known = (typeof window !== 'undefined'
+      ? ((window as any).getKnownSessionInfo?.(sessionKey) ?? (!parsed.isRemote ? (window as any).getKnownSessionInfo?.(rawId) : null))
+      : null) || null
+    const resolvedHostId = parsed.isRemote
+      ? parsed.hostId
+      : (item?.hostId && isRemoteWorkerHostId(item.hostId) ? item.hostId : undefined)
+    const hostLabel = resolvedHostId ? (item?.hostName || resolvedHostId) : null
     const rawTitle = (item?.title || (typeof known?.title === 'string' ? known.title.trim() : '') || '').trim()
     const title = rawTitle || tGlobal('chat_activity_created_thread_label')
     const projectName = item?.projectName ?? projectNameFromSessionWorkdir(known?.workdir ?? known?.cwd)
@@ -646,21 +676,25 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
         ? styles.statusWorking
         : styles.statusDone
     const enterLabel = working && !waiting && !isRateWaiting ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
-    const hostAttr = hostId ? ` data-created-thread-host-id="${escapeBotCardHtml(hostId)}"` : ''
-    return `<div class="${styles.inlineTaskCard}" data-bot-dispatched-thread-id="${escapeBotCardHtml(threadId)}">`
+    const hostAttr = resolvedHostId ? ` data-created-thread-host-id="${escapeBotCardHtml(resolvedHostId)}"` : ''
+    const hostPrefixHtml = hostLabel
+      ? `<span>${escapeBotCardHtml(hostLabel)}${item?.remoteOffline ? ` (${escapeBotCardHtml(tGlobal('bots_remote_host_offline'))})` : ''} · </span>`
+      : ''
+    return `<div class="${styles.inlineTaskCard}" data-bot-dispatched-thread-id="${escapeBotCardHtml(sessionKey)}">`
       + `<div class="${styles.taskMain}">`
       + `<div class="${styles.taskTitleLine}">`
       + `<span class="${styles.taskTitle}">${escapeBotCardHtml(title)}</span>`
       + `<span class="${styles.statusBadge} ${statusCls}">${escapeBotCardHtml(statusLabel)}</span>`
       + `</div>`
       + `<div class="${styles.taskSubline}">`
+      + hostPrefixHtml
       + `<span>${escapeBotCardHtml(projectLabel)}</span>`
       + (gitBranch ? `<span>· ${escapeBotCardHtml(gitBranch)}</span>` : '')
       + (isRateWaiting && linkedItem?.summary ? `<span>· ${escapeBotCardHtml(linkedItem.summary)}</span>` : '')
       + `</div>`
       + `</div>`
       + `<div class="${styles.taskActions}">`
-      + `<button type="button" class="${styles.primaryBtn}" data-created-thread-id="${escapeBotCardHtml(threadId)}"${hostAttr}>${escapeBotCardHtml(enterLabel)}</button>`
+      + `<button type="button" class="${styles.primaryBtn}" data-created-thread-id="${escapeBotCardHtml(rawId)}"${hostAttr}>${escapeBotCardHtml(enterLabel)}</button>`
       + `</div>`
       + `</div>`
   }).join('')

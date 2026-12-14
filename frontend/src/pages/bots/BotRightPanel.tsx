@@ -13,6 +13,8 @@ import {
   BOT_TIDY_UP_CADENCES,
   DEFAULT_BOT_LOOK_AROUND,
   DEFAULT_BOT_TIDY_UP,
+  isRemoteWorkerHostId,
+  parseWorkerSessionKey,
   stripBotOptionRecommendedSuffix,
   type BotActivitySnapshot,
   type BotAutonomy,
@@ -1901,6 +1903,11 @@ function BotItemsTabContent({
                     <div className={styles.panelChipRow}>
                       {item.linkedSessionIds.map(sid => {
                         const info = dispatchedLookup.get(sid)
+                        const parsedSid = parseWorkerSessionKey(sid)
+                        const remoteHostId = parsedSid.isRemote
+                          ? parsedSid.hostId
+                          : (info?.hostId && isRemoteWorkerHostId(info.hostId) ? info.hostId : null)
+                        const hostLabel = remoteHostId ? (info?.hostName || remoteHostId) : null
                         return (
                           <button
                             key={sid}
@@ -1908,6 +1915,13 @@ function BotItemsTabContent({
                             className={styles.sessionLinkChip}
                             onClick={() => jumpFromBotToSession(sid, bot.id)}
                           >
+                            {hostLabel && (
+                              <span>
+                                {hostLabel}
+                                {info?.remoteOffline ? ` (${t('bots_remote_host_offline')})` : ''}
+                                {' · '}
+                              </span>
+                            )}
                             <span>{info?.projectName || t('bots_card_enter_session')}</span>
                             {info?.title && <span>· {info.title}</span>}
                           </button>
@@ -1991,7 +2005,7 @@ function BotChatsTabContent({
         || displayStatus === 'needs_you'
       if (statusFilter === 'active' && !isActiveRow) return false
       if (statusFilter === 'done' && isActiveRow) return false
-      return matchesText([row.title, row.channelName, row.projectName, row.gitBranch, row.botName])
+      return matchesText([row.title, row.channelName, row.projectName, row.gitBranch, row.botName, row.hostName, row.hostId])
     })
   }, [tasks, statusFilter, normalizedQuery, snap])
 
@@ -2064,6 +2078,9 @@ function BotChatsTabContent({
                     : displayStatus === 'working'
                       ? styles.statusWorking
                       : styles.statusDone
+                  const remoteHostLabel = row.hostId && isRemoteWorkerHostId(row.hostId)
+                    ? `${row.hostName || row.hostId}${row.remoteOffline ? ` (${t('bots_remote_host_offline')})` : ''}`
+                    : null
                   return (
                     <button
                       key={row.id}
@@ -2074,6 +2091,7 @@ function BotChatsTabContent({
                       <div className={styles.chatDirectoryMain}>
                         <span className={styles.chatDirectoryTitle}>{row.title}</span>
                         <span className={styles.chatDirectoryMeta}>
+                          {remoteHostLabel ? `${remoteHostLabel} · ` : ''}
                           {showBotOwner ? `${row.botName} · ` : ''}
                           {row.gitBranch ? `${row.gitBranch} · ` : ''}
                           {isRateWaiting && linkedItem?.summary ? `${linkedItem.summary} · ` : ''}

@@ -223,11 +223,78 @@ export function syncBotsProjectionOnly(ctx: Pick<
       if (ch) botByChannel.set(ch, summary)
     }
   }
+  const remoteWorkerByKey = new Map<string, { botId: string; hostId: string; hostName: string | null; remoteOffline: boolean }>()
+  for (const [botId, activity] of Object.entries(botsSnap.activityByBotId)) {
+    for (const worker of activity?.trackedWorkers ?? []) {
+      if (worker.hostId && worker.hostId !== 'local') {
+        remoteWorkerByKey.set(worker.id, {
+          botId,
+          hostId: worker.hostId,
+          hostName: worker.hostName ?? null,
+          remoteOffline: Boolean(worker.remoteOffline),
+        })
+      }
+    }
+    for (const item of activity?.items ?? []) {
+      for (const sid of item.linkedSessionIds ?? []) {
+        const parsed = parseDeviceIdentity(sid)
+        if (parsed && !remoteWorkerByKey.has(sid)) {
+          remoteWorkerByKey.set(sid, {
+            botId,
+            hostId: parsed.hostId,
+            hostName: null,
+            remoteOffline: false,
+          })
+        }
+      }
+    }
+  }
   const dispatched: BotDispatchedSessionInfo[] = []
   const homeStatus: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }> = {}
   for (const s of ctx.sessions) {
     if (s.archived) continue
-    if (parseDeviceIdentity(s.id)) continue
+    const remoteIdentity = parseDeviceIdentity(s.id)
+    if (remoteIdentity) {
+      const tracked = remoteWorkerByKey.get(s.id)
+      // A remote computer's own `initiatedByBotId` belongs to that computer's
+      // local Bot namespace (for example both machines may have a `default`
+      // Bot). Only claim a remote session for a local Bot when THIS computer's
+      // Bot explicitly tracks it in `trackedWorkers` or item `linkedSessionIds`.
+      const remoteBotId = tracked?.botId ?? null
+      if (!remoteBotId) continue
+      const wait = ctx.sidebarSessionWait(s.id)
+      const working = ctx.isSidebarSessionWorking(s.id)
+      const unread = ctx.isSidebarSessionCompleteUnread(s.id)
+      const knownBot = findBotById(remoteBotId)
+      const rawProjRoot = s.projectRoot || (s.workdir && !ctx.isWorktreeSessionWorkdir(s.workdir) ? s.workdir : null)
+      const normalizedProjRoot = rawProjRoot ? rawProjRoot.trim().replace(/[\\/]+$/, '') : null
+      const projName = normalizedProjRoot
+        ? normalizedProjRoot.split(/[\\/]/).filter(Boolean).pop() || null
+        : null
+      dispatched.push({
+        id: s.id,
+        botId: remoteBotId,
+        botName: knownBot?.name || s.initiatedByBotName || s.hostMetadata?.initiatedByBotName || remoteBotId,
+        botTone: (knownBot?.tone || s.initiatedByBotTone || s.hostMetadata?.initiatedByBotTone || 'cobalt') as BotTone,
+        botGlyph: (knownBot?.glyph || s.initiatedByBotGlyph || s.hostMetadata?.initiatedByBotGlyph || 'bot') as BotGlyph,
+        botAvatarUrl: knownBot?.avatarDataUrl ?? null,
+        title: ctx.sessionDisplayTitle(s),
+        projectName: projName,
+        workdir: s.workdir || null,
+        gitBranch: s.gitBranch || null,
+        isWorktree: ctx.isWorktreeSessionWorkdir(s.workdir),
+        hostId: remoteIdentity.hostId,
+        hostName: tracked?.hostName ?? null,
+        remoteOffline: tracked?.remoteOffline ?? false,
+        updatedAt: s.updatedAt || 0,
+        working,
+        waiting: wait.count > 0,
+        waitingKind: wait.count > 0 ? wait.kind : null,
+        unread,
+        unreadCount: unread ? 1 : 0,
+      })
+      continue
+    }
     const wait = ctx.sidebarSessionWait(s.id)
     const working = ctx.isSidebarSessionWorking(s.id)
     const unread = ctx.isSidebarSessionCompleteUnread(s.id)

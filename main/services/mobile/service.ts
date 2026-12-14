@@ -860,8 +860,33 @@ export class MobileBridgeService {
           const sid = string(row.id);
           if (!sid || isBotInternalSessionRow(row, this.deps.configRoot)) return false;
           return (targetBotId && string(row.initiatedByBotId) === targetBotId) || linkedIds.has(sid);
-        })
-        .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+        });
+      const existingIds = new Set(dispatchedSessions.map(row => string(row.id)));
+      if (Array.isArray(activity.trackedWorkers)) {
+        for (const rawWorker of activity.trackedWorkers) {
+          const worker = object(rawWorker);
+          const hostId = string(worker.hostId);
+          const threadId = string(worker.threadId);
+          if (!hostId || hostId === 'local' || !threadId) continue;
+          const mobileId = `${hostId}::${threadId}`;
+          if (existingIds.has(mobileId)) continue;
+          existingIds.add(mobileId);
+          const status = string(worker.status);
+          dispatchedSessions.push({
+            id: mobileId,
+            threadId,
+            hostId,
+            hostName: typeof worker.hostName === 'string' ? worker.hostName : null,
+            remoteOffline: worker.remoteOffline === true,
+            title: typeof worker.title === 'string' && worker.title.trim() ? worker.title.trim() : null,
+            workdir: typeof worker.workdir === 'string' && worker.workdir.trim() ? worker.workdir.trim() : null,
+            initiatedByBotId: targetBotId || null,
+            isWorking: status === 'working',
+            updatedAt: typeof worker.updatedAt === 'number' && Number.isFinite(worker.updatedAt) ? worker.updatedAt : 0,
+          });
+        }
+      }
+      dispatchedSessions.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
       return { activity: { ...activity, dispatchedSessions } };
     }
     if (op === 'ensure_home' || op === 'create' || op === 'suggestion_start') {

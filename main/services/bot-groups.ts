@@ -18,6 +18,8 @@ import {
   BOT_GROUP_MAX_MEMBER_TURNS,
   BOT_GROUP_MAX_ROUNDS,
   BOT_GROUP_MEMBER_MAX,
+  isRemoteWorkerHostId,
+  workerSessionKey,
   BOT_GROUP_MEMBER_MIN,
   BOT_GROUP_NAME_MAX_LENGTH,
   defaultBotGroupReplyMode,
@@ -59,7 +61,7 @@ const MAX_STORED_MESSAGES = 400;
 const MAX_QUOTED_ROOM_HISTORY_CHARS = 24_000;
 const MAX_TURN_ACTIVITIES = 16;
 const MEMBER_TURN_TIMEOUT_MS = 5 * 60 * 1000;
-const CREATED_THREAD_DIRECTIVE_RE = /::created-thread\{[^}\n]*\bthreadId="([^"]+)"[^}\n]*\}/g;
+const CREATED_THREAD_DIRECTIVE_RE = /::created-thread\{([^}\n]*)\}/g;
 
 function atomicWriteUtf8(filePath: string, content: string): void {
   mkdirSync(resolve(filePath, '..'), { recursive: true });
@@ -72,10 +74,16 @@ function extractCreatedThreadIds(text: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const match of (text || '').matchAll(CREATED_THREAD_DIRECTIVE_RE)) {
-    const id = (match[1] || '').trim();
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
+    const body = match[1] || '';
+    const threadMatch = /\bthreadId="([^"]+)"/.exec(body);
+    const id = (threadMatch?.[1] || '').trim();
+    if (!id) continue;
+    const hostMatch = /\bhostId="([^"]+)"/.exec(body);
+    const hostId = (hostMatch?.[1] || '').trim();
+    const key = workerSessionKey(id, hostId || undefined);
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
     }
   }
   return out;
@@ -1014,6 +1022,8 @@ export class BotGroupsService {
     groupId: string;
     botId: string;
     workerThreadId: string;
+    workerHostId?: string | null;
+    workerHostName?: string | null;
     workerTitle: string;
     wakeupMessage: string;
   }): 'delivered' | 'paused' | 'missing' {
@@ -1096,13 +1106,17 @@ export class BotGroupsService {
             '',
           ] : []),
           '## Dispatched Worker Update',
-          `Worker conversation \`${args.workerThreadId}\` ("${args.workerTitle}") that you dispatched from this group room just reported:`,
+          isRemoteWorkerHostId(args.workerHostId)
+            ? `Worker conversation \`${args.workerThreadId}\` on remote computer ${args.workerHostName && args.workerHostName !== args.workerHostId ? `${args.workerHostName} (\`hostId: "${args.workerHostId}"\`)` : `(\`hostId: "${args.workerHostId}"\`)`} ("${args.workerTitle}") that you dispatched from this group room just reported:`
+            : `Worker conversation \`${args.workerThreadId}\` ("${args.workerTitle}") that you dispatched from this group room just reported:`,
           '',
           args.wakeupMessage,
           '',
           '## Instructions',
           '- Summarize the outcome, changed files, or pending blocker concisely for the owner in plain language. Do NOT reply `(pass)` and do NOT call `send_message_to_thread` back to a completed Worker unless starting genuine follow-up work.',
-          `- Include \`::created-thread{threadId="${args.workerThreadId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`,
+          isRemoteWorkerHostId(args.workerHostId)
+            ? `- Include \`::created-thread{threadId="${args.workerThreadId}" hostId="${args.workerHostId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`
+            : `- Include \`::created-thread{threadId="${args.workerThreadId}"}\` on its own line if the owner may need to open that Worker conversation directly (for example to answer a prompt or inspect changes).`,
           '- If a peer Bot in this room owns the next stage, mention them explicitly as `@PeerName`.',
         ].join('\n');
 

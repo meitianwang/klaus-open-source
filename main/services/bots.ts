@@ -23,6 +23,7 @@ import {
   isBotItemNeedsYouReason,
   isBotItemStatus,
   isBotTone,
+  isRemoteWorkerHostId,
   isSafeBotAvatarFilename,
   normalizeBotIdArray,
   normalizeBotItemOptions,
@@ -30,11 +31,14 @@ import {
   normalizeBotSkills,
   normalizeBotTidyUp,
   normalizeStoredBotWorkerModel,
+  normalizeWorkerHostId,
   parseBotAvatarDataUrl,
   parseBotWorkerModelInput,
+  parseWorkerSessionKey,
   patchBotLookAround,
   patchBotTidyUp,
   projectMemorySlugForPath,
+  workerSessionKey,
   type BotActivitySnapshot,
   type BotAutomationRunInfo,
   type BotAutomationSummary,
@@ -63,6 +67,7 @@ import {
   type BotSystemConnectorSummary,
   type BotTidyUpState,
   type BotTone,
+  type BotTrackedWorkerSummary,
   type BotUpdateInput,
   type BotUpNextSnapshot,
 } from '../../shared/bots';
@@ -86,9 +91,18 @@ import {
   BotWorkerLifecycleStore,
   extractUsageLimitInfo,
   type HeldWorkerWakeup,
+  type RemoteWorkerReadSnapshot,
+  type TrackedBotWorker,
   type WorkerStatusChangeSignal,
   type WorkerWakeupSignal,
 } from './bot-worker-lifecycle';
+
+const DEFAULT_REMOTE_RECONCILE_INTERVAL_MS = 30_000;
+const POST_DISPATCH_REMOTE_RECONCILE_DELAY_MS = 2_500;
+
+function isRemoteHostOfflineError(errorText: string): boolean {
+  return /offline|reconnecting|not available on this account|unavailable|timed out|timeout|disconnected|network|ECONNREFUSED|ENOTFOUND|remote_host_offline|remote_disconnected/i.test(errorText);
+}
 
 const COORDINATOR_USAGE_LIMIT_MIN_COOLDOWN_MS = 60_000;
 const COORDINATOR_USAGE_LIMIT_DEFAULT_COOLDOWN_MS = 10 * 60_000;
@@ -107,7 +121,7 @@ const MAX_TOTAL_WAKEUP_ATTEMPTS = 20;
 const MAX_HELD_WAKEUP_AGE_MS = 24 * 60 * 60 * 1000;
 
 function isMissingConversationError(error: string): boolean {
-  return /conversation was not found|SESSION_NOT_FOUND|session not found/i.test(error);
+  return /conversation (?:was )?not found|thread (?:was )?not found|SESSION_NOT_FOUND|session not found/i.test(error);
 }
 
 function isPermanentWakeupDeliveryError(error: string): boolean {
@@ -316,6 +330,16 @@ export interface BotsServiceDeps {
   log?: (message: string) => void;
   now?: () => number;
   wakeupRetryBackoffMs?: readonly number[];
+  remoteWorkers?: {
+    setBackgroundWatchHosts?(hostIds: readonly string[]): void;
+    hostStatus?(hostId: string): 'online' | 'reconnecting' | 'offline';
+    knownHostName?(hostId: string): string | null;
+    readThread(hostId: string, threadId: string, callerSessionId: string, signal?: AbortSignal): Promise<JsonObject>;
+    listPendingInteractions?(hostId: string, threadId: string): Promise<Array<{ channel: string; payload: Json }>>;
+    interruptSession?(hostId: string, threadId: string): Promise<unknown>;
+  };
+  remoteReconcileIntervalMs?: number;
+  postDispatchRemoteReconcileDelayMs?: number;
 }
 
 function defaultBotSeedContent(isZh: boolean): { name: string; description: string; soulMarkdown: string } {
@@ -521,6 +545,9 @@ export class BotsService {
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
   private readonly guardScriptPath: string;
   private wakeupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private remoteReconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly remoteReconcileInFlight = new Map<string, Promise<number>>();
+  private readonly pendingPostDispatchReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
   readonly liveContext = new BotSessionLiveContextTracker();
   readonly workerLifecycle: BotWorkerLifecycleStore;
@@ -739,6 +766,10 @@ export class BotsService {
       }
     }
     this.scheduleWakeupRetryTimer();
+    this.syncRemoteWorkerWatches();
+    if (this.workerLifecycle.listActiveRemoteWorkers().length > 0) {
+      void this.reconcileRemoteWorkers({ reason: 'startup' });
+    }
     if (totalReconciled > 0) {
       this.notifyChanged();
       this.deps.log?.(`reconciled ${totalReconciled} stale Bot worker(s) on startup`);
@@ -749,6 +780,8 @@ export class BotsService {
   async close(): Promise<void> {
     this.closed = true;
     this.clearWakeupRetryTimer();
+    this.clearRemoteReconcileTimers();
+    this.deps.remoteWorkers?.setBackgroundWatchHosts?.([]);
     await Promise.all([
       this.lookAround.close().catch(() => {}),
       this.memoryTidyUp.close().catch(() => {}),
@@ -1330,11 +1363,13 @@ export class BotsService {
 
     for (const botId of targetBotIds) {
       for (const worker of this.workerLifecycle.listWorkers(botId)) {
+        if (isRemoteWorkerHostId(worker.hostId)) continue;
         pushCandidate(worker.threadId);
       }
     }
-    for (const [workerThreadId, owner] of this.workerOwnerBySession) {
-      if (targetSet.has(owner.botId)) pushCandidate(workerThreadId);
+    for (const [workerSessionId, owner] of this.workerOwnerBySession) {
+      if (parseWorkerSessionKey(workerSessionId).isRemote) continue;
+      if (targetSet.has(owner.botId)) pushCandidate(workerSessionId);
     }
     if (this.deps.cronStore) {
       const tasks = this.deps.cronStore.listTasks().filter(task => targetSet.has(string(task.botId)));
@@ -1858,22 +1893,29 @@ export class BotsService {
     const existing = this.get(botId);
     if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
-    const workersToInterrupt = Array.from(new Set(
-      this.workerLifecycle.listWorkers(botId)
+    const trackedWorkers = this.workerLifecycle.listWorkers(botId);
+    const localWorkersToInterrupt = Array.from(new Set(
+      trackedWorkers
         .filter(
-          worker => worker.status === 'working'
-            || worker.status === 'needs_input'
-            || worker.awaitingBotWakeup
-            || Boolean(this.deps.sessions.isSessionWorking?.(worker.threadId)),
+          worker => !isRemoteWorkerHostId(worker.hostId)
+            && (worker.status === 'working'
+              || worker.status === 'needs_input'
+              || worker.awaitingBotWakeup
+              || Boolean(this.deps.sessions.isSessionWorking?.(worker.threadId))),
         )
         .map(worker => worker.threadId),
     ));
+    const remoteWorkersToInterrupt = trackedWorkers.filter(
+      worker => isRemoteWorkerHostId(worker.hostId)
+        && (worker.status === 'working' || worker.status === 'needs_input' || worker.awaitingBotWakeup),
+    );
 
     this.lookAround.deleteBotState(botId);
     this.memoryTidyUp.deleteBotState(botId);
     this.liveContext.forgetBot(botId);
-    this.workerLifecycle.forgetBot(botId);
-    this.scheduleWakeupRetryTimer();
+    for (const [sid, owner] of this.workerOwnerBySession) {
+      if (owner.botId === botId) this.workerOwnerBySession.delete(sid);
+    }
     this.avatarDataCache.delete(botId);
     for (const [sid, mappedBotId] of this.coordinatorSessionToBot) {
       if (mappedBotId === botId) this.coordinatorSessionToBot.delete(sid);
@@ -1888,16 +1930,30 @@ export class BotsService {
 
     rmSync(existing.botDir, { recursive: true, force: true });
     rmSync(resolve(this.engineProjectMemoryPath(existing.botDir), '..'), { recursive: true, force: true });
+    // Forget the Bot's worker ledger and re-sync remote watches AFTER `botDir`
+    // is removed so hydration cannot reload the deleted Bot's `workers.json`.
+    this.workerLifecycle.forgetBot(botId);
+    this.scheduleWakeupRetryTimer();
+    this.syncRemoteWorkerWatches();
     this.workerDigestsByBot.delete(botId);
 
     const cleanupTasks: Promise<unknown>[] = [
       this.groups.removeBotFromAllGroups(botId),
     ];
     if (this.deps.sessions.interrupt) {
-      for (const workerThreadId of workersToInterrupt) {
+      for (const workerThreadId of localWorkersToInterrupt) {
         cleanupTasks.push(
           this.deps.sessions.interrupt(workerThreadId).catch(error => {
             this.deps.log?.(`failed interrupting worker session ${workerThreadId} for deleted bot ${botId}: ${String(error)}`);
+          }),
+        );
+      }
+    }
+    if (this.deps.remoteWorkers?.interruptSession) {
+      for (const remoteWorker of remoteWorkersToInterrupt) {
+        cleanupTasks.push(
+          this.deps.remoteWorkers.interruptSession(remoteWorker.hostId, remoteWorker.threadId).catch(error => {
+            this.deps.log?.(`failed interrupting remote worker session ${remoteWorker.hostId}:${remoteWorker.threadId} for deleted bot ${botId}: ${String(error)}`);
           }),
         );
       }
@@ -2112,7 +2168,10 @@ export class BotsService {
         ? payload.snoozedUntil
         : (nextStatus === 'needs_you' ? (existing?.snoozedUntil ?? null) : null);
     const nextLinkedSessions = payload.linkedSessionIds !== undefined
-      ? normalizeBotIdArray(payload.linkedSessionIds, 32)
+      ? normalizeBotIdArray(
+        normalizeBotIdArray(payload.linkedSessionIds, 32).map(sid => this.workerLifecycle.resolveWorkerSessionKeyForBot(bot.id, sid)),
+        32,
+      )
       : (existing?.linkedSessionIds ?? []);
     const nextLinkedAutomations = payload.linkedAutomationIds !== undefined
       ? normalizeBotIdArray(payload.linkedAutomationIds, 32)
@@ -2164,15 +2223,22 @@ export class BotsService {
       && nextStatus === 'working'
       && !this.isInternalThread(replyTargetSessionId)
     ) {
+      const targetRef = parseWorkerSessionKey(replyTargetSessionId);
       const tracked = this.workerLifecycle.recordFollowUp({
         botId: bot.id,
-        callerSessionId: bot.homeSessionId || replyTargetSessionId,
-        threadId: replyTargetSessionId,
+        callerSessionId: bot.homeSessionId || targetRef.sessionKey,
+        threadId: targetRef.threadId,
+        hostId: targetRef.hostId,
+        hostName: targetRef.isRemote ? this.deps.remoteWorkers?.knownHostName?.(targetRef.hostId) ?? null : null,
         fallbackTitle: updatedItem.title,
         preserveOrigin: true,
       });
       if (tracked) {
-        this.workerOwnerBySession.set(replyTargetSessionId, { botId: bot.id, title: tracked.title });
+        this.workerOwnerBySession.set(targetRef.sessionKey, { botId: bot.id, title: tracked.title });
+        if (targetRef.isRemote) {
+          this.syncRemoteWorkerWatches();
+          this.schedulePostDispatchRemoteReconcile(targetRef.hostId);
+        }
       }
     }
 
@@ -2196,17 +2262,31 @@ export class BotsService {
 
   recordDispatchedThread(
     botId: string,
-    info: { callerSessionId?: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean },
+    info: {
+      callerSessionId?: string;
+      threadId: string;
+      hostId?: string | null;
+      hostName?: string | null;
+      title?: string;
+      workdir?: string;
+      prompt: string;
+      deliveredOk?: boolean;
+    },
   ): void {
     const bot = this.get(botId);
     if (!bot || !info.threadId) return;
+    const ref = parseWorkerSessionKey(info.threadId, info.hostId);
+    if (!ref.threadId || !ref.sessionKey) return;
+    const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
+      ? info.hostName.trim()
+      : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
     const derivedTitle = (typeof info.title === 'string' && info.title.trim())
       ? info.title.trim().slice(0, 160)
-      : info.prompt.trim().split('\n')[0]!.slice(0, 120) || info.threadId;
+      : info.prompt.trim().split('\n')[0]!.slice(0, 120) || ref.threadId;
     const originSessionId = (typeof info.callerSessionId === 'string' && info.callerSessionId.trim())
       ? info.callerSessionId.trim()
       : (bot.homeSessionId ?? '');
-    this.workerOwnerBySession.set(info.threadId, { botId: bot.id, title: derivedTitle });
+    this.workerOwnerBySession.set(ref.sessionKey, { botId: bot.id, title: derivedTitle });
 
     if (originSessionId && info.deliveredOk !== false) {
       const originGroupId = this.groups.groupForMemberSession(originSessionId);
@@ -2216,25 +2296,36 @@ export class BotsService {
         callerSessionId: originSessionId,
         originGroupId,
         originChannelBinding,
-        threadId: info.threadId,
+        threadId: ref.threadId,
+        hostId: ref.hostId,
+        hostName: resolvedHostName,
         title: derivedTitle,
         workdir: info.workdir,
       });
+      if (ref.isRemote) {
+        this.syncRemoteWorkerWatches();
+        this.schedulePostDispatchRemoteReconcile(ref.hostId);
+      }
     }
 
     const items = this.listItems(bot.id);
-    if (items.some(item => item.linkedSessionIds.includes(info.threadId))) {
+    if (items.some(item => item.linkedSessionIds.includes(ref.sessionKey))) {
       this.notifyChanged();
       return;
     }
+    const hostTag = ref.isRemote ? (resolvedHostName || ref.hostId) : '';
     const projectTag = info.workdir ? basename(info.workdir) : '';
+    const contextTags = [hostTag, projectTag].filter(Boolean).join(' · ');
+    const dispatchNote = hostTag
+      ? (projectTag ? `Dispatched conversation on ${hostTag} (${projectTag})` : `Dispatched conversation on ${hostTag}`)
+      : (projectTag ? `Dispatched conversation in ${projectTag}` : 'Dispatched task conversation');
     this.upsertItem({
       botId: bot.id,
       title: derivedTitle,
-      summary: projectTag ? `${projectTag} · ${info.prompt.trim().slice(0, 200)}` : info.prompt.trim().slice(0, 200),
+      summary: contextTags ? `${contextTags} · ${info.prompt.trim().slice(0, 200)}` : info.prompt.trim().slice(0, 200),
       status: 'working',
-      linkedSessionIds: [info.threadId],
-      note: projectTag ? `Dispatched conversation in ${projectTag}` : 'Dispatched task conversation',
+      linkedSessionIds: [ref.sessionKey],
+      note: dispatchNote,
       noteRole: 'system',
     });
   }
@@ -2244,6 +2335,8 @@ export class BotsService {
     info: {
       callerSessionId: string;
       threadId: string;
+      hostId?: string | null;
+      hostName?: string | null;
       prompt: string;
       title?: string;
       workdir?: string | null;
@@ -2252,23 +2345,34 @@ export class BotsService {
   ): void {
     const bot = this.get(botId);
     if (!bot || !info.threadId || !info.callerSessionId) return;
+    const ref = parseWorkerSessionKey(info.threadId, info.hostId);
+    if (!ref.threadId || !ref.sessionKey) return;
+    const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
+      ? info.hostName.trim()
+      : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
     const originGroupId = this.groups.groupForMemberSession(info.callerSessionId);
     const originChannelBinding = this.deps.channelContextForSession?.(info.callerSessionId) ?? null;
-    const matchingItems = this.listItems(bot.id).filter(item => item.linkedSessionIds.includes(info.threadId));
+    const matchingItems = this.listItems(bot.id).filter(item => item.linkedSessionIds.includes(ref.sessionKey));
     const existingItem = matchingItems[0];
     const tracked = this.workerLifecycle.recordFollowUp({
       botId: bot.id,
       callerSessionId: info.callerSessionId,
       originGroupId,
       originChannelBinding,
-      threadId: info.threadId,
-      fallbackTitle: existingItem?.title ?? info.title ?? this.workerOwnerBySession.get(info.threadId)?.title,
+      threadId: ref.threadId,
+      hostId: ref.hostId,
+      hostName: resolvedHostName,
+      fallbackTitle: existingItem?.title ?? info.title ?? this.workerOwnerBySession.get(ref.sessionKey)?.title,
       workdir: info.workdir ?? null,
       preserveOrigin: Boolean(info.unattended),
       unattended: Boolean(info.unattended),
     });
     if (!tracked) return;
-    this.workerOwnerBySession.set(info.threadId, { botId: bot.id, title: tracked.title });
+    this.workerOwnerBySession.set(ref.sessionKey, { botId: bot.id, title: tracked.title });
+    if (ref.isRemote) {
+      this.syncRemoteWorkerWatches();
+      this.schedulePostDispatchRemoteReconcile(ref.hostId);
+    }
     const itemsToReopen = matchingItems.filter(
       item => item.status === 'done' || item.status === 'needs_you' || item.status === 'waiting',
     );
@@ -2344,32 +2448,38 @@ export class BotsService {
 
   private buildWorkersContextBlock(botId: string, originSessionId?: string): string {
     const allWorkers = this.workerLifecycle.listWorkers(botId);
-    const forgottenThreadIds = new Set(
+    const forgottenKeys = new Set(
       originSessionId
         ? allWorkers
             .filter(w => (w.forgottenOrigins ?? []).includes(originSessionId))
-            .map(w => w.threadId)
+            .map(w => workerSessionKey(w.threadId, w.hostId))
         : [],
     );
     const trackedWorkers = allWorkers
-      .filter(w => !forgottenThreadIds.has(w.threadId))
+      .filter(w => !forgottenKeys.has(workerSessionKey(w.threadId, w.hostId)))
       .slice(0, 8);
     if (trackedWorkers.length > 0) {
       return [
         '### Dispatched Worker Conversations',
         ...trackedWorkers.map(w => {
+          const hostName = isRemoteWorkerHostId(w.hostId)
+            ? (w.hostName || this.deps.remoteWorkers?.knownHostName?.(w.hostId) || null)
+            : null;
+          const host = isRemoteWorkerHostId(w.hostId)
+            ? ` [host: ${hostName && hostName !== w.hostId ? `${hostName}, ` : ''}hostId: "${w.hostId}"${w.remoteOffline ? ', offline' : ''}]`
+            : '';
           const repo = w.workdir ? ` [${basename(w.workdir)}]` : '';
           const summary = w.pendingQuestion
             ? ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`
             : w.lastSummary
               ? ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`
               : '';
-          return `- \`${w.threadId}\` "${w.title}" (${w.status}${repo})${summary}`;
+          return `- \`${w.threadId}\` "${w.title}" (${w.status}${host}${repo})${summary}`;
         }),
       ].join('\n');
     }
     const digests = (this.workerDigestsByBot.get(botId) ?? [])
-      .filter(d => !forgottenThreadIds.has(d.sessionId));
+      .filter(d => !forgottenKeys.has(d.sessionId));
     if (digests.length === 0) return '';
     return [
       '### Recent Dispatched Conversation Updates',
@@ -2748,6 +2858,102 @@ export class BotsService {
   }
 
   observePushChannel(channel: string, value: Json): void {
+    if (channel === 'remote-desktop:event') {
+      const ev = object(value);
+      const hostId = normalizeWorkerHostId(string(ev?.hostId));
+      const remoteChannel = string(ev?.channel).trim();
+      const args = Array.isArray(ev?.args) ? ev.args : [];
+      if (!isRemoteWorkerHostId(hostId) || !remoteChannel) return;
+      this.ensureExistingWorkerLedgersHydrated();
+      const isChinese = this.isChineseLocale();
+      if (remoteChannel === 'chat:event:batch') {
+        const batch = Array.isArray(args[0]) ? args[0] : [];
+        let settledAny = false;
+        for (const rawEvent of batch) {
+          const outcome = this.workerLifecycle.observeWorkerChatEvent(rawEvent, isChinese, hostId);
+          if (outcome.statusChange) {
+            this.handleWorkerStatusChange(outcome.statusChange);
+            if (outcome.statusChange.reason === 'stopped') settledAny = true;
+          }
+          if (outcome.wakeup) {
+            this.handleWorkerWakeupSignal(outcome.wakeup);
+            if (outcome.wakeup.kind === 'done' || outcome.wakeup.kind === 'failed') settledAny = true;
+          }
+        }
+        if (settledAny) this.syncRemoteWorkerWatches();
+        return;
+      }
+      if (
+        remoteChannel === 'permission:request'
+        || remoteChannel === 'permission:resolved'
+        || remoteChannel === 'elicit:request'
+        || remoteChannel === 'elicit:resolved'
+        || remoteChannel === 'question:requested'
+        || remoteChannel === 'question:resolved'
+        || remoteChannel === 'planning-input:requested'
+        || remoteChannel === 'planning-input:resolved'
+      ) {
+        const outcome = this.workerLifecycle.observeWorkerInteractionChannel(remoteChannel, args[0] ?? null, isChinese, hostId);
+        if (outcome.statusChange) {
+          this.handleWorkerStatusChange(outcome.statusChange);
+        }
+        if (outcome.wakeup) {
+          this.handleWorkerWakeupSignal(outcome.wakeup);
+        }
+      }
+      return;
+    }
+
+    if (channel === 'remote-desktop:status') {
+      const ev = object(value);
+      const hostId = normalizeWorkerHostId(string(ev?.hostId));
+      const status = string(ev?.status).trim();
+      if (!isRemoteWorkerHostId(hostId) || !status) return;
+      this.ensureExistingWorkerLedgersHydrated();
+      if (status === 'online') {
+        const recovered = this.workerLifecycle.markRemoteHostConnectivity(hostId, false);
+        if (recovered.length > 0) this.notifyChanged();
+        if (this.workerLifecycle.listActiveRemoteWorkers(hostId).length > 0) {
+          void this.reconcileRemoteWorkers({ hostId, reason: 'reconnect' });
+        }
+        this.syncRemoteWorkerWatches();
+      } else if (status === 'offline') {
+        this.handleRemoteHostOfflineTransition(hostId);
+        this.syncRemoteWorkerWatches();
+      }
+      return;
+    }
+
+    if (channel === 'remote-desktop:devices-changed') {
+      const ev = object(value);
+      const hosts = Array.isArray(ev?.hosts) ? ev.hosts : [];
+      this.ensureExistingWorkerLedgersHydrated();
+      let needWatchSync = false;
+      for (const rawHost of hosts) {
+        const row = object(rawHost);
+        const hostId = normalizeWorkerHostId(string(row?.id));
+        if (!isRemoteWorkerHostId(hostId)) continue;
+        const name = string(row?.name).trim();
+        if (name) this.workerLifecycle.updateRemoteHostName(hostId, name);
+        const activeOnHost = this.workerLifecycle.listActiveRemoteWorkers(hostId);
+        if (activeOnHost.length === 0) continue;
+        const hostStatus = string(row?.status).trim();
+        if (hostStatus === 'online') {
+          needWatchSync = true;
+          if (activeOnHost.some(w => w.remoteOffline)) {
+            this.workerLifecycle.markRemoteHostConnectivity(hostId, false);
+            this.notifyChanged();
+            void this.reconcileRemoteWorkers({ hostId, reason: 'device_online' });
+          }
+        } else if (hostStatus === 'offline') {
+          this.handleRemoteHostOfflineTransition(hostId);
+          needWatchSync = true;
+        }
+      }
+      if (needWatchSync) this.syncRemoteWorkerWatches();
+      return;
+    }
+
     if (
       channel === 'permission:request'
       || channel === 'elicit:request'
@@ -2764,6 +2970,225 @@ export class BotsService {
     if (outcome.wakeup) {
       this.handleWorkerWakeupSignal(outcome.wakeup);
     }
+  }
+
+  private clearRemoteReconcileTimers(): void {
+    if (this.remoteReconcileTimer) {
+      clearTimeout(this.remoteReconcileTimer);
+      this.remoteReconcileTimer = null;
+    }
+    for (const timer of this.pendingPostDispatchReconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingPostDispatchReconcileTimers.clear();
+  }
+
+  private remoteReconcileIntervalMs(): number {
+    const custom = this.deps.remoteReconcileIntervalMs;
+    if (typeof custom === 'number' && Number.isFinite(custom) && custom > 0) {
+      return Math.max(25, Math.floor(custom));
+    }
+    return DEFAULT_REMOTE_RECONCILE_INTERVAL_MS;
+  }
+
+  private syncRemoteWorkerWatches(): void {
+    if (this.closed) return;
+    this.ensureExistingWorkerLedgersHydrated();
+    const activeRemote = this.workerLifecycle.listActiveRemoteWorkers();
+    const hostIds = Array.from(new Set(activeRemote.map(w => w.hostId)));
+    this.deps.remoteWorkers?.setBackgroundWatchHosts?.(hostIds);
+
+    if (this.remoteReconcileTimer) {
+      clearTimeout(this.remoteReconcileTimer);
+      this.remoteReconcileTimer = null;
+    }
+    if (hostIds.length === 0 || !this.deps.remoteWorkers?.readThread) {
+      return;
+    }
+    const needsFallbackPoll = hostIds.some(
+      hostId => this.deps.remoteWorkers?.hostStatus?.(hostId) !== 'online',
+    );
+    if (!needsFallbackPoll) {
+      return;
+    }
+    const intervalMs = this.remoteReconcileIntervalMs();
+    this.remoteReconcileTimer = setTimeout(() => {
+      this.remoteReconcileTimer = null;
+      if (this.closed) return;
+      const staleHosts = Array.from(
+        new Set(
+          this.workerLifecycle.listActiveRemoteWorkers()
+            .map(w => w.hostId)
+            .filter(hostId => this.deps.remoteWorkers?.hostStatus?.(hostId) !== 'online'),
+        ),
+      );
+      if (staleHosts.length === 0) {
+        this.syncRemoteWorkerWatches();
+        return;
+      }
+      void Promise.all(staleHosts.map(hostId => this.reconcileRemoteWorkers({ hostId, reason: 'fallback_timer' })))
+        .finally(() => {
+          this.syncRemoteWorkerWatches();
+        });
+    }, intervalMs);
+    this.remoteReconcileTimer.unref?.();
+  }
+
+  private schedulePostDispatchRemoteReconcile(hostId: string): void {
+    if (this.closed || !isRemoteWorkerHostId(hostId) || !this.deps.remoteWorkers?.readThread) return;
+    if (this.deps.remoteWorkers.hostStatus?.(hostId) === 'online') return;
+    if (this.pendingPostDispatchReconcileTimers.has(hostId)) return;
+    const delayMs = typeof this.deps.postDispatchRemoteReconcileDelayMs === 'number'
+      && Number.isFinite(this.deps.postDispatchRemoteReconcileDelayMs)
+      && this.deps.postDispatchRemoteReconcileDelayMs >= 0
+      ? Math.floor(this.deps.postDispatchRemoteReconcileDelayMs)
+      : POST_DISPATCH_REMOTE_RECONCILE_DELAY_MS;
+    const timer = setTimeout(() => {
+      this.pendingPostDispatchReconcileTimers.delete(hostId);
+      if (this.closed) return;
+      void this.reconcileRemoteWorkers({ hostId, reason: 'post_dispatch' });
+    }, delayMs);
+    timer.unref?.();
+    this.pendingPostDispatchReconcileTimers.set(hostId, timer);
+  }
+
+  private handleRemoteHostOfflineTransition(hostId: string): void {
+    const flipped = this.workerLifecycle.markRemoteHostConnectivity(hostId, true);
+    if (flipped.length === 0) return;
+    const isChinese = this.isChineseLocale();
+    let updatedItem = false;
+    for (const worker of flipped) {
+      const bot = this.get(worker.botId);
+      if (!bot) continue;
+      const sessionKey = workerSessionKey(worker.threadId, worker.hostId);
+      const hostLabel = worker.hostName || this.deps.remoteWorkers?.knownHostName?.(worker.hostId) || worker.hostId;
+      const noteText = isChinese
+        ? `远程电脑「${hostLabel}」暂时离线，恢复连线后将继续自动同步结果`
+        : `Remote computer "${hostLabel}" is offline; automatic sync will resume when it reconnects`;
+      const linkedItems = this.listItems(bot.id).filter(
+        item => item.linkedSessionIds.includes(sessionKey)
+          && (item.status === 'working' || item.status === 'needs_you' || item.status === 'waiting'),
+      );
+      for (const linked of linkedItems) {
+        const lastNote = linked.notes[linked.notes.length - 1]?.text ?? '';
+        if (lastNote === noteText) continue;
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          note: noteText,
+          noteRole: 'system',
+        });
+        updatedItem = true;
+      }
+    }
+    if (!updatedItem) this.notifyChanged();
+  }
+
+  /**
+   * Reconciles active remote Bot Workers against their host's current state
+   * (on startup, WS reconnect, post-dispatch catch-up, or fallback timer when
+   * live push is unavailable). Strictly idempotent via `reportedTurnKeys` /
+   * `reportedRequestIds`.
+   */
+  async reconcileRemoteWorkers(options?: { hostId?: string; reason?: string }): Promise<number> {
+    if (this.closed || !this.deps.remoteWorkers?.readThread) return 0;
+    this.ensureExistingWorkerLedgersHydrated();
+    const active = this.workerLifecycle.listActiveRemoteWorkers(options?.hostId);
+    if (active.length === 0) {
+      this.syncRemoteWorkerWatches();
+      return 0;
+    }
+
+    const byHost = new Map<string, TrackedBotWorker[]>();
+    for (const worker of active) {
+      const list = byHost.get(worker.hostId) ?? [];
+      list.push(worker);
+      byHost.set(worker.hostId, list);
+    }
+
+    const reconcileHost = (hostId: string, workers: TrackedBotWorker[]): Promise<number> => {
+      const existing = this.remoteReconcileInFlight.get(hostId);
+      if (existing) return existing;
+      const task = (async (): Promise<number> => {
+        let reconciledCount = 0;
+        const isChinese = this.isChineseLocale();
+        for (const worker of workers) {
+          if (this.closed) break;
+          const liveWorker = this.workerLifecycle.ownerForWorker(worker.threadId, hostId);
+          if (
+            !liveWorker
+            || (!liveWorker.awaitingBotWakeup
+              && liveWorker.status !== 'working'
+              && liveWorker.status !== 'needs_input'
+              && liveWorker.status !== 'waiting')
+          ) {
+            continue;
+          }
+          try {
+            const rawSnapshot = await this.deps.remoteWorkers!.readThread(hostId, liveWorker.threadId, liveWorker.originSessionId);
+            if (this.closed) break;
+            const snapshot = object(rawSnapshot) as RemoteWorkerReadSnapshot | null;
+            const threadObj = object(snapshot?.thread);
+            const statusObj = object(threadObj?.status);
+            const activeFlags = Array.isArray(statusObj?.activeFlags)
+              ? statusObj.activeFlags.filter((flag): flag is string => typeof flag === 'string')
+              : [];
+            let pendingInteractions: Array<{ channel: string; payload: Json }> | undefined;
+            if (
+              activeFlags.some(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput')
+              && this.deps.remoteWorkers?.listPendingInteractions
+            ) {
+              pendingInteractions = await this.deps.remoteWorkers.listPendingInteractions(hostId, liveWorker.threadId).catch(() => undefined);
+            }
+            const outcome = this.workerLifecycle.reconcileRemoteWorkerSnapshot({
+              hostId,
+              threadId: liveWorker.threadId,
+              isChinese,
+              snapshot,
+              ...(pendingInteractions ? { pendingInteractions } : {}),
+            });
+            if (outcome.statusChange) {
+              reconciledCount += 1;
+              this.handleWorkerStatusChange(outcome.statusChange);
+            }
+            if (outcome.wakeup) {
+              reconciledCount += 1;
+              this.handleWorkerWakeupSignal(outcome.wakeup);
+            }
+          } catch (error) {
+            const errText = String(error);
+            if (isMissingConversationError(errText)) {
+              const outcome = this.workerLifecycle.reconcileRemoteWorkerSnapshot({
+                hostId,
+                threadId: liveWorker.threadId,
+                isChinese,
+                notFound: true,
+              });
+              if (outcome.statusChange) {
+                reconciledCount += 1;
+                this.handleWorkerStatusChange(outcome.statusChange);
+              }
+            } else if (isRemoteHostOfflineError(errText)) {
+              this.handleRemoteHostOfflineTransition(hostId);
+              break;
+            } else {
+              this.deps.log?.(`remote worker reconcile failed for ${hostId}:${liveWorker.threadId} (${options?.reason ?? 'manual'}): ${errText}`);
+            }
+          }
+        }
+        return reconciledCount;
+      })().finally(() => {
+        if (this.remoteReconcileInFlight.get(hostId) === task) {
+          this.remoteReconcileInFlight.delete(hostId);
+        }
+      });
+      this.remoteReconcileInFlight.set(hostId, task);
+      return task;
+    };
+
+    const counts = await Promise.all([...byHost.entries()].map(([hostId, workers]) => reconcileHost(hostId, workers)));
+    this.syncRemoteWorkerWatches();
+    return counts.reduce((sum, n) => sum + n, 0);
   }
 
   observeChatEvents(events: Json[]): void {
@@ -2846,19 +3271,23 @@ export class BotsService {
     const { reason, worker, clearedAllPendingRequests } = change;
     const bot = this.get(worker.botId);
     if (!bot) return;
+    const workerKey = workerSessionKey(worker.threadId, worker.hostId);
+    const matchesWorker = (item: BotItem): boolean =>
+      item.linkedSessionIds.includes(workerKey)
+      || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
 
     if (reason === 'stopped') {
       const isChinese = this.isChineseLocale();
       const items = this.listItems(bot.id);
       const linkedItems = items.filter(
-        item => item.linkedSessionIds.includes(worker.threadId)
+        item => matchesWorker(item)
           && (item.status === 'working' || item.status === 'needs_you' || item.status === 'waiting'),
       );
       let updatedAny = false;
       for (const linked of linkedItems) {
         const anotherActive = linked.linkedSessionIds.some(sid => {
-          if (sid === worker.threadId) return false;
-          if (this.deps.sessions.isSessionWorking?.(sid)) return true;
+          if (sid === workerKey || (!isRemoteWorkerHostId(worker.hostId) && sid === worker.threadId)) return false;
+          if (!parseWorkerSessionKey(sid).isRemote && this.deps.sessions.isSessionWorking?.(sid)) return true;
           const sibling = this.workerLifecycle.ownerForWorker(sid);
           return sibling?.status === 'working' || sibling?.status === 'needs_input';
         });
@@ -2869,7 +3298,7 @@ export class BotsService {
           status: 'canceled',
           question: null,
           snoozedUntil: null,
-          note: isChinese ? '任务会话已手动停止' : 'Worker conversation stopped',
+          note: worker.lastSummary || (isChinese ? '任务会话已手动停止' : 'Worker conversation stopped'),
           noteRole: 'system',
         });
         updatedAny = true;
@@ -2883,7 +3312,7 @@ export class BotsService {
     if (clearedAllPendingRequests && worker.status === 'working') {
       const items = this.listItems(bot.id);
       const linkedItems = items.filter(
-        item => item.linkedSessionIds.includes(worker.threadId)
+        item => matchesWorker(item)
           && (item.status === 'needs_you' || item.status === 'waiting'),
       );
       if (linkedItems.length > 0) {
@@ -2903,7 +3332,7 @@ export class BotsService {
   }
 
   private isLinkedSessionActiveOrWaiting(sessionId: string): boolean {
-    if (this.deps.sessions.isSessionWorking?.(sessionId)) return true;
+    if (!parseWorkerSessionKey(sessionId).isRemote && this.deps.sessions.isSessionWorking?.(sessionId)) return true;
     const tracked = this.workerLifecycle.ownerForWorker(sessionId);
     return tracked?.status === 'working' || tracked?.status === 'needs_input' || tracked?.status === 'waiting';
   }
@@ -2931,7 +3360,7 @@ export class BotsService {
       return items;
     }
 
-    const isWorking = (sid: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    const isWorking = (sid: string): boolean => !parseWorkerSessionKey(sid).isRemote && Boolean(this.deps.sessions.isSessionWorking?.(sid));
     const coordinatorWorking = this.isCoordinatorWorkingForBot(bot);
     const cronStatus = this.deps.cronRuntime?.status() ?? {};
     const runningAutomations = new Set(Array.isArray(cronStatus.running) ? cronStatus.running.map(String) : []);
@@ -3073,9 +3502,10 @@ export class BotsService {
   private handleWorkerWakeupSignal(signal: WorkerWakeupSignal): void {
     const { worker, kind, detail, wakeupMessage, shouldWakeCoordinator } = signal;
     const now = (this.deps.now ?? Date.now)();
+    const workerKey = workerSessionKey(worker.threadId, worker.hostId);
     const list = this.workerDigestsByBot.get(worker.botId) ?? [];
     list.unshift({
-      sessionId: worker.threadId,
+      sessionId: workerKey,
       title: worker.title,
       outcome: kind === 'needs_input' || kind === 'usage_limit' ? 'waiting' : kind,
       detail: detail.slice(0, 240),
@@ -3088,14 +3518,18 @@ export class BotsService {
 
     const items = this.listItems(bot.id);
     const linkedItems = items.filter(
-      item => item.linkedSessionIds.includes(worker.threadId) && item.status !== 'canceled',
+      item => (item.linkedSessionIds.includes(workerKey)
+        || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId)))
+        && item.status !== 'canceled',
     );
     if (linkedItems.length > 0) {
       let updatedAny = false;
       for (const linked of linkedItems) {
         if (kind === 'done') {
           const anotherActive = linked.linkedSessionIds.some(
-            sid => sid !== worker.threadId && this.isLinkedSessionActiveOrWaiting(sid),
+            sid => sid !== workerKey
+              && (isRemoteWorkerHostId(worker.hostId) || sid !== worker.threadId)
+              && this.isLinkedSessionActiveOrWaiting(sid),
           );
           this.upsertItem({
             botId: bot.id,
@@ -3140,6 +3574,8 @@ export class BotsService {
 
     const wakeupEntry: HeldWorkerWakeup = {
       workerThreadId: worker.threadId,
+      ...(isRemoteWorkerHostId(worker.hostId) ? { workerHostId: worker.hostId } : {}),
+      ...(worker.hostName ? { workerHostName: worker.hostName } : {}),
       workerTitle: worker.title,
       kind,
       detail,
@@ -3166,6 +3602,8 @@ export class BotsService {
         groupId: worker.originGroupId,
         botId: bot.id,
         workerThreadId: worker.threadId,
+        workerHostId: worker.hostId,
+        workerHostName: worker.hostName,
         workerTitle: worker.title,
         wakeupMessage,
       });
@@ -3323,6 +3761,8 @@ export class BotsService {
           groupId: entry.originGroupId,
           botId: bot.id,
           workerThreadId: entry.workerThreadId,
+          workerHostId: entry.workerHostId,
+          workerHostName: entry.workerHostName,
           workerTitle: entry.workerTitle,
           wakeupMessage: entry.wakeupMessage,
         });
@@ -3456,8 +3896,9 @@ export class BotsService {
         if (!primaryTarget) return;
         const latestEntry = activeEntries[activeEntries.length - 1]!;
         const wakeupMessage = this.formatWakeupEntriesMessage(activeEntries);
+        const sourceHostId = isRemoteWorkerHostId(latestEntry.workerHostId) ? latestEntry.workerHostId : undefined;
         const payload: DelegationDeliveryRequest = {
-          text: encodeDelegationEnvelope(wakeupMessage, latestEntry.workerThreadId),
+          text: encodeDelegationEnvelope(wakeupMessage, latestEntry.workerThreadId, sourceHostId),
           botWorkerWakeup: true,
         };
 
@@ -3778,6 +4219,23 @@ export class BotsService {
       return item;
     });
 
+    const trackedWorkers: BotTrackedWorkerSummary[] = this.workerLifecycle.listWorkers(bot.id).map(w => ({
+      id: workerSessionKey(w.threadId, w.hostId),
+      threadId: w.threadId,
+      hostId: w.hostId,
+      hostName: isRemoteWorkerHostId(w.hostId)
+        ? (w.hostName ?? this.deps.remoteWorkers?.knownHostName?.(w.hostId) ?? null)
+        : null,
+      botId: w.botId,
+      title: w.title,
+      workdir: w.workdir,
+      status: w.status,
+      pendingQuestion: w.pendingQuestion,
+      lastSummary: w.lastSummary,
+      ...(w.remoteOffline ? { remoteOffline: true } : {}),
+      updatedAt: w.updatedAt,
+    }));
+
     return {
       botId: bot.id,
       paused: bot.paused,
@@ -3786,6 +4244,7 @@ export class BotsService {
       channels,
       connectors,
       channelSessions: channelSessions.slice(0, 40),
+      trackedWorkers,
       upNext: this.lookAround.snapshotForBot(bot),
       tidyUp: this.memoryTidyUp.snapshotForBot(bot),
     };

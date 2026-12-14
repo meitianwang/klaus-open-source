@@ -21,7 +21,7 @@ import { migrateLegacyInternationalKeychain } from './legacy-international-migra
 import { ImageActions } from '../services/image-actions';
 import { registerImageHandlers } from '../ipc/handlers/images';
 import { SHOW_WIDGET_TOOL_SPEC, WidgetService } from '../services/widgets';
-import { string } from '../services/service-types';
+import { string, type JsonObject } from '../services/service-types';
 import { readLastTurnChanges, readLastTurnFromHistory } from '../services/last-turn-changes';
 import { EngineManager } from '../engine/manager';
 import { SessionService } from '../sessions/service';
@@ -2940,6 +2940,55 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     emitGroupEvent: event => {
       emit('bot-groups:event', event as unknown as Json);
       mobile?.notifyBotGroupEvent(object(event as unknown as Json) ?? {});
+    },
+    remoteWorkers: {
+      setBackgroundWatchHosts: hostIds => remoteDesktop?.setBackgroundWatchHosts(hostIds),
+      hostStatus: hostId => remoteDesktop?.hostConnectionStatus(hostId) ?? 'offline',
+      knownHostName: hostId => remoteDesktop?.knownHostName(hostId) ?? null,
+      readThread: async (hostId, threadId, callerSessionId, signal) => {
+        if (!remoteThreads) throw new Error('Remote conversation communication is unavailable.');
+        return remoteThreads.request(
+          hostId,
+          'read_thread',
+          { threadId, turnLimit: 1, includeOutputs: false },
+          callerSessionId || 'bot-reconcile',
+          signal ?? new AbortController().signal,
+        );
+      },
+      listPendingInteractions: async (hostId, threadId) => {
+        if (!remoteDesktop || remoteDesktop.hostConnectionStatus(hostId) !== 'online') return [];
+        const extractList = (raw: Json): JsonObject[] => {
+          if (Array.isArray(raw)) return raw.map(item => object(item)).filter((item): item is JsonObject => Boolean(item));
+          const obj = object(raw);
+          const nested = obj?.requests ?? obj?.questions ?? obj?.items;
+          if (Array.isArray(nested)) return nested.map(item => object(item)).filter((item): item is JsonObject => Boolean(item));
+          return obj && Object.keys(obj).length > 0 && (typeof obj.requestId === 'string' || typeof obj.id === 'string') ? [obj] : [];
+        };
+        const channels: Array<{ query: string; push: string }> = [
+          { query: 'permission:pending', push: 'permission:request' },
+          { query: 'elicit:pending', push: 'elicit:request' },
+          { query: 'question:pending', push: 'question:requested' },
+          { query: 'planning-input:pending', push: 'planning-input:requested' },
+        ];
+        const settled = await Promise.allSettled(
+          channels.map(async entry => {
+            const raw = await remoteDesktop!.invoke({ hostId, channel: entry.query, args: [{ sessionId: threadId }] });
+            return extractList(raw).map(item => ({
+              channel: entry.push,
+              payload: { ...item, sessionId: typeof item.sessionId === 'string' && item.sessionId ? item.sessionId : threadId } as Json,
+            }));
+          }),
+        );
+        const out: Array<{ channel: string; payload: Json }> = [];
+        for (const res of settled) {
+          if (res.status === 'fulfilled') out.push(...res.value);
+        }
+        return out;
+      },
+      interruptSession: async (hostId, threadId) => {
+        if (!remoteDesktop || remoteDesktop.hostConnectionStatus(hostId) !== 'online') return;
+        await remoteDesktop.invoke({ hostId, channel: 'chat:interrupt', args: [{ sessionId: threadId }] });
+      },
     },
     log: message => log.write('bots', message),
   });

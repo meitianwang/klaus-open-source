@@ -12,7 +12,7 @@ import {
 } from '../main/services/bots';
 import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
 import { BotMemoryTidyUpService, validateTidyUpDraft } from '../main/services/bot-memory-tidy-up';
-import { projectMemorySlugForPath } from '../shared/bots';
+import { projectMemorySlugForPath, workerSessionKey } from '../shared/bots';
 import { BotLookAroundService } from '../main/services/bot-look-around';
 import { BotGroupsService } from '../main/services/bot-groups';
 import { ChannelTurns } from '../main/services/channels/turns';
@@ -27,6 +27,7 @@ import {
   HOST_VERIFIED_RESIDENT_BOT_HEADER,
   HOST_VERIFIED_SCHEDULED_BOT_HEADER,
   buildBotDelegationProvenanceReminder,
+  isBotWorkerWakeupEnvelope,
   parseDelegationEnvelope,
 } from '../contracts/thread-delegation';
 import { kvGet, kvSet } from '../main/services/settings';
@@ -4542,6 +4543,437 @@ test('startSuggestion forwards clientMessageId + clean displayText, queues via e
     assert.equal(enqueueFollowUpCalls[0]?.displayMetadata?.displayText, third!.ask);
 
     await bots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cross-device Bot Worker registration, composite key isolation, legacy migration, remote push wakeups, idempotent dedup, follow-up re-arming, and unattended refusal', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-remote-workers-'));
+  let seq = 0;
+  let nowMs = 1_750_000_000_000;
+  try {
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const watchedHostHistory: string[][] = [];
+    const hostStatusMap = new Map<string, 'online' | 'reconnecting' | 'offline'>([
+      ['host-win-1', 'online'],
+      ['host-mac-2', 'online'],
+    ]);
+    const hostNames = new Map<string, string>([
+      ['host-win-1', 'U-6V33YFP4-2144'],
+      ['host-mac-2', 'Studio-Mac'],
+    ]);
+    const remoteReadSnapshots = new Map<string, Record<string, Json>>();
+    const remoteRequests: Array<{ hostId: string; operation: string; args: Record<string, Json> }> = [];
+    let nextRemoteThreadId = 'remote-worker-1';
+
+    const sessionsMock = {
+      async request() { throw new Error('unexpected engine/readThread'); },
+      async listSessions() { return []; },
+      async listArchivedSessions() { return []; },
+      async newSession() { return { id: `local-sess-${++seq}` }; },
+      async forkSession() { return { id: `fork-sess-${++seq}` }; },
+      async rename() { return null; },
+      async setPinned() { return { ok: true }; },
+      async setArchived() { return { ok: true }; },
+      async directory() { return root; },
+      async retireSession() { return null; },
+      isSessionWorking() { return false; },
+      async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+        deliveries.push({ targetId, request });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      },
+    };
+
+    // Seed a legacy workers.json entry (without hostId) for `default` Bot before BotsService loads it.
+    const defaultBotDir = join(root, 'bots', 'default');
+    mkdirSync(defaultBotDir, { recursive: true });
+    writeFileSync(join(defaultBotDir, 'workers.json'), JSON.stringify({
+      version: 1,
+      workers: [{
+        threadId: 'shared-tid',
+        botId: 'default',
+        originSessionId: 'legacy-home',
+        title: 'Legacy local worker',
+        workdir: root,
+        status: 'done',
+        awaitingBotWakeup: false,
+        createdAt: nowMs - 10_000,
+        updatedAt: nowMs - 5_000,
+        lastSummary: 'Finished before upgrade.',
+      }],
+    }, null, 2), 'utf8');
+
+    const bots = new BotsService({
+      configRoot: root,
+      now: () => nowMs,
+      sessions: sessionsMock,
+      remoteReconcileIntervalMs: 60_000,
+      postDispatchRemoteReconcileDelayMs: 5_000,
+      remoteWorkers: {
+        setBackgroundWatchHosts: hostIds => { watchedHostHistory.push([...hostIds].sort()); },
+        hostStatus: hostId => hostStatusMap.get(hostId) ?? 'offline',
+        knownHostName: hostId => hostNames.get(hostId) ?? null,
+        readThread: async (hostId, threadId) => {
+          const snap = remoteReadSnapshots.get(`${hostId}::${threadId}`);
+          if (!snap) throw new Error('Conversation not found.');
+          return snap;
+        },
+        listPendingInteractions: async () => [],
+        interruptSession: async () => {},
+      },
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+      onBotThreadFollowUp: (botId, info) => bots.recordWorkerFollowUp(botId, info),
+      remote: {
+        async discover() {
+          return {
+            localHostId: 'local-host',
+            hosts: [
+              { id: 'host-win-1', name: 'U-6V33YFP4-2144', status: 'online', platform: 'win32', appVersion: '0.8.9', lastSeenAt: nowMs, features: { threadCommunication: 1 } },
+              { id: 'host-mac-2', name: 'Studio-Mac', status: 'online', platform: 'darwin', appVersion: '0.8.9', lastSeenAt: nowMs, features: { threadCommunication: 1 } },
+            ],
+          };
+        },
+        async request(hostId, operation, args): Promise<Record<string, Json>> {
+          remoteRequests.push({ hostId, operation, args });
+          if (operation === 'create_thread') {
+            return { ok: true, threadId: nextRemoteThreadId, hostId, workdir: 'C:\\Projects\\alpha' };
+          }
+          if (operation === 'send_message_to_thread') {
+            return { ok: true, threadId: String(args.threadId || ''), hostId, delivered: 'started' };
+          }
+          return { ok: true };
+        },
+      },
+    });
+
+    const defaultBot = bots.get('default')!;
+    const { sessionId: homeId } = await bots.ensureHomeSession(defaultBot.id);
+    bots.reconcileInterruptedWorkersOnStartup();
+    const callerCtx = { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} };
+
+    // 1. Legacy workers.json entry loads with default hostId='local' and bare key.
+    const legacyWorker = bots.workerLifecycle.ownerForWorker('shared-tid');
+    assert.ok(legacyWorker);
+    assert.equal(legacyWorker.hostId, 'local');
+
+    // 2. Remote `create_thread` (projectless + same threadId collision on two remote hosts) registers in workers.json,
+    //    returns auto-wakeup followUp, links canonical `device:<hostId>:<threadId>` on board item, and arms background watch.
+    nextRemoteThreadId = 'shared-tid';
+    const remoteCreateWin = await threadTools.execute('create_thread', {
+      title: 'Windows CI check',
+      prompt: 'Run the Windows build.',
+      target: { type: 'projectless', hostId: 'host-win-1' },
+    }, callerCtx) as { success?: boolean; contentItems: Array<{ text: string }> };
+    assert.notEqual(remoteCreateWin.success, false);
+    const winPayload = JSON.parse(remoteCreateWin.contentItems[0]!.text) as { ok: boolean; threadId: string; hostId: string; followUp?: { notice?: string; wait?: unknown } };
+    assert.equal(winPayload.ok, true);
+    assert.equal(winPayload.threadId, 'shared-tid');
+    assert.equal(winPayload.hostId, 'host-win-1');
+    assert.equal(winPayload.followUp?.wait, undefined);
+    assert.match(winPayload.followUp?.notice ?? '', /Do NOT call wait_threads/i);
+
+    const remoteCreateMac = await threadTools.execute('create_thread', {
+      title: 'Mac packaging check',
+      prompt: 'Verify macOS bundle.',
+      target: { type: 'project', projectId: JSON.stringify(['host-mac-2', '/Users/dev/alpha']), environment: { type: 'local' } },
+    }, callerCtx) as { success?: boolean; contentItems: Array<{ text: string }> };
+    assert.notEqual(remoteCreateMac.success, false);
+
+    // Three distinct workers share `threadId === 'shared-tid'` across `local`, `host-win-1`, and `host-mac-2` without colliding!
+    const winKey = workerSessionKey('shared-tid', 'host-win-1');
+    const macKey = workerSessionKey('shared-tid', 'host-mac-2');
+    const winWorker = bots.workerLifecycle.ownerForWorker('shared-tid', 'host-win-1');
+    const macWorker = bots.workerLifecycle.ownerForWorker('shared-tid', 'host-mac-2');
+    assert.ok(winWorker && macWorker);
+    assert.equal(winWorker.hostId, 'host-win-1');
+    assert.equal(winWorker.hostName, 'U-6V33YFP4-2144');
+    assert.equal(macWorker.hostId, 'host-mac-2');
+    assert.equal(macWorker.hostName, 'Studio-Mac');
+    assert.equal(bots.workerLifecycle.ownerForWorker('shared-tid', 'local')?.title, 'Legacy local worker');
+
+    // Background watch tracks both remote hosts.
+    assert.deepEqual(watchedHostHistory.at(-1), ['host-mac-2', 'host-win-1']);
+
+    // Board item links canonical composite key, activity exposes trackedWorkers, and routing block includes paired hostId + threadId.
+    const winItem = bots.listItems(defaultBot.id).find(item => item.linkedSessionIds.includes(winKey));
+    assert.ok(winItem, 'remote worker must auto-create board item with canonical device:<hostId>:<threadId> link');
+    const act = await bots.activity({ id: defaultBot.id });
+    assert.ok(act.trackedWorkers?.some(w => w.id === winKey && w.hostId === 'host-win-1' && w.hostName === 'U-6V33YFP4-2144'));
+    const routingReminder = bots.turnRoutingContextForSession('check status', {}, homeId);
+    assert.match(routingReminder, /hostId: "host-win-1"/);
+    assert.match(routingReminder, /U-6V33YFP4-2144/);
+
+    // 3. Remote push events wake coordinator Bot cleanly for approval blocker, completion, failure, and usage limit.
+    deliveries.length = 0;
+    bots.observePushChannel('remote-desktop:event', {
+      hostId: 'host-win-1',
+      channel: 'permission:request',
+      args: [{ sessionId: 'shared-tid', requestId: 'perm-win-1', toolName: 'bash', description: 'Run npm install' }],
+    });
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]!.targetId, homeId);
+    const parsedPermEnv = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.ok(parsedPermEnv);
+    assert.equal(isBotWorkerWakeupEnvelope(parsedPermEnv), true);
+    assert.equal(parsedPermEnv.sourceHostId, 'host-win-1');
+    assert.match(parsedPermEnv.input ?? '', /U-6V33YFP4-2144/);
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.status, 'needs_input');
+
+    // Remote approval resolved returns worker to `working`.
+    bots.observePushChannel('remote-desktop:event', {
+      hostId: 'host-win-1',
+      channel: 'permission:resolved',
+      args: [{ sessionId: 'shared-tid', requestId: 'perm-win-1' }],
+    });
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.status, 'working');
+
+    // Remote completion via `remote-desktop:event` (`chat:event:batch`) wakes Bot once.
+    deliveries.length = 0;
+    bots.observePushChannel('remote-desktop:event', {
+      hostId: 'host-win-1',
+      channel: 'chat:event:batch',
+      args: [[
+        { type: 'text_delta', sessionId: 'shared-tid', turnId: 'win-turn-1', messageId: 'm1', phase: 'final_answer', text: 'Windows build passed.' },
+        { type: 'done', sessionId: 'shared-tid', turnId: 'win-turn-1' },
+      ]],
+    });
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 1);
+    const parsedDoneEnv = parseDelegationEnvelope(deliveries[0]!.request.text);
+    assert.ok(parsedDoneEnv);
+    assert.equal(isBotWorkerWakeupEnvelope(parsedDoneEnv), true);
+    assert.equal(parsedDoneEnv.sourceHostId, 'host-win-1');
+    assert.match(parsedDoneEnv.input ?? '', /Windows build passed\./);
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.status, 'done');
+    assert.equal(bots.workerLifecycle.ownerForWorker(macKey)?.status, 'working', 'Mac sibling with identical threadId must remain unaffected');
+
+    // Idempotent dedup: reconciling the exact same completed turnId must NOT double-wake the Bot!
+    remoteReadSnapshots.set('host-win-1::shared-tid', {
+      thread: { id: 'shared-tid', status: { type: 'idle' }, updatedAt: nowMs + 100 },
+      turns: [{
+        id: 'win-turn-1',
+        status: 'completed',
+        items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Windows build passed.' }],
+      }],
+    });
+    remoteReadSnapshots.set('host-mac-2::shared-tid', {
+      thread: { id: 'shared-tid', status: { type: 'active' }, updatedAt: nowMs + 100 },
+      turns: [{ id: 'mac-turn-1', status: 'inProgress', items: [] }],
+    });
+    deliveries.length = 0;
+    await bots.reconcileRemoteWorkers();
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 0, 'duplicate reconcile of already-reported turn must not re-wake Bot');
+
+    // Remote usage-limit pause on Mac worker wakes Bot and marks worker/item waiting.
+    deliveries.length = 0;
+    bots.observePushChannel('remote-desktop:event', {
+      hostId: 'host-mac-2',
+      channel: 'chat:event:batch',
+      args: [[
+        { type: 'api_error', terminal: true, kind: 'rate_limit', sessionId: 'shared-tid', turnId: 'mac-turn-1', message: 'Rate limit exceeded. Try again in 5 minutes.' },
+      ]],
+    });
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 1);
+    assert.equal(bots.workerLifecycle.ownerForWorker(macKey)?.status, 'waiting');
+
+    // 4. Remote `send_message_to_thread` with `hostId` re-arms auto-wakeup and wakes on next failure/completion.
+    const followRes = await threadTools.execute('send_message_to_thread', {
+      hostId: 'host-win-1',
+      threadId: 'shared-tid',
+      prompt: 'Run smoke tests too.',
+    }, callerCtx) as { success?: boolean; contentItems: Array<{ text: string }> };
+    assert.notEqual(followRes.success, false);
+    const followPayload = JSON.parse(followRes.contentItems[0]!.text) as { ok: boolean; followUp?: { notice?: string; wait?: unknown } };
+    assert.equal(followPayload.ok, true);
+    assert.equal(followPayload.followUp?.wait, undefined);
+    assert.match(followPayload.followUp?.notice ?? '', /Do NOT call wait_threads/i);
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.awaitingBotWakeup, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.status, 'working');
+
+    deliveries.length = 0;
+    bots.observePushChannel('remote-desktop:event', {
+      hostId: 'host-win-1',
+      channel: 'chat:event:batch',
+      args: [[
+        { type: 'api_error', terminal: true, sessionId: 'shared-tid', turnId: 'win-turn-2', message: 'Smoke test suite failed with exit code 1.' },
+      ]],
+    });
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 1);
+    assert.equal(bots.workerLifecycle.ownerForWorker(winKey)?.status, 'failed');
+
+    // 5. Unattended scheduled run remains strictly refused for remote create_thread and remote send_message_to_thread.
+    bots.registerAutomationSession('cron-remote-deny', defaultBot.id);
+    const unattendedCtx = { sessionId: 'cron-remote-deny', unattended: true, signal: new AbortController().signal, assertCurrent() {} };
+    const deniedRemoteCreate = await threadTools.execute('create_thread', {
+      title: 'Unauthorized remote spawn',
+      prompt: 'Should fail',
+      target: { type: 'projectless', hostId: 'host-win-1' },
+    }, unattendedCtx) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(deniedRemoteCreate.success, false);
+    const deniedRemoteSend = await threadTools.execute('send_message_to_thread', {
+      hostId: 'host-win-1',
+      threadId: 'shared-tid',
+      prompt: 'Unauthorized remote steer',
+    }, unattendedCtx) as { success: boolean; contentItems: Array<{ text: string }> };
+    assert.equal(deniedRemoteSend.success, false);
+
+    await bots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cross-device Bot Worker disconnect/reconnect reconcile, startup preservation, manual intervention boundaries, and remote delete cleanup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bots-remote-reconcile-'));
+  let seq = 0;
+  let nowMs = 1_750_000_500_000;
+  try {
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    let winStatus: 'online' | 'reconnecting' | 'offline' = 'online';
+    const watchedHostHistory: string[][] = [];
+    const remoteReadSnapshots = new Map<string, Record<string, Json>>();
+    const remotePendingByKey = new Map<string, Array<{ channel: string; payload: Json }>>();
+    const interruptedRemoteCalls: Array<{ hostId: string; threadId: string }> = [];
+
+    const makeService = () => new BotsService({
+      configRoot: root,
+      now: () => nowMs,
+      remoteReconcileIntervalMs: 60_000,
+      postDispatchRemoteReconcileDelayMs: 60_000,
+      sessions: {
+        async newSession() { return { id: `home-rec-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        isSessionWorking() { return false; },
+        async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+          deliveries.push({ targetId, request });
+          return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+        },
+      },
+      remoteWorkers: {
+        setBackgroundWatchHosts: hostIds => { watchedHostHistory.push([...hostIds].sort()); },
+        hostStatus: hostId => hostId === 'host-win-1' ? winStatus : 'offline',
+        knownHostName: hostId => hostId === 'host-win-1' ? 'Win-Build-Box' : null,
+        readThread: async (hostId, threadId) => {
+          const snap = remoteReadSnapshots.get(`${hostId}::${threadId}`);
+          if (!snap) throw new Error('Conversation not found.');
+          return snap;
+        },
+        listPendingInteractions: async (hostId, threadId) => remotePendingByKey.get(`${hostId}::${threadId}`) ?? [],
+        interruptSession: async (hostId, threadId) => { interruptedRemoteCalls.push({ hostId, threadId }); },
+      },
+    });
+
+    const bots1 = makeService();
+    const { bot } = await bots1.create({ name: 'Build Bot', tone: 'cobalt', glyph: 'code', autonomy: 'auto' });
+    const { sessionId: homeId } = await bots1.ensureHomeSession(bot.id);
+
+    // Dispatch one local worker and three remote workers on `host-win-1`.
+    bots1.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: 'local-stale-1', title: 'Local task', prompt: 'Local work' });
+    bots1.recordDispatchedThread(bot.id, { callerSessionId: homeId, hostId: 'host-win-1', hostName: 'Win-Build-Box', threadId: 'win-reconn-1', title: 'Win reconnect task', prompt: 'Run test' });
+    bots1.recordDispatchedThread(bot.id, { callerSessionId: homeId, hostId: 'host-win-1', hostName: 'Win-Build-Box', threadId: 'win-manual-stop', title: 'Win stoppable task', prompt: 'Long task' });
+    bots1.recordDispatchedThread(bot.id, { callerSessionId: homeId, hostId: 'host-win-1', hostName: 'Win-Build-Box', threadId: 'win-deleted-1', title: 'Win vanished task', prompt: 'Vanish' });
+
+    const reconnKey = workerSessionKey('win-reconn-1', 'host-win-1');
+    const stopKey = workerSessionKey('win-manual-stop', 'host-win-1');
+    const deletedKey = workerSessionKey('win-deleted-1', 'host-win-1');
+
+    // 1. Remote host goes offline -> marks remoteOffline without dropping awaitingBotWakeup or canceling item.
+    winStatus = 'offline';
+    bots1.observePushChannel('remote-desktop:status', { hostId: 'host-win-1', status: 'offline' });
+    const offlineWorker = bots1.workerLifecycle.ownerForWorker(reconnKey);
+    assert.equal(offlineWorker?.remoteOffline, true);
+    assert.equal(offlineWorker?.awaitingBotWakeup, true);
+    const offlineItem = bots1.listItems(bot.id).find(item => item.linkedSessionIds.includes(reconnKey));
+    assert.equal(offlineItem?.status, 'working');
+    assert.ok(offlineItem?.notes.some(n => /offline|离线/i.test(n.text)));
+
+    // 2. While offline, `win-reconn-1` finishes on remote host, `win-manual-stop` is manually stopped by user,
+    //    and `win-deleted-1` is deleted on remote host. Then host comes back online!
+    remoteReadSnapshots.set('host-win-1::win-reconn-1', {
+      thread: { id: 'win-reconn-1', status: { type: 'idle' }, updatedAt: nowMs + 1000 },
+      turns: [{
+        id: 'turn-reconn-1',
+        status: 'completed',
+        items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Recovered after reconnect.' }],
+      }],
+    });
+    remoteReadSnapshots.set('host-win-1::win-manual-stop', {
+      thread: { id: 'win-manual-stop', status: { type: 'idle' }, updatedAt: nowMs + 1000 },
+      turns: [{ id: 'turn-stop-1', status: 'interrupted', items: [] }],
+    });
+
+    deliveries.length = 0;
+    winStatus = 'online';
+    bots1.observePushChannel('remote-desktop:status', { hostId: 'host-win-1', status: 'online' });
+    await new Promise(r => setTimeout(r, 30));
+
+    // Only `win-reconn-1` wakes the Bot! Manual stop & notFound do NOT falsely wake the Bot.
+    assert.equal(deliveries.length, 1);
+    assert.match(deliveries[0]!.request.text, /Recovered after reconnect\./);
+    assert.equal(bots1.workerLifecycle.ownerForWorker(reconnKey)?.status, 'done');
+    assert.equal(bots1.workerLifecycle.ownerForWorker(reconnKey)?.remoteOffline, false);
+    assert.equal(bots1.workerLifecycle.ownerForWorker(stopKey)?.status, 'stopped');
+    assert.equal(bots1.listItems(bot.id).find(i => i.linkedSessionIds.includes(stopKey))?.status, 'canceled');
+    assert.equal(bots1.workerLifecycle.ownerForWorker(deletedKey)?.status, 'stopped');
+
+    // 3. Direct user turn on remote computer after completion (`awaitingBotWakeup === false`) must NOT falsely wake Bot.
+    deliveries.length = 0;
+    bots1.observePushChannel('remote-desktop:event', {
+      hostId: 'host-win-1',
+      channel: 'chat:event:batch',
+      args: [[
+        { type: 'user_message', sessionId: 'win-reconn-1', turnId: 'direct-user-turn-1', text: 'Manual user follow-up on remote machine' },
+        { type: 'text_delta', sessionId: 'win-reconn-1', turnId: 'direct-user-turn-1', messageId: 'm-u1', phase: 'final_answer', text: 'Answered direct user.' },
+        { type: 'done', sessionId: 'win-reconn-1', turnId: 'direct-user-turn-1' },
+      ]],
+    });
+    await new Promise(r => setImmediate(r));
+    assert.equal(deliveries.length, 0, 'direct user turn on remote machine must not wake coordinator Bot');
+
+    // 4. Restart recovery: dispatch a fresh active remote worker, close service, recreate service, call startup reconcile.
+    //    Local stale working worker is marked `stopped`, while remote active worker is preserved and reconciled!
+    bots1.recordDispatchedThread(bot.id, { callerSessionId: homeId, hostId: 'host-win-1', hostName: 'Win-Build-Box', threadId: 'win-across-restart', title: 'Across restart', prompt: 'Survive restart' });
+    const restartKey = workerSessionKey('win-across-restart', 'host-win-1');
+    remoteReadSnapshots.set('host-win-1::win-across-restart', {
+      thread: { id: 'win-across-restart', status: { type: 'active', activeFlags: ['waitingOnApproval'] }, updatedAt: nowMs + 2000 },
+      turns: [{ id: 'turn-restart-1', status: 'inProgress', items: [] }],
+    });
+    remotePendingByKey.set('host-win-1::win-across-restart', [{
+      channel: 'question:requested',
+      payload: { sessionId: 'win-across-restart', requestId: 'q-restart-1', questions: [{ question: 'Confirm deploy target?' }] },
+    }]);
+    await bots1.close();
+
+    deliveries.length = 0;
+    const bots2 = makeService();
+    bots2.reconcileInterruptedWorkersOnStartup();
+    await new Promise(r => setTimeout(r, 30));
+
+    assert.equal(bots2.workerLifecycle.ownerForWorker('local-stale-1')?.status, 'stopped', 'local stale worker stops on restart');
+    assert.equal(bots2.workerLifecycle.ownerForWorker(restartKey)?.status, 'needs_input', 'remote worker survives local restart and reconciles pending interaction');
+    assert.equal(deliveries.length, 1, 'reconciled pending interaction after restart wakes Bot');
+    assert.match(deliveries[0]!.request.text, /Confirm deploy target\?/);
+    assert.ok(watchedHostHistory.at(-1)?.includes('host-win-1'));
+
+    // Deleting the Bot issues best-effort remote interrupt and clears background watches.
+    await bots2.delete({ id: bot.id });
+    assert.deepEqual(interruptedRemoteCalls, [{ hostId: 'host-win-1', threadId: 'win-across-restart' }]);
+    assert.deepEqual(watchedHostHistory.at(-1), []);
+
+    await bots2.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

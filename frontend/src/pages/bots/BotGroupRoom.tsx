@@ -17,7 +17,9 @@ import {
   BOT_GROUP_MEMBER_MIN,
   detectActiveBotGroupMentionQuery,
   formatDefaultBotGroupName,
+  isRemoteWorkerHostId,
   isStreamingPassPrefix,
+  parseWorkerSessionKey,
   type BotGlyph,
   type BotGroupMemberSnapshot,
   type BotGroupMessage,
@@ -381,8 +383,17 @@ export function BotGroupCreateView() {
 function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botId: string }) {
   const t = useT()
   const snap = useBotsState()
-  const item = snap.dispatchedSessions.find(row => row.id === threadId)
-  const known = (typeof window !== 'undefined' ? (window as any).getKnownSessionInfo?.(threadId) : null) || null
+  const parsed = parseWorkerSessionKey(threadId)
+  const sessionKey = parsed.sessionKey || threadId
+  const item = snap.dispatchedSessions.find(row => row.id === sessionKey)
+    ?? (!parsed.isRemote ? snap.dispatchedSessions.find(row => row.id === threadId) : undefined)
+  const known = (typeof window !== 'undefined'
+    ? ((window as any).getKnownSessionInfo?.(sessionKey) ?? (!parsed.isRemote ? (window as any).getKnownSessionInfo?.(threadId) : null))
+    : null) || null
+  const resolvedHostId = parsed.isRemote
+    ? parsed.hostId
+    : (item?.hostId && isRemoteWorkerHostId(item.hostId) ? item.hostId : null)
+  const hostLabel = resolvedHostId ? (item?.hostName || resolvedHostId) : null
   const title = item?.title || (typeof known?.title === 'string' && known.title.trim() ? known.title.trim() : '') || t('bots_card_enter_session')
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
   const waiting = Boolean(item?.waiting)
@@ -399,13 +410,20 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
       : styles.statusDone
 
   return (
-    <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={threadId}>
+    <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={sessionKey}>
       <div className={styles.taskMain}>
         <div className={styles.taskTitleLine}>
           <span className={styles.taskTitle}>{title}</span>
           <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
         </div>
         <div className={styles.taskSubline}>
+          {hostLabel && (
+            <span>
+              {hostLabel}
+              {item?.remoteOffline ? ` (${t('bots_remote_host_offline')})` : ''}
+              {' · '}
+            </span>
+          )}
           <span>{projectLabel}</span>
           {item?.gitBranch && <span>· {item.gitBranch}</span>}
         </div>
@@ -414,8 +432,9 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
         <button
           type="button"
           className={styles.primaryBtn}
-          data-created-thread-id={threadId}
-          onClick={() => jumpFromBotToSession(threadId, botId)}
+          data-created-thread-id={parsed.threadId || threadId}
+          {...(resolvedHostId ? { 'data-created-thread-host-id': resolvedHostId } : {})}
+          onClick={() => jumpFromBotToSession(sessionKey, botId)}
         >
           {working && !waiting ? t('bots_card_view_progress') : t('bots_card_enter_session')}
         </button>

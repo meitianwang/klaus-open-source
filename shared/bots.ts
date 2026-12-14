@@ -9,6 +9,58 @@
  * Chats module.
  */
 
+import { deviceIdentity, parseDeviceIdentity } from '../contracts/desktop-remote';
+
+export const LOCAL_WORKER_HOST_ID = 'local';
+
+export function normalizeWorkerHostId(hostId?: string | null): string {
+  const trimmed = typeof hostId === 'string' ? hostId.trim() : '';
+  return !trimmed || trimmed === LOCAL_WORKER_HOST_ID ? LOCAL_WORKER_HOST_ID : trimmed;
+}
+
+export function isRemoteWorkerHostId(hostId?: string | null): boolean {
+  return normalizeWorkerHostId(hostId) !== LOCAL_WORKER_HOST_ID;
+}
+
+/**
+ * Canonical session key for a Bot Worker conversation.
+ *
+ * Local workers keep their bare thread ID for backwards compatibility with
+ * existing `workers.json`, `items.json`, and sidebar session lists. Remote
+ * workers use the desktop remote device identity (`device:<hostId>:<threadId>`),
+ * preventing collisions across hosts and matching the renderer's routing key.
+ */
+export function workerSessionKey(threadId: string, hostId?: string | null): string {
+  const cleanThread = typeof threadId === 'string' ? threadId.trim() : '';
+  if (!cleanThread) return '';
+  const parsedExisting = parseDeviceIdentity(cleanThread);
+  const resolvedHost = hostId !== undefined && hostId !== null && String(hostId).trim() !== ''
+    ? normalizeWorkerHostId(hostId)
+    : (parsedExisting ? normalizeWorkerHostId(parsedExisting.hostId) : LOCAL_WORKER_HOST_ID);
+  const rawThread = parsedExisting ? parsedExisting.id : cleanThread;
+  return resolvedHost === LOCAL_WORKER_HOST_ID ? rawThread : deviceIdentity(resolvedHost, rawThread);
+}
+
+export function parseWorkerSessionKey(
+  sessionKey: string,
+  explicitHostId?: string | null,
+): { hostId: string; threadId: string; sessionKey: string; isRemote: boolean } {
+  const trimmed = typeof sessionKey === 'string' ? sessionKey.trim() : '';
+  const parsed = parseDeviceIdentity(trimmed);
+  const explicit = typeof explicitHostId === 'string' && explicitHostId.trim() ? explicitHostId.trim() : '';
+  const hostId = explicit
+    ? normalizeWorkerHostId(explicit)
+    : (parsed ? normalizeWorkerHostId(parsed.hostId) : LOCAL_WORKER_HOST_ID);
+  const threadId = parsed ? parsed.id : trimmed;
+  const canonical = threadId ? (hostId === LOCAL_WORKER_HOST_ID ? threadId : deviceIdentity(hostId, threadId)) : '';
+  return {
+    hostId,
+    threadId,
+    sessionKey: canonical,
+    isRemote: hostId !== LOCAL_WORKER_HOST_ID,
+  };
+}
+
 export const BOT_TONES = ['slate', 'cobalt', 'ember', 'reef', 'aurora', 'moss'] as const;
 export type BotTone = typeof BOT_TONES[number];
 
@@ -336,6 +388,23 @@ export interface BotChannelSessionSummary {
   updatedAt: number;
 }
 
+export type BotTrackedWorkerStatus = 'working' | 'waiting' | 'needs_input' | 'done' | 'failed' | 'stopped';
+
+export interface BotTrackedWorkerSummary {
+  id: string;
+  threadId: string;
+  hostId: string;
+  hostName?: string | null;
+  botId: string;
+  title: string;
+  workdir: string | null;
+  status: BotTrackedWorkerStatus;
+  pendingQuestion: string | null;
+  lastSummary: string | null;
+  remoteOffline?: boolean;
+  updatedAt: number;
+}
+
 export interface BotActivitySnapshot {
   botId: string;
   paused: boolean;
@@ -344,6 +413,7 @@ export interface BotActivitySnapshot {
   channels: BotChannelSummary[];
   connectors: BotSystemConnectorSummary[];
   channelSessions: BotChannelSessionSummary[];
+  trackedWorkers?: BotTrackedWorkerSummary[];
   upNext?: BotUpNextSnapshot;
   tidyUp?: BotTidyUpState;
 }

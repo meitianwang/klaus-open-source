@@ -164,10 +164,27 @@ export interface ThreadToolsDeps {
     callerSessionId?: string,
     fallbackSessionId?: string | null,
   ): Promise<{ selection: string; source: string; modelId: string }>;
-  /** Optional notification when a Bot creates a new task conversation. */
-  onBotThreadDispatched?(botId: string, info: { callerSessionId: string; threadId: string; title?: string; workdir?: string; prompt: string; deliveredOk?: boolean }): void;
-  /** Optional notification when a Bot forwards a follow-up to a local conversation. */
-  onBotThreadFollowUp?(botId: string, info: { callerSessionId: string; threadId: string; prompt: string; workdir?: string; unattended?: boolean }): void;
+  /** Optional notification when a Bot creates a new task conversation (local or remote). */
+  onBotThreadDispatched?(botId: string, info: {
+    callerSessionId: string;
+    threadId: string;
+    hostId?: string;
+    hostName?: string | null;
+    title?: string;
+    workdir?: string;
+    prompt: string;
+    deliveredOk?: boolean;
+  }): void;
+  /** Optional notification when a Bot forwards a follow-up to a local or remote conversation. */
+  onBotThreadFollowUp?(botId: string, info: {
+    callerSessionId: string;
+    threadId: string;
+    hostId?: string;
+    hostName?: string | null;
+    prompt: string;
+    workdir?: string;
+    unattended?: boolean;
+  }): void;
   /**
    * Optional scoped allowlist check permitting a scheduled Bot run to send bounded
    * follow-ups exclusively to local Worker conversations previously dispatched by the same Bot.
@@ -837,9 +854,11 @@ function readResultAction(threadId: string, hostId?: string): JsonObject {
 
 /** Delivery stays nonblocking so a coordinator can start all recipients before collecting results. */
 function deliveryFollowUp(threadId: string, hostId: string, coordinatorBotCaller = false): JsonObject {
-  if (coordinatorBotCaller && hostId === 'local') {
+  if (coordinatorBotCaller) {
     return {
-      notice: 'Follow-up delivered to the Worker conversation. Do NOT call wait_threads or poll in a loop — confirm to the user and end your turn now; the host automatically wakes this Bot when the Worker completes, errors, or needs user input.',
+      notice: hostId === 'local'
+        ? 'Follow-up delivered to the Worker conversation. Do NOT call wait_threads or poll in a loop — confirm to the user and end your turn now; the host automatically wakes this Bot when the Worker completes, errors, or needs user input.'
+        : 'Follow-up delivered to the remote Worker conversation. Do NOT call wait_threads or poll in a loop — confirm to the user and end your turn now; the host automatically tracks the remote Worker and wakes this Bot when it completes, errors, or needs user input.',
     };
   }
   const target: JsonObject = { threadId, hostId };
@@ -905,16 +924,52 @@ export class ThreadToolsService {
             const observed = result.ok === false && typeof result.messageId === 'string' && !!result.messageId
               && (result.unconfirmed === true && result.delivered === 'unconfirmed' || result.removed === true && result.delivered === 'removed');
             if (result.threadId !== args.threadId || !confirmed && !observed) throw new Error('The remote host returned an invalid delivery acknowledgement.');
+            if (confirmed && botCaller && botCaller.role !== 'automation') {
+              const peerName = await this.resolveRemoteHostName(hostId, signal);
+              try {
+                this.deps.onBotThreadFollowUp?.(botCaller.botId, {
+                  callerSessionId: context.sessionId,
+                  threadId: args.threadId,
+                  hostId,
+                  ...(peerName ? { hostName: peerName } : {}),
+                  prompt: args.prompt,
+                  unattended: context.unattended,
+                });
+              } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
+            }
           } else if (args.tool === 'create_thread' && creation) {
             result = await this.remoteRequest(hostId, 'create_thread', { ...this.remoteCreatePayload(args), ...attachmentPayload }, context, signal);
             if (result.ok !== true || typeof result.threadId !== 'string' || !result.threadId || String(result.threadId).startsWith('__')) {
               throw new Error('The remote host returned an invalid creation acknowledgement.');
+            }
+            if (botCaller && botCaller.role !== 'automation') {
+              const peerName = creation.hostName ?? await this.resolveRemoteHostName(hostId, signal);
+              const remoteWorkdir = typeof result.workdir === 'string' && result.workdir.trim()
+                ? result.workdir.trim()
+                : creation.path;
+              const remoteTitle = typeof args.title === 'string' && args.title.trim()
+                ? args.title.trim()
+                : (typeof result.title === 'string' && result.title.trim() ? result.title.trim() : undefined);
+              try {
+                this.deps.onBotThreadDispatched?.(botCaller.botId, {
+                  callerSessionId: context.sessionId,
+                  threadId: String(result.threadId),
+                  hostId,
+                  ...(peerName ? { hostName: peerName } : {}),
+                  ...(remoteTitle ? { title: remoteTitle } : {}),
+                  ...(remoteWorkdir ? { workdir: remoteWorkdir } : {}),
+                  prompt: args.prompt,
+                  deliveredOk: true,
+                });
+              } catch { /* Never fail a confirmed remote dispatch if Bot tracking errors. */ }
             }
           } else throw new Error('This conversation operation is available only on the local host.');
         } else result = await this.mutateThread(args, context, check, creation ?? undefined);
         check();
         if (args.tool === 'send_message_to_thread' && result.ok === true) {
           result.followUp = deliveryFollowUp(args.threadId, hostId, Boolean(botCaller && (botCaller.role !== 'automation' || context.unattended)));
+        } else if (args.tool === 'create_thread' && result.ok === true && typeof result.threadId === 'string' && botCaller && botCaller.role !== 'automation') {
+          result.followUp = deliveryFollowUp(result.threadId, hostId, true);
         }
         return toolText(JSON.stringify(result));
       }
@@ -974,8 +1029,20 @@ export class ThreadToolsService {
    * is refused instead of silently creating somewhere the user did not point at.
    * Projectless targets may name a computer directly.
    */
+  private async resolveRemoteHostName(hostId: string, signal: AbortSignal): Promise<string | null> {
+    if (!this.deps.remote || !hostId || hostId === 'local') return null;
+    try {
+      const discovered = await this.deps.remote.discover(signal);
+      const match = discovered.hosts.find(entry => entry.id === hostId);
+      const name = typeof match?.name === 'string' ? match.name.trim() : '';
+      return name || null;
+    } catch {
+      return null;
+    }
+  }
+
   private async resolveCreateTarget(target: ParsedTarget, signal: AbortSignal, check: () => void):
-    Promise<{ hostId: string; path?: string; workspaceId?: string } | null> {
+    Promise<{ hostId: string; hostName?: string | null; path?: string; workspaceId?: string } | null> {
     if (target.kind === 'projectless') {
       const hostId = await this.resolveHost(target.hostId, signal);
       if (hostId === 'local') return { hostId };
@@ -983,7 +1050,7 @@ export class ThreadToolsService {
       check();
       if (!peer) throw new Error('The computer is not available on this account.');
       if (peer.status !== 'online') throw new Error('The remote computer is offline or reconnecting.');
-      return { hostId: peer.id };
+      return { hostId: peer.id, hostName: peer.name?.trim() || null };
     }
     // The id is the [host, path] pair `list_projects` reported, encoded as a
     // two-element JSON array.
@@ -1017,7 +1084,7 @@ export class ThreadToolsService {
     const peer = discovered.hosts.find(entry => entry.id === hostId);
     if (!peer) throw new Error('The computer that hosts this project is not available on this account.');
     if (peer.status !== 'online') throw new Error('The computer that hosts this project is offline or reconnecting.');
-    return { hostId: peer.id, path };
+    return { hostId: peer.id, hostName: peer.name?.trim() || null, path };
   }
 
   /**
