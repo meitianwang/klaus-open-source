@@ -310,6 +310,100 @@ h.test('MobileBridgeService allows read-only media previews for catalog-hidden B
   }
 });
 
+h.test('shared media pool serves pooled images across local, deleted-workdir, SSH, and mobile boundaries without widening access', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-shared-pool-boundary-')));
+  roots.push(root);
+  const mediaDir = join(root, 'media');
+  await mkdir(mediaDir, { recursive: true });
+  const bytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+  const pooledPng = join(mediaDir, 'deadbeef01234567.png');
+  await writeFile(pooledPng, bytes);
+  const nonMediaInPool = join(mediaDir, 'notes.json');
+  await writeFile(nonMediaInPool, '{"secret":true}');
+  const outsideSecret = join(root, 'outside-secret.png');
+  await writeFile(outsideSecret, bytes);
+  const symlinkEscape = join(mediaDir, 'escape-link.png');
+  await symlink(outsideSecret, symlinkEscape);
+
+  const workspaces = new WorkspaceStore({
+    configRoot: root,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  const missingWorkdir = join(root, 'deleted-custom-dir');
+  await mkdir(missingWorkdir, { recursive: true });
+  workspaces.bindSession('deleted-workdir-session', { workdir: missingWorkdir });
+  await rm(missingWorkdir, { recursive: true, force: true });
+  workspaces.bindSession('ssh-session', { workdir: 'ssh://fixture@example.test/srv/app' });
+
+  const scope = createConversationMediaScope({
+    configRoot: root,
+    prepareSessionMedia: async () => true,
+    resolveSessionDirectory: id => workspaces.resolveSessionDirectory(id),
+    extraRoots: id => workspaces.extraRoots(id),
+    producedBySession: () => false,
+  });
+  const media = new MediaFiles(scope);
+  let sshTouched = false;
+  const sshFiles = {
+    listDir: async () => { sshTouched = true; throw new Error('unexpected ssh listDir'); },
+    stat: async () => { sshTouched = true; throw new Error('unexpected ssh stat'); },
+    read: async () => { sshTouched = true; throw new Error('unexpected ssh read'); },
+  } as unknown as import('../main/services/ssh-files').SshFileService;
+  const files = registerFileHandlers(new ChannelRegistry(), {
+    workspaces,
+    push: () => {},
+    openPath: async () => {},
+    revealPath: async () => {},
+    trashPath: async () => {},
+    openPreviewWindow: async () => {},
+    requestSession: async () => ({}),
+    mediaScope: scope,
+    toFileUrl: (path, sessionId) => media.grant(path, sessionId),
+    sshOwner: () => 1,
+    sshFiles,
+  });
+
+  try {
+    // 1. Deleted-workdir historical conversation still previews its pooled image (Remote Desktop artifacts:file-url).
+    const deletedGrant = await files.artifactFileUrl({ sessionId: 'deleted-workdir-session', filePath: pooledPng }) as { ok?: boolean; url?: string; error?: string };
+    assert(deletedGrant.ok && deletedGrant.url, `deleted-workdir session previews pooled image: ${deletedGrant.error || 'missing URL'}`);
+    assertEqual((await media.respond(new Request(deletedGrant.url!))).status, 200, 'deleted-workdir grant serves exact image bytes');
+
+    // 2. SSH-bound conversation serves local pooled image directly without routing over SSH.
+    const sshGrant = await files.artifactFileUrl({ sessionId: 'ssh-session', filePath: pooledPng }) as { ok?: boolean; url?: string; error?: string };
+    assert(sshGrant.ok && sshGrant.url, `SSH session previews local pooled image: ${sshGrant.error || 'missing URL'}`);
+    assertEqual(sshTouched, false, 'local pooled image never touches SSH transport');
+    assertEqual((await media.respond(new Request(sshGrant.url!))).status, 200, 'SSH grant serves exact image bytes');
+
+    // 3. Mobile preview serves pooled image for historical sessions cleanly.
+    const mobile = await mobileMediaPreview(media, 'deleted-workdir-session', pooledPng, new AbortController().signal);
+    assertEqual(mobile.mimeType, 'image/png', 'mobile preview detects pooled PNG MIME');
+    assertEqual(mobile.data, PNG_FIXTURE_BASE64, 'mobile preview returns exact PNG payload');
+
+    // 4. Security boundaries: symlink escape, non-media extension, outside file, and draft scope stay blocked.
+    const symlinkDenied = await files.artifactFileUrl({ sessionId: 'deleted-workdir-session', filePath: symlinkEscape }) as { ok?: boolean };
+    assert(!symlinkDenied.ok, 'symlink escape inside media pool is refused');
+    assertEqual((await media.respond(new Request(`klaus-media://localhost/${Buffer.from(symlinkEscape).toString('base64url')}?s=deleted-workdir-session`))).status, 403, 'media protocol rejects symlink escape in pool');
+
+    const expectRefused = async (sessionId: string, filePath: string, label: string) => {
+      try {
+        const res = await files.artifactFileUrl({ sessionId, filePath }) as { ok?: boolean };
+        assert(!res.ok, label);
+      } catch {
+        // Refusing via IpcHandlerError (e.g. WORKDIR_MISSING for non-pool files) is also a hard denial.
+      }
+    };
+    await expectRefused('deleted-workdir-session', nonMediaInPool, 'non-media file inside media pool is refused');
+    await expectRefused('deleted-workdir-session', outsideSecret, 'file outside media pool stays refused when workdir is missing');
+    await expectRefused(`__draft_project__:${root}`, pooledPng, 'draft workspace scope cannot read shared media pool');
+  } finally {
+    files.close();
+    media.close();
+  }
+});
+
 void (async () => {
   const failed = await h.finish(join(__dirname, 'media-scope-result.json'), 'media-scope');
   for (const root of roots) await rm(root, { recursive: true, force: true });

@@ -8,6 +8,7 @@ import { goalTurnMetadataMap } from './workflow-snapshots';
 
 /** The largest turn page the engine accepts; one history read stays bounded by it. */
 const HISTORY_PAGE_LIMIT = 100;
+const OVERSIZED_PAGE_ERROR = 'decoded message length too large';
 
 /**
  * A saved-history capture plus the item revision that was live when its rows were
@@ -68,13 +69,31 @@ export async function captureStoredHistory(
   let revisionsSeen = false;
   let cursor: string | undefined, reply: Record<string, Json> | undefined;
   const itemsView = options.itemsView ?? 'full';
+  let pageLimit = HISTORY_PAGE_LIMIT;
   for (let page = 0; page < 1024; page++) {
-    const one = object(await client.requestWithTimeout(
-      agentId === undefined ? 'engine/readThreadHistory' : 'engine/readSubagentHistory',
-      { threadId, ...(agentId === undefined ? { limit: HISTORY_PAGE_LIMIT, itemsView, ...(cursor ? { cursor } : {}) } : { agentId }) }, 30_000, scheduling,
-    ));
+    let rawOne: unknown;
+    try {
+      rawOne = await client.requestWithTimeout(
+        agentId === undefined ? 'engine/readThreadHistory' : 'engine/readSubagentHistory',
+        { threadId, ...(agentId === undefined ? { limit: pageLimit, itemsView, ...(cursor ? { cursor } : {}) } : { agentId }) }, 30_000, scheduling,
+      );
+    } catch (error) {
+      if (agentId === undefined && pageLimit > 1 && String((error as { message?: unknown })?.message ?? '').includes(OVERSIZED_PAGE_ERROR)) {
+        pageLimit = Math.max(1, Math.floor(pageLimit / 2));
+        continue;
+      }
+      throw error;
+    }
+    const one = object(rawOne);
     current();
-    if (one?.error != null) throw new IpcHandlerError('ENGINE_REQUEST_FAILED', typeof one.error === 'string' ? one.error : 'Stored conversation history is unavailable');
+    if (one?.error != null) {
+      const errText = typeof one.error === 'string' ? one.error : 'Stored conversation history is unavailable';
+      if (agentId === undefined && pageLimit > 1 && errText.includes(OVERSIZED_PAGE_ERROR)) {
+        pageLimit = Math.max(1, Math.floor(pageLimit / 2));
+        continue;
+      }
+      throw new IpcHandlerError('ENGINE_REQUEST_FAILED', errText);
+    }
     if (!one || one.threadId !== threadId || (agentId !== undefined && one.agentId !== agentId)) {
       throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned history for a different conversation');
     }

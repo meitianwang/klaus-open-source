@@ -201,11 +201,42 @@ export class FileService {
       return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string').map(item => item.trim()).filter(Boolean) : [];
     } catch { return []; }
   }
+  private isLocalPooledMediaPath(path: string): boolean {
+    if (!this.deps.mediaScope || !path || path.includes('\0') || !isAbsolute(path)) return false;
+    if (!READONLY_EXTENSIONS.has(extname(path).slice(1).toLowerCase())) return false;
+    return pathInside(path, join(this.deps.workspaces.configRoot, 'media'));
+  }
+  private async checkedPooledMedia(sessionId: string, path: string): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
+    const mediaDir = join(this.deps.workspaces.configRoot, 'media');
+    let realPath: string;
+    try { realPath = await realpath(path); } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new FileRefusal('file not found');
+      throw error;
+    }
+    let realMediaDir: string;
+    try { realMediaDir = await realpath(mediaDir); } catch {
+      throw new FileRefusal('path outside preview scope');
+    }
+    if (!pathInside(realPath, realMediaDir) || !this.deps.mediaScope || !await this.deps.mediaScope(realPath, sessionId)) {
+      throw new FileRefusal('path outside preview scope');
+    }
+    return { root: realMediaDir, scopeRoot: realMediaDir, path: resolve(path), realPath, sessionId };
+  }
   private async checked(payload: JsonObject, preview = false): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
     const sessionId = string(payload.sessionId), path = string(payload.filePath);
     if (!sessionId) throw new FileRefusal(preview ? 'invalid path' : 'invalid sessionId');
     if (!path || path.includes('\0') || !isAbsolute(path)) throw new FileRefusal('invalid path');
-    const root = await this.deps.workspaces.sessionDirectory(sessionId), configRoot = this.deps.workspaces.configRoot;
+    const configRoot = this.deps.workspaces.configRoot;
+    let root: string;
+    try {
+      root = await this.deps.workspaces.sessionDirectory(sessionId);
+    } catch (error) {
+      if (preview && this.isLocalPooledMediaPath(path)) return this.checkedPooledMedia(sessionId, path);
+      throw error;
+    }
+    if (preview && root.startsWith('ssh://') && this.isLocalPooledMediaPath(path)) {
+      return this.checkedPooledMedia(sessionId, path);
+    }
     // Every folder the session's workspace spans is in scope; a plain session
     // has exactly one.
     const roots = [root, ...this.deps.workspaces.extraRoots(sessionId)];
@@ -872,7 +903,8 @@ export class FileService {
   }
   artifactFileUrl(payload: JsonObject): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
-      const remote = this.remoteOf(payload);
+      const filePath = string(payload.filePath);
+      const remote = this.isLocalPooledMediaPath(filePath) ? null : this.remoteOf(payload);
       if (remote) return this.remoteArtifactUrl(remote, payload);
       const checked = await this.checked(payload, true);
       const info = await stat(checked.realPath);

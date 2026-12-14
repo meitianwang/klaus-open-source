@@ -440,8 +440,32 @@ export class RemoteExecutionHost implements DesktopNativeTransport {
     const targetPath = string(payload.filePath);
     if (!sessionId) throw new Error(preview ? 'invalid path' : 'invalid sessionId');
     if (!targetPath || targetPath.includes('\0') || !isAbsolute(targetPath)) throw new Error('invalid path');
-    const root = await this.deps.workspaces.sessionDirectory(sessionId);
+    const mediaDir = join(this.deps.configRoot, 'media');
+    const pooledMediaCandidate = preview
+      && Boolean(this.deps.mediaScope)
+      && READONLY_EXTENSIONS.has(extname(targetPath).slice(1).toLowerCase())
+      && pathInside(targetPath, mediaDir);
+    const checkPooledMedia = async (): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string; meta: EngineFileMeta }> => {
+      const meta = await this.engineMetadata(targetPath, signal);
+      if (!meta.exists || !meta.canonicalPath) throw new Error('file not found');
+      const mediaMeta = await this.engineMetadata(mediaDir, signal).catch(() => null);
+      if (!mediaMeta?.exists || !mediaMeta.canonicalPath || !pathInside(meta.canonicalPath, mediaMeta.canonicalPath)) {
+        throw new Error('path outside preview scope');
+      }
+      if (!this.deps.mediaScope || !await this.deps.mediaScope(meta.canonicalPath, sessionId)) {
+        throw new Error('path outside preview scope');
+      }
+      return { root: mediaMeta.canonicalPath, scopeRoot: mediaMeta.canonicalPath, path: resolve(targetPath), realPath: meta.canonicalPath, sessionId, meta };
+    };
+    let root: string;
+    try {
+      root = await this.deps.workspaces.sessionDirectory(sessionId);
+    } catch (error) {
+      if (pooledMediaCandidate) return checkPooledMedia();
+      throw error;
+    }
     if (root.startsWith('ssh://')) {
+      if (pooledMediaCandidate) return checkPooledMedia();
       throw new IpcHandlerError('REMOTE_WORKSPACE', 'SSH workspace files are managed by the owning computer.');
     }
     const roots = [root, ...this.deps.workspaces.extraRoots(sessionId)];

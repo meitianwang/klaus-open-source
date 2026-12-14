@@ -1,13 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PNG_FIXTURE_BASE64 } from './fixtures/media';
 import type { Json } from '../main/ipc/contract';
-import type { EngineClientLike } from '../main/sessions/service';
+import { guardProjectedHistoryPageBytes, type EngineClientLike } from '../main/sessions/service';
 import { readStoredHistory } from '../main/sessions/stored-history';
 import { projectSessionHistory } from '../main/sessions/history';
+import { splitDynamicToolMedia } from '../main/services/tool-media';
 import { Harness, assertDeepEqual, assertEqual, assertRejects } from './harness';
 
 type Row = Record<string, Json>;
@@ -322,6 +323,108 @@ h.test('history projection omits system-reminder envelope parts and strips legac
   assertDeepEqual(rows[0]!.contentBlocks, [{ type: 'text', text: 'Run daily summary' }], 'system-reminder envelope block is omitted from contentBlocks');
   assertEqual(rows[1]!.text, '请对已上线 YouTube 的第 1–12 期视频做一次只读巡检。', 'legacy trailing host system-reminder is stripped cleanly');
   assertEqual(rows[2]!.text, genuineUserDiscussion, 'human prose discussing <system-reminder> is preserved verbatim');
+});
+
+h.test('engine-pooled image paths project cleanly across tool_result content and structured outputs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'klaus-pooled-tool-media-'));
+  try {
+    const mediaDir = join(root, 'media');
+    await mkdir(mediaDir, { recursive: true });
+    const pooled = join(mediaDir, '0123456789abcdef.png');
+    const saved = join(root, 'shot.png');
+    const bytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+    await writeFile(pooled, bytes);
+    await writeFile(saved, bytes);
+
+    const projected = projectSessionHistory({
+      history: [
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          content: [
+            { type: 'tool_use', id: 'call-content', name: 'mcp__shot', input: {} },
+            { type: 'tool_use', id: 'call-items', name: 'mcp__items', input: {} },
+            { type: 'tool_use', id: 'call-browser', name: 'browser_screenshot', input: {} },
+          ],
+        },
+        {
+          type: 'tool_result',
+          uuid: 'r-content',
+          toolUseId: 'call-content',
+          content: [
+            { type: 'text', text: `Saved: ${JSON.stringify(saved)}` },
+            { type: 'image', path: pooled, mimeType: 'image/png' },
+          ],
+        },
+        {
+          type: 'tool_result',
+          uuid: 'r-items',
+          toolUseId: 'call-items',
+          content: [],
+          output: {
+            contentItems: [{ type: 'input_image', path: pooled, mimeType: 'image/png' }],
+          },
+        },
+        {
+          type: 'tool_result',
+          uuid: 'r-browser',
+          toolUseId: 'call-browser',
+          content: [],
+          output: {
+            ok: true,
+            operation: 'browser_screenshot',
+            response: { value: { saved: true, path: saved, pooledImagePath: pooled } },
+          },
+        },
+      ],
+    }, 'owner', root) as Row;
+
+    const blocks = (projected.messages as Row[])[0]!.contentBlocks as Row[];
+    const contentImg = ((blocks[0]!.__result as Row).content as Row[]).find(b => b.type === 'image')!;
+    assertEqual(contentImg.path, pooled, 'tool_result.content keeps engine-pooled path');
+    assertEqual(contentImg.sourcePath, saved, 'tool_result.content retains Saved sourcePath alias');
+
+    const itemsImg = ((blocks[1]!.__result as Row).content as Row[]).find(b => b.type === 'image')!;
+    assertEqual(itemsImg.path, pooled, 'tool_result.output.contentItems keeps engine-pooled path');
+
+    const browserImg = ((blocks[2]!.__result as Row).content as Row[]).find(b => b.type === 'image')!;
+    assertEqual(browserImg.path, pooled, 'browser screenshot output keeps engine-pooled path');
+    assertEqual(browserImg.sourcePath, saved, 'browser screenshot retains saved workspace path');
+
+    const mcpSplit = splitDynamicToolMedia({
+      content: [{ type: 'image', path: pooled, mimeType: 'image/png' }],
+    }, root);
+    assertEqual(mcpSplit?.media.length, 1, 'MCP content array pooled image is accepted');
+    assertEqual(mcpSplit?.media[0]!.path, pooled, 'MCP content array keeps pooled path');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+h.test('host history page byte guard refuses oversized pages and stored-history halves page limit on rejection', async () => {
+  guardProjectedHistoryPageBytes({ messages: [{ text: 'small' }] }, 1024);
+  await assertRejects(async () => {
+    guardProjectedHistoryPageBytes({ messages: [{ text: 'x'.repeat(2048) }] }, 1024);
+  }, 'oversized projected page throws');
+
+  let oversizedMessage = '';
+  try {
+    guardProjectedHistoryPageBytes({ messages: [{ text: 'x'.repeat(2048) }] }, 1024);
+  } catch (error) {
+    oversizedMessage = error instanceof Error ? error.message : String(error);
+  }
+  assertEqual(oversizedMessage.includes('decoded message length too large'), true, 'error keeps pagination halving marker');
+
+  const client = new Client();
+  const seenLimits: number[] = [];
+  client.requestWithTimeout = async (method: string, params: Json) => {
+    client.calls.push({ method, params });
+    const limit = Number((params as Row).limit ?? 100);
+    seenLimits.push(limit);
+    if (limit > 50) throw new Error('decoded message length too large: found 18000000 bytes');
+    return structuredClone(vector.reply);
+  };
+  const raw = await readStoredHistory(client, 'saved-thread', () => {});
+  assertDeepEqual(seenLimits, [100, 50], 'stored-history halves page limit when engine refuses an oversized page');
+  assertEqual(raw.threadId, 'saved-thread', 'halved retry completes cleanly');
 });
 
 void h.finish(join(__dirname, 'stored-history-result.json'), 'stored-history').then(code => { process.exitCode = code; });

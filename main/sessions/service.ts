@@ -373,6 +373,25 @@ export const CLIENT_NAME = 'klaus-electron';
  * a cast would let the fake drift from the real client and the tests would keep passing while
  * proving nothing.
  */
+/** Maximum serialized UTF-8 byte budget for a single paged history IPC response. */
+export const MAX_PROJECTED_HISTORY_PAGE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Defensive host-side page-size guard matching the engine's 16 MiB cap so an
+ * unindexed or legacy fallback response cannot push an unbounded payload across
+ * Electron IPC into the renderer. The error text preserves the halving token
+ * the transcript pagination client listens for.
+ */
+export function guardProjectedHistoryPageBytes(payload: Json, limit = MAX_PROJECTED_HISTORY_PAGE_BYTES): void {
+  const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (bytes > limit) {
+    throw new IpcHandlerError(
+      'ENGINE_REQUEST_FAILED',
+      `decoded message length too large: found ${bytes} bytes`,
+    );
+  }
+}
+
 export interface EngineClientLike {
   readonly capabilities?: Readonly<Record<string, unknown>>;
   isClosed(): boolean;
@@ -4504,12 +4523,14 @@ export class SessionService {
     const reply = captured.value;
     const projected = object(await projectSessionHistoryForRenderer(reply, rendererId, this.configRoot, captured.planning));
     current();
-    return {
+    const result: Json = {
       ...object(this.deps.projectHistory?.(projected ?? {}, rendererId, {kind:'page',cursor:options.cursor,turns:Array.isArray(reply.turns)?reply.turns:[],hasMore:object(reply.page)?.hasMore===true,nextCursor:typeof object(reply.page)?.nextCursor==='string'?String(object(reply.page)?.nextCursor):undefined}) ?? projected),
       page: reply.page ?? null,
       supportsItemAnchors: reply.supportsItemAnchors === true,
       turns: Array.isArray(reply.turns) ? reply.turns : [],
     };
+    guardProjectedHistoryPageBytes(result);
+    return result;
   }
 
   /**
@@ -4546,11 +4567,13 @@ export class SessionService {
     const reply = captured.value;
     const projected = object(await projectSessionHistoryForRenderer(reply, rendererId, this.configRoot, captured.planning));
     current();
-    return {
+    const result: Json = {
       ...object(this.deps.projectHistory?.(projected ?? {}, rendererId, {kind:'items',cursor:options.cursor}) ?? projected),
       page: reply.page ?? null,
       supportsItemAnchors: reply.supportsItemAnchors === true,
     };
+    guardProjectedHistoryPageBytes(result);
+    return result;
   }
 
   /** Read change records without materializing an unloaded model context. */

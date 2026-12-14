@@ -20,20 +20,41 @@ function storeImageUrl(value: unknown, configRoot?: string): string {
   return storeBytes(bytes, mime || undefined, configRoot);
 }
 
+function isExistingFile(path: string): boolean {
+  try { return statSync(path).isFile(); } catch { return false; }
+}
+
 /** Normalize only the declared dynamic, MCP, and browser capture result shapes. */
 function imageItems(result: Json | undefined): Json[] | undefined {
   const row = object(result);
   if (Array.isArray(row?.contentItems)) return row.contentItems.map(item => {
     const block = object(item);
     if (block?.type === 'input_text') return { ...block, type: 'inputText' };
-    if (block?.type === 'input_image') return { ...block, type: 'inputImage', imageUrl: block.image_url ?? block.imageUrl ?? '' };
+    if (block?.type === 'input_image' || block?.type === 'inputImage') {
+      return {
+        ...block,
+        type: 'inputImage',
+        imageUrl: block.image_url ?? block.imageUrl ?? '',
+        ...(typeof block.path === 'string' && block.path ? { path: block.path } : {}),
+        ...(typeof block.mimeType === 'string' && block.mimeType ? { mimeType: block.mimeType } : {}),
+      };
+    }
     return item;
   });
   if (Array.isArray(row?.content) && row.content.some(item => object(item)?.type === 'image')) {
     return row.content.flatMap<Json>(item => {
       const block = object(item);
       if (block?.type === 'text' && typeof block.text === 'string') return [{ type: 'inputText', text: block.text }];
-      if (block?.type === 'image') return [{ type: 'inputImage', imageUrl: `data:${String(block.mimeType || 'image/png')};base64,${String(block.data || '')}` }];
+      if (block?.type === 'image') {
+        if (typeof block.path === 'string' && block.path) {
+          return [{
+            type: 'inputImage',
+            path: block.path,
+            ...(typeof block.mimeType === 'string' && block.mimeType ? { mimeType: block.mimeType } : {}),
+          }];
+        }
+        return [{ type: 'inputImage', imageUrl: `data:${String(block.mimeType || 'image/png')};base64,${String(block.data || '')}` }];
+      }
       return [];
     });
   }
@@ -42,15 +63,17 @@ function imageItems(result: Json | undefined): Json[] | undefined {
   const artifacts = (Array.isArray(response.artifacts) ? response.artifacts : []).map(object)
     .filter(artifact => artifact?.kind === 'screenshot' && typeof artifact.path === 'string');
   const dataUrl = typeof value?.dataUrl === 'string' && value.dataUrl.startsWith('data:image/') ? value.dataUrl : '';
-  if (!dataUrl && !artifacts.length) return undefined;
+  const pooledImagePath = typeof value?.pooledImagePath === 'string' && value.pooledImagePath ? value.pooledImagePath : '';
+  if (!dataUrl && !pooledImagePath && !artifacts.length) return undefined;
   const paths = [...new Set([value?.saved === true ? value.path : undefined, ...artifacts.map(artifact => artifact!.path)].filter((path): path is string => typeof path === 'string'))];
-  const capture = { ...value }; delete capture.dataUrl; delete capture.data;
+  const capture = { ...value }; delete capture.dataUrl; delete capture.data; delete capture.pooledImagePath;
   const metadata: Record<string, Json> = { ...response, value: capture }; delete metadata.artifacts;
   const items: Json[] = [];
   if (paths.length) items.push({ type: 'inputText', text: `Saved: ${JSON.stringify([...new Set(paths)])}` });
   if (Object.keys(metadata).length) items.push({ type: 'inputText', text: JSON.stringify(metadata) });
   else if (typeof response.text === 'string') items.push({ type: 'inputText', text: response.text });
   if (dataUrl) items.push({ type: 'inputImage', imageUrl: dataUrl });
+  else if (pooledImagePath) items.push({ type: 'inputImage', path: pooledImagePath });
   else for (let i = 0; i < paths.length; i++) items.push({ type: 'inputImage', imageUrl: '' });
   return items;
 }
@@ -86,9 +109,15 @@ export function splitDynamicToolMedia(result: Json | undefined, configRoot?: str
         // A later tool may move or replace the workspace file. Keep the returned
         // image bytes stable and retain its source path for reply references.
         let path: string;
-        try { path = storeImageUrl(row.imageUrl, configRoot); }
-        catch (error) { if (!savedPath) throw error; path = savedPath; }
-        const mimeType = mimeForExtension(extname(path).slice(1));
+        const pooledPath = typeof row.path === 'string' && row.path ? row.path : undefined;
+        if (pooledPath && isAbsolute(pooledPath) && isExistingFile(pooledPath)) {
+          path = pooledPath;
+        } else {
+          try { path = storeImageUrl(row.imageUrl, configRoot); }
+          catch (error) { if (!savedPath) throw error; path = savedPath; }
+        }
+        const mimeType = (typeof row.mimeType === 'string' && row.mimeType ? row.mimeType : undefined)
+          ?? mimeForExtension(extname(path).slice(1));
         media.push({ path, ...(sourcePath && sourcePath !== path ? { sourcePath } : {}), ...(mimeType ? { mimeType } : {}) });
       } catch (error) {
         append(`[image unavailable: ${error instanceof Error ? error.message : String(error)}]`);

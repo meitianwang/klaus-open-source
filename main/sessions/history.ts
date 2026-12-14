@@ -189,6 +189,15 @@ function normalizeOutputBlocks(blocks: Json[] | undefined, configRoot: string | 
         }
         if (candidate && (candidate.exact || saved.length === 1)) { if (isAbsolute(candidate.path)) sourcePath = candidate.path; break; }
       }
+      const existingPath = strOpt(record.path);
+      if (existingPath !== undefined && isFile(existingPath)) {
+        const mime = strOpt(record.mimeType) ?? mimeFromPath(existingPath);
+        const effectiveSource = strOpt(record.sourcePath) ?? (sourcePath && sourcePath !== existingPath ? sourcePath : undefined);
+        const out: JsonObject = { type: 'image', path: existingPath };
+        if (mime !== undefined) out.mimeType = mime;
+        if (effectiveSource !== undefined && effectiveSource !== existingPath) out.sourcePath = effectiveSource;
+        return out;
+      }
       const restored = toMediaBlock('image', record, configRoot);
       if (obj(restored).type === 'image') return sourcePath ? { ...obj(restored), sourcePath } : restored;
       if (!savedPath) return restored;
