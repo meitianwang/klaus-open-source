@@ -699,8 +699,14 @@ details.ws-dir[open] > summary > .ws-chevron { transform: rotate(90deg); }
   font-size: var(--text-body-sm);
 }
 
+.workspace-document-notice[data-notice-kind="refresh-error"] {
+  background: var(--warning-bg);
+  border-bottom-color: color-mix(in srgb, var(--warning) 28%, var(--border));
+  color: var(--fg);
+}
+
 .workspace-document-notice[hidden] { display: none; }
-.workspace-document-notice span { flex: 1; }
+.workspace-document-notice span { flex: 1; min-width: 0; }
 .workspace-document-notice button {
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
@@ -709,6 +715,10 @@ details.ws-dir[open] > summary > .ws-chevron { transform: rotate(90deg); }
   color: var(--fg);
   font: inherit;
   cursor: pointer;
+}
+.workspace-document-notice button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 :global(.workspace-file-view-toggle.is-document-toggle) :global(.workspace-file-view-btn) {

@@ -19,6 +19,7 @@ let readArtifact = async (id: string, _file: string): Promise<{ ok?: boolean; co
 const unwatched: Array<{ sessionId: string; path: string; previewPath?: string }> = []
 let host: HTMLElement
 let fileBody: HTMLElement
+let fileStatus: HTMLElement
 let revealBtn: HTMLButtonElement
 const context = browser as unknown as { currentSessionId: string | null; klaus: unknown }
 let starts = 0
@@ -43,6 +44,7 @@ beforeAll(async () => {
       read: (id: string, file: string) => readArtifact(id, file) },
   }
   host = document.body.appendChild(document.createElement('div'))
+  fileStatus = document.body.appendChild(Object.assign(document.createElement('span'), { id: 'workspace-file-status' }))
   fileBody = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'workspace-file-body' }))
   revealBtn = document.body.appendChild(Object.assign(document.createElement('button'), { id: 'workspace-file-reveal' }))
   panel = await import('./workspace-panel')
@@ -397,4 +399,259 @@ test('closing a tab releases its preview watcher and window focus refreshes acti
   window.dispatchEvent(new Event('focus'))
   await new Promise(resolve => setTimeout(resolve, 30))
   expect(remoteReads).toBe(1)
+})
+
+test('clean loaded tab preserves file content on transient refresh failure and recovers via retry', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'clean-transient-retry'
+  const docPath = '/workspace/project-a/transient-retry.md'
+  let diskContent = '# Version 1'
+  let diskMtime = 100
+  let failureMode: 'none' | 'response' | 'throw' = 'none'
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    if (failureMode === 'response') return { ok: false, error: 'The remote request timed out before confirmation.' }
+    if (failureMode === 'throw') throw new Error('The remote computer is offline or reconnecting.')
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  expect(view.state.sliceDoc()).toBe('# Version 1')
+  const notice = () => fileBody.previousElementSibling as HTMLElement | null
+  expect(notice()?.hidden).toBe(true)
+
+  // Transient error returned as response payload keeps clean editor intact and displays notice + retry button.
+  failureMode = 'response'
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  expect(readCount).toBe(2)
+  expect(fileBody.querySelector('.cm-editor')).not.toBeNull()
+  expect(view.state.sliceDoc()).toBe('# Version 1')
+  expect(notice()?.hidden).toBe(false)
+  expect(notice()?.dataset.noticeKind).toBe('refresh-error')
+  expect(notice()?.textContent).toContain('The remote request timed out before confirmation.')
+  expect(fileStatus.hidden).toBe(false)
+  expect(fileStatus.textContent).toBe('Refresh failed')
+
+  // Transient thrown error also preserves content and updates the notice detail.
+  failureMode = 'throw'
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  expect(readCount).toBe(3)
+  expect(fileBody.querySelector('.cm-editor')).not.toBeNull()
+  expect(view.state.sliceDoc()).toBe('# Version 1')
+  expect(notice()?.hidden).toBe(false)
+  expect(notice()?.textContent).toContain('The remote computer is offline or reconnecting.')
+
+  // Clicking Retry reloads latest content and clears both notice and header status.
+  failureMode = 'none'
+  diskContent = '# Version 2'
+  diskMtime = 200
+  const retryBtn = notice()?.querySelector('button') as HTMLButtonElement | null
+  expect(retryBtn?.textContent).toBe('Retry refresh')
+  retryBtn?.click()
+  await waitUntil(() => readCount === 4 && view.state.sliceDoc() === '# Version 2')
+  expect(notice()?.hidden).toBe(true)
+  expect(fileStatus.hidden).toBe(true)
+})
+
+test('remote reconnect and browser online events automatically re-read preserved tabs and clear the notice', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  const remoteSessionId = 'device:host-reconnect-1:sess-clean-auto'
+  context.currentSessionId = remoteSessionId
+  const docPath = '/srv/app/config.md'
+  let diskContent = '# Offline v1'
+  let diskMtime = 100
+  let offline = false
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    if (offline) throw new Error('The remote computer is offline or reconnecting.')
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  expect(view.state.sliceDoc()).toBe('# Offline v1')
+
+  // Drop remote host and trigger a refresh; content stays visible with refresh-error notice.
+  offline = true
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-reconnect-1', status: 'offline' } }))
+  panel.handleWorkspaceChangeEvent({ type: 'workspace:invalidated', sessionId: remoteSessionId })
+  await waitUntil(() => readCount === 2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const notice = fileBody.previousElementSibling as HTMLElement | null
+  expect(view.state.sliceDoc()).toBe('# Offline v1')
+  expect(notice?.hidden).toBe(false)
+  expect(notice?.dataset.noticeKind).toBe('refresh-error')
+
+  // Host transitions back to online: automatically re-reads, updates view, clears notice.
+  offline = false
+  diskContent = '# Online v2'
+  diskMtime = 200
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-reconnect-1', status: 'online' } }))
+  await waitUntil(() => readCount === 3 && view.state.sliceDoc() === '# Online v2')
+  expect(notice?.hidden).toBe(true)
+  expect(fileStatus.hidden).toBe(true)
+
+  // Browser online event also recovers a transiently failed active tab.
+  offline = true
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  expect(readCount).toBe(4)
+  expect(notice?.hidden).toBe(false)
+
+  offline = false
+  diskContent = '# Recovered v3'
+  diskMtime = 300
+  window.dispatchEvent(new Event('online'))
+  await waitUntil(() => readCount === 5 && view.state.sliceDoc() === '# Recovered v3')
+  expect(notice?.hidden).toBe(true)
+})
+
+test('clean tab still renders full-page error on missing file, permission refusal, or failed initial load', async () => {
+  context.currentSessionId = 'clean-terminal-and-first-load'
+  const firstFailPath = '/workspace/project-a/never-loaded.md'
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    throw new Error('The remote computer is offline or reconnecting.')
+  }
+
+  // First load failure (never loaded content) still shows the full-page error message.
+  await panel.loadWorkspaceFile(firstFailPath)
+  expect(fileBody.querySelector('.cm-editor')).toBeNull()
+  expect(fileBody.textContent).toContain('The remote computer is offline or reconnecting.')
+  expect((fileBody.previousElementSibling as HTMLElement | null)?.hidden).toBe(true)
+
+  // Loaded clean tab that subsequently hits ENOENT transitions to the missing-file error view.
+  const missingPath = '/workspace/project-a/will-vanish.md'
+  let mode: 'ok' | 'enoent' | 'eacces' = 'ok'
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    if (mode === 'enoent') return { ok: false, error: 'ENOENT: no such file or directory' }
+    if (mode === 'eacces') throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+    return { ok: true, content: '# Alive', mtimeMs: 100, readonly: false, truncated: false, binary: false }
+  }
+
+  await panel.loadWorkspaceFile(missingPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  mode = 'enoent'
+  await panel.loadWorkspaceFile(missingPath, { force: true })
+  expect(fileBody.querySelector('.cm-editor')).toBeNull()
+  expect(fileBody.textContent).toContain('File no longer exists')
+  expect((fileBody.previousElementSibling as HTMLElement | null)?.hidden).toBe(true)
+
+  // Loaded clean tab that subsequently hits EACCES also shows the full-page error view.
+  const deniedPath = '/workspace/project-a/will-deny.md'
+  mode = 'ok'
+  await panel.loadWorkspaceFile(deniedPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  mode = 'eacces'
+  await panel.loadWorkspaceFile(deniedPath, { force: true })
+  expect(fileBody.querySelector('.cm-editor')).toBeNull()
+  expect(fileBody.textContent).toContain('EACCES: permission denied')
+  expect((fileBody.previousElementSibling as HTMLElement | null)?.hidden).toBe(true)
+})
+
+test('dirty tab preserves unsaved edits across transient disconnect and keeps conflict semantics after reconnect', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  const remoteSessionId = 'device:host-dirty-1:sess-dirty-reconnect'
+  context.currentSessionId = remoteSessionId
+  const docPath = '/srv/app/notes.md'
+  let diskContent = '# Base v1'
+  let diskMtime = 100
+  let offline = false
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    if (offline) throw new Error('The remote request timed out before confirmation.')
+    return { ok: true, content: diskContent, mtimeMs: diskMtime, readonly: false, truncated: false, binary: false }
+  }
+
+  panel.openWorkspaceFilePath(docPath)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '# Local unsaved work' } })
+  expect(view.state.sliceDoc()).toBe('# Local unsaved work')
+
+  // Transient disconnect while dirty: keeps local edits and shows refresh-error notice (not save failure).
+  offline = true
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-dirty-1', status: 'reconnecting' } }))
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  expect(readCount).toBe(2)
+  const notice = fileBody.previousElementSibling as HTMLElement | null
+  expect(view.state.sliceDoc()).toBe('# Local unsaved work')
+  expect(notice?.hidden).toBe(false)
+  expect(notice?.dataset.noticeKind).toBe('refresh-error')
+
+  // Reconnect with unchanged disk content: clears refresh notice and keeps local unsaved edits untouched.
+  offline = false
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-dirty-1', status: 'online' } }))
+  await waitUntil(() => readCount === 3 && notice?.hidden === true)
+  expect(view.state.sliceDoc()).toBe('# Local unsaved work')
+
+  // Second disconnect, then disk changes while offline: reconnect clears refresh error and opens conflict bar.
+  offline = true
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-dirty-1', status: 'offline' } }))
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  expect(readCount).toBe(4)
+  expect(notice?.dataset.noticeKind).toBe('refresh-error')
+
+  offline = false
+  diskContent = '# Disk changed while offline'
+  diskMtime = 200
+  window.dispatchEvent(new CustomEvent('klaus:device-status', { detail: { hostId: 'host-dirty-1', status: 'online' } }))
+  await waitUntil(() => readCount === 5 && notice?.dataset.noticeKind === 'conflict')
+  expect(view.state.sliceDoc()).toBe('# Local unsaved work')
+  expect(notice?.querySelectorAll('button').length).toBe(2)
+})
+
+test('switching back to a previously loaded clean tab while offline renders its preserved content instead of the previous tab', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'switch-tab-offline'
+  const pathA = '/workspace/project-a/tab-a.md'
+  const pathB = '/workspace/project-a/tab-b.md'
+  const codePath = '/workspace/project-a/source-view.ts'
+  let offline = false
+  readArtifact = async (id, file) => {
+    reads.push(id)
+    if (offline) throw new Error('The remote desktop connection was closed.')
+    return {
+      ok: true,
+      content: file.endsWith('tab-a.md') ? '# From A' : file.endsWith('tab-b.md') ? '# From B' : 'export const ok = true\n',
+      mtimeMs: 100,
+      readonly: false,
+      truncated: false,
+      binary: false,
+    }
+  }
+
+  await panel.loadWorkspaceFile(pathA)
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  expect(EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)?.state.sliceDoc()).toBe('# From A')
+
+  await panel.loadWorkspaceFile(pathB)
+  await waitUntil(() => EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)?.state.sliceDoc() === '# From B')
+
+  // Go offline and force-refresh Tab A: must display Tab A's preserved content + refresh notice, not Tab B.
+  offline = true
+  await panel.loadWorkspaceFile(pathA, { force: true })
+  await waitUntil(() => EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)?.state.sliceDoc() === '# From A')
+  const notice = fileBody.previousElementSibling as HTMLElement | null
+  expect(notice?.hidden).toBe(false)
+  expect(notice?.dataset.noticeKind).toBe('refresh-error')
+
+  // Clean read-only source preview (.ts) also preserves its mounted source surface across transient disconnect.
+  offline = false
+  await panel.loadWorkspaceFile(codePath)
+  await waitUntil(() => Boolean(fileBody.querySelector(`[aria-label="${codePath}"]`)))
+  offline = true
+  await panel.loadWorkspaceFile(codePath, { force: true })
+  expect(fileBody.querySelector(`[aria-label="${codePath}"]`)).not.toBeNull()
+  expect(notice?.hidden).toBe(false)
+  expect(notice?.dataset.noticeKind).toBe('refresh-error')
 })

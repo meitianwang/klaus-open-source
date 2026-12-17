@@ -2,7 +2,17 @@ import { findPdfQuotePage } from './workspace-pdf-quote'
 import { parseDelimitedSpreadsheet, serializeDelimitedSpreadsheet } from '../../../contracts/office-formula'
 import { isInPlaceWritableOfficeExtension, isRecognizedUnsupportedMediaExtension, isTextSpreadsheetExtension, type OfficePreviewPayload } from '../../../contracts/office-preview'
 import type { WorkspaceOfficeViewState, mountOfficeViewer } from './workspace-office-viewer'
-import { normalizeWorkspacePath, shouldReloadWorkspaceFileOnChange, shouldReloadWorkspaceMediaOnChange, workspaceEventTouchesAnyPath, type WorkspaceChangeNotification } from './workspace-reload-policy'
+import {
+  extractWorkspaceLoadErrorMessage,
+  isWorkspaceFileMissingError,
+  isWorkspaceTerminalLoadError,
+  normalizeWorkspacePath,
+  shouldPreserveLoadedWorkspaceTabOnRefreshError,
+  shouldReloadWorkspaceFileOnChange,
+  shouldReloadWorkspaceMediaOnChange,
+  workspaceEventTouchesAnyPath,
+  type WorkspaceChangeNotification,
+} from './workspace-reload-policy'
 // Workspace 面板域（自 chat.ts 拆出，逻辑原样，strict 类型化）。
 //
 // VSCode 风格文件树 + 多标签文件预览/编辑（源码高亮/markdown/svg/html/图片
@@ -19,6 +29,7 @@ import type { MarkdownEditorSnapshot } from './workspace-markdown-editor'
 import { fileIconSvg } from './file-icon'
 import { WorkspaceFileTree } from './workspace-file-tree'
 import { isRemoteScope } from './remote-surface-capabilities'
+import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { initializeWorkspaceTreeResize } from './workspace-tree-resize'
 import './workspace-file-tree.css'
 import styles from './workspace-panel.module.css'
@@ -88,6 +99,7 @@ export interface WorkspaceTab {
   loaded: boolean
   loading: boolean
   error: string
+  refreshError?: string
   mediaUrl: string
   savedContent: string
   draftContent: string
@@ -283,6 +295,7 @@ function workspaceDocumentFor(tab: WorkspaceTab): WorkspaceDocument {
       tab.draftContent = snapshot.content
       tab.mtimeMs = snapshot.mtimeMs
       tab.dirty = snapshot.content !== snapshot.savedContent
+      if (!snapshot.saving && !snapshot.error && !snapshot.conflict && !tab.dirty) tab.refreshError = ''
       if (tab.ownerSessionId !== activeWorkspaceScopeId()) return
       if (getActiveWorkspaceTab() === tab) {
         syncWorkspaceActiveTabGlobals(tab)
@@ -303,18 +316,30 @@ function updateWorkspaceDocumentNotice(tab: WorkspaceTab): void {
   workspaceFileBody?.before(workspaceDocumentNotice)
   workspaceDocumentNotice.replaceChildren()
   const state = workspaceDocuments.get(tab)?.snapshot
-  workspaceDocumentNotice.hidden = !state?.conflict && !state?.error
-  if (!state?.conflict && !state?.error) return
+  const refreshError = tab.refreshError || ''
+  const hasConflict = Boolean(state?.conflict)
+  const hasSaveError = Boolean(state?.error)
+  const hasRefreshError = Boolean(refreshError)
+  workspaceDocumentNotice.hidden = !hasConflict && !hasSaveError && !hasRefreshError
+  if (workspaceDocumentNotice.hidden) {
+    delete workspaceDocumentNotice.dataset.noticeKind
+    return
+  }
   const text = document.createElement('span')
-  text.textContent = state.conflict ? tt('workspace_file_external_change') : `${tt('workspace_file_save_failed')}: ${state.error}`
-  workspaceDocumentNotice.append(text)
-  const button = (label: string, action: () => void) => {
+  const button = (label: string, action: () => void, disabled = false) => {
     const element = document.createElement('button')
     element.type = 'button'; element.textContent = tt(label)
+    if (disabled) {
+      element.disabled = true
+      element.setAttribute('aria-busy', 'true')
+    }
     element.addEventListener('click', action)
     workspaceDocumentNotice!.append(element)
   }
-  if (state.conflict) {
+  if (hasConflict && state) {
+    workspaceDocumentNotice.dataset.noticeKind = 'conflict'
+    text.textContent = tt('workspace_file_external_change')
+    workspaceDocumentNotice.append(text)
     for (const [choice, label] of [['disk', 'workspace_file_use_disk'], ['local', 'workspace_file_keep_changes']] as const) {
       button(label, () => {
         const document = workspaceDocuments.get(tab)
@@ -331,7 +356,21 @@ function updateWorkspaceDocumentNotice(tab: WorkspaceTab): void {
         if (choice === 'local') void document?.flush()
       })
     }
-  } else button('workspace_file_retry_save', () => { void saveWorkspaceTab(tab) })
+  } else if (hasSaveError && state) {
+    workspaceDocumentNotice.dataset.noticeKind = 'save-error'
+    text.textContent = `${tt('workspace_file_save_failed')}: ${state.error}`
+    workspaceDocumentNotice.append(text)
+    button('workspace_file_retry_save', () => { void saveWorkspaceTab(tab) })
+  } else {
+    workspaceDocumentNotice.dataset.noticeKind = 'refresh-error'
+    text.textContent = refreshError && refreshError !== tt('artifacts_load_failed')
+      ? tt('workspace_file_refresh_failed_notice').replace('{error}', refreshError)
+      : tt('workspace_file_refresh_failed_notice_generic')
+    workspaceDocumentNotice.append(text)
+    button('workspace_file_retry_refresh', () => {
+      void loadWorkspaceFile(tab.path, { force: true, reloadMedia: Boolean(tab.mediaStale) })
+    }, tab.loading)
+  }
 }
 
 const WORKSPACE_IMAGE_PIXELATION_THRESHOLD = 3
@@ -434,7 +473,7 @@ function unwatchWorkspaceTabIfUnused(sessionId: string | null, tab: WorkspaceTab
 
 function shouldRefreshTabOnActivate(tab: WorkspaceTab | null | undefined, scopeId: string | null): boolean {
   if (!tab || tab.imageSource) return false
-  if (tab.stale || tab.error) return true
+  if (tab.stale || tab.error || tab.refreshError) return true
   if (isRemoteScope(scopeId)) return false
   return !tab.directKind
 }
@@ -466,6 +505,7 @@ function createWorkspaceTab(filePath: string) {
     loaded: false,
     loading: false,
     error: '',
+    refreshError: '',
     mediaUrl: '',
     savedContent: '',
     draftContent: '',
@@ -804,10 +844,11 @@ function updateWorkspaceFileChromeForTab(tab: WorkspaceTab | null) {
   if (workspaceFileStatus) {
     let statusText = ''
     const document = workspaceDocuments.get(tab)?.snapshot
-    if (tab.office) statusText = tab.dirty ? tt('workspace_file_unsaved') : ''
+    if (tab.office) statusText = tab.dirty ? tt('workspace_file_unsaved') : (tab.refreshError ? tt('workspace_file_refresh_failed') : '')
     else if (document?.saving) statusText = tt('workspace_file_saving')
     else if (document?.error) statusText = tt('workspace_file_save_failed')
     else if (tab.dirty) statusText = tt('workspace_file_unsaved')
+    else if (tab.refreshError) statusText = tt('workspace_file_refresh_failed')
     else if (tab.binary) statusText = tt('workspace_file_binary_status')
     else if (!tab.directKind && (tab.readonly || workspaceUsesReadonlySourcePreview(tab.path))) statusText = tt('workspace_file_readonly')
     workspaceFileStatus.textContent = statusText
@@ -1367,6 +1408,7 @@ function renderWorkspaceFileContent(reloadMedia = false) {
         copyText: value => { void writeClipboardText(value).catch(() => {}) },
       })
       workspaceMountedOffice = { tab: activeTab, handle }
+      if (getActiveWorkspaceTab() === activeTab) updateWorkspaceFileChromeForTab(activeTab)
     }).catch(() => { if (isCurrent()) renderWorkspaceFileMessage(tt('artifacts_load_failed')) })
     return
   }
@@ -1612,6 +1654,71 @@ function showWorkspaceFileShell(filePath: string) {
   }
 }
 
+function formatWorkspaceLoadError(failure: unknown, { directMedia = false } = {}) {
+  const rawMessage = extractWorkspaceLoadErrorMessage(failure)
+  const missing = isWorkspaceFileMissingError(failure)
+  const terminal = isWorkspaceTerminalLoadError(failure)
+  let displayMessage: string
+  if (missing) {
+    displayMessage = tt('artifacts_file_missing')
+  } else if (directMedia) {
+    displayMessage = rawMessage || tt('artifacts_load_failed')
+  } else {
+    displayMessage = rawMessage ? `${tt('artifacts_load_failed')}: ${rawMessage}` : tt('artifacts_load_failed')
+  }
+  return { rawMessage, displayMessage, missing, terminal }
+}
+
+function ensureWorkspaceTabViewRendered(tab: WorkspaceTab): void {
+  if (!tab.loaded || tab.error) return
+  if (tab.directKind) {
+    if (tab.directKind === 'pdf' && tab.viewMode === 'source') {
+      if (workspaceMountedOffice?.tab === tab) return
+      if (tab.office) renderWorkspaceFileContent(false)
+      return
+    }
+    if (workspaceMountedMedia?.tab === tab && workspaceMountedMedia.element.isConnected && workspaceFileBody?.contains(workspaceMountedMedia.element)) {
+      return
+    }
+    if (tab.mediaUrl || tab.directKind === 'unsupported-media') {
+      renderWorkspaceFileMedia(tab.mediaUrl, tab.directKind, tab.path, tab, false)
+    }
+    return
+  }
+  renderWorkspaceFileContent(false)
+}
+
+function handleWorkspaceFileLoadFailure(
+  tab: WorkspaceTab,
+  failure: unknown,
+  options: { directMedia?: boolean } = {},
+): void {
+  const info = formatWorkspaceLoadError(failure, options)
+  if (shouldPreserveLoadedWorkspaceTabOnRefreshError(tab, failure)) {
+    if (tab.dirty && info.terminal) {
+      tab.refreshError = ''
+      const doc = workspaceDocuments.get(tab)
+      if (doc) doc.noteExternalError(info.displayMessage)
+      else tab.refreshError = info.rawMessage || info.displayMessage
+      tab.stale = true
+    } else {
+      tab.refreshError = info.rawMessage || info.displayMessage
+      tab.stale = true
+    }
+    tab.error = ''
+    syncWorkspaceActiveTabGlobals(tab)
+    ensureWorkspaceTabViewRendered(tab)
+    updateWorkspaceFileChromeForTab(tab)
+    return
+  }
+  tab.loaded = false
+  tab.refreshError = ''
+  tab.error = info.displayMessage
+  syncWorkspaceActiveTabGlobals(tab)
+  updateWorkspaceFileChromeForTab(tab)
+  renderWorkspaceFileMessage(tab.error)
+}
+
 export async function loadWorkspaceFile(filePath: string, { force = false, reloadMedia = false } = {}) {
   const seq = ++workspaceFileLoadSeq
   const requestSessionId = activeWorkspaceScopeId()
@@ -1641,7 +1748,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
   }
 
   const shouldReloadMedia = reloadMedia || Boolean(tab.mediaStale)
-  if (!force && tab.loaded && !tab.loading && !tab.stale && !tab.error) {
+  if (!force && tab.loaded && !tab.loading && !tab.stale && !tab.error && !tab.refreshError) {
     if (tab.directKind === 'pdf' && tab.viewMode === 'source') {
       await renderWorkspacePdfText(tab, requestSessionId)
     } else if (tab.directKind) {
@@ -1682,6 +1789,8 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
       tab.readonly = true
       tab.encoding = ''
       tab.loaded = true
+      tab.error = ''
+      tab.refreshError = ''
       syncWorkspaceActiveTabGlobals(tab)
       updateWorkspaceFileChromeForTab(tab)
       renderWorkspaceFileMedia('', 'unsupported-media', tab.path, tab, false)
@@ -1694,14 +1803,13 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
       const errMsg = (data && data.ok === false ? data.error : data?.error)
       if (errMsg || !data?.url) {
         if (data?.officeError && typeof data.officeError === 'object') {
-          Object.assign(tab, { directKind: '', mediaUrl: '', office: data.officeError, binary: false, readonly: true, encoding: 'pdf', loaded: true })
+          Object.assign(tab, { directKind: '', mediaUrl: '', office: data.officeError, binary: false, readonly: true, encoding: 'pdf', loaded: true, error: '', refreshError: '' })
           syncWorkspaceActiveTabGlobals(tab)
           updateWorkspaceFileChromeForTab(tab)
           renderWorkspaceFileContent()
           return
         }
-        tab.error = errMsg === 'file not found' ? tt('artifacts_file_missing') : (errMsg || tt('artifacts_load_failed'))
-        renderWorkspaceFileMessage(tab.error)
+        handleWorkspaceFileLoadFailure(tab, errMsg || tt('artifacts_load_failed'), { directMedia: true })
         return
       }
       tab.office = null
@@ -1712,6 +1820,8 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
       tab.readonly = true
       tab.encoding = ''
       tab.loaded = true
+      tab.error = ''
+      tab.refreshError = ''
       syncWorkspaceActiveTabGlobals(tab)
       updateWorkspaceFileChromeForTab(tab)
       if (tab.directKind === 'pdf' && tab.viewMode === 'source') await renderWorkspacePdfText(tab, requestSessionId)
@@ -1729,15 +1839,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     tab.loading = false
     const errMsg = (data && data.ok === false ? data.error : data?.error)
     if (errMsg) {
-      const displayErr = errMsg === 'file not found' ? tt('artifacts_file_missing') : `${tt('artifacts_load_failed')}: ${errMsg}`
-      if (tab.loaded && tab.dirty) {
-        workspaceDocuments.get(tab)?.noteExternalError(displayErr)
-        syncWorkspaceActiveTabGlobals(tab)
-        updateWorkspaceFileChromeForTab(tab)
-        return
-      }
-      tab.error = displayErr
-      renderWorkspaceFileMessage(tab.error)
+      handleWorkspaceFileLoadFailure(tab, errMsg)
       return
     }
     const incomingBinary = !!data?.binary
@@ -1751,6 +1853,8 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     const keepDirtyOffice = Boolean(tab.loaded && tab.dirty && tab.office && !workspaceIsSpreadsheetText(filePath))
     if (keepDirtyOffice) {
       // Preserve unsaved binary Office edits when the file changes externally.
+      tab.error = ''
+      tab.refreshError = ''
       syncWorkspaceActiveTabGlobals(tab)
       updateWorkspaceFileChromeForTab(tab)
       renderWorkspaceFileContent(false)
@@ -1795,6 +1899,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     tab.viewMode = tab.canPreview ? (tab.viewMode || workspaceDefaultViewMode(filePath)) : 'source'
     tab.loaded = true
     tab.error = ''
+    tab.refreshError = ''
     if (workspaceTabIsEditable(tab)) workspaceDocumentFor(tab)
     syncWorkspaceActiveTabGlobals(tab)
     updateWorkspaceFileChromeForTab(tab)
@@ -1802,16 +1907,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
   } catch (err) {
     if (seq !== workspaceFileLoadSeq || requestSessionId !== activeWorkspaceScopeId()) return
     tab.loading = false
-    const rawMsg = (err as Error | null)?.message || String(err)
-    const displayErr = rawMsg === 'file not found' ? tt('artifacts_file_missing') : `${tt('artifacts_load_failed')}: ${rawMsg}`
-    if (tab.loaded && tab.dirty) {
-      workspaceDocuments.get(tab)?.noteExternalError(displayErr)
-      syncWorkspaceActiveTabGlobals(tab)
-      updateWorkspaceFileChromeForTab(tab)
-      return
-    }
-    tab.error = displayErr
-    renderWorkspaceFileMessage(tab.error)
+    handleWorkspaceFileLoadFailure(tab, err)
   }
 }
 
@@ -2584,6 +2680,38 @@ export function setWorkspaceRoot(sessionId: string, root: string): void {
 const WORKSPACE_FOCUS_REFRESH_COOLDOWN_MS = 400
 let lastWorkspaceFocusRefreshAt = 0
 let workspaceFocusRefreshBound = false
+const workspaceRemoteHostStatuses = new Map<string, string>()
+
+function refreshWorkspaceTabsAfterReconnect(hostId?: string): void {
+  if (!deps) return
+  const activeScope = activeWorkspaceScopeId()
+  const activePath = activeScope ? selectedWorkspaceFile(activeScope) : ''
+  for (const [scopeId, tabs] of workspaceOpenTabs) {
+    if (hostId && parseDeviceIdentity(scopeId)?.hostId !== hostId) continue
+    for (const tab of tabs) {
+      if (tab.imageSource) continue
+      if (!tab.refreshError && !tab.error && !tab.stale) continue
+      if (workspaceMainActive && scopeId === activeScope && tab.path === activePath) {
+        if (!tab.loading) {
+          void loadWorkspaceFile(tab.path, { force: true, reloadMedia: Boolean(tab.mediaStale) })
+        }
+      } else {
+        tab.stale = true
+      }
+    }
+  }
+}
+
+function handleWorkspaceDeviceStatusEvent(event: Event): void {
+  const detail = (event as CustomEvent<{ hostId?: string; status?: string }>).detail
+  const hostId = typeof detail?.hostId === 'string' ? detail.hostId : ''
+  const status = typeof detail?.status === 'string' ? detail.status : ''
+  if (!hostId || !status) return
+  const prev = workspaceRemoteHostStatuses.get(hostId)
+  workspaceRemoteHostStatuses.set(hostId, status)
+  if (status !== 'online' || prev === 'online') return
+  refreshWorkspaceTabsAfterReconnect(hostId)
+}
 
 function refreshActiveWorkspaceTabOnFocus(): void {
   if (!deps || !workspaceMainActive) return
@@ -2605,6 +2733,8 @@ export function initWorkspacePanel(injected: WorkspacePanelDeps): void {
   if (!workspaceFocusRefreshBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     workspaceFocusRefreshBound = true
     window.addEventListener('focus', refreshActiveWorkspaceTabOnFocus)
+    window.addEventListener('online', () => { refreshWorkspaceTabsAfterReconnect() })
+    window.addEventListener('klaus:device-status', handleWorkspaceDeviceStatusEvent)
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) refreshActiveWorkspaceTabOnFocus()
