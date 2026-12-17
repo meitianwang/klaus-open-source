@@ -2,6 +2,7 @@ import type { GoalContinuationDecision, GoalContinuationIdentity, TerminalNotifi
 import type { ClientEvent } from '../engine/protocol';
 import type { Json } from '../ipc/contract';
 import { object, string } from './service-types';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import { normalizeSessionTitle } from './session-titles';
 
 export interface DesktopNotice { title: string; body: string; subtitle?: string; sessionId?: string; friendTaskId?: string }
@@ -25,8 +26,8 @@ const NOTIFICATION_SUMMARY_CHARS = 180;
 const NOTIFICATION_TITLE_CHARS = 200;
 
 export function notificationSummary(value: string, limit = NOTIFICATION_SUMMARY_CHARS): string {
-  const chars = [...value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()];
-  return chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : chars.join('');
+  const cleaned = value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+  return truncateByGraphemes(cleaned, limit, { ellipsis: '…' });
 }
 
 /** Actionable prompts stay intact; only a truly empty value uses the fallback. */

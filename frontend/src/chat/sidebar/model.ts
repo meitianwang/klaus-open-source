@@ -1,5 +1,6 @@
 import type { SessionInfo } from '../engine-events'
 import { scannableReferenceTokens } from '../../../../shared/composer-reference-scan'
+import { truncateByGraphemes } from '../../../../shared/grapheme-truncate'
 
 export const SIDEBAR_TITLE_MAX_CHARS = 60
 const FRIEND_TOKEN_RE = /@friend-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu
@@ -50,10 +51,7 @@ function truncateSidebarTitle(text: string | null | undefined): string | null {
   if (typeof text !== 'string') return null
   const normalized = collapseReferenceTokens(text).replace(/\s+/gu, ' ').trim()
   if (!normalized || isPlaceholderSessionTitle(normalized)) return null
-  const chars = Array.from(normalized)
-  return chars.length > SIDEBAR_TITLE_MAX_CHARS
-    ? `${chars.slice(0, SIDEBAR_TITLE_MAX_CHARS - 1).join('')}…`
-    : normalized
+  return truncateByGraphemes(normalized, SIDEBAR_TITLE_MAX_CHARS, { ellipsis: '…' })
 }
 
 export function provisionalSessionTitle(

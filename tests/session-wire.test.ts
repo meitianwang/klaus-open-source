@@ -8337,6 +8337,186 @@ h.test('engine prompt withdrawal closes pending permission and question cards on
   forwarder.close();
 });
 
+h.test('archiving freezes persisted client queue drafts without dropping them, keeps them visible after unarchive, and delete clears them', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'live-archive' })
+    .reply('session/close', { closed: true })
+    .reply('session/archiveSession', { archived: { archived: true, threadId: 'thread-archive' } })
+    .reply('session/unarchiveSession', { unarchived: { threadId: 'thread-archive', status: 'restored' } })
+    .replyAcknowledged('session/deleteSession', { deleted: { threadId: 'thread-archive', deleted: true } })
+    .reply('engine/readSessionSummary', { session: { id: 'thread-archive', archived: false } });
+  const { service, state } = serviceWith(client, root);
+  try {
+    await service.client();
+    state.rememberSession('thread-archive', 'live-archive', {});
+    state.markTurnRunning('thread-archive', 'turn-running');
+    const added = object(await service.clientQueueAdd('thread-archive', {
+      id: 'draft-1',
+      item: { text: 'Keep this draft after archive', displayText: 'Keep this draft after archive' },
+    }))!;
+    assertEqual(added.ok, true, 'draft queued while turn is running');
+
+    const archivedReply = object(await service.setArchived('thread-archive', true))!;
+    assertEqual(archivedReply.ok, true, 'archive succeeds without wedging on closing queue guard');
+
+    const pausedReply = object(await service.clientQueueSnapshot('thread-archive'))!;
+    const pausedSnapshot = object(pausedReply.snapshot)!;
+    const pausedItems = (pausedSnapshot.items as Array<Record<string, Json>>) ?? [];
+    assertEqual(pausedItems.length, 1, 'archiving preserves queued draft');
+    assertEqual(pausedItems[0]?.id, 'draft-1', 'queued draft identity survives archive');
+    assertEqual(pausedSnapshot.interrupted, true, 'archiving freezes pending draft into paused state');
+    assertEqual(client.sent('thread/queue/start').length, 0, 'archiving does not auto-dispatch queued draft');
+
+    // External queue notifications while archived must not auto-dispatch either.
+    client.emit('event', { type: 'productEvent', method: 'thread/queue/changed', params: { threadId: 'thread-archive', revision: 99 } });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assertEqual(client.sent('thread/queue/start').length, 0, 'queue notifications while archived never dispatch');
+
+    // Unarchiving keeps the frozen draft visible and paused until the user decides to resume.
+    const unarchivedReply = object(await service.setArchived('thread-archive', false))!;
+    assertEqual(unarchivedReply.ok, true, 'unarchive succeeds');
+    const afterUnarchiveReply = object(await service.clientQueueSnapshot('thread-archive'))!;
+    const afterUnarchive = object(afterUnarchiveReply.snapshot)!;
+    const restoredItems = (afterUnarchive.items as Array<Record<string, Json>>) ?? [];
+    assertEqual(restoredItems.length, 1, 'unarchiving keeps frozen draft visible');
+    assertEqual(afterUnarchive.interrupted, true, 'unarchiving does not silently auto-send frozen drafts');
+    assertEqual(client.sent('thread/queue/start').length, 0, 'no silent dispatch on unarchive');
+
+    // Only deleting the conversation clears the durable queue.
+    await client.queue.request('thread/queue/clear', { threadId: 'thread-archive' });
+    await service.deleteSession('thread-archive');
+    const afterDelete = object(await client.queue.request('thread/queue/list', { threadId: 'thread-archive' }))!;
+    assertEqual(((afterDelete.data as Json[]) ?? []).length, 0, 'delete clears persisted queue');
+  } finally {
+    await service.shutdown();
+  }
+});
+
+h.test('direct send, continue, queue delivery, and cross-thread delegation reject archived conversations until unarchived', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('engine/readSessionSummary', { session: { id: 'archived-cold', archived: true, title: 'Archived chat' } })
+    .reply('session/start', { sessionId: 'should-not-start' })
+    .reply('session/unarchiveSession', { unarchived: { threadId: 'archived-cold', status: 'restored' } })
+    .replySubmit('start-if-idle', 'turn-after-unarchive');
+  const { service } = serviceWith(client, root);
+  try {
+    await service.client();
+
+    const sendErr = await assertRejects(
+      () => service.send('archived-cold', { text: 'Hello archived' }),
+      'direct send rejects archived conversation',
+    ) as { code?: string; message?: string };
+    assertEqual(sendErr.code, 'SESSION_ARCHIVED', 'send reports SESSION_ARCHIVED');
+    assert(/unarchive/i.test(String(sendErr.message)), 'send error prompts to unarchive first');
+
+    const sendAndWaitErr = await assertRejects(
+      () => service.sendAndWait('archived-cold', { text: 'Hello channel' }),
+      'sendAndWait rejects archived conversation',
+    ) as { code?: string };
+    assertEqual(sendAndWaitErr.code, 'SESSION_ARCHIVED', 'sendAndWait reports SESSION_ARCHIVED');
+
+    const continueErr = await assertRejects(
+      () => service.continueTurn('archived-cold'),
+      'continueTurn rejects archived conversation',
+    ) as { code?: string };
+    assertEqual(continueErr.code, 'SESSION_ARCHIVED', 'continueTurn reports SESSION_ARCHIVED');
+
+    const addErr = await assertRejects(
+      () => service.clientQueueAdd('archived-cold', { id: 'q-1', item: { text: 'Queued' } }),
+      'clientQueueAdd rejects archived conversation',
+    ) as { code?: string };
+    assertEqual(addErr.code, 'SESSION_ARCHIVED', 'clientQueueAdd reports SESSION_ARCHIVED');
+
+    const deliverReply = object(await service.clientQueueDeliver('archived-cold', 'q-1'))!;
+    assertEqual(deliverReply.ok, false, 'clientQueueDeliver refuses archived conversation');
+    assertEqual(deliverReply.code, 'SESSION_ARCHIVED', 'clientQueueDeliver reports SESSION_ARCHIVED');
+
+    const resumeErr = await assertRejects(
+      () => service.clientQueueResume('archived-cold'),
+      'clientQueueResume rejects archived conversation',
+    ) as { code?: string };
+    assertEqual(resumeErr.code, 'SESSION_ARCHIVED', 'clientQueueResume reports SESSION_ARCHIVED');
+
+    const delegated = await service.deliverDelegation('archived-cold', {
+      text: '<klaus-delegation>\n  <source-thread-id>caller</source-thread-id>\n  <input>Follow up on worker</input>\n</klaus-delegation>',
+      displayText: 'Follow up on worker',
+    });
+    assertEqual(delegated.ok, false, 'deliverDelegation refuses archived conversation');
+    assertEqual(delegated.archived, true, 'deliverDelegation flags archived target');
+    assert(/unarchive/i.test(String((delegated as { error: string }).error)), 'deliverDelegation prompts to unarchive first');
+
+    assertEqual(client.sent('turn/submit').length, 0, 'no turn was submitted to archived conversation');
+    assertEqual(client.sent('session/start').length, 0, 'archived conversation was never resumed into a live session');
+
+    // Explicit unarchive re-enables normal turns.
+    client.reply('engine/readSessionSummary', { session: { id: 'archived-cold', archived: false, title: 'Archived chat' } });
+    const restored = object(await service.setArchived('archived-cold', false))!;
+    assertEqual(restored.ok, true, 'explicit unarchive succeeds');
+    await service.send('archived-cold', { text: 'Now active' });
+    assertEqual(client.sentSubmit('start-if-idle').length, 1, 'unarchived conversation accepts turns normally');
+  } finally {
+    await service.shutdown();
+  }
+});
+
+h.test('concurrent archive closes the race window so in-flight send and delegation cannot start a turn', async () => {
+  const root = byoRoot();
+  let releaseSummary!: () => void;
+  const summaryGate = new Promise<void>(resolve => { releaseSummary = resolve; });
+  let releaseArchive!: () => void;
+  const archiveGate = new Promise<void>(resolve => { releaseArchive = resolve; });
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'live-race' })
+    .reply('session/close', { closed: true })
+    .replySubmit('start-if-idle', 'turn-should-not-happen');
+  const original = client.requestWithTimeout.bind(client);
+  let summaryReads = 0;
+  client.requestWithTimeout = async (method: string, params: Json) => {
+    if (method === 'engine/readSessionSummary') {
+      summaryReads += 1;
+      if (summaryReads === 1) await summaryGate;
+      return { session: { id: 'race-thread', archived: false } };
+    }
+    if (method === 'session/archiveSession') {
+      await archiveGate;
+      return { archived: { archived: true, threadId: 'race-thread' } };
+    }
+    return original(method, params);
+  };
+  const { service, state } = serviceWith(client, root);
+  try {
+    await service.client();
+    state.rememberSession('race-thread', 'live-race', {});
+
+    // Start deliverDelegation while summary still reads archived: false (held at summaryGate).
+    const delegationPromise = service.deliverDelegation('race-thread', {
+      text: '<klaus-delegation>\n  <source-thread-id>caller</source-thread-id>\n  <input>Late follow-up</input>\n</klaus-delegation>',
+      displayText: 'Late follow-up',
+    });
+    await waitFor(() => summaryReads === 1, 1000, 'delegation reached initial summary read');
+
+    // User initiates archive before delegation can admit a turn.
+    const archivePromise = service.setArchived('race-thread', true);
+    await waitFor(() => client.sent('session/close').length >= 1, 1000, 'archive started closing live session');
+
+    // Let the stale summary resolve while archive is in flight, then complete archive.
+    releaseSummary();
+    const delegated = await delegationPromise;
+    assertEqual(delegated.ok, false, 'raced delegation is refused');
+    assertEqual(delegated.archived, true, 'raced delegation reports archived status');
+    assertEqual(client.sent('turn/submit').length, 0, 'raced delegation never submits a turn');
+
+    releaseArchive();
+    const archived = object(await archivePromise)!;
+    assertEqual(archived.ok, true, 'archive completes cleanly');
+    assertEqual(client.sent('turn/submit').length, 0, 'no turn started after archive settled');
+  } finally {
+    await service.shutdown();
+  }
+});
+
 void (async () => {
   const failed = await h.finish(join(__dirname, 'session-wire-result.json'), 'session-wire');
   for (const root of roots) {

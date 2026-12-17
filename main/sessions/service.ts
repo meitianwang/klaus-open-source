@@ -40,6 +40,7 @@ import { closeSync, existsSync, openSync, readSync, readdirSync, rmdirSync } fro
 import { persistentSessionIdentity, scratchDirectory, removeScratchDirectory, removeSessionSidecars } from './cleanup';
 import { conversationReferencesIn } from '../services/conversation-mention';
 import { botReferencesIn, type BotReference } from '../../shared/composer-reference-scan';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import { deviceAddressesIn } from '../services/device-mention';
 import { browserTabReferencesIn, type BrowserTabMention } from '../../shared/browser-tab-mention';
 import { isNativeMediaSource } from '../../shared/media-input';
@@ -320,7 +321,7 @@ export interface DelegationDeliveryRequest {
 }
 export type DelegationDeliveryResult =
   | { ok: true; route: 'turn' | 'steer'; archived: boolean; overridesApplied: boolean; notice?: string; messageId?: string }
-  | { ok: false; error: string; unconfirmed?: boolean; removed?: boolean; messageId?: string; notice?: string };
+  | { ok: false; error: string; archived?: boolean; unconfirmed?: boolean; removed?: boolean; messageId?: string; notice?: string };
 interface HostedTurn {
   token: symbol;
   controller: AbortController;
@@ -570,6 +571,10 @@ export class SessionService {
   private readonly closingSessions = new Map<string, number>();
   private readonly directories = new DirectoryLeases();
   private readonly deleted = new Set<string>();
+  private readonly archivedSessions = new Set<string>();
+  private readonly knownActiveSessions = new Set<string>();
+  private readonly archivingSessions = new Map<string, number>();
+  private readonly archiveQueueFreezing = new Set<string>();
   private readonly readableHistories = new Set<string>();
   private readonly sideQuestions = new SideQuestions((id, question, signal) => this.runSideQuestion(id, question, signal));
   private readonly predictionQueries = new Map<string, number>();
@@ -672,7 +677,10 @@ export class SessionService {
       assertCurrent: (client, id, threadId, method) => {
         this.assertRequestOwner(); this.assertPublicThread(id);
         this.ensureCurrentClient(client as EngineClientLike);
-        if ((this.isSessionClosing(id) && method !== 'thread/queue/discard') || this.deleted.has(id) || id !== threadId) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation changed before its queue operation');
+        const closingAllowed = method === 'thread/queue/discard'
+          || (this.archiveQueueFreezing.has(id) && !this.closing
+            && (method === 'thread/queue/list' || method === 'thread/queue/pause' || method === 'thread/queue/import'));
+        if ((this.isSessionClosing(id) && !closingAllowed) || this.deleted.has(id) || id !== threadId) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation changed before its queue operation');
       },
       prepare: async (id, item) => (await this.prepareTurnInputWithContext(id, {
         text: typeof item.finalText === 'string' && item.finalText.trim() ? item.finalText : typeof item.text === 'string' ? item.text : '',
@@ -845,7 +853,7 @@ export class SessionService {
       if (typeof threadId === 'string') void this.requestOwner.exit(async () => {
         const binding = this.deps.state.bindings().find(row => row.rendererId === threadId);
         await this.clientQueue.changed(threadId, binding?.rendererId);
-        if (binding && this.attached?.generation === generation && !this.isSessionClosing(threadId)) this.dispatchClientQueue(threadId);
+        if (binding && this.attached?.generation === generation && !this.isSessionClosing(threadId) && !this.isKnownArchived(threadId)) this.dispatchClientQueue(threadId);
       }).catch(error => this.deps.log?.('engine-queue-refresh-failed', sessionFailureMessage(error)));
     }
     if (this.attached?.generation !== generation) return;
@@ -962,7 +970,7 @@ export class SessionService {
 
   /** A definite busy refusal retained no input; reconcile it when its external lease retires. */
   private deferClientQueue(rendererId: string, attempt = 0): void {
-    if (!this.attached || this.closing || this.isSessionClosing(rendererId) || this.deleted.has(rendererId)
+    if (!this.attached || this.closing || this.isSessionClosing(rendererId) || this.isKnownArchived(rendererId) || this.deleted.has(rendererId)
       || this.deps.state.isWorking(rendererId) || this.pendingTurns.isStopped(rendererId) || this.pendingQueuePauses.has(rendererId) || this.deferredClientQueues.has(rendererId)) return;
     const generation = this.attached.generation;
     const timer = setTimeout(() => {
@@ -974,7 +982,7 @@ export class SessionService {
   }
 
   private dispatchClientQueue(rendererId: string, deferredAttempt = 0): void {
-    if (this.closing || this.isSessionClosing(rendererId) || this.deleted.has(rendererId) || this.pendingQueuePauses.has(rendererId) || this.clientQueueDispatching.has(rendererId) || this.deps.state.isWorking(rendererId) || this.startingTurns.has(rendererId) || this.pendingTurns.isStopped(rendererId)) return;
+    if (this.closing || this.isSessionClosing(rendererId) || this.isKnownArchived(rendererId) || this.deleted.has(rendererId) || this.pendingQueuePauses.has(rendererId) || this.clientQueueDispatching.has(rendererId) || this.deps.state.isWorking(rendererId) || this.startingTurns.has(rendererId) || this.pendingTurns.isStopped(rendererId)) return;
     this.cancelDeferredClientQueue(rendererId);
     this.clientQueueDispatching.add(rendererId);
     void this.requestOwner.exit(async () => {
@@ -998,9 +1006,14 @@ export class SessionService {
         delivered = true;
       } catch (error) {
         const reason = sessionFailureMessage(error);
+        const archived = error instanceof IpcHandlerError && error.code === 'SESSION_ARCHIVED';
         const preparationChanged = error instanceof QueueMutationError && error.code === 'queue_revision_changed';
-        const definiteDeferral = preparationChanged || error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS';
-        this.publishClientQueue(rendererId, await (definiteDeferral ? this.clientQueue.releaseClaim(rendererId, row.id) : error instanceof UnconfirmedQueuedTurnError ? this.clientQueue.retainUnconfirmed(rendererId, row.id) : this.clientQueue.requeueFailed(rendererId, row.id, reason)));
+        const definiteDeferral = !archived && (preparationChanged || error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS');
+        if (archived) {
+          this.publishClientQueue(rendererId, await this.clientQueue.releaseClaim(rendererId, row.id));
+        } else {
+          this.publishClientQueue(rendererId, await (definiteDeferral ? this.clientQueue.releaseClaim(rendererId, row.id) : error instanceof UnconfirmedQueuedTurnError ? this.clientQueue.retainUnconfirmed(rendererId, row.id) : this.clientQueue.requeueFailed(rendererId, row.id, reason)));
+        }
         if (definiteDeferral) this.deferClientQueue(rendererId, deferredAttempt + 1);
         this.deps.log?.('client-queue-dispatch-failed', `${rendererId}: ${reason}`);
       } finally {
@@ -2495,7 +2508,8 @@ export class SessionService {
   async clientQueueAdd(rendererId: string, payload: Record<string, Json>, receipt?: QueueRemovalReceipt): Promise<Json> {
     const id = this.clientQueueId(payload);
     const item = payload.item;
-    const reply = await this.clientQueueReply(rendererId, () => {
+    const reply = await this.clientQueueReply(rendererId, async () => {
+      await this.ensureNotArchivedForTurn(rendererId);
       if (!id) throw new IpcHandlerError('BAD_REQUEST', 'A queued message needs an identity');
       if (item === undefined || item === null || typeof item !== 'object' || Array.isArray(item)) {
         throw new IpcHandlerError('BAD_REQUEST', 'A queued message needs its payload');
@@ -2510,7 +2524,7 @@ export class SessionService {
       return this.clientQueue.add(rendererId, id, item as JsonObject, this.clientQueueAnchors(payload), receipt);
     });
     const result = object(reply) ?? {}, snapshot = object(result.snapshot) ?? {};
-    if (payload.dispatchIfIdle === true && result.ok === true && snapshot.interrupted !== true && !this.deps.state.isWorking(rendererId) && !this.startingTurns.has(rendererId)) this.dispatchClientQueue(rendererId);
+    if (payload.dispatchIfIdle === true && result.ok === true && snapshot.interrupted !== true && !this.isKnownArchived(rendererId) && !this.deps.state.isWorking(rendererId) && !this.startingTurns.has(rendererId)) this.dispatchClientQueue(rendererId);
     return reply;
   }
 
@@ -2564,6 +2578,7 @@ export class SessionService {
    * in.
    */
   async clientQueueResume(rendererId: string, dispatch = true, expectedRevision?: number): Promise<Json> {
+    await this.ensureNotArchivedForTurn(rendererId);
     const resume = (revision?: number): Promise<Json> => this.clientQueueReply(rendererId, () => this.clientQueue.resumeInterrupted(rendererId, INTERRUPTED_QUEUE_REASON, revision));
     if (dispatch && !this.deps.state.isWorking(rendererId)) {
       let resumed: Promise<Json> | undefined;
@@ -2601,6 +2616,13 @@ export class SessionService {
    */
   async clientQueueDeliver(rendererId: string, id: string, expectedRevision?: number, expectedTurnId?: string, requireExpectedTurn = false, allowUnconfirmedRetry = false): Promise<Json> {
     if (!rendererId || !id) return { ok: false, error: 'A queued message needs a conversation and an identity' };
+    try { await this.ensureNotArchivedForTurn(rendererId); }
+    catch (error) {
+      if (error instanceof IpcHandlerError && error.code === 'SESSION_ARCHIVED') {
+        return { ok: false, code: error.code, error: error.message };
+      }
+      throw error;
+    }
     const running = this.deps.state.isWorking(rendererId), targetTurnId = this.deps.state.runningSubmissionId(rendererId);
     if ((requireExpectedTurn || expectedTurnId) && !running) return { ok: false, code: 'steer_turn_changed', error: 'The running turn changed before this queued message could be steered' };
     if (running && (!targetTurnId || (requireExpectedTurn && !expectedTurnId))) return { ok: false, code: 'steer_turn_required', error: 'Refresh the running turn before steering this queued message' };
@@ -3083,7 +3105,7 @@ export class SessionService {
     }
     this.pendingActivations.delete(rendererId);
     this.scheduleSetupLifecycleReconciliation(rendererId, engineId);
-    if (!this.isSessionClosing(rendererId) && followUps?.items.some(row => !row.pausedReason)) this.dispatchClientQueue(rendererId);
+    if (!this.isSessionClosing(rendererId) && !this.isKnownArchived(rendererId) && followUps?.items.some(row => !row.pausedReason)) this.dispatchClientQueue(rendererId);
   }
 
   private async startupStep<T>(rendererId: string, stage: string, action: () => Promise<T>): Promise<T> {
@@ -3587,10 +3609,11 @@ export class SessionService {
       }, 'hostMetadataUpdated');
     });
     if (options.title?.trim()) await requestAcknowledged(client, 'session/updateTitle', {
-      sessionId: engineId, threadId: rendererId, title: options.title.trim().slice(0, 300),
+      sessionId: engineId, threadId: rendererId, title: truncateByGraphemes(options.title.trim(), 300),
     }, 'title');
 
     const now = Date.now();
+    this.noteArchivedState(rendererId, false);
     const row = {
       id: rendererId,
       title: options.title ?? 'New Chat',
@@ -4236,6 +4259,7 @@ export class SessionService {
     const sourceWatermarks: Record<string, number> = {};
     const visible = page.rows.filter(row => {
       const value = object(row), id = String(value?.id ?? '');
+      if (id && value) this.noteArchivedState(id, value.archived);
       if (!this.isCatalogVisible(id) || value?.archived === true) return false;
       const raw = value?.updatedAt ?? value?.updated_at ?? value?.modified;
       const timestamp = typeof raw === 'number' ? raw : typeof raw === 'string' ? Date.parse(raw) : NaN;
@@ -4351,7 +4375,13 @@ export class SessionService {
       this.ensureCurrentClient(client);
       const parsed = extractPage(reply);
       const visible = parsed.rows.filter(row => !this.deps.isPrivateThread?.(String(object(row)?.id ?? '')));
-      for (const row of visible) { const value = object(row); if (value) this.deps.onThreadRow?.(value); }
+      for (const row of visible) {
+        const value = object(row);
+        if (value) {
+          if (typeof value.id === 'string') this.noteArchivedState(value.id, value.archived);
+          this.deps.onThreadRow?.(value);
+        }
+      }
       yield visible;
       if (parsed.nextCursor === undefined) return;
       if (seen.has(parsed.nextCursor)) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'Session pagination did not advance');
@@ -4854,6 +4884,7 @@ export class SessionService {
    * `value:[{text,type}]` where `value:"…"` is owed — a renderer-visible shape.
    */
   async send(rendererId: string, payload: Record<string, Json>, queuedDisplayText?: string, queuedNotice?: { id: string; item: Json; retryUnconfirmed?: boolean }, hostAuthored?: { frame?: boolean; allowFriendDispatch?: boolean }): Promise<null> {
+    await this.ensureNotArchivedForTurn(rendererId);
     this.sideTasks.touch(rendererId);
     const sendMetadata = object(payload.displayMetadata);
     if ((!hostAuthored || hostAuthored.allowFriendDispatch) && !queuedNotice && this.deps.friendDispatch && await this.deps.friendDispatch(typeof payload.text === 'string' ? payload.text : '', sendMetadata ?? {}, rendererId)) {
@@ -5061,12 +5092,14 @@ export class SessionService {
   /** IM turns use ordinary session admission and provider authorization, with an owned reply waiter. */
   sendAndWait(rendererId: string, payload: Record<string, Json>, signal?: AbortSignal): Promise<{ reply: string | null }> {
     if (this.closing || this.hostedTurns.has(rendererId) || this.deps.state.isWorking(rendererId)) return Promise.reject(new IpcHandlerError('TURN_IN_PROGRESS', 'The conversation already has a turn or is closing'));
+    if (this.isKnownArchived(rendererId)) return Promise.reject(this.archivedError());
     if (this.hostedTurns.size >= 64) return Promise.reject(new IpcHandlerError('TOO_MANY_REQUESTS', 'Too many messaging turns are still owned'));
     const entry: HostedTurn = { token: Symbol(rendererId), controller: new AbortController(), complete: true, done: Promise.resolve({ reply: null }) };
     const combined = signal ? AbortSignal.any([signal, entry.controller.signal]) : entry.controller.signal;
     this.hostedTurns.set(rendererId, entry);
     entry.done = Promise.resolve().then(async () => {
       combined.throwIfAborted();
+      await this.ensureNotArchivedForTurn(rendererId);
       const engineId = await this.resolveLiveSession(rendererId), client = await this.client();
       combined.throwIfAborted();
       const prepared = await this.prepareTurnInputWithContext(rendererId, payload), input = prepared.input, submissionId = `channel-${randomMessageId()}`;
@@ -5119,10 +5152,13 @@ export class SessionService {
 
   /** Continue a stopped or failed turn with an empty input (`chat:continue`). */
   async continueTurn(rendererId: string, onAdmitted?: () => void, onEmpty?: () => Json | Promise<Json>, validate?: () => void | Promise<void>): Promise<Json> {
+    await this.ensureNotArchivedForTurn(rendererId);
     const engineId = await this.resolveLiveSession(rendererId);
     const client = await this.client();
     return this.directories.run(async () => this.resourceRoots(rendererId), () => this.mutate(rendererId, async (): Promise<Json> => {
       this.ensureCurrentClient(client);
+      this.assertNotArchived(rendererId);
+      if (this.isSessionClosing(rendererId)) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation is closing');
       if (this.deps.state.liveSession(rendererId) !== engineId) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation closed before continuing');
       if (this.startingTurns.has(rendererId) || this.deps.state.isWorking(rendererId)) throw new IpcHandlerError('TURN_IN_PROGRESS', 'A turn is already running');
       const reply = object(await client.requestWithTimeout('session/queueSnapshot', { sessionId: engineId }, READ_TIMEOUT_MS));
@@ -5345,10 +5381,14 @@ export class SessionService {
     // terminal cannot clear the new turn while its acknowledgement is pending.
     const turnId = admission?.submissionId ?? submissionId ?? randomMessageId();
     this.ensureCurrentClient(client);
+    this.assertNotArchived(rendererId);
+    if (this.closing || this.closingSessions.has(rendererId)) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation is closing');
     await this.ensureLiveBinding(client, rendererId, engineId);
     const admit = (): void => {
       this.assertRequestOwner();
+      this.assertNotArchived(rendererId);
       if (this.pendingSessionCloses.has(rendererId)) throw new IpcHandlerError('SESSION_CLEANUP_PENDING', 'The previous session is still closing. Please retry shortly.');
+      if (this.closing || this.closingSessions.has(rendererId)) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation is closing');
       admission?.signal.throwIfAborted();
       const reserved = this.hostedTurns.get(rendererId);
       if ((reserved && reserved.token !== admission?.token) || (admission && reserved?.token !== admission.token)) throw new IpcHandlerError('TURN_IN_PROGRESS', 'A messaging turn still owns this conversation');
@@ -5529,7 +5569,8 @@ export class SessionService {
   async deliverFriendFollowUp(targetId: string, request: { id: string; originTurnId: string | null; text: string; association?:FriendContinuationAssociation; assertCurrent?():void }): Promise<{ admitted: boolean; obsolete?:boolean }> {
     if (this.closing) return { admitted: false };
     request.assertCurrent?.();
-    await this.threadRow(targetId);
+    const row = await this.threadRow(targetId);
+    if (row.archived === true) throw this.archivedError();
     const engineId = await this.resolveLiveSession(targetId);
     const client = await this.client();
     const history=await this.request('session/history',{sessionId:engineId});
@@ -5591,7 +5632,10 @@ export class SessionService {
     // asserted here because this method is the ONLY place one conversation can start
     // a turn in another.
     if (this.isSideTask(targetId)) return { ok: false, error: 'The conversation was not found' };
-    const archived = row.archived === true;
+    if (row.archived === true || this.isKnownArchived(targetId)) {
+      return { ok: false, archived: true, error: this.archivedError().message };
+    }
+    const archived = false;
     // An externally delivered message carries its human-facing text as a display
     // snapshot, exactly like a composer send: the envelope stays model-facing while
     // the transcript, the live bubble and history replay render one owner-facing text.
@@ -5630,11 +5674,17 @@ export class SessionService {
     let lead: string | undefined;
     for (let attempt = 0; attempt < MAX_TURN_TRANSITION_ATTEMPTS; attempt++) {
       if (this.closing) return { ok: false, error: 'The application is closing' };
+      if (this.isKnownArchived(targetId)) {
+        return { ok: false, archived: true, error: this.archivedError().message };
+      }
       if (this.deps.state.isWorking(targetId)) {
         const priorTurnId = this.deps.state.runningSubmissionId(targetId);
         const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, deliveryReminders);
         if (steered.ok || steered.unconfirmed || steered.removed) {
           return delegatedSteerResult(steered, archived, overridesRequested, lead);
+        }
+        if (this.isKnownArchived(targetId)) {
+          return { ok: false, archived: true, error: this.archivedError().message };
         }
         const retryableBoundaryRace = steered.refusalCode === 'no-active-turn' || steered.refusalCode === 'expected-turn-mismatch';
         if (!retryableBoundaryRace || attempt + 1 >= MAX_TURN_TRANSITION_ATTEMPTS) {
@@ -5724,6 +5774,9 @@ export class SessionService {
         return { ok: true, route: 'turn', archived, overridesApplied };
       } catch (error) {
         rollbackScopedOverride();
+        if (error instanceof IpcHandlerError && error.code === 'SESSION_ARCHIVED') {
+          return { ok: false, archived: true, error: sessionFailureMessage(error) };
+        }
         if (error instanceof IpcHandlerError && error.code === 'TURN_IN_PROGRESS' && attempt + 1 < MAX_TURN_TRANSITION_ATTEMPTS) {
           // The recipient started its own turn between the check above and the
           // admission inside `startTurn`. Loop to steer rather than fail; if that
@@ -5799,6 +5852,7 @@ export class SessionService {
     this.assertRequestOwner();
     this.assertPublicThread(rendererId);
     this.ensureCurrentClient(client);
+    this.assertNotArchived(rendererId);
     if (this.isSessionClosing(rendererId) || this.deps.state.liveSession(rendererId) !== engineId) {
       throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation closed before follow-up delivery was confirmed');
     }
@@ -5820,6 +5874,7 @@ export class SessionService {
   }
 
   async followUp(rendererId: string, payload: Record<string, Json>, hostAuthored?: { frame?: boolean }): Promise<Json> {
+    if (this.isKnownArchived(rendererId)) return { ok: false, error: this.archivedError().message };
     const text = typeof payload.text === 'string' ? payload.text : '';
     if (payload.displayMetadata != null && (!object(payload.displayMetadata) || Array.isArray(payload.displayMetadata))) return { ok: false, error: 'displayMetadata must be an object' };
     const metadata = object(payload.displayMetadata);
@@ -6124,6 +6179,8 @@ export class SessionService {
     this.deps.state.forgetSession(rendererId, 'session-deleted');
     this.deps.state.workflows.forget(rendererId);
     this.deleted.add(rendererId);
+    this.archivedSessions.delete(rendererId);
+    this.knownActiveSessions.delete(rendererId);
     this.mentionTitles.delete(rendererId);
     this.readableHistories.delete(rendererId);
     this.threadHistoryCache.invalidateSession(rendererId);
@@ -6157,6 +6214,7 @@ export class SessionService {
     if (reply.session === null) throw new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was not found');
     const row = object(reply.session);
     if (!row || row.id !== id) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned a mismatched conversation summary');
+    this.noteArchivedState(id, row.archived);
     this.deps.onThreadRow?.(row);
     return row;
   }
@@ -6170,6 +6228,8 @@ export class SessionService {
     for (const id of ids) {
       if (!id || id.startsWith('__') || this.deleted.has(id)) continue;
       this.deleted.add(id);
+      this.archivedSessions.delete(id);
+      this.knownActiveSessions.delete(id);
       this.mentionTitles.delete(id);
       this.readableHistories.delete(id);
       this.threadHistoryCache.invalidateSession(id);
@@ -6286,7 +6346,69 @@ export class SessionService {
       await this.writeThreadHostMetadata(id, hostMetadata);
     });
   }
+  private noteArchivedState(id: string, archived: unknown): void {
+    if (!id || id.startsWith('__')) return;
+    if (archived === true) {
+      this.archivedSessions.add(id);
+      this.knownActiveSessions.delete(id);
+    } else if (archived === false) {
+      this.archivedSessions.delete(id);
+      this.knownActiveSessions.add(id);
+    }
+  }
+
+  private isKnownArchived(id: string): boolean {
+    if (!id || id.startsWith('__')) return false;
+    return this.sideTasks.get(id)?.archived === true
+      || this.archivedSessions.has(id)
+      || (this.archivingSessions.get(id) ?? 0) > 0;
+  }
+
+  private archivedError(): IpcHandlerError {
+    return new IpcHandlerError('SESSION_ARCHIVED', 'The conversation is archived. Unarchive it before sending a message.');
+  }
+
+  private assertNotArchived(id: string): void {
+    if (this.isKnownArchived(id)) throw this.archivedError();
+  }
+
+  private async ensureNotArchivedForTurn(id: string): Promise<void> {
+    this.assertNotArchived(id);
+    if (!id || id.startsWith('__') || this.isSideTask(id) || this.deps.state.liveSession(id) !== undefined || this.knownActiveSessions.has(id)) {
+      return;
+    }
+    try {
+      const row = await this.threadRow(id);
+      if (row.archived === true) throw this.archivedError();
+    } catch (error) {
+      if (error instanceof IpcHandlerError && error.code === 'SESSION_ARCHIVED') throw error;
+    }
+  }
+
+  private async freezeClientQueueForArchive(id: string): Promise<void> {
+    if (this.closing || this.deleted.has(id) || id.startsWith('__') || !this.attached || this.attached.client.isClosed()) return;
+    this.archiveQueueFreezing.add(id);
+    try {
+      let snapshot: ClientQueueSnapshot | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          snapshot = await this.clientQueue.pauseAll(id, INTERRUPTED_QUEUE_REASON);
+          break;
+        } catch (error) {
+          if (attempt === 0 && error instanceof QueueMutationError && error.code === 'queue_revision_changed') continue;
+          throw error;
+        }
+      }
+      if (snapshot && snapshot.items.length > 0) this.publishClientQueue(id, snapshot);
+    } catch (error) {
+      this.deps.log?.('client-queue-archive-freeze-failed', `${id}: ${sessionFailureMessage(error)}`);
+    } finally {
+      this.archiveQueueFreezing.delete(id);
+    }
+  }
+
   setArchived(id: string, archived: boolean, displayTitle?: string): Promise<Json> {
+    if (archived) this.archivingSessions.set(id, (this.archivingSessions.get(id) ?? 0) + 1);
     return this.closingMutation(id, async (): Promise<Json> => {
       if (this.isSideTask(id)) {
         // Archiving a side conversation parks its durable registry row: the panel
@@ -6296,6 +6418,8 @@ export class SessionService {
         if (!archived) await this.deps.beforeUnarchive?.(id);
         if (archived) await this.closeLiveSession(id);
         if (!this.sideTasks.setArchived(id, archived)) throw new IpcHandlerError('SIDE_TASK_UNAVAILABLE', 'The side task is starting or closing');
+        this.noteArchivedState(id, archived);
+        if (archived) await this.freezeClientQueueForArchive(id);
         this.deps.onThreadRow?.({ id, archived });
         return { ok: true, sessionId: id, threadId: id, ...(archived ? {} : { status: 'restored' }) };
       }
@@ -6313,10 +6437,13 @@ export class SessionService {
           if (value?.threadId !== id || !['restored', 'already-active'].includes(String(value.status))) {
             throw new IpcHandlerError('ENGINE_REQUEST_FAILED', typeof value?.error === 'string' ? value.error : 'The engine returned an invalid unarchive outcome');
           }
+          this.noteArchivedState(id, false);
           this.deps.onThreadRow?.({ id, archived: false });
           return { ok: true, sessionId: id, threadId: id, status: value.status! };
         }
         if (!(reply === true || value?.archived === true)) throw new IpcHandlerError('ENGINE_REQUEST_FAILED', 'The engine did not archive the conversation');
+        this.noteArchivedState(id, true);
+        await this.freezeClientQueueForArchive(id);
         this.deps.onThreadRow?.({ id, archived: true });
         // A title update waits for active turns. Release the writer and confirm
         // the archive first; preserving a display label is not a user rename.
@@ -6329,6 +6456,11 @@ export class SessionService {
       } catch (error) {
         if (archived) throw error;
         return { ok: false, sessionId: id, threadId: id, error: sessionFailureMessage(error) };
+      }
+    }).finally(() => {
+      if (archived) {
+        const count = this.archivingSessions.get(id) ?? 0;
+        if (count <= 1) this.archivingSessions.delete(id); else this.archivingSessions.set(id, count - 1);
       }
     });
   }

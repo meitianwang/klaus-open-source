@@ -1,4 +1,5 @@
 import { object, string, type JsonObject } from '../service-types';
+import { iterateGraphemes } from '../../../shared/grapheme-truncate';
 import type { ChannelInbound, ChannelSend } from './types';
 
 export const DINGTALK_ROBOT_TOPIC = '/v1.0/im/bot/messages/get';
@@ -50,7 +51,7 @@ export function dingtalkTarget(params: ChannelSend): { id: string; group: boolea
 }
 export function dingtalkTitle(text: string): string {
   const first = text.split('\n')[0]!.replace(/^[#*\->\s]+/u, ''); let title = '';
-  for (const character of first) { if (title.length + character.length > 20) break; title += character; }
+  for (const cluster of iterateGraphemes(first)) { if (title.length + cluster.length > 20) break; title += cluster; }
   return title || 'Klaus';
 }
 export function dingtalkAck(messageId: string, callback: boolean): JsonObject {

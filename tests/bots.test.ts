@@ -6036,3 +6036,58 @@ test('Bot scheduled tasks run as isolated automation workers across first run, r
     await bots.close();
   });
 });
+
+test('ensureHomeSession verifies explicit unarchive result and falls back to a fresh home session if unarchive fails', async () => {
+  await withTempEnv(async dir => {
+    const setArchivedCalls: Array<{ id: string; archived: boolean }> = [];
+    let unarchiveSucceeds = true;
+    let homeArchived = false;
+    let createdCount = 0;
+
+    const bots = new BotsService({
+      configRoot: dir,
+      sessions: {
+        async newSession() {
+          createdCount += 1;
+          return { id: createdCount === 1 ? 'home-1' : `replacement-home-${createdCount}` };
+        },
+        async threadRow(id) {
+          return { id, archived: id === 'home-1' ? homeArchived : false };
+        },
+        async setArchived(id, archived): Promise<Json> {
+          setArchivedCalls.push({ id, archived });
+          if (!unarchiveSucceeds) {
+            return { ok: false, sessionId: id, threadId: id, error: 'restore failed' };
+          }
+          if (id === 'home-1') homeArchived = archived;
+          return { ok: true, sessionId: id, threadId: id, status: 'restored' };
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async rename() { return null; },
+      },
+    });
+
+    const { bot } = await bots.create({ name: 'Home Unarchive Bot', role: 'Coordinator' });
+    const seeded = await bots.ensureHomeSession(bot.id);
+    assert.equal(seeded.sessionId, 'home-1');
+
+    // Case 1: home session is archived and explicit unarchive succeeds -> reuses home-1.
+    homeArchived = true;
+    unarchiveSucceeds = true;
+    const restored = await bots.ensureHomeSession(bot.id);
+    assert.equal(restored.sessionId, 'home-1');
+    assert.deepEqual(setArchivedCalls, [{ id: 'home-1', archived: false }]);
+
+    // Case 2: home session is archived and explicit unarchive fails -> creates a new home session instead of reusing archived id.
+    homeArchived = true;
+    unarchiveSucceeds = false;
+    const replaced = await bots.ensureHomeSession(bot.id);
+    assert.notEqual(replaced.sessionId, 'home-1');
+    assert.equal(replaced.sessionId, 'replacement-home-2');
+    assert.equal(replaced.bot.homeSessionId, 'replacement-home-2');
+
+    await bots.close();
+  });
+});

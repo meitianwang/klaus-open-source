@@ -1062,6 +1062,41 @@ h.test('a side task without a readable rollout keeps the in-memory snapshot fall
   assert(f.client.sent('session/history').length >= 1, 'the snapshot fallback served the read');
 });
 
+h.test('archiving a side task freezes queued drafts, blocks sends while archived, and preserves drafts on unarchive', async () => {
+  const { service, client, state } = fixture();
+  const id = await create(service);
+  state.markTurnRunning(id, 'side-turn-1');
+  const added = object(await service.clientQueueAdd(id, {
+    id: 'side-draft-1',
+    item: { text: 'Queued side follow-up', displayText: 'Queued side follow-up' },
+  }))!;
+  assertEqual(added.ok, true, 'side task accepts queued draft while running');
+
+  const archived = object(await service.setArchived(id, true))!;
+  assertEqual(archived.ok, true, 'side task archive succeeds');
+
+  const frozenReply = object(await service.clientQueueSnapshot(id))!;
+  const frozen = object(frozenReply.snapshot)!;
+  const items = (frozen.items as Array<Record<string, Json>>) ?? [];
+  assertEqual(items.length, 1, 'archiving a side task keeps its queued draft');
+  assertEqual(items[0]?.id, 'side-draft-1', 'side task draft identity is preserved');
+  assertEqual(frozen.interrupted, true, 'archiving a side task freezes its queued draft');
+
+  const sendErr = await assertRejects(
+    () => service.send(id, { text: 'Direct send to archived side task' }),
+    'direct send to archived side task is rejected',
+  ) as { code?: string };
+  assertEqual(sendErr.code, 'SESSION_ARCHIVED', 'archived side task rejects send with SESSION_ARCHIVED');
+  assertEqual(client.sent('turn/submit').length, 0, 'archived side task starts no turn');
+
+  const unarchived = object(await service.setArchived(id, false))!;
+  assertEqual(unarchived.ok, true, 'unarchiving side task succeeds');
+  const restoredReply = object(await service.clientQueueSnapshot(id))!;
+  const restored = object(restoredReply.snapshot)!;
+  assertEqual(((restored.items as Json[]) ?? []).length, 1, 'unarchiving side task preserves frozen draft');
+  assertEqual(restored.interrupted, true, 'frozen draft stays paused after side task unarchive');
+});
+
 void (async () => {
   const code = await h.finish(join(__dirname, 'session-side-tasks-result.json'), 'session-side-tasks');
   for (const { root, service } of fixtures) { await service.shutdown(); rmSync(root, { recursive: true, force: true }); }

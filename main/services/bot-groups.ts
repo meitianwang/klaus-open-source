@@ -6,6 +6,7 @@ import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import {
   decodeValidatedBotAvatarDataUrl,
@@ -109,7 +110,7 @@ function describeGroupToolActivity(toolName: string, input: JsonObject, isZh: bo
   }
   const normalized = effectiveName.replace(/^(?:threads|media|cron|visuals)(?:__|\.)/i, '');
   const shortTitle = typeof effectiveInput.title === 'string' && effectiveInput.title.trim()
-    ? `：${effectiveInput.title.trim().slice(0, 32)}`
+    ? `：${truncateByGraphemes(effectiveInput.title.trim(), 32)}`
     : '';
   switch (normalized) {
     case 'list_projects':

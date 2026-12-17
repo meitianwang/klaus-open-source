@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { CollaborationExecution, CollaborationRequest } from '../../contracts/team-collaboration';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import type { ClientEvent } from '../engine/protocol';
 import { IpcHandlerError } from '../ipc/registry';
 import { CollaborationCloud, CollaborationHttpError, id, invitationUrl, record, validateRequest, type AccountScope } from './team-collaboration/cloud';
@@ -371,7 +372,7 @@ export class TeamCollaborationService {
         const latestAgent = await this.agents.resolve(latest.member.agent!.runtimeReference);
         if (latestAgent.runtimeReference !== agent.runtimeReference || latestAgent.definitionHash !== agent.definitionHash) throw new IpcHandlerError('CONFLICT', 'The selected local agent changed while starting; review it again');
         const agentProfile = { name: agent.name, ...(agent.definition ? { definition: model ? { ...agent.definition, model: 'inherit' } : agent.definition } : {}) };
-        const session = record(await this.deps.sessions.newSession({ workdir: null, localWorkdir: directory, title: context.title.slice(0, 300),
+        const session = record(await this.deps.sessions.newSession({ workdir: null, localWorkdir: directory, title: truncateByGraphemes(context.title, 300),
           agentProfile, ...(model ? { modelOverride: model } : {}),
           hostMetadata: { collaboration: { projectId: project?.id ?? null, issueId: issue?.id ?? null, discussionId: discussion?.id ?? null, executionId: execution.id, accountId: scope.account.id } } }));
         row!.sessionId = id(session.id, 'sessionId'); this.store.save(row!);

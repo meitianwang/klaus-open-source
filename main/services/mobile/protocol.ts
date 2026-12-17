@@ -1,4 +1,5 @@
 import { isNativeMediaSource, mediaInputMime } from '../../../shared/media-input';
+import { truncateByGraphemes } from '../../../shared/grapheme-truncate';
 import { timingSafeEqual } from 'node:crypto';
 import { MODEL_SOURCES, validModelSelection } from '../session-store';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -82,7 +83,7 @@ export function workspaceId(value: unknown): string | null {
 export function title(value: unknown): string {
   const text = required(value, 'title').trim();
   if (Buffer.byteLength(text) > 512) throw new MobileError(413, 'payload_too_large', 'title is too long');
-  return [...text].slice(0, 160).join('');
+  return truncateByGraphemes(text, 160);
 }
 export function messageText(value: unknown, hasMedia: boolean): string {
   if (value !== undefined && value !== null && typeof value !== 'string') throw badRequest('text must be a string');

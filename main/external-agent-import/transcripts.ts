@@ -9,6 +9,7 @@ import { checkCancelled } from '../services/download';
 import { UnreadableSourceError } from '../services/extensions/acquisition';
 import { object, string, type JsonObject } from '../services/service-types';
 import { pathInside } from '../services/workspaces';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import {
   isCodexScratchOrWorktreePath,
   loadCodexStoreSnapshot,
@@ -56,8 +57,7 @@ export function timestampMs(value: unknown): number | undefined {
   return Number.isSafeInteger(result) && result >= 0 && result <= 253402300799999 ? result : undefined;
 }
 function clipped(text: string, length: number): string {
-  const chars = [...text];
-  return chars.length <= length ? text : chars.slice(0, length - 3).join('') + '...';
+  return truncateByGraphemes(text, length, { ellipsis: '...' });
 }
 export function normalizeCustomMentionLinks(text: string): string {
   return text.replace(/\[(@[^\]\r\n]+)\]\((?:plugin|app|skill):\/\/[^)\s]+\)/g, '$1');

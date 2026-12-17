@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, join, resolve, sep } from 'node:path';
 import type { Json } from '../ipc/contract';
 import type { BotReference } from '../../shared/composer-reference-scan';
+import { truncateByGraphemes } from '../../shared/grapheme-truncate';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
@@ -471,7 +472,7 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
     for (const raw of list) {
       const row = object(raw);
       const id = typeof row?.id === 'string' && row.id.trim() ? row.id.trim().slice(0, 80) : '';
-      const title = typeof row?.title === 'string' && row.title.trim() ? row.title.trim().slice(0, 200) : '';
+      const title = typeof row?.title === 'string' && row.title.trim() ? truncateByGraphemes(row.title.trim(), 200) : '';
       if (!id || !title) continue;
       const status: BotItemStatus = isBotItemStatus(row?.status) ? row.status : 'working';
       const summary = typeof row?.summary === 'string' ? row.summary.trim().slice(0, 2000) : '';
@@ -1588,8 +1589,15 @@ export class BotsService {
           const row = await this.deps.sessions.threadRow(existing.homeSessionId);
           if (!row) {
             reusable = false;
-          } else if (row.archived === true && this.deps.sessions.setArchived) {
-            await this.deps.sessions.setArchived(existing.homeSessionId, false);
+          } else if (row.archived === true) {
+            if (!this.deps.sessions.setArchived) {
+              reusable = false;
+            } else {
+              const restored = object(await this.deps.sessions.setArchived(existing.homeSessionId, false));
+              if (restored?.ok !== true) {
+                reusable = false;
+              }
+            }
           }
         } catch {
           reusable = false;
@@ -2124,7 +2132,7 @@ export class BotsService {
     const existing = existingId ? current.find(item => item.id === existingId) ?? null : null;
 
     const title = typeof payload.title === 'string' && payload.title.trim()
-      ? payload.title.trim().slice(0, 200)
+      ? truncateByGraphemes(payload.title.trim(), 200)
       : (existing?.title ?? '');
     if (!title) {
       throw new IpcHandlerError('INVALID_ARGUMENT', 'Item title is required');
@@ -2281,8 +2289,8 @@ export class BotsService {
       ? info.hostName.trim()
       : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
     const derivedTitle = (typeof info.title === 'string' && info.title.trim())
-      ? info.title.trim().slice(0, 160)
-      : info.prompt.trim().split('\n')[0]!.slice(0, 120) || ref.threadId;
+      ? truncateByGraphemes(info.title.trim(), 160)
+      : truncateByGraphemes(info.prompt.trim().split('\n')[0]!, 120) || ref.threadId;
     const originSessionId = (typeof info.callerSessionId === 'string' && info.callerSessionId.trim())
       ? info.callerSessionId.trim()
       : (bot.homeSessionId ?? '');
@@ -3921,11 +3929,14 @@ export class BotsService {
           attemptedTargets.add(latestBot.homeSessionId);
           delivered = await attemptDelivery(latestBot.homeSessionId);
         }
-        if (!delivered.ok && isMissingConversationError(delivered.error) && this.deps.sessions.threadRow) {
+        if (!delivered.ok && (isMissingConversationError(delivered.error) || delivered.archived === true) && this.deps.sessions.threadRow) {
           const ensured = await this.ensureHomeSession(latestBot.id);
-          if (ensured.sessionId && !attemptedTargets.has(ensured.sessionId)) {
+          const restoredHome = delivered.archived === true && ensured.sessionId === latestBot.homeSessionId;
+          if (ensured.sessionId && (!attemptedTargets.has(ensured.sessionId) || restoredHome)) {
             attemptedTargets.add(ensured.sessionId);
-            this.workerLifecycle.retargetOriginSession(latestBot.id, primaryTarget, ensured.sessionId);
+            if (ensured.sessionId !== primaryTarget) {
+              this.workerLifecycle.retargetOriginSession(latestBot.id, primaryTarget, ensured.sessionId);
+            }
             delivered = await attemptDelivery(ensured.sessionId);
           }
         }

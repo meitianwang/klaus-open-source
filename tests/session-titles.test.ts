@@ -5,9 +5,14 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { requestAcknowledged, type AcknowledgedClient } from '../main/engine/acknowledged';
 import {
-  applySessionTitles, generatedSessionTitle, normalizeSessionTitle, readSessionTitle,
-  SessionTitles, TITLE_RETRY_INTERVAL_MS, truncateSessionTitle, visibleSeedText,
+  applySessionTitles, generatedSessionTitle, initialTitlePrompt, normalizeSessionTitle, readSessionTitle,
+  SessionTitles, TITLE_PROMPT_MAX_BYTES, TITLE_RETRY_INTERVAL_MS, truncateSessionTitle, visibleSeedText,
 } from '../main/services/session-titles';
+import { graphemeLength, splitGraphemes, truncateByGraphemes } from '../shared/grapheme-truncate';
+import { notificationSummary } from '../main/services/notifications';
+import { sanitizeMobilePushLabel } from '../main/services/mobile/push';
+import { dingtalkTitle } from '../main/services/channels/dingtalk-wire';
+import { transcriptTitle } from '../main/external-agent-import/transcripts';
 import { withSettingsDb, withSettingsTransaction } from '../main/services/settings';
 import { Harness, assert, assertDeepEqual, assertEqual, assertRejects } from './harness';
 
@@ -661,5 +666,94 @@ h.test('a timed-out initial generation keeps the provisional message title and r
 function emptyReply(): Row {
   return { generatedTitle: { threadId: 'thread', title: { title: null, persisted: false } } };
 }
+
+function assertWellFormedUnicode(value: string, label: string): void {
+  assert(!value.includes('\uFFFD'), `${label} contains no replacement character U+FFFD`);
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = value.charCodeAt(i + 1);
+      assert(next >= 0xDC00 && next <= 0xDFFF, `${label} has no unpaired high surrogate at index ${i}`);
+      i += 1;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      assert(false, `${label} has no unpaired low surrogate at index ${i}`);
+    }
+  }
+}
+
+h.test('grapheme truncation preserves surrogate pairs, ZWJ emoji, skin tones, flags, combining marks, and CJK/ASCII mixes across title entry points', () => {
+  const family = '👨‍👩‍👧‍👦';
+  const waveSkin = '👋🏽';
+  const flagCn = '🇨🇳';
+  const flagUs = '🇺🇸';
+  const combiningE = 'e\u0301';
+  const grin = '😀';
+
+  // Exact grapheme-cluster truncation across all complex Unicode classes.
+  const samples = [
+    { label: 'surrogate pairs', unit: grin },
+    { label: 'ZWJ family emoji', unit: family },
+    { label: 'skin-tone modifier', unit: waveSkin },
+    { label: 'regional-indicator flag CN', unit: flagCn },
+    { label: 'regional-indicator flag US', unit: flagUs },
+    { label: 'combining diacritic', unit: combiningE },
+  ];
+
+  for (const { label, unit } of samples) {
+    const input61 = unit.repeat(61);
+    const out60 = truncateSessionTitle(input61)!;
+    assertEqual(out60, `${unit.repeat(59)}…`, `${label} truncates to 59 clusters + ellipsis`);
+    assertEqual(graphemeLength(out60), 60, `${label} output counts 60 grapheme clusters`);
+    assertWellFormedUnicode(out60, label);
+
+    const input60 = unit.repeat(60);
+    assertEqual(truncateSessionTitle(input60), input60, `${label} at exact 60-cluster boundary is unchanged`);
+
+    // 300-cluster no-ellipsis title cap (used by newSession, channels/turns, team-collaboration).
+    const input305 = `任务${unit.repeat(303)}`;
+    const out300 = truncateByGraphemes(input305, 300);
+    assertEqual(graphemeLength(out300), 300, `${label} 300-cluster cap keeps exact cluster count`);
+    assertEqual(out300, `任务${unit.repeat(298)}`, `${label} 300-cluster cap never splits final cluster`);
+    assertWellFormedUnicode(out300, `${label} 300`);
+  }
+
+  // Mixed CJK + ASCII + ZWJ + flags + skin-tone + combining marks.
+  const mixedClusters = ['发布', ' ', 'Release', ' ', family, waveSkin, flagCn, flagUs, combiningE, grin];
+  const mixed = mixedClusters.join('');
+  // Total clusters: '发','布',' ','R','e','l','e','a','s','e',' ', family, waveSkin, flagCn, flagUs, combiningE, grin = 17
+  assertEqual(splitGraphemes(mixed).length, 17, 'mixed string splits into 17 grapheme clusters');
+  const mixed15 = truncateByGraphemes(mixed, 15, { ellipsis: '…' });
+  assertEqual(mixed15, `发布 Release ${family}${waveSkin}${flagCn}…`, 'mixed truncation stops cleanly on cluster boundary');
+  assertWellFormedUnicode(mixed15, 'mixed15');
+
+  // Other migrated title entry points keep their own max-length and ellipsis conventions.
+  const notifOut = notificationSummary(`${flagCn.repeat(10)}`, 5);
+  assertEqual(notifOut, `${flagCn.repeat(4)}…`, 'notificationSummary preserves limit and ellipsis');
+  assertWellFormedUnicode(notifOut, 'notificationSummary');
+
+  const pushOut = sanitizeMobilePushLabel(`${waveSkin.repeat(10)}`, 6)!;
+  assertEqual(pushOut, `${waveSkin.repeat(5)}…`, 'sanitizeMobilePushLabel preserves limit and ellipsis');
+  assertWellFormedUnicode(pushOut, 'sanitizeMobilePushLabel');
+
+  const importOut = transcriptTitle(`${family.repeat(125)}`);
+  assertEqual(importOut, `${family.repeat(117)}...`, 'transcriptTitle preserves 120-cluster cap and three-dot ellipsis');
+  assertWellFormedUnicode(importOut, 'transcriptTitle');
+
+  const dtOut = dingtalkTitle(`${family}${family}`);
+  assertEqual(dtOut, family, 'dingtalkTitle keeps UTF-16 <= 20 without splitting a ZWJ cluster');
+  assertWellFormedUnicode(dtOut, 'dingtalkTitle');
+
+  // initialTitlePrompt byte-bounds without cutting a multi-byte grapheme cluster in half.
+  const promptPrefix = 'A'.repeat(TITLE_PROMPT_MAX_BYTES - 4);
+  const promptInput = `${promptPrefix}${family}`;
+  const promptOut = initialTitlePrompt(promptInput);
+  assertEqual(promptOut, promptPrefix, 'initialTitlePrompt drops whole ZWJ cluster instead of splitting its code points');
+  assertWellFormedUnicode(promptOut, 'initialTitlePrompt');
+
+  // Safe fallback when Intl.Segmenter is unavailable (segmenter = null): never produces lone surrogates.
+  const fallbackOut = truncateByGraphemes(`${grin.repeat(5)}`, 4, { ellipsis: '…' }, null);
+  assertEqual(fallbackOut, `${grin.repeat(3)}…`, 'code-point fallback keeps surrogate pairs intact');
+  assertWellFormedUnicode(fallbackOut, 'fallback');
+});
 
 void h.finish(join(__dirname, 'session-titles-result.json'), 'session-titles').then(code => { process.exitCode = code; });

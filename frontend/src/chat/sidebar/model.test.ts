@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { graphemeLength, truncateByGraphemes } from '../../../../shared/grapheme-truncate'
 import type { SessionInfo } from '../engine-events'
 import { applyProvisionalSessionTitle, automationSourceLabel, isPinnedSession, isPlaceholderSessionTitle, mergeSidebarSessionSnapshot, partitionSidebarSessions, preserveVisibleSessionTitle, provisionalSessionTitle, sessionTitleForCurrentSession, shouldDiscardEmptySessionOnLeave } from './model'
 
@@ -183,4 +184,35 @@ test('an admitted turn protects a placeholder session from empty-shell recycling
   }
   expect(shouldDiscardEmptySessionOnLeave(session('admitted', { title: 'Chat' }), empty)).toBe(true)
   expect(shouldDiscardEmptySessionOnLeave(session('admitted', { title: 'Chat' }), { ...empty, hasSubmittedTurn: true })).toBe(false)
+})
+
+test('provisionalSessionTitle truncates by grapheme clusters without splitting emoji, flags, skin tones, or combining marks', () => {
+  const cases = [
+    { name: 'surrogate pair', unit: '😀' },
+    { name: 'ZWJ family', unit: '👨‍👩‍👧‍👦' },
+    { name: 'skin-tone modifier', unit: '👋🏽' },
+    { name: 'regional flag', unit: '🇨🇳' },
+    { name: 'combining diacritic', unit: 'e\u0301' },
+  ]
+  for (const { unit } of cases) {
+    const exact60 = unit.repeat(60)
+    expect(provisionalSessionTitle(exact60)).toBe(exact60)
+
+    const over61 = unit.repeat(61)
+    const truncated = provisionalSessionTitle(over61)!
+    expect(truncated).toBe(`${unit.repeat(59)}…`)
+    expect(graphemeLength(truncated)).toBe(60)
+    expect(truncated).not.toContain('\uFFFD')
+    // Ensure no unpaired UTF-16 surrogates.
+    expect(encodeURIComponent(truncated).length).toBeGreaterThan(0)
+  }
+
+  const mixed = `项目进展 Review ${'👨‍👩‍👧‍👦👋🏽🇨🇳e\u0301'.repeat(20)}`
+  const mixedTitle = provisionalSessionTitle(mixed)!
+  expect(graphemeLength(mixedTitle)).toBe(60)
+  expect(mixedTitle.endsWith('…')).toBe(true)
+  expect(encodeURIComponent(mixedTitle).length).toBeGreaterThan(0)
+
+  // Verify safe fallback when Intl.Segmenter is absent.
+  expect(truncateByGraphemes('😀😀😀😀😀', 4, { ellipsis: '…' }, null)).toBe('😀😀😀…')
 })

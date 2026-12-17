@@ -2,6 +2,7 @@ import { IpcHandlerError } from '../../ipc/registry';
 import type { Json } from '../../ipc/contract';
 import type { SessionService } from '../../sessions/service';
 import { SerialMutations, object, string, type JsonObject } from '../service-types';
+import { truncateByGraphemes } from '../../../shared/grapheme-truncate';
 import { channelDefinition } from './types';
 import type { ChannelTurnInput } from './service';
 
@@ -192,7 +193,7 @@ export class ChannelTurns {
           ...(ownerBot ? { botId: ownerBot.id } : {}) };
         row = object(await this.deps.sessions.newSession({
           ...(ownerBot ? { localWorkdir: ownerBot.botDir, orchestrationModeOverride: false, ultraModeOverride: false } : {}),
-          title: `${definition.name} · ${string(context.senderLabel) || string(context.targetId)}`.slice(0, 300),
+          title: truncateByGraphemes(`${definition.name} · ${string(context.senderLabel) || string(context.targetId)}`, 300),
           hostMetadata: {
             threadSource: 'channel',
             channel: binding,

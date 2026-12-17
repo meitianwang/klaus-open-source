@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { truncateByGraphemes } from '../../../shared/grapheme-truncate';
 
 export type MobilePushKind = 'done' | 'failed' | 'permission' | 'elicitation' | 'question';
 export type MobilePushPermissionPreview = {
@@ -27,8 +28,7 @@ export function sanitizeMobilePushLabel(value: unknown, maxLength: number): stri
   if (typeof value !== 'string') return undefined;
   const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return undefined;
-  const chars = [...cleaned];
-  return chars.length > maxLength ? chars.slice(0, maxLength - 1).join('') + '…' : cleaned;
+  return truncateByGraphemes(cleaned, maxLength, { ellipsis: '…' });
 }
 
 export function sanitizeMobilePushPreviewText(value: unknown, maxLength = 240): string | undefined {
@@ -40,8 +40,7 @@ export function sanitizeMobilePushPreviewText(value: unknown, maxLength = 240): 
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   if (!cleaned) return undefined;
-  const chars = [...cleaned];
-  return chars.length > maxLength ? chars.slice(0, maxLength - 1).join('') + '…' : cleaned;
+  return truncateByGraphemes(cleaned, maxLength, { ellipsis: '…' });
 }
 const MAX_PENDING = 128;
 const MAX_OUTBOX_BYTES = 256 * 1024;

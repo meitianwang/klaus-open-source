@@ -4,6 +4,7 @@ import { IpcHandlerError } from '../ipc/registry';
 import { requestAcknowledged, type AcknowledgedClient } from '../engine/acknowledged';
 import { DELEGATION_TAG, DELEGATION_TAG_OPEN, parseDelegationEnvelope } from '../../contracts/thread-delegation';
 import { scannableReferenceTokens } from '../../shared/composer-reference-scan';
+import { iterateGraphemes, truncateByGraphemes } from '../../shared/grapheme-truncate';
 import { withSettingsDb, withSettingsTransaction } from './settings';
 
 type Row = Record<string, Json>;
@@ -131,9 +132,7 @@ function failureDetail(error: unknown): string {
 export function truncateSessionTitle(value: string, max: number = TITLE_MAX_CHARS): string | undefined {
   const collapsed = value.trim().replace(/\s+/gu, ' ');
   if (!collapsed) return undefined;
-  const chars = Array.from(collapsed);
-  if (chars.length <= max) return collapsed;
-  return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+  return truncateByGraphemes(collapsed, max, { ellipsis: '…', trimEndBeforeEllipsis: true });
 }
 
 function hasSettledTitle(record: SessionTitleRecord | undefined): boolean {
@@ -190,12 +189,12 @@ export function visibleSeedText(value: string): string {
   return text + withoutContext.slice(cursor);
 }
 
-/** Bound the user content in UTF-8 bytes without splitting a Unicode character. */
+/** Bound the user content in UTF-8 bytes without splitting a grapheme cluster. */
 export function initialTitlePrompt(input: string): string {
   let text = ''
-  for (const char of input.trim()) {
-    if (Buffer.byteLength(text + char, 'utf8') > TITLE_PROMPT_MAX_BYTES) break
-    text += char
+  for (const cluster of iterateGraphemes(input.trim())) {
+    if (Buffer.byteLength(text + cluster, 'utf8') > TITLE_PROMPT_MAX_BYTES) break
+    text += cluster
   }
   return text
 }
