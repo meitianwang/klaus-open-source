@@ -254,15 +254,12 @@ export class ExternalAgentImportService {
             const servers = source.servers;
             if (!Object.keys(servers).length) throw new Error('No supported MCP servers found for ' + provider.name);
             if (cwd) {
-              const current = await this.deps.mcp.scopeList('project', { cwd });
-              if (!Array.isArray(current)) throw new Error(errorMessage(object(current).error) || 'Project MCP scope is unavailable');
-              const existing = new Set(current.map(row => string(object(row).name)));
               let count = 0;
               for (const [name, config] of Object.entries(servers)) {
-                if (existing.has(name)) continue;
-                const result = object(await this.deps.mcp.scopeMutate('project', 'create', { cwd, name, config }));
-                if (result.ok === true) { count++; existing.add(name); }
-                else errors.push(provider.name + ' MCP ' + name + ': ' + errorMessage(result.error));
+                const result = object(await this.deps.mcp.scopeMutate('project', 'import', { cwd, name, config }));
+                if (result.ok === true) {
+                  if (!result.skipped) count++;
+                } else errors.push(provider.name + ' MCP ' + name + ': ' + errorMessage(result.error));
               }
               if (count) { add(type, 1); mcpChanged = true; }
             } else {

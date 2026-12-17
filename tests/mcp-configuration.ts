@@ -88,13 +88,30 @@ export function registerMcpConfigurationTests(h: Harness, freshRoot: () => strin
       const count = f.calls.length; assertEqual(object(await f.service.toggle({ name: 'alpha', enabled: 'yes' })).ok, false, 'boolean validation'); assertEqual(f.calls.length, count, 'no engine request for invalid boolean');
     } finally { await f.service.close(); }
   });
+  h.test('MCP import compares full declarations and never includes values in conflicts', async () => {
+    const remote = { type: 'http', url: 'https://example.test/mcp', headers: { A: 'one', B: 'fixture-only' }, oauth: { scopes: ['read'] } };
+    const local = { command: 'node', env: { A: 'one' }, disabledTools: ['a', 'b'] };
+    const f = fixture(freshRoot(), { mcpServers: { local, remote } });
+    try {
+      const same = await invoke(f.registry, 'mcp:import', { json: JSON.stringify({
+        local: { ...local, type: 'stdio', args: [], enabled: true, disabledTools: ['b', 'a'] },
+        remote: { ...remote, headers: { B: 'fixture-only', A: 'one' }, protocol: 'auto' },
+      }) });
+      assertDeepEqual(same, { ok: true, imported: [], errors: [] }, 'equivalent entries skip');
+      for (const changed of [{ headers: {} }, { oauth: {} }, { enabled: false }, { alwaysLoad: true }, { timeout: 900 }, { disabledTools: ['write'] }]) {
+        const result = await invoke(f.registry, 'mcp:import', { json: JSON.stringify({ remote: { ...remote, ...changed } }) });
+        assertDeepEqual(result, { ok: false, imported: [], errors: ['remote: already exists with a different configuration'] }, 'safe conflict');
+      }
+      assertEqual(f.changes.length, 0, 'no rewrite or reload');
+    } finally { await f.service.close(); }
+  });
   h.test('MCP imports keep duplicate definitions and report partial failures without inventing imported rows', async () => {
     const f = fixture(freshRoot(), { mcpServers: { taken: { command: 'keep' } } });
     try {
       assertDeepEqual(await f.service.importJson({ json: '{' }), { ok: false, imported: [], errors: ['Invalid JSON'] }, 'syntax failure');
       assertDeepEqual(await f.service.importJson({ json: '[]' }), { ok: false, imported: [], errors: ['Expected mcpServers object'] }, 'shape failure');
       assertDeepEqual(await f.service.importJson({ json: '{"mcpServers":{"fresh":{"command":"new"},"taken":{"command":"other"},"bad name":{}}}' }),
-        { ok: false, imported: ['fresh'], errors: ['taken: already exists', 'bad name: invalid name'] }, 'partial import result');
+        { ok: false, imported: ['fresh'], errors: ['taken: already exists with a different configuration', 'bad name: invalid name'] }, 'partial import result');
       assertEqual(object(object(f.values().mcpServers).taken).command, 'keep', 'old declaration survives');
       f.refuse(true); const result = object(await f.service.importJson({ json: '{"never":{"command":"no"}}' }));
       assertDeepEqual(result.imported, [], 'failed durable write cannot claim an imported row'); assertEqual(object(f.values().mcpServers).never, undefined, 'no phantom server');

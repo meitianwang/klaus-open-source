@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Json } from '../../ipc/contract';
 import { IpcHandlerError } from '../../ipc/registry';
 import { DirectoryMutations } from '../extensions/directory-mutations';
@@ -23,7 +24,7 @@ export interface McpConfigurationDeps {
 }
 interface ConfigSnapshot { values: JsonObject; version: string }
 type Scope = 'project' | 'local';
-type Mutation = 'create' | 'update' | 'toggle' | 'remove';
+type Mutation = 'import' | 'create' | 'update' | 'toggle' | 'remove';
 const NAME_ERROR = 'Invalid name: only letters, numbers, hyphens, underscores';
 const record = (value: unknown): value is JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value);
 const rows = (servers: JsonObject, user = false): JsonObject[] => Object.entries(servers).map(([name, config]) => ({ name, config, ...(user ? { enabled: enabled(config) } : {}) }));
@@ -36,6 +37,32 @@ function table(value: unknown, label: string): JsonObject {
   if (value === undefined) return {};
   if (!record(value)) throw new Error('Invalid ' + label + ' object');
   return structuredClone(value);
+}
+
+// Compare the complete declaration inside the mutation, before display redaction.
+// Preserve unfamiliar options so they cannot silently collapse into a duplicate.
+function comparableServer(entry: JsonObject): JsonObject {
+  const config = { ...entry };
+  if (config.type === undefined) config.type = 'stdio';
+  if (config.enabled === true) delete config.enabled;
+  if (config.alwaysLoad === false) delete config.alwaysLoad;
+  if (config.required === false) delete config.required;
+  if (config.protocol === 'auto') delete config.protocol;
+  if (Array.isArray(config.disabledTools) && config.disabledTools.every(tool => typeof tool === 'string')) {
+    config.disabledTools = [...new Set(config.disabledTools)].sort();
+    if (!config.disabledTools.length) delete config.disabledTools;
+  }
+  if (config.type === 'stdio' && Array.isArray(config.args) && !config.args.length) delete config.args;
+  const map = config.type === 'stdio' ? 'env' : 'headers';
+  const values = config[map];
+  if (record(values) && !Object.keys(values).length) delete config[map];
+  return config;
+}
+
+function importConflict(name: string, previous: Json, incoming: Json): string | undefined {
+  if (record(previous) && record(incoming) && serverConfig(name, previous) && serverConfig(name, incoming)
+    && isDeepStrictEqual(comparableServer(previous), comparableServer(incoming))) return undefined;
+  return name + ': already exists with a different configuration';
 }
 
 /** Config ownership stays split: engine user/local sections and a project-owned JSON file. */
@@ -145,7 +172,10 @@ export class McpConfigurationService {
       const snapshot = await this.snapshot(), servers = table(snapshot.values.mcpServers, 'mcpServers'), errors: string[] = [];
       for (const [name, config] of Object.entries(candidates)) {
         if (!validServerName(name)) errors.push(name + ': invalid name');
-        else if (Object.hasOwn(servers, name)) errors.push(name + ': already exists');
+        else if (Object.hasOwn(servers, name)) {
+          const conflict = importConflict(name, servers[name]!, config);
+          if (conflict) errors.push(conflict);
+        }
         else { own(servers, name, config); imported.push(name); }
       }
       if (imported.length) { await this.write(snapshot, [{ keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' }]); await this.refresh(); }
@@ -175,7 +205,8 @@ export class McpConfigurationService {
     let cwd = '';
     return this.run(async () => {
       const name = string(payload.name), config = structuredClone(payload.config === undefined ? {} : payload.config);
-      if (mutation === 'create') { if (!name) throw new Error('name is required'); if (!validServerName(name)) throw new Error(NAME_ERROR); }
+      const creating = mutation === 'create' || mutation === 'import';
+      if (creating) { if (!name) throw new Error('name is required'); if (!validServerName(name)) throw new Error(NAME_ERROR); }
       if (mutation === 'toggle' && typeof payload.enabled !== 'boolean') throw new Error('enabled must be a boolean');
       // A workspace-scoped mutation writes the group's primary folder, the same
       // root its sessions resolve their project config from.
@@ -188,8 +219,12 @@ export class McpConfigurationService {
       const snapshot = scope === 'local' ? await this.snapshot() : undefined;
       const servers = snapshot ? this.local(snapshot.values, cwd) : await this.project(cwd);
       const present = Object.hasOwn(servers, name);
+      if (mutation === 'import' && present) {
+        const conflict = importConflict(name, servers[name]!, config);
+        return conflict ? failed(conflict) : { ok: true, skipped: true };
+      }
       if (mutation === 'create' && present) throw new Error('MCP server "' + name + '" already exists');
-      if (mutation !== 'create' && !present) throw missingServer(name);
+      if (!creating && !present) throw missingServer(name);
       if (mutation !== 'remove' && mutation !== 'toggle' && scope === 'local' && !serverConfig(name, config)) throw new Error('invalid MCP server "' + name + '": need a "command" (stdio) or "url" (http/sse) field');
       if (mutation === 'remove') delete servers[name];
       else if (mutation === 'toggle') {

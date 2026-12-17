@@ -73,7 +73,9 @@ void (async () => {
       assert.equal(result.mcpChanged, true); assert.deepEqual(result.imported, { MCP_SERVER_CONFIG: 1 });
       assert.deepEqual(f.hooks(), { PreToolUse: [{ matcher: 'existing' }] }); assert.deepEqual(f.values.mcpServers, { fixture: { command: 'fixture-only' } });
       assert.equal(f.changes.filter(change => change === 'mcp').length, 1);
-      const again = object(await f.service.import({ items: [item('MCP_SERVER_CONFIG')] })); assert.equal(again.changed, false); assert.equal(again.ok, false); assert.match(String(again.errors), /already exists/);
+      const again = object(await f.service.import({ items: [item('MCP_SERVER_CONFIG')] })); assert.equal(again.changed, false); assert.equal(again.ok, true); assert.deepEqual(again.errors, []);
+      assert.equal(again.mcpChanged, false);
+      assert.equal(f.changes.filter(change => change === 'mcp').length, 1);
     } finally { await f.close(); }
   });
   await h.test('plugin enablement keys alone cannot prove an installed source plugin', async () => {
@@ -540,6 +542,17 @@ void (async () => {
       assert.equal(object(await f.service.import({ items: [project] })).ok, true);
       assert.deepEqual(JSON.parse(await readFile(join(f.ws, '.klaus/mcp.json'), 'utf8')), { mcpServers: { projectServer: { command: 'node', args: ['project.js'] } } });
       assert.equal(f.values.mcpServers, undefined);
+      const repeated = object(await f.service.import({ items: [project] }));
+      assert.equal(repeated.ok, true);
+      assert.equal(repeated.changed, false);
+      assert.equal(repeated.mcpChanged, false);
+      await put(join(f.ws, '.mcp.json'), JSON.stringify({ mcpServers: { projectServer: { command: 'node', args: ['project.js'], env: { VALUE: 'private-fixture-value' } } } }));
+      const conflict = object(await f.service.import({ items: [project] }));
+      assert.equal(conflict.ok, false);
+      assert.equal(conflict.changed, false);
+      assert.match(String(conflict.errors), /different configuration/);
+      assert.doesNotMatch(JSON.stringify(conflict), /private-fixture-value/);
+      assert.deepEqual(JSON.parse(await readFile(join(f.ws, '.klaus/mcp.json'), 'utf8')), { mcpServers: { projectServer: { command: 'node', args: ['project.js'] } } });
       const user = mcpRows.find(row => row.cwd === null)!;
       assert.equal(object(await f.service.import({ items: [user] })).ok, true);
       assert.deepEqual(f.values.mcpServers, { userServer: { command: 'node', args: ['user.js'] } });
