@@ -1,4 +1,4 @@
-import { MediaGenerationError } from './errors';
+import { MediaGenerationError, networkCode, recognizedHttpCode } from './errors';
 import { object, type JsonObject } from '../service-types';
 import { LIMITS } from './contract';
 
@@ -21,21 +21,15 @@ export function mediaHttpFailure(status: number, payload?: unknown): MediaGenera
     'insufficient quota': 'No generation allowance remains',
     'model not found': 'The requested generation model is unavailable',
   };
-  const codes: Record<string, string> = {
-    invalid_request_error: 'invalid_request_error', invalid_value: 'invalid_value',
-    unsupported_content_type: 'unsupported_content_type', unsupported_media_type: 'unsupported_media_type',
-    invalid_image: 'invalid_image', invalid_image_format: 'invalid_image_format', invalid_image_size: 'invalid_image_size',
-    model_not_found: 'model_not_found', rate_limit_exceeded: 'rate_limit_exceeded',
-    insufficient_quota: 'insufficient_quota', invalid_api_key: 'invalid_api_key', content_policy_violation: 'content_policy_violation',
-  };
   const params = new Set(['size', 'model', 'images', 'image', 'prompt', 'n', 'quality', 'output_format', 'background', 'mask', 'input_fidelity']);
   const rawCode = error.code ?? body.code;
-  const code = typeof rawCode === 'string' && Object.hasOwn(codes, rawCode) ? codes[rawCode] : undefined;
+  const code = recognizedHttpCode(rawCode) ? rawCode : undefined;
   const param = typeof error.param === 'string' && params.has(error.param) ? error.param : undefined;
   let reason = Object.hasOwn(reasons, message) ? reasons[message] : undefined;
   if (/^(?:image )?(?:width and height|dimensions) must be (?:divisible by|multiples of) 16$/u.test(message)) reason = 'Image width and height must be multiples of 16';
   const details = [reason, code ? `code: ${code}` : undefined, param ? `parameter: ${param}` : undefined].filter(Boolean);
-  return new MediaGenerationError(`Media provider HTTP ${status}.${details.length ? ` ${details.join('; ')}.` : ''}`);
+  return new MediaGenerationError(`Media provider HTTP ${status}.${details.length ? ` ${details.join('; ')}.` : ''}`,
+    { stage: 'response', code: code ?? 'HTTP_ERROR', httpStatus: status });
 }
 export function endpoint(raw: string, fallback?: string): string {
   let url: URL;
@@ -64,11 +58,17 @@ export class MediaHttp {
   private async bytes(url: string, init: RequestInit, signal: AbortSignal, maximum: number, allowError: boolean, deadlineMs = this.requestMs): Promise<{ status: number; bytes: Buffer }> {
     signal.throwIfAborted();
     const controller = new AbortController(), combined = AbortSignal.any([signal, controller.signal]);
-    const timer = setTimeout(() => controller.abort(new MediaGenerationError('Media provider request timed out.')), deadlineMs);
+    let stage: 'request' | 'response' = 'request';
+    const timer = setTimeout(() => controller.abort(new TransportFailure('The media provider request timed out.',
+      { stage, code: 'REQUEST_TIMEOUT' })), deadlineMs);
     try {
       let response: Response;
       try { response = await this.fetcher(url, { ...init, redirect: 'error', signal: combined }); }
-      catch { signal.throwIfAborted(); throw new TransportFailure(controller.signal.aborted ? 'The media provider request timed out.' : 'The media provider could not be reached.'); }
+      catch (error) {
+        combined.throwIfAborted();
+        throw new TransportFailure('The media provider could not be reached.', { stage, code: networkCode(error) });
+      }
+      stage = 'response';
       const reader = response.body?.getReader(), chunks: Uint8Array[] = []; let length = 0;
       const limit = response.ok ? maximum : Math.min(maximum, 16 * 1024);
       const overflow = (): Error => response.ok ? new MediaGenerationError('The media provider response is too large.') : mediaHttpFailure(response.status);
@@ -77,7 +77,11 @@ export class MediaHttp {
         if (reader) for (;;) {
           combined.throwIfAborted();
           let next: Awaited<ReturnType<typeof reader.read>>;
-          try { next = await reader.read(); } catch { signal.throwIfAborted(); throw new TransportFailure('The media provider response was interrupted.'); }
+          try { next = await reader.read(); } catch (error) {
+            combined.throwIfAborted();
+            throw new TransportFailure('The media provider response was interrupted.',
+              { stage, code: networkCode(error), httpStatus: response.status });
+          }
           if (next.done) break;
           length += next.value.byteLength;
           if (length > limit) throw overflow();
@@ -85,7 +89,7 @@ export class MediaHttp {
         }
       } finally { await reader?.cancel().catch(() => {}); }
       combined.throwIfAborted();
-      if (!allowError && !response.ok) throw new MediaGenerationError(`Media provider HTTP ${response.status}.`);
+      if (!allowError && !response.ok) throw mediaHttpFailure(response.status);
       return { status: response.status, bytes: Buffer.concat(chunks) };
     } finally { clearTimeout(timer); }
   }

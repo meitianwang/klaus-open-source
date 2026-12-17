@@ -1,4 +1,7 @@
 import { deepEqual, equal, match } from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { DesktopLog } from '../main/app/log';
 import type { Json } from '../main/ipc/contract';
 import type { ClientEvent } from '../main/engine/protocol';
 import { DynamicTools } from '../main/sessions/dynamic-tools';
@@ -26,6 +29,70 @@ function connection(calls: JsonObject[]): NativeMediaConnection {
 }
 
 export function registerMediaConversationBoundaryTests(h: Harness): void {
+  h.test('local image traces join the owning chat, turn and call even when concurrent requests settle out of order', async () => {
+    const vector = object((await generationVector()).imageRequestTrace);
+    const replies: JsonObject[] = [], calls: JsonObject[] = [];
+    const dynamic = new DynamicTools({ request: async (_method, params) => { replies.push(params); }, knownSession: () => true, log: () => {} });
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    let submitted = '';
+    const f = await mediaFixture({ deps: {
+      subscriptions: { codexAccessToken: async () => ({ accessToken: 'fixture-token', accountId: 'fixture-account' }) },
+      fetch: async (_url, init) => { submitted = JSON.parse(String(init?.body)).model; return pending; },
+      workbuddy: connection(calls),
+    } });
+    const log = new DesktopLog(f.root);
+    f.deps.imageTrace = log;
+    try {
+      registerMediaGenerationTools(dynamic, f.service, (_name, _id, signal) =>
+        ({ ...f.context('custom', 'local-chat', signal), modelSelection: 'private-chat-model' }));
+      const send = (callId: string) => dynamic.receive({ type: 'rawSessionEvent', params: {
+        sessionId: 'engine-writer', event: { submissionId: 'turn-one',
+          dynamicToolCall: { callId, tool: 'generate_image', arguments: { prompt: 'private-prompt' } } },
+      } } as ClientEvent);
+      f.select('codex'); send('first');
+      await waitFor(() => Boolean(submitted), 5000, 'first request submitted');
+      f.select('workbuddy'); send('second');
+      await waitFor(() => replies.length === 1, 5000, 'second image saved');
+      release(new Response(JSON.stringify({ error: { code: 'private-error' } }), { status: 503 }));
+      await waitFor(() => replies.length === 2, 5000, 'first request rejected');
+      await log.close();
+      const raw = await readFile(join(f.root, 'electron-host.log'), 'utf8');
+      const rows = raw.trim().split('\n').map(line => {
+        const event = JSON.parse(line);
+        equal(event.kind, vector.kind);
+        const row = JSON.parse(event.detail);
+        equal(row.sessionId, 'local-chat'); equal(row.turnId, 'turn-one');
+        return row;
+      });
+      deepEqual(rows.map(row => [row.callId, row.status, row.requestedModel]), [
+        ['first', 'started', submitted], ['second', 'started', calls[0]!.model],
+        ['second', 'succeeded', calls[0]!.model], ['first', 'failed', submitted],
+      ]);
+      deepEqual(rows[2].files, f.generated[0]!.paths.map(path => basename(path)));
+      equal(rows[3].code, 'HTTP_ERROR');
+      for (const text of [f.root, 'private-prompt', 'private-chat-model', 'private-error', 'fixture-token', 'fixture-account', 'https://', png.toString('base64')]) {
+        equal(raw.includes(text), false, text);
+      }
+      assertPrivate(replies, [submitted, hiddenModel]);
+    } finally { release(new Response('')); await dynamic.close(); await log.close(); await f.close(); }
+  });
+  h.test('an opaque image request never inherits the conversation model or an untrusted response label', async () => {
+    const vector = object((await generationVector()).imageRequestTrace);
+    const rows: JsonObject[] = [];
+    const f = await mediaFixture({ deps: {
+      imageTrace: { write(_kind, detail) { rows.push(JSON.parse(detail)); } },
+      qoder: { status: async () => ({ loggedIn: true }), generate: async () => ({ imageBase64: png.toString('base64'), model: 'private-response' }) },
+    } });
+    try {
+      f.select('qoder');
+      const context = { ...f.context(), modelSelection: 'private-chat-model' };
+      equal(object(await f.service.execute('generate_image', { prompt: 'Test' }, context)).success, true);
+      deepEqual(rows.map(row => row.requestedModel), [vector.unknownModel, vector.unknownModel]);
+      f.deps.imageTrace = { write() { throw new Error('diagnostic unavailable'); } };
+      equal(object(await f.service.execute('generate_image', { prompt: 'Test' }, context)).success, true);
+    } finally { await f.close(); }
+  });
   h.test('generation context failures stay private before the service starts', async () => {
     const replies: JsonObject[] = [];
     const dynamic = new DynamicTools({ request: async (_method, params) => { replies.push(params); }, knownSession: () => true, log: () => {} });

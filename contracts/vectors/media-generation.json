@@ -25,6 +25,19 @@
       "Zhipu"
     ]
   },
+  "imageRequestTrace": {
+    "reason": "Correlate each local image request with its own chat, turn, tool call and saved outputs. Record the outbound model only, never the current chat model or an inferred remote default. The trace is not conversation content or a support attachment.",
+    "kind": "image-generation",
+    "unknownModel": null,
+    "outcomes": ["succeeded", "failed", "cancelled"]
+  },
+  "imageFailureFeedback": {
+    "reason": "Diagnose image request failures without sharing raw exceptions. Only recent, allowlisted failures for the reported session may accompany an issue report. Cancellation, prompts, credentials, URLs and other sessions stay out.",
+    "maxReportEntries": 5,
+    "maxAgeHours": 24,
+    "requestCodes": ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "CERT_HAS_EXPIRED", "UND_ERR_PRX_TLS", "UND_ERR_CONNECT_TIMEOUT"],
+    "unknownCode": "NETWORK_ERROR"
+  },
   "codexImageEditing": {
     "reason": "Reference-image edits use JSON image_url data URLs in source order, with a 16-pixel dimension grid. Recognized upstream diagnostics become bounded host-authored reasons; echoed credentials, prompts, media and unknown text never cross the tool boundary.",
     "editPath": "/backend-api/codex/images/edits",

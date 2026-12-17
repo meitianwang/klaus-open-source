@@ -3576,7 +3576,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "submit",
         "channel": "feedback:submit",
-        "args": "{ sessionId: string (the conversation the problem happened in; required), description: string } — attaches that conversation's id, working directory, transcript path, git state and app/system info; the report is saved under ~/.klaus/feedback first and only sent when the user is signed in",
+        "args": "{ sessionId: string (the conversation the problem happened in; required), description: string } — attaches that conversation's id, working directory, transcript path, git state, app/system info and up to five image failures from that chat in the last 24 hours (time, stage, error code and HTTP status only); the report is saved under ~/.klaus/feedback first and only sent when the user is signed in",
         "confirm": true,
         "currentSession": false
       },

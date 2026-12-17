@@ -8,6 +8,7 @@ import { ChannelRegistry } from '../main/ipc/registry';
 import { registerFeedbackHandlers } from '../main/ipc/handlers/feedback';
 import { FeedbackService, type FeedbackDeps } from '../main/feedback/service';
 import { WorkspaceStore } from '../main/services/workspaces';
+import { ImageFailureLog } from '../main/services/media-generation/image-failures';
 
 export async function put(path: string, data: string | Buffer): Promise<void> { await mkdir(dirname(path), { recursive: true }); await writeFile(path, data); }
 export async function feedbackFixture(extra: Partial<FeedbackDeps> = {}) {
@@ -19,7 +20,7 @@ export async function feedbackFixture(extra: Partial<FeedbackDeps> = {}) {
   const origin = 'http://127.0.0.1:' + (http.address() as AddressInfo).port;
   const workspaces = new WorkspaceStore({ configRoot: root, onSessionWorkdirChanged: () => {}, push: () => {}, pickDirectory: async () => null });
   let picked: string[] | undefined;
-  const service = new FeedbackService({ workspaces, appVersion: 'fixture', serverUrl: origin, token: () => 'fixture-token', environment: {}, requestTimeoutMs: 2000,
+  const service = new FeedbackService({ workspaces, imageFailures: new ImageFailureLog(root), appVersion: 'fixture', serverUrl: origin, token: () => 'fixture-token', environment: {}, requestTimeoutMs: 2000,
     pickAttachments: async () => picked, captureScreenshot: async () => { throw new Error('No OS capture is part of the Node fixture'); }, ...extra });
   const registry = new ChannelRegistry(); registerFeedbackHandlers(registry, service);
   return { temp, root, service, registry, workspaces, requests, origin,

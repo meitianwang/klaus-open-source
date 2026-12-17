@@ -12614,6 +12614,8 @@ function suggestionSubmittedMessage(result: FeedbackSubmitResult | null | undefi
 }
 
 async function submitDebugReport(description: string | { description: string; attachments: FeedbackAttachment[] }) {
+  // Navigation while the dialogs are open must not switch whose diagnostics are shared.
+  const reportedSessionId = window.currentSessionId
   let finalDescription = String(description || '').trim()
   if (!finalDescription) {
     const entered = await window.klausDialog.prompt!({
@@ -12635,16 +12637,16 @@ async function submitDebugReport(description: string | { description: string; at
 
   const ok = await window.klausDialog.confirm({
     title: tt('feedback_consent_title') || 'Include session context?',
-    message: tt('feedback_consent_message') || 'Klaus will include your description and relevant conversation context so the support team can investigate. Sensitive information such as passwords and private credentials is hidden before submission.',
+    message: tt('feedback_consent_message') || 'Klaus will send your description and relevant chat context to support. If image generation failed in this chat in the last 24 hours, the report may include up to 5 failure records (time, stage, error code and HTTP status only).',
     confirmText: tt('feedback_submit') || 'Submit',
     cancelText: tt('cancel') || 'Cancel',
   })
   if (!ok) { inputEl.focus(); return }
 
   hideSlashMenu(); hideComposerPlusMenu()
-  const targetSessionId = await ensureSession()
-
   try {
+    if (!reportedSessionId && window.currentSessionId) throw new Error('The active chat changed during feedback confirmation.')
+    const targetSessionId = reportedSessionId || await ensureSession()
     const result = await klausApi.feedback.submit(targetSessionId, finalDescription)
     if (result?.ok) {
       await window.klausDialog.alert({

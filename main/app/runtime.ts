@@ -61,6 +61,7 @@ import { WORKSPACE_DEPENDENCIES_ENABLED_KEY } from '../../contracts/workspace-de
 import { registerWorkspaceDependencyTool, workspaceDependencyNote } from '../services/workspace-dependency-tools';
 import { ModelFeatureSettings } from '../services/model-features';
 import { MediaGenerationService, registerMediaGenerationTools } from '../services/media-generation/service';
+import { ImageFailureLog } from '../services/media-generation/image-failures';
 import { createWorkbuddyMediaFacade, createQwenworkNativeMediaFacade, createAntigravityMediaFacade, createTraeMediaFacade } from '../services/media-generation/native-facade';
 import { createCursorMediaFacade } from '../services/media-generation/cursor-facade';
 import { createQoderMediaFacade } from '../services/media-generation/qoder-facade';
@@ -2719,8 +2720,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   qwenworkReadopt = () => account.subscriptions.qwenworkReadopt();
   workbuddyReadopt = () => account.subscriptions.workbuddyReadopt();
   cursorReadopt = () => account.subscriptions.cursorReadopt();
+  const imageFailures = new ImageFailureLog(configRoot);
   mediaGeneration = new MediaGenerationService({
-    features: new ModelFeatureSettings(configRoot), workspaces,
+    features: new ModelFeatureSettings(configRoot), workspaces, imageFailures, imageTrace: log,
     subscriptions: account.subscriptions, qoder: createQoderMediaFacade(() => sessions.engine()),
     qwenwork: createQwenworkNativeMediaFacade(() => sessions.engine()),
     cursor: createCursorMediaFacade(() => sessions.engine()),
@@ -2779,7 +2781,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   invalidateSubscriptionUsage = () => { usage.invalidateClaude(); usage.invalidateAntigravity(); };
   registerUsageHandlers(registry, usage);
   early.add(() => usage.close());
-  const feedback = new FeedbackService({ workspaces, appVersion: app.getVersion(), serverUrl: () => account.serverUrl,
+  const feedback = new FeedbackService({ workspaces, imageFailures, appVersion: app.getVersion(), serverUrl: () => account.serverUrl,
     token: () => { const token = object(readStoredAuth(configRoot))?.token; return typeof token === 'string' ? token : undefined; },
     ...createFeedbackWindowAdapter(id => windows.roleOf(id) === 'main' ? mainWindows.get(id) : undefined),
   });

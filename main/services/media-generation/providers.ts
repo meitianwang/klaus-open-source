@@ -7,7 +7,12 @@ import { object, string, type JsonObject } from '../service-types';
 import { type GeneratedFile, type GenerationInput, LIMITS } from './contract';
 import { base64Bytes, endpoint, jsonPost, MediaHttp, TransportFailure, wait } from './http';
 
-export interface ProviderOptions { pollMs?: number; videoPolls?: number }
+export interface ProviderOptions {
+  pollMs?: number;
+  videoPolls?: number;
+  /** The final outbound image model, after applying defaults. Never a chat model. */
+  onImageRequest?(model?: string): void;
+}
 export function imageFile(bytes: Buffer): GeneratedFile {
   const mime = sniffMime(bytes), extensions: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
   if (!mime || !extensions[mime]) throw new MediaGenerationError('The provider returned data that is not a PNG, JPEG, GIF or WebP image.');
@@ -296,6 +301,7 @@ export class MediaProviders {
       for (const source of input.sources) form.append('image[]', new Blob([new Uint8Array(source.bytes)], { type: source.mime }), source.name);
       init = { method: 'POST', headers, body: form };
     }
+    this.options.onImageRequest?.(model);
     const { body } = await this.http.json(base + (input.sources.length ? '/images/edits' : '/images/generations'), init, signal, undefined, false, LIMITS.imageMs);
     const rows = Array.isArray(body.data) ? body.data : [], files: GeneratedFile[] = [];
     if (rows.length > 8) throw new MediaGenerationError('The provider returned too many images.');
@@ -308,6 +314,7 @@ export class MediaProviders {
   }
   async qoderImage(input: GenerationInput, sessionId: string, signal: AbortSignal, generate: (params: JsonObject, signal: AbortSignal) => Promise<Json>): Promise<GeneratedFile[]> {
     if (input.sources.length) throw new MediaGenerationError('This provider is text-to-image only; source images are not supported.');
+    this.options.onImageRequest?.();
     const reply = object(await generate({ prompt: input.prompt, sessionId, ...(input.size ? { size: input.size } : {}) }, signal)); signal.throwIfAborted();
     return [imagePayload(reply.imageBase64)];
   }
@@ -496,11 +503,11 @@ export class MediaProviders {
     const apiKey = string(config.apiKey);
     if (!apiKey) throw new MediaGenerationError('Image generation has no subscription credential. Check Settings.');
     const model = string(config.model) || 'qwen-image-3.0-pro';
-    const { body, status } = await this.http.json(`${base}/api/v1/services/aigc/multimodal-generation/generation`,
+    this.options.onImageRequest?.(model);
+    const { body } = await this.http.json(`${base}/api/v1/services/aigc/multimodal-generation/generation`,
       jsonPost({ model, input: { messages: [{ role: 'user', content: [{ text: input.prompt }] }] },
         ...(input.size ? { parameters: { size: input.size.replace('x', '*') } } : {}) },
-        { Authorization: 'Bearer ' + apiKey }), signal, undefined, true);
-    if (status < 200 || status > 299) throw new MediaGenerationError(`The image provider rejected the request${status ? ` (HTTP ${status})` : ''}.`);
+        { Authorization: 'Bearer ' + apiKey }), signal);
     const choices = object(body.output).choices;
     const parts = Array.isArray(choices) ? object(object(choices[0]).message).content : undefined;
     const urls = Array.isArray(parts) ? parts.flatMap(part => { const row = object(part); return typeof row.image === 'string' ? [row.image] : []; }) : [];
@@ -576,9 +583,9 @@ export class MediaProviders {
       return this.openaiImage({ provider: 'openai-compatible', baseUrl: `${base}/v1`, apiKey, model }, input, signal, {}, 'json');
     }
     if (input.sources.length) throw new MediaGenerationError('This provider is text-to-image only; source images are not supported.');
-    const { body, status } = await this.http.json(`${base}/v1/image_generation`,
-      jsonPost({ model, prompt: input.prompt }, { Authorization: 'Bearer ' + apiKey }), signal, undefined, true);
-    if (status < 200 || status > 299) throw new MediaGenerationError(`The image provider rejected the request${status ? ` (HTTP ${status})` : ''}.`);
+    this.options.onImageRequest?.(model);
+    const { body } = await this.http.json(`${base}/v1/image_generation`,
+      jsonPost({ model, prompt: input.prompt }, { Authorization: 'Bearer ' + apiKey }), signal);
     const rows = object(body.data).image_urls;
     const urls = Array.isArray(rows) ? rows.filter((row): row is string => typeof row === 'string') : [];
     if (!urls.length) throw new MediaGenerationError('The image provider finished without an image URL.');

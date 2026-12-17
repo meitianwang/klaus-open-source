@@ -2,6 +2,7 @@ import type { AppServerClient } from '../../engine/client';
 import type { Json } from '../../ipc/contract';
 import { object, type JsonObject } from '../service-types';
 import type { MediaGenerationDeps } from './service';
+import { MediaGenerationTimeout } from './errors';
 
 export interface QoderMediaEngine {
   generation: number;
@@ -33,7 +34,7 @@ export function createQoderMediaFacade(getEngine: () => QoderMediaEngine | undef
       current(); return value as Json;
     } catch (error) {
       current();
-      if (object(error).kind === 'timeout') throw new Error('The Qoder request timed out. An accepted remote job may still finish.');
+      if (object(error).kind === 'timeout') throw new MediaGenerationTimeout();
       throw new Error('The Qoder request failed.');
     } finally { signal.removeEventListener('abort', cancel); }
   }

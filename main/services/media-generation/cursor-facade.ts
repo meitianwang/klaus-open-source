@@ -3,6 +3,7 @@ import type { AppServerClient } from '../../engine/client';
 import type { Json } from '../../ipc/contract';
 import { errorMessage, object, type JsonObject } from '../service-types';
 import type { MediaGenerationDeps } from './service';
+import { MediaGenerationTimeout } from './errors';
 
 export interface CursorMediaEngine {
   generation: number;
@@ -18,7 +19,7 @@ export function cursorMediaFailure(error: unknown): Error {
   if (/\bcursor_permission_denied\b/.test(message)) return new Error('Cursor denied this media operation for the signed-in account.');
   if (/\bcursor_native_operation_response_invalid\b/.test(message)) return new Error('Cursor returned an invalid native service response.');
   if (/\bcursor_.*(?:too_large|limit|invalid|unsupported)\b/.test(message)) return new Error('Cursor rejected an unsupported, invalid or oversized media request or response.');
-  if (/\bcursor_operation_timed_out\b/.test(message) || object(error).kind === 'timeout') return new Error('Cursor media generation timed out. An accepted remote job may still finish.');
+  if (/\bcursor_operation_timed_out\b/.test(message) || object(error).kind === 'timeout') return new MediaGenerationTimeout();
   return new Error('Cursor media generation failed.');
 }
 

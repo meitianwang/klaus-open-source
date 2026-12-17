@@ -1,4 +1,4 @@
-import { MediaGenerationError } from './errors';
+import { MediaGenerationError, MediaGenerationTimeout } from './errors';
 import { randomUUID } from 'node:crypto';
 import type { AppServerClient } from '../../engine/client';
 import type { Json } from '../../ipc/contract';
@@ -17,7 +17,7 @@ function nativeMediaFailure(error: unknown): Error {
   if (/(?:workbuddy|qwenwork|antigravity|trae)_.*(?:unsupported|unavailable|not_enabled)/i.test(message)) return new MediaGenerationError(`The requested media operation or options are unavailable.`);
   if (/(?:workbuddy|qwenwork|antigravity|trae)_.*(?:rate_limit|quota|credits)/i.test(message)) return new MediaGenerationError(`The generation usage or rate limit was reached. Check the account allowance in Settings before retrying.`);
   if (/(?:workbuddy|qwenwork|antigravity|trae)_.*(?:too_large|invalid)/i.test(message)) return new MediaGenerationError(`The generation service rejected an invalid or oversized media request or response.`);
-  if (/(?:workbuddy|qwenwork|antigravity|trae)_.*(?:timeout|timed_out)/i.test(message) || object(error).kind === 'timeout') return new MediaGenerationError(`Media generation timed out. An accepted remote job may still finish.`);
+  if (/(?:workbuddy|qwenwork|antigravity|trae)_.*(?:timeout|timed_out)/i.test(message) || object(error).kind === 'timeout') return new MediaGenerationTimeout();
   return new MediaGenerationError(`Media generation failed.`);
 }
 

@@ -1,4 +1,4 @@
-import { MediaGenerationError, mediaGenerationErrorText } from './errors';
+import { MediaGenerationError, mediaGenerationErrorText, MediaGenerationTimeout } from './errors';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, realpath, rm } from 'node:fs/promises';
@@ -13,7 +13,9 @@ import { object, string, type JsonObject } from '../service-types';
 import type { SubscriptionAuthService } from '../subscription-auth';
 import type { WorkspaceStore } from '../workspaces';
 import { generationArguments, GENERATION_TOOL_SPECS, LIMITS, type GeneratedFile, type GenerationContext, type GenerationInput, type GenerationTool, type MediaKind, type SourceImage } from './contract';
-import { base64Bytes, MediaHttp } from './http';
+import { base64Bytes, MediaHttp, TransportFailure } from './http';
+import type { ImageFailureLog } from './image-failures';
+import { ImageTrace, type ImageTraceSink } from './image-trace';
 import { audioFile, imageFile, videoFile, MediaProviders, type ProviderOptions } from './providers';
 
 /** The conversation source whose media routes run on its own subscription key. */
@@ -30,6 +32,8 @@ export interface NativeMediaConnection {
   image(params: JsonObject, signal: AbortSignal): Promise<Json>; video(params: JsonObject, signal: AbortSignal): Promise<Json>; audio(params: JsonObject, signal: AbortSignal): Promise<Json>;
 }
 export interface MediaGenerationDeps {
+  imageFailures: Pick<ImageFailureLog, 'record'>;
+  imageTrace: ImageTraceSink;
   features: Pick<ModelFeatureSettings, 'getMedia' | 'getImageSelection' | 'getVideoSelection' | 'getAudioSelection' | 'getMusicSelection'>;
   workspaces: Pick<WorkspaceStore, 'resolveSessionDirectory' | 'withDirectoryOperation'>;
   subscriptions: Pick<SubscriptionAuthService, 'codexAccessToken'>;
@@ -51,7 +55,7 @@ export interface MediaGenerationDeps {
   bailian?: { credential(signal: AbortSignal): Promise<{ apiKey: string; baseUrl: string; region: string } | undefined> };
   fetch?: typeof fetch;
   onPublished?: (sessionId: string, paths: string[]) => void;
-  providerOptions?: ProviderOptions;
+  providerOptions?: Omit<ProviderOptions, 'onImageRequest'>;
   deadlines?: Partial<{ image: number; video: number; audio: number; request: number }>;
 }
 interface Operation { sessionId: string; controller: AbortController; work: Promise<Json> }
@@ -80,6 +84,8 @@ export class MediaGenerationService {
     const deadline = new AbortController(), combined = AbortSignal.any([signal, deadline.signal]);
     const current = (): void => { combined.throwIfAborted(); check(); };
     const secrets: string[] = [];
+    const trace = name === 'generate_image' ? new ImageTrace(this.deps.imageTrace) : undefined;
+    const onImageRequest = (model?: string): void => trace?.start(context, model, secrets);
     try {
       current();
       if (!context.sessionId || !AUTH_MODES.some(source => source === context.source)) throw new MediaGenerationError('The conversation has no valid model source.');
@@ -115,8 +121,9 @@ export class MediaGenerationService {
       const milliseconds = kind === 'image' ? this.deps.deadlines?.image ?? LIMITS.imageMs
         : kind === 'video' ? this.deps.deadlines?.video ?? LIMITS.videoMs
         : this.deps.deadlines?.audio ?? LIMITS.audioMs;
-      timer = setTimeout(() => deadline.abort(new MediaGenerationError('Media generation timed out.')), milliseconds);
-      const providers = new MediaProviders(new MediaHttp(async (url, init) => { current(); return (this.deps.fetch ?? fetch)(url, init); }, this.deps.deadlines?.request), this.deps.providerOptions);
+      timer = setTimeout(() => deadline.abort(new MediaGenerationTimeout()), milliseconds);
+      const providers = new MediaProviders(new MediaHttp(async (url, init) => { current(); return (this.deps.fetch ?? fetch)(url, init); }, this.deps.deadlines?.request),
+        { ...this.deps.providerOptions, onImageRequest });
       const input: GenerationInput = { prompt: args.prompt, sources: [], ...(args.size ? { size: args.size } : {}), ...(args.seconds ? { seconds: args.seconds } : {}), ...(args.voice ? { voice: args.voice } : {}), ...(args.emotion ? { emotion: args.emotion } : {}), ...(args.speed !== undefined ? { speed: args.speed } : {}) };
       // Reject an unavailable backend before reading source bytes. The image
       // backend is the global selection; a subscription choice must still be
@@ -202,6 +209,7 @@ export class MediaGenerationService {
         const session: JsonObject = nativeSource === 'workbuddy' || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(context.sessionId) ? { sessionId: context.sessionId } : {};
         const model: JsonObject = string(config.model) ? { model: string(config.model) } : {};
         const params: JsonObject = { prompt: input.prompt, ...session, ...(input.size ? { size: input.size } : {}), ...model, ...references };
+        if (kind === 'image') onImageRequest(string(params.model));
         const reply = object(kind === 'image' ? await native!.image(params, combined)
           : kind === 'video' ? await native!.video({ ...params, ...(input.seconds !== undefined ? { seconds: input.seconds } : {}) }, combined)
           : await native!.audio(nativeSource === 'qwenwork' ? { prompt: input.prompt, ...session, ...model, ...(args.lyrics !== undefined ? { lyrics: args.lyrics } : {}) }
@@ -222,6 +230,7 @@ export class MediaGenerationService {
           if (typeof reply.mimeType !== 'string' || reply.mimeType !== files[0]!.mime) throw new MediaGenerationError(`The returned media type does not match its generated file.`);
         }
       } else if (cursor) {
+        if (kind === 'image') onImageRequest();
         const reply = object(kind === 'image'
           ? await this.deps.cursor!.image({ prompt: input.prompt,
             ...(input.size ? { size: input.size } : {}),
@@ -258,16 +267,29 @@ export class MediaGenerationService {
         files = await providers.qoderImage(input, context.sessionId, combined, async (params, callSignal) => {
           current();
           try { const result = await this.deps.qoder.generate(params, callSignal); current(); return result; }
-          catch { current(); throw new MediaGenerationError('Image generation failed.'); }
+          catch (error) { current(); if (error instanceof MediaGenerationTimeout) throw error; throw new MediaGenerationError('Image generation failed.'); }
         });
       } else if (string(config.provider) === 'bailian') files = await providers.bailianImage(config, input, combined);
       else if (string(config.provider) === 'minimax') files = await providers.minimaxImage(config, input, combined);
       else throw new MediaGenerationError('Unknown image generation provider.');
       current();
-      return await this.publish(files, kind, context.sessionId, current, context.onPublished);
+      return await this.publish(files, kind, context.sessionId, current, paths => {
+        trace?.published(paths);
+        context.onPublished?.(paths);
+      });
     } catch (error) {
+      if (timer) clearTimeout(timer);
+      // Record only settled failures, not user cancellation, session teardown or a retried poll.
+      const failure = deadline.signal.aborted ? deadline.signal.reason : error;
+      trace?.failed(signal.aborted, failure instanceof MediaGenerationError ? failure.diagnostic?.code : undefined);
+      if (name === 'generate_image' && !signal.aborted && failure instanceof MediaGenerationError && failure.diagnostic) {
+        await this.deps.imageFailures.record(context.sessionId, failure.diagnostic);
+      }
       if (combined.aborted) return toolText('Media generation was cancelled or timed out. An accepted remote job may still finish at the provider; no later result will be saved by this request.', false);
       let message = mediaGenerationErrorText(error);
+      if (name === 'generate_image' && error instanceof TransportFailure && error.diagnostic && error.diagnostic.code !== 'NETWORK_ERROR') {
+        message += ` Network code: ${error.diagnostic.code}.`;
+      }
       for (const secret of secrets) if (secret) message = message.split(secret).join('[redacted]');
       return toolText(message.slice(0, 2000), false);
     } finally { if (timer) clearTimeout(timer); }
@@ -341,8 +363,11 @@ export function registerMediaGenerationTools(dynamic: DynamicTools, service: Med
   context: (name: GenerationTool, engineSessionId: string, signal: AbortSignal) => GenerationContext | Promise<GenerationContext>): void {
   // Fixed declarations keep an existing writer usable after an in-place model
   // source switch. The handler resolves availability and routing on every call.
-  for (const spec of GENERATION_TOOL_SPECS) dynamic.register(spec, async (input, sessionId, signal) => {
-    try { return await service.execute(spec.name as GenerationTool, input, await context(spec.name as GenerationTool, sessionId, signal)); }
+  for (const spec of GENERATION_TOOL_SPECS) dynamic.register(spec, async (input, sessionId, signal, callId, turnId) => {
+    try {
+      const owner = await context(spec.name as GenerationTool, sessionId, signal);
+      return await service.execute(spec.name as GenerationTool, input, { ...owner, callId, turnId });
+    }
     catch (error) { return toolText(mediaGenerationErrorText(error), false); }
   }, { timeoutMs: LIMITS.videoMs + 30_000, namespace: MEDIA_GENERATION_NAMESPACE, deferLoading: true });
 }

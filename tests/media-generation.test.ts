@@ -7,6 +7,7 @@ import type { Json } from '../main/ipc/contract';
 import { DynamicTools } from '../main/sessions/dynamic-tools';
 import { GENERATION_TOOL_SPECS, LIMITS, SPEECH_EMOTIONS, SPEECH_SPEED_RANGE } from '../main/services/media-generation/contract';
 import { base64Bytes } from '../main/services/media-generation/http';
+import { ImageFailureLog } from '../main/services/media-generation/image-failures';
 import { minimaxDuration, minimaxRatio, minimaxResolution, speechDownloadUrl } from '../main/services/media-generation/providers';
 import { registerMediaGenerationTools } from '../main/services/media-generation/service';
 import { kvGet, kvSet } from '../main/services/settings';
@@ -255,6 +256,32 @@ h.test('invalid arguments, invalid media bytes and provider errors never create 
     match(failure(await f.service.execute('generate_image', { prompt: 'Blue' }, f.context())), /not a PNG/); equal(f.generated.length, 0); await absent(join(f.root, 'sessions'));
   } finally { await f.close(); }
 });
+h.test('a real socket disconnect and subsequent HTTP refusals stay distinguishable across image protocols', async () => {
+  let origin = '', disconnect = true;
+  const credential = async () => ({ apiKey: 'fixture-plan-key', baseUrl: origin, region: 'cn' });
+  const f = await mediaFixture({
+    respond: (_request, response) => {
+      if (disconnect) { response.destroy(); return; }
+      response.writeHead(403).end(JSON.stringify({ code: 'fixture-private', message: 'fixture-private' }));
+    },
+    deps: { bailian: { credential }, minimax: { credential } },
+  });
+  try {
+    origin = f.origin;
+    const generate = async () => failure(await f.service.execute('generate_image', { prompt: 'Blue' }, f.context()));
+    f.select('bailian');
+    match(await generate(), /UND_ERR_SOCKET|ECONNRESET/);
+    disconnect = false;
+    match(await generate(), /HTTP 403/);
+    f.select('minimax');
+    f.features.setMedia('image', { source: 'minimax', model: 'image-01' });
+    match(await generate(), /HTTP 403/);
+    const rows = await new ImageFailureLog(f.root).recent('session');
+    match(rows[0]!.code, /^(UND_ERR_SOCKET|ECONNRESET)$/);
+    deepEqual(rows.slice(1).map(row => [row.code, row.httpStatus]), [['HTTP_ERROR', 403], ['HTTP_ERROR', 403]]);
+    equal(f.requests.length, 3);
+  } finally { await f.close(); }
+});
 h.test('aborting a pending provider fetch closes the request and leaves no late files', async () => {
   let started = 0;
   const f = await mediaFixture({ deps: {
@@ -264,6 +291,7 @@ h.test('aborting a pending provider fetch closes the request and leaves no late 
   try {
     f.select('codex'); const pending = f.service.execute('generate_image', { prompt: 'Blue' }, f.context('custom', 'cancelled', controller.signal));
     await waitFor(() => started === 1); controller.abort(); match(failure(await pending), /cancelled or timed out/); equal(f.generated.length, 0); await absent(join(f.root, 'sessions'));
+    deepEqual(await new ImageFailureLog(f.root).recent('cancelled'), []);
   } finally { await f.close(); }
 });
 h.test('shutdown waits for a cancellation-ignoring dependency and suppresses its eventual image result', async () => {
@@ -337,6 +365,7 @@ h.test('media deadline interrupts an unfinished stream, and the per-tool deadlin
   const replies: JsonObject[] = [], dynamic = new DynamicTools({ request: async (_method, params) => { replies.push(params); }, knownSession: () => true, log: () => {} });
   try {
     f.select('codex'); match(failure(await f.service.execute('generate_image', { prompt: 'Blue' }, f.context())), /timed out/); await absent(join(f.root, 'sessions'));
+    deepEqual((await new ImageFailureLog(f.root).recent('session')).map(row => row.code), ['GENERATION_TIMEOUT']);
     dynamic.register({ name: 'short', type: 'function' }, async (_args, _id, signal) => { await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); return { success: true }; }, { timeoutMs: 10 });
     dynamic.register({ name: 'ordinary', type: 'function' }, async () => { await new Promise(resolve => setTimeout(resolve, 25)); return { success: true }; });
     for (const tool of ['short', 'ordinary']) dynamic.receive({ type: 'rawSessionEvent', params: { sessionId: 'writer', event: { dynamicToolCall: { callId: tool, tool, arguments: {} } } } } as ClientEvent);

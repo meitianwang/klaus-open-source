@@ -8,6 +8,7 @@ import { checkCancelled } from '../services/download';
 import { PendingAcquisitions } from '../services/extensions/acquisition';
 import { atomicDocument, managedPath, missing } from '../services/extensions/file-store';
 import { GitProcess } from '../services/git-process';
+import type { ImageFailureLog } from '../services/media-generation/image-failures';
 import { errorMessage, object, string, type JsonObject } from '../services/service-types';
 import type { WorkspaceStore } from '../services/workspaces';
 import { abortable, FeedbackTransport, type FeedbackTransportDeps } from './transport';
@@ -15,6 +16,7 @@ import { abortable, FeedbackTransport, type FeedbackTransportDeps } from './tran
 export const FEEDBACK_ATTACHMENT_COUNT = 8, FEEDBACK_ATTACHMENT_BYTES = 20 * 1024 ** 2;
 export interface FeedbackDeps extends FeedbackTransportDeps {
   workspaces: WorkspaceStore;
+  imageFailures: Pick<ImageFailureLog, 'recent'>;
   appVersion: string;
   pickAttachments: (senderId: number) => Promise<string[] | undefined>;
   captureScreenshot: (senderId: number) => Promise<Buffer>;
@@ -152,6 +154,8 @@ export class FeedbackService {
           const cwd = this.deps.workspaces.resolveSessionDirectory(sessionId), transcript = await managedPath(this.root, 'transcripts/' + sessionId + '.jsonl');
           let exists = false; try { exists = (await lstat(transcript)).isFile(); } catch (error) { if (!missing(error)) throw error; }
           Object.assign(report, { sessionId, cwd, transcriptPath: exists ? transcript : null, providerTracePath: this.providerTracePath(), gitState: await this.gitState(cwd) });
+          const imageFailures = await this.deps.imageFailures.recent(sessionId);
+          if (imageFailures.length) report.imageFailures = imageFailures;
         }
         checkCancelled(signal);
         const bodies: Array<{ filename: string; bytes: Buffer; contentType?: string }> = [];

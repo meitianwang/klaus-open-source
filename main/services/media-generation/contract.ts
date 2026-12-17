@@ -4,7 +4,7 @@ import type { JsonObject } from '../service-types';
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'music';
 export type GenerationTool = 'generate_image' | 'generate_video' | 'generate_audio' | 'generate_music';
-export interface GenerationContext { sessionId: string; source: string; modelSelection?: string; signal: AbortSignal; assertCurrent(): void; onPublished?(paths: string[]): void }
+export interface GenerationContext { sessionId: string; turnId?: string; callId?: string; source: string; modelSelection?: string; signal: AbortSignal; assertCurrent(): void; onPublished?(paths: string[]): void }
 export interface SourceImage { bytes: Buffer; mime: string; name: string }
 export interface GeneratedFile { bytes: Buffer; extension: string; mime: string }
 export interface GenerationInput { prompt: string; sources: SourceImage[]; size?: string; seconds?: number; voice?: string; emotion?: string; speed?: number }

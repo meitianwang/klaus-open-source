@@ -1,9 +1,38 @@
-import { equal, match, rejects } from 'node:assert/strict';
-import { MediaHttp } from '../main/services/media-generation/http';
+import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { MediaHttp, TransportFailure } from '../main/services/media-generation/http';
+import { object } from '../main/services/service-types';
 import type { Harness } from './harness';
+import { generationVector } from './media-generation-fixture';
 const signal = (): AbortSignal => new AbortController().signal;
 
 export function registerMediaHttpTests(h: Harness): void {
+  h.test('fetch causes retain only known system codes, including nested address failures', async () => {
+    const vector = object((await generationVector()).imageFailureFeedback);
+    for (const code of [...vector.requestCodes as string[], 'private.invalid', 'ENOTFOUND private.invalid', 'constructor']) {
+      const cause = new AggregateError([{ code, address: 'private.invalid' }], 'private.invalid');
+      const error = new TypeError('private.invalid', { cause });
+      cause.cause = error;
+      const http = new MediaHttp(async () => { throw error; });
+      await rejects(http.json('https://fixture.invalid', {}, signal()), failure => {
+        if (!(failure instanceof TransportFailure)) return false;
+        const expected = (vector.requestCodes as string[]).includes(code) ? code : vector.unknownCode;
+        deepEqual(failure.diagnostic, { stage: 'request', code: expected });
+        equal(failure.cause, undefined);
+        equal(String(failure).includes('private.invalid'), false);
+        return true;
+      });
+    }
+  });
+  h.test('a request deadline is distinct from an interrupted response or user cancellation', async () => {
+    const http = new MediaHttp(async (_url, init) => new Promise((_resolve, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }), 10);
+    await rejects(http.json('https://fixture.invalid', {}, signal()), error => {
+      if (!(error instanceof TransportFailure)) return false;
+      deepEqual(error.diagnostic, { stage: 'request', code: 'REQUEST_TIMEOUT' });
+      return true;
+    });
+  });
   h.test('media HTTP errors explain recognized JSON detail and structured validation fields', async () => {
     for (const [status, body] of [[400, { detail: 'Unsupported content type' }], [200, { error: { message: 'Unsupported content type', code: 'invalid_request_error', param: 'images' } }]] as const) {
       const http = new MediaHttp(async () => new Response(JSON.stringify(body), { status }));

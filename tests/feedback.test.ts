@@ -3,9 +3,11 @@ import { readFile, rename, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { truncateFeedback } from '../main/feedback/service';
 import { smtpOptions } from '../main/feedback/transport';
+import { ImageFailureLog } from '../main/services/media-generation/image-failures';
 import { object, type JsonObject } from '../main/services/service-types';
 import { Harness, waitFor } from './harness';
 import { feedbackFixture, put, smtpFixture } from './feedback-fixture';
+import { generationVector, mediaFixture, resultText } from './media-generation-fixture';
 
 const h = new Harness();
 void (async () => {
@@ -102,6 +104,70 @@ void (async () => {
       assert.equal(report.cwd, join(f.root, 'sessions/fixture-session'));
       const invalid = object(await f.service.submitFeedback({ sessionId: '../escape', description: 'bad' }, 1)); assert.equal(invalid.ok, false);
       assert.equal(object(await f.service.submitSuggestion({ description: '  ' }, 1)).ok, false);
+    } finally { await f.close(); }
+  });
+  await h.test('image failures survive restart and reach only the matching local and uploaded issue report', async () => {
+    const media = await mediaFixture({ deps: {
+      subscriptions: { codexAccessToken: async () => ({ accessToken: 'private-token', accountId: 'private-account' }) },
+      fetch: async () => { throw new TypeError('https://private.invalid/?key=private-token', { cause: { code: 'ENOTFOUND', hostname: 'private.invalid' } }); },
+    } });
+    const f = await feedbackFixture({ imageFailures: new ImageFailureLog(media.root) });
+    try {
+      media.select('codex');
+      const generate = (id: string) => media.service.execute('generate_image', { prompt: 'private-prompt' }, media.context('custom', id));
+      const text = resultText(await generate('one'));
+      assert.match(text, /ENOTFOUND/);
+      assert.doesNotMatch(text, /private[.-]/);
+      media.deps.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('private-response', { cause: { code: 'ECONNRESET' } })); },
+      }));
+      await generate('one');
+      media.deps.fetch = async () => new Response(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'private-prompt' } }), { status: 429 });
+      await generate('one');
+      media.deps.fetch = async () => { throw { code: 'ECONNREFUSED' }; };
+      await generate('two');
+      const log = await readFile(join(media.root, 'logs/image-failures.json'), 'utf8');
+      assert.doesNotMatch(log, /private[.-]/);
+      const result = object(await f.invoke('feedback:submit', { sessionId: 'one', description: 'test', imageFailures: ['private-injected'] }));
+      assert.equal(result.ok, true);
+      const report = JSON.parse(await readFile(String(result.filePath), 'utf8'));
+      assert.deepEqual(JSON.parse(f.requests[0]!.body).report, report);
+      assert.doesNotMatch(f.requests[0]!.body, /private[.-]|ECONNREFUSED/);
+      assert.deepEqual(report.imageFailures.map(({ atMs, ...fields }: JsonObject) => {
+        assert.equal(typeof atMs, 'number');
+        return fields;
+      }), [
+        { stage: 'request', code: 'ENOTFOUND' },
+        { stage: 'response', code: 'ECONNRESET', httpStatus: 200 },
+        { stage: 'response', code: 'rate_limit_exceeded', httpStatus: 429 },
+      ]);
+      await f.invoke('feedback:submit', { sessionId: 'three', description: 'unrelated' });
+      await f.invoke('feedback:suggestion-submit', { sessionId: 'one', description: 'idea' });
+      for (const request of f.requests.slice(1)) assert.equal(JSON.parse(request.body).report.imageFailures, undefined);
+      assert.equal(f.requests.length, 3);
+    } finally { await f.close(); await media.close(); }
+  });
+  await h.test('image diagnostics are bounded, expire and revalidate disk data before attachment', async () => {
+    const f = await feedbackFixture();
+    try {
+      const vector = object((await generationVector()).imageFailureFeedback);
+      const count = Number(vector.maxReportEntries), path = join(f.root, 'logs/image-failures.json');
+      let now = Date.now();
+      const log = new ImageFailureLog(f.root, () => now);
+      await Promise.all(Array.from({ length: count + 1 }, (_, i) =>
+        log.record('same', { stage: 'response', code: 'HTTP_ERROR', httpStatus: 400 + i })));
+      const recent = await log.recent('same');
+      assert.equal(recent.length, count);
+      assert.equal(recent[0]!.httpStatus, 401);
+      const [row] = JSON.parse(await readFile(path, 'utf8'));
+      await put(path, JSON.stringify([{ ...row, prompt: 'private', httpStatus: 'private' }, { ...row, code: 'private' }, { ...row, stage: 'private' }]));
+      assert.deepEqual(await log.recent('same'), [{ atMs: now, stage: 'response', code: 'HTTP_ERROR' }]);
+      now += Number(vector.maxAgeHours) * 3600000 + 1;
+      assert.deepEqual(await log.recent('same'), []);
+      await put(path, 'not-json');
+      const result = object(await f.service.submitFeedback({ sessionId: 'same', description: 'test' }, 1));
+      assert.equal(result.ok, true);
+      assert.equal(JSON.parse(f.requests[0]!.body).report.imageFailures, undefined);
     } finally { await f.close(); }
   });
   await h.test('description truncation counts Unicode characters and SMTP defaults stay explicit', () => {

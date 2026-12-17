@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import type { GenerationContext } from '../main/services/media-generation/contract';
 import { MediaGenerationService, type MediaGenerationDeps } from '../main/services/media-generation/service';
+import { ImageFailureLog } from '../main/services/media-generation/image-failures';
 import { ModelFeatureSettings } from '../main/services/model-features';
 import { object, type JsonObject } from '../main/services/service-types';
 import { WorkspaceStore } from '../main/services/workspaces';
@@ -42,7 +43,7 @@ export async function mediaFixture(options: { respond?: (request: Request, respo
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const features = new ModelFeatureSettings(root), workspaces = new WorkspaceStore({ configRoot: root, onSessionWorkdirChanged: () => {}, push: () => {}, pickDirectory: async () => null });
   const deps: MediaGenerationDeps = {
-    features, workspaces,
+    features, workspaces, imageFailures: new ImageFailureLog(root), imageTrace: { write() {} },
     subscriptions: { codexAccessToken: async () => undefined },
     qoder: { status: async () => ({ loggedIn: false }), generate: async () => { throw new Error('Fixture has no Qoder account.'); } },
     qwenwork: { status: async () => ({ loggedIn: false }), capabilities: async () => ({}), image: async () => { throw new Error('Fixture has no QwenWork account.'); }, video: async () => { throw new Error('Fixture has no QwenWork account.'); }, audio: async () => { throw new Error('Fixture has no QwenWork account.'); } },
