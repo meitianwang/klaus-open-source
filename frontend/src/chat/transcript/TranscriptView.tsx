@@ -4586,7 +4586,7 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
         {!readOnly && <FriendTaskApproval sessionId={sessionId} skipPending={inlineApprovalRequests} />}
         {!readOnly && <AsyncQuestionComposer sessionId={sessionId} composer={unitProps.questionComposer} source={container} />}
         {compactionPendingTrigger && !hasLiveCompaction ? <CompactionEvent loading trigger={compactionPendingTrigger} /> : null}
-        {quoteSurface ? <QuoteSelectionToolbar container={container} surface={quoteSurface} /> : null}
+        {quoteSurface ? <QuoteSelectionToolbar container={container} surface={quoteSurface} sessionId={contextId} /> : null}
       </AgentEntranceProvider>
     </MediaCacheEpochContext.Provider>
   )

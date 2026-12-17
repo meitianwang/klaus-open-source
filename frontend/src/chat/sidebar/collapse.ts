@@ -282,20 +282,14 @@ export function hasMoreProjectThreads(total: number, state: ShowMoreState): bool
   return total > projectThreadVisibleCount(state)
 }
 
-/** An out-of-window row that must still render
- *  (the active session). Returns the visible slice plus, if a forced row lies
- *  beyond it, that row appended once. Rows inside the window are never
- *  duplicated. */
+/** Keep the sorted prefix and every required row, in original order. */
 export function projectThreadWindow<T>(
   rows: readonly T[],
   state: ShowMoreState,
   isForced: (row: T) => boolean,
 ): T[] {
   const limit = projectThreadVisibleCount(state)
-  const head = rows.slice(0, limit)
-  if (rows.length <= limit) return head
-  const forced = rows.slice(limit).find(isForced)
-  return forced === undefined ? head : [...head, forced]
+  return rows.filter((row, index) => index < limit || isForced(row))
 }
 
 // --- aggregate collapsed badge ---
@@ -353,11 +347,10 @@ export interface ProvisionalProjectTarget<T> {
  *  - An open group prepends the provisional row and applies the group's
  *    pagination window so a full preview stays at the preview limit instead
  *    of jumping to `limit + 1` and back when `session:new` resolves. */
-export function placeProvisionalProjectRow<T extends { active: boolean; working: boolean }>(
+export function placeProvisionalProjectRow<T extends { active: boolean; working: boolean; waitingCount?: number }>(
   project: ProvisionalProjectTarget<T>,
   row: T,
   state: ShowMoreState,
-  existingTotal: number,
 ): ProvisionalProjectTarget<T> {
   if (!project.expanded) {
     return {
@@ -368,11 +361,12 @@ export function placeProvisionalProjectRow<T extends { active: boolean; working:
     }
   }
   const combined = [row, ...(project.threads?.rows || [])]
+  const rows = projectThreadWindow(combined, state, item => item.active || (item.waitingCount ?? 0) > 0)
   return {
     ...project,
     threads: {
-      rows: projectThreadWindow(combined, state, item => item.active),
-      more: !!project.threads?.more || hasMoreProjectThreads(Math.max(existingTotal, project.threads?.rows.length || 0) + 1, state),
+      rows,
+      more: !!project.threads?.more || combined.length > rows.length,
     },
   }
 }

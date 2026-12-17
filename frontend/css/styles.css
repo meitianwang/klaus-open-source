@@ -12159,11 +12159,13 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 @keyframes klaus-inline-vis-pulse { 0%, 100% { opacity: .45; } 50% { opacity: .8; } }
 @media (prefers-reduced-motion: reduce) { .klaus-inline-vis-loader { animation: none; } }
 .klaus-inline-vis-toolbar { position: absolute; top: 6px; right: 6px; z-index: 5; display: flex; gap: 4px; align-items: flex-start; opacity: 0; pointer-events: none; transition: opacity .12s ease; }
+.klaus-inline-vis-toolbar:has(.klaus-inline-vis-quote),
 .klaus-inline-vis:hover .klaus-inline-vis-toolbar,
 .klaus-inline-vis:focus-within .klaus-inline-vis-toolbar,
 .klaus-inline-vis-expanded .klaus-inline-vis-toolbar { opacity: 1; pointer-events: auto; }
 @media (pointer: coarse) { .klaus-inline-vis-toolbar { opacity: 1; pointer-events: auto; } }
 .klaus-inline-vis-tool { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 1px solid rgba(26, 28, 31, .1); border-radius: 9999px; background: rgba(255, 255, 255, .92); color: inherit; cursor: pointer; }
+.klaus-inline-vis-tool.klaus-inline-vis-quote { width: auto; padding: 0 10px; white-space: nowrap; font-size: 12px; }
 .klaus-inline-vis-tool:hover { background: #fff; }
 .klaus-inline-vis-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 6; display: flex; gap: 8px; align-items: center; padding: 6px 10px; border: 1px solid rgba(26, 28, 31, .12); border-radius: 10px; background: var(--surface, #fff); box-shadow: 0 4px 16px rgba(0, 0, 0, .12); font-size: 12px; white-space: nowrap; }
 .klaus-inline-vis-banner-button { padding: 2px 8px; border: 1px solid rgba(26, 28, 31, .15); border-radius: 6px; background: transparent; color: inherit; font-size: 12px; cursor: pointer; }

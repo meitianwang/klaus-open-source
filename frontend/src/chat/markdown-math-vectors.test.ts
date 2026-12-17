@@ -18,6 +18,28 @@ function collectPipelineFormulas(tokens: any[]): Array<{ value: string; display:
 }
 
 describe('committed cross-platform Markdown math vectors', () => {
+  test('incremental fragments preserve completed spans and literal unfinished openers', () => {
+    const pipeline = buildPipeline('incremental-math')
+    for (const { chunks, counts, display } of vectors.incremental) {
+      let source = ''
+      chunks.forEach((chunk, i) => {
+        source += chunk
+        const html = pipeline(source)
+        expect(html).not.toContain('katex-error')
+        expect(html.match(/class="katex"/g)?.length ?? 0).toBe(counts[i])
+        expect(scanMarkdownMathSpans(source)).toHaveLength(counts[i]!)
+        if (i === chunks.length - 1) expect(html.includes('katex-display')).toBe(display)
+      })
+    }
+  })
+
+  test('unfinished TeX stays literal, including escapes and Markdown emphasis', () => {
+    const render = buildPipeline('literal-tail')
+    for (const tail of vectors.literalTails) expect(render(tail).trim()).toBe('<p>' + tail + '</p>')
+    expect(render('$$<img src=x>$')).toContain('&lt;img src=x&gt;')
+    expect(render('Cost $5 **today**')).toContain('<strong>today</strong>')
+  })
+
   test('scanner matches every inline and block contract vector identically', () => {
     for (const row of vectors.inline) {
       const actual = scanMarkdownMathSpans(row.text).map(span => ({ value: span.value, display: span.display }))

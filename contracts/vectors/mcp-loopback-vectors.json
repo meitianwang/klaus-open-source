@@ -1,0 +1,14 @@
+{
+  "reason": "Bind the registered HTTP loopback port even when URL normalization elides it. TLS requires a different listener and dynamic ports must be resolved before registration.",
+  "allowed": [
+    { "uri": "http://localhost:80/a", "host": "127.0.0.1", "port": 80 },
+    { "uri": "http://127.0.0.1:443/a", "host": "127.0.0.1", "port": 443 },
+    { "uri": "http://[::1]:80/a", "host": "::1", "port": 80 },
+    { "uri": "http://[::1]:33418/callback", "host": "::1", "port": 33418 }
+  ],
+  "refused": [
+    "http://127.0.0.1/callback", "http://localhost/a", "https://[::1]:443/a",
+    "http://[::1]:0/a", "http://[::]:9000/a", "http://0.0.0.0:80/a",
+    "http://example.invalid:80/a", "http://localhost:80/a?x", "http://localhost:80/a#x"
+  ]
+}

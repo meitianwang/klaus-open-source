@@ -1,4 +1,9 @@
 {
+  "unattended": {
+    "reason": "The host could not display this request. Strip the internal marker before returning the verdict and warn only the originating tool that automatic refusal is not user authorization.",
+    "response": { "action": "cancel", "content": "unattended" },
+    "serverReply": { "action": "cancel" }
+  },
   "permissionRouting": {
     "reason": "An active full-access root turn confirms empty standard forms automatically and collects real answers for ordinary input forms after initialization; internal turns, URL flows, approval forms, and child connections do not gain input authority.",
     "cases": [

@@ -12,10 +12,12 @@ import vectors from '../../../../contracts/vectors/inline-visualization-vectors.
 import { parseInlineVisDirective, INLINE_VIS_PREFIX, inlineVisFileEligible } from '../../../../contracts/inline-visualization'
 import { InlineVisualizationHtml, inlineVisForTests, stripInlineVisLines, unwrapMsgActionsHtml } from './inline-visualization'
 import { renderMsgActionsHtml } from './factories'
+import quoteVectors from '../../../../contracts/vectors/inline-visualization-quote-vectors.json'
+import { connectVisualizationQuotes, registerVisualizationQuotes } from './visualization-quotes'
 
 const previousWindow = (globalThis as any).window
 beforeAll(() => {
-  ;(globalThis as any).window = { ...previousWindow, currentLang: 'zh' }
+  ;(globalThis as any).window = { ...previousWindow, currentLang: 'zh', setTimeout, clearTimeout }
 })
 afterAll(() => {
   if (previousWindow === undefined) delete (globalThis as any).window
@@ -23,6 +25,58 @@ afterAll(() => {
 })
 
 describe('the ::klaus-inline-vis transcript pass', () => {
+  test('a frame quote requires a live focused owner and one trusted host click', () => {
+    const added: string[] = []
+    const previousTimeout = window.setTimeout
+    let lifetime = 0
+    window.setTimeout = ((callback: () => void, delay: number) => {
+      lifetime = delay
+      return previousTimeout(callback, delay)
+    }) as typeof window.setTimeout
+    let current = 'chat'
+    let button: HTMLButtonElement | undefined
+    const container = {} as HTMLElement
+    const page = {
+      activeElement: null as HTMLIFrameElement | null,
+      createElement: () => ({ remove: () => { button = undefined } }),
+    }
+    const frame = { ownerDocument: page, parentElement: container, isConnected: true, contentWindow: {} } as unknown as HTMLIFrameElement
+    const toolbar = { prepend: (node: HTMLButtonElement) => { button = node } } as unknown as HTMLElement
+    const port = { close() {} } as MessagePort
+    const unregister = registerVisualizationQuotes(container, 'chat', () => current, text => added.push(text))
+    const disconnect = connectVisualizationQuotes(frame, toolbar, 'chat', port, () => 'Add to Chat')
+    const offer = (data: unknown) => {
+      port.onmessage!.call(port, { data } as MessageEvent)
+      return button
+    }
+    const click = (node: HTMLButtonElement, isTrusted: boolean) => node.onclick!.call(node, { isTrusted } as PointerEvent)
+    try {
+      expect(offer(quoteVectors.accepted)).toBeUndefined()
+      page.activeElement = frame
+      for (const data of [...quoteVectors.refused, 'a'.repeat(quoteVectors.maxCharacters + 1)]) expect(offer(data)).toBeUndefined()
+      const stale = offer('a'.repeat(quoteVectors.maxCharacters))!
+      expect(lifetime).toBe(quoteVectors.lifetimeMs)
+      click(stale, false)
+      current = 'other'
+      click(stale, true)
+      expect(offer(quoteVectors.accepted)).toBeUndefined()
+      current = 'chat'
+      const active = offer(quoteVectors.accepted)!
+      click(stale, true)
+      expect(added).toEqual([])
+      click(active, true)
+      click(active, true)
+      const removed = offer('removed')!
+      unregister()
+      click(removed, true)
+      expect(added).toEqual([quoteVectors.accepted])
+    } finally {
+      disconnect()
+      unregister()
+      window.setTimeout = previousTimeout
+    }
+  })
+
   test('mounting is content-driven: the component takes projected fragments and asks nothing of the host', () => {
     const html = '<div class="msg assistant"><p>::klaus-inline-vis{path="/tmp/chart.html"}</p></div>'
     const markup = renderToStaticMarkup(createElement(InlineVisualizationHtml, {

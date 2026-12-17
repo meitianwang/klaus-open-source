@@ -23,6 +23,9 @@ import { GoalInteractionClock } from '../goals/draft-review'
 import { clientMessageId as userMessageClientId } from '../../../../contracts/message-identity'
 import { mountComposerPredictions, createPredictionSessionSelector, PREDICTIONS_ENABLED_KEY, PREDICTIONS_ACCEPTED_KEY, type PredictionSourceReply, type PredictionReply, type PredictionTarget, type PredictionTrigger } from '../composer/predictions'
 import { subscribePredictionRefresh } from '../composer/prediction-refresh'
+import { isRemoteScope } from '../remote-surface-capabilities'
+import { quoteSourceIconName } from '../selected-text-envelope'
+import { provisionalTitleForPayload } from '../sidebar/model'
 
 const source = readFileSync(new URL('../chat.ts', import.meta.url), 'utf8')
 const runtimeStart = source.indexOf('type SideComposerRuntime =')
@@ -96,6 +99,7 @@ export function createSidePaneComposerFixture() {
     MutationObserver: window.MutationObserver, Event: window.Event, CustomEvent: window.CustomEvent,
     console, crypto: { randomUUID }, URL: window.URL, userMessageClientId, cancelledComposerAdmissions: new Map(), createVisibilityScope, composerSubmitState, applyComposerSubmitState, ...placement, ...documentModel, ...documentDraft, ...slashDraft,
     ...inlineQuotes, ...references, ...resourceReferences, workspaceReferencesIn, removeSideWorkflowControls,
+    isRemoteScope, quoteSourceIconName, provisionalTitleForPayload,
     mountComposerPredictions, createPredictionSessionSelector, subscribePredictionRefresh, PREDICTIONS_ENABLED_KEY, PREDICTIONS_ACCEPTED_KEY,
     referencesFromEditor: resourceReferences.referencesFromEditor,
     installContenteditableTextControl: (element: any, resolve: any, options: any) => {

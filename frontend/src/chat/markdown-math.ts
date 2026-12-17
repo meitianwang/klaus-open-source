@@ -178,6 +178,32 @@ export function matchStandaloneBlockMath(src: string): { raw: string; value: str
   return null
 }
 
+// Only protect an unfinished tail within this inline run. Another formula,
+// a code span or a link must still reach its own tokenizer.
+export function unfinishedMathLength(prefix: string, src: string): number {
+  const display = src.startsWith('$$') || src.startsWith('\\[')
+  const bracket = src[0] === '\\'
+  const opener = display || bracket ? 2 : 1
+  if (bracket && (FORBIDDEN_BEFORE_BRACKET_OPEN.test(prefix.slice(-1)) || (display && prefix.endsWith(']')))) return 0
+  if (opener === 1 && (!src[1] || /[\s\d]/.test(src[1]))) return 0
+  const multiline = display && isRestOfLineHorizontalSpace(src, opener)
+  const fallback = opener === 2 ? 2 : 0
+  for (let i = opener; i < src.length; i++) {
+    const ch = src[i]
+    if (ch === '\\') {
+      if (src[i + 1] && '()[]'.includes(src[i + 1])) return fallback
+      i++
+    } else if (ch === '$') {
+      return display && !bracket && i === src.length - 1 ? src.length : fallback
+    } else if (ch === '`' || (ch === ']' && src[i + 1] === '(')) {
+      return fallback
+    } else if (isNewlineChar(ch) && !multiline) {
+      return i
+    }
+  }
+  return src.length
+}
+
 /**
  * Try matching a math expression at exact `offset` within `fullText`, respecting
  * preceding context (odd backslashes and five-fold lexical guards).
@@ -258,6 +284,9 @@ export function matchMathAt(
       }
       if (fullText[end] === '$') {
         const after = end + 1
+        // A price followed by an escaped dollar is prose, even if a later
+        // fragment supplies a trailing dollar.
+        if (isAsciiDigit(fullText[start]) && /^\d+(?:[.,]\d+)*\s+\\\$/.test(fullText.slice(start, end))) return null
         if (
           end > start &&
           !isWhitespace(fullText[end - 1]) &&
@@ -421,6 +450,8 @@ export function scanMarkdownMathSpans(
         cursor = match.to
         continue
       }
+      // Never retry the second half of an unfinished display opener as inline math.
+      if (text[cursor + 1] === '$') cursor++
     }
     cursor++
   }

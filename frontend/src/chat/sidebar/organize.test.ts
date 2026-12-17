@@ -107,6 +107,19 @@ describe('sidebar organize & pagination contract vectors', () => {
     expect(expandedProj.canShowLess).toBe(proj.expandedExpected.canShowLess)
   })
 
+  test('multiple required rows preserve order and the remaining count controls pagination', () => {
+    const items = ['a', 'b', 'running', 'input', 'unread', 'approval', 'current']
+    const result = windowExpandableList(items, { maxItems: 2, expanded: false, isForced: id => ['b', 'input', 'approval', 'current'].includes(id) })
+    expect(result.rows).toEqual(['a', 'b', 'input', 'approval', 'current'])
+    expect(result.total - result.rows.length).toBe(2)
+    expect(result.more).toBe(true)
+    const expanded = windowExpandableList(items, {
+      maxItems: 2, expanded: true, showLessButton: true, isForced: id => id !== 'running',
+    })
+    expect(expanded.rows).toEqual(items)
+    expect(expanded.canShowLess).toBe(false)
+  })
+
   test('subset drag reorder updates visible slots without dropping or scrambling off-window items', () => {
     const sub = vectors.subsetReorder
     expect(mergeReorderedSubset(sub.full, sub.visible, sub.reorderedVisible)).toEqual(sub.expected)

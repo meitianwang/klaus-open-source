@@ -69,6 +69,15 @@ const api = {
     await pause()
     return api.read()
   },
-  follow() { sticker.scrollToDistanceFromBottomPx(0, 'instant'); return api.read() },
+  async follow() {
+    // Grow the transcript below the frame. An explicit jump to the bottom
+    // would re-enable following and bypass the content growth observer.
+    const previousHeight = viewport.scrollHeight
+    const tail = viewport.lastElementChild as HTMLElement
+    tail.style.height = '120px'
+    await pause()
+    if (viewport.scrollHeight <= previousHeight) throw new Error('Transcript did not grow')
+    return api.read()
+  },
 }
 ;(window as any).inlineVisWheelFixture = api

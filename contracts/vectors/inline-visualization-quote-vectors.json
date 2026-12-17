@@ -1,0 +1,7 @@
+{
+  "reason": "An opaque frame supplies only a bounded plain-text candidate for a trusted host action in the owning chat.",
+  "maxCharacters": 4096,
+  "lifetimeMs": 30000,
+  "refused": [null, "", "   ", 1, { "text": "forged" }],
+  "accepted": "Selected words <b>as text</b>"
+}

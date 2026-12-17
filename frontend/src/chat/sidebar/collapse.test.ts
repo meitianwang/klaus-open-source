@@ -298,7 +298,6 @@ describe('provisional submission placement', () => {
       folded,
       { id: 'pending:1', active: true, working: true },
       { expanded: false, page: 0 },
-      4,
     )
     expect(result).toEqual({
       expanded: false,
@@ -314,7 +313,6 @@ describe('provisional submission placement', () => {
       folded,
       { id: 'pending:1', active: true, working: true },
       { expanded: false, page: 0 },
-      4,
     )
     expect(result.collapsedBadge).toBe('unread')
     expect(result.expanded).toBe(false)
@@ -332,7 +330,6 @@ describe('provisional submission placement', () => {
       closing,
       { id: 'pending:1', active: true, working: true },
       { expanded: false, page: 0 },
-      1,
     )
     expect(result).toEqual(closing)
   })
@@ -349,7 +346,6 @@ describe('provisional submission placement', () => {
       open,
       { id: 'pending:1', active: true, working: true },
       { expanded: false, page: 0 },
-      5,
     )
     expect(result.expanded).toBe(true)
     expect(result.threads?.rows.map(row => row.id)).toEqual(['pending:1', 's1', 's2', 's3', 's4'])

@@ -178,7 +178,7 @@ import { compareByAttentionState } from './sidebar/sort'
 import { applyProvisionalSessionTitle, automationSourceLabel, isPinnedSession, isPlaceholderSessionTitle, mergeSidebarSessionSnapshot, partitionSidebarSessions, preserveVisibleSessionTitle, provisionalSessionTitle, provisionalTitleForPayload, sessionTitleForCurrentSession, shouldDiscardEmptySessionOnLeave } from './sidebar/model'
 import {
   SIDEBAR_SECTION_KEYS,
-  CollapseWriteQueue, customSectionIdFromKey, customSectionKey, deviceSectionKey, hasMoreProjectThreads, isCustomSectionKey, isDeviceSectionKey, isProjectOpen, isSectionCollapsed, mayApplyAsyncState,
+  CollapseWriteQueue, customSectionIdFromKey, customSectionKey, deviceSectionKey, isCustomSectionKey, isDeviceSectionKey, isProjectOpen, isSectionCollapsed, mayApplyAsyncState,
   mergeCollapsedBadge, parseProjectExpansionMap, parseSectionsCollapsed, placeProvisionalProjectRow,
   projectThreadWindow, readProjectExpansion, reduceCollapsedBadge, revealDecision, seedSectionsFromLegacy,
   showMoreAfterPress, withProjectExpansion, withSectionCollapsed,
@@ -8762,14 +8762,7 @@ function firstInputRequestId(sessionId: string): string | null {
   return null
 }
 
-/** Thread rows for one open group, windowed by pagination.
- *
- *  Rows beyond the window are not rendered, but the active session is always
- *  appended if it falls outside (`forcedVisibleItemKey`), so opening a
- *  session can never leave it invisible in its own group. Project groups carry
- *  no timestamp: `hideThreadTimestamps:!0` is passed on
- *  exactly this path (`cAn`→`vAn`→`TAn`) and leaves its flat sections with one.
- *  Klaus flat sections never had timestamps, so nothing was added there. */
+/** Paginate sorted rows without hiding the current chat or outstanding requests. */
 function projectThreadsWindow(key: string, groupSessions: SessionInfo[]) {
   const inCustom = customSectionThreadSet()
   const filteredSessions = groupSessions.filter(s => !inCustom.has(s.id))
@@ -8786,10 +8779,10 @@ function projectThreadsWindow(key: string, groupSessions: SessionInfo[]) {
     manualOrder,
   )
   const state = projectShowMoreState(key)
-  const visible = projectThreadWindow(orderedRows, state, r => r.id === window.currentSessionId)
+  const visible = projectThreadWindow(orderedRows, state, r => r.active || r.id === window.currentSessionId || r.waitingCount > 0)
   return {
     rows: visible,
-    more: hasMoreProjectThreads(orderedRows.length, state),
+    more: visible.length < orderedRows.length,
   }
 }
 
@@ -9313,7 +9306,6 @@ function buildSidebarSnapshot() {
 
   // Integrate unmaterialized provisional submissions BEFORE windowing so preview
   // caps, forced active rows, and pagination indicators stay exact.
-  const provisionalCounts = new Map<string, number>()
   let recentCollapsedBadge: CollapsedBadge = isSidebarSectionCollapsed('recent') ? sectionCollapsedBadge('recent') : null
   let projectsCollapsedBadge: CollapsedBadge = isSidebarSectionCollapsed('projects') ? sectionCollapsedBadge('projects') : null
   const projectsCollapsed = isSidebarSectionCollapsed('projects')
@@ -9367,12 +9359,9 @@ function buildSidebarSnapshot() {
     const projectIndex = groupKey ? fullProjectRows.findIndex(project => project.key === groupKey) : -1
     if (projectIndex !== -1) {
       const project = fullProjectRows[projectIndex]!
-      const priorAdded = provisionalCounts.get(project.key) || 0
-      provisionalCounts.set(project.key, priorAdded + 1)
-      const existingTotal = project.expanded ? projectGroupSessionIds(project.key).length + priorAdded : 0
       fullProjectRows[projectIndex] = {
         ...project,
-        ...placeProvisionalProjectRow(project, row, projectShowMoreState(project.key), existingTotal),
+        ...placeProvisionalProjectRow(project, row, projectShowMoreState(project.key)),
       }
       if (projectsCollapsed) {
         projectsCollapsedBadge = mergeCollapsedBadge(projectsCollapsedBadge, {
@@ -9396,11 +9385,10 @@ function buildSidebarSnapshot() {
   if (organizeMode === 'project') {
     const activeSessionId = window.currentSessionId
     const activeGroupSet = new Set<string>()
-    if (activeSessionId) {
-      for (const proj of fullProjectRows) {
-        if (projectGroupSessionIds(proj.key).includes(activeSessionId)) {
-          activeGroupSet.add(proj.key)
-        }
+    for (const proj of fullProjectRows) {
+      if (proj.threads?.rows.some(row => row.active || row.id === activeSessionId || row.waitingCount > 0)
+        || (!proj.threads && projectGroupSessionIds(proj.key).some(id => id === activeSessionId || sidebarSessionWait(id).count > 0))) {
+        activeGroupSet.add(proj.key)
       }
     }
     const projWindow = windowExpandableList(fullProjectRows, {
@@ -9437,7 +9425,7 @@ function buildSidebarSnapshot() {
     page: recentPaginationState.page,
     revealAllOnExpand: false,
     showLessButton: paginationMode === 'button',
-    isForced: row => row.active,
+    isForced: row => row.active || row.waitingCount > 0,
   })
 
   lastRenderedFullProjectKeys = fullProjectRows.map(p => p.key)

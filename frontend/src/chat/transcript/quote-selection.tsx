@@ -8,7 +8,8 @@
 //     由新建侧任务承接这句提问。
 // 浮层经 portal 挂到 body（position:fixed）。拖动期间不出现，pointerup 后单帧
 // 重算并以选区内点为锚点、用 translateX(clamp(...)) 做视口内水平夹取。
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { registerVisualizationQuotes } from './visualization-quotes'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useT } from '../../i18n'
 import { showToast } from '../../app/ui-shared'
@@ -87,7 +88,19 @@ function clearSelection(container: HTMLElement | null) {
   container.ownerDocument.defaultView?.getSelection()?.removeAllRanges()
 }
 
-export function QuoteSelectionToolbar({ container, surface }: { container: HTMLElement; surface: QuoteSurface }) {
+export function QuoteSelectionToolbar({ container, surface, sessionId }: { container: HTMLElement; surface: QuoteSurface; sessionId: string }) {
+  const currentSession = useCallback(() => {
+    if (surface === 'main') return w().currentSessionId
+    return w().klausSideSurfaceSessionId?.(w().klausSideSurfacePlacement?.(sessionId))
+  }, [surface, sessionId])
+  const addSelection = useCallback((text: string) => {
+    if (surface === 'side') {
+      const placement = w().klausSideSurfacePlacement?.(sessionId)
+      if (w().klausSideSurfaceSessionId?.(placement) === sessionId) w().klausSideComposerAddSelection?.(text, placement)
+    } else w().klausQuoteAddToChat?.(text)
+  }, [surface, sessionId])
+  useLayoutEffect(() => registerVisualizationQuotes(container, sessionId, currentSession, addSelection),
+    [container, sessionId, currentSession, addSelection])
   const t = useT()
   const [sel, setSel] = useState<{ text: string; rect: DOMRect } | null>(null)
   const barRef = useRef<HTMLDivElement | null>(null)
@@ -171,8 +184,7 @@ export function QuoteSelectionToolbar({ container, surface }: { container: HTMLE
   const commitAddToChat = () => {
     const selected = selRef.current
     if (!selected) return
-    if (surface === 'side') w().klausSideComposerAddSelection?.(selected.text)
-    else w().klausQuoteAddToChat?.(selected.text)
+    addSelection(selected.text)
     // The composer service owns the deferred focus handoff, so hiding the
     // toolbar must not clear the caret it is about to restore.
     hide()

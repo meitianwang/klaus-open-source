@@ -398,6 +398,29 @@ function createSidebarSendHarness(options: {
 }
 
 describe('sending a new chat into a sidebar project group', () => {
+  test('project pagination keeps the current chat and every pending request without expanding all activity', () => {
+    const harness = createSidebarSendHarness({ initialExpansion: { '/repo/klaus': true }, existingTitles: Array.from({ length: 10 }, (_, i) => 'chat ' + i) })
+    const state = harness.state
+    const pending = new Set(['existing-2', 'existing-7', 'existing-9'])
+    state.sidebarSessionWait = (id: string) => ({ count: pending.has(id) ? 1 : 0, kind: id === 'existing-7' ? 'input' : 'approval', snooze: null })
+    state.window.currentSessionId = 'existing-10'
+    state.runningSessions.add('existing-6')
+    state.sidebarCompletedSessions.add('existing-8')
+    try {
+      harness.api.renderSessionList()
+      const threads = () => harness.snapshots.at(-1)!.projects.rows[0].threads
+      expect(threads().rows.map((row: any) => row.id)).toEqual([1, 2, 3, 4, 5, 7, 9, 10].map(i => 'existing-' + i))
+      expect(threads().more).toBe(true)
+      pending.add('existing-6')
+      pending.add('existing-8')
+      harness.api.renderSessionList()
+      expect(threads().rows).toHaveLength(10)
+      expect(threads().more).toBe(false)
+    } finally {
+      harness.cleanup()
+    }
+  })
+
   test('promotes a manual provisional title and removes a dismissed failed row', async () => {
     const commits: string[][] = []
     const harness = createSidebarSendHarness({ initialExpansion: { '/repo/klaus': true }, existingTitles: [],

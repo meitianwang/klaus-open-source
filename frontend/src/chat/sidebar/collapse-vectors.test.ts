@@ -40,7 +40,7 @@ const expansionVectors = vectors.expansion as unknown as Record<string, Expansio
 const sectionsVectors = vectors.sections as Record<string, { state?: SectionsCollapsed; key?: string; collapsed?: boolean; raw?: Record<string, unknown>; parsed?: SectionsCollapsed; result?: SectionsCollapsed }>
 const badgeVectors = vectors.badge as Record<string, { sessions: Array<{ working: boolean; unread: boolean; waiting: boolean }>; badge: 'unread' | 'loading' | null }>
 const pagination = vectors.pagination as { previewLimit: number; pageStep: number; collapsedPreview: { state: { expanded: boolean; page: number }; visible: number }; pressSequence: { start: { expanded: boolean; page: number }; visibleAfterPresses: number[] }; hasMore: Array<{ total: number; state: { expanded: boolean; page: number }; more: boolean }> }
-const forcedVisible = vectors.forcedVisible as Record<string, { rows: string[]; state: { expanded: boolean; page: number }; forced: string | null; visible: string[] }>
+const forcedVisible = vectors.forcedVisible as Record<string, { rows: string[]; state: { expanded: boolean; page: number }; forced: string | string[] | null; visible: string[] }>
 const reveal = vectors.reveal as Array<{ expansion: boolean | null; draft: boolean; decision: 'expand' | 'noop' }>
 
 describe('sidebar collapse contract vectors', () => {
@@ -132,7 +132,7 @@ describe('sidebar collapse contract vectors', () => {
 
   test('the active session stays visible beyond the page window (forcedVisibleItemKey)', () => {
     for (const [name, vector] of Object.entries(forcedVisible)) {
-      const isForced = vector.forced === null ? () => false : (row: string) => row === vector.forced
+      const isForced = (row: string) => Array.isArray(vector.forced) ? vector.forced.includes(row) : row === vector.forced
       const actual = projectThreadWindow(vector.rows, vector.state, isForced)
       if (JSON.stringify(actual) !== JSON.stringify(vector.visible)) {
         throw new Error(`${name}: expected ${JSON.stringify(vector.visible)}, got ${JSON.stringify(actual)}`)
@@ -151,12 +151,11 @@ describe('sidebar collapse contract vectors', () => {
       project: { expanded: boolean; closing: boolean; collapsedBadge: 'unread' | 'loading' | null; threads: { rows: Array<{ id: string; active: boolean; working: boolean }>; more: boolean } | null }
       row: { id: string; active: boolean; working: boolean }
       state: { expanded: boolean; page: number }
-      existingTotal: number
       expected: unknown
     }>
     for (const [name, vector] of Object.entries(provisional)) {
       if (name === '_why') continue
-      const actual = placeProvisionalProjectRow(vector.project, vector.row, vector.state, vector.existingTotal)
+      const actual = placeProvisionalProjectRow(vector.project, vector.row, vector.state)
       expect(actual).toEqual(vector.expected as typeof actual)
     }
     const chat = readRepo('frontend/src/chat/chat.ts')

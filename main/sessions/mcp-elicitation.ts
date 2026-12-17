@@ -63,7 +63,7 @@ export class McpElicitationPump {
     const formLike = (mode === 'form' || mode === 'openai/form') && !!schema;
     const urlFlow = mode === 'url' && url !== undefined;
     if ((!formLike && !urlFlow) || this.active.size >= 512) {
-      void resolve({ action: 'cancel' }).catch(error => this.deps.log('mcp-elicitation-cancel', String(error)));
+      void resolve({ action: 'cancel', content: 'unattended' }).catch(error => this.deps.log('mcp-elicitation-cancel', String(error)));
       this.deps.log('mcp-elicitation-refused', 'Unsupported form or pending interaction capacity exceeded'); return;
     }
     let status: 'open' | 'answering' | 'settled' = 'open';

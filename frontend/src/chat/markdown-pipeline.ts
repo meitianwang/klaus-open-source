@@ -2,7 +2,7 @@ import { Marked, Renderer } from 'marked'
 import hljs from 'highlight.js/lib/common'
 import katex from 'katex'
 import { isLocalPathLikeHref, matchFileCiteDirective, parseFileCitation, playableMediaKind, FILE_CITE_PREFIX, type FileCitation } from '../../../contracts/file-citation'
-import { matchMathAt, matchStandaloneBlockMath } from './markdown-math'
+import { matchMathAt, matchStandaloneBlockMath, unfinishedMathLength } from './markdown-math'
 import { normalizeImageHrefToPath } from './markdown-media'
 
 export interface MarkdownPipelineEnvironment {
@@ -157,7 +157,12 @@ export function createMarkdownPipeline(sessionId: string, { resolveImageSrc, fil
             prefix += String(tokens[i]?.raw ?? '')
           }
           const matched = matchMathAt(prefix + src, prefix.length, { allowMultilineDisplay: true })
-          if (!matched) return undefined
+          if (!matched) {
+            const length = unfinishedMathLength(prefix, src)
+            if (!length) return undefined
+            const raw = src.slice(0, length)
+            return { type: 'text', raw, text: escapeHtml(raw).replace(/\n/g, '<br>'), escaped: true }
+          }
           const raw = src.slice(0, matched.to - prefix.length)
           return { type: 'inlineMath', raw, text: matched.value, display: matched.display } as any
         },

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Json } from '../main/ipc/contract';
@@ -9,7 +11,7 @@ import { object, string, type JsonObject } from '../main/services/service-types'
 import { Harness, assert, assertDeepEqual, assertEqual, assertRejects, waitFor } from './harness';
 
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
-async function listen(server: Server): Promise<number> { await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); }); }); return (server.address() as AddressInfo).port; }
+async function listen(server: Server, host = '127.0.0.1'): Promise<number> { await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, host, () => { server.off('error', reject); resolve(); }); }); return (server.address() as AddressInfo).port; }
 async function close(server: Server): Promise<void> { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); }
 async function callbackUri(): Promise<string> { const server = createServer(), port = await listen(server); await close(server); return 'http://127.0.0.1:' + port + '/callback'; }
 async function available(uri: string): Promise<void> {
@@ -96,7 +98,29 @@ export function registerMcpOAuthTests(h: Harness): void {
     assertEqual(selectResourceUrl('https://mcp.example/api/tools#fragment', { resource: 'https://mcp.example/api' }), 'https://mcp.example/api', 'segment parent resource');
     for (const value of ['https://mcp.example/api123', 'https://other.example/api']) await assertRejects(async () => selectResourceUrl(value, { resource: 'https://mcp.example/api' }), 'resource scope mismatch');
     for (const value of ['file:///tmp/callback', 'http://public.example/callback', 'http://' + 'user:password@localhost:10/callback']) await assertRejects(async () => safeAuthorizationUrl(value), 'unsafe authorization URL');
-    for (const value of ['http://127.0.0.1/callback', 'http://[::1]:33418/callback', 'http://127.0.0.1:33418/callback?state=x']) await assertRejects(async () => safeLoopbackRedirect(value), 'unsafe callback binding');
+    const vectors = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/mcp-loopback-vectors.json'), 'utf8')) as {
+      allowed: Array<{ uri: string; host: string; port: number }>;
+      refused: string[];
+    };
+    for (const { uri, host, port } of vectors.allowed) {
+      const redirect = safeLoopbackRedirect(uri);
+      assertEqual(redirect.host, host, uri);
+      assertEqual(redirect.port, port, uri);
+    }
+    for (const uri of vectors.refused) await assertRejects(async () => safeLoopbackRedirect(uri), uri);
+  });
+  h.test('loopback callbacks preserve explicit ports and bind IPv6 with path and state checks', async () => {
+    for (const state of ['expected', 'wrong']) {
+      const probe = createServer();
+      const port = await listen(probe, '::1');
+      await close(probe);
+      const base = 'http://[::1]:' + port;
+      const result = await captureMcpOAuthCode('https://auth.example/authorize?state=expected', base + '/callback', new AbortController().signal, async () => {
+        assertEqual((await fetch(base + '/other')).status, 404, 'unrelated path');
+        await fetch(base + '/callback?code=abc&state=' + state);
+      }, 3000);
+      assertDeepEqual(result, state === 'expected' ? { kind: 'code', code: 'abc', state } : { kind: 'decline', reason: 'rust_mcp_oauth_state_mismatch' }, 'IPv6 result');
+    }
   });
   h.test('standalone MCP authorization performs real discovery DCR PKCE and token exchange before reporting ready', async () => {
     const f = await fixture({ confidential: true }), c = credentials(), service = new McpOAuthService({ credentials: c.store, openExternal: f.openExternal, redirectUri: f.redirect });

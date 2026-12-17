@@ -660,34 +660,19 @@ export function windowExpandableList<T>(
     ? total
     : maxItems + (options.expanded ? step * page : 0)
 
-  // Single-orphan rule: never truncate to hide just 1 remaining item.
-  if (total <= rawLimit || total - rawLimit <= 1) {
-    return {
-      rows: [...items],
-      more: false,
-      canShowLess: Boolean(options.showLessButton && options.expanded && total > maxItems + 1),
-      total,
-    }
-  }
-
-  const head = items.slice(0, rawLimit)
-  const forced = options.isForced ? items.slice(rawLimit).find(options.isForced) : undefined
-  const candidate = forced === undefined ? head : [...head, forced]
-
-  // If appending the forced active row leaves only 1 hidden item, show all items.
-  if (total - candidate.length <= 1) {
-    return {
-      rows: [...items],
-      more: false,
-      canShowLess: Boolean(options.showLessButton && options.expanded && total > maxItems + 1),
-      total,
-    }
-  }
-
+  // Count what a collapse could actually hide. Both directions keep every
+  // required row and never hide a single remaining item.
+  let hideable = 0
+  const candidate = items.filter((item, index) => {
+    if (index < maxItems || options.isForced?.(item)) return true
+    hideable++
+    return index < rawLimit
+  })
+  const more = total - candidate.length > 1
   return {
-    rows: candidate,
-    more: true,
-    canShowLess: false,
+    rows: more || candidate.length === total ? candidate : [...items],
+    more,
+    canShowLess: Boolean(!more && options.showLessButton && options.expanded && hideable > 1),
     total,
   }
 }

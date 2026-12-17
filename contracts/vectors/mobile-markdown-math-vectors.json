@@ -1,5 +1,14 @@
 {
   "reason": "Pin dollar and LaTeX bracket Markdown math capability, five-fold lexical false-positive guards, inline display math, escaped TeX dollars, line-leading multiline math in containers, and escaped native-to-WebKit markup across desktop and iOS.",
+  "literalTails": ["$$x *y* $", "$$\\frac{1}{x} + \\{a\\}$", "\\[x_{*a*}", "$x *y*", "$$a \\$x$"],
+  "incremental": [
+    { "chunks": ["$", "$", "x", "$", "$"], "counts": [0,0,0,0,1], "display": true },
+    { "chunks": ["$a$ ", "$$b", "$", "$"], "counts": [1,1,1,2], "display": true },
+    { "chunks": ["$$", "\\frac{1}{", "$"], "counts": [0,0,0], "display": false },
+    { "chunks": ["\\[", "y", "\\]"], "counts": [0,0,1], "display": true },
+    { "chunks": ["\\(", "z", "\\)"], "counts": [0,0,1], "display": false },
+    { "chunks": ["$5 and $10", " \\$x$"], "counts": [0,0], "display": false }
+  ],
   "inline": [
     {
       "name": "inlineDollar",

@@ -5,7 +5,9 @@ import { createRoot } from 'react-dom/client'
 import { createPortal } from 'react-dom'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
-import { useEffect, useLayoutEffect, useRef, useState, createContext, useContext } from 'react'
+import { shallow } from 'zustand/shallow'
+import { useLang } from '../../i18n'
+import { memo, useMemo, useEffect, useLayoutEffect, useRef, useState, createContext, useContext } from 'react'
 import { rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { escapeHtml } from '../transcript/factories'
@@ -399,7 +401,15 @@ function SessionRowActions({ row, actions }: { row: SessionRowSpec; actions: Sid
   )
 }
 
-function SessionRow({
+// Snapshots rebuild flat row records. Compare every field, including optional
+// state, while letting rename, language and drag subscriptions update independently.
+function sameRowProps<T extends { row: SessionRowSpec }>(previous: T, next: T): boolean {
+  const { row: before, ...previousProps } = previous
+  const { row: after, ...nextProps } = next
+  return shallow(before, after) && shallow(previousProps, nextProps)
+}
+
+const SessionRow = memo(function SessionRow({
   row,
   actions,
   sectionKey = 'recent',
@@ -411,6 +421,7 @@ function SessionRow({
   itemId?: string
 }) {
   const rowKey = `session:${row.renderKey ?? row.id}`
+  useLang()
   const activeRename = useInlineRenameForRow(row.id, rowKey)
   const isRenaming = Boolean(activeRename)
   const dragCtx = useContext(SidebarItemDragContext)
@@ -443,7 +454,7 @@ function SessionRow({
       </SessionRowContainer>
     </>
   )
-}
+}, sameRowProps)
 
 /** Collapsed aggregate badge: a spinner while something inside
  *  runs, a dot when something waits or is unread, nothing otherwise. Rendered
@@ -494,6 +505,20 @@ interface SidebarItemDragApi {
 }
 
 const SidebarItemDragContext = createContext<SidebarItemDragApi | null>(null)
+
+function SidebarItemDragProvider({ value, children }: { value: SidebarItemDragApi; children: React.ReactNode }) {
+  // Drag initiators close over the full snapshot. Forward to the latest committed
+  // handlers without invalidating every row when only a title or status changes.
+  const latest = useRef(value)
+  useLayoutEffect(() => { latest.current = value }, [value])
+  const { activeItemId, activeKind, hoveredProjectKey, hoveredSectionKey, inlineIndicator, suppressRowClickRef } = value
+  const api = useMemo<SidebarItemDragApi>(() => ({
+    activeItemId, activeKind, hoveredProjectKey, hoveredSectionKey, inlineIndicator, suppressRowClickRef,
+    startThreadDrag: (...args) => latest.current.startThreadDrag(...args),
+    startStandaloneProjectDrag: (...args) => latest.current.startStandaloneProjectDrag(...args),
+  }), [activeItemId, activeKind, hoveredProjectKey, hoveredSectionKey, inlineIndicator, suppressRowClickRef])
+  return <SidebarItemDragContext.Provider value={api}>{children}</SidebarItemDragContext.Provider>
+}
 
 function SectionHeader({ label, sectionKey, collapsed, badge, actions, leading, trailing, onSectionPointerDown, suppressToggleRef }: {
   label: string
@@ -749,7 +774,7 @@ function projectThreadSuffixHtml(row: ProjectThreadRowSpec): string {
   return `${row.branchIconHtml}${statusChipHtml(row)}`
 }
 
-function ProjectThreadRow({
+const ProjectThreadRow = memo(function ProjectThreadRow({
   row,
   projectKey,
   sectionKey = 'projects',
@@ -761,6 +786,7 @@ function ProjectThreadRow({
   actions: SidebarActions
 }) {
   const rowKey = `project-thread:${row.renderKey ?? row.id}`
+  useLang()
   const activeRename = useInlineRenameForRow(row.id, rowKey)
   const isRenaming = Boolean(activeRename)
   const dragCtx = useContext(SidebarItemDragContext)
@@ -793,7 +819,7 @@ function ProjectThreadRow({
       </SessionRowContainer>
     </>
   )
-}
+}, sameRowProps)
 
 /** Shared row shell for both row kinds: keyboard activation, the context menu,
  *  and the Needs-input pill's snooze click. A snooze click must not also switch
@@ -2050,7 +2076,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
   }
 
   return (
-    <SidebarItemDragContext.Provider value={itemDragApi}>
+    <SidebarItemDragProvider value={itemDragApi}>
       <div ref={rootRef} className={styles['unified-sidebar']}>
         {orderedKeys.map(renderSection)}
         {sectionDrag?.beforeKey === null ? <ProjectDropIndicator /> : null}
@@ -2095,7 +2121,7 @@ export function SidebarRoot({ store, actions }: { store: Store; actions: Sidebar
           document.body,
         ) : null}
       </div>
-    </SidebarItemDragContext.Provider>
+    </SidebarItemDragProvider>
   )
 }
 

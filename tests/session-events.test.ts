@@ -462,6 +462,7 @@ h.test('every terminal turn outcome clears the matching running state', () => {
 });
 
 const mcpVector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/mcp-elicitation-vectors.json'), 'utf8')) as {
+  unattended: { response: Record<string, Json> };
   request: Record<string, Json>; card: Record<string, Json>; answer: Record<string, Json>; response: Record<string, Json>;
 };
 const mcpFrame = (event: Record<string, Json> = mcpVector.request, sessionId = 'engine-session') => ({ type: 'rawSessionEvent' as const, params: { sessionId, event: { mcpElicitation: event } } });
@@ -560,7 +561,7 @@ h.test('MCP url elicitations with a non-browser URL are cancelled at the host ga
   const f = fixture(async (...args) => { calls.push(args); });
   f.pump.receive(mcpFrame({ requestId: 'mcp-bad-url', serverName: 'calendar', request: { mode: 'url', message: 'Run something', url: 'file:///etc/passwd', elicitationId: 'el-2' } }), 1);
   assertEqual(f.delivered.length, 0, 'no card is published for a non-HTTP URL');
-  assertDeepEqual(calls, [['engine-session', 1, 'mcp-bad-url', { action: 'cancel' }]], 'the request is cancelled instead of being presented');
+  assertDeepEqual(calls, [['engine-session', 1, 'mcp-bad-url', mcpVector.unattended.response]], 'the request is cancelled instead of being presented');
   assertEqual(f.state.pendingCount(), 0, 'a cancelled URL request parks no card');
   f.forwarder.close();
 });

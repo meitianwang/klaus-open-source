@@ -46,6 +46,7 @@
     "foldResetsPage": "collapsing a group clears its page counter and show-more flag, so a reopen starts at the preview limit again"
   },
   "forcedVisible": {
+    "multipleOutstandingRequests": { "rows": ["a", "b", "c", "d", "e", "running", "approval", "unread", "input", "current"], "state": { "expanded": false, "page": 0 }, "forced": ["a", "approval", "input", "current"], "visible": ["a", "b", "c", "d", "e", "approval", "input", "current"] },
     "activeBeyondWindowIsAppended": { "rows": ["a", "b", "c", "d", "e", "f", "g"], "state": { "expanded": false, "page": 0 }, "forced": "g", "visible": ["a", "b", "c", "d", "e", "g"] },
     "forcedInsideWindowNotDuplicated": { "rows": ["a", "b", "c", "d", "e", "f", "g"], "state": { "expanded": false, "page": 0 }, "forced": "a", "visible": ["a", "b", "c", "d", "e"] },
     "noForcedKeepsHead": { "rows": ["a", "b", "c", "d", "e", "f", "g"], "state": { "expanded": false, "page": 0 }, "forced": null, "visible": ["a", "b", "c", "d", "e"] }
@@ -81,14 +82,12 @@
       "project": { "expanded": false, "closing": false, "collapsedBadge": null, "threads": null },
       "row": { "id": "pending:1", "active": true, "working": true },
       "state": { "expanded": false, "page": 0 },
-      "existingTotal": 4,
       "expected": { "expanded": false, "closing": false, "collapsedBadge": "loading", "threads": null }
     },
     "foldedGroupKeepsUnreadAboveWorkingProvisional": {
       "project": { "expanded": false, "closing": false, "collapsedBadge": "unread", "threads": null },
       "row": { "id": "pending:1", "active": true, "working": true },
       "state": { "expanded": false, "page": 0 },
-      "existingTotal": 4,
       "expected": { "expanded": false, "closing": false, "collapsedBadge": "unread", "threads": null }
     },
     "closingGroupKeepsExitRowsUntilAnimationEnds": {
@@ -100,7 +99,6 @@
       },
       "row": { "id": "pending:1", "active": true, "working": true },
       "state": { "expanded": false, "page": 0 },
-      "existingTotal": 1,
       "expected": {
         "expanded": false,
         "closing": true,
@@ -126,7 +124,6 @@
       },
       "row": { "id": "pending:1", "active": true, "working": true },
       "state": { "expanded": false, "page": 0 },
-      "existingTotal": 5,
       "expected": {
         "expanded": true,
         "closing": false,

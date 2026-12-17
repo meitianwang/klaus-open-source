@@ -15,6 +15,7 @@
 // Contract (contracts/inline-visualization.ts): the whole line must be the
 // directive; anything else stays as visible text.
 import { createElement, useEffect, useRef, type ReactNode } from 'react'
+import { connectVisualizationQuotes, MAX_QUOTE_CHARS } from './visualization-quotes'
 import { RawHtml } from '../../components/RawHtml'
 import { HighlightedHtml } from '../../components/HighlightedHtml'
 import { t as tGlobal } from '../../i18n'
@@ -42,6 +43,34 @@ function sandboxBridgeSource(theme: 'light' | 'dark'): string {
 (() => {
   const post = detail => { try { parent.postMessage(Object.assign({ source: 'klaus-inline-vis' }, detail), '*'); } catch (_) {} };
   const notify = (name, payload) => post({ name, payload });
+  // Transfer the private selection channel before running page scripts.
+  const channel = new MessageChannel();
+  const sendSelection = channel.port1.postMessage.bind(channel.port1);
+  parent.postMessage({source:'klaus-inline-vis', name:'selectionChannel'}, '*', [channel.port2]);
+  const getSelection = window.getSelection.bind(window);
+  const readText = Selection.prototype.toString;
+  const selected = () => {
+    const selection = getSelection();
+    return selection && !selection.isCollapsed ? readText.call(selection).trim().slice(0, ${MAX_QUOTE_CHARS}) : '';
+  };
+  let candidate = '';
+  const clearCandidate = () => {
+    if (candidate) sendSelection('');
+    candidate = '';
+  };
+  const reportSelection = event => {
+    if (!event.isTrusted) return;
+    candidate = selected();
+    sendSelection(candidate);
+  };
+  window.addEventListener('pointerdown', clearCandidate, true);
+  window.addEventListener('pointerup', reportSelection, true);
+  window.addEventListener('keyup', reportSelection, true);
+  document.addEventListener('selectionchange', () => {
+    if (candidate && candidate !== selected()) clearCandidate();
+  });
+  window.addEventListener('blur', clearCandidate);
+  window.addEventListener('pagehide', clearCandidate);
   let expanded = false;
   window.addEventListener('message', event => {
     if (event.source === parent && event.data?.source === 'klaus-inline-vis-host' && event.data.name === 'expanded') expanded = event.data.expanded === true;
@@ -108,7 +137,7 @@ function sandboxBridgeSource(theme: 'light' | 'dark'): string {
   };
   window.addEventListener('pointerdown', event => { startDrag(event.clientX, event.clientY, event.pointerId, event.target); }, { passive: true });
   window.addEventListener('pointermove', event => {
-    if (event.pointerId !== dragPointerId) return;
+    if (event.pointerType === 'mouse' || event.pointerId !== dragPointerId) return;
     moveDrag(event, event.clientX, event.clientY);
   }, { passive: false });
   window.addEventListener('pointerup', event => { if (event.pointerId === dragPointerId) endDrag(); }, { passive: true });
@@ -181,6 +210,7 @@ type FrameState = {
   shell: HTMLDivElement
   loader: HTMLDivElement
   frame: HTMLDivElement
+  sessionId?: string
   toolbar: HTMLDivElement
   expandButton: HTMLButtonElement
   contents: string | null
@@ -238,11 +268,11 @@ export function InlineVisualizationHtml({ html, fragments = [], className, sessi
   useEffect(() => {
     const body = ref.current?.querySelector(':scope > .msg.assistant') as HTMLElement | null
     if (!body) return
-    if (fragments.length) mountInlineVisualizations(body, fragments, onOpenExternal)
+    if (fragments.length) mountInlineVisualizations(body, fragments, onOpenExternal, sessionId)
     // Player shells carry their own session attribute; they mount even where
     // the bubble has no live session (read-only transcripts).
     mountMediaPlayers(body)
-  }, [html, message?.html, fragments, onOpenExternal])
+  }, [html, message?.html, fragments, onOpenExternal, sessionId])
   if (message) {
     const actions = unwrapMsgActionsHtml(message.actionsHtml, message.markdown)
     return createElement('div', { key: sessionId, ref, className },
@@ -271,7 +301,7 @@ export function InlineVisualizationHtml({ html, fragments = [], className, sessi
  * fragment whose `contents` is null renders the failure card: the page was
  * read and refused, and hiding that would turn a real failure into silence.
  */
-export function mountInlineVisualizations(host: HTMLElement, fragments: readonly InlineVisFragment[], onOpenExternal?: (url: string) => void): number {
+export function mountInlineVisualizations(host: HTMLElement, fragments: readonly InlineVisFragment[], onOpenExternal?: (url: string) => void, sessionId?: string): number {
   const byPath = new Map<string, InlineVisFragment>()
   for (const fragment of fragments) if (!byPath.has(fragment.path)) byPath.set(fragment.path, fragment)
   let requested = 0
@@ -297,6 +327,7 @@ export function mountInlineVisualizations(host: HTMLElement, fragments: readonly
     for (const directive of directives) {
       const fragment = byPath.get(directive!.path)!
       const state = createFrameShell(directive!.path)
+      state.sessionId = sessionId
       mounts.push(state.frame)
       requested++
       // The frame must be IN the document before either branch replaces or
@@ -421,6 +452,7 @@ function attachSandboxedPage(state: FrameState, contents: string, onOpenExternal
 }
 
 function listenToPage(iframe: HTMLIFrameElement, state: FrameState, onOpenExternal?: (url: string) => void): () => void {
+  let disconnectQuotes: (() => void) | undefined
   let settled = false
   const timer = window.setTimeout(() => {
     if (settled) return
@@ -431,7 +463,9 @@ function listenToPage(iframe: HTMLIFrameElement, state: FrameState, onOpenExtern
     if (event.source !== iframe.contentWindow) return
     const data = event.data as { source?: string; name?: string; payload?: Record<string, unknown> } | null
     if (!data || data.source !== 'klaus-inline-vis' || !state.frame.isConnected) return
-    if (data.name === 'ready' && !settled) {
+    if (data.name === 'selectionChannel' && event.isTrusted && event.origin === 'null' && event.ports.length === 1 && !disconnectQuotes && state.sessionId) {
+      disconnectQuotes = connectVisualizationQuotes(iframe, state.toolbar, state.sessionId, event.ports[0]!, () => tGlobal('quote_add_to_chat'))
+    } else if (data.name === 'ready' && !settled) {
       settled = true
       window.clearTimeout(timer)
       // The frame keeps its loading height until the page's first intrinsic
@@ -465,7 +499,8 @@ function listenToPage(iframe: HTMLIFrameElement, state: FrameState, onOpenExtern
   }
   window.addEventListener('message', onMessage)
   const observer = new MutationObserver(() => {
-    if (!state.frame.isConnected) {
+    if (!iframe.isConnected || iframe.parentElement !== state.shell) {
+      disconnectQuotes?.()
       window.clearTimeout(timer)
       window.removeEventListener('message', onMessage)
       observer.disconnect()
@@ -474,6 +509,7 @@ function listenToPage(iframe: HTMLIFrameElement, state: FrameState, onOpenExtern
   })
   observer.observe(document.body, { childList: true, subtree: true })
   return () => {
+    disconnectQuotes?.()
     window.clearTimeout(timer)
     window.removeEventListener('message', onMessage)
     observer.disconnect()
