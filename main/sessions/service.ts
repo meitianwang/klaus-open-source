@@ -3904,11 +3904,12 @@ export class SessionService {
       // client-only uuid the engine never persisted; the turn id stamped on that
       // bubble is the handle the engine's own uuid map resolves, exactly as the
       // edit path does. An unresolved turn still refuses by name.
+      const turnIds = historyTurnIds(raw);
       let targetUuid = messageUuid;
-      let plan = planRewind(messages, targetUuid);
+      let plan = planRewind(messages, targetUuid, turnIds);
       if (plan === 'uuid-not-found' && turnId) {
-        const resolved = userMessageUuidForTurn(messages, historyTurnIds(raw), turnId);
-        if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved); }
+        const resolved = userMessageUuidForTurn(messages, turnIds, turnId);
+        if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved, turnIds); }
       }
       if (typeof plan === 'string') return previewOnly ? { canRewind: false, files: [], droppedTurns: 0, error: plan } : { ok: false, text: null, reason: plan };
       let files: Json[] = [];
@@ -4008,10 +4009,11 @@ export class SessionService {
       // stands in when the renderer never learned the uuid the engine assigned) and
       // whether it is still the newest one. `editPrepare` uses the same resolver, so a
       // message offered for editing cannot turn out to be unsendable.
-      const target = resolveEditTarget(messages, historyTurnIds(raw), messageUuid, turnId);
+      const turnIds = historyTurnIds(raw);
+      const target = resolveEditTarget(messages, turnIds, messageUuid, turnId);
       if (typeof target === 'string') return refusal(target, target === 'not-the-last-message' || target === 'turn-not-in-history');
       const targetUuid = target.uuid;
-      const plan = planEditResend(messages, targetUuid, text, media);
+      const plan = planEditResend(messages, targetUuid, text, media, turnIds);
       if (typeof plan === 'string') return refusal(plan, plan === 'not-the-last-message');
       // A media manifest means the composer owned this payload, so the replacement is
       // built exactly like a normal send — same slash expansion, same attachment

@@ -28,15 +28,82 @@ export function historyTurnIds(reply: unknown): Record<string, string> {
   return out;
 }
 
-export function planRewind(messages: Json[], uuid: string): RewindPlan | string {
+/**
+ * Whether a raw user message carries only host-injected system-reminder blocks
+ * (additional context rather than user-authored turn input).
+ */
+function isAdditionalContextOnlyUserRow(row: Record<string, Json>): boolean {
+  if (!Array.isArray(row.content) || row.content.length === 0) return false;
+  return row.content.every(block => {
+    const part = object(block);
+    return part?.type === 'text' && part.harnessEnvelope === 'system-reminder';
+  });
+}
+
+/** Whether a raw user message is a structured answer to a pending question tool call. */
+function isQuestionAnswerUserRow(row: Record<string, Json>): boolean {
+  return (row.questionAnswer !== undefined && row.questionAnswer !== null)
+    || (row.question_answer !== undefined && row.question_answer !== null);
+}
+
+/**
+ * Indices of messages that open a real user turn, matching the engine's
+ * `user_turn_boundaries_with_turns` definition so rewind planning and edit
+ * targeting agree with conversation rollback and pre-turn file checkpoints.
+ *
+ * Excludes meta rows, structured question answers, additional-context-only rows,
+ * steered injections, and any follow-up user row sharing an already-opened or
+ * already-outputting `turnId`.
+ */
+export function realUserTurnIndices(messages: Json[], turnIds: Record<string, string> = {}): number[] {
+  const indices: number[] = [];
+  const seenTurnIds = new Set<string>();
+  const turnHasOutput = new Set<string>();
+  for (let index = 0; index < messages.length; index++) {
+    const row = object(messages[index]);
+    if (!row) continue;
+    const uuid = typeof row.uuid === 'string' ? row.uuid : '';
+    const turnId = uuid ? turnIds[uuid] : undefined;
+    if (row.type === 'assistant' || row.type === 'tool_result') {
+      if (turnId) turnHasOutput.add(turnId);
+      continue;
+    }
+    if (row.type !== 'user' || row.isMeta === true) continue;
+    if (isQuestionAnswerUserRow(row) || isAdditionalContextOnlyUserRow(row)) continue;
+    const displayMetadata = uuid ? userDisplayMetadata(messages, uuid) : null;
+    if (isSteeredRow(messages[index], displayMetadata)) continue;
+    if (turnId) {
+      if (seenTurnIds.has(turnId) || turnHasOutput.has(turnId)) continue;
+      seenTurnIds.add(turnId);
+    }
+    indices.push(index);
+  }
+  return indices;
+}
+
+export function planRewind(messages: Json[], uuid: string, turnIds: Record<string, string> = {}): RewindPlan | string {
   const index = messages.findIndex(message => object(message)?.uuid === uuid);
   if (index < 0) return 'uuid-not-found';
-  const user = (message: Json): boolean => { const row = object(message); return row?.type === 'user' && row.isMeta !== true; };
-  if (!user(messages[index]!)) return 'not-a-user-message';
+  const row = object(messages[index]);
+  if (row?.type !== 'user' || row.isMeta === true) return 'not-a-user-message';
+  const boundaries = realUserTurnIndices(messages, turnIds);
+  const exactPos = boundaries.indexOf(index);
+  let numTurns: number;
+  if (exactPos >= 0) {
+    numTurns = boundaries.length - exactPos;
+  } else {
+    let ownerPos = -1;
+    for (let i = boundaries.length - 1; i >= 0; i--) {
+      if (boundaries[i]! < index) { ownerPos = i; break; }
+    }
+    numTurns = ownerPos >= 0
+      ? boundaries.length - ownerPos
+      : Math.max(1, boundaries.filter(pos => pos > index).length);
+  }
   const displayMetadata = userDisplayMetadata(messages, uuid);
   const displayText = object(displayMetadata)?.displayText;
-  return { numTurns: messages.slice(index).filter(user).length, displayMetadata,
-    text: typeof displayText === 'string' && displayText.trim() ? displayText.trim() : userTextWithoutSteerMarker(object(messages[index])?.content, displayMetadata) };
+  return { numTurns, displayMetadata,
+    text: typeof displayText === 'string' && displayText.trim() ? displayText.trim() : userTextWithoutSteerMarker(row.content, displayMetadata) };
 }
 
 /** The user's words from a content array, with a steer history marker block removed. */
@@ -198,19 +265,19 @@ export function resolveEditTarget(
   messages: Json[], turnIds: Record<string, string>, messageUuid: string, turnId?: string,
 ): { uuid: string; index: number } | string {
   const isUser = (message: Json): boolean => { const row = object(message); return row?.type === 'user' && row.isMeta !== true; };
-  const isOpener = (message: Json): boolean => isUser(message)
-    && !isSteeredRow(message, userDisplayMetadata(messages, String(object(message)?.uuid ?? '')));
+  const boundaries = realUserTurnIndices(messages, turnIds);
+  const boundarySet = new Set(boundaries);
   const uuid = messageUuid || userMessageUuidForTurn(messages, turnIds, turnId ?? '');
   if (!uuid) return messageUuid ? 'uuid-not-found' : 'turn-not-in-history';
   const index = messages.findIndex(message => object(message)?.uuid === uuid);
   if (index < 0) return 'uuid-not-found';
   if (!isUser(messages[index]!)) return 'not-a-user-message';
-  // A steered row is not an opener, so it is never the editable message — the same
-  // refusal an assistant row gets, worded for what the row actually is.
-  if (!isOpener(messages[index]!)) return 'not-the-last-message';
-  // Refuse when any turn AFTER the target's own opened with real input: editing
-  // would discard that later turn. A steered row opens nothing, so it does not block the edit.
-  if (messages.slice(index + 1).some(isOpener)) return 'not-the-last-message';
+  // Only a real user turn opener is editable; mid-turn steers, question answers,
+  // additional-context rows, and secondary rows in the same turn are not openers.
+  if (!boundarySet.has(index)) return 'not-the-last-message';
+  // Refuse when any real turn AFTER the target's own opened: editing would discard
+  // that later turn. Mid-turn injections open nothing, so they do not block the edit.
+  if (boundaries[boundaries.length - 1] !== index) return 'not-the-last-message';
   return { uuid, index };
 }
 
@@ -250,11 +317,10 @@ function displayMetadataText(displayMetadata: Json): string {
  */
 export function userMessageUuidForTurn(messages: Json[], turnIds: Record<string, string>, turnId: string): string {
   if (!turnId) return '';
-  for (const message of messages) {
-    const row = object(message);
+  for (const index of realUserTurnIndices(messages, turnIds)) {
+    const row = object(messages[index]);
     const uuid = typeof row?.uuid === 'string' ? row.uuid : '';
-    if (!uuid || turnIds[uuid] !== turnId) continue;
-    if (row?.type === 'user' && row.isMeta !== true && !isSteeredRow(message, userDisplayMetadata(messages, uuid))) return uuid;
+    if (uuid && turnIds[uuid] === turnId) return uuid;
   }
   return '';
 }
@@ -284,19 +350,16 @@ export function userMessageUuidForTurn(messages: Json[], turnIds: Record<string,
  * Returns a reason STRING instead of a plan on refusal, so the caller can surface it
  * without inventing an error class per case.
  */
-export function planEditResend(messages: Json[], uuid: string, text: string, media?: Json[]): EditPlan | string {
-  const target = resolveEditTarget(messages, {}, uuid);
+export function planEditResend(messages: Json[], uuid: string, text: string, media?: Json[], turnIds: Record<string, string> = {}): EditPlan | string {
+  const target = resolveEditTarget(messages, turnIds, uuid);
   if (typeof target === 'string') return target;
   const { index } = target;
-  // The engine counts a rewind in USER ROWS, and a steered or delegated row is a row:
-  // `user_turn_positions` treats every non-meta user message as a turn boundary. So
-  // truncating the target's span drops one boundary per user row from the target to the
-  // tail — its own plus every steer or delegation that landed inside or after it — while
-  // the GATE above only counts openers, which is what keeps the edit offerable at all.
-  const numTurns = messages.slice(index).filter(message => {
-    const row = object(message);
-    return row?.type === 'user' && row.isMeta !== true;
-  }).length;
+  // Both conversation rollback and pre-turn file checkpoints are anchored to real
+  // user-turn boundaries, so mid-turn steers, structured question answers, and
+  // additional-context rows inside the target turn do not inflate `numTurns`.
+  const boundaries = realUserTurnIndices(messages, turnIds);
+  const boundaryPos = boundaries.indexOf(index);
+  const numTurns = boundaryPos >= 0 ? boundaries.length - boundaryPos : 1;
   const displayMetadata = userDisplayMetadata(messages, uuid);
   const content = object(messages[index])?.content;
   const rawOriginal = Array.isArray(content)

@@ -292,10 +292,10 @@ h.test('a steered follow-up after the last send leaves that send editable', asyn
   const plan = planEditResend(history, 'second', 'edited');
   assert(typeof plan !== 'string', 'the edit plans');
   if (typeof plan === 'string') return;
-  // The engine counts rewind boundaries in USER ROWS, and a steered row is one, so the
-  // truncation drops the target's row AND the steer's row — exactly what cutting at the
-  // target requires, since the steer lived inside the turn being discarded.
-  assertEqual(plan.numTurns, 2, 'the steer row is a rewind boundary the cut must cross');
+  // Rewind boundaries follow real user turns, so a steered injection inside the
+  // target turn does not inflate `numTurns` (the engine drops the whole real turn
+  // including its steers in one turn boundary).
+  assertEqual(plan.numTurns, 1, 'a mid-turn steer does not add an extra rewind turn');
 });
 
 h.test('a steered follow-up is not itself an edit target', async () => {
@@ -342,6 +342,61 @@ h.test('versioned attribution controls edit eligibility and preserves literal dr
     assertEqual(rewind.text, entry.expectedTexts.join('').trim(), entry.name + ': original draft');
     assertEqual(renderThreadText(history), 'User:\n' + entry.expectedTexts.join('').trim(), entry.name + ': export');
   }
+});
+
+h.test('mid-turn steers, question answers, additional context, and same-turn rows do not inflate rewind or edit numTurns', async () => {
+  const { planRewind } = await import('../main/sessions/lifecycle');
+  const history: Json[] = [
+    { type: 'user', uuid: 'u1', content: [{ type: 'text', text: 'turn 1 prompt' }] },
+    { type: 'assistant', uuid: 'a1', content: [{ type: 'text', text: 'turn 1 reply' }] },
+    { type: 'user', uuid: 'u2', content: [{ type: 'text', text: 'turn 2 prompt' }] },
+    { type: 'assistant', uuid: 'a2-ask', content: [{ type: 'text', text: 'asking question' }] },
+    { type: 'user', uuid: 'qa2', questionAnswer: { requestId: 'req-1', answers: { q1: 'yes' } }, content: [{ type: 'text', text: 'yes' }] },
+    { type: 'assistant', uuid: 'a2-mid', content: [{ type: 'text', text: 'continuing' }] },
+    steeredRow('steer-legacy', 'first mid-turn steer'),
+    { type: 'user', uuid: 'steer-modern', content: [{ type: 'text', text: 'second mid-turn steer' }] },
+    { type: 'system', subtype: 'user_display', text: JSON.stringify({ messageUuid: 'steer-modern', localRender: { inputPresentation: { version: 1, kind: 'steer' } } }) },
+    { type: 'user', uuid: 'ctx-2', content: [{ type: 'text', text: '<system-reminder>extra context</system-reminder>', harnessEnvelope: 'system-reminder' }] },
+    { type: 'user', uuid: 'same-turn-extra', content: [{ type: 'text', text: 'queued user follow-up drained mid-turn' }] },
+    { type: 'assistant', uuid: 'a2-done', content: [{ type: 'text', text: 'turn 2 done' }] },
+  ];
+  const turnIds: Record<string, string> = {
+    u1: 't1',
+    a1: 't1',
+    u2: 't2',
+    'a2-ask': 't2',
+    qa2: 't2',
+    'a2-mid': 't2',
+    'steer-legacy': 't2',
+    'steer-modern': 't2',
+    'ctx-2': 't2',
+    'same-turn-extra': 't2',
+    'a2-done': 't2',
+  };
+
+  assertEqual(userMessageUuidForTurn(history, turnIds, 't2'), 'u2', 'turn opener lookup skips non-opener rows');
+
+  const rewindT2 = planRewind(history, 'u2', turnIds);
+  assert(typeof rewindT2 !== 'string', 'rewind plan for turn 2 succeeds');
+  if (typeof rewindT2 === 'string') return;
+  assertEqual(rewindT2.numTurns, 1, 'rewinding turn 2 counts exactly 1 real turn despite steers/qa/context');
+
+  const rewindT1 = planRewind(history, 'u1', turnIds);
+  assert(typeof rewindT1 !== 'string', 'rewind plan for turn 1 succeeds');
+  if (typeof rewindT1 === 'string') return;
+  assertEqual(rewindT1.numTurns, 2, 'rewinding turn 1 counts both real turns and no mid-turn injections');
+
+  const editT2 = planEditResend(history, 'u2', 'edited turn 2', undefined, turnIds);
+  assert(typeof editT2 !== 'string', 'turn 2 opener remains editable after steers, question answers, and context');
+  if (typeof editT2 === 'string') return;
+  assertEqual(editT2.numTurns, rewindT2.numTurns, 'edit resend and rewind agree on real turn count');
+
+  // Legacy history without turnIds still excludes legacy steer markers, modern
+  // inputPresentation steers, questionAnswer, and system-reminder-only rows.
+  const legacyRewindT2 = planRewind(history.filter(row => (row as Record<string, unknown>).uuid !== 'same-turn-extra'), 'u2');
+  assert(typeof legacyRewindT2 !== 'string', 'legacy history rewind plan succeeds without turnIds');
+  if (typeof legacyRewindT2 === 'string') return;
+  assertEqual(legacyRewindT2.numTurns, 1, 'legacy history without turnIds does not overcount steers/qa/context');
 });
 
 void h.finish(join(__dirname,'session-lifecycle-result.json'),'session-lifecycle').then(code=>{process.exitCode=code;});
