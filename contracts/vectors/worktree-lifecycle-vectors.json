@@ -1,5 +1,10 @@
 {
   "reason": "A chat still owns its worktree after pushing. Removing it outside the host must remain visible and must not recreate an empty checkout or silently fall back to the main repository.",
+  "unsafeRemoval": {
+    "reason": "Forced removal can descend into data owned by another filesystem. Refuse mounted or unverifiable roots and descendants, including same-device bind mounts.",
+    "ok": false,
+    "errorHint": "manually unmount"
+  },
   "activeChatRemoval": { "ok": false, "error": "worktree-in-use" },
   "availabilityOnly": { "ok": true, "state": "available" },
   "externalRemoval": { "state": "gone", "retainsWorkdir": true, "recreatesDirectory": false, "globalSkillsAvailable": true },

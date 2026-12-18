@@ -141,6 +141,20 @@ export function registerWorktreeServiceTests(h: Harness, freshRoot: () => string
       assertEqual(await present(join(created.path, 'later')), false, 'explicit commit selected');
     } finally { await f.close(); }
   });
+  h.test('removal rejects a managed root replaced by a link to a sibling worktree', async () => {
+    const f = await fixture(freshRoot());
+    try {
+      const created = await create(f);
+      const alias = join(f.root, 'worktrees', 'sibling');
+      await symlink(created.path, alias, process.platform === 'win32' ? 'junction' : 'dir');
+      const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/worktree-lifecycle-vectors.json'), 'utf8'));
+      const result = object(await invoke(f.registry, 'worktree:remove', { path: alias }));
+      assertEqual(result.ok, vector.unsafeRemoval.ok, 'refuse substituted root');
+      assert(String(result.error).includes(vector.unsafeRemoval.errorHint), 'explain how to retry');
+      assert(await present(join(created.path, '.git')), 'sibling is intact');
+      assertEqual(f.events.length, 0, 'no shutdown or removal callbacks');
+    } finally { await f.close(); }
+  });
   h.test('worktree path ownership rejects traversal, ordinary repositories and symlink escapes', async () => {
     const f = await fixture(freshRoot());
     try {

@@ -1,4 +1,4 @@
-import { deepEqual, equal, ok, rejects } from 'node:assert/strict';
+import { deepEqual, equal, ok, rejects, throws } from 'node:assert/strict';
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,6 +8,7 @@ import type { Json } from '../main/ipc/contract';
 import { GitService } from '../main/services/git';
 import { GitProcess } from '../main/services/git-process';
 import { withSettingsDb } from '../main/services/settings';
+import { assertNoLinuxMount } from '../main/services/worktree-mounts';
 import { WorktreeStorageService, type WorktreeStorageDeps } from '../main/services/worktree-storage';
 import { WorkspaceStore } from '../main/services/workspaces';
 
@@ -58,6 +59,19 @@ async function fixture(extra: Partial<WorktreeStorageDeps> = {}) {
 
 async function exists(path: string): Promise<boolean> { try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; } }
 
+test('mount checks distinguish escaped bind targets, neighbors and unreadable mount tables', () => {
+  const table = (path: string) => Buffer.from('20 1 0:20 / ' + path + ' rw - tmpfs tmpfs rw\n');
+  const root = '/test/work tree';
+  assertNoLinuxMount(root, table('/test/work\\040tree-old'));
+  for (const target of ['/test/work\\040tree', '/test/work\\040tree/sub', '/test/work\\040tree/file']) {
+    throws(() => assertNoLinuxMount(root, table(target)), /manually unmount/);
+  }
+  throws(() => assertNoLinuxMount('/test/a\\b\n', table('/test/a\\134b\\012/child')), /manually unmount/);
+  for (const invalid of ['', 'broken\n', '1 2 0:1 / /test rw\n']) {
+    throws(() => assertNoLinuxMount(root, Buffer.from(invalid)), /manually unmount/);
+  }
+});
+
 test('settings default to enabled/15 and root changes retain recorded historical worktrees', async () => {
   const f = await fixture();
   try {
@@ -82,6 +96,10 @@ test('inventory propagates filesystem errors and never follows a managed child o
     await rejects(f.service.list(), /ENOTDIR/);
     await f.service.configure({ root: '' });
     const owned = await f.create('owned'); const external = join(f.root, 'external'); await mkdir(external);
+    const alias = join(dirname(owned.path), 'alias');
+    await symlink(owned.path, alias, 'dir');
+    await rejects(f.service.deleteManaged(alias + '/'), /managed/);
+    equal(await exists(join(owned.path, '.git')), true);
     await symlink(external, join(dirname(owned.path), 'escape'), 'dir');
     equal((await f.service.list()).worktrees.some(row => row.path === external), false);
     await rejects(f.service.deleteManaged(join(dirname(owned.path), 'escape')), /managed/);

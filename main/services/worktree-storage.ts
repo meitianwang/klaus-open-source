@@ -9,6 +9,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ManagedWorktreeRecord, WorktreeStorageList, WorktreeStorageSettingsPatch } from '../../contracts/worktree-storage';
 import type { Json } from '../ipc/contract';
 import type { GitService } from './git';
+import { assertUnmounted } from './worktree-mounts';
 import { gitError } from './git-process';
 import { object, string } from './service-types';
 import { withSettingsDb, withSettingsTransaction } from './settings';
@@ -248,6 +249,7 @@ export class WorktreeStorageService {
     const path = await realpath(value), inventory = await this.list();
     if (!inventory.worktrees.some(row => row.path === path)) throw new Error('Not a managed worktree');
     const origin = this.origins().find(row => row.path === path);
+    await assertUnmounted(value, path, 'root');
     const marker = await lstat(join(path, '.git'));
     if (!marker.isFile() || marker.isSymbolicLink()) throw new Error('Not a linked worktree');
     const common = await realpath(await this.command(path, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
@@ -367,12 +369,14 @@ export class WorktreeStorageService {
           if (!this.deps.packaged || !settings.autoCleanupEnabled || inventory.worktrees.length <= settings.keepCount
             || Date.now() - row.createdAt < NEWBORN_MS || await this.protectedRoot(current.path)) throw new Error('Worktree is protected from automatic deletion');
         }
+        await assertUnmounted(path, current.path);
         const snapshot = await this.snapshot(current, owners);
         try {
           // Read again after the durable copy; archive only owners that are still active.
           const fresh = await this.owners(current.path); this.assertUnprotected(fresh);
           snapshot.sessions = [...new Set([...snapshot.sessions, ...fresh.map(owner => string(owner.id))])];
           await this.saveSnapshot(snapshot);
+          if (fresh.length) await assertUnmounted(path, current.path);
           for (const owner of fresh) {
             this.assertUnprotected(await this.owners(current.path));
             const archived = object(await this.deps.archiveSession(string(owner.id)));
@@ -388,6 +392,8 @@ export class WorktreeStorageService {
           const index = await this.command(final.path, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
           if (!(await readFile(index)).equals(await readFile(join(this.snapshotDirectory(snapshot.id), 'index')))) throw new Error('Worktree index changed after snapshot');
           snapshot.state = 'removing'; await this.saveSnapshot(snapshot);
+          await assertUnmounted(path, current.path);
+          this.assertOpen();
           await this.command(current.repoRoot, ['worktree', 'remove', '--force', current.path]);
           snapshot.state = 'removed'; await this.saveSnapshot(snapshot);
           await this.deps.onRemoved(current.path);
@@ -452,7 +458,9 @@ export class WorktreeStorageService {
         args = existing.code === 0 ? ['worktree', 'add', snapshot.path, snapshot.branch] : ['worktree', 'add', '-b', snapshot.branch, snapshot.path, snapshot.head];
       } else args = ['worktree', 'add', '--detach', snapshot.path, snapshot.head];
       await this.command(snapshot.repoRoot, args);
-      for (const name of await readdir(snapshot.path)) if (name !== '.git') await rm(join(snapshot.path, name), { recursive: true, force: true });
+      const names = await readdir(snapshot.path);
+      await assertUnmounted(snapshot.path, snapshot.path);
+      for (const name of names) if (name !== '.git') await rm(join(snapshot.path, name), { recursive: true, force: true });
       await expandTree(directory, snapshot.path, entries);
       const index = await this.command(snapshot.path, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
       await copyFile(join(directory, 'index'), index);

@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdir, realpath, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { GitService } from './git';
+import { assertUnmounted } from './worktree-mounts';
 import { gitError } from './git-process';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import { pathInside, WorkspaceStore } from './workspaces';
@@ -78,11 +79,12 @@ export class WorktreeService {
     }
     throw new Error('cannot resolve main repository');
   }
-  private async context(value: unknown): Promise<WorktreeContext> {
+  private async context(value: unknown, removing = false): Promise<WorktreeContext> {
     const path = string(value);
     if (!path || path.includes('\0') || !isAbsolute(path) || !this.deps.workspaces.isManagedWorktree(path)) throw new Error('not a managed worktree');
     const realRoot = await realpath(dirname(path)), realPath = await realpath(path);
     if (realPath === realRoot || !pathInside(realPath, realRoot)) throw new Error('not a managed worktree');
+    if (removing) await assertUnmounted(path, realPath, 'root');
     const output = await this.command(realPath, ['worktree', 'list', '--porcelain', '-z'], 'not a git worktree');
     const records = output.split('\0\0').filter(Boolean).map(record => record.split('\0'));
     const paths = records.map(record => record.find(line => line.startsWith('worktree '))?.slice(9)).filter((item): item is string => Boolean(item));
@@ -178,8 +180,15 @@ export class WorktreeService {
           // later ownership fence cannot turn a rejected creation into an orphaned worktree.
           assertCurrent?.();
         } catch (error) {
+          const created = await lstat(path).catch((failure: NodeJS.ErrnoException) => {
+            if (failure.code !== 'ENOENT') throw failure;
+            return null;
+          });
+          if (created) {
+            await assertUnmounted(path, originPath);
+            await this.command(repoRoot, ['worktree', 'remove', '--force', originPath], 'git worktree rollback failed');
+          }
           this.forgetOrigin(originPath);
-          await this.deps.git.process.run(repoRoot, ['worktree', 'remove', '--force', path]).catch(() => {});
           throw error;
         }
         return { ok: true, path, branch, repoRoot };
@@ -210,7 +219,7 @@ export class WorktreeService {
   }
   remove(payload: JsonObject): Promise<Json> {
     return this.run(async (): Promise<Json> => {
-      const context = await this.context(payload.path);
+      const context = await this.context(payload.path, true);
       if (this.deps.workspaces.sessionsInDirectory(context.path).length) throw new Error('worktree-in-use');
       // Quiesce users of this cwd before taking the git mutation lock.
       const release = await this.deps.beforeRemove(context.path);
@@ -219,6 +228,8 @@ export class WorktreeService {
           if (this.closed) throw new Error('The worktree service is closed');
           const current = await this.context(context.path);
           if (current.realPath !== context.realPath || current.repoRoot !== context.repoRoot) throw new Error('worktree changed during removal');
+          await assertUnmounted(context.path, context.realPath);
+          if (this.closed) throw new Error('The worktree service is closed');
           if (this.deps.workspaces.sessionsInDirectory(context.path).length) throw new Error('worktree-in-use');
           await this.command(context.repoRoot, ['worktree', 'remove', '--force', context.realPath], 'git worktree remove failed');
           this.forgetOrigin(context.realPath);
