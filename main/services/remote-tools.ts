@@ -38,7 +38,7 @@ export function registerRemoteWorkspaceTools(tools: DynamicTools, deps: {
   };
 
   tools.register({
-    type: 'function', name: 'remote_list',
+    type: 'function', name: 'remote_list', readOnly: true,
     description: 'List one directory of this conversation’s remote SSH workspace. Returns entries with kind, size and modification time; deeper levels load on demand.',
     inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Absolute remote path or path relative to the remote root. Defaults to the remote root.' } }, additionalProperties: false },
   }, async (rawArgs, sessionId) => {
@@ -50,7 +50,7 @@ export function registerRemoteWorkspaceTools(tools: DynamicTools, deps: {
   });
 
   tools.register({
-    type: 'function', name: 'remote_read',
+    type: 'function', name: 'remote_read', readOnly: true,
     description: 'Read a file from this conversation’s remote SSH workspace as UTF-8 text.',
     inputSchema: { type: 'object', properties: {
       path: { type: 'string', description: 'Absolute remote path or path relative to the remote root.' },
@@ -83,7 +83,7 @@ export function registerRemoteWorkspaceTools(tools: DynamicTools, deps: {
   });
 
   tools.register({
-    type: 'function', name: 'remote_grep',
+    type: 'function', name: 'remote_grep', readOnly: true,
     description: 'Search file contents in this conversation’s remote SSH workspace with one fixed string or regular expression.',
     inputSchema: { type: 'object', properties: {
       pattern: { type: 'string', description: 'Search text.' },
@@ -101,7 +101,7 @@ export function registerRemoteWorkspaceTools(tools: DynamicTools, deps: {
   });
 
   tools.register({
-    type: 'function', name: 'remote_find',
+    type: 'function', name: 'remote_find', readOnly: true,
     description: 'List file paths in this conversation’s remote SSH workspace whose names match a substring.',
     inputSchema: { type: 'object', properties: {
       query: { type: 'string', description: 'Case-insensitive substring of a file name or path.' },

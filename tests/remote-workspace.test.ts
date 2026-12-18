@@ -8,12 +8,13 @@ import { FileService } from '../main/services/files';
 import { SshConnectionPool } from '../main/services/ssh-pool';
 import { SshFileService, containRemote, splitSshWorkdir } from '../main/services/ssh-files';
 import { registerRemoteWorkspaceTools } from '../main/services/remote-tools';
+import { DynamicTools } from '../main/sessions/dynamic-tools';
 import { localScratchDir, remoteWorkspaceDirective } from '../main/services/session-init';
 import { Harness, assert, assertEqual, assertRejects } from './harness';
 
 const h = new Harness(), roots: string[] = [];
 const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/remote-workspace-vectors.json'), 'utf8')) as {
-  remoteTools: string[]; terminalRefusalCode: string; searchRefusalCode: string;
+  remoteTools: string[]; readOnlyRemoteTools: string[]; terminalRefusalCode: string; searchRefusalCode: string;
   containment: { accepts: string[]; refuses: string[] }; remoteNodeFields: string[] };
 const addonPath = join(__dirname, '../../native/artifacts', `klaus-native-${process.platform}-${process.arch}.node`);
 const sshFixtureBinary = process.env.KLAUS_SSH_FIXTURE_BINARY || join(__dirname, '../../native/target/debug', process.platform === 'win32' ? 'klaus-ssh-fixture.exe' : 'klaus-ssh-fixture');
@@ -68,6 +69,23 @@ h.test('remote sessions keep the engine on a local scratch directory', () => {
   const directive = remoteWorkspaceDirective('ssh://user@host:/srv/project');
   assert(directive.includes('remote_exec') && directive.includes('remote_read') && directive.includes('ssh://user@host:/srv/project'), 'the directive names the tools and the root');
   roots.push(root);
+});
+
+h.test('only remote observation tools declare read-only access to the engine', () => {
+  const tools = new DynamicTools({
+    request: async () => { throw new Error('Unexpected tool call'); },
+    knownSession: () => false, log: () => {},
+  });
+  const unexpected = async (): Promise<never> => { throw new Error('Unexpected remote operation'); };
+  registerRemoteWorkspaceTools(tools, {
+    binding: () => null,
+    sshFiles: { listDir: unexpected, read: unexpected, grep: unexpected, walk: unexpected, write: unexpected, exec: unexpected },
+  });
+  const specs = tools.packDefinitions(tools.definitions()) as { name: string; readOnly?: boolean }[];
+  assertEqual(specs.map(spec => spec.name).sort().join(','), [...vector.remoteTools].sort().join(','), 'all remote tools');
+  for (const spec of specs) {
+    assertEqual(spec.readOnly === true, vector.readOnlyRemoteTools.includes(spec.name), spec.name);
+  }
 });
 
 h.test('the SSH file service lists, reads, writes, searches and execs over a real sshd', async () => {
