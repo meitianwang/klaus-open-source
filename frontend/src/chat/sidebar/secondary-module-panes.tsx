@@ -1855,10 +1855,7 @@ export function BotsSecondaryPane() {
 
               <button
                 type="button"
-                className={
-                  sidebarStyles['sidebar-section-action']
-                  + (snap.groups.length === 0 ? ` ${sidebarStyles['sidebar-section-action-visible']}` : '')
-                }
+                className={sidebarStyles['sidebar-section-action']}
                 aria-label={t('bots_group_new')}
                 data-action-new-bot-group="true"
                 onClick={e => {
@@ -2022,10 +2019,7 @@ export function BotsSecondaryPane() {
 
               <button
                 type="button"
-                className={
-                  sidebarStyles['sidebar-section-action']
-                  + (snap.bots.length === 0 ? ` ${sidebarStyles['sidebar-section-action-visible']}` : '')
-                }
+                className={sidebarStyles['sidebar-section-action']}
                 aria-label={t('bots_new')}
                 data-action-new-bot="true"
                 onClick={e => {
