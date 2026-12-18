@@ -10,7 +10,7 @@ import { ComputerUseConnector, COMPUTER_USE_TOOLS, ESCAPE_STOP_MESSAGES, LOCK_PA
 import { ComputerUseEscapeWatcher } from '../main/services/computer-use/escape-watch';
 import { ComputerUseLockedUseWatcher } from '../main/services/computer-use/locked-use-watch';
 import { COMPUTER_USE_TELEMETRY_FILE } from '../main/services/computer-use/telemetry';
-import { COMPUTER_USE_OVERLAY_COPY, computerUseOverlayHtml, overlayBannerBounds } from '../main/app/computer-use-overlay';
+import { applyOverlayCaptureProtection, COMPUTER_USE_OVERLAY_COPY, computerUseOverlayHtml, overlayBannerBounds } from '../main/app/computer-use-overlay';
 import { appGuidanceFor, appGuidancePrefix, APP_GUIDANCE_BUNDLE_IDS } from '../main/services/computer-use/app-guides';
 import type { AppSnapshot, ComputerUseBackend, ComputerUseContext, NativeRequest } from '../main/services/computer-use/types';
 import { createComputerUseRuntime } from '../main/app/computer-use-runtime';
@@ -1321,6 +1321,18 @@ h.test('a locked-use pause refuses the rest of the turn with its own wording and
 h.test('the banner placement maths centres inside any display work area', () => {
   strict.deepEqual(overlayBannerBounds({ x: 100, y: -200, width: 1440, height: 900 }), { x: 610, y: -188, width: 420, height: 52 });
   strict.deepEqual(overlayBannerBounds({ x: 0, y: 0, width: 2560, height: 1440 }), { x: 1070, y: 12, width: 420, height: 52 });
+});
+h.test('Windows banners exclude their own HWND from capture and retain the visible fallback on failure', () => {
+  let calls = 0;
+  const logs: string[] = [];
+  const log = (message: string) => { logs.push(message); };
+  applyOverlayCaptureProtection({ setContentProtection: value => { strict.equal(value, true); calls++; } }, log, 'win32');
+  strict.equal(calls, 1);
+  applyOverlayCaptureProtection({ setContentProtection: () => { calls++; } }, log, 'darwin');
+  strict.equal(calls, 1);
+  strict.doesNotThrow(() => applyOverlayCaptureProtection({ setContentProtection: () => { throw new Error('capture protection unavailable'); } }, log, 'win32'));
+  strict.equal(logs.length, 1);
+  strict.ok(logs[0]?.includes('capture protection failed') && logs[0]?.includes('capture protection unavailable'));
 });
 h.test('the locked-use vector pins the watch protocol, wording and native trust gate', () => {
   const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/computer-use-lockscreen-vectors.json'), 'utf8')).lockedUse;

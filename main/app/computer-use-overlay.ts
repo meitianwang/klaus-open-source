@@ -72,8 +72,19 @@ const bannerWindowOptions = () => ({
   },
 });
 
+/**
+ * Keep the operator-visible Windows banner out of screenshots and recordings.
+ * Capture support varies by Windows version, so a rejected or unsupported update
+ * retains the existing banner rather than interrupting the Computer Use turn.
+ */
+export function applyOverlayCaptureProtection(window: Pick<BrowserWindow, 'setContentProtection'>, log: (message: string) => void, platform: NodeJS.Platform = process.platform): void {
+  if (platform !== 'win32') return;
+  try { window.setContentProtection(true); }
+  catch (error) { log(`computer use overlay capture protection failed: ${String(error)}`); }
+}
+
 /** Shared post-construction behaviour: above other panels, on every workspace, click-through. */
-function configureBanner(window: BrowserWindow): void {
+function configureBanner(window: BrowserWindow, log: (message: string) => void): void {
   // Above normal overlays so it survives other always-on-top panels; visible on
   // every workspace including full-screen ones so it is never hidden by the app
   // the operator is being pulled into.
@@ -82,6 +93,8 @@ function configureBanner(window: BrowserWindow): void {
   // Never eat a click: the person must be able to reach whatever is under it.
   window.setIgnoreMouseEvents(true);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // Every newly created or rebuilt banner is protected before it can be shown.
+  applyOverlayCaptureProtection(window, log);
 }
 
 function resolveLanguage(value: string | undefined): ComputerUseOverlayLanguage {
@@ -212,7 +225,7 @@ export class ComputerUseOverlay {
     if (window && window.isDestroyed()) { window = undefined; this.window = undefined; this.loadedLanguage = undefined; }
     if (!window) {
       window = new BrowserWindow(bannerWindowOptions());
-      configureBanner(window);
+      configureBanner(window, message => this.deps.log(message));
       window.on('closed', () => { if (this.window === window) { this.window = undefined; this.loadedLanguage = undefined; } });
       this.window = window;
     }
@@ -258,7 +271,7 @@ export class ComputerUseOverlay {
 
   private createBanner(language: ComputerUseOverlayLanguage): BrowserWindow {
     const window = new BrowserWindow(bannerWindowOptions());
-    configureBanner(window);
+    configureBanner(window, message => this.deps.log(message));
     void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(computerUseOverlayHtml(language))}`);
     return window;
   }
