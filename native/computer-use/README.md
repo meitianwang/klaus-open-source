@@ -211,7 +211,7 @@ Permission probes do not show an OS authorization prompt.
 
 The Windows build uses MSVC `/W4 /WX` and validates the embedded executable
 manifest with `mt.exe`. Its source fingerprint concatenates `windows-helper.cpp`,
-`windows-helper.manifest` and `build-windows.mjs` in that order. Stage its `.exe`
+`windows-key-cleanup.h`, `windows-helper.manifest` and `build-windows.mjs` in that order. Stage its `.exe`
 and adjacent provenance JSON outside `app.asar`, under
 `resources/computer-use/win32-x64/`. It does not change the Mac source fingerprint.
 

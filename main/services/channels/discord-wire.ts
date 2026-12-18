@@ -1,4 +1,5 @@
 import { object, string, type JsonObject } from '../service-types';
+import { markdownChunks } from './markdown-chunks';
 import type { ChannelInbound } from './types';
 
 export function discordTimestamp(id: string): number {
@@ -8,6 +9,9 @@ export function discordTimestamp(id: string): number {
 }
 export function discordChunks(text: string, limit: number, mode: string): string[] {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw new Error('Invalid Discord chunk limit');
+  return markdownChunks(text, limit, value => discordPlainChunks(value, limit, mode));
+}
+function discordPlainChunks(text: string, limit: number, mode: string): string[] {
   const result: string[] = [];
   while (text.length > limit) {
     let cut = limit;

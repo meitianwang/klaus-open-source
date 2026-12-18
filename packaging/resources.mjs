@@ -204,7 +204,7 @@ export function browserImportSourceFingerprint(repo, platform) {
 
 export function computerUseSourceFingerprint(sourceRoot, platform = 'darwin') {
   computerUseArtifactName(platform);
-  const files = platform === 'win32' ? ['windows-helper.cpp', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
+  const files = platform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
   return sha256(Buffer.concat(files.map(file => readFileSync(join(sourceRoot, file)))));
 }
 

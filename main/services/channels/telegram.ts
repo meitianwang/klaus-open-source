@@ -112,8 +112,9 @@ export class TelegramTransport implements ChannelAdapter {
     }
     if (!['sendText', 'sendMessage'].includes(action)) throw new Error('Unsupported Telegram action: ' + action);
     if (params.files?.length && action !== 'sendMessage') throw new Error('Telegram attachments require sendMessage');
-    const options = telegramSendOptions(params.replyToMessageId, params.threadId, action === 'sendMessage' ? params.format : undefined), ids: string[] = [];
-    const chunks = action === 'sendMessage' && !text.trim() ? [] : telegramChunks(text);
+    const format = action === 'sendMessage' ? params.format : undefined;
+    const options = telegramSendOptions(params.replyToMessageId, params.threadId, format), ids: string[] = [];
+    const chunks = action === 'sendMessage' && !text.trim() ? [] : telegramChunks(text, undefined, format);
     if (!chunks.length && !params.files?.length) throw new Error('Telegram send requires text or files');
     try {
       for (const chunk of chunks) {

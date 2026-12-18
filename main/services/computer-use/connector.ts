@@ -21,6 +21,8 @@ interface Owner {
   audioApproval?: Promise<void>;
   /** Bundle identifiers whose first-visit guidance this session already received. */
   guidesSent: Set<string>;
+  /** A newer capture supersedes an unanswered prompt, even within the same turn. */
+  desktopApproval?: AbortController;
   /** Single-slot cache of the latest full-desktop observation geometry and identity. */
   desktop?: { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number };
     virtualBounds: Bounds; source: { width: number; height: number } };
@@ -406,34 +408,49 @@ export class ComputerUseConnector {
         const settings = this.deps.policy.sessionSettings(context.sessionId);
         if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
         if (name === 'get_desktop_screenshot') {
-          const previous = this.tail;
-          const operation = previous.catch(() => {}).then(async () => {
+          // Only the native capture needs exclusive access. Approval concerns the
+          // identity in this exact frame and must not hold up other sessions.
+          const capture = this.tail.then(async () => {
             current();
             await this.deps.guardInteraction?.(context.sessionId, controller.signal); current();
+            if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+            this.deps.policy.guardSession(context.sessionId);
             const state = desktopSnapshot(await invoke('desktopState', {}));
-            let lease: ComputerUseOperation | undefined;
-            try {
-              if (state.app) {
-                lease = await this.deps.policy.approve(state.app, { ...context, toolName: name, signal: controller.signal });
-                this.deps.policy.assertCurrent(lease);
-              }
-              const mapping = { screenshotPixelWidth: state.screenshot.width, screenshotPixelHeight: state.screenshot.height,
-                screenshotScreenX: state.virtualBounds.x, screenshotScreenY: state.virtualBounds.y,
-                screenshotScreenWidth: state.virtualBounds.width, screenshotScreenHeight: state.virtualBounds.height };
-              // Only geometry and identity are needed for the next input. Retaining
-              // base64 frames here would multiply image memory by sessions.
-              const path = this.deps.saveScreenshot(state.screenshot.data, state.screenshot.mimeType);
-              current();
-              owner.desktop = { turnId, app: state.app, screenshot: { width: state.screenshot.width, height: state.screenshot.height },
-                virtualBounds: state.virtualBounds, source: { width: state.sourceWidth, height: state.sourceHeight } };
-              const focus = state.app ? `; input goes to ${state.app.name}` : '; no foreground application identity is available, so desktop input stays closed until an application window has focus';
-              return { content: [{ type: 'text', text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.` },
-                { type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType }],
-                structuredContent: { path, mimeType: state.screenshot.mimeType, saved: true },
-                _meta: { klaus: { computerUse: { app: state.app, screenshotMode: 'desktop', displayCount: state.displays.length, mapping } } } };
-            } finally { if (lease) this.deps.policy.release(lease); }
+            current();
+            owner.desktopApproval?.abort(new Error(DESKTOP_TURN_GATE));
+            owner.desktopApproval = controller;
+            owner.desktop = undefined;
+            return state;
           });
-          this.tail = operation.catch(() => {}); return await operation;
+          this.tail = capture.then(() => {}, () => {});
+          const state = await capture;
+          let lease: ComputerUseOperation | undefined;
+          try {
+            current();
+            if (state.app) {
+              lease = await this.deps.policy.approve(state.app, { ...context, toolName: name, signal: controller.signal });
+              current();
+              this.deps.policy.assertCurrent(lease);
+            } else this.deps.policy.guardSession(context.sessionId);
+            if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+            const mapping = { screenshotPixelWidth: state.screenshot.width, screenshotPixelHeight: state.screenshot.height,
+              screenshotScreenX: state.virtualBounds.x, screenshotScreenY: state.virtualBounds.y,
+              screenshotScreenWidth: state.virtualBounds.width, screenshotScreenHeight: state.virtualBounds.height };
+            // Only geometry and identity are needed for the next input. Retaining
+            // base64 frames here would multiply image memory by sessions.
+            const path = this.deps.saveScreenshot(state.screenshot.data, state.screenshot.mimeType);
+            current();
+            owner.desktop = { turnId, app: state.app, screenshot: { width: state.screenshot.width, height: state.screenshot.height },
+              virtualBounds: state.virtualBounds, source: { width: state.sourceWidth, height: state.sourceHeight } };
+            const focus = state.app ? `; input goes to ${state.app.name}` : '; no foreground application identity is available, so desktop input stays closed until an application window has focus';
+            return { content: [{ type: 'text', text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.` },
+              { type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType }],
+              structuredContent: { path, mimeType: state.screenshot.mimeType, saved: true },
+              _meta: { klaus: { computerUse: { app: state.app, screenshotMode: 'desktop', displayCount: state.displays.length, mapping } } } };
+          } finally {
+            if (owner.desktopApproval === controller) owner.desktopApproval = undefined;
+            if (lease) this.deps.policy.release(lease);
+          }
         }
         const action = validateDesktopAction(name, args);
         const pinned = owner.desktop;
@@ -451,9 +468,9 @@ export class ComputerUseConnector {
             await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
             // A screenshot queued earlier in this turn may have replaced the cache;
             // input only proceeds against the exact pinned observation.
-            const cached = owner.desktop;
-            if (!cached || cached.turnId !== turnId || !cached.app || !sameApp(cached.app, app)) throw new Error(DESKTOP_TURN_GATE);
-            const values = desktopActionValues(name, action, cached);
+            if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+            if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+            const values = desktopActionValues(name, action, pinned);
             if (name === 'desktop_drag_handle') {
               const drag = owner.desktopDrag, dragging = drag?.dragging === true;
               if (action.op === 'start' && dragging) throw new Error('drag handle can only be started once');

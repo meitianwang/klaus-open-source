@@ -59,6 +59,30 @@ export function registerTelegramChannelTests(h: Harness, freshRoot: () => string
     assertDeepEqual(telegramChunks('a'.repeat(50) + '\n\n' + 'b'.repeat(60), 100), ['a'.repeat(50), 'b'.repeat(60)], 'blank line split');
     const unicode = telegramChunks('x' + '😀'.repeat(2100)); assertEqual(unicode.join(''), 'x' + '😀'.repeat(2100), 'emoji never split or replaced'); assert(unicode.every(part => part.length <= 4096), 'UTF-16 API limit');
   });
+  h.test('Telegram balances code only for MarkdownV2 and preserves indentation and escapes', async () => {
+    const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/channels-telegram-vectors.json'), 'utf8')).fencedChunk;
+    assertDeepEqual(telegramChunks(vector.text, vector.limit, 'markdownv2'), vector.chunks, 'code whitespace');
+    assertDeepEqual(telegramChunks(vector.text, vector.limit), vector.plain, 'plain messages retain original splitting');
+    assertDeepEqual(telegramChunks('```js\nabc\\`def\n```', 14, 'markdownv2'), ['```js\nabc\n```', '```js\n\\`de\n```', '```js\nf\n```'], 'escape pair stays together');
+    const f = await createTelegramTransportFixture();
+    const port = await TelegramTransport.start({ bot_token: token }, { configRoot: freshRoot(), signal: new AbortController().signal, inbound: async () => ({}) }, { apiBase: f.apiBase });
+    try {
+      const code = ' 😀 x'.repeat(2100);
+      const text = '```rust\n' + code + '\n```';
+      const sent = await port.send({ targetId: '55', action: 'sendMessage', format: 'markdownv2', text });
+      assertEqual(sent.ok, true, 'local transport accepted all parts');
+      const messages = f.requests.filter(row => row.method === 'sendMessage');
+      assert(messages.length === 3 && messages.every(row => row.body.parse_mode === 'MarkdownV2'), 'all messages in the intended mode');
+      const parts = messages.map(row => String(row.body.text));
+      assert(parts.every(part => part.length <= 4096 && part.startsWith('```rust\n') && part.endsWith('\n```')
+        && !/[\uD800-\uDFFF]/u.test(part)), 'every wire payload is valid and bounded');
+      assertEqual(parts.map(part => part.slice(8, -4)).join(''), code, 'lossless code content');
+      await port.send({ targetId: '55', action: 'sendText', format: 'markdownv2', text });
+      const plain = f.requests.filter(row => row.method === 'sendMessage').slice(parts.length);
+      assert(plain.every(row => !row.body.parse_mode), 'plain action has no parse mode');
+      assertDeepEqual(plain.map(row => row.body.text), telegramChunks(text), 'plain action leaves literal fences alone');
+    } finally { await port.close(); await f.close(); }
+  });
   h.test('Telegram real getMe/webhook/poll and topic replies reach the one injected engine owner', async () => {
     const f = await createTelegramTransportFixture(), root = freshRoot(), turns: JsonObject[] = [];
     const service = new ChannelService({ configRoot: root, factories: { telegram: telegramAdapter({ apiBase: f.apiBase }) }, runTurn: async input => { turns.push(input.channelContext); return { reply: input.text }; } });

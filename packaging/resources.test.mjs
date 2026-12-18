@@ -300,7 +300,7 @@ test('Windows recording accepts a PE without POSIX execute bits and verifies the
 
 function computerUseFixture(root, targetPlatform = platform, targetArch = arch) {
   const sourceRoot = join(root, 'source'); mkdirSync(sourceRoot);
-  const sources = targetPlatform === 'win32' ? ['windows-helper.cpp', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
+  const sources = targetPlatform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
   for (const name of sources) writeFileSync(join(sourceRoot, name), name);
   const directory = join(root, 'resources/computer-use', `${targetPlatform}-${targetArch}`); mkdirSync(directory, { recursive: true });
   const binary = join(directory, computerUseArtifactName(targetPlatform)), bytes = targetPlatform === 'win32' ? pe() : macho();
@@ -356,11 +356,11 @@ test('Computer Use resources require their exact target and two files, and rejec
   assert.throws(() => verifyComputerUseResource(resources, windows), /Unexpected Computer Use helper target/);
 }));
 
-test('Windows Computer Use requires the exact three-source fingerprint, clean metadata and x64 PE bytes', () => fixture(root => {
+test('Windows Computer Use requires the exact source fingerprint, clean metadata and x64 PE bytes', () => fixture(root => {
   const { directory, sourceRoot, binary, bytes, manifest, save } = computerUseFixture(root, 'win32', 'x64');
   const validate = () => validateComputerUse(directory, { platform: 'win32', arch: 'x64', sourceRoot });
   assert.deepEqual(validate(), manifest);
-  for (const name of ['windows-helper.cpp', 'windows-helper.manifest', 'build-windows.mjs']) {
+  for (const name of ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs']) {
     writeFileSync(join(sourceRoot, name), 'changed'); assert.throws(validate, /source fingerprint/); writeFileSync(join(sourceRoot, name), name);
   }
   for (const change of [{ sourceTreeDirty: true }, { sourceCommit: '' }, { sourceSha256: '' }, { compiler: '' }]) { save({ ...manifest, ...change }); assert.throws(validate, /clean, identified/); }

@@ -11,7 +11,8 @@ mkdirSync(output, { recursive: true });
 const temporary = mkdtempSync(join(output, '.build-')), source = join(directory, 'windows-helper.cpp');
 const applicationManifest = join(directory, 'windows-helper.manifest');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const fingerprint = () => sha(Buffer.concat([readFileSync(source), readFileSync(applicationManifest), readFileSync(fileURLToPath(import.meta.url))]));
+const cleanupHeader = join(directory, 'windows-key-cleanup.h');
+const fingerprint = () => sha(Buffer.concat([readFileSync(source), readFileSync(cleanupHeader), readFileSync(applicationManifest), readFileSync(fileURLToPath(import.meta.url))]));
 const sourceSha256 = fingerprint();
 try {
   const vswhere = join(process.env['ProgramFiles(x86)'] ?? 'C:/Program Files (x86)', 'Microsoft Visual Studio/Installer/vswhere.exe');

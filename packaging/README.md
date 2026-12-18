@@ -131,7 +131,7 @@ The Computer Use helper follows `resources/computer-use/<platform-arch>`, or
 platforms. macOS uses `klaus-computer-use-helper` and concatenates
 `klaus-computer-use-helper.m`, `helper-info.plist` and `build.mjs` for its source
 fingerprint. Windows uses `klaus-computer-use-helper.exe` and concatenates
-`windows-helper.cpp`, `windows-helper.manifest` and `build-windows.mjs` instead.
+`windows-helper.cpp`, `windows-key-cleanup.h`, `windows-helper.manifest` and `build-windows.mjs` instead.
 Each fingerprint preserves that exact order and file bytes, matching its native
 build recipe. Validation rejects foreign targets, stale sources, dirty source
 proof, missing compiler identity, modified bytes, symbolic links and extra payload

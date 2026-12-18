@@ -1,4 +1,11 @@
 {
+  "fencedChunk": {
+    "_why": "Only MarkdownV2 needs balanced fences. Code indentation survives the boundary.",
+    "limit": 17,
+    "text": "```py\n  a\n  b\n  c\n  d\n```",
+    "chunks": ["```py\n  a\n  b\n```", "```py\n  c\n  d\n```"],
+    "plain": ["```py\n  a\n  b\n  c", "d\n```"]
+  },
   "chunk": [
     [
       "short"

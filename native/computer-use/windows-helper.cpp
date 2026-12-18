@@ -37,10 +37,10 @@
 #include <cstdint>
 #include <cwctype>
 #include <thread>
-#include <tuple>
 #include <vector>
 #include <fcntl.h>
 #include <io.h>
+#include "windows-key-cleanup.h"
 
 using namespace winrt;
 using namespace winrt::Windows::Data::Json;
@@ -403,10 +403,8 @@ static INPUT Key(WORD key,DWORD flags=0,WORD unicode=0,HKL layout=nullptr) {
     return input;
 }
 static void ReleaseKeys(const std::vector<INPUT>& events,UINT accepted) {
-    std::map<std::tuple<WORD,WORD,DWORD>,INPUT> held;
-    for(UINT i=0;i<accepted;i++){const auto& event=events[i];if(event.type!=INPUT_KEYBOARD)continue;auto id=std::make_tuple(event.ki.wVk,event.ki.wScan,event.ki.dwFlags&(KEYEVENTF_EXTENDEDKEY|KEYEVENTF_UNICODE));
-        if(event.ki.dwFlags&KEYEVENTF_KEYUP)held.erase(id);else{auto release=event;release.ki.dwFlags|=KEYEVENTF_KEYUP;held[id]=release;}}
-    std::vector<INPUT> releases;for(const auto& [id,event]:held){(void)id;releases.push_back(event);}if(!releases.empty())Send(releases,true);
+    auto releases = PendingKeyReleases(events, accepted);
+    if (!releases.empty()) Send(releases, true);
 }
 static INPUT Pointer(POINT point,DWORD flags,DWORD data=0) {
     int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN),w=GetSystemMetrics(SM_CXVIRTUALSCREEN),h=GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -483,7 +481,15 @@ static void PressCore(HWND layoutWindow,const std::function<void()>& verify,cons
     events.push_back(Key(key,extended?KEYEVENTF_EXTENDEDKEY:0,0,layout));events.push_back(Key(key,KEYEVENTF_KEYUP|(extended?KEYEVENTF_EXTENDEDKEY:0),0,layout));
     for(auto it=modifiers.rbegin();it!=modifiers.rend();++it)events.push_back(Key(*it,KEYEVENTF_KEYUP|(Extended(*it)?KEYEVENTF_EXTENDEDKEY:0),0,layout));
     std::vector<INPUT> down(events.begin(),events.begin()+static_cast<std::ptrdiff_t>(modifiers.size()+1)),up(events.begin()+static_cast<std::ptrdiff_t>(modifiers.size()+1),events.end());
-    UINT accepted=0;Cleanup cleanup{[&]{ReleaseKeys(down,accepted);}};verify();Send(down,false,&accepted);Pause(static_cast<int>(duration*1000));verify();Send(up);accepted=0;
+    UINT pressed = 0, released = 0;
+    Cleanup cleanup{[&] {
+        if (pressed != released) ReleaseKeys(events, pressed + released);
+    }};
+    verify();
+    Send(down, false, &pressed);
+    Pause(static_cast<int>(duration*1000));
+    verify();
+    Send(up, false, &released);
 }
 static void Press(HWND window,DWORD pid,const std::wstring& specification,double duration=0) {
     PressCore(window,[&]{Foreground(window,pid);},specification,duration);

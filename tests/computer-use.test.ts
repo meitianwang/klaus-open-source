@@ -391,7 +391,8 @@ h.test('system audio tools are session-scoped and never reach friend tasks', asy
   await strict.rejects(friend.connector.call('stop_audio_recording', {}, friend.context()), /Friend tasks cannot record system audio/);
 });
 
-const desktopVector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/computer-use-observation-vectors.json'), 'utf8')).desktopSurface;
+const observationVector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/computer-use-observation-vectors.json'), 'utf8'));
+const desktopVector = observationVector.desktopSurface;
 const pinned = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 /** One stitched 2x2 virtual desktop observation scaled to a 1x1 screenshot frame. */
 const desktopValue = (overrides: Record<string, unknown> = {}) => ({ app, screenshot: { data: jpeg, mimeType: 'image/jpeg', width: 1, height: 1 },
@@ -401,6 +402,102 @@ function desktopFixture(override?: ComputerUseBackend['request'], hooks: Partial
   return fixture(async (request, signal) => override ? override(request, signal)
     : request.method === 'desktopState' ? desktopValue() : { applied: true }, { desktopAvailable: true, ...hooks }, policyOverrides);
 }
+h.test('desktop captures and input stay exclusive but an unanswered prompt does not hold the desktop', async () => {
+  const capture = deferred(), approval = deferred<unknown>();
+  let prompted = false, saved = 0, active = 0, peak = 0;
+  const f = desktopFixture(async request => {
+    peak = Math.max(peak, ++active);
+    if (f.requests.length === 1) await capture.promise;
+    active--;
+    return request.method === 'desktopState' ? desktopValue() : { applied: true };
+  }, { saveScreenshot: () => join(temporary, `frame-${++saved}.jpg`) });
+  const first = f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1', async () => {
+    prompted = true;
+    return approval.promise;
+  }));
+  await waitFor(() => active === 1, 1000, 'first native capture');
+  const other = f.connector.call('get_desktop_screenshot', {}, f.context('b'));
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    strict.equal(f.requests.length, 1);
+    capture.resolve();
+    await waitFor(() => prompted && saved === 1, 1000, 'independent session received its frame');
+    await other;
+    await f.connector.call('desktop_click', { x: 0, y: 0 }, f.context('b'));
+    strict.equal(peak, 1);
+    strict.deepEqual(f.requests.map(request => request.method), observationVector.desktopApproval.whilePending);
+    strict.equal(f.requests[2]!.resourceId, f.requests[1]!.resourceId);
+    strict.notEqual(f.requests[1]!.resourceId, f.requests[0]!.resourceId);
+    await strict.rejects(f.connector.call('desktop_click', { x: 0, y: 0 }, f.context()), pinned(desktopVector.errors.turnGate));
+  } finally {
+    capture.resolve();
+    approval.resolve({ action: 'accept' });
+    await Promise.all([first, other]);
+  }
+  strict.equal(saved, 2);
+});
+h.test('cancelling before a late accept never saves a frame, opens input or caches a grant', async () => {
+  for (const tool of ['get_desktop_screenshot', 'get_app_state']) {
+    const approval = deferred<unknown>(), cancel = new AbortController();
+    let prompted = false, saved = 0;
+    const f = fixture(async request => request.method === 'desktopState' ? desktopValue() : app,
+      { desktopAvailable: true, saveScreenshot: () => join(temporary, `frame-${++saved}.jpg`) });
+    const args = tool === 'get_app_state' ? { app: app.input } : {};
+    const pending = f.connector.call(tool, args, {
+      ...f.context('a', 'turn1', async () => { prompted = true; return approval.promise; }), signal: cancel.signal,
+    });
+    const rejected = strict.rejects(pending, /cancel|abort/i);
+    await waitFor(() => prompted, 1000, 'prompt pending');
+    cancel.abort();
+    approval.resolve({ action: 'accept' });
+    await rejected;
+    strict.equal(saved, 0);
+    await strict.rejects(f.connector.call('desktop_click', { x: 0, y: 0 }, f.context()), pinned(desktopVector.errors.turnGate));
+    strict.deepEqual(f.requests.map(request => request.method),
+      tool === 'get_app_state' ? ['resolve'] : observationVector.desktopApproval.afterCancelledAccept);
+    await f.connector.call('get_desktop_screenshot', {}, f.context());
+    strict.equal(f.approvals.length, 1);
+  }
+});
+h.test('an interrupted desktop input never reaches the native backend after late reapproval', async () => {
+  const f = desktopFixture(), approval = deferred<unknown>();
+  await f.connector.call('get_desktop_screenshot', {}, f.context());
+  await f.policy.setAppPolicy({ blocked_apps: ['Another App'] });
+  let prompted = false;
+  const click = f.connector.call('desktop_click', { x: 0, y: 0 }, f.context('a', 'turn1', async () => {
+    prompted = true;
+    return approval.promise;
+  }));
+  const rejected = strict.rejects(click, /cancel|stop/i);
+  await waitFor(() => prompted, 1000, 'input reapproval pending');
+  f.connector.stopTurn('a', 'turn1');
+  approval.resolve({ action: 'accept' });
+  await rejected;
+  strict.deepEqual(f.requests.map(request => request.method), ['desktopState']);
+});
+h.test('a late desktop approval cannot overwrite a newer frame from the same session', async () => {
+  const approval = deferred<unknown>();
+  let promptSignal: AbortSignal | undefined, saved = 0;
+  const f = desktopFixture(undefined, { saveScreenshot: () => join(temporary, `frame-${++saved}.jpg`) });
+  const pending = f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1', async (_request, signal) => {
+    promptSignal = signal;
+    return approval.promise;
+  }));
+  const rejected = strict.rejects(pending, /cancelled/);
+  await waitFor(() => !!promptSignal, 1000, 'first prompt pending');
+  const newer = f.context('a', 'turn2');
+  const next = f.connector.call('get_desktop_screenshot', {}, newer);
+  try {
+    await waitFor(() => saved === 1, 1000, 'newer frame published');
+    await next;
+    strict.equal(promptSignal?.aborted, true);
+  } finally {
+    approval.resolve({ action: 'accept' });
+    await rejected;
+  }
+  strict.equal(saved, 1);
+  await f.connector.call('desktop_click', { x: 0, y: 0 }, newer);
+});
 h.test('desktop observation caches turn geometry, approves the foreground identity and maps input onto the virtual desktop', async () => {
   const f = desktopFixture();
   const result = await f.connector.call('get_desktop_screenshot', {}, f.context());

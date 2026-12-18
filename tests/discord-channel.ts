@@ -28,6 +28,32 @@ export function registerDiscordChannelTests(h: Harness, freshRoot: () => string)
     const text = 'a😀b😀c'; assertEqual(discordChunks(text, 3, 'length').join(''), text, 'emoji is never split or replaced');
     assertDeepEqual(discordChunks('aaaa\n\nbbbb', 6, 'newline'), ['aaaa', 'bbbb'], 'paragraph boundary'); assertEqual(discordTimestamp('bad'), 0, 'invalid snowflake');
   });
+  h.test('Discord keeps language tags, nested literal fences and successive blocks intact', async () => {
+    const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/channels-discord-vectors.json'), 'utf8')).fencedChunk;
+    for (const mode of ['length', 'newline']) {
+      assertDeepEqual(discordChunks(vector.text, vector.limit, mode), vector.chunks, 'long code line');
+      const body = '```js\n  x\n```\n~~~\n';
+      const parts = discordChunks('````md\n' + body + '````', 21, mode);
+      assertDeepEqual(parts, ['````md\n```js\n  x\n````', '````md\n```\n~~~\n````'], 'shorter fences are literal');
+      const mixed = 'intro\n```js\none\n```\ntext\n~~~sh\ntwo\n~~~';
+      assertDeepEqual(discordChunks(mixed, 25, mode), ['intro\n```js\none\n```\ntext\n', '~~~sh\ntwo\n~~~'], 'independent languages');
+      const code = 'a😀'.repeat(2800);
+      const long = discordChunks('```c++\n' + code + '\n```', 2000, mode);
+      assert(long.length > 4 && long.every(part => part.length <= 2000 && part.startsWith('```c++\n') && part.endsWith('\n```')
+        && !/[\uD800-\uDFFF]/u.test(part)), 'bounded UTF-16 and balanced fences');
+      assertEqual(long.map(part => part.slice(7, -4)).join(''), code, 'every character survives');
+    }
+    await assertRejects(async () => discordChunks(vector.text, 9, 'length'), 'impossible wrapper budget fails before delivery');
+    const f = await setup(freshRoot());
+    try {
+      await f.access.addAllowFrom({ senderId: '1' });
+      await f.access.updateDelivery({ textChunkLimit: vector.limit });
+      await f.start();
+      const sent = await f.service.send('discord', { targetId: '100', text: vector.text });
+      assertEqual(sent.ok, true, 'local transport accepted both chunks');
+      assertDeepEqual(f.sends().map(row => row.body.content), vector.chunks, 'outbound payloads');
+    } finally { await f.close(); }
+  });
   h.test('Discord pairing transport shares atomic UI state, replay limits and approval drop-box ownership', async () => {
     const root = freshRoot(); let now = 100;
     const access = new DiscordAccessService({ configRoot: root, now: () => now });

@@ -1,4 +1,5 @@
 import { object, string, type JsonObject } from '../service-types';
+import { markdownChunks } from './markdown-chunks';
 import type { ChannelInbound } from './types';
 
 export function telegramId(value: unknown): string {
@@ -43,8 +44,12 @@ export function telegramInbound(message: JsonObject, username: string, botId: st
     ...(group ? { groupId: targetId, mentioned: true } : {}), ...(threadId ? { threadId } : {}), ...(replyId ? { replyTo: { messageId: replyId } } : {}),
   };
 }
-export function telegramChunks(text: string, limit = 4096): string[] {
+export function telegramChunks(text: string, limit = 4096, format?: string): string[] {
   if (!Number.isSafeInteger(limit) || limit < 2) throw new Error('Invalid Telegram text limit');
+  if (format === 'markdownv2') return markdownChunks(text, limit, value => telegramPlainChunks(value, limit));
+  return telegramPlainChunks(text, limit);
+}
+function telegramPlainChunks(text: string, limit: number): string[] {
   if (text.length <= limit) return [text];
   const chunks: string[] = [];
   while (text) {

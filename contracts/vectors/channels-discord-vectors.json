@@ -1,4 +1,10 @@
 {
+  "fencedChunk": {
+    "_why": "A single long line needs room for a closing newline and the original language on every message.",
+    "limit": 16,
+    "text": "```ts\nabcdefghijkl\n```",
+    "chunks": ["```ts\nabcdef\n```", "```ts\nghijkl\n```"]
+  },
   "chunk": [
     [
       ""
