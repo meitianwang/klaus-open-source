@@ -189,11 +189,15 @@ describe('two-level primary rail navigation', () => {
     expect(stripChannelTitlePrefix('日常研发同步', 'WeChat')).toBe('日常研发同步')
   })
 
-  test('formats scheduled-task conversation titles cleanly without repeating the task name', () => {
-    const sampleTs = new Date(2026, 10, 22, 9, 5, 0).getTime()
-    expect(formatCronSessionTitle('每日构建与门禁巡检', '每日构建与门禁巡检', sampleTs)).toBe('11-22 09:05')
-    expect(formatCronSessionTitle('每日构建与门禁巡检 · 门禁全绿（耗时 2m14s）', '每日构建与门禁巡检', sampleTs)).toBe('门禁全绿（耗时 2m14s）')
-    expect(formatCronSessionTitle('修复类型检查告警', '每日构建与门禁巡检', sampleTs)).toBe('修复类型检查告警')
+  test('labels scheduled conversations by local creation time across renames and reuse', () => {
+    const createdAt = new Date(2026, 0, 2, 9, 5).getTime()
+    const updatedAt = new Date(2026, 11, 17, 18, 42).getTime()
+    for (const title of ['Daily check', 'Previous name', 'Daily check · Summary', 'Custom title']) {
+      const session = { title, createdAt, updatedAt }
+      expect(formatCronSessionTitle(session)).toBe('01-02 09:05')
+    }
+    expect(formatCronSessionTitle({ updatedAt })).toBe('12-17 18:42')
+    expect(formatCronSessionTitle({ updatedAt: 0 })).toBe('—')
   })
 
   test('index.html mounts the topbar section title and omits duplicate settings from user-menu', () => {

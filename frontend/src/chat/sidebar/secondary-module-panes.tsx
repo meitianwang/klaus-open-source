@@ -29,6 +29,7 @@ import {
   useBotsState,
 } from '../../pages/bots/store'
 import { friendDisplayName } from '../../pages/friends/display-name'
+import type { SessionInfo } from '../engine-events'
 import { startGuestSignin } from './guest-signin'
 import { InlineRenameInput, useInlineRenameForRow } from './inline-rename'
 import type { PrimaryRailSection } from './rail-navigation'
@@ -207,25 +208,12 @@ export function stripChannelTitlePrefix(title: string, channelLabel: string): st
   return trimmed
 }
 
-export function formatCronSessionTitle(rawTitle: string, taskName: string, timestampMs: number): string {
-  const trimmed = (rawTitle || '').trim()
-  const cleanTask = (taskName || '').trim()
-  let candidate = trimmed
-  if (cleanTask) {
-    const prefix = `${cleanTask} · `
-    if (candidate.startsWith(prefix) && candidate.length > prefix.length) {
-      candidate = candidate.slice(prefix.length).trim()
-    }
-  }
-  if (candidate && candidate !== cleanTask) {
-    return candidate
-  }
-  if (Number.isFinite(timestampMs) && timestampMs > 0) {
-    const d = new Date(timestampMs)
-    const p2 = (n: number) => String(n).padStart(2, '0')
-    return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
-  }
-  return candidate || cleanTask
+export function formatCronSessionTitle(session: Pick<SessionInfo, 'createdAt' | 'updatedAt'>): string {
+  const timestampMs = session.createdAt || session.updatedAt
+  const date = new Date(timestampMs)
+  if (!Number.isFinite(date.getTime()) || timestampMs <= 0) return '—'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function readInitialCronSessionsSnapshot(): CronSessionsSnapshot {

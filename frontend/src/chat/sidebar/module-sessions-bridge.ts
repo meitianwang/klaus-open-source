@@ -149,29 +149,27 @@ export function runSecondarySidebarSync(ctx: SecondarySidebarSyncContext): void 
     window.dispatchEvent(new CustomEvent(FRIENDS_SIDEBAR_SESSIONS_EVENT, { detail: friendPayload }))
   }
 
-  const knownTasks = new Map(ctx.cronTasks.map(task => [task.id, task]))
+  const knownTaskIds = new Set(ctx.cronTasks.map(task => task.id))
   const sessionsByTask: Record<string, CronSessionItem[]> = {}
   const orphanSessions: CronSessionItem[] = []
   for (const session of ctx.sessions) {
     if (session.archived) continue
     if (classifySessionModuleOwner(session, !!ctx.detectChannelPrefix(session.id, session)) !== 'cron') continue
     const metadata = session.hostMetadata ?? (session as unknown as { host_metadata?: Record<string, unknown> }).host_metadata
-    const metaAutomation = (metadata && 'automation' in metadata ? metadata.automation : null) as { taskId?: string; taskName?: string } | null
+    const metaAutomation = (metadata && 'automation' in metadata ? metadata.automation : null) as { taskId?: string } | null
     const rawTaskId = session.automation?.taskId ?? metaAutomation?.taskId
     const taskId = typeof rawTaskId === 'string' && rawTaskId ? rawTaskId : ''
-    const task = taskId ? knownTasks.get(taskId) : undefined
-    const taskName = task?.name || session.automation?.taskName || metaAutomation?.taskName || taskId
     const wait = ctx.sidebarSessionWait(session.id)
     const item: CronSessionItem = {
       id: session.id,
       taskId,
-      title: formatCronSessionTitle(ctx.sessionDisplayTitle(session), taskName, session.createdAt || session.updatedAt),
+      title: formatCronSessionTitle(session),
       updatedAt: session.updatedAt,
       unread: ctx.isSidebarSessionCompleteUnread(session.id),
       working: ctx.isSidebarSessionWorking(session.id),
       waitingInput: wait.count > 0,
     }
-    if (taskId && knownTasks.has(taskId)) {
+    if (taskId && knownTaskIds.has(taskId)) {
       ;(sessionsByTask[taskId] ||= []).push(item)
     } else {
       orphanSessions.push(item)
