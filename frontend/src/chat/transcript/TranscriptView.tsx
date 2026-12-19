@@ -47,7 +47,7 @@ import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
 import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, refreshBotActivity, renderBotCreatedThreadListHtml, resolveDispatchedSessionDisplayStatus, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
-import { isInternalTurnInterruption } from '../../../../shared/turn-interruption'
+import { isCyberPolicyRefusal, isInternalTurnInterruption, isSafetyPolicyRefusal } from '../../../../shared/turn-interruption'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
 import { renderMarkdownHtml, stripMarkdownImagesForPaths, collectMarkdownImagePaths, collectReportedPaths, resolveRelativeImagePaths, collectImageSourceAliases } from '../markdown'
@@ -3086,6 +3086,13 @@ export function providerErrorText(raw: string, kind: string | undefined, t: (key
     return t('provider_fast_mode_credits_required')
   }
   const code = details?.providerCode ?? details?.providerError?.code
+  const policyMessages = [raw, details?.message, details?.providerError?.message]
+  if (policyMessages.some(message => isCyberPolicyRefusal(message ?? '', code))) {
+    return t('provider_cyber_policy')
+  }
+  if (policyMessages.some(message => isSafetyPolicyRefusal(message ?? '', code))) {
+    return t('provider_withheld')
+  }
   if (code === 'stream_idle_timeout' || code === 'stream_total_timeout' || /^stream (?:idle|total) timeout:/i.test(raw)) {
     return t('provider_timeout')
   }

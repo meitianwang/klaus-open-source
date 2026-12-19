@@ -38,6 +38,9 @@ describe('scheduled-task page host contracts', () => {
         .toBe(translate('cron_run_already'))
       expect(cronRunErrorText('The bound conversation is currently busy. Try again after the active turn finishes.', translate))
         .toBe(translate('cron_run_session_busy'))
+      const rawCyber = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.'
+      expect(cronRunErrorText(rawCyber, translate)).toBe(translate('provider_cyber_policy'))
+      expect(cronRunErrorText(`app-server rpc error -32000: ${rawCyber}`, translate)).toBe(translate('provider_cyber_policy'))
     }
   })
 

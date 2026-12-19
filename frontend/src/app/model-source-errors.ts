@@ -6,6 +6,7 @@ import {
 import { knownCursorErrorText } from './cursor-errors'
 import { knownKiroAuthErrorText } from './kiro-errors'
 import { knownTraeAuthErrorText, knownTraeErrorText } from './trae-errors'
+import { isCyberPolicyRefusal, isSafetyPolicyRefusal } from '../../../shared/turn-interruption'
 
 // Translate stable host error codes here instead of exposing internal identifiers.
 // Provider-specific codes for the same condition share the same user-facing text.
@@ -218,6 +219,8 @@ export function knownEngineSourceProseErrorText(
   const inner = stripTransportEnvelope(error)
   if (!inner) return undefined
   if (/proxy protection blocked the request/i.test(inner)) return translate('proxy_guard_blocked')
+  if (isCyberPolicyRefusal(inner)) return translate('provider_cyber_policy')
+  if (isSafetyPolicyRefusal(inner)) return translate('provider_withheld')
 
   if (/no models are configured in \[modelProviders\]/i.test(inner)) {
     return translate('auth_card_custom_hint')

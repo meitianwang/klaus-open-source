@@ -3,7 +3,7 @@ import { basename, join, resolve } from 'node:path';
 
 import type { Json } from '../ipc/contract';
 import { replyPreview } from './thread-tool-projection';
-import { isInternalTurnInterruption, workerFailureText } from '../../shared/turn-interruption';
+import { isLocalizableWorkerFailure, workerFailureText } from '../../shared/turn-interruption';
 import {
   isRemoteWorkerHostId,
   LOCAL_WORKER_HOST_ID,
@@ -761,7 +761,7 @@ export class BotWorkerLifecycleStore {
           workdir: typeof obj?.workdir === 'string' && obj.workdir.trim() ? obj.workdir.trim() : null,
           status: normalizeWorkerStatus(obj?.status),
           awaitingBotWakeup: obj?.awaitingBotWakeup === true,
-          lastSummary: lastSummary && isInternalTurnInterruption(lastSummary)
+          lastSummary: lastSummary && isLocalizableWorkerFailure(lastSummary)
             ? workerFailureText(lastSummary, this.isChineseLocale()) : lastSummary || null,
           pendingQuestion: typeof obj?.pendingQuestion === 'string' && obj.pendingQuestion.trim() ? obj.pendingQuestion.trim() : null,
           pendingRequestIds: normalizeStringArray(obj?.pendingRequestIds, MAX_PENDING_REQUEST_IDS),
@@ -832,7 +832,7 @@ export class BotWorkerLifecycleStore {
           ? Math.floor(obj.workerTurnGeneration)
           : null;
         const detail = string(obj?.detail).trim();
-        const legacyFailure = obj?.kind === 'failed' && isInternalTurnInterruption(detail);
+        const legacyFailure = obj?.kind === 'failed' && isLocalizableWorkerFailure(detail);
         const safeDetail = legacyFailure ? workerFailureText(detail, this.isChineseLocale()) : detail;
         parsedHeld.push({
           workerThreadId,

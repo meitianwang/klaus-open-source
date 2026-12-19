@@ -299,6 +299,40 @@ for (const language of ['en', 'zh']) {
       assert.equal(saved.summary, item.summary);
     });
   });
+
+  test(`Worker and scheduled cybersecurity policy refusals use localized friendly guidance (${language})`, async () => {
+    await withTempEnv(async configRoot => {
+      kvSet('language', language, configRoot);
+      const reports: string[] = [];
+      const service = new BotsService({
+        configRoot,
+        sessions: {
+          async newSession() { return { id: 'cyber-test-home' }; },
+          async rename() { return null; },
+          async retireSession() { return null; },
+          async deliverDelegation(_target, request) {
+            reports.push(request.text);
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+        },
+      });
+      const { bot } = await service.create({ name: 'Ops', tone: 'forest', glyph: 'terminal', templateId: 'ops' });
+      const rawCyber = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.';
+      const sessionId = 'cyber-worker';
+      service.recordDispatchedThread(bot.id, { threadId: sessionId, title: 'Audit', prompt: 'Audit symlinks' });
+      service.observeChatEvents([
+        { sessionId, type: 'api_error', turnId: 'first', terminal: true, error: rawCyber },
+        { sessionId, type: 'done', turnId: 'first' },
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+      const item = service.listItems(bot.id)[0]!;
+      assert.equal(item.needsYouReason, 'worker_failed');
+      assert.match(item.question!, language === 'zh' ? /风控拦截/ : /cybersecurity safeguard/);
+      assert.doesNotMatch(item.question!, /Daybreak/);
+      assert.equal(reports.length, 1);
+      assert.doesNotMatch(reports[0]!, /Daybreak/);
+    });
+  });
 }
 
 test('BotsService enforces pause gates, work item lifecycle, channel preemption, and per-Bot connector isolation', async () => {

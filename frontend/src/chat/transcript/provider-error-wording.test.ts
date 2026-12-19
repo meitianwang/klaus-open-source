@@ -266,4 +266,44 @@ for (const language of ['en', 'zh'] as const) {
       translate,
     )).toBe(translate('provider_malformed_response'))
   })
+
+  test(`cybersecurity and safety policy refusals localize in live and saved turns without leaking raw vendor URLs in ${language}`, () => {
+    const translate = (key: string) => I18N[language][key]
+    const rawSavedCyber = 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.'
+    const savedDetails: ProviderErrorDetails = {
+      code: 'provider_error',
+      message: rawSavedCyber,
+      kind: 'unknown',
+      recoveryReason: 'not-retryable',
+      providerError: {
+        kind: 'unknown',
+        message: rawSavedCyber,
+        code: 'cyber_policy',
+        type: 'invalid_request',
+      },
+    }
+    for (const kind of ['unknown', 'withheld', undefined]) {
+      const text = providerErrorText(rawSavedCyber, kind, translate, savedDetails)
+      expect(text).toBe(translate('provider_cyber_policy'))
+      expect(text).not.toContain('Daybreak')
+      expect(text).not.toContain('platform.openai.com')
+      expect(providerErrorText(rawSavedCyber, kind, translate)).toBe(translate('provider_cyber_policy'))
+    }
+    expect(providerErrorText('blocked by safeguard', 'withheld', translate, {
+      message: 'blocked by safeguard',
+      kind: 'withheld',
+      providerCode: 'cyber_policy',
+    })).toBe(translate('provider_cyber_policy'))
+    for (const code of ['bio_policy', 'bio_policy_violation', 'misalignment_policy_violation', 'content_policy_violation', 'content_filter', 'prohibited_content', 'cursor_content_filter']) {
+      expect(providerErrorText(code, 'unknown', translate, {
+        message: code,
+        kind: 'unknown',
+        providerCode: code,
+      })).toBe(translate('provider_withheld'))
+    }
+    expect(providerErrorText('cursor_content_filter: filtered', 'unknown', translate)).toBe(translate('provider_withheld'))
+    // Ordinary user or tool error strings that merely mention security words stay untouched.
+    expect(providerErrorText('Build failed: cybersecurity risk check exited with code 1', 'unknown', translate))
+      .toBe('Build failed: cybersecurity risk check exited with code 1')
+  })
 }

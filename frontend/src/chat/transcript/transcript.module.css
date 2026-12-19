@@ -1435,8 +1435,9 @@
   margin: 6px auto 8px;
 }
 
-.error-notice-row[data-turn-interruption] :global(.error-notice-text) {
+.error-notice-row :global(.error-notice-text) {
   white-space: normal;
+  overflow-wrap: anywhere;
   text-wrap: balance;
   text-align: center;
   border-radius: 12px;

@@ -4,7 +4,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import type { Json } from '../ipc/contract';
 import type { BotReference } from '../../shared/composer-reference-scan';
 import { truncateByGraphemes } from '../../shared/grapheme-truncate';
-import { isInternalTurnInterruption, workerFailureText } from '../../shared/turn-interruption';
+import { isLocalizableWorkerFailure, workerFailureText } from '../../shared/turn-interruption';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
@@ -513,7 +513,7 @@ function parseStoredItems(botId: string, rawText: string, isChinese: () => boole
         notes.push({
           id: typeof no?.id === 'string' && no.id ? no.id : randomUUID(),
           role,
-          text: role === 'system' && isInternalTurnInterruption(text) ? workerFailureText(text, isChinese()) : text,
+          text: role === 'system' && isLocalizableWorkerFailure(text) ? workerFailureText(text, isChinese()) : text,
           at: typeof no?.at === 'number' && Number.isFinite(no.at) ? no.at : Date.now(),
         });
       }
@@ -528,9 +528,9 @@ function parseStoredItems(botId: string, rawText: string, isChinese: () => boole
         botId,
         ...(purpose ? { purpose } : {}),
         title,
-        summary: failedTask && isInternalTurnInterruption(summary) ? workerFailureText(summary, isChinese()) : summary,
+        summary: failedTask && isLocalizableWorkerFailure(summary) ? workerFailureText(summary, isChinese()) : summary,
         status,
-        question: question && failedTask && isInternalTurnInterruption(question)
+        question: question && failedTask && isLocalizableWorkerFailure(question)
           ? workerFailureText(question, isChinese()) : question,
         ...(needsYouReason ? { needsYouReason } : {}),
         ...(options.length > 0 ? { options } : {}),
@@ -4045,7 +4045,7 @@ export class BotsService {
       this.liveContext.forgetSession(run.sessionId);
     }
     // Use the same safe detail for the card and the queued report, including recovered runs.
-    if (run.error && isInternalTurnInterruption(run.error)) {
+    if (run.error && isLocalizableWorkerFailure(run.error)) {
       run = { ...run, error: workerFailureText(run.error, this.isChineseLocale()) };
     }
     const items = this.listItems(botId);
