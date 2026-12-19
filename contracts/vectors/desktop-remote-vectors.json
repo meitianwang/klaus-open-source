@@ -126,6 +126,11 @@
     "revocation": "Each range checks the current account and target capability scope"
   },
   "routing": {
+    "windowLocalBrowserChannels": [
+      "browser-use:hide",
+      "browser-use:set-bounds",
+      "browser-use:set-conversation"
+    ],
     "directHeadStartMs": 500,
     "directUpgradeIntervalMs": 60000,
     "resumeProbeBudgetMs": 8000,

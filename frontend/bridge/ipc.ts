@@ -656,6 +656,13 @@ export async function callOnDeviceRead(hostId: string | null, channel: string, a
 const AUTH_CHANNEL_PREFIX = /^(?:auth:|codex-auth:|cursor-auth:|qoder-auth:|trae-auth:|kiro-auth:|antigravity-auth:|qwenwork-auth:|workbuddy-auth:|kimi-auth:|bailian-auth:|minimax-auth:|zhipu-auth:|ark-auth:)/
 const LOCAL_ONLY_CHANNEL_PREFIX = /^(?:settings:|klausAuth:|keymap:|klaus:hooks:|permission:rules:|computer-use:|computer-use-pip:|storage:|profile:|featureGates:|onboardingGuide:|friends:|collaboration:|app:|updater:|system:|voice:|site-references:|end-resources:|power:)/
 
+// A session switch changes currentDevice before the window detaches its old
+// native page. Only presentation bookkeeping follows the window.
+const LOCAL_ONLY_CHANNELS = new Set([
+  'worktree:list', 'worktree:configure', 'worktree:storage-delete',
+  'browser-use:hide', 'browser-use:set-bounds', 'browser-use:set-conversation',
+])
+
 function unavailableAction(channel: string): Error {
   if (AUTH_CHANNEL_PREFIX.test(channel)) {
     const id = currentDevice(), name = knownDevices.find(item => item.id === id)?.name || id || 'the selected computer'
@@ -711,7 +718,7 @@ export function call(channel: string, ...args: unknown[]): Promise<any> {
   if (channel === 'session:unread-list') return allDeviceSessionUnreadList(args[0])
   if (channel === 'session:mark-read') return allDeviceSessionMarkRead(args[0])
   if (channel.startsWith('projects:') || channel === 'workspaces:list') return callLocal(channel, ...args)
-  if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || ['worktree:list', 'worktree:configure', 'worktree:storage-delete'].includes(channel)) {
+  if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || LOCAL_ONLY_CHANNELS.has(channel)) {
     return callLocal(channel, ...args)
   }
   const target = requestDevice(args, channel)

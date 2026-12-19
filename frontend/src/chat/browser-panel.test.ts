@@ -170,6 +170,26 @@ test('an explicit open has one show and a renderer reload detaches the stale nat
     expect(shows).toBe(beforeRecovery + 1)
     expect(mounted).toBe(true)
 
+    const hide = values.window.klaus.browserUse.hide
+    let acknowledge!: () => void
+    values.window.klaus.browserUse.hide = () => new Promise(resolve => { acknowledge = () => resolve({ ok: true }) })
+    const hiding = surface.hideBrowserRuntime()
+    expect(surface.browserRuntimeVisible()).toBe(false)
+    publish({ ...state, visible: true })
+    acknowledge()
+    await hiding
+    expect(surface.browserRuntimeVisible()).toBe(true)
+    values.window.klaus.browserUse.hide = hide
+
+    // The user can close Overview before the browser tab selection replies.
+    mode = 'monitor'
+    const lateSelection = openTab({ tabId: 'first' })
+    surface.cancelPendingBrowserOpen()
+    await frame(); await frame()
+    expect(await lateSelection).toBe(false)
+    expect(mode).toBe('monitor')
+    expect(shows).toBe(beforeRecovery + 1)
+
     // A renderer reload starts on the home screen before any task is selected.
     // The host-owned native view can still be attached to the old task there.
     // Its scoped state must be rejected for rendering but still used to detach

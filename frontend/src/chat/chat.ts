@@ -220,7 +220,7 @@ import { bootFeatureOnboarding } from '../app/feature-onboarding'
 import { normalizeProjectWorkdirPath, parseStoredOrder, projectWorkdirComparisonKey, reconcileOrder } from './sidebar/project-order'
 import { SessionPinning } from './sidebar/pinning'
 import { initTerminal, forgetTerminalGroup, syncTerminalPanelForCurrentSession, scheduleTerminalResize, setTerminalOpen, renderTerminalList } from './terminal'
-import { initBrowserPanel, isBrowserPanelMode, isBrowserPanelVisible, browserRuntimeVisible, hideBrowserRuntime, noteBrowserPanelManualResize, reclampBrowserAutoWidth, scheduleBrowserBoundsSync, showBrowserPanel, hideBrowserPanel } from './browser-panel'
+import { initBrowserPanel, isBrowserPanelMode, isBrowserPanelVisible, browserRuntimeVisible, cancelPendingBrowserOpen, hideBrowserRuntime, noteBrowserPanelManualResize, reclampBrowserAutoWidth, scheduleBrowserBoundsSync, showBrowserPanel, hideBrowserPanel } from './browser-panel'
 import {
   PRIMARY_RAIL_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -11634,7 +11634,7 @@ async function switchSession(id: string) {
   // pages (and new manual pages land here) instead of the app-wide "manual" pool
   // — that pool was why one session's browser page showed up in the next.
   renderSessionList()
-  await window.klaus?.browserUse?.setConversation?.(isRemoteScope(id) ? 'manual' : id).catch(() => {})
+  await window.klaus?.browserUse?.setConversation?.(id).catch(() => {})
   if (mySeq !== switchSeq || window.currentSessionId !== id || sessionDeletePending.has(id)) return
   // This conversation just became the one on screen, so anything it can still
   // answer belongs in the composer instead of somewhere up a transcript that may
@@ -24542,6 +24542,7 @@ function setArtifactsPanelMode(mode: string) {
   next = coerceRemotePanelMode(scopeId, next, 'monitor')
   const previous = artifactsPanel?.getAttribute('data-mode') || null
   artifactsPanel?.setAttribute('data-mode', next)
+  if (next !== 'browser') cancelPendingBrowserOpen()
   if (next !== 'browser' && (previous === 'browser' || browserRuntimeVisible())) {
     void hideBrowserRuntime({ ensureDetached: true })
   }
@@ -24661,6 +24662,7 @@ window.openArtifactsPanel = openArtifactsPanel
 window.closeArtifactsPanel = closeArtifactsPanel
 function closeArtifactsPanel() {
   if (!artifactsPanel) return
+  cancelPendingBrowserOpen()
   responsiveLayoutState.autoClosedPanel = false
   if (window.KlausPanelTabs?.isMaximized?.()) {
     window.KlausPanelTabs.setMaximized(false)

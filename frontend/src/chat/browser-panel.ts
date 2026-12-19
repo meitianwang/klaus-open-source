@@ -208,6 +208,11 @@ export function isBrowserPanelVisible(): boolean {
   return !!browserPanelHost && isBrowserPanelMode() && !artifactsPanel?.classList.contains('collapsed')
 }
 
+// A tab selection can still be awaiting IPC while another panel is on screen.
+export function cancelPendingBrowserOpen(): void {
+  browserTabOpenRevision++
+}
+
 export function updateBrowserPanelState(state: BrowserUseState | null = browserState): boolean {
   if (state && !acceptBrowserViewState(state)) return false
   const q = state?.quoteSelection
@@ -263,8 +268,11 @@ export async function hideBrowserRuntime(options: { ensureDetached?: boolean } =
   publishNativeOverlayInset(BROWSER_INSET_OWNER, null)
   // Hiding detaches the native view while retaining the page and its login state.
   invalidateBrowserFrames()
-  await klausApi()?.browserUse?.hide?.().catch(() => {})
+  const pending = klausApi()?.browserUse?.hide?.().catch(() => {})
+  // A second click can reopen the panel before the hide reply arrives.
+  // Publish the transition now and never overwrite a later show on reply.
   updateBrowserPanelState({ ...(browserState || {}), visible: false })
+  await pending
 }
 
 function browserHostBounds(): BrowserBounds | null {
@@ -310,10 +318,11 @@ export function scheduleBrowserBoundsSync(): void {
 
 async function showBrowserRuntime(scope?: BrowserUseOpenRequest, isCurrent: () => boolean = () => true): Promise<boolean> {
   const generation = browserSessionGeneration
+  const tabRevision = browserTabOpenRevision
   const sessionId = browserOpenSurface().sessionId || 'manual'
   const request: BrowserShowRequest = {
     scope: { sessionId, ...(browserState?.conversationId === sessionId ? { focusRevision: browserState.focusRevision } : {}), ...scope },
-    isCurrent: () => isCurrent() && generation === browserSessionGeneration
+    isCurrent: () => isCurrent() && generation === browserSessionGeneration && tabRevision === browserTabOpenRevision
       && sessionId === (browserOpenSurface().sessionId || 'manual') && isBrowserPanelVisible(),
     revision: ++browserShowRevision,
   }
@@ -388,11 +397,12 @@ export async function showBrowserPanel(scope?: BrowserUseOpenRequest): Promise<v
   const opening = browserOpenSurface()
   const validScope = browserOpenGuard(scope, browserOpenSurface)
   if (!validScope()) return
+  const tabRevision = ++browserTabOpenRevision
   // Manual opens are owned by the task that initiated them too, including the
   // two layout frames before showBrowserRuntime begins.
   const isCurrent = () => {
     const current = browserOpenSurface()
-    return validScope() && opening.sessionId === current.sessionId
+    return validScope() && tabRevision === browserTabOpenRevision && opening.sessionId === current.sessionId
       && opening.generation === current.generation && current.visible
   }
   deps.closeSettingsIfActive()
@@ -683,7 +693,8 @@ export function initBrowserPanel(injected: BrowserPanelDeps): void {
     browserOverlayRestore = false
     browserDeferredShow = null
     if (isRemoteScope(activeBrowserConversationId())) {
-      updateBrowserPanelState(null)
+      browserState = null
+      updateBrowserPanelState()
       void hideBrowserRuntime({ ensureDetached: true })
       return
     }

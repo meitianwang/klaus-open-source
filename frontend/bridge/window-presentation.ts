@@ -9,8 +9,11 @@ export function browserPresentationApi(invokeLocal: Invoke) {
     setBounds: (bounds: { x: number; y: number; width: number; height: number }) => invokeLocal('browser-use:set-bounds', { bounds }),
     async setConversation(conversationId: string) {
       if (parseDeviceIdentity(conversationId)) {
-        await invokeLocal('browser-use:set-conversation', { conversationId: 'manual' })
-        await invokeLocal('browser-use:hide')
+        // Queue both before yielding so a late reply cannot hide a newer local tab.
+        await Promise.all([
+          invokeLocal('browser-use:set-conversation', { conversationId: 'manual' }),
+          invokeLocal('browser-use:hide'),
+        ])
         return { ok: true, unavailable: true }
       }
       return invokeLocal('browser-use:set-conversation', { conversationId })

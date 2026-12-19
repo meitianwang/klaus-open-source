@@ -13,6 +13,7 @@ import {
 } from '../../contracts/desktop-remote'
 import { DESKTOP_TRANSPORT_FEATURES, desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
 import { DeviceSessionCatalog } from './device-session-catalog'
+import { browserPresentationApi } from './window-presentation'
 import { deviceIdentity, mapDeviceIdentities, parseDeviceIdentity } from './remote-identity'
 import { matchingDeviceTarget } from '../src/chat/device-location-model'
 import { SpecDocumentModel } from '../src/chat/spec-document-model'
@@ -222,6 +223,23 @@ it('keeps the local registry isolated and retries unsupported calls after reconn
       for (const [channel, ...args] of localCalls) await call(channel, ...args)
     }
     expect(calls.map(row => row.channel)).toEqual([...localCalls, ...localCalls].map(([channel]) => channel))
+    const browser = browserPresentationApi(call)
+    const bounds = { x: 20, y: 32, width: 400, height: 300 }
+    const { windowLocalBrowserChannels } = readVector('desktop-remote-vectors.json').routing
+    for (const channel of windowLocalBrowserChannels) expect(desktopRemoteChannelAllowed(channel)).toBe(false)
+    for (const sessionId of ['device:remote-host:sess-1', '']) {
+      fakeWindow.currentSessionId = sessionId
+      setDraftDevice(sessionId ? null : 'remote-host')
+      const start = calls.length
+      await browser.setConversation(sessionId || 'manual')
+      await browser.setBounds(bounds)
+      await browser.hide()
+      expect(await call('browser-use:show', { bounds }).catch(error => error)).toBeInstanceOf(Error)
+      expect(await call('browser-use:state').catch(error => error)).toBeInstanceOf(Error)
+      const sent = calls.slice(start)
+      expect(sent[0]).toEqual({ channel: 'browser-use:set-conversation', args: [{ conversationId: 'manual' }] })
+      expect([...new Set(sent.map(row => row.channel))].sort()).toEqual(windowLocalBrowserChannels)
+    }
     await call('workspaces:save', { id: 'device:remote-host:ws-1', name: 'Remote', roots: ['/r'] })
     expect(calls.at(-1)?.args[0]).toMatchObject({ hostId: 'remote-host', channel: 'workspaces:save', args: [{ id: 'ws-1' }] })
     await callOnDevice('remote-host', 'projects:list')
