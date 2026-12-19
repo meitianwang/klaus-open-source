@@ -59,6 +59,28 @@ async function fixture(extra: Partial<WorktreeStorageDeps> = {}) {
 
 async function exists(path: string): Promise<boolean> { try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; } }
 
+async function directoryLink(target: string, path: string): Promise<void> {
+  if (process.platform !== 'win32') { await symlink(target, path, 'dir'); return; }
+  try { await symlink(target, path, 'dir'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    await symlink(target, path, 'junction');
+  }
+}
+
+async function supportsFileSymlinks(directory: string): Promise<boolean> {
+  const probe = join(directory, '.file-symlink-probe');
+  try {
+    await symlink('probe-target', probe, 'file');
+    return true;
+  } catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw error;
+  } finally {
+    await rm(probe, { force: true }).catch(() => {});
+  }
+}
+
 test('mount checks distinguish escaped bind targets, neighbors and unreadable mount tables', () => {
   const table = (path: string) => Buffer.from('20 1 0:20 / ' + path + ' rw - tmpfs tmpfs rw\n');
   const root = '/test/work tree';
@@ -97,22 +119,21 @@ test('inventory propagates filesystem errors and never follows a managed child o
     await f.service.configure({ root: '' });
     const owned = await f.create('owned'); const external = join(f.root, 'external'); await mkdir(external);
     const alias = join(dirname(owned.path), 'alias');
-    await symlink(owned.path, alias, 'dir');
+    await directoryLink(owned.path, alias);
     await rejects(f.service.deleteManaged(alias + '/'), /managed/);
     equal(await exists(join(owned.path, '.git')), true);
-    await symlink(external, join(dirname(owned.path), 'escape'), 'dir');
+    await directoryLink(external, join(dirname(owned.path), 'escape'));
     equal((await f.service.list()).worktrees.some(row => row.path === external), false);
     await rejects(f.service.deleteManaged(join(dirname(owned.path), 'escape')), /managed/);
     const historicalRoot = join(f.root, 'historical'); const historical = await f.create('historical', OLD, historicalRoot);
-    await rename(historicalRoot, historicalRoot + '-old'); await symlink(historicalRoot + '-old', historicalRoot, 'dir');
+    await rename(historicalRoot, historicalRoot + '-old'); await directoryLink(historicalRoot + '-old', historicalRoot);
     equal((await f.service.list()).worktrees.some(row => row.path === historical.path), false);
     await rejects(f.service.deleteManaged(historical.path), /managed/);
     await rejects(f.service.deleteManaged(f.repo), /managed/);
   } finally { await f.close(); }
 });
 
-test('permission failures are surfaced instead of an empty inventory', async t => {
-  if (process.platform === 'win32' || process.getuid?.() === 0) { t.skip('POSIX permissions require an unprivileged process'); return; }
+if (process.platform !== 'win32' && process.getuid?.() !== 0) test('permission failures are surfaced instead of an empty inventory', async () => {
   const f = await fixture(); const locked = join(f.root, 'locked');
   try {
     await mkdir(locked); await f.service.configure({ root: locked }); await chmod(locked, 0);
@@ -155,7 +176,8 @@ test('deletion snapshots branch, committed history, staged and unstaged bytes, r
     await f.command(['add', '-A'], owned.path); await writeFile(join(owned.path, 'tracked.txt'), 'unstaged\n');
     await rm(join(owned.path, 'deleted.txt')); await writeFile(join(owned.path, 'untracked.bin'), Buffer.from([255, 0, 254]));
     await writeFile(join(owned.path, '.gitignore'), 'ignored.txt\n'); await writeFile(join(owned.path, 'ignored.txt'), 'ignored but valuable\n');
-    await symlink('tracked.txt', join(owned.path, 'link'));
+    const fileSymlinks = await supportsFileSymlinks(f.root);
+    if (fileSymlinks) await symlink('tracked.txt', join(owned.path, 'link'));
     const status = await f.command(['status', '--porcelain=v1', '-z'], owned.path);
     const staged = await f.command(['diff', '--cached', '--binary'], owned.path);
     const unstaged = await f.command(['diff', '--binary'], owned.path);
@@ -174,7 +196,8 @@ test('deletion snapshots branch, committed history, staged and unstaged bytes, r
     equal(await f.command(['status', '--porcelain=v1', '-z'], owned.path), status);
     equal(await f.command(['diff', '--cached', '--binary'], owned.path), staged); equal(await f.command(['diff', '--binary'], owned.path), unstaged);
     deepEqual(await readFile(join(owned.path, 'untracked.bin')), Buffer.from([255, 0, 254]));
-    equal(await readFile(join(owned.path, 'ignored.txt'), 'utf8'), 'ignored but valuable\n'); equal(await readlink(join(owned.path, 'link')), 'tracked.txt');
+    equal(await readFile(join(owned.path, 'ignored.txt'), 'utf8'), 'ignored but valuable\n');
+    if (fileSymlinks) equal(await readlink(join(owned.path, 'link')), 'tracked.txt');
     equal(await exists(bundle), true); equal((await f.service.list()).worktrees[0]?.repoRoot, f.repo);
     deepEqual(f.events, ['before:' + owned.path, 'archive:owner', 'archive:child', 'removed:' + owned.path, 'release:' + owned.path]);
   } finally { await f.close(); }
@@ -281,18 +304,26 @@ test('cleanup coalesces triggers, rechecks each owner and caps each round at 20 
 
 test('split index and restricted worktree directory modes survive restoration', async () => {
   const f = await fixture();
+  let readonlyFile = '';
   try {
     const owned = await f.create('split-index');
     await f.command(['config', 'core.splitIndex', 'true'], owned.path);
     await writeFile(join(owned.path, 'tracked.txt'), 'staged split\n'); await f.command(['add', '-A'], owned.path);
     await f.command(['update-index', '--split-index'], owned.path);
+    readonlyFile = join(owned.path, 'readonly.txt');
+    await writeFile(readonlyFile, 'readonly payload\n'); await chmod(readonlyFile, 0o444);
     await writeFile(join(owned.path, 'tracked.txt'), 'unstaged split\n'); await chmod(owned.path, 0o700);
     const staged = await f.command(['diff', '--cached', '--binary'], owned.path);
     await f.service.deleteManaged(owned.path); await f.service.restore(owned.path);
     equal(await f.command(['diff', '--cached', '--binary'], owned.path), staged);
     equal(await readFile(join(owned.path, 'tracked.txt'), 'utf8'), 'unstaged split\n');
-    equal((await lstat(owned.path)).mode & 0o777, 0o700);
-  } finally { await f.close(); }
+    equal(await readFile(readonlyFile, 'utf8'), 'readonly payload\n');
+    equal((await lstat(readonlyFile)).mode & 0o222, 0);
+    if (process.platform !== 'win32') equal((await lstat(owned.path)).mode & 0o777, 0o700);
+  } finally {
+    if (readonlyFile) await chmod(readonlyFile, 0o600).catch(() => {});
+    await f.close();
+  }
 });
 
 test('cleanup rechecks owner recency after earlier candidates are removed', async () => {
@@ -321,8 +352,8 @@ test('workspace binding protects owners whose catalog cwd has not caught up', as
 
 async function diskUsage(root: string, excludeGit = false): Promise<{ bytes: number; allocated: number }> {
   const info = await lstat(root);
-  if (!info.isDirectory()) return info.isFile() ? { bytes: info.size, allocated: info.blocks * 512 || info.size } : { bytes: 0, allocated: 0 };
-  let bytes = 0, allocated = info.blocks * 512 || 0;
+  if (!info.isDirectory()) return info.isFile() ? { bytes: info.size, allocated: (info.blocks ?? 0) * 512 || info.size } : { bytes: 0, allocated: 0 };
+  let bytes = 0, allocated = (info.blocks ?? 0) * 512;
   for (const name of await readdir(root)) {
     if (excludeGit && name === '.git') continue;
     const entry = await diskUsage(join(root, name)); bytes += entry.bytes; allocated += entry.allocated;
@@ -341,8 +372,11 @@ test('compressed snapshots reclaim compressible storage while restoring exact by
     const content = Buffer.alloc(24 * 1024 * 1024, 0x61); content[0] = 0; content[content.length - 1] = 255;
     await writeFile(join(cache, 'large.bin'), content); await chmod(join(cache, 'large.bin'), 0o640);
     await writeFile(join(owned.path, 'untracked executable'), '#!/bin/sh\nprintf fixture\n'); await chmod(join(owned.path, 'untracked executable'), 0o751);
-    await symlink('cache/large.bin', join(owned.path, 'large-link'));
-    await symlink('../outside-that-is-not-copied', join(owned.path, 'outside-link'));
+    const fileSymlinks = await supportsFileSymlinks(f.root);
+    if (fileSymlinks) {
+      await symlink('cache/large.bin', join(owned.path, 'large-link'));
+      await symlink('../outside-that-is-not-copied', join(owned.path, 'outside-link'));
+    }
     const original = await diskUsage(owned.path, true);
     const head = await f.command(['rev-parse', 'HEAD'], owned.path), staged = await f.command(['diff', '--cached', '--binary'], owned.path);
     const unstaged = await f.command(['diff', '--binary'], owned.path);
@@ -363,11 +397,15 @@ test('compressed snapshots reclaim compressible storage while restoring exact by
     deepEqual(await readFile(join(cache, 'large.bin')), content);
     equal(await f.command(['rev-parse', 'HEAD'], owned.path), head); equal(await f.command(['branch', '--show-current'], owned.path), owned.branch);
     equal(await f.command(['diff', '--cached', '--binary'], owned.path), staged); equal(await f.command(['diff', '--binary'], owned.path), unstaged);
-    for (const [path, mode] of [[owned.path, 0o700], [cache, 0o750], [join(cache, 'empty'), 0o710], [join(cache, 'large.bin'), 0o640], [join(owned.path, 'untracked executable'), 0o751]] as const) {
-      equal((await lstat(path)).mode & 0o777, mode);
+    if (process.platform !== 'win32') {
+      for (const [path, mode] of [[owned.path, 0o700], [cache, 0o750], [join(cache, 'empty'), 0o710], [join(cache, 'large.bin'), 0o640], [join(owned.path, 'untracked executable'), 0o751]] as const) {
+        equal((await lstat(path)).mode & 0o777, mode);
+      }
     }
-    equal(await readlink(join(owned.path, 'large-link')), 'cache/large.bin');
-    equal(await readlink(join(owned.path, 'outside-link')), '../outside-that-is-not-copied');
+    if (fileSymlinks) {
+      equal(await readlink(join(owned.path, 'large-link')), 'cache/large.bin');
+      equal(await readlink(join(owned.path, 'outside-link')), '../outside-that-is-not-copied');
+    }
   } finally { await f.close(); }
 });
 
@@ -407,5 +445,81 @@ test('archived owners locate their saved working copy before restoration', async
     equal(await f.service.snapshotForSession('unrelated'), null);
     await f.service.restore(copy.path);
     equal(await readFile(join(copy.path, 'tracked.txt'), 'utf8'), 'base\n');
+  } finally { await f.close(); }
+});
+
+test('snapshot persistence failures clean partial state or record failed state while preserving the worktree and user data', async () => {
+  const f = await fixture();
+  try {
+    const owned = await f.create('persist-failure');
+    await writeFile(join(owned.path, 'tracked.txt'), 'dirty tracked\n');
+    await writeFile(join(owned.path, 'untracked.txt'), 'dirty untracked\n');
+    f.setRows([{ id: 'owner', cwd: owned.path }]);
+    withSettingsDb(f.configRoot, db => {
+      db.exec("CREATE TRIGGER fail_snapshot_insert BEFORE INSERT ON managed_worktree_snapshots BEGIN SELECT RAISE(ABORT, 'simulated snapshot insert failure'); END");
+    });
+    await rejects(f.service.deleteManaged(owned.path), /simulated snapshot insert failure/);
+    equal(await exists(owned.path), true);
+    equal(await readFile(join(owned.path, 'tracked.txt'), 'utf8'), 'dirty tracked\n');
+    equal(await readFile(join(owned.path, 'untracked.txt'), 'utf8'), 'dirty untracked\n');
+    equal(await f.service.hasSnapshot(owned.path), false);
+    const snapshotsDir = join(f.configRoot, 'worktree-snapshots');
+    equal(await exists(snapshotsDir) ? (await readdir(snapshotsDir)).length : 0, 0);
+    equal(await f.command(['for-each-ref', 'refs/klaus/worktree-storage/']), '');
+    equal(f.getRows().length, 1);
+
+    const extra = await f.create('keep-anchor');
+    await f.service.configure({ keepCount: 1 });
+    await f.service.scheduleCleanup();
+    equal(await exists(owned.path), true);
+    equal(await exists(extra.path), true);
+    ok(f.logs.some(entry => entry.includes('simulated snapshot insert failure')));
+
+    withSettingsDb(f.configRoot, db => {
+      db.exec('DROP TRIGGER fail_snapshot_insert');
+      db.exec("CREATE TRIGGER fail_removing_update BEFORE UPDATE ON managed_worktree_snapshots WHEN NEW.state = 'removing' BEGIN SELECT RAISE(ABORT, 'simulated removing state failure'); END");
+    });
+    await rejects(f.service.deleteManaged(owned.path), /simulated removing state failure/);
+    equal(await exists(owned.path), true);
+    equal(await readFile(join(owned.path, 'untracked.txt'), 'utf8'), 'dirty untracked\n');
+    const failedRows = withSettingsDb(f.configRoot, db => db.prepare('SELECT state, record FROM managed_worktree_snapshots WHERE path = ?').all(owned.path));
+    equal(failedRows.length, 1);
+    equal(failedRows[0]?.state, 'failed');
+    ok(String(JSON.parse(String(failedRows[0]?.record)).error).includes('simulated removing state failure'));
+  } finally { await f.close(); }
+});
+
+if (process.platform === 'win32') test('ntfs directory junctions inside a managed worktree block manual and automatic deletion without touching targets', async () => {
+  const f = await fixture();
+  try {
+    const external = join(f.root, 'external-target');
+    await mkdir(external, { recursive: true });
+    await writeFile(join(external, 'marker.txt'), 'untouched external payload\n');
+    const direct = await f.create('junction-direct', OLD);
+    const nested = await f.create('junction-nested', OLD + 1000);
+    const anchor = await f.create('junction-anchor', Date.now());
+    await symlink(external, join(direct.path, 'mounted'), 'junction');
+    await mkdir(join(nested.path, 'a', 'b'), { recursive: true });
+    await symlink(external, join(nested.path, 'a', 'b', 'mounted'), 'junction');
+    f.setRows([{ id: 'direct-owner', cwd: direct.path }, { id: 'nested-owner', cwd: nested.path }]);
+
+    await rejects(f.service.deleteManaged(direct.path), /manually unmount/);
+    await rejects(f.service.deleteManaged(nested.path), /manually unmount/);
+    await f.service.configure({ keepCount: 1 });
+    await f.service.scheduleCleanup();
+
+    for (const item of [direct, nested, anchor]) {
+      equal(await exists(join(item.path, '.git')), true);
+      equal(await f.command(['branch', '--show-current'], item.path), item.branch);
+    }
+    equal(await readFile(join(external, 'marker.txt'), 'utf8'), 'untouched external payload\n');
+    equal(f.getRows().length, 2);
+
+    await rm(join(direct.path, 'mounted'));
+    deepEqual(await f.service.deleteManaged(direct.path), { ok: true });
+    equal(await exists(direct.path), false);
+    equal(await readFile(join(external, 'marker.txt'), 'utf8'), 'untouched external payload\n');
+    deepEqual(await f.service.restore(direct.path), { ok: true, path: direct.path });
+    equal(await exists(join(direct.path, '.git')), true);
   } finally { await f.close(); }
 });

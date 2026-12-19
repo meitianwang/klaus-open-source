@@ -15,6 +15,14 @@ async function invoke(registry: ChannelRegistry, channel: string, payload?: Json
   return handler({ role: 'main', senderId: 1, channel, args: payload === undefined ? [] : [payload] });
 }
 async function present(path: string): Promise<boolean> { try { await access(path); return true; } catch { return false; } }
+async function directoryLink(target: string, path: string): Promise<void> {
+  if (process.platform !== 'win32') { await symlink(target, path, 'dir'); return; }
+  try { await symlink(target, path, 'dir'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    await symlink(target, path, 'junction');
+  }
+}
 async function fixture(root: string, extra: Partial<WorktreeDeps> = {}) {
   const repo = join(root, 'repo'); await mkdir(repo); await writeFile(join(repo, 'a.txt'), 'one\n');
   const workspaces = new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null });
@@ -146,7 +154,7 @@ export function registerWorktreeServiceTests(h: Harness, freshRoot: () => string
     try {
       const created = await create(f);
       const alias = join(f.root, 'worktrees', 'sibling');
-      await symlink(created.path, alias, process.platform === 'win32' ? 'junction' : 'dir');
+      await directoryLink(created.path, alias);
       const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/worktree-lifecycle-vectors.json'), 'utf8'));
       const result = object(await invoke(f.registry, 'worktree:remove', { path: alias }));
       assertEqual(result.ok, vector.unsafeRemoval.ok, 'refuse substituted root');
@@ -155,12 +163,33 @@ export function registerWorktreeServiceTests(h: Harness, freshRoot: () => string
       assertEqual(f.events.length, 0, 'no shutdown or removal callbacks');
     } finally { await f.close(); }
   });
+  if (process.platform === 'win32') h.test('removal rejects a managed worktree containing a nested ntfs junction without touching external targets', async () => {
+    const f = await fixture(freshRoot());
+    try {
+      const created = await create(f);
+      const external = join(f.root, 'external-target');
+      await mkdir(external, { recursive: true });
+      await writeFile(join(external, 'marker.txt'), 'safe external bytes\n');
+      await mkdir(join(created.path, 'nested', 'sub'), { recursive: true });
+      await symlink(external, join(created.path, 'nested', 'sub', 'mounted'), 'junction');
+      const vector = JSON.parse(await readFile(join(__dirname, '../../contracts/vectors/worktree-lifecycle-vectors.json'), 'utf8'));
+      const result = object(await invoke(f.registry, 'worktree:remove', { path: created.path }));
+      assertEqual(result.ok, vector.unsafeRemoval.ok, 'refuse nested ntfs junction');
+      assert(String(result.error).includes(vector.unsafeRemoval.errorHint), 'explain how to retry');
+      assert(await present(join(created.path, '.git')), 'worktree remained intact');
+      assertEqual(await readFile(join(external, 'marker.txt'), 'utf8'), 'safe external bytes\n', 'external target untouched');
+      await rm(join(created.path, 'nested', 'sub', 'mounted'));
+      assertDeepEqual(await invoke(f.registry, 'worktree:remove', { path: created.path }), { ok: true }, 'removal succeeds once junction is unmounted');
+      assertEqual(await present(created.path), false, 'worktree removed');
+      assertEqual(await readFile(join(external, 'marker.txt'), 'utf8'), 'safe external bytes\n', 'external target still untouched');
+    } finally { await f.close(); }
+  });
   h.test('worktree path ownership rejects traversal, ordinary repositories and symlink escapes', async () => {
     const f = await fixture(freshRoot());
     try {
       await mkdir(join(f.root, 'worktrees')); const ordinary = join(f.root, 'worktrees', 'ordinary'); await mkdir(ordinary);
       await f.git.process.run(ordinary, ['init']);
-      const escape = join(f.root, 'worktrees', 'escape'); await symlink(f.repo, escape, 'dir');
+      const escape = join(f.root, 'worktrees', 'escape'); await directoryLink(f.repo, escape);
       for (const path of [f.repo, join(f.root, 'worktrees', '..', 'repo'), join(f.root, 'worktrees'), escape, ordinary]) {
         assertEqual(object(await invoke(f.registry, 'worktree:remove', { path })).ok, false, 'unowned path refused');
       }

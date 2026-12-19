@@ -3,7 +3,7 @@ import { useT } from '../../i18n'
 import { Icon } from '../../components/Icon'
 import { SettingsPage } from './kv'
 import { StorageButton, StorageDialog } from './storage-dialog'
-import { worktreeConversations, worktreePinned, worktreeSource, type WorktreeConversation } from './worktree-storage-model'
+import { worktreeConversations, worktreeDeleteErrorKey, worktreePinned, worktreeSource, type WorktreeConversation } from './worktree-storage-model'
 import type { ManagedWorktreeRecord, WorktreeStorageSettings, WorktreeStorageSettingsPatch } from '../../../../contracts/worktree-storage'
 import styles from './storage.module.css'
 import { settingsErrorText } from './settings-error-text'
@@ -88,7 +88,7 @@ export function WorktreesManager() {
       const result = await w().klaus.worktree.deleteManaged(record.path)
       if (result?.ok === false || result?.error) throw Error(result?.error)
       w().showToast(t('worktrees_delete_success')); await w().updateSessionInList?.()
-    } catch (reason: any) { w().showToast(t(String(reason?.message || reason).includes('worktree-pinned') ? 'worktrees_delete_pinned' : 'worktrees_delete_error')) }
+    } catch (reason: any) { w().showToast(settingsErrorText('worktrees-delete', reason, worktreeDeleteErrorKey(reason))) }
     finally { rowLock.current.delete(record.path); if (alive.current) { setPending(new Set(rowLock.current)); void load() } }
   }
   const groups = useMemo(() => {

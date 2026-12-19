@@ -29,7 +29,7 @@ const conversations = [
   { id: 'unrelated', title: 'Different worktree', workdir: '/fixture/worktrees/two-extra' },
   { id: 'child', title: 'Hidden child', workdir: '/fixture/worktrees/two', parentSessionId: 'normal' },
 ]
-let failConfigure = false, failDelete = false, failCleanup = false
+let failConfigure = false, failDelete: string | false = false, failCleanup = false
 let releaseCleanup: (() => void) | null = null
 const wait = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms))
 async function until(predicate: () => any) {
@@ -87,7 +87,7 @@ w.klaus = {
       if (failConfigure) { failConfigure = false; throw Error('Fixture save failed') }
       Object.assign(settings, patch); return { ok: true, settings: { ...settings } }
     },
-    deleteManaged: async (path: string) => { calls.push({ method: 'deleteWorktree', value: path }); if (failDelete) { failDelete = false; throw Error('worktree-pinned') } return { ok: true } },
+    deleteManaged: async (path: string) => { calls.push({ method: 'deleteWorktree', value: path }); if (failDelete) { const reason = failDelete; failDelete = false; throw Error(reason) } return { ok: true } },
   },
 }
 w.showToast = (text: string, opts?: any) => { calls.push({ method: 'toast', value: text, opts }); return () => {} }
@@ -209,12 +209,28 @@ w.storageSettingsReady = (async () => {
     check('disabling automatic cleanup disables the saved limit', find<HTMLInputElement>('#worktrees-keep-count').disabled)
     hit('#worktrees-auto-cleanup'); await until(() => find('#worktrees-auto-cleanup').getAttribute('aria-checked') === 'true')
     const listReads = calls.filter(call => call.method === 'worktreeList').length
-    failDelete = true
+    failDelete = 'worktree-pinned'
     hit('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child')
     await until(() => calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_pinned))
     await until(() => calls.filter(call => call.method === 'worktreeList').length > listReads)
     check('a late pin rejection displays the pin-specific message', calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_pinned))
     check('failed removal refreshes worktree ownership instead of leaving a stale list', calls.filter(call => call.method === 'worktreeList').length > listReads)
+    await until(() => !find<HTMLButtonElement>('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child').disabled)
+    failDelete = "channel 'worktree:storage-delete' failed: Cannot safely remove this managed worktree. Check the path and manually unmount any volumes in or on it before retrying."
+    hit('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child')
+    await until(() => calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_unmount))
+    check('mount or junction protection displays localized unmount guidance', calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_unmount))
+    await until(() => !find<HTMLButtonElement>('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child').disabled)
+    failDelete = "channel 'worktree:storage-delete' failed: Not a managed linked worktree"
+    hit('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child')
+    await until(() => calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_unverified))
+    check('unverifiable worktree state displays localized safety guidance', calls.some(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_unverified))
+    await until(() => !find<HTMLButtonElement>('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child').disabled)
+    const errorToastsBefore = calls.filter(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_error).length
+    failDelete = "EPERM: operation not permitted, fsync 'X:\\fixture\\Sensitive\\history.bundle'"
+    hit('[data-worktree-path="/fixture/worktrees/two"] > div:first-child > div:last-child > button:last-child')
+    await until(() => calls.filter(call => call.method === 'toast' && call.value === I18N.zh.worktrees_delete_error).length > errorToastsBefore)
+    check('unexpected host failure hides raw diagnostics and sensitive paths', !calls.some(call => call.method === 'toast' && (String(call.value).includes('Sensitive') || String(call.value).includes('EPERM'))))
     await until(() => !find<HTMLButtonElement>('[data-worktree-path="/fixture/worktrees/two"] button').disabled)
     const newChat = [...find('[data-worktree-path="/fixture/worktrees/two"]').querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent!.includes('在此工作树中新建聊天'))!
     newChat.click(); await until(() => calls.some(call => call.method === 'switchSession'))

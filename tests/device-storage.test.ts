@@ -281,10 +281,19 @@ if (process.platform !== 'win32' && process.getuid?.() !== 0) h.test('permission
   });
 });
 
+async function directoryLink(target: string, path: string): Promise<void> {
+  if (process.platform !== 'win32') { await symlink(target, path, 'dir'); return; }
+  try { await symlink(target, path, 'dir'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    await symlink(target, path, 'junction');
+  }
+}
+
 h.test('symlinked profile content is not counted or traversed', async () => {
   await fixture(async ({ root, file, create }) => {
     await file('real/file', '12345');
-    await symlink(join(root, 'real'), join(root, 'alias'));
+    await directoryLink(join(root, 'real'), join(root, 'alias'));
     const service = create();
     await service.refresh();
     await settled(service);
@@ -296,7 +305,7 @@ h.test('a symlink replacing the sessions root cannot grant cleanup authority', a
   await fixture(async ({ root, file, rows, create }) => {
     rows.push(meta('chat'));
     await file('real/100-chat.jsonl', '12345');
-    await symlink(join(root, 'real'), join(root, 'sessions'));
+    await directoryLink(join(root, 'real'), join(root, 'sessions'));
     const service = create();
     const inventory = await review(service);
     assertEqual((await service.read()).usage!.totalBytes, 5, 'the replacement root is not traversed twice');

@@ -77,17 +77,28 @@ async function exists(path: string): Promise<boolean> {
   try { await lstat(path); return true; } catch (error) { if (missing(error)) return false; throw error; }
 }
 async function syncFile(path: string): Promise<void> {
-  const file = await open(path, 'r'); try { await file.sync(); } finally { await file.close(); }
+  // Windows FlushFileBuffers requires write access on the opened handle.
+  const file = await open(path, process.platform === 'win32' ? 'r+' : 'r');
+  try { await file.sync(); } finally { await file.close(); }
 }
 async function syncDirectory(path: string): Promise<void> {
   // Windows does not expose directory fsync through Node's file handles.
   if (process.platform !== 'win32') await syncFile(path);
 }
+async function copyDurable(source: string, target: string): Promise<void> {
+  await pipeline(createReadStream(source), createWriteStream(target, { flags: 'wx', mode: 0o600 }));
+  await syncFile(target);
+}
 async function writeDurable(path: string, value: string): Promise<void> {
   const temporary = path + '.' + randomUUID() + '.tmp';
-  const file = await open(temporary, 'wx', 0o600);
-  try { await file.writeFile(value); await file.sync(); } finally { await file.close(); }
-  await rename(temporary, path); await syncDirectory(dirname(path));
+  try {
+    const file = await open(temporary, 'wx', 0o600);
+    try { await file.writeFile(value); await file.sync(); } finally { await file.close(); }
+    await rename(temporary, path); await syncDirectory(dirname(path));
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 /** Hash actual files and links without following links; unsupported entries block deletion. */
 async function treeDigest(root: string, sync = false, skipGit = true): Promise<string> {
@@ -244,13 +255,15 @@ export class WorktreeStorageService {
   private async context(value: string): Promise<Context> {
     this.assertOpen();
     if (!value || value.includes('\0') || !isAbsolute(value)) throw new Error('Not a managed worktree');
-    const info = await lstat(value);
+    let info;
+    try { info = await lstat(value); } catch (error) { if (missing(error)) throw new Error('Not a managed worktree'); throw error; }
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Not a managed worktree');
     const path = await realpath(value), inventory = await this.list();
     if (!inventory.worktrees.some(row => row.path === path)) throw new Error('Not a managed worktree');
     const origin = this.origins().find(row => row.path === path);
     await assertUnmounted(value, path, 'root');
-    const marker = await lstat(join(path, '.git'));
+    let marker;
+    try { marker = await lstat(join(path, '.git')); } catch (error) { if (missing(error)) throw new Error('Not a linked worktree'); throw error; }
     if (!marker.isFile() || marker.isSymbolicLink()) throw new Error('Not a linked worktree');
     const common = await realpath(await this.command(path, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
     const output = await this.command(path, ['worktree', 'list', '--porcelain', '-z']);
@@ -328,28 +341,37 @@ export class WorktreeStorageService {
   private async snapshot(context: Context, owners: Array<Record<string, Json>>): Promise<Snapshot> {
     const id = randomUUID(), directory = this.snapshotDirectory(id);
     if (pathInside(await canonical(directory), context.path)) throw new Error('Snapshot directory is inside the worktree');
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await syncDirectory(dirname(directory)); await syncDirectory(this.deps.configRoot);
-    const head = await this.command(context.path, ['rev-parse', '--verify', 'HEAD']);
-    const branch = await this.command(context.path, ['branch', '--show-current']);
-    // This creates objects only. The source index and working files remain untouched.
-    const stash = await this.command(context.path, ['stash', 'create']);
+    await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
+    await mkdir(directory, { mode: 0o700 });
     const ref = 'refs/klaus/worktree-storage/' + id;
-    await this.command(context.path, ['update-ref', ref, stash || head]);
-    const bundle = join(directory, 'history.bundle');
-    await this.command(context.path, ['bundle', 'create', bundle, ref]);
-    await this.command(context.path, ['bundle', 'verify', bundle]); await syncFile(bundle);
-    const index = await this.command(context.path, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
-    await copyFile(index, join(directory, 'index')); await syncFile(join(directory, 'index'));
-    const sharedPath = await this.command(context.path, ['rev-parse', '--shared-index-path']);
-    const sharedIndex = sharedPath ? basename(sharedPath) : '';
-    if (sharedIndex) { await copyFile(resolve(context.path, sharedPath), join(directory, sharedIndex)); await syncFile(join(directory, sharedIndex)); }
-    const { digest, manifestDigest } = await compressTree(context.path, directory);
-    if (await treeDigest(context.path) !== digest) throw new Error('Worktree changed during snapshot');
-    const snapshot: Snapshot = { version: 2, id, path: context.path, repoRoot: context.repoRoot, common: context.common, createdAt: Date.now(),
-      worktreeCreatedAt: context.origin?.created_at ?? Date.now(), head, branch, ref, digest, sharedIndex,
-      indexDigest: createHash('sha256').update(await readFile(join(directory, 'index'))).digest('hex'), manifestDigest, sessions: owners.map(row => string(row.id)), state: 'prepared' };
-    await this.saveSnapshot(snapshot); return snapshot;
+    let refCreated = false;
+    try {
+      await syncDirectory(dirname(directory)); await syncDirectory(this.deps.configRoot);
+      const head = await this.command(context.path, ['rev-parse', '--verify', 'HEAD']);
+      const branch = await this.command(context.path, ['branch', '--show-current']);
+      // This creates objects only. The source index and working files remain untouched.
+      const stash = await this.command(context.path, ['stash', 'create']);
+      await this.command(context.path, ['update-ref', ref, stash || head]);
+      refCreated = true;
+      const bundle = join(directory, 'history.bundle');
+      await this.command(context.path, ['bundle', 'create', bundle, ref]);
+      await this.command(context.path, ['bundle', 'verify', bundle]); await syncFile(bundle);
+      const index = await this.command(context.path, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+      await copyDurable(index, join(directory, 'index'));
+      const sharedPath = await this.command(context.path, ['rev-parse', '--shared-index-path']);
+      const sharedIndex = sharedPath ? basename(sharedPath) : '';
+      if (sharedIndex) await copyDurable(resolve(context.path, sharedPath), join(directory, sharedIndex));
+      const { digest, manifestDigest } = await compressTree(context.path, directory);
+      if (await treeDigest(context.path) !== digest) throw new Error('Worktree changed during snapshot');
+      const snapshot: Snapshot = { version: 2, id, path: context.path, repoRoot: context.repoRoot, common: context.common, createdAt: Date.now(),
+        worktreeCreatedAt: context.origin?.created_at ?? Date.now(), head, branch, ref, digest, sharedIndex,
+        indexDigest: createHash('sha256').update(await readFile(join(directory, 'index'))).digest('hex'), manifestDigest, sessions: owners.map(row => string(row.id)), state: 'prepared' };
+      await this.saveSnapshot(snapshot); return snapshot;
+    } catch (error) {
+      if (refCreated) await this.deps.git.process.run(context.path, ['update-ref', '-d', ref]).catch(() => {});
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
   }
   async deleteManaged(path: string): Promise<{ ok: true }> { return this.remove(path, false); }
   private async remove(path: string, automatic: boolean, expectedOwners?: string): Promise<{ ok: true }> {
