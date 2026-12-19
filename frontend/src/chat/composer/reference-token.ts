@@ -21,6 +21,7 @@ export interface ComposerReferenceToken {
   skillPreview?: boolean
   path?: string
   rel?: string
+  remoteRoot?: string
   avatarId?: number
   agentStatus?: string
   browserTab?: BrowserTabMention
@@ -60,6 +61,7 @@ function validReference(text: string, value: unknown): ComposerReferenceToken | 
     ...(kind === 'skill' && candidate.skillPreview === true ? { skillPreview: true } : {}),
     ...(typeof candidate.path === 'string' && candidate.path && !/[\u0000-\u001f\u007f]/.test(candidate.path) ? { path: candidate.path } : {}),
     ...(typeof candidate.rel === 'string' && candidate.rel && !/[\u0000-\u001f\u007f]/.test(candidate.rel) ? { rel: candidate.rel } : {}),
+    ...((kind === 'file' || kind === 'folder') && typeof candidate.remoteRoot === 'string' && candidate.remoteRoot.startsWith('ssh://') ? { remoteRoot: candidate.remoteRoot } : {}),
     ...(Number.isInteger(candidate.avatarId) ? { avatarId: Number(candidate.avatarId) } : {}),
     ...(candidate.agentStatus ? { agentStatus: candidate.agentStatus } : {}),
     ...(browserTab ? { browserTab, id: browserTab.mention } : {}),

@@ -96,6 +96,21 @@ import type { FriendExecutionPreset, FriendTaskGrant, FriendMessage } from '../s
 
 const h = new Harness();
 
+h.test('SSH references are refused after a workspace switch before send or follow-up', async () => {
+  const root = freshRoot(), client = new FakeClient();
+  const workspaces = new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null });
+  const { service } = serviceWith(client, root, workspaces);
+  const remoteRoot = 'ssh://first.example/project';
+  const payload = { text: 'inspect', displayMetadata: { composerReferences: [{ kind: 'file', rel: 'src/same.ts', remoteRoot }] } };
+  for (const workdir of ['ssh://second.example/project', 'ssh://first.example/other', root]) {
+    workspaces.bindSession('chat', { workdir });
+    const result = await service.followUp('chat', payload) as Record<string, Json>;
+    assertEqual(result.error, 'SSH workspace changed. Select the file again.', 'a stale follow-up stops before admission');
+    await assertRejects(() => service.send('chat', payload), 'a stale send stops before admission');
+  }
+  assertEqual(client.sent('turn/submit').length, 0, 'stale file references never reach the engine');
+});
+
 h.test('a host-authored send pushes the user frame no composer owns', async () => {
   const client = new FakeClient().reply('session/start', { sessionId: 'host-frame-live' }).replySubmit('start-if-idle', 'host-frame-turn');
   const { service, state, pushed } = serviceWith(client, freshRoot());

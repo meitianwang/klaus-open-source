@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import type { Json } from '../main/ipc/contract';
 import type { ClientEvent, ReverseRequest } from '../main/engine/protocol';
 import { ChatEventForwarder, SessionEventPump, type SessionEventDeps } from '../main/sessions/events';
+import { WorkspaceStore } from '../main/services/workspaces';
 import { HostState } from '../main/services/host-state';
 import { queueSnapshotEvent } from '../main/sessions/queue';
 import { normalizeSessionMaxRetries } from '../main/sessions/event-context';
@@ -18,7 +19,7 @@ const contextVector = JSON.parse(readFileSync(join(__dirname, '../../contracts/v
   cursorRecoveryCases: Array<{ name: string; reason: string; recover: boolean }>;
   retryCases: Array<{ name: string; input: 'retry' | 'retryWithBudget' | 'retryNetworkWait'; init: Record<string, Json>; maxRetries: number; attempt: number; phase: string | null; kind: string }>;
 };
-function fixture(resolveMcpElicitation?: SessionEventDeps['resolveMcpElicitation'], answerAttachments?: SessionEventDeps['answerAttachments'], configRoot?: string, callbacks?: Pick<SessionEventDeps, 'onCursorAuthFailed'>) {
+function fixture(resolveMcpElicitation?: SessionEventDeps['resolveMcpElicitation'], answerAttachments?: SessionEventDeps['answerAttachments'], configRoot?: string, callbacks?: Pick<SessionEventDeps, 'onCursorAuthFailed' | 'recordAssistantCwd'>) {
   const state = new HostState();
   state.rememberSession('conversation', 'engine-session', {});
   const delivered: Array<{ channel: string; value: Json }> = [];
@@ -28,6 +29,41 @@ function fixture(resolveMcpElicitation?: SessionEventDeps['resolveMcpElicitation
   const pump = new SessionEventPump({ state, forwarder, emit, currentGeneration: () => generation, log: () => {}, resolveMcpElicitation, answerAttachments, configRoot, ...callbacks });
   return { state, delivered, forwarder, pump, generation: (value: number) => { generation = value; } };
 }
+h.test('assistant source directories survive live segments, rebinding and reopened history', () => {
+  const configRoot = mkdtempSync(join(tmpdir(), 'assistant-source-'));
+  try {
+    const open = () => new WorkspaceStore({ configRoot, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null });
+    const store = open();
+    const f = fixture(undefined, undefined, configRoot, { recordAssistantCwd: (sid, id, cwd) => store.recordAssistantCwd(sid, id, cwd) });
+    const paths = [join(configRoot, 'a'), join(configRoot, 'b'), 'ssh://fixture.example/srv'];
+    for (const [i, workdir] of paths.entries()) {
+      store.bindSession('conversation', { workdir });
+      if (i === 1) assertEqual(store.recordAssistantCwd('conversation', 'nested', paths[0]), paths[0], 'an in-turn worktree switch overrides the local binding');
+      f.pump.receive({ type: 'productEvent', method: 'item/started', params: { sessionId: 'engine-session', item: { type: 'agent_message', id: 'reply-' + i, ...(i === 2 ? { cwd: configRoot } : {}) } } }, 1);
+    }
+    f.forwarder.flush();
+    const live = f.delivered.flatMap(event => event.channel === 'chat:event:batch' ? event.value as Record<string, Json>[] : []);
+    assertDeepEqual(live.filter(event => event.type === 'text_delta').map(event => event.cwd), paths, 'source captured when each message starts');
+    const reply = (uuid: string) => ({ type: 'assistant', uuid, content: [{ type: 'text', text: '[same](./same.ts:12:3)' }] });
+    const history = projectSessionHistory({ history: [...paths.map((_, i) => reply('reply-' + i)), { ...reply('old'), cwd: '/old' }, reply('unknown')] }, 'conversation');
+    const reopened = open();
+    reopened.restoreAssistantCwds('conversation', history);
+    const rows = (history as { messages: Record<string, Json>[] }).messages;
+    assertDeepEqual(rows.map(row => row.cwd ?? null), [...paths, '/old', null], 'historical sources survive without guessing unknown rows');
+    reopened.forgetAssistantCwds('conversation');
+  } finally { rmSync(configRoot, { recursive: true, force: true }); }
+});
+
+h.test('assistant history prefers message sources and retires ambiguous legacy turn directories', () => {
+  const reply = (uuid: string) => ({ type: 'assistant', uuid, content: [{ type: 'text', text: '[same](./same.ts)' }] });
+  const history = projectSessionHistory({
+    history: [reply('before'), { type: 'assistant', uuid: 'switch', content: [{ type: 'tool_use', id: 'change', name: 'EnterWorktree', input: {} }] }, reply('unknown'), reply('after')],
+    historyTurnIds: { before: 'turn', switch: 'turn', unknown: 'turn', after: 'turn' },
+    assistantCwds: { after: '/work/nested' }, turnCwds: { turn: '/work/start' },
+  }, 'conversation') as { messages: Record<string, Json>[] };
+  assertDeepEqual(history.messages.map(row => row.cwd ?? null), ['/work/start', '/work/start', null, '/work/nested'], 'old and new sources are distinct');
+});
+
 function approval(id = 'tool-call', session = 'engine-session') {
   const responses: unknown[] = [];
   const request: ReverseRequest = {

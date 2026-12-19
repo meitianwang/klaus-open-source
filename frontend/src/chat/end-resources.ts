@@ -23,13 +23,19 @@ export function sessionWorkdir(sessionId: string): string | null {
 }
 
 /** One turn's resources. `editedPaths` comes from the engine's own file-change record. */
-export function turnEndResources(input: { sessionId: string; status: string | undefined; finalText: string | null | undefined; editedPaths: readonly string[] }): EndResource[] {
-  return endResources({
+export function turnEndResources(input: { cwd?: string | null; sessionId: string; status: string | undefined; finalText: string | null | undefined; editedPaths: readonly string[] }): EndResource[] {
+  const resources = endResources({
     complete: input.status === 'completed' || input.status === 'failed',
     finalText: input.finalText,
     editedPaths: input.editedPaths,
-    cwd: sessionWorkdir(input.sessionId),
+    cwd: input.cwd === undefined ? sessionWorkdir(input.sessionId) : input.cwd,
   })
+  // Local artifact cards cannot resolve an SSH path or an unbound relative
+  // path. Keep those citations inline for the source-aware click handler.
+  if (input.cwd?.startsWith('ssh://') || sessionWorkdir(input.sessionId)?.startsWith('ssh://')) return []
+  if (input.cwd === null || input.cwd === '') return resources.filter(resource => resource.type === 'file'
+    ? /^(?:[/\\]|[a-zA-Z]:[\\/])/.test(resource.path) : isUrlTarget(resource.target))
+  return resources
 }
 
 // ---- per-conversation publication (overview panel, turn navigation) ----

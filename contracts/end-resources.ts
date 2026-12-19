@@ -378,7 +378,8 @@ export function stripEndResourceLinkLines(text: string, filePaths: readonly stri
   for (const link of markdownLinks(text)) {
     if (link.syntax === 'image') continue
     const path = linkedFilePath(link.destination, cwd, homeDir)
-    if (!path || !shown.has(path)) continue
+    // File cards open the document without a location. Keep precise links clickable.
+    if (!path || !shown.has(path) || parseFileCitation(link.destination)?.location) continue
     const spans = spansByLine.get(link.line) ?? []
     spans.push({ start: link.start, end: link.end })
     spansByLine.set(link.line, spans)
@@ -392,7 +393,7 @@ export function stripEndResourceLinkLines(text: string, filePaths: readonly stri
     const spans = [...(spansByLine.get(index) ?? [])]
     for (const directive of parseFileCiteDirectives(line)) {
       const citation = parseFileCitation(directive.path, cwd ?? undefined, homeDir ?? undefined)
-      if (citation && shown.has(normalizeResourcePath(citation.path, cwd))) spans.push({ start: directive.start, end: directive.end })
+      if (citation && !citation.location && shown.has(normalizeResourcePath(citation.path, cwd))) spans.push({ start: directive.start, end: directive.end })
     }
     if (spans.length === 0) { kept.push(line); return }
     let remainder = line

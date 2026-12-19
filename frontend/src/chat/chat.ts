@@ -585,7 +585,7 @@ let composerPredictions: ReturnType<typeof mountComposerPredictions> | null = nu
 let mainWindowsSandboxBanner: WindowsSandboxBannerMount | null = null
 let voiceChatUi: ReturnType<typeof mountVoiceChat> | undefined
 const predictionModelSelections = new Map<string, string>()
-let workspaceAtTrigger: { start: number; end: number; query?: string } | null = null
+let workspaceAtTrigger: { start: number; end: number; query?: string; owner: string } | null = null
 // The @ menu opens on category rows (files / folders) rather than a flat dump
 // of every project path: picking a category first is what keeps a large
 // workspace out of the first screen of the picker. Null = category level.
@@ -2576,6 +2576,10 @@ async function resolveEditorMentionReference(entry: MentionEntry, sessionId: str
     if (entry.kind) return null
     if (!sessionId) throw new Error(tt('composer_load_failed'))
     const result = await klausApi.session.getResolvedWorkdir(sessionId)
+    if (entry.remoteRoot) {
+      if (result?.workdir !== entry.remoteRoot) throw new Error(tt('composer_load_failed'))
+      return workspaceReference(entry)
+    }
     if (!result?.workdir || result.workdir.includes('://')) throw new Error(tt('composer_load_failed'))
     const raw = entry.path || entry.rel
     const path = /^(?:\/|[A-Za-z]:[\\/])/.test(raw) ? raw : `${result.workdir.replace(/[/\\]+$/, '')}/${entry.rel.replace(/^\.\//, '')}`
@@ -2989,7 +2993,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     const value = sideInput.value
     const inserted = replaceComposerReferenceRange(value, range.start, range.end, '', reference)
     sideReferenceTokens = normalizeComposerReferences(inserted.text, [
-      ...syncComposerReferences(value, inserted.text, sideReferenceTokens), inserted.reference,
+      inserted.reference, ...syncComposerReferences(value, inserted.text, sideReferenceTokens),
     ])
     const replacement = inserted.text.slice(range.start, inserted.text.length - value.length + range.end)
     sideComposerControl.replaceRange(range.start, range.end, replacement, 'insertText')
@@ -3034,6 +3038,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
   async function sideMentionReference(entry: MentionEntry, context: EditorDiscoveryContext): Promise<Omit<ComposerReferenceToken, 'range'> | null> {
     const reference = await resolveEditorMentionReference(entry, context.sessionId)
     if (reference && (reference.kind === 'file' || reference.kind === 'folder') && pendingSideDraft?.id === sideDraftScope) {
+      if (reference.remoteRoot) return reference
       return workspaceReference({ ...entry, path: reference.path || entry.path, rel: reference.path || entry.path })
     }
     return reference
@@ -4596,7 +4601,7 @@ function renderWorkspaceMentionPillHtml(label: string, isDir = false) {
 
 function addWorkspaceComposerMention(node: { rel?: string; path?: string; name?: string; isDir?: boolean }, range: { start: number; end: number } | null = null) {
   const rel = node.rel || workspaceRelativePath(node.path || '') || node.name || '.'
-  insertComposerReferenceToken(workspaceReference({ ...node, rel }), range)
+  insertComposerReferenceToken(workspaceReference({ ...node, rel, remoteRoot: currentEditableProjectWorkdir() ?? undefined }), range)
 }
 
 function updateComposerTokenState() {
@@ -5194,7 +5199,8 @@ function insertComposerReferenceToken(
   syncComposerTokenRangesAfterInput(value, inserted.text)
   const syncedQuotes = syncInlineQuoteRanges(value, inserted.text, inlineQuoteEntries())
   forgetInlineQuoteEntries(syncedQuotes.removed)
-  composerReferenceTokens = normalizeComposerReferences(inserted.text, [...composerReferenceTokens, inserted.reference])
+  // The text scan may have reconstructed the same range without the SSH binding.
+  composerReferenceTokens = normalizeComposerReferences(inserted.text, [inserted.reference, ...composerReferenceTokens])
   const replacement = inserted.text.slice(start, inserted.text.length - value.length + end)
   if (mainComposerControl) mainComposerControl.replaceRange(start, end, replacement, 'insertText')
   else setInputValue(inserted.text)
@@ -17109,7 +17115,7 @@ klausApi.on.skillsChanged(() => {
 })
 
 function composerContextOwner() {
-  return JSON.stringify([window.currentSessionId, draftProjectWorkdir()])
+  return JSON.stringify([window.currentSessionId, currentEditableProjectWorkdir()])
 }
 
 function openComposerPlusMenu() {
@@ -17250,12 +17256,13 @@ function handleWorkspaceMentionMenu() {
 function showWorkspaceMentionMenu(trigger: { start: number; end: number; query?: string }) {
   claimOverlay('slash-menu')
   composerMenuMode = 'workspace'
-  workspaceAtTrigger = trigger
+  workspaceAtTrigger = { ...trigger, owner: composerContextOwner() }
   slashMenuApi?.showMention({
     query: trigger.query ?? '',
     scope: workspaceMentionScope,
     sessionId: window.currentSessionId,
     root: window.currentSessionId ? undefined : draftProjectWorkdir() ?? undefined,
+    fileRoot: currentEditableProjectWorkdir() ?? undefined,
     activation: syntheticMention ? 'synthetic' : 'typed',
   })
 }
@@ -17263,7 +17270,9 @@ function showWorkspaceMentionMenu(trigger: { start: number; end: number; query?:
 /** Open the selected workspace without creating a conversation for discovery. */
 function openWorkspaceFileSearchSession(sessionId: string | null, root?: string): WorkspaceFileSearchSession | null {
   if (!sessionId && !root) return null
-  return new WorkspaceFileSearchSession(klausApi.engine, sessionId, root)
+  const workdir = root || (sessionId ? sessionWorkdir(sessionId) : null)
+  const searchRoot = workdir?.startsWith('ssh://') ? workdir : sessionId ? undefined : root
+  return new WorkspaceFileSearchSession(klausApi.engine, sessionId, searchRoot, klausApi.workspace.search)
 }
 
 /**
@@ -17302,7 +17311,11 @@ function setWorkspaceMentionScope(scope: 'files' | 'folders' | null) {
 
 function selectWorkspaceMentionItem(entry: MentionEntry, intent: 'insert' | 'complete' = 'insert') {
   const trigger = getWorkspaceAtTrigger()
-  if (!trigger || workspaceAtTrigger && (trigger.start !== workspaceAtTrigger.start || trigger.end !== workspaceAtTrigger.end)) {
+  if (!trigger || !workspaceAtTrigger || workspaceAtTrigger.owner !== composerContextOwner() || trigger.start !== workspaceAtTrigger.start || trigger.end !== workspaceAtTrigger.end || trigger.query !== workspaceAtTrigger.query) {
+    hideSlashMenu()
+    return
+  }
+  if (entry.remoteRoot && entry.remoteRoot !== currentEditableProjectWorkdir()) {
     hideSlashMenu()
     return
   }

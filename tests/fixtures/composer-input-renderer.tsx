@@ -19,7 +19,7 @@ import * as documentDrafts from '../../frontend/src/chat/composer/document-draft
 import * as discovery from '../../frontend/src/chat/composer/editor-discovery'
 import { createRoot, type Root } from 'react-dom/client'
 import { revealUserMessageContent } from '../../frontend/src/chat/transcript/user-message-disclosure'
-import { buildUserBubbleHtml, UserMessageRow, makeTranscriptClickHandler } from '../../frontend/src/chat/transcript/TranscriptView'
+import { buildUserBubbleHtml, UserMessageRow, makeTranscriptClickHandler, FinalAssistantBubble } from '../../frontend/src/chat/transcript/TranscriptView'
 import { dispatchComposerEditCommand, installContenteditableTextControl } from '../../frontend/src/chat/composer/contenteditable-control'
 import { scrollCaretIntoView } from '../../frontend/src/chat/composer/caret-scroll'
 import { focusComposerInput } from '../../frontend/src/chat/composer/focus'
@@ -97,7 +97,7 @@ async function inspect(withSkill: boolean, middle: boolean) {
     input = document.createElement('div') as unknown as HTMLTextAreaElement
     input.id = 'input'
     surface.append(input)
-    const editor = (window as any).mountComposerMentionRoutes(input, { ...control, ...documents, ...inlineQuotes, ...references, ...resources, ...drafts, ...catalog, ...placeholders, ...queries, ...workspaceReferences, ...documentDrafts, ...discovery, mountSlashMenu })
+    const editor = (window as any).mountComposerMentionRoutes(input, { ...control, ...documents, ...inlineQuotes, ...references, ...resources, ...drafts, ...catalog, ...placeholders, ...queries, ...workspaceReferences, ...documentDrafts, ...discovery, ...pastedText, ...envelopes, mountSlashMenu, WorkspaceFileSearchSession })
     input.focus()
     let outside = document.getElementById('mention-outside') as HTMLElement | null
     if (!outside) {
@@ -182,6 +182,28 @@ async function inspect(withSkill: boolean, middle: boolean) {
       },
     }
     return editor.snapshot()
+  },
+  setupCitations(sources: (string | undefined)[] = ['/work/a', '/work/b', undefined], current = '/work/b') {
+    const target = document.createElement('div')
+    surface.replaceChildren(target)
+    const opened: unknown[] = []
+    const w = window as any
+    const previous = { api: w.klaus, session: w.currentSessionId, open: w.klausOpenWorkspaceFilePath, toast: w.showToast }
+    w.currentSessionId = 'citation-chat'
+    w.klaus = { ...w.klaus, session: { getResolvedWorkdir: async () => ({ workdir: current }) } }
+    w.klausOpenWorkspaceFilePath = (path: string, location: unknown) => opened.push({ path, location })
+    w.showToast = () => opened.push('unavailable')
+    target.addEventListener('click', makeTranscriptClickHandler('citation-chat'))
+    const root = createRoot(target)
+    root.render(<>{sources.map((cwd, i) =>
+      <FinalAssistantBubble key={i} sessionId="citation-chat" text="[same](./same.ts#L12C3)" cwd={cwd} />)}</>)
+    w.citationFixture = { opened, restore() {
+      root.unmount()
+      w.klaus = previous.api
+      w.currentSessionId = previous.session
+      w.klausOpenWorkspaceFilePath = previous.open
+      w.showToast = previous.toast
+    } }
   },
   setupWorkspacePicker() {
     surface.replaceChildren()

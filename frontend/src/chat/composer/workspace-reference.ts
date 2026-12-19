@@ -6,6 +6,7 @@ export interface WorkspaceReferenceTarget {
   name?: string
   path?: string
   isDir?: boolean
+  remoteRoot?: string
 }
 
 /** Keep the authored target in the input, including repeated occurrences. */
@@ -13,13 +14,16 @@ export function workspaceReference(target: WorkspaceReferenceTarget): Omit<Compo
   const rel = target.isDir ? target.rel.replace(/[\\/]+$/, '') || target.rel : target.rel
   const name = target.name || rel.split(/[\\/]/).filter(Boolean).pop() || rel
   const kind = target.isDir ? 'folder' : 'file'
-  const path = target.path && /^(?:\/|[A-Za-z]:[\\/]|~[\\/])/.test(target.path) ? target.path : undefined
+  const remoteRoot = target.remoteRoot?.startsWith('ssh://') ? target.remoteRoot : undefined
+  const path = !remoteRoot && target.path && /^(?:\/|[A-Za-z]:[\\/]|~[\\/])/.test(target.path) ? target.path : undefined
   const id = path || rel
   const address = target.isDir && !/[\\/]$/.test(rel) ? `${rel}/` : rel
   // Quoted native addresses cannot represent a literal quote in a filename.
   // A typed target preserves that exact path for model context and navigation.
-  const value = (/["#]/.test(address)) ? resourceReferenceValue(kind, name, id) : `@"${address}"`
-  return { kind, name, value, id, rel, ...(path ? { path } : {}) }
+  // A remote path belongs to the SSH tools. A quoted local mention would
+  // ask the engine to read a matching file in its scratch directory.
+  const value = (remoteRoot || /["#]/.test(address)) ? resourceReferenceValue(kind, name, id) : `@"${address}"`
+  return { kind, name, value, id, rel, ...(remoteRoot ? { remoteRoot } : {}), ...(path ? { path } : {}) }
 }
 
 /** Import older text-only drafts without moving path references ahead of prose. */

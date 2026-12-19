@@ -46,6 +46,16 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 const userBubbles = (sessionId: string) =>
   store.getSessionStream(sessionId).liveUnits.filter(unit => unit.type === 'live-user')
 
+test('live replies retain their first directory through completion and a worktree switch', () => {
+  const sessionId = 'directory-switch'
+  store.ingestChatEvent({ type: 'text_delta', sessionId, messageId: 'first', text: 'before', cwd: '/work/a' })
+  store.ingestChatEvent({ type: 'text_delta', sessionId, messageId: 'first', text: ' switch' })
+  store.ingestChatEvent({ type: 'message_complete', sessionId, messageId: 'first', cwd: '/work/b' })
+  store.ingestChatEvent({ type: 'text_delta', sessionId, messageId: 'second', text: 'after', cwd: '/work/b' })
+  const replies = store.getSessionStream(sessionId).liveUnits.filter(unit => unit.type === 'live-text')
+  expect(replies.map(unit => [unit.text, unit.cwd])).toEqual([['before switch', '/work/a'], ['after', '/work/b']])
+})
+
 test('later task-call registration coalesces lifecycle identity without changing its owning turn or child stream', () => {
   const sessionId = 'early-child-registration'
   store.ingestChatEvent({ type: 'stream_mode', sessionId, mode: 'requesting', turnId: 'first' })

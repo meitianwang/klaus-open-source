@@ -81,7 +81,7 @@ type LiveUnitValue =
   | { type: 'live-compaction'; key: string; trigger: string; state: 'running' | 'completed' }
   // turnTail：done 时本轮最后一段 assistant text 挂操作栏（attachCopyToTurnTail）
   // 与 klaus 引擎的本回合用量/停止原因（appendTurnUsageMeta，无 usage 为 null）。
-  | { type: 'live-text'; key: string; text: string; streaming: boolean; messageId?: string; startedAtMs?: number; phase?: 'commentary' | 'partial_answer' | 'final_answer'; inlineVis?: InlineVisFragment[]; turnTail?: { ts: number; meta: null | { turnTokens: number; usage: any; stopReason: string } }; aborted?: boolean }
+  | { type: 'live-text'; key: string; text: string; cwd?: string; streaming: boolean; messageId?: string; startedAtMs?: number; phase?: 'commentary' | 'partial_answer' | 'final_answer'; inlineVis?: InlineVisFragment[]; turnTail?: { ts: number; meta: null | { turnTokens: number; usage: any; stopReason: string } }; aborted?: boolean }
   | { type: 'live-tools'; key: string; order: string[]; sealed: boolean }
   | { type: 'live-thinking-done'; key: string; text: string; elapsedSeconds: number }
   | { type: 'live-approval-review-notice'; key: string; kind: 'strictReviewRequired' | 'tooManyDenials'; startedAtMs: number }
@@ -1654,13 +1654,13 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         if (last?.type === 'live-text' && last.streaming && (!messageId || !last.messageId || last.messageId === messageId)
           && last.inference?.revision === inference?.revision && last.inference?.changeId === inference?.changeId) {
           units[lastIndex] = { ...last, ...(last.turnId || !explicitTurnId ? {} : { turnId: explicitTurnId }), text: last.text + (event.text || ''),
-            messageId: messageId || last.messageId, phase: phase || last.phase }
+            messageId: messageId || last.messageId, cwd: last.cwd ?? event.cwd, phase: phase || last.phase }
         } else {
           // A new message settles the preceding one even when child lifecycle
           // notices arrived between its last delta and this message boundary.
           if (last?.type === 'live-text' && last.streaming) units[lastIndex] = { ...last, streaming: false }
           units.push({ type: 'live-text', key: messageId ? `message:${messageId}${units.some(unit => unit.type === 'live-text' && unit.messageId === messageId) ? `:segment:${units.filter(unit => unit.type === 'live-text' && unit.messageId === messageId).length}` : ''}` : nextKey('tx'),
-            text: event.text || '', streaming: true, messageId, startedAtMs: Date.now(), phase, inference,
+            text: event.text || '', streaming: true, cwd: event.cwd, messageId, startedAtMs: Date.now(), phase, inference,
             ...(explicitTurnId ? { turnId: explicitTurnId } : {}) })
         }
         return { ...thinkingPatch, ...completedWorkClock(prev, units, event.turnId || prev.activeTurnId || prev.liveTurnId), liveUnits: units, activityVisible: false, goalContinuationId: null }
@@ -2045,7 +2045,7 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
           // The settle frame carries the page content the host read under the
           // visualization whitelist, so the mounted frame needs no second read.
           const inlineVis = Array.isArray(event.inlineVis) ? event.inlineVis as InlineVisFragment[] : unit.inlineVis
-          units[index] = { ...unit, messageId, phase, streaming: false, ...(inlineVis?.length ? { inlineVis } : {}) }
+          units[index] = { ...unit, messageId, cwd: unit.cwd ?? event.cwd, phase, streaming: false, ...(inlineVis?.length ? { inlineVis } : {}) }
           break
         }
         return { historyStale: true, ...completedWorkClock(prev, units, event.turnId || prev.activeTurnId || prev.liveTurnId), liveUnits: units }

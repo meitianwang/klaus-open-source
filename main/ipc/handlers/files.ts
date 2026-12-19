@@ -13,7 +13,7 @@ export const FILE_CHANNELS = [
 export function registerFileHandlers(registry: ChannelRegistry, deps: FileDeps & { files?: FileService }): FileService {
   const files = deps.files ?? new FileService(deps);
   registry.register('workspace:list', ctx => files.list(object(ctx.args[0])), 'files');
-  registry.register('workspace:search', ctx => files.search(object(ctx.args[0])), 'files');
+  registry.register('workspace:search', ctx => files.search(object(ctx.args[0]), ctx.role === 'main' ? ctx.senderId : undefined), 'files');
   registry.register('workspace:open', ctx => files.open(object(ctx.args[0])), 'files');
   registry.register('workspace:reveal', ctx => files.open(object(ctx.args[0]), true), 'files');
   registry.register('workspace:rename', ctx => files.rename(object(ctx.args[0])), 'files');

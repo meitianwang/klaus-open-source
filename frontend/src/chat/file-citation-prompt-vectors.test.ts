@@ -50,6 +50,7 @@ interface OwnershipRule {
 }
 
 const typed = vectors as unknown as {
+  sourceBindings: Array<{ name: string; current: string; source: string; path: string; opens: string | null }>
   citationForms: FormVector[]
   brokenForms: FormVector[]
   resolutionForms: ResolutionVector[]
@@ -236,7 +237,21 @@ describe('the vectors and the prompt cannot drift apart', () => {
     expect(openedCalls).toEqual([{ path: '/abs/path/service.ts', location: { line: 12 } }])
   })
 
-  test('a column suffix opens at the recorded line without claiming editor column support', () => {
+  for (const vector of typed.sourceBindings) {
+    test(vector.name, async () => {
+      const session = (window as any).klaus.session
+      const previous = session.getResolvedWorkdir
+      openedCalls.length = 0
+      try {
+        session.getResolvedWorkdir = async () => ({ workdir: vector.current })
+        openFileCitation(vector.path, 12, 'vec-session', vector.source, 3)
+        await Promise.resolve()
+        expect(openedCalls).toEqual(vector.opens ? [{ path: vector.opens, location: { line: 12, column: 3 } }] : [])
+      } finally { session.getResolvedWorkdir = previous }
+    })
+  }
+
+  test('a column suffix opens at the recorded line and column', () => {
     const column = typed.citationForms.find(vector => vector.input.includes('#L12C3'))
     expect(column).toBeDefined()
     const html = renderMarkdownHtml(column!.input, 'vec-session')
@@ -247,7 +262,7 @@ describe('the vectors and the prompt cannot drift apart', () => {
       fileColumn: attribute(html, 'file-column'),
       fileSession: 'vec-session',
     } } as unknown as HTMLElement)
-    expect(openedCalls).toEqual([{ path: '/abs/path/service.ts', location: { line: 12 } }])
+    expect(openedCalls).toEqual([{ path: '/abs/path/service.ts', location: { line: 12, column: 3 } }])
   })
 
   test('the comma vector stays a measured-not-documented pin', () => {

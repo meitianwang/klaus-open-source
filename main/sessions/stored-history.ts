@@ -110,6 +110,10 @@ export async function captureStoredHistory(
       if (!bucket) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', `The engine omitted the stored history field ${field}`);
       Object.assign(bucket, value);
     }
+    for (const field of ['turnCwds', 'assistantCwds']) {
+      const value = object(one[field]);
+      if (value) Object.assign(mergedMaps[field] ??= Object.create(null), value);
+    }
     if (one.turnErrorDetails !== undefined) {
       const value = object(one.turnErrorDetails);
       if (!value) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned invalid saved error details');

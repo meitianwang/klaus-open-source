@@ -45,7 +45,7 @@ export interface MarkdownEditor {
   updateContent(content: string): void
   setReadOnly(value: boolean): void
   snapshot(): MarkdownEditorSnapshot
-  goToLine(line: number): void
+  goToLine(line: number, column?: number): void
   scrollToAnchor(href: string): boolean
   focus(): void
   find(direction?: 'next' | 'previous'): void
@@ -833,12 +833,12 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
       scrollLeft: view.scrollDOM.scrollLeft,
       scrollSnapshot: view.scrollDOM.scrollTop > 1 || view.scrollDOM.scrollLeft > 1 ? view.scrollSnapshot() : undefined,
     }),
-    goToLine(line) {
+    goToLine(line, column = 1) {
       if (destroyed) return
       programmaticNavigation = true
       allowProgrammaticScroll()
       const target = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, Math.floor(line))))
-      view.dispatch({ selection: EditorSelection.cursor(target.from), effects: [focusEffect.of(true), EditorView.scrollIntoView(target.from, { y: 'center' })] })
+      view.dispatch({ selection: EditorSelection.cursor(Math.min(target.to, target.from + Math.max(0, column - 1))), effects: [focusEffect.of(true), EditorView.scrollIntoView(target.from, { y: 'center' })] })
       view.focus()
     },
     scrollToAnchor(href) {

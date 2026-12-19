@@ -46,6 +46,7 @@ import { contextCommandQueryKey, contextMenuSections, shouldCloseEmptyContextMen
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../../app/overlay-registry'
 
 export interface MentionEntry {
+  remoteRoot?: string
   name: string
   path: string
   rel: string
@@ -81,6 +82,7 @@ export interface MentionRequest {
   query: string
   scope: 'files' | 'folders' | null
   sessionId: string | null
+  fileRoot?: string
   /** Selected workspace for a draft that has no session yet. */
   root?: string
   activation?: 'typed' | 'synthetic'
@@ -251,7 +253,7 @@ function MentionMenu({ request, actions, store }: {
   const { query, scope, sessionId, root } = request
   const selectMention = (entry: MentionEntry) => {
     const current = store.getState().mentionRequest
-    if (current?.query === query && current.scope === scope && current.sessionId === sessionId && current.root === root) actions.onSelectMention(entry)
+    if (current?.query === query && current.scope === scope && current.sessionId === sessionId && current.root === root && current.fileRoot === request.fileRoot) actions.onSelectMention(entry)
   }
   const isCategoryLevel = scope === null
   // useT() re-renders this component on a language change, but the `t` it
@@ -367,7 +369,7 @@ function MentionMenu({ request, actions, store }: {
       void queryClient.invalidateQueries({ queryKey: [MENTION_BROWSER_TABS_KEY, sessionId] })
     }, window)
   }, [isCategoryLevel, sessionId])
-  const files = useFileSearchSession(actions.openFileSearchSession, !isCategoryLevel || !!normalizedQuery, sessionId, root, query)
+  const files = useFileSearchSession(actions.openFileSearchSession, !isCategoryLevel || !!normalizedQuery, sessionId, request.fileRoot ?? root, query)
 
   const sections = useMemo<MentionSection[]>(() => {
     if (!isCategoryLevel) {
@@ -401,7 +403,7 @@ function MentionMenu({ request, actions, store }: {
     const recentConversationRows = !normalizedQuery
       ? projectConversationRows(actions.recentConversations?.(sessionId) || [], t, sessionId, botHomeSessionIds)
       : []
-    const canBrowseWorkspaceFiles = Boolean(sessionId || (root && !root.startsWith('ssh://')))
+    const canBrowseWorkspaceFiles = Boolean(sessionId || root)
     const fileCategoryRows: MentionEntry[] = !normalizedQuery && canBrowseWorkspaceFiles ? [
       { kind: 'category', category: 'files', path: 'category:files', isDir: false,
         name: t('mention_category_project_files'), rel: t('mention_category_project_files_hint') },
@@ -462,7 +464,7 @@ function MentionMenu({ request, actions, store }: {
   // Publish the selectable rows so the imperative navigate/clickActive API can
   // address them. useLayoutEffect so it lands before the user can interact.
   const selectionKey = mentionSelectionKey(rows)
-  const selectionRequest = JSON.stringify([query, scope, sessionId, root, request.activation])
+  const selectionRequest = JSON.stringify([query, scope, sessionId, root, request.fileRoot, request.activation])
   const previousSelectionRequest = useRef(selectionRequest)
   useLayoutEffect(() => {
     const previous = store.getState()
@@ -818,6 +820,7 @@ export function mountSlashMenu(container: HTMLElement | null, actions: SlashMenu
         && previous.mentionRequest?.scope === request.scope
         && previous.mentionRequest?.sessionId === request.sessionId
         && previous.mentionRequest?.root === request.root
+        && previous.mentionRequest?.fileRoot === request.fileRoot
       const sameQuery = sameMenu && previous.mentionRequest?.query === request.query
       if (sameQuery && previous.mentionRequest?.activation === request.activation) return
       store.setState({ mode: 'workspace', mentionRequest: request, slashItems: [],

@@ -7,6 +7,26 @@ import { WorkspaceFileSearchSession } from './workspace-file-search-session'
 // search. These need a controllable engine stub, so the tests drive the class
 // directly rather than through React.
 
+test('SSH drafts and chats discard stale responses and never query the native index', async () => {
+  const { engine, calls } = stubEngine()
+  const root = 'ssh://fixture.example/srv'
+  for (const id of [null, 'chat']) {
+    const session = new WorkspaceFileSearchSession(engine, id, root, async (scope, query, binding) => {
+      expect(scope).toBe(id ?? '__draft_project__:' + root)
+      expect(binding).toBe(root)
+      return { hits: [{ rel: query, name: query, isDir: false }] }
+    })
+    const first = session.search('a')
+    const latest = session.search('ab')
+    expect(await first).toEqual([])
+    expect((await latest)[0]?.rel).toBe('ab')
+    const last = session.search('abc')
+    await session.close()
+    expect(await last).toEqual([])
+  }
+  expect(calls).toEqual([])
+})
+
 function stubEngine(overrides: Partial<Parameters<typeof makeEngine>[0]> = {}) {
   return makeEngine(overrides)
 }

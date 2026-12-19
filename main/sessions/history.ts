@@ -594,6 +594,7 @@ function buildHistoryMessages(
       contentBlocks: blocks,
       timestamp: 0,
     };
+    if (kind === 'assistant' && typeof message.cwd === 'string' && message.cwd) row.cwd = message.cwd;
     if (steered) row.steered = true;
     const questionAnswer = kind === 'user' ? questionAnswerMetadata(message.questionAnswer) : undefined;
     if (questionAnswer) { row.questionAnswer = questionWire(questionAnswer); row.steered = true; }
@@ -755,6 +756,23 @@ export function projectSessionHistory(reply: Json, sessionId: string, configRoot
 
   const droppedWakeupTurnIds = new Set<string>();
   const projectedMessages = buildHistoryMessages(messages, sessionId, turnIds, finalMessageIds, configRoot, arr(history.presentationRecords), droppedWakeupTurnIds);
+  const assistantCwds = obj(history.assistantCwds), turnCwds = obj(history.turnCwds);
+  const changedDirectories = new Set<string>();
+  for (const value of projectedMessages) {
+    const row = obj(value);
+    if (row.role !== 'assistant') continue;
+    const turn = strOpt(row.turnId), id = strOpt(row.uuid);
+    const recorded = id && strOpt(assistantCwds[id]);
+    const admission = turn && !changedDirectories.has(turn) ? strOpt(turnCwds[turn]) : undefined;
+    const cwd = recorded || strOpt(row.cwd) || admission;
+    if (cwd) row.cwd = cwd;
+    // Old turns have only the admission directory. Once a worktree tool ran,
+    // it cannot establish where a later reply was written.
+    if (turn && arr(row.contentBlocks).some(block => {
+      const call = obj(block);
+      return call.type === 'tool_use' && (call.name === 'EnterWorktree' || call.name === 'ExitWorktree');
+    })) changedDirectories.add(turn);
+  }
   const goalCompletions: Json[] = [];
   const seenGoals = new Set<string>();
   for (const row of projectedMessages) for (const block of arr(obj(row).contentBlocks)) {

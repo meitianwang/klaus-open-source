@@ -40,6 +40,7 @@ export class WorkspaceFileSearchSession {
     },
     private readonly sessionId: string | null,
     private readonly root?: string,
+    private readonly remoteSearch?: (sessionId: string, query: string, root: string) => Promise<{ hits: FileHitRow[]; truncated?: boolean }>,
   ) {}
 
   get isTruncated(): boolean {
@@ -73,6 +74,14 @@ export class WorkspaceFileSearchSession {
   async search(query: string, limit = 40): Promise<FileHitRow[]> {
     if (this.closing) return []
     const myToken = ++this.token
+    if (this.root?.startsWith('ssh://')) {
+      if (!this.remoteSearch) throw new Error('SSH search unavailable')
+      const scope = this.sessionId || '__draft_project__:' + this.root
+      const result = await this.remoteSearch(scope, query, this.root)
+      if (myToken !== this.token || this.closing) return []
+      this.truncated = !!result.truncated
+      return result.hits.slice(0, limit).map(hit => ({ ...hit, remoteRoot: this.root }))
+    }
     const nativeId = await this.ensureOpen()
     if (!nativeId || myToken !== this.token || this.closing) return []
     const hits = await this.engine.workspaceFileSearchSessionQuery(nativeId, query, limit, 5_000)

@@ -1883,7 +1883,7 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
       return
     }
     units.push({
-      type: 'text', key: base, segment: { kind: 'text', text: msg.text || '',
+      type: 'text', key: base, msg, segment: { kind: 'text', text: msg.text || '',
         ...(msg.phase === 'commentary' || msg.phase === 'partial_answer' || msg.phase === 'final_answer' ? { phase: msg.phase } : {}) },
       ts: msg.timestamp, turnId: tid, isFinalReply: (msg.isFinalReply === true || msg.phase === 'final_answer'),
     })
@@ -3501,6 +3501,7 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
       navigationAnswer={!!unit.isFinalReply || !!unit.hasActions}
       suppressImagePaths={unit.suppressImagePaths}
       sessionId={sessionId || streamSessionId || ''}
+      cwd={msg?.cwd}
       inlineVis={segment.inlineVis}
       endResourceTurn={readOnly ? null : unit.endResourceTurn}
       turnId={unit.turnId}
@@ -4162,15 +4163,19 @@ function combineMediaCacheKey(epoch: string, scope?: string): string {
   return epoch && scope ? `${epoch}:${scope}` : epoch || scope || ''
 }
 
-export function FinalAssistantBubble({ text, actionsHtml = '', suppressImagePaths, sessionId = '', navigationAnswer = true, inlineVis, endResourceTurn, turnId = '', mediaScopeKey }: { mediaScopeKey?: string; endResourceTurn?: { turnId: string; status: string } | null; turnId?: string; text: string; actionsHtml?: string; suppressImagePaths?: ReadonlySet<string>; sessionId?: string; navigationAnswer?: boolean; inlineVis?: readonly InlineVisFragment[] }) {
+function markCitationSource(html: string, cwd?: string): string {
+  return html.replaceAll('class="md-file-citation"', () => 'class="md-file-citation" data-file-cwd="' + escapeHtml(cwd || '') + '"')
+}
+
+export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImagePaths, sessionId = '', navigationAnswer = true, inlineVis, endResourceTurn, turnId = '', mediaScopeKey }: { cwd?: string; mediaScopeKey?: string; endResourceTurn?: { turnId: string; status: string } | null; turnId?: string; text: string; actionsHtml?: string; suppressImagePaths?: ReadonlySet<string>; sessionId?: string; navigationAnswer?: boolean; inlineVis?: readonly InlineVisFragment[] }) {
   const source = suppressImagePaths?.size ? stripMarkdownImagesForPaths(text, suppressImagePaths) : text
-  const { projected, present } = useTurnEndResources(sessionId, navigationAnswer ? endResourceTurn : null, source)
+  const { projected, present } = useTurnEndResources(sessionId, navigationAnswer ? endResourceTurn : null, source, cwd ?? null)
   // A line that only links a file the resource card shows says the same thing
   // twice; the card is that file's presentation. Copying keeps the full reply.
-  const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), sessionWorkdirOf(sessionId)), [source, present, sessionId])
+  const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), cwd), [source, present, cwd])
   const epoch = useContext(MediaCacheEpochContext)
   useBotsState()
-  const html = stampLocalMediaHtml(inlineVisPostProcess(useAsyncMarkdownHtml(display, sessionId, `history:${turnId}`, false), sessionId), combineMediaCacheKey(epoch, mediaScopeKey || turnId))
+  const html = markCitationSource(stampLocalMediaHtml(inlineVisPostProcess(useAsyncMarkdownHtml(display, sessionId, `history:${turnId}`, false), sessionId), combineMediaCacheKey(epoch, mediaScopeKey || turnId)), cwd)
   // 操作栏必须是 group 直接子节点（:scope > .msg-actions 查询与旧结构对齐），
   // 故 group 内容整体由工厂拼接。data-md 存原始 markdown 供复制。
   return (
@@ -4186,11 +4191,6 @@ export function FinalAssistantBubble({ text, actionsHtml = '', suppressImagePath
   )
 }
 
-/** The conversation's working directory, for resolving a reply's relative links. */
-function sessionWorkdirOf(sessionId: string): string | null {
-  const workdir = w().getKnownSessionInfo?.(sessionId)?.workdir
-  return typeof workdir === 'string' && workdir ? workdir : null
-}
 
 function CompactSummaryCard({ text, sessionId }: { text: string; sessionId?: string }) {
   const t = useT()
@@ -4348,7 +4348,7 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
   useEffect(() => {
     if (readOnly) return
     let prevHistory: any[] | null | undefined = undefined
-    let cachedHistoryFinals = new Map<string, string>()
+    let cachedHistoryFinals = new Map<string, { text: string; cwd: string | null }>()
     let prevSettledLiveSig = ''
     let prevTurnStatuses: Record<string, string> | undefined = undefined
     let prevRunning: boolean | undefined = undefined
@@ -4379,11 +4379,11 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
       ) return
       if (stream.history !== prevHistory) {
         prevHistory = stream.history
-        cachedHistoryFinals = new Map<string, string>()
+        cachedHistoryFinals = new Map<string, { text: string; cwd: string | null }>()
         for (const message of stream.history ?? []) {
           if (!message?.turnId) continue
           const final = [...artifactUnitsForMessage(message)].reverse().find(unit => unit.type === 'text' && unit.isFinalReply && unit.segment?.text?.trim())
-          if (final) cachedHistoryFinals.set(message.turnId, final.segment?.text ?? '')
+          if (final) cachedHistoryFinals.set(message.turnId, { text: final.segment?.text ?? '', cwd: message.cwd ?? null })
         }
       }
       prevSettledLiveSig = settledLiveSig
@@ -4393,16 +4393,16 @@ export function TranscriptView({ sessionId, container, scroll = 'none', readOnly
       prevLastTerminalStatus = stream.lastTerminalStatus
       prevLiveTurnId = stream.liveTurnId
       prevArtifactsVer = currentArtifactsVer
-      const finals = new Map<string, string>(cachedHistoryFinals)
+      const finals = new Map(cachedHistoryFinals)
       for (const unit of stream.liveUnits) {
         if (unit.type !== 'live-text' || unit.streaming || !unit.turnId) continue
-        if (unit.phase === 'final_answer' || unit.turnTail) finals.set(unit.turnId, unit.text)
+        if (unit.phase === 'final_answer' || unit.turnTail) finals.set(unit.turnId, { text: unit.text, cwd: unit.cwd ?? null })
       }
       const turns: TurnEndResources[] = []
-      for (const [turnId, finalText] of finals) {
+      for (const [turnId, { text: finalText, cwd }] of finals) {
         const status = stream.turnStatuses[turnId] || (stream.running && stream.activeTurnId === turnId ? '' : stream.lastTerminalStatus && stream.liveTurnId === turnId ? stream.lastTerminalStatus : '')
         const editedPaths = artifactTurn(contextId, turnId)?.files.map(file => file.path) ?? []
-        const resources = turnEndResources({ sessionId: contextId, status, finalText, editedPaths })
+        const resources = turnEndResources({ sessionId: contextId, status, finalText, editedPaths, cwd })
         if (resources.length) turns.push({ turnId, resources })
       }
       publishEndResources(contextId, turns)
@@ -4956,12 +4956,13 @@ export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAlia
   // Resolve tool-generated media before rendering the last live answer.
   const resolved = isLastText && mediaPaths.size > 0 ? resolveRelativeImagePaths(unit.text, mediaPaths, mediaAliases) : unit.text
   const source = isLastText || mediaPaths.size === 0 ? resolved : stripMarkdownImagesForPaths(unit.text, mediaPaths)
-  const { projected, present } = useTurnEndResources(sessionId, isLastText && !unit.streaming && !unitProps.readOnly ? endResourceTurn : null, source)
-  const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), sessionWorkdirOf(sessionId)), [source, present, sessionId])
+  const cwd = unit.cwd
+  const { projected, present } = useTurnEndResources(sessionId, isLastText && !unit.streaming && !unitProps.readOnly ? endResourceTurn : null, source, unit.cwd ?? null)
+  const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), cwd), [source, present, cwd])
   const epoch = useContext(MediaCacheEpochContext)
   useBotsState()
-  const markdown = stampLocalMediaHtml(useAsyncMarkdownHtml(display, unitProps.sessionId || sessionId, unit.key, unit.streaming),
-    combineMediaCacheKey(epoch, isLastText && unit.turnId ? unit.turnId : unit.key))
+  const markdown = markCitationSource(stampLocalMediaHtml(useAsyncMarkdownHtml(display, unitProps.sessionId || sessionId, unit.key, unit.streaming),
+    combineMediaCacheKey(epoch, isLastText && unit.turnId ? unit.turnId : unit.key)), unit.cwd)
   const html = unit.streaming
     ? `${stripInlineVisLines(markdown)}<span class="streaming-dots"><span></span><span></span><span></span></span>`
     : inlineVisPostProcess(markdown, unitProps.sessionId || sessionId)

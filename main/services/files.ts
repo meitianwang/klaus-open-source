@@ -25,7 +25,7 @@ import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { object, string, errorMessage, type JsonObject, type ServicePush } from './service-types';
-import { pathInside, WorkspaceStore } from './workspaces';
+import { isDraftWorkspaceScopeId, normalizeProjectPath, pathInside, WorkspaceStore } from './workspaces';
 import { sessionVisualizationsDir } from './visualizations';
 import { readInlineVisPage } from './inline-vis-read';
 import { containRemote, type SshFileService, type SshWorkdir } from './ssh-files';
@@ -297,6 +297,7 @@ export class FileService {
     return { root, scopeRoot, path: resolve(path), realPath, sessionId };
   }
   private changed(sessionId: string, events: Json[]): void {
+    this.mentionSnapshots.delete(sessionId);
     this.searchSnapshots.delete(sessionId);
     if (!this.closed) this.deps.push('chat:event', { type: 'workspace:changed', sessionId, events });
   }
@@ -450,10 +451,51 @@ export class FileService {
     return { ok: true, path: checked };
   }
 
-  async search(payload: JsonObject): Promise<Json> {
+  private readonly mentionSnapshots = new Map<string, {
+    root: string; connection: ReturnType<SshFileService['connection']>; created: number;
+    result: ReturnType<SshFileService['walk']>;
+  }>();
+
+  private async searchRemoteMentions(sessionId: string, root: string, query: string, senderId?: number): Promise<Json> {
+    const files = this.deps.sshFiles;
+    const authorized = () => this.deps.workspaces.resolveSessionDirectory(sessionId) === normalizeProjectPath(root)
+      && (isDraftWorkspaceScopeId(sessionId) || this.deps.sshOwner?.(sessionId) === senderId);
+    if (!files || !senderId || !root.startsWith('ssh://') || !authorized()) {
+      throw new IpcHandlerError('FORBIDDEN', 'Remote search scope changed');
+    }
+    const workdir = this.deps.workspaces.remoteBinding(sessionId);
+    if (!workdir) throw new IpcHandlerError('FORBIDDEN', 'Remote workspace unavailable');
+    const connection = files.connection(senderId, workdir);
+    let snapshot = this.mentionSnapshots.get(sessionId);
+    if (!snapshot || snapshot.root !== root || snapshot.connection !== connection || Date.now() - snapshot.created > 10000) {
+      snapshot = { root, connection, created: Date.now(), result: files.walk(senderId, workdir, '.', true) };
+      this.mentionSnapshots.set(sessionId, snapshot);
+      if (this.mentionSnapshots.size > 4) this.mentionSnapshots.delete(this.mentionSnapshots.keys().next().value!);
+      const current = snapshot;
+      snapshot.result.catch(() => { if (this.mentionSnapshots.get(sessionId) === current) this.mentionSnapshots.delete(sessionId); });
+    }
+    const { paths, truncated } = await snapshot.result;
+    if (this.closed || this.mentionSnapshots.get(sessionId) !== snapshot || !authorized() || connection.failed || connection.transport.report().closing || files.connection(senderId, workdir) !== connection) {
+      throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'SSH search expired');
+    }
+    const patterns = this.patterns(), hits: JsonObject[] = [];
+    for (const path of paths) {
+      const isDir = path.endsWith('/');
+      const rel = isDir ? path.slice(0, -1) : path;
+      const parts = rel.split('/');
+      if (parts.some(part => !part || part === '.' || part === '..') || /[\\\x00-\x1f]/.test(rel)) continue;
+      if (parts.some((_, index) => workspaceExcluded(parts.slice(0, index + 1).join('/'), patterns))) continue;
+      hits.push({ rel, name: parts.at(-1)!, isDir });
+    }
+    const ranked = this.rankSearch(hits, query, []);
+    return { hits: ranked.slice(0, 100), truncated: truncated || ranked.length > 100 };
+  }
+
+  async search(payload: JsonObject, senderId?: number): Promise<Json> {
     if (this.closed) throw new IpcHandlerError('SERVICE_CLOSED', 'The file service is closed');
     const sessionId = string(payload.sessionId), query = string(payload.query).trim().toLowerCase();
     if (!sessionId) return { error: 'invalid sessionId' };
+    if (payload.mentionRoot !== undefined) return this.searchRemoteMentions(sessionId, string(payload.mentionRoot), query, senderId);
     if (!query) return { hits: [], truncated: false };
     const root = await this.deps.workspaces.sessionDirectory(sessionId);
     const key = JSON.stringify([root, this.deps.workspaces.extraRoots(sessionId), this.patterns()]);
@@ -469,10 +511,13 @@ export class FileService {
     const remote = this.remoteOf(payload);
     const searchRoots = (remote ? [remote.workdir.path] : [root, ...this.deps.workspaces.extraRoots(sessionId)])
       .map(path => path.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '')).sort((a, b) => b.length - a.length);
+    return { hits: this.rankSearch(hits, query, searchRoots), truncated };
+  }
+  private rankSearch(hits: JsonObject[], query: string, searchRoots: string[]): JsonObject[] {
     const score = (hit: JsonObject): number => {
       const name = string(hit.name).toLowerCase(), absolute = string(hit.rel).replaceAll('\\', '/').toLowerCase();
       const owner = searchRoots.find(path => absolute.startsWith(path + '/'));
-      const path = owner === undefined ? name : absolute.slice(owner.length + 1);
+      const path = owner === undefined ? absolute : absolute.slice(owner.length + 1);
       if (name === query) return 0;
       if (name.includes(query)) return 1;
       if (path.includes(query)) return 2;
@@ -480,8 +525,8 @@ export class FileService {
       for (const letter of query.replaceAll(' ', '')) { const index = path.indexOf(letter, offset); if (index < 0) return -1; offset = index + 1; }
       return 3;
     };
-    return { hits: hits.map(hit => ({ hit, rank: score(hit) })).filter(row => row.rank >= 0)
-      .sort((a, b) => a.rank - b.rank || string(a.hit.rel).localeCompare(string(b.hit.rel))).map(row => row.hit), truncated };
+    return hits.map(hit => ({ hit, rank: score(hit) })).filter(row => row.rank >= 0)
+      .sort((a, b) => a.rank - b.rank || string(a.hit.rel).localeCompare(string(b.hit.rel))).map(row => row.hit);
   }
   /** The browser and its filter enumerate the same bounded, root-scoped file set. */
   private async fileSearchSnapshot(sessionId: string): Promise<{ hits: JsonObject[]; truncated: boolean }> {
@@ -1332,5 +1377,5 @@ export class FileService {
     if (entry.timer) clearTimeout(entry.timer); entry.watcher.close(); this.watchers.delete(sessionId);
   }
   watcherCount(): number { return this.watchers.size; }
-  close(): void { this.closed = true; this.searchSnapshots.clear(); this.unlisten(); for (const id of this.watchers.keys()) this.stopWatching(id); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
+  close(): void { this.closed = true; this.mentionSnapshots.clear(); this.searchSnapshots.clear(); this.unlisten(); for (const id of this.watchers.keys()) this.stopWatching(id); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
 }

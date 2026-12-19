@@ -151,13 +151,25 @@ export class SshFileService {
     return { hits, truncated: lines.length > GREP_HIT_LIMIT || text.length >= GREP_BYTE_LIMIT };
   }
 
+  /** Bind cached directory snapshots to a live transport, including reconnects. */
+  connection(senderId: number, workdir: SshWorkdir) {
+    if (!this.deps.pool.hasOwner(senderId)) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'SSH owner detached');
+    return this.deps.pool.acquire(senderId, workdir.target);
+  }
+
   /** Relative path enumeration for name search; pruning mirrors the local walker. */
-  async walk(senderId: number, workdir: SshWorkdir, requested: string): Promise<{ paths: string[]; truncated: boolean }> {
+  async walk(senderId: number, workdir: SshWorkdir, requested: string, includeDirectories = false): Promise<{ paths: string[]; truncated: boolean }> {
     const path = containRemote(workdir.path, requested);
-    const command = `cd ${quote(path)} || exit 3; find . -maxdepth 6 \\( -name .git -o -name node_modules -o -name dist -o -name build \\) -prune -o -type f -print 2>/dev/null | head -n $((1 + ${SEARCH_PATH_LIMIT})) | base64 | tr -d '\\n'`;
+    // NUL framing prevents a newline in a filename from forging another hit.
+    const targets = includeDirectories
+      ? "-type f -print0 -o -type d -exec printf '%s/\\0' {} +"
+      : '-type f -print0';
+    const command = `cd ${quote(path)} || exit 3; find . -mindepth 1 -maxdepth 6 \\( -name .git -o -name node_modules -o -name dist -o -name build \\) -prune -o ${targets} 2>/dev/null | head -c 524288 | base64 | tr -d '\\n'`;
     const out = this.require(await this.run(senderId, workdir, command, 60_000)).toString('utf8');
-    const lines = Buffer.from(out, 'base64').toString('utf8').split('\n').filter(Boolean).map(line => line.replace(/^\.\//u, ''));
-    return { paths: lines.slice(0, SEARCH_PATH_LIMIT), truncated: lines.length > SEARCH_PATH_LIMIT };
+    const records = Buffer.from(out, 'base64').toString('utf8').split('\0');
+    const partial = records.pop();
+    const lines = records.filter(Boolean).map(line => line.replace(/^\.\//u, ''));
+    return { paths: lines.slice(0, SEARCH_PATH_LIMIT), truncated: !!partial || lines.length > SEARCH_PATH_LIMIT };
   }
 
   /** Run one agent command in the remote root; stdout/stderr stay bounded by the transport. */

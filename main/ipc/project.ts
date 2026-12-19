@@ -1150,6 +1150,7 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
         case 'agent_message': {
           const out: JsonRecord = { type: 'text_delta', sessionId: sid, text: '' };
           copyIfPresent(out, item, 'messageId', 'id');
+          copyIfPresent(out, item, 'cwd');
           copyIfPresent(out, item, 'phase');
           return [out];
         }
@@ -1200,6 +1201,7 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
             messageId: orNull(field(item, 'id')),
           };
           copyIfPresent(out, item, 'phase');
+          copyIfPresent(out, item, 'cwd');
           return [withInlineVis(out, strOpt(item, 'text'))];
         }
         case 'tool_call': {
@@ -1262,6 +1264,7 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
             messageId: orNull(field(item, 'id')),
           };
           copyIfPresent(out, item, 'phase');
+          copyIfPresent(out, item, 'cwd');
           return [withInlineVis(out, strOpt(item, 'text'))];
         }
         case 'error':

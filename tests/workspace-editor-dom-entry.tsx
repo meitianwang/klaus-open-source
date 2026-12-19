@@ -80,8 +80,9 @@ async function run() {
     setCurrentNonChatView() {}, openArtifactsPanel() {}, setArtifactsPanelMode() {}, syncArtifactsToggleVisibility() {},
     syncTopModeButtons() {}, renderSessionList() {}, artifactsPanel: () => document.getElementById('artifacts-panel'), artifactsList: () => document.getElementById('artifacts-list'),
   })
-  panel.openWorkspaceFilePath('/fixture/document.md')
+  panel.openWorkspaceFilePath('/fixture/document.md', { line: 3, column: 19 })
   await until(() => body().querySelector('.cm-editor'), 'default document editor')
+  await until(() => view()!.state.selection.main.anchor === view()!.state.doc.line(3).from + 18, 'Markdown citation line and column')
   assert(body().querySelector('.cm-editor'), 'Markdown opens in the live document editor')
   assert(!body().querySelector('textarea'), 'No textarea overlay is used')
   const heading = Array.from(body().querySelectorAll('.cm-line span')).find(element => element.textContent === 'A document') as HTMLElement
@@ -246,15 +247,17 @@ async function run() {
   let sourceChanges = 0
   let source = createSourceEditor({ parent: sourceHost, path: '/fixture/state.ts', content: sourceContent, readOnly: false,
     onChange(content) { sourceContent = content; sourceChanges++ }, onSave() {} })
-  source.goToLine(90)
+  source.goToLine(90, 3)
   await until(() => source.snapshot().state, 'source state ready')
   await until(() => (source.snapshot().state?.editor.selections?.[0]?.start.line ?? 0) === 89, 'pending source line selection').catch(error => { throw Error(error.message + ' ' + JSON.stringify(source.snapshot().state?.editor)) })
   assert(source.snapshot().state!.editor.selections![0].start.line === 89, 'A line jump requested before editor attachment is retained')
+  assert(source.snapshot().state!.editor.selections![0].start.character === 2, 'A citation column survives editor attachment')
   await nativeInput({ text: 'State edit' })
   await until(() => sourceContent.includes('State edit'), 'source component input')
-  source.goToLine(140)
+  source.goToLine(140, 4)
   await settle(100)
   const sourceSnapshot = source.snapshot()
+  assert(sourceSnapshot.state!.editor.selections![0].start.character === 3, 'A mounted editor selects the requested citation column')
   const undoEntries = sourceSnapshot.state!.document.history.undoStack.length
   assert(undoEntries > 0, 'Source editor records native input in its undo history')
   assert(sourceSnapshot.scrollTop > 0, 'Source editor scrolls to requested lines')

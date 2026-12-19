@@ -3,6 +3,7 @@
   "readOnlyRemoteTools": ["remote_list", "remote_read", "remote_grep", "remote_find"],
   "terminalRefusalCode": "REMOTE_WORKSPACE",
   "searchRefusalCode": "REMOTE_WORKSPACE",
+  "mentionSearch": { "channel": "workspace:search", "relativeFile": "panel/file.txt", "draftPrefix": "__draft_project__:", "directory": "panel" },
   "listReplyFlags": { "remote": true, "childrenLoaded": true },
   "remoteNodeFields": ["name", "path", "isDir", "isFile", "size", "mtimeMs"],
   "containment": {

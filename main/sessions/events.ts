@@ -79,6 +79,7 @@ export class ChatEventForwarder {
 }
 
 export interface SessionEventDeps {
+  recordAssistantCwd?: (sessionId: string, messageId: string, cwd?: string) => string;
   state: HostState;
   forwarder: ChatEventForwarder;
   emit: Emit;
@@ -131,6 +132,7 @@ export class SessionEventPump {
    * active pair instead of an ever-growing global alias ledger.
    */
   private readonly activeTurnAliases = new Map<string, { submissionId: string; engineTurnId: string }>();
+  private readonly assistantSource = new Map<string, { id: string; cwd: string }>();
   private readonly mcp: McpElicitationPump;
   /** Only unresolved records from live turns; terminal turns release them. */
   private readonly questions = new Map<string, AsyncQuestionRequest>();
@@ -342,6 +344,23 @@ export class SessionEventPump {
       const rawId = typeof chat.sessionId === 'string' ? chat.sessionId : '';
       const sessionId = this.rendererId(rawId) ?? rawId;
       chat.sessionId = sessionId;
+      if (boundSessionId && this.deps.recordAssistantCwd && (chat.type === 'text_delta' || chat.type === 'message_complete')
+        && typeof chat.messageId === 'string' && chat.messageId) {
+        const id = chat.messageId.replace(/-text-\d+$/, '');
+        let source = this.assistantSource.get(sessionId);
+        if (source?.id !== id) {
+          try {
+            source = { id, cwd: this.deps.recordAssistantCwd(sessionId, id, typeof chat.cwd === 'string' ? chat.cwd : undefined) };
+            this.assistantSource.set(sessionId, source);
+          } catch {
+            this.deps.log('workspace', 'Unable to record the assistant message directory');
+            source = { id, cwd: '' };
+            this.assistantSource.set(sessionId, source);
+          }
+        }
+        chat.cwd = source.cwd;
+        if (chat.type === 'message_complete') this.assistantSource.delete(sessionId);
+      }
       if (chat.type === 'user_message' && boundSessionId && typeof rawSessionId === 'string') {
         const message = object(chat.message);
         const params = 'params' in event ? object(event.params) : undefined;

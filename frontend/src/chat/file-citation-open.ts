@@ -1,27 +1,46 @@
-// The one open path for a file citation chip, wherever the chip was clicked.
-//
-// Two surfaces render citations: the transcript body (whose click delegate
-// owns its container) and every other markdown surface in the window (composer
-// follow-up previews, plan review documents), which a document-level catch-all
-// covers. Both must resolve a relative citation against the session's workdir
-// the same way, so the resolution lives here once.
-export function openFileCitation(rawPath: string, line: number | undefined, sessionId: string): void {
-  const w = window as any
-  const location = Number.isFinite(line) && (line ?? 0) > 0 ? { line: Math.floor(line as number) } : undefined
-  const open = (path: string): void => { w.klausOpenWorkspaceFilePath?.(path, location) }
+import { t } from '../i18n'
+import { normalizeResourcePath } from '../../../contracts/end-resources'
+
+const absolute = /^(?:[/\\]|[a-zA-Z]:[\\/])/
+
+/** An empty source marks an assistant reply with no reliable history. Other
+ * markdown surfaces omit the attribute and use their active workspace. */
+export function openFileCitation(rawPath: string, line: number | undefined, sessionId: string, source?: string, column?: number): void {
   if (!rawPath) return
-  if (/^(?:[/\\]|[a-zA-Z]:[\\/]|\\\\)/.test(rawPath)) { open(rawPath); return }
+  const w = window as any
+  const location = Number.isFinite(line) && line! > 0
+    ? { line: Math.floor(line!), ...(Number.isFinite(column) && column! > 0 ? { column: Math.floor(column!) } : {}) }
+    : undefined
+  const open = (path: string) => w.klausOpenWorkspaceFilePath?.(path, location)
+  const unavailable = () => w.showToast?.(t('citation_source_unavailable'))
+  const fixed = absolute.test(rawPath)
+  if (source === undefined && fixed) { open(rawPath); return }
+  if (source === '' && !fixed) { unavailable(); return }
+  const active = w.currentSessionId
   const workdir = w.klaus?.session?.getResolvedWorkdir?.(sessionId) as Promise<{ workdir?: string | null } | null> | undefined
-  if (!workdir) { open(rawPath); return }
-  void workdir
-    .then((data: { workdir?: string | null } | null) => {
-      const cwd = data?.workdir || ''
-      open(cwd ? `${cwd.replace(/[/\\]+$/, '')}/${rawPath.replace(/^\.?\//, '')}` : rawPath)
-    })
-    .catch(() => open(rawPath))
+  if (!workdir) { unavailable(); return }
+  void workdir.then(data => {
+    if (active !== w.currentSessionId) return
+    const current = data?.workdir
+    if (!current) { unavailable(); return }
+    const cwd = source ?? current
+    const ssh = current.startsWith('ssh://')
+    if (ssh || cwd.startsWith('ssh://')) {
+      if (!ssh || current !== cwd || active && active !== sessionId) { unavailable(); return }
+      const root = /^ssh:\/\/[^/]+(\/.*)$/.exec(cwd)?.[1]
+      if (!root || rawPath.endsWith('.canvas.tsx')) { unavailable(); return }
+      const path = normalizeResourcePath(rawPath, root)
+      if (root !== '/' && path !== root && !path.startsWith(root + '/')) { unavailable(); return }
+      open(path)
+      return
+    }
+    if (fixed) { open(rawPath); return }
+    if (!absolute.test(cwd)) { unavailable(); return }
+    open(normalizeResourcePath(rawPath, cwd))
+  }).catch(unavailable)
 }
 
-/** Read a citation chip's data attributes into an open call. */
 export function openFileCitationFromElement(chip: HTMLElement): void {
-  openFileCitation(chip.dataset.filePath || '', Number(chip.dataset.fileLine || ''), chip.dataset.fileSession || (window as any).currentSessionId || '')
+  const data = chip.dataset
+  openFileCitation(data.filePath || '', Number(data.fileLine), data.fileSession || (window as any).currentSessionId || '', data.fileCwd, Number(data.fileColumn))
 }

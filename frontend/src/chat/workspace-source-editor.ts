@@ -46,6 +46,7 @@ export function createSourceEditor(options: SourceEditorOptions) {
   let attached = false
   let applyingExternalChange = false
   let pendingLine: number | undefined
+  let pendingCharacter = 0
   let state = options.initialState?.state
   let restoring = !!state && options.initialState?.content !== content
   const retainedContent = restoring ? options.initialState!.content : content
@@ -75,9 +76,9 @@ export function createSourceEditor(options: SourceEditorOptions) {
           queueMicrotask(() => {
             if (disposed || readOnly || !editor) return
             if (pendingLine) {
-              const point = { line: pendingLine - 1, character: 0 }
-              editor.setSelections([{ start: point, end: point, direction: 'none' }])
+              const point = { line: pendingLine - 1, character: pendingCharacter }
               editor.focus({ lineNumber: pendingLine, preventScroll: true })
+              editor.setSelections([{ start: point, end: point, direction: 'none' }])
               pendingLine = undefined
             } else if (!editor.getViewState().selections?.length) {
               editor.setSelections([{ start: { line: 0, character: 0 }, end: { line: 0, character: 0 }, direction: 'none' }])
@@ -202,14 +203,16 @@ export function createSourceEditor(options: SourceEditorOptions) {
     snapshot(): SourceEditorSnapshot {
       return { content: editor?.getText() ?? content, state: captureState(), scrollTop: viewer.getScrollTop() }
     },
-    goToLine(line: number) {
-      const target = Math.max(1, Math.min(Math.floor(line), content.split('\n').length))
+    goToLine(line: number, column = 1) {
+      const lines = content.split('\n')
+      const target = Math.max(1, Math.min(Math.floor(line), lines.length))
+      pendingCharacter = Math.max(0, Math.min(column - 1, lines[target - 1]!.length))
       pendingLine = target
       viewer.scrollTo({ type: 'line', id, lineNumber: target, align: 'center', behavior: 'instant' })
       if (!readOnly && attached && editor?.getEditState()) {
-        const point = { line: target - 1, character: 0 }
-        editor.setSelections([{ start: point, end: point, direction: 'none' }])
+        const point = { line: target - 1, character: pendingCharacter }
         editor.focus({ lineNumber: target, preventScroll: true })
+        editor.setSelections([{ start: point, end: point, direction: 'none' }])
         pendingLine = undefined
       }
     },

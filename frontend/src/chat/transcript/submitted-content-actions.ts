@@ -3,6 +3,7 @@ import { writeClipboardText } from '../../clipboard'
 import { t } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { normalizeComposerReferences, type ComposerReferenceToken } from '../composer/reference-token'
+import { openFileCitation } from '../file-citation-open'
 import { openSiteReference } from '../site-references'
 import './submitted-content-actions.css'
 
@@ -70,9 +71,14 @@ export async function openSubmittedReference(sessionId: string, reference: Compo
       if (reference.id) await host().klausOpenBotHomeById?.(reference.id)
       break
     case 'file':
+      if (reference.remoteRoot) {
+        openFileCitation(reference.rel || '', undefined, sessionId, reference.remoteRoot)
+        break
+      }
       await openSubmittedFile(sessionId, reference.path || reference.rel || '', reference.name)
       break
     case 'folder': {
+      if (reference.remoteRoot) throw new Error(t('citation_source_unavailable'))
       const path = await resolveSubmittedPath(sessionId, reference.path || reference.rel || '')
       const result = await host().klaus.workspace.reveal(sessionId, path)
       if (result?.error || result?.ok !== true) throw new Error(result?.error || 'The folder is unavailable')

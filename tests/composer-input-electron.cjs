@@ -127,6 +127,42 @@ app.whenReady().then(async () => {
       results.push({ name, ok: true, ...state }); console.log(`PASS ${name}`);
     } catch (error) { results.push({ name, ok: false, error: error.message }); console.error(`FAIL ${name}: ${error.stack}`); }
   };
+  for (const id of [null, 'remote-chat']) {
+    await mentionCase(id ? 'ssh-chat-file' : 'ssh-draft-file', async () => {
+      await type('@same');
+      await evaluate('mentionFixture.showSsh(' + JSON.stringify(id) + ')');
+      const deadline = Date.now() + 3000;
+      while (!await evaluate('document.querySelector("#slash-menu")?.textContent.includes("same.ts")')) {
+        if (Date.now() > deadline) throw new Error('Remote file did not appear');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await evaluate('Array.from(document.querySelectorAll(".workspace-mention-menu-item")).find(row => row.textContent.includes("same.ts")).click()');
+      const snapshot = await evaluate('mentionFixture.snapshot()');
+      assert.equal(snapshot.draft.references[0].rel, 'src/same.ts');
+      assert.match(snapshot.value, /klaus:file/);
+      const outgoing = await evaluate('mentionFixture.outgoing()');
+      assert.match(outgoing.finalText, /"path":"src\/same.ts"/);
+      assert(!outgoing.finalText.includes('ssh://'));
+      assert.equal(outgoing.composerReferences[0].remoteRoot, 'ssh://fixture.example/srv');
+      await evaluate('window.currentSessionId = null');
+    });
+  }
+  try {
+    await evaluate('composerInputFixture.setupCitations()');
+    const deadline = Date.now() + 3000;
+    while (!await evaluate('document.querySelectorAll(".md-file-citation").length === 3')) {
+      if (Date.now() > deadline) throw new Error('Citation chips did not render');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    for (const index of [0, 1, 2]) await evaluate('document.querySelectorAll(".md-file-citation")[' + index + '].click()');
+    const location = { line: 12, column: 3 };
+    assert.deepEqual(await evaluate('citationFixture.opened'), [{ path: '/work/a/same.ts', location }, { path: '/work/b/same.ts', location }, 'unavailable']);
+    results.push({ name: 'assistant-source-citations', ok: true });
+    console.log('PASS assistant-source-citations');
+  } catch (error) {
+    results.push({ name: 'assistant-source-citations', ok: false, error: error.message });
+    console.error('FAIL assistant-source-citations:', error);
+  } finally { await evaluate('window.citationFixture?.restore()'); }
   await mentionCase('repeated-skills', async () => {
     await type('/alpha'); await evaluate('mentionFixture.skill(0)');
     await type('a /beta'); await evaluate('mentionFixture.skill(1)');

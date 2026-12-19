@@ -1033,7 +1033,7 @@ expose('klaus', {
   // the same root-scoped file set, including hidden and generated entries.
   workspace: {
     list: (sessionId: string, filePath?: string) => call('workspace:list', { sessionId, ...(filePath ? { filePath } : {}) }),
-    search: (sessionId: string, query: string) => call('workspace:search', { sessionId, query }),
+    search: (sessionId: string, query: string, mentionRoot?: string) => call('workspace:search', { sessionId, query, ...(mentionRoot ? { mentionRoot } : {}) }),
     open: (sessionId: string, filePath: string) => call('workspace:open', { sessionId, filePath }),
     reveal: (sessionId: string, filePath: string) => call('workspace:reveal', { sessionId, filePath }),
     rename: (sessionId: string, filePath: string, newName: string) =>

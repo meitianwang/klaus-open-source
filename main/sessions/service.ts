@@ -4883,10 +4883,21 @@ export class SessionService {
    * queue snapshot it pushes back, so wrapping it made `chat:queue-snapshot` answer
    * `value:[{text,type}]` where `value:"…"` is owed — a renderer-visible shape.
    */
+  private remoteReferenceMismatch(rendererId: string, metadata: Json | undefined): boolean {
+    const references = object(metadata)?.composerReferences;
+    if (!Array.isArray(references)) return false;
+    return references.some(value => {
+      const reference = object(value);
+      return (reference?.kind === 'file' || reference?.kind === 'folder') && typeof reference.remoteRoot === 'string'
+        && reference.remoteRoot !== this.deps.workspaces?.resolveSessionDirectory(rendererId);
+    });
+  }
+
   async send(rendererId: string, payload: Record<string, Json>, queuedDisplayText?: string, queuedNotice?: { id: string; item: Json; retryUnconfirmed?: boolean }, hostAuthored?: { frame?: boolean; allowFriendDispatch?: boolean }): Promise<null> {
     await this.ensureNotArchivedForTurn(rendererId);
     this.sideTasks.touch(rendererId);
     const sendMetadata = object(payload.displayMetadata);
+    if (this.remoteReferenceMismatch(rendererId, sendMetadata)) throw new Error('SSH workspace changed. Select the file again.');
     if ((!hostAuthored || hostAuthored.allowFriendDispatch) && !queuedNotice && this.deps.friendDispatch && await this.deps.friendDispatch(typeof payload.text === 'string' ? payload.text : '', sendMetadata ?? {}, rendererId)) {
       this.deps.onInput?.(rendererId);
       // A dispatched message is this conversation's accepted first content and the
@@ -5878,6 +5889,7 @@ export class SessionService {
     const text = typeof payload.text === 'string' ? payload.text : '';
     if (payload.displayMetadata != null && (!object(payload.displayMetadata) || Array.isArray(payload.displayMetadata))) return { ok: false, error: 'displayMetadata must be an object' };
     const metadata = object(payload.displayMetadata);
+    if (this.remoteReferenceMismatch(rendererId, metadata)) return { ok: false, error: 'SSH workspace changed. Select the file again.' };
     const stableMessageId = metadata?.steerMessageId;
     if (stableMessageId !== undefined && (typeof stableMessageId !== 'string'
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stableMessageId))) {

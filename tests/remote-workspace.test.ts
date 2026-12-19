@@ -14,6 +14,7 @@ import { Harness, assert, assertEqual, assertRejects } from './harness';
 
 const h = new Harness(), roots: string[] = [];
 const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/remote-workspace-vectors.json'), 'utf8')) as {
+  mentionSearch: { relativeFile: string; draftPrefix: string; directory: string };
   remoteTools: string[]; readOnlyRemoteTools: string[]; terminalRefusalCode: string; searchRefusalCode: string;
   containment: { accepts: string[]; refuses: string[] }; remoteNodeFields: string[] };
 const addonPath = join(__dirname, '../../native/artifacts', `klaus-native-${process.platform}-${process.arch}.node`);
@@ -158,6 +159,24 @@ h.test('the file panel and the remote tools share the SSH file service', async (
     assertEqual(filtered.hits.length, 1, 'the browser filename filter scans the remote workspace');
     assertEqual(filtered.hits[0]!.rel, `${fixture.work}/panel/file.txt`, 'filter results retain their remote absolute paths');
     assertEqual(filtered.truncated, false, 'small remote filename scans are complete');
+    const mentionRoot = workspaces.resolveSessionDirectory('remote-chat');
+    const search = (sessionId: string, query: string, senderId = 7) => service.search({ sessionId, query, mentionRoot }, senderId) as Promise<{ hits: { rel: string; isDir: boolean }[] }>;
+    const draft = vector.mentionSearch.draftPrefix + mentionRoot;
+    await assertRejects(() => search('remote-chat', 'file', 8), 'a different window cannot reuse the transport');
+    await assertRejects(() => service.search({ sessionId: draft + '/private', query: 'file', mentionRoot: mentionRoot + '/private' }, 7), 'unregistered SSH drafts are refused');
+    await assertRejects(() => service.search({ sessionId: 'remote-chat', query: 'file', mentionRoot: mentionRoot + '/other' }, 7), 'stale search scope is refused');
+    workspaces.projectsAdd({ path: mentionRoot });
+    for (const scope of [draft, 'remote-chat']) {
+      const result = await search(scope, 'pnlfltxt');
+      assertEqual(result.hits[0]?.rel, vector.mentionSearch.relativeFile, 'SSH mentions retain a root-relative path');
+      assert((await search(scope, '')).hits.some(hit => hit.isDir && hit.rel === vector.mentionSearch.directory), 'empty queries browse directories');
+    }
+    for (const workdir of ['ssh://other.example/project', mentionRoot + '/panel']) {
+      const pending = search('remote-chat', 'file');
+      workspaces.bindSession('remote-chat', { workdir });
+      await assertRejects(() => pending, 'rebinding invalidates hits already in flight');
+      workspaces.bindSession('remote-chat', { workdir: mentionRoot });
+    }
     const artifact = await service.readArtifact({ sessionId: 'remote-chat', filePath: `${fixture.work}/panel/file.txt` });
     assertEqual((artifact as { content?: string }).content, 'panel content\n', 'the panel reads remote content');
     const written = await service.write({ sessionId: 'remote-chat', filePath: `${fixture.work}/panel/file.txt`, content: 'edited remotely\n' });
@@ -175,8 +194,13 @@ h.test('the file panel and the remote tools share the SSH file service', async (
     try { await tools.get('remote_read')!({ path: 'panel/file.txt' }, 'local-chat'); }
     catch { denied = { success: false }; }
     assertEqual(denied.success, false, 'a local session gets no remote access');
+    const fetched = await tools.get('remote_read')!({ path: vector.mentionSearch.relativeFile }, 'remote-chat');
+    assert(fetched.contentItems![0]!.text!.includes('edited remotely'), 'the selected relative file resolves in the SSH workspace');
     const exec = await tools.get('remote_exec')!({ command: 'printf %s remote-shell' }, 'remote-chat');
     assert(exec.contentItems![0]!.text!.includes('remote-shell'), 'remote_exec runs on the remote');
+    await pool.detachOwner(7);
+    await assertRejects(() => search(draft, 'file'), 'cached draft hits expire with the connection');
+    await assertRejects(() => search('remote-chat', 'file'), 'cached chat hits expire with the connection');
   } finally {
     await pool.shutdown(5000);
     fixture.stop();

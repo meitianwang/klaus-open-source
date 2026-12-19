@@ -891,6 +891,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     push: emit,
   });
   const events = new SessionEventPump({
+    recordAssistantCwd: (id, messageId, cwd) => workspaces.recordAssistantCwd(id, messageId, cwd),
     state, forwarder: chat, emit, configRoot,
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
     isUnattended: id => cronRuntime?.isRunSession(id) === true,
@@ -1116,6 +1117,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return combineHostCapabilities(declarations.servers, await Promise.all([browserMcp.hostCapabilities(id), digram.hostCapabilities(id), model3d.hostCapabilities(id), prototype.hostCapabilities(id), videoEditing.hostCapabilities(id), ppt.hostCapabilities(id), design.hostCapabilities(id), photoEditing.hostCapabilities(id), motionGraphics.hostCapabilities(id), equityResearch.hostCapabilities(id), computerUse!.hostCapabilities(id), connectors!.hostCapabilities(id)]));
     },
     projectHistory: (history, id, scope) => {
+      workspaces.restoreAssistantCwds(id, history);
       // Reopening a conversation must not blank images that rendered fine before
       // the reload: the ledger is in-memory, so refill it from the projected
       // history before anything asks the media channel for one of its paths.
@@ -1126,6 +1128,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     beforeRemoveWorkspace: path => quiesceResources(path),
     onWorkspaceRemoved: path => forgetDirectory(path),
     onDeleted: async (id, options) => {
+      workspaces.forgetAssistantCwds(id);
       await chatRealtime?.releaseSession(id);
       await petRealtime?.releaseSession(id);
       await composerPredictions?.invalidateSession(id);

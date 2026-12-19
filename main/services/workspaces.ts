@@ -523,6 +523,39 @@ export class WorkspaceStore {
       ? join(this.configRoot, 'sessions', '__klaus__')
       : this.scratch.get(sessionId) ?? join(this.configRoot, 'sessions', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')));
   }
+  // The execution cwd of an SSH chat is a local scratch directory. Persist
+  // the actual workspace binding with the displayed message instead.
+  recordAssistantCwd(sessionId: string, messageId: string, executionCwd?: string): string {
+    const cwd = this.resolveSessionDirectory(sessionId);
+    if (!cwd.startsWith('ssh://') && executionCwd && isAbsolute(executionCwd)) return executionCwd;
+    return withSettingsTransaction(this.configRoot, db => {
+      db.exec('CREATE TABLE IF NOT EXISTS assistant_workdirs (session_id TEXT, message_id TEXT, cwd TEXT NOT NULL, PRIMARY KEY(session_id, message_id))');
+      db.prepare('INSERT OR IGNORE INTO assistant_workdirs VALUES (?, ?, ?)').run(sessionId, messageId, cwd);
+      return String(db.prepare('SELECT cwd FROM assistant_workdirs WHERE session_id=? AND message_id=?').get(sessionId, messageId)!.cwd);
+    });
+  }
+  restoreAssistantCwds(sessionId: string, history: Json): void {
+    const rows = object(history).messages;
+    if (!Array.isArray(rows)) return;
+    this.readExistingSettings(undefined, db => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_workdirs'").get()) return;
+      const sources = new Map(db.prepare('SELECT message_id, cwd FROM assistant_workdirs WHERE session_id=?')
+        .all(sessionId).map(record => [record.message_id, record.cwd]));
+      for (const value of rows) {
+        const row = object(value);
+        if (row.role !== 'assistant' || typeof row.uuid !== 'string') continue;
+        const cwd = sources.get(row.uuid);
+        if (typeof cwd === 'string') row.cwd = cwd;
+      }
+    });
+  }
+  forgetAssistantCwds(sessionId: string): void {
+    withSettingsDb(this.configRoot, db => {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_workdirs'").get()) {
+        db.prepare('DELETE FROM assistant_workdirs WHERE session_id=?').run(sessionId);
+      }
+    });
+  }
   /** The SSH target and remote root when this session's binding is remote, else null. */
   remoteBinding(sessionId: string): SshWorkdir | null {
     return splitSshWorkdir(this.resolveSessionDirectory(sessionId));

@@ -307,14 +307,14 @@ const EMPTY_RESOURCES: readonly EndResource[] = Object.freeze([])
  * fixes the bubble's structure. `present` drops file rows the host has not
  * confirmed yet, and is what the cards and the reply's link-line pruning use.
  */
-export function useTurnEndResources(sessionId: string, turn: { turnId: string; status: string } | null | undefined, finalText: string): { projected: readonly EndResource[]; present: readonly EndResource[] } {
+export function useTurnEndResources(sessionId: string, turn: { turnId: string; status: string } | null | undefined, finalText: string, cwd: string | null): { projected: readonly EndResource[]; present: readonly EndResource[] } {
   const version = useSyncExternalStore(subscribeArtifacts, artifactsVersion, artifactsVersion)
   const projected = useMemo(() => {
     if (!turn) return EMPTY_RESOURCES
     const editedPaths = artifactTurn(sessionId, turn.turnId)?.files.map(file => file.path) ?? []
-    const resources = turnEndResources({ sessionId, status: turn.status, finalText, editedPaths })
+    const resources = turnEndResources({ sessionId, status: turn.status, finalText, editedPaths, cwd })
     return resources.length ? resources : EMPTY_RESOURCES
-  }, [version, sessionId, turn?.turnId, turn?.status, finalText])
+  }, [version, sessionId, turn?.turnId, turn?.status, finalText, cwd])
   const filePaths = useMemo(() => projected.flatMap(resource => resource.type === 'file' ? [resource.path] : []), [projected])
   const existing = useExistingFiles(sessionId, filePaths)
   const present = useMemo(() => filePaths.length === 0 ? projected

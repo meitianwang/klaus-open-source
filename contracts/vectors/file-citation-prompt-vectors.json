@@ -1,9 +1,19 @@
 {
-  "_why": "The host documents concise preferred presentation forms while these vectors retain the full renderer and file-opening behavior, including supported forms the prompt does not recommend. Changes here update prompt documentation only; renderer inputs and expectations remain unchanged.",
+  "_why": "The host documents concise preferred presentation forms while these vectors retain the full renderer and file-opening behavior, including supported forms the prompt does not recommend. Source bindings prevent a saved relative citation from following a later workspace switch.",
   "_consumers": {
     "renderer": "frontend/src/chat/file-citation-prompt-vectors.test.ts runs each documented form through renderMarkdownHtml, the file-citation contract and the chip open path, so a form the prompt promises but the renderer does not honor fails the frontend gate.",
     "promptText": "tests/reply-prompt-contract.test.ts checks preferred prompt examples with the real file-citation parser, verifies each documentedBy span, and keeps client-only directives out of the shared engine base prompt."
   },
+  "sourceBindings": [
+    { "name": "old local reply", "current": "/work/b", "source": "/work/a", "path": "./same.ts", "opens": "/work/a/same.ts" },
+    { "name": "unbound old reply", "current": "/work/b", "source": "", "path": "./same.ts", "opens": null },
+    { "name": "absolute local path", "current": "/work/b", "source": "", "path": "/work/a/same.ts", "opens": "/work/a/same.ts" },
+    { "name": "another SSH host", "current": "ssh://one.example/srv", "source": "ssh://two.example/srv", "path": "./same.ts", "opens": null },
+    { "name": "another SSH directory", "current": "ssh://one.example/srv", "source": "ssh://one.example/other", "path": "./same.ts", "opens": null },
+    { "name": "same SSH workspace", "current": "ssh://one.example/srv", "source": "ssh://one.example/srv", "path": "./same.ts", "opens": "/srv/same.ts" },
+    { "name": "outside SSH workspace", "current": "ssh://one.example/srv", "source": "ssh://one.example/srv", "path": "../outside", "opens": null },
+    { "name": "remote reply opened locally", "current": "/work/b", "source": "ssh://one.example/srv", "path": "/srv/same.ts", "opens": null }
+  ],
   "citationForms": [
     {
       "name": "an absolute-path markdown link renders as a chip",

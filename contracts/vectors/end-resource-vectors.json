@@ -27,6 +27,7 @@
     { "name": "a server website covers no file", "resources": [{ "type": "website", "target": "http://localhost:4173/" }], "editedPaths": ["/work/site/index.html"], "covered": false }
   ],
   "linkLines": [
+    { "name": "a file card cannot replace a link to a specific line and column", "text": "[notes](/work/notes.md#L12C3)", "files": ["/work/notes.md"], "expected": "[notes](/work/notes.md#L12C3)" },
     { "name": "a bullet that only links a card's file is dropped", "text": "Done.\n- [report.pdf](/work/out/report.pdf)\nThanks.", "files": ["/work/out/report.pdf"], "expected": "Done.\nThanks." },
     { "name": "a sentence around the link stays", "text": "The report is at [report.pdf](/work/out/report.pdf) for review.", "files": ["/work/out/report.pdf"], "expected": "The report is at [report.pdf](/work/out/report.pdf) for review." },
     { "name": "links to other files stay", "text": "- [other.pdf](/work/out/other.pdf)", "files": ["/work/out/report.pdf"], "expected": "- [other.pdf](/work/out/other.pdf)" }

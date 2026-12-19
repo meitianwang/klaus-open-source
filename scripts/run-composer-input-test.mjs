@@ -55,7 +55,7 @@ const mentionNames = new Set(['isValidSlashCommandRange', 'inlineQuoteEntries', 
   'syncComposerReferenceRanges', 'setInputValue', 'replaceTextRange', 'removeTextRangeWithWhitespace',
   'adjustPositionAfterRemovedRange', 'insertSlashCommandToken', 'syncSlashCommandRangeAfterInput',
   'syncSlashCommandRangeAfterReplace', 'syncComposerTokenRangesAfterInput', 'insertComposerReferenceToken',
-  'composedInputDraft', 'composedInputText', 'selectSlashItem', 'selectWorkspaceMentionItem', 'getWorkspaceAtTrigger',
+  'composedInputDraft', 'composedInputText', 'selectSlashItem', 'selectWorkspaceMentionItem', 'getWorkspaceAtTrigger', 'showWorkspaceMentionMenu', 'openWorkspaceFileSearchSession', 'composerContextOwner', 'buildOutgoingPayload',
   'findSlashTrigger', 'currentComposerQuery', 'currentSlashTrigger', 'setComposerText', 'addWorkspaceComposerMention', 'handleComposerPickerKeydown', 'hideSlashMenu', 'commandDocumentTokens',
   'inlineQuoteDocumentData', 'restoreInlineDocumentFiles', 'composerSlashTokenInnerHtml', 'addChatSelectionToComposer', 'inlineQuotePlaceholder']);
 const mentionDeclarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) && mentionNames.has(node.name?.text));
@@ -78,6 +78,17 @@ const mentionRoutes = `window.mountComposerMentionRoutes = (inputEl, helpers) =>
     updateSendBtn = () => {}, persistComposerDraft = () => {}, resetHistoryBrowsing = () => {}, refreshSelectedSlashCommand = async () => {},
     normalizeComposerTokenSelection = () => {}, handleSlashMenu = () => {}, handleWorkspaceMentionMenu = () => {},
     focusComposerInputAfterSlashInsert = () => inputEl.focus();
+  let remoteRoot = null, friendComposeContext = { intent: 'request' };
+  const maximizedComposer = null, isManualCompactCommand = () => false;
+  const { composePastedTextRequest, resourceReferenceContext, encodeSelectedTextEnvelope } = helpers;
+  const pastedTextPreview = helpers.pastedTextPreview, commandChipIconHtml = () => '';
+  const btnComposerPlus = null, claimOverlay = () => {};
+  const currentEditableProjectWorkdir = () => remoteRoot, draftProjectWorkdir = () => remoteRoot;
+  const WorkspaceFileSearchSession = helpers.WorkspaceFileSearchSession;
+  const klausApi = { engine: {}, workspace: { search: async (id, query, root) => {
+    if (root !== remoteRoot || id !== (window.currentSessionId || '__draft_project__:' + root)) throw new Error('Wrong search scope');
+    return { hits: [{ name: 'same.ts', rel: 'src/same.ts', isDir: false }] };
+  } } };
   const slashCatalog = { snapshot: () => undefined }, slashCatalogScope = () => 'fixture';
   const isApprovalReviewShortcut = () => false, isGoalShortcut = () => false, isPlanShortcut = () => false;
   const renderSelectedSlashCommand = () => {}, workspaceRelativePath = path => path;
@@ -100,17 +111,22 @@ const mentionRoutes = `window.mountComposerMentionRoutes = (inputEl, helpers) =>
   const slashMenu = document.createElement('div'); slashMenu.id = 'slash-menu'; slashMenu.className = 'hidden';
   inputEl.parentElement.append(slashMenu);
   const slashMenuApi = mountSlashMenu(slashMenu, {
-    commandIconSvg: () => '', slashCommandDescription: () => '', slashCommandGroupLabel: group => group,
+    commandIconSvg: () => '', slashCommandDisplayName, slashCommandDescription: () => '', slashCommandGroupLabel: group => group,
     commandGroupKey: command => command.kind === 'skill' ? 'skills' : 'shortcuts',
     folderIconSvg: () => '', fileIconSvg: () => '', pluginIconSvg: () => '', deviceIconHtml: () => '',
-    categoryIconHtml: () => '', conversationIconHtml: () => '', openFileSearchSession: () => null,
+    categoryIconHtml: () => '', conversationIconHtml: () => '', openFileSearchSession: openWorkspaceFileSearchSession,
     onMentionMenuEmpty: () => {}, onSelectCommand: selectSlashItem, onSelectMention: selectWorkspaceMentionItem,
   });
   inputEl.addEventListener('keydown', handleComposerPickerKeydown, true);
   ${inputEvents.map(node => node.getText(ast)).join('\n')}
   return {
     chooseSkill(command) { activeSlashTriggerRange = findSlashTrigger(inputEl.value, inputEl.selectionStart); selectSlashItem(command); },
-    chooseMention(entry, intent) { workspaceAtTrigger = getWorkspaceAtTrigger(); selectWorkspaceMentionItem(entry, intent); },
+    chooseMention(entry, intent) { workspaceAtTrigger = { ...getWorkspaceAtTrigger(), owner: composerContextOwner() }; selectWorkspaceMentionItem(entry, intent); },
+    showSsh(id) { window.currentSessionId = id; remoteRoot = 'ssh://fixture.example/srv'; showWorkspaceMentionMenu(getWorkspaceAtTrigger()); },
+    outgoing() {
+      const draft = composedInputDraft();
+      return buildOutgoingPayload(draft.text, [], null, window.currentSessionId || '', draft.references, draft.document);
+    },
     showPicker(items) { activeSlashTriggerRange = currentSlashTrigger(); composerMenuMode = 'slash'; slashMenuApi.showSlash(items); },
     query: () => mainComposerControl.queryAtCaret(),
     restoreSnapshot: snapshot => mainComposerControl.restoreDocument(snapshot),
@@ -183,7 +199,7 @@ await require('esbuild').build({ entryPoints: [join(desktop, 'tests/fixtures/com
   outfile: join(fixture, 'browser.js'), bundle: true, platform: 'browser', format: 'iife', jsx: 'automatic', loader: { '.svg': 'text' }, logLevel: 'warning' });
 copyFileSync(join(desktop, 'frontend/css/styles.css'), join(fixture, 'shared.css'));
 await require('esbuild').build({ entryPoints: [join(desktop, 'main/app/text-context-menu.ts')],
-  outfile: join(fixture, 'text-context-menu.cjs'), bundle: true, platform: 'node', format: 'cjs', logLevel: 'warning' });
+  outfile: join(fixture, 'text-context-menu.cjs'), bundle: true, external: ['electron'], platform: 'node', format: 'cjs', logLevel: 'warning' });
 writeFileSync(join(fixture, 'index.html'), `<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="shared.css"><link rel="stylesheet" href="browser.css"><style>
 html,body{margin:0;background:white;color:#18181b}main{margin:30px}#slash-input-line{background:white}

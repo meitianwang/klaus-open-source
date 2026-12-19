@@ -224,7 +224,7 @@ interface WorkspaceEditorHandle {
   getContent(): string
   updateContent(content: string): void
   setReadOnly(value: boolean): void
-  goToLine(line: number): void
+  goToLine(line: number, column?: number): void
   scrollToAnchor?(href: string): boolean
   focus(): void
   find?(direction?: 'next' | 'previous'): void
@@ -2010,7 +2010,7 @@ export function hasOpenWorkspaceTabs(sessionId: string | null, paths: readonly s
  *
  *  `line` scrolls the source view to that line once the content has rendered:
  *  a citation that names a line must land on it, not on the top of the file. */
-export function openWorkspaceFilePath(path: string, options?: { line?: number }) {
+export function openWorkspaceFilePath(path: string, options?: { line?: number; column?: number }) {
   if (path.endsWith('.canvas.tsx')) {
     void (window as any).klaus?.canvas?.open?.(path)?.catch?.((error: Error) => (window as any).showToast?.(error.message))
     return
@@ -2018,12 +2018,14 @@ export function openWorkspaceFilePath(path: string, options?: { line?: number })
   const existing = findWorkspaceTab(path)
   const targetPath = existing?.path || path
   workspacePendingLine = options?.line && options.line > 0 ? Math.floor(options.line) : undefined
+  workspacePendingColumn = options?.column
   workspacePendingLinePath = targetPath
   selectWorkspaceFile({ path: targetPath }, { openMain: true, forceReload: true })
 }
 
 /** A citation's line, consumed by the next render of that same file. */
 let workspacePendingLine: number | undefined
+let workspacePendingColumn: number | undefined
 let workspacePendingLinePath = ''
 
 function applyPendingWorkspaceLine(filePath: string): void {
@@ -2032,7 +2034,8 @@ function applyPendingWorkspaceLine(filePath: string): void {
   const mounted = workspaceMountedEditor
   if (mounted?.tab.path !== filePath) return
   workspacePendingLine = undefined
-  mounted.handle.goToLine(line)
+  mounted.handle.goToLine(line, workspacePendingColumn)
+  workspacePendingColumn = undefined
 }
 
 export async function openWorkspaceImageTab(image: PreviewImage): Promise<boolean> {
