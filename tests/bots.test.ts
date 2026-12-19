@@ -203,6 +203,104 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
   });
 });
 
+for (const language of ['en', 'zh']) {
+  test(`Worker interruptions clear pending state and report a safe retry hint after reload (${language})`, async () => {
+    await withTempEnv(async configRoot => {
+      kvSet('language', language, configRoot);
+      const reports: string[] = [];
+      const createService = () => new BotsService({
+        configRoot,
+        sessions: {
+          async newSession() { return { id: 'worker-test-home' }; },
+          async rename() { return null; },
+          async retireSession() { return null; },
+          async deliverDelegation(_target, request) {
+            reports.push(request.text);
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+        },
+      });
+      const service = createService();
+      const { bot } = await service.create({ name: 'Ops', tone: 'forest', glyph: 'terminal', templateId: 'ops' });
+      const sessionId = 'interrupted-worker';
+      service.recordDispatchedThread(bot.id, { threadId: sessionId, title: 'Inspect', prompt: 'Inspect logs' });
+      const legacy = 'index out of bounds: the len is 0 but the index is 18446744073709551615';
+      service.observeChatEvents([
+        { sessionId, type: 'api_error', turnId: 'first', terminal: true, error: 'An internal error interrupted this turn.' },
+        { sessionId, type: 'done', turnId: 'first' },
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+      const item = service.listItems(bot.id)[0]!;
+      assert.equal(item.needsYouReason, 'worker_failed');
+      assert.match(item.question!, language === 'zh' ? /重试/ : /retry/);
+      assert.equal(reports.length, 1);
+      assert.ok(reports[0]!.includes(item.question!));
+      const worker = service.workerLifecycle.ownerForWorker(sessionId)!;
+      assert.equal(worker.status, 'failed');
+      assert.equal(worker.awaitingBotWakeup, false);
+      assert.deepEqual(worker.pendingRequestIds, []);
+      assert.equal(worker.pendingQuestion, null);
+      for (const name of ['items.json', 'workers.json']) {
+        const file = join(configRoot, 'bots', bot.id, name);
+        writeFileSync(file, readFileSync(file, 'utf8').replaceAll(item.question!, legacy));
+      }
+      const restored = createService();
+      const saved = restored.listItems(bot.id)[0]!;
+      assert.equal(saved.question, item.question);
+      assert.equal(saved.notes.at(-1)?.text, item.question);
+      assert.equal(restored.workerLifecycle.listWorkers(bot.id)[0]?.lastSummary, item.question);
+      restored.observeChatEvents([
+        { sessionId, type: 'user_message', turnId: 'second', text: 'continue' },
+        { sessionId, type: 'done', turnId: 'second' },
+      ]);
+      assert.equal(restored.workerLifecycle.ownerForWorker(sessionId)?.status, 'done');
+      assert.equal(restored.listItems(bot.id)[0]?.status, 'done');
+    });
+  });
+
+  test(`Scheduled interruptions use the same safe hint in the card and one report (${language})`, async () => {
+    await withTempEnv(async configRoot => {
+      kvSet('language', language, configRoot);
+      const reports: DelegationDeliveryRequest[] = [];
+      const service = new BotsService({
+        configRoot,
+        sessions: {
+          async newSession() { return { id: 'scheduled-test-home' }; },
+          async rename() { return null; },
+          async retireSession() { return null; },
+          async deliverDelegation(_target, request) {
+            reports.push(request);
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+        },
+      });
+      const { bot } = await service.create({ name: 'Ops', tone: 'forest', glyph: 'terminal', templateId: 'ops' });
+      const legacy = 'index out of bounds: the len is 0 but the index is 18446744073709551615';
+      const run = {
+        botId: bot.id, runId: 7, taskId: 'nightly', taskName: 'Nightly check', startedAt: 7000,
+        sessionId: 'scheduled-worker', status: 'failed' as const, notificationPolicy: 'failed_runs_only',
+        error: language === 'zh' ? 'An internal error interrupted this turn.' : legacy, reply: '',
+      };
+      service.onAutomationRunSettled(bot.id, run);
+      service.onAutomationRunSettled(bot.id, run);
+      await new Promise(resolve => setImmediate(resolve));
+      const item = service.listItems(bot.id)[0]!;
+      assert.equal(item.needsYouReason, 'automation_failed');
+      assert.match(item.question!, language === 'zh' ? /重试/ : /retry/);
+      assert.equal(item.summary, item.question);
+      assert.equal(reports.length, 1);
+      assert.equal(reports[0]!.reportRunId, run.runId);
+      assert.ok(reports[0]!.text.includes(item.question!));
+      assert.doesNotMatch(reports[0]!.text, /index out of bounds/);
+      const file = join(configRoot, 'bots', bot.id, 'items.json');
+      writeFileSync(file, readFileSync(file, 'utf8').replaceAll(item.question!, legacy));
+      const saved = service.listItems(bot.id)[0]!;
+      assert.equal(saved.question, item.question);
+      assert.equal(saved.summary, item.summary);
+    });
+  });
+}
+
 test('BotsService enforces pause gates, work item lifecycle, channel preemption, and per-Bot connector isolation', async () => {
   await withTempEnv(async configRoot => {
     const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
@@ -310,6 +408,7 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     const cronItem = service.listItems(opsBot.id).find(i => i.linkedAutomationIds.includes('cron-nightly'));
     assert.equal(cronItem?.status, 'needs_you');
     assert.equal(cronItem?.needsYouReason, 'automation_failed');
+    assert.equal(cronItem?.question, 'Disk usage exceeded 92%');
 
     service.onAutomationRunStarted(opsBot.id, {
       runId: 42, startedAt: 42000,

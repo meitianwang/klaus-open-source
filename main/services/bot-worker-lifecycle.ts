@@ -3,6 +3,7 @@ import { basename, join, resolve } from 'node:path';
 
 import type { Json } from '../ipc/contract';
 import { replyPreview } from './thread-tool-projection';
+import { isInternalTurnInterruption, workerFailureText } from '../../shared/turn-interruption';
 import {
   isRemoteWorkerHostId,
   LOCAL_WORKER_HOST_ID,
@@ -655,6 +656,7 @@ export class BotWorkerLifecycleStore {
     private readonly botDirFor: (botId: string) => string,
     private readonly now: () => number = () => Date.now(),
     private readonly onActivity?: () => void,
+    private readonly isChineseLocale: () => boolean = () => true,
   ) {}
 
   flushActivity(): void {
@@ -741,6 +743,7 @@ export class BotWorkerLifecycleStore {
         seenKeys.add(key);
         const activity = object(obj?.lastActivity);
         const kind = WORKER_ACTIVITY_KINDS.find(value => value === activity.kind);
+        const lastSummary = string(obj?.lastSummary).trim();
         const worker: TrackedBotWorker = {
           ...(kind && typeof activity.at === 'number' && Number.isFinite(activity.at) && activity.at > 0 && activity.at < 8.64e15
             ? { lastActivity: { kind, at: activity.at } } : {}),
@@ -758,7 +761,8 @@ export class BotWorkerLifecycleStore {
           workdir: typeof obj?.workdir === 'string' && obj.workdir.trim() ? obj.workdir.trim() : null,
           status: normalizeWorkerStatus(obj?.status),
           awaitingBotWakeup: obj?.awaitingBotWakeup === true,
-          lastSummary: typeof obj?.lastSummary === 'string' && obj.lastSummary.trim() ? obj.lastSummary.trim() : null,
+          lastSummary: lastSummary && isInternalTurnInterruption(lastSummary)
+            ? workerFailureText(lastSummary, this.isChineseLocale()) : lastSummary || null,
           pendingQuestion: typeof obj?.pendingQuestion === 'string' && obj.pendingQuestion.trim() ? obj.pendingQuestion.trim() : null,
           pendingRequestIds: normalizeStringArray(obj?.pendingRequestIds, MAX_PENDING_REQUEST_IDS),
           usageLimitResetAt: typeof obj?.usageLimitResetAt === 'number' && Number.isFinite(obj.usageLimitResetAt) && obj.usageLimitResetAt > 0
@@ -827,14 +831,17 @@ export class BotWorkerLifecycleStore {
           && obj.workerTurnGeneration >= 0
           ? Math.floor(obj.workerTurnGeneration)
           : null;
+        const detail = string(obj?.detail).trim();
+        const legacyFailure = obj?.kind === 'failed' && isInternalTurnInterruption(detail);
+        const safeDetail = legacyFailure ? workerFailureText(detail, this.isChineseLocale()) : detail;
         parsedHeld.push({
           workerThreadId,
           ...(isRemoteWorkerHostId(workerHostId) ? { workerHostId } : {}),
           ...(typeof obj?.workerHostName === 'string' && obj.workerHostName.trim() ? { workerHostName: obj.workerHostName.trim() } : {}),
           workerTitle: string(obj?.workerTitle).trim() || workerThreadId,
           kind: normalizeWakeupKind(obj?.kind),
-          detail: string(obj?.detail).trim(),
-          wakeupMessage,
+          detail: safeDetail,
+          wakeupMessage: legacyFailure ? wakeupMessage.replace(detail, safeDetail) : wakeupMessage,
           originSessionId,
           originGroupId: typeof obj?.originGroupId === 'string' && obj.originGroupId.trim() ? obj.originGroupId.trim() : null,
           originChannelBinding: obj?.originChannelBinding && typeof obj.originChannelBinding === 'object' && !Array.isArray(obj.originChannelBinding)
@@ -1842,7 +1849,7 @@ export class BotWorkerLifecycleStore {
 
     const kind: 'done' | 'failed' = isTerminalFailure ? 'failed' : 'done';
     const detail = kind === 'failed'
-      ? truncateCleanly(errorDetail, 400)
+      ? truncateCleanly(workerFailureText(errorDetail, isChinese), 400)
       : replyPreview(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WORKER_SUMMARY_CHARS);
 
     const shouldWakeCoordinator = worker.awaitingBotWakeup;
@@ -2230,7 +2237,7 @@ export class BotWorkerLifecycleStore {
           statusChange: null,
         };
       }
-      const detail = truncateCleanly(errorDetail, 400);
+      const detail = truncateCleanly(workerFailureText(errorDetail, args.isChinese), 400);
       worker.status = 'failed';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;

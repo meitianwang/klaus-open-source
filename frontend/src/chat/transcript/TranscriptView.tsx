@@ -47,6 +47,7 @@ import { RawHtml } from '../../components/RawHtml'
 import { renderErrorNoticeHtml } from '../error-notice'
 import { BotAvatar, findBotByHomeSessionId, jumpFromBotToSession, openBotHomeChat, refreshBotActivity, renderBotCreatedThreadListHtml, resolveDispatchedSessionDisplayStatus, useBotsState } from '../../pages/bots'
 import type { ProviderErrorDetails } from '../../../../contracts/provider-error-details'
+import { isInternalTurnInterruption } from '../../../../shared/turn-interruption'
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
 import { renderMarkdownHtml, stripMarkdownImagesForPaths, collectMarkdownImagePaths, collectReportedPaths, resolveRelativeImagePaths, collectImageSourceAliases } from '../markdown'
@@ -3063,6 +3064,7 @@ const PROVIDER_KIND_MESSAGE_KEYS: Record<string, string> = {
 }
 
 export function providerErrorText(raw: string, kind: string | undefined, t: (key: string) => string, details?: ProviderErrorDetails): string {
+  if (isInternalTurnInterruption(raw)) return t('chat_internal_turn_interruption')
   const kiro = knownKiroErrorText(raw, t)
   if (kiro !== undefined) return kiro
   const trae = knownTraeErrorText(raw, t)
@@ -3290,8 +3292,15 @@ export function FriendFollowUp({ children }: { text: string; children: ReactNode
   return <>{children}</>
 }
 
-function TranscriptErrorNotice({ text, children }: { text: string; children?: ReactNode }) {
-  return <div className={`msg-group system ${styles['error-notice-row']}`}>
+function TranscriptErrorNotice({ raw, kind, details, children }: {
+  raw: string
+  kind?: string
+  details?: ProviderErrorDetails
+  children?: ReactNode
+}) {
+  const t = useT()
+  const text = providerErrorText(raw, kind, t, details) || t('chat_error_generic')
+  return <div className={`msg-group system ${styles['error-notice-row']}`} data-turn-interruption={isInternalTurnInterruption(raw) || undefined}>
     <RawHtml className="error-notice-host" html={renderErrorNoticeHtml(text)} />
     {children}
   </div>
@@ -3399,7 +3408,7 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     return <TurnTerminalStatus durationMs={msg?.durationMs} />
   }
   if (unit.type === 'fail-hint') {
-    return <TranscriptErrorNotice text={providerErrorText(msg?.text || '', typeof msg?.kind === 'string' ? msg.kind : undefined, t, msg?.errorDetails) || t('chat_error_generic')} />
+    return <TranscriptErrorNotice raw={msg?.text || ''} kind={typeof msg?.kind === 'string' ? msg.kind : undefined} details={msg?.errorDetails} />
   }
   if (unit.type === 'fork') {
     const actions = renderMsgActionsHtml({ ts: msg.timestamp, copyText: msg.text || '', uuid: msg.uuid, kind: 'user', archived, running, readOnly })
@@ -5127,7 +5136,7 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
     const recovery = unit.submissionUuid ? pendingSubmissionRecovery(unit.submissionUuid) : undefined
     const overload = (unit.kind === 'rate_limit' || unit.kind === 'overloaded') && typeof unit.retryAfterMs === 'number'
     return (
-      <TranscriptErrorNotice text={providerErrorText(unit.text, unit.kind, t, unit.errorDetails) || t('chat_error_generic')}>
+      <TranscriptErrorNotice raw={unit.text} kind={unit.kind} details={unit.errorDetails}>
         {overload ? <OverloadRetryRow sessionId={sessionId} retryAfterMs={unit.retryAfterMs as number} /> : null}
         {recovery ? <div className={styles['overload-retry-row']}><button type="button" className={styles['overload-retry-btn']}
           data-submission-recovery={recovery.action} onClick={recovery.run}>{t(recovery.action === 'back' ? 'submission_go_back' : recovery.action === 'retry' ? 'submission_retry' : 'submission_dismiss')}</button></div> : null}

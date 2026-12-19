@@ -4,6 +4,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import type { Json } from '../ipc/contract';
 import type { BotReference } from '../../shared/composer-reference-scan';
 import { truncateByGraphemes } from '../../shared/grapheme-truncate';
+import { isInternalTurnInterruption, workerFailureText } from '../../shared/turn-interruption';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY, isSidebarPromoteOnReplyEnabled } from '../../shared/sidebar-preferences';
@@ -480,7 +481,7 @@ function tracksWorkerStatus(item: BotItem): boolean {
   return item.status === 'working' || item.status === 'waiting';
 }
 
-function parseStoredItems(botId: string, rawText: string): BotItem[] {
+function parseStoredItems(botId: string, rawText: string, isChinese: () => boolean): BotItem[] {
   try {
     const parsed = JSON.parse(rawText);
     const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
@@ -496,6 +497,7 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
       const needsYouReason: BotItemNeedsYouReason | null = status === 'needs_you' && isBotItemNeedsYouReason(row?.needsYouReason)
         ? row.needsYouReason
         : null;
+      const failedTask = needsYouReason === 'worker_failed' || needsYouReason === 'automation_failed';
       const options: BotItemOption[] = status === 'needs_you' ? normalizeBotItemOptions(row?.options) : [];
       const multiSelect = status === 'needs_you' && options.length > 0 && row?.multiSelect === true;
       const snoozedUntil = typeof row?.snoozedUntil === 'number' && Number.isFinite(row.snoozedUntil) ? row.snoozedUntil : null;
@@ -511,7 +513,7 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
         notes.push({
           id: typeof no?.id === 'string' && no.id ? no.id : randomUUID(),
           role,
-          text,
+          text: role === 'system' && isInternalTurnInterruption(text) ? workerFailureText(text, isChinese()) : text,
           at: typeof no?.at === 'number' && Number.isFinite(no.at) ? no.at : Date.now(),
         });
       }
@@ -526,9 +528,10 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
         botId,
         ...(purpose ? { purpose } : {}),
         title,
-        summary,
+        summary: failedTask && isInternalTurnInterruption(summary) ? workerFailureText(summary, isChinese()) : summary,
         status,
-        question,
+        question: question && failedTask && isInternalTurnInterruption(question)
+          ? workerFailureText(question, isChinese()) : question,
         ...(needsYouReason ? { needsYouReason } : {}),
         ...(options.length > 0 ? { options } : {}),
         ...(multiSelect ? { multiSelect: true } : {}),
@@ -587,6 +590,7 @@ export class BotsService {
       botId => this.botDir(botId),
       deps.now,
       () => this.notifyChanged(),
+      () => this.isChineseLocale(),
     );
     this.lookAround = new BotLookAroundService({
       configRoot: deps.configRoot,
@@ -2135,7 +2139,7 @@ export class BotsService {
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
     const file = this.itemsPath(bot.id);
     if (!existsSync(file)) return [];
-    const items = parseStoredItems(bot.id, readFileSync(file, 'utf8'));
+    const items = parseStoredItems(bot.id, readFileSync(file, 'utf8'), () => this.isChineseLocale());
     const rank: Record<BotItemStatus, number> = {
       needs_you: 0,
       working: 1,
@@ -3500,7 +3504,7 @@ export class BotsService {
               kind: runStatus === 'success' ? 'done' : runStatus,
               source: 'automation',
               updatedAt: matchedRun.finishedAt,
-              summary: typeof matchedRun.error === 'string' && matchedRun.error ? matchedRun.error : null,
+              summary: typeof matchedRun.error === 'string' && matchedRun.error ? workerFailureText(matchedRun.error, isChinese) : null,
             });
             continue;
           }
@@ -4040,6 +4044,10 @@ export class BotsService {
       this.unregisterAutomationSession(run.sessionId);
       this.liveContext.forgetSession(run.sessionId);
     }
+    // Use the same safe detail for the card and the queued report, including recovered runs.
+    if (run.error && isInternalTurnInterruption(run.error)) {
+      run = { ...run, error: workerFailureText(run.error, this.isChineseLocale()) };
+    }
     const items = this.listItems(botId);
     const id = 'run-' + run.runId;
     const previous = items.find(item => item.id === id);
@@ -4261,7 +4269,7 @@ export class BotsService {
           finishedAt: typeof latest.finishedAt === 'number' ? latest.finishedAt : null,
           durationMs: typeof latest.durationMs === 'number' ? latest.durationMs : null,
           status: effectiveCronRunStatus({ status: string(latest.status), error: string(latest.error) }),
-          error: typeof latest.error === 'string' && latest.error ? latest.error : null,
+          error: typeof latest.error === 'string' && latest.error ? workerFailureText(latest.error, this.isChineseLocale()) : null,
           triggerType: string(latest.triggerType),
         } : null;
         const rawNext = nextRuns[taskId];

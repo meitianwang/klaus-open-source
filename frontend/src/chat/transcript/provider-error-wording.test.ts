@@ -13,6 +13,19 @@ const { providerErrorText } = await import('./TranscriptView')
 const { t } = await import('../../i18n')
 
 for (const language of ['en', 'zh'] as const) {
+  test(`internal turn interruptions are actionable in ${language} without hiding ordinary errors`, () => {
+    const translate = (key: string) => I18N[language][key]
+    const legacy = 'index out of bounds: the len is 0 but the index is 18446744073709551615'
+    for (const message of [legacy, 'An internal error interrupted this turn.']) {
+      const text = providerErrorText(message, undefined, translate)
+      expect(text).toContain(language === 'zh' ? '继续' : 'Continue')
+      expect(text).not.toContain('184467')
+    }
+    for (const message of ['index out of bounds', `Build failed: ${legacy}`, 'Permission denied']) {
+      expect(providerErrorText(message, undefined, translate)).toBe(message)
+    }
+  })
+
   test(`tool stream failures use readable source wording without exposing diagnostics in ${language}`, () => {
     const translate = (key: string) => I18N[language][key]
     for (const code of ['trae_stream_tool_arguments_changed', 'trae_stream_tool_call_invalid', 'trae_stream_tool_index_invalid', 'trae_stream_tool_identity_changed']) {
