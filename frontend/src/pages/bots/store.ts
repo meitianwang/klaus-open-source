@@ -1104,7 +1104,7 @@ export function resolveNeedsYouQuickAction(
     return { kind: 'open_session', targetSessionId: linkedSessionId }
   }
   const linkedAutomationIds = item.linkedAutomationIds ?? []
-  if (linkedAutomationIds.length > 0) {
+  if (linkedAutomationIds.length > 0 && item.needsYouReason !== 'decision') {
     const automations = activity?.automations ?? state.activityByBotId[botId]?.automations ?? []
     const linkedAutomation = linkedAutomationIds
       .map(id => automations.find(a => a.id === id))
@@ -1446,7 +1446,8 @@ export function computeBotMetrics(bot: BotDetail, s: BotsClientState = state): B
   }
   const extraWaitingTasks = tasks.filter(t => t.waiting && !coveredSessions.has(t.id)).length
   const waitingCount = needsYou.length + extraWaitingTasks + (home?.waiting ? 1 : 0)
-  const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a => a.running).length
+  const runningAutos = (s.activityByBotId[bot.id]?.automations ?? []).filter(a =>
+    a.running && !tasks.some(row => row.id === a.lastRun?.sessionId && row.working && !row.waiting)).length
   const homeWorking = Boolean(home?.working && !home?.waiting)
   // Quiet background look-around runs stay scoped to the Up Next section and
   // are excluded from both homeWorking and workingCount. Sidebar Bot rows spin
@@ -2116,6 +2117,7 @@ export async function replyToBotNeedsYouItem(
     throw new Error(tGlobal('bots_reply_unavailable'))
   }
   const decision = item.purpose === 'decision' || (!item.purpose && item.needsYouReason === 'decision')
+    || (item.id.startsWith('run-') && !!item.linkedAutomationIds?.length)
   const revision = decision ? item.updatedAt : undefined
   const previous = state.submittedDecisions?.[bot.id]?.[item.id]
   if (revision !== undefined) {
@@ -2210,6 +2212,8 @@ export async function toggleBotSystemConnector(botId: string, connectorId: strin
   notifyBadgesAndStrip()
 }
 
-export function jumpFromBotToSession(sessionId: string, _botId?: string | null): void {
-  win()?.klausJumpToChatSessionFromBot?.(sessionId)
+export function jumpFromBotToSession(sessionId: string, _botId?: string | null, item?: BotItem): void {
+  const run = item?.linkedAutomationIds.length && /^run-(\d+)$/.exec(item.id)
+  if (run) win()?.klausJumpToChatSessionFromBot?.(sessionId, Number(run[1]))
+  else win()?.klausJumpToChatSessionFromBot?.(sessionId)
 }

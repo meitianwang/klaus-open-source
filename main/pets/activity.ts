@@ -12,6 +12,7 @@ export interface DesktopPetActivityDependencies {
   now?: () => number;
   rendererId?: (engineId: string) => string | undefined;
   isPrivate?: (sessionId: string) => boolean;
+  suppressCompletion?: (sessionId: string, turnId: string, failed: boolean) => boolean;
   language?: () => string;
   changed?: (tasks: PetTask[]) => void;
 }
@@ -481,6 +482,10 @@ export class DesktopPetActivity {
     if (current && !current.active && !current.pending.size) return;
     const entry = current ?? this.create(id, ids(turnId));
     this.rememberFinished(id, entry, turnId);
+    if (this.deps.suppressCompletion?.(id, turnId, status === 'failed')) {
+      this.entries.delete(id);
+      return;
+    }
     entry.active = false; entry.pending.clear(); entry.task.status = status;
     entry.task.unread = !entry.dismissed; entry.task.updatedAt = this.now(); entry.task.completedAt = this.now();
     entry.summary = summary ?? status; entry.toolName = undefined; entry.runningSummary = undefined;

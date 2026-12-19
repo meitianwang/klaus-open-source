@@ -40,6 +40,7 @@ import type { UpdateStatus } from '../updater/service';
 import { UPDATER_AUTO_DOWNLOAD_KEY, isUpdaterAutoDownloadEnabled } from '../../shared/updater-preferences';
 import {
   NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY,
+  isBotTaskSessionDuplicateNotificationEnabled,
   shouldSuppressBotRoutedSessionCompletion,
 } from '../../shared/notification-preferences';
 import { ActiveTurnRecoveryStore } from '../sessions/active-turn-store';
@@ -576,7 +577,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!isCompletionOutcome || typeof value.sessionId !== 'string' || !value.sessionId) return event;
       const turnId = typeof value.turnId === 'string' ? value.turnId : undefined;
       if (
-        !shouldSuppressBotRoutedCompletion(value.sessionId, turnId)
+        !cronRuntime?.suppressCompletion(value.sessionId, value.type === 'api_error', turnId)
+        && !shouldSuppressBotRoutedCompletion(value.sessionId, turnId)
         && !(value.type === 'done' && selfArchivingDoneSessions.has(value.sessionId))
       ) return event;
       return { ...value, suppressNotification: true };
@@ -647,6 +649,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     skillWatches.delete(id);
     void registration?.dispose().catch(error => log.write('skill-watch-release', String(error)));
   } });
+  const isReportTurn = (id: string) => state.runningSubmissionId(id)?.startsWith('delegation-report-') === true;
+  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true;
+  // Scheduled reports recover from their run receipts. A generic continuation
+  // would restart the Bot chat without its per-turn tool restriction.
+  const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id));
   // Restart recovery: SQLite `active_chat_turns` + `updater.resume_state_v1`
   // survive abrupt watchdog or crash exits, while `ResumeLedger` tracks pending
   // continuations until each session's recovered turn is confirmed.
@@ -660,7 +667,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     await resumeLedger.seedStartupIds(startupTurnCandidates.allIds);
   }
   state.onTurnRunningChange = () => {
-    const running = state.runningSessions();
+    const running = resumableSessions();
     activeTurnStore.syncRunningSessions(running);
     resumeLedger.set(running);
     powerRuntime?.changed();
@@ -781,7 +788,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     updateRuntimeConfig: (id, update) => sessions.updateRuntimeConfig(id, update),
     settleBypassedApprovals: id => sessions.settleBypassedApprovals(id),
     log: (kind, detail) => log.write(kind, detail),
-    isUnattended: id => cronRuntime?.isRunSession(id) === true,
+    isUnattended: unattended,
     refreshModelTiers: () => sessions.refreshModelTiers(),
   });
   let files: FileService | undefined;
@@ -894,7 +901,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     recordAssistantCwd: (id, messageId, cwd) => workspaces.recordAssistantCwd(id, messageId, cwd),
     state, forwarder: chat, emit, configRoot,
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
-    isUnattended: id => cronRuntime?.isRunSession(id) === true,
+    isUnattended: unattended,
     answerAttachments: groups => attachments.answerAttachments(groups),
     currentGeneration: () => sessions.engine()?.generation,
     log: (kind, detail) => log.write(kind, detail),
@@ -917,6 +924,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (terminal?.requestId !== requestId || terminal.action !== response.action) throw new Error('The engine did not confirm the requested MCP elicitation response');
     },
     observe: (event, generation) => {
+      try {
+        bots?.observeReportEvent(event, id => state.bindings().find(binding => binding.engineId === id)?.rendererId);
+      } catch (error) {
+        log.write('scheduled-report', String(error));
+      }
       if (event.type === 'productEvent' && event.method === 'turn/started') {
         const params = object(event.params);
         const detail = object(params?.detail);
@@ -1190,6 +1202,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return current.client.requestWithTimeout(method, params, 15_000);
     },
     knownSession: id => state.bindings().some(binding => binding.engineId === id),
+    reportOnly: (id, turnId) => turnId.startsWith('delegation-report-')
+      || state.bindings().some(binding => binding.engineId === id && isReportTurn(binding.rendererId)),
     log: message => log.write('dynamic-tools', message),
   });
   const hostToolContext = (engineId: string, signal: AbortSignal): ThreadToolContext => {
@@ -1207,7 +1221,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         || retiredPrivateSessions.isPrivateThread(owner.rendererId)) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The calling task is no longer active');
     };
     assertCurrent();
-    return { sessionId: owner.rendererId, signal, assertCurrent, unattended: cronRuntime?.isRunSession(owner.rendererId) ?? false };
+    return { sessionId: owner.rendererId, signal, assertCurrent, unattended: unattended(owner.rendererId) };
   };
   dynamicTools.register(RUNNING_SUMMARY_TOOL_SPEC, (args, engineId, signal) => {
     const context = hostToolContext(engineId, signal);
@@ -1482,6 +1496,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     rendererId: id => state.bindings().find(binding => binding.engineId === id)?.rendererId,
     finished: id => configuration.markChanged(id),
     notifyOutcome: value => notifications?.cronOutcome(value),
+    duplicateBotNotifications: () => isBotTaskSessionDuplicateNotificationEnabled(kvGet(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, configRoot)),
     archiveSession: async id => {
       const result = await sessions.setArchived(id, true);
       if (object(result)?.ok === true) emitStorageChatsChanged({ kind: 'archived', sessionIds: [id] });
@@ -3431,6 +3446,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const petActivityStore = new PetActivityStore(join(configRoot, 'pet-activity.json'), { onError: error => log.write('pet-activity-store', String(error)) });
   let petActivityHydrated = false;
   petActivity = new DesktopPetActivity({
+    suppressCompletion: (id, turnId, failed) => cronRuntime?.suppressCompletion(id, failed, turnId) === true,
     rendererId: id => state.bindings().find(binding => binding.engineId === id)?.rendererId,
     isPrivate: id => retiredPrivateSessions.isPrivateThread(id),
     language: () => petLanguage,
@@ -4323,7 +4339,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       equityResearch.abortClosePreparation();
       preparingUpdate = false;
       resumeLedger.unfreeze();
-      resumeLedger.set(state.runningSessions());
+      resumeLedger.set(resumableSessions());
       drainPromise = undefined;
     }
     throw error;
@@ -4379,7 +4395,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   clearAbortedInstallState = () => {
     preparingUpdate = false;
     quitState.reset();
-    const running = state.runningSessions();
+    const running = resumableSessions();
     activeTurnStore.clearAfterAbort(running);
     resumeLedger.unfreeze();
     resumeLedger.set(running);
@@ -4390,7 +4406,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return updateDrainPromise ??= (async () => {
       preparingUpdate = true;
       quitState.allowQuitTemporarily({ allowWithoutPrompt: true, skipDrainBeforeQuit: true });
-      const running = state.runningSessions();
+      const running = resumableSessions();
       activeTurnStore.saveForInstall(running);
       await resumeLedger.freeze();
 

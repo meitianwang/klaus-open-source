@@ -16,6 +16,18 @@ const { deviceNameForHost, ensureDeviceNamesLoaded, requestDeviceName, setDevice
 const { renderDelegationLabelHtml, renderDelegationLabelParsedHtml } = await import('./factories')
 
 const ENVELOPE = encodeDelegationEnvelope('Stop and report what you found.', 'sender-thread')
+
+test('scheduled summaries retain one navigation card only on the matching report turn', () => {
+  const link = '::created-thread{threadId="source"}'
+  for (const text of ['Result', `Result\n\n${link}`]) {
+    const units = unitsFromMessages([
+      { role: 'user', text: ENVELOPE, turnId: 'report', localRender: { botWorkerWakeup: true, reportOnly: true, reportSessionId: 'source' } },
+      { role: 'assistant', turnId: 'report', text, isFinalReply: true },
+      { role: 'assistant', turnId: 'manual', text: 'Later' },
+    ])
+    expect(units.map(unit => unit.segment?.text)).toEqual([`Result\n\n${link}`, 'Later'])
+  }
+})
 const ENVELOPE_WITH_HOST = encodeDelegationEnvelope('Second arrival.', 'sender-thread', 'remote-host')
 
 function replayMessage(content: any[], overrides: Record<string, unknown> = {}): any {
@@ -392,4 +404,3 @@ describe('Bot coordinator wakeups and trailing system reminders', () => {
     expect(labelHtml).toContain('内容与自媒体 Bot')
   })
 })
-

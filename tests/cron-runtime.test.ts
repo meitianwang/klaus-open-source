@@ -6,6 +6,10 @@ import { IpcHandlerError } from '../main/ipc/registry';
 import { object, string, type JsonObject } from '../main/services/service-types';
 import { deleteCronTaskWithSessions } from '../main/services/cron-cleanup';
 import { CronStore } from '../main/services/cron-store';
+import { BotsService } from '../main/services/bots';
+import { DesktopNotifications } from '../main/services/notifications';
+import type { DelegationDeliveryRequest } from '../main/sessions/service';
+import { HOST_VERIFIED_SCHEDULED_BOT_HEADER } from '../contracts/thread-delegation';
 import { effectiveCronRunStatus } from '../contracts/cron-runs';
 import { CronRuntime, nextScheduledSlot, type CronRuntimeDeps } from '../main/services/cron-runtime';
 import { CRON_TOOL_SPECS, cronToolResultText, cronToolScheduleLabel, executeCronTool } from '../main/services/cron-tools';
@@ -24,8 +28,263 @@ function fixture(extra: Partial<CronRuntimeDeps> = {}) {
     send: async id => { sent.push(id); }, interrupt: async id => { interrupted.push(id); }, rendererId: id => id,
     push: (_channel, value) => { pushes.push(value); }, log: () => {}, ...extra });
   const add = (id: string, props: JsonObject = {}) => store.upsertTask({ id, name: id, schedule: '* * * * *', prompt: 'Task', enabled: true, createdAt: now - 60_000, ...props });
-  return { runtime, store, sent, interrupted, pushes, add, advance: (ms: number) => { now += ms; runtime.tick(); }, now: () => now };
+  return { root, runtime, store, sent, interrupted, pushes, add, advance: (ms: number) => { now += ms; runtime.tick(); }, now: () => now };
 }
+const reports = JSON.parse(readFileSync(vectorPath('scheduled-bot-reports.json'), 'utf8')) as {
+  cases: Array<[string, string, boolean, string[]]>;
+};
+for (const reuseSession of [false, true]) {
+  for (const [notificationPolicy, outcome, duplicate, targets] of reports.cases) {
+    h.test(`scheduled Bot report ${notificationPolicy} ${outcome} duplicate=${duplicate} reuse=${reuseSession}`, async () => {
+      const deliveries: DelegationDeliveryRequest[] = [];
+      const notices: string[] = [], sounds: string[] = [], unread: string[] = [];
+      const notifications = new DesktopNotifications({
+        focused: () => false, setting: () => undefined, rendererId: id => id,
+        isBackground: id => id === 'run', isPrivate: () => false,
+        show: notice => notices.push(notice.sessionId!), sound: kind => sounds.push(kind), log() {},
+      });
+      const f = fixture({
+        newSession: async () => ({ id: reuseSession ? 'unexpected' : 'run' }),
+        resolveReusableSession: async () => 'available',
+        resolveBot: id => bots.get(id),
+        duplicateBotNotifications: () => duplicate,
+        notifyOutcome: value => notifications.cronOutcome(value),
+        onBotRunStarted: (id, run) => bots.onAutomationRunStarted(id, run),
+        onBotRunSettled: (id, run) => {
+          bots.onAutomationRunSettled(id, run);
+          bots.onAutomationRunSettled(id, run);
+        },
+      });
+      const bots = new BotsService({
+        configRoot: f.root, cronStore: f.store, cronRuntime: f.runtime,
+        sessions: {
+          newSession: async () => ({ id: 'home' }), rename: async () => null,
+          async deliverDelegation(target, request) {
+            assertEqual(target, 'home', 'report targets the owner');
+            deliveries.push(request);
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+        },
+      });
+      try {
+        const { bot } = await bots.create({ name: 'Patrol', glyph: 'terminal', tone: 'forest' });
+        f.add('patrol', { botId: bot.id, notificationPolicy, reuseSession });
+        if (reuseSession) f.store.setTaskSession('patrol', 'run');
+        const run = await f.runtime.runNow('patrol');
+        assertEqual(run.ok, true, 'run admitted');
+        const started = { type: 'productEvent' as const, method: 'turn/started', params: {
+          sessionId: 'run', submissionId: 'request', detail: { turnId: 'execution' },
+        } };
+        f.runtime.observeEngine(started);
+        notifications.observeEngine(started);
+        const item = bots.listItems(bot.id)[0]!;
+        assertEqual(item.status, 'working', 'running on the board');
+        assertDeepEqual(item.linkedSessionIds, ['run'], 'links the real session');
+        assertDeepEqual(item.linkedAutomationIds, ['patrol'], 'links the task');
+        f.runtime.observeEngine({ type: 'productEvent', method: 'item/completed', params: {
+          sessionId: 'run', item: outcome === 'soft' ? { type: 'tool_call', error: 'offline' } : { type: 'agent_message', text: 'Report body' },
+        } });
+        const failed = outcome === 'failed';
+        notifications.observeEngine({ type: 'turnCompleted', params: { sessionId: 'run', turnId: 'request',
+          result: { stopReason: failed ? 'failed' : 'completed', finalText: 'Report body' } } });
+        f.runtime.observeChat([{ type: failed ? 'api_error' : 'done', terminal: true, error: 'offline', sessionId: 'run', turnId: 'execution' }]);
+        if (!f.runtime.suppressCompletion('run', failed, 'execution')) unread.push('run');
+        await waitFor(() => !(f.runtime.status().running as Json[]).length, 2000, 'run settled');
+        assertEqual(bots.listItems(bot.id).length, 1, 'duplicate receipts do not create items');
+        assertEqual(bots.listItems(bot.id)[0]?.status, outcome === 'success' ? 'done' : 'needs_you', 'settled state');
+        assertEqual(deliveries.length, Number(targets.includes('home')), 'one wakeup when eligible');
+        if (deliveries.length) {
+          const request = deliveries[0]!;
+          assertEqual(request.reportSessionId, 'run', 'source preserved for navigation');
+          assert(request.botWorkerWakeup && request.systemReminders?.[0]?.startsWith(HOST_VERIFIED_SCHEDULED_BOT_HEADER), 'trusted unattended reminder');
+          assert(request.systemReminders?.some(text => text.includes('::created-thread{threadId="run"}')), 'direct session link');
+          const turnId = `delegation-report-${request.reportRunId}`;
+          const homeStart = { type: 'productEvent' as const, method: 'turn/started', params: {
+            sessionId: 'home', submissionId: turnId, detail: { turnId: 'summary' },
+          } };
+          bots.observeReportEvent(homeStart, id => id);
+          notifications.observeEngine(homeStart);
+          const terminal = { type: 'turnCompleted' as const, params: { sessionId: 'home', turnId: 'summary',
+            result: { stopReason: 'completed', finalText: 'Result summary' } } };
+          bots.observeReportEvent(terminal, id => id);
+          notifications.observeEngine(terminal);
+          notifications.observeEngine(terminal);
+          if (!f.runtime.suppressCompletion('home', false)) unread.push('home');
+        }
+        assertDeepEqual(notices, targets, 'desktop targets');
+        assertDeepEqual(unread, targets, 'unread recipients');
+        assertEqual(sounds.length, targets.length, 'sounds');
+        assertEqual(f.pushes.length, Number(outcome !== 'success' && duplicate), 'failure toasts');
+        assertEqual(f.store.pendingBotReports().length, 0, 'receipt committed');
+      } finally {
+        await f.runtime.close();
+        await bots.close();
+        notifications.close();
+      }
+    });
+  }
+}
+h.test('a busy or paused Bot queues reports, isolates decisions across reuse and ignores late receipts', async () => {
+  const deliveries: DelegationDeliveryRequest[] = [];
+  let busy = true, attempts = 0;
+  const f = fixture({
+    resolveBot: id => bots.get(id),
+    onBotRunStarted: (id, run) => bots.onAutomationRunStarted(id, run),
+    onBotRunSettled: (id, run) => bots.onAutomationRunSettled(id, run),
+  });
+  const bots = new BotsService({
+    configRoot: f.root, cronStore: f.store, cronRuntime: f.runtime, wakeupRetryBackoffMs: [5],
+    sessions: {
+      newSession: async () => ({ id: 'home' }), rename: async () => null,
+      isSessionWorking: () => busy,
+      async deliverDelegation(target, request) {
+        assertEqual(target, 'home', 'no rerouting');
+        if (++attempts === 1) return { ok: false, error: 'temporary outage' };
+        deliveries.push(request);
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+    },
+  });
+  try {
+    const { bot } = await bots.create({ name: 'Ops' });
+    f.add('daily', { botId: bot.id, notificationPolicy: 'all_runs', reuseSession: true });
+    await bots.update({ id: bot.id, paused: true });
+    f.advance(120000);
+    assertEqual(f.store.listRuns().length, 0, 'automatic slots respect pause');
+    const sessionId = string((await f.runtime.runNow('daily')).sessionId);
+    const complete = (turnId: string) => f.runtime.observeChat([{ sessionId, type: 'done', turnId }]);
+    const report = (id: number, text: string) => bots.observeReportEvent({ type: 'turnCompleted',
+      params: { sessionId: 'home', turnId: `delegation-report-${id}`, result: { stopReason: 'completed', finalText: text } } }, id => id);
+    complete('turn-1');
+    await waitFor(() => f.store.pendingBotReports().length === 1, 1000, 'paused report stored');
+    assertEqual(attempts, 0, 'no paused wakeup');
+    await bots.update({ id: bot.id, paused: false });
+    await waitFor(() => !!bots.get(bot.id)?.homeSessionId, 1000, 'home available');
+    await new Promise(resolve => setImmediate(resolve));
+    assertEqual(attempts, 0, 'no steer');
+    busy = false;
+    bots.observeChatEvents([{ type: 'done', sessionId: 'home' }]);
+    await waitFor(() => deliveries.length === 1, 3000, 'rejected delivery retried');
+    assertEqual(attempts, 2, 'single retry');
+    report(1, 'Decision needed: Which region?');
+    const decision = bots.listItems(bot.id)[0]!;
+    assertEqual(decision.purpose, 'decision', 'uses the decision lifecycle');
+    assertEqual(decision.question, 'Which region?', 'question extracted');
+    assertEqual((await f.runtime.runNow('daily')).sessionId, sessionId, 'same chat');
+    complete('turn-1');
+    assertEqual(f.runtime.suppressCompletion(String(sessionId), false, 'turn-1'), true, 'late terminal keeps its original policy');
+    await new Promise(resolve => setImmediate(resolve));
+    assertEqual(f.store.listRuns()[0]?.status, 'running', 'old receipt cannot settle current run');
+    complete('turn-2');
+    await waitFor(() => deliveries.length === 2, 1000, 'new report');
+    report(1, 'Result');
+    assertEqual(f.store.pendingBotReports().length, 1, 'old report cannot acknowledge current one');
+    report(2, 'Clean');
+    assertEqual(bots.listItems(bot.id).find(i => i.id === decision.id)?.status, 'needs_you', 'prior decision retained');
+    bots.upsertItem({ id: decision.id, botId: bot.id, status: 'done', note: 'West', noteRole: 'user', expectedUpdatedAt: decision.updatedAt });
+    report(1, 'Decision needed: Which region?');
+    assertEqual(bots.listItems(bot.id).filter(i => i.status === 'needs_you').length, 0, 'answered decision stays closed');
+    assertEqual(f.store.listRuns().length, 2, 'reports never schedule a run');
+  } finally {
+    await f.runtime.close();
+    await bots.close();
+  }
+});
+
+h.test('a prolonged report outage leaves a review card until delivery, without retrying execution', async () => {
+  let attempts = 0;
+  const f = fixture({
+    resolveBot: id => bots.get(id),
+    onBotRunStarted: (id, run) => bots.onAutomationRunStarted(id, run),
+    onBotRunSettled: (id, run) => bots.onAutomationRunSettled(id, run),
+  });
+  const bots = new BotsService({
+    configRoot: f.root, cronStore: f.store, cronRuntime: f.runtime, wakeupRetryBackoffMs: [5],
+    sessions: {
+      newSession: async () => ({ id: 'home' }), rename: async () => null,
+      async deliverDelegation() {
+        if (++attempts <= 3) throw new Error('Offline');
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+    },
+  });
+  try {
+    const { bot } = await bots.create({ name: 'Ops' });
+    f.add('patrol', { botId: bot.id, notificationPolicy: 'all_runs' });
+    const { sessionId } = await f.runtime.runNow('patrol');
+    f.runtime.observeChat([{ type: 'done', sessionId: string(sessionId) }]);
+    await waitFor(() => attempts === 4, 1500, 'retry admitted');
+    assertEqual(bots.listItems(bot.id)[0]?.status, 'needs_you', 'outage is visible until a receipt arrives');
+    assertEqual(f.store.pendingBotReports().length, 1, 'admission alone is not a receipt');
+    bots.observeReportEvent({ type: 'turnCompleted', params: { sessionId: 'home', turnId: 'delegation-report-1',
+      result: { stopReason: 'completed', finalText: '需要你确认：是否继续？' } } }, id => id);
+    const items = bots.listItems(bot.id);
+    assertEqual(items.length, 1, 'same ledger row');
+    assertEqual(items[0]?.question, '是否继续？', 'the actual decision replaces the temporary alert');
+    assertEqual(f.store.pendingBotReports().length, 0, 'receipt recorded');
+    assertEqual(f.sent.length, 1, 'only one scheduled execution');
+  } finally {
+    await f.runtime.close();
+    await bots.close();
+  }
+});
+
+h.test('restart recovers the original owner, skips acknowledged history and reports startup failures without fabricated links', async () => {
+  const deliveries: DelegationDeliveryRequest[] = [];
+  const f = fixture({
+    newSession: async () => { throw new Error('Workspace unavailable'); },
+    resolveBot: id => bots.get(id),
+    onBotRunSettled: (id, run) => bots.onAutomationRunSettled(id, run),
+  });
+  const bots = new BotsService({
+    configRoot: f.root, cronStore: f.store, cronRuntime: f.runtime,
+    sessions: {
+      newSession: async () => ({ id: 'original-home' }), rename: async () => null,
+      readStoredHistory: async (): Promise<Json> => ({ messages: [
+        { role: 'user', turnId: 'saved', localRender: { reportRunId: 1, reportOnly: true, botWorkerWakeup: true } },
+        { role: 'assistant', turnId: 'saved', isFinalReply: true, text: 'Summary already delivered' },
+      ] }),
+      async deliverDelegation(target, request) {
+        assertEqual(target, 'original-home', 'delivered to original owner');
+        deliveries.push(request);
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+    },
+  });
+  try {
+    const { bot } = await bots.create({ name: 'Original' });
+    const other = (await bots.create({ name: 'New owner' })).bot;
+    f.add('daily', { botId: bot.id, reuseSession: true });
+    const oldTask = f.store.getTask('daily')!;
+    const first = f.store.createRun('daily', 'Before', 'scheduled', bot.id, 'all_runs');
+    f.store.bindSession(first.runId, 'shared');
+    f.store.finishRun(first.runId, 'success', 90, null, 'Saved result');
+    const second = f.store.createRun('daily', 'Before', 'scheduled', bot.id);
+    f.store.bindSession(second.runId, 'shared');
+    f.add('daily', { botId: other.id, reuseSession: true });
+    f.store.setTaskSession('daily', 'shared', oldTask);
+    assertEqual(f.store.getTask('daily')?.sessionId, null, 'late bind rejected after owner change');
+    f.runtime.start();
+    await waitFor(() => deliveries.length > 0, 1000, 'restart delivery');
+    assertEqual(deliveries[0]?.reportRunId, second.runId, 'stored answer not redelivered');
+    assertEqual(bots.listItems(other.id).length, 0, 'no cross-owner item');
+    assertEqual((await bots.activity({ id: other.id })).automations[0]?.lastRun, null, 'no cross-owner history');
+    assertDeepEqual(f.store.listRuns({}, other.id), [], 'no prior media candidates for the new owner');
+    assertEqual(bots.listItems(bot.id).find(item => item.id === `run-${second.runId}`)?.needsYouReason, 'automation_failed', 'interrupted run needs attention');
+    bots.observeReportEvent({ type: 'turnCompleted', params: { sessionId: 'original-home', turnId: 'delegation-report-2',
+      result: { stopReason: 'completed', finalText: 'Interrupted' } } }, id => id);
+    assertEqual(f.store.pendingBotReports().length, 0, 'restart queue drained');
+    f.add('offline', { botId: bot.id });
+    assertEqual((await f.runtime.runNow('offline')).ok, false, 'caller sees startup failure');
+    await waitFor(() => deliveries.length === 2, 1000, 'startup failure delivered');
+    assertDeepEqual(bots.listItems(bot.id).find(i => i.id === 'run-3')?.linkedSessionIds, [], 'no placeholder');
+    assert(!deliveries[1]?.systemReminders?.some(row => row.includes('::created-thread')), 'no placeholder link');
+  } finally {
+    await f.runtime.close();
+    await bots.close();
+  }
+});
+
 h.test('cron slots honor timezone and precision without replaying the boundary', async () => {
   const after = Date.parse('2026-09-08T00:00:00Z');
   assertEqual(nextScheduledSlot('0 9 * * *', 'Asia/Shanghai', after), Date.parse('2026-09-08T01:00:00Z'), 'named timezone');
@@ -674,7 +933,7 @@ h.test('reused scheduled tasks keep one conversation across runs, sync config an
   assertDeepEqual(stamps.map(stamp => object(stamp).runId), [1, 2, 3], 'each trigger message carries its own runId');
 
   // Pruning finished runs does not forget the task's bound session.
-  f.store.pruneRuns({ taskId: 'daily-reuse', before: Date.now() + 10_000 });
+  f.store.pruneRuns({ taskId: 'daily-reuse', before: f.now() + 10_000 });
   assertEqual(f.store.listRuns({ taskId: 'daily-reuse' }).length, 0, 'runs pruned');
   assertEqual(f.store.getTask('daily-reuse')?.sessionId, 'session-1', 'bound session survives pruneRuns');
   assertEqual(f.store.hasRunSession('session-1'), true, 'hasRunSession recognizes bound task session after prune');

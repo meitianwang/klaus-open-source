@@ -1354,7 +1354,7 @@ function NeedsYouCard({
           <button
             type="button"
             className={styles.sessionLinkChip}
-            onClick={() => jumpFromBotToSession(linkedInfo.id, bot.id)}
+            onClick={() => jumpFromBotToSession(linkedInfo.id, bot.id, item)}
           >
             <span>
               {linkedInfo.channelName
@@ -1372,7 +1372,7 @@ function NeedsYouCard({
           <button
             type="button"
             className={styles.inlineReplyBtn}
-            onClick={() => jumpFromBotToSession(linkedSessionId, bot.id)}
+            onClick={() => jumpFromBotToSession(linkedSessionId, bot.id, item)}
           >
             {t(isApprovalWait ? 'bots_home_open_to_approve' : 'bots_home_open_to_respond')}
           </button>
@@ -1462,7 +1462,7 @@ function NeedsYouCard({
           <button
             type="button"
             className={styles.panelSubtleBtn}
-            onClick={() => jumpFromBotToSession(linkedSessionId, bot.id)}
+            onClick={() => jumpFromBotToSession(linkedSessionId, bot.id, item)}
           >
             {t('bots_card_enter_session')}
           </button>
@@ -1925,7 +1925,7 @@ function BotItemsTabContent({
                             key={sid}
                             type="button"
                             className={styles.sessionLinkChip}
-                            onClick={() => jumpFromBotToSession(sid, bot.id)}
+                            onClick={() => jumpFromBotToSession(sid, bot.id, item)}
                           >
                             {hostLabel && (
                               <span>
@@ -1972,6 +1972,12 @@ function BotItemsTabContent({
                             <Icon name="row-close-x" size={12} />
                           </button>
                         </div>
+                        {item.linkedAutomationIds.length > 0 && item.linkedSessionIds.map(sid => (
+                          <button key={sid} type="button" className={styles.sessionLinkChip}
+                            onClick={() => jumpFromBotToSession(sid, bot.id, item)}>
+                            {t('bots_card_enter_session')}
+                          </button>
+                        ))}
                         {item.updatedAt > 0 && (
                           <span className={styles.panelMetaTime}>{formatRelativeShort(item.updatedAt, locale)}</span>
                         )}

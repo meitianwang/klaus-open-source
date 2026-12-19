@@ -294,6 +294,9 @@ export interface DelegationDeliveryRequest {
   external?: boolean;
   /** Internal Bot coordinator wakeup; activates the Bot turn without rendering a user bubble. */
   botWorkerWakeup?: boolean;
+  /** A scheduled result must get a dedicated text-only turn, never a steer. */
+  reportRunId?: number;
+  reportSessionId?: string;
   /** Model-visible text: the delegation envelope wrapping the sender's prompt. */
   text: string;
   /** What the recipient's owner sees in its transcript and queue. */
@@ -5673,7 +5676,9 @@ export class SessionService {
           ...(request.friendStatus ? { friendStatus: request.friendStatus } : {}),
           ...(request.statusDetail !== undefined ? { statusDetail: request.statusDetail } : {}) }
       : request.botWorkerWakeup === true
-        ? { botWorkerWakeup: true, ...attachmentMetadata }
+        ? { botWorkerWakeup: true, ...attachmentMetadata,
+            ...(request.reportRunId ? { reportOnly: true, reportRunId: request.reportRunId,
+              ...(request.reportSessionId ? { reportSessionId: request.reportSessionId } : {}) } : {}) }
         : request.initialInput === true ? { ...initialMetadata,
             ...peerBotMetadata,
             ...(initialAttachments?.length ? { attachments: initialAttachments.map(item => ({ ...item })) } : {}) }
@@ -5688,8 +5693,14 @@ export class SessionService {
       if (this.isKnownArchived(targetId)) {
         return { ok: false, archived: true, error: this.archivedError().message };
       }
+      if (request.reportRunId && (this.deps.state.isWorking(targetId) || this.startingTurns.has(targetId)
+          || this.hostedTurns.has(targetId) || this.clientQueueDispatching.has(targetId)
+          || this.clientQueue.peek(targetId)?.items.some(row => row.dispatching || !row.pausedReason))) {
+        return { ok: false, error: 'The report must wait for an idle conversation.' };
+      }
       if (this.deps.state.isWorking(targetId)) {
         const priorTurnId = this.deps.state.runningSubmissionId(targetId);
+        if (priorTurnId?.startsWith('delegation-report-')) return { ok: false, error: 'A scheduled report is in progress.' };
         const steered = await this.steerDelegation(targetId, text, request.displayText ?? text, deliveryMetadata, undefined, undefined, undefined, inlineMedia, deliveryReminders);
         if (steered.ok || steered.unconfirmed || steered.removed) {
           return delegatedSteerResult(steered, archived, overridesRequested, lead);
@@ -5762,7 +5773,7 @@ export class SessionService {
         // distinguishable from one a human typed — in logs and in any future
         // turn-origin-aware surface. No admission token: a delegated turn does not
         // claim `hostedTurns` ownership the way an IM turn does.
-        const submissionId = `delegation-${randomMessageId()}`;
+        const submissionId = request.reportRunId ? `delegation-report-${request.reportRunId}` : `delegation-${randomMessageId()}`;
         const turnOptions = delegationTurnOptions(request, deliveryMetadata);
         const startedTurnId = await this.startTurn(client, targetId, engineId, input, turnOptions, undefined, submissionId);
         acceptedScopedTurn = true;
@@ -5907,6 +5918,9 @@ export class SessionService {
     }
     const targetTurnId = this.deps.state.runningSubmissionId(rendererId);
     if (!targetTurnId) return { ok: false, error: 'The running turn has no identity. Please retry after its state refreshes.' };
+    if (targetTurnId.startsWith('delegation-report-')) {
+      return { ok: false, refusalCode: 'active-turn-not-steerable', error: 'Queue this message until the scheduled report finishes.' };
+    }
     const expectedTurnId = payload.expectedTurnId ?? metadata?.expectedTurnId;
     if (expectedTurnId !== undefined && (typeof expectedTurnId !== 'string'
       || expectedTurnId !== targetTurnId && (payload.expectedTurnId !== undefined

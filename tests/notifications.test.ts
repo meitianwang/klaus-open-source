@@ -433,9 +433,9 @@ h.test('mobileOutcome receives session title, authFailed and channelDelivered fl
   f.start('turn-1'); f.finish('auth_failed', 'Token expired', 'turn-1');
   assertDeepEqual(f.mobileDetails[0], { id: 'thread', turnId: 'turn-1', failed: true, options: { title: 'Fix mobile push', authFailed: true } }, 'auth_failed carries authFailed and title');
   f.service.cronOutcome({ sessionId: 'cron-1', taskName: 'Daily digest', status: 'success', error: null, reply: 'All good', hasChannelBinding: true });
-  assertDeepEqual(f.mobileDetails[1], { id: 'cron-1', turnId: 'cron', failed: false, options: { title: 'Daily digest', channelDelivered: true } }, 'channel-bound cron success marks channelDelivered');
+  assertDeepEqual(f.mobileDetails[1], { id: 'cron-1', turnId: 'cron', failed: false, options: { title: 'Daily digest', previewText: 'All good', channelDelivered: true } }, 'channel-bound cron success marks channelDelivered');
   f.service.cronOutcome({ sessionId: 'cron-2', taskName: 'Daily digest', status: 'failed', error: 'boom', reply: '', hasChannelBinding: true });
-  assertDeepEqual(f.mobileDetails[2], { id: 'cron-2', turnId: 'cron', failed: true, options: { title: 'Daily digest' } }, 'channel-bound cron failure does not suppress mobile push');
+  assertDeepEqual(f.mobileDetails[2], { id: 'cron-2', turnId: 'cron', failed: true, options: { title: 'Daily digest', previewText: 'boom' } }, 'channel-bound cron failure does not suppress mobile push');
 });
 h.test('cron failure notifications turn raw RPC OAuth errors into actionable localized copy', () => {
   const f = fixture();

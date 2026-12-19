@@ -31,6 +31,7 @@ import {
 import {
   CHANNEL_ROWS,
   formatCronSessionTitle,
+  cronHistoryRows,
   isModuleGroupOpen,
   reconcileModuleExpansionOnSessions,
   toggleModuleGroupExpansion,
@@ -198,6 +199,20 @@ describe('two-level primary rail navigation', () => {
     }
     expect(formatCronSessionTitle({ updatedAt })).toBe('12-17 18:42')
     expect(formatCronSessionTitle({ updatedAt: 0 })).toBe('—')
+  })
+  test('reused chats show each recorded local trigger once and only the latest row carries indicators', () => {
+    const session = { id: 'shared', taskId: 't', title: 'old', updatedAt: 1, working: true, waitingInput: false, unread: true }
+    const task = { id: 't', reuseSession: true, schedule: '* * * * *', prompt: '', enabled: true }
+    const latest = { taskId: 't', id: 2, sessionId: 'shared', startedAt: new Date(2026, 11, 19, 10, 5).getTime() }
+    const rows = cronHistoryRows(task, [session], [
+      latest, latest, { ...latest, id: 3, sessionId: 'archived' }, { ...latest, id: 4, sessionId: '' },
+      { ...latest, id: 1, startedAt: latest.startedAt - 3600000 }, { ...latest, id: 5, startedAt: 0 },
+    ])
+    expect(rows.map(row => [row.title, row.working, row.unread])).toEqual([
+      ['12-19 10:05', true, true], ['12-19 09:05', false, false], ['—', false, false],
+    ])
+    expect(cronHistoryRows(task, [session], [])).toEqual([session])
+    expect(cronHistoryRows({ ...task, reuseSession: false }, [session], [latest])).toEqual([session])
   })
 
   test('index.html mounts the topbar section title and omits duplicate settings from user-menu', () => {
@@ -799,5 +814,4 @@ describe('chat rail restoration across Bot and module switches', () => {
     })
   })
 })
-
 

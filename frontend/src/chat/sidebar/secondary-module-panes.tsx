@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
 import { Icon } from '../../components/Icon'
-import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, cronRunErrorText, sortTasksFlat, type CronStatus, type CronTask } from '../../pages/cron/data'
+import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, cronRunErrorText, sortTasksFlat, type CronStatus, type CronTask, type CronRun } from '../../pages/cron/data'
 import { isChannelConfigured, type ChannelPresentationState } from '../../pages/channels/channel-state'
 import { MEMORY_DREAM_EVENT, getSelectedMemoryFile, normalizeMemorySelectionKey, selectMemoryFile, subscribeMemorySelection, getCurrentDream, type DreamRun } from '../../pages/memory/data'
 import '../../pages/team-collaboration/i18n'
@@ -100,6 +100,7 @@ interface CronSyncState {
 }
 
 export interface CronSessionItem {
+  runId?: number
   id: string
   taskId: string
   title: string
@@ -214,6 +215,37 @@ export function formatCronSessionTitle(session: Pick<SessionInfo, 'createdAt' | 
   if (!Number.isFinite(date.getTime()) || timestampMs <= 0) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+type SidebarRun = Pick<CronRun, 'taskId' | 'sessionId' | 'startedAt'> & { id: number }
+
+export function cronHistoryRows(task: CronTask, sessions: CronSessionItem[], runs: SidebarRun[]) {
+  const bySession = new Map<string, SidebarRun[]>()
+  const seen = new Set<number>()
+  for (const run of runs) {
+    if (run.taskId !== task.id || !run.sessionId || !Number.isSafeInteger(run.id) || seen.has(run.id)) continue
+    seen.add(run.id)
+    const rows = bySession.get(run.sessionId) ?? []
+    rows.push(run)
+    bySession.set(run.sessionId, rows)
+  }
+  // Only the live session catalog can authorize a navigable row. Pruned
+  // histories retain a single session fallback, including legacy chats.
+  const uniqueSessions = new Map(sessions.map(session => [session.id, session]))
+  return [...uniqueSessions.values()].flatMap(session => {
+    const history = bySession.get(session.id)
+    if (!history || (!task.reuseSession && history.length === 1)) return [session]
+    history.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0) || b.id - a.id)
+    return history.map((run, index) => ({
+      ...session,
+      runId: run.id,
+      updatedAt: run.startedAt || 0,
+      title: formatCronSessionTitle({ createdAt: run.startedAt, updatedAt: 0 }),
+      working: index === 0 && session.working,
+      unread: index === 0 && session.unread,
+      waitingInput: index === 0 && session.waitingInput,
+    }))
+  }).sort((a, b) => b.updatedAt - a.updatedAt || (b.runId ?? 0) - (a.runId ?? 0))
 }
 
 function readInitialCronSessionsSnapshot(): CronSessionsSnapshot {
@@ -410,6 +442,34 @@ function CronSecondaryPane() {
   const [openEmptyTaskId, setOpenEmptyTaskId] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<{ taskId: string; x: number; y: number } | null>(null)
   const expansionMap = useModuleGroupExpansion('cron')
+  const [history, setHistory] = useState(new Map<string, SidebarRun[]>())
+  const [selectedRun, setSelectedRun] = useState<number>()
+  const historyVersion = JSON.stringify(Object.values(sessionsSnap.sessionsByTask).flat()
+    .map(item => [item.id, item.working]))
+  useEffect(() => {
+    const api = window.klaus?.settings?.cron
+    if (!api?.runs || historyVersion === '[]') return
+    let disposed = false
+    const load = async () => {
+      const rows = new Map<string, SidebarRun[]>()
+      const limit = 1000
+      let offset = 0
+      while (!disposed) {
+        const page = await api.runs({ limit, offset }) as SidebarRun[]
+        if (!Array.isArray(page)) return
+        for (const { id, sessionId, taskId, startedAt } of page) {
+          const group = rows.get(taskId) ?? []
+          group.push({ id, sessionId, taskId, startedAt })
+          rows.set(taskId, group)
+        }
+        offset += page.length
+        if (page.length < limit) break
+      }
+      if (!disposed) setHistory(rows)
+    }
+    void load().catch(error => console.warn('Scheduled history unavailable', error))
+    return () => { disposed = true }
+  }, [historyVersion, tasks])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -518,11 +578,12 @@ function CronSecondaryPane() {
     window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SELECT_EMPTY_EVENT, { detail: { taskId: null } }))
   }
 
-  const switchCronSession = (sessionId: string) => {
+  const switchCronSession = (sessionId: string, runId?: number) => {
+    setSelectedRun(runId)
     setOpenEmptyTaskId(null)
     setSelectedEmptyTaskId(null)
     window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SELECT_EMPTY_EVENT, { detail: { taskId: null } }))
-    void (window as unknown as { klausSwitchSession?: (id: string) => Promise<void> | void }).klausSwitchSession?.(sessionId)
+    void window.klausSwitchSession?.(sessionId, runId)
   }
 
   const handleTaskGroupClick = (taskId: string, taskSessions: CronSessionItem[]) => {
@@ -647,7 +708,9 @@ function CronSecondaryPane() {
         ) : (
           <>
             {visibleTasks.map(task => {
-              const taskSessions = sessionsSnap.sessionsByTask[task.id] || []
+              const taskSessions = cronHistoryRows(task, sessionsSnap.sessionsByTask[task.id] || [], history.get(task.id) ?? [])
+              const current = taskSessions.find(row => row.id === sessionsSnap.activeSessionId && row.runId === selectedRun)
+                ?? taskSessions.find(row => row.id === sessionsSnap.activeSessionId)
               const running = status.running.includes(task.id) || taskSessions.some(s => s.working)
               const isOpen = isModuleGroupOpen(expansionMap, task.id, taskSessions.length > 0, openEmptyTaskId)
               const hasActiveSession = !sessionsSnap.inSetupView && taskSessions.some(s => s.id === sessionsSnap.activeSessionId)
@@ -682,19 +745,20 @@ function CronSecondaryPane() {
                       {taskSessions.length === 0 ? (
                         <div className={styles.subEmpty}>{t('ch_no_sessions_short')}</div>
                       ) : taskSessions.map(item => {
-                        const isCurrent = !sessionsSnap.inSetupView && sessionsSnap.activeSessionId === item.id
+                        const isCurrent = !sessionsSnap.inSetupView && current === item
+                        const rowKey = `cron:${task.id}:${item.id}${item.runId ? `:${item.runId}` : ''}`
                         const dotClass = (item.working || item.waitingInput || item.unread)
                           ? `${styles.dot} ${item.working ? styles.dotBusy : styles.dotAttn}`
                           : null
                         return (
                           <SecondarySessionSubRow
-                            key={item.id}
+                            key={rowKey}
                             sessionId={item.id}
-                            rowKey={`cron:${task.id}:${item.id}`}
+                            rowKey={rowKey}
                             title={item.title}
                             active={isCurrent}
                             dotClassName={dotClass}
-                            onSelect={() => switchCronSession(item.id)}
+                            onSelect={() => switchCronSession(item.id, item.runId)}
                           />
                         )
                       })}

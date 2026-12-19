@@ -300,6 +300,7 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     // 5. Failed scheduled runs raise a `needs_you` item with `automation_failed` reason;
     //    starting a retry clears `needs_you` -> `working` before send, and succeeded runs resolve it.
     service.onAutomationRunSettled(opsBot.id, {
+      runId: 41, startedAt: 41000, botId: opsBot.id, reply: '', notificationPolicy: 'failed_runs_only',
       taskId: 'cron-nightly',
       taskName: 'Nightly health check',
       sessionId: 'cron-session-1',
@@ -311,18 +312,20 @@ test('BotsService enforces pause gates, work item lifecycle, channel preemption,
     assert.equal(cronItem?.needsYouReason, 'automation_failed');
 
     service.onAutomationRunStarted(opsBot.id, {
+      runId: 42, startedAt: 42000,
       taskId: 'cron-nightly',
       taskName: 'Nightly health check',
       sessionId: 'cron-session-2',
       triggerType: 'manual',
     });
-    const retryingCronItem = service.listItems(opsBot.id).find(i => i.linkedAutomationIds.includes('cron-nightly'));
+    const retryingCronItem = service.listItems(opsBot.id).find(i => i.id === 'run-42');
     assert.equal(retryingCronItem?.status, 'working');
     assert.equal(retryingCronItem?.question, null);
     assert.equal(retryingCronItem?.needsYouReason, undefined);
     assert.deepEqual(retryingCronItem?.linkedSessionIds, ['cron-session-2']);
 
     service.onAutomationRunSettled(opsBot.id, {
+      runId: 42, startedAt: 42000, botId: opsBot.id, reply: '', notificationPolicy: 'failed_runs_only',
       taskId: 'cron-nightly',
       taskName: 'Nightly health check',
       sessionId: 'cron-session-2',
@@ -6101,6 +6104,7 @@ test('Bot scheduled tasks run as isolated automation workers across first run, r
     // 5. Soft tool error on retry (`status: 'success', error: '...'`) does not clear an open `needs_you` card;
     //    only a clean `status: 'success', error: null` auto-resolves it.
     restartedBots.onAutomationRunSettled(bot.id, {
+      runId: 51, startedAt: 51000, botId: bot.id, reply: '', notificationPolicy: 'failed_runs_only',
       taskId: 'ops-daily-reuse',
       taskName: 'Daily Reuse Patrol',
       sessionId: reusedId,
@@ -6112,6 +6116,7 @@ test('Bot scheduled tasks run as isolated automation workers across first run, r
       'needs_you',
     );
     restartedBots.onAutomationRunSettled(bot.id, {
+      runId: 52, startedAt: 52000, botId: bot.id, reply: '', notificationPolicy: 'failed_runs_only',
       taskId: 'ops-daily-reuse',
       taskName: 'Daily Reuse Patrol',
       sessionId: reusedId,
@@ -6123,6 +6128,7 @@ test('Bot scheduled tasks run as isolated automation workers across first run, r
       'needs_you',
     );
     restartedBots.onAutomationRunSettled(bot.id, {
+      runId: 53, startedAt: 53000, botId: bot.id, reply: '', notificationPolicy: 'failed_runs_only',
       taskId: 'ops-daily-reuse',
       taskName: 'Daily Reuse Patrol',
       sessionId: reusedId,

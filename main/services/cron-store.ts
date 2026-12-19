@@ -28,6 +28,24 @@ CREATE INDEX IF NOT EXISTS idx_cron_runs_started ON cron_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cron_runs_task ON cron_runs(task_id);
 `;
 const TASK_COLUMNS = 'id,name,description,schedule,prompt,enabled,thinking,delete_after_run,timezone,channel_binding,created_by,notification_policy,model,workdir,workspace_id,permission_preset,execution_mode,bot_id,reuse_session,session_id,created_at,updated_at';
+export interface BotRunReport {
+  recovered?: boolean;
+  botId: string;
+  taskId: string;
+  taskName: string;
+  runId: number;
+  sessionId: string;
+  startedAt: number;
+  status: 'success' | 'failed' | 'stopped';
+  error: string | null;
+  reply: string;
+  notificationPolicy: string;
+}
+
+export function shouldReportRun(run: Pick<BotRunReport, 'status' | 'error' | 'notificationPolicy'>): boolean {
+  return run.status !== 'stopped' && (run.status === 'failed' || !!run.error || run.notificationPolicy === 'all_runs');
+}
+
 export const CRON_EXECUTION_MODES = ['default', 'orchestrate', 'parallel'] as const;
 export type CronExecutionMode = typeof CRON_EXECUTION_MODES[number];
 export const CRON_PERMISSION_PRESETS = ['default', 'auto', 'bypassPermissions'] as const satisfies readonly PermissionPreset[];
@@ -35,6 +53,12 @@ export type CronPermissionPreset = typeof CRON_PERMISSION_PRESETS[number];
 // Pre-notification-policy databases miss the column; CREATE TABLE IF NOT EXISTS
 // cannot add it, so every operation migrates first (cheap PRAGMA check).
 function ensureColumns(db: DatabaseSync): void {
+  const runColumns = db.prepare('PRAGMA table_info(cron_runs)').all();
+  // A NULL owner marks pre-snapshot history. Migrations may resume after any statement.
+  for (const name of ['owner_bot', 'report_policy', 'report_reply']) {
+    if (!runColumns.some(column => column.name === name)) db.exec(`ALTER TABLE cron_runs ADD COLUMN ${name} TEXT`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_cron_pending_reports ON cron_runs(id) WHERE report_policy IS NOT NULL');
   const columns = db.prepare('PRAGMA table_info(cron_tasks)').all() as Array<{ name: string }>;
   if (!columns.some(column => column.name === 'notification_policy')) {
     db.exec("ALTER TABLE cron_tasks ADD COLUMN notification_policy TEXT");
@@ -179,9 +203,14 @@ export class CronStore {
       return ids;
     });
   }
-  setTaskSession(taskId: string, sessionId: string): void {
+  setTaskSession(taskId: string, sessionId: string, expectedTask?: JsonObject): void {
     if (!taskId || !sessionId) return;
     this.operation(true, db => {
+      if (expectedTask) {
+        const current = db.prepare('SELECT bot_id,workdir,workspace_id FROM cron_tasks WHERE id=?').get(taskId);
+        if (!current || optional(current.bot_id) !== expectedTask.botId || optional(current.workdir) !== expectedTask.workdir
+            || optional(current.workspace_id) !== expectedTask.workspaceId) return;
+      }
       db.prepare('UPDATE cron_tasks SET session_id=? WHERE id=? AND reuse_session=1').run(sessionId, taskId);
     });
   }
@@ -231,6 +260,11 @@ export class CronStore {
         || optional(existing?.workspace_id) !== workspaceId
         || optional(existing?.bot_id) !== botId
       );
+      if (existing && optional(existing.bot_id) !== botId) {
+        // Freeze legacy ownership before replacing the only record of it.
+        db.prepare('UPDATE cron_runs SET owner_bot=? WHERE task_id=? AND owner_bot IS NULL')
+          .run(optional(existing.bot_id) ?? '', id);
+      }
       // Session location and Bot ownership are fixed at creation, so changing
       // them or disabling reuse rotates the bound conversation on the next run.
       const boundSessionId = reuseSession && !targetChanged ? optional(existing?.session_id) : null;
@@ -272,11 +306,15 @@ export class CronStore {
       return { deleted, sessionCount };
     });
   }
-  listRuns(filters: JsonObject = {}): JsonObject[] {
+  listRuns(filters: JsonObject = {}, ownerBotId?: string): JsonObject[] {
     return this.operation(false, db => {
       const where: string[] = [], values: SQLInputValue[] = [];
       const taskId = string(filters.taskId), status = string(filters.status);
       if (taskId) { where.push('task_id=?'); values.push(taskId); }
+      if (ownerBotId) {
+        where.push('COALESCE(owner_bot, (SELECT bot_id FROM cron_tasks WHERE id=cron_runs.task_id))=?');
+        values.push(ownerBotId);
+      }
       if (status === 'failed') where.push("(status='failed' OR (status='success' AND COALESCE(error,'')!=''))");
       else if (status === 'success') where.push("status='success' AND COALESCE(error,'')=''");
       else if (status) { where.push('status=?'); values.push(status); }
@@ -294,16 +332,36 @@ export class CronStore {
       return { pruned, sessionCount };
     });
   }
-  createRun(taskId: string, taskName: string, trigger: string): { runId: number; sessionId: string } {
+  createRun(taskId: string, taskName: string, trigger: string, ownerBot?: string, policy = 'failed_runs_only', now = Date.now()): { runId: number; sessionId: string } {
     return this.operation(true, db => {
-      const now = Date.now(), sessionId = `cron-run-${taskId}-${now}-${randomBytes(3).toString('hex')}`;
-      const row = db.prepare("INSERT INTO cron_runs(task_id,task_name,session_id,started_at,trigger_type,status) VALUES(?,?,?,?,?,'running')").run(taskId, taskName, sessionId, now, trigger);
+      const sessionId = `cron-run-${taskId}-${now}-${randomBytes(3).toString('hex')}`;
+      const owner = ownerBot ?? string(db.prepare('SELECT bot_id FROM cron_tasks WHERE id=?').get(taskId)?.bot_id);
+      const row = db.prepare(`INSERT INTO cron_runs(task_id,task_name,session_id,started_at,trigger_type,status,owner_bot,report_policy)
+        VALUES(?,?,?,?,?,'running',?,?)`).run(taskId, taskName, sessionId, now, trigger, owner, owner ? policy : null);
       return { runId: Number(row.lastInsertRowid), sessionId };
     });
   }
   bindSession(runId: number, sessionId: string): void { this.operation(true, db => { db.prepare('UPDATE cron_runs SET session_id=? WHERE id=?').run(sessionId, runId); }); }
-  finishRun(runId: number, status: string, durationMs: number, error: string | null = null): void {
-    this.operation(true, db => { db.prepare('UPDATE cron_runs SET finished_at=?,duration_ms=?,status=?,error=? WHERE id=?').run(Date.now(), durationMs, status, error, runId); });
+  finishRun(runId: number, status: string, durationMs: number, error: string | null = null, reply = ''): void {
+    this.operation(true, db => {
+      db.prepare(`UPDATE cron_runs SET finished_at=?,duration_ms=?,status=?,error=?,
+        report_reply=CASE WHEN report_policy IS NOT NULL THEN ? END WHERE id=? AND status='running'`)
+        .run(Date.now(), durationMs, status, error, reply.slice(-4000), runId);
+    });
+  }
+  pendingBotReports(): BotRunReport[] {
+    return this.operation(false, db => db.prepare(`SELECT * FROM cron_runs WHERE report_policy IS NOT NULL
+      AND status!='running' ORDER BY id`).all().map(row => ({
+      recovered: true, runId: Number(row.id), botId: string(row.owner_bot), taskId: string(row.task_id), taskName: string(row.task_name),
+      sessionId: string(row.session_id).startsWith('cron-run-') ? '' : string(row.session_id),
+      startedAt: Number(row.started_at), status: string(row.status) as BotRunReport['status'],
+      error: optional(row.error), reply: string(row.report_reply), notificationPolicy: string(row.report_policy),
+    })));
+  }
+  acknowledgeBotReport(runId: number): void {
+    this.operation(true, db => {
+      db.prepare('UPDATE cron_runs SET report_policy=NULL,report_reply=NULL WHERE id=?').run(runId);
+    });
   }
   reapStaleRuns(now = Date.now()): number {
     return this.operation(true, db => Number(db.prepare("UPDATE cron_runs SET status='failed',finished_at=started_at,duration_ms=0,error='interrupted (app restart)' WHERE status='running' AND started_at<?").run(now - 24 * 60 * 60_000).changes));
@@ -322,7 +380,7 @@ export class CronStore {
       const bound = db.prepare("SELECT bot_id FROM cron_tasks WHERE session_id=? AND bot_id IS NOT NULL AND bot_id!='' LIMIT 1").get(sessionId);
       if (bound && typeof bound.bot_id === 'string' && bound.bot_id.trim()) return bound.bot_id.trim();
       const fromRun = db.prepare(
-        "SELECT t.bot_id FROM cron_runs r JOIN cron_tasks t ON t.id=r.task_id WHERE r.session_id=? AND t.bot_id IS NOT NULL AND t.bot_id!='' ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
+        "SELECT COALESCE(r.owner_bot,t.bot_id) AS bot_id FROM cron_runs r JOIN cron_tasks t ON t.id=r.task_id WHERE r.session_id=? ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
       ).get(sessionId);
       return fromRun && typeof fromRun.bot_id === 'string' && fromRun.bot_id.trim() ? fromRun.bot_id.trim() : null;
     });

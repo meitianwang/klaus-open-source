@@ -44,6 +44,7 @@ export interface SecondarySidebarSyncContext {
     prompt?: string
     enabled: boolean
     deleteAfterRun?: boolean
+    reuseSession?: boolean
   }>
   reconcileChannels?: () => void
   detectChannelPrefix: (id: string, session: SessionInfo) => string | null
@@ -180,7 +181,7 @@ export function runSecondarySidebarSync(ctx: SecondarySidebarSyncContext): void 
   }
   orphanSessions.sort((a, b) => b.updatedAt - a.updatedAt)
   const cronPayload: CronSessionsSnapshot = {
-    tasks: ctx.cronTasks.map(task => ({ id: task.id, name: task.name ?? undefined, schedule: task.schedule, prompt: task.prompt ?? '', enabled: task.enabled, deleteAfterRun: task.deleteAfterRun })),
+    tasks: ctx.cronTasks.map(task => ({ id: task.id, name: task.name ?? undefined, schedule: task.schedule, prompt: task.prompt ?? '', enabled: task.enabled, deleteAfterRun: task.deleteAfterRun, reuseSession: task.reuseSession })),
     sessionsByTask,
     orphanSessions,
     activeSessionId: ctx.activeSessionId,

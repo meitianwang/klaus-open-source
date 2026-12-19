@@ -5841,11 +5841,19 @@ h.test('delegated wakeup and mid-turn steer append incremental Bot context only 
     pushed.length = 0;
     client.replySubmit('steer');
     state.markTurnRunning('thread', 'active-turn-2');
+    const report = { text: envelopeText, botWorkerWakeup: true, reportRunId: 42 };
+    assertEqual((await service.deliverDelegation('thread', report)).ok, false, 'scheduled reports never steer a busy conversation');
     assertEqual((await service.deliverDelegation('thread', { text: envelopeText, botWorkerWakeup: true })).ok, true, 'steered worker wakeup admitted');
     const workerSteer = rowAt(client.sentSubmit('steer'), 2, 'worker steer wakeup');
     client.emit('event', { type: 'rawSessionEvent', params: { sessionId: 'live', event: { submissionId: workerSteer.submissionId, steered: { applied: true } } } });
     const workerApplied = pushed.find(event => object(event)?.type === 'follow_up_status' && object(event)?.state === 'applied');
     assertEqual(object(workerApplied)?.delegation, undefined, 'steered worker wakeup suppresses live-delegation bubble');
+    state.clearTurnRunning('thread');
+    client.replySubmit('start-if-idle', 'delegation-report-42');
+    assertEqual((await service.deliverDelegation('thread', report)).ok, true, 'idle report admitted');
+    const reportTurn = object(client.sentSubmit('start-if-idle').at(-1))!;
+    assertEqual(reportTurn.submissionId, 'delegation-report-42', 'report submission is scoped to the run');
+    assertEqual(object(object(reportTurn.options)?.displayMetadata)?.reportOnly, true, 'engine receives the text-only restriction');
 
     // 5. History projection drops both explicit `botWorkerWakeup` user rows and historical persisted Worker wakeups carrying trailing `<system-reminder>`, while retaining genuine user & peer-delegation rows.
     const historicalWakeup = `${encodeDelegationEnvelope('任务「扫描本机剪辑工程与成片记录」已完成本轮处理：\n\n### 工程清单\n- demo', 'worker-legacy')}\n\n<system-reminder>\n### Dispatched Worker Conversations\n- demo\n</system-reminder>`;

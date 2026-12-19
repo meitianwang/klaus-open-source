@@ -1,0 +1,15 @@
+{
+  "reason": "Only reportable results wake the owning Bot. The duplicate preference adds the original chat to the eligible recipients.",
+  "cases": [
+    ["all_runs", "success", false, ["home"]],
+    ["all_runs", "success", true, ["run", "home"]],
+    ["all_runs", "failed", false, ["home"]],
+    ["all_runs", "failed", true, ["run", "home"]],
+    ["failed_runs_only", "success", false, []],
+    ["failed_runs_only", "success", true, []],
+    ["failed_runs_only", "failed", false, ["home"]],
+    ["failed_runs_only", "failed", true, ["run", "home"]],
+    ["failed_runs_only", "soft", false, ["home"]],
+    ["failed_runs_only", "soft", true, ["run", "home"]]
+  ]
+}

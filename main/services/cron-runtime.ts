@@ -4,7 +4,7 @@ import { presetRuntimePolicy } from '../../contracts/runtime-settings';
 import type { Json } from '../ipc/contract';
 import type { ClientEvent } from '../engine/protocol';
 import { CRON_EXECUTION_MODES, CRON_PERMISSION_PRESETS, CronStore, type CronExecutionMode } from './cron-store';
-import type { CronPermissionPreset } from './cron-store';
+import { shouldReportRun, type BotRunReport, type CronPermissionPreset } from './cron-store';
 import { object, string, errorMessage, type JsonObject, type ServicePush } from './service-types';
 
 export function nextScheduledSlot(schedule: string, timezone: string | null | undefined, after: number): number | null {
@@ -22,6 +22,8 @@ interface Running {
   task: JsonObject; runId: number; sessionId: string; startedAt: number; trigger: string;
   bound: boolean; cancelled: boolean; terminal: boolean; softError: string | null; reply: string;
   selfArchiveRequested: boolean;
+  suppressOriginal?: boolean;
+  turnIds: Set<string>;
   settle(outcome: Outcome): void; outcome: Promise<Outcome>; done: Promise<void>;
   ready: Promise<void>; readyResolve(): void; readyReject(error: unknown): void; interrupting?: Promise<void>;
 }
@@ -52,14 +54,16 @@ export interface CronRuntimeDeps {
   finished?(sessionId: string): void;
   notifyOutcome?(value: { sessionId: string; taskName: string; error: string | null; reply: string; status: 'success' | 'failed'; notificationPolicy?: string; hasChannelBinding?: boolean }): void;
   resolveBot?(botId: string): { id: string; name: string; tone: string; glyph: string; paused: boolean; botDir: string } | null;
-  onBotRunStarted?(botId: string, run: { taskId: string; taskName: string; sessionId: string; triggerType: string }): void;
-  onBotRunSettled?(botId: string, outcome: { taskId: string; taskName: string; sessionId: string; status: 'success' | 'failed' | 'stopped'; error: string | null }): void;
+  onBotRunStarted?(botId: string, run: { taskId: string; taskName: string; sessionId: string; triggerType: string; runId: number; startedAt: number }): void;
+  onBotRunSettled?(botId: string, outcome: BotRunReport): void;
+  duplicateBotNotifications?(): boolean;
   now?: () => number;
 }
 
 /** One clock and one run per task, sharing the desktop's sole engine owner. */
 export class CronRuntime {
   private readonly running = new Map<string, Running>();
+  private readonly settledTurns = new Map<string, boolean>();
   private readonly knownRunSessions = new Set<string>();
   private readonly startupInterruptedSessions = new Set<string>();
   private readonly now: () => number;
@@ -73,11 +77,35 @@ export class CronRuntime {
     for (const sessionId of this.deps.store.recoverInterruptedRunSessions()) {
       this.startupInterruptedSessions.add(sessionId);
     }
+    if (this.deps.onBotRunSettled) {
+      for (const report of this.deps.store.pendingBotReports()) this.publishReport(report);
+    }
     this.lastTick = this.now();
     this.timer = setInterval(() => {
       try { this.tick(); } catch (error) { this.deps.log(`scheduler: ${errorMessage(error)}`); }
     }, 1000);
     this.timer.unref();
+  }
+  private publishReport(report: BotRunReport): void {
+    try {
+      this.deps.onBotRunSettled?.(report.botId, report);
+    } catch (error) {
+      this.deps.log(`Bot report ${report.runId} pending: ${errorMessage(error)}`);
+    }
+  }
+  private suppressOriginal(entry: Running, outcome: Outcome): boolean {
+    const botId = string(entry.task.botId).trim();
+    if (!botId || !this.deps.resolveBot?.(botId)) return false;
+    return !shouldReportRun({ ...outcome, notificationPolicy: string(entry.task.notificationPolicy) })
+      || !this.deps.duplicateBotNotifications?.();
+  }
+  suppressCompletion(sessionId: string, failed: boolean, turnId?: string): boolean {
+    const cached = turnId && this.settledTurns.get(`${sessionId}\0${turnId}`);
+    if (typeof cached === 'boolean') return cached;
+    const entry = [...this.running.values()].find(run => run.bound && run.sessionId === sessionId);
+    if (turnId && entry?.turnIds.size && !entry.turnIds.has(turnId)) return false;
+    if (!entry) return false;
+    return entry.suppressOriginal ?? this.suppressOriginal(entry, { status: failed ? 'failed' : 'success', error: entry.softError });
   }
   wasInterruptedAtStartup(id: string): boolean {
     return Boolean(id && this.startupInterruptedSessions.has(id));
@@ -152,13 +180,14 @@ export class CronRuntime {
   private execute(task: JsonObject, trigger: string): Running {
     if (this.running.size >= 32) throw new Error('Too many scheduled tasks are running');
     const taskId = string(task.id), name = string(task.name) || taskId;
-    const row = this.deps.store.createRun(taskId, name, trigger);
+    const startedAt = this.now();
+    const row = this.deps.store.createRun(taskId, name, trigger, string(task.botId).trim(), string(task.notificationPolicy), startedAt);
     let settle!: (outcome: Outcome) => void;
     const outcome = new Promise<Outcome>(resolve => { settle = resolve; });
     let readyResolve!: () => void, readyReject!: (error: unknown) => void;
     const ready = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
     void ready.catch(() => {});
-    const entry: Running = { task, ...row, startedAt: this.now(), trigger, bound: false, cancelled: false,
+    const entry: Running = { task, ...row, startedAt, turnIds: new Set(), trigger, bound: false, cancelled: false,
       terminal: false, softError: null, reply: '', selfArchiveRequested: false, settle, outcome, done: Promise.resolve(), ready, readyResolve, readyReject };
     this.running.set(taskId, entry);
     // Runs carry no wall-clock deadline: a scheduled run lives until its session
@@ -178,6 +207,13 @@ export class CronRuntime {
   }
   private settle(entry: Running, outcome: Outcome): void {
     if (entry.terminal) return;
+    // Capture the setting once for the chat projection and the later cron notification.
+    const suppress = this.suppressOriginal(entry, outcome);
+    entry.suppressOriginal = suppress;
+    if (entry.turnIds.size) {
+      for (const id of entry.turnIds) this.settledTurns.set(`${entry.sessionId}\0${id}`, suppress);
+      while (this.settledTurns.size > 2048) this.settledTurns.delete(this.settledTurns.keys().next().value!);
+    }
     entry.terminal = true; entry.settle(outcome);
   }
   private async cancel(entry: Running, outcome: Outcome): Promise<void> {
@@ -253,13 +289,15 @@ export class CronRuntime {
             } } }));
         if (!string(row.id)) throw new Error('The scheduler did not receive a session identity');
         entry.sessionId = string(row.id);
-        if (reuseSession) this.deps.store.setTaskSession(taskId, entry.sessionId);
+        if (reuseSession) this.deps.store.setTaskSession(taskId, entry.sessionId, entry.task);
       }
       entry.bound = true;
       this.rememberRunSession(entry.sessionId);
       this.deps.store.bindSession(entry.runId, entry.sessionId);
       if (rawBotId) {
         this.deps.onBotRunStarted?.(rawBotId, {
+          runId: entry.runId,
+          startedAt: entry.startedAt,
           taskId,
           taskName,
           sessionId: entry.sessionId,
@@ -284,12 +322,20 @@ export class CronRuntime {
       await entry.interrupting;
     }
     try {
-      this.deps.store.finishRun(entry.runId, result.status, Math.max(0, this.now() - entry.startedAt), result.error);
+      this.deps.store.finishRun(entry.runId, result.status, Math.max(0, this.now() - entry.startedAt), result.error, entry.reply);
+      const botId = string(entry.task.botId).trim();
+      const suppress = entry.suppressOriginal;
+      if (botId) {
+        this.publishReport({
+          botId, taskId, taskName, runId: entry.runId, sessionId: entry.bound ? entry.sessionId : '',
+          startedAt: entry.startedAt, ...result, reply: entry.reply.slice(-4000), notificationPolicy: string(entry.task.notificationPolicy),
+        });
+      }
       if (entry.task.deleteAfterRun === true) this.deps.store.disableTask(taskId);
       // Manual startup failures already return `{ ok: false, error }` directly to
       // the caller (`runNow`), so pushing `cron:failed` as well would trigger a
       // duplicate error toast alongside the caller's own error notice.
-      if (result.error && !(entry.trigger === 'manual' && !entry.bound)) this.deps.push('cron:failed', { sessionId: entry.sessionId, taskId, taskName,
+      if (!suppress && result.error && !(entry.trigger === 'manual' && !entry.bound)) this.deps.push('cron:failed', { sessionId: entry.sessionId, taskId, taskName,
         detail: result.error.split('\n')[0] ?? '', soft: result.status === 'success',
         ...(typeof entry.task.model === 'string' && entry.task.model ? { model: entry.task.model } : {}) });
       let selfArchived = false;
@@ -302,8 +348,8 @@ export class CronRuntime {
         }
       }
       this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}${selfArchived ? ' archived=true' : ''}`);
-      if (!this.closed && result.status !== 'stopped' && !selfArchived) {
-        this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply,
+      if (!suppress && !this.closed && result.status !== 'stopped' && !selfArchived && (!botId || entry.bound)) {
+        this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply || (botId ? taskName : ''),
           notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,
           hasChannelBinding: Boolean(entry.task.channelBinding) });
       }
@@ -311,16 +357,6 @@ export class CronRuntime {
         const text = result.status === 'failed' ? `Scheduled task ${taskName} failed: ${result.error}` : entry.reply.trim();
         if (text && this.deps.deliver) await this.deps.deliver(entry.task.channelBinding, text);
         else if (text) this.deps.log(`run ${entry.runId}: messaging channel delivery is unavailable`);
-      }
-      const rawBotId = typeof entry.task.botId === 'string' && entry.task.botId.trim() ? entry.task.botId.trim() : null;
-      if (rawBotId) {
-        this.deps.onBotRunSettled?.(rawBotId, {
-          taskId,
-          taskName,
-          sessionId: entry.sessionId,
-          status: result.status,
-          error: result.error,
-        });
       }
     } finally {
       this.running.delete(taskId);
@@ -331,6 +367,9 @@ export class CronRuntime {
     for (const raw of events) {
       const event = object(raw), entry = [...this.running.values()].find(run => run.bound && run.sessionId === event.sessionId);
       if (!entry || entry.terminal) continue;
+      const turnId = string(event.turnId);
+      if (turnId && (this.settledTurns.has(`${entry.sessionId}\0${turnId}`) || entry.turnIds.size && !entry.turnIds.has(turnId))) continue;
+      if (turnId && (event.type === 'done' || event.type === 'api_error' && event.terminal === true)) entry.turnIds.add(turnId);
       if (event.type === 'api_error' && event.terminal === true) this.settle(entry, { status: 'failed', error: string(event.error) || 'Engine turn failed' });
       else if (event.type === 'auth_required') this.settle(entry, { status: 'failed', error: string(event.reason) || 'Authentication required' });
       else if (event.type === 'interrupted') this.settle(entry, { status: 'stopped', error: null });
@@ -342,10 +381,17 @@ export class CronRuntime {
       for (const entry of this.running.values()) this.settle(entry, { status: 'failed', error: 'Engine process exited mid-run' });
       return;
     }
-    if (event.type !== 'productEvent' || event.method !== 'item/completed') return;
+    if (event.type !== 'productEvent' || (event.method !== 'item/completed' && event.method !== 'turn/started')) return;
     const params = object(event.params), id = this.deps.rendererId(string(params.sessionId));
     const entry = [...this.running.values()].find(run => run.bound && run.sessionId === id);
     if (!entry || entry.terminal) return;
+    const ids = [params.submissionId, params.turnId, object(params.detail).turnId].map(value => string(value)).filter(Boolean);
+    if (ids.some(alias => this.settledTurns.has(`${id}\0${alias}`))) return;
+    if (event.method === 'turn/started') {
+      for (const alias of ids) entry.turnIds.add(alias);
+      return;
+    }
+    if (ids.length && entry.turnIds.size && !ids.some(alias => entry.turnIds.has(alias))) return;
     const item = object(params.item), result = object(item.result);
     if (item.type === 'agent_message' && string(item.text).trim()) entry.reply = string(item.text).slice(-100_000);
     if (['tool_call', 'command_execution'].includes(string(item.type)) && (item.status === 'failed' || item.error != null

@@ -11456,7 +11456,23 @@ function renderCronChannelBanner(sessionId: string) {
 
 let switchingTargetSessionId: string | null = null
 // [垫片] React transcript 对照与后续 sessions 侧栏 React 化经 window 调用。
-window.klausSwitchSession = (id: string) => switchSession(id)
+window.klausSwitchSession = openSessionAtRun
+let scheduledJumpSequence = 0
+async function openSessionAtRun(id: string, runId?: number) {
+  const sequence = ++scheduledJumpSequence
+  await switchSession(id)
+  if (!runId || window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  if (getSessionStream(id).history === null) await loadSessionHistory(id)
+  // Old and partially loaded conversations may not contain the scheduled prompt.
+  // Keep the normal chat viewport when the exact turn cannot be identified.
+  const prompt = getSessionStream(id).history?.find(message => message.role === 'user'
+    && message.localRender?.origin === 'automation' && message.localRender.runId === runId)
+  if (!prompt?.uuid) return
+  requestAnimationFrame(() => {
+    if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+    messagesEl.dispatchEvent(new CustomEvent('klaus-transcript-jump', { detail: { uuid: prompt.uuid } }))
+  })
+}
 async function switchSession(id: string) {
   if (sessionDeletePending.has(id)) return
   const pending = [...pendingComposerSubmissions.values()].find(pending => !pending.sessionId && pending.viewId === id)
@@ -21625,7 +21641,7 @@ function openBotsOverlaySurface() {
     }
   })
 }
-;(window as any).klausJumpToChatSessionFromBot = (sessionId: string) => {
+;(window as any).klausJumpToChatSessionFromBot = (sessionId: string, runId?: number) => {
   clearPendingBotHomeNavigation()
   const target = sessions.find(s => s.id === sessionId)
   const rawOwner = detectIntrinsicSessionModuleOwner(sessionId)
@@ -21649,7 +21665,7 @@ function openBotsOverlaySurface() {
   const reveal = () => window.dispatchEvent(new CustomEvent(SIDEBAR_REVEAL_SESSION_EVENT, { detail: { module: targetModule, sessionId } }))
   ;(window as unknown as { __klausPendingSidebarReveal?: PendingSidebarReveal | null }).__klausPendingSidebarReveal = { module: targetModule, sessionId }
   reveal()
-  void switchSession(sessionId).finally(() => {
+  void openSessionAtRun(sessionId, runId).finally(() => {
     syncPrimaryRailState()
     syncTitlebarSessionTitle()
     reveal()
@@ -23793,7 +23809,12 @@ inputEl.addEventListener('paste', handleMainComposerPaste)
 // Tray events
 klausApi.on.trayNewChat?.(() => newChat())
 klausApi.on.trayOpenSettings?.(() => { if (!document.getElementById('settings-view')?.classList.contains('active')) toggleSettings() })
-klausApi.on.deepLinkOpenSession?.(async ({ sessionId }: { sessionId?: string }) => { if (sessionId) await switchSession(sessionId) })
+klausApi.on.deepLinkOpenSession?.(async ({ sessionId }: { sessionId?: string }) => {
+  if (!sessionId) return
+  const owner = findBotByHomeSessionId(sessionId)
+  if (owner) await openBotHomeChat(owner.id, { panelTab: 'bot-home' })
+  else await switchSession(sessionId)
+})
 let systemOpenQueue = Promise.resolve()
 function queueSystemOpen(open: () => Promise<void>) {
   systemOpenQueue = systemOpenQueue.then(open).catch(error => console.error('System open failed', error))

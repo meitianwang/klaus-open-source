@@ -73,6 +73,7 @@ export class DynamicTools {
   constructor(private readonly deps: {
     request(method: string, params: JsonObject): Promise<unknown>;
     knownSession(engineId: string): boolean;
+    reportOnly?(engineId: string, turnId: string): boolean;
     log(message: string): void;
   }) {}
   register(spec: Json, handler: Handler, options: DynamicToolOptions = {}): void {
@@ -179,6 +180,7 @@ export class DynamicTools {
     const tool = this.tools.get(rawName) ?? this.tools.get(shortName);
     let response: Json, handlerWork: Promise<Json> | undefined;
     if (this.closed || this.pending.size >= 64) response = toolText('The host cannot accept more dynamic calls.', false);
+    else if (this.deps.reportOnly?.(sessionId, pending.turnId)) response = toolText('Scheduled reports cannot call tools.', false);
     else if (callNamespace && (!tool || tool.options.namespace?.name !== callNamespace)) response = toolText('This dynamic tool namespace is unsupported.', false);
     else if (!tool) response = toolText(`Unknown host tool: ${rawName}`, false);
     else {

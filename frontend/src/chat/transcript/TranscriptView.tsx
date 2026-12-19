@@ -1766,6 +1766,7 @@ export function editTargetFor(historyUnits: Unit[], liveUnits: Array<{ type: str
 
 export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[] {
   const units: Unit[] = []
+  const reportSources = new Map<string, string>()
   const completedGoals = new Set<string>()
   let seenUserInput = false
   const msgTurnId = (msg: any) => (typeof msg.turnId === 'string' && msg.turnId) ? msg.turnId : undefined
@@ -1792,7 +1793,13 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
     // rendered once for the enclosing Turn below, never as a detached message.
     if (isInterruptMarkerText(msg.text)) return
     if (msg.role === 'user') {
-      if (isBotWorkerWakeupMessage(msg.text, msg.localRender)) return
+      if (isBotWorkerWakeupMessage(msg.text, msg.localRender)) {
+        const source = msg.localRender?.reportSessionId
+        if (tid && msg.localRender?.reportOnly === true && typeof source === 'string' && /^[\w-]+$/.test(source)) {
+          reportSources.set(tid, source)
+        }
+        return
+      }
       const firstInput = !seenUserInput
       seenUserInput = true
       const text = msg.text
@@ -1888,6 +1895,17 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
       ts: msg.timestamp, turnId: tid, isFinalReply: (msg.isFinalReply === true || msg.phase === 'final_answer'),
     })
   })
+  // The source is a host-owned relationship even if the summary omitted its navigation card.
+  for (let i = units.length - 1; reportSources.size && i >= 0; i--) {
+    const answer = units[i]
+    if (!answer?.turnId || answer.type !== 'text' || answer.msg.role !== 'assistant'
+      || !answer.segment?.text || answer.segment.phase === 'commentary') continue
+    const source = reportSources.get(answer.turnId)
+    if (!source) continue
+    reportSources.delete(answer.turnId)
+    if (answer.segment.text.split('\n').some(line => parseCreatedThreadDirective(line)?.threadId === source)) continue
+    answer.segment.text += `\n\n::created-thread{threadId="${source}"}`
+  }
   const withTargets = units.map(unit => unit.msg?.localRender?.externalFriendMessage
     ? { ...unit, msg: { ...unit.msg, friendRequestTarget: friendRequestTarget(visible, unit.msg.localRender) } } : unit)
   return attachFriendFollowUps(withTargets)
