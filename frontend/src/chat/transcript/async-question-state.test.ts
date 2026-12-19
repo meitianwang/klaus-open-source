@@ -72,18 +72,19 @@ describe('optional question interaction contract', () => {
     ui = editAsyncQuestion(ui, request.requestId, { ...draft, answers: [{ selected: [], text: 'unsent reply' }, draft.answers[1]] })
     expect(expireAsyncQuestions(ui, 'another-turn').requests[request.requestId].state).toBe('pending')
     ui = expireAsyncQuestions(ui, request.turnId)
-    expect(ui.panel).toBeNull()
-    expect(ui.restoredDrafts).toEqual([{ turnId: request.turnId, text: 'unsent reply' }])
+    expect(ui.panel?.items).toEqual([{ requestId: request.requestId, index: 0 }])
+    expect(ui.panel?.deadlineMs).toBeNull()
+    expect(ui.requests[request.requestId].draft.answers[0].text).toBe('unsent reply')
     expect(ui.requests[request.requestId].request).toBe(request)
     expect(expireAsyncQuestions(ui, request.turnId)).toBe(ui)
     const untouched = expireAsyncQuestions(receiveAsyncQuestion(EMPTY_ASYNC_QUESTIONS, request, 0), request.turnId)
-    expect(untouched.restoredDrafts).toEqual([])
+    expect(untouched.panel).toBeNull()
   })
   test('accepted drafts are never restored as unsent text at terminal', () => {
     let ui = receiveAsyncQuestion(EMPTY_ASYNC_QUESTIONS, request, 0)
     ui = editAsyncQuestion(ui, request.requestId, chooseQuestionOption(ui.requests[request.requestId].draft, request.toolInput.questions, 1))
     ui = resolveAsyncQuestion(ui, request.requestId, 'pending', vector.partialAnswer)
-    expect(expireAsyncQuestions(ui, request.turnId).restoredDrafts).toEqual([])
+    expect(expireAsyncQuestions(ui, request.turnId).panel).toBeNull()
   })
   // Entering a conversation is the "later" a deferred question waits for, so a
   // surface that starts showing a session puts back everything it can still

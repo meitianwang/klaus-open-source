@@ -262,7 +262,7 @@ describe('asynchronous question lifecycle', () => {
     await recovery
     const ui = stream.getSessionStream(request.sessionId).asyncQuestions
     expect(ui.requests[request.requestId].state).toBe('expired')
-    expect(ui.restoredDrafts).toEqual([{ turnId: request.turnId, text: 'keep my draft' }])
+    expect(ui.requests[request.requestId].draft.answers[0].text).toBe('keep my draft')
   })
   test('resolutions received before recovery prevent stale completed chips and retain partial answers', () => {
     for (const state of ['answered', 'pending'] as const) {
@@ -291,7 +291,61 @@ describe('asynchronous question lifecycle', () => {
     const ui = stream.getSessionStream(request.sessionId).asyncQuestions
     expect(ui.requests[request.requestId].state).toBe('cancelled')
     expect(ui.requests[request.requestId].answers).toEqual({ 'Which format?': 'accepted during cancellation' })
-    expect(ui.restoredDrafts).toEqual([{ turnId: request.turnId, text: 'unsent second reply' }])
+    expect(ui.requests[request.requestId].followUpIndexes).toEqual([1])
+    expect(ui.requests[request.requestId].draft.answers[1].text).toBe('unsent second reply')
+  })
+  test('a closed turn keeps only unsent replies and retries the same quoted message once', async () => {
+    const request = begin()
+    const { sessionId, requestId, turnId } = request
+    edit(request, ['previous', 'keep this'])
+    stream.ingestChatEvent({ type: 'done', sessionId, turnId })
+    stream.ingestAsyncQuestionResolution({ sessionId, requestId, turnId, state: 'pending', answers: { 'Which format?': 'previous' } })
+    expect(renderRequest(request, true)).toContain(vector.labels.en.sendReply)
+    const sent: Array<{ sessionId: string; question: string; answer: string; clientMessageId: string }> = []
+    controller.configureQuestionReplySender(async message => { sent.push(message); return sent.length === 2 ? null : 'synthetic refusal' })
+    const submit = () => controller.submitDraftReply(sessionId, requestId, 1)
+    expect(await Promise.all([submit(), submit()])).toEqual([false, false])
+    expect(sent).toHaveLength(1)
+    expect(renderRequest(request, true)).toContain('synthetic refusal')
+    expect(await submit()).toBe(true)
+    expect(sent[0]).toMatchObject({ sessionId, question: 'Which details?', answer: 'keep this' })
+    expect(sent[1]).toEqual(sent[0])
+    expect(await submit()).toBe(false)
+    stream.reopenAsyncQuestionsForSession(sessionId)
+    expect(renderRequest(request, true)).toBe('')
+  })
+  test('sending one closed reply preserves the other attachment-only draft across a session switch', async () => {
+    const request = begin()
+    const { sessionId, requestId, turnId } = request
+    const attachment = { path: '/uploads/note.txt', name: 'note.txt', size: 12, type: 'text/plain' }
+    stream.updateAsyncQuestionUi(sessionId, ui => editAsyncQuestion(ui, requestId, {
+      index: 0, answers: [{ selected: [], text: 'first only' }, { selected: [], text: '', attachments: [attachment] }],
+    }))
+    stream.ingestChatEvent({ type: 'interrupted', sessionId, turnId })
+    const sent: unknown[] = []
+    controller.configureQuestionReplySender(async message => { sent.push(message); return null })
+    expect(await controller.submitDraftReply(sessionId, requestId, 0)).toBe(true)
+    stream.updateAsyncQuestionUi(sessionId, closeAsyncQuestionPanel)
+    stream.reopenAsyncQuestionsForSession(sessionId)
+    expect(stream.getSessionStream(sessionId).asyncQuestions.panel?.items).toEqual([{ requestId, index: 1 }])
+    expect(await controller.submitDraftReply(sessionId, requestId, 1)).toBe(true)
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toMatchObject({ sessionId, question: 'Which format?', answer: 'first only', attachments: [] })
+    expect(sent[1]).toMatchObject({ sessionId, question: 'Which details?', answer: '', attachments: [attachment] })
+    expect(stream.getSessionStream(sessionId).asyncQuestions.panel).toBeNull()
+  })
+  test('late pending and cancellation events cannot restore a discarded reply', () => {
+    const request = begin()
+    const { sessionId, requestId, turnId } = request
+    edit(request, ['discard this', ''])
+    stream.updateAsyncQuestionUi(sessionId, ui => declineAsyncQuestion(ui, requestId))
+    for (const state of ['pending', 'cancelled'] as const) {
+      stream.ingestAsyncQuestionResolution({ sessionId, requestId, turnId, state, answers: {} })
+    }
+    stream.ingestChatEvent({ type: 'done', sessionId, turnId })
+    stream.reopenAsyncQuestionsForSession(sessionId)
+    expect(stream.getSessionStream(sessionId).asyncQuestions.requests[requestId].state).toBe('declined')
+    expect(renderRequest(request, true)).toBe('')
   })
   test('answer events retain typed attribution once and render a native quoted user bubble', () => {
     const request = begin()

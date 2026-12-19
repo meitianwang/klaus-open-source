@@ -21,6 +21,7 @@ import { migrateLegacyInternationalKeychain } from './legacy-international-migra
 import { ImageActions } from '../services/image-actions';
 import { registerImageHandlers } from '../ipc/handlers/images';
 import { SHOW_WIDGET_TOOL_SPEC, WidgetService } from '../services/widgets';
+import { isSpecialLocalPath } from '../services/windows-file-target';
 import { string, type JsonObject } from '../services/service-types';
 import { readLastTurnChanges, readLastTurnFromHistory } from '../services/last-turn-changes';
 import { EngineManager } from '../engine/manager';
@@ -2197,8 +2198,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         return ['create_plan', 'CreatePlan', 'exit_plan_mode', 'ExitPlanMode'].includes(name) && typeof input.planFilePath === 'string' ? [input.planFilePath] : [];
       });
       const planRoot = await realpath(join(configRoot, 'plans')).catch(() => '');
-      for (const path of plans) if (planRoot && await realpath(dirname(path)).catch(() => '') === planRoot && path.endsWith('.md')) artifactPaths.record(sessionId, path);
-      return { roots: await Promise.all(roots.map(path => realpath(path).catch(() => path))), plans: artifactPaths.paths(sessionId) };
+      for (const path of plans) {
+        if (!planRoot || !path.endsWith('.md') || isSpecialLocalPath(path)) continue;
+        if (await realpath(dirname(path)).catch(() => '') === planRoot) artifactPaths.record(sessionId, path);
+      }
+      return { roots, plans: artifactPaths.paths(sessionId) };
     },
     openPath: async path => { const error = await shell.openPath(path); if (error) throw new Error(error); },
     openMemoryWindow: filePath => openPreviewWindow({ kind: 'memory', filePath }),

@@ -49,7 +49,8 @@ import type { PetMainCapture } from '../../../contracts/desktop-pet-appshot'
 import { appshotContextText } from '../../../contracts/appshot-context'
 const klausApi = window.klaus
 // 流式状态 store（Batch 4）：chatEvent 全事件镜像入 store，功能域随迁移逐个改为订阅。
-import { ingestPlanningQuestion, ingestGoalCompletion, ingestTaskGoalSnapshot, ingestPlanningSnapshot, ingestChatEvent, ingestChatFrameEvent, isStoppedTurnFrame, retireSessionStream, reviveSessionStream, isSessionStreamRetired, registerSessionRetentionParticipant, trimSessionStreamCache, ingestEngineStatus, ingestLiveApproval, requestTurnInterrupt, clearTurnInterruptRequest, canContinueTurn, getSessionStream, ingestLocalUserTurn, retractLocalUserTurn, retractLocalUserMessage, observeEditedUserTurn, commitEditedUserTurn, noteOnScreenCollapseStats, resolveLiveApproval, chatStreamStore, loadSessionHistory, reconcileSessionWorking, reconcileNativeSessionRuntime, prepareSubagentStream, seedSubagentTasks, subagentOwnerStreamId, updateAsyncQuestionUi, reopenAsyncQuestionsForSession } from './stream-store'
+import { ingestPlanningQuestion, ingestGoalCompletion, ingestTaskGoalSnapshot, ingestPlanningSnapshot, ingestChatEvent, ingestChatFrameEvent, isStoppedTurnFrame, retireSessionStream, reviveSessionStream, isSessionStreamRetired, registerSessionRetentionParticipant, trimSessionStreamCache, ingestEngineStatus, ingestLiveApproval, requestTurnInterrupt, clearTurnInterruptRequest, canContinueTurn, getSessionStream, ingestLocalUserTurn, retractLocalUserTurn, retractLocalUserMessage, observeEditedUserTurn, commitEditedUserTurn, noteOnScreenCollapseStats, resolveLiveApproval, chatStreamStore, loadSessionHistory, reconcileSessionWorking, reconcileNativeSessionRuntime, prepareSubagentStream, seedSubagentTasks, subagentOwnerStreamId, reopenAsyncQuestionsForSession } from './stream-store'
+import { configureQuestionReplySender } from './transcript/async-question-controller'
 import { isTurnInProgressRefusal } from './send-refusal'
 import type { EditedUserTurnSnapshot } from './stream-store'
 import { createSidePanePlacement, identifySidePaneComposer, sidePaneDocument, sidePaneElementId, sidePanePlacements, sidePaneWindow, type SidePanePlacement } from './panels/side-pane-placement'
@@ -12920,6 +12921,7 @@ function buildOutgoingPayload(
   composerReferences: ComposerReferenceToken[] = [],
   composerDocument?: ComposerDocumentSnapshot,
   releasePastedText = true,
+  literalReply = false,
 ) {
   const pastedCards = files
     .filter((entry) => entry.kind === 'pasted-text')
@@ -12954,7 +12956,8 @@ function buildOutgoingPayload(
   }))
   // Slash commands must stay the first model-visible token so the host can
   // expand them. Text cards follow it in their authored display order.
-  const bodyText = text.trimStart().startsWith('/')
+  const slash = !literalReply && text.trimStart().startsWith('/')
+  const bodyText = slash
     ? composeSlashTextCards(text, files.filter((entry) => entry.kind === 'selected-text' || (entry.kind === 'pasted-text' && !entry.uploadPath)) as Array<PendingFileEntry & { kind: 'pasted-text' | 'selected-text' }>) + pastedReferenceSection(pastedCards)
     : pastedRequest.text
   const attachedFiles = files.filter((entry) => entry.kind !== 'pasted-text' && entry.kind !== 'selected-text')
@@ -13000,7 +13003,7 @@ function buildOutgoingPayload(
   })
   const appshotContext = sendableFiles.flatMap(entry => entry.appshotContext ? [appshotContextText(entry.appshotContext)] : []).join('\n\n')
   const requestText = [bodyText, appshotContext, resourceReferenceContext(composerReferences), referenceBlock].filter(Boolean).join('\n\n')
-  const finalText = text.trimStart().startsWith('/')
+  const finalText = slash
     ? requestText
     : encodeSelectedTextEnvelope(requestText, encodedSelectedTextAttachments)
 
@@ -13262,7 +13265,7 @@ function syncCurrentTranscriptChrome(
 }
 chatStreamStore.subscribe(syncCurrentTranscriptChrome)
 
-async function submitTurnPayload(targetSessionId: string, payload: OutgoingPayload | FollowUpQueueItem, options: { quietError?: boolean; preserveDraft?: boolean; preserveQueueAnchor?: boolean; skipOptimistic?: boolean; pendingSubmission?: PendingComposerSubmission } = {}): Promise<string | null> {
+async function submitTurnPayload(targetSessionId: string, payload: OutgoingPayload | FollowUpQueueItem, options: { quietError?: boolean; preserveDraft?: boolean; preserveQueueAnchor?: boolean; newTurnOnly?: boolean; skipOptimistic?: boolean; pendingSubmission?: PendingComposerSubmission } = {}): Promise<string | null> {
   if (typeof clearApprovalReturnState === 'function') clearApprovalReturnState(targetSessionId)
   payload.clientMessageId ||= `client:${crypto.randomUUID()}`
   draftOnlySessionIds.delete(targetSessionId)
@@ -13294,6 +13297,12 @@ async function submitTurnPayload(targetSessionId: string, payload: OutgoingPaylo
     )
   } catch (err) {
     const message = (err as Error | null)?.message || String(err)
+    if (options.newTurnOnly) {
+      // The question card owns this draft. Remove its unaccepted optimistic
+      // row instead of steering or queuing it into a different turn.
+      finishPendingUserTurn(targetSessionId, payload.clientMessageId, 'cancelled')
+      return message
+    }
     if (isTurnInProgressRefusal(err)) {
       // The host admits no second turn while one runs: the refusal is a routing
       // instruction, not a provider failure. Re-route the payload through the
@@ -24374,33 +24383,20 @@ klausApi.voice.chat.onToggle(({ action }: { action: 'start' | 'stop' }) => {
 })
 window.addEventListener('pagehide', () => { for (const runtime of sidePaneRuntimes.values()) runtime.dispose?.(); voiceChatUi?.dispose() }, { once: true })
 
-window.addEventListener('klaus:restore-question-draft', ((event: CustomEvent<{ sessionId: string; drafts: Array<{ text: string }> }>) => {
-  const { sessionId, drafts } = event.detail
-  const restored = drafts.map(draft => draft.text).filter(Boolean).join('\n\n')
-  if (!restored) return
-  if (window.currentSessionId === sessionId) {
-    const existing = inputEl.value
-    const next = [existing, restored].filter(Boolean).join('\n\n')
-    syncComposerReferenceRanges(existing, next)
-    setInputValue(next)
-    autoResize()
-    updateSendBtn()
-    persistComposerDraft()
-  } else {
-    const draft = normalizeComposerDraft(sessionDrafts.get(sessionId))
-    setDraft(sessionId, { ...draft, document: undefined, text: [draft.text, restored].filter(Boolean).join('\n\n') })
+configureQuestionReplySender(async ({ sessionId, requestId, index, question, answer, attachments, clientMessageId }) => {
+  if (!await ensureComposerModelConfigured(sessionId)) return tt('question_send_failed')
+  const session = getSessionStream(sessionId)
+  const current = session.asyncQuestions.requests[requestId]
+  if (session.running || current?.clientResponseId !== clientMessageId || !current.followUpIndexes?.includes(index)) return tt('question_send_failed')
+  const quote: PendingFileEntry = {
+    kind: 'selected-text', text: question, quoteId: clientMessageId, source: { kind: 'chat' }, uploading: false,
+    file: { name: 'question.txt', type: 'text/plain', size: question.length },
   }
-}) as EventListener)
-
-chatStreamStore.subscribe(state => {
-  for (const [sessionId, session] of Object.entries(state.sessions)) {
-    if (!session.asyncQuestions.restoredDrafts.length) continue
-    const drafts = session.asyncQuestions.restoredDrafts
-    updateAsyncQuestionUi(sessionId, ui => ({ ...ui, restoredDrafts: [] }))
-    window.dispatchEvent(new CustomEvent('klaus:restore-question-draft', { detail: { sessionId, drafts } }))
-  }
+  const files = attachments.map(file => ({ file, uploadPath: file.path, uploading: false }))
+  const payload = buildOutgoingPayload(answer, [quote, ...files], null, sessionId, [], undefined, false, true)
+  payload.clientMessageId = clientMessageId
+  return submitTurnPayload(sessionId, payload, { preserveDraft: true, preserveQueueAnchor: true, newTurnOnly: true, quietError: true })
 })
-
 
 const selectPredictionSession = createPredictionSessionSelector()
 function currentPredictionSession(): PredictionSession | null {

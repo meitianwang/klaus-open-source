@@ -15,6 +15,7 @@ import {
   UNSUPPORTED_VIDEO_EXTENSIONS,
   type OfficeEditablePayload,
 } from '../../contracts/office-preview';
+import { isSpecialWindowsPath } from './windows-file-target';
 import { inspectPdfHeader, parseCsvTsvBuffer, parseOfficeBuffer, parsePdfBuffer, writeOfficeBuffer } from './office';
 import { createHash } from 'node:crypto';
 import { constants, watch } from 'node:fs';
@@ -79,6 +80,7 @@ class FileRefusal extends Error {}
 interface WorkspaceWatcher { close(): void; on(event: 'error', listener: (error: Error) => void): unknown }
 
 export interface FileDeps {
+  platform?: NodeJS.Platform;
   workspaces: WorkspaceStore;
   push: ServicePush;
   openPath: (path: string) => Promise<void>;
@@ -181,10 +183,18 @@ export class FileService {
   private async run(payload: JsonObject, operation: () => Promise<Json>): Promise<Json> {
     if (this.closed) throw new IpcHandlerError('SERVICE_CLOSED', 'The file service is closed');
     try {
+      const windows = (this.deps.platform ?? process.platform) === 'win32';
+      const filePath = string(payload.filePath);
+      // SSH targets use POSIX names and must not be probed by a local directory lease.
+      const remoteFile = windows && /^\/(?![\\/]|\?{1,2}[\\/])/.test(filePath)
+        && !!this.remoteOf(payload) && !this.isLocalPooledMediaPath(filePath);
+      if (windows && !remoteFile && [filePath, string(payload.previewPath), string(payload.newName)].some(isSpecialWindowsPath)) {
+        throw new FileRefusal('invalid path');
+      }
       return await this.deps.workspaces.withDirectoryOperation(async () => {
         const roots: string[] = [], id = string(payload.sessionId), file = string(payload.filePath);
         if (id) roots.push(this.deps.workspaces.resolveSessionDirectory(id), ...this.deps.workspaces.extraRoots(id));
-        if (file && !file.includes('\0') && isAbsolute(file)) {
+        if (!remoteFile && file && !file.includes('\0') && isAbsolute(file)) {
           roots.push(file);
           const name = string(payload.newName).trim(); if (validBasename(name)) roots.push(join(dirname(file), name));
         }
@@ -230,6 +240,7 @@ export class FileService {
   private async checked(payload: JsonObject, preview = false): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
     const sessionId = string(payload.sessionId), path = string(payload.filePath);
     if (!sessionId) throw new FileRefusal(preview ? 'invalid path' : 'invalid sessionId');
+    if ((this.deps.platform ?? process.platform) === 'win32' && isSpecialWindowsPath(path)) throw new FileRefusal('invalid path');
     if (!path || path.includes('\0') || !isAbsolute(path)) throw new FileRefusal('invalid path');
     const configRoot = this.deps.workspaces.configRoot;
     let root: string;
@@ -1072,6 +1083,7 @@ export class FileService {
     return this.run(payload, async (): Promise<Json> => {
       const path = string(payload.filePath);
       if (!path || path.includes('\0') || !isAbsolute(path)) return { error: 'invalid filePath' };
+      if ((this.deps.platform ?? process.platform) === 'win32' && isSpecialWindowsPath(path)) throw new FileRefusal('invalid path');
       try { await stat(path); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { error: 'file not found' }; throw error;
       }

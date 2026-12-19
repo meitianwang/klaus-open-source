@@ -1,5 +1,5 @@
 {
-  "reason": "Optional questions continue their originating turn and later answers are durable user messages; question panels and turn activity disclosures have independent lifetimes. Hydration reads only an existing live question registry and must not start dormant historical conversations. A panel that went away is restored when a surface starts showing its session again \u2014 never from a state change, so dismissing while still looking at that chat stays dismissed \u2014 and the restored panel carries no countdown, because the transcript copy of an optional question is foldable process evidence and may no longer offer a chip to click. New question definitions require stable IDs. Answers and attachments use those IDs; historical definitions without IDs retain their original keys and existing interaction behavior.",
+  "reason": "Optional questions continue their originating turn and later answers are durable user messages; question panels and turn activity disclosures have independent lifetimes. Hydration reads only an existing live question registry and must not start dormant historical conversations. A panel that went away is restored when a surface starts showing its session again \u2014 never from a state change, so dismissing while still looking at that chat stays dismissed \u2014 and the restored panel carries no countdown, because the transcript copy of an optional question is foldable process evidence and may no longer offer a chip to click. When a turn ends, unsent replies stay with their original question and can be sent explicitly as quoted new messages. The main draft is independent. New question definitions require stable IDs. Answers and attachments use those IDs; historical definitions without IDs retain their original keys and existing interaction behavior.",
   "hydration": {
     "dormant": [],
     "startsEngine": false,
@@ -62,12 +62,14 @@
     "en": {
       "header": "Question",
       "chip": "Answer question",
-      "send": "Send"
+      "send": "Send",
+      "sendReply": "Send as new message"
     },
     "zh": {
       "header": "\u95ee\u9898",
       "chip": "\u56de\u7b54\u95ee\u9898",
-      "send": "\u53d1\u9001"
+      "send": "\u53d1\u9001",
+      "sendReply": "作为新消息发送"
     }
   },
   "partialAnswer": {

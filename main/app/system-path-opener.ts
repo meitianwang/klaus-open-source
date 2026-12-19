@@ -1,3 +1,4 @@
+import { isSpecialWindowsPath } from '../services/windows-file-target';
 import { realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -18,6 +19,7 @@ export function createSystemPathOpener(deps: {
       for (const path of paths) {
         if (typeof path !== 'string' || !path.trim()) continue;
         try {
+          if (process.platform === 'win32' && isSpecialWindowsPath(path)) throw new Error('Invalid file path.');
           const real = realpathSync(resolve(path));
           const info = statSync(real);
           if (info.isDirectory()) directories.add(real);

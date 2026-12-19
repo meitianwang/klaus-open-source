@@ -22,6 +22,7 @@ export interface QuestionInteraction {
   baseline: QuestionDraft
   answers: Record<string, string>
   state: NonNullable<AsyncQuestionRequest['state']>
+  followUpIndexes?: number[]
   clientResponseId?: string
   submissionPayload?: string
   error?: string
@@ -38,16 +39,16 @@ export interface QuestionPanel {
 export interface AsyncQuestionUi {
   requests: Record<string, QuestionInteraction>
   panel: QuestionPanel | null
-  restoredDrafts: Array<{ turnId: string; text: string }>
   submitting?: boolean
   closedTurnIds?: string[]
   panelSequence?: number
   submittingTurnId?: string
   resolutions?: Record<string, { turnId: string; state: QuestionInteraction['state']; answers: Record<string, string> }>
 }
-export const EMPTY_ASYNC_QUESTIONS: AsyncQuestionUi = { requests: {}, panel: null, restoredDrafts: [] }
+export const EMPTY_ASYNC_QUESTIONS: AsyncQuestionUi = { requests: {}, panel: null }
 
 export function unansweredQuestionItems(interaction: QuestionInteraction): QuestionPanelItem[] {
+  if (interaction.followUpIndexes) return interaction.followUpIndexes.map(index => ({ requestId: interaction.request.requestId, index }))
   if (!['pending', 'submitting'].includes(interaction.state)) return []
   return interaction.request.toolInput.questions.flatMap((question, index) =>
     Object.hasOwn(interaction.answers, questionAnswerKey(question)) ? [] : [{ requestId: interaction.request.requestId, index }])
@@ -70,12 +71,16 @@ export function receiveAsyncQuestion(ui: AsyncQuestionUi, request: AsyncQuestion
   // Historical prose lives in the transcript; this registry retains only bounded UI state.
   const retained = Object.entries(ui.requests).filter(([id, value]) => id === request.requestId
     || value.request.turnId === request.turnId || ['pending', 'submitting'].includes(value.state)).slice(-127)
-  const requests = { ...Object.fromEntries(retained), [request.requestId]: interaction }
+  const drafts = Object.entries(ui.requests).filter(([, row]) => row.followUpIndexes?.length)
+  const requests = { ...Object.fromEntries([...retained, ...drafts]), [request.requestId]: interaction }
   const items = unansweredQuestionItems(interaction)
   let panel = ui.panel
   let panelSequence = ui.panelSequence || 0
   if (!previous && !recovered && items.length) {
-    const sameTurn = panel && panel.items.every(item => requests[item.requestId]?.request.turnId === request.turnId)
+    const sameTurn = panel && panel.items.every(item => {
+      const row = requests[item.requestId]
+      return row?.request.turnId === request.turnId && !row.followUpIndexes
+    })
     panel = sameTurn ? { ...panel!, items: [...panel!.items, ...items] }
       : { id: ++panelSequence, items, selected: 0, deadlineMs: now + QUESTION_PANEL_TIMEOUT_MS }
   }
@@ -116,6 +121,7 @@ export function reopenAsyncQuestions(
   // A send in flight owns the panel: rebuilding it here would re-queue a
   // question that is already on its way to the engine.
   if (ui.submitting) return ui
+  if (!session.running && !ui.panel) return openDraftReplies(ui)
   if (ui.panel) {
     if (ui.panel.deadlineMs == null || ui.panel.deadlineMs > now) return ui
     const panel = ui.panel
@@ -152,14 +158,14 @@ export function closeAsyncQuestionPanel(ui: AsyncQuestionUi, expectedDeadline?: 
 
 export function editAsyncQuestion(ui: AsyncQuestionUi, requestId: string, draft: QuestionDraft): AsyncQuestionUi {
   const interaction = ui.requests[requestId]
-  if (!interaction || !['pending', 'submitting'].includes(interaction.state)) return ui
+  if (!interaction || (!interaction.followUpIndexes?.length && !['pending', 'submitting'].includes(interaction.state))) return ui
   return { ...ui, requests: { ...ui.requests, [requestId]: { ...interaction, draft, error: undefined } },
     panel: ui.panel ? { ...ui.panel, deadlineMs: null } : null }
 }
 
 export function navigateAsyncQuestion(ui: AsyncQuestionUi, selected: number, now: number): AsyncQuestionUi {
   if (!ui.panel || selected < 0 || selected >= ui.panel.items.length) return ui
-  return { ...ui, panel: { ...ui.panel, selected, deadlineMs: now + QUESTION_PANEL_TIMEOUT_MS } }
+  return { ...ui, panel: { ...ui.panel, selected, deadlineMs: ui.requests[ui.panel.items[selected].requestId]?.followUpIndexes ? null : now + QUESTION_PANEL_TIMEOUT_MS } }
 }
 
 export function resetAsyncQuestionDeadline(ui: AsyncQuestionUi, now: number): AsyncQuestionUi {
@@ -185,6 +191,10 @@ export function resolveAsyncQuestion(ui: AsyncQuestionUi, requestId: string, sta
     Object.hasOwn(answers, questionAnswerKey(interaction.request.toolInput.questions[index]))
       ? interaction.draft.answers[index] : row) }
   next.baseline = baseline
+  if (interaction.followUpIndexes) {
+    next.state = state === 'pending' ? interaction.state : state
+    next.followUpIndexes = interaction.followUpIndexes.filter(index => !Object.hasOwn(cumulative, questionAnswerKey(interaction.request.toolInput.questions[index])))
+  }
   const requests = { ...ui.requests, [requestId]: next }
   const items = ui.panel?.items.filter(item => requests[item.requestId] && unansweredQuestionItems(requests[item.requestId]).some(value => value.index === item.index)) || []
   const selectedItem = ui.panel?.items[ui.panel.selected]
@@ -193,27 +203,45 @@ export function resolveAsyncQuestion(ui: AsyncQuestionUi, requestId: string, sta
   return { ...ui, requests, panel }
 }
 
+/** Keep terminal drafts on their original question. Only a user action may
+ * start a new turn; the old request can no longer accept an answer. */
 export function expireAsyncQuestions(ui: AsyncQuestionUi, turnId?: string | null): AsyncQuestionUi {
-  let changed = false
   const closedTurnIds = [...new Set([...(ui.closedTurnIds || []), ...(turnId ? [turnId] : Object.values(ui.requests).map(row => row.request.turnId))])].slice(-64)
-  const restoredDrafts = [...ui.restoredDrafts]
-  const requests = Object.fromEntries(Object.entries(ui.requests).map(([id, interaction]) => {
-    if (!['pending', 'submitting'].includes(interaction.state) || turnId && interaction.request.turnId !== turnId) return [id, interaction]
+  const requests = { ...ui.requests }
+  let changed = false
+  for (const [id, row] of Object.entries(requests)) {
+    if ((turnId && row.request.turnId !== turnId) || !['pending', 'submitting'].includes(row.state)) continue
     changed = true
-    const unsent = questionAnswers(interaction.request.toolInput.questions, interaction.draft)
-    const text = interaction.request.toolInput.questions.flatMap((question, index) => {
-      if (Object.hasOwn(interaction.answers, questionAnswerKey(question)) || !unsent[questionAnswerKey(question)]) return []
-      const answer = interaction.draft.answers[index]
-      const baseline = interaction.baseline.answers[index]
-      if (JSON.stringify(answer) === JSON.stringify(baseline)) return []
-      return [unsent[questionAnswerKey(question)]]
-    }).join('\n\n')
-    if (text) restoredDrafts.push({ turnId: interaction.request.turnId, text })
-    return [id, { ...interaction, state: 'expired' as const, draft: interaction.baseline }]
-  }))
-  if (!changed) return JSON.stringify(closedTurnIds) === JSON.stringify(ui.closedTurnIds || []) ? ui : { ...ui, closedTurnIds }
+    const answers = questionAnswers(row.request.toolInput.questions, row.draft)
+    const followUpIndexes = unansweredQuestionItems(row).filter(({ index }) =>
+      Object.hasOwn(answers, questionAnswerKey(row.request.toolInput.questions[index]))
+      && JSON.stringify(row.draft.answers[index]) !== JSON.stringify(row.baseline.answers[index])).map(item => item.index)
+    requests[id] = { ...row, state: 'expired', followUpIndexes }
+  }
+  if (!changed) {
+    if (closedTurnIds.length === (ui.closedTurnIds?.length ?? 0) && closedTurnIds.every((id, i) => ui.closedTurnIds?.[i] === id)) return ui
+    const next = { ...ui, closedTurnIds }
+    return ui.panel ? next : openDraftReplies(next)
+  }
   const panel = ui.panel?.items.some(item => requests[item.requestId]?.state === 'expired') ? null : ui.panel
-  return { ...ui, requests, panel, restoredDrafts: restoredDrafts.slice(-16), submitting: false, submittingTurnId: undefined, closedTurnIds }
+  const next = { ...ui, requests, panel, closedTurnIds }
+  return panel ? next : openDraftReplies(next)
+}
+
+function openDraftReplies(ui: AsyncQuestionUi): AsyncQuestionUi {
+  const items = Object.values(ui.requests).flatMap(row =>
+    (row.followUpIndexes || []).map(index => ({ requestId: row.request.requestId, index })))
+  if (!items.length) return ui
+  const panelSequence = (ui.panelSequence || 0) + 1
+  return { ...ui, panelSequence, panel: { id: panelSequence, items, selected: 0, deadlineMs: null } }
+}
+
+export function removeDraftReply(ui: AsyncQuestionUi, requestId: string, index: number): AsyncQuestionUi {
+  const row = ui.requests[requestId]
+  if (!row?.followUpIndexes?.includes(index)) return ui
+  const followUpIndexes = row.followUpIndexes.filter(value => value !== index)
+  const draft = { ...row.draft, answers: row.draft.answers.map((answer, i) => i === index ? row.baseline.answers[i] : answer) }
+  return resolveAsyncQuestion({ ...ui, requests: { ...ui.requests, [requestId]: { ...row, draft, followUpIndexes } } }, requestId, row.state, {})
 }
 
 export function canAnswerAsyncQuestion(interaction: QuestionInteraction | undefined, running: boolean, activeTurnId: string | null): boolean {
@@ -238,12 +266,11 @@ export function declineAsyncQuestion(ui: AsyncQuestionUi, requestId: string): As
 export function retireAsyncQuestion(ui: AsyncQuestionUi, requestId: string): AsyncQuestionUi {
   const interaction = ui.requests[requestId]
   if (!interaction || !['pending', 'submitting'].includes(interaction.state)) return ui
-  const retired = expireAsyncQuestions({ ...ui, requests: { [requestId]: interaction }, panel: null, restoredDrafts: [] }, interaction.request.turnId)
+  const retired = expireAsyncQuestions({ ...ui, requests: { [requestId]: interaction }, panel: null }, interaction.request.turnId)
   const items = ui.panel?.items.filter(item => item.requestId !== requestId) || []
   const selectedItem = ui.panel?.items[ui.panel.selected]
   const selected = selectedItem ? items.findIndex(item => item.requestId === selectedItem.requestId && item.index === selectedItem.index) : -1
   return { ...ui, requests: { ...ui.requests, [requestId]: retired.requests[requestId] },
-    restoredDrafts: [...ui.restoredDrafts, ...retired.restoredDrafts].slice(-16),
     panel: ui.panel && items.length ? { ...ui.panel, items, selected: Math.max(0, selected) } : null }
 }
 

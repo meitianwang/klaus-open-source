@@ -5,8 +5,8 @@ import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import { chatStreamStore, resolveLiveApproval, saveQuestionDraft, updateAsyncQuestionUi, useChatStream } from '../stream-store'
 import { chooseQuestionOption, displayQuestionAnswer, engineQuestionCopy, engineQuestionKind, firstUnansweredQuestion, initialQuestionDraft, questionAnswers, questionAttachments, questionBatchReady, questionOptionLabel, recommendedQuestionDraft, resolvedQuestionPresentation, type QuestionAttachment, type QuestionDraft, type UserQuestion } from './question-state'
-import { canAnswerAsyncQuestion, closeAsyncQuestionPanel, declineAsyncQuestion, editAsyncQuestion, navigateAsyncQuestion, questionCountdown, resetAsyncQuestionDeadline } from './async-question-state'
-import { submitAsyncQuestionPanel, declineAsyncQuestionRequest } from './async-question-controller'
+import { removeDraftReply, canAnswerAsyncQuestion, closeAsyncQuestionPanel, declineAsyncQuestion, editAsyncQuestion, navigateAsyncQuestion, questionCountdown, resetAsyncQuestionDeadline } from './async-question-state'
+import { submitDraftReply, submitAsyncQuestionPanel, declineAsyncQuestionRequest } from './async-question-controller'
 import { questionShortcutIntent } from './spec-questionnaire'
 import { attachmentSizeRejection, formatAttachmentSize, isInlineImage } from '../composer/attachment-policy'
 import styles from './transcript.module.css'
@@ -42,6 +42,8 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
   const interaction = session?.asyncQuestions.requests[req.requestId]
   const panelState = session?.asyncQuestions.panel
   const selectedItem = panelState?.items[panelState.selected]
+  const recovering = asynchronous && !session?.running && !!selectedItem && selectedItem.requestId === req.requestId
+    && !!interaction?.followUpIndexes?.includes(selectedItem.index)
   const questions: UserQuestion[] = req.toolInput?.questions || []
   // Engine-authored cards (e.g. the reasoning-over-limit confirmation) ship their
   // copy localized here; payload text stays the answer key and value.
@@ -82,7 +84,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
     return () => observer.disconnect()
   }, () => !source?.hidden, () => true)
   const active = surfaceVisible && !resolved && (adapter ? adapter.active : asynchronous
-    ? canAnswerAsyncQuestion(interaction, !!session?.running, session?.activeTurnId || null) && selectedItem?.requestId === req.requestId
+    ? recovering || canAnswerAsyncQuestion(interaction, !!session?.running, session?.activeTurnId || null) && selectedItem?.requestId === req.requestId
     : !firstPendingId || firstPendingId === req.requestId)
   // Reading the native clipboard is a background probe that must block question
   // navigation and submission, but never the answer field itself: React flushes
@@ -118,11 +120,11 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
   useEffect(() => () => clearTimer(), [])
   useEffect(() => {
     if (resolved || !active) clearTimer()
-    else if (active && card.current) {
+    else if (active && card.current && !recovering) {
       card.current.scrollTop = 0
       card.current.focus({ preventScroll: true })
     }
-  }, [active, resolved, qi])
+  }, [active, resolved, qi, recovering])
   useEffect(() => {
     if (!input.current) return
     input.current.style.height = 'auto'
@@ -147,7 +149,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
     const state = chatStreamStore.getState().sessions[sessionId]
     if (asynchronous) {
       const current = state?.asyncQuestions.requests[req.requestId]
-      return canAnswerAsyncQuestion(current, !!state?.running, state?.activeTurnId || null) ? current?.draft : undefined
+      return current?.followUpIndexes?.includes(qi) || canAnswerAsyncQuestion(current, !!state?.running, state?.activeTurnId || null) ? current?.draft : undefined
     }
     const unit = state?.liveUnits.find(row => row.type === 'live-ask' && row.req.requestId === req.requestId)
     return unit?.type === 'live-ask' && !unit.resolved ? unit.draft || draftRef.current : undefined
@@ -161,6 +163,10 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
   }
   const respond = async (next: QuestionDraft, declined = false) => {
     if (sending.current || uploadInFlight.current || next.uploading || next.readingClipboard || resolved) return
+    if (recovering && declined) {
+      updateAsyncQuestionUi(sessionId, ui => removeDraftReply(ui, req.requestId, qi))
+      return
+    }
     if (asynchronous && declined) {
       // Declining is the user's verdict on an optional question: terminal,
       // no reopen chip, and the sidebar wait clears. The engine learns nothing
@@ -186,7 +192,8 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
       }
       if (asynchronous) {
         update(next)
-        await submitAsyncQuestionPanel(sessionId)
+        if (recovering) await submitDraftReply(sessionId, req.requestId, qi)
+        else await submitAsyncQuestionPanel(sessionId)
         return
       }
       const result = req.responseChannel === 'elicit'
@@ -212,7 +219,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
       const currentIndex = currentPanel?.items.findIndex(item => item.requestId === req.requestId && item.index === qi) ?? -1
       if (!currentPanel || currentIndex !== currentPanel.selected) return
       update(next)
-      if (currentIndex === currentPanel.items.length - 1) void respond(next)
+      if (recovering || currentIndex === currentPanel.items.length - 1) void respond(next)
       else updateAsyncQuestionUi(sessionId, ui => navigateAsyncQuestion(ui, currentIndex + 1, Date.now()))
       return
     }
@@ -248,7 +255,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
     if (busy || timer.current) return
     const next = chooseQuestionOption({ ...draft, index: qi }, questions, index)
     update(next)
-    if (!q.multiSelect) timer.current = setTimeout(() => { timer.current = null; advance(next) }, 180)
+    if (!recovering && !q.multiSelect) timer.current = setTimeout(() => { timer.current = null; advance(next) }, 180)
   }
   const skip = () => {
     if (adapter && !adapter.allowSkip) return
@@ -351,14 +358,14 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
     const onShortcut = (event: KeyboardEvent) => {
       if (event.defaultPrevented || questionShortcutIntent(event) !== 'submit-all') return
       const target = event.target as Node
-      if (!card.current?.contains(target) && !composer?.contains(target)) return
+      if (!card.current?.contains(target) && (recovering || !composer?.contains(target))) return
       if (!submitAll.current()) return
       event.preventDefault()
       event.stopPropagation()
     }
     document.addEventListener('keydown', onShortcut, true)
     return () => document.removeEventListener('keydown', onShortcut, true)
-  }, [active, busy, composer])
+  }, [active, busy, composer, recovering])
   const hasAnswer = !!answer && (answer.selected.length > 0 || !!answer.text.trim() || !!answer.attachments?.length)
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.nativeEvent.isComposing || event.key === 'Process' || event.altKey || event.ctrlKey || event.metaKey) return
@@ -384,7 +391,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
       if ((event.target as HTMLElement).closest('button')) return
       event.preventDefault(); event.stopPropagation()
       if (hasAnswer) advance()
-      else skip()
+      else if (!recovering) skip()
     } else if (!inInput && event.key === 'ArrowLeft') {
       event.preventDefault(); navigate(panelIndex - 1)
     } else if (!inInput && event.key === 'ArrowRight') {
@@ -439,7 +446,7 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
           <span className={styles['question-count']} aria-live="polite">{t('question_count').replace('{current}', String(panelIndex + 1)).replace('{total}', String(panelLength))}</span>
           <button type="button" aria-label={t('question_next')} disabled={last || busy} onClick={() => navigate(panelIndex + 1)}><Icon name="chevron-right" /></button>
         </>}
-        <button type="button" aria-label={asynchronous ? t('question_decline') : t('question_dismiss')} disabled={busy || adapter?.allowCancel === false} onClick={() => void respond(draft, true)}><Icon name="close" /></button>
+        <button type="button" aria-label={asynchronous && !recovering ? t('question_decline') : t('question_dismiss')} disabled={busy || adapter?.allowCancel === false} onClick={() => recovering ? deferQuestion() : void respond(draft, true)}><Icon name="close" /></button>
       </div>
     </div>
     {asynchronous && <div className={styles['async-question-prompt']}>{q.question}</div>}
@@ -472,8 +479,8 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
       {attachmentsSupported && <button type="button" className={styles['question-attach']} aria-label={t('question_attach')} disabled={busy} onClick={() => { update(draft); fileInput.current?.click() }}><Icon name="tc-attachment" /></button>}
       {asynchronous ? <>
         <button type="button" className={styles['question-btn']} disabled={busy} onClick={deferQuestion}>{t('question_defer')}{questionCountdown(panelState?.deadlineMs, now) !== null && <span className={styles['question-countdown']}>{questionCountdown(panelState?.deadlineMs, now)}{t('question_seconds')}</span>}</button>
-        <button type="button" className={styles['question-btn']} disabled={busy} onClick={() => void respond(draft, true)}>{t('question_decline')}</button>
-        <button type="button" className={`${styles['question-btn']} ${styles['question-send']}`} disabled={busy || !hasAnswer} aria-keyshortcuts={active && last ? 'Meta+Enter Control+Enter' : undefined} onClick={() => advance()}>{pending ? t('question_sending') : t('question_send')}{active && last && <span className="kbd"> ⌘ / Ctrl ↵</span>}</button>
+        <button type="button" className={styles['question-btn']} disabled={busy} onClick={() => void respond(draft, true)}>{t(recovering ? 'question_discard_reply' : 'question_decline')}</button>
+        <button type="button" className={`${styles['question-btn']} ${styles['question-send']}`} disabled={busy || !hasAnswer} aria-keyshortcuts={active && last ? 'Meta+Enter Control+Enter' : undefined} onClick={() => advance()}>{pending ? t('question_sending') : t(recovering ? 'question_send_reply' : 'question_send')}{active && last && <span className="kbd"> ⌘ / Ctrl ↵</span>}</button>
       </> : <button type="button" className={styles['question-btn']} disabled={busy || !!adapter && !hasAnswer && !adapter.allowSkip} onClick={() => hasAnswer && (q.multiSelect || answer.text.trim() || answer.attachments?.length) ? advance() : skip()}>
         {pending ? t('question_sending') : hasAnswer && (q.multiSelect || answer.text.trim() || answer.attachments?.length) ? t(last ? 'question_submit' : 'question_next') : t('question_skip')}
       </button>}

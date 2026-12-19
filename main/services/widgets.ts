@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/pro
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Json } from '../ipc/contract'
 import { toolText } from './cron-tools'
+import { isSpecialLocalPath } from './windows-file-target'
 
 const MAX_CODE_BYTES = 128 * 1024
 const MAX_DATA_BYTES = 16 * 1024
@@ -110,7 +111,11 @@ export class WidgetService {
 
   private async template(sessionId: string, value: string): Promise<string> {
     const workdir = this.sessionWorkdir(sessionId)
-    const roots = [join(workdir, '.klaus', 'widgets'), join(this.configRoot, 'skills')]
+    // A remote workdir cannot supply a local project root. Absolute skill
+    // templates still have their own independent authorization below.
+    const roots = [join(this.configRoot, 'skills')]
+    if (!isSpecialLocalPath(workdir)) roots.unshift(join(workdir, '.klaus', 'widgets'))
+    else if (!isAbsolute(value)) throw new Error('Invalid widget project directory.')
     const candidate = isAbsolute(value) ? value : resolve(workdir, value)
     const realFile = await realpath(candidate)
     if (!realFile.toLowerCase().endsWith('.html')) throw new Error('Widget templates must be HTML files.')
@@ -144,6 +149,8 @@ export class WidgetService {
     const callKey = `${sessionId}:${toolCallId}`
     const previous = this.calls.get(callKey)
     if (previous) return toolText(JSON.stringify(previous), true)
+    const templatePath = fields.widget_path === undefined ? undefined : text(fields.widget_path, 'widget_path', 2048)
+    if (templatePath && isSpecialLocalPath(templatePath)) throw new Error('Invalid widget template path.')
     return this.withLock(`${sessionId}:${id}`, async () => {
       const dir = await this.directory(sessionId)
       const latest = await this.latest(dir, id)
@@ -155,11 +162,11 @@ export class WidgetService {
       const mode = fields.mode ?? 'replace'
       let code: string
       if (mode === 'replace') {
-        if ((fields.widget_code === undefined) === (fields.widget_path === undefined)) throw new Error('Replace requires exactly one of widget_code or widget_path.')
-        code = fields.widget_path === undefined ? text(fields.widget_code, 'widget_code', MAX_CODE_BYTES)
-          : await this.template(sessionId, text(fields.widget_path, 'widget_path', 2048))
+        if ((fields.widget_code === undefined) === (templatePath === undefined)) throw new Error('Replace requires exactly one of widget_code or widget_path.')
+        code = templatePath === undefined ? text(fields.widget_code, 'widget_code', MAX_CODE_BYTES)
+          : await this.template(sessionId, templatePath)
       } else if (mode === 'patch') {
-        if (!latest || fields.widget_code !== undefined || fields.widget_path !== undefined) throw new Error('Patch requires a previous revision and no replacement template.')
+        if (!latest || fields.widget_code !== undefined || templatePath !== undefined) throw new Error('Patch requires a previous revision and no replacement template.')
         const oldHtml = text(fields.old_html, 'old_html', MAX_CODE_BYTES)
         const newHtml = typeof fields.new_html === 'string' ? fields.new_html : ''
         if (Buffer.byteLength(newHtml, 'utf8') > MAX_CODE_BYTES || latest.code.split(oldHtml).length !== 2) throw new Error('old_html must appear exactly once, and new_html must be small.')
@@ -184,8 +191,9 @@ export class WidgetService {
   }
 
   async snapshotPath(sessionId: string, widgetId: string, revision: number, path: string): Promise<{ path: string; root: string; currentRevision: number }> {
+    if (!/^[a-f0-9]{64}$/.test(widgetId) || !Number.isSafeInteger(revision) || revision < 1 || revision > MAX_REVISIONS
+      || typeof path !== 'string' || isSpecialLocalPath(path)) throw new Error('Invalid widget snapshot request.')
     const root = await this.directory(sessionId)
-    if (!/^[a-f0-9]{64}$/.test(widgetId) || !Number.isSafeInteger(revision) || revision < 1 || revision > MAX_REVISIONS || typeof path !== 'string') throw new Error('Invalid widget snapshot request.')
     const canonical = await realpath(path)
     const name = relative(root, canonical)
     const match = new RegExp(`^${widgetId}-r${revision}-([a-f0-9]{16})\\.html$`).exec(name)

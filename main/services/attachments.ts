@@ -11,6 +11,7 @@ import type { Json } from '../ipc/contract';
 import { BINARY_KEY, decodeBinary } from '../ipc/binary';
 import { IpcHandlerError } from '../ipc/registry';
 import { expandHomePrefix } from '../paths';
+import { isSpecialWindowsPath } from './windows-file-target';
 import { managedPath } from './extensions/file-store';
 import { object, string, type JsonObject } from './service-types';
 import type { WorkspaceStore } from './workspaces';
@@ -143,7 +144,11 @@ function countLines(bytes: Uint8Array, previous: number): number {
 }
 function localPath(value: unknown, baseDir?: string): string {
   if (typeof value !== 'string' || !value.trim() || value.includes('\0') || /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) throw new IpcHandlerError('BAD_REQUEST', 'A local file path is required');
-  return resolve(baseDir ?? process.cwd(), expandHomePrefix(value.trim(), homedir())!);
+  const path = expandHomePrefix(value.trim(), homedir())!;
+  if (process.platform === 'win32' && (isSpecialWindowsPath(path) || (baseDir && isSpecialWindowsPath(baseDir)))) {
+    throw new IpcHandlerError('BAD_REQUEST', 'A local file path is required');
+  }
+  return resolve(baseDir ?? process.cwd(), path);
 }
 async function regularFile(path: string): Promise<FileHandle> {
   const file = await open(await realpath(path), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));

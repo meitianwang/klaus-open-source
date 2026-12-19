@@ -1,9 +1,12 @@
-import { readFileSync } from 'node:fs';
+import { promises, readFileSync } from 'node:fs';
+import { mock } from 'node:test';
 import { mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { splitLocationSuffix } from '../contracts/file-citation';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerFileHandlers } from '../main/ipc/handlers/files';
+import { FileService, type FileDeps } from '../main/services/files';
 import { MediaFiles } from '../main/services/media-files';
 import { SessionArtifactPaths, recordArtifactPathsFromChatEvent } from '../main/services/artifact-paths';
 import { pathInside, WorkspaceStore } from '../main/services/workspaces';
@@ -20,8 +23,56 @@ const fixtures: Array<{ root: string; media: MediaFiles }> = [];
 const accessVectors = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/artifact-preview-access-vectors.json'), 'utf8')) as {
   sessionId: string; otherSessionId: string;
   externalFiles: Array<{ name: string; content: string }>;
+  windowsTargets: { deny: string[]; allow: string[] };
   deniedRoles: string[]; invalidPaths: string[];
 };
+
+h.test('Windows file references are checked before a directory lease or filesystem access', async () => {
+  let leases = 0;
+  const service = new FileService({
+    platform: process.platform === 'win32' ? undefined : 'win32',
+    workspaces: {
+      onInvalidated: () => () => {},
+      withDirectoryOperation: () => { leases++; throw new Error('lease reached'); },
+    },
+  } as unknown as FileDeps);
+  for (const filePath of accessVectors.windowsTargets.deny) {
+    const payload = { sessionId: 's', filePath };
+    for (const result of [await service.authorizeArtifactPreview(payload), await service.open(payload), await service.readArtifact(payload)]) {
+      assertEqual((result as { error: string }).error, 'invalid path', filePath);
+    }
+  }
+  assertEqual(leases, 0, 'refused before lease');
+  if (process.platform === 'win32') {
+    let probes = 0;
+    const ledger = new SessionArtifactPaths({ canonicalize: path => { probes++; return path; } });
+    const media = new MediaFiles(async () => { probes++; return false; });
+    const realpath = mock.method(promises, 'realpath', () => { probes++; throw new Error('unexpected file probe'); });
+    try {
+      for (const path of accessVectors.windowsTargets.deny) {
+        ledger.record('s', path);
+        const refusal = await assertRejects(() => media.grant(path, 's'), path) as Error;
+        assertEqual(refusal.message, 'Invalid media path', path);
+      }
+      assertEqual(probes, 0, 'no path resolution or media grants');
+      ledger.record('s', 'C:/repo/report.ts');
+      assertEqual(probes, 1, 'ordinary path is resolved');
+    } finally { realpath.mock.restore(); media.close(); }
+  }
+
+  for (const target of ['C:/repo/report.ts', String.raw`\\files\docs\report.ts`]) {
+    const { path, location } = splitLocationSuffix(target + ':12:3');
+    assertEqual(location?.line, 12, 'line');
+    assertEqual(location?.column, 3, 'column');
+    assertEqual(path, target, 'drive or share preserved');
+    const result = await service.authorizeArtifactPreview({ sessionId: 's', filePath: path });
+    assertEqual((result as { error: string }).error, 'lease reached', path);
+  }
+  for (const filePath of accessVectors.windowsTargets.allow) {
+    const result = await service.authorizeArtifactPreview({ sessionId: 's', filePath });
+    assertEqual((result as { error: string }).error, 'lease reached', filePath);
+  }
+});
 
 async function fixture() {
   const files = await createHtmlPreviewFixture();

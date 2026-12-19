@@ -1,6 +1,7 @@
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { object } from './service-types';
+import { isSpecialWindowsPath } from './windows-file-target';
 import { publishedMediaPaths } from './published-media-paths';
 import { shellToolInputPaths, toolArtifactPaths, toolInputFilePaths } from './tool-artifact-paths';
 
@@ -111,6 +112,7 @@ export class SessionArtifactPaths {
   /** Record a touched file; explicit selections take priority at capacity. */
   record(sessionId: string, path: unknown, selected = false): void {
     if (!sessionId || typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) return;
+    if (process.platform === 'win32' && isSpecialWindowsPath(path)) return;
     const reported = resolve(path);
     const paths = this.bucket(sessionId);
     this.admit(paths, reported, selected);

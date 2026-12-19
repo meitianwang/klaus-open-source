@@ -16,7 +16,7 @@ export function AsyncQuestionText({ request, sessionId, readOnly = false }: { re
   return <div className={styles['async-question-text']}>
     {request.toolInput.questions.map((question, index) => <div key={index}>
       <p>{question.question}</p>
-      {answerable && !Object.hasOwn(interaction!.answers, questionAnswerKey(question))
+      {(answerable || !readOnly && !session?.running && interaction?.followUpIndexes?.includes(index)) && !Object.hasOwn(interaction!.answers, questionAnswerKey(question))
         && !ui?.panel?.items.some(item => item.requestId === request.requestId && item.index === index)
         && <button type="button" className={styles['async-question-chip']} onClick={() => updateAsyncQuestionUi(sessionId, value => openAsyncQuestion(value, { requestId: request.requestId, index }))}>
           <Icon name="chat-question" /><span>{t('question_answer')}</span>
@@ -31,6 +31,7 @@ export function AsyncQuestionComposer({ sessionId, composer, source }: { session
   const selected = ui?.panel?.items[ui.panel.selected]
   const interaction = selected ? ui?.requests[selected.requestId] : undefined
   const request = interaction?.request
-  if (!request || !canAnswerAsyncQuestion(interaction, !!session?.running, session?.activeTurnId || null)) return null
-  return <AskUserQuestionCard key={request.requestId} req={request} sessionId={sessionId} resolved={null} composer={composer} source={source} />
+  const recovering = !session?.running && selected && interaction?.followUpIndexes?.includes(selected.index)
+  if (!request || !recovering && !canAnswerAsyncQuestion(interaction, !!session?.running, session?.activeTurnId || null)) return null
+  return <AskUserQuestionCard key={JSON.stringify([sessionId, request.turnId, request.requestId, recovering ? selected.index : null])} req={request} sessionId={sessionId} resolved={null} composer={composer} source={source} />
 }

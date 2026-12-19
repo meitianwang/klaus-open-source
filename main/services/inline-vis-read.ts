@@ -22,6 +22,7 @@ import { basename, isAbsolute } from 'node:path';
 import { INLINE_VIS_MAX_BYTES, INLINE_VIS_MAX_CONTENT_CHARS, inlineVisFileEligible, parseInlineVisDirective, type InlineVisFragment } from '../../contracts/inline-visualization';
 import { pathInside } from './workspaces';
 import { sessionVisualizationsDir } from './visualizations';
+import { isSpecialWindowsPath } from './windows-file-target';
 
 /** The pure (no-FS) half: parse plus file-name shape. null means "not a fragment". */
 function parseForProjection(line: string) {
@@ -33,6 +34,7 @@ function parseForProjection(line: string) {
 
 async function resolveAsync(configRoot: string, sessionId: string, path: string): Promise<{ realPath?: string; readError?: string }> {
   if (!sessionId) return { readError: 'invalid session' };
+  if (process.platform === 'win32' && isSpecialWindowsPath(path)) return { readError: 'invalid filePath' };
   let realPath: string, realDir: string;
   try {
     realPath = await realpath(path);
@@ -47,6 +49,7 @@ async function resolveAsync(configRoot: string, sessionId: string, path: string)
 
 function resolveSync(configRoot: string, sessionId: string, path: string): { realPath?: string; readError?: string } {
   if (!sessionId) return { readError: 'invalid session' };
+  if (process.platform === 'win32' && isSpecialWindowsPath(path)) return { readError: 'invalid filePath' };
   let realPath: string, realDir: string;
   try {
     realPath = realpathSync(path);

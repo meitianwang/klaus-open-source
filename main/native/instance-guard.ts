@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { isSpecialWindowsPath } from '../services/windows-file-target';
 import { resolve } from 'node:path';
 import { parseDeepLink, teamIssueDeepLink } from '../app/deep-links';
 import { loadNativeAddon, type NativeInstanceGuardBinding } from './binding';
@@ -68,7 +69,7 @@ export function instanceActivation(argv: unknown, protocol = 'klaus'): InstanceA
   for (let i = 0; i < list.length && openPaths.length < 16; i += 1) {
     const raw = list[i]!;
     if (!raw || raw.startsWith('-') || isLauncherArgument(raw, i, list)) continue;
-    if (!isLocalAbsolutePath(raw)) continue;
+    if (!isLocalAbsolutePath(raw) || (process.platform === 'win32' && isSpecialWindowsPath(raw))) continue;
     try {
       if (existsSync(raw)) {
         const normalized = /^[a-zA-Z]:[\\/]/.test(raw) ? raw : resolve(raw);

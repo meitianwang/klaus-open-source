@@ -2,6 +2,41 @@
   "reason": "A file selected in the main viewer must preview and save in place even when a shell created it outside the workspace or its tool provenance is absent after reopening. Authorization is an exact canonical per-session file grant; automatic media, sibling files, other sessions, and directory or rename/delete mutations retain their existing boundaries.",
   "sessionId": "selected-artifact",
   "otherSessionId": "other-artifact",
+  "windowsTargets": {
+    "reason": "Reject Windows device and stream targets before directory leases, filesystem probes or shell dispatch, including published media, inline pages, attachments, second-instance paths, Spec and memory documents, widget templates and snapshots.",
+    "deny": [
+      "C:/docs/NUL.txt",
+      "C:/docs/CON",
+      "C:/docs/aUx .txt",
+      "C:/PRN/file",
+      "C:/COM1.log",
+      "C:/LPT²",
+      "C:/conout$",
+      "C:/CONIN$.txt",
+      "C:/docs/a.txt:stream",
+      "D:/a::$DATA",
+      "\\\\server\\pipe\\svc",
+      "//server/MaiLSLot/svc",
+      "//server/ipc$/foo",
+      "//server//pipe./svc",
+      "//./pipe/x",
+      "//?/GLOBALROOT/Device/x",
+      "//?/UNC/server/IPC$/x",
+      "//server/docs/f.txt:ads",
+      "//server/docs/COM9.tar.gz",
+      "/??/C:/foo"
+    ],
+    "allow": [
+      "C:/docs/nulled.txt",
+      "D:\\repo\\COM10.txt",
+      "C:/logs/..",
+      "//files/docs",
+      "\\\\files\\reports\\annual.pdf",
+      "C:/repo/pipe/test",
+      "//files/docs/IPC$/file",
+      "C:/docs/report.ts"
+    ]
+  },
   "controlAccess": {
     "reason": "Preview authorization follows an owner file selection and must not become a model tool's self-grant action. Existing scoped artifact reads remain available.",
     "channel": "artifacts:authorize-preview",

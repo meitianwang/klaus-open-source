@@ -1,3 +1,4 @@
+import { isSpecialWindowsPath } from '../services/windows-file-target';
 import { constants, lstatSync, mkdirSync, openSync, closeSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -16,6 +17,7 @@ export function inside(root: string, path: string): boolean { const suffix = rel
 /** Both the lexical path and its current filesystem target must stay in scope. */
 export function scopedPath(root: string, input: unknown, suffix: string, mustExist = true): string {
   const path = text(input, 'file path');
+  if (process.platform === 'win32' && isSpecialWindowsPath(path)) throw new Error('Invalid file path.');
   if (!isAbsolute(path) || !path.endsWith(suffix) || !inside(resolve(root), resolve(path))) throw new Error('The file is outside this visual artifact directory.');
   const canonicalRoot = realpathSync(root);
   if (mustExist) {

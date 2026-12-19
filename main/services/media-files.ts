@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { isSpecialWindowsPath } from './windows-file-target';
 import { DirectoryLeases } from './directory-leases';
 import { pathInside } from './workspaces';
 import { sniffMime } from './media';
@@ -55,6 +56,7 @@ export class MediaFiles {
 
   async grant(path: string, sessionId: string, displayName?: string): Promise<string> {
     if (this.closed) throw new Error('The media service is closed');
+    if (process.platform === 'win32' && isSpecialWindowsPath(path)) throw new Error('Invalid media path');
     const attempt: MediaAttempt = { sessionId, cancelled: false };
     this.attempts.add(attempt);
     try {
@@ -79,6 +81,7 @@ export class MediaFiles {
   /** HTML gets a directory capability; each resource still requires current session scope. */
   async grantHtmlPreview(path: string, sessionId: string, scopeRoot: string, widget = false): Promise<string> {
     if (this.closed) throw new Error('The media service is closed');
+    if (process.platform === 'win32' && (isSpecialWindowsPath(path) || isSpecialWindowsPath(scopeRoot))) throw new Error('Invalid HTML preview path');
     if (!isAbsolute(path) || !isAbsolute(scopeRoot) || !HTML_TYPES[extname(path).slice(1).toLowerCase()]) throw new Error('Invalid HTML preview path');
     const attempt: MediaAttempt = { sessionId, cancelled: false };
     this.attempts.add(attempt);
@@ -178,6 +181,7 @@ export class MediaFiles {
     const revoked = (): boolean => this.closed || attempt.cancelled || (token !== undefined && this.grants.get(token) !== grant);
     try {
       const path = preview?.path ?? grant.path;
+      if (process.platform === 'win32' && isSpecialWindowsPath(path)) return new Response(null, { status: 403 });
       return await this.directories.run(async () => [path], async () => {
       if (this.closed) return new Response(null, { status: 410 });
       const canonical = await realpath(path);

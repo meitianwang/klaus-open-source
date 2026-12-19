@@ -501,7 +501,7 @@ const queuedHistoryRetention = new Set<string>()
 function pendingHistoryRetentionRequest(stream: SessionStreamState): boolean {
   return stream.liveUnits.some(unit => unit.type === 'live-planning-question' && unit.request.status === 'pending'
     || 'req' in unit && unit.resolved == null)
-    || Object.values(stream.asyncQuestions.requests).some(request => request.state === 'pending' || request.state === 'submitting')
+    || Object.values(stream.asyncQuestions.requests).some(request => request.state === 'pending' || request.state === 'submitting' || request.followUpIndexes?.length)
 }
 
 function scheduleHistoryRetention(sessionId: string): void {
@@ -608,7 +608,8 @@ function protectedStream(sessionId: string): boolean {
   for (const id of streamFamily(streamRoot(sessionId))) {
     const stream = state.sessions[id]
     if (id === state.currentSessionId || mountedStreams.has(id) || stream?.running || stream?.historyLoading
-      || stream?.interruptedLiveTurn || stream?.liveUnits.length || pendingEditedTurns.has(id)) return true
+      || stream?.interruptedLiveTurn || stream?.liveUnits.length || pendingEditedTurns.has(id)
+      || stream && Object.values(stream.asyncQuestions.requests).some(row => row.followUpIndexes?.length)) return true
     for (const participant of retentionParticipants) if (participant.protected(id)) return true
   }
   return false
@@ -2930,7 +2931,9 @@ export function ingestAsyncQuestionResolution(resolution: { sessionId: string; r
       const next = resolution.state === 'expired' || resolution.state === 'cancelled' ? expireAsyncQuestions(ui, resolution.turnId) : ui
       return rememberAsyncQuestionResolution(next, resolution.requestId, resolution.turnId, resolution.state, resolution.answers)
     }
-    if (ui.requests[resolution.requestId]?.request.turnId !== resolution.turnId) return ui
+    const interaction = ui.requests[resolution.requestId]
+    if (interaction.request.turnId !== resolution.turnId) return ui
+    if (interaction.state === 'declined' || interaction.state === 'answered') return ui
     if (resolution.state === 'expired' || resolution.state === 'cancelled') {
       // A durable answer may finish during cancellation. Mark accepted indexes
       // before restoring only the genuinely unsent drafts at the terminal boundary.

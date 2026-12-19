@@ -1,6 +1,54 @@
 import { getSessionStream, ingestAsyncQuestionResolution, resolveLiveApproval, updateAsyncQuestionUi } from '../stream-store'
-import { canAnswerAsyncQuestion, closeAsyncQuestionPanel, setAsyncQuestionSubmission } from './async-question-state'
-import { questionAnswerKey, questionAnswers, questionAttachments } from './question-state'
+import { removeDraftReply, canAnswerAsyncQuestion, closeAsyncQuestionPanel, setAsyncQuestionSubmission } from './async-question-state'
+import { questionAnswerKey, questionAnswers, questionAttachments, type QuestionAttachment } from './question-state'
+
+interface DraftReply {
+  sessionId: string
+  requestId: string
+  index: number
+  question: string
+  answer: string
+  attachments: QuestionAttachment[]
+  clientMessageId: string
+}
+let sendDraftReply: ((reply: DraftReply) => Promise<string | null>) | undefined
+
+export function configureQuestionReplySender(sender: NonNullable<typeof sendDraftReply>): void {
+  sendDraftReply = sender
+}
+
+/** Submit exactly the selected terminal reply, with its own message identity. */
+export async function submitDraftReply(sessionId: string, requestId: string, index: number): Promise<boolean> {
+  const session = getSessionStream(sessionId)
+  const ui = session.asyncQuestions
+  const item = ui.panel?.items[ui.panel.selected]
+  const row = ui.requests[requestId]
+  if (!sendDraftReply || session.running || ui.submitting || item?.requestId !== requestId || item.index !== index
+    || !row?.followUpIndexes?.includes(index) || row.draft.uploading || row.draft.readingClipboard) return false
+  const question = row.request.toolInput.questions[index]
+  const value = row.draft.answers[index]
+  const answer = questionAnswers([question], { index: 0, answers: [{ ...value, attachments: [] }] })[questionAnswerKey(question)] || ''
+  const attachments = value.attachments || []
+  if (!answer && !attachments.length) return false
+  const payload = JSON.stringify({ index, answer, attachments })
+  const id = row.submissionPayload === payload && row.clientResponseId
+    ? row.clientResponseId : `client:${crypto.randomUUID()}`
+  updateAsyncQuestionUi(sessionId, current => ({ ...current, submitting: true, submittingTurnId: row.request.turnId,
+    requests: { ...current.requests, [requestId]: { ...row, submissionPayload: payload, clientResponseId: id } } }))
+  try {
+    const error = await sendDraftReply({ sessionId, requestId, index, question: question.question, answer, attachments, clientMessageId: id })
+    updateAsyncQuestionUi(sessionId, current => {
+      const owner = current.requests[requestId]
+      if (owner?.clientResponseId !== id || !owner.followUpIndexes?.includes(index)) return current
+      if (error === null) return removeDraftReply(current, requestId, index)
+      return { ...current, requests: { ...current.requests, [requestId]: { ...owner, error } } }
+    })
+    return error === null
+  } finally {
+    updateAsyncQuestionUi(sessionId, current => current.submittingTurnId === row.request.turnId
+      ? { ...current, submitting: false, submittingTurnId: undefined } : current)
+  }
+}
 
 /** Submit only filled drafts in the expanded queue; skipped questions stay answerable. */
 async function submitSnapshot(sessionId: string, ownerTurnId: string, panelId: number): Promise<void> {

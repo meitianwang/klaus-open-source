@@ -6,6 +6,7 @@ import { gfm } from 'micromark-extension-gfm';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { mimeForExtension } from './media';
 import { pathInside } from './workspaces';
+import { isSpecialWindowsPath } from './windows-file-target';
 
 interface MarkdownNode {
   type: string;
@@ -56,6 +57,7 @@ export function publishedMediaPaths(text: string, root: string, sessionId: strin
         catch { /* Literal percent signs remain valid filenames. */ }
       }
       if (!isAbsolute(path) || /[\u0000-\u001f\u007f]/u.test(path)) continue;
+      if (process.platform === 'win32' && isSpecialWindowsPath(path)) continue;
       path = resolve(path);
       if (!/^(?:image|audio|video)\//u.test(mimeForExtension(extname(path).slice(1)) ?? '')) continue;
       const eligible = (candidate: string, directory: string): boolean => {
