@@ -1,6 +1,16 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import vector from '../../../../contracts/vectors/ask-user-question-vectors.json'
 import { chooseQuestionOption, firstUnansweredQuestion, initialQuestionDraft, questionAnswer, questionAnswers, questionAttachments, questionBatchReady, questionResolution, recommendedQuestionDraft, resolvedQuestionPresentation } from './question-state'
+
+let priorWindow: PropertyDescriptor | undefined
+beforeEach(() => {
+  priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
+})
+afterEach(() => {
+  if (priorWindow) Object.defineProperty(globalThis, 'window', priorWindow)
+  else Reflect.deleteProperty(globalThis, 'window')
+})
 
 const questions = vector.engine.request.questions
 
@@ -126,7 +136,6 @@ describe('structured question answer contract', () => {
 
 describe('pending question lifecycle', () => {
   test('drafts stay with their request and cancellation resolves a structured card', async () => {
-    if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
     const { ingestLiveApproval, saveQuestionDraft, ingestChatEvent, chatStreamStore } = await import('../stream-store')
     const sessionId = 'question-lifecycle-test'
     const request = { requestId: 'batch-a', sessionId, responseChannel: 'elicit', toolInput: { questions } }
@@ -148,8 +157,7 @@ describe('pending question lifecycle', () => {
 
 
 test('background questions route to their own store once and survive history loading', async () => {
-  if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
-  const { initApprovals, showElicitRequest } = await import('../approvals')
+  const {initApprovals, showElicitRequest, untrackApprovalRequest } = await import('../approvals')
   const { chatStreamStore, loadSessionHistory } = await import('../stream-store')
   initApprovals({
     currentSessionId: () => 'different-session', isCronRunSession: () => false,
@@ -157,17 +165,20 @@ test('background questions route to their own store once and survive history loa
     pendingPermissionsBySession: new Map(), pendingElicitsBySession: new Map(),
   })
   const request = { requestId: 'background-batch', sessionId: 'background-question-test', responseChannel: 'elicit' as const, toolInput: { questions } }
-  showElicitRequest(request)
-  showElicitRequest(request)
-  await loadSessionHistory(request.sessionId)
-  const units = chatStreamStore.getState().sessions[request.sessionId].liveUnits
-  expect(units).toHaveLength(1)
-  expect(units[0].type).toBe('live-ask')
+  try {
+    showElicitRequest(request)
+    showElicitRequest(request)
+    await loadSessionHistory(request.sessionId)
+    const units = chatStreamStore.getState().sessions[request.sessionId].liveUnits
+    expect(units).toHaveLength(1)
+    expect(units[0].type).toBe('live-ask')
+  } finally {
+    untrackApprovalRequest(request.requestId)
+  }
 })
 
 test('history keeps unsupported-client failures visible as tool errors', async () => {
-  if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
-  const { segmentsFromBlocks } = await import('./TranscriptView')
+  const {segmentsFromBlocks } = await import('./TranscriptView')
   const segments = segmentsFromBlocks([{
     type: 'tool_use', id: 'failed-question', name: 'ask_user', input: { questions },
     __result: { is_error: true, content: [{ type: 'text', text: 'The client did not return structured answers.' }] },
@@ -188,8 +199,7 @@ test('switching to an option retains the custom draft but submits only that opti
 })
 
 test('skipped question names cannot become inherited object answers during replay', async () => {
-  if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
-  const { renderResolvedAskUserCardHtml } = await import('./factories')
+  const {renderResolvedAskUserCardHtml } = await import('./factories')
   const names = ['toString', 'constructor', '__proto__']
   const batch = names.map(question => ({ ...questions[0], question }))
   const block = { input: { questions: batch }, __result: { content: JSON.stringify({ questions: batch, answers: {} }) } }
@@ -203,7 +213,6 @@ test('skipped question names cannot become inherited object answers during repla
 })
 
 test('skipped replay uses a question header and renders the skipped status only once', async () => {
-  if (!(globalThis as any).window) (globalThis as any).window = { addEventListener() {} }
   const previous = (globalThis as any).window.currentLang
   ;(globalThis as any).window.currentLang = 'en'
   try {

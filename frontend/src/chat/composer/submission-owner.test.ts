@@ -1,3 +1,4 @@
+import { localComposerContext } from '../test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -29,6 +30,7 @@ function fixture(boundary: string) {
   const otherFiles = [{ uploading: false, uploadPath: '/owned/other.png' }]
   const drafts: Record<string, string> = { origin: 'SOURCE_DRAFT', other: 'OTHER_DRAFT' }
   const context: Record<string, any> = {
+    ...localComposerContext(),
     window: { currentSessionId: 'origin' }, goalInteractions: clock,
     findKnownSession: () => ({ archived: false }), inputEl: { value: drafts.origin },
     approvalReviewShortcutRange: () => null,

@@ -29,7 +29,7 @@ beforeAll(() => {
 })
 afterAll(() => {
   if (previousWindow === undefined) delete (globalThis as any).window
-  else ;(globalThis as any).window = previousWindow
+  else (globalThis as any).window = previousWindow
 })
 
 describe('work mode shortcuts', () => {
@@ -207,6 +207,7 @@ describe('orchestrator fallback confirmation modal lifecycle', () => {
         : key === 'requestAnimationFrame' ? happy.requestAnimationFrame.bind(happy)
         : (happy as any)[key]
     }
+    let approvals: typeof import('../approvals') | undefined
     try {
       let activeSession: string | null = 'sess-a'
       const responses: Array<{ requestId: string; response: any }> = []
@@ -223,7 +224,7 @@ describe('orchestrator fallback confirmation modal lifecycle', () => {
         },
         memorySnapshot: { respond: () => {} },
       }
-      const approvals = await import('../approvals')
+      approvals = await import('../approvals')
       // i18n initializes `currentLang` at module load, so re-assert the locale after the import.
       ;(happy as any).currentLang = 'zh'
       const pendingElicitsBySession = new Map<string, any[]>()
@@ -291,6 +292,7 @@ describe('orchestrator fallback confirmation modal lifecycle', () => {
         response: { kind: 'decline', reason: 'paused_by_user' },
       })
     } finally {
+      for (const id of ['req-bg', 'req-fg', 'req-pause']) approvals?.untrackApprovalRequest(id)
       await happy.happyDOM.cancelAsync()
       happy.close()
       for (const [key, desc] of saved) {

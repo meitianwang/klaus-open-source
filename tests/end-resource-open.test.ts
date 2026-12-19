@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathInside } from '../main/services/workspaces';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerEndResourceHandlers } from '../main/ipc/handlers/end-resources';
@@ -27,7 +28,7 @@ function fixture(platform: NodeJS.Platform = 'darwin') {
   const deps: EndResourceOpenDeps = {
     // The production check is the Files panel preview scope; this one admits the workspace only.
     checkedPreviewPath: async (sessionId, filePath) => {
-      if (sessionId !== 'owner' || !filePath.startsWith(workspace + '/')) throw new Error('path outside preview scope');
+      if (sessionId !== 'owner' || resolve(filePath) === resolve(workspace) || !pathInside(filePath, workspace)) throw new Error('path outside preview scope');
       readFileSync(filePath);
       return filePath;
     },

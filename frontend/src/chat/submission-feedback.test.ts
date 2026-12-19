@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { createComposerDraft } from './composer/slash-draft'
 import { referencesFromEditor as documentReferencesFromEditor } from './composer/resource-reference'
 import { expect, test } from 'bun:test'
@@ -55,6 +56,7 @@ function fixture() {
   let mainCalls = 0, modelReads = 0
   let api: { send(): Promise<void>; sideSubmit(options?: { followUp?: boolean }): Promise<void>; updateSideSendButton(): void }
   const context = {
+    ...localComposerContext(),
     parseCompactSlashInput: parseManualCompactInput, composedInputText: () => input.value,
     normalizeComposerReferences, approvalReviewShortcutRange, referencesFromEditor: documentReferencesFromEditor,
     beginPendingComposerSubmission: () => null,
@@ -209,6 +211,7 @@ function pausedSubmission(answer: 'send-and-clear' | 'send-and-resume', outcome:
   const guards = new Set(outcome === 'locked' ? ['main\u0000queued-row'] : [])
   let preparations = 0
   const context: Record<string, any> = {
+    ...localComposerContext(),
     beginPendingComposerSubmission: () => null, settlePendingComposerSubmission() {},
     normalizeComposerDraft, normalizeComposerReferences, restoreInlineQuotePlaceholders, approvalReviewShortcutRange, mainComposerControl: null,
     goalInteractions: new GoalInteractionClock(), window: { currentSessionId: 'main' }, inputEl: input, btnSend: button, busy: false,

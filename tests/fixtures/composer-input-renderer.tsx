@@ -1,3 +1,9 @@
+import { createQueueRemovalRequest } from '../../frontend/bridge/queue-removal'
+import { parseManualCompactInput } from '../../frontend/src/chat/composer/manual-compact-command'
+import * as placement from '../../frontend/src/chat/panels/side-pane-placement'
+import { createVisibilityScope } from '../../frontend/src/chat/visibility-scope'
+import * as submitState from '../../frontend/src/chat/composer/submit-state'
+import { mediaInputMime } from '../../shared/media-input'
 import * as messageEditing from '../../frontend/src/chat/composer/inline-message-edit'
 import { installTextContextMenuPolicy } from '../../frontend/bridge/text-context-menu'
 import { configureInlineUserEditing, inlineUserEdits } from '../../frontend/src/chat/transcript/inline-user-edit'
@@ -97,7 +103,7 @@ async function inspect(withSkill: boolean, middle: boolean) {
     input = document.createElement('div') as unknown as HTMLTextAreaElement
     input.id = 'input'
     surface.append(input)
-    const editor = (window as any).mountComposerMentionRoutes(input, { ...control, ...documents, ...inlineQuotes, ...references, ...resources, ...drafts, ...catalog, ...placeholders, ...queries, ...workspaceReferences, ...documentDrafts, ...discovery, ...pastedText, ...envelopes, mountSlashMenu, WorkspaceFileSearchSession })
+    const editor = (window as any).mountComposerMentionRoutes(input, { mediaInputMime, ...control, ...documents, ...inlineQuotes, ...references, ...resources, ...drafts, ...catalog, ...placeholders, ...queries, ...workspaceReferences, ...documentDrafts, ...discovery, ...pastedText, ...envelopes, mountSlashMenu, WorkspaceFileSearchSession })
     input.focus()
     let outside = document.getElementById('mention-outside') as HTMLElement | null
     if (!outside) {
@@ -346,7 +352,7 @@ async function inspect(withSkill: boolean, middle: boolean) {
     const sideRoot = document.createElement('div');sideRoot.id = 'side-input';surface.append(sideRoot)
     const side = installContenteditableTextControl(sideRoot, () => [])!;side.restoreText('Unsent side draft')
     inlineUserEdits.forgetSession('edit-side')
-    const runtime = (window as any).mountInlineMessageRuntime({ ...messageEditing, ...resources, ...references, ...pastedText,
+    const runtime = (window as any).mountInlineMessageRuntime({ mediaInputMime, ...messageEditing, ...resources, ...references, ...pastedText,
       ...inlineQuotes, ...envelopes, ...workspaceReferences, ...browserTabs, friendMentionValue, configureInlineUserEditing, inlineUserEdits })
     const quote = (id: string) => composerTokenNode({value:'\uFFFC',label:id,data:{kind:'selected-text',text:id,quoteId:id,file:{name:'Quoted text',type:'text/plain',size:id.length},specAnnotation:{path:'/source'}}})
     const reference = resources.resourceReference('plugin','Tools','plugin-exact')
@@ -391,11 +397,12 @@ async function inspect(withSkill: boolean, middle: boolean) {
     return (window as any).inlineEditFixture.state()
   },
   setupSideComposer() {
+    ;(window as any).sideInputFixture?.dispose()
     surface.replaceChildren()
     surface.style.width = '720px'
     surface.innerHTML = '<div id="input-wrapper"><div id="input-area"><div id="input"></div></div><div id="previews"></div><div id="follow-up-queue"></div><button id="send">Send</button></div><div id="side-composer-host"></div>'
     ;(window as any).klaus = { on: {}, plugins: { listInstalled: async () => [] }, session: { list: async () => [] } }
-    const api = (window as any).mountSideComposerInputRoutes({ ...documents, ...attachmentHistory, ...documentDrafts, ...discovery, ...control,
+    const api = (window as any).mountSideComposerInputRoutes({ createQueueRemovalRequest, parseManualCompactInput, ...placement, ...submitState, createVisibilityScope, mediaInputMime, ...documents, ...attachmentHistory, ...documentDrafts, ...discovery, ...control,
       ...inlineQuotes, ...references, ...resources, ...drafts, ...queries, ...workspaceReferences, ...browserTabs,
       ...attachments, ...pastePolicy, ...pastedText, ...recallHistory, ...pills, ...envelopes, ...deferredSend,
       ...sentEdits, ...goalCreation, ...workflowSurface, scrollCaretIntoView, mountSlashMenu, mountPreviews, mountFollowUpQueue,

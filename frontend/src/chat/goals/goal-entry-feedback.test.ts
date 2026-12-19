@@ -1,3 +1,4 @@
+import { localComposerContext } from '../test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -25,6 +26,7 @@ function fixture(locale: 'en' | 'zh', session: GoalSurfaceSession, text: string,
   const special = { btw: [] as string[], compact: [] as string[] }
   const unexpected = (kind: keyof typeof calls) => async () => { calls[kind]++; throw new Error(`Unexpected ${kind} request`) }
   const context: Record<string, any> = {
+    ...localComposerContext(),
     window: { currentSessionId: 'chat' }, findKnownSession: () => session, detectChannelPrefix: () => null,
     goalSurfaceControlsAvailable, goalSurfaceEligible, goalPursuitEligibility: new Map(),
     composerGoalEnabled: armed, composerSpecEnabled: false, specModeRevision: 0, goalInteractions: new GoalInteractionClock(),

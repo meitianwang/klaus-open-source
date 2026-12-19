@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import {
   SessionArtifactPaths,
@@ -10,6 +10,7 @@ import {
   recordUserAttachmentPaths,
 } from '../main/services/artifact-paths';
 import { shellToolInputPaths } from '../main/services/tool-artifact-paths';
+import { fileAlias } from './file-alias-fixture';
 import { assert, Harness } from './harness';
 import { MediaFiles } from '../main/services/media-files';
 import { mapChatEvents } from '../main/ipc/project';
@@ -20,7 +21,7 @@ const h = new Harness();
 const roots: string[] = [];
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'klaus-artifact-paths-'));
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'klaus-artifact-paths-')));
   roots.push(root);
   const outside = join(root, 'downloads');
   await mkdir(outside);
@@ -72,14 +73,22 @@ h.test('prose is not a path: a failed read and a mentioned path are refused', as
   assert(!ledger.has('s1', join(outside, 'mentioned.png')), 'a path in prose is not a record');
 });
 
+async function aliasedDirectory() {
+  const root = await mkdtemp(join(tmpdir(), 'klaus-artifact-alias-'));
+  roots.push(root);
+  const target = join(root, 'target'), alias = join(root, 'alias');
+  await mkdir(target);
+  await symlink(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  return alias;
+}
+
 h.test('the real path matches a record made with a symlinked spelling', async () => {
   // macOS tmpdir resolves /var/folders/… or /tmp to /private/var/… and /private/tmp,
   // which is exactly the mismatch this canonicalization exists for: the renderer
   // asks with the reported spelling, while the media channel re-checks scope with
   // the REAL one (media-files.ts respond). Without both spellings the file is
   // admitted at grant time and refused at serve time — a blank image, no error.
-  const dir = await mkdtemp('/tmp/klaus-artifact-paths-');
-  roots.push(dir);
+  const dir = await aliasedDirectory();
   const file = join(dir, 'cover.png');
   await writeFile(file, 'bytes');
   const real = await realpath(file);
@@ -284,18 +293,26 @@ h.test('managed publications refuse prose, tool stdout, user images and code', a
 });
 
 h.test('managed publications accept only the current nested output directory and contained real files', async () => {
-  const { output, outside, ledger, file } = await publicationFixture();
+  const { root, output, outside, ledger, file } = await publicationFixture();
   const owned = join(output, 's1'), foreign = join(output, 's2');
   await mkdir(owned); await mkdir(foreign);
-  const ownFile = join(owned, 'UI shot (one).png'), foreignFile = join(foreign, 'UI.png'), escaped = join(owned, 'escape.png');
+  const ownFile = join(owned, 'UI shot (one).png'), foreignFile = join(foreign, 'UI.png');
   await writeFile(ownFile, Buffer.from(PNG_FIXTURE_BASE64, 'base64'));
   await writeFile(foreignFile, Buffer.from(PNG_FIXTURE_BASE64, 'base64'));
-  await symlink(file, join(outside, 'alias.png'));
-  await symlink(join(outside, 'cover.png'), escaped);
+  const aliases = join(root, 'aliases');
+  await mkdir(aliases);
+  const alias = fileAlias(foreignFile, join(aliases, 'foreign.png'));
+  const escaped = fileAlias(join(outside, 'cover.png'), join(owned, 'escape.png'));
   recordArtifactPathsFromHistory(ledger, 's1', { messages: [{ role: 'assistant', text:
-    `![own](<${ownFile}>)\n\n![foreign](${foreignFile})\n\n![escape](${escaped})\n\n![alias](${join(outside, 'alias.png')})` }] });
+    `![own](<${ownFile}>)\n\n![foreign](<${foreignFile}>)\n\n![escape](<${escaped}>)\n\n![alias](<${alias}>)` }] });
   assert(ledger.has('s1', ownFile), 'spaces and parentheses are published from the owned directory');
-  assert(!ledger.has('s1', foreignFile) && !ledger.has('s1', escaped) && !ledger.has('s1', file), 'foreign directories and symlink spellings cannot escape the publication boundary');
+  assert(!ledger.has('s1', foreignFile) && !ledger.has('s1', alias), 'foreign files are blocked even through external aliases');
+  assert(!ledger.has('s1', escaped) && !ledger.has('s1', join(outside, 'cover.png')), 'an owned path cannot publish an external target');
+  assert(!ledger.has('s1', file), 'unmentioned flat files remain private');
+
+  const flatAlias = fileAlias(file, join(aliases, 'flat.png'));
+  recordArtifactPathsFromHistory(ledger, 's1', { messages: [{ role: 'assistant', text: `![legacy](<${flatAlias}>)` }] });
+  assert(ledger.has('s1', flatAlias) && ledger.has('s1', file), 'a published legacy flat file is available by alias and canonical path');
 });
 
 h.test('streaming code fences survive deltas and oversized messages never publish a suffix', async () => {
@@ -489,8 +506,8 @@ h.test('a relative deliverable after cd is resolved against that directory, live
 h.test('a shell cwd argument is the base for relative command paths', () => {
   const home = '/Users/tester';
   const paths = shellToolInputPaths('bash', { command: 'cp cover.png "Klaus-03-竖封面.jpg"', cwd: `${home}/Downloads` }, home);
-  assert(paths.includes(`${home}/Downloads/Klaus-03-竖封面.jpg`), 'the tool cwd resolves a relative destination');
-  assert(paths.includes(`${home}/Downloads/cover.png`), 'the relative source is resolved too');
+  assert(paths.includes(resolve(home, 'Downloads', 'Klaus-03-竖封面.jpg')), 'the tool cwd resolves a relative destination');
+  assert(paths.includes(resolve(home, 'Downloads', 'cover.png')), 'the relative source is resolved too');
   assert(shellToolInputPaths('bash', { command: 'cp cover.png out.jpg' }, home).length === 0, 'no cwd and no cd means no relative grant');
 });
 
@@ -545,8 +562,7 @@ h.test('user attachment paths admit external files per session and skip director
 });
 
 h.test('a live shell command writing into a symlinked directory after tool_start authorizes realpath media reads', async () => {
-  const dir = await mkdtemp('/tmp/klaus-artifact-paths-');
-  roots.push(dir);
+  const dir = await aliasedDirectory();
   const shot = join(dir, 'nested/d3-s.png');
   const linkedParent = join(dir, 'late-link');
   const linkedShot = join(linkedParent, 'late.png');
@@ -562,7 +578,7 @@ h.test('a live shell command writing into a symlinked directory after tool_start
   await writeFile(shot, Buffer.from(PNG_FIXTURE_BASE64, 'base64'));
   const realTargetDir = await mkdtemp(join(tmpdir(), 'klaus-artifact-target-'));
   roots.push(realTargetDir);
-  await symlink(realTargetDir, linkedParent);
+  await symlink(realTargetDir, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
   await writeFile(linkedShot, Buffer.from(PNG_FIXTURE_BASE64, 'base64'));
 
   const realShot = await realpath(shot);

@@ -85,6 +85,7 @@
     "programmaticReplacement": "An existing quote outside a replacement retains its occurrence and cannot be cloned into inserted prose by a stale external offset."
   },
   "fileDrop": {
+    "inlineEdit": "File drops over an inline message editor must suppress native navigation and attach to neither draft, including when a drag overlay receives the event.",
     "classification": "Use each file item's directory entry; a directory name must not exclude unrelated files.",
     "emptyOrdinaryFiles": "ignore",
     "itemFallback": "Use nonempty FileList entries when no file items are exposed.",

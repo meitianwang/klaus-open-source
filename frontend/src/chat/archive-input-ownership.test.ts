@@ -18,6 +18,7 @@ function fixture() {
   const disposed: unknown[] = [], transitions: unknown[] = [], alerts: unknown[] = []
   const row = { id: 'archiving', title: 'Saved chat', workdir: '/project' }
   const context: any = {
+    sessionProjectKey: (session: typeof row) => session.workdir,
     window: { currentSessionId: 'archiving', klausDialog: { confirm: async () => true, alert: async (message: unknown) => { alerts.push(message) } } },
     pendingFiles: [active], pendingSendAfterUpload: { owner: 'archiving' }, sessionPendingFiles: new Map([[null, [welcome]]]),
     sessions: [row], archivedSessions: [], findKnownSession: () => row, isPlaceholderSessionTitle: () => false,

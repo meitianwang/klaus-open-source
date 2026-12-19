@@ -1,3 +1,4 @@
+import { localComposerContext } from '../test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -72,6 +73,7 @@ function fixture() {
     ownerDocument: { getSelection: () => ({ isCollapsed: true }) },
     setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end } }
   const context = {
+    ...localComposerContext(),
     inputEl: input, historyBrowsingIndex: -1, mainComposerControl: { composing: false },
     window: { currentSessionId: 'one' as string | null }, pendingFiles: [] as unknown[],
     sessionHistories: restoreComposerHistory({ one: ['first', 'second'], global: ['new chat'] }),
@@ -156,6 +158,7 @@ test('running Escape ignores repeat, expires after its window and stays scoped t
   let timeout: (() => void) | null = null
   const stopped: string[] = []
   const context = {
+    ...localComposerContext(),
     window: { currentSessionId: 'one', setTimeout(callback: () => void, delay: number) { expect(delay).toBe(2000); timeout = callback; return 1 }, clearTimeout() { timeout = null } },
     busy: true, mainComposerControl: { composing: false }, historyBrowsingIndex: 1,
     stopEscArmedTurn: null, stopEscArmTimer: 0, STOP_ESC_ARM_MS: 2000,

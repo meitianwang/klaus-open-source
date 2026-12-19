@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -42,13 +43,14 @@ function fixture() {
   const stream = getSessionStream(id)
   chatStreamStore.setState(state => ({ sessions: { ...state.sessions, [id]: { ...stream, running: true,
     activeTurnId: turnA, liveTurnId: turnA, turnStartedAt: 100, turnStartedAtMs: { [turnA]: 100 } } } }))
-  const ack = deferred<any>(), calls: any[][] = []
+  const issued = deferred<void>(), ack = deferred<any>(), calls: any[][] = []
   const context = {
+    ...localComposerContext(),
     getSessionStream, ingestChatEvent, ingestLocalUserTurn, retractLocalUserMessage, userMessageClientId,
     crypto: { randomUUID }, locallySentSteerIdsBySession: new Map(), chatStreamStore,
     isSideChatSession: () => true, sideRuntimeForSession: () => ({ preparePlacement() {} }),
     noteCommandReference() {}, window: {}, tt: (key: string) => key,
-    klausApi: { chat: { followUp: (...args: any[]) => { calls.push(args); return ack.promise } } },
+    klausApi: { chat: { followUp: (...args: any[]) => { calls.push(args); issued.resolve(); return ack.promise } } },
   }
   const steer = runInNewContext(script, context) as (id: string, payload: any) => Promise<boolean>
   const payload = { finalText: 'Model input', displayText: 'Display snapshot', media: [], liveAttachments: [],
@@ -58,7 +60,7 @@ function fixture() {
   const canonical = (messageId: string) => ingestChatEvent({ type: 'user_message', sessionId: id, turnId: turnA,
     message: { uuid: randomUUID(), message: { role: 'user', content: 'Model input', steered: true,
       localRender: { clientMessageId: messageId, steerMessageId: messageId, expectedTurnId: turnA, displayText: 'Display snapshot' } } } } as any)
-  return { id, ack, calls, payload, steer, users, canonical }
+  return { id, issued: issued.promise, ack, calls, payload, steer, users, canonical }
 }
 
 test('steer publishes one UUID-owned snapshot before RPC and canonical-before-ACK adopts that row', async () => {
@@ -66,6 +68,7 @@ test('steer publishes one UUID-owned snapshot before RPC and canonical-before-AC
   const pending = f.steer(f.id, f.payload)
   expect(f.users()).toHaveLength(1)
   const row = f.users()[0]
+  await f.issued
   const metadata = f.calls[0][3]
   expect(metadata.steerMessageId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   expect(userMessageClientId(row.msg)).toBe(metadata.steerMessageId)
@@ -86,6 +89,7 @@ test('steer publishes one UUID-owned snapshot before RPC and canonical-before-AC
 test('a steer awaiting ACK remains attached to its captured turn when a replacement starts', async () => {
   const f = fixture()
   const pending = f.steer(f.id, f.payload)
+  await f.issued
   chatStreamStore.setState(state => ({ sessions: { ...state.sessions, [f.id]: { ...getSessionStream(f.id),
     activeTurnId: turnB, liveTurnId: turnB, turnStartedAt: 300, turnStartedAtMs: { [turnA]: 100, [turnB]: 300 } } } }))
   f.ack.resolve({ ok: true, messageId: f.calls[0][3].steerMessageId })
@@ -110,6 +114,7 @@ test('confirmed refusal retracts only its own optimistic steer without clearing 
 test('lost steer ACK retains its issued identity and keyed delivery notice without resending', async () => {
   const f = fixture()
   const pending = f.steer(f.id, f.payload)
+  await f.issued
   const id = f.calls[0][3].steerMessageId
   f.ack.reject(new Error('Transport disconnected'))
   expect(await pending).toBe(true)
@@ -122,6 +127,7 @@ test('lost steer ACK retains its issued identity and keyed delivery notice witho
 test('a canonical adoption before a contradictory refusal remains consumed and cannot be rolled back', async () => {
   const f = fixture()
   const pending = f.steer(f.id, f.payload)
+  await f.issued
   f.canonical(f.calls[0][3].steerMessageId)
   const key = f.users()[0].key
   f.ack.resolve({ ok: false, error: 'Late refusal' })

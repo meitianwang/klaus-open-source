@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import ts from 'typescript'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -112,16 +113,38 @@ describe('sidebar tooltip policy', () => {
     const violations: string[] = []
     for (const source of DYNAMIC_SOURCES) {
       const text = readFrontendFile(source)
+      const subRowTitles = new Set<number>()
+      if (source.endsWith('secondary-module-panes.tsx')) {
+        const file = ts.createSourceFile(source, text, ts.ScriptTarget.Latest, true)
+        function inspect(node: ts.Node) {
+          if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(file) === 'SecondarySessionSubRow') {
+            for (const prop of node.attributes.properties) {
+              if (ts.isJsxAttribute(prop) && prop.name.getText(file) === 'title') {
+                subRowTitles.add(prop.getStart(file))
+              }
+            }
+          }
+          ts.forEachChild(node, inspect)
+        }
+        inspect(file)
+      }
+      let offset = 0
       for (const [index, line] of text.split('\n').entries()) {
+        const lineStart = offset
+        offset += line.length + 1
         const trimmed = line.trim()
         const allowedRowActionTip = source === 'src/chat/sidebar/session-list.tsx'
           && (trimmed === 'data-klaus-tip={pinLabel}' || trimmed === 'data-klaus-tip={archiveLabel}' || trimmed === 'data-klaus-tip-placement="top"')
         if (allowedRowActionTip) continue
-        const authoredAttribute = /\stitle=(?:["']|\{)/.test(line) && !line.includes('title={sidebarLabel(')
+        const authoredAttribute = Array.from(line.matchAll(/\stitle=(?:["']|\{)/g)).some(match => {
+          const column = match.index + 1
+          return !subRowTitles.has(lineStart + column) && !line.startsWith('title={sidebarLabel(', column)
+        })
         const domSetter = /setAttribute\(\s*['"]title['"]/.test(line)
         const dataTip = /data-i18n-title|data-klaus-tip|dataset\.klausTip/.test(line)
         const propertyOwner = line.match(/\b([A-Za-z_$][\w$]*)\.title\s*=/)?.[1]
         const domProperty = !!propertyOwner && propertyOwner !== 'tab' && propertyOwner !== 'current'
+          && !(source === 'src/chat/workspace-office-viewer.ts' && /\bfound\.topic\.title\s*=/.test(line))
         if (authoredAttribute || domSetter || dataTip || domProperty) {
           violations.push(`${source}:${index + 1}: ${trimmed}`)
         }

@@ -1,3 +1,4 @@
+import { isCustomSectionKey, isDeviceSectionKey } from '../../chat/sidebar/collapse'
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { FRIENDS_ENABLED_KEY, isFriendsFeatureEnabled } from '../../../../shared/friends'
@@ -223,6 +224,7 @@ describe('friends feature visibility state', () => {
         'projectConversationSessions',
         'projectlessConversationSessions',
         'sectionSessionIdsForBadge',
+        'isChatOwnedSidebarSession',
         'commandMenuVisibleSessions',
         'allSidebarRowSpecs',
         'syncSidebarToolbar',
@@ -231,6 +233,12 @@ describe('friends feature visibility state', () => {
         get friendDirectory() { return state.friendDirectory },
         set friendDirectory(next) { state.friendDirectory = next },
         sessions,
+        isBotHomeSession: () => false,
+        connectedRemoteHostsForSidebar: () => [],
+        resolveCanonicalProjectRoot: (root: string) => root, projectWorkdirComparisonKey: (root: string) => root,
+        isCustomSectionKey, isDeviceSectionKey,
+        customSectionThreadSet: () => new Set(), customSectionProjectSet: () => new Set(),
+        sidebarPreferences: { pinnedProjectKeys: [] }, activeSidebarOrganizeMode: () => 'project',
         projectRoots: ['/workspace/alpha'],
         projectLabels: {},
         projectWorkspaces: [{ id: 'ws-1', name: 'Main Workspace', roots: ['/workspace/beta'] }],

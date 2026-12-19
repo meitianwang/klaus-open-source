@@ -11,7 +11,7 @@ export const updateEn = {
   update_installing_body: 'Your work is saved. The app restarts when installation finishes, usually in 10–30 seconds.',
   update_installing_hint: 'The app restarts automatically once installation finishes.',
   update_confirm_install_title: 'Update and restart {product} now?',
-  update_confirm_install_body_one: '1 active local session on this computer will be interrupted while installing v{version} and will resume automatically after restart.',
+  update_confirm_install_body_one: '{count} active local session on this computer will be interrupted while installing v{version} and will resume automatically after restart.',
   update_confirm_install_body_many: '{count} active local sessions on this computer will be interrupted while installing v{version} and will resume automatically after restart.',
   update_confirm_install_action: 'Update and restart',
   update_step_preparing: 'Preparing',

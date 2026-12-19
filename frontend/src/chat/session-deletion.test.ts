@@ -1,3 +1,4 @@
+import { parseDeviceProjectKey } from './device-location-model'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -32,6 +33,8 @@ function fixture() {
   const context = {
     voiceChatUi: undefined,
     window: { currentSessionId: row.id as string | null, showToast: (message: string) => notices.push(message) },
+    sessionProjectKey: (session: typeof row) => session.workdir, projectWorkdirComparisonKey: (path: string) => path,
+    findBotByHomeSessionId: () => undefined, isBotHomeSession: () => false, parseDeviceProjectKey,
     sessions: [row], archivedSessions: [], sessionDeletePending: new Set<string>(), sessionDeletionRevision: 0,
     sessionDrafts: new Map(), sessionPendingFiles: new Map(), submittedTurnSessionIds: new Set<string>(),
     findKnownSession: () => row, normalizeProjectWorkdir: (value: string) => value,
@@ -118,6 +121,7 @@ for (const automatic of [true, false]) test(`failed deletion retains the row and
   const deletion = automatic
     ? (f.actions.discardSessionWithKnownHistory!('deleting', [], false), Promise.resolve())
     : f.actions.deleteSession!('deleting', { skipConfirm: true }).catch((error: Error) => f.notices.push(error.message))
+  expect(f.calls).toEqual(['deleting'])
   f.pending.reject(new Error('Deletion failed'))
   await deletion
   await settle()

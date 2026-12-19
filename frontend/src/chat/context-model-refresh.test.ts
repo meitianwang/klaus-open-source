@@ -1,3 +1,4 @@
+import { effectiveViewportRight } from '../app/native-overlay-inset'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -74,6 +75,7 @@ function fixture(deferBudgets = false) {
     return streams.get(id)!
   }
   const api = runInNewContext(code, {
+    effectiveViewportRight: (left: number) => effectiveViewportRight(left, window),
     ctxPanel, window, busy: false, budgetCapUsd: 0, commandStateListeners: new Set(),
     document,
     getSessionStream, isSessionStreamRetired: (id: string) => retired.has(id), isStoppedTurnFrame: () => false,

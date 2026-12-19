@@ -1,6 +1,6 @@
 // Keep production editor binding and queue restoration together; stub host effects.
 export function sideComposerInputRoutes(ts, ast) {
-  const names = new Set(['initSideComposer', 'inlineQuoteEntries', 'inlineQuotePlaceholder', 'inlineQuoteDocumentData',
+  const names = new Set(['initSideComposer', 'sideRuntime', 'parseCompactSlashInput', 'setEditedQueueReinsert', 'forgetEditedQueueReinsert', 'takeEditedQueueReinsert', 'inlineQuoteEntries', 'inlineQuotePlaceholder', 'inlineQuoteDocumentData',
     'restoreInlineDocumentFiles', 'commandDocumentTokens', 'isValidSlashCommandRange', 'removeTextRangeWithWhitespace',
     'createComposerReferenceElement', 'createComposerInlineQuote', 'composerSlashTokenInnerHtml',
     'buildOutgoingPayload', 'queuedPendingFiles', 'buildFollowUpQueueHandlers', 'buildSelectedTextEntry',
@@ -36,6 +36,24 @@ export function sideComposerInputRoutes(ts, ast) {
       isLargePastedText, resolveDeferredSend, encodeSelectedTextEnvelope, parseSelectedTextEnvelope, resourceReferenceContext,
       composerHistoryScope, recalledHistoryIndex, appendComposerHistory, createGoalSubmissionGate,
       composerReferenceClass, composerReferenceIconSvg, escapeHtml, friendMentionValue, AttachmentHistory, installAttachmentHistory } = helpers;
+    const { sidePaneDocument, sidePaneWindow, sidePaneElementId, createVisibilityScope, identifySidePaneComposer,
+      composerSubmitState, applyComposerSubmitState, composerKeyWasHandled, mediaInputMime, quoteSourceIconName } = helpers;
+    const sidePaneRuntimes = new Map(), sideComposerDrafts = new Map(), sideComposerFriendContexts = new Map();
+    const sidePendingSubmissionIds = new Set(), voiceChatUi = null, maximizedComposer = null;
+    const getSessionStream = () => ({liveUnits:[], running}), chatStreamStore = {subscribe: () => () => {}};
+    const findKnownSession = () => null, sessionWorkdir = () => '/workspace', windowsSandboxContext = () => ({});
+    const mountWindowsSandboxBanner = () => ({refresh() {}, dispose() {}});
+    const friendDispatchAttempts = () => ({acquire() {}, accepted() {}}), windowStateKey = key => key;
+    const mountFriendIntentSelect = () => ({setHidden() {}, setValue() {}, setDisabled() {}});
+    const manualCompactQueryAllowed = () => false, isManualCompactCommand = () => false, withManualCompactCommand = list => list;
+    const persistSideDraft = () => {}, persistedSideDraft = () => null, persistQueuedEditDraft = () => {};
+    const isWorktreeSessionWorkdir = () => false, renderLocalUserPayload = () => {}, hasFriendQuoteInstruction = () => false;
+    const goalInteractions = { token: id => id }, configuredAgentReferences = () => [];
+    const createPendingComposerSubmissionRecord = (id, draft, files, payload) => ({phase:'preparing',id:payload.clientMessageId,uuid:payload.clientMessageId,startedAtMs:Date.now()});
+    const settlePendingComposerSubmission = pending => sidePendingSubmissionIds.delete(pending.id);
+    const acceptPendingComposerSubmission = pending => { pending.phase = 'accepted'; settlePendingComposerSubmission(pending) };
+    const refreshSideAttachmentPanes = entry => sideRuntime().refreshAttachment?.(entry);
+    const renderQueueInto = (api, id) => api.render(clientQueueFor(id).map(row => ({id:row.id,mutationPending:false,paused:false,pausedTitle:'',pausedDetail:'',dispatching:false,preview:row.item.displayText||'',fullText:row.item.displayText||'',composerReferences:row.item.composerReferences,summary:'Attachment',summaryOnly:!row.item.displayText,thumbnail:null})), null, true, id || '');
     let sideSurfaceSessionId = null, sideScrollController = null, sideModelApi = null, sidePermissionApi = null,
       sideFollowUpQueueApi = null, sideComposerModelScope = null, composerPreferencesSnapshot = null, inlineQuoteSeq = 0;
     const mainModelCatalogCache = new Map(), editedQueueReinsertBySession = new Map(), sessionHistories = new Map(),
@@ -54,35 +72,40 @@ export function sideComposerInputRoutes(ts, ast) {
       requestTurnContinue = () => {}, requestTurnStop = () => {}, approvalReviewShortcutRange = () => null,
       applyComposerPreferences = () => {}, openImagePreview = () => {}, openFileAttachmentPreview = () => {};
     const addSessionHistory = (id, draft) => appendComposerHistory(sessionHistories, id, draft);
-    const takeEditedQueueReinsert = id => { const anchor = editedQueueReinsertBySession.get(id); editedQueueReinsertBySession.delete(id); return anchor };
+    const { composerReferenceLabel, createQueueRemovalRequest, parseManualCompactInput } = helpers;
+    const ctxPanel = {sessions: new Map()}, fetchContextStats = () => {};
+    const syncComposerInferenceStatus = () => {}, fileIconSvg = () => '', commandChipIconHtml = () => '';
+    const clientQueueSnapshotFor = () => ({revision: 1}), runClientQueueMutation = (_id, _key, mutate) => mutate();
+    const persistEditedQueueReinsert = () => true;
+
     const clientQueueFor = id => queues.get(id) || [], clientQueueMutationPending = () => false;
-    const renderSideFollowUpQueue = () => sideFollowUpQueueApi?.render(clientQueueFor(sideSurfaceSessionId).map(row => ({id:row.id,mutationPending:false,paused:false,pausedTitle:'',pausedDetail:'',dispatching:false,preview:row.item.displayText||'',fullText:row.item.displayText||'',composerReferences:row.item.composerReferences,summary:'Attachment',summaryOnly:!row.item.displayText,thumbnail:null})), null, true, sideSurfaceSessionId || '');
+
     const ensureComposerModelConfigured = async () => ready ? ready.promise : true;
     const submitTurnPayload = async (id, payload) => { submissions.push({id,payload,route:'start'}) };
     const queueFollowUp = async (id, payload, anchors) => { const row = {id:'queued-'+submissions.length,item:{...payload,displayMetadata:payload},createdAt:Date.now()};
-      queues.set(id,[...clientQueueFor(id),row]); submissions.push({id,payload,anchors,route:'queue'});renderSideFollowUpQueue();return {status:'queued',id:row.id} };
+      queues.set(id,[...clientQueueFor(id),row]); submissions.push({id,payload,anchors,route:'queue'});sideRuntime().refreshQueue();return {status:'queued',id:row.id} };
     const steerFollowUp = async (id,payload) => { submissions.push({id,payload,route:'steer'}) };
     const queueRowAnchors = (id,key) => { const rows=clientQueueFor(id),index=rows.findIndex(row=>row.id===key);return {afterId:rows[index-1]?.id||null,beforeId:rows[index+1]?.id||null} };
     const removeQueuedFollowUp = async (id,key) => { const row=clientQueueFor(id).find(row=>row.id===key); if(removal)await removal.promise;
-      queues.set(id,clientQueueFor(id).filter(row=>row.id!==key));renderSideFollowUpQueue();removed.push({id,key});return {ok:true,removed:row} };
-    const restoreQueuedFollowUp = async (id,row,anchors) => { queues.set(id,[...clientQueueFor(id),row]);restored.push({id,row,anchors});renderSideFollowUpQueue() };
+      queues.set(id,clientQueueFor(id).filter(row=>row.id!==key));sideRuntime().refreshQueue();removed.push({id,key});return {ok:true,removed:row} };
+    const restoreQueuedFollowUp = async (id,row,anchors) => { queues.set(id,[...clientQueueFor(id),row]);restored.push({id,row,anchors});sideRuntime().refreshQueue();return {ok:true} };
     const followUpQueueMode = 'queue', followUpModeHelper = {resolveSubmitAction: (_mode,invert)=>invert?'steer':'queue'};
     const hasUploadInFlight = files => files.some(file=>file.uploading);
     const klausApi = {session:{touchSideTask:async()=>{},getResolvedWorkdir:async id=>({workdir:'/roots/'+id})},
       clipboard:{readFilePaths:async()=>pathsWait?pathsWait.promise:[]},
-      chat:{pastedTextRelease:async()=>{},pastedTextRemove:async()=>{},uploadFile:async name=>({path:'/uploads/'+name,name,type:'text/plain'}),uploadFilePath:async path=>({ok:true,path,name:path.split('/').pop(),type:'text/plain'})}};
+      chat:{clientQueueRemove:removeQueuedFollowUp,pastedTextRelease:async()=>{},pastedTextRemove:async()=>{},uploadFile:async name=>({path:'/uploads/'+name,name,type:'text/plain'}),uploadFilePath:async path=>({ok:true,path,name:path.split('/').pop(),type:'text/plain'})}};
     const createPastedTextAttachment = async text => {createdPastes.push(text);return {...pendingPastedTextEntry(text),uploadPath:'/pastes/created',uploading:false}};
     const loadScopedSlashCommands = async id => { discoveryCalls.push(id);return catalogWait?catalogWait.promise:[{name:'alpha',displayName:'Alpha skill',kind:'skill'},{name:'beta',displayName:'Beta skill',kind:'skill'}] };
     const slashCommandMatchesSearch = (command, query) => command.name.includes(query);
-    const composerDiscoveryMenuActions = callbacks => ({commandIconSvg:()=>'',slashCommandDescription:()=>'',slashCommandGroupLabel:key=>key,
+    const composerDiscoveryMenuActions = callbacks => ({commandIconSvg:()=>'',slashCommandDisplayName,slashCommandDescription:()=>'',slashCommandGroupLabel:key=>key,
       commandGroupKey:()=> 'skills',folderIconSvg:()=>'',fileIconSvg:()=>'',pluginIconSvg:()=>'',deviceIconHtml:()=>'',categoryIconHtml:()=>'',conversationIconHtml:()=>'',openFileSearchSession:()=>null,...callbacks});
     const setInterval = () => 0;
     window.isSessionRunning = () => running;
     ${code}
     const api = initSideComposer();
     const deferred = () => { let resolve;const promise=new Promise(yes=>{resolve=yes});return {promise,resolve} };
-    return {...api, submissions,discoveryCalls,removed,restored,toasts,createdPastes,
-      running(value){running=value}, queue(id,row){queues.set(id,[row]);renderSideFollowUpQueue()},
+    return {...api, dispose: () => sideRuntime().dispose(), cancelPreparation: () => sideRuntime().cancelPreparation(), submissions,discoveryCalls,removed,restored,toasts,createdPastes,
+      running(value){running=value}, queue(id,row){queues.set(id,[row]);sideRuntime().refreshQueue()},
       queues: id=>clientQueueFor(id), anchors: id=>editedQueueReinsertBySession.get(id),
       delay(kind){const wait=deferred();if(kind==='ready')ready=wait;else if(kind==='remove')removal=wait;else if(kind==='paths')pathsWait=wait;else catalogWait=wait;return true},
       release(kind,value){const wait=kind==='ready'?ready:kind==='remove'?removal:kind==='paths'?pathsWait:catalogWait;wait.resolve(value);

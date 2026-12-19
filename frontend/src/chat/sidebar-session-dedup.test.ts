@@ -20,7 +20,8 @@ describe('draft promotion keeps the session list id-unique', () => {
   // both rendering `active`, both frozen at their insert-time titles.
   test('ensureSession replaces an existing row instead of inserting a duplicate', () => {
     const ensureSession = functionBody('async function ensureSession(', '\nfunction forgetSessionLocalState(')
-    expect(ensureSession).toContain('sessions.filter((candidate) => candidate.id !== info.id)')
+    expect(ensureSession).toContain('const mergedInfo = preserveVisibleSessionTitle(existingRow, info)')
+    expect(ensureSession).toContain('sessions = [mergedInfo, ...sessions.filter((candidate) => candidate.id !== mergedInfo.id)]')
     expect(ensureSession).not.toContain('sessions.unshift(info)')
   })
 })

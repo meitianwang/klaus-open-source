@@ -99,7 +99,15 @@ describe('unread parent history', () => {
     await store.loadSessionHistory(sessionId)
     const loaded = store.getSessionStream(sessionId)
     expect(historyCalls).toEqual([sessionId])
-    expect(loaded.history).toEqual(earlier)
+    expect(loaded.history).toEqual([
+      ...earlier,
+      ...unread.agentTimeline.map(agentEvent => ({
+        kind: 'agent-event', role: 'assistant', uuid: agentEvent.key, timestamp: agentEvent.timestamp,
+        turnId: 'earlier-parent', agentEvent,
+      })),
+      { ...userRow('current-request'), turnId: 'current-parent' },
+    ])
+    expect(loaded.liveUnits.some(unit => unit.type === 'live-user')).toBe(false)
     expect(loaded.running).toBe(true)
     expect(loaded.activeTurnId).toBe('current-parent')
     expect(loaded.liveUnits.some(unit => unit.type === 'live-text' && unit.text === 'Current work')).toBe(true)
@@ -592,12 +600,12 @@ describe('history 层与 live 层不重叠', () => {
     await store.loadSessionHistory(sessionId)
 
     const state = store.getSessionStream(sessionId)
-    // 早于 live 回合的行进了 history 层：用户从会话开头就能往上翻。
-    expect(state.history).toHaveLength(4)
-    expect(state.history?.map((row: any) => row.id)).toEqual(['u-q1', 'a-a1', 'u-q2', 'a-a2'])
-    // 当前回合仍由 live 层独家持有，两层无交集。
-    expect(state.history?.some((row: any) => row.turnId === 'turn-3')).toBe(false)
-    expect(state.liveUnits.some(unit => unit.type === 'live-text')).toBe(true)
+    // The disk prefix includes the current user when only its reply is live.
+    expect(state.history).toHaveLength(5)
+    expect(state.history?.map((row: any) => row.id)).toEqual(['u-q1', 'a-a1', 'u-q2', 'a-a2', 'u-q3'])
+    expect(state.history?.filter((row: any) => row.turnId === 'turn-3')).toEqual([{ ...userRow('q3'), turnId: 'turn-3' }])
+    expect(state.liveUnits.some(unit => unit.type === 'live-user')).toBe(false)
+    expect(state.liveUnits.filter(unit => unit.type === 'live-text').map(unit => unit.text)).toEqual(['working…'])
     expect(state.running).toBe(true)
     expect(state.liveTurnId).toBe('turn-3')
     // 更早回合的状态照用，在跑那个回合的磁盘状态不得盖上来。

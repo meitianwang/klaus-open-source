@@ -1,3 +1,4 @@
+import { chatFunctionFixture } from './test-support/chat-function-fixture'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -7,8 +8,8 @@ const CHAT_TS = readFileSync(fileURLToPath(new URL('./chat.ts', import.meta.url)
 describe('workspace and standalone project separation', () => {
   test('workspace folder picks never register projects', () => {
     const addHandler = CHAT_TS.slice(
-      CHAT_TS.indexOf("modal.querySelector('#ws-add-folder')"),
-      CHAT_TS.indexOf("modal.querySelector('#ws-submit')"),
+      CHAT_TS.indexOf("modal.querySelector('#project-modal-add-folder')"),
+      CHAT_TS.indexOf("const dropzone = modal.querySelector<HTMLElement>('#project-modal-dropzone')"),
     )
     expect(addHandler).toContain('await pickProjectWorkdirs()')
     expect(addHandler).not.toContain('pickAndRegisterProjectWorkdir')
@@ -27,16 +28,26 @@ describe('workspace and standalone project separation', () => {
   test('workspace navigation clears rather than activates a bare project', () => {
     expect(CHAT_TS).not.toContain('setActiveProjectWorkdir(workspaceId ? primary : null')
     expect(CHAT_TS).not.toContain('setActiveProjectWorkdir(primary, { render: false')
-    expect(CHAT_TS).toContain('setActiveProjectWorkdir(targetSession?.workspaceId ? null')
+    const { sessionProjectKey } = chatFunctionFixture<{ sessionProjectKey(row: object): string | null }>(['sessionProjectKey'], {})
+    expect(sessionProjectKey({ workspaceId: 'workspace', workdir: '/primary', projectRoot: '/primary' })).toBeNull()
+    expect(CHAT_TS).toContain('setActiveProjectWorkdir(targetSession ? sessionProjectKey(targetSession) : null')
     expect(CHAT_TS).toContain('pendingNewChatWorkdir = workspaceId ? primary : null')
     expect(CHAT_TS).toContain('if (pendingNewChatWorkspaceId) {\n    setActiveProjectWorkdir(null')
   })
 
   test('friend task conversations never activate their scratch home as a project', () => {
-    expect(CHAT_TS).toContain('if (!targetSession?.friendGroupId) {\n      setActiveProjectWorkdir(targetSession?.workspaceId ? null')
+    const { sessionProjectKey } = chatFunctionFixture<{ sessionProjectKey(row: object): string | null }>(['sessionProjectKey'], {})
+    expect(sessionProjectKey({ friendGroupId: 'friends', workdir: '/scratch', projectRoot: '/scratch' })).toBeNull()
   })
 
   test('new chat drafted from a friend conversation does not inherit its scratch home', () => {
-    expect(CHAT_TS).toContain('if (session?.friendGroupId) return { workdir: null }')
+    const { newChatTargetFromCurrentSelection } = chatFunctionFixture<{ newChatTargetFromCurrentSelection(): object }>(
+      ['newChatTargetFromCurrentSelection'], {
+        currentNonChatView: null, activeBotGroupRoomId: null, pendingBotHomeNavigation: false,
+        window: { currentSessionId: 'friend' }, findKnownSession: () => ({ friendGroupId: 'friends', workdir: '/scratch' }),
+        sessionWorkdir: () => '/scratch', isBotHomeSession: () => false,
+      },
+    )
+    expect(newChatTargetFromCurrentSelection()).toEqual({ workdir: null })
   })
 })

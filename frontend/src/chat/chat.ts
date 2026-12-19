@@ -23505,7 +23505,11 @@ function handleComposerFileDrop(e: DragEvent) {
   const hasHtmlType = types.includes('text/html')
   if (e.defaultPrevented || (!hasFileType && !hasUriType && !hasHtmlType)) return
   const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
-  if (target?.closest('.inline-user-edit')) return
+  if (target?.closest('.inline-user-edit')) {
+    // An overlay can receive the drop outside the editor's capture path.
+    if (hasFileType) e.preventDefault()
+    return
+  }
 
   const { files, directories, orderedFiles, hadZeroByteFile } = droppedFileEntries(e.dataTransfer)
   if (!hasFileType && !files.length && !directories.length) {

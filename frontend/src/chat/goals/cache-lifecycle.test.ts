@@ -25,6 +25,8 @@ function fixture() {
   const sessionDrafts = new Map([['a:sibling', otherDraft]]), filesBySession = new Map([['a:sibling', otherFiles]])
   let closed = 0
   const context: Record<string, any> = {
+    promotedSessionRenderKeys: new Map(),
+    provisionalClientTitles: new Set(),
     window: { currentSessionId: null, KlausPanelTabs: { closeGoal() { closed++ } } },
     GoalEditorController, goalSnapshots: snapshots, goalEditors: editors, goalPresentationObjectives: presentation, goalPursuitEligibility: new Map(),
     goalEditorRoot: { render() {} }, openGoalSessionId: null,

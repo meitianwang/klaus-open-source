@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -16,8 +17,16 @@ import { clientMessageId as userMessageClientId } from '../../../contracts/messa
 import { runContextRowVisible } from './run-context'
 import { transcriptChromeState } from './transcript/chrome-state'
 
-;(globalThis as any).window = { ...(globalThis as any).window, addEventListener() {} }
-const store = await import('./stream-store')
+const store = await (async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  try {
+    ;(globalThis as any).window = { ...(globalThis as any).window, addEventListener() {} }
+    return await import('./stream-store')
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})()
 const source = readFileSync(new URL('./chat.ts', import.meta.url), 'utf8')
 const ast = createSourceFile('chat.ts', source, ScriptTarget.Latest, true)
 const names = new Set(['sendMessage', 'ensureSession', 'switchSession', 'reconcilePendingComposerSubmissions', 'currentPendingComposerSubmission', 'beginPendingComposerSubmission',
@@ -34,6 +43,7 @@ const drain = async () => { for (let i = 0; i < 45; i++) await Promise.resolve()
 let sequence = 0
 function fixture({ existing = false, goal = false, worktree = false } = {}) {
   const id = `pending-ui-${++sequence}`, hostId = `${id}-host`, sourceId = existing ? `${id}-origin` : null
+  const goalIssued = deferred<void>()
   const model = deferred<boolean>(), creation = deferred<any>(), goalAck = deferred<any>(), workspace = deferred<boolean>()
   let draft = normalizeComposerDraft('Build the authored task'), welcome = normalizeComposerDraft('')
   const file = { uploadPath: '/owned/preview.png', file: new File(['image'], 'preview.png', { type: 'image/png' }), uploading: false }
@@ -42,6 +52,8 @@ function fixture({ existing = false, goal = false, worktree = false } = {}) {
   const placements: Array<{ sessionId: string; usersBefore: number }> = []
   const placementMoves: Array<{ from: string; to: string }> = []
   const c: Record<string, any> = {
+    ...localComposerContext(),
+    artifactsPanel: null,
     crypto, TextEncoder, Date, console, CustomEvent: class { constructor(public type: string, public detail: any) {} },
     flushSync: (callback: () => void) => callback(),
     window: { currentSessionId: sourceId, klaus: { browserUse: { setConversation: async () => {} } }, dispatchEvent: () => c.draftPromotion.navigate() },
@@ -108,7 +120,7 @@ function fixture({ existing = false, goal = false, worktree = false } = {}) {
       chat: { pastedTextRelease: async () => {} }, goal: {
         prepareObjective: async (_target: string, input: any) => ({ objective: input.text, displayText: input.text, preparationId: 'prepared' }),
         discardPreparedObjective: async () => {},
-        set: async (target: string, value: any) => { goals.push({ target, value }); return goalAck.promise },
+        set: async (target: string, value: any) => { goals.push({ target, value }); goalIssued.resolve(); return goalAck.promise },
       } },
   }
   const api = runInNewContext(code, c) as {
@@ -124,7 +136,7 @@ function fixture({ existing = false, goal = false, worktree = false } = {}) {
     realSubmitTurnPayload(target: string, payload: any, options?: any): Promise<string | null>
   }
   c.api = api
-  return { c, api, model, creation, goalAck, workspace, file, mounts, calls, sends, goals, closed, hostId, placements, placementMoves,
+  return { c, api, model, creation, goalIssued: goalIssued.promise, goalAck, workspace, file, mounts, calls, sends, goals, closed, hostId, placements, placementMoves,
     unsent: () => [...unsent.values()],
     draft: () => draft, setDraft: (text: string) => c.setComposerText(text),
     resolveCreation: () => creation.resolve({ id: hostId, title: 'New Chat', createdAt: Date.now(), updatedAt: Date.now(), workdir: '/project' }) }
@@ -149,7 +161,7 @@ for (const goal of [false, true]) test(`${goal ? 'goal' : 'ordinary'} submission
   expect(f.calls).toContain('create')
   f.resolveCreation(); await drain()
   if (goal) {
-    for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+    await f.goalIssued
     expect(f.goals).toHaveLength(1)
     const uuid = await goalSubmissionUserUuid(f.goals[0].value.clientRequestId)
     store.ingestChatEvent({ type: 'user_message', sessionId: f.hostId, message: { uuid, message: { content: 'Build the authored task' } } } as any)
@@ -179,7 +191,7 @@ for (const goal of [false, true]) for (const nextText of ['', 'The next unsent m
     expect(f.draft().text).toBe(nextText)
     browserScope.resolve(); await drain()
     if (goal) {
-      for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+      await f.goalIssued
       f.goalAck.resolve({ ok: true, goal: { status: 'active' }, goalRevision: 1, admission: 'scheduled' })
     }
     await task
@@ -231,7 +243,7 @@ for (const goal of [false, true]) test(`${goal ? 'goal' : 'ordinary'} promotion 
   expect(f.c.messagesEl.style.display).toBe('block')
   browserScope.resolve(); await drain()
   if (goal) {
-    for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+    await f.goalIssued
     f.goalAck.resolve({ ok: true, goal: { goalId: 'goal', status: 'active', objective: 'Build the authored task' }, goalRevision: 1, admission: 'scheduled' })
   }
   await task
@@ -332,7 +344,7 @@ test('a goal worktree binds preparation to its real conversation before workspac
   expect(f.calls).toContain(`workspace:${f.hostId}`)
   expect(f.goals).toHaveLength(0)
   f.workspace.resolve(true)
-  for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
   expect(f.goals[0].target).toBe(f.hostId)
   f.goalAck.resolve({ ok: true, goal: { status: 'active' }, goalRevision: 1, admission: 'scheduled' })
   await task
@@ -355,7 +367,7 @@ test('failed creation provides a recovery action while preserving a newer draft'
 test('Stop while goal acknowledgement is pending interrupts its admitted owner after acknowledgement', async () => {
   const f = fixture({ goal: true }), task = f.api.sendMessage(), pending = f.api.currentPendingComposerSubmission()
   f.model.resolve(true); await drain(); f.resolveCreation()
-  for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
   // The engine surfaces the admitted turn before the acknowledgement returns: its
   // runtime status opens the turn and the owned user echo binds the exact input.
   store.ingestChatEvent({ type: 'session_runtime_status', sessionId: f.hostId, status: 'active', turnId: 'goal-turn-1' })
@@ -371,7 +383,8 @@ test('Stop while goal acknowledgement is pending interrupts its admitted owner a
 test('an uncertain goal acknowledgement is never resubmitted and a late owned echo reconciles its original clock', async () => {
   const f = fixture({ goal: true }), task = f.api.sendMessage(), pending = f.api.currentPendingComposerSubmission()
   f.model.resolve(true); await drain(); f.resolveCreation()
-  for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
+  expect(f.goals).toHaveLength(1)
   f.goalAck.reject(new Error('Transport disconnected')); await task
   expect(pendingSubmissionRecovery(pending.uuid)?.action).toBe('dismiss')
   expect(f.goals).toHaveLength(1)
@@ -440,7 +453,7 @@ test('a refused ordinary send keeps one error and offers retry without writing t
 test('a completed goal echo survives reconciliation when its acknowledgement is lost before history loads', async () => {
   const f = fixture({ goal: true }), task = f.api.sendMessage(), pending = f.api.currentPendingComposerSubmission()
   f.model.resolve(true); await drain(); f.resolveCreation()
-  for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
   store.ingestChatEvent({ type: 'session_runtime_status', sessionId: f.hostId, status: 'active', turnId: 'completed-before-ack' })
   // The completed echo arrives as the canonical user row owning the submission
   // identity, before the acknowledgement is lost and before any history load.
@@ -449,6 +462,7 @@ test('a completed goal echo survives reconciliation when its acknowledgement is 
   store.chatStreamStore.setState({ sessions: { ...store.chatStreamStore.getState().sessions, [f.hostId]: {
     ...before, running: false, activeTurnId: null, lastTerminalStatus: 'completed',
   } } })
+  expect(f.goals).toHaveLength(1)
   f.goalAck.reject(new Error('Acknowledgement was lost')); await task
   f.api.reconcilePendingComposerSubmissions()
   expect(pendingSubmissionRecovery(pending.uuid)).toBeUndefined()
@@ -470,7 +484,7 @@ test('switching conversations during a first-message goal submission admits the 
   f.c.setComposerGoalEnabled(false)
   f.setDraft('Draft in another chat')
   f.resolveCreation(); await drain()
-  for (let i = 0; i < 20 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
   expect(f.goals).toHaveLength(1)
   expect(f.goals[0].target).toBe(f.hostId)
   expect(f.goals[0].value.submit).toBe(true)
@@ -505,7 +519,7 @@ test('a goal submission requiring replacement confirmation while off-screen park
   f.c.window.currentSessionId = origin
   f.goalAck.resolve({ ok: true, goal: { objective: 'Build the authored task', status: 'active' }, goalRevision: 2, admission: 'scheduled' })
   pendingSubmissionRecovery(pending.uuid)?.run()
-  for (let i = 0; i < 30 && !f.goals.length; i++) await new Promise(done => setTimeout(done, 1))
+  await f.goalIssued
   await drain()
   expect(modalCalls).toBe(1)
   expect(f.sends).toHaveLength(0)
@@ -528,14 +542,15 @@ test('a structured send refusal through real submitTurnPayload retains live-erro
   expect((store.getSessionStream(origin).liveUnits[1] as any).text).toBe('Provider rejected request')
   expect(pendingSubmissionRecovery(pending.uuid)?.action).toBe('retry')
   // An empty disk history load on that session must retain BOTH live-user and live-error.
-  const prevKlaus = (globalThis as any).window.klaus
-  ;(globalThis as any).window.klaus = {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  ;(globalThis as any).window = { klaus: {
     chat: { getHistory: async () => ({ messages: [], pagination: { hasMore: false, nextCursor: null }, turnShells: [] }) },
-  }
+  } }
   try {
     await store.loadSessionHistory(origin)
   } finally {
-    ;(globalThis as any).window.klaus = prevKlaus
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else Reflect.deleteProperty(globalThis, 'window')
   }
   expect(store.getSessionStream(origin).liveUnits.map(unit => unit.type)).toEqual(['live-user', 'live-error'])
   expect(store.getSessionStream(origin).historyStale).toBe(false)

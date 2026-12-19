@@ -1,3 +1,4 @@
+import { localComposerContext } from '../test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -41,6 +42,7 @@ function fixture() {
   const storedModel = { value: 'codex:gpt-6.1' }
   const predictionCalls: string[] = []
   const context: any = {
+    ...localComposerContext(),
     window: { currentSessionId: 'codex-chat', isSessionRunning: (id?: string | null) => !!id && running.has(id), dispatchEvent() { return true } },
     Event: globalThis.Event,
     revalidatingCatalogEvent: false,

@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { createComposerDraft } from './composer/slash-draft'
 import { referencesFromEditor as documentReferencesFromEditor } from './composer/resource-reference'
 import { describe, expect, test } from 'bun:test'
@@ -145,6 +146,7 @@ function renderer() {
   }
   const running = new Set<string>()
   const sandbox: Record<string, any> = {
+    ...localComposerContext(),
     clientQueueBySession: cache, clientQueueMutationsInFlight: new Set<string>(),
     editedQueueReinsertBySession: edits, pendingQueueAdditions: pending, engineQueueBySession: new Map(), runningSessions: running,
     createQueueRemovalRequest, localStorage: { getItem: (key: string) => storage.get(key) ?? null },
@@ -375,6 +377,7 @@ function queueIslands() {
   let snapshotFailure = false
   const capture = (sessionId: string) => ({ render(rows: any[] | null) { frames.set(sessionId, clone(rows || [])) } })
   const sandbox: Record<string, any> = {
+    ...localComposerContext(),
     clientQueueBySession, engineQueueBySession, pendingQueueAdditions, clientQueueMutationsInFlight: new Set<string>(),
     window: { currentSessionId: main }, sideSurfaceSessionId: side,
     followUpQueueApi: capture(main), sideFollowUpQueueApi: capture(side), followUpQueueMode: 'queue',
@@ -585,7 +588,9 @@ function queueSubmission() {
   const rows: Row[] = []
   const snapshot = () => ({ revision, items: clone(rows) })
   const sandbox: Record<string, any> = {
+    ...localComposerContext(),
     clientQueueBySession: cache, clientQueueMutationsInFlight: new Set(), pendingQueueAdditions: pending,
+    promotedSessionRenderKeys: new Map(), provisionalClientTitles: new Set(),
     editedQueueReinsertBySession: new Map(), followUpQueueMode: 'queue',
     window: { currentSessionId: sourceId }, sideSurfaceSessionId: sourceId,
     selectedSlashCommand: null, pendingFiles: [...originalFiles], sidePendingFiles: [...originalFiles], pendingSendAfterUpload: null,

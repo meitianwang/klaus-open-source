@@ -71,7 +71,7 @@ const mentionRoutes = `window.mountComposerMentionRoutes = (inputEl, helpers) =>
     insertInlineQuotePlaceholder, configuredAgentReferences, normalizeComposerReferences, syncComposerReferences, replaceComposerReferenceRange,
     createComposerDraft, replaceInlineTokenRange, expandSelectionAcrossInlineQuotes, shiftPositionAfterRemoval,
     isSkillCommand, skillReference, resourceReference, referencesFromEditor, migrateSkillDraft, reconcileSlashDraft, selectedSlashCommandFromDraft,
-    workspaceReference, workspaceReferencesIn, composerQueryInText, composerDraftFromControl, routeComposerPickerKey, composerTokenDataWithinDepth, mountSlashMenu } = helpers;
+    workspaceReference, workspaceReferencesIn, composerQueryInText, composerDraftFromControl, routeComposerPickerKey, mediaInputMime, composerTokenDataWithinDepth, mountSlashMenu } = helpers;
   let selectedSlashCommand = null, selectedSlashCommandRange = null, composerReferenceTokens = [], pendingFiles = [],
     activeSlashTriggerRange = null, workspaceAtTrigger = null, workspaceMentionScope = null, syntheticMention = null, composerMenuMode = null, slashRequestSeq = 0;
   const cacheSlashCommand = () => {}, forgetInlineQuoteEntries = () => {}, renderPreviews = () => {}, autoResize = () => {},
@@ -131,7 +131,7 @@ const mentionRoutes = `window.mountComposerMentionRoutes = (inputEl, helpers) =>
     query: () => mainComposerControl.queryAtCaret(),
     restoreSnapshot: snapshot => mainComposerControl.restoreDocument(snapshot),
     key: (key, options = {}) => inputEl.dispatchEvent(new KeyboardEvent('keydown', {key,bubbles:true,cancelable:true,...options})),
-    quote: addChatSelectionToComposer,
+    quote: (text, requestOffset, metadata) => addChatSelectionToComposer(text, { ...metadata, requestOffset }),
     insertReference: insertComposerReferenceToken, draft: composedInputDraft, restore: setComposerText,
     replaceRange: (start, end, text) => mainComposerControl.replaceRange(start, end, text, 'insertLineBreak'),
     snapshot: () => ({ value: inputEl.value, tokens: mainComposerControl.readTokens(), draft: composedInputDraft(), labels: Array.from(inputEl.querySelectorAll('[data-reference-kind]'), node => node.textContent) }),
@@ -183,6 +183,9 @@ const attachmentRoutes = `window.mountComposerAttachmentRoutes = (inputEl, mainC
   inputEl.addEventListener('input', resetHistoryBrowsing);
   inputEl.parentElement.addEventListener('drop', handleComposerFileDrop);
   inputEl.parentElement.addEventListener('composer-attachment-drop', event => addSideFiles(event.detail));
+  const refreshSideAttachmentPanes = () => sideRenderPreviews(), maximizedComposer = null;
+  const currentPendingComposerSubmission = () => null;
+  let internalWindowDragActive = false;
   let busy = false;
   const stoppingSessions = new Set(), normalizeComposerTokenSelection = () => {},
     inlineQuoteEntries = () => [], composerReferenceEntries = () => [], selectedSlashCommand = null;

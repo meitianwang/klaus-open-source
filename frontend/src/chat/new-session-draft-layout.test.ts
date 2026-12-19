@@ -1,3 +1,4 @@
+import { isTurnInProgressRefusal } from './send-refusal'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -50,6 +51,8 @@ describe('draft-only new session layout', () => {
     const drafts = new Set(['target', 'unrelated']), modes = new Set(['target', 'unrelated'])
     const observed: Array<{ draftOnly: boolean; editableMode: boolean }> = []
     const context = {
+      isTurnInProgressRefusal,
+      flushPendingWorkModeMutation: async () => {},
       crypto: { randomUUID }, draftOnlySessionIds: drafts, userInterruptedSessions: new Set(),
       submittedTurnSessionIds: new Set(), takeEditedQueueReinsert() {}, setDraft() {}, seedProvisionalSessionTitle() {}, provisionalTitleForPayload: () => '',
       forgetRunModeForDraft: (id: string) => modes.delete(id),

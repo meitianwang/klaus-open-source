@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { describe, it as test } from 'node:test'
 import { build } from 'esbuild'
+import { fileAlias } from './file-alias-fixture'
 import { MediaFiles } from '../main/services/media-files'
 import { DynamicTools } from '../main/sessions/dynamic-tools'
 import { ChannelRegistry } from '../main/ipc/registry'
@@ -92,10 +93,11 @@ describe('show_widget snapshots and restricted media', () => {
     const f = await fixture()
     try {
       const allowed = join(f.workdir, '.klaus', 'widgets', 'template.html')
-      const outside = join(f.root, 'outside.html')
+      await mkdir(join(f.root, 'outside'))
+      const outside = join(f.root, 'outside', 'outside.html')
       await writeFile(allowed, '<h1>Safe</h1>')
       await writeFile(outside, '<h1>Outside</h1>')
-      await symlink(outside, join(f.workdir, '.klaus', 'widgets', 'escape.html'))
+      const escape = fileAlias(outside, join(f.workdir, '.klaus', 'widgets', 'escape.html'))
       const fromFile = result(await f.service.run({ title: 'Template', widget_path: allowed }, sessionId, 'path-1'))
       assert.match(await readFile(fromFile.path, 'utf8'), /<h1>Safe<\/h1>/)
       const skillTemplate = join(f.root, 'skills', 'guide', 'widget.html')
@@ -104,7 +106,7 @@ describe('show_widget snapshots and restricted media', () => {
       const fromSkill = result(await f.service.run({ title: 'Skill', widget_path: skillTemplate }, sessionId, 'path-skill'))
       assert.match(await readFile(fromSkill.path, 'utf8'), /Skill widget/)
       await assert.rejects(f.service.run({ title: 'Outside', widget_path: outside }, sessionId, 'bad-1'))
-      await assert.rejects(f.service.run({ title: 'Outside', widget_path: join(f.workdir, '.klaus', 'widgets', 'escape.html') }, sessionId, 'bad-2'))
+      await assert.rejects(f.service.run({ title: 'Outside', widget_path: escape }, sessionId, 'bad-2'), /Widget template is outside an allowed directory/)
       await assert.rejects(f.service.run({ title: 'Both', widget_path: allowed, widget_code: '<b>Both</b>' }, sessionId, 'bad-3'))
       await assert.rejects(f.service.run({ title: 'None', mode: 'patch', old_html: 'a', new_html: 'b' }, sessionId, 'bad-4'))
       await assert.rejects(f.service.run({ title: 'Large', widget_code: '<p>x</p>', data: { value: 'x'.repeat(17 * 1024) } }, sessionId, 'bad-5'))

@@ -95,6 +95,7 @@ export function createSidePaneComposerFixture() {
   let sequence = 0
   let vmApi: any
   const context: any = {
+    submittedTurnSessionIds: new Set(), revertUnacceptedProvisionalSessionTitle() {},
     window, document, localStorage: window.localStorage, navigator: window.navigator,
     MutationObserver: window.MutationObserver, Event: window.Event, CustomEvent: window.CustomEvent,
     console, crypto: { randomUUID }, URL: window.URL, userMessageClientId, cancelledComposerAdmissions: new Map(), createVisibilityScope, composerSubmitState, applyComposerSubmitState, ...placement, ...documentModel, ...documentDraft, ...slashDraft,

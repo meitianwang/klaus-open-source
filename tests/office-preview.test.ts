@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createSystemPathOpener } from '../main/app/system-path-opener';
 import { SessionArtifactPaths } from '../main/services/artifact-paths';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, posix, sep } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { MediaFiles } from '../main/services/media-files';
 import { createConversationMediaScope } from '../main/services/media-scope';
@@ -105,7 +105,7 @@ h.test('Office previews are structured and read-only locally and over SSH', asyn
     const large = (await read('/workspace/large.xlsx', 'remote')).office;
     assert.equal(large.kind, 'error'); assert.equal(large.code, 'too_large');
     for (const ext of ['xlsx', 'docx', 'pptx']) for (const [sessionId, dir] of [['local', root], ['remote', '/workspace']] as const) {
-      assert.deepEqual(await service.write({ sessionId, filePath: join(dir, `sample.${ext}`), content: 'replacement' }), { error: vector.writeRefusalError });
+      assert.deepEqual(await service.write({ sessionId, filePath: (sessionId === 'remote' ? posix.join : join)(dir, `sample.${ext}`), content: 'replacement' }), { error: vector.writeRefusalError });
     }
     for (const ext of ['pptx', 'odp']) {
       const { office, content } = await read(join(root, `sample.${ext}`));
@@ -221,7 +221,7 @@ h.test('PDF previews preserve local bytes and isolate remote cache grants', asyn
     await checkRead('/workspace/薪酬制度汇编.pdf', 'session:1');
     const upload = join(tmp, 'uploads', 'upload.bin'); await writeFile(upload, bytes);
     const opened = await service.openArtifactWindow({ sessionId: 'draft', filePath: upload, displayName: 'Doc.pdf' }) as { path: string };
-    assert.match(opened.path, /\.klaus-upload-previews\/upload\.bin\/Doc\.pdf$/);
+    assert.deepEqual(opened.path.split(sep).slice(-3), ['.klaus-upload-previews', 'upload.bin', 'Doc.pdf']);
     assert.deepEqual(await fetchBytes((await url(opened.path, 'draft')).url), bytes);
   } finally { service.close(); media.close(); await rm(tmp, { recursive: true, force: true }); }
 });

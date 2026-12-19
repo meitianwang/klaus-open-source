@@ -285,8 +285,11 @@ describe('buildUserBubbleHtml 引用复原', () => {
     const text = encodeSelectedTextEnvelope('继续', [{ text: '父任务上下文' }])
     const html = htmlOf(text, false)
     expect(html).not.toContain('is-quote')
-    expect(html).toContain('# Selected text:')
-    expect(html).toContain('## My request:')
+    expect(html).toContain('<h1>Selected text:</h1>')
+    expect(html).toContain('<h2>Selection 1</h2>')
+    expect(html).toContain('<p>父任务上下文</p>')
+    expect(html).toContain('<h2>My request:</h2>')
+    expect(html).toContain('<p>继续</p>')
   })
 })
 

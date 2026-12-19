@@ -1,3 +1,4 @@
+import { chatFunctionFixture } from './test-support/chat-function-fixture'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -12,11 +13,18 @@ describe('worktree sessions keep origin project membership', () => {
     )
     expect(projectRows).toContain('pushProject(sessionProjectKey(session), session)')
     expect(projectRows).not.toContain('pushProject(session.workdir, session)')
-    const conversationRows = CHAT_TS.slice(
-      CHAT_TS.indexOf('function projectConversationSessions('),
-      CHAT_TS.indexOf('function persistExpandedProjectThreadLists()'),
+    const worktree = { id: 'local', projectRoot: '/origin', workdir: '/temporary' }
+    const rows = [worktree, { ...worktree, id: 'grouped', workspaceId: 'group' }, { ...worktree, id: 'remote:1' }]
+    const { projectConversationSessions } = chatFunctionFixture<{ projectConversationSessions(root: string): typeof rows }>(
+      ['projectConversationSessions', 'sessionProjectKey'], {
+        groupedLocalSessions: () => rows, isBotHomeSession: () => false,
+        parseDeviceIdentity: (id: string) => id === 'remote:1' ? { hostId: 'elsewhere' } : null,
+        normalizeProjectWorkdir: (root: string) => root, resolveCanonicalProjectRoot: (root: string) => root,
+        projectWorkdirComparisonKey: (root: string) => root.replace(/\/$/, ''),
+      },
     )
-    expect(conversationRows).toContain('sessionProjectKey(session) === selected')
+    expect(projectConversationSessions('/origin/')).toEqual([worktree])
+    expect(projectConversationSessions('/temporary')).toEqual([])
   })
 
   test('worktree creation locks membership to the origin repository', () => {

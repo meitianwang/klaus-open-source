@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -29,6 +30,7 @@ function fixture() {
   const restoredCards: unknown[] = [], recovered: unknown[] = [], saved: unknown[] = []
   const pendingQueueAdditions = new Map()
   const context: any = {
+    ...localComposerContext(),
     activeDraft: original, pendingFiles: [...files], pendingSendAfterUpload: null, selectedSlashCommand: null,
     window: { currentSessionId: 'main' }, inputEl: { focus() {} },
     composedInputDraft: () => context.activeDraft, updateInlineQuoteOffsets() {}, hasUploadInFlight: () => false,

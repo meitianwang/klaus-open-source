@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import * as remoteCapabilities from '../remote-surface-capabilities'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { JsxEmit, ModuleKind, ScriptTarget, transpileModule } from 'typescript'
@@ -37,6 +38,7 @@ function createScopeFixture(
     klausBotAttentionBadge: (id?: string | null) => (id && options?.botBadges?.get(id)) || '',
   }
   const imports: Record<string, unknown> = {
+    '../remote-surface-capabilities': remoteCapabilities,
     react: {}, 'react/jsx-runtime': {}, 'react-dom': {}, 'react-dom/client': {}, zustand: {},
     'zustand/vanilla': { createStore },
     '../../app/window-state': { windowStateKey: (key: string) => key },

@@ -1,6 +1,7 @@
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { fileAlias, retargetFile } from './file-alias-fixture';
 import { createHash } from 'node:crypto';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerDocumentHandlers } from '../main/ipc/handlers/documents';
@@ -11,6 +12,7 @@ import { Harness, assert, assertDeepEqual, assertEqual, assertRejects, waitFor }
 const h = new Harness(), roots: string[] = [];
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'klaus-documents-')); roots.push(root);
+  await mkdir(join(root, 'outside'));
   const opened: string[] = [], previews: string[] = [], names: string[] = [], registry = new ChannelRegistry();
   let chosen: string | undefined, openerError = false, select: (() => Promise<string | undefined>) | undefined;
   const service = registerDocumentHandlers(registry, { configRoot: root, withFiles: async (_paths, work) => work(),
@@ -37,7 +39,8 @@ h.test('memory readers preserve committed relative absolute and bounded preview 
       assertDeepEqual(await f.invoke('memory:read-file',{relPath}),vector[name],name);
     assertDeepEqual(await f.invoke('memory:read-file',{relPath:'agent-memory'}),vector.directory,'directory vector');
     const missing = await f.invoke('memory:read-file',{relPath:'agent-memory/gone.md'});
-    assertDeepEqual({...missing,error:String(missing.error).replace(f.root,'<ROOT>')},vector.missing,'missing stat error vector');
+    const expectedError = vector.missing.error.replace('<ROOT>/agent-memory/gone.md', join(f.root, 'agent-memory', 'gone.md'));
+    assertDeepEqual(missing, { ...vector.missing, error: expectedError }, 'missing stat error vector');
   } finally { await f.service.close(); }
 });
 h.test('memory preview uses its canonical path and refuses a symlink out of its owned roots', async () => {
@@ -50,9 +53,11 @@ h.test('memory preview uses its canonical path and refuses a symlink out of its 
     assertEqual((await f.invoke('memory:read-file', { relPath: 'projects/uninitialized-project/memory/MEMORY.md' })).error,
       'path-escape', 'uninitialized project refused');
     assertEqual((await f.invoke('memory:read-file',{filePath:f.previews[0]!})).content,'legacy','canonical path stays readable by preview role');
-    await writeFile(join(f.root,'private.md'),'not memory');
-    await symlink(join(f.root,'private.md'),join(f.root,'projects/legacy/memory/escape.md'));
-    assertEqual((await f.invoke('memory:read-file',{relPath:'projects/legacy/memory/escape.md'})).error,'path-escape','file symlink refused');
+    const secret = join(f.root, 'outside', 'private.md');
+    await writeFile(secret, 'not memory');
+    const escape = fileAlias(secret, join(f.root, 'projects/legacy/memory/escape.md'));
+    const relPath = relative(f.root, escape).split(sep).join('/');
+    assertEqual((await f.invoke('memory:read-file', { relPath })).error, 'path-escape', 'memory escape refused');
     assertEqual((await f.invoke('memory:reveal')).dir,f.root,'directory reveal'); f.failOpener();
     assertEqual((await f.invoke('memory:reveal')).ok,false,'OS failure is visible');
   } finally { await f.service.close(); }
@@ -66,14 +71,24 @@ h.test('Spec read and open share the existing document scope and exact content r
     assertEqual((await f.invoke('spec:open-doc',{path})).ok,true,'approved document opens'); assertEqual(f.opened[0],await realpath(path),'actual path');
     const project = join(f.root,'workspace/.klaus/specs'); await mkdir(project,{recursive:true}); await writeFile(join(project,'p.md'),'project');
     assertEqual((await f.invoke('spec:read-doc',{path:join(project,'p.md')})).content,'project','project spec');
-    await writeFile(join(f.root,'outside.md'),'outside');
-    await symlink(join(f.root,'outside.md'),join(plans,'escape.md'));
-    for (const invalid of [join(f.root,'outside.md'),join(plans,'escape.md'),join(plans,'missing.md'),'plans/plan.md']) {
+    const outside = join(f.root, 'outside', 'outside.md');
+    await writeFile(outside, 'outside');
+    for (const invalid of [outside, join(plans, 'missing.md'), 'plans/plan.md']) {
       assert(typeof (await f.invoke('spec:read-doc',{path:invalid})).error==='string','bad read refused');
       assertEqual((await f.invoke('spec:open-doc',{path:invalid})).ok,false,'same bad open refused');
     }
     await writeFile(join(plans,'invalid.md'),Buffer.from([0xff]));
     assert(typeof (await f.invoke('spec:read-doc',{path:join(plans,'invalid.md')})).error==='string','invalid UTF8 is not substituted');
+
+    // Keep the immediate parent named plans so the realpath check must reject the escape.
+    const escape = join(plans, 'escape.md');
+    await writeFile(escape, 'owned');
+    assertEqual((await f.invoke('spec:read-doc', { path: escape })).content, 'owned', 'original plan is allowed');
+    retargetFile(escape, outside, join(f.root, 'redirected-plans'));
+    const error = 'spec path escapes its document directory';
+    assertDeepEqual(await f.invoke('spec:read-doc', { path: escape }), { error }, 'redirected read refused');
+    assertDeepEqual(await f.invoke('spec:open-doc', { path: escape }), { ok: false, error }, 'redirected open refused');
+    assertEqual(f.opened.length, 1, 'only the approved document reached the OS');
   } finally { await f.service.close(); }
 });
 h.test('Spec export writes only the chosen complete file and cancellation preserves existing bytes', async () => {

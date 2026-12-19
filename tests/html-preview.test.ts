@@ -1,7 +1,7 @@
 import { promises, readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { splitLocationSuffix } from '../contracts/file-citation';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
@@ -11,6 +11,7 @@ import { MediaFiles } from '../main/services/media-files';
 import { SessionArtifactPaths, recordArtifactPathsFromChatEvent } from '../main/services/artifact-paths';
 import { pathInside, WorkspaceStore } from '../main/services/workspaces';
 import { assert, assertEqual, assertRejects, Harness, waitFor } from './harness';
+import { fileAlias, retargetFile } from './file-alias-fixture';
 import { createHtmlPreviewFixture } from './html-preview-fixture';
 
 const h = new Harness();
@@ -209,13 +210,12 @@ h.test('selected external files preview without tool provenance, including after
   workspaces.bindSession(otherSessionId, { workdir: f.workspace });
   const outside = join(f.root, 'external reports'); await mkdir(outside);
   const neighbour = join(outside, 'private.md'); await writeFile(neighbour, 'not selected');
-  const alias = join(f.workspace, 'selected.md');
-  const workspaceAlias = join(f.root, 'workspace-alias'); await symlink(f.workspace, workspaceAlias, 'dir');
+  const workspaceAlias = join(f.root, 'workspace-alias'); await symlink(f.workspace, workspaceAlias, process.platform === 'win32' ? 'junction' : 'dir');
   workspaces.bindSession('aliased-workspace', { workdir: workspaceAlias });
   const editable = join(f.workspace, 'editable.md'); await writeFile(editable, '# Editable');
   for (const file of accessVectors.externalFiles) await writeFile(join(outside, file.name), file.content);
   const selected = join(outside, accessVectors.externalFiles[0]!.name);
-  await symlink(selected, alias);
+  const alias = fileAlias(selected, join(f.workspace, 'selected.md'));
   // Fresh ledgers model both a shell-created file without events and reopening.
   for (let round = 0; round < 2; round++) {
     const ledger = new SessionArtifactPaths(), registry = new ChannelRegistry();
@@ -268,7 +268,8 @@ h.test('selected external files preview without tool provenance, including after
       assertEqual((await invoke('artifacts:read', String(editableGrant.filePath), 'aliased-workspace')).readonly, false, 'a symlinked workspace remains editable');
       assertEqual(await readFile(selected, 'utf8'), accessVectors.externalFiles[0]!.content, 'external bytes match expected state');
       if (round === 1) {
-        await rm(selected); await symlink(neighbour, selected);
+        retargetFile(selected, neighbour, join(f.root, 'redirected'));
+        assertEqual(await readFile(selected, 'utf8'), 'not selected', 'the same pathname now leads to private bytes');
         assertEqual((await invoke('artifacts:read', selected)).error, 'path outside preview scope', 'a recorded path cannot retarget to an unselected neighbour');
       }
     } finally { service.close(); }
@@ -323,23 +324,23 @@ h.test('preview refuses traversal, forged tokens, unsupported files, external or
 });
 
 h.test('relative resource and entry symlinks cannot escape after a capability is issued', async () => {
-  const f = await fixture(), alias = join(f.workspace, 'assets', 'linked.json');
-  await symlink(join(f.workspace, 'assets', 'data.json'), alias);
-  const url = new URL('../assets/linked.json', f.url);
+  const f = await fixture();
+  const alias = fileAlias(join(f.workspace, 'assets', 'data.json'), join(f.workspace, 'linked.json'));
+  const url = new URL('../' + relative(f.workspace, alias).split(sep).join('/'), f.url);
   const valid = await f.media.respond(new Request(url, opaque));
   assertEqual(valid.status, 200, 'in-scope symlink'); await valid.arrayBuffer();
-  await rm(alias); await symlink(join(f.root, 'outside.json'), alias);
+  retargetFile(alias, join(f.root, 'outside.json'), join(f.root, 'redirected-assets'));
   assertEqual((await f.media.respond(new Request(url, opaque))).status, 403, 'same URL rechecks its new target');
   await writeFile(join(f.root, 'outside.html'), '<script>outside()</script>');
-  await rm(f.entry); await symlink(join(f.root, 'outside.html'), f.entry);
+  retargetFile(f.entry, join(f.root, 'outside.html'), join(f.root, 'redirected-pages'));
   assertEqual((await f.media.respond(new Request(f.url))).status, 403, 'entry replacement also rechecks scope');
 });
 
 h.test('the preview preserves a symlink entry URL base and pins the granted root identity', async () => {
-  const f = await fixture(), alias = join(f.workspace, 'report.html');
-  await symlink(f.entry, alias);
+  const f = await fixture();
+  const alias = fileAlias(f.entry, join(f.workspace, 'report.html'));
   const url = await f.media.grantHtmlPreview(alias, 's', f.workspace);
-  assert(new URL(url).pathname.endsWith('/report.html') && !new URL(url).pathname.endsWith('/pages/report.html'), 'relative base keeps the selected path');
+  assert(new URL(url).pathname.endsWith('/' + relative(f.workspace, alias).split(sep).join('/')) && !new URL(url).pathname.endsWith('/pages/report.html'), 'relative base keeps the selected path');
   const moved = join(f.root, 'moved'); await rename(f.workspace, moved);
   await symlink(moved, f.workspace, process.platform === 'win32' ? 'junction' : 'dir');
   assertEqual((await f.media.respond(new Request(f.url))).status, 403, 'root alias cannot retarget an existing grant');

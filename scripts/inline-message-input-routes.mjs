@@ -7,7 +7,7 @@ export function inlineMessageInputRoutes(ts, ast) {
     &&node.expression.expression.getText(ast)==='configureInlineUserEditing');
   if(!registration)throw Error('Inline message runtime registration is missing');
   return String.raw`window.mountInlineMessageRuntime = helpers => {
-    const {configureInlineUserEditing,inlineUserEdits,inlineMessageEditFiles,normalizeComposerReferences,composePastedTextRequest,
+    const {mediaInputMime,configureInlineUserEditing,inlineUserEdits,inlineMessageEditFiles,normalizeComposerReferences,composePastedTextRequest,
       composeSlashTextCards,pastedReferenceSection,pastedTextPreview,encodeSelectedTextEnvelope,resourceReferenceContext,
       resourceReference,workspaceReference,browserTabReference,friendMentionValue} = helpers;
     const requests=[],renders=[],loads=[],toasts=[],dropped=[];let saved=null,failure=null,waiting=null;
@@ -23,8 +23,9 @@ export function inlineMessageInputRoutes(ts, ast) {
       renderLocalUserPayload=(id,payload)=>renders.push(copy({id,payload})),loadSessionHistory=async id=>{loads.push(id)},
       loadScopedSlashCommands=async()=>[{name:'review',displayName:'Review',kind:'skill'}],
       slashCommandMatchesSearch=(command,query)=>command.name.includes(query),
-      composerDiscoveryMenuActions=callbacks=>({commandIconSvg:()=>'',slashCommandDescription:()=>'',slashCommandGroupLabel:key=>key,
+      composerDiscoveryMenuActions=callbacks=>({commandIconSvg:()=>'',slashCommandDisplayName:item=>item.displayName||item.name,slashCommandDescription:()=>'',slashCommandGroupLabel:key=>key,
         commandGroupKey:()=> 'skills',folderIconSvg:()=>'',fileIconSvg:()=>'',pluginIconSvg:()=>'',deviceIconHtml:()=>'',categoryIconHtml:()=>'',conversationIconHtml:()=>'',openFileSearchSession:()=>null,...callbacks});
+    let internalWindowDragActive=false;
     const dropOverlay=document.createElement('div'),addFiles=files=>dropped.push(files);
     dropOverlay.id='drop-overlay';document.body.append(dropOverlay);
     window.disposeInlineDropFixture?.();

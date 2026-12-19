@@ -1,3 +1,4 @@
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { restoreComposerDocument, snapshotComposerDocument } from './composer/document-model'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
@@ -47,6 +48,7 @@ function fixture() {
   const deliveries: any[] = []
   const draft = { text: '', references: [] as any[] }
   const context: Record<string, any> = {
+    ...localComposerContext(),
     call: async (channel: string, payload: unknown) => { calls.push({ channel, payload }); return { ok: true, messageId: 'steer-a' } },
     followUpModeHelper: { createId: () => 'queued-a', resolveSubmitAction: () => 'steer' },
     composedInputDraft: () => draft,

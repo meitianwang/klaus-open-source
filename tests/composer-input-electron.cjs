@@ -1394,11 +1394,19 @@ app.whenReady().then(async () => {
     await evaluate('new Promise(resolve=>requestAnimationFrame(resolve))');
     assert.deepEqual((await evaluate('sideInputFixture.draft()')).document,draft.document);
     assert.equal((await evaluate('sideInputFixture.queues("side-a")')).length,0);
-    assert.deepEqual(await evaluate('sideInputFixture.anchors("side-a")'),{afterId:null,beforeId:null});
+    const anchors = await evaluate('sideInputFixture.anchors("side-a")');
+    assert.deepEqual(anchors.row, row);
+    assert.equal(anchors.phase, 'editing');
+    assert.equal(anchors.removal.id, row.id);
+    assert.equal(anchors.removal.sessionId, 'side-a');
+    assert.equal(anchors.removal.expectedRevision, 1);
+    assert.match(anchors.removal.mutationFingerprint, /^[a-f0-9]{64}$/);
+    assert(anchors.removal.clientMutationId);
+    assert.deepEqual(anchors, {afterId:null,beforeId:null,row,phase:'editing',removal:anchors.removal});
     await evaluate('sideInputFixture.submit({followUp:true})');
     const submissions=await evaluate('sideInputFixture.submissions');
     assert.equal(submissions.length,2);assert.deepEqual(submissions[1].payload.composerDocument,draft.document);
-    assert.deepEqual(submissions[1].anchors,{afterId:null,beforeId:null});
+    assert.deepEqual(submissions[1].anchors, anchors);
     assert(row.id);
   });
   await sideCase('side-delayed-queue-edit-rejects-returned-owner', async () => {
@@ -1439,8 +1447,17 @@ app.whenReady().then(async () => {
     await evaluate("sideInputFixture.delay('catalog');sideInputFixture.text('/a');sideInputFixture.focus();window.sideCatalog=sideInputFixture.refresh();sideInputFixture.bind('side-b');sideInputFixture.bind('side-a');sideInputFixture.text('New draft');sideInputFixture.release('catalog',[{name:'alpha',kind:'skill'}])");
     await evaluate('window.sideCatalog');
     assert.equal((await evaluate('sideInputFixture.state()')).menu,false);
-    await evaluate("sideInputFixture.delay('ready');window.sideSending=sideInputFixture.submit();sideInputFixture.bind('side-b');sideInputFixture.text('Other draft');sideInputFixture.release('ready',true)");
-    await evaluate('window.sideSending');
+    await evaluate("sideInputFixture.delay('ready');window.sideSending=sideInputFixture.submit();sideInputFixture.bind('side-b');sideInputFixture.text('Other draft')");
+    assert.equal((await evaluate('sideInputFixture.submissions')).length,0);
+    await evaluate("sideInputFixture.release('ready',true);window.sideSending");
+    const sent = await evaluate('sideInputFixture.submissions');
+    assert.deepEqual(sent.map(entry => [entry.id, entry.payload.displayText]), [['side-a', 'New draft']]);
+    assert.equal((await evaluate('sideInputFixture.state()')).text,'Other draft');
+  });
+  await sideCase('side-cancelled-preparation-cannot-send-after-navigation', async () => {
+    await evaluate("sideInputFixture.text('Cancelled draft');sideInputFixture.delay('ready');window.sideSending=sideInputFixture.submit();true");
+    assert.equal(await evaluate('sideInputFixture.cancelPreparation()'), true);
+    await evaluate("sideInputFixture.bind('side-b');sideInputFixture.text('Other draft');sideInputFixture.release('ready',true);window.sideSending");
     assert.equal((await evaluate('sideInputFixture.submissions')).length,0);
     assert.equal((await evaluate('sideInputFixture.state()')).text,'Other draft');
   });

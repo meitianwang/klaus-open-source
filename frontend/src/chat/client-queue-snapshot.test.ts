@@ -3,6 +3,7 @@
 // `applyQueuedFollowUpDispatched`, extracted from chat.ts by AST) against the
 // committed vectors, with only UI effects stubbed, so the assertions cover real
 // renderer code rather than a copy of it.
+import { localComposerContext } from './test-support/chat-runner-stubs'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -69,6 +70,7 @@ function renderer(currentSessionId = 'conversation', options: { sideSessionId?: 
   // encodes is what this test asserts, and a stub that records which island was asked
   // to repaint is the direct way to observe it.
   const sandbox: Record<string, unknown> = {
+    ...localComposerContext(),
     clientQueueBySession: cache,
     persistLocalValue: () => true,
     clientQueueMutationsInFlight: new Set<string>(),

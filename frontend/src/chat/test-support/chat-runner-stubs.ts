@@ -5,6 +5,7 @@
 // first. Keeping them in one place stops each new harness from rediscovering
 // the same ReferenceError when `chat.ts` grows another module-level symbol.
 
+import { parseDeviceIdentity } from '../../../bridge/remote-identity'
 import { applyComposerSubmitState, composerSubmitState } from '../composer/submit-state'
 
 /** Inert stand-ins for `chat.ts` module state referenced by extracted functions. */
@@ -48,8 +49,18 @@ var sideComposerPredictions = undefined;
 var sidePredictionModelSelections = new Map();
 `
 
+/** Default local conversation without a draft device or pending mode change. */
+export const localComposerContext = () => ({
+  parseDeviceIdentity,
+  getDraftDevice: () => null,
+  currentComposerHostId: () => null,
+  maximizedComposer: null,
+  flushPendingWorkModeMutation: async () => {},
+})
+
 /** Same stand-ins as an object spread for harnesses that build a VM context literally. */
 export const chatRunnerStubContext = () => ({
+  ...localComposerContext(),
   composerSubmitState,
   applyComposerSubmitState,
   sidePaneRuntimes: new Map(),

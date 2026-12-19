@@ -13,7 +13,7 @@
 // fragment, which is what keeps the directive visible as text. Appear/disappear
 // is asserted in BOTH directions because a whitelist that only ever refuses is
 // a feature that silently stopped working.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChannelRegistry } from '../main/ipc/registry';
@@ -21,6 +21,7 @@ import { registerFileHandlers } from '../main/ipc/handlers/files';
 import { ensureSessionVisualizationsDir, sessionVisualizationsDir } from '../main/services/visualizations';
 import { attachInlineVisFragments, readInlineVisFragment, readInlineVisFragmentsSync, readInlineVisFragmentSync } from '../main/services/inline-vis-read';
 import { WorkspaceStore } from '../main/services/workspaces';
+import { fileAlias } from './file-alias-fixture';
 import { assert, assertEqual, Harness } from './harness';
 
 const h = new Harness();
@@ -37,6 +38,7 @@ function fixture(): Fixture {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'klaus-inline-vis-')));
   roots.push(root);
   mkdirSync(join(root, 'workspace'), { recursive: true });
+  mkdirSync(join(root, 'outside'));
   const workspaces = new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null });
   const registry = new ChannelRegistry();
   const visDir = sessionVisualizationsDir(root, 's1');
@@ -76,12 +78,12 @@ h.test('a page OUTSIDE the visualization directory is refused as data', async ()
 
 h.test('a symlink INSIDE the directory pointing out is refused (realpath containment)', async () => {
   const f = fixture();
-  const secret = join(f.root, 'secret.html');
+  const secret = join(f.root, 'outside', 'secret.html');
   writeFileSync(secret, '<html>secret</html>');
-  symlinkSync(secret, join(f.visDir, 'escape.html'));
-  const fragment = await readInlineVisFragment(f.root, 's1', f.line(join(f.visDir, 'escape.html')));
+  const link = fileAlias(secret, join(f.visDir, 'escape.html'));
+  const fragment = await readInlineVisFragment(f.root, 's1', f.line(link));
   assertEqual(fragment?.contents, null, 'no content through the symlink');
-  assert(fragment?.readError, 'the escape names its refusal');
+  assertEqual(fragment?.readError, 'outside the visualization directory', 'the escape names its refusal');
 });
 
 h.test('a name that is not kebab-case .html yields NO fragment, so the line stays text', async () => {
@@ -174,9 +176,9 @@ h.test('remote inline pages use the committed bounded content whitelist', async 
 });
 
 h.test('remote inline content refuses a visualization symlink escape', async () => {
-  const f = fixture(), secret = join(f.root, 'secret.html'), link = join(f.visDir, 'escape.html');
+  const f = fixture(), secret = join(f.root, 'outside', 'secret.html');
   writeFileSync(secret, '<html>private</html>');
-  symlinkSync(secret, link);
+  const link = fileAlias(secret, join(f.visDir, 'escape.html'));
   const reply = await f.content(link);
   assert(!reply.ok && !reply.html && reply.error, 'escape returns no bytes');
 });

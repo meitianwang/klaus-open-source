@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, posix } from 'node:path';
 
 export const SYSTEM_ASSOCIATED_EXTENSIONS: readonly string[] = [
   'doc', 'docx', 'docm', 'dot', 'dotx', 'dotm', 'wps', 'wpt', 'odt', 'rtf',
@@ -27,11 +27,11 @@ export interface SystemFileAssociationOptions {
 }
 
 export function macBundleRootFromExecutable(executablePath: string): string | null {
-  const normalized = resolve(executablePath);
-  const macosDir = dirname(normalized);
-  const contentsDir = dirname(macosDir);
-  const bundleDir = dirname(contentsDir);
-  if (basename(macosDir) === 'MacOS' && basename(contentsDir) === 'Contents' && bundleDir.endsWith('.app')) {
+  const normalized = posix.resolve(executablePath);
+  const macosDir = posix.dirname(normalized);
+  const contentsDir = posix.dirname(macosDir);
+  const bundleDir = posix.dirname(contentsDir);
+  if (posix.basename(macosDir) === 'MacOS' && posix.basename(contentsDir) === 'Contents' && bundleDir.endsWith('.app')) {
     return bundleDir;
   }
   return null;

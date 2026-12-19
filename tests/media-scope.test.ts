@@ -1,5 +1,5 @@
 import { kvSet } from '../main/services/settings';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BotsService } from '../main/services/bots';
@@ -12,6 +12,7 @@ import { ChannelRegistry } from '../main/ipc/registry';
 import { registerFileHandlers } from '../main/ipc/handlers/files';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { PNG_FIXTURE_BASE64 } from './fixtures/media';
+import { fileAlias } from './file-alias-fixture';
 import { assert, assertEqual, Harness } from './harness';
 
 const h = new Harness(), roots: string[] = [];
@@ -51,8 +52,9 @@ h.test('visualization scope rejects another chat, foreign files and symlink esca
   const f = await fixture();
   const otherVis = sessionVisualizationsDir(f.root, 'other-chat'); await mkdir(otherVis);
   const foreign = join(otherVis, 'foreign.png'); await writeFile(foreign, f.bytes);
-  const secret = join(f.root, 'secret.png'); await writeFile(secret, f.bytes);
-  const escape = join(sessionVisualizationsDir(f.root, owner), 'escape.png'); await symlink(secret, escape);
+  await mkdir(join(f.root, 'outside'));
+  const secret = join(f.root, 'outside', 'secret.png'); await writeFile(secret, f.bytes);
+  const escape = fileAlias(secret, join(sessionVisualizationsDir(f.root, owner), 'escape.png'));
   try {
     assertEqual((await f.media.respond(new Request(f.url(f.file, 'other-chat')))).status, 403, 'another chat cannot read this image');
     assertEqual((await f.media.respond(new Request(f.url(foreign)))).status, 403, 'the owning chat cannot read another chat directory');
@@ -130,8 +132,7 @@ h.test('Bot coordinator chats and group rooms serve associated Worker media acro
   const secretFile = join(root, 'private-secrets', 'secret.png');
   await mkdir(join(root, 'private-secrets'), { recursive: true });
   await writeFile(secretFile, bytes);
-  const symlinkEscape = join(workerWorktree, 'escape-secret.png');
-  await symlink(secretFile, symlinkEscape);
+  const symlinkEscape = fileAlias(secretFile, join(workerWorktree, 'escape-secret.png'));
 
   const liveSessions = new Set<string>(['worker-1', 'worker-2', 'unrelated-chat']);
   let seq = 0;
@@ -320,10 +321,10 @@ h.test('shared media pool serves pooled images across local, deleted-workdir, SS
   await writeFile(pooledPng, bytes);
   const nonMediaInPool = join(mediaDir, 'notes.json');
   await writeFile(nonMediaInPool, '{"secret":true}');
-  const outsideSecret = join(root, 'outside-secret.png');
+  await mkdir(join(root, 'outside'));
+  const outsideSecret = join(root, 'outside', 'outside-secret.png');
   await writeFile(outsideSecret, bytes);
-  const symlinkEscape = join(mediaDir, 'escape-link.png');
-  await symlink(outsideSecret, symlinkEscape);
+  const symlinkEscape = fileAlias(outsideSecret, join(mediaDir, 'escape-link.png'));
 
   const workspaces = new WorkspaceStore({
     configRoot: root,
