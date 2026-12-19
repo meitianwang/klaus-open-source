@@ -1,4 +1,5 @@
 {
+  "backgroundRetries": { "reason": "Avoid synchronized failure polls and duplicate queued deliveries without delaying healthy requests.", "inboxIntervalMs": 5000, "backoffCeilingMs": 120000, "retryAfterScope": "account-server-operation" },
   "reason": "Only a new incoming friend conversation requires admission. Its first approval persists across requests, completion, cancellation and restart. Owner input never requires friend admission, including in a conversation still awaiting its first decision. Existing owner conversations use their own permissions. The grant seeds the conversation's first ordinary permission policy and initial writable roots; later requests preserve that policy and location. Replies bind the original device/request/conversation.",
   "conversationAdmission": {
     "_why": "A request's running state is not permission to use its conversation. Reviewing each request blocked the owner after the previous request ended and made a persistent chat repeatedly ask for approval.",

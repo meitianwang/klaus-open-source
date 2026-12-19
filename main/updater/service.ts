@@ -1,6 +1,8 @@
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, rename, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseReleaseEnvelope, resolvePolicyFeedUrl, updateUrl, type UpdatePolicy, type VerifiedRelease } from './policy';
+import { DownloadSchedule } from './schedule';
+import { artifactId, prunePartials, transferArtifact } from './transfer';
+import { UPDATE_APPLICATION, parseReleaseEnvelope, resolvePolicyFeedUrl, updateUrl, type UpdatePolicy, type VerifiedRelease } from './policy';
 import { verifyMinisignFile } from './minisign';
 import { isServerRegion, type ServerRegion } from '../../shared/cloud-region';
 
@@ -63,6 +65,7 @@ export interface UpdateServiceOptions {
   progressIntervalMs?: number;
   /** Injectable clock so progress pacing is testable without real waiting. */
   now?: () => number;
+  random?: () => number;
 }
 
 const PROGRESS_INTERVAL_MS = 200;
@@ -106,6 +109,10 @@ export class UpdateService {
   private lastProgressBytes?: number;
   private smoothedBytesPerSecond?: number;
   private lastEmittedProgressAt?: number;
+  private schedule?: DownloadSchedule;
+  private checking?: { explicit: boolean; download: boolean; automaticNow: boolean; ready: Promise<void> };
+  private automaticTransfer = false;
+  private cleanup?: Promise<void>;
   private activeRegion?: ServerRegion;
 
   constructor(private readonly options: UpdateServiceOptions) {
@@ -183,6 +190,7 @@ export class UpdateService {
   }
   start(): void {
     if (!this.status.supported || this.first || this.cadence || this.disposed) return;
+    this.schedule = new DownloadSchedule(this.options.cacheRoot, this.now, this.options.random ?? Math.random);
     // One immediate startup check and a 15-minute cadence, so a
     // release published mid-session reaches an already-running app quickly.
     // Still unref'd: neither timer keeps the process alive on its own.
@@ -190,11 +198,11 @@ export class UpdateService {
     this.cadence = setInterval(() => { void this.check(); }, 15 * 60_000);
     this.first.unref(); this.cadence.unref();
   }
-  private async request(url: string, signal: AbortSignal, limit: number, consume?: (chunk: Uint8Array) => Promise<void>): Promise<Buffer | undefined> {
+  private async request(url: string, signal: AbortSignal, limit: number): Promise<Buffer | undefined> {
     const policy = this.options.policy!;
     updateUrl(url, policy);
-    const response = await this.fetcher(url, { signal, redirect: 'manual', headers: { Accept: consume ? 'application/octet-stream' : 'application/json', 'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache' } });
-    if (response.status === 204 && !consume) return undefined;
+    const response = await this.fetcher(url, { signal, redirect: 'manual', headers: { Accept: 'application/json', 'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache' } });
+    if (response.status === 204) return undefined;
     if (response.status !== 200) { await response.body?.cancel(); throw new Error(`Update request failed (HTTP ${response.status})`); }
     if (response.headers.get('content-encoding') && response.headers.get('content-encoding') !== 'identity') { await response.body?.cancel(); throw new Error('Encoded update responses are not accepted'); }
     const declared = response.headers.get('content-length');
@@ -209,11 +217,11 @@ export class UpdateService {
         if (value.done) break;
         size += value.value.length;
         if (size > limit) throw new Error('Update response exceeds its size limit');
-        if (consume) await consume(value.value); else chunks.push(value.value);
+        chunks.push(value.value);
       }
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
     finally { reader.releaseLock(); }
-    return consume ? Buffer.alloc(0) : Buffer.concat(chunks);
+    return Buffer.concat(chunks);
   }
   currentFeedUrl(): string {
     return resolvePolicyFeedUrl(this.options.policy!, this.activeRegion);
@@ -356,16 +364,30 @@ export class UpdateService {
    * the only kind allowed to produce a visible result notice; `download` starts
    * transferring a found release even when automatic downloads are turned off.
    */
-  async check(options: { explicit?: boolean; download?: boolean } = {}): Promise<UpdateStatus> {
+  async check(options: { explicit?: boolean; download?: boolean; automaticNow?: boolean } = {}): Promise<UpdateStatus> {
+    if (this.cleanup) await this.cleanup;
+    if (this.checking && (options.explicit || options.download || options.automaticNow) && !this.controller?.signal.aborted) {
+      this.checking.explicit ||= options.explicit === true;
+      this.checking.download ||= options.download === true;
+      this.checking.automaticNow ||= options.automaticNow === true;
+      this.status.explicit = this.checking.explicit;
+      await this.checking.ready;
+      return this.snapshot();
+    }
     if (!this.status.supported || this.disposed || this.controller || this.handingOff || this.queuedInstall) return this.snapshot();
     const controller = new AbortController(); this.controller = controller;
     const explicit = options.explicit === true;
-    const shouldDownload = options.download === true || (this.options.autoDownload ? this.options.autoDownload() : true);
     const silentBackgroundCheck = !explicit && !options.download;
     const previous = this.snapshot();
     let checked!: () => void;
     const responseReady = new Promise<void>(resolve => { checked = resolve; });
+    const intent = this.checking = { explicit, download: options.download === true, automaticNow: options.automaticNow === true, ready: responseReady };
+    const feed = this.currentFeedUrl();
     this.operation = (async () => {
+      let partial: string | undefined;
+      let id: string | undefined;
+      let verifying = false;
+      let discardedBytes = false;
       let phase: 'check' | 'download' = 'check';
       let feedReached = false;
       let activeDownloadDir: string | undefined;
@@ -373,8 +395,10 @@ export class UpdateService {
         this.status = { ...this.status, explicit };
         if (!silentBackgroundCheck) this.publish('checking');
         const proof = await this.offer(controller.signal);
+        controller.signal.throwIfAborted();
         feedReached = true;
         if (!proof) {
+          await this.discardTransfer();
           await this.clearPending();
           await this.pruneStaleDownloads();
           if (!silentBackgroundCheck || this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
@@ -401,20 +425,46 @@ export class UpdateService {
             await this.clearPending();
           }
         }
-        if (this.pending) await this.clearPending();
+        if (this.pending && artifactId(this.pending.proof.release) !== artifactId(proof.release)) await this.clearPending();
+        if (this.pending) {
+          // A renewed envelope or mirror may still authorize the same bytes. Revalidate
+          // the file under the new proof before pruning any obsolete downloads.
+          this.pending = undefined;
+          this.directory = undefined;
+          this.options.installer.clearPrepared?.();
+        }
         if (await this.adoptDiskCache(proof, controller.signal)) {
+          await this.discardTransfer();
           if (!silentBackgroundCheck || this.status.state !== 'downloaded' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('downloaded', null, proof.release.version);
           }
           return;
         }
         await this.pruneStaleDownloads();
-        if (!shouldDownload) {
+        const rootPath = this.options.cacheRoot;
+        await mkdir(rootPath, { recursive: true, mode: 0o700 });
+        const root = await lstat(rootPath);
+        if (!root.isDirectory() || root.isSymbolicLink()) throw new Error('Update cache must be a private directory');
+        await chmod(rootPath, 0o700);
+        const key = artifactId(proof.release);
+        const partialName = `partial-${key}`;
+        await prunePartials(rootPath, partialName);
+        const migration = proof.release.application !== (this.options.policy!.application ?? UPDATE_APPLICATION);
+        const automatic = () => this.options.autoDownload?.() ?? true;
+        const candidate = join(rootPath, partialName);
+        const due = !this.schedule || intent.explicit || intent.download || intent.automaticNow ||
+          (automatic() && await this.schedule.ready(proof.release, key, migration, candidate));
+        controller.signal.throwIfAborted();
+        if (!intent.download && (!automatic() || (!intent.explicit && !intent.automaticNow && !due))) {
           if (!silentBackgroundCheck || this.status.state !== 'available' || this.status.availableVersion !== proof.release.version || this.status.error !== null) {
             this.publish('available', null, proof.release.version);
           }
           return;
         }
+        this.checking = undefined;
+        this.automaticTransfer = !intent.download;
+        partial = candidate;
+        id = key;
         const total = proof.release.artifact.size;
         this.resetProgressClock();
         phase = 'download';
@@ -424,27 +474,26 @@ export class UpdateService {
           progress: { percent: 0, bytesPerSecond: 0, transferred: 0, total, installing: false },
         });
         checked();
-        await mkdir(this.options.cacheRoot, { recursive: true, mode: 0o700 });
-        const root = await lstat(this.options.cacheRoot);
-        if (!root.isDirectory() || root.isSymbolicLink()) throw new Error('Update cache must be a private directory');
-        await chmod(this.options.cacheRoot, 0o700);
-        await this.pruneStaleDownloads();
-        activeDownloadDir = await mkdtemp(join(this.options.cacheRoot, 'download-'));
-        const file = join(activeDownloadDir, this.artifactFileName(proof));
-        const handle = await open(file, 'wx', 0o600);
-        try {
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.options.downloadTimeoutMs ?? 20 * 60_000)]);
-          let transferred = 0;
-          await this.request(proof.release.artifact.url, signal, total, async chunk => {
-            let offset = 0;
-            while (offset < chunk.length) { signal.throwIfAborted(); const written = await handle.write(chunk, offset, chunk.length - offset); if (!written.bytesWritten) throw new Error('Unable to write update artifact'); offset += written.bytesWritten; }
-            transferred += chunk.length;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.options.downloadTimeoutMs ?? 20 * 60_000)]);
+        await transferArtifact({
+          file: partial, artifact: proof.release.artifact, policy: this.options.policy!, fetcher: this.fetcher, signal,
+          progress: transferred => {
+            if (!transferred) {
+              discardedBytes = true;
+              this.resetProgressClock();
+            }
             this.publishDownloadProgress(transferred, total);
-          });
-          await handle.sync();
-        } finally { await handle.close(); }
+          },
+        });
         controller.signal.throwIfAborted();
-        await this.verify({ proof, file }, controller.signal);
+        verifying = true;
+        await this.verify({ proof, file: partial }, controller.signal);
+        controller.signal.throwIfAborted();
+        this.automaticTransfer = false;
+        activeDownloadDir = await mkdtemp(join(rootPath, 'download-'));
+        const file = join(activeDownloadDir, this.artifactFileName(proof));
+        await rename(partial, file);
+        partial = undefined;
         await chmod(file, 0o400);
         await this.writeEnvelopeMetadata(activeDownloadDir, proof);
         const completedDir = activeDownloadDir;
@@ -454,16 +503,30 @@ export class UpdateService {
         controller.signal.throwIfAborted();
         await this.options.installer.prepare?.({ proof, file }, controller.signal);
         controller.signal.throwIfAborted();
+        await this.schedule?.clear().catch(() => {});
+        controller.signal.throwIfAborted();
         this.publish('downloaded', null, proof.release.version);
       } catch (error) {
+        if (partial) {
+          const stat = await lstat(partial).catch(() => undefined);
+          if (!stat?.size || !stat.isFile() || stat.nlink !== 1 || (verifying && !controller.signal.aborted)) {
+            await rm(partial, { force: true }).catch(() => {});
+          }
+        }
+        if (id && !controller.signal.aborted) await this.schedule?.failed(id, verifying || discardedBytes).catch(() => {});
         if (activeDownloadDir) {
           await this.removeDownloadDirectory(activeDownloadDir);
           activeDownloadDir = undefined;
         }
         const message = error instanceof Error ? error.message : String(error);
+        if (controller.signal.aborted && feed !== this.currentFeedUrl()) return;
+        if (this.automaticTransfer && controller.signal.aborted && this.options.autoDownload?.() === false && !this.pending) {
+          this.publish('available', null, this.status.availableVersion);
+          return;
+        }
         const errorKind = classifyUpdateFailure(message, phase);
         if (!feedReached && errorKind === 'check-unavailable') {
-          if (!explicit && !this.disposed && !controller.signal.aborted) {
+          if (!intent.explicit && !this.disposed && !controller.signal.aborted) {
             // A background poll that cannot reach the release feed (for example right
             // after waking from sleep before networking reconnects) leaves any verified
             // cache and prior status intact instead of sticking an error on Settings.
@@ -495,7 +558,12 @@ export class UpdateService {
           await this.clearPending();
         }
         this.publish('error', message, this.status.availableVersion, { errorKind });
-      } finally { checked(); if (this.controller === controller) this.controller = undefined; }
+      } finally {
+        this.checking = undefined;
+        this.automaticTransfer = false;
+        checked();
+        if (this.controller === controller) this.controller = undefined;
+      }
     })();
     await responseReady;
     return this.snapshot();
@@ -605,11 +673,26 @@ export class UpdateService {
     await this.operation;
     return result;
   }
-  /** There is no new renderer channel; shutdown and native cancel use this owner. */
+  private async discardTransfer(): Promise<void> {
+    const root = await lstat(this.options.cacheRoot).catch(() => undefined);
+    if (!root?.isDirectory()) return;
+    await prunePartials(this.options.cacheRoot);
+    await this.schedule?.clear();
+  }
+  async disableAutomaticDownload(): Promise<void> {
+    if (this.automaticTransfer) return this.cancel();
+    if (this.checking) await this.checking.ready;
+    if (!this.controller) await this.cleanupTransfer();
+  }
+  private cleanupTransfer(): Promise<void> {
+    return this.cleanup ??= this.discardTransfer().finally(() => { this.cleanup = undefined; });
+  }
+  /** Shutdown preserves recoverable bytes; an explicit cancellation discards them. */
   async cancel(): Promise<void> {
     this.clearQueuedInstall();
     this.controller?.abort(new Error('Update operation cancelled'));
     await this.operation;
+    if (!this.disposed) await this.cleanupTransfer();
     if (!this.handingOff && !this.pending) await this.clearPending();
   }
   async dispose(): Promise<void> {

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
+import { parseRetryAfter } from '../retry-after';
+export { parseRetryAfter } from '../retry-after';
 import type { FriendMessage } from '../../../shared/friends';
 import { errorMessage, object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
@@ -35,21 +37,6 @@ const RELAY_REPLACED_BACKOFF_CAP_MS = 300_000;
 /** Ceiling on draining writers after the relay is told to stop. */
 const SHUTDOWN_DRAIN_MS = 5_000;
 
-/**
- * A server retry deadline is a lower bound, so the next attempt is uniformly
- * spread after it instead of landing on the same instant as every other desktop.
- */
-export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
-  if (!value) return undefined;
-  const text = value.trim();
-  if (!text) return undefined;
-  if (/^\d+$/u.test(text)) {
-    const at = now + Number(text) * 1_000;
-    return Number.isFinite(at) && at > now ? at : undefined;
-  }
-  const at = Date.parse(text);
-  return Number.isFinite(at) && at > now ? at : undefined;
-}
 type RelayPowerPhase = 'connecting' | 'connected' | 'disconnected' | 'error';
 interface RelayDeps {
   connectionChanged?: () => void;
@@ -112,6 +99,7 @@ export class MobileRelay {
   private closing?: Promise<void>;
   private identity?: { account: MobileAccount; deviceId: string; machineFingerprint: string | null };
   private heartbeating = false;
+  private registration?: Promise<boolean>;
   private outbox?: MobilePushOutbox;
   /** Server-specified earliest retry time, cleared once it is honoured. */
   private retryAt?: number;
@@ -136,6 +124,7 @@ export class MobileRelay {
     throw new Error('Friends transport stopped before registering the current protocol');
   }
   start(): void {
+    if (this.initialPowerTimer || this.stopped) return;
     this.initialPowerTimer = setTimeout(() => { if (!this.connected) { this.enableFailed = true; this.deps.connectionChanged?.(); } }, 5000);
     this.initialPowerTimer.unref();
     this.track(this.supervise());
@@ -402,6 +391,12 @@ export class MobileRelay {
     let enrollPolls = 0;
     let replacedAttempts = 0;
     while (this.live()) {
+      if (this.retryAt && this.retryAt > Date.now()) {
+        const wait = this.retryAt - Date.now() + Math.floor(Math.random() * RETRY_AFTER_JITTER_MS);
+        await delay(Math.min(wait, 2_147_483_647), undefined, { signal: this.abort.signal }).catch(() => {});
+        continue;
+      }
+      this.retryAt = undefined;
       let opened = false;
       let replaced = false;
       // Enrolment and transport failures wait differently: enrolment waits for the
@@ -421,12 +416,6 @@ export class MobileRelay {
       if (!this.live()) break;
       // Only a connection that stayed up for the stability window without being evicted resets the ladder.
       if (opened) { attempt = 0; enrollPolls = 0; replacedAttempts = 0; }
-      const server = this.retryAt; this.retryAt = undefined;
-      if (server !== undefined) {
-        const wait = Math.max(0, server - Date.now()) + Math.floor(Math.random() * RETRY_AFTER_JITTER_MS);
-        await delay(wait, undefined, { signal: this.abort.signal }).catch(() => {});
-        continue;
-      }
       if (replaced) {
         // Code 4000 means another live desktop claimed the same bridge slot; a fast retry
         // would only evict that desktop and drop every connected phone in a tight loop.
@@ -465,6 +454,15 @@ export class MobileRelay {
       let pingTimer: NodeJS.Timeout | undefined, pongTimer: NodeJS.Timeout | undefined, pingPayload: string | undefined;
       const connectionAbort = new AbortController(), relayAbort = (): void => connectionAbort.abort();
       this.abort.signal.addEventListener('abort', relayAbort, { once: true });
+      socket.once('unexpected-response', (_request, response) => {
+        response.destroy();
+        if (!this.live()) return;
+        this.retryAt = parseRetryAfter(response.headers['retry-after'] ?? null) ?? (response.statusCode === 429 ? Date.now() + 60_000 : undefined);
+        if (response.statusCode === 401) {
+          this.stop();
+          this.deps.authorizationExpired?.();
+        } else socket.terminate();
+      });
       socket.once('open', () => {
         if (!this.live()) { socket.terminate(); return; }
         openedAt = Date.now(); this.connected = true; this.error = null;
@@ -700,7 +698,11 @@ export class MobileRelay {
       if (error) local.diagnostics.finish(item.diagnostic, 'send_failed');
     });
   }
-  private async register(): Promise<boolean> {
+  private register(): Promise<boolean> {
+    if (this.retryAt && this.retryAt > Date.now()) return Promise.resolve(false);
+    return this.registration ??= this.postRegistration().finally(() => { this.registration = undefined; });
+  }
+  private async postRegistration(): Promise<boolean> {
     const account = this.account(); if (!account) { this.stop(); return false; }
     const platform = this.deps.platform ?? process.platform;
     if (!this.identity) {
@@ -720,7 +722,8 @@ export class MobileRelay {
     const post = async (path: string, body: JsonObject): Promise<{ status: number; body?: JsonObject }> => {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
       const response = await (this.deps.fetch ?? fetch)(this.config.relayURL + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
-      const retryAt = parseRetryAfter(response.headers.get('retry-after'));
+      const retryAt = response.ok ? undefined : parseRetryAfter(response.headers.get('retry-after'))
+        ?? (response.status === 429 ? Date.now() + 60_000 : undefined);
       if (retryAt !== undefined) this.retryAt = retryAt;
       let parsed: JsonObject | undefined;
       if (path === 'register' && response.status >= 200 && response.status < 300) {
@@ -753,15 +756,21 @@ export class MobileRelay {
       const resolvedName = string(object(result.body?.device).name).trim();
       if (resolvedName) this.deps.deviceNameResolved?.(resolvedName);
     }
-    if (!this.deps.friendMessage && status !== 401 && (status < 200 || status >= 300)) status = (await post('heartbeat', { deviceId, relayId: this.config.relayId })).status;
+    if (!this.deps.friendMessage && !this.retryAt && ![401, 403, 429].includes(status) && (status < 200 || status >= 300)) status = (await post('heartbeat', { deviceId, relayId: this.config.relayId })).status;
     if (status === 401) { this.error = 'Account authorization expired'; this.stop(); this.deps.authorizationExpired?.(); return false; }
     return this.live() && status >= 200 && status < 300;
   }
   private async heartbeat(): Promise<void> {
+    const interval = this.deps.heartbeatMs ?? 20_000;
+    let wait = interval;
     while (this.live()) {
-      await delay(this.deps.heartbeatMs ?? 20_000, undefined, { signal: this.abort.signal }).catch(() => {});
+      await delay(wait, undefined, { signal: this.abort.signal }).catch(() => {});
       if (!this.live()) break;
-      try { await this.register(); this.sendNotices(); } catch { /* A transient cloud request does not claim the relay has connected. */ }
+      // The supervisor owns registration during disconnects, including eviction cooldowns.
+      if (!this.connected) { wait = interval; continue; }
+      const registered = await this.register().catch(() => false);
+      wait = registered ? interval : Math.min(120_000, wait * (1.5 + Math.random() * 0.5));
+      if (this.live() && this.connected) this.sendNotices();
     }
   }
 }

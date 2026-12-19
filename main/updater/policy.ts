@@ -38,6 +38,7 @@ export interface ElectronRelease {
   arch: UpdateArch;
   version: string;
   channel: 'stable' | 'preview';
+  critical?: boolean;
   publishedAt: string;
   expiresAt: string;
   artifact: { kind: 'mac-zip' | 'nsis'; url: string; size: number; sha256: string; sha512: string; signature: string };

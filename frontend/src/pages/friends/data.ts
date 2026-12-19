@@ -15,6 +15,21 @@ export function failureText(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure)
 }
 
+function pollDeadline() {
+  let failures = 0, due = 0
+  return {
+    ready: () => Date.now() >= due,
+    record(failed: boolean) {
+      if (!failed) {
+        failures = due = 0
+        return
+      }
+      const ceiling = Math.min(120_000, 10_000 * 2 ** Math.min(failures++, 4))
+      due = Date.now() + ceiling * (0.75 + 0.25 * Math.random())
+    },
+  }
+}
+
 /** Account changes invalidate every outstanding read and mutation result. */
 export function createFriendsPageController(api: { list(): Promise<FriendsSnapshot>; runtime(): Promise<FriendsRuntimeSnapshot> }) {
   const initial = (): FriendsPageState => ({ friends: null, runtime: null, loading: true, busy: null, friendsError: '', runtimeError: '', actionError: '' })
@@ -27,17 +42,31 @@ export function createFriendsPageController(api: { list(): Promise<FriendsSnapsh
     else if (next.runtimeError) updateFriendsRuntime(null)
     for (const subscriber of subscribers) subscriber()
   }
-  const refresh = async () => {
-    if (disposed || state.busy) return
+  const listPoll = pollDeadline(), runtimePoll = pollDeadline()
+  const refresh = async (periodic = false) => {
+    if (disposed || state.busy || (periodic && state.loading)) return
+    const readList = !periodic || listPoll.ready()
+    const readRuntime = !periodic || runtimePoll.ready()
+    if (!readList && !readRuntime) return
     const current = ++generation
     publish({ loading: true })
-    const [friends, runtime] = await Promise.allSettled([Promise.resolve().then(() => api.list()), Promise.resolve().then(() => api.runtime())])
+    const [friends, runtime] = await Promise.allSettled([
+      readList ? Promise.resolve().then(() => api.list()) : undefined,
+      readRuntime ? Promise.resolve().then(() => api.runtime()) : undefined,
+    ])
     if (disposed || current !== generation) return
-    publish({
-      loading: false,
-      ...(friends.status === 'fulfilled' ? { friends: friends.value, friendsError: '' } : { friendsError: failureText(friends.reason) }),
-      ...(runtime.status === 'fulfilled' ? { runtime: runtime.value, runtimeError: runtime.value.error || '' } : { runtimeError: failureText(runtime.reason) }),
-    })
+    const next: Partial<FriendsPageState> = { loading: false }
+    if (readList) {
+      listPoll.record(friends.status === 'rejected')
+      if (friends.status === 'rejected') next.friendsError = failureText(friends.reason)
+      else if (friends.value) { next.friends = friends.value; next.friendsError = '' }
+    }
+    if (readRuntime) {
+      runtimePoll.record(runtime.status === 'rejected' || !!runtime.value?.error)
+      if (runtime.status === 'rejected') next.runtimeError = failureText(runtime.reason)
+      else if (runtime.value) { next.runtime = runtime.value; next.runtimeError = runtime.value.error || '' }
+    }
+    publish(next)
   }
   const mutate = async <T extends FriendsSnapshot | FriendsRuntimeSnapshot>(kind: 'friends' | 'runtime', key: string, action: () => Promise<T>): Promise<boolean> => {
     if (disposed || state.busy) return false
@@ -58,8 +87,9 @@ export function createFriendsPageController(api: { list(): Promise<FriendsSnapsh
   return {
     getSnapshot: () => state,
     subscribe: (subscriber: () => void) => { subscribers.add(subscriber); return () => { subscribers.delete(subscriber) } },
-    refresh,
-    reset: () => { ++generation; publish(initial()) },
+    refresh: () => refresh(),
+    poll: () => refresh(true),
+    reset: () => { ++generation; listPoll.record(false); runtimePoll.record(false); publish(initial()) },
     clearActionError: () => publish({ actionError: '' }),
     mutateFriends: (key: string, action: () => Promise<FriendsSnapshot>) => mutate('friends', key, action),
     mutateRuntime: (key: string, action: () => Promise<FriendsRuntimeSnapshot>) => mutate('runtime', key, action),

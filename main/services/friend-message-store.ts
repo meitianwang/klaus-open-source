@@ -91,13 +91,15 @@ export class FriendMessageStore {
     const scoped = this.key(accountId);
     withSettingsTransaction(this.root,db=>{db.prepare('INSERT OR REPLACE INTO friend_inbox_rejections VALUES (?,?,?)').run(scoped,requestId,reason);});
   }
-  queueSend(accountId:string,payload:Record<string,Json>):void{
+  queueSend(accountId:string,payload:Record<string,Json>):boolean{
     const scoped = this.key(accountId);
-    withSettingsTransaction(this.root,db=>{
-      const prior=db.prepare('SELECT payload_json FROM friend_send_outbox WHERE account_id=? AND request_id=?').get(scoped,String(payload.requestId)) as {payload_json:string}|undefined;
+    return withSettingsTransaction(this.root,db=>{
+      const prior=db.prepare('SELECT state,payload_json FROM friend_send_outbox WHERE account_id=? AND request_id=?').get(scoped,String(payload.requestId)) as {state:string;payload_json:string}|undefined;
       const encoded=JSON.stringify(payload);
       if(prior&&prior.payload_json!==encoded)throw new IpcHandlerError('FRIEND_MESSAGE_CONFLICT','The queued message identity changed');
+      if (prior?.state === 'accepted') return false;
       db.prepare('INSERT OR IGNORE INTO friend_send_outbox VALUES (?,?,?,?)').run(scoped,String(payload.requestId),'pending',encoded);
+      return true;
     });
   }
   sentPayload(accountId:string,requestId:string):Record<string,Json>|undefined{

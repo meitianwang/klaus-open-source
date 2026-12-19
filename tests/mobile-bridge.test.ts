@@ -1703,6 +1703,34 @@ void (async () => {
       } finally { await relay.close(); await f.close(); }
     }
   });
+  await h.test('one supervisor owns registration across short sessions, rate limits and shutdown', async () => {
+    const f = await mobileFixture();
+    const times: number[] = [];
+    const relay = new MobileRelay({ ...new MobileSettingsStore(f.root, f.relayURL, {}).read(), localBaseURL: 'http://127.0.0.1:1' }, {
+      configRoot: f.root, account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine', heartbeatMs: 15, retryDelaysMs: [60, 150],
+      fetch: async () => {
+        times.push(Date.now());
+        if (times.length === 3) return new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+        return new Response('{}');
+      },
+    });
+    try {
+      f.account({ token: 'fixture-account-token', userId: 'fixture-user' });
+      relay.start(); relay.start();
+      for (let i = 0; i < 2; i++) {
+        await waitFor(() => f.relays.length > i, 2000, 'open socket');
+        f.relays[i]!.socket.terminate();
+      }
+      await waitFor(() => times.length >= 3, 2000, 'third registration');
+      await sleep(300);
+      const offsets = times.map(at => at - times[0]!);
+      console.log('register offsets ms', offsets);
+      assert.equal(times.length, 3);
+      assert.ok(offsets[1]! >= 55 && times[2]! - times[1]! >= 140);
+      assert.equal(f.relays.length, 2);
+    } finally { await relay.close(); await f.close(); }
+  });
   await h.test('persistent enrolment failures join the backoff ladder instead of polling every second', async () => {
     const f = await mobileFixture();
     let requests = 0;

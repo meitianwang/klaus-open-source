@@ -1,4 +1,5 @@
 {
+  "reconnectPolicy": { "reason": "Slow handshakes and short-lived connections must retain the failure count.", "registrationWhileDisconnected": "supervisor-only", "remoteReadyResetMs": 15000, "iosReset": "successful delayed ping", "retryCeilingMs": 30000 },
   "_why": "A database or network lookup exception previously revoked a healthy phone and could tear down its desktop. Every physical frame still requires fresh account, desktop-device and bridge authorization. Failed checks deny the frame; explicit revocation and temporary authority unavailability have separate close semantics so reliable envelopes can resume without granting stale access.",
   "authorization": {
     "threadTools": {

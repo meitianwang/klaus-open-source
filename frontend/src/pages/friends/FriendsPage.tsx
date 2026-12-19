@@ -271,7 +271,7 @@ export function FriendsPage() {
     void controller.refresh()
     const show = (event: Event) => { visible.current = (event as CustomEvent).detail?.visible === true; if (visible.current) void controller.refresh() }
     const focus = () => { if (visible.current) void controller.refresh() }
-    const timer = setInterval(focus, 5_000)
+    const timer = setInterval(() => { if (visible.current) void controller.poll() }, 5_000)
     window.addEventListener(FRIENDS_PAGE_VISIBLE_EVENT, show); window.addEventListener('focus', focus)
     const auth = window.klaus.on.klausAuthUpdated(() => { controller.reset(); closeDialogs(); invalidateFriendMentions(); void controller.refresh() })
     const changed = window.klaus.on.friendsChanged(() => { if (visible.current) void controller.refresh() })

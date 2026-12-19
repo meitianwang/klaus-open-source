@@ -14,6 +14,25 @@ function deferred<T>() {
 }
 
 describe('live friend state and account boundaries', () => {
+  test('timer skips slow and failing reads while healthy requests and explicit refresh still run', async () => {
+    const pending = deferred<FriendsSnapshot>()
+    let lists = 0, runtimes = 0
+    const controller = createFriendsPageController({
+      list: async () => ++lists === 1 ? pending.promise : management(),
+      runtime: async () => { runtimes++; return runtime() },
+    })
+    const first = controller.refresh()
+    await controller.poll()
+    pending.reject(new Error('offline'))
+    await first
+    await controller.poll()
+    expect([lists, runtimes]).toEqual([1, 2])
+    expect(controller.getSnapshot().friendsError).toBe('offline')
+    await controller.refresh()
+    await controller.poll()
+    expect([lists, runtimes]).toEqual([3, 4])
+    expect(controller.getSnapshot().friendsError).toBe('')
+  })
   test('offline snapshots preserve local tasks and permit acknowledged cancellation without hiding the connection error', async () => {
     const offline = { ...runtime([task()]), error: 'The receiving service is offline' }
     const controller = createFriendsPageController({ list: async () => management(), runtime: async () => offline })

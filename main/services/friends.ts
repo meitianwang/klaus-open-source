@@ -1,3 +1,4 @@
+import { parseRetryAfter } from './retry-after';
 import { FriendMessageStore, friendDisplayRow, type FriendDisplayMessage } from './friend-message-store';
 import { requireInterruptConfirmation } from '../sessions/turn-interrupt';
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,6 +25,20 @@ import { applyFriendReply } from './friend-reply-state';
 import { friendContextText, friendConversationNote, type OpenCollaboration } from './friend-context';
 import { friendConversationGroupForSession, friendConversationGroups } from './friend-conversation-groups';
 
+type PollRetries = Map<string, { due: number; failures: number }>;
+interface FriendPolling {
+  account: MobileAccount;
+  server: string;
+  unauthorized?: boolean;
+  retryAt: Map<string, number>;
+  inbox: number;
+  inboxFailures: number;
+  receipts: PollRetries;
+  deliveries: PollRetries;
+  replies: PollRetries;
+  receiver?: Promise<FriendReceiverSnapshot>;
+  transfers: Map<string, Promise<void>>;
+}
 interface Context { account: MobileAccount; signal: AbortSignal; check(): void; }
 export interface FriendsDeps {
   protocol?: string;
@@ -161,6 +176,7 @@ export class FriendsService {
   private replyProbe?: Promise<void>;
   private readonly messages: FriendMessageStore;
   private readonly historyBoundaries = new Map<string, number>();
+  private pollState?: FriendPolling;
   private readonly inboxTimer: NodeJS.Timeout;
   private syncing?: Promise<void>;
   private following?: Promise<void>;
@@ -183,7 +199,7 @@ export class FriendsService {
     this.inboxTimer = setInterval(() => {
       // The friends switch pauses every background drain; queued state resumes when it returns.
       if (!friendsEnabled(this.deps.configRoot)) return;
-      void this.syncInbox(); void this.drainFollowUps(); void this.drainSupplements(); void this.flushReplyOutbox(); void this.drainApprovedRequests();
+      void this.syncInbox(); void this.drainFollowUps(); void this.drainSupplements(); void this.flushReplyOutbox(true); void this.drainApprovedRequests();
       const account = this.deps.account(); if (account) this.resumeAutoHandoffs(account.userId);
     }, 5000);
     this.inboxTimer.unref();
@@ -348,27 +364,69 @@ export class FriendsService {
     for (const row of stored) if (!recorded.has(row.id)) void this.publishToEngine(row);
     return history;
   }
+  private polling(account: MobileAccount): FriendPolling {
+    const server = this.resolveServerURL();
+    const state = this.pollState;
+    if (state && state.server === server && state.account.userId === account.userId && state.account.token === account.token) return state;
+    return this.pollState = {
+      account: { ...account }, server, retryAt: new Map(), inbox: 0, inboxFailures: 0,
+      receipts: new Map(), deliveries: new Map(), replies: new Map(), transfers: new Map(),
+    };
+  }
+  private backoff(failures: number): number {
+    const ceiling = Math.min(120_000, 10_000 * 2 ** Math.min(4, failures));
+    return this.now() + ceiling * (0.75 + Math.random() * 0.25);
+  }
+  /** An unavailable receipt must not stall incoming messages or other deliveries. */
+  private async pollRows<T extends { requestId: string }>(
+    context: Context, rows: T[], retries: PollRetries, operation: string, visit: (row: T) => Promise<void>,
+  ): Promise<void> {
+    const state = this.polling(context.account);
+    const ids = new Set(rows.map(row => row.requestId));
+    for (const id of retries.keys()) if (!ids.has(id)) retries.delete(id);
+    for (const row of rows) {
+      context.check();
+      if (this.now() < (state.retryAt.get(operation) ?? 0)) break;
+      const retry = retries.get(row.requestId);
+      if (retry && this.now() < retry.due) continue;
+      try {
+        await visit(row);
+        retries.delete(row.requestId);
+      } catch (error) {
+        context.check();
+        const failures = retry?.failures ?? 0;
+        retries.set(row.requestId, { due: this.backoff(failures), failures: failures + 1 });
+        this.deps.log?.('friend-inbox-item', JSON.stringify({ operation, requestId: row.requestId, error: failureText(error) }));
+      }
+    }
+  }
   private syncInbox(): Promise<void> {
-    if (this.syncing || this.stopped.signal.aborted || !this.deps.account() || !this.deps.enabled()) return this.syncing ?? Promise.resolve();
+    const account = this.deps.account();
+    if (this.syncing || this.stopped.signal.aborted || !account || !this.deps.enabled()) return this.syncing ?? Promise.resolve();
+    const state = this.polling(account);
+    if (this.now() < Math.max(state.retryAt.get('inbox') ?? 0, state.inbox)) return Promise.resolve();
     const work = this.run(this.stopped.signal, async context => {
       await this.ready(context);
       const inbox = await this.cloud(context, {type:'inbox'});
-      for (const raw of Array.isArray(inbox.messages) ? inbox.messages : []) {
-        context.check();
-        const message = raw as unknown as FriendMessage;
-        try{
+      const messages = (Array.isArray(inbox.messages) ? inbox.messages : []) as unknown as FriendMessage[];
+      await this.pollRows(context, messages, state.receipts, 'acknowledge', async message => {
+        try {
           await this.receive(message, context.signal);
-          await this.cloud(context, {type:'acknowledge',requestId:message.requestId});
-        }catch(error){
+        } catch (error) {
           context.check();
-          const permanent=error instanceof IpcHandlerError&&['FRIEND_NOT_AUTHORIZED','FRIEND_REQUIRED','FRIEND_WRONG_DEVICE','FRIEND_REPLY_UNBOUND','FRIEND_SUPPLEMENT_UNBOUND','FRIEND_PROTOCOL_UNSUPPORTED','FRIEND_MESSAGE_CONFLICT','BAD_REQUEST'].includes(error.code);
-          this.deps.log?.('friend-inbox-item',JSON.stringify({requestId:message.requestId,error:failureText(error),permanent}));
-          if(permanent){this.messages.reject(context.account.userId,String(message.requestId),failureText(error));await this.cloud(context,{type:'acknowledge',requestId:message.requestId});}
+          const permanent = error instanceof IpcHandlerError && [
+            'FRIEND_NOT_AUTHORIZED', 'FRIEND_REQUIRED', 'FRIEND_WRONG_DEVICE', 'FRIEND_REPLY_UNBOUND',
+            'FRIEND_SUPPLEMENT_UNBOUND', 'FRIEND_PROTOCOL_UNSUPPORTED', 'FRIEND_MESSAGE_CONFLICT', 'BAD_REQUEST',
+          ].includes(error.code);
+          if (!permanent) throw error;
+          this.messages.reject(context.account.userId, String(message.requestId), failureText(error));
         }
-      }
+        await this.cloud(context, { type: 'acknowledge', requestId: message.requestId });
+      });
       let deliveryChanged = false;
       try {
-        for (const row of this.tasks.outboxes(context.account.userId).filter(row => row.status === 'sent')) {
+        const pending = this.tasks.outboxes(context.account.userId).filter(row => row.status === 'sent');
+        await this.pollRows(context, pending, state.deliveries, 'delivery-status', async row => {
           const status = await this.cloud(context, {type:'delivery-status',requestId:row.requestId});
           if (status.delivered === true) {
             const latest = this.tasks.outbox(context.account.userId, row.requestId);
@@ -377,9 +435,15 @@ export class FriendsService {
               deliveryChanged = true;
             }
           }
-        }
+        });
       } finally { if (deliveryChanged) this.deps.changed?.(); }
-    }).catch(error => this.deps.log?.('friend-inbox-sync',failureText(error))).finally(() => { this.syncing=undefined; });
+    }).then(() => {
+      state.inboxFailures = 0;
+      state.inbox = 0;
+    }).catch(error => {
+      state.inbox = this.backoff(state.inboxFailures++);
+      this.deps.log?.('friend-inbox-sync', failureText(error));
+    }).finally(() => { this.syncing = undefined; });
     this.syncing=work; return work;
   }
   private drainFollowUps(): Promise<void> {
@@ -416,31 +480,59 @@ export class FriendsService {
     this.following=work;return work;
   }
 
-  private async queueGeneratedReply(context:Context,payload:JsonObject):Promise<boolean>{
-    context.check();this.messages.queueSend(context.account.userId,payload);
-    try{
-      const result=await this.cloud(context,payload);context.check();
-      if(result.accepted!==true)failure('FRIEND_PROTOCOL_UNSUPPORTED','The server did not persist this message');
-      this.messages.acceptedSend(context.account.userId,String(payload.requestId));return true;
-    }catch(error){
-      this.deps.log?.('friend-reply-queued',JSON.stringify({requestId:payload.requestId,error:failureText(error)}));
-      if (replyRetryPermanent(error)) { this.messages.refusedSend(context.account.userId,String(payload.requestId)); throw error; }
+  private async sendQueuedReply(context: Context, payload: JsonObject): Promise<void> {
+    const state = this.polling(context.account);
+    const id = String(payload.requestId);
+    // The terminal retry timer and the durable outbox can observe the same row.
+    if (!this.messages.queueSend(context.account.userId, payload)) return;
+    const active = state.transfers.get(id);
+    if (active) return active;
+    const transfer = this.cloud(context, payload).then(reply => {
+      context.check();
+      if (reply.accepted !== true) failure('FRIEND_PROTOCOL_UNSUPPORTED', 'The server did not persist this message');
+      this.messages.acceptedSend(context.account.userId, id);
+      state.replies.delete(id);
+    });
+    state.transfers.set(id, transfer);
+    try { await transfer; } finally { state.transfers.delete(id); }
+  }
+  private async queueGeneratedReply(context: Context, payload: JsonObject): Promise<boolean> {
+    context.check();
+    try {
+      await this.sendQueuedReply(context, payload);
+      context.check();
+      return true;
+    } catch (error) {
+      context.check();
+      this.deps.log?.('friend-reply-queued', JSON.stringify({ requestId: payload.requestId, error: failureText(error) }));
+      if (replyRetryPermanent(error)) { this.messages.refusedSend(context.account.userId, String(payload.requestId)); throw error; }
       return false;
     }
   }
-  private flushReplyOutbox():Promise<void>{
-    if(this.flushing||!this.deps.account()||this.stopped.signal.aborted)return this.flushing??Promise.resolve();
+  private flushReplyOutbox(periodic = false): Promise<void> {
+    const account = this.deps.account();
+    if (this.flushing || !account || this.stopped.signal.aborted) return this.flushing ?? Promise.resolve();
+    const state = this.polling(account);
     const work=this.run(this.stopped.signal,async context=>{
-      for(const payload of this.messages.pendingSends(context.account.userId)){
+      const pending = this.messages.pendingSends(context.account.userId);
+      const ids = new Set(pending.map(payload => String(payload.requestId)));
+      for (const id of state.replies.keys()) if (!ids.has(id)) state.replies.delete(id);
+      for (const payload of pending) {
         context.check();
+        if (this.now() < (state.retryAt.get(String(payload.type)) ?? 0)) continue;
+        const id = String(payload.requestId);
+        const retry = state.replies.get(id);
+        if (periodic && retry && this.now() < retry.due) continue;
         try {
-          const reply=await this.cloud(context,payload);
-          if(reply.accepted!==true)failure('FRIEND_PROTOCOL_UNSUPPORTED','The server did not persist this reply');
-          this.messages.acceptedSend(context.account.userId,String(payload.requestId));
+          await this.sendQueuedReply(context, payload);
         } catch (error) {
           context.check();
-          if(replyRetryPermanent(error))this.messages.refusedSend(context.account.userId,String(payload.requestId));
-          this.deps.log?.('friend-reply-outbox-item',failureText(error));
+          if (replyRetryPermanent(error)) this.messages.refusedSend(context.account.userId, id);
+          else {
+            const failures = retry?.failures ?? 0;
+            state.replies.set(id, { due: this.backoff(failures), failures: failures + 1 });
+          }
+          this.deps.log?.('friend-reply-outbox-item', failureText(error));
         }
       }
     }).catch(error=>this.deps.log?.('friend-reply-outbox',failureText(error))).finally(()=>{this.flushing=undefined});
@@ -510,8 +602,14 @@ export class FriendsService {
     if (!this.deps.account()) return Promise.resolve({ signedIn: false, currentDeviceId: null, receiver: null, tasks: [], templates: [], outgoing: [], defaultGrant: this.defaultGrant(null), friendFilesRoot: null, executionTargets: { projects: [], workspaces: [] } });
     return this.run(new AbortController().signal, async context => {
       const deviceId = await this.currentDevice(context.account);
+      context.check();
       try {
-        await this.ready(context); const receiver = await this.receiver(context, deviceId); context.check();
+        const state = this.polling(context.account);
+        // Focus and change events can ask several views for the same receiver at once.
+        const request = state.receiver ??= this.ready(context).then(() => this.receiver(context, deviceId));
+        let receiver: FriendReceiverSnapshot;
+        try { receiver = await request; } finally { if (state.receiver === request) state.receiver = undefined; }
+        context.check();
         this.receiverCache = { accountId: context.account.userId, value: receiver };
         this.runtimeError = undefined;
         return this.runtimeRows(context.account.userId, deviceId, receiver);
@@ -549,6 +647,7 @@ export class FriendsService {
   }
   async setReceiver(value: JsonObject): Promise<FriendsRuntimeSnapshot> {
     await this.run(new AbortController().signal, async context => { await this.ready(context); await this.cloud(context, { type: 'set-receiver', deviceId: id(value.deviceId, 'deviceId') }); context.check(); });
+    if (this.pollState) this.pollState.receiver = undefined;
     this.deps.changed?.(); return this.runtime();
   }
   async apps(value: JsonObject): Promise<FriendAppsSnapshot> {
@@ -2054,15 +2153,28 @@ export class FriendsService {
     context.check();
     const deviceId = await (this.deps.deviceId?.(context.account.userId) ?? mobileDeviceId(this.deps.configRoot, context.account.userId, process.platform, () => readMobileMachineIdentifier(process.platform)));
     context.check();
-    const response = await (this.deps.fetch ?? fetch)(this.resolveServerURL().replace(/\/$/u, '') + '/api/friends/request', {
+    const state = this.polling(context.account);
+    const operation = String(args.type);
+    if (state.unauthorized) throw new MobileError(401, 'account_unauthorized', 'Account authorization expired');
+    if ((state.retryAt.get(operation) ?? 0) > this.now()) throw new MobileError(429, 'rate_limited', 'Please retry later');
+    const response = await (this.deps.fetch ?? fetch)(state.server.replace(/\/$/u, '') + '/api/friends/request', {
       method: 'POST', headers: { authorization: 'Bearer ' + context.account.token, 'content-type': 'application/json', 'x-klaus-device-id': deviceId },
       body: JSON.stringify(args), signal: context.signal, redirect: 'error',
     });
+    context.check();
+    if (!response.ok) {
+      const retryAt = parseRetryAfter(response.headers.get('retry-after'), this.now());
+      const deadline = retryAt ?? (response.status === 429 ? this.now() + 60_000 : undefined);
+      if (deadline) state.retryAt.set(operation, Math.max(state.retryAt.get(operation) ?? 0, deadline));
+      if (response.status === 401 && !state.unauthorized) {
+        state.unauthorized = true;
+        this.deps.authorizationExpired?.();
+      }
+    }
     const raw = await responseText(response, 1024 * 1024); context.check();
     let result: JsonObject;
     try { result = object(JSON.parse(raw)); } catch { return failure('INVALID_FRIEND_RESPONSE', 'The account server returned invalid friend data'); }
     if (!response.ok) {
-      if (response.status === 401) this.deps.authorizationExpired?.();
       const error = object(result.error);
       throw new MobileError(response.status, string(error.code ?? error.type) || 'friend_request_failed', string(error.message) || 'The friend request failed');
     }
@@ -2073,11 +2185,12 @@ export class FriendsService {
       const current = this.deps.account();
       if (!current?.token || !current.userId) failure('ACCOUNT_REQUIRED', 'Sign in to use friends');
       const account = { ...current! }, changed = new AbortController();
+      const server = this.resolveServerURL();
       const combined = AbortSignal.any([signal, this.stopped.signal, changed.signal, AbortSignal.timeout(30_000)]);
       const check = (): void => {
         combined.throwIfAborted();
         const latest = this.deps.account();
-        if (latest?.userId !== account.userId || latest.token !== account.token) {
+        if (latest?.userId !== account.userId || latest.token !== account.token || server !== this.resolveServerURL()) {
           changed.abort(new IpcHandlerError('ACCOUNT_CHANGED', 'The account changed during the friend request')); combined.throwIfAborted();
         }
       };

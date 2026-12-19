@@ -2496,8 +2496,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       emit('app:preferences-changed', { key });
       if (key === 'language') refreshMenus();
       if (key === 'notification.desktop') void notificationAuthorization?.ensure();
-      if (key === UPDATER_AUTO_DOWNLOAD_KEY && readAutoDownloadUpdates() && updater.snapshot().state === 'available') {
-        void updater.check({ download: true });
+      if (key === UPDATER_AUTO_DOWNLOAD_KEY) {
+        if (!readAutoDownloadUpdates()) await updater.disableAutomaticDownload();
+        else if (updater.snapshot().state === 'available') void updater.check({ automaticNow: true });
       }
       // The two system-hotkey KV rows (`global_shortcut`, `quick_input_shortcut`)
       // no longer drive anything here. They moved into keybindings.json, and

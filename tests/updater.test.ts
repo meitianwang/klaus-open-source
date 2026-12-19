@@ -11,6 +11,7 @@ import { UpdateService, type PendingUpdate, type UpdateStatus } from '../main/up
 import { parseReleaseEnvelope } from '../main/updater/policy';
 import { serveVerifiedMacUpdate } from '../main/updater/platform';
 import { Harness } from './harness';
+import { transferTests } from './updater-transfer-tests';
 import { updateFixture } from './updater-fixture';
 import { DynamicTools } from '../main/sessions/dynamic-tools';
 
@@ -779,5 +780,6 @@ void (async () => {
       await cleanDirectory(directory);
     }
   });
+  await transferTests(h);
   process.exitCode = await h.finish(join(__dirname, 'updater.result.json'), 'updater');
 })();

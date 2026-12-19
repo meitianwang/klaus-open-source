@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import type { TLSSocket } from 'node:tls';
 import WebSocket from 'ws';
+import { parseRetryAfter } from './retry-after';
 import type { AttachmentService } from './attachments';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
@@ -130,6 +131,7 @@ interface Connection {
   rttMs: number | null;
   lastInboundAt: number;
   wakeRetry?: () => void;
+  relayRetryAt?: number;
   nativeResetEpoch?: string;
   nativeResetPending?: boolean;
   nativeEpoch?: string;
@@ -200,7 +202,8 @@ export class RemoteDesktopClient {
   private readonly media = new Map<string, { hostId: string; remoteRoot: string; localRoot: string; initialPath: string; directory: boolean }>();
   private readonly backgroundWatchHosts = new Set<string>();
   private readonly accountWatch: NodeJS.Timeout;
-  private inFlightDiscovery?: { userId: string; promise: Promise<Host[]> };
+  private inFlightDiscovery?: { account: MobileAccount; server: string; promise: Promise<Host[]> };
+  private discoveryCooldown?: { account: MobileAccount; server: string; until: number };
   private lastAccountId: string | null = null;
   private lastServerURL: string;
   private closing?: Promise<void>;
@@ -1028,12 +1031,17 @@ export class RemoteDesktopClient {
   }
 
   private async discover(account: MobileAccount, signal: AbortSignal, coalesce = false): Promise<Host[]> {
-    if (coalesce && this.inFlightDiscovery && this.inFlightDiscovery.userId === account.userId) {
+    const server = this.resolveServerURL();
+    const cooldown = this.discoveryCooldown;
+    if (cooldown && cooldown.server === server && sameAccount(cooldown.account, account) && cooldown.until > Date.now()) {
+      throw fail('remote_discovery_failed', 'Device discovery is temporarily rate limited.');
+    }
+    if (coalesce && this.inFlightDiscovery?.server === server && sameAccount(this.inFlightDiscovery.account, account)) {
       return abortable(this.inFlightDiscovery.promise, signal);
     }
     const task = this.discoverUncoalesced(account, coalesce ? this.stopped.signal : signal);
     if (coalesce) {
-      const holder = { userId: account.userId, promise: task };
+      const holder = { account: { ...account }, server, promise: task };
       this.inFlightDiscovery = holder;
       const clear = () => {
         if (this.inFlightDiscovery === holder) this.inFlightDiscovery = undefined;
@@ -1062,11 +1070,14 @@ export class RemoteDesktopClient {
       const localMachine = localMachineIdentities(account.userId, platform, machineId);
       combined.throwIfAborted();
       this.checkAccount(account);
-      const response = await abortable((this.deps.fetch ?? fetch)(this.resolveServerURL() + '/api/mobile/devices', {
+      const server = this.resolveServerURL();
+      const response = await abortable((this.deps.fetch ?? fetch)(server + '/api/mobile/devices', {
         headers: { authorization: 'Bearer ' + account.token, 'x-klaus-device-id': localId, accept: 'application/json' },
         redirect: 'error',
         signal: combined,
       }), combined);
+      this.checkAccount(account);
+      if (server !== this.resolveServerURL()) throw fail('account_changed', 'The account server changed.');
       if (response.status === 401) {
         void response.body?.cancel();
         this.deps.authorizationExpired?.();
@@ -1074,6 +1085,8 @@ export class RemoteDesktopClient {
       }
       if (!response.ok || response.redirected) {
         void response.body?.cancel();
+        const until = parseRetryAfter(response.headers.get('retry-after')) ?? (response.status === 429 ? Date.now() + 60_000 : undefined);
+        if (until) this.discoveryCooldown = { account: { ...account }, server, until };
         // Carry the status: a policy gateway refusing the account domain and an
         // account server failing internally both land here, and only the status
         // tells them apart.
@@ -1129,7 +1142,7 @@ export class RemoteDesktopClient {
     let attempt = 0;
     const signal = AbortSignal.any([this.stopped.signal, connection.controller.signal]);
     while (!signal.aborted) {
-      const openedAt = Date.now();
+      let readyAt: number | undefined;
       try {
         this.checkAccount(connection.account);
         const directAd = parseDesktopDirectAdvertisement(host.features.desktopDirect);
@@ -1138,19 +1151,22 @@ export class RemoteDesktopClient {
         }
         this.status(connection, attempt ? 'reconnecting' : 'connecting');
         const dialed = await this.raceTransport(connection, host, directAd, signal);
+        readyAt = performance.now();
         await this.runActiveTransport(connection, host, dialed, signal);
       } catch (error) {
         if (signal.aborted) break;
         this.status(connection, 'reconnecting', error instanceof Error ? error.message : 'The remote connection failed.');
       }
       if (signal.aborted) break;
-      if (Date.now() - openedAt >= 15_000) attempt = 0;
+      if (readyAt !== undefined && performance.now() - readyAt >= 15_000) attempt = 0;
       connection.ready = false;
       connection.routeKind = null;
       this.status(connection, 'reconnecting');
-      const delays = this.deps.retryDelaysMs ?? [500, 1500, 4000, 12_000];
-      const delayMs = delays[Math.min(attempt++, delays.length - 1)] ?? 12_000;
-      let woken = false;
+      const delays = this.deps.retryDelaysMs ?? [500, 1500, 4000, 12_000, 30_000];
+      const base = delays[Math.min(attempt++, delays.length - 1)] ?? 30_000;
+      const backoff = this.deps.retryDelaysMs ? base : base * (0.75 + Math.random() * 0.25);
+      const serverWait = (connection.relayRetryAt ?? 0) - Date.now();
+      const delayMs = Math.min(2_147_483_647, Math.max(backoff, serverWait));
       await new Promise<void>(resolve => {
         const done = (): void => {
           clearTimeout(timer);
@@ -1158,16 +1174,15 @@ export class RemoteDesktopClient {
           if (connection.wakeRetry === wake) connection.wakeRetry = undefined;
           resolve();
         };
-        const wake = (): void => { woken = true; done(); };
+        const wake = (): void => { if ((connection.relayRetryAt ?? 0) <= Date.now()) done(); };
         connection.wakeRetry = wake;
         const timer = setTimeout(done, delayMs);
         timer.unref();
         signal.addEventListener('abort', done, { once: true });
       });
-      if (woken) attempt = 0;
       if (signal.aborted) break;
       try {
-        const rows = await this.discover(connection.account, signal, false);
+        const rows = await this.discover(connection.account, signal, true);
         const fresh = rows.find(row => row.id === connection.hostId);
         if (!fresh || fresh.features.desktopSessions !== 1) {
           this.retire(connection, fail('remote_host_not_found', 'The remote computer is no longer available on this account.'));
@@ -1176,6 +1191,10 @@ export class RemoteDesktopClient {
         host = fresh;
         connection.hostMeta = fresh;
       } catch (error) {
+        if (error instanceof IpcHandlerError && error.code === 'account_unauthorized') {
+          this.retire(connection, error);
+          break;
+        }
         if (!signal.aborted) {
           this.status(connection, 'reconnecting', error instanceof Error ? error.message : 'Device discovery failed.');
         }
@@ -1220,7 +1239,7 @@ export class RemoteDesktopClient {
     };
 
     const startRelay = (): Promise<DialedTransport> | null => {
-      if (relayStarted || !host.relayId) return null;
+      if (relayStarted || !host.relayId || (connection.relayRetryAt ?? 0) > Date.now()) return null;
       relayStarted = true;
       const url = new URL(this.resolveServerURL() + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1416,7 +1435,10 @@ export class RemoteDesktopClient {
       socket.on('message', onInitialMessage);
       socket.once('error', onInitialError);
       socket.once('unexpected-response', (_req, response) => {
-        response.resume();
+        response.destroy();
+        if (settled || signal.aborted) return;
+        if (!directSecurity) connection.relayRetryAt = parseRetryAfter(response.headers['retry-after'] ?? null)
+          ?? (response.statusCode === 429 ? Date.now() + 60_000 : undefined);
         if (response.statusCode === 401 && !directSecurity) {
           this.deps.authorizationExpired?.();
           this.retire(connection, fail('account_unauthorized', 'Account authorization expired. Sign in again.'));

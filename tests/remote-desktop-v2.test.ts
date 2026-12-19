@@ -14,11 +14,51 @@ import { kvGet, kvSet } from '../main/services/settings';
 import { parseSidebarUnreadSessions, serializeSidebarUnreadSessions, SIDEBAR_UNREAD_SESSIONS_KEY } from '../shared/sidebar-preferences';
 import { DeviceProjectService, validateSafeCloneUrl } from '../main/services/device-projects';
 import { DirectDesktopServer, generateDirectTlsMaterial } from '../main/services/mobile/direct-server';
+import { waitFor, sleep } from './harness';
 import { RemoteDesktopClient } from '../main/services/remote-desktop-client';
 import { RemoteDeviceCacheStore } from '../main/services/remote-device-cache';
 import { ensureProfileScopedDeviceSeed, localMachineIdentities, mobileDeviceId } from '../main/services/mobile/settings';
 
 describe('remote-desktop-v2 host transport, SQLite cache, and repository clone', () => {
+  it('backs off relay 502s, honors Retry-After across wakeups and stops on unauthorized upgrades', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'relay-retry-'));
+    const attempts: number[] = [];
+    const server = createHttpServer((_req, res) => {
+      res.end(JSON.stringify({ devices: [{ id: 'test-host', relayId: 'fixture-relay', name: 'Test', platform: 'darwin', status: 'online', features: { desktopSessions: 1 } }] }));
+    });
+    server.on('upgrade', (_req, socket) => {
+      attempts.push(Date.now());
+      const status = attempts.length < 3 ? '502 Bad Gateway' : attempts.length === 3 ? '429 Busy\r\nRetry-After: 1' : '401 Unauthorized';
+      socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    let expired = 0;
+    const client = new RemoteDesktopClient({
+      configRoot: root, serverURL: `http://127.0.0.1:${address.port}`, account: () => ({ userId: 'fixture', token: 'fixture' }),
+      enabled: () => true, push: () => {}, machineIdentifier: async () => 'local', retryDelaysMs: [50, 100],
+      authorizationExpired: () => { expired++; },
+    });
+    try {
+      await client.reconnect({ hostId: 'test-host' });
+      await waitFor(() => attempts.length === 3, 3000, 'rate limited upgrade');
+      await sleep(50);
+      client.onSystemResume();
+      await waitFor(() => expired > 0, 3000, 'authorization expired');
+      await sleep(200);
+      console.log('ws offsets ms', attempts.map(at => at - attempts[0]!));
+      assert.equal(attempts.length, 4);
+      assert.ok(attempts[1]! - attempts[0]! >= 45 && attempts[2]! - attempts[1]! >= 95);
+      assert.ok(attempts[3]! - attempts[2]! >= 990);
+      assert.equal(expired, 1);
+    } finally {
+      await client.close();
+      server.closeAllConnections(); server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('persists and reads device bootstrap snapshots from SQLite WAL in sub-millisecond time', () => {
     const dir = mkdtempSync(join(tmpdir(), 'klaus-rd-cache-'));
     try {

@@ -17,7 +17,7 @@ const OWNER = 'owner', PEER = 'peer', FRIEND = 'friend-one', LOCAL = 'local', RE
 const signal = () => new AbortController().signal;
 const grant: FriendTaskGrant = { deviceId: LOCAL, mode: 'manual', computerUse: false, apps: [], directories: [], remember: false, network: false };
 const grantJson = grant as unknown as Json;
-type Internal = { syncInbox(): Promise<void>; drainSupplements(): Promise<void>; flushReplyOutbox(): Promise<void> };
+type Internal = { syncInbox(): Promise<void>; drainSupplements(): Promise<void>; flushReplyOutbox(periodic?: boolean): Promise<void> };
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'friends-receiver-lifecycle-'));
   kvSet(FRIENDS_ENABLED_KEY, 'on', root);
@@ -78,7 +78,7 @@ function fixture() {
   /** The model delivers the task result from inside the running turn of conversation `id`. */
   const answer = (id: string, text: string, callId = 'result-' + Math.random().toString(16).slice(2)) =>
     service.execute('reply_to_friend', { prompt: text }, { sessionId: id, unattended: false, signal: signal(), assertCurrent() {} }, callId);
-  return { root, store, messages, service, internal, requests, created, turns, busy, rejectNextOpen, retired, interrupted, idleRetired, relocated, incoming, cancel, reached, answer,
+  return { root, deps, store, messages, service, internal, requests, created, turns, busy, rejectNextOpen, retired, interrupted, idleRetired, relocated, incoming, cancel, reached, answer,
     settle: () => { for (const listener of [...settledListeners]) listener(); },
     changes: () => changes, enable: () => { enabled = true; }, failReplies: (value: boolean) => { failReply = value; }, failStatus: (requestId: string) => { deliveryFailure = requestId; }, afterRetire: (run: () => void) => { afterRetire = run; },
     holdReply: (gate: Promise<void>) => { replyGate = gate; },
@@ -95,6 +95,59 @@ async function completedFirst(f: ReturnType<typeof fixture>) {
   await waitFor(() => friendSessionScope(f.root, 'receiver-1')?.active === false, 1000, 'first scope release');
   return first;
 }
+
+h.test('inbox retries honor server cooldowns, coalesce and recover without slowing healthy reads', async () => {
+  const f = fixture();
+  try {
+    f.enable();
+    let now = 0;
+    const calls: number[] = [];
+    f.deps.now = () => now;
+    f.deps.fetch = async () => {
+      calls.push(now);
+      if (calls.length === 1) return new Response('temporarily unavailable', { status: 502 });
+      if (calls.length === 2) return new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+      return Response.json({ messages: [] });
+    };
+    for (; now <= 80_000; now += 5000) await Promise.all([f.internal.syncInbox(), f.internal.syncInbox()]);
+    assert.deepEqual(calls, [0, 10000, 70000, 75000, 80000]);
+    console.log('inbox offsets ms', calls);
+    f.deps.fetch = async () => new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+    await f.internal.syncInbox();
+    f.deps.serverURL = 'https://another.example.invalid';
+    f.deps.fetch = async () => { calls.push(now); return Response.json({ messages: [] }); };
+    await f.internal.syncInbox();
+    assert.equal(calls.at(-1), 85000);
+  } finally { await f.close(); }
+});
+
+h.test('concurrent receiver reads share one request and a failed queued reply does not starve its peers', async () => {
+  const f = fixture();
+  try {
+    await Promise.all(Array.from({ length: 8 }, () => f.service.runtime()));
+    assert.equal(f.requests.filter(request => request.type === 'receiver').length, 1);
+    let now = 0;
+    f.deps.now = () => now;
+    const attempts: string[] = [];
+    f.deps.fetch = async (_url, init) => {
+      const { requestId } = JSON.parse(String(init?.body)) as { requestId: string };
+      attempts.push(requestId);
+      if (requestId === 'first' && !now) throw new Error('offline');
+      return Response.json({ accepted: true });
+    };
+    const first = { type: 'send', requestId: 'first' };
+    f.messages.queueSend(OWNER, first);
+    f.messages.queueSend(OWNER, { type: 'send', requestId: 'second' });
+    await f.internal.flushReplyOutbox(true);
+    await f.internal.flushReplyOutbox(true);
+    assert.deepEqual(attempts, ['first', 'second']);
+    now = 10_000;
+    await f.internal.flushReplyOutbox(true);
+    assert.equal(f.messages.queueSend(OWNER, first), false);
+    assert.deepEqual(attempts, ['first', 'second', 'first']);
+    assert.deepEqual(f.messages.pendingSends(OWNER), []);
+  } finally { await f.close(); }
+});
 
 h.test('a busy paired conversation keeps its running grant and starts the next approved task when it idles', async () => {
   const f = fixture(); try {
@@ -257,12 +310,23 @@ h.test('a reply arriving during delivery polling is not overwritten by a deliver
   }finally{await f.close();}
 });
 
-h.test('delivery polling still publishes updates made before a later status request fails', async () => {
+h.test('a failed delivery poll backs off independently while other receipts and inbox reads continue', async () => {
   const f = fixture(); try {
-    for (const id of ['one', 'two']) await f.service.send(FRIEND, 'A notice', 'owner-thread', signal(), id, { intent: 'notice' });
+    let now = 0;
+    f.deps.now = () => now;
+    for (const id of ['one', 'two', 'three']) await f.service.send(FRIEND, 'A notice', 'owner-thread', signal(), id, { intent: 'notice' });
     f.failStatus('two'); const before = f.changes(); f.enable(); await f.internal.syncInbox();
     assert.equal(f.changes() - before, 1);
     assert.equal(f.store.outbox(OWNER, 'one')!.status, 'delivered'); assert.equal(f.store.outbox(OWNER, 'two')!.status, 'sent');
+    assert.equal(f.store.outbox(OWNER, 'three')!.status, 'delivered');
+    f.failStatus('');
+    now = 5000;
+    await f.internal.syncInbox();
+    assert.equal(f.requests.filter(row => row.type === 'inbox').length, 2);
+    assert.equal(f.store.outbox(OWNER, 'two')!.status, 'sent');
+    now = 10000;
+    await f.internal.syncInbox();
+    assert.equal(f.store.outbox(OWNER, 'two')!.status, 'delivered');
   } finally { await f.close(); }
 });
 

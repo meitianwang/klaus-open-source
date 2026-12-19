@@ -1,4 +1,5 @@
 {
+  "backgroundDownload": { "reason": "Coalesce releases at the first deadline while keeping an immediately actionable sidebar offer.", "delayHours": [6, 12], "manualBypass": true, "signedCriticalBypass": true, "verifyWholeArtifactAfterResume": true },
   "schemaVersion": 2,
   "reason": "One update lifecycle has two visual surfaces: the persistent sidebar card for available, downloading, and ready offers, and the centered installation overlay once the host enters installing. Available and ready offers stay out of the centered modal area so background checks, downloads, and pre-install active-session confirmation never cover active work; once installation is confirmed and starts, the centered overlay takes over.",
   "dismissTtlMs": 43200000,
