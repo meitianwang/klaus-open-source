@@ -158,7 +158,7 @@ export async function createSignedRelease(options, dependencies = {}) {
     const receiptFile = join(output, `${edition.artifactPrefix}-${identity.version}-${identity.channel}-${identity.platform}-${identity.arch}.receipt.json`);
     await signedJson(receiptFile, receipt, signer);
     await log('signing-update-metadata');
-    const release = await createReleaseMetadata({ identity, artifact: updateFile, download: downloadFile, directory: output, signer, artifactSignatures, lifetimeDays: options.lifetimeDays });
+    const release = await createReleaseMetadata({ identity, artifact: updateFile, download: downloadFile, directory: output, signer, artifactSignatures, artifactOrigin: options.artifactOrigin, lifetimeDays: options.lifetimeDays });
     // Last check before producing an uploadable index. Never label a candidate as signed.
     inspect(source.bundle);
     if (!isDeepStrictEqual(unsigned.files, (await captureUnsignedBundle(source.bundle, source)).files)) throw new Error('Original candidate changed during signing');

@@ -7,8 +7,31 @@ import { createReleaseMetadata, releaseIdentity } from './release-metadata.mjs';
 import { createProductionSigner } from './release-signatures.mjs';
 import { DEFAULT_DESKTOP_EDITION, desktopEdition, indexEdition } from './desktop-edition.mjs';
 
+function isSubdomainOrigin(candidateOrigin, parentOrigin) {
+  const candidateHost = new URL(candidateOrigin).hostname.toLowerCase();
+  const parentHost = new URL(parentOrigin).hostname.toLowerCase();
+  return candidateHost !== parentHost && candidateHost.endsWith(`.${parentHost}`);
+}
+
+function resolveRenewalOrigins({ release, edition, origin, artifactOrigin }) {
+  const previousArtifactOrigin = new URL(release.artifact.url).origin;
+  if (origin !== undefined) {
+    return {
+      feedOrigin: origin,
+      artifactOrigin: artifactOrigin ?? origin,
+    };
+  }
+  const feedOrigin = isSubdomainOrigin(previousArtifactOrigin, edition.serverUrl)
+    ? edition.serverUrl
+    : previousArtifactOrigin;
+  return {
+    feedOrigin,
+    artifactOrigin: artifactOrigin ?? previousArtifactOrigin,
+  };
+}
+
 /** Renew the offer (or derive signed envelopes for an alternate release origin) without rebuilding, re-signing or replacing installed bytes. */
-export async function renewReleaseMetadata({ directory, out, signing, lifetimeDays = 30, origin, edition: id = DEFAULT_DESKTOP_EDITION }, dependencies = {}) {
+export async function renewReleaseMetadata({ directory, out, signing, lifetimeDays = 30, origin, artifactOrigin, edition: id = DEFAULT_DESKTOP_EDITION }, dependencies = {}) {
   const edition = desktopEdition(id);
   const source = resolve(directory), output = resolve(out), signer = dependencies.signer ?? createProductionSigner(signing);
   const verify = dependencies.verify ?? verifyReleaseEntry;
@@ -25,9 +48,10 @@ export async function renewReleaseMetadata({ directory, out, signing, lifetimeDa
     const target = `${release.platform}-${release.arch}`, receiptFile = receiptName(release.channel, target, release.version, edition.id);
     const names = new Set([receiptFile, `${receiptFile}.sig`, receipt.artifacts.update.file, receipt.artifacts.download.file]);
     for (const name of names) await copyFile(join(source, name), join(output, name), constants.COPYFILE_EXCL);
-    const identity = releaseIdentity({ ...release, edition: edition.id, origin: origin ?? new URL(release.artifact.url).origin });
+    const origins = resolveRenewalOrigins({ release, edition, origin, artifactOrigin });
+    const identity = releaseIdentity({ ...release, edition: edition.id, origin: origins.feedOrigin });
     const result = await createReleaseMetadata({ identity, directory: output, artifact: join(output, receipt.artifacts.update.file), download: join(output, receipt.artifacts.download.file), signer,
-      artifactSignatures: { update: receipt.artifacts.update.signature, download: receipt.artifacts.download.signature }, lifetimeDays });
+      artifactSignatures: { update: receipt.artifacts.update.signature, download: receipt.artifacts.download.signature }, artifactOrigin: origins.artifactOrigin, lifetimeDays });
     // Existing canonical signature attachments and receipt bytes must survive
     // unchanged, or immutable-file publication will reject the renewal.
     for (const name of new Set([...names, `${receipt.artifacts.update.file}.sig`, `${receipt.artifacts.download.file}.sig`])) {
@@ -50,6 +74,7 @@ export async function renewRemoteRelease(
     signing,
     lifetimeDays = 30,
     origin,
+    artifactOrigin,
     edition: id = DEFAULT_DESKTOP_EDITION,
     ifPresent = false,
     skipRestart = false,
@@ -112,10 +137,11 @@ export async function renewRemoteRelease(
     const envelopeUploads = [];
     const renewedReleases = [];
     for (const { release, receipt } of verified) {
+      const origins = resolveRenewalOrigins({ release, edition, origin, artifactOrigin });
       const identity = releaseIdentity({
         ...release,
         edition: edition.id,
-        origin: origin ?? new URL(release.artifact.url).origin,
+        origin: origins.feedOrigin,
       });
       const result = await createReleaseMetadata({
         identity,
@@ -129,6 +155,7 @@ export async function renewRemoteRelease(
           update: receipt.artifacts.update.signature,
           download: receipt.artifacts.download.signature,
         },
+        artifactOrigin: origins.artifactOrigin,
         ...(publishedAt ? { publishedAt } : {}),
         lifetimeDays,
       });

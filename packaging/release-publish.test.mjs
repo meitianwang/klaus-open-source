@@ -415,3 +415,147 @@ test('official release identity binds unified-transition feeds on the bridge and
   );
   assert.equal(freshCheck.verifiedFiles, 12);
 }));
+
+test('Dedicated artifact download subdomain keeps unified feed routes on the primary site and derives international envelopes cleanly', async () => temporary(async root => {
+  const fixture = updateFixture();
+  const signer = { key: fixture.key, preflight: async () => {}, sign: async file => fixture.signed(await readFile(file)) };
+  const domesticDir = join(root, 'domestic-direct');
+  await mkdir(domesticDir, { recursive: true });
+
+  let domesticManifest = { schemaVersion: 2, framework: 'electron', edition: 'domestic', application: 'ai.klaus.desktop', channels: {} };
+  const verifiedEntries = [];
+  for (const target of releaseTargets) {
+    const [platform, arch] = target.split('-');
+    const identity = releaseIdentity({ edition: 'domestic', platform, arch, version: '1.9.0', channel: 'stable', origin: 'https://klaus-ai.cn' });
+    assert.equal(identity.feedUrl, `https://klaus-ai.cn/releases/unified/electron/stable/${platform}/${arch}/1.9.0`);
+    const artifact = join(domesticDir, `Klaus-1.9.0-${target}${platform === 'darwin' ? '.zip' : '-setup.exe'}`);
+    const download = platform === 'darwin' ? join(domesticDir, `Klaus-1.9.0-${target}.dmg`) : artifact;
+    await writeFile(artifact, `direct ${target} update 1.9.0`);
+    if (download !== artifact) await writeFile(download, `direct ${target} download 1.9.0`);
+    const meta = await createReleaseMetadata({
+      identity,
+      artifact,
+      download,
+      directory: domesticDir,
+      signer,
+      artifactOrigin: 'https://dl.klaus-ai.cn',
+    });
+    assert.ok(meta.release.artifact.url.startsWith('https://dl.klaus-ai.cn/releases/desktop/artifact/Klaus-1.9.0-'));
+    const receipt = {
+      schemaVersion: 1,
+      kind: 'signed-package-receipt',
+      application: 'ai.klaus.desktop',
+      framework: 'electron',
+      buildKind: 'signed-release',
+      platform,
+      arch,
+      version: '1.9.0',
+      channel: 'stable',
+      unsigned: { source: { edition: 'domestic', application: 'ai.klaus.desktop', clientTreeDirty: false, clientCommit: 'a'.repeat(40), engineCommit: 'b'.repeat(40), recordedEngineCommit: 'b'.repeat(40), version: '1.9.0', target, buildKind: 'local-unsigned' } },
+      platformProof: { verified: true, platform },
+      ...(platform === 'darwin' ? { notarization: { status: 'Accepted', stapled: true, dmg: { status: 'Accepted', stapled: true } } } : {}),
+      artifacts: {
+        update: { ...await fileProof(artifact), signature: meta.release.artifact.signature },
+        download: { ...await fileProof(download), signature: (await readFile(`${download}.sig`, 'utf8')).trim() },
+      },
+    };
+    await signedJson(join(domesticDir, receiptName('stable', target, '1.9.0', 'domestic')), receipt, signer);
+    domesticManifest = mergeReleaseIndexes(meta.manifest, domesticManifest);
+    const envelope = JSON.parse(await readFile(join(domesticDir, meta.entry.envelopeFile), 'utf8'));
+    verifiedEntries.push({ release: meta.release, receipt, envelope });
+  }
+  await writeFile(join(domesticDir, 'manifest.json'), JSON.stringify(domesticManifest));
+
+  // SshReleaseStore.verifyHttp checks unified feeds & /releases/latest on https://klaus-ai.cn and artifact HEAD on https://dl.klaus-ai.cn.
+  const requestedUrls = [];
+  const store = new SshReleaseStore({
+    edition: 'domestic',
+    host: 'release-host.example.invalid',
+    fetch: async (url, options = {}) => {
+      requestedUrls.push(`${options.method ?? 'GET'} ${url}`);
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/1.9.0') && parsed.pathname.includes('/releases/unified/electron/')) {
+        return new Response(null, { status: 204 });
+      }
+      if (parsed.pathname.endsWith('/9999.0.0') || parsed.pathname.startsWith('/releases/desktop/darwin/') || parsed.pathname.startsWith('/releases/desktop/windows/')) {
+        return new Response(null, { status: 204 });
+      }
+      if (parsed.pathname.includes('/releases/unified/electron/') || parsed.pathname.includes('/releases/unified-transition/electron/')) {
+        const match = verifiedEntries.find(item => parsed.pathname.includes(`/${item.release.platform}/${item.release.arch}/`));
+        return new Response(JSON.stringify(match.envelope), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname.startsWith('/releases/desktop/artifact/')) {
+        const name = parsed.pathname.split('/').pop();
+        const size = verifiedEntries
+          .flatMap(item => [item.receipt.artifacts.update, item.receipt.artifacts.download])
+          .find(item => item.file === name)?.size ?? 0;
+        return new Response(null, { status: 200, headers: { 'content-length': String(size) } });
+      }
+      if (parsed.pathname.startsWith('/releases/latest/')) {
+        const isWin = parsed.pathname.includes('/windows/');
+        const isZip = parsed.pathname.endsWith('/zip');
+        const entry = verifiedEntries.find(item => item.release.platform === (isWin ? 'win32' : 'darwin'));
+        const size = isZip ? entry.receipt.artifacts.update.size : entry.receipt.artifacts.download.size;
+        return new Response(null, { status: 200, headers: { 'content-length': String(size) } });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  await store.verifyHttp(verifiedEntries);
+  assert.ok(requestedUrls.some(line => line.startsWith('GET https://klaus-ai.cn/releases/unified/electron/stable/darwin/arm64/0.0.0')));
+  assert.ok(requestedUrls.some(line => line.startsWith('HEAD https://klaus-ai.cn/releases/latest/macos/dmg')));
+  assert.ok(requestedUrls.some(line => line.startsWith('HEAD https://dl.klaus-ai.cn/releases/desktop/artifact/Klaus-1.9.0-darwin-arm64.zip')));
+  assert.ok(!requestedUrls.some(line => line.includes('https://dl.klaus-ai.cn/releases/unified/')));
+
+  // Deriving international envelopes with --origin https://klaus-ai.site switches artifact URLs cleanly to https://klaus-ai.site.
+  const derivedIntlDir = join(root, 'derived-intl');
+  await renewReleaseMetadata(
+    { edition: 'domestic', directory: domesticDir, out: derivedIntlDir, origin: 'https://klaus-ai.site' },
+    { signer, verify: verifier(fixture) },
+  );
+  const derivedIndex = JSON.parse(await readFile(join(derivedIntlDir, 'manifest.json'), 'utf8'));
+  for (const item of indexEntries(derivedIndex)) {
+    const checked = await verifyReleaseEntry({
+      ...item,
+      edition: 'domestic',
+      read: name => readFile(join(derivedIntlDir, name)),
+      proof: name => fileProof(join(derivedIntlDir, name)),
+      key: fixture.key,
+    });
+    assert.ok(checked.release.artifact.url.startsWith('https://klaus-ai.site/releases/desktop/artifact/Klaus-1.9.0-'));
+  }
+
+  // In-place remote renewal preserves https://dl.klaus-ai.cn by default and allows 1-step rollback to https://klaus-ai.cn.
+  const remote = new FixtureStore();
+  await remote.load(domesticDir);
+  await renewRemoteRelease(
+    { edition: 'domestic', out: join(root, 'renew-keep'), publishedAt: new Date(Date.now() + 60_000) },
+    { remote, signer, verify: verifier(fixture) },
+  );
+  for (const item of indexEntries(parseRemoteIndex(await remote.read('manifest.json')))) {
+    const checked = await verifyReleaseEntry({
+      ...item,
+      edition: 'domestic',
+      read: name => remote.read(name),
+      proof: name => remote.proof(name),
+      key: fixture.key,
+    });
+    assert.ok(checked.release.artifact.url.startsWith('https://dl.klaus-ai.cn/releases/desktop/artifact/Klaus-1.9.0-'));
+  }
+
+  await renewRemoteRelease(
+    { edition: 'domestic', out: join(root, 'renew-rollback'), artifactOrigin: 'https://klaus-ai.cn', publishedAt: new Date(Date.now() + 120_000) },
+    { remote, signer, verify: verifier(fixture) },
+  );
+  for (const item of indexEntries(parseRemoteIndex(await remote.read('manifest.json')))) {
+    const checked = await verifyReleaseEntry({
+      ...item,
+      edition: 'domestic',
+      read: name => remote.read(name),
+      proof: name => remote.proof(name),
+      key: fixture.key,
+    });
+    assert.ok(checked.release.artifact.url.startsWith('https://klaus-ai.cn/releases/desktop/artifact/Klaus-1.9.0-'));
+  }
+}));
+

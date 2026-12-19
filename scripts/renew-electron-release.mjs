@@ -16,6 +16,7 @@ const { values } = parseArgs({
     directory: { type: 'string' },
     out: { type: 'string' },
     origin: { type: 'string' },
+    'artifact-origin': { type: 'string' },
     'lifetime-days': { type: 'string', default: '30' },
     remote: { type: 'boolean' },
     'ssh-host': { type: 'string' },
@@ -52,6 +53,7 @@ if (values.help) {
         edition: values.edition,
         out: values.out,
         origin: values.origin,
+        artifactOrigin: values['artifact-origin'],
         lifetimeDays: Number(values['lifetime-days']),
         ifPresent: Boolean(values['if-present']),
         skipRestart: Boolean(values['skip-restart']),
@@ -65,6 +67,7 @@ if (values.help) {
         directory: values.directory,
         out: values.out,
         origin: values.origin,
+        artifactOrigin: values['artifact-origin'],
         lifetimeDays: Number(values['lifetime-days']),
         signing,
       })));

@@ -16,7 +16,7 @@ import { desktopEdition, useDesktopEditionsFile } from '../packaging/desktop-edi
 
 const { values } = parseArgs({ options: {
   edition: { type: 'string' }, 'editions-file': { type: 'string' },
-  bundle: { type: 'string' }, out: { type: 'string' }, origin: { type: 'string' }, channel: { type: 'string', default: 'stable' },
+  bundle: { type: 'string' }, out: { type: 'string' }, origin: { type: 'string' }, 'artifact-origin': { type: 'string' }, channel: { type: 'string', default: 'stable' },
   'lifetime-days': { type: 'string', default: '30' }, 'verify-only': { type: 'boolean' }, receipt: { type: 'string' },
   'nsis-archive': { type: 'string' }, help: { type: 'boolean' },
   'notary-transport': { type: 'string', default: 'notarytool' }, 'notary-python': { type: 'string' },
@@ -63,7 +63,7 @@ if (values.help) {
       }
       const password = process.env.KLAUS_UPDATE_KEY_PASSWORD ?? '';
       delete process.env.KLAUS_UPDATE_KEY_PASSWORD;
-      const result = await createSignedRelease({ bundle: values.bundle, out: values.out, origin: values.origin, edition: values.edition, channel: values.channel,
+      const result = await createSignedRelease({ bundle: values.bundle, out: values.out, origin: values.origin, artifactOrigin: values['artifact-origin'], edition: values.edition, channel: values.channel,
         lifetimeDays: Number(values['lifetime-days']), nsisArchive: values['nsis-archive'], mac,
         windows: { signtool: process.env.KLAUS_SIGNTOOL, certificateSha1: process.env.KLAUS_WINDOWS_CERT_SHA1, publisher: process.env.KLAUS_WINDOWS_PUBLISHER,
           timestampUrl: process.env.KLAUS_WINDOWS_TIMESTAMP_URL },

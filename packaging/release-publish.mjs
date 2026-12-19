@@ -174,23 +174,29 @@ export class SshReleaseStore {
       if (response.status !== status) { await response.body?.cancel(); throw new Error(`Published release route returned ${response.status}, expected ${status}`); }
       return response;
     };
-    const origins = new Set();
+    const feedOrigins = new Set();
     for (const { release, receipt, envelope } of releases) {
-      const origin = new URL(release.artifact.url).origin;
-      if (!origin.startsWith('https://')) throw new Error('Published releases require HTTPS');
-      origins.add(origin);
-      const isUnifiedOfficial = !this.legacyBridge && OFFICIAL_UNIFIED_ORIGINS.has(origin) && release.application === desktopEdition('domestic').application;
+      const artifactOrigin = new URL(release.artifact.url).origin;
+      if (!artifactOrigin.startsWith('https://')) throw new Error('Published releases require HTTPS');
+      const editionOrigin = this.edition ? desktopEdition(this.edition).serverUrl : undefined;
+      const artifactHost = new URL(artifactOrigin).hostname.toLowerCase();
+      const editionHost = editionOrigin ? new URL(editionOrigin).hostname.toLowerCase() : '';
+      const feedOrigin = editionOrigin && artifactHost !== editionHost && artifactHost.endsWith(`.${editionHost}`)
+        ? editionOrigin
+        : artifactOrigin;
+      feedOrigins.add(feedOrigin);
+      const isUnifiedOfficial = !this.legacyBridge && OFFICIAL_UNIFIED_ORIGINS.has(feedOrigin) && release.application === desktopEdition('domestic').application;
       const feedPrefix = isUnifiedOfficial
         ? '/releases/unified/electron'
         : '/releases/electron';
-      const route = `${origin}${feedPrefix}/${release.channel}/${release.platform}/${release.arch}`;
+      const route = `${feedOrigin}${feedPrefix}/${release.channel}/${release.platform}/${release.arch}`;
       await request(`${route}/${release.version}`, 204);
       if (Date.parse(release.expiresAt) > Date.now()) {
         const response = await request(`${route}/0.0.0`, 200);
         const value = await boundedJson(response);
         if (value.payload !== envelope.payload || value.signature !== envelope.signature || Object.keys(value).sort().join(',') !== 'payload,signature') throw new Error('Published feed differs from the verified signed envelope');
         if (isUnifiedOfficial) {
-          const transitionRoute = `${origin}/releases/unified-transition/electron/${release.channel}/${release.platform}/${release.arch}`;
+          const transitionRoute = `${feedOrigin}/releases/unified-transition/electron/${release.channel}/${release.platform}/${release.arch}`;
           const transitionResponse = await request(`${transitionRoute}/${release.version}`, 200);
           const transitionValue = await boundedJson(transitionResponse);
           if (transitionValue.payload !== envelope.payload || transitionValue.signature !== envelope.signature || Object.keys(transitionValue).sort().join(',') !== 'payload,signature') {
@@ -200,7 +206,7 @@ export class SshReleaseStore {
         }
       } else await request(`${route}/0.0.0`, 204);
       for (const artifact of [receipt.artifacts.update, receipt.artifacts.download]) {
-        const response = await request(`${origin}/releases/desktop/artifact/${artifact.file}`, 200, { method: 'HEAD' });
+        const response = await request(`${artifactOrigin}/releases/desktop/artifact/${artifact.file}`, 200, { method: 'HEAD' });
         if (Number(response.headers.get('content-length')) !== artifact.size) throw new Error('Public artifact size differs from the signed receipt');
       }
       if (!this.legacyBridge && release.channel === 'stable') {
@@ -209,14 +215,14 @@ export class SshReleaseStore {
           : [['/releases/latest/windows/setup', receipt.artifacts.download]];
         if (release.platform === 'darwin' && release.arch === 'arm64') latest.push(['/releases/latest/macos/zip', receipt.artifacts.update], ['/releases/latest/macos/dmg', receipt.artifacts.download]);
         for (const [path, artifact] of latest) {
-          const response = await request(`${origin}${path}`, 200, { method: 'HEAD' });
+          const response = await request(`${feedOrigin}${path}`, 200, { method: 'HEAD' });
           if (Number(response.headers.get('content-length')) !== artifact.size) throw new Error('Manual download route differs from the signed receipt');
         }
       }
     }
-    for (const origin of origins) {
-      await request(`${origin}/releases/desktop/darwin/aarch64/0.0.1`, 204);
-      await request(`${origin}/releases/desktop/windows/x86_64/0.0.1`, 204);
+    for (const feedOrigin of feedOrigins) {
+      await request(`${feedOrigin}/releases/desktop/darwin/aarch64/0.0.1`, 204);
+      await request(`${feedOrigin}/releases/desktop/windows/x86_64/0.0.1`, 204);
     }
   }
 }
