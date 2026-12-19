@@ -1,5 +1,13 @@
 {
   "_why": "Named conversation reads page without resuming a task and preserve the engine turn identities and cursors. Requested tool outputs have per-item limits; the model-facing JSON also has a 131072 UTF-16 character and bounded structure budget, with explicit truncation and omitted-item counts. This deliberately bounds oversized messages and tool arguments as well. UI history retains its own contract. Ordinary pages preserve this projection, timestamps and omission of unrequested output fields.",
+  "longTurn": {
+    "reason": "An oversized tool history must retain recent messages and activity within the page budget. A prefix from older peers cannot establish current progress.",
+    "records": 951,
+    "budget": 131072,
+    "progress": "Checking the last result",
+    "activity": "command",
+    "reply": "Verification complete"
+  },
   "input": {
     "thread": {"id":"thread-a","title":"Build parser","preview":"Please build a parser","cwd":"/work/parser","createdAt":1700000000123,"updatedAt":1700000005123,"status":{"type":"idle"},"archived":false},
     "page":{"order":"newest_first","limit":1,"nextCursor":"turn-a","hasMore":true},

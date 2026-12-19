@@ -1857,6 +1857,11 @@ function BotItemsTabContent({
           <div className={styles.panelStack}>
             {activeItems.map(item => {
               const lastNote = item.notes[item.notes.length - 1]
+              const execution = item.purpose === 'execution' && item.status === 'working'
+              const worker = execution && item.linkedSessionIds.length === 1
+                ? activity?.trackedWorkers?.find(row => row.id === item.linkedSessionIds[0])
+                : undefined
+              const latest = worker?.status === 'working' ? worker.lastActivity : undefined
               const statusDisplay = ledgerStatusDisplay(item.status)
               return (
                 <div key={item.id} className={styles.ledgerCard}>
@@ -1889,11 +1894,18 @@ function BotItemsTabContent({
                     </div>
                   </div>
 
-                  {item.summary && (
+                  {item.summary && !execution && (
                     <div className={styles.ledgerSummary}>{item.summary}</div>
                   )}
 
-                  {lastNote && (
+                  {latest && (
+                    <div className={styles.ledgerSubRow}>
+                      <time dateTime={new Date(latest.at).toISOString()}>{formatSlotTime(latest.at, locale)}</time>
+                      <span>{t(`bots_activity_${latest.kind}`)}</span>
+                    </div>
+                  )}
+
+                  {lastNote && !execution && (
                     <div className={styles.ledgerNote}>
                       {lastNote.text}
                     </div>

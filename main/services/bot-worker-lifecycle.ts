@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { basename, join, resolve } from 'node:path';
 
 import type { Json } from '../ipc/contract';
+import { replyPreview } from './thread-tool-projection';
 import {
   isRemoteWorkerHostId,
   LOCAL_WORKER_HOST_ID,
@@ -10,6 +11,8 @@ import {
   parseWorkerSessionKey,
   workerSessionKey,
   type BotItemOption,
+  type WorkerActivity,
+  WORKER_ACTIVITY_KINDS,
 } from '../../shared/bots';
 import { object, string, type JsonObject } from './service-types';
 
@@ -18,6 +21,8 @@ export type WorkerWakeupKind = 'done' | 'failed' | 'needs_input' | 'usage_limit'
 export type HeldWorkerWakeupReason = 'paused' | 'delivery_failed';
 
 export interface TrackedBotWorker {
+  lastActivity?: WorkerActivity;
+  lastFollowUpId?: string;
   threadId: string;
   hostId: string;
   hostName?: string | null;
@@ -78,6 +83,7 @@ interface PersistedWorkerLedger {
 }
 
 interface StreamingWorkerTurnState {
+  seenActivity: Set<string>;
   turnId: string | null;
   orderedMessageIds: string[];
   messagesById: Map<string, { phase: string; text: string }>;
@@ -132,6 +138,7 @@ const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   + 'Do not wait for the user to ask for a "new chat" — proactively dispatch Worker conversations instead of inspecting or editing project repositories inline. '
   + 'Call list_projects first when needed; prefer environment: { type: "worktree" } on Git repositories when making code changes so parallel Workers remain isolated, or { type: "local" } for read-only investigation or explicit main-checkout work. '
   + 'Forward relevant user files in attachments. Omit model for routine dispatch unless the user explicitly requires one; when omitted, the Worker automatically uses this Bot\'s configured Worker model or inherits this Bot conversation\'s model. '
+  + 'Close any decision the owner has answered before dispatch. The host maintains the execution card. '
   + 'After a successful call, include ::created-thread{threadId="..."} (or ::created-thread{threadId="..." hostId="..."} when dispatched on another computer) on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input (both locally and across connected computers).';
 
 const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
@@ -144,7 +151,7 @@ const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
   + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via send_message_to_thread (omitting model). '
   + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call send_message_to_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint. '
   + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. When targeting a Worker on another computer, always pass its hostId alongside threadId. '
-  + 'Delivery starts or steers the Worker turn and re-arms automatic completion and blocker notifications back to this Bot conversation, so finish your turn promptly without polling wait_threads.';
+  + 'Close only the answered decision before forwarding. The host tracks the execution card and sends completion or blocker notifications automatically. Finish your turn promptly without polling wait_threads.';
 
 const BOT_COORDINATOR_ENVIRONMENT_DESCRIPTION =
   'Where the project Worker conversation should run. Prefer worktree when isGitRepository is true and the task modifies code so parallel Workers stay isolated; use local for read-only codebase questions or when the user asks to work directly in the saved checkout.';
@@ -197,6 +204,24 @@ function selectTurnFinalText(
     }
   }
   return '';
+}
+
+function activityKind(event: JsonObject): WorkerActivity['kind'] | undefined {
+  if (event.type === 'tool_end' && !event.skipped) return event.isError ? 'error' : 'result';
+  if (event.type === 'tool_start') {
+    switch (string(event.toolName).toLowerCase()) {
+      case 'bash': return 'command';
+      case 'read': return 'read';
+      case 'edit': case 'write': case 'multi_edit': case 'apply_patch': return 'edit';
+      case 'glob': case 'grep': case 'file_search': case 'web_search': return 'search';
+      default: return 'tool';
+    }
+  }
+  if ((event.type === 'text_delta' || event.type === 'message_complete') && string(event.text).trim()) {
+    if (event.phase === 'commentary') return 'progress';
+    if (event.phase === 'final_answer') return 'reply';
+  }
+  return undefined;
 }
 
 function normalizeWorkerStatus(raw: unknown): BotWorkerStatus {
@@ -408,7 +433,7 @@ function formatRemoteHostTag(
 }
 
 function extractSnapshotAgentText(turn: JsonObject | null): string {
-  if (!turn || !Array.isArray(turn.items)) return '';
+  if (!turn || !Array.isArray(turn.items) || (turn.omittedItems && !turn.tailIncluded)) return '';
   const orderedIds: string[] = [];
   const messagesById = new Map<string, { phase: string; text: string }>();
   let idx = 0;
@@ -457,7 +482,9 @@ export function formatWorkerWakeupMessage(args: {
   hostName?: string | null;
   threadId?: string | null;
 }): string {
-  const detailText = truncateCleanly(args.detail, MAX_WAKEUP_DETAIL_CHARS);
+  const detailText = args.kind === 'done'
+    ? replyPreview(stripPresentationDirectives(args.detail), MAX_WAKEUP_DETAIL_CHARS)
+    : truncateCleanly(args.detail, MAX_WAKEUP_DETAIL_CHARS);
   const remoteTag = formatRemoteHostTag(args.hostId, args.hostName, args.threadId, args.isChinese);
   const body = remoteTag
     ? (detailText ? `${remoteTag}\n\n${detailText}` : remoteTag)
@@ -621,10 +648,44 @@ export class BotWorkerLifecycleStore {
   private readonly streamingByWorker = new Map<string, StreamingWorkerTurnState>();
   private readonly pendingChannelWakeups = new Map<string, PendingChannelWakeupState[]>();
 
+  private readonly activityDirty = new Set<string>();
+  private activityTimer?: ReturnType<typeof setTimeout>;
+
   constructor(
     private readonly botDirFor: (botId: string) => string,
     private readonly now: () => number = () => Date.now(),
+    private readonly onActivity?: () => void,
   ) {}
+
+  flushActivity(): void {
+    clearTimeout(this.activityTimer);
+    this.activityTimer = undefined;
+    for (const botId of this.activityDirty) this.persist(botId);
+    this.activityDirty.clear();
+  }
+
+  private noteActivity(worker: TrackedBotWorker, stream: StreamingWorkerTurnState, event: JsonObject): void {
+    if (!worker.awaitingBotWakeup) return;
+    const kind = activityKind(event);
+    if (!kind) return;
+    const id = string(event.toolCallId || event.messageId);
+    if (id && event.type !== 'text_delta') {
+      const key = event.type + ':' + id;
+      if (stream.seenActivity.has(key)) return;
+      if (stream.seenActivity.size >= 512) stream.seenActivity.delete(stream.seenActivity.values().next().value!);
+      stream.seenActivity.add(key);
+    }
+    // Timestamp receipt of actual work only. Snapshot queries, connection
+    // events, timers and dispatch acknowledgements never advance this clock.
+    worker.lastActivity = { kind, at: this.now() };
+    this.activityDirty.add(worker.botId);
+    if (this.activityTimer) return;
+    this.activityTimer = setTimeout(() => {
+      this.flushActivity();
+      this.onActivity?.();
+    }, 3000);
+    this.activityTimer.unref?.();
+  }
 
   private ledgerPath(botId: string): string {
     return join(this.botDirFor(botId), 'workers.json');
@@ -637,6 +698,7 @@ export class BotWorkerLifecycleStore {
   }
 
   forgetBot(botId: string): void {
+    this.activityDirty.delete(botId);
     const list = this.workersByBot.get(botId) ?? [];
     for (const worker of list) {
       const key = workerKeyOf(worker);
@@ -677,7 +739,12 @@ export class BotWorkerLifecycleStore {
         const key = normalizedRef.sessionKey;
         if (!threadId || !key || seenKeys.has(key)) continue;
         seenKeys.add(key);
+        const activity = object(obj?.lastActivity);
+        const kind = WORKER_ACTIVITY_KINDS.find(value => value === activity.kind);
         const worker: TrackedBotWorker = {
+          ...(kind && typeof activity.at === 'number' && Number.isFinite(activity.at) && activity.at > 0 && activity.at < 8.64e15
+            ? { lastActivity: { kind, at: activity.at } } : {}),
+          ...(typeof obj?.lastFollowUpId === 'string' ? { lastFollowUpId: obj.lastFollowUpId } : {}),
           threadId,
           hostId,
           ...(typeof obj?.hostName === 'string' && obj.hostName.trim() ? { hostName: obj.hostName.trim() } : {}),
@@ -1229,6 +1296,7 @@ export class BotWorkerLifecycleStore {
   }
 
   recordFollowUp(args: {
+    messageId?: string;
     botId: string;
     callerSessionId: string;
     originGroupId?: string | null;
@@ -1270,6 +1338,7 @@ export class BotWorkerLifecycleStore {
     const now = this.now();
     const list = this.workersByBot.get(args.botId) ?? [];
     const existing = list.find(w => workerKeyOf(w) === key);
+    if (args.messageId && existing?.lastFollowUpId === args.messageId) return null;
     if (args.unattended && !existing) {
       return null;
     }
@@ -1285,6 +1354,7 @@ export class BotWorkerLifecycleStore {
       ...(hostName ? { hostName } : (existing?.hostName ? { hostName: existing.hostName } : {})),
       botId: args.botId,
       originSessionId,
+      ...(args.messageId ? { lastFollowUpId: args.messageId } : {}),
       originGroupId: keepOrigin ? existing!.originGroupId : (args.originGroupId ?? existing?.originGroupId ?? null),
       originChannelBinding: keepOrigin ? existing!.originChannelBinding : (args.originChannelBinding ?? existing?.originChannelBinding ?? null),
       title: existing?.title || args.fallbackTitle?.trim() || ref.threadId,
@@ -1519,6 +1589,8 @@ export class BotWorkerLifecycleStore {
     const worker = this.workerByThreadId.get(workerKey);
     if (!worker) return { wakeup: null, statusChange: null };
 
+    const eventTurnId = string(ev?.turnId).trim() || null;
+    if (eventTurnId && worker.reportedTurnKeys.includes(eventTurnId)) return { wakeup: null, statusChange: null };
     if (worker.remoteOffline) {
       worker.remoteOffline = false;
       worker.remoteOfflineSince = null;
@@ -1545,6 +1617,7 @@ export class BotWorkerLifecycleStore {
     let stream = this.streamingByWorker.get(workerKey);
     if (!stream) {
       stream = {
+        seenActivity: new Set(),
         turnId: null,
         orderedMessageIds: [],
         messagesById: new Map(),
@@ -1554,7 +1627,7 @@ export class BotWorkerLifecycleStore {
       this.streamingByWorker.set(workerKey, stream);
     }
 
-    const eventTurnId = string(ev?.turnId).trim() || null;
+    this.noteActivity(worker, stream, ev);
     if (eventTurnId) {
       if (worker.awaitingBotWakeup) {
         this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, workerKey, eventTurnId);
@@ -1570,11 +1643,14 @@ export class BotWorkerLifecycleStore {
         && isRemoteWorkerHostId(worker.hostId)
         && ev !== null
         && isDirectManualRemoteUserMessage(ev);
-      stream.turnId = eventTurnId;
-      stream.orderedMessageIds = [];
-      stream.messagesById.clear();
-      stream.lastError = null;
-      stream.lastUsageLimit = null;
+      if (!eventTurnId || eventTurnId !== stream.turnId) {
+        stream.turnId = eventTurnId;
+        stream.seenActivity.clear();
+        stream.orderedMessageIds = [];
+        stream.messagesById.clear();
+        stream.lastError = null;
+        stream.lastUsageLimit = null;
+      }
       if (manualRemoteTurn && !worker.awaitingBotWakeup) {
         this.lastWakeupAtByThread.delete(workerKey);
         if (eventTurnId) {
@@ -1767,7 +1843,7 @@ export class BotWorkerLifecycleStore {
     const kind: 'done' | 'failed' = isTerminalFailure ? 'failed' : 'done';
     const detail = kind === 'failed'
       ? truncateCleanly(errorDetail, 400)
-      : truncateCleanly(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WORKER_SUMMARY_CHARS);
+      : replyPreview(capturedSummary || (isChinese ? '已完成本轮任务' : 'Worker turn completed'), MAX_WORKER_SUMMARY_CHARS);
 
     const shouldWakeCoordinator = worker.awaitingBotWakeup;
     if (shouldWakeCoordinator) {
@@ -2190,7 +2266,7 @@ export class BotWorkerLifecycleStore {
 
     if (newestTurnStatus === 'completed') {
       const capturedSummary = extractSnapshotAgentText(newestTurn);
-      const detail = truncateCleanly(
+      const detail = replyPreview(
         capturedSummary || (args.isChinese ? '已完成本轮任务' : 'Worker turn completed'),
         MAX_WORKER_SUMMARY_CHARS,
       );

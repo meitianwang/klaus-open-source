@@ -121,9 +121,50 @@ function projectItem(item: Json, includeOutputs: boolean, maxOutputChars: number
     result.notice = 'Additional Klaus history record. Set includeOutputs to read its serialized content.';
     if (includeOutputs) result.output = output(known ? source.block ?? source.message ?? source.item ?? item : item, maxOutputChars);
   }
+  if (type === 'agentMessage' && typeof source.text === 'string') {
+    const metadata = boundedValue(pick(item, ['type', 'id', 'phase']), budget - 128);
+    const allowance = budget - metadata.chars - 128;
+    if (!metadata.truncated && allowance >= 128 && source.text.length * 6 + 2 > allowance) {
+      // Compute the allowance on escaped JSON, including control characters.
+      let low = 0, high = Math.min(source.text.length, allowance);
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (JSON.stringify(replyPreview(source.text, mid)).length <= allowance) low = mid;
+        else high = mid - 1;
+      }
+      if (low < source.text.length) {
+        result.text = replyPreview(source.text, low);
+        shortened = true;
+      }
+    }
+  }
   const bounded = boundedValue(result, budget - 64);
   shortened ||= bounded.truncated;
   return { value: { ...object(bounded.value), ...(shortened ? { responseTruncated: true } : {}) }, truncated: shortened };
+}
+
+/** Keep the conclusion when a reply exceeds a preview or single-item limit. */
+export function replyPreview(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  if (limit < 5) return '…';
+  const end = Math.floor((limit - 3) / 2);
+  const head = text.slice(0, limit - end - 3).replace(/[\uD800-\uDBFF]$/, '');
+  const tail = text.slice(-end).replace(/^[\uDC00-\uDFFF]/, '');
+  return head + '\n…\n' + tail;
+}
+
+/** Only fixed categories may be used as activity summaries. */
+export function toolActivity(item: JsonObject): string | undefined {
+  switch (item.type) {
+    case 'commandExecution': return 'command';
+    case 'fileChange': return 'fileChange';
+    case 'webSearch': return 'search';
+    case 'dynamicToolCall':
+    case 'mcpToolCall':
+    case 'collabAgentToolCall':
+    case 'functionCallOutput': return 'tool';
+    default: return undefined;
+  }
 }
 
 /** Preserve the engine's turn page and cursors while bounding the model-facing projection. */
@@ -141,23 +182,57 @@ export function projectThreadRead(snapshot: JsonObject, includeOutputs: boolean,
     return { ...object(bounded.value), items: [] as Json[] } as JsonObject;
   });
   const result: JsonObject = { schemaVersion: 1, thread: { ...object(boundedHeader.value), kind: 'klaus', hostId: 'local' }, page: snapshot.page!, turns };
-  let used = JSON.stringify(result).length;
-  for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
-    const items = object(sourceTurns[turnIndex]!).items as Json[], target = turns[turnIndex]!.items as Json[];
-    for (let index = 0; index < items.length; index += 1) {
-      const remaining = THREAD_RESPONSE_MAX_CHARS - used - 2048;
-      if (remaining < 512) {
-        turns[turnIndex]!.omittedItems = items.length - index; omittedItems += items.length - index; break;
+  // Allocate the most useful records across the entire page before filling
+  // the remaining space. A very large newest turn must not hide older replies.
+  const pages = sourceTurns.map(source => {
+    const items = object(source).items as Json[];
+    let final = -1, progress = -1, activity = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = object(items[i]);
+      if (item.type === 'agentMessage' && string(item.text).trim()) {
+        if (item.phase === 'final_answer') {
+          if (final < 0) final = i;
+        } else if (progress < 0) progress = i;
       }
-      const projected = projectItem(items[index]!, includeOutputs, maxOutputChars, Math.min(ITEM_MAX_CHARS, remaining));
-      used += JSON.stringify(projected.value).length + (target.length ? 1 : 0);
-      if (projected.truncated) shortenedItems += 1;
-      target.push(projected.value);
+      if (activity < 0 && toolActivity(item)) activity = i;
+      if (final >= 0 && progress >= 0 && activity >= 0) break;
+    }
+    const priority = new Set([final, progress, activity, items.length - 1]);
+    priority.delete(-1);
+    return { items, priority, selected: new Map<number, Json>() };
+  });
+  let remaining = THREAD_RESPONSE_MAX_CHARS - JSON.stringify(result).length - 2048;
+  let pending = pages.reduce((total, page) => total + page.priority.size, 0);
+  const take = (page: typeof pages[number], index: number, budget: number) => {
+    const projected = projectItem(page.items[index]!, includeOutputs, maxOutputChars, Math.min(ITEM_MAX_CHARS, budget));
+    remaining -= JSON.stringify(projected.value).length + (page.selected.size ? 1 : 0);
+    if (projected.truncated) shortenedItems += 1;
+    page.selected.set(index, projected.value);
+  };
+  for (const page of pages) {
+    for (const index of page.priority) {
+      // At most four distinct records per turn, ten turns per page. Reserve
+      // enough for each later record even with a full header and cursor.
+      pending -= 1;
+      take(page, index, remaining - pending * 1024);
+    }
+  }
+  for (const [turnIndex, page] of pages.entries()) {
+    const { items, selected } = page;
+    for (let i = items.length - 1; i >= 0 && remaining >= 512; i--) {
+      if (!selected.has(i)) take(page, i, remaining);
+    }
+    const turn = turns[turnIndex]!;
+    turn.items = [...selected.keys()].sort((a, b) => a - b).map(index => selected.get(index)!);
+    if (selected.size < items.length) {
+      turn.omittedItems = items.length - selected.size;
+      turn.tailIncluded = true;
+      omittedItems += turn.omittedItems;
     }
   }
   if (omittedItems || shortenedItems || metadataTruncated) result.truncation = {
     maxChars: THREAD_RESPONSE_MAX_CHARS, unit: 'utf16_json_characters', omittedItems, shortenedItems, metadataTruncated,
-    notice: 'Some content exceeded the response or structure budget. Cursors still page complete turns; try a smaller turnLimit or output limit.',
+    notice: 'Some records were shortened or omitted. Recent messages and activity take priority. Cursors page turns, not omitted items.',
   };
   if (JSON.stringify(result).length > THREAD_RESPONSE_MAX_CHARS) throw new Error('The conversation page exceeds the response budget.');
   return result;

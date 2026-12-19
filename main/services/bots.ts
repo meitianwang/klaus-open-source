@@ -168,7 +168,7 @@ export const BOT_MANAGE_ITEM_TOOL_SPEC: JsonObject = {
   type: 'function',
   name: 'bot_manage_item',
   readOnly: false,
-  description: 'List, create, or update tracked coordination items on this Bot\'s board, or unbind the current conversation\'s active Worker (`action: "forget_work"`) when the user drops the current task and switches topics. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user for confirmation or a choice (`status: "needs_you"` with `question` and optional structured `options`), or mark finished items `done`. When presenting multiple concrete approaches for the user to choose from, pass 2-4 concise `options` (with optional `description`, `recommended`, and `multiSelect`) instead of embedding options only in plain text.',
+  description: 'List, create, or update tracked coordination items on this Bot\'s board, or unbind the current conversation\'s active Worker (`action: "forget_work"`) when the user drops the current task and switches topics. Use this to track multi-step work across projects, link dispatched thread IDs, ask the user for confirmation or a choice (`status: "needs_you"` with `question` and optional structured `options`), or mark finished items `done`. Close answered decisions as `done`; dispatched work has its own execution card. When presenting multiple concrete approaches for the user to choose from, pass 2-4 concise `options` (with optional `description`, `recommended`, and `multiSelect`) instead of embedding options only in plain text.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -464,6 +464,14 @@ function parseOrder(raw: string | undefined): string[] {
   }
 }
 
+function tracksWorkerStatus(item: BotItem): boolean {
+  if (item.purpose === 'decision' || item.needsYouReason === 'decision') return false;
+  if (item.status === 'needs_you') {
+    return item.purpose === 'execution' || item.needsYouReason === 'worker_failed' || item.needsYouReason === 'worker_needs_input';
+  }
+  return item.status === 'working' || item.status === 'waiting';
+}
+
 function parseStoredItems(botId: string, rawText: string): BotItem[] {
   try {
     const parsed = JSON.parse(rawText);
@@ -501,9 +509,14 @@ function parseStoredItems(botId: string, rawText: string): BotItem[] {
       }
       const createdAt = typeof row?.createdAt === 'number' && Number.isFinite(row.createdAt) ? row.createdAt : Date.now();
       const updatedAt = typeof row?.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : createdAt;
+      // Earlier ledgers only identified dispatches in the system-generated note.
+      const dispatched = notes.some(note => note.role === 'system' && /^Dispatched (?:conversation (?:in|on) |task conversation$)/.test(note.text));
+      const purpose = row?.purpose === 'execution' || row?.purpose === 'decision' ? row.purpose
+        : dispatched ? 'execution' : needsYouReason === 'decision' ? 'decision' : undefined;
       out.push({
         id,
         botId,
+        ...(purpose ? { purpose } : {}),
         title,
         summary,
         status,
@@ -561,6 +574,7 @@ export class BotsService {
     this.workerLifecycle = new BotWorkerLifecycleStore(
       botId => this.botDir(botId),
       deps.now,
+      () => this.notifyChanged(),
     );
     this.lookAround = new BotLookAroundService({
       configRoot: deps.configRoot,
@@ -738,8 +752,7 @@ export class BotsService {
         const items = this.listItems(bot.id);
         for (const worker of reconciled) {
           const linkedItems = items.filter(
-            item => item.linkedSessionIds.includes(worker.threadId)
-              && (item.status === 'working' || item.status === 'needs_you'),
+            item => tracksWorkerStatus(item) && item.linkedSessionIds.includes(worker.threadId),
           );
           for (const linked of linkedItems) {
             const anotherActive = linked.linkedSessionIds.some(
@@ -780,6 +793,7 @@ export class BotsService {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.workerLifecycle.flushActivity();
     this.clearWakeupRetryTimer();
     this.clearRemoteReconcileTimers();
     this.deps.remoteWorkers?.setBackgroundWatchHosts?.([]);
@@ -2120,7 +2134,7 @@ export class BotsService {
     atomicWriteUtf8(this.itemsPath(botId), `${JSON.stringify({ version: 1, items }, null, 2)}\n`);
   }
 
-  upsertItem(raw: BotItemUpsertInput | Json): { item: BotItem; items: BotItem[] } {
+  upsertItem(raw: BotItemUpsertInput | Json, purpose?: BotItem['purpose']): { item: BotItem; items: BotItem[] } {
     const payload = (object(raw as Json) ?? {}) as Partial<BotItemUpsertInput>;
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : '';
     const bot = this.get(botId);
@@ -2130,6 +2144,11 @@ export class BotsService {
     const now = (this.deps.now ?? Date.now)();
     const existingId = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : '';
     const existing = existingId ? current.find(item => item.id === existingId) ?? null : null;
+    // A late reply must not close a newer question or recreate a deleted one.
+    if (typeof payload.expectedUpdatedAt === 'number') {
+      if (!existing) throw new IpcHandlerError('NOT_FOUND', 'Item not found');
+      if (existing.updatedAt !== payload.expectedUpdatedAt) return { item: existing, items: current };
+    }
 
     const title = typeof payload.title === 'string' && payload.title.trim()
       ? truncateByGraphemes(payload.title.trim(), 200)
@@ -2138,9 +2157,11 @@ export class BotsService {
       throw new IpcHandlerError('INVALID_ARGUMENT', 'Item title is required');
     }
 
-    const nextStatus: BotItemStatus = isBotItemStatus(payload.status)
-      ? payload.status
-      : (existing?.status ?? 'working');
+    purpose ??= existing?.purpose;
+    if (!purpose && payload.needsYouReason === 'decision' && !existing) purpose = 'decision';
+    const requestedStatus = isBotItemStatus(payload.status) ? payload.status : existing?.status ?? 'working';
+    // Older clients and coordinators send working after the user has answered.
+    const nextStatus = purpose === 'decision' && requestedStatus === 'working' ? 'done' : requestedStatus;
     const nextSummary = typeof payload.summary === 'string'
       ? payload.summary.trim().slice(0, 2000)
       : (existing?.summary ?? '');
@@ -2199,6 +2220,7 @@ export class BotsService {
     }
 
     const updatedItem: BotItem = {
+      ...(purpose ? { purpose } : {}),
       id: existing?.id ?? `item-${now.toString(36)}-${randomUUID().slice(0, 6)}`,
       botId: bot.id,
       title,
@@ -2213,7 +2235,7 @@ export class BotsService {
       linkedAutomationIds: nextLinkedAutomations,
       notes: notes.slice(-MAX_ITEM_NOTES),
       createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
+      updatedAt: existing ? Math.max(now, existing.updatedAt + 1) : now,
     };
 
     const nextList = [
@@ -2282,7 +2304,7 @@ export class BotsService {
     },
   ): void {
     const bot = this.get(botId);
-    if (!bot || !info.threadId) return;
+    if (!bot || !info.threadId || info.deliveredOk === false) return;
     const ref = parseWorkerSessionKey(info.threadId, info.hostId);
     if (!ref.threadId || !ref.sessionKey) return;
     const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
@@ -2296,7 +2318,7 @@ export class BotsService {
       : (bot.homeSessionId ?? '');
     this.workerOwnerBySession.set(ref.sessionKey, { botId: bot.id, title: derivedTitle });
 
-    if (originSessionId && info.deliveredOk !== false) {
+    if (originSessionId && this.workerLifecycle.ownerForWorker(ref.sessionKey)?.botId !== bot.id) {
       const originGroupId = this.groups.groupForMemberSession(originSessionId);
       const originChannelBinding = this.deps.channelContextForSession?.(originSessionId) ?? null;
       this.workerLifecycle.recordDispatch({
@@ -2317,7 +2339,7 @@ export class BotsService {
     }
 
     const items = this.listItems(bot.id);
-    if (items.some(item => item.linkedSessionIds.includes(ref.sessionKey))) {
+    if (items.some(item => item.purpose === 'execution' && item.linkedSessionIds.includes(ref.sessionKey))) {
       this.notifyChanged();
       return;
     }
@@ -2335,7 +2357,7 @@ export class BotsService {
       linkedSessionIds: [ref.sessionKey],
       note: dispatchNote,
       noteRole: 'system',
-    });
+    }, 'execution');
   }
 
   recordWorkerFollowUp(
@@ -2349,6 +2371,8 @@ export class BotsService {
       title?: string;
       workdir?: string | null;
       unattended?: boolean;
+      steered?: boolean;
+      messageId?: string;
     },
   ): void {
     const bot = this.get(botId);
@@ -2360,9 +2384,18 @@ export class BotsService {
       : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
     const originGroupId = this.groups.groupForMemberSession(info.callerSessionId);
     const originChannelBinding = this.deps.channelContextForSession?.(info.callerSessionId) ?? null;
-    const matchingItems = this.listItems(bot.id).filter(item => item.linkedSessionIds.includes(ref.sessionKey));
-    const existingItem = matchingItems[0];
+    const owner = this.workerLifecycle.ownerForWorker(ref.sessionKey);
+    // A steer belongs to the current turn. Its acknowledgement can arrive
+    // after the worker has already sent the result.
+    if (info.steered && owner?.botId === bot.id && !info.unattended && owner.originSessionId === info.callerSessionId) {
+      if (owner.awaitingBotWakeup || owner.status === 'done' || owner.status === 'failed' || owner.status === 'stopped') return;
+    }
+    const existingItem = this.listItems(bot.id).find(item =>
+      item.purpose === 'execution' && item.linkedSessionIds.length === 1
+      && item.linkedSessionIds[0] === ref.sessionKey && item.linkedAutomationIds.length === 0,
+    );
     const tracked = this.workerLifecycle.recordFollowUp({
+      messageId: info.messageId,
       botId: bot.id,
       callerSessionId: info.callerSessionId,
       originGroupId,
@@ -2381,22 +2414,15 @@ export class BotsService {
       this.syncRemoteWorkerWatches();
       this.schedulePostDispatchRemoteReconcile(ref.hostId);
     }
-    const itemsToReopen = matchingItems.filter(
-      item => item.status === 'done' || item.status === 'needs_you' || item.status === 'waiting',
-    );
-    if (itemsToReopen.length > 0) {
-      const notePrefix = info.unattended ? 'Scheduled follow-up' : 'Forwarded follow-up';
-      for (const item of itemsToReopen) {
-        this.upsertItem({
-          botId: bot.id,
-          id: item.id,
-          status: 'working',
-          question: null,
-          snoozedUntil: null,
-          note: `${notePrefix}: ${info.prompt.trim().slice(0, 180)}`,
-          noteRole: 'system',
-        });
-      }
+    if (existingItem && (existingItem.status === 'done' || existingItem.status === 'waiting'
+      || (existingItem.status === 'needs_you' && existingItem.needsYouReason !== 'decision'))) {
+      this.upsertItem({
+        botId: bot.id,
+        id: existingItem.id,
+        status: 'working',
+        question: null,
+        snoozedUntil: null,
+      });
     } else {
       this.notifyChanged();
     }
@@ -2477,11 +2503,14 @@ export class BotsService {
             ? ` [host: ${hostName && hostName !== w.hostId ? `${hostName}, ` : ''}hostId: "${w.hostId}"${w.remoteOffline ? ', offline' : ''}]`
             : '';
           const repo = w.workdir ? ` [${basename(w.workdir)}]` : '';
-          const summary = w.pendingQuestion
-            ? ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`
-            : w.lastSummary
-              ? ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`
-              : '';
+          let summary = '';
+          if (w.pendingQuestion) {
+            summary = ` — waiting on user: ${w.pendingQuestion.slice(0, 160)}`;
+          } else if (w.status === 'working') {
+            if (w.lastActivity) summary = ` — last activity: ${w.lastActivity.kind} at ${new Date(w.lastActivity.at).toISOString()}`;
+          } else if (w.lastSummary) {
+            summary = ` — ${w.lastSummary.replace(/\s+/g, ' ').slice(0, 180)}`;
+          }
           return `- \`${w.threadId}\` "${w.title}" (${w.status}${host}${repo})${summary}`;
         }),
       ].join('\n');
@@ -2543,7 +2572,7 @@ export class BotsService {
         '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on the same active or recently completed Worker task, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
         '  2. For any separate repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job — even in the same repository as an earlier task — call `list_projects` (when needed) and dispatch a fresh isolated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. If the user refers to an in-progress conversation or branch already open in `Chats` that is not in your dispatched Workers, check `list_threads` / `read_thread` before creating a duplicate. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
         `- **Automatic Worker wakeups and quota recovery**: When a managed Worker pauses on \`quota_exhausted\`, a long rate-limit reset, \`model_unlisted\`/model entitlement refusal, or an expired source login, inspect read-only availability first via \`account.usage\` with \`{ source: "all" }\`, relevant \`*Auth.status\`, and \`session.mainModelOptions\`/\`model.tierOptions\` (never change the global active source or open login tabs). **Same model, different account**: if another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via \`send_message_to_thread\`, keeping its work item \`working\` and briefly noting the account switch. **Different model (strict user approval required)**: if the current model has no available account with quota and continuing requires switching to a DIFFERENT model, **NEVER** switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand; instead, report the blocker alongside the available signed-in models and remaining quota from your read-only check, mark the work item \`needs_you\` (with structured \`options\` when presenting 2–4 concrete model choices), and ask the user which model to switch to. Only after the user chooses a target model (or per a prior explicit user fallback rule), call \`send_message_to_thread\` with \`model: "<source>:<modelId>"\` (changes only that Worker and never alters the global new-chat default) and resume from its checkpoint. For other completion or blocker wakeups, summarize the result or required user action clearly and concisely; include \`::created-thread{threadId="<source-thread-id>"}\` when the user needs to open that Worker, and **do NOT** thank or acknowledge a completed Worker via \`send_message_to_thread\`.`,
-        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`; when the user needs to choose among 2–4 concrete approaches, pass structured `options` with optional `description`, `recommended`, and `multiSelect` instead of only writing choices in prose). Whenever the user answers, approves, or cancels an open `needs_you` item in chat without triggering a linked Worker follow-up, update that item immediately via `bot_manage_item` (`status: "working" | "done" | "canceled"`, `question: null`) so resolved cards do not linger. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
+        '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`; when the user needs to choose among 2–4 concrete approaches, pass structured `options` with optional `description`, `recommended`, and `multiSelect` instead of only writing choices in prose). Close answered decision cards with `status: "done"` or `"canceled"`, even when dispatching work. Panel answers already close decision cards. Only the automatic execution card tracks dispatched work. If dispatch fails, report the failure and keep any unresolved question open. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
       ].join('\n'),
       bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
       memoryBlock,
@@ -2665,7 +2694,7 @@ export class BotsService {
           : '';
         return `- \`${item.id}\` — "${item.title}"${prompt ? `: ${prompt}` : ''}${optionsHint}${linked}`;
       }),
-      'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: forward to the linked waiting Worker via `send_message_to_thread` when a Worker is waiting on that answer, OR call `bot_manage_item({ action: "upsert", id: "<itemId>", status: "working" | "done" | "canceled", question: null, note: "<user decision>" })` in this turn so resolved `needs_you` cards are cleared immediately.',
+      'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: close only the answered decision with `bot_manage_item({ action: "upsert", id: "<itemId>", status: "done" | "canceled", question: null, note: "<user decision>" })`. Forward answers to a waiting Worker via `send_message_to_thread`. Leave execution status to the host.',
       '</system-reminder>',
     ].join('\n');
   }
@@ -3074,8 +3103,7 @@ export class BotsService {
         ? `远程电脑「${hostLabel}」暂时离线，恢复连线后将继续自动同步结果`
         : `Remote computer "${hostLabel}" is offline; automatic sync will resume when it reconnects`;
       const linkedItems = this.listItems(bot.id).filter(
-        item => item.linkedSessionIds.includes(sessionKey)
-          && (item.status === 'working' || item.status === 'needs_you' || item.status === 'waiting'),
+        item => tracksWorkerStatus(item) && item.linkedSessionIds.includes(sessionKey),
       );
       for (const linked of linkedItems) {
         const lastNote = linked.notes[linked.notes.length - 1]?.text ?? '';
@@ -3281,8 +3309,7 @@ export class BotsService {
     if (!bot) return;
     const workerKey = workerSessionKey(worker.threadId, worker.hostId);
     const matchesWorker = (item: BotItem): boolean =>
-      item.linkedSessionIds.includes(workerKey)
-      || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
+      tracksWorkerStatus(item) && item.linkedSessionIds.includes(workerKey);
 
     if (reason === 'stopped') {
       const isChinese = this.isChineseLocale();
@@ -3376,6 +3403,7 @@ export class BotsService {
     let changed = false;
 
     for (const item of items) {
+      if (item.purpose === 'decision') continue;
       if (item.status === 'needs_you' && item.linkedAutomationIds.length > 0) {
         if (item.linkedAutomationIds.some(aid => runningAutomations.has(aid))) continue;
         if (item.linkedSessionIds.some(sid => this.isLinkedSessionActiveOrWaiting(sid))) continue;
@@ -3526,9 +3554,7 @@ export class BotsService {
 
     const items = this.listItems(bot.id);
     const linkedItems = items.filter(
-      item => (item.linkedSessionIds.includes(workerKey)
-        || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId)))
-        && item.status !== 'canceled',
+      item => tracksWorkerStatus(item) && item.linkedSessionIds.includes(workerKey),
     );
     if (linkedItems.length > 0) {
       let updatedAny = false;
@@ -3964,7 +3990,7 @@ export class BotsService {
     const bot = this.get(botId);
     if (!bot) return;
     const matchingItems = this.listItems(bot.id).filter(
-      item => item.linkedAutomationIds.includes(run.taskId)
+      item => item.purpose !== 'decision' && item.linkedAutomationIds.includes(run.taskId)
         && (item.status === 'needs_you' || item.status === 'working' || item.status === 'waiting'),
     );
     if (matchingItems.length === 0) {
@@ -4008,7 +4034,7 @@ export class BotsService {
     }
     if (outcome.status === 'failed' && outcome.error) {
       const existing = this.listItems(bot.id).find(
-        item => item.linkedAutomationIds.includes(outcome.taskId) && item.status !== 'done' && item.status !== 'canceled',
+        item => item.purpose !== 'decision' && item.linkedAutomationIds.includes(outcome.taskId) && item.status !== 'done' && item.status !== 'canceled',
       );
       this.upsertItem({
         botId: bot.id,
@@ -4027,7 +4053,7 @@ export class BotsService {
     }
     if (outcome.status === 'success' && !outcome.error) {
       const recoveredItems = this.listItems(bot.id).filter(
-        item => item.linkedAutomationIds.includes(outcome.taskId)
+        item => item.purpose !== 'decision' && item.linkedAutomationIds.includes(outcome.taskId)
           && (item.status === 'needs_you' || item.status === 'working'),
       );
       let updatedAny = false;
@@ -4243,6 +4269,7 @@ export class BotsService {
       status: w.status,
       pendingQuestion: w.pendingQuestion,
       lastSummary: w.lastSummary,
+      ...(w.lastActivity ? { lastActivity: w.lastActivity } : {}),
       ...(w.remoteOffline ? { remoteOffline: true } : {}),
       updatedAt: w.updatedAt,
     }));

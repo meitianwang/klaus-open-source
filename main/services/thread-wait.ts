@@ -28,6 +28,7 @@ export interface ThreadWaitState {
   /** Newest assistant text, already bounded by the caller. */
   latestText: string | null;
   latestTextTruncated?: boolean;
+  latestActivity?: string;
   title?: string | null;
 }
 
@@ -48,6 +49,7 @@ export interface WaitTargetSnapshot {
   turnStatus: string | null;
   text: string | null;
   textTruncated?: boolean;
+  latestActivity?: string;
   title: string | null;
 }
 
@@ -212,6 +214,7 @@ export function snapshotFor(state: ThreadWaitState, cursor: string | undefined, 
     turnId: state.latestTurn?.id ?? null,
     turnStatus: state.latestTurn?.status ?? null,
     text: suppressed ? null : state.latestText,
+    ...(!suppressed && state.latestActivity ? { latestActivity: state.latestActivity } : {}),
     ...(!suppressed && state.latestTextTruncated ? { textTruncated: true } : {}),
     title: state.title ?? null,
   };

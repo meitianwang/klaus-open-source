@@ -4548,6 +4548,110 @@ test('startSuggestion forwards clientMessageId + clean displayText, queues via e
   }
 });
 
+test('decisions settle once and worker progress survives a steer, restart and selective follow-up', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-board-'));
+  const deliveries: string[] = [];
+  let now = 1_750_000_000_000;
+  const open = () => new BotsService({
+    configRoot: root,
+    now: () => now,
+    sessions: {
+      async newSession() { return { id: 'home' }; },
+      async rename() { return null; },
+      async retireSession() { return null; },
+      async deliverDelegation(_id, request) {
+        deliveries.push(request.text);
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+    },
+  });
+  let bots = open();
+  try {
+    const bot = bots.get('default')!;
+    const { sessionId: callerSessionId } = await bots.ensureHomeSession(bot.id);
+    const dispatch = { callerSessionId, hostId: 'remote', threadId: 'job', prompt: 'Check' };
+    const key = workerSessionKey('job', 'remote');
+    const question = (title: string, linkedSessionIds: string[]) => bots.upsertItem({
+      botId: bot.id, title, linkedSessionIds, status: 'needs_you', question: 'Proceed?', needsYouReason: 'decision',
+    }).item.id;
+    const status = (id: string) => bots.listItems(bot.id).find(item => item.id === id)?.status;
+    const answer = (id: string) => bots.upsertItem({ botId: bot.id, id, status: 'working', note: 'Yes', noteRole: 'user' });
+    const initial = question('Approve check', []);
+    bots.recordDispatchedThread(bot.id, { ...dispatch, deliveredOk: false });
+    assert.equal(status(initial), 'needs_you');
+    assert.equal(bots.workerLifecycle.ownerForWorker(key), undefined);
+    answer(initial);
+    bots.upsertItem({ botId: bot.id, id: initial, status: 'working', noteRole: 'bot' });
+    assert.equal(status(initial), 'done');
+    const other = question('Unrelated choice', [key]);
+    const revision = bots.listItems(bot.id).find(item => item.id === other)!.updatedAt;
+    bots.upsertItem({ botId: bot.id, id: other, status: 'needs_you', question: 'Try another operation?' });
+    const late = bots.upsertItem({ botId: bot.id, id: other, expectedUpdatedAt: revision, status: 'done' });
+    assert.equal(late.item.question, 'Try another operation?');
+    assert.equal(status(other), 'needs_you');
+    bots.recordDispatchedThread(bot.id, dispatch);
+    bots.recordDispatchedThread(bot.id, dispatch);
+    const working = () => bots.listItems(bot.id).filter(item => item.status === 'working');
+    assert.equal(working().length, 1);
+    const card = working()[0]!;
+    assert.equal(card.purpose, 'execution');
+    const push = (event: Record<string, Json>) => bots.observePushChannel('remote-desktop:event', {
+      hostId: 'remote', channel: 'chat:event:batch', args: [[{ sessionId: 'job', turnId: 'one', ...event }]],
+    });
+    const activity = () => bots.workerLifecycle.ownerForWorker(key)?.lastActivity;
+    const read = { type: 'tool_start', toolCallId: 'read', toolName: 'read', args: { path: 'hidden-input' } };
+    push(read);
+    const first = now;
+    now += 10_000;
+    push(read);
+    push({ type: 'stream_mode', mode: 'requesting' });
+    push({ type: 'text_delta', phase: 'analysis', text: 'hidden-input' });
+    assert.deepEqual(activity(), { kind: 'read', at: first });
+    push({ type: 'tool_end', toolCallId: 'read', content: 'hidden-output' });
+    await bots.close();
+    const ledger = join(bot.botDir, 'items.json');
+    const saved = JSON.parse(readFileSync(ledger, 'utf8'));
+    for (const item of saved.items) delete item.purpose;
+    writeFileSync(ledger, JSON.stringify(saved));
+    bots = open();
+    bots.get(bot.id);
+    const reloaded = await bots.activity({ id: bot.id });
+    assert.equal(reloaded.items.find(item => item.id === card.id)?.purpose, 'execution');
+    assert.deepEqual(activity(), { kind: 'result', at: now });
+    assert.doesNotMatch(JSON.stringify(reloaded.trackedWorkers), /hidden-input|hidden-output/);
+    push({ type: 'text_delta', messageId: 'reply', phase: 'final_answer', text: 'Checks ' });
+    bots.recordWorkerFollowUp(bot.id, { ...dispatch, steered: true, messageId: 'nudge' });
+    push({ type: 'user_message', text: 'Status?' });
+    push({ type: 'text_delta', messageId: 'reply', phase: 'final_answer', text: 'passed.' });
+    push({ type: 'done' });
+    push({ type: 'done' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    assert.match(deliveries[0]!, /Checks passed/);
+    assert.equal(status(card.id), 'done');
+    assert.equal(status(other), 'needs_you');
+    const confirmation = question('Next step', [key]);
+    answer(confirmation);
+    const followUp = { ...dispatch, messageId: 'start-two' };
+    bots.recordWorkerFollowUp(bot.id, followUp);
+    assert.deepEqual(working().map(item => item.id), [card.id]);
+    assert.equal(status(confirmation), 'done');
+    assert.equal(activity(), undefined);
+    push({ type: 'message_complete', turnId: 'two', phase: 'final_answer', text: 'Second result' });
+    push({ type: 'done' });
+    push({ type: 'done', turnId: 'two' });
+    bots.recordWorkerFollowUp(bot.id, followUp);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 2);
+    assert.match(deliveries[1]!, /Second result/);
+    assert.equal(status(other), 'needs_you');
+    assert.equal(working().length, 0);
+  } finally {
+    await bots.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Cross-device Bot Worker registration, composite key isolation, legacy migration, remote push wakeups, idempotent dedup, follow-up re-arming, and unattended refusal', async () => {
   const root = mkdtempSync(join(tmpdir(), 'klaus-bots-remote-workers-'));
   let seq = 0;

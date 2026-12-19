@@ -112,6 +112,7 @@ export interface BotsClientState {
   homeSessionStatusById: Record<string, { working: boolean; waiting: boolean; unread: boolean; updatedAt: number }>
   ackTaskUnreadByBotId: Record<string, Record<string, number>>
   activityByBotId: Record<string, BotActivitySnapshot>
+  submittedDecisions?: Record<string, Record<string, number>>
   manualLookFeedbackByBotId: Record<string, BotManualLookFeedback | undefined>
   panelMode: string
   panelOpen: boolean
@@ -277,6 +278,9 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
     activeTarget: nextTarget,
     ackTaskUnreadByBotId: nextAckUnread,
     activityByBotId: nextActivity,
+    submittedDecisions: Object.fromEntries(
+      Object.entries(state.submittedDecisions ?? {}).filter(([botId]) => validIds.has(botId)),
+    ),
     manualLookFeedbackByBotId: nextManualFeedback,
     ...(snapshot.bots.length === 0 && state.subMode !== 'create' ? { subMode: 'create' as const } : {}),
   }
@@ -287,7 +291,11 @@ export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
   }
   emit()
   notifyBadgesAndStrip()
-  if (nextActive) void refreshBotActivity(nextActive)
+  if (nextActive) {
+    // A new push can arrive while an older snapshot is still in flight.
+    if (activityInflight.has(nextActive)) pendingActivityRefresh.add(nextActive)
+    else void refreshBotActivity(nextActive)
+  }
 }
 
 export function applyBotGroupsSnapshot(snapshot: BotGroupListSnapshot): void {
@@ -463,6 +471,7 @@ export async function loadBotGroupRoom(
 }
 
 const activityInflight = new Map<string, Promise<BotActivitySnapshot | null>>()
+const pendingActivityRefresh = new Set<string>()
 const MANUAL_LOOK_UP_TO_DATE_TTL_MS = 5000
 const manualLookWatchByBotId = new Map<string, { baselineRunId: string | null; baselineLookedAt: number }>()
 const manualLookFeedbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -627,13 +636,33 @@ function mergeTrackedRemoteWorkers(
   return Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
 }
 
+// Preserve newer questions and replies if an earlier request finishes last.
+function reconcileBotItems(botId: string, before: BotItem[] | undefined, incoming: BotItem[]): BotItem[] {
+  const current = state.activityByBotId[botId]?.items
+  if (!current) return incoming
+  const original = current !== before ? new Set(before?.map(item => item.id)) : null
+  const byId = new Map(current.map(item => [item.id, item]))
+  const merged: BotItem[] = []
+  for (const item of incoming) {
+    const latest = byId.get(item.id)
+    if (!latest && original?.has(item.id)) continue
+    byId.delete(item.id)
+    merged.push(latest && latest.updatedAt > item.updatedAt ? latest : item)
+  }
+  if (!original || !byId.size) return merged
+  const added = [...byId.values()].filter(item => !original.has(item.id))
+  return [...added, ...merged]
+}
+
 export async function refreshBotActivity(botId: string | null | undefined): Promise<BotActivitySnapshot | null> {
   if (!botId || !win()?.klaus?.bots?.activity) return null
   const existing = activityInflight.get(botId)
   if (existing) return existing
+  const before = state.activityByBotId[botId]?.items
   const promise = win().klaus.bots.activity({ id: botId })
-    .then((activity: BotActivitySnapshot) => {
-      if (!activity || !state.bots.some(b => b.id === botId)) return null
+    .then((snapshot: BotActivitySnapshot) => {
+      if (!snapshot || !state.bots.some(b => b.id === botId)) return null
+      const activity = { ...snapshot, items: reconcileBotItems(botId, before, snapshot.items) }
       const nextFeedback = computeNextManualLookFeedback(botId, activity.upNext)
       const nextActivityByBotId = {
         ...state.activityByBotId,
@@ -660,6 +689,7 @@ export async function refreshBotActivity(botId: string | null | undefined): Prom
     .catch(() => null)
     .finally(() => {
       activityInflight.delete(botId)
+      if (pendingActivityRefresh.delete(botId) && state.activeBotId === botId) void refreshBotActivity(botId)
     })
   activityInflight.set(botId, promise)
   return promise
@@ -1372,7 +1402,21 @@ export function isBotHomeSession(
 
 export function activeNeedsYouItems(botId: string, s: BotsClientState = state, now = Date.now()): BotItem[] {
   const items = s.activityByBotId[botId]?.items ?? []
-  return items.filter(item => item.status === 'needs_you' && (!item.snoozedUntil || item.snoozedUntil <= now))
+  const submitted = s.submittedDecisions?.[botId]
+  return items.filter(item => item.status === 'needs_you'
+    && (!item.snoozedUntil || item.snoozedUntil <= now)
+    && !(submitted && submitted[item.id] >= item.updatedAt))
+}
+
+// Update the card and both attention counts in the same event as the chat bubble.
+// Keep the answered revision hidden through delayed activity and ledger responses.
+function setSubmittedDecision(botId: string, itemId: string, revision: number | undefined): void {
+  const submitted = { ...state.submittedDecisions?.[botId] }
+  if (revision === undefined) delete submitted[itemId]
+  else submitted[itemId] = revision
+  state = { ...state, submittedDecisions: { ...state.submittedDecisions, [botId]: submitted } }
+  emit()
+  notifyBadgesAndStrip()
 }
 
 export function unseenSuggestionsCount(botId: string, s: BotsClientState = state): number {
@@ -1887,6 +1931,7 @@ export async function reorderBotsList(order: string[]): Promise<void> {
 
 export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem | null> {
   if (!win()?.klaus?.bots?.upsertItem) return null
+  const before = state.activityByBotId[input.botId]?.items
   const res = await win().klaus.bots.upsertItem(input)
   const existing = state.activityByBotId[input.botId]
   if (existing) {
@@ -1894,7 +1939,7 @@ export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem 
       ...state,
       activityByBotId: {
         ...state.activityByBotId,
-        [input.botId]: { ...existing, items: res.items },
+        [input.botId]: { ...existing, items: reconcileBotItems(input.botId, before, res.items) },
       },
     }
     emit()
@@ -1972,7 +2017,7 @@ async function deliverNeedsYouMessageToSession(
 
 export async function replyToBotNeedsYouItem(
   bot: Pick<BotDetail, 'id' | 'homeSessionId'>,
-  item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'> & Partial<Pick<BotItem, 'linkedAutomationIds' | 'needsYouReason' | 'notes' | 'options' | 'multiSelect'>>,
+  item: Pick<BotItem, 'id' | 'title' | 'linkedSessionIds'> & Partial<Pick<BotItem, 'updatedAt' | 'purpose' | 'linkedAutomationIds' | 'needsYouReason' | 'notes' | 'options' | 'multiSelect'>>,
   replyText = '',
   linkedInfo?: Pick<BotDispatchedSessionInfo, 'id' | 'waiting'> | null,
   selectedOptions?: readonly string[],
@@ -2067,10 +2112,24 @@ export async function replyToBotNeedsYouItem(
     void refreshBotsList()
   }
 
-  let queued = false
-  if (targetSessionId && (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp())) {
-    const messageText = `[Re: ${item.title}] ${effectiveReply}`
-    const trimmedItemTitle = item.title.trim()
+  if (!targetSessionId || (!win()?.klaus?.chat?.send && !canEnqueueSessionFollowUp())) {
+    throw new Error(tGlobal('bots_reply_unavailable'))
+  }
+  const decision = item.purpose === 'decision' || (!item.purpose && item.needsYouReason === 'decision')
+  const revision = decision ? item.updatedAt : undefined
+  const previous = state.submittedDecisions?.[bot.id]?.[item.id]
+  if (revision !== undefined) {
+    const latest = state.activityByBotId[bot.id]?.items.find(row => row.id === item.id)
+    if ((previous !== undefined && previous >= revision) || (latest && latest.updatedAt > revision)) {
+      return { targetSessionId, sentToWorker: false }
+    }
+    setSubmittedDecision(bot.id, item.id, revision)
+  }
+
+  const messageText = `[Re: ${item.title}] ${effectiveReply}`
+  const trimmedItemTitle = item.title.trim()
+  let queued: boolean
+  try {
     const delivery = await deliverNeedsYouMessageToSession(
       targetSessionId,
       messageText,
@@ -2086,26 +2145,39 @@ export async function replyToBotNeedsYouItem(
         : undefined,
     )
     queued = delivery.queued
+  } catch (error) {
+    if (revision !== undefined && state.submittedDecisions?.[bot.id]?.[item.id] === revision) {
+      setSubmittedDecision(bot.id, item.id, previous)
+    }
+    throw error
   }
 
-  await upsertBotItem({
-    botId: bot.id,
-    id: item.id,
-    status: 'working',
-    question: null,
-    options: null,
-    multiSelect: null,
-    needsYouReason: null,
-    snoozedUntil: null,
-    note: effectiveReply,
-    noteRole: 'user',
-    replyTargetSessionId: null,
-  })
+  try {
+    await upsertBotItem({
+      botId: bot.id,
+      id: item.id,
+      ...(revision !== undefined ? { expectedUpdatedAt: revision } : {}),
+      status: decision ? 'done' : 'working',
+      question: null,
+      options: null,
+      multiSelect: null,
+      needsYouReason: null,
+      snoozedUntil: null,
+      note: effectiveReply,
+      noteRole: 'user',
+      replyTargetSessionId: null,
+    })
+  } catch (error) {
+    // A bookkeeping failure after acceptance must not invite a duplicate send.
+    if (!decision) throw error
+    throw new Error(tGlobal('bots_reply_sent_sync_failed'))
+  }
   return { targetSessionId, sentToWorker: false, ...(queued ? { queued: true } : {}) }
 }
 
 export async function deleteBotItem(botId: string, itemId: string): Promise<void> {
   if (!win()?.klaus?.bots?.deleteItem) return
+  const before = state.activityByBotId[botId]?.items
   const res = await win().klaus.bots.deleteItem({ botId, id: itemId })
   const existing = state.activityByBotId[botId]
   if (existing) {
@@ -2113,7 +2185,7 @@ export async function deleteBotItem(botId: string, itemId: string): Promise<void
       ...state,
       activityByBotId: {
         ...state.activityByBotId,
-        [botId]: { ...existing, items: res.items },
+        [botId]: { ...existing, items: reconcileBotItems(botId, before, res.items) },
       },
     }
     emit()
@@ -2123,6 +2195,7 @@ export async function deleteBotItem(botId: string, itemId: string): Promise<void
 
 export async function toggleBotSystemConnector(botId: string, connectorId: string, enabled: boolean): Promise<void> {
   if (!win()?.klaus?.bots?.setConnector) return
+  const before = state.activityByBotId[botId]?.items
   const res = await win().klaus.bots.setConnector({ botId, connectorId, enabled })
   const nextBots = state.bots.map(b => (b.id === res.bot.id ? res.bot : b))
   state = {
@@ -2130,7 +2203,7 @@ export async function toggleBotSystemConnector(botId: string, connectorId: strin
     bots: nextBots,
     activityByBotId: {
       ...state.activityByBotId,
-      [botId]: res.activity,
+      [botId]: { ...res.activity, items: reconcileBotItems(botId, before, res.activity.items) },
     },
   }
   emit()

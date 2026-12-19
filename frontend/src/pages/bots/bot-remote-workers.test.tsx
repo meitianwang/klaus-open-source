@@ -41,6 +41,7 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
     items: [
       {
         id: 'item-remote-1',
+        purpose: 'execution',
         botId: 'default',
         title: 'Windows release check',
         summary: 'Running build verification on Windows host',
@@ -69,6 +70,7 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
         pendingQuestion: null,
         lastSummary: null,
         remoteOffline: false,
+        lastActivity: { kind: 'command', at: 2000 },
         updatedAt: 3_000,
       },
       {
@@ -224,6 +226,8 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
     const homePanelHtml = renderToStaticMarkup(<BotRightPanel />)
     expect(homePanelHtml).toContain('U-6V33YFP4-2144')
     expect(homePanelHtml).toContain('Windows release build')
+    expect(homePanelHtml).toContain('启动命令')
+    expect(homePanelHtml).toContain('1970-01-01T00:00:02.000Z')
     expect(homePanelHtml).not.toContain('title=')
     expect(homePanelHtml).not.toContain('data-klaus-tip=')
 

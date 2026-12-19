@@ -197,6 +197,126 @@ h.test('remote reads preserve opaque paging and output limits without local hist
   assert.deepEqual(output.output, { text: 'abc', truncated: true, originalChars: 6 });
 });
 
+h.test('ordinary pages preserve the read contract and ten large turns each keep their conclusion', async () => {
+  const spec = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/thread-read-vectors.json'), 'utf8'));
+  const f = pair();
+  f.a.model.pages.set('thread-a', spec.input);
+  assert.deepEqual(body(await f.a.service.execute('read_thread', { threadId: 'thread-a', turnLimit: 1 }, context())), spec.expectedWithoutOutputs);
+  const large = 'x'.repeat(40000);
+  const turns = Array.from({ length: 10 }, (_, i): JsonObject => ({
+    id: 'turn-' + i, status: 'completed', items: [
+      { type: 'agentMessage', text: 'Early' },
+      { type: 'agentMessage', text: large + ' progress', phase: 'commentary' },
+      { type: 'commandExecution', command: large },
+      { type: 'agentMessage', text: large + ' conclusion ' + i, phase: 'final_answer' },
+      { type: 'contextCompaction' },
+    ] as JsonObject[],
+  }));
+  f.b.model.read = async () => ({ ...page('device-b'), turns,
+    page: { order: 'newest_first', limit: 10, hasMore: true, nextCursor: 'older' },
+  });
+  const result = body(await f.a.service.execute('read_thread', { threadId: 'same', hostId: 'device-b', turnLimit: 10 }, context()));
+  assert.ok(JSON.stringify(result).length <= spec.longTurn.budget);
+  assert.equal((result.turns as JsonObject[]).length, 10);
+  for (const [i, turn] of (result.turns as JsonObject[]).entries()) {
+    const items = turn.items as JsonObject[];
+    assert.equal(items.at(-1)?.type, 'contextCompaction');
+    assert.ok(String(items.at(-2)?.text).endsWith(' conclusion ' + i));
+    assert.equal(items.at(-3)?.type, 'commandExecution');
+    assert.ok(String(items.at(-4)?.text).endsWith(' progress'));
+  }
+});
+
+h.test('a remote follow-up registers as soon as delivery is confirmed without waiting for device discovery', async () => {
+  const f = pair();
+  const events: string[] = [];
+  f.a.deps.botAttribution = () => ({ botId: 'bot', botName: 'Bot', botTone: 'slate', botGlyph: 'bot' });
+  const remote = f.a.deps.remote!;
+  const discover = remote.discover;
+  remote.discover = async signal => {
+    events.push('discover');
+    return discover(signal);
+  };
+  f.b.model.deliver = async () => {
+    events.push('deliver');
+    return { ...successfulDelivery, route: 'steer', messageId: 'nudge' };
+  };
+  f.a.deps.onBotThreadFollowUp = (_botId, info) => {
+    events.push([info.hostName, info.steered, info.messageId].join(':'));
+  };
+  body(await f.a.service.execute('send_message_to_thread', { hostId: 'device-b', threadId: 'same', prompt: 'Status?' }, context()));
+  assert.deepEqual(events.slice(events.indexOf('deliver')), ['deliver', 'device-b:true:nudge']);
+});
+
+h.test('long local and remote pages keep progress, later activity, final answers and cursors', async () => {
+  const spec = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/thread-read-vectors.json'), 'utf8')).longTurn;
+  for (const remote of [false, true]) {
+    const f = pair();
+    const peer = remote ? f.b : f.a;
+    const target = { threadId: 'same', ...(remote ? { hostId: 'device-b' } : {}) };
+    const items: JsonObject[] = Array.from({ length: spec.records }, (_, index) => ({
+      type: 'dynamicToolCall', id: String(index), tool: 'read', arguments: { path: 'x'.repeat(450) },
+    }));
+    items[237] = { type: 'agentMessage', text: 'Starting work', phase: 'commentary' };
+    items[500] = { type: 'agentMessage', text: spec.progress, phase: 'commentary' };
+    items[items.length - 1] = { type: 'commandExecution', command: 'private command', status: 'inProgress' };
+    const wait = async () => {
+      const result = body(await f.a.service.execute('wait_threads', { targets: [target], timeoutMs: 0 }, context()));
+      return (result.polls as JsonObject[])[0]!;
+    };
+    let completed = false;
+    peer.model.read = async () => ({ ...page(peer.hostId, 'same', completed),
+      page: { order: 'newest_first', limit: 1, hasMore: true, nextCursor: 'older' },
+      turns: [{ id: 'turn', status: completed ? 'completed' : 'inProgress', items }],
+    });
+    const active = await wait();
+    assert.equal(active.text, spec.progress);
+    assert.equal(active.latestActivity, spec.activity);
+    assert.equal(active.textTruncated, true);
+    assert.doesNotMatch(JSON.stringify(active), /private command/);
+    completed = true;
+    items.push({ type: 'agentMessage', phase: 'final_answer', text: spec.reply });
+    items.push({ type: 'fileChange', changes: [{ path: 'file', diff: 'x'.repeat(150000) }] });
+    assert.equal((await wait()).text, spec.reply);
+    const read = body(await f.a.service.execute('read_thread', { ...target, turnLimit: 1, includeOutputs: true }, context()));
+    assert.ok(JSON.stringify(read).length <= spec.budget);
+    assert.equal(object(read.page).nextCursor, 'older');
+    const turn = (read.turns as JsonObject[])[0]!;
+    const retained = turn.items as JsonObject[];
+    assert.equal(retained.length + Number(turn.omittedItems), items.length);
+    assert.equal(retained.at(-1)?.type, 'fileChange');
+    assert.deepEqual(retained.filter(item => item.type === 'agentMessage').map(item => item.text), [spec.progress, spec.reply]);
+  }
+});
+
+h.test('single large reply preserves both ends across escaped JSON, wait and turn pages', async () => {
+  const f = pair();
+  const text = 'Opening ' + '🧪\n\t'.repeat(20000) + ' Conclusion';
+  f.b.model.read = async () => ({ ...page('device-b'),
+    turns: [{ id: 'turn', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text }] }],
+  });
+  const target = { threadId: 'same', hostId: 'device-b' };
+  const data = body(await f.a.service.execute('read_thread', { ...target, turnLimit: 1 }, context()));
+  const reply = ((data.turns as JsonObject[])[0]!.items as JsonObject[])[0]!;
+  assert.equal(reply.phase, 'final_answer');
+  assert.equal(reply.responseTruncated, true);
+  assert.match(String(reply.text), /^Opening .*Conclusion$/s);
+  assert.ok(JSON.stringify(reply).length <= 32 * 1024);
+  const preview = body(await f.a.service.execute('wait_threads', { targets: [target], timeoutMs: 0 }, context()));
+  assert.match(String((preview.polls as JsonObject[])[0]!.text), /^Opening .*Conclusion$/s);
+});
+
+h.test('legacy remote prefix is never used as current progress', async () => {
+  const f = pair();
+  f.a.deps.remote!.request = async () => ({ ...page('device-b', 'same', false),
+    turns: [{ id: 'turn', status: 'inProgress', omittedItems: 614, items: [{ type: 'agentMessage', text: 'Early' }] }],
+  });
+  const result = body(await f.a.service.execute('wait_threads', { targets: [{ threadId: 'same', hostId: 'device-b' }], timeoutMs: 0 }, context()));
+  const poll = (result.polls as JsonObject[])[0]!;
+  assert.equal(poll.text, null);
+  assert.equal(poll.textTruncated, true);
+});
+
 h.test('aggregate lists keep both same-id hosts, every pin, and unavailable hosts', async () => {
   const f = pair();
   f.a.model.active = [row('same', 'Local', 1000), row('pin', 'Local pin', 100, { sidebarPinnedAt: 10 })];

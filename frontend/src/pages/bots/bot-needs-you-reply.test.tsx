@@ -151,6 +151,64 @@ beforeEach(() => {
 })
 
 describe('Bot right-panel Needs You inline reply routing', () => {
+  test('one decision updates attention immediately, rolls back only on rejection and ignores stale replies', async () => {
+    const store = await import('./store')
+    const bot = { id: 'bot-reply', homeSessionId: 'home-reply', updatedAt: 10 } as Parameters<typeof store.computeBotMetrics>[0]
+    const decision: BotItem = {
+      id: 'first', botId: bot.id, title: 'Proceed?', question: 'Continue?', summary: '',
+      status: 'needs_you', needsYouReason: 'decision', linkedSessionIds: [], linkedAutomationIds: [],
+      notes: [], snoozedUntil: null, createdAt: 10, updatedAt: 10,
+    }
+    const sibling = { ...decision, id: 'second' }
+    const activity: BotActivitySnapshot = {
+      botId: bot.id, paused: false, items: [decision, sibling], trackedWorkers: [],
+      automations: [], channels: [], connectors: [], channelSessions: [],
+    }
+    const api = (globalThis as any).window.klaus
+    const original = api.bots.upsertItem
+    mockActivity = activity
+    try {
+      store.applyBotsSnapshot({ seededDefault: true, order: [bot.id], bots: [bot] })
+      await store.refreshBotActivity(bot.id)
+      const waiting = () => store.computeBotMetrics(bot).waitingCount
+      expect(waiting()).toBe(2)
+      nextSendBehavior = 'network_error'
+      const rejected = store.replyToBotNeedsYouItem(bot, decision, 'Proceed')
+      expect(waiting()).toBe(1)
+      const error = await rejected.catch(reason => reason)
+      expect(error.message).toContain('Engine disconnected')
+      expect(waiting()).toBe(2)
+
+      nextSendBehavior = 'ok'
+      const save = Promise.withResolvers<{ item: BotItem; items: BotItem[] }>()
+      api.bots.upsertItem = () => save.promise
+      const accepted = store.replyToBotNeedsYouItem(bot, decision, 'Proceed')
+      expect(waiting()).toBe(1)
+      await store.replyToBotNeedsYouItem(bot, decision, 'Duplicate')
+      await store.refreshBotActivity(bot.id)
+      expect(store.activeNeedsYouItems(bot.id)).toEqual([sibling])
+      const newer = { ...sibling, question: 'New question?', updatedAt: 15 }
+      const third = { ...sibling, id: 'third' }
+      mockActivity = { ...activity, items: [decision, newer, third] }
+      await store.refreshBotActivity(bot.id)
+      const done: BotItem = { ...decision, status: 'done', updatedAt: 12 }
+      save.resolve({ item: done, items: [done, sibling] })
+      await accepted
+      expect(store.activeNeedsYouItems(bot.id)).toEqual([third, newer])
+      await store.refreshBotActivity(bot.id)
+      await store.replyToBotNeedsYouItem(bot, decision, 'Duplicate')
+      expect(waiting()).toBe(2)
+      expect(chatSendCalls).toHaveLength(2)
+      mockActivity = { ...activity, items: [{ ...decision, updatedAt: 20 }, newer, third] }
+      await store.refreshBotActivity(bot.id)
+      expect(waiting()).toBe(3)
+    } finally {
+      api.bots.upsertItem = original
+      mockActivity = null
+      store.applyBotsSnapshot({ seededDefault: true, order: [], bots: [] })
+    }
+  })
+
   test('never calls chat.send or clears needs_you when linked Worker is waiting on an in-turn approval/prompt', async () => {
     const { replyToBotNeedsYouItem } = await import('./store')
 
@@ -521,7 +579,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         text: '[Re: 切换备用节点] 已确认，请按当前方案继续推进。',
       })
       expect(upsertCalls[3]?.note).toBe('已确认，请按当前方案继续推进。')
-      expect(upsertCalls[3]?.status).toBe('working')
+      expect(upsertCalls[3]?.status).toBe('done')
       expect(upsertCalls[3]?.options).toBeNull()
       expect(upsertCalls[3]?.multiSelect).toBeNull()
 
@@ -557,12 +615,13 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟',
       })
+      expect(upsertCalls[4]?.status).toBe('done')
       expect(upsertCalls[4]?.options).toBeNull()
       expect(upsertCalls[4]?.multiSelect).toBeNull()
 
       await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
-        optionItem,
+        { ...optionItem, id: 'item-options-multiple' },
         '顺便开启告警静默 10 分钟',
         null,
         ['10% 灰度 30 分钟', '直接全量发布'],
@@ -574,7 +633,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
 
       await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
-        optionItem,
+        { ...optionItem, id: 'item-options-custom' },
         '改成先发测试环境再说',
         null,
         [],

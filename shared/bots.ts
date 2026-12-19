@@ -109,6 +109,8 @@ export interface BotItemNote {
 }
 
 export interface BotItem {
+  /** A decision may reference a worker without owning its execution. */
+  purpose?: 'decision' | 'execution';
   id: string;
   botId: string;
   title: string;
@@ -128,6 +130,7 @@ export interface BotItem {
 
 export interface BotItemUpsertInput {
   botId: string;
+  expectedUpdatedAt?: number;
   id?: string;
   title?: string;
   summary?: string;
@@ -390,7 +393,14 @@ export interface BotChannelSessionSummary {
 
 export type BotTrackedWorkerStatus = 'working' | 'waiting' | 'needs_input' | 'done' | 'failed' | 'stopped';
 
+export const WORKER_ACTIVITY_KINDS = ['read', 'edit', 'command', 'search', 'tool', 'result', 'error', 'progress', 'reply'] as const;
+export interface WorkerActivity {
+  kind: typeof WORKER_ACTIVITY_KINDS[number];
+  at: number;
+}
+
 export interface BotTrackedWorkerSummary {
+  lastActivity?: WorkerActivity;
   id: string;
   threadId: string;
   hostId: string;
