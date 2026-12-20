@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { SettingsPage } from './kv'
 import { settingsErrorText } from './settings-error-text'
@@ -305,19 +306,14 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
 
           {scopeKind === 'project' && projects.length > 0 && (
             <div className={styles['project-picker']}>
-              <select
+              <DropdownSelect
                 className={styles['project-select']}
-                aria-label={t('instructions_scope_project_group')}
+                ariaLabel={t('instructions_scope_project_group')}
                 value={selectedProject}
                 disabled={saving}
-                onChange={event => requestSwitch('project', event.target.value)}
-              >
-                {projects.map(project => (
-                  <option key={project.path} value={project.path}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
+                items={projects.map(project => ({ value: project.path, label: project.name }))}
+                onChange={value => requestSwitch('project', value)}
+              />
             </div>
           )}
         </div>

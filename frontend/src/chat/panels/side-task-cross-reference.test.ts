@@ -316,7 +316,10 @@ describe('side task cross-reference wiring', () => {
   })
 
   test('english and chinese dictionaries include cross-reference labels', () => {
-    const messages = read('../../i18n/messages.ts')
+    const entry = read('../../i18n/messages.ts')
+    expect(entry).toContain('...sideTaskCrossReferenceEn')
+    expect(entry).toContain('...sideTaskCrossReferenceZh')
+    const messages = read('../../i18n/side-task-cross-reference-messages.ts')
     for (const key of [
       'quote_add_to_main_chat',
       'side_task_drop_to_reference',

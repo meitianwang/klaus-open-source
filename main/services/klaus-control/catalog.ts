@@ -3960,6 +3960,8 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "session:set-pinned": "sidebar organization is the user's decision",
   "session:unread-list": "renderer unread badge hydration across local and remote computers; attention state is the user's inbox",
   "session:mark-read": "marking a conversation read is the user's attention state",
+  "session:recovery-state": "renderer recovery dialog hydration for interrupted local turns after restart or update",
+  "session:recovery-resolve": "resuming or dismissing interrupted local turns is the user's explicit recovery decision",
   "chat:send": "turn transport",
   "chat:interrupt": "turn transport",
   "chat:continue": "turn transport",
