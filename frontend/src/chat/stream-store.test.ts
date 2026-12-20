@@ -985,6 +985,29 @@ describe('history read failure flag (Codex historyLoadFailed semantics)', () => 
     expect(state.historyLoadFailed).toBe(false)
     expect(state.history).toHaveLength(2)
   })
+
+  test('admitting a new turn after an initial snapshot read failure recovers prior history above the live turn', async () => {
+    const sessionId = 'sess-history-failure-turn-recovery'
+    respond = () => Promise.reject(new Error('database is locked'))
+    await store.loadSessionHistory(sessionId)
+    expect(store.getSessionStream(sessionId).historyLoadFailed).toBe(true)
+    expect(store.getSessionStream(sessionId).history).toBeNull()
+
+    respond = async () => [
+      { ...userRow('prior-question'), turnId: 'turn-prev' },
+      { ...assistantRow('prior-answer'), turnId: 'turn-prev' },
+      { ...userRow('wake-up'), turnId: 'turn-live' },
+    ]
+    store.ingestLocalUserTurn(sessionId, { text: 'wake-up' })
+    store.ingestChatEvent({ type: 'stream_mode', sessionId, mode: 'requesting', turnId: 'turn-live' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    const state = store.getSessionStream(sessionId)
+    expect(state.historyLoadFailed).toBe(false)
+    expect(state.history).toHaveLength(2)
+    expect(state.history?.map((row: any) => row.turnId)).toEqual(['turn-prev', 'turn-prev'])
+    expect(userBubbles(sessionId)).toHaveLength(1)
+  })
 })
 
 describe('retractLocalUserTurn (worktree-init send rollback)', () => {

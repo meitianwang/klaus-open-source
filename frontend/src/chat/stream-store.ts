@@ -1683,13 +1683,17 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       }))
       scheduleMidTurnPrefixHydration(sessionId)
       break
-    case 'stream_mode':
+    case 'stream_mode': {
+      let recoverInitialHistory = false
       patchSession(sessionId, prev => {
         if (event.mode === 'requesting') {
           const turnId = (typeof event.turnId === 'string' && event.turnId) ? event.turnId : prev.activeTurnId
           if (staleTurnStart(prev, turnId)) return {}
           const startedNewTurn = !!turnId && turnId !== prev.activeTurnId
           const submittedAt = adoptPendingUserTurn(sessionId, event.clientMessageId, turnId)
+          if (startedNewTurn && prev.history === null && prev.historyLoadFailed && !prev.historyLoading) {
+            recoverInitialHistory = true
+          }
           const startedAt = submittedAt ?? (startedNewTurn || !prev.turnStartedAt ? Date.now() : prev.turnStartedAt)
           return {
             streamMode: 'requesting',
@@ -1721,7 +1725,18 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         }
         return {}
       })
+      if (recoverInitialHistory && !subagentHistorySources.has(sessionId)) {
+        queueMicrotask(() => {
+          if (isSessionStreamRetired(sessionId)) return
+          const latest = chatStreamStore.getState().sessions[sessionId]
+          if (latest && latest.history === null && latest.historyLoadFailed && !latest.historyLoading
+            && !unadmittedUserTurn(sessionId) && liveOwnedTurnIds(latest).size > 0) {
+            void loadSessionHistory(sessionId)
+          }
+        })
+      }
       break
+    }
     case 'tool_start': {
       if (isTaskMutationTool(event.toolName)) {
         patchSession(sessionId, () => ({ goalContinuationId: null }))
@@ -4115,6 +4130,8 @@ export function loadSessionHistory(sessionId: string, options: {
             supportsSavedItemAnchors,
             ...(options.reconcile ? { historyStale: false } : staleRemaining ? { historyStale: true } : { historyStale: false }),
             historyLoading: false,
+            historyLoadFailed: false,
+            historyRetry: null,
             loadedRows: frozenSaved ? savedRows(frozenSaved) : earlier,
             ...(pageMeta ? {
               turnsPagination: frozenSaved ? savedPagination(frozenSaved) : pageMeta.pagination ?? prev.turnsPagination,
