@@ -7,6 +7,8 @@ import styles from './skills.module.css'
 
 const w = () => window as any
 
+export type SkillInvocationMode = 'auto' | 'manual' | 'off'
+
 export interface SkillItem {
   path?: string
   definitionPreview?: boolean
@@ -26,6 +28,8 @@ export interface SkillItem {
   latestVersion?: string
   upstreamSlug?: string
   userEnabled?: boolean
+  invocationMode?: SkillInvocationMode
+  disableModelInvocation?: boolean
   userInvocable?: boolean
   tags?: Record<string, unknown>
   /** Server-side catalog icon URL (market listings only). */
@@ -38,6 +42,15 @@ export interface SkillItem {
   /** Owning folder for workspace-scope rows (a workspace tab spans several). */
   root?: string
   error?: string
+}
+
+export function resolveClientSkillMode(skill: SkillItem | null | undefined): SkillInvocationMode {
+  if (!skill) return 'off'
+  if (skill.invocationMode === 'auto' || skill.invocationMode === 'manual' || skill.invocationMode === 'off') {
+    return skill.invocationMode
+  }
+  if (skill.userEnabled === false) return 'off'
+  return skill.disableModelInvocation === true ? 'manual' : 'auto'
 }
 
 export function normalizeMarketKey(value: unknown): string {

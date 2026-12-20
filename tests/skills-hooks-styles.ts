@@ -5,6 +5,7 @@ import { ChannelRegistry } from '../main/ipc/registry';
 import { registerSkillHandlers, SKILL_CHANNELS } from '../main/ipc/handlers/skills';
 import { registerHookStyleHandlers, HOOK_STYLE_CHANNELS } from '../main/ipc/handlers/hooks-styles';
 import { SkillService, type SkillDeps } from '../main/services/extensions/skills';
+import { ExtensionDiscovery, parseSkillModeOverride, resolveSkillInvocationMode } from '../main/services/extensions/discovery';
 import { HookStyleService, type HookStyleDeps } from '../main/services/extensions/hooks-styles';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { object, type JsonObject, type EngineRequest } from '../main/services/service-types';
@@ -297,6 +298,60 @@ export function registerSkillsHooksStyleTests(h: Harness, freshRoot: () => strin
       assertEqual(fields.selectedOutputStyle, 'Explanatory', 'selected style sent to engine');
       assertEqual((await f.hooks.sessionExtensions(cwd, {})).selectedOutputStyle, undefined, 'default stays omitted');
       assertEqual(f.engine.calls.length, 0, 'provided config snapshot avoids another config read');
+    } finally { await f.close(); }
+  });
+  h.test('three-state skill modes persist cleanly, stay legacy-compatible, and filter session/slash discovery', async () => {
+    assertEqual(parseSkillModeOverride(undefined), undefined, 'missing preference defers to frontmatter');
+    assertEqual(parseSkillModeOverride(''), undefined, 'empty preference defers to frontmatter');
+    assertEqual(parseSkillModeOverride('off'), 'off', 'legacy off string');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: false })), 'off', 'legacy disabled json');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: true })), undefined, 'legacy enabled json defers to frontmatter');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: true, mode: 'manual' })), 'manual', 'manual override');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: true, mode: 'auto' })), 'auto', 'auto override');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: false, mode: 'off' })), 'off', 'off override');
+    assertEqual(parseSkillModeOverride(JSON.stringify({ enabled: true, mode: 'off' })), undefined, 're-enabled reinstall clears stale off mode');
+    assertEqual(resolveSkillInvocationMode(undefined, true), 'manual', 'frontmatter disable-model-invocation defaults to manual');
+    assertEqual(resolveSkillInvocationMode(undefined, false), 'auto', 'frontmatter default is auto');
+    assertEqual(resolveSkillInvocationMode(JSON.stringify({ enabled: true }), true), 'manual', 'legacy enabled preserves frontmatter manual default');
+    assertEqual(resolveSkillInvocationMode(JSON.stringify({ enabled: true, mode: 'auto' }), true), 'auto', 'explicit auto overrides frontmatter');
+
+    const f = await fixture(freshRoot());
+    const discovery = new ExtensionDiscovery({ configRoot: f.root });
+    try {
+      await put(join(f.root, 'skills/normal/SKILL.md'), '---\nname: normal\ndescription: Normal skill\n---\nbody');
+      await put(join(f.root, 'skills/fm-manual/SKILL.md'), '---\nname: fm-manual\ndescription: Manual by frontmatter\ndisable-model-invocation: true\n---\nbody');
+      await put(join(f.root, 'skills/legacy-off/SKILL.md'), '---\nname: legacy-off\ndescription: Legacy off\n---\nbody');
+      kvSet('skill:legacy-off', 'off', f.root);
+
+      const initialRows = (await invoke(f.registry, 'skills:list') as Json[]).map(object);
+      const initialByDir = new Map(initialRows.map(row => [String(row.dirName), row]));
+      assertEqual(initialByDir.get('normal')?.invocationMode, 'auto', 'normal defaults to auto');
+      assertEqual(initialByDir.get('normal')?.disableModelInvocation, false, 'normal is model-invocable');
+      assertEqual(initialByDir.get('fm-manual')?.invocationMode, 'manual', 'frontmatter manual defaults to manual');
+      assertEqual(initialByDir.get('fm-manual')?.userEnabled, true, 'manual remains user-enabled');
+      assertEqual(initialByDir.get('fm-manual')?.disableModelInvocation, true, 'manual disables model invocation');
+      assertEqual(initialByDir.get('legacy-off')?.invocationMode, 'off', 'legacy off maps to off');
+      assertEqual(initialByDir.get('legacy-off')?.userEnabled, false, 'legacy off stays disabled');
+
+      kvSet('skill:normal', JSON.stringify({ encryptedApiKey: 'keep-me' }), f.root);
+      assertEqual(await invoke(f.registry, 'skills:toggle', { name: 'normal', enabled: true, mode: 'manual' }), null, 'manual mode toggle succeeds');
+      assertDeepEqual(JSON.parse(String(kvGet('skill:normal', f.root))), { encryptedApiKey: 'keep-me', enabled: true, mode: 'manual' }, 'manual mode retains extra fields');
+      assertEqual(await invoke(f.registry, 'skills:toggle', { name: 'fm-manual', enabled: true, mode: 'auto' }), null, 'auto override succeeds');
+      assertEqual(await invoke(f.registry, 'skills:toggle', { name: 'legacy-off', enabled: false, mode: 'off' }), null, 'off mode toggle succeeds');
+      assertEqual(await invoke(f.registry, 'skills:toggle', { name: 'normal', mode: 'manual' }), null, 'mode-only toggle succeeds');
+      await assertRejects(() => invoke(f.registry, 'skills:toggle', { name: 'normal', mode: 'bogus' }), 'invalid mode refused');
+      await assertRejects(() => invoke(f.registry, 'skills:toggle', { name: 'normal', enabled: false, mode: 'manual' }), 'mismatched enabled/mode refused');
+
+      const sessionSkills = await discovery.sessionSkills(f.root);
+      const sessionByName = new Map(sessionSkills.map(row => [String(row.name), row]));
+      assertEqual(sessionByName.get('normal')?.disableModelInvocation, true, 'session marks user-manual skill disableModelInvocation=true');
+      assertEqual(sessionByName.get('fm-manual')?.disableModelInvocation, false, 'session lets explicit auto override frontmatter manual');
+      assertEqual(sessionByName.has('legacy-off'), false, 'off skill is omitted from sessionSkills');
+
+      const slashNames = (await discovery.slashCommands(f.root)).map(row => String(row.name));
+      assert(slashNames.includes('normal'), 'manual skill remains available as /skill command');
+      assert(slashNames.includes('fm-manual'), 'auto skill remains available as /skill command');
+      assertEqual(slashNames.includes('legacy-off'), false, 'off skill is omitted from slashCommands');
     } finally { await f.close(); }
   });
   h.test('hooks and skill shutdown drain active updates while refusing queued changes', async () => {

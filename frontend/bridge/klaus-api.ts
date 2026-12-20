@@ -1729,7 +1729,8 @@ expose('klaus', {
     cancel: (name: string) => call('skills:cancel', { name }),
     uninstall: (name: string, opts?: { projectRoot?: string }) =>
       call('skills:uninstall', { name, projectRoot: opts?.projectRoot }),
-    toggle: (name: string, enabled: boolean) => call('skills:toggle', { name, enabled }),
+    toggle: (name: string, enabled: boolean, mode?: 'auto' | 'manual' | 'off') =>
+      call('skills:toggle', mode !== undefined ? { name, enabled, mode } : { name, enabled }),
     upload: (name: string, buffer: ArrayBuffer, opts?: { force?: boolean }) =>
       call('skills:upload', { name, buffer, force: !!opts?.force }),
     // Install one skill from a direct HTTP(S) ZIP archive.

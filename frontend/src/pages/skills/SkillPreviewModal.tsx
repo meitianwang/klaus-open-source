@@ -2,10 +2,10 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { renderMarkdownHtml } from '../../chat/markdown'
 import { writeClipboardText } from '../../clipboard'
 import { rawIconHtml } from '../../components/Icon'
-import { EntryToggle } from '../../components/McpEntry'
 import { ModalPortal } from '../../components/ModalPortal'
 import { useT } from '../../i18n'
-import { localizeSkillDescription, localizeSkillName, type SkillItem } from './localize'
+import { localizeSkillDescription, localizeSkillName, resolveClientSkillMode, type SkillInvocationMode, type SkillItem } from './localize'
+import { SkillModeControl } from './SkillModeControl'
 import styles from './skills.module.css'
 
 export function prepareSkillPreviewMarkdown(raw: string, candidateTitles: Array<string | undefined>): string {
@@ -32,7 +32,7 @@ interface Props {
   busy: boolean
   install: ReactNode
   onClose: () => void
-  onToggle: () => Promise<void>
+  onModeChange: (mode: SkillInvocationMode) => Promise<void>
   onUninstall: () => Promise<boolean>
   onOpenWindow: () => void
   onTry: () => void
@@ -58,6 +58,7 @@ export function SkillPreviewModal(p: Props) {
   const toast = (message: string) => (window as any).showToast?.(message)
   const title = localizeSkillName(skill)
   const description = localizeSkillDescription(skill)
+  const mode = resolveClientSkillMode(skill)
   useEffect(() => {
     const trigger = document.activeElement as HTMLElement | null
     dialog.current?.querySelector<HTMLElement>('.kls-modal-close:not([data-skill-preview-more])')?.focus()
@@ -123,13 +124,13 @@ export function SkillPreviewModal(p: Props) {
         <header className={styles['sk-preview-header']}>
           <span className={styles['sk-preview-icon']} aria-hidden="true" dangerouslySetInnerHTML={{ __html: p.iconHtml }} />
           <div className={styles['sk-preview-heading']}>
-            <div className={styles['sk-preview-title']}><h3 id={id}>{title}</h3>{installed && !builtin && !skill.userEnabled && <span className="s-badge s-badge-gray">{t('skills_filter_disabled')}</span>}{builtin && <span className="s-badge s-badge-gray">{t('skills_builtin_badge')}</span>}</div>
+            <div className={styles['sk-preview-title']}><h3 id={id}>{title}</h3>{installed && !builtin && mode === 'off' && <span className="s-badge s-badge-gray">{t('skills_filter_disabled')}</span>}{installed && !builtin && mode === 'manual' && <span className="s-badge s-badge-gray">{t('skills_mode_manual_badge')}</span>}{builtin && <span className="s-badge s-badge-gray">{t('skills_builtin_badge')}</span>}</div>
             <div className={styles['sk-preview-meta']}>{t('skills_preview_kind_label')} {p.health}</div>
             {description && <p id={`${id}-description`}>{description}</p>}
           </div>
           <div className={styles['sk-preview-actions']}>
             {installed && !builtin && <>
-              <EntryToggle checked={!!skill.userEnabled} disabled={busy} title={t(skill.userEnabled ? 'skills_disable_action' : 'skills_enable_action')} dataAttrs={{ 'data-skill-preview-toggle': '', 'aria-label': t(skill.userEnabled ? 'skills_disable_action' : 'skills_enable_action') }} onChange={() => void mutate(p.onToggle)} />
+              <SkillModeControl skillName={title} mode={mode} disabled={busy} size="modal" dataAttr="data-skill-preview-mode" onChange={(nextMode) => void mutate(() => p.onModeChange(nextMode))} />
               <button ref={more} className="kls-modal-close" type="button" aria-haspopup="menu" aria-expanded={menu} aria-label={t('skills_preview_more_actions')} data-skill-preview-more onClick={() => setMenu(!menu)}>{icon('tc-more')}</button>
               {menu && <div role="menu" className={styles['sk-preview-menu']} onKeyDown={e => {
                 if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return
@@ -162,7 +163,7 @@ export function SkillPreviewModal(p: Props) {
         <footer className="kls-modal-foot">
           {installed && !builtin && <button className="btn-sm btn-danger" style={{ marginRight: 'auto' }} disabled={busy} data-skill-preview-uninstall onClick={() => void mutate(async () => { if (await p.onUninstall()) p.onClose() })}>{t('settings_skills_uninstall')}</button>}
           {installed && !builtin && skill.hasUpdate && p.onUpdate && <button className="btn-sm" disabled={busy} onClick={p.onUpdate}>{t('skills_update_btn')}</button>}
-          {builtin || installed ? (installed && !builtin || skill.userInvocable) ? <button className="btn-sm btn-primary" data-skill-preview-try disabled={busy || !skill.userInvocable || (!builtin && !skill.userEnabled)} onClick={trySkill}>{t('skills_preview_try_btn')}</button> : <button className="btn-sm" onClick={p.onClose}>{t('skills_preview_close_btn')}</button> : p.install}
+          {builtin || installed ? (installed && !builtin || skill.userInvocable) ? <button className="btn-sm btn-primary" data-skill-preview-try disabled={busy || !skill.userInvocable || (!builtin && mode === 'off')} onClick={trySkill}>{t('skills_preview_try_btn')}</button> : <button className="btn-sm" onClick={p.onClose}>{t('skills_preview_close_btn')}</button> : p.install}
         </footer>
       </div>
     </div>

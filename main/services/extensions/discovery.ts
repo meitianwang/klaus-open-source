@@ -13,6 +13,40 @@ const PERMISSION_MODES = ['default', 'plan', 'acceptEdits', 'bypassPermissions',
 export const DEFAULT_EXTENSION_SCAN_TIMEOUT_MS = 30_000;
 const SCAN_TIMEOUT = Symbol('extension-scan-timeout');
 
+/**
+ * Invocation policy for a skill across prompt listing, autonomous model tool
+ * calls, and manual user slash invocation.
+ */
+export type SkillInvocationMode = 'auto' | 'manual' | 'off';
+
+/**
+ * Parse a persisted `skill:<key>` preference into an explicit override.
+ * Returns `undefined` when no override is recorded so the skill's own
+ * `SKILL.md` frontmatter (`disable-model-invocation`) remains the default.
+ */
+export function parseSkillModeOverride(raw: unknown): SkillInvocationMode | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = object(JSON.parse(trimmed));
+    if (parsed.enabled === false) return 'off';
+    if (parsed.mode === 'manual') return 'manual';
+    if (parsed.mode === 'auto') return 'auto';
+    if (parsed.mode === 'off') return parsed.enabled === true ? undefined : 'off';
+    return undefined;
+  } catch {
+    return trimmed === 'off' ? 'off' : undefined;
+  }
+}
+
+export function resolveSkillInvocationMode(
+  rawPreference: unknown,
+  frontmatterDisableModelInvocation = false,
+): SkillInvocationMode {
+  return parseSkillModeOverride(rawPreference) ?? (frontmatterDisableModelInvocation ? 'manual' : 'auto');
+}
+
 async function withScanDeadline<T>(promise: Promise<T>, deadlineAt: number): Promise<T | typeof SCAN_TIMEOUT> {
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) return SCAN_TIMEOUT;
@@ -289,18 +323,32 @@ export class ExtensionDiscovery {
     }
     return result;
   }
-  private skillEnabled(skill: JsonObject): boolean {
+  private skillModeOverride(skill: JsonObject): SkillInvocationMode | undefined {
     const keys = new Set([string(skill.name), ...(typeof skill.path === 'string' ? [basename(dirname(skill.path))] : [])]);
     for (const key of keys) {
       const value = kvGet('skill:' + key, this.deps.configRoot);
       if (value === null || isFailure(value)) continue;
-      try { if (object(JSON.parse(value)).enabled === false) return false; }
-      catch { if (value === 'off') return false; }
+      const override = parseSkillModeOverride(value);
+      if (override !== undefined) return override;
     }
-    return true;
+    return undefined;
+  }
+  private skillMode(skill: JsonObject): SkillInvocationMode {
+    return this.skillModeOverride(skill) ?? (skill.disableModelInvocation === true ? 'manual' : 'auto');
+  }
+  private skillEnabled(skill: JsonObject): boolean {
+    return this.skillMode(skill) !== 'off';
   }
   async sessionSkills(cwd: string, extraRoots: string[] = [], deadlineAt?: number): Promise<JsonObject[]> {
-    return (await this.skills(cwd, true, extraRoots, false, deadlineAt)).filter(skill => this.skillEnabled(skill));
+    const skills = await this.skills(cwd, true, extraRoots, false, deadlineAt);
+    const result: JsonObject[] = [];
+    for (const skill of skills) {
+      const mode = this.skillMode(skill);
+      if (mode === 'off') continue;
+      skill.disableModelInvocation = mode === 'manual';
+      result.push(skill);
+    }
+    return result;
   }
   async agents(deadlineAt = this.newDeadline()): Promise<JsonObject[]> {
     const result: JsonObject[] = [];

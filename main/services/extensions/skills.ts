@@ -5,7 +5,8 @@ import { IpcHandlerError } from '../../ipc/registry';
 import { object, string, errorMessage, type EngineRequest, type JsonObject } from '../service-types';
 import { withSettingsDb, withSettingsTransaction } from '../settings';
 import { pathInside, WorkspaceStore } from '../workspaces';
-import { frontmatter, scalar } from './frontmatter';
+import { fmBoolean, frontmatter, scalar } from './frontmatter';
+import { resolveSkillInvocationMode, type SkillInvocationMode } from './discovery';
 import { atomicDocument, directoryNames, managedPath, missing, optionalDocument } from './file-store';
 import { BUILTIN_SKILLS, BUNDLED_COMMANDS } from './builtins';
 import { registeredRoots } from './scopes';
@@ -134,12 +135,14 @@ export class SkillService {
       if (raw !== undefined) { const parsed = frontmatter(raw); meta = parsed.data; parseError = parsed.error; }
       else parseError = 'Installed skill has no readable SKILL.md';
       const metadata = object(meta.metadata), nested = object(metadata.klaus ?? metadata.openclaw ?? metadata.clawdbot ?? metadata);
-      const dependencies = parseError ? { missingBins: [], missingEnv: [], unsupported: false } : await this.inspectDependencies(meta, scope.root); let enabled = true;
-      const pref = preferences.get(name); if (pref !== undefined) try { enabled = object(JSON.parse(pref)).enabled !== false; } catch { enabled = pref !== 'off'; }
+      const dependencies = parseError ? { missingBins: [], missingEnv: [], unsupported: false } : await this.inspectDependencies(meta, scope.root);
+      const pref = preferences.get(name);
+      const invocationMode = resolveSkillInvocationMode(pref, fmBoolean(meta['disable-model-invocation'], false));
+      const enabled = invocationMode !== 'off';
       const displayName = (scalar(meta.display_name) ?? scalar(meta['display-name']))?.trim();
       const nameZh = (scalar(meta.name_zh) ?? scalar(meta['name-zh']))?.trim();
       const descriptionZh = (scalar(meta.description_zh) ?? scalar(meta['description-zh']))?.trim().split(/\s+/).join(' ');
-      const row: JsonObject = { name: scalar(meta.name)?.trim() || name, description: scalar(meta.description)?.trim().split(/\s+/).join(' ') || '', source: 'installed', userInvocable: true, userEnabled: enabled, installed: true, dirName: name,
+      const row: JsonObject = { name: scalar(meta.name)?.trim() || name, description: scalar(meta.description)?.trim().split(/\s+/).join(' ') || '', source: 'installed', userInvocable: true, userEnabled: enabled, invocationMode, disableModelInvocation: invocationMode === 'manual', installed: true, dirName: name,
         path: join(path, 'SKILL.md'), definitionPreview: raw !== undefined,
         dependencyStatus: parseError ? 'invalid' : dependencies.unsupported ? 'unsupported' : dependencies.missingBins.length ? 'missing' : dependencies.missingEnv.length ? 'config' : 'ready', missingBins: dependencies.missingBins, missingEnv: dependencies.missingEnv,
         ...(parseError ? { error: parseError } : {}) };
@@ -156,11 +159,29 @@ export class SkillService {
     return this.mutations.run(async () => {
       this.active(); const name = string(payload.name);
       if (!validName(name)) throw new IpcHandlerError('BAD_REQUEST', 'A valid skill name is required');
-      if (typeof payload.enabled !== 'boolean') throw new IpcHandlerError('BAD_REQUEST', 'enabled must be a boolean');
+      let nextMode: SkillInvocationMode | undefined;
+      let nextEnabled: boolean;
+      if (payload.mode !== undefined) {
+        if (payload.mode !== 'auto' && payload.mode !== 'manual' && payload.mode !== 'off') {
+          throw new IpcHandlerError('BAD_REQUEST', 'mode must be auto, manual, or off');
+        }
+        nextMode = payload.mode;
+        nextEnabled = nextMode !== 'off';
+        if (payload.enabled !== undefined) {
+          if (typeof payload.enabled !== 'boolean') throw new IpcHandlerError('BAD_REQUEST', 'enabled must be a boolean');
+          if (payload.enabled !== nextEnabled) throw new IpcHandlerError('BAD_REQUEST', 'enabled does not match mode');
+        }
+      } else {
+        if (typeof payload.enabled !== 'boolean') throw new IpcHandlerError('BAD_REQUEST', 'enabled must be a boolean');
+        nextEnabled = payload.enabled === true;
+      }
       withSettingsTransaction(this.configRoot, db => {
         const raw = db.prepare('SELECT value FROM settings WHERE key = ?').get('skill:' + name)?.value;
         let value: JsonObject = {}; if (typeof raw === 'string') try { value = object(JSON.parse(raw)); } catch { /* Replace a legacy preference while retaining valid objects. */ }
-        db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('skill:' + name, JSON.stringify({ ...value, enabled: payload.enabled === true }));
+        const updated: JsonObject = nextMode !== undefined
+          ? { ...value, enabled: nextEnabled, mode: nextMode }
+          : { ...value, enabled: nextEnabled };
+        db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('skill:' + name, JSON.stringify(updated));
       });
       try { await this.deps.onChanged(); return null; }
       catch (error) { return { ok: false, saved: true, reloadRequired: true, error: 'Skill preference was saved, but live sessions could not reload: ' + errorMessage(error) }; }

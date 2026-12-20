@@ -7,6 +7,7 @@ function source(relative: string): string {
 
 describe('skills page interaction contract', () => {
   const page = source('./SkillsPage.tsx')
+  const modeControl = source('./SkillModeControl.tsx')
   const modals = source('./modals.tsx')
   const styles = source('./skills.module.css')
   const marketService = source('../../../../main/skills-market/service.ts')
@@ -43,7 +44,13 @@ describe('skills page interaction contract', () => {
     expect(page).toContain('tabindex="${activeCategory === tab.key ? 0 : -1}"')
     expect(page).toContain("['ArrowLeft', 'ArrowRight', 'Home', 'End']")
     expect(page).toContain("button.dataset[identity[0]] === identity[1]")
-    expect(page).toContain('role="switch"')
+    expect(page).toContain('<SkillModeControl')
+    expect(modeControl).toContain('role="radiogroup"')
+    expect(modeControl).toContain('role="radio"')
+    expect(modeControl).toContain("event.key === 'ArrowRight'")
+    expect(modeControl).toContain("event.key === 'ArrowLeft'")
+    expect(modeControl).toContain("event.key === 'Home'")
+    expect(modeControl).toContain("event.key === 'End'")
     expect(modals.match(/role="dialog"/g)?.length).toBe(2)
     expect(modals.match(/aria-modal="true"/g)?.length).toBe(2)
     expect(modals).toContain("event.key !== 'Tab'")
@@ -51,7 +58,7 @@ describe('skills page interaction contract', () => {
     expect(modals).toContain('requestAnimationFrame(() =>')
     expect(page).toContain("setTimeout(() => document.getElementById('sk-create-btn')?.focus(), 0)")
     expect(modals).toContain("document.getElementById(returnFocusId)?.focus()")
-    expect(styles).toContain('.sk-row-check:focus-visible')
+    expect(styles).toContain('.sk-mode-btn:focus-visible')
   })
 
   test('busy states prevent duplicate mutations and cannot be dismissed mid-install', () => {
@@ -86,6 +93,7 @@ describe('skills page interaction contract', () => {
 
   test('host boundaries reject malformed toggles and isolate invalid skill metadata', () => {
     expect(skillService).toContain("typeof payload.enabled !== 'boolean'")
+    expect(skillService).toContain("mode must be auto, manual, or off")
     expect(skillService).toContain("dependencyStatus: parseError ? 'invalid'")
     expect(marketService).toContain("dependencyStatus: 'invalid'")
     expect(marketService).toContain("parseError = 'Skill catalog entry has no SKILL.md'")

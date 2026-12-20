@@ -104,7 +104,7 @@
    背景 wash——比卡片网格更轻，扫视密度更高。 */
 .sk-row-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
   gap: 2px 20px;
 }
 
@@ -175,17 +175,15 @@
 }
 
 .sk-row-actions {
-  display: flex;
+  display: none;
   align-items: center;
   flex: 0 0 auto;
   gap: 6px;
-  opacity: 0;
-  transition: opacity var(--transition);
 }
 
 :global(.sk-row):hover .sk-row-actions,
 :global(.sk-row):focus-within .sk-row-actions {
-  opacity: 1;
+  display: flex;
 }
 
 .sk-row-actions :global(.btn-xs) svg {
@@ -194,6 +192,112 @@
 }
 
 /* 对勾启停（role=switch）：亮 = 已启用，淡 = 已停用；hover 给浅 wash 提示可点。 */
+/* 三态调用方式分段控件（自动 / 手动 / 关闭），浅深色均保持清晰对比。 */
+.sk-mode-group {
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(0, auto));
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  height: 26px;
+  padding: 2px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--fg) 8%, var(--bg));
+}
+
+.sk-mode-group-modal {
+  height: 28px;
+}
+
+:global([data-theme="dark"]) .sk-mode-group {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, #000000 38%, var(--bg));
+}
+
+.sk-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 100%;
+  padding: 0 7px;
+  border: none;
+  border-radius: calc(var(--radius-xs) - 2px);
+  background: transparent;
+  color: color-mix(in srgb, var(--fg) 62%, transparent);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.sk-mode-group-modal .sk-mode-btn {
+  padding: 0 9px;
+  font-size: var(--text-caption);
+}
+
+.sk-mode-btn:hover:not(.sk-mode-btn-active):not(:disabled) {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+:global([data-theme="dark"]) .sk-mode-btn:hover:not(.sk-mode-btn-active):not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sk-mode-btn:focus-visible {
+  outline: 2px solid var(--input-focus, var(--fg-tertiary));
+  outline-offset: -1px;
+}
+
+.sk-mode-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.sk-mode-btn-active {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-weight: var(--weight-semibold);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 1px color-mix(in srgb, var(--fg) 10%, transparent);
+}
+
+:global([data-theme="dark"]) .sk-mode-btn-active {
+  background: color-mix(in srgb, var(--fg) 16%, var(--bg-elevated));
+  color: var(--fg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.sk-mode-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex: 0 0 5px;
+  background: transparent;
+  transition: background 140ms ease;
+}
+
+.sk-mode-btn-active[data-mode="auto"] .sk-mode-dot {
+  background: var(--status-ok);
+}
+
+.sk-mode-btn-active[data-mode="manual"] .sk-mode-dot {
+  background: var(--status-attn);
+}
+
+.sk-mode-btn-active[data-mode="off"] .sk-mode-dot {
+  background: var(--fg-tertiary);
+}
+
+:global(.sk-row)[data-skill-mode="off"] .sk-row-open {
+  opacity: 0.6;
+}
+
 .sk-row-check {
   display: inline-flex;
   align-items: center;
@@ -254,7 +358,7 @@
     }
 
   .sk-row-actions {
-      opacity: 1;
+      display: flex;
     }
 }
 
@@ -335,7 +439,7 @@
 }
 
 .sk-row-actions-visible {
-  opacity: 1;
+  display: flex;
 }
 
 .sk-version {

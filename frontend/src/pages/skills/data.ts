@@ -1,7 +1,7 @@
 // 技能页数据缓存层（迁自 js/pages/skills.js）：并行拉取 + promise 去重 +
 // 空闲预热 + 安装/更新/启停的缓存原位标记。模块级状态与旧版语义一致。
 import { skillErrorText, unpackBuiltinSkillsReply } from './builtin-reply'
-import { normalizeMarketKey, type SkillItem } from './localize'
+import { normalizeMarketKey, type SkillInvocationMode, type SkillItem } from './localize'
 
 const w = () => window as any
 
@@ -104,16 +104,22 @@ export function consumeInstalledStale(): boolean {
 }
 export function isInstalledStale(): boolean { return installedStale }
 
-export function updateCachedSkillEnabled(skillName: string, enabled: boolean): void {
+export function updateCachedSkillMode(skillName: string, mode: SkillInvocationMode): void {
   if (!cache) return
   const target = normalizeMarketKey(skillName)
   for (const list of [cache.installed, cache.market, cache.builtin]) {
     for (const skill of list) {
       if (normalizeMarketKey(skill?.dirName || skill?.name) === target) {
-        ;(skill as any).userEnabled = enabled
+        skill.invocationMode = mode
+        skill.userEnabled = mode !== 'off'
+        skill.disableModelInvocation = mode === 'manual'
       }
     }
   }
+}
+
+export function updateCachedSkillEnabled(skillName: string, enabled: boolean): void {
+  updateCachedSkillMode(skillName, enabled ? 'auto' : 'off')
 }
 
 /** 远程搜索/分页把新目录页并进缓存。 */

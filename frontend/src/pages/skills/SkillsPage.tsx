@@ -12,16 +12,17 @@ import { canCancelPluginOperation, compactStageLabelKey, compactTransferSummary 
 import { rawIconHtml } from '../../components/Icon'
 import {
   getSkillBrandTile, getSkillCategory, getSkillIconName, getSkillSearchValuesLocal, groupSkillsByCategory,
-  localizeSkillDescription, localizeSkillName, renderLineIcon, skillCategoryLabel, skillGlyphSvg,
+  localizeSkillDescription, localizeSkillName, renderLineIcon, resolveClientSkillMode, skillCategoryLabel, skillGlyphSvg,
   skillEmojiBrickHtml, skillEmojiGlyphHtml, skillLogoBrickHtml, skillLogoImgHtml, skillRemoteIconHtml,
-  normalizeMarketKey, sortSkillsByName, type SkillItem,
+  normalizeMarketKey, sortSkillsByName, type SkillInvocationMode, type SkillItem,
 } from './localize'
 import {
   appendMarketToCache, consumeInstalledStale, getSkillsCache, invalidateSkillsDataCache,
   isInstalledStale, loadSkillsData, marketCursor, marketIsRemote, markInstalledCacheStale,
-  markSkillInstalledInCache, markSkillUpdatedInCache, replaceMarketInCache, updateCachedSkillEnabled,
+  markSkillInstalledInCache, markSkillUpdatedInCache, replaceMarketInCache, updateCachedSkillMode,
 } from './data'
 import { SkillSourceModal, SkillUploadModal } from './modals'
+import { SkillModeControl } from './SkillModeControl'
 import styles from './skills.module.css'
 import { SkillPreviewModal } from './SkillPreviewModal'
 
@@ -385,7 +386,7 @@ export function SkillsPage() {
   const [installedContextLoading, setInstalledContextLoading] = useState(false)
   const [actionBusy, setActionBusy] = useState<Set<string>>(new Set())
   const [view, setView] = useState<'market' | 'installed'>('market')
-  const [filter, setFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
+  const [filter, setFilter] = useState<'all' | 'auto' | 'manual' | 'off'>('all')
   const [category, setCategory] = useState('all')
   const [search, setSearch] = useState('')
   const [scope, setScope] = useState('global')
@@ -633,22 +634,26 @@ export function SkillsPage() {
     }
   }
 
-  const toggleSkill = async (skill: SkillItem) => {
+  const setSkillMode = async (skill: SkillItem, nextMode: SkillInvocationMode) => {
     const dirName = String(skill.dirName || skill.name || '')
     if (!dirName) return
-    const nextEnabled = !skill.userEnabled
+    const nextEnabled = nextMode !== 'off'
     await runRowAction(`toggle:${dirName}`, async () => {
       try {
-        const result = await w().klaus.skills.toggle(dirName, nextEnabled)
+        const result = await w().klaus.skills.toggle(dirName, nextEnabled, nextMode)
         if (result?.saved === true) {
-          updateCachedSkillEnabled(dirName, nextEnabled)
+          updateCachedSkillMode(dirName, nextMode)
           showToast(t('skills_saved_reload_failed'))
           await reload()
           return
         }
         requireVoidOrOk(result, t('skills_invalid_response'))
-        updateCachedSkillEnabled(dirName, nextEnabled)
-        showToast(nextEnabled ? t('settings_skills_on') : t('settings_skills_off'))
+        updateCachedSkillMode(dirName, nextMode)
+        showToast(nextMode === 'auto'
+          ? t('skills_mode_auto_toast')
+          : nextMode === 'manual'
+            ? t('skills_mode_manual_toast')
+            : t('settings_skills_off'))
         await reload()
       } catch (err: any) {
         showToast(t('toast_error_prefix') + errorText(err, t('toast_unknown')))
@@ -767,7 +772,15 @@ export function SkillsPage() {
     if (item.source === 'builtin') return item
     const installed = skillKeys(item).map(key => installedByKey.get(key)).find(Boolean)
     if (!installed && !item.installed) return item
-    return { ...item, installed: true, path: installed?.path, userEnabled: installed?.userEnabled ?? true, userInvocable: installed?.userInvocable ?? item.userInvocable }
+    return {
+      ...item,
+      installed: true,
+      path: installed?.path,
+      userEnabled: installed?.userEnabled ?? true,
+      invocationMode: installed?.invocationMode,
+      disableModelInvocation: installed?.disableModelInvocation ?? item.disableModelInvocation,
+      userInvocable: installed?.userInvocable ?? item.userInvocable,
+    }
   }
   const enrichedMarket = (snap?.market ?? []).map(enrichMarket)
   const previewSkill = preview && (preview.view === 'market'
@@ -775,7 +788,7 @@ export function SkillsPage() {
     : enrichedInstalled.find(item => item.root === preview.skill.root && skillSlug(item) === skillSlug(preview.skill)) ?? preview.skill)
   const baseList = view === 'market' ? enrichedMarket : enrichedInstalled
   const enabledFiltered = view === 'installed'
-    ? baseList.filter(s => (filter === 'enabled' ? s.userEnabled : filter === 'disabled' ? !s.userEnabled : true))
+    ? baseList.filter(s => (filter === 'all' ? true : resolveClientSkillMode(s) === filter))
     : baseList
   // 本地搜索（远程搜索直接改写 market 数据，这里不再二次过滤远程档）
   const searchApplies = !(view === 'market' && marketIsRemote)
@@ -851,11 +864,12 @@ export function SkillsPage() {
     const select = w().klsSelect.bind(host, {
       items: [
         { value: 'all', i18nKey: 'skills_filter_all' },
-        { value: 'enabled', i18nKey: 'skills_filter_enabled' },
-        { value: 'disabled', i18nKey: 'skills_filter_disabled' },
+        { value: 'auto', i18nKey: 'skills_filter_auto' },
+        { value: 'manual', i18nKey: 'skills_filter_manual' },
+        { value: 'off', i18nKey: 'skills_filter_disabled' },
       ],
       value: filter,
-      onChange: (v: 'all' | 'enabled' | 'disabled') => setFilter(v),
+      onChange: (v: 'all' | 'auto' | 'manual' | 'off') => setFilter(v),
     })
     return () => select?.destroy?.()
   }, [bodyHtml, view])
@@ -1124,12 +1138,14 @@ export function SkillsPage() {
               const summary = compactTransferSummary(operation, t)
               const versionText = skillVersionText(s)
               const rowBusy = transferPending || actionBusy.has(`toggle:${dirName}`) || actionBusy.has(`uninstall:${scope}:${dirName}`)
+              const mode = resolveClientSkillMode(s)
               const tile = getSkillBrandTile(s)
               return (
                 <div key={dirName || skillName} className={styles['sk-row-wrap']}>
                   <div
                     className="sk-row"
                     data-skill-key={dirName}
+                    data-skill-mode={mode}
                     data-name={skillName}
                     data-category={getSkillCategory(s)}
                     aria-busy={rowBusy ? 'true' : 'false'}
@@ -1185,7 +1201,7 @@ export function SkillsPage() {
                         </>
                       )}
                       {!transferPending && s.userInvocable && dirName && (
-                        <button className="btn-xs" disabled={rowBusy} onClick={() => useSkill(s, skillOwningRoot(s), scopedWorkspaceId)}>{t('slash_commands_use')}</button>
+                        <button className="btn-xs" disabled={rowBusy || mode === 'off'} onClick={() => useSkill(s, skillOwningRoot(s), scopedWorkspaceId)}>{t('slash_commands_use')}</button>
                       )}
                       {!transferPending && s.source === 'installed' && (
                         <button
@@ -1196,14 +1212,11 @@ export function SkillsPage() {
                         />
                       )}
                     </div>
-                    <button
-                      className={`${styles['sk-row-check']} ${s.userEnabled ? 'on' : ''}`}
-                      role="switch"
-                      aria-checked={s.userEnabled ? 'true' : 'false'}
-                      aria-label={`${s.userEnabled ? t('skills_disable_action') : t('skills_enable_action')}: ${skillName}`}
+                    <SkillModeControl
+                      skillName={skillName}
+                      mode={mode}
                       disabled={!dirName || rowBusy}
-                      onClick={() => { void toggleSkill(s) }}
-                      dangerouslySetInnerHTML={{ __html: rawIconHtml('check') }}
+                      onChange={(nextMode) => { void setSkillMode(s, nextMode) }}
                     />
                   </div>
                   <ExtensionInlineProgressBar
@@ -1226,7 +1239,7 @@ export function SkillsPage() {
           iconHtml={skillTileHtml(s)} health={<SkillHealthBadge skill={s} tooltip={false} />}
           marketOrigin={preview.view === 'market'} installed={preview.view === 'installed' || !!s.installed} busy={acquisitionPending(operation)}
           install={<MarketInstallBtn skill={s} operation={operation} preview onChanged={() => { void refreshPage() }} onCancel={() => { void cancelSkillTransfer(s) }} />}
-          onClose={() => setPreview(undefined)} onToggle={() => toggleSkill(s)} onUninstall={() => uninstallSkill(s, preview.root)}
+          onClose={() => setPreview(undefined)} onModeChange={(nextMode) => setSkillMode(s, nextMode)} onUninstall={() => uninstallSkill(s, preview.root)}
           onTry={() => useSkill(s, preview.root, preview.workspaceId)}
           onOpenWindow={() => openSkillWindow(String(s.dirName || s.name || ''), preview.root)}
           onUpdate={!preview.root && s.hasUpdate ? () => { void performSkillUpdate(s, t, () => { void refreshPage() }) } : undefined} />

@@ -726,7 +726,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "toggle",
         "channel": "skills:toggle",
-        "args": "{ name: string, enabled: boolean }",
+        "args": "{ name: string, enabled?: boolean, mode?: 'auto' | 'manual' | 'off' } — omit mode for legacy enabled boolean; manual hides the skill from model prompts while keeping /skill invocation",
         "confirm": false,
         "currentSession": false
       },
