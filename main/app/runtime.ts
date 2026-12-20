@@ -1328,7 +1328,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
     },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
-    onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info),
+    onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info) ?? false,
     authorizeBotUnattendedFollowUp: (botId, callerId, targetId) =>
       bots ? bots.authorizeUnattendedWorkerFollowUp(botId, callerId, targetId) : { allowed: false },
     remote: {

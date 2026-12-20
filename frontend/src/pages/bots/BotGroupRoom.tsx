@@ -35,11 +35,14 @@ import { FieldInfoButton } from './FieldInfoButton'
 import {
   createBotGroupAndOpen,
   findBotById,
+  findLinkedItemForDispatchedSession,
+  findTrackedWorkerForDispatchedSession,
   getBotGroupDraft,
   jumpFromBotToSession,
   loadBotGroupRoom,
   openBotCreateView,
   openBotGroupSettingsInPanel,
+  resolveBotCardStatusBadge,
   returnFromBotsCreateOverlay,
   retryBotGroupTurn,
   sendBotGroupMessage,
@@ -398,16 +401,24 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
   const waiting = Boolean(item?.waiting)
   const working = Boolean(item?.working ?? known?.isWorking)
-  const statusLabel = waiting
-    ? t('bots_card_status_waiting')
-    : working
-      ? t('bots_card_status_working')
-      : t('bots_card_status_done')
-  const statusCls = waiting
+  const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
+    ?? (!parsed.isRemote ? findLinkedItemForDispatchedSession(threadId, snap) : null)
+  const trackedWorker = findTrackedWorkerForDispatchedSession(sessionKey, snap)
+    ?? (!parsed.isRemote ? findTrackedWorkerForDispatchedSession(threadId, snap) : null)
+  const statusBadge = resolveBotCardStatusBadge({
+    waiting,
+    working,
+    linkedItem,
+    trackedWorker,
+  })
+  const statusLabel = t(statusBadge.labelKey)
+  const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
     ? styles.statusWaiting
-    : working
+    : statusBadge.kind === 'working'
       ? styles.statusWorking
-      : styles.statusDone
+      : statusBadge.kind === 'failed'
+        ? styles.statusFailed
+        : styles.statusDone
 
   return (
     <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={sessionKey}>

@@ -890,6 +890,15 @@ export class BotWorkerLifecycleStore {
     return this.workerByThreadId.get(key);
   }
 
+  hasUnreportedActiveTurn(threadIdOrSessionKey: string, hostId?: string | null): boolean {
+    const key = parseWorkerSessionKey(threadIdOrSessionKey, hostId).sessionKey;
+    if (!key) return false;
+    const worker = this.workerByThreadId.get(key);
+    const stream = this.streamingByWorker.get(key);
+    if (!worker || !stream?.turnId) return false;
+    return !worker.reportedTurnKeys.includes(stream.turnId);
+  }
+
   resolveWorkerSessionKeyForBot(botId: string, rawSessionId: string): string {
     const parsed = parseWorkerSessionKey(rawSessionId);
     if (!parsed.sessionKey) return '';

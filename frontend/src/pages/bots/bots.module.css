@@ -1703,6 +1703,11 @@
   color: var(--fg-secondary);
 }
 
+.statusFailed {
+  background: color-mix(in srgb, var(--status-err, #d93025) 14%, transparent);
+  color: var(--status-err, #d93025);
+}
+
 .taskActions {
   display: flex;
   align-items: center;

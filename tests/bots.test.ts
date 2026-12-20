@@ -4788,6 +4788,192 @@ test('decisions settle once and worker progress survives a steer, restart and se
   }
 });
 
+test('Steered follow-up after terminal failure re-arms wakeup, avoids duplicate reconcile notes, guards late acks, and logs skipped wakeups', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-bot-steered-rearm-'));
+  const deliveries: string[] = [];
+  const logs: string[] = [];
+  let nowMs = 1_750_000_000_000;
+  let remoteSendHandler: (hostId: string, args: Record<string, Json>) => Promise<Record<string, Json>> = async (hostId, args) => ({
+    ok: true,
+    threadId: String(args.threadId || ''),
+    hostId,
+    delivered: 'steered',
+    messageId: 'steer-turn-2',
+  });
+  const sessionsMock = {
+    async request() { throw new Error('unexpected request'); },
+    async listSessions() { return []; },
+    async listArchivedSessions() { return []; },
+    async newSession() { return { id: 'home-steer' }; },
+    async forkSession() { return { id: 'fork-steer' }; },
+    async rename() { return null; },
+    async setPinned() { return { ok: true }; },
+    async setArchived() { return { ok: true }; },
+    async directory() { return root; },
+    async retireSession() { return null; },
+    isSessionWorking() { return false; },
+    async deliverDelegation(_targetId: string, request: DelegationDeliveryRequest) {
+      deliveries.push(request.text);
+      return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+    },
+  };
+  const bots = new BotsService({
+    configRoot: root,
+    now: () => nowMs,
+    log: message => { logs.push(message); },
+    sessions: sessionsMock,
+    remoteWorkers: {
+      setBackgroundWatchHosts() {},
+      hostStatus: () => 'online',
+      knownHostName: () => 'Remote-Win',
+      readThread: async () => { throw new Error('not used'); },
+      listPendingInteractions: async () => [],
+      interruptSession: async () => {},
+    },
+  });
+  try {
+    const bot = bots.get('default')!;
+    const { sessionId: callerSessionId } = await bots.ensureHomeSession(bot.id);
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      now: () => nowMs,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+      onBotThreadFollowUp: (botId, info) => bots.recordWorkerFollowUp(botId, info),
+      remote: {
+        async discover() {
+          return {
+            localHostId: 'local-host',
+            hosts: [
+              { id: 'remote-win', name: 'Remote-Win', status: 'online', platform: 'win32', appVersion: '0.8.12', lastSeenAt: nowMs, features: { threadCommunication: 1 } },
+            ],
+          };
+        },
+        async request(hostId, operation, args) {
+          if (operation === 'send_message_to_thread') return remoteSendHandler(hostId, args);
+          return { ok: true };
+        },
+      },
+      stageAttachment: async () => { throw new Error('not used'); },
+      verifyRemoteAttachment: async () => { throw new Error('not used'); },
+      projectRoots: () => [],
+      createWorktree: async () => { throw new Error('not used'); },
+      projects: async () => [],
+    });
+
+    const key = workerSessionKey('job-rearm', 'remote-win');
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId,
+      hostId: 'remote-win',
+      hostName: 'Remote-Win',
+      threadId: 'job-rearm',
+      prompt: 'Run Turn 1',
+      title: 'Rearm job',
+    });
+    const push = (turnId: string, event: Record<string, Json>) => bots.observePushChannel('remote-desktop:event', {
+      hostId: 'remote-win',
+      channel: 'chat:event:batch',
+      args: [[{ sessionId: 'job-rearm', turnId, ...event }]],
+    });
+
+    // 1. Turn 1 fails with stream idle timeout -> wakes Bot, item becomes needs_you with one failure note.
+    push('turn-1', { type: 'api_error', terminal: true, error: 'stream idle timeout after 90s' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 1);
+    const afterTurn1 = bots.workerLifecycle.ownerForWorker(key)!;
+    assert.equal(afterTurn1.status, 'failed');
+    assert.equal(afterTurn1.awaitingBotWakeup, false);
+    const genAfterTurn1 = afterTurn1.turnGeneration;
+    const itemAfterTurn1 = bots.listItems(bot.id).find(item => item.linkedSessionIds.includes(key))!;
+    assert.equal(itemAfterTurn1.status, 'needs_you');
+    const timeoutNotesAfterTurn1 = itemAfterTurn1.notes.filter(note => /idle timeout|超时/i.test(note.text)).length;
+    assert.equal(timeoutNotesAfterTurn1, 1);
+
+    // 2. Remote Turn 2 has already started; Bot sends a follow-up AFTER Turn 1 terminated and gets `delivered: "steered"`.
+    nowMs += 10_000;
+    const callerCtx = { sessionId: callerSessionId, unattended: false, signal: new AbortController().signal, assertCurrent() {} };
+    const steeredRes = await threadTools.execute('send_message_to_thread', {
+      hostId: 'remote-win',
+      threadId: 'job-rearm',
+      prompt: 'Continue Turn 2 checks',
+    }, callerCtx) as { contentItems: Array<{ text: string }> };
+    const steeredPayload = JSON.parse(steeredRes.contentItems[0]!.text) as { ok: boolean; delivered: string; followUp?: { notice?: string } };
+    assert.equal(steeredPayload.ok, true);
+    assert.equal(steeredPayload.delivered, 'steered');
+    assert.match(steeredPayload.followUp?.notice ?? '', /Do NOT call wait_threads/i);
+
+    const rearmed = bots.workerLifecycle.ownerForWorker(key)!;
+    assert.equal(rearmed.status, 'working');
+    assert.equal(rearmed.awaitingBotWakeup, true);
+    assert.equal(rearmed.turnGeneration, genAfterTurn1 + 1);
+
+    // 3. Reconciling activity must keep the item `working` and must NOT append duplicate timeout notes.
+    const act = await bots.activity({ id: bot.id });
+    const itemAfterReconcile = act.items.find(item => item.id === itemAfterTurn1.id)!;
+    assert.equal(itemAfterReconcile.status, 'working');
+    assert.equal(itemAfterReconcile.question, null);
+    assert.equal(itemAfterReconcile.notes.filter(note => /idle timeout|超时/i.test(note.text)).length, 1);
+
+    // 4. Turn 2 completes -> coordinator is woken a second time.
+    push('turn-2', { type: 'message_complete', phase: 'final_answer', text: 'Turn 2 finished cleanly.' });
+    push('turn-2', { type: 'done' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(deliveries.length, 2);
+    assert.match(deliveries[1]!, /Turn 2 finished cleanly/);
+    assert.equal(bots.workerLifecycle.ownerForWorker(key)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(item => item.id === itemAfterTurn1.id)?.status, 'done');
+
+    // 5. Same-millisecond / frozen-clock steer with an unreported active Turn 2 push still re-arms.
+    const frozenAt = bots.workerLifecycle.ownerForWorker(key)!.updatedAt;
+    nowMs = frozenAt;
+    push('turn-3', { type: 'stream_mode', mode: 'requesting' });
+    const armedFromNewTurn = bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId,
+      hostId: 'remote-win',
+      hostName: 'Remote-Win',
+      threadId: 'job-rearm',
+      prompt: 'Steer into already pushed Turn 3',
+      steered: true,
+      requestedAt: frozenAt,
+      messageId: 'steer-turn-3',
+    });
+    assert.equal(armedFromNewTurn, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(key)?.awaitingBotWakeup, true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(key)?.status, 'working');
+
+    // 6. Late steer ack sent BEFORE Turn 3 terminated is ignored, returns false, and omits auto-wakeup promise.
+    remoteSendHandler = async (hostId, args) => {
+      nowMs += 500;
+      push('turn-3', { type: 'api_error', terminal: true, error: 'turn 3 failed before ack returned' });
+      return { ok: true, threadId: String(args.threadId || ''), hostId, delivered: 'steered', messageId: 'late-steer-turn-3' };
+    };
+    deliveries.length = 0;
+    const lateRes = await threadTools.execute('send_message_to_thread', {
+      hostId: 'remote-win',
+      threadId: 'job-rearm',
+      prompt: 'Late steer into Turn 3',
+    }, callerCtx) as { contentItems: Array<{ text: string }> };
+    const latePayload = JSON.parse(lateRes.contentItems[0]!.text) as { ok: boolean; followUp?: { notice?: string } };
+    assert.equal(latePayload.ok, true);
+    assert.doesNotMatch(latePayload.followUp?.notice ?? '', /Do NOT call wait_threads/i);
+    assert.match(latePayload.followUp?.notice ?? '', /was not armed/i);
+    assert.equal(bots.workerLifecycle.ownerForWorker(key)?.status, 'failed');
+    assert.equal(bots.workerLifecycle.ownerForWorker(key)?.awaitingBotWakeup, false);
+    assert.ok(logs.some(entry => entry.includes('bot worker steered follow-up ignored as late ack') && entry.includes(key)));
+
+    // 7. Untracked Turn 4 completion logs a structured skip diagnostic instead of dropping silently.
+    push('turn-4', { type: 'message_complete', phase: 'final_answer', text: 'Untracked Turn 4 done.' });
+    push('turn-4', { type: 'done' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(logs.some(entry => entry.includes('bot worker wakeup skipped') && entry.includes(`worker=${key}`) && entry.includes('threadId=job-rearm') && entry.includes('reason=awaiting_bot_wakeup_false')));
+  } finally {
+    await bots.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Cross-device Bot Worker registration, composite key isolation, legacy migration, remote push wakeups, idempotent dedup, follow-up re-arming, and unattended refusal', async () => {
   const root = mkdtempSync(join(tmpdir(), 'klaus-bots-remote-workers-'));
   let seq = 0;

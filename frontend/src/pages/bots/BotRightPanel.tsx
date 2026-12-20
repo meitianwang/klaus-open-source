@@ -2021,6 +2021,7 @@ function BotChatsTabContent({
         || displayStatus === 'waiting'
         || displayStatus === 'rate_waiting'
         || displayStatus === 'needs_you'
+        || displayStatus === 'failed'
       if (statusFilter === 'active' && !isActiveRow) return false
       if (statusFilter === 'done' && isActiveRow) return false
       return matchesText([row.title, row.channelName, row.projectName, row.gitBranch, row.botName, row.hostName, row.hostId])
@@ -2088,14 +2089,20 @@ function BotChatsTabContent({
                         ? t('bots_item_status_waiting')
                         : displayStatus === 'working'
                           ? t('bots_card_status_working')
-                          : displayStatus === 'canceled'
-                            ? t('bots_item_status_canceled')
-                            : t('bots_card_status_done')
+                          : displayStatus === 'failed'
+                            ? t('bots_card_status_failed')
+                            : displayStatus === 'stopped'
+                              ? t('bots_card_status_stopped')
+                              : displayStatus === 'canceled'
+                                ? t('bots_item_status_canceled')
+                                : t('bots_card_status_done')
                   const statusCls = displayStatus === 'waiting' || displayStatus === 'needs_you' || isRateWaiting
                     ? styles.statusWaiting
                     : displayStatus === 'working'
                       ? styles.statusWorking
-                      : styles.statusDone
+                      : displayStatus === 'failed'
+                        ? styles.statusFailed
+                        : styles.statusDone
                   const remoteHostLabel = row.hostId && isRemoteWorkerHostId(row.hostId)
                     ? `${row.hostName || row.hostId}${row.remoteOffline ? ` (${t('bots_remote_host_offline')})` : ''}`
                     : null

@@ -242,4 +242,71 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
     winAny().klausJumpToChatSessionFromBot(remoteKey)
     expect(jumpedTargets).toEqual([remoteKey])
   })
+
+  it('renders working, waiting, done, failed, and stopped execution card status labels in zh and en', async () => {
+    const { refreshBotActivity, resolveBotCardStatusBadge, resolveDispatchedSessionDisplayStatus } = await import('./store')
+    const { renderBotCreatedThreadListHtml } = await import('./BotsPage')
+
+    const makeWorker = (id: string, status: 'working' | 'needs_input' | 'done' | 'failed' | 'stopped') => ({
+      id,
+      threadId: id,
+      hostId: 'local',
+      hostName: null,
+      title: `Task ${status}`,
+      workdir: '/Users/dev/project',
+      status,
+      awaitingBotWakeup: status === 'working' || status === 'needs_input',
+      lastSummary: null,
+      pendingQuestion: null,
+      remoteOffline: false,
+      updatedAt: 5_000,
+    })
+
+    const origActivity = winAny().klaus.bots.activity
+    const origLang = winAny().currentLang
+    winAny().klaus.bots.activity = async () => ({
+      botId: 'default',
+      paused: false,
+      items: [],
+      trackedWorkers: [
+        makeWorker('w-working', 'working'),
+        makeWorker('w-waiting', 'needs_input'),
+        makeWorker('w-done', 'done'),
+        makeWorker('w-failed', 'failed'),
+        makeWorker('w-stopped', 'stopped'),
+      ],
+      automations: [],
+      recentDigests: [],
+    })
+    try {
+      await refreshBotActivity('default')
+      expect(resolveBotCardStatusBadge({ trackedWorker: { status: 'working' }, working: true }).labelKey).toBe('bots_card_status_working')
+      expect(resolveBotCardStatusBadge({ trackedWorker: { status: 'needs_input' } }).labelKey).toBe('bots_card_status_waiting')
+      expect(resolveBotCardStatusBadge({ trackedWorker: { status: 'done' } }).labelKey).toBe('bots_card_status_done')
+      expect(resolveBotCardStatusBadge({ trackedWorker: { status: 'failed' } }).labelKey).toBe('bots_card_status_failed')
+      expect(resolveBotCardStatusBadge({ trackedWorker: { status: 'stopped' } }).labelKey).toBe('bots_card_status_stopped')
+
+      expect(resolveDispatchedSessionDisplayStatus({ id: 'w-failed', botId: 'default', working: false, waiting: false })).toBe('failed')
+      expect(resolveDispatchedSessionDisplayStatus({ id: 'w-stopped', botId: 'default', working: false, waiting: false })).toBe('stopped')
+
+      winAny().currentLang = 'zh'
+      const zhHtml = renderBotCreatedThreadListHtml(['w-working', 'w-waiting', 'w-done', 'w-failed', 'w-stopped'])
+      expect(zhHtml).toContain('进行中')
+      expect(zhHtml).toContain('等你确认')
+      expect(zhHtml).toContain('已完成')
+      expect(zhHtml).toContain('执行失败')
+      expect(zhHtml).toContain('已停止')
+
+      winAny().currentLang = 'en'
+      const enHtml = renderBotCreatedThreadListHtml(['w-working', 'w-waiting', 'w-done', 'w-failed', 'w-stopped'])
+      expect(enHtml).toContain('In progress')
+      expect(enHtml).toContain('Needs attention')
+      expect(enHtml).toContain('Completed')
+      expect(enHtml).toContain('Failed')
+      expect(enHtml).toContain('Stopped')
+    } finally {
+      winAny().klaus.bots.activity = origActivity
+      winAny().currentLang = origLang
+    }
+  })
 })

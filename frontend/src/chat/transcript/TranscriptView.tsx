@@ -4706,10 +4706,14 @@ function BotHomeEmptyState({ sessionId }: { sessionId: string }) {
                     ? t('bots_item_status_waiting')
                     : displayStatus === 'working'
                       ? t('bots_card_status_working')
-                      : displayStatus === 'canceled'
-                        ? t('bots_item_status_canceled')
-                        : t('bots_card_status_done')
-              const statusTone = displayStatus === 'waiting' || displayStatus === 'needs_you' || displayStatus === 'rate_waiting'
+                      : displayStatus === 'failed'
+                        ? t('bots_card_status_failed')
+                        : displayStatus === 'stopped'
+                          ? t('bots_card_status_stopped')
+                          : displayStatus === 'canceled'
+                            ? t('bots_item_status_canceled')
+                            : t('bots_card_status_done')
+              const statusTone = displayStatus === 'waiting' || displayStatus === 'needs_you' || displayStatus === 'rate_waiting' || displayStatus === 'failed'
                 ? 'waiting'
                 : displayStatus === 'working'
                   ? 'working'

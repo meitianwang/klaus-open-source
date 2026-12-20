@@ -145,6 +145,8 @@ export interface ThreadToolsDeps {
    * be worse than refusing: the switch would look like it did nothing.
    */
   enabled?(): boolean;
+  /** Optional clock override for follow-up send timestamps (defaults to `Date.now`). */
+  now?(): number;
   /** Optional Bot attribution stamped on conversations created from a Bot home chat. */
   botAttribution?(callerSessionId: string): {
     botId: string;
@@ -185,8 +187,9 @@ export interface ThreadToolsDeps {
     workdir?: string;
     unattended?: boolean;
     steered?: boolean;
+    requestedAt?: number;
     messageId?: string;
-  }): void;
+  }): boolean | void;
   /**
    * Optional scoped allowlist check permitting a scheduled Bot run to send bounded
    * follow-ups exclusively to local Worker conversations previously dispatched by the same Bot.
@@ -861,8 +864,15 @@ function readResultAction(threadId: string, hostId?: string): JsonObject {
 }
 
 /** Delivery stays nonblocking so a coordinator can start all recipients before collecting results. */
-function deliveryFollowUp(threadId: string, hostId: string, coordinatorBotCaller = false): JsonObject {
+function deliveryFollowUp(threadId: string, hostId: string, coordinatorBotCaller = false, trackingArmed = true): JsonObject {
   if (coordinatorBotCaller) {
+    if (!trackingArmed) {
+      return {
+        notice: hostId === 'local'
+          ? 'Follow-up delivered to the Worker conversation, but automatic wakeup tracking was not armed for this delivery. Do not assume the host will wake this Bot when the Worker finishes; report honestly or check status with wait_threads/read_thread if a result is still needed.'
+          : 'Follow-up delivered to the remote Worker conversation, but automatic wakeup tracking was not armed for this delivery. Do not assume the host will wake this Bot when the remote Worker finishes; report honestly or check status with wait_threads/read_thread if a result is still needed.',
+      };
+    }
     return {
       notice: hostId === 'local'
         ? 'Follow-up delivered to the Worker conversation. Do NOT call wait_threads or poll in a loop — confirm to the user and end your turn now; the host automatically wakes this Bot when the Worker completes, errors, or needs user input.'
@@ -912,6 +922,7 @@ export class ThreadToolsService {
         const { hostId } = route;
         check();
         let result: JsonObject;
+        let followUpTrackingArmed = false;
         if (hostId !== 'local' && args.tool === 'move_thread_to_project') {
           result = await this.mutateThread({ ...args, hostId }, context, check);
         } else if (hostId !== 'local') {
@@ -928,6 +939,7 @@ export class ThreadToolsService {
           if (args.tool === 'send_message_to_thread') {
             if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
             const { attachments: _paths, ...payload } = object(input);
+            const sendStartedAt = (this.deps.now ?? Date.now)();
             result = await this.remoteRequest(hostId, 'send_message_to_thread', { ...payload, ...attachmentPayload }, context, signal);
             const confirmed = result.ok === true && ['started', 'steered'].includes(String(result.delivered));
             const observed = result.ok === false && typeof result.messageId === 'string' && !!result.messageId
@@ -938,16 +950,17 @@ export class ThreadToolsService {
               // up again can let a fast Worker finish before tracking is armed.
               const peerName = route.hostName;
               try {
-                this.deps.onBotThreadFollowUp?.(botCaller.botId, {
+                followUpTrackingArmed = this.deps.onBotThreadFollowUp?.(botCaller.botId, {
                   callerSessionId: context.sessionId,
                   threadId: args.threadId,
                   hostId,
                   ...(peerName ? { hostName: peerName } : {}),
                   prompt: args.prompt,
                   steered: result.delivered === 'steered',
+                  requestedAt: sendStartedAt,
                   ...(typeof result.messageId === 'string' ? { messageId: result.messageId } : {}),
                   unattended: context.unattended,
-                });
+                }) === true;
               } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
             }
           } else if (args.tool === 'create_thread' && creation) {
@@ -977,10 +990,15 @@ export class ThreadToolsService {
               } catch { /* Never fail a confirmed remote dispatch if Bot tracking errors. */ }
             }
           } else throw new Error('This conversation operation is available only on the local host.');
-        } else result = await this.mutateThread(args, context, check, creation ?? undefined);
+        } else result = await this.mutateThread(args, context, check, creation ?? undefined, armed => { followUpTrackingArmed = armed; });
         check();
         if (args.tool === 'send_message_to_thread' && result.ok === true) {
-          result.followUp = deliveryFollowUp(args.threadId, hostId, Boolean(botCaller && (botCaller.role !== 'automation' || context.unattended)));
+          result.followUp = deliveryFollowUp(
+            args.threadId,
+            hostId,
+            Boolean(botCaller && (botCaller.role !== 'automation' || context.unattended)),
+            followUpTrackingArmed,
+          );
         } else if (args.tool === 'create_thread' && result.ok === true && typeof result.threadId === 'string' && botCaller && botCaller.role !== 'automation') {
           result.followUp = deliveryFollowUp(result.threadId, hostId, true);
         }
@@ -1505,7 +1523,8 @@ export class ThreadToolsService {
    * turn budget bounds, because each turn re-arms the next.
    */
   private async mutateThread(args: ThreadWriteArguments, context: ThreadToolContext, check: () => void,
-    creation?: { hostId: string; path?: string; workspaceId?: string }): Promise<JsonObject> {
+    creation?: { hostId: string; path?: string; workspaceId?: string },
+    onFollowUpArmed?: (armed: boolean) => void): Promise<JsonObject> {
     check();
     const caller = context.sessionId;
     const attribution = this.deps.botAttribution?.(caller) ?? null;
@@ -1547,6 +1566,7 @@ export class ThreadToolsService {
           ? persistedThinkingLevel(args.thinking)
           : undefined;
         const stampBotFollowUp = Boolean(attribution && (attribution.role !== 'automation' || context.unattended));
+        const sendStartedAt = (this.deps.now ?? Date.now)();
         const delivered = await this.deps.sessions.deliverDelegation(args.threadId, {
           // The envelope is what the recipient MODEL reads; displayText is what
           // the recipient's owner sees, so protocol markup never reaches a human.
@@ -1572,15 +1592,20 @@ export class ThreadToolsService {
           throw new Error(delivered.error);
         }
         if (stampBotFollowUp && attribution) {
-          this.deps.onBotThreadFollowUp?.(attribution.botId, {
-            callerSessionId: caller,
-            threadId: args.threadId,
-            prompt: args.prompt,
-            steered: delivered.route === 'steer',
-            messageId: delivered.messageId,
-            ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
-            ...(context.unattended ? { unattended: true } : {}),
-          });
+          let armed = false;
+          try {
+            armed = this.deps.onBotThreadFollowUp?.(attribution.botId, {
+              callerSessionId: caller,
+              threadId: args.threadId,
+              prompt: args.prompt,
+              steered: delivered.route === 'steer',
+              requestedAt: sendStartedAt,
+              messageId: delivered.messageId,
+              ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
+              ...(context.unattended ? { unattended: true } : {}),
+            }) === true;
+          } catch { /* Never fail a confirmed local follow-up if Bot tracking errors. */ }
+          onFollowUpArmed?.(armed);
         }
         return { ok: true, threadId: args.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started',
           overridesApplied: delivered.overridesApplied, archived: delivered.archived,

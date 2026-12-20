@@ -33,6 +33,7 @@ import {
   findBotById,
   findBotGroupById,
   findLinkedItemForDispatchedSession,
+  findTrackedWorkerForDispatchedSession,
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
@@ -43,6 +44,7 @@ import {
   refreshBotGroupsList,
   refreshBotsList,
   resetBotHomeChat,
+  resolveBotCardStatusBadge,
   returnFromBotsCreateOverlay,
   setBotSettingsOpenInPanel,
   syncBotPanelSurfaceState,
@@ -558,24 +560,29 @@ export function BotInlineDispatchedCard({
   const item = snap.dispatchedSessions.find(row => row.id === sessionKey)
     ?? (!parsed.isRemote ? snap.dispatchedSessions.find(row => row.id === threadId) : undefined)
   const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
-  const isRateWaiting = !item?.waiting && linkedItem?.status === 'waiting'
+    ?? (!parsed.isRemote ? findLinkedItemForDispatchedSession(threadId, snap) : null)
+  const trackedWorker = findTrackedWorkerForDispatchedSession(sessionKey, snap)
+    ?? (!parsed.isRemote ? findTrackedWorkerForDispatchedSession(threadId, snap) : null)
+  const statusBadge = resolveBotCardStatusBadge({
+    waiting: Boolean(item?.waiting),
+    working: Boolean(item?.working),
+    linkedItem,
+    trackedWorker,
+  })
+  const isRateWaiting = statusBadge.kind === 'rate_waiting'
   const resolvedHostId = parsed.isRemote ? parsed.hostId : (item?.hostId && isRemoteWorkerHostId(item.hostId) ? item.hostId : null)
   const hostLabel = resolvedHostId ? (item?.hostName || resolvedHostId) : null
 
   const title = item?.title || t('bots_card_enter_session')
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
-  const statusLabel = item?.waiting
-    ? t('bots_card_status_waiting')
-    : isRateWaiting
-      ? t('bots_item_status_waiting')
-      : item?.working
-        ? t('bots_card_status_working')
-        : t('bots_card_status_done')
-  const statusCls = item?.waiting || isRateWaiting
+  const statusLabel = t(statusBadge.labelKey)
+  const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
     ? styles.statusWaiting
-    : item?.working
+    : statusBadge.kind === 'working'
       ? styles.statusWorking
-      : styles.statusDone
+      : statusBadge.kind === 'failed'
+        ? styles.statusFailed
+        : styles.statusDone
 
   return (
     <div className={styles.inlineTaskCard} data-bot-dispatched-thread-id={sessionKey}>
@@ -648,6 +655,8 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
       ?? null
     const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
       ?? (!parsed.isRemote ? findLinkedItemForDispatchedSession(rawId, snap) : null)
+    const trackedWorker = findTrackedWorkerForDispatchedSession(sessionKey, snap)
+      ?? (!parsed.isRemote ? findTrackedWorkerForDispatchedSession(rawId, snap) : null)
     const known = (typeof window !== 'undefined'
       ? ((window as any).getKnownSessionInfo?.(sessionKey) ?? (!parsed.isRemote ? (window as any).getKnownSessionInfo?.(rawId) : null))
       : null) || null
@@ -661,21 +670,23 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
     const projectLabel = projectName || tGlobal('bots_card_regular_chat')
     const gitBranch = item?.gitBranch || (typeof known?.gitBranch === 'string' && known.gitBranch.trim() ? known.gitBranch.trim() : null)
     const waiting = Boolean(item?.waiting)
-    const isRateWaiting = !waiting && linkedItem?.status === 'waiting'
     const working = Boolean(item?.working ?? known?.isWorking)
-    const statusLabel = waiting
-      ? tGlobal('bots_card_status_waiting')
-      : isRateWaiting
-        ? tGlobal('bots_item_status_waiting')
-        : working
-          ? tGlobal('bots_card_status_working')
-          : tGlobal('bots_card_status_done')
-    const statusCls = waiting || isRateWaiting
+    const statusBadge = resolveBotCardStatusBadge({
+      waiting,
+      working,
+      linkedItem,
+      trackedWorker,
+    })
+    const isRateWaiting = statusBadge.kind === 'rate_waiting'
+    const statusLabel = tGlobal(statusBadge.labelKey)
+    const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
       ? styles.statusWaiting
-      : working
+      : statusBadge.kind === 'working'
         ? styles.statusWorking
-        : styles.statusDone
-    const enterLabel = working && !waiting && !isRateWaiting ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
+        : statusBadge.kind === 'failed'
+          ? styles.statusFailed
+          : styles.statusDone
+    const enterLabel = statusBadge.kind === 'working' ? tGlobal('bots_card_view_progress') : tGlobal('bots_card_enter_session')
     const hostAttr = resolvedHostId ? ` data-created-thread-host-id="${escapeBotCardHtml(resolvedHostId)}"` : ''
     const hostPrefixHtml = hostLabel
       ? `<span>${escapeBotCardHtml(hostLabel)}${item?.remoteOffline ? ` (${escapeBotCardHtml(tGlobal('bots_remote_host_offline'))})` : ''} · </span>`

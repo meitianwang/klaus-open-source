@@ -2396,23 +2396,40 @@ export class BotsService {
       workdir?: string | null;
       unattended?: boolean;
       steered?: boolean;
+      requestedAt?: number;
       messageId?: string;
     },
-  ): void {
+  ): boolean {
     const bot = this.get(botId);
-    if (!bot || !info.threadId || !info.callerSessionId) return;
+    if (!bot || !info.threadId || !info.callerSessionId) return false;
     const ref = parseWorkerSessionKey(info.threadId, info.hostId);
-    if (!ref.threadId || !ref.sessionKey) return;
+    if (!ref.threadId || !ref.sessionKey) return false;
     const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
       ? info.hostName.trim()
       : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
     const originGroupId = this.groups.groupForMemberSession(info.callerSessionId);
     const originChannelBinding = this.deps.channelContextForSession?.(info.callerSessionId) ?? null;
     const owner = this.workerLifecycle.ownerForWorker(ref.sessionKey);
-    // A steer belongs to the current turn. Its acknowledgement can arrive
-    // after the worker has already sent the result.
+    // A steer belongs to the turn that accepted it. Do not disturb an already
+    // armed turn (it would wipe partial stream output and activity), and ignore
+    // a late steer acknowledgement sent before the tracked turn terminated.
+    // A steer sent after termination — or once a new unreported turn is already
+    // active — confirms a fresh running turn and must re-arm wakeup tracking.
     if (info.steered && owner?.botId === bot.id && !info.unattended && owner.originSessionId === info.callerSessionId) {
-      if (owner.awaitingBotWakeup || owner.status === 'done' || owner.status === 'failed' || owner.status === 'stopped') return;
+      if (owner.awaitingBotWakeup) return true;
+      const isTerminal = owner.status === 'done' || owner.status === 'failed' || owner.status === 'stopped';
+      if (isTerminal) {
+        const sentAfterTerminal = typeof info.requestedAt === 'number'
+          && Number.isFinite(info.requestedAt)
+          && info.requestedAt > owner.updatedAt;
+        const hasNewActiveTurn = this.workerLifecycle.hasUnreportedActiveTurn(ref.sessionKey);
+        if (!sentAfterTerminal && !hasNewActiveTurn) {
+          this.deps.log?.(
+            `bot worker steered follow-up ignored as late ack (bot=${bot.id}, worker=${ref.sessionKey}, status=${owner.status}, requestedAt=${info.requestedAt ?? 'none'}, updatedAt=${owner.updatedAt})`,
+          );
+          return false;
+        }
+      }
     }
     const existingItem = this.listItems(bot.id).find(item =>
       item.purpose === 'execution' && item.linkedSessionIds.length === 1
@@ -2432,7 +2449,7 @@ export class BotsService {
       preserveOrigin: Boolean(info.unattended),
       unattended: Boolean(info.unattended),
     });
-    if (!tracked) return;
+    if (!tracked) return false;
     this.workerOwnerBySession.set(ref.sessionKey, { botId: bot.id, title: tracked.title });
     if (ref.isRemote) {
       this.syncRemoteWorkerWatches();
@@ -2450,6 +2467,7 @@ export class BotsService {
     } else {
       this.notifyChanged();
     }
+    return true;
   }
 
   authorizeUnattendedWorkerFollowUp(
@@ -3635,7 +3653,12 @@ export class BotsService {
       this.notifyChanged();
     }
 
-    if (!shouldWakeCoordinator) return;
+    if (!shouldWakeCoordinator) {
+      this.deps.log?.(
+        `bot worker wakeup skipped (bot=${worker.botId}, worker=${workerKey}, threadId=${worker.threadId}, hostId=${worker.hostId}, kind=${kind}, status=${worker.status}, turnGeneration=${worker.turnGeneration}, reason=awaiting_bot_wakeup_false)`,
+      );
+      return;
+    }
 
     const wakeupEntry: HeldWorkerWakeup = {
       workerThreadId: worker.threadId,

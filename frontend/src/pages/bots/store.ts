@@ -25,6 +25,7 @@ import type {
   BotTemplateId,
   BotTidyUpState,
   BotTone,
+  BotTrackedWorkerSummary,
   BotUpdateInput,
   BotUpNextSnapshot,
 } from '../../../../shared/bots'
@@ -1059,11 +1060,62 @@ export function findLinkedItemForDispatchedSession(
   return null
 }
 
+export function findTrackedWorkerForDispatchedSession(
+  threadId: string,
+  s: BotsClientState = state,
+): BotTrackedWorkerSummary | null {
+  if (!threadId) return null
+  for (const act of Object.values(s.activityByBotId)) {
+    const workers = act.trackedWorkers
+    if (!Array.isArray(workers)) continue
+    const found = workers.find(worker => worker.id === threadId)
+    if (found) return found
+  }
+  return null
+}
+
+export type BotCardStatusBadgeKind =
+  | 'waiting'
+  | 'rate_waiting'
+  | 'working'
+  | 'failed'
+  | 'stopped'
+  | 'done'
+
+export function resolveBotCardStatusBadge(input: {
+  waiting?: boolean
+  working?: boolean
+  linkedItem?: Pick<BotItem, 'status' | 'needsYouReason'> | null
+  trackedWorker?: Pick<BotTrackedWorkerSummary, 'status'> | null
+}): { kind: BotCardStatusBadgeKind; labelKey: string } {
+  if (input.waiting || input.trackedWorker?.status === 'needs_input') {
+    return { kind: 'waiting', labelKey: 'bots_card_status_waiting' }
+  }
+  if (input.linkedItem?.status === 'waiting' || input.trackedWorker?.status === 'waiting') {
+    return { kind: 'rate_waiting', labelKey: 'bots_item_status_waiting' }
+  }
+  if (input.working || input.trackedWorker?.status === 'working') {
+    return { kind: 'working', labelKey: 'bots_card_status_working' }
+  }
+  if (
+    input.trackedWorker?.status === 'failed'
+    || (input.linkedItem?.status === 'needs_you' && input.linkedItem.needsYouReason === 'worker_failed')
+  ) {
+    return { kind: 'failed', labelKey: 'bots_card_status_failed' }
+  }
+  if (input.trackedWorker?.status === 'stopped' || input.linkedItem?.status === 'canceled') {
+    return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
+  }
+  return { kind: 'done', labelKey: 'bots_card_status_done' }
+}
+
 export type BotDispatchedSessionDisplayStatus =
   | 'waiting'
   | 'rate_waiting'
   | 'needs_you'
   | 'working'
+  | 'failed'
+  | 'stopped'
   | 'canceled'
   | 'done'
 
@@ -1080,6 +1132,9 @@ export function resolveDispatchedSessionDisplayStatus(
     if (linkedItem.status === 'canceled') return 'canceled'
     if (linkedItem.status === 'done') return 'done'
   }
+  const trackedWorker = findTrackedWorkerForDispatchedSession(row.id, s)
+  if (trackedWorker?.status === 'failed') return 'failed'
+  if (trackedWorker?.status === 'stopped') return 'stopped'
   const automations = s.activityByBotId[row.botId]?.automations ?? []
   const matchingAuto = automations.find(a => a.lastRun?.sessionId === row.id) ?? null
   if (matchingAuto?.lastRun?.status === 'failed') return 'needs_you'
