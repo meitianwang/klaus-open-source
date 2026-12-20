@@ -3253,38 +3253,60 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
-  height: 32px;
-  padding: 2px;
+  height: 34px;
+  padding: 3px;
   box-sizing: border-box;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--fg) 4%, var(--bg));
+  background: color-mix(in srgb, var(--fg) 9%, var(--bg));
+}
+
+:global([data-theme="dark"]) .segmentedControl {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: color-mix(in srgb, #000000 38%, var(--bg));
 }
 
 .segmentBtn {
   border: none;
-  border-radius: calc(var(--radius-sm) - 2px);
+  border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--fg-secondary);
+  color: color-mix(in srgb, var(--fg) 64%, transparent);
   font-family: var(--font);
-  font-size: var(--text-xs);
+  font-size: var(--text-caption);
   font-weight: var(--weight-medium);
   cursor: pointer;
   padding: 0 8px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
-.segmentBtn:hover {
+.segmentBtn:hover:not(.segmentBtnActive) {
   color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+
+.segmentBtn:focus-visible {
+  outline: 2px solid var(--input-focus);
+  outline-offset: -2px;
 }
 
 .segmentBtnActive {
   background: var(--bg-elevated);
   color: var(--fg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  font-weight: var(--weight-semibold);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 0 0 1px color-mix(in srgb, var(--fg) 10%, transparent);
+}
+
+:global([data-theme="dark"]) .segmentBtn:hover:not(.segmentBtnActive) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:global([data-theme="dark"]) .segmentBtnActive {
+  background: color-mix(in srgb, var(--fg) 16%, var(--bg-elevated));
+  color: var(--fg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
 .drillCard {
