@@ -891,6 +891,24 @@ expose('klaus', {
     onOpenPanel: (cb: (payload: { requestId?: string; id: string; title?: string; sessionId: string }) => void) =>
       subscribe('equity-research:open-panel', cb),
   },
+  novelStudio: {
+    list: (sessionId: string) =>
+      call('novel-studio:list', { sessionId }) as Promise<{ novelWorkspaces: { id: string; title: string }[]; error?: string }>,
+    open: (id: string, sessionId: string) =>
+      call('novel-studio:open', { id, sessionId }) as Promise<{ ok?: boolean; error?: string }>,
+    openResult: (requestId: string, ok: boolean, error?: string) =>
+      call('novel-studio:open-result', { requestId, ok, error }),
+    panelShow: (id: string, sessionId: string, bounds: { x: number; y: number; width: number; height: number }) =>
+      call('novel-studio:panel-show', { id, sessionId, bounds }) as Promise<{ ok?: boolean; error?: string }>,
+    panelSetBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
+      call('novel-studio:panel-set-bounds', { bounds }) as Promise<{ ok?: boolean; error?: string }>,
+    panelHide: () => call('novel-studio:panel-hide'),
+    panelClose: () => call('novel-studio:panel-close'),
+    onOpenPanel: (cb: (payload: { requestId?: string; id: string; title?: string; sessionId: string }) => void) =>
+      subscribe('novel-studio:open-panel', cb),
+    onHostAction: (cb: (payload: { kind: 'chat-prompt' | 'open-in-files' | 'open-changes'; sessionId: string; id: string; prompt?: string; path?: string; relativePath?: string }) => void) =>
+      subscribe('novel-studio:host-action', cb),
+  },
   videoEditing: {
     list: (sessionId: string) =>
       call('video-editing:list', { sessionId }) as Promise<{ videos: { id: string; title: string }[]; error?: string }>,

@@ -142,6 +142,13 @@ declare global {
     klausActiveEquityResearchId?: () => string
     klausSuspendEquityResearchForOverlay?: () => Promise<void>
     klausResumeEquityResearchAfterOverlay?: () => Promise<void>
+    klausActivateNovelStudioPanel?: AnyFn
+    klausOpenNovelStudioPanel?: (id: string, sessionId?: string) => Promise<boolean>
+    klausHideNovelStudioPanel?: () => Promise<void>
+    klausCloseNovelStudioPanel?: AnyFn
+    klausActiveNovelStudioId?: () => string
+    klausSuspendNovelStudioForOverlay?: () => Promise<void>
+    klausResumeNovelStudioAfterOverlay?: () => Promise<void>
     KlausPanelTabs?: Record<string, AnyFn>
     KlausSideTasks?: Record<string, AnyFn>
     KlausSubagentPanel?: Record<string, AnyFn>

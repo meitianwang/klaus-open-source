@@ -9,6 +9,7 @@ const PLUGIN_LOGOS = new Map<string, string>([
   ['photo-editing@klaus-official', 'extension-logos/plugins/photo-editing.png'],
   ['motion-graphics@klaus-official', 'extension-logos/plugins/motion-graphics.png'],
   ['equity-research@klaus-official', 'extension-logos/plugins/equity-research.png'],
+  ['novel-studio@klaus-official', 'extension-logos/plugins/novel-studio.png'],
   ['iphoneuse@klaus-official', 'extension-logos/plugins/iphoneuse.png'],
 ])
 

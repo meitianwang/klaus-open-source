@@ -6,9 +6,9 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 856,
-    "registeredPush": 97,
-    "roles": 15
+    "registeredInvoke": 864,
+    "registeredPush": 99,
+    "roles": 16
   },
   "pushChannels": [
     "agents:progress",
@@ -70,6 +70,8 @@
     "model3d:render-request",
     "motion-graphics:open-panel",
     "notify:sound",
+    "novel-studio:host-action",
+    "novel-studio:open-panel",
     "onboarding-guide:updated",
     "permission:request",
     "photo-editing:open-panel",
@@ -598,6 +600,13 @@
         "motion-graphics:panel-hide",
         "motion-graphics:panel-set-bounds",
         "motion-graphics:panel-show",
+        "novel-studio:list",
+        "novel-studio:open",
+        "novel-studio:open-result",
+        "novel-studio:panel-close",
+        "novel-studio:panel-hide",
+        "novel-studio:panel-set-bounds",
+        "novel-studio:panel-show",
         "onboardingGuide:snapshot",
         "permission:pending",
         "permission:respond",
@@ -1034,6 +1043,8 @@
         "model3d:render-request",
         "motion-graphics:open-panel",
         "notify:sound",
+        "novel-studio:host-action",
+        "novel-studio:open-panel",
         "onboarding-guide:updated",
         "permission:request",
         "photo-editing:open-panel",
@@ -1201,6 +1212,16 @@
       "bundle": "bridge/equity-research-api.ts",
       "invoke": [
         "equity-research:runtime-action"
+      ],
+      "push": []
+    },
+    {
+      "role": "novel-studio",
+      "label": "novel-studio-panel",
+      "entry": "runtime/dist/index.html",
+      "bundle": "bridge/novel-studio-api.ts",
+      "invoke": [
+        "novel-studio:runtime-action"
       ],
       "push": []
     },

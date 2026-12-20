@@ -19,6 +19,7 @@ const OFFICIAL_SLUGS = [
   'model3d',
   'motion-graphics',
   'equity-research',
+  'novel-studio',
   'photo-editing',
   'ppt',
   'prototype-studio',

@@ -300,7 +300,8 @@ void (async () => {
       // 853 adds `session:unread-list` and `session:mark-read`, the cross-computer unread attention transports excluded in CONTROL_EXCLUSIONS.
       // 855 adds `klausAuth:region` and `klausAuth:setRegion` on the `account` control surface.
       // 856 adds `artifacts:unwatch-preview`, the owner file-viewer tab lifecycle cleanup channel in CONTROL_EXCLUSIONS.
-      assert.equal(channels.size, 856);
+      // 864 adds the eight `novel-studio:*` owner-panel invoke channels for Novel Studio.
+      assert.equal(channels.size, 864);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

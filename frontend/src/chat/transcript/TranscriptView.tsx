@@ -3894,6 +3894,7 @@ const VISUAL_ARTIFACT_SURFACE = {
   'photo-editing': { icon: 'tool-generate-image', readyKey: 'photo_editing_artifact_ready', createdKey: 'photo_editing_artifact_created', openKey: 'photo_editing_artifact_open', open: 'klausOpenPhotoEditingPanel' },
   'motion-graphics': { icon: 'tool-generate-video', readyKey: 'motion_graphics_artifact_ready', createdKey: 'motion_graphics_artifact_created', openKey: 'motion_graphics_artifact_open', open: 'klausOpenMotionGraphicsPanel' },
   'equity-research': { icon: 'canvas', readyKey: 'equity_research_artifact_ready', createdKey: 'equity_research_artifact_created', openKey: 'equity_research_artifact_open', open: 'klausOpenEquityResearchPanel' },
+  'novel-studio': { icon: 'canvas', readyKey: 'novel_studio_artifact_ready', createdKey: 'novel_studio_artifact_created', openKey: 'novel_studio_artifact_open', open: 'klausOpenNovelStudioPanel' },
 } as const
 
 function VisualArtifactsBlock({ sessionId, artifacts }: { sessionId: string; artifacts: VisualArtifact[] }) {

@@ -9844,7 +9844,8 @@ body.sidebar-collapsed.artifacts-maximized .artifacts-panel > .artifacts-header 
 .artifacts-panel[data-mode="design"],
 .artifacts-panel[data-mode="photo-editing"],
 .artifacts-panel[data-mode="motion-graphics"],
-.artifacts-panel[data-mode="equity-research"] {
+.artifacts-panel[data-mode="equity-research"],
+.artifacts-panel[data-mode="novel-studio"] {
   transition: none;
 }
 
@@ -10409,13 +10410,16 @@ body.artifacts-maximized.maximized-composer-eligible .artifacts-panel:not(.colla
 }
 .artifacts-panel[data-mode="motion-graphics"] .artifacts-section { display: none; }
 .artifacts-panel[data-mode="equity-research"] .artifacts-section { display: none; }
+.artifacts-panel[data-mode="novel-studio"] .artifacts-section { display: none; }
 .artifacts-panel:is([data-mode="bot-home"], [data-mode="bot-chats"], [data-mode="bot-persona"]) .artifacts-section { display: none; }
 .artifacts-panel:not([data-mode="motion-graphics"]) #motion-graphics-panel { display: none; }
 .artifacts-panel:not([data-mode="equity-research"]) #equity-research-panel { display: none; }
+.artifacts-panel:not([data-mode="novel-studio"]) #novel-studio-panel { display: none; }
 .artifacts-panel:not([data-mode="bot-home"]):not([data-mode="bot-chats"]):not([data-mode="bot-persona"]) #bot-right-panel,
 body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"])) #bot-right-panel { display: none; }
 .artifacts-panel[data-mode="motion-graphics"] .artifacts-body,
 .artifacts-panel[data-mode="equity-research"] .artifacts-body,
+.artifacts-panel[data-mode="novel-studio"] .artifacts-body,
 .artifacts-panel:is([data-mode="bot-home"], [data-mode="bot-chats"], [data-mode="bot-persona"]) .artifacts-body {
   padding: 0;
   overflow: hidden;
@@ -10447,7 +10451,9 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 .motion-graphics-panel,
 .motion-graphics-panel-host,
 .equity-research-panel,
-.equity-research-panel-host {
+.equity-research-panel-host,
+.novel-studio-panel,
+.novel-studio-panel-host {
   position: relative;
   flex: 1;
   min-width: 0;

@@ -441,8 +441,10 @@ function suspendNativeSurfacesForPreview(): () => void {
     klausResumePhotoEditingAfterOverlay?: () => Promise<void> | void
     klausSuspendMotionGraphicsForOverlay?: () => Promise<void> | void
     klausSuspendEquityResearchForOverlay?: () => Promise<void> | void
+    klausSuspendNovelStudioForOverlay?: () => Promise<void> | void
     klausResumeMotionGraphicsAfterOverlay?: () => Promise<void> | void
     klausResumeEquityResearchAfterOverlay?: () => Promise<void> | void
+    klausResumeNovelStudioAfterOverlay?: () => Promise<void> | void
   }
   void host.klausSuspendBrowserForOverlay?.()
   void host.klausSuspendCanvasForOverlay?.()
@@ -453,6 +455,7 @@ function suspendNativeSurfacesForPreview(): () => void {
   void host.klausSuspendPhotoEditingForOverlay?.()
   void host.klausSuspendMotionGraphicsForOverlay?.()
   void host.klausSuspendEquityResearchForOverlay?.()
+  void host.klausSuspendNovelStudioForOverlay?.()
   let released = false
   return () => {
     if (released) return
@@ -466,6 +469,7 @@ function suspendNativeSurfacesForPreview(): () => void {
     void host.klausResumePhotoEditingAfterOverlay?.()
     void host.klausResumeMotionGraphicsAfterOverlay?.()
     void host.klausResumeEquityResearchAfterOverlay?.()
+    void host.klausResumeNovelStudioAfterOverlay?.()
   }
 }
 

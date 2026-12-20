@@ -108,7 +108,8 @@
     "design",
     "photo-editing",
     "motion-graphics",
-    "equity-research"
+    "equity-research",
+    "novel-studio"
   ],
   "nativeOwnership": {
     "identity": "engine-scoped owner tag per account-bound desktop client lease",

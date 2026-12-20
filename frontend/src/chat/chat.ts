@@ -313,6 +313,7 @@ import { initDesignPanel, hideDesignPanel, scheduleDesignBoundsSync, preferredDe
 import { initPhotoEditingPanel, hidePhotoEditingPanel, schedulePhotoEditingBoundsSync, preferredPhotoEditingPanelWidth } from './photo-editing-panel'
 import { initMotionGraphicsPanel, hideMotionGraphicsPanel, scheduleMotionGraphicsBoundsSync, preferredMotionGraphicsPanelWidth } from './motion-graphics-panel'
 import { initEquityResearchPanel, hideEquityResearchPanel, scheduleEquityResearchBoundsSync, preferredEquityResearchPanelWidth } from './equity-research-panel'
+import { initNovelStudioPanel, hideNovelStudioPanel, scheduleNovelStudioBoundsSync, preferredNovelStudioPanelWidth } from './novel-studio-panel'
 import { createDesignChatConsumer } from './design-chat'
 import type { DesignChatRequest } from '../../bridge/design-api'
 import { initBackgroundProcessMonitor } from './background-process-monitor'
@@ -21988,7 +21989,7 @@ function suspendNativeViewsForUserSubmenu() {
   if (resumeNativeForUserSubmenu) return
   const host = window as unknown as Record<string, (() => Promise<void> | void) | undefined>
   const resumes: Array<() => Promise<void> | void> = []
-  for (const name of ['Browser', 'Canvas', 'Prototype', 'VideoEditing', 'Ppt', 'Design', 'PhotoEditing', 'MotionGraphics', 'EquityResearch']) {
+  for (const name of ['Browser', 'Canvas', 'Prototype', 'VideoEditing', 'Ppt', 'Design', 'PhotoEditing', 'MotionGraphics', 'EquityResearch', 'NovelStudio']) {
     const suspend = host[`klausSuspend${name}ForOverlay`]
     const resume = host[`klausResume${name}AfterOverlay`]
     if (typeof suspend !== 'function' || typeof resume !== 'function') continue
@@ -24548,16 +24549,25 @@ initDesignPanel()
 initPhotoEditingPanel()
 initMotionGraphicsPanel()
 initEquityResearchPanel()
+initNovelStudioPanel({
+  stagePrompt: text => {
+    setComposerText(text)
+    autoResize()
+    updateSendBtn()
+    inputEl?.focus()
+  },
+  openDiffPanel: () => openArtifactsPanel('diff'),
+})
 
 // The panel's modes, in one place. Three separate ternary chains used to spell
 // this list out, and each of them silently coerced any mode it had not been
 // taught to 'monitor' — so adding a surface meant remembering all three or
 // watching the new tab open on the summary instead.
-const PANEL_MODES = new Set(['monitor', 'bot-home', 'bot-chats', 'bot-persona', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
+const PANEL_MODES = new Set(['monitor', 'bot-home', 'bot-chats', 'bot-persona', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
-const TRANSIENT_PANEL_MODES = new Set(['bot-home', 'bot-chats', 'bot-persona', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'planning', 'goal'])
+const TRANSIENT_PANEL_MODES = new Set(['bot-home', 'bot-chats', 'bot-persona', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
@@ -24588,6 +24598,7 @@ function setArtifactsPanelMode(mode: string) {
   if (next !== 'photo-editing') void hidePhotoEditingPanel()
   if (next !== 'motion-graphics') void hideMotionGraphicsPanel()
   if (next !== 'equity-research') void hideEquityResearchPanel()
+  if (next !== 'novel-studio') void hideNovelStudioPanel()
   if (next !== 'diff' && !TRANSIENT_PANEL_MODES.has(next)) persistLocalValue(windowStateKey('klaus_artifacts_mode'), next)
   // Whoever moved the panel (tab click, side rail, engine event, restore), the
   // strip follows: the registry re-derives which tab is active from the mode
@@ -24682,6 +24693,11 @@ function openArtifactsPanel(mode: string = 'monitor') {
     const widened = preferredEquityResearchPanelWidth(rightPanelRatioToWidth(rightPanelWidthRatio, wsWidth), wsWidth)
     if (widened !== null) setRightPanelWidthPx(widened, { updateRatio: true })
   }
+  if (nextMode === 'novel-studio' && !document.body.classList.contains('artifacts-maximized')) {
+    const wsWidth = currentWorkspaceWidth()
+    const widened = preferredNovelStudioPanelWidth(rightPanelRatioToWidth(rightPanelWidthRatio, wsWidth), wsWidth)
+    if (widened !== null) setRightPanelWidthPx(widened, { updateRatio: true })
+  }
   if (nextMode === 'monitor') chatMonitorExpanded = true
   if (nextMode === 'diff') {
     diffFilesPanelCollapsed = false
@@ -24746,6 +24762,7 @@ function closeArtifactsPanel() {
   if (mode === 'photo-editing') void hidePhotoEditingPanel()
   if (mode === 'motion-graphics') void hideMotionGraphicsPanel()
   if (mode === 'equity-research') void hideEquityResearchPanel()
+  if (mode === 'novel-studio') void hideNovelStudioPanel()
   if (mode === 'terminal') setTerminalOpen(false)
   syncArtifactsToggleVisibility()
 }
@@ -24845,6 +24862,7 @@ window.klausOnArtifactsLayoutChange = () => {
   schedulePhotoEditingBoundsSync()
   scheduleMotionGraphicsBoundsSync()
   scheduleEquityResearchBoundsSync()
+  scheduleNovelStudioBoundsSync()
   scheduleTerminalResize()
 }
 artifactsToggleBtnInner?.addEventListener('click', closeArtifactsPanel)
@@ -24865,6 +24883,7 @@ function hideArtifactsPanelForNonChatView() {
   void hidePhotoEditingPanel()
   void hideMotionGraphicsPanel()
   void hideEquityResearchPanel()
+  void hideNovelStudioPanel()
   artifactsPanel.classList.add('collapsed')
   syncArtifactsToggleVisibility()
 }

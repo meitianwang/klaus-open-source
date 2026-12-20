@@ -245,6 +245,11 @@ h.test('each role surface matches its own bridge source, re-derived here', async
   assertDeepEqual(equityRole?.invoke, [...equity].filter((c) => invokeRegistered.has(c)).sort(),
     'equity-research invoke surface == equity-research-api.ts channels');
   assertDeepEqual(equityRole?.push, [], 'equity-research listens to nothing');
+  const novel = channelsIn(join(BRIDGE, 'novel-studio-api.ts'));
+  const novelRole = contract.roles.find((r) => r.role === 'novel-studio');
+  assertDeepEqual(novelRole?.invoke, [...novel].filter((c) => invokeRegistered.has(c)).sort(),
+    'novel-studio invoke surface == novel-studio-api.ts channels');
+  assertDeepEqual(novelRole?.push, [], 'novel-studio listens to nothing');
 });
 
 h.test('a dual-kind channel grants a push only to the role that SUBSCRIBES it', async () => {
@@ -431,7 +436,7 @@ h.test('the committed contract is not stale against the generator', async () => 
 h.test('the contract shape is the version this host reads', async () => {
   const contract = loadContract() as ChannelContract;
   assertEqual(contract.version, 1, 'version 1');
-  assertEqual(contract.roles.length, 15, 'fifteen isolated window roles');
+  assertEqual(contract.roles.length, 16, 'sixteen isolated window roles');
   const artifact = contract.roles.find((r) => r.role === 'artifact');
   const main = contract.roles.find((r) => r.role === 'main');
   assert(artifact!.invoke.length < main!.invoke.length, 'preview has a smaller independent capability surface');

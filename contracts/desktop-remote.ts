@@ -106,6 +106,7 @@ export const DESKTOP_REMOTE_FORBIDDEN_PANEL_KINDS = [
   'photo-editing',
   'motion-graphics',
   'equity-research',
+  'novel-studio',
 ] as const;
 
 const channels: ReadonlySet<string> = new Set(DESKTOP_REMOTE_CHANNELS);

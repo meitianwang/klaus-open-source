@@ -306,6 +306,10 @@ const SKILL_TEXT_I18N = {
     en: ['Equity Research', 'Analyze A-share, Hong Kong and US equities on a shared live research workbench: pull primary filings, standardized multi-period statements, standalone quarterly splits, Non-GAAP and recurring profit adjustments, live FX-normalized peer comps and street consensus, run deterministic DCF, Reverse-DCF and bank PB-ROE models with interactive sensitivity matrices, and export live-formula .xlsx workbooks and standalone .html investment memos.'],
     zh: ['股票投研', '在共享实时投研工作台中分析 A 股、港股与美股标的，拉取法定财报与公告原文、单季拆分财务数据、扣非与经调整核心利润、实时汇率归一的跨市场同业对标与卖方一致预期，运行确定性 DCF、逆向估值与银行 PB-ROE 敏感性模型，并导出带动态公式的 .xlsx 估值表与独立 .html 投研报告。'],
   },
+  'novel-studio': {
+    en: ['Novel Studio', 'Write and manage long-form novels directly in your workspace folder on a live manuscript workbench: organize worldbuilding rules, differentiated character voice cards, storylines and chapter outlines, track relationship evolution across chapters with a time-travel knowledge graph and foreshadowing deadline alerts, run zero-token de-AI-flavor prose rhythm diagnostics, and export publication-ready TXT presets (Qidian, Fanqie, JJWXC, Qimao, Zongheng) and standard EPUB 3.0.'],
+    zh: ['小说创作室', '在工作区目录中直接创作与管理长篇小说：统一组织世界观设定、高辨识度角色声线卡、多故事线与卷章细纲，按章节时间轴回溯人物关系演进并追踪伏笔到期预警，运行零 Token 去 AI 味套话与句长节奏体检，一键导出起点、番茄、晋江、七猫、纵横投稿 TXT 格式与标准 EPUB 3.0 电子书。'],
+  },
   'motion-graphics': {
     en: ['Motion Graphics', 'Create and edit keyframe animations, motion graphics, 3D layers, vector shapes, text animators, expressions and visual effects in a live composition studio with MP4, WebM, MOV, GIF, PSD, Lottie and .aep export.'],
     zh: ['动效合成', '在实时动效合成工作台中创建与编辑关键帧动画、速度曲线、矢量形状、文字动画器、JavaScript 表达式、3D 摄像机与灯光及视觉特效，支持 MP4、WebM、MOV、GIF、分层 PSD、Lottie 与 .aep 工程导入导出。'],
@@ -788,6 +792,7 @@ const PLUGIN_NAME_EN_OVERRIDES = {
   'photo-editing': 'Photo Editing',
   'motion-graphics': 'Motion Graphics',
   'equity-research': 'Equity Research',
+  'novel-studio': 'Novel Studio',
   browser: 'Browser',
 }
 
@@ -859,6 +864,7 @@ const PLUGIN_NAME_ZH_OVERRIDES = {
   'photo-editing': '图像编辑',
   'motion-graphics': '动效合成',
   'equity-research': '股票投研',
+  'novel-studio': '小说创作室',
   'netlify-skills': 'Netlify 技能',
   'netsuite-suitecloud': 'NetSuite SuiteCloud 开发',
   'oracle-ai-data-platform-workbench-spark-connectors': 'Oracle Spark 连接器',
@@ -1016,6 +1022,7 @@ const PLUGIN_DESCRIPTION_ZH_OVERRIDES = {
   'design@klaus-official': '在无限多画板画布上设计与编辑网页、落地页、应用界面、可交互原型、海报、印刷文档与图表，支持实时参数微调（Tweaks）、设计系统安装与 PDF、PNG、HTML、ZIP 导出。',
   'photo-editing@klaus-official': '在共享可视化工作区中编辑照片、PSD 分层文件与栅格合成作品，支持图层与蒙版、非破坏性调整图层、智能对象、滤镜、选区绘制、中英文排版及 PSD、PNG、JPEG、WebP、PDF、SVG 导出。',
   'equity-research@klaus-official': '在共享实时投研工作台中分析 A 股、港股与美股标的，拉取法定财报与公告原文、单季拆分财务数据、扣非与经调整核心利润、实时汇率归一的跨市场同业对标与卖方一致预期，运行确定性 DCF、逆向估值与银行 PB-ROE 敏感性模型，并导出带动态公式的 .xlsx 估值表与独立 .html 投研报告。',
+  'novel-studio@klaus-official': '在工作区目录中直接创作与管理长篇小说：统一组织世界观设定、高辨识度角色声线卡、多故事线与卷章细纲，按章节时间轴回溯人物关系演进并追踪伏笔到期预警，运行零 Token 去 AI 味套话与句长节奏体检，一键导出起点、番茄、晋江、七猫、纵横投稿 TXT 格式与标准 EPUB 3.0 电子书。',
   'motion-graphics@klaus-official': '在实时动效合成工作台中创建与编辑关键帧动画、速度曲线、矢量形状、文字动画器、JavaScript 表达式、3D 摄像机与灯光及视觉特效，支持 MP4、WebM、MOV、GIF、分层 PSD、Lottie 与 .aep 工程导入导出。',
   codex: '连接 Codex 进行代码审查、任务委托和工程协作。',
   'frontend-design': '创建具有辨识度和生产质感的前端界面，避免模板化的 AI 风格。',

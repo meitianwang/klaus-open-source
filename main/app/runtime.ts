@@ -287,6 +287,7 @@ import { DesignService } from '../design/service';
 import { PhotoEditingService } from '../photo-editing/service';
 import { MotionGraphicsService } from '../motion-graphics/service';
 import { EquityResearchService } from '../equity-research/service';
+import { NovelStudioService } from '../novel-studio/service';
 import { ComposerEditCommands } from './composer-edit-commands';
 import { createOwnedEditMenu } from './owned-edit-menu';
 import { installTextContextMenu } from './text-context-menu';
@@ -305,6 +306,7 @@ import { registerDesignHandlers } from '../ipc/handlers/design';
 import { registerPhotoEditingHandlers } from '../ipc/handlers/photo-editing';
 import { registerMotionGraphicsHandlers } from '../ipc/handlers/motion-graphics';
 import { registerEquityResearchHandlers } from '../ipc/handlers/equity-research';
+import { registerNovelStudioHandlers } from '../ipc/handlers/novel-studio';
 import { registerDigramHandlers } from '../ipc/handlers/digram';
 import { isFailure, kvGet, kvSet, kvSnapshot } from '../services/settings';
 import { klausAuthStatus, readStoredAuth } from '../services/auth';
@@ -328,6 +330,7 @@ export interface DesktopRuntime {
   photoEditing: PhotoEditingService;
   motionGraphics: MotionGraphicsService;
   equityResearch: EquityResearchService;
+  novelStudio: NovelStudioService;
   digram: DigramService;
   model3d: Model3DService;
   show(): void;
@@ -691,6 +694,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let photoEditing: PhotoEditingService;
   let motionGraphics: MotionGraphicsService;
   let equityResearch: EquityResearchService;
+  let novelStudio: NovelStudioService;
   let digramEnabled = false;
   let mcp: McpConfigurationService;
   let mcpRuntime: ReturnType<typeof createMcpRuntime> | undefined;
@@ -723,8 +727,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let photoEditingEnabled = false;
   let motionGraphicsPluginPath: string | undefined;
   let equityResearchPluginPath: string | undefined;
+  let novelStudioPluginPath: string | undefined;
   let motionGraphicsEnabled = false;
   let equityResearchEnabled = false;
+  let novelStudioEnabled = false;
   const refreshDigramEnabled = async (snapshot?: Record<string, Json>): Promise<void> => {
     const values = snapshot ?? await readHostConfiguration();
     const plugins = object(values?.plugins) ?? {};
@@ -764,6 +770,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     equityResearchPluginPath = typeof equity.installPath === 'string' ? equity.installPath : undefined;
     equityResearchEnabled = equityResearchPluginPath !== undefined && equity.enabled !== false
       && existsSync(join(equityResearchPluginPath, 'runtime', 'dist', 'runtime-manifest.json'));
+    const novel = object(plugins['novel-studio@klaus-official']) ?? {};
+    novelStudioPluginPath = typeof novel.installPath === 'string' ? novel.installPath : undefined;
+    novelStudioEnabled = novelStudioPluginPath !== undefined && novel.enabled !== false
+      && existsSync(join(novelStudioPluginPath, 'runtime', 'dist', 'runtime-manifest.json'));
   };
   let hooksStyles: HookStyleService;
   let plugins: PluginService;
@@ -1127,7 +1137,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const declarations = await mcp.resolvedServerSet(cwd, values, workspaces.extraRoots(id));
       await refreshDigramEnabled(values);
       for (const skipped of declarations.skipped) if (skipped.reason !== 'disabled') log.write('mcp-declaration', `${skipped.scope}/${skipped.name}: ${skipped.reason}`);
-      return combineHostCapabilities(declarations.servers, await Promise.all([browserMcp.hostCapabilities(id), digram.hostCapabilities(id), model3d.hostCapabilities(id), prototype.hostCapabilities(id), videoEditing.hostCapabilities(id), ppt.hostCapabilities(id), design.hostCapabilities(id), photoEditing.hostCapabilities(id), motionGraphics.hostCapabilities(id), equityResearch.hostCapabilities(id), computerUse!.hostCapabilities(id), connectors!.hostCapabilities(id)]));
+      return combineHostCapabilities(declarations.servers, await Promise.all([browserMcp.hostCapabilities(id), digram.hostCapabilities(id), model3d.hostCapabilities(id), prototype.hostCapabilities(id), videoEditing.hostCapabilities(id), ppt.hostCapabilities(id), design.hostCapabilities(id), photoEditing.hostCapabilities(id), motionGraphics.hostCapabilities(id), equityResearch.hostCapabilities(id), novelStudio.hostCapabilities(id), computerUse!.hostCapabilities(id), connectors!.hostCapabilities(id)]));
     },
     projectHistory: (history, id, scope) => {
       workspaces.restoreAssistantCwds(id, history);
@@ -1167,12 +1177,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await photoEditing.releaseSession(id, { deleted: true });
       await motionGraphics.releaseSession(id, { deleted: true });
       await equityResearch.releaseSession(id, { deleted: true });
+      await novelStudio.releaseSession(id, { deleted: true });
       runPreview?.releaseSession(id);
       widgets.releaseSession(id);
       await browserMcp.releaseSession(id);
       await agentTasks?.remove(id);
     },
-    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); mediaLifecycle.onSessionClosed(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
+    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); await novelStudio.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); mediaLifecycle.onSessionClosed(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
     browserTurnStarted: (id, turnId) => browserMcp.chrome.turnStarted(id, turnId),
     browserTurnEnded: id => browserMcp.chrome.turnEnded(id),
     onClosing: async (id, engineId, generation) => { state.markModelChanged(id); await Promise.all([mcpRuntime?.retire(id, engineId, generation), computerUse?.releaseSession(id), connectors?.releaseSession(id), mediaGeneration?.releaseSession(id)]); },
@@ -1917,6 +1928,20 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   early.add(() => equityResearch.dispose());
   registerEquityResearchHandlers(registry, { service: equityResearch });
+  novelStudio = new NovelStudioService({
+    configRoot, window, enabled: () => novelStudioEnabled, pluginRoot: () => novelStudioPluginPath,
+    language: () => { const value = kvGet('language', configRoot); return typeof value === 'string' && value ? value : edition.defaultLanguage || app.getLocale(); },
+    theme: () => { const value = kvGet('theme', configRoot); return value === 'dark' ? 'dark' : value === 'light' ? 'light' : (nativeTheme.shouldUseDarkColors ? 'dark' : 'light'); },
+    windowForOwner: id => sessionMainWindow(id), windowForSender: id => mainWindows.get(id),
+    emit: (channel, payload, windowId) => { const target = mainWindows.get(windowId ?? window.webContents.id); if (target && !target.isDestroyed()) sendToMainWindow(target, channel, payload); },
+    readRoots: id => [workspaces.resolveSessionDirectory(id), ...workspaces.extraRoots(id), join(configRoot, 'uploads')],
+    writeRoots: id => [workspaces.resolveSessionDirectory(id), ...workspaces.extraRoots(id)],
+    registerRenderer: (id, role) => windows.register(id, role),
+    unregisterRenderer: id => { subscriptions.clearOwner(id); windows.unregister(id); },
+    log: (event, data) => log.write(event, JSON.stringify(data)),
+  });
+  early.add(() => novelStudio.dispose());
+  registerNovelStudioHandlers(registry, { service: novelStudio });
   const publishAuthoringActivity = () => {
     const running = state.runningSessions();
     ppt.setAuthoringActivity(running);
@@ -2490,6 +2515,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         photoEditing.refreshLanguage();
         motionGraphics.refreshLanguage();
         equityResearch.refreshLanguage();
+        novelStudio.refreshLanguage();
+      }
+      if (key === 'theme') {
+        novelStudio.refreshLanguage();
       }
       if (key === 'desktop_pet.realtime_provider') {
         const value = kvGet(key, configRoot);
@@ -4259,6 +4288,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     await photoEditing.prepareToClose();
     await motionGraphics.prepareToClose();
     await equityResearch.prepareToClose();
+    await novelStudio.prepareToClose();
     closing = true;
     stopResponsivenessMonitor();
     invokeLease.close();
@@ -4342,6 +4372,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       photoEditing.abortClosePreparation();
       motionGraphics.abortClosePreparation();
       equityResearch.abortClosePreparation();
+      novelStudio.abortClosePreparation();
       preparingUpdate = false;
       resumeLedger.unfreeze();
       resumeLedger.set(resumableSessions());
@@ -4434,6 +4465,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             photoEditing.prepareToClose(),
             motionGraphics.prepareToClose(),
             equityResearch.prepareToClose(),
+            novelStudio.prepareToClose(),
           ]),
           DEFAULT_UPDATE_EDITOR_FLUSH_MS,
           error => log.write('updater-editor-flush', String(error)),
@@ -4511,7 +4543,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         () => updater.dispose(),
         () => delivery.close(), () => ipcMain.removeListener(HOST_CHANNELS.deliveryAck, acknowledge),
         () => subscriptions.close(), () => ipcMain.removeListener(HOST_CHANNELS.listenerState, listenerState),
-        () => prototype.dispose(true), () => videoEditing.dispose(true), () => ppt.dispose(true), () => design.dispose(true), () => photoEditing.dispose(true), () => motionGraphics.dispose(true), () => equityResearch.dispose(true),
+        () => prototype.dispose(true), () => videoEditing.dispose(true), () => ppt.dispose(true), () => design.dispose(true), () => photoEditing.dispose(true), () => motionGraphics.dispose(true), () => equityResearch.dispose(true), () => novelStudio.dispose(true),
         () => menuDiagnostics.close(),
         () => nativeContentFind.close(),
         () => Promise.all([...canvasByWindow.values()].map(service => service.dispose())), () => browser.dispose(), () => chat.close(), () => tray?.destroy(), closePreviews,
@@ -4549,6 +4581,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     ...(developmentOfficialPlugins ? [resolve(developmentOfficialPlugins, 'plugins', 'equity-research')] : []),
   ].find(path => existsSync(join(path, 'runtime', 'dist', 'runtime-manifest.json')));
   if (bundledEquityResearch) await plugins.ensureBundledOfficial('equity-research', bundledEquityResearch);
+  const bundledNovelStudio = [
+    ...resourceDirs.map(directory => join(directory, 'plugins-official', 'novel-studio')),
+    ...(developmentOfficialPlugins ? [resolve(developmentOfficialPlugins, 'plugins', 'novel-studio')] : []),
+  ].find(path => existsSync(join(path, 'runtime', 'dist', 'runtime-manifest.json')));
+  if (bundledNovelStudio) await plugins.ensureBundledOfficial('novel-studio', bundledNovelStudio);
   await refreshDigramEnabled();
   // Discover catalog changes in the background while retaining cached content offline.
   pluginMarketplaces.startUpdateChecks();
@@ -4604,7 +4641,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   void channels.startConfigured().then(results => { for (const result of results) if (result.ok !== true) log.write('channel-startup', JSON.stringify(result)); }).catch(error => log.write('channel-startup', String(error)));
   log.write('ready', JSON.stringify({ version: app.getVersion(), node: process.versions.node, electron: process.versions.electron, implementedChannels: registry.size() }));
   return {
-    window, registry, sessions, engine, browser, canvas, prototype, videoEditing, ppt, design, photoEditing, motionGraphics, equityResearch, digram, model3d, nativeCounts: native.counts,
+    window, registry, sessions, engine, browser, canvas, prototype, videoEditing, ppt, design, photoEditing, motionGraphics, equityResearch, novelStudio, digram, model3d, nativeCounts: native.counts,
     show, openMainWindow, focusedMainWindow, runMainWindowCommand, showQuickInput, deliver: (id, channel, value) => delivery.deliver(id, channel, value),
     openDeepLink: url => {
       const action = parseDeepLink(url, edition.protocol);

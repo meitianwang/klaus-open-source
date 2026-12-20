@@ -283,6 +283,8 @@ export function semanticActivity(toolName: string, input?: unknown, output?: str
   if (ownedMcp && ((ownedMcp[1] === 'klaus-prototype' && ownedMcp[2].startsWith('prototype_')) || (ownedMcp[1] === 'klaus-digram' && ownedMcp[2].startsWith('digram_')) || (ownedMcp[1] === 'klaus-video-editing' && ownedMcp[2].startsWith('video_editing_')) || (ownedMcp[1] === 'klaus-photo-editing' && ownedMcp[2].startsWith('photo_')) || (ownedMcp[1] === 'klaus-motion-graphics' && ownedMcp[2].startsWith('motion_')))) name = ownedMcp[2]
   const equityMcp = /^mcp__(?:klaus-equity|host-equity(?:-research)?|plugin_equity-research_equity-engine|equity-engine)__(equity_.+)$/.exec(name)
   if (equityMcp) name = equityMcp[1]
+  const novelMcp = /^mcp__(?:klaus-novel|host-novel(?:-studio)?|plugin_novel-studio_novel-engine|novel-engine)__((?:novel|kg)_.+)$/.exec(name)
+  if (novelMcp) name = novelMcp[1]
   const model3dMcp = /^mcp__(?:klaus-model3d|host-model3d|plugin_model3d_[a-z0-9_-]+)__(model3d_.+)$/.exec(name)
   if (model3dMcp) name = model3dMcp[1]
   if (name === 'websearch') name = 'web_search'

@@ -96,12 +96,13 @@ const KINDS: Record<string, { fixed: boolean; mode: string; labelKey: string; pe
   'photo-editing': { fixed: false, mode: 'photo-editing', labelKey: 'photo_editing_title', persist: true, owned: true },
   'motion-graphics': { fixed: false, mode: 'motion-graphics', labelKey: 'motion_graphics_title', persist: true, owned: true },
   'equity-research': { fixed: false, mode: 'equity-research', labelKey: 'equity_research_title', persist: true, owned: true },
+  'novel-studio': { fixed: false, mode: 'novel-studio', labelKey: 'novel_studio_title', persist: true, owned: true },
 }
 
 // Native editor surfaces keep their documents on the host while the owning
 // chat is away, so their descriptors persist with that chat and come back on
 // the next visit instead of leaving the surface unreachable.
-const NATIVE_EDITOR_KINDS: readonly string[] = ['prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research']
+const NATIVE_EDITOR_KINDS: readonly string[] = ['prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio']
 const NATIVE_RESUME_HOOK: Record<string, string> = {
   prototype: 'klausPrototypeResumeId',
   'video-editing': 'klausVideoEditingResumeId',
@@ -110,6 +111,7 @@ const NATIVE_RESUME_HOOK: Record<string, string> = {
   'photo-editing': 'klausPhotoEditingResumeId',
   'motion-graphics': 'klausMotionGraphicsResumeId',
   'equity-research': 'klausEquityResearchResumeId',
+  'novel-studio': 'klausNovelStudioResumeId',
 }
 
 const ICONS: Record<string, string> = {
@@ -137,6 +139,7 @@ const ICONS: Record<string, string> = {
   'photo-editing': icon('tool-generate-image'),
   'motion-graphics': icon('tool-generate-video'),
   'equity-research': icon('canvas'),
+  'novel-studio': icon('spec'),
 }
 
 // ── State（数据面，按会话/草稿作用域隔离 + LRU 驻留） ──────────────────────
@@ -847,6 +850,7 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
     case 'photo-editing':
     case 'motion-graphics':
     case 'equity-research':
+    case 'novel-studio':
     case 'prototype':
     case 'video-editing': {
       const token = restoreToken
@@ -862,6 +866,8 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
               ? w().klausActivateMotionGraphicsPanel
             : tab.kind === 'equity-research'
               ? w().klausActivateEquityResearchPanel
+            : tab.kind === 'novel-studio'
+              ? w().klausActivateNovelStudioPanel
               : tab.kind === 'prototype'
                 ? w().klausActivatePrototypePanel
                 : w().klausActivateVideoEditingPanel
@@ -875,6 +881,8 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
               ? w().klausActiveMotionGraphicsId
             : tab.kind === 'equity-research'
               ? w().klausActiveEquityResearchId
+            : tab.kind === 'novel-studio'
+              ? w().klausActiveNovelStudioId
               : tab.kind === 'prototype'
                 ? w().klausActivePrototypeId
                 : w().klausActiveVideoEditingId
@@ -907,7 +915,7 @@ async function closeTab(tab: Tab | null) {
   if (!tab || isFixed(tab)) return
   activeScope()
   if (tab.kind === 'canvas') { activationToken++; canvasOpenToken++ }
-  if (tab.kind === 'prototype' || tab.kind === 'video-editing' || tab.kind === 'ppt' || tab.kind === 'design' || tab.kind === 'photo-editing' || tab.kind === 'motion-graphics' || tab.kind === 'equity-research') activationToken++
+  if (tab.kind === 'prototype' || tab.kind === 'video-editing' || tab.kind === 'ppt' || tab.kind === 'design' || tab.kind === 'photo-editing' || tab.kind === 'motion-graphics' || tab.kind === 'equity-research' || tab.kind === 'novel-studio') activationToken++
   const closingSessionToken = restoreToken
   const left = tab.placement === 'left'
   // Read this BEFORE the surface owner runs: tearing a surface down can move
@@ -986,13 +994,16 @@ async function closeTab(tab: Tab | null) {
       case 'equity-research':
         await w().klausCloseEquityResearchPanel?.(tab.key)
         break
+      case 'novel-studio':
+        await w().klausCloseNovelStudioPanel?.(tab.key)
+        break
       default:
         break
     }
   } finally {
     closingTabId = null
   }
-  if ((tab.kind === 'prototype' || tab.kind === 'video-editing' || tab.kind === 'ppt' || tab.kind === 'design' || tab.kind === 'photo-editing' || tab.kind === 'motion-graphics' || tab.kind === 'equity-research') && (closingSessionToken !== restoreToken || !tabs.includes(tab))) return
+  if ((tab.kind === 'prototype' || tab.kind === 'video-editing' || tab.kind === 'ppt' || tab.kind === 'design' || tab.kind === 'photo-editing' || tab.kind === 'motion-graphics' || tab.kind === 'equity-research' || tab.kind === 'novel-studio') && (closingSessionToken !== restoreToken || !tabs.includes(tab))) return
   // Surface owners remove their own descriptor as they tear down; anything
   // left (pending placeholders) is dropped here.
   if (find(tab.kind, tab.key)) remove(tab.kind, tab.key)
@@ -1272,6 +1283,10 @@ async function listNativeEditorDocuments(kind: string, sessionId: string): Promi
   if (kind === 'equity-research' && typeof klaus?.equityResearch?.list === 'function') {
     const res = await klaus.equityResearch.list(sessionId)
     return Array.isArray(res?.equityWorkspaces) ? res.equityWorkspaces : null
+  }
+  if (kind === 'novel-studio' && typeof klaus?.novelStudio?.list === 'function') {
+    const res = await klaus.novelStudio.list(sessionId)
+    return Array.isArray(res?.novelWorkspaces) ? res.novelWorkspaces : null
   }
   if (kind === 'prototype' && typeof klaus?.prototype?.list === 'function') {
     const res = await klaus.prototype.list(sessionId)
@@ -1836,6 +1851,14 @@ async function openEquityResearch({ id, title, sessionId }: { id: string; title?
   return activateTab(tab)
 }
 
+async function openNovelStudio({ id, title, sessionId }: { id: string; title?: string; sessionId: string }) {
+  if (!id || !sessionId || sessionId !== w().getCurrentSessionId?.()) return false
+  const tab = ensure('novel-studio', id, { title: title || defaultTitle('novel-studio') })
+  if (!tab) return false
+  tab.sessionId = sessionId
+  return activateTab(tab)
+}
+
 function clearVideoEditings() {
   activeScope()
   activationToken++
@@ -1875,6 +1898,13 @@ function clearEquityResearches() {
   activeScope()
   activationToken++
   for (const tab of [...tabs]) if (tab.kind === 'equity-research') remove('equity-research', tab.key)
+  publish()
+}
+
+function clearNovelStudios() {
+  activeScope()
+  activationToken++
+  for (const tab of [...tabs]) if (tab.kind === 'novel-studio') remove('novel-studio', tab.key)
   publish()
 }
 
@@ -1951,6 +1981,8 @@ function onModeChanged(mode: string) {
           ? (w().klausActiveMotionGraphicsId?.() || '')
         : kind === 'equity-research'
           ? (w().klausActiveEquityResearchId?.() || '')
+        : kind === 'novel-studio'
+          ? (w().klausActiveNovelStudioId?.() || '')
         : ''
   // An owner-published kind is only SELECTED here, never created: entering the
   // mode happens before the surface has anything in it (terminal mode opens,
@@ -2043,6 +2075,14 @@ function buildNewItems(): MenuItem[] {
   if (side?.canCreate?.()) {
     items.push({ kind: 'side-task', label: defaultTitle('side-task', sid), run: () => side?.create?.() })
   }
+  const novelInfo = !isRemoteScope(sid) ? w().klausSessionNovelStudioInfo?.(sid) : null
+  if (novelInfo?.id) {
+    items.push({
+      kind: 'novel-studio',
+      label: defaultTitle('novel-studio', sid),
+      run: () => w().klausOpenNovelStudioPanel?.(novelInfo.id, sid),
+    })
+  }
   items.push(
     { kind: 'workspace', label: defaultTitle('workspace', sid), run: () => w().showWorkspaceMainView?.({ openPanel: true }) },
     ...(!isRemoteScope(sid)
@@ -2124,6 +2164,7 @@ function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
     void w().klausSuspendPhotoEditingForOverlay?.()
     void w().klausSuspendMotionGraphicsForOverlay?.()
     void w().klausSuspendEquityResearchForOverlay?.()
+    void w().klausSuspendNovelStudioForOverlay?.()
     return () => {
       void w().klausResumeBrowserAfterOverlay?.()
       void w().klausResumeCanvasAfterOverlay?.()
@@ -2134,6 +2175,7 @@ function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
       void w().klausResumePhotoEditingAfterOverlay?.()
       void w().klausResumeMotionGraphicsAfterOverlay?.()
       void w().klausResumeEquityResearchAfterOverlay?.()
+      void w().klausResumeNovelStudioAfterOverlay?.()
     }
   }, [open])
   return (
@@ -2182,6 +2224,7 @@ function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items:
     void w().klausSuspendPhotoEditingForOverlay?.()
     void w().klausSuspendMotionGraphicsForOverlay?.()
     void w().klausSuspendEquityResearchForOverlay?.()
+    void w().klausSuspendNovelStudioForOverlay?.()
     const menu = ref.current
     const onPointerDown = (ev: PointerEvent) => { if (menu && !menu.contains(ev.target as Node)) onClose() }
     const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === 'Escape') onClose() }
@@ -2205,6 +2248,7 @@ function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items:
       void w().klausResumePhotoEditingAfterOverlay?.()
       void w().klausResumeMotionGraphicsAfterOverlay?.()
       void w().klausResumeEquityResearchAfterOverlay?.()
+      void w().klausResumeNovelStudioAfterOverlay?.()
     }
   }, [])
   // Same class as the workspace tab menu so both strips share one visual.
@@ -2553,7 +2597,7 @@ window.addEventListener('klaus:lang-change', () => {
       else if (tab.title === 'Video Editing' || tab.title === '视频剪辑' || tab.title === 'Video') tab.title = defaultTitle('video-editing')
       continue
     }
-    if (tab.kind !== 'browser' && tab.kind !== 'side-task' && tab.kind !== 'subagent' && tab.kind !== 'background-process' && tab.kind !== 'spec' && tab.kind !== 'canvas' && tab.kind !== 'prototype' && tab.kind !== 'ppt' && tab.kind !== 'design' && tab.kind !== 'photo-editing' && tab.kind !== 'motion-graphics' && tab.kind !== 'equity-research') tab.title = defaultTitle(tab.kind)
+    if (tab.kind !== 'browser' && tab.kind !== 'side-task' && tab.kind !== 'subagent' && tab.kind !== 'background-process' && tab.kind !== 'spec' && tab.kind !== 'canvas' && tab.kind !== 'prototype' && tab.kind !== 'ppt' && tab.kind !== 'design' && tab.kind !== 'photo-editing' && tab.kind !== 'motion-graphics' && tab.kind !== 'equity-research' && tab.kind !== 'novel-studio') tab.title = defaultTitle(tab.kind)
   }
   langTick++
   publish()
@@ -2615,8 +2659,10 @@ if (maximized) applyMaximized()
   clearPhotoEditings,
   openMotionGraphics,
   openEquityResearch,
+  openNovelStudio,
   clearMotionGraphics,
   clearEquityResearches,
+  clearNovelStudios,
   onModeChanged,
   syncBotScope: publish,
 }
