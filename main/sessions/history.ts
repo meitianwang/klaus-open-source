@@ -424,9 +424,19 @@ function toReplayBlock(
       return toMediaBlock('image', record, configRoot);
     }
     case 'document':
-      return toMediaBlock('document', record, configRoot);
-    case 'media':
-      return toMediaBlock('media', record, configRoot);
+    case 'media': {
+      const kind = str(record.type) as 'document' | 'media';
+      const existingPath = strOpt(record.path);
+      if (existingPath !== undefined && isFile(existingPath)) {
+        const out: JsonObject = { type: kind, path: existingPath };
+        const mime = strOpt(record.mimeType) ?? strOpt(record.mime_type) ?? mimeFromPath(existingPath);
+        if (mime !== undefined && mime.length > 0) out.mimeType = mime;
+        const filename = strOpt(record.filename);
+        if (filename !== undefined) out.filename = filename;
+        return out;
+      }
+      return toMediaBlock(kind, record, configRoot);
+    }
     case 'tool_use': {
       const id = str(record.id);
       const name = str(record.name);

@@ -163,10 +163,18 @@ async function readTurnWindow(api: PaginationApi, sessionId: string, cursor: str
     } catch (error) {
       if (!String((error as { message?: unknown })?.message ?? '').includes(OVERSIZED_ITEM_ERROR)) throw error
       if (limit > 1) { limit = Math.max(1, Math.floor(limit / 2)); continue }
-      // A single large turn is still readable through bounded item pages.
-      return api.session.historyPage(sessionId, {
-        ...(cursor ? { cursor } : {}), limit: 1, itemsView: 'summary', sortDirection: 'desc',
-      })
+      // A single large turn is still readable through bounded item pages; if
+      // even the turn summary exceeds the frame budget, retain its turn shell.
+      try {
+        return await api.session.historyPage(sessionId, {
+          ...(cursor ? { cursor } : {}), limit: 1, itemsView: 'summary', sortDirection: 'desc',
+        })
+      } catch (summaryError) {
+        if (!String((summaryError as { message?: unknown })?.message ?? '').includes(OVERSIZED_ITEM_ERROR)) throw summaryError
+        return api.session.historyPage(sessionId, {
+          ...(cursor ? { cursor } : {}), limit: 1, itemsView: 'notLoaded', sortDirection: 'desc',
+        })
+      }
     }
   }
 }

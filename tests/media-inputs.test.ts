@@ -229,6 +229,54 @@ h.test('oversized referenced local media keeps its path reference while smaller 
   ], 'large referenced video skips inline base64 while small audio still inlines');
 });
 
+h.test('pre-pooled engine media and document blocks replay without inline base64 and fall back when missing', () => {
+  const folder = root();
+  mkdirSync(join(folder, 'media'), { recursive: true });
+  const pooledVideo = join(folder, 'media', '0123456789abcdef.mp4');
+  const pooledPdf = join(folder, 'media', 'fedcba9876543210.pdf');
+  writeFileSync(pooledVideo, 'synthetic-mp4-bytes');
+  writeFileSync(pooledPdf, '%PDF-1.7\nsynthetic');
+  const missingOriginal = join(folder, 'removed-upload.mp4');
+  const metadata = {
+    displayText: 'Check clip',
+    attachments: [{ type: 'file', path: missingOriginal, name: 'demo.mp4', mimeType: 'video/mp4' }],
+  };
+  const projected = object(projectSessionHistory({
+    history: [
+      {
+        type: 'user',
+        uuid: 'pooled-user',
+        content: [
+          { type: 'text', text: `Check clip\n\nAttached:\n- ${missingOriginal}` },
+          { type: 'media', path: pooledVideo, mimeType: 'video/mp4', filename: 'demo.mp4' },
+          { type: 'document', path: pooledPdf, mimeType: 'application/pdf', filename: 'spec.pdf' },
+        ],
+      },
+      { type: 'system', subtype: 'user_display', text: JSON.stringify({ messageUuid: 'pooled-user', localRender: metadata }) },
+    ],
+    historyTurnIds: {},
+  }, 'session', folder));
+  const row = object((projected.messages as Json[])[0]);
+  const restored = object((object(row.localRender).attachments as Json[])[0]);
+  assertEqual(restored.path, pooledVideo, 'missing original video falls back to engine-pooled file');
+  assertEqual(restored.originalPath, missingOriginal, 'original upload path remains recorded as identity alias');
+  const blocks = row.contentBlocks as Json[];
+  assertEqual(blocks.filter(value => object(value).type === 'media').length, 0, 'matched pre-pooled media card is deduplicated');
+  const pdfBlock = object(blocks.find(value => object(value).type === 'document'));
+  assertEqual(pdfBlock.path, pooledPdf, 'pre-pooled document path survives replay');
+  assertEqual(pdfBlock.mimeType, 'application/pdf', 'pre-pooled document MIME survives replay');
+  assertEqual(pdfBlock.filename, 'spec.pdf', 'pre-pooled document filename survives replay');
+
+  const stalePooled = join(folder, 'media', 'missing.wav');
+  const fallback = object(projectSessionHistory({
+    history: [{ type: 'user', uuid: 'fallback-user', content: [{ ...native('audio/wav'), path: stalePooled }] }],
+    historyTurnIds: {},
+  }, 'session', folder));
+  const fallbackBlock = object((object((fallback.messages as Json[])[0]).contentBlocks as Json[])[0]);
+  assertEqual(fallbackBlock.type, 'media', 'missing pre-pooled path falls back to inline base64 when present');
+  assert(stringPath(fallbackBlock.path) !== stalePooled && existsSync(stringPath(fallbackBlock.path)), 'inline base64 is re-pooled');
+});
+
 function stringPath(value: Json | undefined): string { return typeof value === 'string' ? value : ''; }
 
 void (async () => { const failed = await h.finish(join(__dirname, 'media-inputs-result.json'), 'media-inputs');

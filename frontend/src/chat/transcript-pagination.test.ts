@@ -63,6 +63,27 @@ describe('local turn windows', () => {
     expect(page?.shells[0].itemsView).toBe('summary')
     expect(page?.pagination.olderCursor).toBe('older-turns')
   })
+  test('degrades to a turn shell when even the turn summary exceeds the frame limit', async () => {
+    const { api, calls } = fixture()
+    api.session.historyPage = async (_id: string, opts: any) => {
+      calls.push({ method: 'turns', ...opts })
+      if (opts.itemsView === 'full' || opts.itemsView === 'summary') {
+        throw new Error('decoded message length too large')
+      }
+      return {
+        turns: [{ id: 'turn', ordinal: 10, status: 'completed', itemsView: 'notLoaded' }],
+        messages: [],
+        page: { hasMore: true, nextCursor: 'older-turns' },
+      }
+    }
+    const first = await loadFirstPaint(api, 'session')
+    expect(calls.map(call => [call.limit, call.itemsView])).toEqual([
+      [5, 'full'], [2, 'full'], [1, 'full'], [1, 'summary'], [1, 'notLoaded'],
+    ])
+    expect(first.rows).toEqual([])
+    expect(first.shells[0].itemsView).toBe('notLoaded')
+    expect(first.pagination.olderCursor).toBe('older-turns')
+  })
   test('an ordinary read failure remains visible without retrying another view', async () => {
     const { api, calls } = fixture()
     api.session.historyPage = async (_id: string, opts: any) => { calls.push(opts); throw new Error('disconnected') }
