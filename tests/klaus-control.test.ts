@@ -301,14 +301,16 @@ void (async () => {
       // 855 adds `klausAuth:region` and `klausAuth:setRegion` on the `account` control surface.
       // 856 adds `artifacts:unwatch-preview`, the owner file-viewer tab lifecycle cleanup channel in CONTROL_EXCLUSIONS.
       // 864 adds the eight `novel-studio:*` owner-panel invoke channels for Novel Studio.
-      assert.equal(channels.size, 864);
+      // 866 adds `session:recovery-state` and `session:recovery-resolve` for interrupted session recovery.
+      // 868 adds the two `composer:polish*` owner-composer invoke channels for draft polishing.
+      assert.equal(channels.size, 868);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {
         assert(CONTROL_EXCLUSIONS[channel], channel);
         assert(!KLAUS_CONTROL_CHANNELS.includes(channel), channel);
       }
-      for (const channel of ['composer:prediction', 'composer:prediction:source', 'composer:prediction:availability', 'composer:prediction:cancel']) {
+      for (const channel of ['composer:prediction', 'composer:prediction:source', 'composer:prediction:availability', 'composer:prediction:cancel', 'composer:polish', 'composer:polish:cancel']) {
         assert(channels.has(channel), channel);
         assert(CONTROL_EXCLUSIONS[channel], channel);
         assert(!KLAUS_CONTROL_CHANNELS.includes(channel), channel);

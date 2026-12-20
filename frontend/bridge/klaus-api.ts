@@ -195,6 +195,18 @@ expose('klaus', {
     cancel: (sessionId: string) => call('composer:prediction:cancel', { sessionId }),
     availability: (): Promise<{ available: boolean; reason?: string }> => call('composer:prediction:availability'),
   },
+  draftPolish: {
+    polish: (request: {
+      sessionId?: string
+      text: string
+      tokens?: Array<{ placeholder: string; label: string }>
+      attachments?: string[]
+      operationId?: string
+    }): Promise<{ ok: boolean; text?: string; errorCode?: string; source?: string; modelId?: string }> =>
+      call('composer:polish', request),
+    cancel: (operationId?: string): Promise<{ ok: boolean; cancelled: boolean }> =>
+      call('composer:polish:cancel', operationId ? { operationId } : {}),
+  },
   teamCollaboration: {
     request: <R extends CollaborationRequest>(request: R): Promise<DesktopCollaborationResponse<R['type']>> =>
       call('collaboration:request', request),

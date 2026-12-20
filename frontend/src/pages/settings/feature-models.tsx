@@ -128,11 +128,16 @@ export function useFeatureModelSettings(options?: GlobalModelTierOptions | null)
   }
 }
 
-export function FeatureModelRow({ row, model }: {
+export function FeatureModelRow({ row, model, label, description, idPrefix }: {
   row: FeatureModelRowSpec
   model: FeatureModelController
+  label?: string
+  description?: string
+  idPrefix?: string
 }) {
   const t = useT()
+  const resolvedLabel = label ?? t(row.labelKey)
+  const prefix = idPrefix ?? `feature-model-${row.slot}`
   const stored = model.values[row.field]
   const storedRef = parseFeatureModelReference(stored)
   const storedSourceRow = storedRef ? model.sourceRows.find(candidate => candidate.source === storedRef.source) : undefined
@@ -148,26 +153,27 @@ export function FeatureModelRow({ row, model }: {
   return (
     <div className="pref-row" data-feature-model={row.slot}>
       <div className={styles['pref-row-text']}>
-        <div className={styles['pref-row-label']} id={`feature-model-${row.slot}-label`}>{t(row.labelKey)}</div>
+        <div className={styles['pref-row-label']} id={`${prefix}-label`}>{resolvedLabel}</div>
+        {description ? <div className={styles['pref-row-desc']} id={`${prefix}-desc`}>{description}</div> : null}
         {missing ? <p className={styles['tier-reason']} role="alert">{t('feature_model_missing')}</p> : null}
       </div>
       <div className={styles['feature-model-controls']}>
-        <ModelSourceSelect id={`feature-model-${row.slot}-source`} className={`kls-select ${styles['model-tier-select']}`}
-          ariaLabel={`${t(row.labelKey)} ${t('model_tiers_source')}`}
+        <ModelSourceSelect id={`${prefix}-source`} className={`kls-select ${styles['model-tier-select']}`}
+          ariaLabel={`${resolvedLabel} ${t('model_tiers_source')}`}
           items={[{ value: '', label: t('feature_model_follow_main') }, ...model.sourceRows.map(candidate => ({ value: candidate.source, label: sourceLabel(candidate.source) }))]}
           value={source} disabled={!model.ready || model.saving || !model.options}
-          bindKey={`feature-source|${row.slot}|${source}|${model.saving}|${Boolean(model.options)}`}
+          bindKey={`feature-source|${prefix}|${source}|${model.saving}|${Boolean(model.options)}`}
           onChange={next => {
             model.setSourceChoice(row.slot, next)
             const keep = storedRef && storedRef.source === next ? storedRef.modelId : ''
             model.saveSlot(row.field, composeFeatureModelValue(next, keep))
           }} />
         {source !== '' ? (
-          <KlsSelect id={`feature-model-${row.slot}-model`} className={`kls-select ${styles['model-tier-select']}`}
-            ariaLabel={`${t(row.labelKey)} ${t('model_tiers_model')}`}
+          <KlsSelect id={`${prefix}-model`} className={`kls-select ${styles['model-tier-select']}`}
+            ariaLabel={`${resolvedLabel} ${t('model_tiers_model')}`}
             items={modelItems} value={modelId}
             disabled={!model.ready || model.saving || !model.options || sourceRow?.status !== 'ready'}
-            bindKey={JSON.stringify([row.slot, source, modelId, model.saving, Boolean(model.options), sourceRow])}
+            bindKey={JSON.stringify([prefix, source, modelId, model.saving, Boolean(model.options), sourceRow])}
             onChange={next => {
               model.clearSourceChoice(row.slot)
               model.saveSlot(row.field, composeFeatureModelValue(source, next))

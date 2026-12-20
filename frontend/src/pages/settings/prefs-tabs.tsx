@@ -14,7 +14,8 @@ import {
 } from '../../../../shared/notification-preferences'
 import { useSettingsSnapshot } from './settings-snapshot'
 import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
-import { PREDICTION_FEATURE_MODEL_ROW, TITLE_FEATURE_MODEL_ROW } from './feature-models-state'
+import { PREDICTION_FEATURE_MODEL_ROW, TITLE_FEATURE_MODEL_ROW, VOICE_REFINEMENT_FEATURE_MODEL_ROW } from './feature-models-state'
+import { draftPolishSettingsText } from './draft-polish-settings-copy'
 import { RuntimeSettingsTab } from './runtime-tab'
 
 const w = () => window as any
@@ -229,6 +230,13 @@ export function PreferencesTab() {
             } finally { setBusyKey('') }
           })}
           <FeatureModelRow row={PREDICTION_FEATURE_MODEL_ROW} model={featureModels} />
+          <FeatureModelRow
+            row={VOICE_REFINEMENT_FEATURE_MODEL_ROW}
+            model={featureModels}
+            label={draftPolishSettingsText('editorPolishModelLabel')}
+            description={draftPolishSettingsText('editorPolishModelDesc')}
+            idPrefix="feature-model-draft-polish"
+          />
         </div>
       </div>
       <div className="settings-section">

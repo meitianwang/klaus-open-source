@@ -30,6 +30,8 @@ export interface ComposerTextControl {
   refreshTokens(): void
   snapshotDocument(): ComposerDocumentSnapshot
   restoreDocument(snapshot: unknown): boolean
+  /** Replace the full document inside one undoable history step. */
+  applyDocumentSnapshot?(snapshot: unknown): boolean
   restoreText(value: string): void
   serializeSubmission(): { text: string; tokens: InlineTokenSnapshot[] }
   readonly revision: number

@@ -7,6 +7,7 @@ import { VOICE_DICTIONARY_TERM_MAX_LENGTH } from '../../../../shared/voice-input
 import { dictionaryWords, parseDictionaryCsv, type DictionaryFilter, type DictionaryWord } from './voice-dictionary'
 import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { VOICE_REFINEMENT_FEATURE_MODEL_ROW } from './feature-models-state'
+import { draftPolishSettingsText } from './draft-polish-settings-copy'
 import { useVoiceInputSource, VoiceInputSourceRow } from './voice-source-settings'
 import { RealtimeSettings } from './realtime-settings'
 import styles from './settings.module.css'
@@ -152,7 +153,11 @@ export function VoiceInputSettingsTab() {
           checked={personalized !== false} disabled={personalized === null || busy} onChange={checked => { void setPersonalization(checked) }} />
         <VoiceInputSourceRow source={voiceSource.source} availability={voiceSource.capabilities?.availability || {}}
           ready={!!voiceSource.capabilities} disabled={voiceSource.disabled} onChange={next => { void voiceSource.save(next) }} />
-        <FeatureModelRow row={VOICE_REFINEMENT_FEATURE_MODEL_ROW} model={voiceRefinementModel} />
+        <FeatureModelRow
+          row={VOICE_REFINEMENT_FEATURE_MODEL_ROW}
+          model={voiceRefinementModel}
+          description={draftPolishSettingsText('voicePolishSharedDesc')}
+        />
       </div>
       {personalizationError ? <p role="alert" className="card-meta">{personalizationError} <button type="button" className="btn-sm" onClick={() => { void loadPersonalization() }}>{t('auth_status_retry')}</button></p> : null}
       {voiceSource.error ? <p className="card-meta" role="alert">{voiceSource.error} <button type="button" className="btn-sm" onClick={voiceSource.reload}>{t('auth_status_retry')}</button></p> : null}

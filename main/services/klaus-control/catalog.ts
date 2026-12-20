@@ -3831,6 +3831,8 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   'composer:prediction:source': 'Owner composer discovery of the active suggestion turn and source; an agent cannot acquire the renderer-bound suggestion lifecycle.',
   'composer:prediction:availability': 'The composer suggestion UI reads the editor preference and engine capability; this creates no model-control capability.',
   'composer:prediction:cancel': 'Owner composer lifecycle cancellation for its renderer-bound suggestion request.',
+  'composer:polish': 'Owner composer action that revises the current unsent draft through the engine text-completion route.',
+  'composer:polish:cancel': 'Owner composer lifecycle cancellation for its renderer-bound draft-polish request.',
   ...Object.fromEntries([
     ...DESKTOP_PET_CHANNELS,
     'desktop-pet:pick-attachments', 'desktop-pet:screenshot-sources', 'desktop-pet:attach-screenshot',

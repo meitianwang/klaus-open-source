@@ -24495,6 +24495,43 @@ const predictionVoiceButton = document.getElementById('voice-input-btn')
 if (predictionVoiceButton) predictionBlockerObserver.observe(predictionVoiceButton, { attributes: true, attributeFilter: ['data-voice-state'] })
 window.addEventListener('pagehide', () => predictionBlockerObserver.disconnect(), { once: true })
 
+const draftPolishButton = document.getElementById('draft-polish-btn') as HTMLButtonElement | null
+if (draftPolishButton && inputEl && klausApi.draftPolish) {
+  let disposed = false
+  let polishCleanup: (() => void) | null = null
+  window.addEventListener('pagehide', () => { disposed = true; polishCleanup?.() }, { once: true })
+  void import('./composer/draft-polish').then(({ mountDraftPolish }) => {
+    if (disposed) return
+    const draftPolish = mountDraftPolish({
+      button: draftPolishButton,
+      input: inputEl,
+      statusStack: document.getElementById('composer-status-stack'),
+      control: () => mainComposerControl,
+      sessionId: () => window.currentSessionId || null,
+      attachments: () => pendingFiles
+        .filter(entry => entry.kind !== 'selected-text')
+        .map(entry => `${entry.kind}: ${entry.file?.name || entry.uploadPath || 'attachment'}`),
+      isBlocked: () => (document.getElementById('voice-input-btn')?.dataset.voiceState || 'idle') !== 'idle',
+      polish: request => klausApi.draftPolish.polish(request),
+      cancel: operationId => klausApi.draftPolish.cancel(operationId),
+      afterApply: () => {
+        renderSelectedSlashCommand()
+        autoResize()
+        updateSendBtn()
+        persistComposerDraft()
+      },
+      notify: (message, tone) => showToast(message, { tone: tone === 'error' ? 'warning' : undefined }),
+      icons: {
+        sparkle: klausIcon('draft-polish'),
+        undo: klausIcon('draft-polish-undo'),
+      },
+    })
+    const polishVoiceObserver = new MutationObserver(() => draftPolish.sync())
+    if (predictionVoiceButton) polishVoiceObserver.observe(predictionVoiceButton, { attributes: true, attributeFilter: ['data-voice-state'] })
+    polishCleanup = () => { polishVoiceObserver.disconnect(); draftPolish.dispose() }
+  })
+}
+
 
 // ==================== Terminal（已拆出至 src/chat/terminal.ts） ====================
 // deps 注入 sessions/artifacts/视图编排的跨域函数；那些域拆出后改直接 import。

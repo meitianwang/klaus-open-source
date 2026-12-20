@@ -746,6 +746,9 @@ export const LIBRARY: Record<string, string> = {
   'voice-waveform': shell(waveformSvg),
   'voice-stop': shell(stopFillSvg, { cls: 'voice-icon-stop' }),
   'voice-busy': shell(circleNotchSvg, { cls: 'voice-icon-busy' }),
+  'draft-polish': shell(sparkleSvg, { cls: 'draft-polish-icon-idle' }),
+  'draft-polish-busy': shell(circleNotchSvg, { cls: 'draft-polish-icon-busy' }),
+  'draft-polish-undo': shell(arrowArcLeftSvg, { size: 13 }),
   'send-arrow': shell(arrowUpSvg, { cls: 'icon-send' }),
   'send-stop': shell(stopFillSvg, { cls: 'icon-stop' }),
   // Composer primary button while the stop request is outstanding. The glyph

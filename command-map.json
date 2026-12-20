@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 866,
+    "invokeDeclared": 868,
     "pushDeclared": 100
   },
   "rows": [
@@ -762,6 +762,14 @@
     },
     {
       "channel": "composer:edit-focus",
+      "kind": "invoke"
+    },
+    {
+      "channel": "composer:polish",
+      "kind": "invoke"
+    },
+    {
+      "channel": "composer:polish:cancel",
       "kind": "invoke"
     },
     {

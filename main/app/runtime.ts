@@ -164,6 +164,8 @@ import { storedPermissionMode, finishPermissionDefaultMigration } from '../servi
 import { WindowsRuntimePolicyProjection, isNativeLocalWindows } from '../services/windows-runtime-policy';
 import { registerComposerPredictionHandlers } from '../ipc/handlers/composer-predictions';
 import { ComposerPredictions, COMPOSER_PREDICTIONS_ENABLED_KEY } from '../services/composer-predictions';
+import { registerDraftPolishHandlers } from '../ipc/handlers/draft-polish';
+import { DraftPolishService } from '../services/draft-polish';
 import { registerAuthHandlers } from '../ipc/handlers/auth';
 import { SessionConfiguration } from '../sessions/configuration';
 import { AcknowledgedPush } from '../ipc/delivery';
@@ -2718,6 +2720,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   registerComposerPredictionHandlers(registry, composerPredictions);
   early.add(() => composerPredictions?.close());
+  const draftPolish = new DraftPolishService({
+    configRoot,
+    getEngine: () => sessions.engine(),
+  });
+  registerDraftPolishHandlers(registry, draftPolish);
+  early.add(() => draftPolish.close());
   // Server-controlled feature gates. Created before the surfaces they gate so
   // every consumer reads a live service; the boot snapshot comes from the
   // local cache and the network refresh follows on the service's own timer.

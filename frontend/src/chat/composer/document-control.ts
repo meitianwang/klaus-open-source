@@ -488,6 +488,22 @@ export function installDocumentControl(root: HTMLElement, resolveTokens: TokenRe
       view.updateState(state)
       return true
     },
+    applyDocumentSnapshot(snapshot) {
+      const document = restoreComposerDocument(snapshot)
+      if (!document) return false
+      dismissedQuery = null
+      continuedQuery = null
+      const tr = closeHistory(view.state.tr.replaceWith(0, view.state.doc.content.size, document.content))
+      tr.setSelection(Selection.atEnd(tr.doc))
+      tr.setMeta('inputType', 'insertReplacementText')
+      tr.setMeta('draftPolish', true)
+      tr.scrollIntoView()
+      dispatch(tr)
+      // Seal the following edit boundary so subsequent typing does not merge
+      // into this single-step undo entry.
+      dispatch(closeHistory(view.state.tr))
+      return true
+    },
     restoreText(value) {
       const document = composerDocumentFromText(value, freshTokens(value))
       documentGeneration++

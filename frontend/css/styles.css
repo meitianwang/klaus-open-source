@@ -3999,6 +3999,7 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 .input-row .kls-select--flat .kls-select-text { flex: 0 1 auto; min-width: 0; }
 .input-row #voice-input-btn,
 .input-row :is(#side-voice-input-btn, #left-side-voice-input-btn),
+.input-row #draft-polish-btn,
 .input-row #send,
 .input-row :is(#side-send, #left-side-send) { flex-shrink: 0; }
 
@@ -7853,6 +7854,34 @@ single repository — `disabled` + `disabledReason`). The row keeps its
 @keyframes voice-busy-spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* 草稿润色按钮：idle 星光图标 / polishing 旋转，与语音按钮保持同一紧凑尺寸。 */
+#draft-polish-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  border: none;
+  background: transparent;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition), opacity var(--transition);
+}
+#draft-polish-btn:hover:not([aria-disabled="true"]) { background: var(--bg-hover); color: var(--fg-secondary); }
+#draft-polish-btn:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 1px; }
+#draft-polish-btn[aria-disabled="true"] { opacity: 0.45; }
+#draft-polish-btn[aria-disabled="true"]:hover { opacity: 0.7; }
+#draft-polish-btn svg { width: 14px; height: 14px; display: none; }
+#draft-polish-btn[data-polish-state="idle"] .draft-polish-icon-idle { display: block; }
+#draft-polish-btn[data-polish-state="polishing"] { color: var(--accent, var(--fg-secondary)); }
+#draft-polish-btn[data-polish-state="polishing"] .draft-polish-icon-busy { display: block; animation: voice-busy-spin 0.9s linear infinite; }
+#side-draft-polish-btn, #left-side-draft-polish-btn { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  #draft-polish-btn[data-polish-state="polishing"] .draft-polish-icon-busy { animation: none; }
 }
 
 /* 通道消息流水（Channels 页）：时间 / 通道 / 类型 / 发件人 / 摘要。 */

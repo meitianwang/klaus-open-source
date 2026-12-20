@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 866,
+    "registeredInvoke": 868,
     "registeredPush": 100,
     "roles": 16
   },
@@ -325,6 +325,8 @@
         "commands:list",
         "commands:save",
         "composer:edit-focus",
+        "composer:polish",
+        "composer:polish:cancel",
         "composer:prediction",
         "composer:prediction:availability",
         "composer:prediction:cancel",
