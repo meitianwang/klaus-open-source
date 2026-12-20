@@ -15,6 +15,7 @@ import { ArchivedSessionsTab } from './archived-tab'
 import { StorageTab } from './storage-tab'
 import { WorktreesTab } from './worktrees-tab'
 import { HooksSettingsTab } from './hooks-tab'
+import { InstructionsSettingsTab } from './instructions-tab'
 import { MobileBridgeSettingsTab } from './capability-tabs'
 import { VoiceInputSettingsTab } from './voice-tab'
 import { KeyboardShortcutsTab } from './keyboard-shortcuts-tab'
@@ -42,6 +43,7 @@ Object.assign(window as any, {
   loadStorageSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <StorageTab />),
   loadWorktreesSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <WorktreesTab />),
   loadHooksSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <HooksSettingsTab />),
+  loadInstructionsSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <InstructionsSettingsTab />),
   loadMobileBridgeSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <MobileBridgeSettingsTab />),
   loadVoiceInputSettingsTab: (container: HTMLElement) => mountSettingsTab(container, <VoiceInputSettingsTab />),
   loadKeyboardShortcutsTab: (container: HTMLElement) => mountSettingsTab(container, <KeyboardShortcutsTab />),

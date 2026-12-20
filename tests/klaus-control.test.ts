@@ -303,7 +303,8 @@ void (async () => {
       // 864 adds the eight `novel-studio:*` owner-panel invoke channels for Novel Studio.
       // 866 adds `session:recovery-state` and `session:recovery-resolve` for interrupted session recovery.
       // 868 adds the two `composer:polish*` owner-composer invoke channels for draft polishing.
-      assert.equal(channels.size, 868);
+      // 870 adds `settings:instructions:get` and `settings:instructions:set` for the owner AGENTS.md settings editor.
+      assert.equal(channels.size, 870);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

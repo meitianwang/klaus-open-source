@@ -11,6 +11,7 @@ import type { FastModeState } from '../../shared/model-fast-mode'
 import type { GranularApprovalPolicy, PermissionSelection, PermissionPreset, RuntimeConfigScope, RuntimeConfigSnapshot } from '../../contracts/runtime-settings'
 import type { WorkspaceDependenciesResponse } from '../../contracts/workspace-dependency-settings'
 import type { LocalProxyCandidate, NetworkProxySnapshot, NetworkProxyTestResult, NetworkProxyUpdatePatch, SystemProxyDetection } from '../../contracts/network-proxy-settings'
+import type { InstructionGetReply, InstructionScope, InstructionSetReply } from '../../contracts/instructions'
 // The `window.klaus` surface.
 //
 // One entry per host capability the UI can reach, and nothing else: no business
@@ -1416,6 +1417,11 @@ expose('klaus', {
     hooks: {
       get: () => call('settings:hooks:get'),
       set: (hooks: unknown) => call('settings:hooks:set', { hooks }),
+    },
+    instructions: {
+      get: (scope: InstructionScope): Promise<InstructionGetReply> => call('settings:instructions:get', scope),
+      set: (payload: InstructionScope & { content: string; expectedRevision: string | null }): Promise<InstructionSetReply> =>
+        call('settings:instructions:set', payload),
     },
     // klaus 引擎 hooks：全局档读写 ~/.klaus/hooks.json，项目档读写 <root>/.klaus/hooks.json
     // （都是引擎会话装配时实际读取的文件），与 settings.json 的 hooks 键并存。

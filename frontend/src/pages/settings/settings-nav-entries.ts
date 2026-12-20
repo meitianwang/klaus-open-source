@@ -35,6 +35,7 @@ export const NAV_ENTRIES: NavEntry[] = [
   { kind: 'tab', stab: 'engineWeb', i18n: 'settings_engine_web', icon: 'settings-nav-engine-web' },
   { kind: 'tab', stab: 'permissions', i18n: 'perm_rules_tab', icon: 'settings-nav-permissions' },
   { kind: 'tab', stab: 'hooks', i18n: 'hooks_settings', icon: 'settings-nav-hooks' },
+  { kind: 'tab', stab: 'instructions', i18n: 'instructions_settings', icon: 'settings-nav-instructions', searchKeys: ['instructions_search_agents', 'instructions_search_global', 'instructions_search_project'] },
   { kind: 'tab', stab: 'engineMemory', i18n: 'settings_engine_memory', icon: 'settings-nav-engine-memory' },
   { kind: 'group', i18n: 'settings_group_integrations' },
   { kind: 'tab', stab: 'browser', i18n: 'browser_use_title', icon: 'browser', searchKeys: ['browser_settings', 'browser_use_desc'] },

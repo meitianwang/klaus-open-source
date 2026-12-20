@@ -25,6 +25,7 @@ import { remoteDeviceEn, remoteDeviceZh } from './remote-device-messages'
 import { botsEn, botsZh } from './bots-messages'
 import { cronEn, cronZh } from './cron-messages'
 import { sidebarEn, sidebarZh } from './sidebar-messages'
+import { instructionsEn, instructionsZh } from './instructions-messages'
 
 export const I18N: { en: Record<string, string>; zh: Record<string, string> } = {
   en: {
@@ -49,6 +50,7 @@ export const I18N: { en: Record<string, string>; zh: Record<string, string> } = 
     ...botsEn,
     ...cronEn,
     ...sidebarEn,
+    ...instructionsEn,
     pets_settings: 'Pets',
     kb_cmd_toggle_desktop_pet: 'Show or hide Mini',
     kb_cmd_toggle_desktop_pet_desc: 'Show or hide the floating companion from any application',
@@ -4445,6 +4447,7 @@ browser_ext_connected: 'Extension connected',
     ...botsZh,
     ...cronZh,
     ...sidebarZh,
+    ...instructionsZh,
     pets_settings: '桌宠',
     kb_cmd_toggle_desktop_pet: '显示或隐藏迷你助手',
     kb_cmd_toggle_desktop_pet_desc: '在任意应用中显示或隐藏悬浮助手',

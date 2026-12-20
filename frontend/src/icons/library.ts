@@ -609,6 +609,7 @@ export const LIBRARY: Record<string, string> = {
   'settings-nav-worktrees': shell(treeStructureSvg),
   'settings-nav-permissions': shell(keySvg),
   'settings-nav-hooks': shell(webhooksLogoSvg),
+  'settings-nav-instructions': shell(fileTextSvg),
   'settings-nav-computer-history': shell(clockCounterClockwiseSvg),
   'settings-nav-mobile': shell(deviceMobileSvg),
   'settings-nav-models': shell(stackSvg),

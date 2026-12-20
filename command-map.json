@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 868,
+    "invokeDeclared": 870,
     "pushDeclared": 100
   },
   "rows": [
@@ -2834,6 +2834,14 @@
     },
     {
       "channel": "settings:image-selection:set",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:instructions:get",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:instructions:set",
       "kind": "invoke"
     },
     {

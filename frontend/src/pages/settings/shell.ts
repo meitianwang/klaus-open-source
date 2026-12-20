@@ -69,6 +69,7 @@ export const SETTINGS_TAB_IDS = [
   'archivedSessions',
   'permissions',
   'hooks',
+  'instructions',
   'mobile',
   'browser',
   'computerUse',
@@ -185,6 +186,7 @@ export function loadSettingsTab(tab: string): void {
     case 'archivedSessions': w().loadArchivedSessionsTab(content); break
     case 'permissions': w().loadPermissionRulesTab(content); break
     case 'hooks': w().loadHooksSettingsTab(content); break
+    case 'instructions': w().loadInstructionsSettingsTab(content); break
     case 'mobile': w().loadMobileBridgeSettingsTab(content); break
     case 'browser': w().loadBrowserSettingsTab(content); break
     case 'computerUse': w().loadComputerUseSettingsTab(content); break

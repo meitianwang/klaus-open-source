@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 868,
+    "registeredInvoke": 870,
     "registeredPush": 100,
     "roles": 16
   },
@@ -832,6 +832,8 @@
         "settings:image-gen:set",
         "settings:image-selection:get",
         "settings:image-selection:set",
+        "settings:instructions:get",
+        "settings:instructions:set",
         "settings:kv:get",
         "settings:kv:set",
         "settings:mobile-bridge:devices",

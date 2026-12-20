@@ -273,6 +273,7 @@ import { registerPluginMarketplaceHandlers } from '../ipc/handlers/plugin-market
 import { PluginMarketplaceService } from '../services/extensions/marketplaces';
 import { OfficialPluginsService } from '../services/extensions/official-plugins';
 import { registerHookStyleHandlers } from '../ipc/handlers/hooks-styles';
+import { registerInstructionsHandlers } from '../ipc/handlers/instructions';
 import { HooksTrustState } from '../services/extensions/hooks-state';
 import type { HookStyleService } from '../services/extensions/hooks-styles';
 import { registerPluginHandlers, registerRuntimeViewHandlers } from '../ipc/handlers/plugins';
@@ -1612,6 +1613,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     diagnostic: (path, error) => log.write('hooks-styles', `${path}: ${String(error)}`),
   });
   early.add(() => hooksStyles.close());
+  const instructionsService = registerInstructionsHandlers(registry, {
+    workspaces,
+    onChanged: async () => { configuration.markChanged(); emit('app:preferences-changed', { key: 'instructions' }); },
+    diagnostic: (path, error) => log.write('instructions', `${path}: ${String(error)}`),
+  });
+  early.add(() => instructionsService.close());
   mcp = registerMcpConfigurationHandlers(registry, {
     resourcesRoot: resourceRoot(), configRoot, marketBaseUrl: () => account.serverUrl,
     workspaces, request: (method, params) => sessions.request(method, object(params) ?? {}),
