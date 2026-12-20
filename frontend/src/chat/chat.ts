@@ -168,6 +168,7 @@ import { engineFollowUpRows } from './engine-follow-up-queue'
 import type { QueueSnapshotEvent } from './engine-events'
 import { needsPausedQueueConfirmation, decisionFromDialog } from './composer/paused-queue-submit'
 import { encodeSelectedTextEnvelope, parseSelectedTextEnvelope, formatQuoteChipLabel, quoteSourceIconName, type QuoteAddOptions, type QuoteSourceMetadata } from './selected-text-envelope'
+import { handleSideTaskQuoteToMain, handleSideTaskReferenceDrop } from './panels/side-task-cross-reference'
 import { dispatchWidgetInteraction, type WidgetInteractionRequest } from './widget-interaction'
 import { mountSidebar, type CustomSectionItemSpec, type CustomSectionSnapshot, type ProjectRowSpec, type SessionRowSpec } from './sidebar/session-list'
 import { friendGroupThreadTitle } from './sidebar/friend-title'
@@ -5274,6 +5275,43 @@ window.klausComposer = {
   },
   startNewChat(options: { workdir?: string | null; workspaceId?: string | null } = {}) {
     newChat(options)
+  },
+  insertSideTaskReference(tab: { kind: string; key: string; title?: string; pending?: boolean }): boolean {
+    const side = (window as any).KlausSideTasks
+    return handleSideTaskReferenceDrop(tab, {
+      currentSessionId: window.currentSessionId,
+      isArchived: () => !!findKnownSession(window.currentSessionId)?.archived,
+      findSideTask: side?.find ? id => side.find(id) : undefined,
+      getSideTaskTitle: side?.getTitle ? id => side.getTitle(id) : undefined,
+      fallbackTitle: tt('side_task_untitled'),
+      insertReference: reference => {
+        if (maximizedComposer?.isEligible()) maximizedComposer.expand({ focusInput: false })
+        const end = inputEl.value.length
+        insertComposerReferenceToken(reference, { start: end, end })
+        inputEl.dispatchEvent(new Event('input'))
+        focusComposerInput(inputEl, inputEl.selectionEnd ?? inputEl.value.length)
+        return true
+      },
+    })
+  },
+  appendSideTaskSelection(text: string, sideSessionId: string): boolean {
+    const side = (window as any).KlausSideTasks
+    return handleSideTaskQuoteToMain(text, sideSessionId, {
+      currentSessionId: window.currentSessionId,
+      isArchived: () => !!findKnownSession(window.currentSessionId)?.archived,
+      findSideTask: id => side?.find?.(id),
+      getSideTaskTitle: side?.getTitle ? id => side.getTitle(id) : undefined,
+      getPlacement: side?.placementOf ? id => side.placementOf(id) : undefined,
+      showParent: () => side?.showParent?.(),
+      fallbackTitle: tt('side_task_untitled'),
+      appendQuote: (quoted, source) => {
+        if (maximizedComposer?.isEligible()) maximizedComposer.expand({ focusInput: false })
+        const end = inputEl.value.length
+        inputEl.setSelectionRange(end, end)
+        addChatSelectionToComposer(quoted, { source, expandMaximized: false })
+        return true
+      },
+    })
   },
   insertReference(reference) {
     const kind = reference?.kind === 'plugin' ? 'plugin' : 'agent'
@@ -23304,6 +23342,7 @@ function addChatSelectionToComposer(text: string, metadata: QuoteAddOptions & Pi
 
 // 选区引用浮层（transcript/quote-selection.tsx）的注入点：主转录选中 → 主 composer。
 window.klausQuoteAddToChat = addChatSelectionToComposer
+window.klausSideQuoteAddToMain = (text, sideSessionId) => Boolean(window.klausComposer?.appendSideTaskSelection?.(text, sideSessionId))
 window.klausPastedTextAddToChat = addPastedTextToComposer
 window.klausDisplayCardsAddToChat = restoreDisplayCardsToComposer
 

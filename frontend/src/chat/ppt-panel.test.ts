@@ -51,6 +51,7 @@ function tabsFixture() {
     'zustand/vanilla': { createStore },
     '../../app/window-state': { windowStateKey: (key: string) => key }, '../../icons/registry': { icon: () => '' },
     '../subagent-avatar': {}, '../subagent-identity': {}, '../subagent-state': { subscribeSubagents() {} }, './panels.module.css': {},
+    './side-task-cross-reference': { attachSideTaskComposerDropZone() {}, isMainComposerElement: () => false, isReferencableSideTask: () => false, isSideTaskOwnedBySession: () => false },
   }
   const runtime = runInNewContext(script, {
     window, CustomEvent, exports: {}, require: (name: string) => { if (!(name in imports)) throw Error(`Unexpected import: ${name}`); return imports[name] },

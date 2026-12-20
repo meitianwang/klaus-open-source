@@ -218,6 +218,8 @@ declare global {
     restoreRewoundMessage?: (sessionId: string, draft: import('../chat/composer/sent-message-edit').RestoredMessageDraft) => Promise<void>
     /** 选区引用浮层：侧任务转录选中 → 侧任务 composer。 */
     klausSideComposerAddSelection?: (text: string) => void
+    /** 选区引用浮层：侧任务转录选中 → 主对话草稿末尾（带来源标注）。 */
+    klausSideQuoteAddToMain?: (text: string, sideSessionId: string) => boolean
     openImagePreview?: AnyFn
     klausOpenWorkspaceImageTab?: AnyFn
     klausOpenExternalUrl?: (url: string) => Promise<unknown>

@@ -407,9 +407,10 @@ function render() {
   const ordered = [...tasks.values()].sort((a, b) => a.createdAt - b.createdAt)
   if (activeSideId && sideIsVisible(activeSideId)) unreadSideIds.delete(activeSideId)
   if (leftSideId && sideIsVisible(leftSideId)) unreadSideIds.delete(leftSideId)
+  const titleOf = (task: SideTask) => task.initialTitleIndex != null ? defaultTitle(task.initialTitleIndex) : task.title ?? text('side_task_untitled')
   const tabs = ordered.map(task => ({
     id: task.id,
-    title: task.initialTitleIndex != null ? defaultTitle(task.initialTitleIndex) : task.title ?? text('side_task_untitled'),
+    title: titleOf(task),
     badge: '', running: getSessionStream(task.id).running, unread: unreadSideIds.has(task.id), placement: placements.get(task.id) || 'right',
   }))
   if (pending) tabs.push({ id: pending.id, title: defaultTitle(pending.titleIndex), badge: '', running: false, unread: false, placement: 'right' })
@@ -613,6 +614,10 @@ document.addEventListener?.('visibilitychange', () => render())
 
 ;(window as any).KlausSideTasks = {
   find,
+  getTitle: (id: string): string | undefined => {
+    const task = tasks.get(id)
+    return task ? (task.initialTitleIndex != null ? defaultTitle(task.initialTitleIndex) : task.title ?? text('side_task_untitled')) : undefined
+  },
   refresh,
   onEngineEvent,
   openFromRail,

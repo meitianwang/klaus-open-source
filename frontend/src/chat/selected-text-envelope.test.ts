@@ -80,6 +80,7 @@ describe('selected text envelope', () => {
 
 const structuredCases: [QuoteSourceMetadata, string, string, string][] = [
   [{ kind: 'chat' }, 'quoted text', 'quoted-text', 'Source: chat'],
+  [{ kind: 'side-task', title: 'Auth notes', sessionId: 'side-42' }, 'Auth notes', 'side-task', 'Source: side-task\nSession ID: side-42\nTitle: Auth notes'],
   [{ kind: 'code', path: 'src/main.ts', repositoryRoot: '/project', startLine: 4, endLine: 8 }, 'main.ts:4–8', 'resource-file-code', 'Repository: /project\nLines: 4-8 (1-based)'],
   [{ kind: 'diff', path: 'src/main.ts', startLine: 5, side: 'before', annotation: 'Review this' }, 'main.ts:−5', 'diff', 'Side: before (old file)'],
   [{ kind: 'diff', path: 'src/main.ts', startLine: 5, endLine: 7, side: 'after', annotation: 'Keep this' }, 'main.ts:+5–7', 'diff', 'Annotation: Keep this'],

@@ -5,7 +5,9 @@
 //   「添加到会话」→ 选中文字作为引用 chip 注入对应 composer（主转录进主输入
 //     框，侧任务转录进侧任务输入框）；
 //   「在侧任务中提问」→ 仅主转录出现：创建（或激活）一个侧任务并把引用带过去，
-//     由新建侧任务承接这句提问。
+//     由新建侧任务承接这句提问；
+//   「引用到主对话」→ 仅侧任务转录出现：将选中内容连同侧任务来源标注追加到
+//     主对话输入框草稿末尾，不自动发送。
 // 浮层经 portal 挂到 body（position:fixed）。拖动期间不出现，pointerup 后单帧
 // 重算并以选区内点为锚点、用 translateX(clamp(...)) 做视口内水平夹取。
 import { registerVisualizationQuotes } from './visualization-quotes'
@@ -199,6 +201,18 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
     commit()
   }
 
+  const handleAddToMainChat = () => {
+    const selected = selRef.current
+    if (!selected) return
+    const ok = w().klausSideQuoteAddToMain?.(selected.text, sessionId)
+    if (!ok) {
+      showToast(t('side_task_quote_main_unavailable') || 'Unable to add quote to the main chat right now.')
+      hide()
+      return
+    }
+    commit()
+  }
+
   if (!sel) return null
   const win = container.ownerDocument.defaultView
   if (!win) return null
@@ -238,7 +252,15 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
             {t('quote_ask_in_side_task') || 'Ask in Side Task'}
           </button>
         </>
-      ) : null}
+      ) : (
+        <>
+          <span className={styles['quote-toolbar-separator']} role="separator" aria-hidden="true" />
+          <button type="button" className={styles['quote-toolbar-btn']} onClick={handleAddToMainChat}>
+            <Icon name="chat-bubble" size={16} />
+            {t('quote_add_to_main_chat') || 'Add to Main Chat'}
+          </button>
+        </>
+      )}
     </div>,
     container.ownerDocument.body,
   )

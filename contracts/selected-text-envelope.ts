@@ -1,7 +1,8 @@
-export type QuoteSourceKind = 'chat' | 'code' | 'diff' | 'markdown' | 'word' | 'pdf' | 'spreadsheet' | 'ppt' | 'plan' | 'web'
+export type QuoteSourceKind = 'chat' | 'side-task' | 'code' | 'diff' | 'markdown' | 'word' | 'pdf' | 'spreadsheet' | 'ppt' | 'plan' | 'web'
 
 export interface QuoteSourceMetadata {
   kind: QuoteSourceKind
+  sessionId?: string
   path?: string
   repositoryRoot?: string
   url?: string
@@ -45,6 +46,10 @@ export function formatQuoteChipLabel(source: QuoteSourceMetadata | undefined, fa
   let base = source.path ? baseName(source.path) : source.title || source.kind
   let location = ''
   switch (source.kind) {
+    case 'side-task':
+      base = source.title?.trim() || (zh ? '侧边任务' : 'Side task')
+      location = source.section?.trim() ? truncateMiddle(source.section, 14) : ''
+      break
     case 'code': case 'diff': case 'markdown':
       if (source.startLine != null) location = `:${source.kind === 'diff' ? source.side === 'before' ? '−' : '+' : ''}${source.startLine}${source.endLine != null && source.endLine !== source.startLine ? `–${source.endLine}` : ''}`
       break
@@ -72,6 +77,7 @@ export function formatQuoteChipLabel(source: QuoteSourceMetadata | undefined, fa
 
 export function quoteSourceIconName(source?: QuoteSourceMetadata): string {
   switch (source?.kind) {
+    case 'side-task': return 'side-task'
     case 'code': return 'resource-file-code'
     case 'diff': return 'diff'
     case 'markdown': return 'resource-file-document'
@@ -86,8 +92,8 @@ export function quoteSourceIconName(source?: QuoteSourceMetadata): string {
 }
 
 function isQuoteSource(source: Partial<QuoteSourceMetadata>): source is QuoteSourceMetadata {
-  return ['chat', 'code', 'diff', 'markdown', 'word', 'pdf', 'spreadsheet', 'ppt', 'plan', 'web'].includes(source.kind || '')
-    && (['path', 'repositoryRoot', 'url', 'title', 'presentationId', 'section', 'elementLabel', 'sheet',
+  return ['chat', 'side-task', 'code', 'diff', 'markdown', 'word', 'pdf', 'spreadsheet', 'ppt', 'plan', 'web'].includes(source.kind || '')
+    && (['sessionId', 'path', 'repositoryRoot', 'url', 'title', 'presentationId', 'section', 'elementLabel', 'sheet',
       'cellRange', 'columnHeaders', 'formulas', 'selector', 'annotation'] as const)
       .every(key => source[key] === undefined || typeof source[key] === 'string')
     && (['startLine', 'endLine', 'paragraph', 'page', 'totalPages', 'slide', 'totalSlides'] as const)
@@ -99,7 +105,7 @@ function isQuoteSource(source: Partial<QuoteSourceMetadata>): source is QuoteSou
 function grounding(source: QuoteSourceMetadata): string[] {
   const line = source.startLine
   const fields: [string, string | number | undefined][] = [
-    ['Source', source.kind], ['Path', source.path], ['Repository', source.repositoryRoot],
+    ['Source', source.kind], ['Session ID', source.sessionId], ['Path', source.path], ['Repository', source.repositoryRoot],
     ['URL', source.url], ['Title', source.title], ['Presentation ID', source.presentationId],
     ['Lines', line == null ? undefined : `${line}${source.endLine != null && source.endLine !== line ? `-${source.endLine}` : ''} (1-based)`],
     ['Side', source.side === 'before' ? 'before (old file)' : source.side === 'after' ? 'after (new file)' : undefined],

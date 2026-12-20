@@ -43,6 +43,7 @@ import { subagentDisplayName } from '../subagent-identity'
 import { subscribeSubagents } from '../subagent-state'
 import styles from './panels.module.css'
 import type { SideTaskQuotePanel } from '../../../../contracts/side-task-quotes'
+import { attachSideTaskComposerDropZone, isMainComposerElement, isReferencableSideTask, isSideTaskOwnedBySession } from './side-task-cross-reference'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -2310,7 +2311,7 @@ function LeftSideTabsStrip() {
       </div>
       {left.map(view => <div key={view.id} className={`${styles['artifacts-tab']} ${styles['artifacts-tab-instance']} ${view.active ? 'active' : ''}`}
         data-tab-id={view.id} data-panel-tab="side-task" draggable
-        onDragStart={event => { draggingId = view.id; event.dataTransfer.setData('text/plain', view.id); event.dataTransfer.effectAllowed = 'move' }}
+        onDragStart={event => { draggingId = view.id; event.dataTransfer.setData('text/plain', view.id); event.dataTransfer.effectAllowed = 'copyMove' }}
         onDragEnd={() => { draggingId = null; if (pendingPublish) { pendingPublish = false; publish() } }}
         onContextMenu={event => { event.preventDefault(); const tab = findById(view.id); if (tab) setCtxMenu({ x: event.clientX, y: event.clientY, items: buildContextItems(tab) }) }}
         onAuxClick={event => { if (event.button === 1) { event.preventDefault(); void closeTab(findById(view.id)) } }}>
@@ -2424,7 +2425,7 @@ function PanelTabsStrip() {
     draggingId = view.id
     event.currentTarget.classList.add('dragging')
     event.dataTransfer?.setData('text/plain', view.id)
-    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = view.kind === 'side-task' ? 'copyMove' : 'move'
   }
   const onTabDragEnd = () => (event: React.DragEvent<HTMLDivElement>) => {
     draggingId = null
@@ -2579,10 +2580,37 @@ if (leftStripHost) {
   createRoot(leftStripHost).render(<LeftSideTabsStrip />)
   const main = document.getElementById('main')
   main?.addEventListener('dragover', event => {
+    if (isMainComposerElement(event.target, document.getElementById('input-wrapper'))) return
     if (findById(draggingId || '')?.kind === 'side-task' && !artifactsPanel?.contains(event.target as Node)) event.preventDefault()
   })
   main?.addEventListener('drop', event => {
+    if (isMainComposerElement(event.target, document.getElementById('input-wrapper'))) return
     if (!artifactsPanel?.contains(event.target as Node)) dropSideTask(event, 'left')
+  })
+}
+if ((stripHost || leftStripHost) && typeof document.addEventListener === 'function') {
+  attachSideTaskComposerDropZone(document, {
+    getComposerWrapper: () => document.getElementById('input-wrapper'),
+    getDraggedTab: dataTransfer => findById(dataTransfer?.getData('text/plain') || draggingId || ''),
+    canDropTab: tab => {
+      if (!isReferencableSideTask(tab)) return false
+      const sessionId = w().getCurrentSessionId?.() || null
+      if (!sessionId) return false
+      const archivedBanner = document.getElementById('archived-session-banner')
+      if (archivedBanner && !archivedBanner.hidden) return false
+      const side = w().KlausSideTasks
+      if (side?.find) return isSideTaskOwnedBySession(side.find(tab.key), sessionId)
+      return true
+    },
+    getHint: () => tt('side_task_drop_to_reference'),
+    onDragFinished: () => {
+      draggingId = null
+      if (pendingPublish) { pendingPublish = false; publish() }
+    },
+    onDropTab: tab => {
+      const ok = w().klausComposer?.insertSideTaskReference?.({ kind: tab.kind, key: tab.key, title: tab.title })
+      if (!ok) w().showToast?.(tt('side_task_reference_unavailable'))
+    },
   })
 }
 
