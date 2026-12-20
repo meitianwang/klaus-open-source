@@ -10,6 +10,7 @@ import { exportThread } from '../../sessions/lifecycle';
 import { sessionDir } from '../../services/session-init';
 import { kvGet, kvSet, isFailure } from '../../services/settings';
 import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions, serializeSidebarUnreadSessions } from '../../../shared/sidebar-preferences';
+import { emptyInterruptedRecoverySnapshot, type InterruptedRecoverySnapshot, type RecoveryResolveRequest, type RecoveryResolveResult } from '../../../contracts/session-recovery';
 import type { Json } from '../contract';
 
 export function registerSessionHandlers(registry: ChannelRegistry, deps: {
@@ -20,6 +21,8 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
   chooseExportPath(defaultPath: string): Promise<string | undefined>;
   onAttentionResolved?(kind: 'permission' | 'elicit', payload: Json): void;
   onUnreadChanged?(): void | Promise<void>;
+  recoveryState?(): InterruptedRecoverySnapshot;
+  recoveryResolve?(request: RecoveryResolveRequest): Promise<RecoveryResolveResult>;
 }): void {
   const { sessions, state, events } = deps;
   registry.registerAll({
@@ -87,6 +90,25 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       return { unreadSessionIds: next };
     },
     'session:list-archived': () => sessions.listArchivedSessions(),
+    'session:recovery-state': () => (deps.recoveryState?.() ?? emptyInterruptedRecoverySnapshot()) as unknown as Json,
+    'session:recovery-resolve': async context => {
+      const value = payload(context);
+      const action = value.action === 'resume' ? 'resume' : value.action === 'pause-all' ? 'pause-all' : null;
+      if (!action) throw new IpcHandlerError('BAD_REQUEST', 'action must be resume or pause-all');
+      const rawIds = value.resumeIds;
+      if (rawIds !== undefined && (!Array.isArray(rawIds) || rawIds.length > 200
+        || rawIds.some(id => typeof id !== 'string' || !id || id.length > 512))) {
+        throw new IpcHandlerError('BAD_REQUEST', 'resumeIds must be a bounded list of conversation identities');
+      }
+      if (!deps.recoveryResolve) {
+        const snapshot = deps.recoveryState?.() ?? emptyInterruptedRecoverySnapshot();
+        return { ok: true, resumedIds: [], pausedIds: [], failed: [], snapshot } as unknown as Json;
+      }
+      return await deps.recoveryResolve({
+        action,
+        ...(rawIds ? { resumeIds: rawIds as string[] } : {}),
+      }) as unknown as Json;
+    },
     'session:view-retain': context => {
       context.assertCurrent?.();
       const value = payload(context), id = requiredString(value, 'sessionId'), viewId = requiredString(value, 'viewId');

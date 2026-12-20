@@ -46,7 +46,7 @@ import {
 } from '../../shared/notification-preferences';
 import { ActiveTurnRecoveryStore } from '../sessions/active-turn-store';
 import { ResumeLedger } from '../sessions/resume-ledger';
-import { runStartupResumeRecovery } from '../sessions/resume-recovery';
+import { StartupRecoveryCoordinator } from '../sessions/resume-recovery';
 import { registerUpdaterHandlers } from '../ipc/handlers/updater';
 import { RetiredPrivateSessions } from '../services/retired-private-sessions';
 import { registerThreadTools, ThreadToolsService, withThreadToolsGate, type ThreadToolContext } from '../services/thread-tools';
@@ -657,10 +657,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true;
   // Scheduled reports recover from their run receipts. A generic continuation
   // would restart the Bot chat without its per-turn tool restriction.
-  const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id));
+  const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id) && !state.inInterruptWindow(id));
   // Restart recovery: SQLite `active_chat_turns` + `updater.resume_state_v1`
-  // survive abrupt watchdog or crash exits, while `ResumeLedger` tracks pending
-  // continuations until each session's recovered turn is confirmed.
+  // survive update restarts, normal quits, abrupt watchdog exits, and crashes,
+  // while `ResumeLedger` keeps unconfirmed recovery candidates durable until
+  // the user chooses which sessions to resume or keep paused.
   const activeTurnStore = new ActiveTurnRecoveryStore(configRoot, {
     log: message => log.write('active-turn-store', message),
   });
@@ -671,6 +672,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     await resumeLedger.seedStartupIds(startupTurnCandidates.allIds);
   }
   state.onTurnRunningChange = () => {
+    for (const id of state.runningSessions()) {
+      if (!state.inInterruptWindow(id)) activeTurnStore.clearUserStopped(id);
+    }
     const running = resumableSessions();
     activeTurnStore.syncRunningSessions(running);
     resumeLedger.set(running);
@@ -1111,7 +1115,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       void composerPredictions?.invalidateAll();
       if (!closing) emit('engine:process-crashed', { detail: 'The engine connection closed unexpectedly. Retry to resume the conversation.' });
     },
-    onInterrupted: id => { notifications?.interrupted(id); petActivity?.interrupted(id); },
+    onInterrupted: (id, origin) => {
+      notifications?.interrupted(id);
+      petActivity?.interrupted(id);
+      if (origin === 'user-stop') {
+        activeTurnStore.markUserStopped(id);
+        resumeLedger.set(resumableSessions());
+      }
+    },
     isPrivateThread: id => retiredPrivateSessions.isPrivateThread(id),
     isSessionRetirementProtected: id => (chatVoiceRequestId !== undefined && chatVoiceTargetSessionId === id) || mobile?.hasSessionInterest(id) === true,
     onThreadRow: row => {
@@ -1684,9 +1695,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   registerPluginMarketplaceHandlers(registry, pluginMarketplaces);
   early.add(() => pluginMarketplaces.close());
   early.add(() => { app.removeListener('browser-window-focus', checkPluginUpdates); });
+  let recoveryCoordinator: StartupRecoveryCoordinator | undefined;
   registerSessionHandlers(registry, { sessions, state, events, configRoot,
     onAttentionResolved: (kind, value) => petActivity?.input(`${kind}:resolved`, value),
     onUnreadChanged: () => emit('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY }),
+    recoveryState: () => recoveryCoordinator?.snapshot() ?? { visible: false, scanning: false, busy: false, items: [], lastError: null },
+    recoveryResolve: async request => {
+      if (!recoveryCoordinator) {
+        return { ok: true, resumedIds: [], pausedIds: [], failed: [], snapshot: { visible: false, scanning: false, busy: false, items: [], lastError: null } };
+      }
+      return recoveryCoordinator.resolve(request);
+    },
     chooseExportPath: options.chooseSessionExportPath ?? (async defaultPath => {
       const result = await dialog.showSaveDialog(window, { defaultPath, filters: [{ name: 'Text', extensions: ['txt'] }] });
       return result.canceled ? undefined : result.filePath;
@@ -2425,8 +2444,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       restarting = true;
       // Relaunch happens after the current process exits. The normal before-quit
       // handler drains host mutations, native resources and the single engine.
-      // Keep the recovery ledger intact so the next process can continue any
-      // turns this shutdown interrupts.
+      // Keep both recovery stores intact so the next process can offer to
+      // resume any turns this restart interrupts.
+      activeTurnStore.saveForQuit(resumableSessions(), 'restart');
       await resumeLedger.freeze();
       app.relaunch({ args: process.argv.slice(1).filter(argument => !argument.startsWith(edition.protocol + ':')) });
       setImmediate(() => app.quit());
@@ -4289,6 +4309,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     await motionGraphics.prepareToClose();
     await equityResearch.prepareToClose();
     await novelStudio.prepareToClose();
+    if (!preparingUpdate) {
+      activeTurnStore.saveForQuit(resumableSessions(), restarting ? 'restart' : 'quit');
+      await resumeLedger.freeze();
+    }
     closing = true;
     stopResponsivenessMonitor();
     invokeLease.close();
@@ -4374,6 +4398,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       equityResearch.abortClosePreparation();
       novelStudio.abortClosePreparation();
       preparingUpdate = false;
+      activeTurnStore.unfreeze(resumableSessions());
       resumeLedger.unfreeze();
       resumeLedger.set(resumableSessions());
       drainPromise = undefined;
@@ -4603,22 +4628,46 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   cronRuntime.start();
   bots?.startBackgroundServices();
   updater.start();
-  // Restart recovery: as soon as the main window and host services are ready,
-  // continue the sessions recorded as mid-turn before the last exit (update
-  // relaunch, forced watchdog exit, crash, or user quit).
+  recoveryCoordinator = new StartupRecoveryCoordinator({
+    activeTurnStore,
+    resumeLedger,
+    readSummary: sessionId => sessions.threadRow(sessionId),
+    readHistory: sessionId => sessions.historyPage(sessionId, { limit: 10, itemsView: 'notLoaded' }),
+    activateHistory: sessionId => sessions.history(sessionId),
+    continueTurn: sessionId => sessions.continueTurn(sessionId),
+    // Scheduled runs interrupted by a restart are marked failed by CronRuntime.start()
+    // and must wait for their next slot instead of appearing in the recovery prompt.
+    isRecoverable: sessionId => (
+      !sessionId.startsWith('__')
+      && !sessionId.startsWith('channel-')
+      && !cronRuntime?.wasInterruptedAtStartup(sessionId)
+      && !sessions.isSideTask(sessionId)
+      && !retiredPrivateSessions.isPrivateThread(sessionId)
+    ),
+    isWorking: sessionId => state.isWorking(sessionId),
+    isBotSession: sessionId => bots?.isBotOwnedSession(sessionId) === true,
+    onChanged: snapshot => emit('session:recovery-state', snapshot as unknown as Json),
+    onPendingResolved: (sessionId, disposition) => {
+      if (disposition === 'resumed' || disposition === 'paused') {
+        bots?.flushHeldWakeupsForSession(sessionId);
+      }
+    },
+    log: (kind, message) => log.write(kind, message),
+  });
+  // Restart recovery: scan interrupted local sessions from the past 24 hours
+  // read-only and surface a confirmation prompt instead of silently resuming.
   const resumeRecoveryImmediate = setImmediate(() => {
     if (closing) return;
-    void runStartupResumeRecovery(resumeLedger, {
-      history: sessionId => sessions.history(sessionId),
-      continueTurn: sessionId => sessions.continueTurn(sessionId),
-      // Scheduled runs interrupted by a restart are marked failed by CronRuntime.start()
-      // and must wait for their next slot instead of auto-resuming at startup.
-      isRecoverable: sessionId => !sessionId.startsWith('__') && !sessionId.startsWith('channel-') && !cronRuntime?.wasInterruptedAtStartup(sessionId),
-      log: (kind, message) => log.write(kind, message),
-    })
-      .then(resumed => { if (resumed.length) log.write('resume-recovery', `auto-continued ${resumed.length} session(s): ${resumed.join(',')}`); })
+    void recoveryCoordinator!.scanStartup(startupTurnCandidates.records)
+      .then(pending => {
+        if (pending.length) log.write('resume-recovery', `awaiting confirmation for ${pending.length} session(s)`);
+      })
       .finally(() => {
-        if (!closing) bots?.reconcileInterruptedWorkersOnStartup();
+        if (!closing) {
+          bots?.reconcileInterruptedWorkersOnStartup({
+            shouldDeferWakeup: sessionId => recoveryCoordinator?.hasPending(sessionId) === true,
+          });
+        }
       });
   });
   early.add(() => clearImmediate(resumeRecoveryImmediate));

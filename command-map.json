@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 864,
-    "pushDeclared": 99
+    "invokeDeclared": 866,
+    "pushDeclared": 100
   },
   "rows": [
     {
@@ -2401,6 +2401,14 @@
       "kind": "invoke"
     },
     {
+      "channel": "session:recovery-resolve",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:recovery-state",
+      "kind": "invoke"
+    },
+    {
       "channel": "session:rename",
       "kind": "invoke"
     },
@@ -3774,6 +3782,10 @@
     },
     {
       "channel": "run-preview:changed",
+      "kind": "push"
+    },
+    {
+      "channel": "session:recovery-state",
       "kind": "push"
     },
     {

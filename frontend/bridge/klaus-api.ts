@@ -395,6 +395,10 @@ expose('klaus', {
       call('session:unread-list', opts),
     markRead: (sessionIds?: string[], opts?: { all?: boolean }): Promise<{ unreadSessionIds: string[] }> =>
       call('session:mark-read', opts?.all ? { all: true } : { sessionIds: sessionIds ?? [] }),
+    recoveryState: (): Promise<import('../../contracts/session-recovery').InterruptedRecoverySnapshot> =>
+      call('session:recovery-state'),
+    recoveryResolve: (request: import('../../contracts/session-recovery').RecoveryResolveRequest): Promise<import('../../contracts/session-recovery').RecoveryResolveResult> =>
+      call('session:recovery-resolve', request),
     listArchived: () => call('session:list-archived'),
     retainView: (sessionId: string, viewId: string) => call('session:view-retain', { sessionId, viewId }),
     releaseView: (sessionId: string, viewId: string) => call('session:view-release', { sessionId, viewId }),
@@ -2204,6 +2208,8 @@ expose('klaus', {
       subscribe('klausAuth:loginPending', (payload: { url?: string }) => cb(payload)),
     updaterStatus: (cb: (status: any) => void): Unsubscribe =>
       subscribe('updater:status', (status: any) => cb(status)),
+    sessionRecoveryState: (cb: (snapshot: import('../../contracts/session-recovery').InterruptedRecoverySnapshot) => void): Unsubscribe =>
+      subscribe('session:recovery-state', (snapshot: import('../../contracts/session-recovery').InterruptedRecoverySnapshot) => cb(snapshot)),
     updaterConfirmInstall: (cb: (request: { requestId: string; version: string; activeSessionCount: number }) => void): Unsubscribe =>
       subscribe('updater:confirm-install', (request: { requestId: string; version: string; activeSessionCount: number }) => cb(request)),
     updaterConfirmInstallCancelled: (cb: (event: { requestId: string }) => void): Unsubscribe =>

@@ -6029,12 +6029,19 @@ test('Worker wakeup delivery failures persist, retry with bounded backoff and re
     assert.equal(bots.workerLifecycle.listHeldWakeups(bot.id).length, 1);
     await bots.close();
 
-    // Cold restart with healthy coordinator -> startup reconciliation delivers persisted Round 6 wakeup once.
+    // Cold restart with healthy coordinator -> defer wakeup while home session awaits recovery confirmation,
+    // then deliver once after recovery resolves.
     alwaysFail = false;
     const restarted = createService();
-    restarted.reconcileInterruptedWorkersOnStartup();
+    assert.equal(restarted.isBotOwnedSession(homeId), true);
+    restarted.reconcileInterruptedWorkersOnStartup({ shouldDeferWakeup: sessionId => sessionId === homeId });
     await new Promise(resolve => setTimeout(resolve, 30));
-    assert.equal(deliveredWakeups.length, 6, 'Persisted failed wakeup must deliver after cold restart');
+    assert.equal(deliveredWakeups.length, 5, 'Held wakeup must wait while home session awaits recovery confirmation');
+    assert.equal(restarted.workerLifecycle.listHeldWakeups(bot.id).length, 1);
+
+    restarted.flushHeldWakeupsForSession(homeId);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(deliveredWakeups.length, 6, 'Persisted failed wakeup must deliver once home session recovery resolves');
     assert.match(deliveredWakeups[5]!.text, /Round 6 finished right at shutdown/);
     assert.equal(restarted.workerLifecycle.listHeldWakeups(bot.id).length, 0);
     await restarted.close();

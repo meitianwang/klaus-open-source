@@ -6,8 +6,8 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 864,
-    "registeredPush": 99,
+    "registeredInvoke": 866,
+    "registeredPush": 100,
     "roles": 16
   },
   "pushChannels": [
@@ -90,6 +90,7 @@
     "remote-desktop:event",
     "remote-desktop:status",
     "run-preview:changed",
+    "session:recovery-state",
     "session:unread-changed",
     "settings:browser-use:changed",
     "settings:browser-use:import-progress",
@@ -722,6 +723,8 @@
         "session:new",
         "session:pick-workdir",
         "session:pick-workdirs",
+        "session:recovery-resolve",
+        "session:recovery-state",
         "session:rename",
         "session:runtime-state",
         "session:set-collaboration-mode",
@@ -1063,6 +1066,7 @@
         "remote-desktop:event",
         "remote-desktop:status",
         "run-preview:changed",
+        "session:recovery-state",
         "session:unread-changed",
         "settings:browser-use:changed",
         "settings:browser-use:import-progress",

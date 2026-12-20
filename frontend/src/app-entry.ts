@@ -47,9 +47,13 @@ import './chat'
 import { bootKeybindings } from './app/keybindings/boot'
 import { bootPowerSavePolicy } from './app/power-save'
 import { mountUpdateNotices } from './app/update/mount'
+import { mountSessionRecovery } from './app/recovery/mount'
 
 bootKeybindings()
 bootPowerSavePolicy()
 // One store owns every update surface, so the sidebar card and the modal
 // surfaces always describe the same transfer.
 mountUpdateNotices()
+// Show interrupted local sessions from the past 24 hours for explicit user
+// confirmation instead of silently continuing them on startup.
+mountSessionRecovery()

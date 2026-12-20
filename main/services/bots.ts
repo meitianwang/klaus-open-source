@@ -569,6 +569,7 @@ export class BotsService {
   private readonly avatarDataCache = new Map<string, { filename: BotAvatarFilename; mtimeMs: number; size: number; dataUrl: string }>();
   private readonly guardScriptPath: string;
   private wakeupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private wakeupDeferPredicate?: (sessionId: string) => boolean;
   private readonly pendingReports = new Map<number, BotRunReport>();
   private readonly reportingBots = new Set<string>();
   private readonly activeReports = new Map<string, { run: BotRunReport; aliases: Set<string> }>();
@@ -757,7 +758,8 @@ export class BotsService {
    * in the fresh process is marked `stopped` and its orphaned board items move
    * out of `working` / `needs_you` so restarts never leave zombie tasks behind.
    */
-  reconcileInterruptedWorkersOnStartup(): number {
+  reconcileInterruptedWorkersOnStartup(options?: { shouldDeferWakeup?: (sessionId: string) => boolean }): number {
+    this.wakeupDeferPredicate = options?.shouldDeferWakeup;
     const isWorking = (sessionId: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sessionId));
     const isChinese = this.isChineseLocale();
     let totalReconciled = 0;
@@ -791,7 +793,10 @@ export class BotsService {
       if (!bot.paused) {
         const detail = this.get(bot.id);
         if (detail) {
-          this.flushHeldWakeupsForBot(detail, { resetAttempts: true });
+          const deferWakeup = detail.homeSessionId ? Boolean(options?.shouldDeferWakeup?.(detail.homeSessionId)) : false;
+          if (!deferWakeup) {
+            this.flushHeldWakeupsForBot(detail, { resetAttempts: true });
+          }
         }
       }
     }
@@ -805,6 +810,28 @@ export class BotsService {
       this.deps.log?.(`reconciled ${totalReconciled} stale Bot worker(s) on startup`);
     }
     return totalReconciled;
+  }
+
+  /** Releases held wakeups for a Bot whose home session just exited startup recovery confirmation. */
+  flushHeldWakeupsForSession(sessionId: string): void {
+    if (!sessionId) return;
+    for (const bot of this.readAllRecordsRaw()) {
+      if (bot.paused || bot.homeSessionId !== sessionId) continue;
+      const detail = this.get(bot.id);
+      if (detail) this.flushHeldWakeupsForBot(detail, { resetAttempts: true, ignoreDefer: true });
+    }
+  }
+
+  private isWakeupDeferredForBot(bot: { homeSessionId: string | null }): boolean {
+    if (!this.wakeupDeferPredicate || !bot.homeSessionId) return false;
+    return this.wakeupDeferPredicate(bot.homeSessionId);
+  }
+
+  /** Returns true if a session belongs to a Bot home chat or tracked local Bot worker. */
+  isBotOwnedSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    if (this.workerLifecycle.ownerForWorker(sessionId)) return true;
+    return this.readAllRecordsRaw().some(bot => bot.homeSessionId === sessionId);
   }
 
   async close(): Promise<void> {
@@ -3745,7 +3772,7 @@ export class BotsService {
     const now = (this.deps.now ?? Date.now)();
     let earliestRetryAt: number | null = null;
     for (const bot of this.readAllRecordsRaw()) {
-      if (bot.paused) continue;
+      if (bot.paused || this.isWakeupDeferredForBot(bot)) continue;
       for (const entry of this.workerLifecycle.listHeldWakeups(bot.id)) {
         if (entry.reason !== 'delivery_failed') continue;
         if (typeof entry.nextRetryAt !== 'number' || !Number.isFinite(entry.nextRetryAt)) continue;
@@ -3799,7 +3826,7 @@ export class BotsService {
       : this.readAllRecordsRaw();
     let totalQueued = 0;
     for (const record of records) {
-      if (record.paused) continue;
+      if (record.paused || this.isWakeupDeferredForBot(record)) continue;
       const held = this.workerLifecycle.listHeldWakeups(record.id);
       if (!held.some(entry => entry.reason === 'delivery_failed')) continue;
       const drained = this.workerLifecycle.drainHeldWakeups(record.id, entry => {
@@ -3823,7 +3850,8 @@ export class BotsService {
     return totalQueued;
   }
 
-  private flushHeldWakeupsForBot(bot: BotDetail, options?: { resetAttempts?: boolean }): void {
+  private flushHeldWakeupsForBot(bot: BotDetail, options?: { resetAttempts?: boolean; ignoreDefer?: boolean }): void {
+    if (!options?.ignoreDefer && this.isWakeupDeferredForBot(bot)) return;
     const held = this.workerLifecycle.drainHeldWakeups(bot.id);
     if (held.length === 0) return;
     const prepared = options?.resetAttempts

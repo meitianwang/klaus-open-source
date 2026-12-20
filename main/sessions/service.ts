@@ -464,7 +464,7 @@ export interface SessionServiceDeps {
   onAttached?: (generation: number) => void | Promise<void>;
   onDisconnected?: (generation: number) => void;
   /** A host-accepted stop suppresses a later disconnect from masquerading as task failure. */
-  onInterrupted?: (rendererId: string) => void;
+  onInterrupted?: (rendererId: string, origin?: TurnInterruptOrigin) => void;
   isPrivateThread?: (threadId: string) => boolean;
   /** Audio reservations stay live while connecting, active or awaiting stop confirmation. */
   isSessionRetirementProtected?: (threadId: string) => boolean;
@@ -6101,7 +6101,7 @@ export class SessionService {
     // Interruption intent does not settle a turn. Keep its ownership until the
     // engine confirms cancellation or publishes the exact turn's terminal event.
     this.deps.state.noteInterruptWindow(rendererId);
-    this.deps.onInterrupted?.(rendererId);
+    this.deps.onInterrupted?.(rendererId, origin);
 
     const completion = interruptTurn({ client, sessionId: engineId, rendererId, origin, expectedTurnId: expectedTurnId ? submissionId ?? undefined : undefined });
     // The result is consumed below after card settlement, including a synchronously rejected dispatch.
