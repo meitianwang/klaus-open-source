@@ -18,7 +18,7 @@ import { MediaFiles } from '../main/services/media-files';
 import { mobileMediaPreview } from '../main/services/mobile/previews';
 import { pathInside } from '../main/services/workspaces';
 
-export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'botsOverview' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
+export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'draftPolish' | 'botsOverview' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-mobile-fixture-')));
   const attachments = new AttachmentService(new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null }));
   const media = new MediaFiles(async (path, sessionId) => ['s1', 's2'].includes(sessionId) && pathInside(path, root));
@@ -86,6 +86,7 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInte
     inlineVisualizationPreview: options.inlineVisualizationPreview,
     diagramPreview: options.diagramPreview,
     composerPredictions: options.composerPredictions,
+    draftPolish: options.draftPolish,
     botsOverview: options.botsOverview,
     botsRequest: options.botsRequest,
     unreadChanged: options.unreadChanged,
@@ -120,6 +121,8 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInte
         case 'agents:history': return { messages: histories.get(string(payload.agentId)) ?? [] };
         case 'agents:snapshot': return { tasks: {} };
         case 'permission:pending': case 'elicit:pending': case 'question:pending': return [];
+        case 'goal:get': return { goal: null, goalRevision: 0 };
+        case 'session:recovery-state': return { visible: false, scanning: false, busy: false, items: [], lastError: null };
         case 'tasks:list': return { available: true, tasks: [] };
         case 'settings:kv:get': {
           const key = string(payload.key);

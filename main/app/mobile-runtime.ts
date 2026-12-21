@@ -11,6 +11,7 @@ import type { MediaFiles } from '../services/media-files';
 import type { FileService } from '../services/files';
 import type { DigramService } from '../digram/service';
 import type { ComposerPredictions } from '../services/composer-predictions';
+import type { DraftPolishService } from '../services/draft-polish';
 import type { BotsService } from '../services/bots';
 import { mobileDesktopResource, mobileMediaPreview } from '../services/mobile/previews';
 import type { MobilePushKind } from '../services/mobile/push';
@@ -188,6 +189,7 @@ export function createMobileRuntime(deps: {
   files?: Pick<FileService, 'inlineVisualizationContent'>;
   digram?: Pick<DigramService, 'store' | 'icon'>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
+  draftPolish?: Pick<DraftPolishService, 'polish' | 'cancel'>;
   bots?: BotsService;
   cronRunNow?: (id: string) => Promise<JsonObject>;
   deviceStatus?: () => Promise<Record<string, string>>;
@@ -290,6 +292,7 @@ export function createMobileRuntime(deps: {
       return { document, icons };
     } : undefined,
     composerPredictions: deps.composerPredictions,
+    draftPolish: deps.draftPolish,
     botsOverview: deps.bots ? () => deps.bots!.mobileOverview() as unknown as JsonObject : undefined,
     botsRequest: deps.bots
       ? (op, payload, context) => withCatalogOwner(context, () => executeMobileBotsRequest(deps.bots!, op, payload, {

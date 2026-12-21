@@ -476,12 +476,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     // goal state, background processes and the engine reconnect badge.
     if (mobile && (channel === 'goal:updated' || channel === 'background-process:changed' || channel === 'engine:status'
       || channel === 'question:requested' || channel === 'question:resolved' || channel === 'planning:updated'
-      || channel === 'planning-input:requested' || channel === 'planning-input:resolved')) {
+      || channel === 'planning-input:requested' || channel === 'planning-input:resolved' || channel === 'session:recovery-changed')) {
       const owner = mobileEngineOwner(sessions);
       const type = channel === 'goal:updated' ? 'goal_updated' : channel === 'background-process:changed' ? 'background_process_changed'
         : channel === 'question:requested' ? 'question_requested' : channel === 'question:resolved' ? 'question_resolved'
         : channel === 'planning:updated' ? 'planning_updated' : channel === 'planning-input:requested' ? 'planning_input_requested'
-        : channel === 'planning-input:resolved' ? 'planning_input_resolved' : 'engine_status';
+        : channel === 'planning-input:resolved' ? 'planning_input_resolved'
+        : channel === 'session:recovery-changed' ? 'recovery_changed' : 'engine_status';
       if (owner) mobile.publishDesktopStateEvent(type, object(value) ?? {}, owner);
     }
   };
@@ -3295,7 +3296,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
-    composerPredictions, bots,
+    composerPredictions, draftPolish, bots,
     cronRunNow: id => cronRuntime ? cronRuntime.runNow(id) : Promise.resolve({ ok: false, error: 'Automation scheduler is unavailable' }),
     configRoot, serverURL: () => account.serverUrl, relayURL: resolveRelayBaseUrl,
     hostname: profileScopedDevice ? `${readDefaultMobileDeviceName()} (dev preview)` : undefined,

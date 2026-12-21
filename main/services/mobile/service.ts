@@ -37,6 +37,7 @@ import { applyModelPreference, MobileModelConfigProjection, modelConfigSession, 
 import { mobileNewChatBranch, mobileNewChatContext, mobileNewChatRun, type MobileNewChatRun } from './new-chat';
 import { FOLLOW_UP_MODE_KEY, followUpMode, followUpPayload, uploadFollowUpMedia, mobileFollowUpIntent, MobileFollowUpControls, payloadFingerprint, type MobileFollowUpIntent } from './follow-ups';
 import { COMPOSER_PREDICTIONS_ACCEPTED_KEY, COMPOSER_PREDICTIONS_ENABLED_KEY, type ComposerPredictions } from '../composer-predictions';
+import type { DraftPolishInput, DraftPolishService, DraftPolishTokenHint } from '../draft-polish';
 import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
 import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory } from './transcript-compact';
 
@@ -80,6 +81,7 @@ export interface MobileBridgeDeps {
   desktopMediaResponse?: (payload: JsonObject, signal: AbortSignal) => Promise<JsonObject>;
   diagramPreview?: (sessionId: string, id: string) => JsonObject | Promise<JsonObject>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
+  draftPolish?: Pick<DraftPolishService, 'polish' | 'cancel'>;
   botsOverview?: () => JsonObject;
   botsRequest?: (op: string, payload: JsonObject, context: MobileCallContext) => Promise<JsonObject>;
   unreadChanged?: () => void;
@@ -120,6 +122,7 @@ export const MOBILE_DISPATCH_CHANNELS = [
   'chat:interrupt', 'chat:continue', 'permission:respond', 'session:set-main-model', 'session:set-thinking-level', 'session:set-ultra-mode', 'session:set-orchestration-mode', 'session:set-fast-mode', 'session:set-spec-mode', 'settings:kv:set', 'settings:output-styles:set', 'chat:send', 'chat:upload',
   'permission:pending', 'elicit:pending', 'elicit:respond', 'question:pending', 'question:answer', 'tasks:list', 'agents:snapshot', 'agents:history', 'artifacts:read',
   'session:background-processes', 'session:stop-background-process',
+  'session:recovery-state', 'session:recovery-resolve',
   'auth:status', 'codex-auth:status', 'cursor-auth:status', 'qoder-auth:status', 'qwenwork-auth:status', 'workbuddy-auth:status', 'antigravity-auth:status', 'trae-auth:status', 'kiro-auth:status', 'kimi-auth:status', 'bailian-auth:status', 'minimax-auth:status', 'zhipu-auth:status', 'ark-auth:status', 'settings:models:list', 'usage:subscriptions', 'profile:activity',
   'git:branches', 'git:uncommitted', 'git:checkout', 'git:commit-paths', 'worktree:create-from-workdir', 'worktree:remove',
   ...DESKTOP_REMOTE_CHANNELS,
@@ -163,6 +166,48 @@ export class MobileBridgeService {
   }
   private allocatePredictionOwnerId(): number {
     return this.deps.composerPredictions?.allocateOwnerId() ?? ++this.nextPredictionOwnerId;
+  }
+  private parseDraftPolishInput(payload: JsonObject): DraftPolishInput {
+    if (typeof payload.text !== 'string') throw badRequest('text must be a string');
+    const sessionId = typeof payload.sessionId === 'string' && payload.sessionId.trim()
+      ? payload.sessionId.trim()
+      : undefined;
+    const operationId = typeof payload.operationId === 'string' && payload.operationId.trim()
+      ? payload.operationId.trim()
+      : undefined;
+    let tokens: DraftPolishTokenHint[] | undefined;
+    if (Array.isArray(payload.tokens)) {
+      tokens = payload.tokens.slice(0, 32).map(raw => {
+        const entry = object(raw);
+        return { placeholder: string(entry.placeholder), label: string(entry.label) };
+      }).filter(item => item.placeholder && item.label);
+    }
+    let attachments: string[] | undefined;
+    if (Array.isArray(payload.attachments)) {
+      attachments = payload.attachments
+        .slice(0, 32)
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    }
+    return {
+      text: payload.text,
+      ...(sessionId ? { sessionId } : {}),
+      ...(operationId ? { operationId } : {}),
+      ...(tokens?.length ? { tokens } : {}),
+      ...(attachments?.length ? { attachments } : {}),
+    };
+  }
+  private parseRecoveryResolvePayload(payload: JsonObject): JsonObject {
+    const action = string(payload.action);
+    if (action !== 'resume' && action !== 'pause-all') {
+      throw badRequest('action must be resume or pause-all');
+    }
+    if (payload.resumeIds !== undefined) {
+      if (!Array.isArray(payload.resumeIds) || payload.resumeIds.length > 200 || payload.resumeIds.some(v => typeof v !== 'string' || !v.trim())) {
+        throw badRequest('resumeIds must be an array of session ids');
+      }
+      return { action, resumeIds: payload.resumeIds.map(v => String(v).trim()) };
+    }
+    return { action };
   }
   private peerReceivesSession(peer: Peer, sessionId: string): boolean {
     return !peer.controller.signal.aborted && (peer.follows.has(sessionId) || peer.subscriptions.has(sessionId) || (!peer.follows.size && !peer.subscriptions.size));
@@ -516,6 +561,7 @@ export class MobileBridgeService {
     await run.relay?.close(); await run.catalog?.close();
     const peers = [...run.peers].map(peer => {
       void this.deps.composerPredictions?.detachOwner(peer.predictionOwnerId).catch(() => {});
+      this.deps.draftPolish?.cancel(peer.predictionOwnerId);
       this.peerInterestChanged(peer);
       const followed = [...peer.follows.keys()]; peer.follows.clear();
       for (const sessionId of followed) this.taskStreams.unfollow(sessionId);
@@ -537,6 +583,7 @@ export class MobileBridgeService {
         if (this.run) void this.deps.composerPredictions?.detachOwner(this.run.livePredictionOwnerId).catch(() => {});
         for (const peer of this.run?.peers ?? []) {
           void this.deps.composerPredictions?.detachOwner(peer.predictionOwnerId).catch(() => {});
+          this.deps.draftPolish?.cancel(peer.predictionOwnerId);
           this.peerInterestChanged(peer);
           for (const request of peer.followRequests.values()) request.abort();
           peer.followRequests.clear();
@@ -947,6 +994,36 @@ export class MobileBridgeService {
       const answer = await this.executeBotsOperation(run, call, owner, op, args, signal);
       return result(200, { ok: true, ...answer });
     }
+    if (method === 'POST' && path === '/api/mobile/polish') {
+      if (!this.deps.draftPolish) throw new MobileError(501, 'draft_polish_unavailable', 'Draft polish is unavailable on this desktop');
+      const polishInput = this.parseDraftPolishInput(payload);
+      const account = run.account;
+      const httpOwnerId = this.allocatePredictionOwnerId();
+      const abort = () => { this.deps.draftPolish?.cancel(httpOwnerId, polishInput.operationId); };
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        const polished = await this.deps.draftPolish.polish(httpOwnerId, polishInput);
+        this.assertReadCurrent(run, owner, signal, account);
+        return result(200, polished as unknown as JsonObject);
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
+    }
+    if (method === 'POST' && path === '/api/mobile/polish/cancel') {
+      return result(200, { ok: true });
+    }
+    if (method === 'GET' && path === '/api/mobile/recovery') {
+      const account = run.account;
+      const recovery = object(await call('session:recovery-state', {}));
+      this.assertReadCurrent(run, owner, signal, account);
+      return result(200, { ok: true, recovery });
+    }
+    if (method === 'POST' && path === '/api/mobile/recovery/resolve') {
+      const request = this.parseRecoveryResolvePayload(payload);
+      const resolved = object(await call('session:recovery-resolve', request));
+      await this.broadcastState(run, call, true);
+      return result(200, { ...resolved });
+    }
     if (method === 'POST' && path === '/api/mobile/model-config') {
       let sourceHint: string | undefined;
       if (payload.source === undefined && payload.selection === undefined
@@ -1061,7 +1138,7 @@ export class MobileBridgeService {
       }
       throw new MobileError(404, 'not_found', 'Not found');
     }
-    const match = /^\/api\/mobile\/(sessions|permissions|elicitations)\/([^/]+)\/(history|summary|work-mode|messages|stop|continue|respond|rename|pin|archive|workdir|delete|export|fork|debug-report|media|file-preview|inline-visualization|background-processes|stop-background-process|prediction-source|prediction|prediction-cancel)$/u.exec(path);
+    const match = /^\/api\/mobile\/(sessions|permissions|elicitations)\/([^/]+)\/(history|summary|work-mode|goal|goal-set|goal-clear|messages|stop|continue|respond|rename|pin|archive|workdir|delete|export|fork|debug-report|media|file-preview|inline-visualization|background-processes|stop-background-process|prediction-source|prediction|prediction-cancel)$/u.exec(path);
     if (!match) throw new MobileError(404, 'not_found', 'Not found');
     const id = this.pathIdentity(match[2]!);
     const action = match[3]!;
@@ -1082,7 +1159,14 @@ export class MobileBridgeService {
       this.assertReadCurrent(run, owner, signal, account);
       return result(200, { sessionId: id, ...state });
     }
-    if (method !== 'POST' || action === 'history' || action === 'summary' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
+    if (method === 'GET' && action === 'goal') {
+      const account = run.account;
+      await this.knownSession(call, id);
+      const goalState = object(await call('goal:get', { sessionId: id }));
+      this.assertReadCurrent(run, owner, signal, account);
+      return result(200, { sessionId: id, ...goalState });
+    }
+    if (method !== 'POST' || action === 'history' || action === 'summary' || action === 'goal' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
     const allowHiddenGroupPreview = (action === 'media' || action === 'inline-visualization' || action === 'file-preview')
       && this.deps.isGroupMemberSession?.(id) === true;
     if (!allowHiddenGroupPreview) await this.knownSession(call, id);
@@ -1281,6 +1365,18 @@ export class MobileBridgeService {
       case 'debug-report': {
         const report = object(await call('feedback:submit', { sessionId: id, description: short(payload.description) || 'Generated from Klaus iOS remote control.' }));
         Object.assign(base, { feedbackId: report.feedbackId ?? null, filePath: report.filePath ?? null, email: report.email ?? null }); break;
+      }
+      case 'goal-set': {
+        const updated = object(await call('goal:set', { ...payload, sessionId: id }));
+        Object.assign(base, updated);
+        await this.broadcastState(run, call);
+        break;
+      }
+      case 'goal-clear': {
+        const cleared = object(await call('goal:clear', { ...payload, sessionId: id }));
+        Object.assign(base, cleared);
+        await this.broadcastState(run, call);
+        break;
       }
       default: throw new MobileError(404, 'not_found', 'Not found');
     }
@@ -1775,6 +1871,7 @@ export class MobileBridgeService {
       this.deps.log?.('peer_closed', { code, reliable: !!peer.delivery, queuedMessages: peer.queuedMessages });
       peer.diagnostics.close();
       void this.deps.composerPredictions?.detachOwner(peer.predictionOwnerId).catch(() => {});
+      this.deps.draftPolish?.cancel(peer.predictionOwnerId);
       this.peerInterestChanged(peer);
       const followed = [...peer.follows.keys()]; peer.follows.clear();
       for (const sessionId of followed) this.taskStreams.unfollow(sessionId);
@@ -2160,6 +2257,85 @@ export class MobileBridgeService {
       }).catch(() => {}));
       return;
     }
+    if (type === 'draft_polish') {
+      if (!this.deps.draftPolish) throw new MobileError(501, 'draft_polish_unavailable', 'Draft polish is unavailable on this desktop');
+      const polishInput = this.parseDraftPolishInput(payload);
+      const requestId = nonempty(payload.requestId);
+      const signal = AbortSignal.any([peer.controller.signal, run.controller.signal]);
+      this.track(run, (async () => {
+        const polished = await this.deps.draftPolish!.polish(peer.predictionOwnerId, polishInput);
+        signal.throwIfAborted();
+        if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) {
+          throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
+        }
+        this.sendPeer(peer, {
+          type: 'action_result',
+          action: type,
+          ok: true,
+          ...(requestId ? { requestId } : {}),
+          result: polished as unknown as JsonObject,
+        });
+      })().catch(error => {
+        if (!signal.aborted) this.socketError(peer, error, { ...payload, type });
+      }));
+      return;
+    }
+    if (type === 'draft_polish_cancel') {
+      const operationId = typeof payload.operationId === 'string' && payload.operationId.trim() ? payload.operationId.trim() : undefined;
+      const requestId = nonempty(payload.requestId);
+      const cancelled = this.deps.draftPolish?.cancel(peer.predictionOwnerId, operationId) ?? false;
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: true,
+        cancelled,
+        ...(requestId ? { requestId } : {}),
+      });
+      return;
+    }
+    if (type === 'session_recovery_state') {
+      const requestId = nonempty(payload.requestId);
+      const response = await this.route(run, call, owner, 'GET', '/api/mobile/recovery', {});
+      const body = object(response.body);
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: body.ok !== false,
+        ...(requestId ? { requestId } : {}),
+        recovery: body.recovery ?? null,
+      });
+      return;
+    }
+    if (type === 'session_recovery_resolve') {
+      const requestId = nonempty(payload.requestId);
+      const response = await this.route(run, call, owner, 'POST', '/api/mobile/recovery/resolve', payload);
+      const body = object(response.body);
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: body.ok !== false,
+        ...(requestId ? { requestId } : {}),
+        result: body,
+      });
+      return;
+    }
+    if (type === 'goal_get' || type === 'goal_set' || type === 'goal_clear') {
+      const id = required(payload.sessionId, 'sessionId');
+      const requestId = nonempty(payload.requestId);
+      const routeAction = type === 'goal_get' ? 'goal' : type === 'goal_set' ? 'goal-set' : 'goal-clear';
+      const routeMethod = type === 'goal_get' ? 'GET' : 'POST';
+      const response = await this.route(run, call, owner, routeMethod, '/api/mobile/sessions/' + encodeURIComponent(id) + '/' + routeAction, payload);
+      const body = object(response.body);
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: body.ok !== false,
+        sessionId: id,
+        ...(requestId ? { requestId } : {}),
+        result: body,
+      });
+      return;
+    }
     if (!['subscribe', 'send_message', 'stop_generation', 'continue_generation', 'rename_session', 'delete_session', 'fork_session'].includes(type)) throw new MobileError(400, 'unknown_message_type', 'Unknown message type');
     const id = required(payload.sessionId, 'sessionId');
     if (type === 'send_message') {
@@ -2181,6 +2357,10 @@ export class MobileBridgeService {
         }
       }
       for (const frame of followQuestions(await call('question:pending', { sessionId: id }), id, []).interactions) this.sendPeer(peer, frame);
+      const goalSnap = object(await call('goal:get', { sessionId: id }).catch(() => ({})));
+      if (goalSnap.goal && typeof goalSnap.goal === 'object') {
+        this.sendPeer(peer, { type: 'engine_event', event: { ...goalSnap, type: 'goal_updated', sessionId: id, suppressNotification: true } });
+      }
       return;
     }
     if (type === 'continue_generation') {
@@ -3393,6 +3573,11 @@ export class MobileBridgeService {
       const row = object(item), requestId = nonempty(row.requestId), turnId = nonempty(row.turnId);
       if (requestId) this.questions.set(`${turnId ?? ''}:${requestId}`, { owner, sessionId });
       this.sendPeer(peer, { type: 'engine_event', event: { ...row, type: 'question_requested', sessionId, suppressNotification: true } });
+    }
+    const goalSnap = object(await call('goal:get', { sessionId }).catch(() => ({})));
+    if (!current()) return;
+    if (goalSnap.goal && typeof goalSnap.goal === 'object') {
+      this.sendPeer(peer, { type: 'engine_event', event: { ...goalSnap, type: 'goal_updated', sessionId, suppressNotification: true } });
     }
   }
   private publishInteraction(card: JsonObject, owner: MobileEngineOwner, kind: InteractionKind): void {

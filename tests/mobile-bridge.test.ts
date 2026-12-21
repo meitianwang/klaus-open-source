@@ -3123,5 +3123,153 @@ void (async () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  await h.test('mobile bridge exposes draft polish, goal controls, and startup recovery over HTTP and WebSocket', async () => {
+    const polishCalls: Array<{ ownerId: number; text: string; sessionId?: string }> = [];
+    const cancelledOwners: Array<{ ownerId: number; operationId?: string }> = [];
+    let currentGoal: JsonObject | null = {
+      goalId: 'goal-1',
+      threadId: 's1',
+      objective: 'Complete mobile parity verification',
+      status: 'blocked',
+      stopReason: 'Rate limit reached on upstream model',
+      startedAt: 1000,
+      updatedAt: 2000,
+      totalTokens: 4800,
+    };
+    let goalRevision = 3;
+    let recoverySnapshot: JsonObject = {
+      visible: true,
+      scanning: false,
+      busy: false,
+      items: [{
+        sessionId: 's1',
+        title: 'One',
+        projectName: 'klaus',
+        reason: 'restart',
+        tailStatus: 'interrupted',
+        tailTurnId: 'turn-9',
+        interruptedAtMs: 1700000000000,
+        isBot: false,
+        error: null,
+      }],
+      lastError: null,
+    };
+
+    const f = await mobileFixture({
+      draftPolish: {
+        polish: async (ownerId, input) => {
+          polishCalls.push({ ownerId, text: input.text, sessionId: input.sessionId });
+          if (!input.text.trim()) return { ok: false, errorCode: 'empty_draft' };
+          return {
+            ok: true,
+            text: `Polished: ${input.text.trim()}`,
+            source: 'codex',
+            modelId: 'gpt-5.4',
+          };
+        },
+        cancel: (ownerId, operationId) => {
+          cancelledOwners.push({ ownerId, operationId });
+          return true;
+        },
+      },
+    });
+    f.intercept(async (channel, payload) => {
+      if (channel === 'goal:get') {
+        return { goal: currentGoal, goalRevision, goalPursuitEligible: true };
+      }
+      if (channel === 'goal:set') {
+        goalRevision += 1;
+        currentGoal = {
+          ...(currentGoal ?? { goalId: 'goal-1', threadId: string(payload.sessionId), objective: string(payload.objective) || 'Goal', startedAt: 1000 }),
+          ...(typeof payload.objective === 'string' ? { objective: payload.objective } : {}),
+          status: string(payload.status) || 'active',
+          stopReason: string(payload.status) === 'active' ? null : currentGoal?.stopReason ?? null,
+          updatedAt: 3000,
+        };
+        return { goal: currentGoal, goalRevision, goalPursuitEligible: true };
+      }
+      if (channel === 'goal:clear') {
+        goalRevision += 1;
+        currentGoal = null;
+        return { ok: true, cleared: true, goal: null, goalRevision };
+      }
+      if (channel === 'session:recovery-state') {
+        return recoverySnapshot;
+      }
+      if (channel === 'session:recovery-resolve') {
+        const action = string(payload.action);
+        const resumedIds = action === 'resume' ? ((payload.resumeIds as string[] | undefined) ?? ['s1']) : [];
+        recoverySnapshot = { visible: false, scanning: false, busy: false, items: [], lastError: null };
+        return { ok: true, resumedIds, pausedIds: action === 'pause-all' ? ['s1'] : [], failed: [], snapshot: recoverySnapshot };
+      }
+      return undefined;
+    });
+
+    try {
+      await f.enable();
+      const boot = await f.request('GET', '/api/mobile/bootstrap');
+      assert.equal(boot.status, 200);
+      assert.equal(object(boot.body.features).draftPolish, 1);
+      assert.equal(object(boot.body.features).goalControl, 1);
+      assert.equal(object(boot.body.features).sessionRecovery, 1);
+
+      const polishedHttp = await f.request('POST', '/api/mobile/polish', {
+        sessionId: 's1',
+        text: '  um please check the mobile layout and fix turn spacing ',
+        attachments: ['screen.png'],
+      });
+      assert.equal(polishedHttp.status, 200);
+      assert.equal(polishedHttp.body.ok, true);
+      assert.equal(polishedHttp.body.text, 'Polished: um please check the mobile layout and fix turn spacing');
+      assert.equal(polishCalls.length, 1);
+      assert.equal(polishCalls[0]!.sessionId, 's1');
+
+      const goalHttp = await f.request('GET', '/api/mobile/sessions/s1/goal');
+      assert.equal(goalHttp.status, 200);
+      assert.equal(object(goalHttp.body.goal).status, 'blocked');
+      assert.equal(object(goalHttp.body.goal).stopReason, 'Rate limit reached on upstream model');
+
+      const resumedGoalHttp = await f.request('POST', '/api/mobile/sessions/s1/goal-set', { status: 'active' });
+      assert.equal(resumedGoalHttp.status, 202);
+      assert.equal(object(resumedGoalHttp.body.goal).status, 'active');
+      assert.equal(object(resumedGoalHttp.body.goal).stopReason, null);
+
+      const recoveryHttp = await f.request('GET', '/api/mobile/recovery');
+      assert.equal(recoveryHttp.status, 200);
+      assert.equal(object(recoveryHttp.body.recovery).visible, true);
+      assert.equal((object(recoveryHttp.body.recovery).items as Json[]).length, 1);
+
+      const client = await f.connect();
+      await client.next('hello');
+      client.socket.send(JSON.stringify({ type: 'subscribe', sessionId: 's1' }));
+      await client.next('history');
+      const goalHydrated = await client.next('engine_event');
+      assert.equal(object(goalHydrated.event).type, 'goal_updated');
+      assert.equal(object(object(goalHydrated.event).goal).goalId, 'goal-1');
+
+      client.socket.send(JSON.stringify({ type: 'draft_polish', requestId: 'ws-pol-1', sessionId: 's1', text: 'rough ws draft' }));
+      const wsPolished = await client.next('action_result');
+      assert.equal(wsPolished.action, 'draft_polish');
+      assert.equal(wsPolished.requestId, 'ws-pol-1');
+      assert.equal(object(wsPolished.result).text, 'Polished: rough ws draft');
+
+      client.socket.send(JSON.stringify({ type: 'draft_polish_cancel', requestId: 'ws-pol-cancel', operationId: 'op-1' }));
+      const wsCancelled = await client.next('action_result');
+      assert.equal(wsCancelled.action, 'draft_polish_cancel');
+      assert.equal(wsCancelled.cancelled, true);
+
+      client.socket.send(JSON.stringify({ type: 'goal_clear', requestId: 'ws-goal-clear', sessionId: 's1' }));
+      const wsCleared = await client.next('action_result');
+      assert.equal(wsCleared.action, 'goal_clear');
+      assert.equal(object(wsCleared.result).cleared, true);
+
+      client.socket.send(JSON.stringify({ type: 'session_recovery_resolve', requestId: 'ws-rec-1', action: 'resume', resumeIds: ['s1'] }));
+      const wsResolved = await client.next('action_result');
+      assert.equal(wsResolved.action, 'session_recovery_resolve');
+      assert.deepEqual(object(wsResolved.result).resumedIds, ['s1']);
+    } finally {
+      await f.close();
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'mobile-bridge-result.json'), 'mobile-bridge'); clearTimeout(deadline);
 })().catch(error => { clearTimeout(deadline); process.stderr.write(String(error) + '\n'); process.exitCode = 1; });
