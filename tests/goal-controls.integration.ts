@@ -437,37 +437,9 @@ void (async () => {
         await click('#artifacts-panel-toggle-inner');
         for (const lang of ['en', 'zh', 'en'] as const) { await language(lang); await tooltipPolicy(lang); }
         await evaluate("document.querySelector('#goal-indicator [data-goal-action=resume]').focus()");
-        await click('#goal-indicator [data-goal-action=resume]');
-        await waitFor(() => evaluate("document.activeElement===document.querySelector('[role=dialog] button:first-of-type')"), 5_000, 'resume review initially focuses its safe dismissal');
-        pressKey('Tab');
-        await waitFor(() => evaluate("document.activeElement===document.querySelector('[role=dialog] button:last-of-type')"), 5_000, 'native Tab moves to the only positive choice');
-        pressKey('Tab');
-        await waitFor(() => evaluate("document.activeElement===document.querySelector('[role=dialog] button:first-of-type')"), 5_000, 'native Tab wraps inside the modal');
-        pressKey('Tab', ['shift']);
-        await waitFor(() => evaluate("document.activeElement===document.querySelector('[role=dialog] button:last-of-type')"), 5_000, 'native Shift-Tab wraps backwards inside the modal');
-        for (const lang of ['en', 'zh', 'en'] as const) {
-          await language(lang);
-          const names = lang === 'en' ? ['Resume paused goal?', 'Keep paused', 'Resume goal'] : ['恢复已暂停的目标？', '保持暂停', '恢复目标'];
-          await waitFor(() => evaluate(`document.querySelector('[role=dialog] h2')?.textContent===${JSON.stringify(names[0])}`), 5_000, 'the already-open review is localized');
-          assertDeepEqual(await evaluate("Array.from(document.querySelectorAll('[role=dialog] button')).map(e=>e.textContent)"), names.slice(1), 'both modal choices have exact localized names');
-          assertEqual(await evaluate("(() => {const dialog=document.querySelector('[role=dialog]');return document.getElementById(dialog.getAttribute('aria-labelledby'))===dialog.querySelector('h2');})()"), true, 'the localized modal name remains linked to its visible heading');
-        }
-        pressKey('Escape');
-        await waitFor(() => evaluate(`!document.querySelector('[role=dialog]') && document.activeElement===document.querySelector(${JSON.stringify(workflowVectors.goalResumeReview.returnFocusSelector)})`), 5_000, 'Escape returns focus to the original Resume control');
-        assertEqual((await goal(sessionId)).goal?.status, 'paused', 'keyboard review dismissal preserves the authoritative stopped state');
-        await click('#goal-indicator [data-goal-action=edit]');
-        await waitFor(() => evaluate("Boolean(document.querySelector('#goal-work-panel [contenteditable=true]'))"), 10_000, 'the objective editor is mounted before another resume review');
-        await click('#goal-indicator [data-goal-action=resume]');
-        await waitFor(() => evaluate("document.activeElement===document.querySelector('[role=dialog] button:first-of-type')"), 5_000, 'review takes focus over the mounted objective editor');
-        for (const lang of ['zh', 'en'] as const) {
-          await language(lang);
-          await waitFor(() => evaluate(`document.querySelector('[role=dialog] h2')?.textContent===${JSON.stringify(lang === 'en' ? 'Resume paused goal?' : '恢复已暂停的目标？')}`), 5_000, 'the active review follows the live language with its editor mounted');
-          await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
-          assertEqual(await evaluate("document.activeElement===document.querySelector('[role=dialog] button:first-of-type')"), true, 'editor localization never steals the modal dismissal focus');
-        }
-        pressKey('Escape');
-        await waitFor(() => evaluate("!document.querySelector('[role=dialog]') && document.activeElement===document.querySelector('#goal-indicator [data-goal-action=resume]')"), 5_000, 'the second review restores its actual trigger');
-        await click('[data-panel-tab=goal] button[aria-label]');
+        assertEqual(await evaluate("document.activeElement===document.querySelector('#goal-indicator [data-goal-action=resume]')"), true, 'the Resume control accepts direct keyboard focus without opening a dialog');
+        assertEqual(await evaluate("Boolean(document.querySelector('[role=dialog]'))"), false, 'no resume confirmation modal blocks the Goal bar');
+        assertEqual((await goal(sessionId)).goal?.status, 'paused', 'focusing Resume preserves the authoritative paused state until clicked');
 
         const replacementBefore = await goal(sessionId);
         const composerBefore = await evaluate<{ text: string; armed: boolean }>("({text:document.getElementById('input').textContent,armed:Boolean(document.getElementById('goal-mode-badge'))})");
@@ -551,19 +523,12 @@ void (async () => {
         await language('en');
         const dirty = `${full}\nThis local draft must survive an external update.`;
         await setRichObjective(dirty);
-        const lateRead = holdObjectiveRead(sessionId);
         const externalObjective = 'The authoritative objective was changed from another named client.';
-        try {
-          await click('#goal-indicator [data-goal-action=resume]');
-          await waitFor(() => lateRead.started, 10_000, 'resume review holds its native full-objective reply');
-          saved = await invoke<GoalSnapshot>('goal:set', { sessionId, objective: externalObjective, status: 'paused', expectedGoalId: created.goal.goalId, expectedGoalRevision: saved.goalRevision });
-          await waitFor(() => evaluate("!document.querySelector('#goal-work-panel [data-goal-editor]')"), 10_000, 'external objective replacement closes the stale dirty panel');
-          lateRead.release();
-          await waitFor(() => lateRead.finished, 10_000, 'the captured old host reply was delivered after external replacement');
-          await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
-          await waitFor(() => evaluate(`document.querySelector('#goal-indicator')?.textContent.includes(${JSON.stringify(externalObjective)})`), 10_000, 'external authoritative objective remains current');
-          assertEqual(await evaluate("Boolean(document.querySelector('[role=dialog]'))"), false, 'the delayed review never opens a stale confirmation');
-        } finally { lateRead.restore(); }
+        saved = await invoke<GoalSnapshot>('goal:set', { sessionId, objective: externalObjective, status: 'paused', expectedGoalId: created.goal.goalId, expectedGoalRevision: saved.goalRevision });
+        await waitFor(() => evaluate("!document.querySelector('#goal-work-panel [data-goal-editor]')"), 10_000, 'external objective replacement closes the stale dirty panel');
+        await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+        await waitFor(() => evaluate(`document.querySelector('#goal-indicator')?.textContent.includes(${JSON.stringify(externalObjective)})`), 10_000, 'external authoritative objective remains current');
+        assertEqual(await evaluate("Boolean(document.querySelector('[role=dialog]'))"), false, 'external replacement opens no stale confirmation');
         await click('#goal-indicator [data-goal-action=edit]');
         await waitFor(() => evaluate("document.querySelector('#goal-work-panel [role=alert]')?.textContent.includes('The goal changed elsewhere.')"), 10_000, 'reopening exposes the dirty-source conflict');
         assertEqual(await richObjective(), dirty, 'external update preserves the exact local dirty document');
@@ -572,16 +537,13 @@ void (async () => {
         assertEqual(await richObjective(), externalObjective, 'explicit Revert loads the newer authoritative objective');
 
         saved = await invoke<GoalSnapshot>('goal:set', { sessionId, objective: prepared.objective, preparationId: prepared.preparationId, status: 'paused', expectedGoalId: created.goal.goalId, expectedGoalRevision: saved.goalRevision });
-        await waitFor(() => evaluate("document.querySelector('#goal-indicator')?.textContent.includes('Owned objective line 0:')"), 10_000, 'the owned objective is current before clear-race review');
-        await click('#goal-indicator [data-goal-action=edit]');
-        await waitFor(() => evaluate("Boolean(document.querySelector('#goal-work-panel [contenteditable=true]'))"), 10_000, 'the restored objective is editable');
-        await setRichObjective(`${full}\nRetire this dirty draft after authoritative clear.`);
+        await waitFor(() => evaluate("document.querySelector('#goal-indicator')?.textContent.includes('Owned objective line 0:')"), 10_000, 'the owned objective is current before clear-race');
         const clearedRead = holdObjectiveRead(sessionId);
         try {
-          await click('#goal-indicator [data-goal-action=resume]');
-          await waitFor(() => clearedRead.started, 10_000, 'the old review is pending before guarded clear');
+          await click('#goal-indicator [data-goal-action=edit]');
+          await waitFor(() => clearedRead.started, 10_000, 'the old editor objective read is pending before guarded clear');
           await invoke('goal:clear', { sessionId, expectedGoalId: created.goal.goalId, expectedGoalRevision: saved.goalRevision });
-          await waitFor(() => evaluate("document.getElementById('goal-indicator')?.hidden!==false&&!document.querySelector('#goal-work-panel [data-goal-editor]')&&!document.querySelector('[data-panel-tab=goal]')&&!document.querySelector('[role=dialog]')"), 10_000, 'clear retires row, dirty editor and pending review');
+          await waitFor(() => evaluate("document.getElementById('goal-indicator')?.hidden!==false&&!document.querySelector('#goal-work-panel [data-goal-editor]')&&!document.querySelector('[data-panel-tab=goal]')&&!document.querySelector('[role=dialog]')"), 10_000, 'clear retires row and pending editor read');
           const replacement = await invoke<GoalSnapshot>('goal:set', { sessionId, objective: 'A new paused generation owns a clean editor.', status: 'paused', expectedGoalId: null });
           assert(replacement.goal !== null && replacement.goal.goalId !== created.goal.goalId, 'replacement has a new authoritative generation');
           clearedRead.release();

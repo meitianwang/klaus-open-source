@@ -34,6 +34,64 @@ describe('goal controls and outcomes', () => {
       expect(html).not.toContain('title=')
     })
   }
+  test('blocked status renders Goal stalled in English and 目标已停滞 in Chinese with optional stopReason', () => {
+    const stalledEn = renderToStaticMarkup(
+      <GoalProgressRow
+        goal={{ ...base, status: 'blocked', stopReason: 'Stream idle timeout after 3 retry turns' }}
+        locale="en"
+        onOpen={noop}
+        onPause={action}
+        onResume={action}
+        onClear={action}
+      />,
+    )
+    expect(stalledEn).toContain('Goal stalled')
+    expect(stalledEn).toContain('data-goal-stop-reason')
+    expect(stalledEn).toContain('Stream idle timeout after 3 retry turns')
+    expect(stalledEn).not.toContain('title=')
+    expect(stalledEn).not.toContain('data-klaus-tip')
+
+    const stalledZh = renderToStaticMarkup(
+      <GoalProgressRow
+        goal={{ ...base, status: 'blocked', stopReason: 'Network connection interrupted' }}
+        locale="zh-CN"
+        onOpen={noop}
+        onPause={action}
+        onResume={action}
+        onClear={action}
+      />,
+    )
+    expect(stalledZh).toContain('目标已停滞')
+    expect(stalledZh).not.toContain('目标受阻')
+    expect(stalledZh).toContain('Network connection interrupted')
+    expect(stalledZh).not.toContain('title=')
+    expect(stalledZh).not.toContain('data-klaus-tip')
+
+    const activeWithStaleReason = renderToStaticMarkup(
+      <GoalProgressRow
+        goal={{ ...base, status: 'active', stopReason: 'Old reason should not render while active' }}
+        locale="en"
+        onOpen={noop}
+        onPause={action}
+        onResume={action}
+        onClear={action}
+      />,
+    )
+    expect(activeWithStaleReason).not.toContain('data-goal-stop-reason')
+  })
+  test('editor surfaces stall stopReason when goal is stalled or usage_limited', () => {
+    const stalledGoal: GoalSnapshot = { ...base, status: 'blocked', stopReason: 'Authentication token expired (401)' }
+    const html = renderToStaticMarkup(
+      <GoalEditor
+        goal={stalledGoal}
+        controller={new GoalEditorController(stalledGoal)}
+        onSave={async (objective, goal) => ({ ...goal, objective })}
+      />,
+    )
+    expect(html).toContain('data-goal-stop-reason')
+    expect(html).toContain('Authentication token expired (401)')
+    expect(html).not.toContain('title=')
+  })
   test('budget limited has terminal controls and complete moves out of the live row', () => {
     const limited = row('budget_limited')
     expect(limited).toContain('Goal limited')

@@ -33,8 +33,18 @@ export function goalSnapshot(goal: unknown, goalRevision: unknown, goalPursuitEl
     || !['active', 'paused', 'blocked', 'usage_limited', 'budget_limited', 'complete'].includes(String(row.status))
     || !['tokensUsed', 'timeUsedSeconds'].every(key => integer(row[key]))
     || !['createdAtMs', 'updatedAtMs'].every(key => safeInteger(row[key]))
-    || row.tokenBudget !== undefined && row.tokenBudget !== null && (!integer(row.tokenBudget) || row.tokenBudget <= 0)) return undefined;
-  return { goal: row as unknown as ThreadGoal, goalRevision, ...eligibility };
+    || row.tokenBudget !== undefined && row.tokenBudget !== null && (!integer(row.tokenBudget) || row.tokenBudget <= 0)
+    || row.stopReason !== undefined && row.stopReason !== null && (typeof row.stopReason !== 'string' || !row.stopReason.trim() || row.stopReason.length > 1024)) return undefined;
+  const { stopReason: rawStopReason, ...rest } = row;
+  const normalizedStopReason = typeof rawStopReason === 'string' ? rawStopReason.trim() : undefined;
+  return {
+    goal: {
+      ...(rest as unknown as ThreadGoal),
+      ...(normalizedStopReason ? { stopReason: normalizedStopReason } : {}),
+    },
+    goalRevision,
+    ...eligibility,
+  };
 }
 export function planningSnapshot(value: unknown): PlanningSnapshot | undefined {
   const row = object(value);

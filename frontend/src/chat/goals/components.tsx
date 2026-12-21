@@ -37,18 +37,16 @@ export interface GoalProgressRowProps {
 }
 
 /** The completed outcome belongs to history, rather than the live composer. */
-export function GoalProgressRow({ goal, locale = 'en', displayObjective, canPursue = true, onOpen, onPause, onResume, onReviewResume, onClear }: GoalProgressRowProps) {
+export function GoalProgressRow({ goal, locale = 'en', displayObjective, canPursue = true, onOpen, onPause, onResume, onClear }: GoalProgressRowProps) {
   const actions = useMemo(() => new GoalActionController(), [goal.goalId, goal.threadId])
   const action = useSyncExternalStore(actions.subscribe, actions.getSnapshot, actions.getSnapshot)
-  const [resumeReview, setResumeReview] = useState<{ goal: GoalSnapshot; objective: string; returnFocus: HTMLButtonElement } | null>(null)
-  const reviewSequence = useRef(0)
-  const canPursueRef = useRef(canPursue)
-  canPursueRef.current = canPursue
   const now = useGoalClock(goal.status === 'active' && !goalMetricIsTokens(goal))
-  useEffect(() => { reviewSequence.current++; setResumeReview(null); return () => { reviewSequence.current++ } }, [goal.goalId, goal.threadId, goal.objective, goal.status, goal.tokenBudget, goal.intentVersion, canPursue])
   if (goal.status === 'complete') return null
   const next = goalNextStatus(goal.status)
   const pending = action.pending !== null
+  const stallReason = (goal.status === 'blocked' || goal.status === 'usage_limited') && typeof goal.stopReason === 'string' && goal.stopReason.trim()
+    ? goal.stopReason.trim()
+    : ''
   return <>
     <div className={`goal-indicator-card composer-status-card ${styles.row}`} data-goal-id={goal.goalId} data-status={goal.status} aria-busy={pending}>
       <button type="button" className={styles.open} data-goal-action="open" disabled={pending} aria-label={goalText(canPursue ? 'edit' : 'view', locale)} onClick={() => onOpen(goal)}>
@@ -59,26 +57,15 @@ export function GoalProgressRow({ goal, locale = 'en', displayObjective, canPurs
       <span className={styles.actions}>
         {canPursue && <button type="button" className={styles.iconButton} data-goal-action="edit" aria-label={goalText('edit', locale)} disabled={pending} onClick={() => onOpen(goal)}><GoalIcon kind="edit" /></button>}
         {next && (next === 'paused' || canPursue) && <button type="button" className={styles.iconButton} data-goal-action={next === 'paused' ? 'pause' : 'resume'} aria-label={goalText(next === 'paused' ? 'pause' : 'resume', locale)} disabled={pending}
-          onClick={event => { if (next === 'paused') void actions.run('pause', goal, onPause); else if (canPursue) {
-            const returnFocus = event.currentTarget
-            const sequence = ++reviewSequence.current
-            void actions.run('resume', goal, async target => {
-              const review = onReviewResume ? await onReviewResume(target) : { goal: target, objective: displayObjective ?? target.objective }
-              if (sequence === reviewSequence.current && canPursueRef.current) setResumeReview(review ? { ...review, returnFocus } : null)
-            })
-          } }}>
+          onClick={() => { if (next === 'paused') void actions.run('pause', goal, onPause); else if (canPursue) void actions.run('resume', goal, onResume) }}>
           <GoalIcon kind={next === 'paused' ? 'pause' : 'resume'} />
         </button>}
         <button type="button" className={styles.iconButton} data-goal-action="clear" aria-label={goalText('clear', locale)} disabled={pending} onClick={() => { void actions.run('clear', goal, onClear) }}><GoalIcon kind="clear" /></button>
       </span>
     </div>
+    {stallReason && <p className={styles.stallReason} data-goal-stop-reason>{stallReason}</p>}
     {!canPursue && <p className={styles.notice}>{goalText('restricted', locale)}</p>}
-    {action.failed && !resumeReview && <p className={`${styles.notice} ${styles.error}`} role="alert">{goalText('actionFailed', locale)}</p>}
-    {canPursue && resumeReview && <GoalConfirmation kind="resume" goal={{ ...resumeReview.goal, objective: resumeReview.objective }} locale={locale} pending={pending} failed={action.failed} returnFocus={resumeReview.returnFocus}
-      onCancel={() => setResumeReview(null)} onConfirm={() => {
-        if (!canPursue) return
-        void actions.run('resume', resumeReview.goal, onResume).then(accepted => { if (accepted) setResumeReview(null) })
-      }} />}
+    {action.failed && <p className={`${styles.notice} ${styles.error}`} role="alert">{goalText('actionFailed', locale)}</p>}
   </>
 }
 
@@ -194,6 +181,9 @@ export function GoalEditor({ goal, controller, onSave, readObjective, onOpenLink
   if (goal.status === 'complete') return null
   const loadFailed = state.error === 'load' || (state.needsRead && !readObjective) || editorFailed
   const canRevert = !readOnly && (state.dirty || state.sourceChanged) && !state.saving && !state.loading
+  const stallReason = (goal.status === 'blocked' || goal.status === 'usage_limited') && typeof goal.stopReason === 'string' && goal.stopReason.trim()
+    ? goal.stopReason.trim()
+    : ''
   return <section className={styles.editor} data-goal-editor tabIndex={readOnly ? 0 : undefined} aria-label={goalText('goal', locale)} aria-busy={state.saving || state.loading}
     onKeyDownCapture={event => {
       if (event.key.toLowerCase() !== 's' || !(event.metaKey || event.ctrlKey)) return
@@ -208,6 +198,7 @@ export function GoalEditor({ goal, controller, onSave, readObjective, onOpenLink
         <button type="button" className={`${styles.button} ${styles.primary}`} disabled={readOnly || !controller.canSave() || editorFailed} onClick={() => { if (!readOnly) void controller.save(save.current) }}>{goalText(state.saving ? 'saving' : 'save', locale)}</button>
       </div>
     </header>
+    {stallReason && <p className={styles.notice} data-goal-stop-reason>{stallReason}</p>}
     {readOnly && <p className={styles.notice}>{goalText('readOnlyObjective', locale)}</p>}
     {state.loading && <p className={styles.notice} role="status">{goalText('loading', locale)}</p>}
     {loadFailed && <p className={`${styles.notice} ${styles.error}`} role="alert">{goalText('loadFailed', locale)}{' '}

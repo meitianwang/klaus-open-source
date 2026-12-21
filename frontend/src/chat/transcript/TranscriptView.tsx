@@ -55,7 +55,7 @@ import { parseCreatedThreadDirective } from '../../../../contracts/created-threa
 import { InlineVisualizationHtml, stripInlineVisLines } from './inline-visualization'
 import type { InlineVisFragment } from '../../../../contracts/inline-visualization'
 import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, stripTrailingHostSystemReminders, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
-import { hasPendingTurnStart, useChatStream, forgetRewoundTurn, loadSessionHistory, loadOlderHistoryPage, loadTurnHistoryItems, retryHistoryLoad, retainSessionStream, selectSessionStream, selectSubagentParentId, chatStreamStore, setTurnCollapsed, type LiveUnit as StoreLiveUnit, type ToolCardState } from '../stream-store'
+import { hasPendingTurnStart, canContinueTurn, useChatStream, forgetRewoundTurn, loadSessionHistory, loadOlderHistoryPage, loadTurnHistoryItems, retryHistoryLoad, retainSessionStream, selectSessionStream, selectSubagentParentId, chatStreamStore, setTurnCollapsed, type LiveUnit as StoreLiveUnit, type ToolCardState } from '../stream-store'
 import { transcriptScrollControllerFor, type TranscriptScrollController } from '../transcript-scroll-controller'
 import { VirtualTranscript, latestTurnPhase } from './virtual-transcript'
 import type { VirtualTurnListApi } from './virtual-turn-list'
@@ -71,7 +71,7 @@ import { stripEndResourceLinkLines, endResourceFilePaths, endResourcesCoverEdits
 import { retainSessionView } from '../session-view-interest'
 import { EndResourceCards, useTurnEndResources } from './end-resource-card'
 import { openFileCitationFromElement } from '../file-citation-open'
-import type { GoalSnapshot } from '../goals'
+import { goalText, triggerGoalResumeContinue, useGoalContinueSessionState, type GoalSnapshot } from '../goals'
 import { PlanningQuestionHistoryView, PlanningQuestionView } from '../planning/questions-runtime'
 import { ProposedPlanView } from '../planning/runtime'
 import type { ProposedPlan } from '../planning/types'
@@ -3415,7 +3415,10 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     return <TurnTerminalStatus durationMs={msg?.durationMs} />
   }
   if (unit.type === 'fail-hint') {
-    return <TranscriptErrorNotice raw={msg?.text || ''} kind={typeof msg?.kind === 'string' ? msg.kind : undefined} details={msg?.errorDetails} />
+    const canResumeGoal = !!sessionId && !running && !archived && !readOnly && isTrailingFailedHistoryTurn(sessionId, unit.turnId)
+    return <TranscriptErrorNotice raw={msg?.text || ''} kind={typeof msg?.kind === 'string' ? msg.kind : undefined} details={msg?.errorDetails}>
+      {canResumeGoal ? <GoalResumeContinueRow sessionId={sessionId!} /> : null}
+    </TranscriptErrorNotice>
   }
   if (unit.type === 'fork') {
     const actions = renderMsgActionsHtml({ ts: msg.timestamp, copyText: msg.text || '', uuid: msg.uuid, kind: 'user', archived, running, readOnly })
@@ -4917,8 +4920,48 @@ const LiveTools = memo(function LiveTools({ unit, tools, figurePaths, sessionId,
  * Both reuse the composer's Continue path (an empty-input new turn), which is
  * exactly what the user does by hand today.
  */
+function isTrailingFailedHistoryTurn(sessionId: string, turnId: string | undefined): boolean {
+  if (!sessionId || !turnId || !canContinueTurn(sessionId)) return false
+  const session = chatStreamStore.getState().sessions[sessionId]
+  if (!session || session.running) return false
+  const history = session.history || []
+  for (let i = history.length - 1; i >= 0; i--) {
+    const rowTurnId = (history[i] as any)?.turnId
+    if (typeof rowTurnId === 'string' && rowTurnId) return rowTurnId === turnId
+  }
+  return false
+}
+
+export function GoalResumeContinueRow({ sessionId, running }: { sessionId: string; running?: boolean }) {
+  useT()
+  const goalContinue = useGoalContinueSessionState(sessionId)
+  const continuable = useChatStream(state => {
+    const session = state.sessions[sessionId]
+    if (session?.running) return false
+    return canContinueTurn(sessionId)
+  })
+  if (!goalContinue.resumable || running || (!continuable && !goalContinue.continuing)) return null
+  const locale = typeof w().currentLang === 'string' && w().currentLang ? w().currentLang : 'en'
+  return (
+    <div className={styles['overload-retry-row']}>
+      <button
+        type="button"
+        className={styles['overload-retry-btn']}
+        data-goal-error-action="resume-continue"
+        disabled={goalContinue.continuing}
+        onClick={() => triggerGoalResumeContinue(sessionId)}
+      >
+        <RawHtml tag="span" html={rawIconHtml('refresh')} />
+        {goalText('resumeAndContinue', locale)}
+      </button>
+    </div>
+  )
+}
+
 function OverloadRetryRow({ sessionId, retryAfterMs }: { sessionId: string; retryAfterMs: number }) {
   const t = useT()
+  const goalContinue = useGoalContinueSessionState(sessionId)
+  const locale = typeof w().currentLang === 'string' && w().currentLang ? w().currentLang : 'en'
   const deadline = useRef(Date.now() + Math.max(1000, retryAfterMs))
   const [remaining, setRemaining] = useState(() => Math.ceil((deadline.current - Date.now()) / 1000))
   const [fired, setFired] = useState(false)
@@ -4929,7 +4972,7 @@ function OverloadRetryRow({ sessionId, retryAfterMs }: { sessionId: string; retr
       setRemaining(left)
       if (left <= 0) {
         setFired(true)
-        void w().klaus?.chat?.continueTurn?.(sessionId)
+        triggerGoalResumeContinue(sessionId)
       }
     }
     tick()
@@ -4937,19 +4980,25 @@ function OverloadRetryRow({ sessionId, retryAfterMs }: { sessionId: string; retr
     return () => clearInterval(timer)
   }, [fired, sessionId])
   const retry = () => {
-    if (fired) return
+    if (fired || goalContinue.continuing) return
     setFired(true)
-    void w().klaus?.chat?.continueTurn?.(sessionId)
+    triggerGoalResumeContinue(sessionId)
   }
   return (
     <div className={styles['overload-retry-row']}>
       <span className={styles['overload-retry-count']}>
         <RawHtml tag="span" html={rawIconHtml('tool-clock')} />
-        {fired ? t('overload_retry_firing') : t('overload_retry_countdown').replace('{seconds}', String(remaining))}
+        {fired || goalContinue.continuing ? t('overload_retry_firing') : t('overload_retry_countdown').replace('{seconds}', String(remaining))}
       </span>
-      <button type="button" className={styles['overload-retry-btn']} disabled={fired} onClick={retry}>
+      <button
+        type="button"
+        className={styles['overload-retry-btn']}
+        data-goal-error-action={goalContinue.resumable ? 'resume-continue' : undefined}
+        disabled={fired || goalContinue.continuing}
+        onClick={retry}
+      >
         <RawHtml tag="span" html={rawIconHtml('refresh')} />
-        {t('overload_retry_now')}
+        {goalContinue.resumable ? goalText('resumeAndContinue', locale) : t('overload_retry_now')}
       </button>
     </div>
   )
@@ -5147,9 +5196,11 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
   if (unit.type === 'live-error') {
     const recovery = unit.submissionUuid ? pendingSubmissionRecovery(unit.submissionUuid) : undefined
     const overload = (unit.kind === 'rate_limit' || unit.kind === 'overloaded') && typeof unit.retryAfterMs === 'number'
+    const canResumeGoal = !overload && !recovery && !unitProps.readOnly && !unitProps.archived
     return (
       <TranscriptErrorNotice raw={unit.text} kind={unit.kind} details={unit.errorDetails}>
         {overload ? <OverloadRetryRow sessionId={sessionId} retryAfterMs={unit.retryAfterMs as number} /> : null}
+        {canResumeGoal ? <GoalResumeContinueRow sessionId={sessionId} running={unitProps.running} /> : null}
         {recovery ? <div className={styles['overload-retry-row']}><button type="button" className={styles['overload-retry-btn']}
           data-submission-recovery={recovery.action} onClick={recovery.run}>{t(recovery.action === 'back' ? 'submission_go_back' : recovery.action === 'retry' ? 'submission_retry' : 'submission_dismiss')}</button></div> : null}
       </TranscriptErrorNotice>

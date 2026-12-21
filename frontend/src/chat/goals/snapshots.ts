@@ -26,7 +26,8 @@ export class GoalSnapshots {
     if (previous && revision === previous.revision && (previous.goal === null && goal === null
       || sameGoalIntent(previous.goal, goal) && previous.goal?.tokensUsed === goal?.tokensUsed
         && previous.goal?.timeUsedSeconds === goal?.timeUsedSeconds && previous.goal?.createdAtMs === goal?.createdAtMs
-        && previous.goal?.updatedAtMs === goal?.updatedAtMs && previous.goal?.objectiveMaterialized === goal?.objectiveMaterialized)) return true
+        && previous.goal?.updatedAtMs === goal?.updatedAtMs && previous.goal?.objectiveMaterialized === goal?.objectiveMaterialized
+        && (previous.goal?.stopReason ?? null) === (goal?.stopReason ?? null))) return true
     const intentVersion = previous && (previous.goal === null && goal === null || sameGoalIntent(previous.goal, goal)) ? previous.intentVersion : (previous?.intentVersion ?? 0) + 1
     this.reads.delete(sessionId)
     this.values.set(sessionId, { goal: goal ? { ...goal, revision, intentVersion } : null, revision, intentVersion })

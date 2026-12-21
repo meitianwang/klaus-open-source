@@ -4,7 +4,7 @@ const en = {
   goal: 'Goal', active: 'Pursuing goal', paused: 'Paused goal', blocked: 'Goal stalled',
   usage_limited: 'Goal usage limited', budget_limited: 'Goal limited', complete: 'Goal achieved',
   view: 'View goal', restricted: 'This conversation can view, pause, or clear this goal.', readOnlyObjective: 'The goal objective is read-only in this conversation.',
-  edit: 'Edit goal', pause: 'Pause goal', resume: 'Resume goal', clear: 'Clear goal',
+  edit: 'Edit goal', pause: 'Pause goal', resume: 'Resume goal', resumeAndContinue: 'Resume goal and continue', clear: 'Clear goal',
   tokens: 'Tokens used', duration: 'Time pursuing goal', save: 'Save', saving: 'Saving…', revert: 'Revert',
   objective: 'Goal objective', empty: 'Enter a goal objective.', loading: 'Loading goal objective…',
   loadFailed: 'Could not load the goal objective.', retry: 'Try again', saveFailed: 'Could not save the goal.',
@@ -16,10 +16,10 @@ const en = {
   close: 'Close', pending: 'Updating goal…',
 }
 const zh: typeof en = {
-  goal: '目标', active: '正在推进目标', paused: '目标已暂停', blocked: '目标受阻',
+  goal: '目标', active: '正在推进目标', paused: '目标已暂停', blocked: '目标已停滞',
   usage_limited: '目标用量受限', budget_limited: '目标预算已用尽', complete: '目标已达成',
   view: '查看目标', restricted: '此对话可查看、暂停或清除此目标。', readOnlyObjective: '此对话中的目标内容为只读。',
-  edit: '编辑目标', pause: '暂停目标', resume: '恢复目标', clear: '清除目标',
+  edit: '编辑目标', pause: '暂停目标', resume: '恢复目标', resumeAndContinue: '恢复目标并继续', clear: '清除目标',
   tokens: '已用 Token', duration: '目标推进用时', save: '保存', saving: '正在保存…', revert: '还原',
   objective: '目标内容', empty: '请输入目标内容。', loading: '正在加载目标内容…',
   loadFailed: '无法加载目标内容。', retry: '重试', saveFailed: '无法保存目标。',

@@ -104,7 +104,7 @@ import { serializeSpecAnnotation } from './spec-annotation'
 import { createSpecDocumentPanel } from './spec-document-panel'
 import { markSpecAnnotation } from './spec-document-selection'
 import { createGoalFromDraft, createGoalSubmissionGate } from './goal-creation'
-import { GoalEditor, GoalEditorController, GoalProgressRow, GoalConfirmation, type GoalSnapshot, type GoalLocale } from './goals'
+import { GoalEditor, GoalEditorController, GoalProgressRow, GoalConfirmation, goalText, setGoalContinueSessionState, forgetGoalContinueSessionState, type GoalSnapshot, type GoalLocale } from './goals'
 import { GoalSnapshots } from './goals/snapshots'
 import { GoalCompletionCleanup } from './goals/completion-cleanup'
 import { GoalInteractionClock, goalSubmissionRoute, reviewGoalDraft, reviewGoalResume, sameGoalDraft, sameGoalReview } from './goals/draft-review'
@@ -12225,6 +12225,7 @@ async function ensureSession(pending?: PendingComposerSubmission) {
 function forgetSessionLocalState(id: string, deleted = true) {
   retireSessionStream(id, { deleted })
   goalSnapshots.forget(id)
+  if (typeof forgetGoalContinueSessionState === 'function') forgetGoalContinueSessionState(id)
   goalPursuitEligibility.delete(id)
   retireGoalSessionCaches(id)
   if (openGoalSessionId === id) { window.KlausPanelTabs?.closeGoal?.(); closeGoalPanel() }
@@ -16254,7 +16255,9 @@ function applyPlanningUpdated({ sessionId, planning }: { sessionId: string; plan
     updateSpecBadge()
     if (composerSpecEnabled) composerPredictions?.suspend?.(sessionId)
     else void composerPredictions?.refresh?.()
+    if (typeof updateSendBtn === 'function') updateSendBtn()
   }
+  if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
 }
 window.addEventListener('klaus:planning-snapshot', ((event: CustomEvent<{ sessionId: string; planning: PlanningSnapshot }>) => applyPlanningUpdated(event.detail)) as EventListener)
 
@@ -16618,8 +16621,33 @@ function confirmGoalReplacement(goal: GoalSnapshot, objective: string): Promise<
     renderConfirmation()
   })
 }
-function normalizeGoal(goal: { goalId: string; threadId: string; objective: string; status: GoalSnapshot['status']; tokenBudget?: number | null; tokensUsed: number; timeUsedSeconds: number; createdAtMs: number; updatedAtMs: number }): GoalSnapshot {
-  return { ...goal, tokenBudget: goal.tokenBudget ?? null, objectiveMaterialized: /^Read the complete goal objective from /i.test(goal.objective) || goal.objective.includes('<klaus-goal-objective') }
+function normalizeGoal(goal: { goalId: string; threadId: string; objective: string; status: GoalSnapshot['status']; stopReason?: string | null; tokenBudget?: number | null; tokensUsed: number; timeUsedSeconds: number; createdAtMs: number; updatedAtMs: number }): GoalSnapshot {
+  const stopReason = typeof goal.stopReason === 'string' && goal.stopReason.trim() ? goal.stopReason.trim() : null
+  return { ...goal, stopReason, tokenBudget: goal.tokenBudget ?? null, objectiveMaterialized: /^Read the complete goal objective from /i.test(goal.objective) || goal.objective.includes('<klaus-goal-objective') }
+}
+function sessionHasResumableGoalOnContinue(sessionId: string | null | undefined): boolean {
+  if (!sessionId) return false
+  const goal = goalSnapshots.get(sessionId)
+  if (!goal || (goal.status !== 'blocked' && goal.status !== 'usage_limited')) return false
+  if (!composerGoalEligible(sessionId)) return false
+  if (sessionId === window.currentSessionId && composerSpecEnabled) return false
+  return planningSnapshot(sessionId)?.mode !== 'plan'
+}
+function syncGoalContinueSession(sessionId: string | null | undefined) {
+  if (!sessionId) return
+  setGoalContinueSessionState(sessionId, {
+    resumable: sessionHasResumableGoalOnContinue(sessionId),
+    continuing: continuingSessions.has(sessionId),
+  })
+}
+function syncGoalContinueAffordance() {
+  const sessionId = window.currentSessionId || ''
+  if (sessionId) syncGoalContinueSession(sessionId)
+  if (composerContinueOffered && !continuingSessions.has(sessionId) && sessionHasResumableGoalOnContinue(sessionId)) {
+    const label = goalText('resumeAndContinue', goalLocale())
+    btnSend.setAttribute('aria-label', label)
+    btnSend.title = label
+  }
 }
 /** Revision ordering covers null clears as well as present generations. */
 function onGoalUpdated(payload: GoalWireSnapshot & { sessionId?: string }, readToken?: symbol) {
@@ -16647,9 +16675,11 @@ function onGoalUpdated(payload: GoalWireSnapshot & { sessionId?: string }, readT
       void goalCompletionCleanup.run(sessionId, goal, payload.goalRevision)
     }
   } else if (openGoalSessionId === sessionId) renderGoalEditor(sessionId, goal)
+  if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
   if (sessionId === window.currentSessionId) {
     if (!composerGoalEligible() || goal?.status === 'complete' || !goal && previousGoal) setComposerGoalEnabled(false)
     updateGoalIndicator()
+    if (typeof updateSendBtn === 'function') updateSendBtn()
     // Goal status flips change session occupancy: the stop affordance and the
     // voice entry both follow the busy flag derived from it.
     syncBusyForCurrentSession()
@@ -20013,7 +20043,10 @@ function handleChatEvent(event: ChatEvent) {
       // A successful Continue stays visibly pending until an engine event proves
       // that the new Turn really started. Releasing it on the IPC acknowledgement
       // reopened the button before this event and allowed duplicate empty Turns.
-      if (continuingSessions.delete(event.sessionId)) updateSendBtn()
+      if (continuingSessions.delete(event.sessionId)) {
+        if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(event.sessionId)
+        updateSendBtn()
+      }
       if (event.sessionId === window.currentSessionId && composerContextRowEl && !composerContextRowEl.hidden) {
         syncComposerContextRowVisibility()
       }
@@ -20679,6 +20712,7 @@ function updateSendBtn() {
     continuing: !!window.currentSessionId && continuingSessions.has(window.currentSessionId),
     followUpMode: followUpQueueMode, escapeArmed: stopEscArmed(),
   }), tt, { tooltip: true })
+  if (typeof syncGoalContinueAffordance === 'function') syncGoalContinueAffordance()
 }
 
 // ==================== Input events ====================
@@ -20935,15 +20969,18 @@ function requestTurnStop(sessionId: string, admittedTurnId?: string) {
 function requestTurnContinue(sessionId: string) {
   if (!sessionId || continuingSessions.has(sessionId)) return
   continuingSessions.add(sessionId)
+  if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
   updateSendBtn()
   void klausApi.chat.continueTurn(sessionId).then((result: any) => {
     if (result && result.ok === false && result.error) {
       continuingSessions.delete(sessionId)
+      if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
       updateSendBtn()
       window.showToast?.(String(result.error), { duration: 5000 })
     }
   }).catch((error: unknown) => {
     continuingSessions.delete(sessionId)
+    if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
     updateSendBtn()
     console.error('[chat] continue failed:', error)
     // The host's structured refusal (TURN_IN_PROGRESS, SESSION_UNAVAILABLE, …)
@@ -20955,6 +20992,7 @@ function requestTurnContinue(sessionId: string) {
     window.showToast?.(detail ? `${tt('continue_failed_prefix')}${detail}` : tt('chat_error_generic'), { duration: 5000 })
   })
 }
+;(window as any).klausRequestTurnContinue = requestTurnContinue
 
 btnSend.addEventListener('click', () => {
   if (busy) {

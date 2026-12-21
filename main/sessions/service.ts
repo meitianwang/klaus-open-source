@@ -105,7 +105,7 @@ import { setupLifecycleNotices } from './setup-lifecycle';
 import { planningAnswers, planningInputRequests, planningInputWire } from './planning-input';
 import { pendingQuestionRequests, questionWire, stringAnswers } from './async-questions';
 import type { AsyncQuestionAnswerReply, AsyncQuestionRequest } from '../../contracts/async-questions';
-import type { GoalSnapshot, TurnInterruptOrigin } from '../../contracts/planning-goals';
+import type { GoalSnapshot, ThreadGoal, TurnInterruptOrigin } from '../../contracts/planning-goals';
 import { interruptTurn } from './turn-interrupt';
 import { hasActiveNotificationDescendant, notificationQueuePending } from '../services/notification-pending';
 import { coherentPlanningCapture } from './planning';
@@ -5164,6 +5164,51 @@ export class SessionService {
     return entry.done;
   }
 
+  private resumableStalledGoal(rendererId: string): { goal: ThreadGoal; goalRevision: number } | undefined {
+    if (!rendererId || rendererId.startsWith('__') || this.deleted.has(rendererId)
+      || this.isSideTask(rendererId) || this.isBotCoordinatorSession(rendererId)
+      || friendSessionScope(this.configRoot, rendererId) || this.deps.state.hasTaskResourceScope(rendererId)
+      || this.deps.state.workflows.mode(rendererId)?.mode === 'plan') return undefined;
+    const cached = this.deps.state.workflows.goal(rendererId);
+    if (!cached?.goal || cached.goalPursuitEligible === false) return undefined;
+    if (cached.goal.status !== 'blocked' && cached.goal.status !== 'usage_limited') return undefined;
+    return { goal: cached.goal, goalRevision: cached.goalRevision };
+  }
+
+  private async resumeStalledGoalOnContinue(rendererId: string, engineId: string): Promise<'scheduled' | 'deferred' | 'none'> {
+    const target = this.resumableStalledGoal(rendererId);
+    if (!target) return 'none';
+    try {
+      const reply = object(await this.request('session/setGoal', {
+        sessionId: engineId,
+        threadId: rendererId,
+        origin: 'user',
+        status: 'active',
+        expectedGoalId: target.goal.goalId,
+        expectedGoalRevision: target.goalRevision,
+      }));
+      const updated = goalSnapshot(reply?.threadGoal ?? null, reply?.goalRevision, reply?.goalPursuitEligible, reply?.goalPursuitEligibilityNotice);
+      if (updated) {
+        const installed = this.deps.state.workflows.installGoal(rendererId, updated);
+        this.deps.onGoalSnapshot?.(rendererId, installed);
+      }
+      return reply?.goalAdmission === 'scheduled' ? 'scheduled' : 'deferred';
+    } catch (error) {
+      if (error instanceof IpcHandlerError && error.code === 'GOAL_CONFLICT') {
+        try {
+          const fresh = object(await this.request('session/goal', { sessionId: engineId, threadId: rendererId }));
+          const snapshot = goalSnapshot(fresh?.threadGoal ?? null, fresh?.goalRevision, fresh?.goalPursuitEligible, fresh?.goalPursuitEligibilityNotice);
+          if (snapshot) {
+            const installed = this.deps.state.workflows.installGoal(rendererId, snapshot);
+            this.deps.onGoalSnapshot?.(rendererId, installed);
+          }
+        } catch { /* Fall through to ordinary continuation when goal state changed concurrently. */ }
+        return 'none';
+      }
+      throw error;
+    }
+  }
+
   /** Continue a stopped or failed turn with an empty input (`chat:continue`). */
   async continueTurn(rendererId: string, onAdmitted?: () => void, onEmpty?: () => Json | Promise<Json>, validate?: () => void | Promise<void>): Promise<Json> {
     await this.ensureNotArchivedForTurn(rendererId);
@@ -5182,8 +5227,24 @@ export class SessionService {
       const installed = this.deps.state.installQueueSnapshot(rendererId, snapshot);
       if (installed) this.deps.pushChatEvents([queueSnapshotEvent(rendererId, installed)]);
       if (!hasPendingMainTurn(snapshot)) {
-        await validate?.();
-        if (onEmpty) return onEmpty();
+        if (onEmpty) {
+          await validate?.();
+          return onEmpty();
+        }
+        if (this.resumableStalledGoal(rendererId)) {
+          await this.refreshSkillsNow(rendererId, client, engineId);
+          await this.refreshInferenceNow(rendererId, client, engineId);
+          await this.refreshEffectiveRuntimePolicy(rendererId, client, engineId);
+          this.requireTurnAuthorization(rendererId);
+          await validate?.();
+          const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
+          if (goalOutcome === 'scheduled') {
+            if (onAdmitted && !this.pendingTurns.isStopped(rendererId)) onAdmitted();
+            return { ok: true };
+          }
+        } else {
+          await validate?.();
+        }
         await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
           onAdmitted ? { confirmed: false, admitted: () => { if (!this.pendingTurns.isStopped(rendererId)) onAdmitted(); } } : undefined, 'continue-if-idle');
         return { ok: true };
@@ -5231,14 +5292,22 @@ export class SessionService {
           this.startingTurns.delete(rendererId);
           this.notificationStartingTurns.delete(rendererId);
           if (onEmpty) return onEmpty();
+          const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
+          if (goalOutcome === 'scheduled') {
+            if (onAdmitted && !this.pendingTurns.isStopped(rendererId)) onAdmitted();
+            return { ok: true };
+          }
           await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
             onAdmitted ? { confirmed: false, admitted: () => { if (!this.pendingTurns.isStopped(rendererId)) onAdmitted(); } } : undefined, 'continue-if-idle');
-        } else if (!admitted) {
-          // Direct terminal replies are supported by fixtures and compatible engines.
-          admitted = true;
-          this.deps.state.markTurnRunning(rendererId, submissionId);
-          this.sideTasks.working(rendererId, true);
-          onAdmitted?.();
+        } else {
+          if (!admitted) {
+            // Direct terminal replies are supported by fixtures and compatible engines.
+            admitted = true;
+            this.deps.state.markTurnRunning(rendererId, submissionId);
+            this.sideTasks.working(rendererId, true);
+            onAdmitted?.();
+          }
+          try { await this.resumeStalledGoalOnContinue(rendererId, engineId); } catch { /* Queued turn is already running. */ }
         }
         return { ok: true };
       } catch (error) {

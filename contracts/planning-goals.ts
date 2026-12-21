@@ -22,6 +22,7 @@ export interface ThreadGoal {
   threadId: string;
   objective: string;
   status: GoalStatus;
+  stopReason?: string | null;
   tokenBudget?: number | null;
   tokensUsed: number;
   timeUsedSeconds: number;

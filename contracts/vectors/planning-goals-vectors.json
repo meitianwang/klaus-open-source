@@ -667,6 +667,9 @@
     }
   },
   "goalResumeReview": {
+    "_why": "Active clicks on the top goal bar Resume control activate the goal directly without an intervening modal confirmation dialog.",
+    "directClickResume": true,
+    "opensConfirmationDialog": false,
     "returnFocusSelector": "#goal-indicator [data-goal-action=resume]"
   },
   "planFeedbackHandoff": {

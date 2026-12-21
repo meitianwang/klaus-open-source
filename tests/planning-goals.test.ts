@@ -23,6 +23,7 @@ import { ChannelRegistry, IpcHandlerError } from '../main/ipc/registry';
 import { registerSessionHandlers } from '../main/ipc/handlers/sessions';
 import { registerSessionQueryHandlers } from '../main/ipc/handlers/session-queries';
 import { bindFriendSession } from '../main/services/friend-session-scope';
+import { acceptedTurnInput } from './turn-input-fixture';
 import { assert, assertEqual, assertDeepEqual, assertRejects, Harness, waitFor } from './harness';
 
 const h = new Harness(), roots: string[] = [];
@@ -1231,6 +1232,81 @@ h.test('planning history captures retry the whole cut and fail closed on continu
   const plain = { history: [] };
   const unchanged = await coherentPlanningCapture(plain, async () => { throw Error('unexpected capture'); }, async () => { throw Error('unexpected planning read'); }, () => {});
   assertEqual(unchanged.value, plain, 'ordinary history needs no planning request');
+});
+
+h.test('goal snapshots preserve stopReason on stalled goals and reject blank or oversized stopReason values', () => {
+  const stalled = goalSnapshot({ ...goal('generation-one', 'blocked'), stopReason: 'Stream idle timeout after 3 retry turns' }, 2);
+  assertEqual(stalled?.goal?.status, 'blocked', 'stalled goal snapshot valid');
+  assertEqual(stalled?.goal?.stopReason, 'Stream idle timeout after 3 retry turns', 'concise stopReason preserved');
+  const clearedReason = goalSnapshot({ ...goal('generation-one', 'active'), stopReason: null }, 3);
+  assertEqual(clearedReason?.goal?.stopReason, undefined, 'null stopReason normalized to omitted');
+  assertEqual(goalSnapshot({ ...goal('generation-one', 'blocked'), stopReason: '   ' }, 2), undefined, 'blank string stopReason rejected');
+  assertEqual(goalSnapshot({ ...goal('generation-one', 'blocked'), stopReason: 'x'.repeat(1025) }, 2), undefined, 'oversized stopReason rejected');
+});
+
+h.test('continueTurn resumes a stalled or usage_limited goal atomically without leaving goal status blocked', async () => {
+  for (const [initialStatus, admission] of [['blocked', 'scheduled'], ['usage_limited', 'deferred']] as const) {
+    const goalUpdates: NonNullable<ReturnType<typeof goalSnapshot>>[] = [];
+    const state = new HostState(), client = new Client();
+    const service = new SessionService({
+      state,
+      configRoot: root(),
+      manager: { attach: async () => ({ client, generation: 1 }), shutdownAll: async () => {} },
+      spawnOptions: () => ({ command: '/unused', args: [], env: [] }),
+      pushChatEvents: () => {},
+      onGoalSnapshot: (_sessionId, snapshot) => { goalUpdates.push(snapshot); },
+      log: () => {},
+    });
+    state.rememberSession('thread', 'live', {}, { source: 'custom', selection: 'custom:test' });
+    state.workflows.installGoal('thread', {
+      goal: { ...goal('goal-stalled', initialStatus), stopReason: 'Network stream interrupted' } as never,
+      goalRevision: 4,
+      goalPursuitEligible: true,
+    });
+    client.respond = (method, params) => {
+      const input = object(params);
+      if (method === 'session/queueSnapshot') return { queueSnapshot: { status: 'authoritative', revision: 1, items: [] } };
+      if (method === 'session/setGoal') {
+        assertDeepEqual(input, {
+          sessionId: 'live',
+          threadId: 'thread',
+          origin: 'user',
+          status: 'active',
+          expectedGoalId: 'goal-stalled',
+          expectedGoalRevision: 4,
+        }, 'continueTurn activates the stalled goal with exact source guards');
+        return {
+          threadGoal: goal('goal-stalled', 'active'),
+          goalRevision: 5,
+          goalPursuitEligible: true,
+          goalAdmission: admission,
+        };
+      }
+      if (method === 'turn/submit') {
+        return acceptedTurnInput(params, 'turn');
+      }
+      return {};
+    };
+    try {
+      let admitted = 0;
+      const reply = object(await service.continueTurn('thread', () => { admitted++; }));
+      assertEqual(reply.ok, true, `continueTurn succeeds for ${initialStatus}/${admission}`);
+      assertEqual(state.workflows.goal('thread')?.goal?.status, 'active', 'stalled goal transitions to active on continue');
+      assertEqual(state.workflows.goal('thread')?.goalRevision, 5, 'goal revision advances');
+      assertEqual(goalUpdates.at(-1)?.goal?.status, 'active', 'renderer goal snapshot callback receives active goal');
+      const setGoalCalls = client.calls.filter(row => row.method === 'session/setGoal');
+      const turnSubmitCalls = client.calls.filter(row => row.method === 'turn/submit');
+      assertEqual(setGoalCalls.length, 1, 'exactly one session/setGoal resume call');
+      if (admission === 'scheduled') {
+        assertEqual(turnSubmitCalls.length, 0, 'scheduled engine goal continuation avoids a duplicate turn/submit');
+        assertEqual(admitted, 1, 'admitted callback fires when engine schedules continuation');
+      } else {
+        assertEqual(turnSubmitCalls.length, 1, 'deferred goal admission falls back to continue-if-idle turn/submit');
+      }
+    } finally {
+      await service.shutdown();
+    }
+  }
 });
 
 void (async () => {

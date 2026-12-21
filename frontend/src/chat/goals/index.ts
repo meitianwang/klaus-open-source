@@ -7,3 +7,13 @@ export { goalMetricIsTokens, goalMetricText, goalElapsedMilliseconds, goalDurati
 export { goalStatusLabel, goalText } from './messages'
 export { goalNextStatus } from './types'
 export type { GoalStatus, GoalSnapshot, GoalLocale, GoalAction, GoalActionCallback, GoalActionResult } from './types'
+export {
+  subscribeGoalContinueState,
+  getGoalContinueSessionState,
+  setGoalContinueSessionState,
+  forgetGoalContinueSessionState,
+  resetGoalContinueSessionStates,
+  useGoalContinueSessionState,
+  triggerGoalResumeContinue,
+} from './continue-store'
+export type { GoalContinueSessionState } from './continue-store'
