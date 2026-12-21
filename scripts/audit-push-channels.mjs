@@ -41,9 +41,18 @@ for (const path of files) {
   visit(source);
 }
 // These are explicit internal transports, outside the renderer-facing contract.
-// Autofill messages go only to an isolated page preload through WebFrameMain;
-// application renderers neither subscribe to nor receive credential values.
-const internal = new Set(['klaus:delivery', 'klaus:resized', 'chat:event', 'browser-autofill:document', 'browser-autofill:fill']);
+// Autofill and element-picker messages travel only between the host and an
+// isolated built-in browser page preload through WebFrameMain / ipcMain;
+// application renderers neither subscribe to nor receive those channels.
+const internal = new Set([
+  'klaus:delivery',
+  'klaus:resized',
+  'chat:event',
+  'browser-autofill:document',
+  'browser-autofill:fill',
+  'klaus:browser:element-picker:control',
+  'klaus:browser:element-picker:event',
+]);
 const contract = JSON.parse(readFileSync(join(appDirectory, 'contracts/channel-table.json'), 'utf8'));
 const required = [...new Set(contract.roles.flatMap(role => role.push))].sort();
 const missing = required.filter(channel => !producers.has(channel));

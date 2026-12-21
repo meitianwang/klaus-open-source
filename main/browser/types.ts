@@ -1,4 +1,5 @@
 import type { Json } from '../ipc/contract';
+import type { PickedBrowserElementEvent } from '../../contracts/browser-element-picker';
 
 export type BrowserObject = { [key: string]: Json };
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
@@ -10,6 +11,8 @@ export interface BrowserState {
   enabled: boolean; visible: boolean; conversationId: string; focusRevision: number;
   url: string; title: string; loading: boolean; canGoBack: boolean; canGoForward: boolean;
   browserUseActive: boolean; tabId?: string; tabs: BrowserTabState[];
+  elementPickerActive?: boolean;
+  pickedElement?: PickedBrowserElementEvent;
   turnId?: string; source?: string; initiator?: string;
   tabInventoryChanged?: boolean;
   /**

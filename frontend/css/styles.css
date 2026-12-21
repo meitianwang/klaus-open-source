@@ -10918,7 +10918,7 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 .browser-toolbar {
   container: browser-toolbar / inline-size;
   display: grid;
-  grid-template-columns: repeat(3, 28px) minmax(0, 1fr) repeat(2, 28px);
+  grid-template-columns: repeat(3, 28px) minmax(0, 1fr) repeat(3, 28px);
   align-items: center;
   gap: 6px;
   padding: 10px 12px;
@@ -10944,6 +10944,14 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
 .browser-tool-btn:hover {
   background: var(--bg-hover);
   color: var(--fg);
+}
+.browser-tool-btn.is-active {
+  background: var(--theme-accent-bg);
+  color: var(--text-accent);
+}
+.browser-tool-btn.is-active:hover {
+  background: var(--theme-accent-bg);
+  color: var(--text-accent);
 }
 .browser-tool-btn:disabled {
   color: var(--fg-quaternary);

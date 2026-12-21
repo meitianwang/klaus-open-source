@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 872,
+    "registeredInvoke": 873,
     "registeredPush": 100,
     "roles": 16
   },
@@ -233,6 +233,7 @@
         "browser-use:annotation-discard",
         "browser-use:annotation-save",
         "browser-use:back",
+        "browser-use:element-picker",
         "browser-use:forward",
         "browser-use:hide",
         "browser-use:mention-tabs",

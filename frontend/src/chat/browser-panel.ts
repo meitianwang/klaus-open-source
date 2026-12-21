@@ -21,6 +21,8 @@ import { browserAddress } from '../../../contracts/browser-settings'
 import { openBrowserAnnotation, type BrowserAnnotationController } from './browser-annotation-controller'
 import { mountBrowserCookiesModal, type BrowserCookiesModalHandle } from '../pages/settings/browser-cookies'
 import { browserCookiesText } from '../i18n/browser-cookies-messages'
+import { browserElementPickerText } from '../i18n/browser-element-picker-messages'
+import type { PickedBrowserElementEvent } from '../../../contracts/browser-element-picker'
 
 export { noteBrowserPanelManualResize, reclampBrowserAutoWidth }
 
@@ -28,8 +30,11 @@ export { noteBrowserPanelManualResize, reclampBrowserAutoWidth }
 interface BrowserBounds { x: number; y: number; width: number; height: number }
 interface BrowserTabInfo { id: string; title?: string; url?: string; active?: boolean; loading?: boolean }
 let lastHandledBrowserQuoteId: string | undefined
+let lastHandledPickedElementId: string | undefined
 interface BrowserUseState {
   quoteSelection?: { id: string; sessionId: string; text: string; url: string; title: string; section?: string; selector?: string }
+  pickedElement?: PickedBrowserElementEvent
+  elementPickerActive?: boolean
   conversationId?: string
   focusRevision?: number
   enabled?: boolean
@@ -57,6 +62,7 @@ interface KlausBrowserApi {
     reload?: () => Promise<BrowserOpResult>
     screenshot?: (options?: { presented?: boolean; quality?: number }) => Promise<BrowserOpResult>
     tabs?: (req: { action: 'select' | 'new' | 'close'; tabId?: string; url?: string }) => Promise<BrowserOpResult>
+    setElementPicker?: (options?: { active?: boolean; hintText?: string }) => Promise<BrowserOpResult>
   }
   settings?: {
     browserUse?: {
@@ -94,6 +100,7 @@ const browserSiteCookiesBtn = document.getElementById('browser-site-cookies') as
 const browserBackBtn = document.getElementById('browser-back') as HTMLButtonElement | null
 const browserForwardBtn = document.getElementById('browser-forward') as HTMLButtonElement | null
 const browserReloadBtn = document.getElementById('browser-reload') as HTMLButtonElement | null
+const browserElementPickerBtn = document.getElementById('browser-element-picker') as HTMLButtonElement | null
 const browserScreenshotBtn = document.getElementById('browser-screenshot') as HTMLButtonElement | null
 const browserAnnotateBtn = document.getElementById('browser-annotate') as HTMLButtonElement | null
 
@@ -224,6 +231,19 @@ export function updateBrowserPanelState(state: BrowserUseState | null = browserS
     lastHandledBrowserQuoteId = q.id
     window.klausQuoteAddToChat?.(q.text, { source: { kind: 'web', url: q.url, title: q.title, section: q.section, selector: q.selector } })
   }
+  const picked = state?.pickedElement
+  if (picked && picked.id !== lastHandledPickedElementId) {
+    lastHandledPickedElementId = picked.id
+    const composer = (window as unknown as {
+      klausComposer?: { appendBrowserElement?: (element: PickedBrowserElementEvent, sessionId: string) => boolean }
+    }).klausComposer
+    if (picked.sessionId === (window.currentSessionId || 'manual')) {
+      const inserted = composer?.appendBrowserElement?.(picked, picked.sessionId)
+      if (inserted === false) {
+        showToast(browserElementPickerText('element_picker_stale_toast'))
+      }
+    }
+  }
   if (state && (state.tabId !== browserState?.tabId || state.conversationId !== browserState?.conversationId)) {
     clearBrowserOverlaySnapshot()
   }
@@ -236,6 +256,16 @@ export function updateBrowserPanelState(state: BrowserUseState | null = browserS
   if (browserBackBtn) browserBackBtn.disabled = !current.canGoBack
   if (browserForwardBtn) browserForwardBtn.disabled = !current.canGoForward
   if (browserReloadBtn) browserReloadBtn.disabled = !current.visible
+  if (browserElementPickerBtn) {
+    const pickerActive = !!current.visible && !!current.elementPickerActive
+    browserElementPickerBtn.disabled = !current.visible
+    browserElementPickerBtn.classList.toggle('is-active', pickerActive)
+    browserElementPickerBtn.setAttribute('aria-pressed', pickerActive ? 'true' : 'false')
+    browserElementPickerBtn.setAttribute(
+      'aria-label',
+      browserElementPickerText(pickerActive ? 'element_picker_active_aria' : 'element_picker_toolbar_aria'),
+    )
+  }
   if (browserScreenshotBtn) browserScreenshotBtn.disabled = !current.visible
   if (browserAnnotateBtn) browserAnnotateBtn.disabled = !current.visible || !!current.loading
   // Every host-side page in the active conversation gets its own panel tab, so
@@ -454,9 +484,47 @@ export function initBrowserPanel(injected: BrowserPanelDeps): void {
     if (browserSiteCookiesBtn) {
       browserSiteCookiesBtn.setAttribute('aria-label', browserCookiesText('site_cookies_toolbar_aria'))
     }
+    if (browserElementPickerBtn) {
+      const pickerActive = !!browserState?.visible && !!browserState?.elementPickerActive
+      browserElementPickerBtn.setAttribute(
+        'aria-label',
+        browserElementPickerText(pickerActive ? 'element_picker_active_aria' : 'element_picker_toolbar_aria'),
+      )
+    }
   }
   syncSiteCookiesAria()
   window.addEventListener('klaus:lang-change', syncSiteCookiesAria)
+
+  let pickerToggling = false
+  browserElementPickerBtn?.addEventListener('click', async () => {
+    if (pickerToggling || !browserState?.visible) return
+    pickerToggling = true
+    try {
+      const nextActive = !browserState?.elementPickerActive
+      const res = await klausApi()?.browserUse?.setElementPicker?.({
+        active: nextActive,
+        ...(nextActive ? { hintText: browserElementPickerText('element_picker_page_banner') } : {}),
+      })
+      if (res?.ok === false) {
+        showToast(res.error || tt('settings_failed'))
+      } else if (res?.state) {
+        updateBrowserPanelState(res.state)
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      pickerToggling = false
+    }
+  })
+
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !browserState?.elementPickerActive) return
+    event.preventDefault()
+    event.stopPropagation()
+    void klausApi()?.browserUse?.setElementPicker?.({ active: false }).then(res => {
+      if (res?.state) updateBrowserPanelState(res.state)
+    }).catch(() => {})
+  }, true)
 
   let cookiesModalOpening = false
   browserSiteCookiesBtn?.addEventListener('click', async () => {

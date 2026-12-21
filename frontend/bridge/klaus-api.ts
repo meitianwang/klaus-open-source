@@ -1561,6 +1561,8 @@ expose('klaus', {
     stop: () => call('browser-use:stop'),
     screenshot: (options?: any) => call('browser-use:screenshot', options ?? {}),
     tabs: (action: any) => call('browser-use:tabs', action),
+    setElementPicker: (options: { active?: boolean; hintText?: string } = {}) =>
+      call('browser-use:element-picker', options),
     // Point the embedded browser at a session's own conversation, so its page
     // set follows the selected session instead of being shared app-wide.
     setConversation: (conversationId: string) =>

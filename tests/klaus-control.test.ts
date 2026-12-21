@@ -305,7 +305,8 @@ void (async () => {
       // 868 adds the two `composer:polish*` owner-composer invoke channels for draft polishing.
       // 870 adds `settings:instructions:get` and `settings:instructions:set` for the owner AGENTS.md settings editor.
       // 872 adds `settings:browser-use:cookies` and `settings:browser-use:cookies-delete` for per-site cookie inspection and deletion in the built-in browser partition.
-      assert.equal(channels.size, 872);
+      // 873 adds `browser-use:element-picker` for interactive page element picking into the chat composer.
+      assert.equal(channels.size, 873);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

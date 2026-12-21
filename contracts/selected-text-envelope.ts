@@ -69,6 +69,7 @@ export function formatQuoteChipLabel(source: QuoteSourceMetadata | undefined, fa
     case 'web':
       base = source.title || 'Web'
       try { base = new URL(source.url || '').hostname.replace(/^www\./i, '') || base } catch {}
+      location = source.elementLabel?.trim() ? truncateMiddle(source.elementLabel.trim(), 14) : ''
       break
   }
   const suffix = location ? location.startsWith(':') ? location : ` · ${oneLine(location)}` : ''

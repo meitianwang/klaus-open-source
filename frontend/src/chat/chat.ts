@@ -168,6 +168,7 @@ import { engineFollowUpRows } from './engine-follow-up-queue'
 import type { QueueSnapshotEvent } from './engine-events'
 import { needsPausedQueueConfirmation, decisionFromDialog } from './composer/paused-queue-submit'
 import { encodeSelectedTextEnvelope, parseSelectedTextEnvelope, formatQuoteChipLabel, quoteSourceIconName, type QuoteAddOptions, type QuoteSourceMetadata } from './selected-text-envelope'
+import { formatPickedBrowserElementReference, type PickedBrowserElement } from '../../../contracts/browser-element-picker'
 import { handleSideTaskQuoteToMain, handleSideTaskReferenceDrop } from './panels/side-task-cross-reference'
 import { dispatchWidgetInteraction, type WidgetInteractionRequest } from './widget-interaction'
 import { mountSidebar, type CustomSectionItemSpec, type CustomSectionSnapshot, type ProjectRowSpec, type SessionRowSpec } from './sidebar/session-list'
@@ -5266,6 +5267,18 @@ window.klausComposer = {
     updateSendBtn()
     persistComposerDraft()
     inputEl.focus()
+    return true
+  },
+  appendBrowserElement(picked: PickedBrowserElement, sessionId: string): boolean {
+    if ((window.currentSessionId || 'manual') !== sessionId) return false
+    if (findKnownSession(window.currentSessionId)?.archived) return false
+    if (!picked || typeof picked.tagName !== 'string' || !picked.tagName.trim()) return false
+    const formatted = formatPickedBrowserElementReference(picked, window.currentLang)
+    if (!formatted.text.trim()) return false
+    addChatSelectionToComposer(formatted.text, {
+      source: formatted.source,
+      previewText: formatted.previewText,
+    })
     return true
   },
   setSlashCommandDraft(command, text = '') {

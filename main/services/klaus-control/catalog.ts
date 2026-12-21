@@ -3684,6 +3684,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "browser-use:annotation-anchor": "in-app browser's owner annotation overlay anchors a note to the page",
   "browser-use:annotation-capture": "in-app browser's owner annotation overlay captures the page snapshot it draws on",
   "browser-use:annotation-commit": "in-app browser's owner annotation overlay commits the finished annotation",
+  "browser-use:element-picker": "in-app browser's interactive element picker toggle is driven by user pointer inspection on the visible page",
   "browser-use:annotation-discard": "in-app browser's owner annotation overlay discards an in-progress annotation",
   "browser-use:annotation-save": "in-app browser's owner annotation overlay saves its artifact",
   "onboardingGuide:snapshot": "renderer reads the resolved upgrade-guide snapshot; guide content and visibility stay owner-side",

@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 872,
+    "invokeDeclared": 873,
     "pushDeclared": 100
   },
   "rows": [
@@ -382,6 +382,10 @@
     },
     {
       "channel": "browser-use:back",
+      "kind": "invoke"
+    },
+    {
+      "channel": "browser-use:element-picker",
       "kind": "invoke"
     },
     {

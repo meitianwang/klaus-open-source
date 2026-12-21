@@ -151,6 +151,7 @@ export function registerBrowserHandlers(registry: ChannelRegistry, deps: Browser
     else if (action !== 'list') throw new BrowserError('invalid_request', `Unknown browser tabs action: ${String(action)}`);
     return { ...manager.ok(owner), tabs: manager.state(owner).tabs };
   });
+  register('browser-use:element-picker', fields => manager.setElementPicker(fields));
   const data = (context: HandlerContext): BrowserDataManagement => {
     if (context.role !== 'main' || !deps.data) throw new BrowserError('FORBIDDEN_CHANNEL', 'Browser data management is available only in the application settings.');
     deps.data.owner(context.senderId);

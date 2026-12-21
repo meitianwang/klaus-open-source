@@ -1,5 +1,5 @@
 import { kvGet } from '../services/settings';
-import { BaseWindow, Menu, WebContentsView, session as electronSession, shell, type BrowserWindow, type Session, type WebContents } from 'electron';
+import { BaseWindow, Menu, WebContentsView, ipcMain, session as electronSession, shell, type BrowserWindow, type IpcMainEvent, type Session, type WebContents } from 'electron';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -26,6 +26,8 @@ import { navigateForRead } from './task-operations';
 import { BROWSER_PANEL_OPEN_ACK_TIMEOUT_MS } from './panel-contract';
 import { boundedTabFavicon, cachedTabFaviconScript } from './tab-favicon';
 import { deleteBrowserCookies, listBrowserCookies, parseBrowserCookieDeleteRequest, parseBrowserCookiesQuery } from './cookies';
+import { BROWSER_ELEMENT_PICKER_CHANNELS } from '../../contracts/browser-element-picker';
+import { BrowserElementPickerController, type ElementPickerTargetPage } from './element-picker-controller';
 import type { BrowserDataKind, BrowserDownloadAction, BrowserDownloadQuery, BrowserHistorySource, BrowserVisitSource } from '../../contracts/browser-history';
 
 export interface BrowserPage {
@@ -110,6 +112,9 @@ export class BrowserManager {
   readonly dialogs: BrowserDialogs;
   private readonly parking: BaseWindow;
   private readonly dialogPreloadId: string;
+  private readonly elementPickerPreloadId: string;
+  private readonly elementPicker: BrowserElementPickerController;
+  private readonly onElementPickerIpc: (event: IpcMainEvent, payload: unknown) => void;
   private readonly pages = new Map<number, BrowserPage>();
   /** Credential-submission exclusivity query, registered by the data-management owner. */
   private credentialGuard: (() => boolean) | undefined;
@@ -163,6 +168,29 @@ export class BrowserManager {
       changed: event => options.emit('browser-use:downloads-changed', json(event)),
     });
     this.dialogPreloadId = this.browserSession.registerPreloadScript({ type: 'frame', filePath: join(__dirname, 'dialog-preload.js') });
+    this.elementPickerPreloadId = this.browserSession.registerPreloadScript({ type: 'frame', filePath: join(__dirname, 'element-picker-preload.js') });
+    this.elementPicker = new BrowserElementPickerController({
+      resolveActivePage: sessionId => {
+        const activeHandle = this.conversation(sessionId).active;
+        const activePage = activeHandle === undefined ? undefined : this.pages.get(activeHandle);
+        return activePage ? this.pickerTargetPage(activePage) : undefined;
+      },
+      resolvePageByHandle: handle => {
+        const target = this.pages.get(handle);
+        return target ? this.pickerTargetPage(target) : undefined;
+      },
+      onStateChange: () => this.publish(),
+      onPicked: picked => {
+        if (!this.disposed) this.options.emit('browser-use:state', json({ ...this.state(), pickedElement: picked }));
+      },
+    });
+    this.onElementPickerIpc = (event, payload) => {
+      if (this.disposed || event.sender.isDestroyed() || event.sender.session !== this.browserSession) return;
+      const frame = event.senderFrame;
+      const isTopMainFrame = !!frame && !frame.isDestroyed() && frame === event.sender.mainFrame;
+      this.elementPicker.handleIpcEvent({ senderContentsId: event.sender.id, isTopMainFrame, payload });
+    };
+    ipcMain.on(BROWSER_ELEMENT_PICKER_CHANNELS.event, this.onElementPickerIpc);
     this.dialogs = new BrowserDialogs({ window: options.window, isEnabled: () => this.isAvailable(), isPresented: page => this.shown?.handle === page.handle && options.window.isVisible() && !options.window.isMinimized(), navigationAllowed: url => this.assertNavigation(url), timeoutMs: options.dialogTimeoutMs });
     // A native parent keeps background tabs capturable. BaseWindow adds no
     // renderer; the same WebContentsView moves to the visible panel on demand.
@@ -499,6 +527,7 @@ export class BrowserManager {
       canGoForward: live?.navigationHistory.canGoForward() ?? false,
       contentWidth: active?.contentWidth ?? 0,
       contentRevision: active?.contentRevision ?? 0,
+      elementPickerActive: active ? this.elementPicker.isActive(sessionId, active.handle) : false,
       browserUseActive: this.activeOperations.has(sessionId),
       ...this.activeOperations.get(sessionId),
       tabs: this.listPages(sessionId).map(page => ({ id: page.id, active: page.handle === conversation.active,
@@ -519,6 +548,7 @@ export class BrowserManager {
   beginOperation(sessionId: string, name: string, signal?: AbortSignal): BrowserOperationLease {
     this.requireEnabled();
     if (signal?.aborted) throw new BrowserError('cancelled', 'The browser operation was cancelled.');
+    this.elementPicker.stop({ sessionId, publish: false });
     const route = { turnId: randomUUID(), source: 'agent', initiator: name };
     const activePage = this.conversation(sessionId).active;
     const inputPage = activePage !== undefined && AGENT_INPUT_OPERATIONS.has(name) ? activePage : undefined;
@@ -595,6 +625,7 @@ export class BrowserManager {
     this.pages.set(handle, page);
     const conversation = this.conversation(sessionId);
     conversation.tabs.push(handle);
+    if (activate) this.elementPicker.stop({ sessionId, publish: false });
     if (activate || (!keepInactive && conversation.active === undefined)) conversation.active = handle;
     this.bindPage(page);
     // A fresh WebContents has no live document yet. Attaching then awaiting
@@ -632,6 +663,7 @@ export class BrowserManager {
     if (signal?.aborted) throw new BrowserError('cancelled', 'The browser operation was cancelled.');
     this.requireAvailable(); this.page(page.owner, page.handle);
     page.error = undefined;
+    this.elementPicker.stop({ pageHandle: page.handle, publish: false });
     const serial = this.beginNavigation(page);
     await navigateForRead(page.cdp, url, fields, signal, () => {
       if (this.isCurrentNavigation(page, serial)) void page.cdp.command('Page.stopLoading').catch(() => {});
@@ -648,6 +680,7 @@ export class BrowserManager {
       if (!(action === 'back' ? history.canGoBack() : history.canGoForward())) throw new BrowserError('not_found', `There is no ${action} history entry.`);
       this.assertNavigation(history.getAllEntries()[history.getActiveIndex() + (action === 'back' ? -1 : 1)]?.url);
     } else this.assertNavigation(contents.getURL());
+    this.elementPicker.stop({ pageHandle: page.handle, publish: false });
     const serial = this.beginNavigation(page);
     await new Promise<void>((resolveDone, reject) => {
       const finish = (error?: Error): void => {
@@ -701,6 +734,7 @@ export class BrowserManager {
       contents.on(event as 'did-start-loading', () => this.publish());
     }
     contents.on('did-start-loading', () => {
+      this.elementPicker.stop({ pageHandle: page.handle, publish: false });
       // A new document lays out at its natural scale; the settled probe
       // decides afterwards whether the shown width needs a proportional fit.
       try { if (Math.abs((contents.getZoomFactor() || 1) - 1) > FIT_ZOOM_EPS) contents.setZoomFactor(1); } catch { /* destroyed mid-navigation */ }
@@ -711,10 +745,12 @@ export class BrowserManager {
       this.data.queueVisitUpdate(page.owner, url, { title: contents.getTitle() || url });
     });
     contents.on('did-navigate', (_event, url) => {
+      this.elementPicker.stop({ pageHandle: page.handle, publish: false });
       this.pendingVisits.set(page.handle, url);
       this.publish();
     });
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (isMainFrame) this.elementPicker.stop({ pageHandle: page.handle, publish: false });
       this.publish();
       if (isMainFrame) {
         this.scheduleVisit(page, url);
@@ -765,8 +801,14 @@ export class BrowserManager {
         },
       };
     });
+    contents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.key === 'Escape' && this.elementPicker.isActive(undefined, page.handle)) {
+        event.preventDefault();
+        this.elementPicker.stop({ pageHandle: page.handle });
+      }
+    });
     contents.on('context-menu', (_event, params) => {
-      if (this.shown !== page) return;
+      if (this.shown !== page || this.elementPicker.isActive(undefined, page.handle)) return;
       const template: Electron.MenuItemConstructorOptions[] = [];
       if (params.isEditable) template.push({ role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' });
       else if (params.selectionText) template.push({ role: 'copy' });
@@ -831,6 +873,9 @@ export class BrowserManager {
 
   selectTab(sessionId: string, handle: number | string): BrowserObject {
     const page = this.page(sessionId, handle);
+    if (this.conversation(sessionId).active !== page.handle) {
+      this.elementPicker.stop({ sessionId, publish: false });
+    }
     page.lastOpened = Date.now();
     this.conversation(sessionId).active = page.handle;
     this.present(); this.publish();
@@ -860,6 +905,7 @@ export class BrowserManager {
 
   private forget(page: BrowserPage): void {
     if (!this.pages.has(page.handle)) return;
+    this.elementPicker.stop({ pageHandle: page.handle, publish: false });
     this.dialogs.release(page.contentsId);
     this.downloads.release(page.id);
     this.navigationSerials.delete(page.handle);
@@ -917,6 +963,7 @@ export class BrowserManager {
   private detach(): void {
     if (!this.shown) return;
     const page = this.shown;
+    this.elementPicker.stop({ pageHandle: page.handle, publish: false });
     this.shown = undefined;
     const window = this.options.window;
     // Keyboard focus stays with a WebContents after its view leaves the window.
@@ -1365,9 +1412,35 @@ export class BrowserManager {
     this.activeOperations.delete(sessionId);
   }
 
+  private pickerTargetPage(page: BrowserPage): ElementPickerTargetPage {
+    return {
+      handle: page.handle,
+      contentsId: page.contentsId,
+      owner: page.owner,
+      isAlive: () => this.alive(page),
+      isPresented: () => this.shown?.handle === page.handle && this.state(page.owner).visible,
+      getUrl: () => this.alive(page) ? page.view.webContents.getURL() : 'about:blank',
+      getTitle: () => this.alive(page) ? page.view.webContents.getTitle() : '',
+      sendControl: (channel, payload) => {
+        if (this.alive(page)) page.view.webContents.mainFrame.send(channel, payload);
+      },
+    };
+  }
+
+  setElementPicker(fields: BrowserObject = {}): BrowserObject {
+    this.requireAvailable();
+    const active = fields.active !== undefined ? Boolean(fields.active) : !this.elementPicker.isActive(this.current);
+    const hintText = typeof fields.hintText === 'string' ? fields.hintText : undefined;
+    if (active) this.elementPicker.start(this.current, hintText);
+    else this.elementPicker.stop({ sessionId: this.current });
+    return this.ok(this.current);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.elementPicker.stop({ publish: false });
+    ipcMain.removeListener(BROWSER_ELEMENT_PICKER_CHANNELS.event, this.onElementPickerIpc);
     this.control.abort();
     this.abortAgentOperations();
     this.operationControllers.clear();
@@ -1376,6 +1449,7 @@ export class BrowserManager {
     this.presentationRevision += 1;
     this.dialogs.dispose();
     this.browserSession.unregisterPreloadScript(this.dialogPreloadId);
+    this.browserSession.unregisterPreloadScript(this.elementPickerPreloadId);
     this.detach();
     for (const [event, handler] of this.windowListeners) this.options.window.removeListener(event as 'resize', handler);
     this.browserSession.removeListener('will-download', this.onDownload);
