@@ -57,6 +57,7 @@ export interface RemoteDesktopClientDeps {
   cache?: RemoteDeviceCacheStore;
   requestTimeoutMs?: number;
   retryDelaysMs?: number[];
+  offlinePollIntervalMs?: number;
   directHeadStartMs?: number;
   directUpgradeIntervalMs?: number;
   resumeProbeBudgetMs?: number;
@@ -130,8 +131,11 @@ interface Connection {
   routeKind: DesktopRouteKind | null;
   rttMs: number | null;
   lastInboundAt: number;
-  wakeRetry?: () => void;
+  wakeRetry?: (options?: { forceProbe?: boolean; discovered?: boolean }) => void;
   relayRetryAt?: number;
+  relayOffline?: boolean;
+  relayOfflineLastSeenAt?: number | null;
+  failedOfflineDirectKey?: string;
   nativeResetEpoch?: string;
   nativeResetPending?: boolean;
   nativeEpoch?: string;
@@ -151,11 +155,21 @@ interface DialedTransport {
   responses: DesktopResponseChunks;
 }
 
+const DEFAULT_OFFLINE_POLL_INTERVAL_MS = 60_000;
+
 const PRIORITY_RANK: Record<DesktopRemotePriority, number> = {
   critical: 0,
   interactive: 1,
   background: 2,
 };
+
+function directAdvertisementKey(directAd: DesktopDirectAdvertisement | null): string | undefined {
+  if (!directAd || directAd.endpoints.length === 0) return undefined;
+  return JSON.stringify([
+    directAd.certSha256,
+    directAd.endpoints.slice(0, 4).map(ep => [ep.kind, ep.host, ep.port]),
+  ]);
+}
 
 const fail = (code: string, message: string): IpcHandlerError => new IpcHandlerError(code, message);
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
@@ -539,7 +553,7 @@ export class RemoteDesktopClient {
     for (const id of targets) {
       const existing = this.connections.get(id);
       if (existing) {
-        existing.wakeRetry?.();
+        existing.wakeRetry?.({ forceProbe: true });
         if (existing.socket) {
           try { existing.socket.terminate(); } catch { /* Socket already closed. */ }
         }
@@ -558,7 +572,7 @@ export class RemoteDesktopClient {
     if (this.stopped.signal.aborted || !this.deps.enabled()) return;
     const budgetMs = Math.min(2500, Math.max(250, this.deps.resumeProbeBudgetMs ?? DESKTOP_RESUME_PROBE_BUDGET_MS));
     for (const connection of this.connections.values()) {
-      connection.wakeRetry?.();
+      connection.wakeRetry?.({ forceProbe: true });
       const socket = connection.socket;
       if (!socket || socket.readyState !== WebSocket.OPEN) continue;
       const beforeInbound = connection.lastInboundAt;
@@ -571,7 +585,7 @@ export class RemoteDesktopClient {
       }
       const probeTimer = setTimeout(() => {
         if (connection.socket === socket && connection.lastInboundAt <= beforeInbound) {
-          connection.wakeRetry?.();
+          connection.wakeRetry?.({ forceProbe: true });
           socket.terminate();
         }
       }, budgetMs);
@@ -759,6 +773,7 @@ export class RemoteDesktopClient {
         current.pending.set(requestId, { requestId, fingerprint, frame, bytes, sent: false, identity, timer, resolve, reject, promise });
         if (policy === 'control') current.controlBytes += bytes;
         else current.pendingBytes += bytes;
+        if (!current.ready) current.wakeRetry?.({ forceProbe: true });
         this.flush(current);
         const value = await promise;
         this.recordReadCache(account.userId, hostId, channel, args, value);
@@ -1125,7 +1140,21 @@ export class RemoteDesktopClient {
         };
         this.knownHosts.set(id, host);
         const activeConnection = this.connections.get(id);
-        if (activeConnection) activeConnection.hostMeta = host;
+        if (activeConnection) {
+          activeConnection.hostMeta = host;
+          if (!activeConnection.ready) {
+            const directKey = directAdvertisementKey(parseDesktopDirectAdvertisement(host.features.desktopDirect));
+            const directBecameAvailable = Boolean(directKey && directKey !== activeConnection.failedOfflineDirectKey);
+            const relayBecameReachable = host.status !== 'offline' && (
+              !activeConnection.relayOffline
+              || activeConnection.relayOfflineLastSeenAt == null
+              || (host.lastSeenAt !== null && host.lastSeenAt > activeConnection.relayOfflineLastSeenAt)
+            );
+            if (directBecameAvailable || relayBecameReachable) {
+              activeConnection.wakeRetry?.({ discovered: true });
+            }
+          }
+        }
         result.push(host);
       }
       this.cache.writeDevices(account.userId, result.map(({ relayId: _r, ...cached }) => cached));
@@ -1145,28 +1174,62 @@ export class RemoteDesktopClient {
       let readyAt: number | undefined;
       try {
         this.checkAccount(connection.account);
-        const directAd = parseDesktopDirectAdvertisement(host.features.desktopDirect);
-        if (!host.relayId && !directAd) {
+        const rawDirectAd = parseDesktopDirectAdvertisement(host.features.desktopDirect);
+        const directKey = directAdvertisementKey(rawDirectAd);
+        if (!host.relayId && !rawDirectAd) {
           throw fail('invalid_remote_response', 'The account returned an invalid computer address.');
         }
-        this.status(connection, attempt ? 'reconnecting' : 'connecting');
-        const dialed = await this.raceTransport(connection, host, directAd, signal);
-        readyAt = performance.now();
-        await this.runActiveTransport(connection, host, dialed, signal);
+        const hostOffline = host.status === 'offline';
+        const relaySuppressed = hostOffline || Boolean(connection.relayOffline);
+        const directSuppressed = hostOffline && Boolean(directKey && connection.failedOfflineDirectKey === directKey);
+        const effectiveDirectAd = directSuppressed ? null : rawDirectAd;
+        const allowRelay = !relaySuppressed && Boolean(host.relayId);
+        const canDialNow = Boolean((effectiveDirectAd && effectiveDirectAd.endpoints.length > 0) || allowRelay);
+        if (canDialNow) {
+          this.status(connection, attempt ? 'reconnecting' : 'connecting');
+          try {
+            const dialed = await this.raceTransport(connection, host, effectiveDirectAd, allowRelay, signal);
+            connection.relayOffline = false;
+            connection.relayOfflineLastSeenAt = undefined;
+            connection.failedOfflineDirectKey = undefined;
+            readyAt = performance.now();
+            await this.runActiveTransport(connection, host, dialed, signal);
+          } catch (dialError) {
+            if (hostOffline && directKey) {
+              connection.failedOfflineDirectKey = directKey;
+            }
+            throw dialError;
+          }
+        } else {
+          this.status(connection, 'offline');
+        }
       } catch (error) {
         if (signal.aborted) break;
-        this.status(connection, 'reconnecting', error instanceof Error ? error.message : 'The remote connection failed.');
+        const nextState = host.status === 'offline' || connection.relayOffline ? 'offline' : 'reconnecting';
+        this.status(connection, nextState, error instanceof Error ? error.message : 'The remote connection failed.');
       }
       if (signal.aborted) break;
       if (readyAt !== undefined && performance.now() - readyAt >= 15_000) attempt = 0;
       connection.ready = false;
       connection.routeKind = null;
-      this.status(connection, 'reconnecting');
-      const delays = this.deps.retryDelaysMs ?? [500, 1500, 4000, 12_000, 30_000];
-      const base = delays[Math.min(attempt++, delays.length - 1)] ?? 30_000;
-      const backoff = this.deps.retryDelaysMs ? base : base * (0.75 + Math.random() * 0.25);
+      const waitingForPresence = host.status === 'offline' || Boolean(connection.relayOffline);
+      this.status(connection, waitingForPresence ? 'offline' : 'reconnecting');
+
+      let backoff: number;
+      if (waitingForPresence) {
+        const pollBase = this.deps.offlinePollIntervalMs ?? DEFAULT_OFFLINE_POLL_INTERVAL_MS;
+        backoff = this.deps.offlinePollIntervalMs !== undefined
+          ? pollBase
+          : pollBase * (0.85 + Math.random() * 0.15);
+      } else {
+        const delays = this.deps.retryDelaysMs ?? [500, 1500, 4000, 12_000, 30_000];
+        const base = delays[Math.min(attempt++, delays.length - 1)] ?? 30_000;
+        backoff = this.deps.retryDelaysMs ? base : base * (0.75 + Math.random() * 0.25);
+      }
       const serverWait = (connection.relayRetryAt ?? 0) - Date.now();
       const delayMs = Math.min(2_147_483_647, Math.max(backoff, serverWait));
+
+      let wakeReason: { forceProbe?: boolean; discovered?: boolean } | undefined;
       await new Promise<void>(resolve => {
         const done = (): void => {
           clearTimeout(timer);
@@ -1174,29 +1237,63 @@ export class RemoteDesktopClient {
           if (connection.wakeRetry === wake) connection.wakeRetry = undefined;
           resolve();
         };
-        const wake = (): void => { if ((connection.relayRetryAt ?? 0) <= Date.now()) done(); };
+        const wake = (options?: { forceProbe?: boolean; discovered?: boolean }): void => {
+          if ((connection.relayRetryAt ?? 0) <= Date.now()) {
+            wakeReason = options ?? { forceProbe: true };
+            done();
+          }
+        };
         connection.wakeRetry = wake;
         const timer = setTimeout(done, delayMs);
         timer.unref();
         signal.addEventListener('abort', done, { once: true });
       });
       if (signal.aborted) break;
+
+      if (wakeReason?.forceProbe) {
+        connection.failedOfflineDirectKey = undefined;
+      }
+
       try {
-        const rows = await this.discover(connection.account, signal, true);
+        const freshHostFromWake = wakeReason?.discovered ? this.knownHosts.get(connection.hostId) : undefined;
+        const rows = freshHostFromWake
+          ? [freshHostFromWake]
+          : await this.discover(connection.account, signal, !wakeReason?.forceProbe);
         const fresh = rows.find(row => row.id === connection.hostId);
         if (!fresh || fresh.features.desktopSessions !== 1) {
           this.retire(connection, fail('remote_host_not_found', 'The remote computer is no longer available on this account.'));
           break;
         }
+        const prevLastSeenAt = host.lastSeenAt;
         host = fresh;
         connection.hostMeta = fresh;
+        if (fresh.lastSeenAt !== null && prevLastSeenAt !== null && fresh.lastSeenAt > prevLastSeenAt) {
+          connection.failedOfflineDirectKey = undefined;
+        }
+        if (connection.relayOffline) {
+          if (fresh.status === 'offline') {
+            connection.relayOffline = false;
+            connection.relayOfflineLastSeenAt = undefined;
+          } else if (
+            wakeReason?.forceProbe
+            || connection.relayOfflineLastSeenAt === null
+            || connection.relayOfflineLastSeenAt === undefined
+            || (fresh.lastSeenAt !== null && fresh.lastSeenAt > connection.relayOfflineLastSeenAt)
+          ) {
+            connection.relayOffline = false;
+            connection.relayOfflineLastSeenAt = undefined;
+            attempt = 0;
+          }
+        } else if (waitingForPresence && fresh.status !== 'offline') {
+          attempt = 0;
+        }
       } catch (error) {
         if (error instanceof IpcHandlerError && error.code === 'account_unauthorized') {
           this.retire(connection, error);
           break;
         }
         if (!signal.aborted) {
-          this.status(connection, 'reconnecting', error instanceof Error ? error.message : 'Device discovery failed.');
+          this.status(connection, waitingForPresence ? 'offline' : 'reconnecting', error instanceof Error ? error.message : 'Device discovery failed.');
         }
       }
     }
@@ -1207,6 +1304,7 @@ export class RemoteDesktopClient {
     connection: Connection,
     host: Host,
     directAd: DesktopDirectAdvertisement | null,
+    allowRelay: boolean,
     signal: AbortSignal,
   ): Promise<DialedTransport> {
     const raceAbort = new AbortController();
@@ -1239,7 +1337,7 @@ export class RemoteDesktopClient {
     };
 
     const startRelay = (): Promise<DialedTransport> | null => {
-      if (relayStarted || !host.relayId || (connection.relayRetryAt ?? 0) > Date.now()) return null;
+      if (!allowRelay || relayStarted || !host.relayId || (connection.relayRetryAt ?? 0) > Date.now()) return null;
       relayStarted = true;
       const url = new URL(this.resolveServerURL() + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1251,7 +1349,7 @@ export class RemoteDesktopClient {
         for (const endpoint of directAd.endpoints.slice(0, 4)) {
           candidates.push(this.dialDirectEndpoint(connection, host.id, endpoint, directAd.certSha256, combined, acquireNegotiationSlot));
         }
-        if (host.relayId) {
+        if (allowRelay && host.relayId) {
           const headStartMs = this.deps.directHeadStartMs ?? DESKTOP_DIRECT_HEAD_START_MS;
           let triggerRelayNow: (() => void) | undefined;
           const delayedRelay = new Promise<DialedTransport>((resolve, reject) => {
@@ -1435,17 +1533,69 @@ export class RemoteDesktopClient {
       socket.on('message', onInitialMessage);
       socket.once('error', onInitialError);
       socket.once('unexpected-response', (_req, response) => {
-        response.destroy();
-        if (settled || signal.aborted) return;
-        if (!directSecurity) connection.relayRetryAt = parseRetryAfter(response.headers['retry-after'] ?? null)
-          ?? (response.statusCode === 429 ? Date.now() + 60_000 : undefined);
-        if (response.statusCode === 401 && !directSecurity) {
+        if (settled || signal.aborted) {
+          response.destroy();
+          return;
+        }
+        const statusCode = response.statusCode ?? 0;
+        if (!directSecurity) {
+          connection.relayRetryAt = parseRetryAfter(response.headers['retry-after'] ?? null)
+            ?? (statusCode === 429 ? Date.now() + 60_000 : undefined);
+        }
+        if (statusCode === 401 && !directSecurity) {
+          response.destroy();
           this.deps.authorizationExpired?.();
           this.retire(connection, fail('account_unauthorized', 'Account authorization expired. Sign in again.'));
           failDial(fail('account_unauthorized', 'Account authorization expired. Sign in again.'));
           return;
         }
-        failDial(fail('remote_unexpected_status', `Unexpected HTTP status ${response.statusCode ?? 0}`));
+        if (!directSecurity && (statusCode === 404 || statusCode === 503)) {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          let finished = false;
+          const finishOfflineCheck = (): void => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(bodyDeadline);
+            try { response.destroy(); } catch { /* Ignore close error. */ }
+            if (settled || signal.aborted) return;
+            let errorType = '';
+            if (total > 0) {
+              try {
+                const parsed = object(JSON.parse(Buffer.concat(chunks, total).toString('utf8')));
+                errorType = string(object(parsed.error).type);
+              } catch { /* Non-JSON rejection body. */ }
+            }
+            const transientServiceFault = statusCode === 503
+              && ['authorization_unavailable', 'relay_slow', 'relay_stopped'].includes(errorType);
+            if (!transientServiceFault) {
+              connection.relayOffline = true;
+              connection.relayOfflineLastSeenAt = connection.hostMeta.lastSeenAt;
+            }
+            failDial(fail(
+              !transientServiceFault ? 'remote_host_offline' : 'remote_unexpected_status',
+              `Unexpected HTTP status ${statusCode}`,
+            ));
+          };
+          const bodyDeadline = setTimeout(finishOfflineCheck, 250);
+          bodyDeadline.unref();
+          response.on('data', (chunk: Buffer | string) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+            const remaining = 2048 - total;
+            if (remaining > 0) {
+              const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+              chunks.push(slice);
+              total += slice.length;
+            }
+            if (total >= 2048) finishOfflineCheck();
+          });
+          response.once('end', finishOfflineCheck);
+          response.once('close', finishOfflineCheck);
+          response.once('error', finishOfflineCheck);
+          return;
+        }
+        response.destroy();
+        failDial(fail('remote_unexpected_status', `Unexpected HTTP status ${statusCode}`));
       });
       socket.once('close', () => failDial(fail('remote_socket_closed', 'Socket closed during handshake.')));
       if (signal.aborted) onAbort();

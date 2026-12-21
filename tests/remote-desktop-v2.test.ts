@@ -770,4 +770,250 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       rmSync(configRoot, { recursive: true, force: true });
     }
   });
+
+  it('suppresses relay /ws handshakes when discovery reports target offline and resumes immediately on online presence or direct endpoint', async () => {
+    const clientDir = mkdtempSync(join(tmpdir(), 'klaus-rd-offline-poll-'));
+    const directDir = mkdtempSync(join(tmpdir(), 'klaus-rd-offline-direct-'));
+    const account = { token: 'tok-offline-123', userId: 'user-offline-1' };
+    let hostStatus: 'offline' | 'reconnecting' | 'online' = 'offline';
+    let lastSeenAt = 1_000;
+    let advertisedDirect: unknown = undefined;
+    let discoverRequests = 0;
+    let relayUpgrades = 0;
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        discoverRequests++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [{
+            id: 'host-sleeping',
+            relayId: 'relay-sleeping-0001',
+            name: 'Sleeping Workstation',
+            platform: 'win32',
+            status: hostStatus,
+            lastSeenAt,
+            features: {
+              desktopSessions: 1,
+              desktopControlSafety: 1,
+              ...(advertisedDirect ? { desktopDirect: advertisedDirect } : {}),
+            },
+          }],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const relayWss = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      relayUpgrades++;
+      relayWss.handleUpgrade(req, socket, head, ws => {
+        ws.on('message', raw => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === 'desktop_connect') {
+            ws.send(JSON.stringify({
+              type: 'desktop_ready',
+              protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+              clientId: msg.clientId,
+              instanceId: 'sleeping-peer-1',
+              nativeEpoch: 'epoch-sleeping-1',
+              transportFeatures: DESKTOP_TRANSPORT_FEATURES,
+            }));
+          }
+        });
+      });
+    });
+
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+
+    let directServer: DirectDesktopServer | undefined;
+    const client = new RemoteDesktopClient({
+      configRoot: clientDir,
+      serverURL: `http://127.0.0.1:${port}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-controller-id',
+      retryDelaysMs: [20, 40],
+      offlinePollIntervalMs: 90,
+      prewarmLimit: 0,
+    });
+
+    try {
+      // 1. Target is offline without direct endpoints -> zero /ws upgrades across multiple presence polls.
+      await client.reconnect({ hostId: 'host-sleeping' });
+      await waitFor(() => discoverRequests >= 3, 2_000, 'offline presence polling ticks');
+      assert.equal(relayUpgrades, 0, 'offline host without direct endpoints must not dial relay /ws');
+      assert.equal(client.hostConnectionStatus('host-sleeping'), 'offline');
+
+      // 2. Target remains offline in cloud but advertises a live LAN direct endpoint -> connects directly with zero relay /ws traffic.
+      directServer = new DirectDesktopServer({
+        configRoot: directDir,
+        bindHost: '127.0.0.1',
+        enabled: () => true,
+        account: () => account,
+        deviceId: () => 'host-sleeping',
+        onSocket: ws => {
+          ws.on('message', raw => {
+            const msg = JSON.parse(String(raw));
+            if (msg.type === 'desktop_connect') {
+              ws.send(JSON.stringify({
+                type: 'desktop_ready',
+                protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+                clientId: msg.clientId,
+                instanceId: 'direct-lan-peer-1',
+                nativeEpoch: 'epoch-direct-1',
+                transportFeatures: DESKTOP_TRANSPORT_FEATURES,
+              }));
+            }
+          });
+        },
+      });
+      const directPort = await directServer.start();
+      advertisedDirect = {
+        port: directPort,
+        certSha256: directServer.certSha256(),
+        endpoints: [{ host: '127.0.0.1', port: directPort, kind: 'lan' }],
+      };
+      await client.hosts({ refresh: true });
+      await waitFor(() => client.hostConnectionStatus('host-sleeping') === 'online', 2_000, 'direct LAN connection while cloud offline');
+      assert.equal(relayUpgrades, 0, 'direct LAN recovery must not hit relay /ws when cloud status is offline');
+
+      // Shut down direct server while cloud remains offline -> probes dead direct endpoint once, then stays silent with zero relay /ws traffic.
+      await directServer.close();
+      directServer = undefined;
+      await waitFor(() => client.hostConnectionStatus('host-sleeping') === 'offline', 4_500, 'offline after direct LAN stops');
+      const discoversAfterDirectDrop = discoverRequests;
+      await waitFor(() => discoverRequests >= discoversAfterDirectDrop + 2, 2_000, 'offline polling with suppressed dead direct endpoint');
+      assert.equal(relayUpgrades, 0, 'stale direct endpoint on offline host must never fall back to relay /ws');
+
+      // 3. Target comes online in cloud -> user host refresh wakes supervisor immediately and connects over relay /ws.
+      advertisedDirect = undefined;
+      hostStatus = 'online';
+      lastSeenAt = 2_000;
+      await client.hosts({ refresh: true });
+      await waitFor(() => client.hostConnectionStatus('host-sleeping') === 'online', 2_000, 'relay connection after host comes online');
+      assert.equal(relayUpgrades, 1);
+    } finally {
+      await client.close();
+      if (directServer) await directServer.close();
+      httpServer.closeAllConnections();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(clientDir, { recursive: true, force: true });
+      rmSync(directDir, { recursive: true, force: true });
+    }
+  });
+
+  it('switches to low-frequency presence polling on 404 relay_not_found and 503 desktop_offline upgrade rejections', async () => {
+    const clientDir = mkdtempSync(join(tmpdir(), 'klaus-rd-ws-reject-'));
+    const account = { token: 'tok-reject-123', userId: 'user-reject-1' };
+    let hostStatus: 'online' | 'reconnecting' | 'offline' = 'online';
+    let lastSeenAt = 5_000;
+    let rejectMode: '404' | '503' | 'accept' = '404';
+    let discoverRequests = 0;
+    let relayUpgrades = 0;
+
+    const httpServer = createHttpServer((req, res) => {
+      if (req.url === '/api/mobile/devices') {
+        discoverRequests++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [{
+            id: 'host-stale-online',
+            relayId: 'relay-stale-0001',
+            name: 'Stale Heartbeat Host',
+            platform: 'win32',
+            status: hostStatus,
+            lastSeenAt,
+            features: { desktopSessions: 1, desktopControlSafety: 1 },
+          }],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const relayWss = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      relayUpgrades++;
+      if (rejectMode === '404') {
+        const body = JSON.stringify({ error: { type: 'relay_not_found', message: 'Relay device is not registered' } });
+        socket.end(
+          `HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+        return;
+      }
+      if (rejectMode === '503') {
+        const body = JSON.stringify({ error: { type: 'desktop_offline', message: 'Desktop is not connected to Klaus Relay' } });
+        socket.end(
+          `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+        return;
+      }
+      relayWss.handleUpgrade(req, socket, head, ws => {
+        ws.on('message', raw => {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === 'desktop_connect') {
+            ws.send(JSON.stringify({
+              type: 'desktop_ready',
+              protocolVersion: DESKTOP_REMOTE_PROTOCOL_VERSION,
+              clientId: msg.clientId,
+              instanceId: 'recovered-peer-1',
+              nativeEpoch: 'epoch-recovered-1',
+              transportFeatures: DESKTOP_TRANSPORT_FEATURES,
+            }));
+          }
+        });
+      });
+    });
+
+    await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+
+    const client = new RemoteDesktopClient({
+      configRoot: clientDir,
+      serverURL: `http://127.0.0.1:${port}`,
+      account: () => account,
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-controller-2',
+      retryDelaysMs: [20, 30],
+      offlinePollIntervalMs: 120,
+      prewarmLimit: 0,
+    });
+
+    try {
+      // 1. 404 relay_not_found marks target offline and polls discovery without repeating /ws while lastSeenAt is unchanged.
+      await client.reconnect({ hostId: 'host-stale-online' });
+      await waitFor(() => relayUpgrades === 1, 2_000, 'initial 404 relay upgrade rejection');
+      await waitFor(() => client.hostConnectionStatus('host-stale-online') === 'offline', 1_000, 'marked offline after 404');
+      const discoversAt404 = discoverRequests;
+      await waitFor(() => discoverRequests >= discoversAt404 + 2, 2_000, 'low-frequency discovery ticks after 404');
+      assert.equal(relayUpgrades, 1, 'must not redial /ws while stale lastSeenAt has not advanced');
+
+      // 2. Explicit system wake probes once; when server now returns 503 desktop_offline, it stays in offline presence polling.
+      rejectMode = '503';
+      client.onSystemResume();
+      await waitFor(() => relayUpgrades === 2, 2_000, 'wake probe receives 503 desktop_offline');
+      await waitFor(() => client.hostConnectionStatus('host-stale-online') === 'offline', 1_000, 'marked offline after 503');
+      const discoversAt503 = discoverRequests;
+      await waitFor(() => discoverRequests >= discoversAt503 + 2, 2_000, 'low-frequency discovery ticks after 503');
+      assert.equal(relayUpgrades, 2, 'must not tight-loop /ws after 503 desktop_offline');
+
+      // 3. Peer sends a fresh heartbeat (lastSeenAt advances) and relay accepts upgrade -> reconnects immediately.
+      rejectMode = 'accept';
+      lastSeenAt = 9_000;
+      await waitFor(() => client.hostConnectionStatus('host-stale-online') === 'online', 2_000, 'automatic recovery when heartbeat advances');
+      assert.equal(relayUpgrades, 3);
+    } finally {
+      await client.close();
+      httpServer.closeAllConnections();
+      await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      rmSync(clientDir, { recursive: true, force: true });
+    }
+  });
 });
