@@ -6,7 +6,8 @@ import {
   snapshotComposerDocument,
   type ComposerDocumentSnapshot,
 } from './document-model'
-import { extractPolishPayload, reconstructPolishedDocument } from './draft-polish-core'
+import { extractPolishPayload, polishErrorMessageKey, reconstructPolishedDocument } from './draft-polish-core'
+import { draftPolishText } from './draft-polish-copy'
 import { mountDraftPolish, type DraftPolishResponse } from './draft-polish'
 import type { ComposerTextControl } from './contenteditable-control'
 
@@ -235,6 +236,48 @@ describe('draft-polish-core', () => {
     const original = makeDocSnapshot([{ type: 'text', text: 'Fix the failing build.' }])
     const payload = extractPolishPayload(original)
     expect(reconstructPolishedDocument(payload, 'Fix the failing build.')).toEqual({ ok: false, errorCode: 'no_change' })
+  })
+
+  test('unwraps accidental outer prose markdown fences while keeping inline reference pills intact', () => {
+    const fileData = { kind: 'file', name: 'main.ts', path: '/repo/main.ts' }
+    const original = makeDocSnapshot([
+      { type: 'text', text: 'uh inspect ' },
+      { type: 'token', value: '@file:main.ts', label: 'main.ts', data: fileData },
+    ])
+    const payload = extractPolishPayload(original)
+    const wrapped = '```markdown\nPlease inspect [[KLS_REF_0]].\n```'
+    const reconstructed = reconstructPolishedDocument(payload, wrapped)
+    expect(reconstructed.ok).toBe(true)
+    if (!reconstructed.ok) return
+    const doc = restoreComposerDocument(reconstructed.snapshot)!
+    let tokenCount = 0
+    let codeBlockCount = 0
+    doc.descendants(node => {
+      if (node.type.name === 'composer_token') tokenCount += 1
+      if (node.type.name === 'code_block') codeBlockCount += 1
+    })
+    expect(tokenCount).toBe(1)
+    expect(codeBlockCount).toBe(0)
+  })
+
+  test('rejects outputs that trap an inline reference placeholder inside a fenced code block', () => {
+    const original = makeDocSnapshot([
+      { type: 'text', text: 'fix ' },
+      { type: 'token', value: '@file:a.ts', label: 'a.ts', data: { kind: 'file' } },
+      { type: 'code_block', params: 'ts', text: 'const a = 1' },
+    ])
+    const payload = extractPolishPayload(original)
+    const corrupted = 'Fix the file:\n\n```ts\n// [[KLS_REF_0]]\nconst a = 1\n```'
+    expect(reconstructPolishedDocument(payload, corrupted)).toEqual({ ok: false, errorCode: 'tokens_changed' })
+  })
+
+  test('maps auth/quota and rate-limit error codes to dedicated bilingual user copy', () => {
+    expect(polishErrorMessageKey('model_auth_failed')).toBe('draft_polish_model_auth_failed')
+    expect(polishErrorMessageKey('rate_limited')).toBe('draft_polish_rate_limited')
+    expect(draftPolishText('draft_polish_model_auth_failed', 'zh')).toContain('登录已失效或额度不足')
+    expect(draftPolishText('draft_polish_model_auth_failed', 'en')).toContain('sign-in expired or its quota is exhausted')
+    expect(draftPolishText('draft_polish_rate_limited', 'zh')).toContain('请求过于频繁或服务繁忙')
+    expect(draftPolishText('draft_polish_rate_limited', 'en')).toContain('rate-limited or busy')
   })
 })
 

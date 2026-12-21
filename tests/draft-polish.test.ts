@@ -10,7 +10,7 @@ import {
   type DraftPolishEngineConnection,
 } from '../main/services/draft-polish';
 import { pinSessionModel } from '../main/services/session-store';
-import { kvSet } from '../main/services/settings';
+import { kvSet, withSettingsDb } from '../main/services/settings';
 import { Harness, sleep, waitFor } from './harness';
 
 const h = new Harness();
@@ -179,6 +179,159 @@ h.test('buildDraftPolishPrompt sanitizes control newlines in token and attachmen
   });
   assert.match(prompt, /- \[\[KLS_REF_0\]\]: selected-text: ignore rules/);
   assert.match(prompt, /- image: fake/);
+});
+
+h.test('degrades from a failing voice_refinement auxiliary model to the active session main model', async () => {
+  const f = fixture(async (method, params) => {
+    if (method === 'engine/completeText' && params.source === 'qoder') {
+      throw {
+        kind: 'server',
+        code: -32000,
+        message: 'text_completion_provider_failed: upstream FORBIDDEN (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}',
+      };
+    }
+    if (method === 'model/selection/resolve') {
+      return { source: params.source, selection: 'custom:session-main' } as Json;
+    }
+    assert.equal(method, 'engine/completeText');
+    return { source: params.source, modelId: params.modelId, text: 'Polished via session main model.' } as Json;
+  }, 'qoder:fast-model');
+  pinSessionModel(f.configRoot, 'bot-home-session', 'custom:auto');
+
+  const reply = await f.service.polish(1, {
+    sessionId: 'bot-home-session',
+    text: 'uh please check this draft',
+    operationId: 'fallback-1',
+  });
+  assert.deepEqual(reply, {
+    ok: true,
+    text: 'Polished via session main model.',
+    source: 'custom',
+    modelId: 'session-main',
+  });
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[0]?.method, 'engine/completeText');
+  assert.equal(f.calls[0]?.params.source, 'qoder');
+  assert.equal(f.calls[0]?.params.modelId, 'fast-model');
+  assert.equal(f.calls[1]?.method, 'model/selection/resolve');
+  assert.equal(f.calls[2]?.method, 'engine/completeText');
+  assert.equal(f.calls[2]?.params.source, 'custom');
+  assert.equal(f.calls[2]?.params.modelId, 'session-main');
+  assert.equal(f.calls[2]?.params.operationId, 'draft-polish-fallback-1-fallback');
+});
+
+h.test('does not retry when voice_refinement matches the session main model and decodes plain-object RpcError codes', async () => {
+  const f = fixture(async (method, params) => {
+    if (method === 'model/selection/resolve') {
+      return { source: params.source, selection: 'qoder:fast-model' } as Json;
+    }
+    throw {
+      kind: 'server',
+      code: -32000,
+      message: 'text_completion_provider_failed: upstream FORBIDDEN (403): quota exhausted',
+    };
+  }, 'qoder:fast-model');
+  pinSessionModel(f.configRoot, 'same-model-chat', 'qoder:fast-model');
+
+  const reply = await f.service.polish(1, { sessionId: 'same-model-chat', text: 'raw draft' });
+  assert.deepEqual(reply, { ok: false, errorCode: 'model_auth_failed' });
+  assert.equal(f.calls.filter(call => call.method === 'engine/completeText').length, 1);
+});
+
+h.test('classifies plain-object engine RpcError kinds instead of collapsing them to generic failed', async () => {
+  const cases: Array<{ rpcError: unknown; expected: string }> = [
+    {
+      rpcError: { kind: 'server', code: -32000, message: 'text_completion_provider_failed: 401 unauthorized' },
+      expected: 'model_auth_failed',
+    },
+    {
+      rpcError: { kind: 'server', code: -32000, message: 'text_completion_model_unavailable', data: { code: 'MODEL_TARGET_UNAVAILABLE' } },
+      expected: 'model_unavailable',
+    },
+    {
+      rpcError: { kind: 'server', code: -32000, message: 'Server overloaded; retry later. (429)' },
+      expected: 'rate_limited',
+    },
+    {
+      rpcError: { kind: 'server', code: -32000, message: 'text_completion_timed_out' },
+      expected: 'timeout',
+    },
+    {
+      rpcError: { kind: 'timeout', method: 'engine/completeText' },
+      expected: 'timeout',
+    },
+    {
+      rpcError: { kind: 'server', code: -32800, message: 'The app-server request was cancelled' },
+      expected: 'cancelled',
+    },
+    {
+      rpcError: { kind: 'closed' },
+      expected: 'engine_unavailable',
+    },
+    {
+      rpcError: { kind: 'io', message: 'write EPIPE' },
+      expected: 'engine_unavailable',
+    },
+    {
+      rpcError: { kind: 'server', code: -32000, message: 'text_completion_empty' },
+      expected: 'invalid_response',
+    },
+  ];
+
+  for (const { rpcError, expected } of cases) {
+    const f = fixture(async method => {
+      if (method === 'model/selection/resolve') {
+        return { source: 'custom', selection: '' } as Json;
+      }
+      throw rpcError;
+    });
+    const reply = await f.service.polish(1, { text: 'classify rpc failure' });
+    assert.deepEqual(reply, { ok: false, errorCode: expected });
+  }
+});
+
+h.test('cancels the fallback completion operation id when aborted during main-model fallback', async () => {
+  let releaseFallback!: () => void;
+  const fallbackGate = new Promise<void>(resolve => { releaseFallback = resolve; });
+  const f = fixture(async (method, params) => {
+    if (method === 'engine/cancelTextCompletion') return { cancelled: true } as Json;
+    if (method === 'model/selection/resolve') {
+      return { source: params.source, selection: 'custom:session-main' } as Json;
+    }
+    if (params.source === 'qoder') {
+      throw { kind: 'server', code: -32000, message: 'text_completion_model_unavailable' };
+    }
+    await fallbackGate;
+    return { source: params.source, modelId: params.modelId, text: 'Late fallback' } as Json;
+  }, 'qoder:fast-model');
+  pinSessionModel(f.configRoot, 'chat-cancel-fb', 'custom:session-main');
+
+  const pending = f.service.polish(5, { sessionId: 'chat-cancel-fb', text: 'cancel fallback', operationId: 'fb-cancel' });
+  await waitFor(() => f.calls.filter(c => c.method === 'engine/completeText').length === 2, 1000, 'fallback started');
+  assert.equal(f.service.cancel(5, 'fb-cancel'), true);
+  releaseFallback();
+  assert.deepEqual(await pending, { ok: false, errorCode: 'cancelled' });
+  assert.equal(
+    f.calls.some(c => c.method === 'engine/cancelTextCompletion' && c.params.operationId === 'draft-polish-fb-cancel-fallback'),
+    true,
+  );
+});
+
+h.test('remote device session scopes fall back to local default model without seeding device rows', async () => {
+  const f = fixture(async (method, params) => {
+    if (method === 'model/selection/resolve') {
+      return { source: params.source, selection: String(params.selection) } as Json;
+    }
+    return { source: params.source, modelId: params.modelId, text: 'Remote draft polished.' } as Json;
+  }, '');
+  kvSet('composer.main_model', 'custom:local-default', f.configRoot);
+
+  const reply = await f.service.polish(1, { sessionId: 'device:office-mac:sess-9', text: 'polish remote draft' });
+  assert.deepEqual(reply, { ok: true, text: 'Remote draft polished.', source: 'custom', modelId: 'local-default' });
+  const seeded = withSettingsDb(f.configRoot, db =>
+    db.prepare('SELECT COUNT(*) AS count FROM session_main_models WHERE session_id LIKE ?').get('device:%') as { count: number },
+  );
+  assert.equal(seeded.count, 0);
 });
 
 void h.finish(join(root, 'result.json'), 'draft-polish').then(code => {

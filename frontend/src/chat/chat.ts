@@ -24507,7 +24507,7 @@ if (draftPolishButton && inputEl && klausApi.draftPolish) {
       input: inputEl,
       statusStack: document.getElementById('composer-status-stack'),
       control: () => mainComposerControl,
-      sessionId: () => window.currentSessionId || null,
+      sessionId: () => pendingBotHomeSessionId ?? switchingTargetSessionId ?? window.currentSessionId ?? null,
       attachments: () => pendingFiles
         .filter(entry => entry.kind !== 'selected-text')
         .map(entry => `${entry.kind}: ${entry.file?.name || entry.uploadPath || 'attachment'}`),

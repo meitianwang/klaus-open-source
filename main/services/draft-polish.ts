@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { antigravityReplacementModelId, isAntigravityHarnessAlias } from '../../shared/antigravity-model-catalog';
 import type { AppServerClient } from '../engine/client';
 import type { Json } from '../ipc/contract';
 import { configRootFrom } from './config-root';
 import { readFeatureModelReference } from './model-features';
-import { readSessionModel } from './session-store';
-import { object, string } from './service-types';
+import { isCursorModelAlias } from './model-sources';
+import { readSessionModel, sourceTierSelections } from './session-store';
+import { errorMessage, object, string } from './service-types';
 
 export const DRAFT_POLISH_MAX_CHARS = 20_000;
 export const DRAFT_POLISH_MAX_OUTPUT_CHARS = 24_000;
@@ -19,6 +21,8 @@ export type DraftPolishErrorCode =
   | 'draft_too_long'
   | 'engine_unavailable'
   | 'model_unavailable'
+  | 'model_auth_failed'
+  | 'rate_limited'
   | 'timeout'
   | 'cancelled'
   | 'invalid_response'
@@ -101,16 +105,40 @@ export function buildDraftPolishPrompt(input: {
   return sections.join('\n\n');
 }
 
+function describeFailure(error: unknown): { kind: string; code?: number; detail: string } {
+  const value = object(error);
+  const kind = string(value.kind);
+  const code = typeof value.code === 'number' ? value.code : undefined;
+  const data = object(value.data);
+  const detail = [
+    errorMessage(error),
+    string(data.code),
+    string(data.message),
+  ].filter(Boolean).join(' ');
+  return { kind, code, detail };
+}
+
 function classifyError(error: unknown, timedOut: boolean, aborted: boolean): DraftPolishErrorCode {
   if (timedOut) return 'timeout';
   if (aborted) return 'cancelled';
-  const raw = error instanceof Error ? error.message : String(error ?? '');
-  if (raw === 'draft_polish_engine_changed' || raw === 'draft_polish_engine_unavailable') return 'engine_unavailable';
-  if (raw === 'draft_polish_model_unavailable') return 'model_unavailable';
-  if (/timeout|timed out/i.test(raw)) return 'timeout';
-  if (/cancel|abort/i.test(raw)) return 'cancelled';
-  if (/target_unavailable|model_unavailable|not_configured|missing_credential|unauthorized|no_model/i.test(raw)) return 'model_unavailable';
-  if (/invalid/i.test(raw)) return 'invalid_response';
+  const { kind, code, detail } = describeFailure(error);
+  if (kind === 'closed' || kind === 'io') return 'engine_unavailable';
+  if (kind === 'timeout') return 'timeout';
+  if (code === -32800) return 'cancelled';
+  if (detail === 'draft_polish_engine_changed' || detail === 'draft_polish_engine_unavailable') return 'engine_unavailable';
+  if (detail === 'draft_polish_model_unavailable') return 'model_unavailable';
+  if (/text_completion_timed_out|\btimed?[ _-]?out\b/i.test(detail)) return 'timeout';
+  if (/provider_operation_cancelled|draft_polish_cancelled|\bcancel(?:led|ed)?\b|\babort(?:ed)?\b/i.test(detail)) return 'cancelled';
+  if (/\b429\b|rate[ _-]?limit|too many requests|server overloaded|\boverloaded\b/i.test(detail)) return 'rate_limited';
+  if (/\b(?:401|402|403)\b|\bforbidden\b|\bunauthorized\b|\bunauthenticated\b|login[ _-]?expired|not[ _-]?signed[ _-]?in|signed[ _-]?out|key[ _-]?rejected|invalid[ _-]?api[ _-]?key|credential[ _-]?invalid|pricingurl|\bquota\b|insufficient[ _-]?quota|payment[ _-]?required|plan[ _-]?required|subscription.*expired/i.test(detail)) {
+    return 'model_auth_failed';
+  }
+  if (/text_completion_model_unavailable|model_target_unavailable|target_unavailable|model_unavailable|models_unavailable|not_configured|missing_credential|no stored api key|no_model|model[ _-]?not[ _-]?found|\b404\b/i.test(detail)) {
+    return 'model_unavailable';
+  }
+  if (/text_completion_(?:empty|incomplete|tools_not_allowed|result_too_large|non_scalar_text|invalid_request)|\binvalid\b/i.test(detail)) {
+    return 'invalid_response';
+  }
   return 'failed';
 }
 
@@ -202,41 +230,63 @@ export class DraftPolishService {
       }
     };
 
+    const deadline = Date.now() + this.timeoutMs;
+    const remainingMs = (): number => Math.max(1, deadline - Date.now());
+
     let cancelling: Promise<unknown> | undefined;
-    let completionSent = false;
+    let activeOperationId: string | null = null;
     const cancelEngine = (): void => {
-      if (!completionSent || cancelling || engine.client.isClosed()) return;
+      if (!activeOperationId || cancelling || engine.client.isClosed()) return;
+      const targetId = activeOperationId;
       cancelling = engine.client
-        .requestWithTimeout('engine/cancelTextCompletion', { operationId }, CANCEL_TIMEOUT_MS)
+        .requestWithTimeout('engine/cancelTextCompletion', { operationId: targetId }, CANCEL_TIMEOUT_MS)
         .catch(() => {});
     };
     controller.signal.addEventListener('abort', cancelEngine, { once: true });
 
-    try {
+    const localSessionId = /^(?:device|bot-group):/.test(sessionId) ? '' : sessionId;
+    const resolveMainTarget = async (): Promise<{ source: string; modelId: string }> => {
       assertCurrent();
-      let target = readFeatureModelReference('voice_refinement', this.configRoot);
-      if (!target) {
-        let main: { source: string; mode: string };
-        try {
-          main = readSessionModel(sessionId, this.configRoot);
-        } catch {
-          throw new Error('draft_polish_model_unavailable');
-        }
-        const resolved = object(await engine.client.requestWithTimeout(
-          'model/selection/resolve',
-          { source: main.source, selection: main.mode },
-          RESOLVE_TIMEOUT_MS,
-          { signal: controller.signal },
-        ));
-        assertCurrent();
-        const selection = typeof resolved.selection === 'string' ? resolved.selection : '';
-        const prefix = `${main.source}:`;
-        if (resolved.source !== main.source || !selection.startsWith(prefix) || selection.length <= prefix.length) {
-          throw new Error('draft_polish_model_unavailable');
-        }
-        target = { source: main.source, modelId: selection.slice(prefix.length) };
+      let main: { source: string; mode: string };
+      try {
+        main = readSessionModel(localSessionId, this.configRoot);
+      } catch {
+        throw new Error('draft_polish_model_unavailable');
       }
+      const tierSelections = sourceTierSelections(main.source, this.configRoot);
+      const resolveParams: Record<string, unknown> = {
+        source: main.source,
+        selection: main.mode,
+        ...(Object.keys(tierSelections).length > 0 ? { modelTierSelections: tierSelections } : {}),
+      };
+      const resolved = object(await engine.client.requestWithTimeout(
+        'model/selection/resolve',
+        resolveParams as unknown as Json,
+        Math.min(RESOLVE_TIMEOUT_MS, remainingMs()),
+        { signal: controller.signal },
+      ));
+      assertCurrent();
+      const selection = typeof resolved.selection === 'string' ? resolved.selection : '';
+      const prefix = `${main.source}:`;
+      if (resolved.source !== main.source || !selection.startsWith(prefix) || selection.length <= prefix.length) {
+        throw new Error('draft_polish_model_unavailable');
+      }
+      const rawModelId = selection.slice(prefix.length);
+      const modelId = main.source === 'antigravity'
+        ? (antigravityReplacementModelId(rawModelId) ?? rawModelId)
+        : rawModelId;
+      if (
+        !modelId
+        || modelId !== modelId.trim()
+        || (main.source === 'cursor' && isCursorModelAlias(modelId))
+        || (main.source === 'antigravity' && isAntigravityHarnessAlias(modelId))
+      ) {
+        throw new Error('draft_polish_model_unavailable');
+      }
+      return { source: main.source, modelId };
+    };
 
+    try {
       assertCurrent();
       const prompt = buildDraftPolishPrompt({
         text,
@@ -244,32 +294,77 @@ export class DraftPolishService {
         attachments: normalizeAttachments(rawInput.attachments),
       });
       const maxOutputTokens = Math.min(8_192, Math.max(1_024, Array.from(text).length * 2 + 256));
-      completionSent = true;
-      const result = object(await engine.client.requestWithTimeout(
-        'engine/completeText',
-        {
-          operationId,
-          source: target.source,
-          modelId: target.modelId,
-          system: DRAFT_POLISH_SYSTEM_PROMPT,
-          prompt,
-          maxOutputTokens,
-        } as unknown as Json,
-        this.timeoutMs,
-      ));
-      assertCurrent();
-      if (
-        result.source !== target.source
-        || result.modelId !== target.modelId
-        || typeof result.text !== 'string'
-      ) {
-        return { ok: false, errorCode: 'invalid_response' };
+
+      const runCompletion = async (
+        target: { source: string; modelId: string },
+        targetOperationId: string,
+      ): Promise<DraftPolishResult> => {
+        assertCurrent();
+        activeOperationId = targetOperationId;
+        let result: Record<string, Json>;
+        try {
+          result = object(await engine.client.requestWithTimeout(
+            'engine/completeText',
+            {
+              operationId: targetOperationId,
+              source: target.source,
+              modelId: target.modelId,
+              system: DRAFT_POLISH_SYSTEM_PROMPT,
+              prompt,
+              maxOutputTokens,
+            } as unknown as Json,
+            remainingMs(),
+          ));
+        } finally {
+          activeOperationId = null;
+        }
+        assertCurrent();
+        if (
+          result.source !== target.source
+          || result.modelId !== target.modelId
+          || typeof result.text !== 'string'
+        ) {
+          return { ok: false, errorCode: 'invalid_response' };
+        }
+        const polished = result.text.trim();
+        if (!polished || polished.length > DRAFT_POLISH_MAX_OUTPUT_CHARS) {
+          return { ok: false, errorCode: 'invalid_response' };
+        }
+        return { ok: true, text: polished, source: target.source, modelId: target.modelId };
+      };
+
+      const configuredTarget = readFeatureModelReference('voice_refinement', this.configRoot);
+      if (!configuredTarget) {
+        const mainTarget = await resolveMainTarget();
+        return await runCompletion(mainTarget, operationId);
       }
-      const polished = result.text.trim();
-      if (!polished || polished.length > DRAFT_POLISH_MAX_OUTPUT_CHARS) {
-        return { ok: false, errorCode: 'invalid_response' };
+
+      try {
+        return await runCompletion(configuredTarget, operationId);
+      } catch (primaryError) {
+        const primaryCode = classifyError(primaryError, timedOut, controller.signal.aborted);
+        if (
+          timedOut
+          || controller.signal.aborted
+          || Date.now() >= deadline
+          || primaryCode === 'engine_unavailable'
+          || primaryCode === 'cancelled'
+          || primaryCode === 'timeout'
+        ) {
+          throw primaryError;
+        }
+        let fallbackTarget: { source: string; modelId: string } | null = null;
+        try {
+          const candidate = await resolveMainTarget();
+          if (candidate.source !== configuredTarget.source || candidate.modelId !== configuredTarget.modelId) {
+            fallbackTarget = candidate;
+          }
+        } catch {
+          // Keep the primary error when no distinct main model can be resolved.
+        }
+        if (!fallbackTarget) throw primaryError;
+        return await runCompletion(fallbackTarget, `${operationId}-fallback`);
       }
-      return { ok: true, text: polished, source: target.source, modelId: target.modelId };
     } catch (error) {
       const errorCode = classifyError(error, timedOut, controller.signal.aborted);
       return { ok: false, errorCode };

@@ -123,9 +123,17 @@ export function reconstructPolishedDocument(
   payload: PolishPayload,
   rawOutput: string,
 ): PolishReconstructResult {
-  const normalized = normalizeForComparison(rawOutput)
+  const normalizedRaw = normalizeForComparison(rawOutput)
+  if (!normalizedRaw) return { ok: false, errorCode: 'invalid_response' }
+  const normalizedOriginal = normalizeForComparison(payload.text)
+  const outerFenceMatch = !normalizedOriginal.includes('```')
+    ? normalizedRaw.match(/^```(?:text|markdown|md|plain|plaintext)?[ \t]*\n([\s\S]*?)\n```$/i)
+    : null
+  const normalized = outerFenceMatch && !outerFenceMatch[1].includes('```')
+    ? normalizeForComparison(outerFenceMatch[1])
+    : normalizedRaw
   if (!normalized) return { ok: false, errorCode: 'invalid_response' }
-  if (normalized === normalizeForComparison(payload.text)) {
+  if (normalized === normalizedOriginal) {
     return { ok: false, errorCode: 'no_change' }
   }
 
@@ -144,6 +152,7 @@ export function reconstructPolishedDocument(
   }
 
   const paragraphNodes: DocumentNode[] = []
+  let restoredTokenCount = 0
   const appendProseChunk = (chunk: string) => {
     const children: DocumentNode[] = []
     const appendLine = (line: string) => {
@@ -156,6 +165,7 @@ export function reconstructPolishedDocument(
         }
         const record = expected.get(match[0])!
         children.push(composerDocumentSchema.nodes.composer_token.create(record.attrs))
+        restoredTokenCount += 1
         cursor = match.index + match[0].length
       }
       if (cursor < line.length) {
@@ -190,6 +200,9 @@ export function reconstructPolishedDocument(
   if (tail) {
     for (const chunk of tail.split(/\n{2,}/)) appendProseChunk(chunk)
   }
+  if (restoredTokenCount !== payload.tokens.length) {
+    return { ok: false, errorCode: 'tokens_changed' }
+  }
 
   try {
     const doc = composerDocumentSchema.nodes.doc.create(
@@ -209,6 +222,8 @@ export function polishErrorMessageKey(code: string): string {
     case 'draft_too_long': return 'draft_polish_too_long'
     case 'engine_unavailable': return 'draft_polish_engine_unavailable'
     case 'model_unavailable': return 'draft_polish_model_unavailable'
+    case 'model_auth_failed': return 'draft_polish_model_auth_failed'
+    case 'rate_limited': return 'draft_polish_rate_limited'
     case 'timeout': return 'draft_polish_timeout'
     case 'tokens_changed': return 'draft_polish_tokens_changed'
     case 'no_change': return 'draft_polish_no_change'
