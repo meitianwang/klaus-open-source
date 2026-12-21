@@ -1186,6 +1186,61 @@ h.test('skipped sibling tool calls retain neutral skipped state across live proj
   assertEqual(compactResult.editedFiles, undefined, 'skipped edit does not advertise editedFiles');
 });
 
+h.test('engine notifications suppress silent internal recovery telemetry and routine pass notices while projecting actionable notices', () => {
+  const wrapRootErrorNotice = (message: string): ClientEvent => ({
+    type: 'productEvent',
+    method: 'item/completed',
+    params: {
+      sessionId: 's',
+      item: { type: 'error', id: 'notice-item', message },
+    },
+  });
+  const wrapSubagentNotification = (message: string): ClientEvent => ({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 's',
+      event: { subagentEvent: { agentId: 's', event: { type: 'notification', level: 'info', message } } },
+    },
+  });
+
+  const suppressed = [
+    'MCP tools refreshed: 4 → 9',
+    'token-budget continuation (~42% of target)',
+    'output not valid JSON; re-sampling',
+    'the model returned an empty response; asking it to close or continue',
+    'Possible loop detected — nudging the model to change approach.',
+    'the model spent its whole 8192-token output budget on reasoning and returned no visible answer; asking it to respond directly',
+    'a tool call was cut off by the output limit; retrying with a 16384-token budget',
+    "the response stopped at the model's 8192-token output limit and is cut off; continuing (1/3)",
+    'Pre-check passed (0 findings)',
+    '预检已通过（0 findings）',
+  ];
+  for (const message of suppressed) {
+    assertDeepEqual(mapChatEvents(wrapRootErrorNotice(message)), [], `suppressed root notice: ${message}`);
+    assertDeepEqual(mapChatEvents(wrapSubagentNotification(message)), [], `suppressed stream notice: ${message}`);
+  }
+
+  const actionable = [
+    'Subscription allowance spent; switching to the next account',
+    'Retrying after removing rejected media.',
+    'Reconnecting... 2/5',
+    'Turn halted by hook.',
+    'Prompt blocked by hook: destructive command denied',
+  ];
+  for (const message of actionable) {
+    assertDeepEqual(
+      mapChatEvents(wrapRootErrorNotice(message)),
+      [{ type: 'notice', sessionId: 's', content: message }],
+      `actionable root notice retained: ${message}`,
+    );
+    assertDeepEqual(
+      mapChatEvents(wrapSubagentNotification(message)),
+      [{ type: 'notice', sessionId: 's', content: message }],
+      `actionable stream notice retained: ${message}`,
+    );
+  }
+});
+
 // Drain the queue, then report.
 void (async () => {
   const failed = await h.finish(`${__dirname}/project-result.json`, 'project');

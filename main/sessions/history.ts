@@ -23,6 +23,7 @@ import { antigravityMediaDisplay } from '../services/antigravity-input';
 
 import { statSync } from 'node:fs';
 import { approvalReview } from '../../contracts/approval-review';
+import { shouldSuppressTranscriptNotice } from './notice-filter';
 import { isAbsolute } from 'node:path';
 
 import { mimeForExtension, savedPathReferencesFromText, storeBytes, storeAntigravityMediaBytes } from '../services/media';
@@ -518,7 +519,7 @@ function buildHistoryMessages(
 
     if (kind === 'system' && str(message.subtype) === 'hook_notice') {
       const noticeText = str(message.text);
-      if (!noticeText.trim()) continue;
+      if (shouldSuppressTranscriptNotice(noticeText)) continue;
       const row: JsonObject = {
         id: `${sessionId}-${index}`,
         uuid: optUuid(message),

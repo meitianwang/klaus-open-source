@@ -427,4 +427,37 @@ h.test('host history page byte guard refuses oversized pages and stored-history 
   assertEqual(raw.threadId, 'saved-thread', 'halved retry completes cleanly');
 });
 
+h.test('history projection suppresses routine pass and internal telemetry hook notices while keeping actionable notices', () => {
+  const projected = projectSessionHistory({
+    history: [
+      { type: 'user', uuid: 'u-1', content: [{ type: 'text', text: 'check deployment status' }] },
+      { type: 'system', uuid: 'hn-pass-1', subtype: 'hook_notice', text: 'Security pre-check passed (0 findings)' },
+      { type: 'system', uuid: 'hn-pass-2', subtype: 'hook_notice', text: '安全检查通过（0 findings）' },
+      { type: 'system', uuid: 'hn-pass-3', subtype: 'hook_notice', text: 'Allowed by policy' },
+      { type: 'system', uuid: 'hn-mcp', subtype: 'hook_notice', text: 'MCP tools refreshed: 4 → 8' },
+      { type: 'system', uuid: 'hn-reminder', subtype: 'hook_notice', text: 'Reminder: production deployment window closes at 18:00' },
+      { type: 'system', uuid: 'hn-block', subtype: 'hook_notice', text: 'Prompt blocked by hook: 2 findings require attention' },
+      { type: 'assistant', uuid: 'a-1', content: [{ type: 'text', text: 'Status checked.' }] },
+    ],
+    historyTurnIds: {
+      'u-1': 'turn-1',
+      'hn-pass-1': 'turn-1',
+      'hn-pass-2': 'turn-1',
+      'hn-pass-3': 'turn-1',
+      'hn-mcp': 'turn-1',
+      'hn-reminder': 'turn-1',
+      'hn-block': 'turn-1',
+      'a-1': 'turn-1',
+    },
+    turnFinalMessageIds: { 'turn-1': 'a-1' },
+  }, 'renderer') as Row;
+
+  const notices = (projected.messages as Row[]).filter(row => row.kind === 'notice');
+  assertDeepEqual(
+    notices.map(row => row.uuid),
+    ['hn-reminder', 'hn-block'],
+    'routine pass confirmations and internal tool refresh notices stay out of the transcript while reminders and blocks remain',
+  );
+});
+
 void h.finish(join(__dirname, 'stored-history-result.json'), 'stored-history').then(code => { process.exitCode = code; });

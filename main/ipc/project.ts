@@ -55,6 +55,7 @@ import type { ToolMediaProjector } from '../services/tool-media';
 import { completedGoalResult } from '../sessions/goal-completion';
 import { goalTurnMetadata } from '../sessions/workflow-snapshots';
 import { questionAnswerMetadata, questionWire } from '../sessions/async-questions';
+import { shouldSuppressTranscriptNotice } from '../sessions/notice-filter';
 import { toolArtifactPaths } from '../services/tool-artifact-paths';
 
 /**
@@ -220,9 +221,11 @@ export function turnStopReason(params: Json): string {
   return str(field(params, 'result'), 'stopReason');
 }
 
-/** `error_notice_event` (`main.rs:4631-4633`). */
-function errorNoticeEvent(sessionId: string, item: Json): JsonRecord {
-  return { type: 'notice', sessionId, content: orNull(field(item, 'message')) };
+/** `error_notice_event` (`main.rs:4631-4633`), filtered for transcript notice hygiene. */
+function errorNoticeEvents(sessionId: string, item: Json): JsonRecord[] {
+  const message = orNull(field(item, 'message'));
+  if (typeof message !== 'string' || shouldSuppressTranscriptNotice(message)) return [];
+  return [{ type: 'notice', sessionId, content: message }];
 }
 
 /**
@@ -477,14 +480,14 @@ function projectChildEngineEvent(sessionId: string, event: Json, splitToolMedia?
       return product('item/completed', { item: field(event, 'item') ?? NULL });
     case 'stream.request_start':
       return [{ type: 'stream_mode', sessionId, mode: 'requesting' }];
-    case 'notification':
-      // Engine notifications are user-facing (loop recovery, MCP refresh, the
-      // empty-closing retry nudge): project them onto the transcript's
-      // live-notice row. The previous `system_notice` shape had no frontend
-      // consumer at all, so every engine notification was silently dropped on
-      // screen — the exact silence that made an empty-closing turn look like a
-      // broken loop with nothing said about it.
-      return [{ type: 'notice', sessionId, content: orNull(field(event, 'message')) }];
+    case 'notification': {
+      // Only actionable user-facing engine notifications enter the transcript;
+      // silent internal recovery mechanics and routine "check passed / 0 findings"
+      // notices stay out of the conversation stream.
+      const message = orNull(field(event, 'message'));
+      if (typeof message !== 'string' || shouldSuppressTranscriptNotice(message)) return [];
+      return [{ type: 'notice', sessionId, content: message }];
+    }
     case 'tool.event':
       return toolEventChatEvents({ sessionId, event: { event } }, splitToolMedia, context);
     case 'compaction.progress':
@@ -1180,7 +1183,7 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
           ];
         // An error item is terminal on arrival and shows as a notice.
         case 'error':
-          return [errorNoticeEvent(sid, item)];
+          return errorNoticeEvents(sid, item);
         default:
           return [];
       }
@@ -1268,7 +1271,7 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
           return [withInlineVis(out, strOpt(item, 'text'))];
         }
         case 'error':
-          return [errorNoticeEvent(sid, item)];
+          return errorNoticeEvents(sid, item);
         default:
           return [];
       }
