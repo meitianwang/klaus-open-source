@@ -28,6 +28,7 @@ import type {
   BotTrackedWorkerSummary,
   BotUpdateInput,
   BotUpNextSnapshot,
+  BotFollowupChecksSnapshot,
 } from '../../../../shared/bots'
 
 export type BotViewSubMode = 'chat' | 'group' | 'tasks' | 'settings' | 'create' | 'create-group'
@@ -791,6 +792,29 @@ export async function dismissBotSuggestion(botId: string, suggestionId: string):
   applyUpNextForBot(botId, upNext)
 }
 
+export async function cancelBotFollowupCheck(
+  botId: string,
+  checkId: string,
+): Promise<BotFollowupChecksSnapshot | null> {
+  if (!win()?.klaus?.bots?.cancelFollowupCheck) return null
+  const res = await win().klaus.bots.cancelFollowupCheck({ botId, checkId })
+  const existing = state.activityByBotId[botId]
+  if (existing && res?.followupChecks) {
+    state = {
+      ...state,
+      activityByBotId: {
+        ...state.activityByBotId,
+        [botId]: {
+          ...existing,
+          followupChecks: res.followupChecks,
+        },
+      },
+    }
+    emit()
+  }
+  return res?.followupChecks ?? null
+}
+
 function nextClientMessageUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -1432,7 +1456,7 @@ export function isInternalBotMemberOrLookSession(
 ): boolean {
   if (!sessionId) return false
   const role = session?.botRole ?? session?.hostMetadata?.botRole
-  if (role === 'group-member' || role === 'look-around' || role === 'tidy-up') return true
+  if (role === 'group-member' || role === 'look-around' || role === 'tidy-up' || role === 'followup-check') return true
   return s.groups.some(g => g.members.some(m => m.sessionId === sessionId))
 }
 

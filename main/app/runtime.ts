@@ -142,6 +142,7 @@ import { friendSessionScope, forgetFriendSession, friendsEnabled } from '../serv
 import { registerFriendsHandlers } from '../ipc/handlers/friends';
 import { BOT_MANAGE_ITEM_TOOL_SPEC, BotsService, SEND_MESSAGE_TO_BOT_TOOL_SPEC, withBotToolsGate } from '../services/bots';
 import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC } from '../services/bot-look-around';
+import { BOT_FOLLOWUP_CHECK_TOOL_SPEC, BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC } from '../services/bots/followup-checks';
 import { registerBotsHandlers } from '../ipc/handlers/bots';
 import { registerSessionHandlers } from '../ipc/handlers/sessions';
 import { registerSessionQueryHandlers } from '../ipc/handlers/session-queries';
@@ -595,6 +596,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const failed = value.type === 'api_error';
       if (
         !cronRuntime?.suppressCompletion(value.sessionId, failed, turnId)
+        && !bots?.isCatalogHiddenSession(value.sessionId)
         && !(bots
           ? bots.shouldStampEventSuppressNotification(value.sessionId, turnId, failed, rawBotDuplicateNotificationPref())
           : shouldSuppressBotRoutedCompletion(value.sessionId, turnId, failed))
@@ -669,7 +671,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     void registration?.dispose().catch(error => log.write('skill-watch-release', String(error)));
   } });
   const isReportTurn = (id: string) => state.runningSubmissionId(id)?.startsWith('delegation-report-') === true;
-  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true;
+  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true || bots?.isFollowupCheckSession(id) === true;
   // Scheduled reports recover from their run receipts. A generic continuation
   // would restart the Bot chat without its per-turn tool restriction.
   const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id) && !state.inInterruptWindow(id));
@@ -1035,8 +1037,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const isBotAutomation = Boolean(rendererId && bots?.automationBotForSession(rendererId));
       const isBotLookAround = Boolean(rendererId && bots?.isLookAroundSession(rendererId));
       const isBotTidyUp = Boolean(rendererId && bots?.isTidyUpSession(rendererId));
+      const isBotFollowupCheck = Boolean(rendererId && bots?.isFollowupCheckSession(rendererId));
       if (isBotTidyUp) return [];
-      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator || isBotAutomation) && !isBotLookAround);
+      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator || isBotAutomation) && !isBotLookAround && !isBotFollowupCheck);
       // The summary text has exactly one consumer: the pet surface on screen.
       // While that surface is hidden the tool stays out of the session, so no
       // call can be produced for a display nobody sees. Read per session init,
@@ -1066,6 +1069,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         isBotCoordinator,
         isBotLookAround,
         hasPeerBots,
+        isBotFollowupCheck,
       );
       return dynamicTools
         ? dynamicTools.packDefinitions(gatedCatalog, { directNamespaces: isBotCoordinator ? ['threads'] : [] })
@@ -1302,6 +1306,20 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     context.assertCurrent();
     if (!bots) throw new Error('Bots service is unavailable.');
     return bots.executeSuggestTool(args, context.sessionId, () => context.assertCurrent());
+  });
+  dynamicTools.register(BOT_FOLLOWUP_CHECK_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeFollowupCheckTool(args, context.sessionId, () => context.assertCurrent(), {
+      unattended: context.unattended,
+    });
+  });
+  dynamicTools.register(BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeReportFollowupCheckTool(args, context.sessionId, () => context.assertCurrent());
   });
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;
@@ -3247,6 +3265,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if ((kind === 'done' || kind === 'failed') && !options?.authFailed) {
         if (options?.channelDelivered) return true;
         if (channelTurns?.isChannelTurn(sessionId)) return true;
+        if (bots?.isCatalogHiddenSession(sessionId)) return true;
       }
       if (bots?.shouldSuppressMobilePushNotice(sessionId, kind, {
         turnId: options?.turnId,
@@ -3256,9 +3275,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return false;
     },
     suppressSessionUnread: (sessionId, options) =>
-      bots
+      Boolean(bots?.isCatalogHiddenSession(sessionId))
+      || (bots
         ? bots.shouldSuppressSessionUnread(sessionId, options?.turnId, false, rawBotDuplicateNotificationPref())
-        : shouldSuppressBotRoutedCompletion(sessionId, options?.turnId),
+        : shouldSuppressBotRoutedCompletion(sessionId, options?.turnId)),
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
@@ -4006,7 +4026,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(() => chatRealtime?.close());
   early.add(() => voicePresentation?.close());
   const stopVoiceOnLock = (): void => { if (chatVoiceOwnerId !== undefined) { const owner = mainWindows.get(chatVoiceOwnerId); if (owner) sendToMainWindow(owner, 'voice:chat:toggle', { action: 'stop' }); void chatRealtime?.release(chatVoiceOwnerId).catch(error => log.write('voice-chat-lock', String(error))); } };
-  const probeRemoteOnResume = (): void => { remoteDesktop?.onSystemResume(); };
+  const probeRemoteOnResume = (): void => { remoteDesktop?.onSystemResume(); bots?.onSystemResume(); };
   powerMonitor.on('lock-screen', stopVoiceOnLock);
   powerMonitor.on('resume', probeRemoteOnResume);
   early.add(() => { powerMonitor.removeListener('lock-screen', stopVoiceOnLock); powerMonitor.removeListener('resume', probeRemoteOnResume); });
@@ -4712,6 +4732,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       !sessionId.startsWith('__')
       && !sessionId.startsWith('channel-')
       && !cronRuntime?.wasInterruptedAtStartup(sessionId)
+      && !bots?.isCatalogHiddenSession(sessionId)
       && !sessions.isSideTask(sessionId)
       && !retiredPrivateSessions.isPrivateThread(sessionId)
     ),

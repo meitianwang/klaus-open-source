@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 873,
+    "invokeDeclared": 874,
     "pushDeclared": 100
   },
   "rows": [
@@ -270,6 +270,10 @@
     },
     {
       "channel": "bots:ensure-home-session",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:followup-check-cancel",
       "kind": "invoke"
     },
     {

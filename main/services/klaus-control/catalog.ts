@@ -4022,6 +4022,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "bots:suggestion-start": "owner UI acceptance of a proposed next step into the Bot home conversation",
   "bots:suggestion-dismiss": "owner UI dismissal of a proposed next step",
   "bots:up-next-seen": "renderer badge view state for the Bot Up Next card",
+  "bots:followup-check-cancel": "owner UI one-click cancellation for a pending Bot follow-up check; coordinator Bots use bot_followup_check",
   "bots:group-list": "owner Bot group directory transport for the main window",
   "bots:group-room": "renderer room history transport for a multi-Bot group room",
   "bots:group-create": "assembling a multi-Bot group room is the owner's decision",

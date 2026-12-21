@@ -1,0 +1,198 @@
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.titleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sectionTitle {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--fg-secondary);
+  letter-spacing: 0.01em;
+}
+
+.countPill {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  font-weight: var(--weight-semibold);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.empty {
+  font-size: var(--text-xs);
+  color: var(--fg-tertiary);
+  line-height: 1.45;
+  padding: 2px 0;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.card {
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cardTitleGroup {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.statusTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg-secondary);
+}
+
+.statusRunning {
+  background: color-mix(in srgb, var(--status-busy) 14%, transparent);
+  color: var(--status-busy);
+}
+
+.statusPaused {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-tertiary);
+}
+
+.statusDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.spinRing {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  animation: followupSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes followupSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cardTitle {
+  flex: 1 1 130px;
+  font-size: 12.5px;
+  font-weight: var(--weight-medium);
+  color: var(--fg);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cancelBtn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-secondary);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  line-height: 22px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.cancelBtn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--input-border);
+  color: var(--fg);
+}
+
+.cancelBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.metaItem {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.metaDivider {
+  color: var(--fg-tertiary);
+  opacity: 0.7;
+  user-select: none;
+}
+
+.lastNote {
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: var(--fg-tertiary);
+  overflow-wrap: anywhere;
+}

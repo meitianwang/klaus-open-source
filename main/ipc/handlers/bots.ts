@@ -189,4 +189,11 @@ export function registerBotsHandlers(registry: ChannelRegistry, service: BotsSer
     context.assertCurrent?.();
     return result as unknown as Json;
   }, 'bots');
+
+  registry.register('bots:followup-check-cancel', async context => {
+    assertMainWindow(context);
+    const result = await service.cancelFollowupCheck(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
+  }, 'bots');
 }

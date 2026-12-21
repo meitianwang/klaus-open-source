@@ -46,6 +46,7 @@ import {
   type BotWorkerModelDraft,
 } from './BotWorkerModelPicker'
 import { FieldInfoButton } from './FieldInfoButton'
+import { BotFollowupChecksSection } from './BotFollowupChecksSection'
 import {
   acceptBotSuggestion,
   activeNeedsYouItems,
@@ -1814,6 +1815,13 @@ function BotItemsTabContent({
 
       {/* Section 2: Proactive Daytime Up Next Suggestions */}
       <UpNextSection bot={bot} upNext={activity?.upNext} />
+
+      {/* Section 2b: Bounded Quiet Follow-Up Checks */}
+      <BotFollowupChecksSection
+        bot={bot}
+        followupChecks={activity?.followupChecks}
+        onError={notifyBotPanelActionError}
+      />
 
       {/* Section 3: Work Items Ledger */}
       <section className={styles.panelSection}>

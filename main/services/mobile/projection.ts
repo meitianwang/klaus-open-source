@@ -31,7 +31,7 @@ export function isBotInternalPath(dirPath: string | null | undefined, configRoot
 export function isBotInternalSessionRow(row: JsonObject, configRoot?: string | null): boolean {
   if (string(row.threadSource) === 'bot') return true;
   const role = string(row.botRole);
-  if (role === 'home' || role === 'group-member' || role === 'look-around' || role === 'tidy-up') return true;
+  if (role === 'home' || role === 'group-member' || role === 'look-around' || role === 'tidy-up' || role === 'followup-check') return true;
   const candidatePath = nonempty(row.projectRoot) ?? nonempty(row.workdir);
   return isBotInternalPath(candidatePath, configRoot);
 }
@@ -174,7 +174,7 @@ export class MobileProjection {
     return rawRows
       .filter(row => {
         const role = string(row.botRole);
-        return role !== 'look-around' && role !== 'tidy-up' && role !== 'group-member';
+        return role !== 'look-around' && role !== 'tidy-up' && role !== 'group-member' && role !== 'followup-check';
       })
       .map(row => ({ ...row, isWorking: this.working.has(string(row.id)) }));
   }

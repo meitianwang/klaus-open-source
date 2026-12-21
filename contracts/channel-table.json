@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 873,
+    "registeredInvoke": 874,
     "registeredPush": 100,
     "roles": 16
   },
@@ -205,6 +205,7 @@
         "bots:create",
         "bots:delete",
         "bots:ensure-home-session",
+        "bots:followup-check-cancel",
         "bots:group-create",
         "bots:group-delete",
         "bots:group-list",

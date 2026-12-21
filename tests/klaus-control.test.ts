@@ -306,7 +306,8 @@ void (async () => {
       // 870 adds `settings:instructions:get` and `settings:instructions:set` for the owner AGENTS.md settings editor.
       // 872 adds `settings:browser-use:cookies` and `settings:browser-use:cookies-delete` for per-site cookie inspection and deletion in the built-in browser partition.
       // 873 adds `browser-use:element-picker` for interactive page element picking into the chat composer.
-      assert.equal(channels.size, 873);
+      // 874 adds `bots:followup-check-cancel` for owner UI one-click cancellation of scheduled Bot follow-up checks.
+      assert.equal(channels.size, 874);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

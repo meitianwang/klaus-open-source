@@ -434,7 +434,10 @@ export interface BotActivitySnapshot {
   trackedWorkers?: BotTrackedWorkerSummary[];
   upNext?: BotUpNextSnapshot;
   tidyUp?: BotTidyUpState;
+  followupChecks?: import('./bot-followup-checks').BotFollowupChecksSnapshot;
 }
+
+export * from './bot-followup-checks';
 
 export interface BotTemplateDefinition {
   id: BotTemplateId;
