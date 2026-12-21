@@ -1751,21 +1751,30 @@ export class BotsService {
     groupsOrder: string[];
     seededDefault: boolean;
     summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }>;
+    pendingDecisionsByBotId: Record<string, BotItem[]>;
   } {
     const botsSnapshot = this.list();
     const groupsSnapshot = this.listGroups();
     const now = this.deps.now ? this.deps.now() : Date.now();
     const summaryByBotId: Record<string, { needsYouCount: number; activeItemCount: number; unseenSuggestions: number }> = {};
+    const pendingDecisionsByBotId: Record<string, BotItem[]> = {};
     for (const bot of botsSnapshot.bots) {
       const items = this.listItems(bot.id);
       let needsYouCount = 0;
       let activeItemCount = 0;
+      const pendingDecisions: BotItem[] = [];
       for (const item of items) {
         if (item.status === 'done' || item.status === 'canceled') continue;
         activeItemCount += 1;
         if (item.status === 'needs_you' && !(item.snoozedUntil && item.snoozedUntil > now)) {
           needsYouCount += 1;
+          if (pendingDecisions.length < 3) {
+            pendingDecisions.push(item);
+          }
         }
+      }
+      if (pendingDecisions.length > 0) {
+        pendingDecisionsByBotId[bot.id] = pendingDecisions;
       }
       const upNext = this.lookAround.snapshotForBot(bot);
       const seenAt = upNext.state.seenAt || 0;
@@ -1784,6 +1793,7 @@ export class BotsService {
       groupsOrder: groupsSnapshot.order,
       seededDefault: botsSnapshot.seededDefault,
       summaryByBotId,
+      pendingDecisionsByBotId,
     };
   }
 

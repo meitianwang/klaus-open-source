@@ -147,11 +147,11 @@ export class MobileFollowUpControls {
   async snapshot(call: MobileCall, sessionId: string): Promise<JsonObject> {
     return queueReply(await call('chat:client-queue-snapshot', { sessionId }));
   }
-  async enqueue(call: MobileCall, sessionId: string, clientMessageId: string, text: string, media: IncomingMedia[], anchors: Pick<MobileFollowUpIntent, 'beforeId' | 'afterId'> = {}): Promise<JsonObject> {
+  async enqueue(call: MobileCall, sessionId: string, clientMessageId: string, text: string, media: IncomingMedia[], anchors: Pick<MobileFollowUpIntent, 'beforeId' | 'afterId'> = {}, callerDisplayMetadata?: JsonObject): Promise<JsonObject> {
     const current = await this.snapshot(call, sessionId);
     const rows = object(current.snapshot).items as JsonObject[];
     const queueId = 'mobile-' + clientMessageId;
-    const fingerprint = payloadFingerprint({ text, media: media.map(item => ({ type: item.type, mimeType: item.mimeType, filename: item.filename, digest: createHash('sha256').update(item.bytes).digest('hex') })), ...anchors });
+    const fingerprint = payloadFingerprint({ text, media: media.map(item => ({ type: item.type, mimeType: item.mimeType, filename: item.filename, digest: createHash('sha256').update(item.bytes).digest('hex') })), ...anchors, ...(callerDisplayMetadata ? { displayMetadata: callerDisplayMetadata } : {}) });
     const existing = rows.map(object).find(row => row.id === queueId);
     if (existing) {
       if (object(existing.item).mobilePayloadFingerprint !== fingerprint) throw new MobileError(409, 'message_identity_conflict', 'This queued message identity belongs to a different payload');
@@ -159,7 +159,18 @@ export class MobileFollowUpControls {
     }
     if (rows.length >= QUEUE_LIMIT) throw new MobileError(429, 'queue_full', 'The conversation follow-up queue is full');
     const descriptors = await uploadFollowUpMedia(call, media);
-    const item = { id: queueId, source: 'mobile', mobilePayloadFingerprint: fingerprint, ...followUpPayload(text, descriptors, readSessionModel(sessionId, this.configRoot).source) };
+    const projected = followUpPayload(text, descriptors, readSessionModel(sessionId, this.configRoot).source);
+    const mergedDisplayMetadata = (projected.displayMetadata || callerDisplayMetadata)
+      ? { ...(projected.displayMetadata ? object(projected.displayMetadata) : {}), ...(callerDisplayMetadata ?? {}) }
+      : undefined;
+    const item = {
+      id: queueId,
+      source: 'mobile',
+      mobilePayloadFingerprint: fingerprint,
+      ...projected,
+      ...(typeof callerDisplayMetadata?.displayText === 'string' ? { displayText: callerDisplayMetadata.displayText } : {}),
+      ...(mergedDisplayMetadata ? { displayMetadata: mergedDisplayMetadata } : {}),
+    };
     const answer = queueReply(await call('chat:client-queue-add', { sessionId, id: queueId, item, ...anchors, dispatchIfIdle: true }), { allowMissingSnapshot: true });
     return { followUpMode: 'queue', queueId, ...(answer.snapshot === undefined ? {} : { snapshot: answer.snapshot }) };
   }

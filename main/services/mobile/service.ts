@@ -1402,11 +1402,31 @@ export class MobileBridgeService {
     required(id, 'id'); if (id.includes('/') || id.includes('\\')) throw badRequest('Invalid identity');
     return id;
   }
+  private sanitizeCallerDisplayMetadata(raw: unknown): JsonObject | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const src = raw as JsonObject;
+    const out: JsonObject = {};
+    const origin = string(src.origin).trim();
+    if (origin === 'bot-needs-you' || origin === 'bot-suggestion') {
+      out.origin = origin;
+    }
+    if (typeof src.itemTitle === 'string' && src.itemTitle.trim()) {
+      out.itemTitle = src.itemTitle.trim().slice(0, 240);
+    }
+    if (typeof src.displayText === 'string' && src.displayText.trim() && src.displayText.length <= 32_768) {
+      out.displayText = src.displayText;
+    }
+    if (typeof src.composerAuthored === 'boolean') {
+      out.composerAuthored = src.composerAuthored;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
   private acceptMessage(run: Run, owner: MobileEngineOwner, sessionId: string, payload: JsonObject, peer?: Peer, clientSeq?: number): JsonObject {
     const media = mediaItems(payload.media, readSessionModel(sessionId, this.deps.configRoot).source), text = messageText(payload.text, !!media.length), clientMessageId = short(payload.clientMessageId);
+    const callerDisplayMetadata = this.sanitizeCallerDisplayMetadata(payload.displayMetadata);
     const intent = mobileFollowUpIntent(payload);
     if (intent.mode && !clientMessageId) throw badRequest('A follow-up requires clientMessageId');
-    const fingerprint = payloadFingerprint({ text, media: media.map(item => ({ type: item.type, mimeType: item.mimeType, filename: item.filename, digest: createHash('sha256').update(item.bytes).digest('hex') })), ...intent });
+    const fingerprint = payloadFingerprint({ text, media: media.map(item => ({ type: item.type, mimeType: item.mimeType, filename: item.filename, digest: createHash('sha256').update(item.bytes).digest('hex') })), ...intent, ...(callerDisplayMetadata ? { displayMetadata: callerDisplayMetadata } : {}) });
     const now = Date.now(); for (const [key, entry] of run.recent) if (entry.settled && now - entry.createdAt > 600_000) run.recent.delete(key);
     const key = JSON.stringify([sessionId, clientMessageId]), previous = clientMessageId ? run.recent.get(key) : undefined;
     if (previous && previous.fingerprint !== fingerprint) throw new MobileError(409, 'message_identity_conflict', 'This message identity already belongs to a different request');
@@ -1420,7 +1440,7 @@ export class MobileBridgeService {
         if (!oldest) throw new MobileError(429, 'too_many_pending_messages', 'Too many messages are awaiting desktop acceptance');
         run.recent.delete(oldest[0]);
       }
-      entry = { createdAt: now, requestId, fingerprint, completion: Promise.resolve().then(() => this.sendMessage(run, this.call(run, owner), sessionId, text, media, intent, clientMessageId)), settled: false };
+      entry = { createdAt: now, requestId, fingerprint, completion: Promise.resolve().then(() => this.sendMessage(run, this.call(run, owner), sessionId, text, media, intent, clientMessageId, callerDisplayMetadata)), settled: false };
       run.pendingSendBytes += bytes; run.pendingSendCount++;
       if (clientMessageId) run.recent.set(key, entry);
       const accepted = entry;
@@ -1437,7 +1457,7 @@ export class MobileBridgeService {
     }));
     return { ok: true, accepted: true, sessionId, clientMessageId, requestId, ...(duplicate ? { duplicate: true } : {}) };
   }
-  private async sendMessage(run: Run, call: MobileCall, sessionId: string, text: string, media: IncomingMedia[], intent: MobileFollowUpIntent = {}, clientMessageId?: string | null): Promise<JsonObject> {
+  private async sendMessage(run: Run, call: MobileCall, sessionId: string, text: string, media: IncomingMedia[], intent: MobileFollowUpIntent = {}, clientMessageId?: string | null, callerDisplayMetadata?: JsonObject): Promise<JsonObject> {
     await this.knownSession(call, sessionId);
     const name = slashName(text); if (name) {
       const commands = await this.projection(call).commands(sessionId);
@@ -1446,10 +1466,17 @@ export class MobileBridgeService {
     }
     if (intent.mode === 'queue') {
       const anchors = { ...(intent.beforeId === undefined ? {} : { beforeId: intent.beforeId }), ...(intent.afterId === undefined ? {} : { afterId: intent.afterId }) };
-      return run.followUps.enqueue(call, sessionId, required(clientMessageId, 'clientMessageId'), text, media, anchors);
+      return run.followUps.enqueue(call, sessionId, required(clientMessageId, 'clientMessageId'), text, media, anchors, callerDisplayMetadata);
     }
     if (intent.mode === 'steer' && name) throw new MobileError(409, 'steer_slash_command', 'Slash commands must be queued for the next turn');
-    const projected = followUpPayload(text, await uploadFollowUpMedia(call, media), readSessionModel(sessionId, this.deps.configRoot).source);
+    const rawProjected = followUpPayload(text, await uploadFollowUpMedia(call, media), readSessionModel(sessionId, this.deps.configRoot).source);
+    const projected: JsonObject = callerDisplayMetadata
+      ? {
+        ...rawProjected,
+        ...(typeof callerDisplayMetadata.displayText === 'string' ? { displayText: callerDisplayMetadata.displayText } : {}),
+        displayMetadata: { ...(rawProjected.displayMetadata ? object(rawProjected.displayMetadata) : {}), ...callerDisplayMetadata },
+      }
+      : rawProjected;
     if (intent.mode === 'steer') return run.followUps.steer(call, sessionId, projected, required(intent.expectedTurnId, 'expectedTurnId'), clientMessageId);
     const displayMetadata: JsonObject | undefined = clientMessageId
       ? { displayText: projected.displayText!, ...(projected.displayMetadata ? object(projected.displayMetadata) : {}), clientMessageId }

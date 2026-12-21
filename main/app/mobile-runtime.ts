@@ -14,10 +14,20 @@ import type { ComposerPredictions } from '../services/composer-predictions';
 import type { BotsService } from '../services/bots';
 import { mobileDesktopResource, mobileMediaPreview } from '../services/mobile/previews';
 import type { MobilePushKind } from '../services/mobile/push';
-import { badRequest } from '../services/mobile/protocol';
+import { badRequest, mediaItems } from '../services/mobile/protocol';
 import { object, string, type JsonObject } from '../services/service-types';
 
-async function executeMobileBotsRequest(bots: BotsService, op: string, payload: JsonObject): Promise<JsonObject> {
+export interface MobileBotsRequestExtras {
+  cronRunNow?: (id: string) => Promise<JsonObject>;
+  uploadAttachment?: (payload: JsonObject) => Promise<JsonObject>;
+}
+
+export async function executeMobileBotsRequest(
+  bots: BotsService,
+  op: string,
+  payload: JsonObject,
+  extras?: MobileBotsRequestExtras,
+): Promise<JsonObject> {
   switch (op) {
     case 'overview':
       return bots.mobileOverview() as unknown as JsonObject;
@@ -76,6 +86,18 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       const upNext = bots.dismissSuggestion(payload);
       return { upNext } as unknown as JsonObject;
     }
+    case 'followup_check_cancel':
+      return await bots.cancelFollowupCheck(payload) as unknown as JsonObject;
+    case 'automation_run_now': {
+      const automationId = (string(payload.automationId) || string(payload.taskId) || string(payload.id)).trim();
+      if (!automationId) throw badRequest('Automation id is required');
+      if (!extras?.cronRunNow) throw badRequest('Automation scheduler is unavailable');
+      const outcome = object(await extras.cronRunNow(automationId));
+      if (outcome.ok === false) {
+        throw new IpcHandlerError('AUTOMATION_RUN_FAILED', string(outcome.error) || 'Failed to run automation');
+      }
+      return outcome;
+    }
     case 'group_room': {
       const room = bots.getGroupRoom(payload);
       return { room } as unknown as JsonObject;
@@ -97,8 +119,33 @@ async function executeMobileBotsRequest(bots: BotsService, op: string, payload: 
       return { snapshot } as unknown as JsonObject;
     }
     case 'group_send': {
-      const sent = await bots.sendGroupMessage(payload);
-      const groupId = typeof payload.groupId === 'string' ? payload.groupId.trim() : '';
+      let forwardPayload = payload;
+      if (payload.media !== undefined && payload.media !== null) {
+        const parsedMedia = mediaItems(payload.media);
+        if (parsedMedia.length > 0) {
+          if (!extras?.uploadAttachment) {
+            throw badRequest('Attachment upload is unavailable');
+          }
+          const stagedPaths: string[] = [];
+          for (const item of parsedMedia) {
+            const uploaded = object(await extras.uploadAttachment({
+              name: item.filename,
+              type: item.mimeType,
+              buffer: item.bytes.toString('base64'),
+            }));
+            const path = string(uploaded.path).trim();
+            if (!path) throw new IpcHandlerError('UPLOAD_FAILED', 'Desktop did not confirm the group attachment');
+            stagedPaths.push(path);
+          }
+          const existing = Array.isArray(payload.attachments)
+            ? payload.attachments.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            : [];
+          const { media: _rawMedia, ...rest } = payload;
+          forwardPayload = { ...rest, attachments: [...existing, ...stagedPaths] };
+        }
+      }
+      const sent = await bots.sendGroupMessage(forwardPayload);
+      const groupId = typeof forwardPayload.groupId === 'string' ? forwardPayload.groupId.trim() : '';
       let room: unknown;
       if (groupId) {
         try { room = bots.getGroupRoom({ id: groupId }); } catch { /* group summary in sent remains sufficient */ }
@@ -142,6 +189,7 @@ export function createMobileRuntime(deps: {
   digram?: Pick<DigramService, 'store' | 'icon'>;
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
   bots?: BotsService;
+  cronRunNow?: (id: string) => Promise<JsonObject>;
   deviceStatus?: () => Promise<Record<string, string>>;
   desktopNative?: DesktopNativeTransport;
   desktopExecution?: Pick<import('../services/remote-execution-host').RemoteExecutionHost, 'attach' | 'detach' | 'invoke'>;
@@ -244,7 +292,14 @@ export function createMobileRuntime(deps: {
     composerPredictions: deps.composerPredictions,
     botsOverview: deps.bots ? () => deps.bots!.mobileOverview() as unknown as JsonObject : undefined,
     botsRequest: deps.bots
-      ? (op, payload, context) => withCatalogOwner(context, () => executeMobileBotsRequest(deps.bots!, op, payload))
+      ? (op, payload, context) => withCatalogOwner(context, () => executeMobileBotsRequest(deps.bots!, op, payload, {
+        cronRunNow: deps.cronRunNow,
+        uploadAttachment: async uploadPayload => {
+          const res = await deps.router.routeHost('mobile', 'chat:upload', [uploadPayload], () => context.signal.throwIfAborted(), context.signal);
+          if (!res.ok) throw new IpcHandlerError(res.error.error.code, res.error.error.message);
+          return object(res.value);
+        },
+      }))
       : undefined,
     threadRequest: deps.threadTools ? async (name, payload, context) => {
       const current = deps.sessions.engine();

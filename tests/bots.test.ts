@@ -3997,13 +3997,32 @@ test('mobileOverview emits flat bots/groups arrays and mobile action payloads st
       title: 'Approve build 45',
       summary: 'Ready for TestFlight',
       status: 'needs_you',
+      purpose: 'decision',
+      needsYouReason: 'decision',
       question: 'Ship to internal testers now?',
+      options: [
+        { label: 'Ship internal group', description: 'Immediate rollout', recommended: true },
+        { label: 'Hold until tomorrow', description: 'Wait for overnight smoke checks' },
+      ],
+      multiSelect: false,
+      linkedAutomationIds: ['auto-1'],
       note: 'Checks look good',
       noteRole: 'user',
     });
     assert.equal(upserted.item.status, 'needs_you');
     assert.equal(upserted.item.question, 'Ship to internal testers now?');
     assert.equal(upserted.item.notes[0]?.role, 'user');
+    assert.equal(upserted.item.options?.length, 2);
+    assert.equal(upserted.item.options?.[0]?.recommended, true);
+
+    const snoozedNeedsYou = service.upsertItem({
+      botId: createdA.bot.id,
+      title: 'Deferred check',
+      status: 'needs_you',
+      question: 'Review later?',
+      snoozedUntil: Date.now() + 3_600_000,
+    });
+    assert.equal(snoozedNeedsYou.item.status, 'needs_you');
 
     const workingItem = service.upsertItem({
       botId: createdA.bot.id,
@@ -4041,7 +4060,29 @@ test('mobileOverview emits flat bots/groups arrays and mobile action payloads st
     assert.equal(releaseBot.lookAround.every, 'every-2h');
     assert.ok(releaseBot.botDir.length > 0);
     assert.equal(overview.summaryByBotId[createdA.bot.id]?.needsYouCount, 1);
-    assert.equal(overview.summaryByBotId[createdA.bot.id]?.activeItemCount, 2);
+    assert.equal(overview.summaryByBotId[createdA.bot.id]?.activeItemCount, 3);
+    const pendingForA = overview.pendingDecisionsByBotId[createdA.bot.id];
+    assert.equal(Array.isArray(pendingForA), true);
+    assert.equal(pendingForA?.length, 1, 'snoozed needs_you items must be excluded from pendingDecisionsByBotId');
+    assert.equal(pendingForA?.[0]?.id, upserted.item.id);
+    assert.equal(pendingForA?.[0]?.purpose, 'decision');
+    assert.equal(pendingForA?.[0]?.needsYouReason, 'decision');
+    assert.equal(pendingForA?.[0]?.options?.length, 2);
+    assert.deepEqual(pendingForA?.[0]?.linkedAutomationIds, ['auto-1']);
+    assert.equal(overview.pendingDecisionsByBotId[createdB.bot.id], undefined);
+
+    // Cap pendingDecisionsByBotId at 3 unsnoozed needs_you items per Bot.
+    for (let idx = 0; idx < 4; idx += 1) {
+      service.upsertItem({
+        botId: createdA.bot.id,
+        title: `Extra decision ${idx}`,
+        status: 'needs_you',
+        question: `Option ${idx}?`,
+      });
+    }
+    const cappedOverview = service.mobileOverview();
+    assert.equal(cappedOverview.summaryByBotId[createdA.bot.id]?.needsYouCount, 5);
+    assert.equal(cappedOverview.pendingDecisionsByBotId[createdA.bot.id]?.length, 3);
 
     const overviewGroup = overview.groups.find(item => item.id === createdGroup.group.id);
     assert.ok(overviewGroup);

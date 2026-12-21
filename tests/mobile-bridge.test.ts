@@ -2888,6 +2888,89 @@ void (async () => {
       assert.equal(object(groupFrame.event).type, 'room-updated');
       assert.equal(object(groupFrame.event).groupId, 'grp-1');
       assert.equal(recordedOps.length >= 2, true);
+
+      // Verify caller displayMetadata (`origin: 'bot-needs-you'`, `itemTitle`, `displayText`) forwards cleanly to `chat:send`.
+      client.socket.send(JSON.stringify({
+        type: 'send_message',
+        clientSeq: 77,
+        sessionId: 'bot-home-1',
+        clientMessageId: 'bot-decision-msg-1',
+        text: '[Re: Approve build 45] Ship internal group',
+        displayMetadata: {
+          origin: 'bot-needs-you',
+          itemTitle: 'Approve build 45',
+          displayText: 'Ship internal group',
+        },
+      }));
+      const accepted = await client.next('message_accepted');
+      assert.equal(accepted.clientMessageId, 'bot-decision-msg-1');
+      const sentCall = [...f.calls].reverse().find(c => c.channel === 'chat:send' && c.payload.sessionId === 'bot-home-1');
+      assert.ok(sentCall, 'expected chat:send call for bot-home-1');
+      const sentMeta = object(sentCall!.payload.displayMetadata);
+      assert.equal(sentMeta.origin, 'bot-needs-you');
+      assert.equal(sentMeta.itemTitle, 'Approve build 45');
+      assert.equal(sentMeta.displayText, 'Ship internal group');
+      assert.equal(sentMeta.clientMessageId, 'bot-decision-msg-1');
+
+      // Verify `executeMobileBotsRequest` wires `followup_check_cancel`, `automation_run_now`, and `group_send` media staging.
+      const { executeMobileBotsRequest } = await import('../main/app/mobile-runtime');
+      const cancelCalls: unknown[] = [];
+      const groupSendCalls: unknown[] = [];
+      const cronRunCalls: string[] = [];
+      const uploadedAttachments: JsonObject[] = [];
+      const fakeBots = {
+        async cancelFollowupCheck(raw: unknown) {
+          cancelCalls.push(raw);
+          return { canceled: true, snapshot: { botId: 'bot-dev', pending: null, running: false, maxConsecutive: 5 } };
+        },
+        async sendGroupMessage(raw: unknown) {
+          groupSendCalls.push(raw);
+          return { group: { id: 'grp-1', name: 'Core Team' }, message: { id: 'm-99' } };
+        },
+        getGroupRoom() {
+          return { group: { id: 'grp-1', name: 'Core Team' }, members: [], messages: [] };
+        },
+      } as unknown as import('../main/services/bots').BotsService;
+
+      const cancelOut = await executeMobileBotsRequest(fakeBots, 'followup_check_cancel', { botId: 'bot-dev', checkId: 'chk-1' });
+      assert.equal(cancelOut.canceled, true);
+      assert.deepEqual(cancelCalls, [{ botId: 'bot-dev', checkId: 'chk-1' }]);
+
+      const runNowOut = await executeMobileBotsRequest(
+        fakeBots,
+        'automation_run_now',
+        { botId: 'bot-dev', automationId: 'cron-task-1' },
+        { cronRunNow: async id => { cronRunCalls.push(id); return { ok: true, sessionId: 'cron-run-s1' }; } },
+      );
+      assert.equal(runNowOut.ok, true);
+      assert.equal(runNowOut.sessionId, 'cron-run-s1');
+      assert.deepEqual(cronRunCalls, ['cron-task-1']);
+
+      const samplePngBase64 = Buffer.from('fake-png-bytes').toString('base64');
+      const groupSendOut = await executeMobileBotsRequest(
+        fakeBots,
+        'group_send',
+        {
+          groupId: 'grp-1',
+          text: 'Check screenshot @DevBot',
+          media: [{ type: 'image', mimeType: 'image/png', filename: 'shot.png', data: samplePngBase64 }],
+        },
+        {
+          uploadAttachment: async uploadPayload => {
+            uploadedAttachments.push(uploadPayload);
+            return { path: '/tmp/staged-shot.png' };
+          },
+        },
+      );
+      assert.equal(object(groupSendOut.message).id, 'm-99');
+      assert.equal(uploadedAttachments.length, 1);
+      assert.equal(uploadedAttachments[0]?.name, 'shot.png');
+      assert.deepEqual(groupSendCalls, [{
+        groupId: 'grp-1',
+        text: 'Check screenshot @DevBot',
+        attachments: ['/tmp/staged-shot.png'],
+      }]);
+
       await stopSocket(client.socket);
     } finally { await f.close(); }
   });
