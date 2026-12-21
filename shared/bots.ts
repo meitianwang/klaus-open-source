@@ -80,6 +80,11 @@ export interface ParsedBotAvatarDataUrl {
 
 export type BotAutonomy = 'ask' | 'auto';
 
+export const BOT_NOTIFICATION_POLICIES = ['urgent_only', 'all', 'desktop_only'] as const;
+export type BotNotificationPolicy = typeof BOT_NOTIFICATION_POLICIES[number];
+
+export const DEFAULT_BOT_NOTIFICATION_POLICY: BotNotificationPolicy = 'urgent_only';
+
 export type BotTemplateId = 'dev' | 'video' | 'ops' | 'writing' | 'research' | 'blank';
 
 export const BOT_ITEM_STATUSES = ['needs_you', 'working', 'waiting', 'planned', 'done', 'canceled'] as const;
@@ -266,6 +271,7 @@ export interface BotRecord {
   description: string;
   skills: string[];
   autonomy: BotAutonomy;
+  notificationPolicy?: BotNotificationPolicy;
   workerModel?: string | null;
   paused: boolean;
   boundChannels: string[];
@@ -299,6 +305,7 @@ export interface BotCreateInput {
   soulMarkdown?: string;
   skills?: string[];
   autonomy?: BotAutonomy;
+  notificationPolicy?: BotNotificationPolicy;
   workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
@@ -318,6 +325,7 @@ export interface BotUpdateInput {
   soulMarkdown?: string;
   skills?: string[];
   autonomy?: BotAutonomy;
+  notificationPolicy?: BotNotificationPolicy;
   workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
@@ -734,6 +742,17 @@ export function computeBotAvatarCropGeometry(
 
 export function isBotAutonomy(value: unknown): value is BotAutonomy {
   return value === 'ask' || value === 'auto';
+}
+
+export function isBotNotificationPolicy(value: unknown): value is BotNotificationPolicy {
+  return typeof value === 'string' && (BOT_NOTIFICATION_POLICIES as readonly string[]).includes(value);
+}
+
+export function normalizeBotNotificationPolicy(
+  value: unknown,
+  fallback: BotNotificationPolicy = DEFAULT_BOT_NOTIFICATION_POLICY,
+): BotNotificationPolicy {
+  return isBotNotificationPolicy(value) ? value : fallback;
 }
 
 export function isBotItemStatus(value: unknown): value is BotItemStatus {

@@ -241,9 +241,9 @@ export class ChannelService {
       }
       this.active(signal);
       const direct = ['private', 'direct'].includes(message.chatType);
-      if (direct) this.store.claimOwner(runtime.id, message.senderId);
       const parts = message.sessionKey.split(':');
       const targetId = message.targetId || (runtime.id === 'qq' && parts[1] === 'group' ? parts[2] : parts[1]);
+      if (direct) this.store.claimOwner(runtime.id, message.senderId, targetId || message.senderId);
       const value: JsonObject = { channelId: runtime.id, accountId: 'default', sourceSessionKey: message.sessionKey,
         targetId: targetId || message.senderId, chatType: direct ? 'direct' : 'group',
         ...(message.messageId ? { messageId: message.messageId } : {}), ...(message.senderName ? { senderLabel: message.senderName } : {}), ...(message.threadId ? { threadId: message.threadId } : {}) };
@@ -289,6 +289,22 @@ export class ChannelService {
       await this.log.record(result.ok === true ? 'cron_delivered' : 'cron_failed', id, result.ok === true ? {} : { detail: errorMessage(result.error) });
       return result.ok === true;
     }).catch(() => false);
+  }
+  deliverProactiveToOwner(channelId: string, text: string, signal?: AbortSignal): Promise<boolean> {
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    const definition = channelDefinition(channelId);
+    if (!definition || !cleanText) return Promise.resolve(false);
+    const runtime = this.runtimes.get(definition.id);
+    if (!runtime?.port || runtime.controller.signal.aborted) return Promise.resolve(false);
+    const targetId = this.store.get('channel.' + definition.id + '.owner_target_id')?.trim()
+      || this.store.get('channel.' + definition.id + '.owner_id')?.trim()
+      || '';
+    if (!targetId) return Promise.resolve(false);
+    return this.deliverToBinding(
+      { channelId: definition.id, accountId: 'default', targetId, chatType: 'direct' },
+      cleanText,
+      signal,
+    );
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;

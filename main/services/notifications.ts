@@ -19,7 +19,7 @@ export interface NotificationDeps {
   broadcast?(channel: string, payload: Json): void;
   mobileOutcome?(sessionId: string, turnId: string, failed: boolean, options?: { title?: string; previewText?: string; authFailed?: boolean; channelDelivered?: boolean }): void;
   pendingPresentation?(sessionId: string, terminalId: string): boolean;
-  suppressOutcome?(sessionId: string, turnId?: string): boolean;
+  suppressOutcome?(sessionId: string, turnId?: string, failed?: boolean): boolean;
 }
 
 const NOTIFICATION_SUMMARY_CHARS = 180;
@@ -180,16 +180,16 @@ export class DesktopNotifications {
       ...(body.trim() ? { previewText: body } : {}),
       ...(channelDelivered ? { channelDelivered: true } : {}),
     });
-    if (!channelDelivered && this.suppressOutcome(id, turnId)) return;
+    if (!channelDelivered && this.suppressOutcome(id, turnId, failed)) return;
     this.deliver({ sessionId: id,
       title: notificationSummary(resolvedTitle || `${this.chinese() ? '任务' : 'Task'} ${id.slice(0, 8)}`, NOTIFICATION_TITLE_CHARS),
       subtitle: failed ? (this.chinese() ? '任务失败' : 'Task failed') : (this.chinese() ? '任务完成' : 'Task completed'),
       body: summary,
     }, failed ? 'input' : 'done', background || failed);
   }
-  private suppressOutcome(id: string, turnId?: string): boolean {
+  private suppressOutcome(id: string, turnId?: string, failed?: boolean): boolean {
     try {
-      const suppressed = this.deps.suppressOutcome?.(id, turnId) ?? false;
+      const suppressed = this.deps.suppressOutcome?.(id, turnId, failed) ?? false;
       if (suppressed) this.deps.log(`Notification delivery ${JSON.stringify({ sessionId: id, turnId, reason: 'bot-routed-task' })}`);
       return suppressed;
     } catch {
@@ -228,6 +228,17 @@ export class DesktopNotifications {
     if (this.closed) return;
     this.deliver({ title: `${this.chinese() ? '渠道连接失败' : 'Channel connection failed'}: ${notificationSummary(label, 80)}`,
       body: notificationSummary(detail) }, 'input', true);
+  }
+  botUrgentAlert(input: { sessionId?: string; title: string; subtitle?: string; body: string }): void {
+    if (this.closed) return;
+    const summary = notificationSummary(input.body);
+    if (!summary) return;
+    this.deliver({
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      title: notificationSummary(input.title || 'Klaus', NOTIFICATION_TITLE_CHARS),
+      ...(input.subtitle ? { subtitle: notificationSummary(input.subtitle, 80) } : {}),
+      body: summary,
+    }, 'input', true);
   }
   friendRequest(sender: string, prompt: string, taskId?: string): void {
     if (this.closed) return;

@@ -4,18 +4,21 @@ import { Icon } from '../../components/Icon'
 import { t as tGlobal, useT } from '../../i18n'
 import {
   BOT_TEMPLATES,
+  DEFAULT_BOT_NOTIFICATION_POLICY,
   isRemoteWorkerHostId,
   parseWorkerSessionKey,
   workerSessionKey,
   type BotAutonomy,
   type BotGlyph,
   type BotListSnapshot,
+  type BotNotificationPolicy,
   type BotTemplateId,
   type BotTone,
 } from '../../../../shared/bots'
 import { BotAppearancePicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
+import { BotNotificationPolicySection } from './BotNotificationPolicySection'
 import { BotRightPanel } from './BotRightPanel'
 import { FieldInfoButton } from './FieldInfoButton'
 import {
@@ -145,6 +148,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
   const [addingSkill, setAddingSkill] = useState(false)
   const [skillDraft, setSkillDraft] = useState('')
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
+  const [notificationPolicy, setNotificationPolicy] = useState<BotNotificationPolicy>(DEFAULT_BOT_NOTIFICATION_POLICY)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
   const [submitting, setSubmitting] = useState(false)
 
@@ -213,6 +217,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
         soulMarkdown,
         skills: finalSkills,
         autonomy,
+        notificationPolicy,
         workerModel: resolvedWorkerModel.value,
         templateId: selectedTemplate,
       })
@@ -495,6 +500,13 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
           </button>
         </div>
       </div>
+
+      <BotNotificationPolicySection
+        value={notificationPolicy}
+        infoKey="create-bot-notification-policy"
+        disabled={submitting}
+        onChange={setNotificationPolicy}
+      />
 
       <BotWorkerModelPicker
         idPrefix="bots-create-worker-model"

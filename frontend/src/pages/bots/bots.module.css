@@ -3266,6 +3266,14 @@
   background: color-mix(in srgb, var(--fg) 9%, var(--bg));
 }
 
+.segmentedControlThree {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.segmentedControlThree .segmentBtn {
+  padding: 0 4px;
+}
+
 :global([data-theme="dark"]) .segmentedControl {
   border-color: rgba(255, 255, 255, 0.10);
   background: color-mix(in srgb, #000000 38%, var(--bg));

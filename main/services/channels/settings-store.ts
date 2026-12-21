@@ -63,10 +63,17 @@ export class ChannelSettingsStore {
     });
     return true;
   }
-  claimOwner(id: string, senderId: string): void {
+  claimOwner(id: string, senderId: string, targetId?: string): void {
     if (!channelDefinition(id) || !senderId) return;
+    const distinctTarget = typeof targetId === 'string' && targetId.trim() && targetId.trim() !== senderId
+      ? targetId.trim()
+      : '';
     withSettingsTransaction(this.configRoot, db => {
-      db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value = ''").run('channel.' + id + '.owner_id', senderId);
+      const putOnce = db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value = ''");
+      putOnce.run('channel.' + id + '.owner_id', senderId);
+      if (distinctTarget) {
+        putOnce.run('channel.' + id + '.owner_target_id', distinctTarget);
+      }
     });
   }
   saveWechatPairing(credential: WechatPairingCredential): void {

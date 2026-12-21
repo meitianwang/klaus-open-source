@@ -1579,7 +1579,7 @@ test('BotsService suppresses redundant usage_limit worker wakeups once the coord
       },
     ]);
 
-    // 25s later Worker B also hits quota exhaustion -> its item updates to waiting, but coordinator is NOT spammed with a second doomed wakeup.
+    // 25s later Worker B also hits quota exhaustion -> coordinator is NOT spammed with a second doomed wakeup, and item escalates to needs_you because coordinator cannot self-heal.
     nowMs += 25_000;
     bots.observeChatEvents([
       {
@@ -1592,7 +1592,7 @@ test('BotsService suppresses redundant usage_limit worker wakeups once the coord
       },
     ]);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes('worker-b'))?.status, 'waiting');
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes('worker-b'))?.status, 'needs_you');
     assert.equal(deliveries.length, 0);
 
     // Once the coordinator changes model or completes a turn, usage_limit wakeups resume normally.

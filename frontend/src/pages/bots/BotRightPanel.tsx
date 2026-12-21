@@ -12,8 +12,10 @@ import {
   BOT_LOOK_AROUND_CADENCES,
   BOT_TIDY_UP_CADENCES,
   DEFAULT_BOT_LOOK_AROUND,
+  DEFAULT_BOT_NOTIFICATION_POLICY,
   DEFAULT_BOT_TIDY_UP,
   isRemoteWorkerHostId,
+  normalizeBotNotificationPolicy,
   parseWorkerSessionKey,
   stripBotOptionRecommendedSuffix,
   type BotActivitySnapshot,
@@ -28,6 +30,7 @@ import {
   type BotItemStatus,
   type BotLookAroundCadence,
   type BotMemorySnapshot,
+  type BotNotificationPolicy,
   type BotTidyUpCadence,
   type BotTone,
   type BotUpdateInput,
@@ -35,6 +38,7 @@ import {
 } from '../../../../shared/bots'
 import { BotAppearancePicker, BotGroupAvatarPicker } from './BotAppearancePicker'
 import { BotAvatar, BotGroupAvatar } from './BotAvatar'
+import { BotNotificationPolicySection } from './BotNotificationPolicySection'
 import {
   BotWorkerModelPicker,
   parseBotWorkerModelDraft,
@@ -262,6 +266,9 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [subview, setSubview] = useState<'main' | 'soul' | 'memory'>('main')
   const [soulMarkdown, setSoulMarkdown] = useState(bot.soulMarkdown)
   const [autonomy, setAutonomy] = useState<BotAutonomy>(bot.autonomy)
+  const [notificationPolicy, setNotificationPolicy] = useState<BotNotificationPolicy>(() =>
+    normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY),
+  )
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() =>
     parseBotWorkerModelDraft(bot.workerModel),
   )
@@ -437,6 +444,9 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     if (canSync('avatarDataUrl')) setAvatarDataUrl(bot.avatarDataUrl ?? null)
     if (canSync('soulMarkdown')) setSoulMarkdown(bot.soulMarkdown)
     if (canSync('autonomy')) setAutonomy(bot.autonomy)
+    if (canSync('notificationPolicy')) {
+      setNotificationPolicy(normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY))
+    }
     if (canSync('workerModel')) setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
     if (canSync('skills')) setSkills(bot.skills)
     if (canSync('lookAround')) {
@@ -754,6 +764,16 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               </button>
             </div>
           </div>
+
+          <BotNotificationPolicySection
+            value={notificationPolicy}
+            infoKey="bot-notification-policy-info"
+            onChange={nextPolicy => {
+              setNotificationPolicy(nextPolicy)
+              markDirty('notificationPolicy')
+              queueBotPatch({ notificationPolicy: nextPolicy }, 'immediate')
+            }}
+          />
 
           <BotWorkerModelPicker
             idPrefix="bots-settings-worker-model"

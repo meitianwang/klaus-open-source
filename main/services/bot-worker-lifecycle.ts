@@ -182,7 +182,7 @@ function truncateCleanly(value: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
-function selectTurnFinalText(
+export function selectTurnFinalText(
   orderedIds: readonly string[],
   messagesById: ReadonlyMap<string, { phase: string; text: string }>,
 ): string {

@@ -101,7 +101,7 @@ import { MemorySnapshotService } from '../services/memory-snapshots';
 import { registerUsageHandlers } from '../ipc/handlers/usage';
 import { createMobileRuntime, mobileEngineOwner } from './mobile-runtime';
 import { RemoteExecutionHost } from '../services/remote-execution-host';
-import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions } from '../../shared/sidebar-preferences';
+import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions, serializeSidebarUnreadSessions } from '../../shared/sidebar-preferences';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
 import { claudeUsageCacheKey, readAntigravityUsageCacheKey, UsageService } from '../services/usage';
@@ -533,12 +533,20 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const artifactPaths = new SessionArtifactPaths({
     canonicalize: path => realpathSync(path), publishedImageRoot: join(configRoot, 'artifacts'),
   });
-  const shouldSuppressBotRoutedCompletion = (sessionId: string, turnId?: string | null): boolean => {
+  const rawBotDuplicateNotificationPref = (): string | undefined => {
     const rawSetting = kvGet(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, configRoot);
-    return shouldSuppressBotRoutedSessionCompletion(
-      bots?.isBotManagedWorkerTurn(sessionId, turnId) ?? false,
-      isFailure(rawSetting) ? undefined : rawSetting,
-    );
+    return isFailure(rawSetting) ? undefined : (rawSetting ?? undefined);
+  };
+  const shouldSuppressBotRoutedCompletion = (
+    sessionId: string,
+    turnId?: string | null,
+    failed = false,
+  ): boolean => {
+    const dupPref = rawBotDuplicateNotificationPref();
+    if (bots) {
+      return bots.shouldSuppressDesktopOutcome(sessionId, turnId, failed, dupPref);
+    }
+    return shouldSuppressBotRoutedSessionCompletion(false, dupPref);
   };
   const chat = new ChatEventForwarder(emit, events => {
     for (const event of events) recordArtifactPathsFromChatEvent(artifactPaths, event);
@@ -584,9 +592,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const isCompletionOutcome = value.type === 'done' || (value.type === 'api_error' && value.terminal === true);
       if (!isCompletionOutcome || typeof value.sessionId !== 'string' || !value.sessionId) return event;
       const turnId = typeof value.turnId === 'string' ? value.turnId : undefined;
+      const failed = value.type === 'api_error';
       if (
-        !cronRuntime?.suppressCompletion(value.sessionId, value.type === 'api_error', turnId)
-        && !shouldSuppressBotRoutedCompletion(value.sessionId, turnId)
+        !cronRuntime?.suppressCompletion(value.sessionId, failed, turnId)
+        && !(bots
+          ? bots.shouldStampEventSuppressNotification(value.sessionId, turnId, failed, rawBotDuplicateNotificationPref())
+          : shouldSuppressBotRoutedCompletion(value.sessionId, turnId, failed))
         && !(value.type === 'done' && selfArchivingDoneSessions.has(value.sessionId))
       ) return event;
       return { ...value, suppressNotification: true };
@@ -3069,6 +3080,37 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     deliverChannelMessage: async (binding, content) => {
       await channels.deliverToBinding(binding, content);
     },
+    deliverBoundChannelAlert: (channelId, content) => channels.deliverProactiveToOwner(channelId, content),
+    notifyUrgentDesktop: notice => {
+      notifications?.botUrgentAlert({
+        ...(notice.sessionId ? { sessionId: notice.sessionId } : {}),
+        title: notice.title,
+        ...(notice.subtitle ? { subtitle: notice.subtitle } : {}),
+        body: notice.body,
+      });
+    },
+    notifyUrgentMobile: notice => {
+      mobile?.publishTaskNotice(notice.sessionId, notice.incidentKey, notice.failed, {
+        ...(notice.title ? { title: notice.title } : {}),
+        ...(notice.previewText ? { previewText: notice.previewText } : {}),
+      });
+    },
+    markSessionUnread: sessionId => {
+      if (!sessionId) return;
+      const activelyViewing = sessions.retainedViewOwners(sessionId).some(ownerId => {
+        const owner = mainWindows.get(ownerId);
+        return !!owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && owner.isFocused();
+      });
+      if (activelyViewing) return;
+      const stored = kvGet(SIDEBAR_UNREAD_SESSIONS_KEY, configRoot);
+      const current = parseSidebarUnreadSessions(isFailure(stored) ? undefined : stored);
+      if (current.includes(sessionId)) return;
+      const next = [...current, sessionId];
+      const written = kvSet(SIDEBAR_UNREAD_SESSIONS_KEY, serializeSidebarUnreadSessions(next), configRoot);
+      if (!isFailure(written)) {
+        push('app:preferences-changed', { key: SIDEBAR_UNREAD_SESSIONS_KEY });
+      }
+    },
     connectors: connectors?.service,
     emitChanged: snapshot => {
       emit('bots:changed', snapshot as unknown as Json);
@@ -3205,11 +3247,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if ((kind === 'done' || kind === 'failed') && !options?.authFailed) {
         if (options?.channelDelivered) return true;
         if (channelTurns?.isChannelTurn(sessionId)) return true;
-        if (shouldSuppressBotRoutedCompletion(sessionId, options?.turnId)) return true;
       }
+      if (bots?.shouldSuppressMobilePushNotice(sessionId, kind, {
+        turnId: options?.turnId,
+        authFailed: options?.authFailed,
+        duplicatePrefRaw: rawBotDuplicateNotificationPref(),
+      })) return true;
       return false;
     },
-    suppressSessionUnread: (sessionId, options) => shouldSuppressBotRoutedCompletion(sessionId, options?.turnId),
+    suppressSessionUnread: (sessionId, options) =>
+      bots
+        ? bots.shouldSuppressSessionUnread(sessionId, options?.turnId, false, rawBotDuplicateNotificationPref())
+        : shouldSuppressBotRoutedCompletion(sessionId, options?.turnId),
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
@@ -3295,7 +3344,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isBackground: id => (cronRuntime?.isRunSession(id) ?? false) || (bots?.isCatalogHiddenSession(id) ?? false),
     isPrivate: id => retiredPrivateSessions.isPrivateThread(id),
     pendingPresentation: (id, terminalId) => sessions.hasPendingNotificationWork(id, terminalId, events.agentTasks.activeConversations()),
-    suppressOutcome: (id, turnId) => shouldSuppressBotRoutedCompletion(id, turnId),
+    suppressOutcome: (id, turnId, failed) => shouldSuppressBotRoutedCompletion(id, turnId, Boolean(failed)),
     show: options.notificationFixture?.show ?? (notice => nativeNotifications.show(notice)),
     sound: kind => emit('notify:sound', kind), log: message => log.write('notification', message),
     broadcast: (channel, payload) => emit(channel, payload),
