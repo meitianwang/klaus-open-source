@@ -18,6 +18,8 @@ import { BrowserClearDialog, BROWSER_CLEAR_KINDS } from './browser-clear-dialog'
 import { BrowserSiteRuleDialog } from './browser-site-rule-dialog'
 import { BrowserExtensionSettings, type BrowserDataSettingsApi } from './browser-data-settings'
 import { BrowserAutofillSettings, BrowserPasswordManager } from './browser-credentials'
+import { BrowserCookiesManager } from './browser-cookies'
+import { useBrowserCookiesText } from '../../i18n/browser-cookies-messages'
 import { browserDataLabels } from './browser-data-labels'
 import styles from './browser-settings.module.css'
 import settingsStyles from './settings.module.css'
@@ -200,6 +202,7 @@ export interface BrowserSettingsViewProps {
   onPatch: (patch: Record<string, unknown>) => void
   onClearData: (kinds: string[]) => void
   onOpenHistory: () => void
+  onOpenCookies?: () => void
   onOpenDownloads: () => void
   onOpenImport?: () => void
   onOpenPasswords?: () => void
@@ -217,12 +220,13 @@ export interface BrowserSettingsViewProps {
 
 /** Pure presentation of the main settings page; the data owner passes a snapshot. */
 export function BrowserSettingsView({
-  snapshot, busy, onToggleEnabled, onPatch, onClearData, onOpenHistory, onOpenDownloads,
+  snapshot, busy, onToggleEnabled, onPatch, onClearData, onOpenHistory, onOpenCookies, onOpenDownloads,
   onChooseDownloadDirectory, onSetChromeEnabled, onAddOrigin, onSetDefaultPolicy,
   onSetOriginPolicy, onRemoveOrigin, onSetSitePermission, onOpenChromeSetup, onOpenImport,
   onOpenPasswords, onOpenAutofill, onOpenExtensions,
 }: BrowserSettingsViewProps) {
   const t = useT()
+  const cookiesCopy = useBrowserCookiesText()
   const disabled = snapshot.browserAvailable === false
   const [clearOpen, setClearOpen] = useState(false)
   const clearing = busy.startsWith('clear:')
@@ -291,6 +295,13 @@ export function BrowserSettingsView({
               <div className={settingsStyles['pref-row-desc']}>{t('browser_settings_history_desc')}</div>
             </div>
             <button type="button" id="browser-history-manage" className={styles['browser-action-btn']} disabled={disabled} onClick={onOpenHistory}>{t('browser_settings_manage')}</button>
+          </div>
+          <div className="pref-row">
+            <div className={styles['browser-copy']}>
+              <div className={settingsStyles['pref-row-label']}>{cookiesCopy('site_cookies_title')}</div>
+              <div className={settingsStyles['pref-row-desc']}>{cookiesCopy('site_cookies_desc')}</div>
+            </div>
+            <button type="button" id="browser-cookies-manage" className={styles['browser-action-btn']} disabled={disabled} onClick={() => onOpenCookies?.()}>{cookiesCopy('site_cookies_manage')}</button>
           </div>
         </div>
       </div>
@@ -777,12 +788,13 @@ function BrowserDownloadsPanel({ onBack }: { onBack: () => void }) {
 
 export function BrowserSettingsTab() {
   const t = useT()
+  const cookiesCopy = useBrowserCookiesText()
   const [snapshot, setSnapshot] = useState<BrowserSettingsSnapshot | null>(null)
   const snapshotRef = useRef<BrowserSettingsSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
-  const [view, setView] = useState<'main' | 'history' | 'downloads' | 'passwords' | 'autofill' | 'extensions'>('main')
+  const [view, setView] = useState<'main' | 'history' | 'cookies' | 'downloads' | 'passwords' | 'autofill' | 'extensions'>('main')
   const [importOpen, setImportOpen] = useState(false)
   const importApi = useMemo<BrowserImportUiApi>(() => ({
     discover: () => w().settingsApi.browserUse.discoverProfiles(),
@@ -962,6 +974,7 @@ export function BrowserSettingsTab() {
     )
   }
   if (view === 'history') return <BrowserHistoryPanel onBack={() => setView('main')} clearing={busy.startsWith('clear:')} onClearData={kinds => { void clearData(kinds) }} />
+  if (view === 'cookies') return <SettingsPage title={cookiesCopy('site_cookies_title')} subtitle={cookiesCopy('site_cookies_desc')}><BrowserCookiesManager onBack={() => setView('main')} /></SettingsPage>
   if (view === 'downloads') return <BrowserDownloadsPanel onBack={() => setView('main')} />
   if (view === 'passwords') return <SettingsPage title={t('browser_passwords_page_title')} subtitle={t('browser_password_manager_desc')}><button type="button" className="btn-sm" onClick={() => setView('main')}>{t('browser_settings_back')}</button>{dataApi.credentials ? <BrowserPasswordManager api={dataApi.credentials} labels={browserDataLabels(t).credentials} /> : <p role="alert">{t('browser_settings_load_failed')}</p>}</SettingsPage>
   if (view === 'autofill') return <SettingsPage title={t('browser_autofill_page_title')} subtitle={t('browser_contacts_desc')}><button type="button" className="btn-sm" onClick={() => setView('main')}>{t('browser_settings_back')}</button>{dataApi.credentials ? <BrowserAutofillSettings api={dataApi.credentials} labels={browserDataLabels(t).credentials} /> : <p role="alert">{t('browser_settings_load_failed')}</p>}</SettingsPage>
@@ -975,6 +988,7 @@ export function BrowserSettingsTab() {
         onPatch={patch}
         onClearData={kinds => { void clearData(kinds) }}
         onOpenHistory={() => setView('history')}
+        onOpenCookies={() => setView('cookies')}
         onOpenDownloads={() => setView('downloads')}
         onOpenImport={() => setImportOpen(true)}
         onOpenPasswords={() => setView('passwords')}

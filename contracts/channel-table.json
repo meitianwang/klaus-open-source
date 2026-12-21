@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 870,
+    "registeredInvoke": 872,
     "registeredPush": 100,
     "roles": 16
   },
@@ -769,6 +769,8 @@
         "settings:browser-use:chrome-reveal-extension",
         "settings:browser-use:chrome-setup",
         "settings:browser-use:clear-data",
+        "settings:browser-use:cookies",
+        "settings:browser-use:cookies-delete",
         "settings:browser-use:discover-profiles",
         "settings:browser-use:download-action",
         "settings:browser-use:downloads",

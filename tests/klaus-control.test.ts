@@ -304,7 +304,8 @@ void (async () => {
       // 866 adds `session:recovery-state` and `session:recovery-resolve` for interrupted session recovery.
       // 868 adds the two `composer:polish*` owner-composer invoke channels for draft polishing.
       // 870 adds `settings:instructions:get` and `settings:instructions:set` for the owner AGENTS.md settings editor.
-      assert.equal(channels.size, 870);
+      // 872 adds `settings:browser-use:cookies` and `settings:browser-use:cookies-delete` for per-site cookie inspection and deletion in the built-in browser partition.
+      assert.equal(channels.size, 872);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

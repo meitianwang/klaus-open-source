@@ -1361,6 +1361,10 @@ expose('klaus', {
         call('settings:browser-use:remove-origin', { kind, origin }),
       clearData: (kind?: string) =>
         call('settings:browser-use:clear-data', { kind }),
+      cookies: (options: { query?: string; activeUrl?: string } = {}) =>
+        call('settings:browser-use:cookies', options),
+      deleteCookies: (target: { site: string; cookie?: { name: string; domain: string; path: string; secure?: boolean; hostOnly?: boolean } }) =>
+        call('settings:browser-use:cookies-delete', target),
     },
     computerUse: {
       get: () => call('settings:computer-use:get'),

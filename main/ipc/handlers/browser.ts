@@ -198,6 +198,18 @@ export function registerBrowserHandlers(registry: ChannelRegistry, deps: Browser
     return deps.mutateSettings(action, fields);
   }, false);
   register('settings:browser-use:clear-data', fields => manager.clearData(typeof fields.kind === 'string' ? fields.kind : 'all'), false);
+  const assertMainCookieOwner = (context: HandlerContext): void => {
+    if (context.role !== 'main') throw new BrowserError('FORBIDDEN_CHANNEL', 'Browser cookie management is available only in the main window.');
+    if (deps.data) deps.data.owner(context.senderId);
+  };
+  register('settings:browser-use:cookies', (fields, context) => {
+    assertMainCookieOwner(context);
+    return manager.listCookies(fields);
+  }, false);
+  register('settings:browser-use:cookies-delete', (fields, context) => {
+    assertMainCookieOwner(context);
+    return manager.deleteCookies(fields);
+  }, false);
   register('settings:browser-use:choose-download-directory', () => {
     if (!deps.chooseDownloadDirectory) throw new BrowserError('unavailable', 'The download folder picker is unavailable.');
     return deps.chooseDownloadDirectory();

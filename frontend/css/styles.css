@@ -10953,6 +10953,41 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
   width: 15px;
   height: 15px;
 }
+.browser-url-field {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 28px;
+  padding-left: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+.browser-url-field:focus-within {
+  border-color: var(--accent);
+}
+.browser-url-site-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.browser-url-site-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.browser-url-site-btn:disabled {
+  color: var(--fg-quaternary);
+  opacity: 0.6;
+  cursor: default;
+}
 .browser-url-input {
   width: 100%;
   min-width: 0;
@@ -10966,6 +11001,14 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
   font-size: var(--text-small);
   padding: 0 8px;
   outline: 0;
+}
+.browser-url-field .browser-url-input {
+  flex: 1;
+  height: 26px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0 8px 0 4px;
 }
 .browser-panel-host {
   position: relative;

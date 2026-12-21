@@ -19,6 +19,8 @@ import type { BrowserUseOpenRequest } from '../../bridge/types'
 import { browserOpenGuard } from './browser-open-request'
 import { browserAddress } from '../../../contracts/browser-settings'
 import { openBrowserAnnotation, type BrowserAnnotationController } from './browser-annotation-controller'
+import { mountBrowserCookiesModal, type BrowserCookiesModalHandle } from '../pages/settings/browser-cookies'
+import { browserCookiesText } from '../i18n/browser-cookies-messages'
 
 export { noteBrowserPanelManualResize, reclampBrowserAutoWidth }
 
@@ -88,6 +90,7 @@ const artifactsPanel = document.getElementById('artifacts-panel')
 const browserToggleBtn = document.getElementById('browser-panel-toggle')
 const browserPanelHost = document.getElementById('browser-panel-host')
 const browserUrlInput = document.getElementById('browser-url-input') as HTMLInputElement | null
+const browserSiteCookiesBtn = document.getElementById('browser-site-cookies') as HTMLButtonElement | null
 const browserBackBtn = document.getElementById('browser-back') as HTMLButtonElement | null
 const browserForwardBtn = document.getElementById('browser-forward') as HTMLButtonElement | null
 const browserReloadBtn = document.getElementById('browser-reload') as HTMLButtonElement | null
@@ -123,6 +126,7 @@ interface BrowserShowRequest { scope: BrowserUseOpenRequest; isCurrent(): boolea
 let browserShowRevision = 0
 let browserOpeningRequest: BrowserShowRequest | null = null
 let browserDeferredShow: BrowserShowRequest | null = null
+let activeCookiesModal: BrowserCookiesModalHandle | null = null
 
 function deferBrowserShow(request: BrowserShowRequest): void {
   browserOverlayRestore = true
@@ -422,6 +426,7 @@ export async function showBrowserPanel(scope?: BrowserUseOpenRequest): Promise<v
 }
 
 export async function hideBrowserPanel(): Promise<void> {
+  activeCookiesModal?.close()
   clearBrowserOverlaySnapshot()
   browserOverlayEpoch++
   browserOverlayRestore = false
@@ -445,6 +450,54 @@ async function navigateBrowserToInput(urlOverride?: string): Promise<void> {
 export function initBrowserPanel(injected: BrowserPanelDeps): void {
   deps = injected
   const w = window as unknown as Record<string, unknown>
+  const syncSiteCookiesAria = () => {
+    if (browserSiteCookiesBtn) {
+      browserSiteCookiesBtn.setAttribute('aria-label', browserCookiesText('site_cookies_toolbar_aria'))
+    }
+  }
+  syncSiteCookiesAria()
+  window.addEventListener('klaus:lang-change', syncSiteCookiesAria)
+
+  let cookiesModalOpening = false
+  browserSiteCookiesBtn?.addEventListener('click', async () => {
+    if (activeCookiesModal) {
+      activeCookiesModal.close()
+      return
+    }
+    if (cookiesModalOpening) return
+    cookiesModalOpening = true
+    const mount = document.createElement('div')
+    document.body.appendChild(mount)
+    let suspended = false
+    try {
+      await (w.klausSuspendBrowserForOverlay as (() => Promise<void>) | undefined)?.()
+      suspended = true
+      const activeTabUrl = browserState?.tabs?.find(tab => tab.active)?.url || browserState?.url || ''
+      activeCookiesModal = mountBrowserCookiesModal({
+        mount,
+        activeUrl: activeTabUrl,
+        onClosed: () => {
+          activeCookiesModal = null
+          mount.remove()
+          if (suspended) {
+            suspended = false
+            void (w.klausResumeBrowserAfterOverlay as (() => Promise<void>) | undefined)?.()
+          }
+        },
+      })
+    } catch (error) {
+      activeCookiesModal = null
+      mount.remove()
+      if (suspended) {
+        suspended = false
+        await (w.klausResumeBrowserAfterOverlay as (() => Promise<void>) | undefined)?.()
+      }
+      showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      cookiesModalOpening = false
+    }
+  })
+
   let annotation: BrowserAnnotationController | undefined
   let annotationOpening = false
   let annotationAbort: AbortController | undefined

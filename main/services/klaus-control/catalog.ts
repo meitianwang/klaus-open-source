@@ -3717,6 +3717,8 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "settings:browser-use:autofill-save": "owner browser settings tab saves one autofill profile",
   "settings:browser-use:autofill-update": "owner browser settings tab updates one autofill profile",
   "settings:browser-use:choose-download-directory": "owner browser settings tab picks the download directory",
+  "settings:browser-use:cookies": "owner browser surfaces list per-site cookie metadata without values; cookies never surface to agents",
+  "settings:browser-use:cookies-delete": "owner browser surfaces delete per-site or individual built-in browser cookies",
   "settings:browser-use:discover-profiles": "owner browser settings tab discovers local browser profiles",
   "settings:browser-use:download-action": "owner browser settings tab acts on one download row",
   "settings:browser-use:downloads": "owner browser settings tab lists downloads",

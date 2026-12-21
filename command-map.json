@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 870,
+    "invokeDeclared": 872,
     "pushDeclared": 100
   },
   "rows": [
@@ -2582,6 +2582,14 @@
     },
     {
       "channel": "settings:browser-use:clear-data",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:browser-use:cookies",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:browser-use:cookies-delete",
       "kind": "invoke"
     },
     {

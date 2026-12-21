@@ -25,6 +25,7 @@ import type { Json } from '../ipc/contract';
 import { navigateForRead } from './task-operations';
 import { BROWSER_PANEL_OPEN_ACK_TIMEOUT_MS } from './panel-contract';
 import { boundedTabFavicon, cachedTabFaviconScript } from './tab-favicon';
+import { deleteBrowserCookies, listBrowserCookies, parseBrowserCookieDeleteRequest, parseBrowserCookiesQuery } from './cookies';
 import type { BrowserDataKind, BrowserDownloadAction, BrowserDownloadQuery, BrowserHistorySource, BrowserVisitSource } from '../../contracts/browser-history';
 
 export interface BrowserPage {
@@ -1255,6 +1256,18 @@ export class BrowserManager {
   historyRemove(ids: unknown): BrowserObject {
     this.data.removeVisits(ids);
     return { ok: true };
+  }
+
+  async listCookies(fields: BrowserObject = {}): Promise<BrowserObject> {
+    this.requireAvailable();
+    const query = parseBrowserCookiesQuery(fields);
+    return json(await listBrowserCookies(this.browserSession.cookies, query)) as BrowserObject;
+  }
+
+  async deleteCookies(fields: BrowserObject = {}): Promise<BrowserObject> {
+    this.requireAvailable();
+    const request = parseBrowserCookieDeleteRequest(fields);
+    return json(await deleteBrowserCookies(this.browserSession.cookies, request)) as BrowserObject;
   }
 
   downloadHistory(fields: BrowserObject = {}): BrowserObject {
