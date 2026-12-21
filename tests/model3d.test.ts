@@ -1,6 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { savedPathsFromText } from '../main/services/media';
 import type { WorkspaceStore } from '../main/services/workspaces';
 import { Model3DService } from '../main/model3d/service';
 import { model3dTools } from '../main/model3d/tools';
@@ -677,6 +679,75 @@ h.test('scene lighting presets, tone mapping, dynamic rain weather, surface wetn
   assertEqual(clearedScene.groundReflection, undefined, 'null clears groundReflection');
 
   service.releaseSession(fresh);
+});
+
+h.test('rendering in an SSH workspace publishes into the local session scratch directory without creating ./ssh: in cwd', async () => {
+  const sshSession = 'ssh-render-task';
+  const leasedRoots: string[][] = [];
+  const published: Array<{ sessionId: string; paths: string[] }> = [];
+  const sshEvents: Array<{ channel: string; data: Data }> = [];
+  const sshRoot = mkdtempSync(join(tmpdir(), 'klaus-model3d-ssh-root-'));
+  const isolatedCwd = mkdtempSync(join(tmpdir(), 'klaus-model3d-ssh-cwd-'));
+  const previousCwd = process.cwd();
+  const sshService = new Model3DService({
+    configRoot: sshRoot,
+    windowId: 42,
+    workspaces: {
+      resolveSessionDirectory: () => 'ssh://fixture@example.test/srv/app',
+      sessionDirectory: async () => 'ssh://fixture@example.test/srv/app',
+      withDirectoryOperation: async (roots, op) => { leasedRoots.push(await roots()); return op(); },
+    },
+    emit: (channel, data) => sshEvents.push({ channel, data: record(data) }),
+    enabled: () => true,
+    onPublished: (sessionId, paths) => published.push({ sessionId, paths }),
+  });
+  const sshRegistry = new ChannelRegistry();
+  registerModel3DHandlers(sshRegistry, { service: sshService });
+  try {
+    process.chdir(isolatedCwd);
+    await sshService.execute(sshSession, 'model3d_scene', { action: 'new' });
+    await sshService.execute(sshSession, 'model3d_add', { kind: 'camera' });
+    const pending = sshService.execute(sshSession, 'model3d_render', {});
+    const request = await new Promise<Data>(resolveRequest => {
+      const timer = setInterval(() => {
+        for (let i = sshEvents.length - 1; i >= 0; i--) {
+          if (sshEvents[i]!.channel === 'model3d:render-request') {
+            clearInterval(timer);
+            resolveRequest(sshEvents[i]!.data);
+            break;
+          }
+        }
+      }, 5);
+      setTimeout(() => clearInterval(timer), 2000);
+    });
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+    await sshRegistry.lookup('model3d:render-result')!({
+      role: 'main', senderId: 42, channel: 'model3d:render-result',
+      args: [{ requestId: String(request.requestId), format: 'png', data: pngBytes.toString('base64'), panelVisible: true }],
+    });
+    const rendered = toolValue(await pending);
+    const savedPath = String(rendered.path);
+    const expectedDir = join(sshRoot, 'sessions', sshSession);
+    assert(savedPath.startsWith(expectedDir + '/') || savedPath.startsWith(expectedDir + '\\'), `saved inside localScratchDir: ${savedPath}`);
+    assertEqual(savedPath.includes('ssh:'), false, 'saved path contains no ssh: segment');
+    assertEqual(Buffer.compare(readFileSync(savedPath), pngBytes), 0, 'exact rendered PNG bytes written');
+    assertEqual(JSON.stringify(leasedRoots), JSON.stringify([[expectedDir]]), 'directory lease receives local scratch path');
+    assertEqual(JSON.stringify(published), JSON.stringify([{ sessionId: sshSession, paths: [savedPath] }]), 'onPublished receives saved path');
+    assertEqual(readdirSync(isolatedCwd).length, 0, 'no ./ssh: directory created under process.cwd()');
+    const items = rendered.contentItems as Json[];
+    const textItem = String(record(items[1]).text);
+    const lines = textItem.split('\n');
+    assertEqual(lines[0], `Saved: ${savedPath}`, 'Saved: <path> stays isolated on line 1');
+    assert(/local session scratch directory/i.test(lines[1] ?? ''), 'line 2 explains local scratch storage');
+    assert(/panel is open/i.test(lines[2] ?? ''), 'line 3 retains panel visibility note');
+    assertEqual(JSON.stringify(savedPathsFromText(textItem)), JSON.stringify([savedPath]), 'single-line Saved parser extracts pure path');
+  } finally {
+    process.chdir(previousCwd);
+    sshService.releaseSession(sshSession);
+    await sshService.shutdown();
+    rmSync(sshRoot, { recursive: true, force: true });
+    rmSync(isolatedCwd, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname, 'model3d-result.json'), 'model3d').then(async code => {

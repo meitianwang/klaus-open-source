@@ -10,6 +10,7 @@ import { toolText } from '../cron-tools';
 import { AUTH_MODES } from '../model-sources';
 import type { ModelFeatureSettings } from '../model-features';
 import { object, string, type JsonObject } from '../service-types';
+import { localScratchDirPath } from '../session-init';
 import type { SubscriptionAuthService } from '../subscription-auth';
 import type { WorkspaceStore } from '../workspaces';
 import { generationArguments, GENERATION_TOOL_SPECS, LIMITS, type GeneratedFile, type GenerationContext, type GenerationInput, type GenerationTool, type MediaKind, type SourceImage } from './contract';
@@ -26,6 +27,8 @@ const BAILIAN_MEDIA_SOURCE = 'bailian';
 const MINIMAX_VIDEO_PROVIDER = 'minimax';
 /** The stored audio provider value that selects the MiniMax speech protocol. */
 const MINIMAX_AUDIO_PROVIDER = 'minimax';
+const REMOTE_WORKSPACE_MEDIA_NOTE = "Note: Stored in this computer's local session scratch directory, not on the remote SSH host.";
+const REMOTE_SOURCE_IMAGE_ERROR = 'Remote SSH paths (ssh://) cannot be used directly in source_images. Download the reference image from the remote SSH host to this computer first, then pass its local absolute path.';
 
 export interface NativeMediaConnection {
   status(signal: AbortSignal): Promise<Json>; capabilities(signal: AbortSignal): Promise<Json>;
@@ -35,7 +38,7 @@ export interface MediaGenerationDeps {
   imageFailures: Pick<ImageFailureLog, 'record'>;
   imageTrace: ImageTraceSink;
   features: Pick<ModelFeatureSettings, 'getMedia' | 'getImageSelection' | 'getVideoSelection' | 'getAudioSelection' | 'getMusicSelection'>;
-  workspaces: Pick<WorkspaceStore, 'resolveSessionDirectory' | 'withDirectoryOperation'>;
+  workspaces: Pick<WorkspaceStore, 'configRoot' | 'resolveSessionDirectory' | 'withDirectoryOperation'>;
   subscriptions: Pick<SubscriptionAuthService, 'codexAccessToken'>;
   /** The integration uses only qoder/status and qoder/generateImage named engine methods. */
   qoder: { status(signal: AbortSignal): Promise<Json>; generate(params: JsonObject, signal: AbortSignal): Promise<Json> };
@@ -294,10 +297,18 @@ export class MediaGenerationService {
       return toolText(message.slice(0, 2000), false);
     } finally { if (timer) clearTimeout(timer); }
   }
+  private resolvePublishDirectory(sessionId: string): { path: string; isRemoteWorkspace: boolean } {
+    const bound = this.deps.workspaces.resolveSessionDirectory(sessionId);
+    return bound.startsWith('ssh://')
+      ? { path: localScratchDirPath(sessionId, this.deps.workspaces.configRoot), isRemoteWorkspace: true }
+      : { path: bound, isRemoteWorkspace: false };
+  }
   private async sources(paths: string[], check: () => void): Promise<SourceImage[]> {
     const images: SourceImage[] = [];
     for (const path of paths) {
-      check(); if (!isAbsolute(path)) throw new MediaGenerationError('Source image paths must be absolute.');
+      check();
+      if (/^ssh:\/\//iu.test(path.trim())) throw new MediaGenerationError(REMOTE_SOURCE_IMAGE_ERROR);
+      if (!isAbsolute(path)) throw new MediaGenerationError('Source image paths must be absolute.');
       const canonical = await realpath(path); check();
       const file = await open(canonical, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
@@ -312,8 +323,8 @@ export class MediaGenerationService {
   }
   private publish(files: GeneratedFile[], kind: MediaKind, sessionId: string, check: () => void, onPublished?: (paths: string[]) => void): Promise<Json> {
     const workspace = this.deps.workspaces;
-    return workspace.withDirectoryOperation(async () => { check(); return [workspace.resolveSessionDirectory(sessionId)]; }, async () => {
-      check(); const path = workspace.resolveSessionDirectory(sessionId); await mkdir(path, { recursive: true }); check();
+    return workspace.withDirectoryOperation(async () => { check(); return [this.resolvePublishDirectory(sessionId).path]; }, async () => {
+      check(); const { path, isRemoteWorkspace } = this.resolvePublishDirectory(sessionId); await mkdir(path, { recursive: true }); check();
       const root = await realpath(path); check();
       const temporary: string[] = [], saved: string[] = [], visible: string[] = [];
       let committed = false;
@@ -327,11 +338,14 @@ export class MediaGenerationService {
         }
         // The engine's tool content items carry text and images only, so audio and
         // video both answer with the saved path as text rather than inline bytes; the
-        // workspace file panel previews the resulting mp3/wav/mp4.
+        // workspace file panel previews the resulting mp3/wav/mp4. Keep `Saved: <path>`
+        // isolated on the first line because transcript and history parsers read the
+        // whole line after that prefix.
+        const locationNote = isRemoteWorkspace ? `\n${REMOTE_WORKSPACE_MEDIA_NOTE}` : '';
         const result = kind === 'image' ? { success: true, contentItems: [
           ...files.map(file => ({ type: 'inputImage', imageUrl: `data:${file.mime};base64,${file.bytes.toString('base64')}` })),
-          { type: 'inputText', text: 'Saved: ' + visible.join(', ') },
-        ] } : toolText(`${kind === 'video' ? 'Video' : kind === 'music' ? 'Music' : 'Audio'} saved to ${visible[0]} (${files[0]!.bytes.length} bytes).`);
+          { type: 'inputText', text: `Saved: ${visible.join(', ')}${locationNote}` },
+        ] } : toolText(`${kind === 'video' ? 'Video' : kind === 'music' ? 'Music' : 'Audio'} saved to ${visible[0]} (${files[0]!.bytes.length} bytes).${locationNote}`);
         await Promise.all(temporary.map(path => rm(path, { force: true }))); temporary.length = 0;
         check(); committed = true;
         try { onPublished?.(visible); } catch { /* A callback failure does not undo complete user files. */ }

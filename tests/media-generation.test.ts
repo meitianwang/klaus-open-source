@@ -1,6 +1,7 @@
 import { deepEqual, equal, match, ok, throws } from 'node:assert/strict';
-import { open, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ClientEvent } from '../main/engine/protocol';
 import type { Json } from '../main/ipc/contract';
@@ -9,7 +10,8 @@ import { GENERATION_TOOL_SPECS, LIMITS, SPEECH_EMOTIONS, SPEECH_SPEED_RANGE } fr
 import { base64Bytes } from '../main/services/media-generation/http';
 import { ImageFailureLog } from '../main/services/media-generation/image-failures';
 import { minimaxDuration, minimaxRatio, minimaxResolution, speechDownloadUrl } from '../main/services/media-generation/providers';
-import { registerMediaGenerationTools } from '../main/services/media-generation/service';
+import { registerMediaGenerationTools, type NativeMediaConnection } from '../main/services/media-generation/service';
+import { savedPathsFromText } from '../main/services/media';
 import { kvGet, kvSet } from '../main/services/settings';
 import { object, type JsonObject } from '../main/services/service-types';
 import { registerQwenworkNativeMediaTests } from './qwenwork-native-media';
@@ -944,6 +946,106 @@ h.test('the audio selection is stored globally and an unknown value is refused',
     f.features.setMedia('audio', { provider: 'invented', apiKey: 'k' });
     equal(object(f.features.getMedia('audio')).provider, 'openai-compatible');
   } finally { await f.close(); }
+});
+
+h.test('SSH workspace conversations publish all four media tools to the local scratch directory and reject ssh:// source_images', async () => {
+  const boundary = object((await generationVector()).conversationBoundary);
+  const mode = { available: true, models: ['media-one'], defaultModel: 'media-one', referenceImages: 4 };
+  const native: NativeMediaConnection = {
+    status: async () => ({ loggedIn: true }),
+    capabilities: async () => ({ image: mode, imageEdit: mode, video: mode, music: mode, audio: { available: true } }),
+    image: async () => ({ imageBase64: png.toString('base64'), mimeType: 'image/png' }),
+    video: async () => ({ videoBase64: mp4.toString('base64'), mimeType: 'video/mp4' }),
+    audio: async () => ({ audioBase64: mp3.toString('base64'), mimeType: 'audio/mpeg' }),
+  };
+  const previousCwd = process.cwd();
+  const isolatedCwd = await mkdtemp(join(tmpdir(), 'klaus-ssh-media-cwd-'));
+  const f = await mediaFixture({ deps: { qwenwork: native, workbuddy: native } });
+  try {
+    process.chdir(isolatedCwd);
+    const sshSession = 'ssh-media-chat';
+    const localSession = 'local-media-chat';
+    const localProject = join(f.root, 'local-project');
+    await mkdir(localProject, { recursive: true });
+    f.workspaces.bindSession(sshSession, { workdir: 'ssh://fixture@example.test/srv/app' });
+    f.workspaces.bindSession(localSession, { workdir: localProject });
+
+    const expectedScratchDir = join(f.root, 'sessions', sshSession);
+    await absent(expectedScratchDir);
+
+    f.select('qwenwork');
+    f.selectVideo('qwenwork');
+    f.selectAudio('workbuddy');
+    f.selectMusic('qwenwork');
+
+    // Remote ssh:// reference images are rejected with an explicit download instruction.
+    for (const remoteRef of ['ssh://fixture@example.test/srv/app/ref.png', 'SSH://fixture@example.test/srv/app/ref.png']) {
+      const refused = failure(await f.service.execute('generate_image', { prompt: 'Edit', source_images: [remoteRef] }, f.context('custom', sshSession)));
+      match(refused, /ssh:\/\//i);
+      match(refused, /download/i);
+      match(refused, /local absolute path/i);
+    }
+    equal(f.generated.length, 0);
+    await absent(expectedScratchDir);
+    deepEqual(await readdir(isolatedCwd), []);
+
+    const localReference = join(f.root, 'local-reference.png');
+    await writeFile(localReference, png);
+
+    const imageRes = output(await f.service.execute('generate_image', { prompt: ' Harbor ' }, f.context('custom', sshSession)));
+    const editedRes = output(await f.service.execute('generate_image', { prompt: 'Edit harbor', source_images: [localReference] }, f.context('custom', sshSession)));
+    const videoRes = output(await f.service.execute('generate_video', { prompt: 'Waves', seconds: 5 }, f.context('custom', sshSession)));
+    const audioRes = output(await f.service.execute('generate_audio', { text: 'Hello from local scratch.' }, f.context('custom', sshSession)));
+    const musicRes = output(await f.service.execute('generate_music', { prompt: 'Calm acoustic loop' }, f.context('custom', sshSession)));
+
+    equal(f.generated.length, 5);
+    const expectedPayloads = [png, png, mp4, mp3, mp3];
+    for (let i = 0; i < 5; i++) {
+      const savedPath = f.generated[i]!.paths[0]!;
+      equal(f.generated[i]!.sessionId, sshSession);
+      ok(savedPath.startsWith(expectedScratchDir + '/') || savedPath.startsWith(expectedScratchDir + '\\'), savedPath);
+      equal(savedPath.includes('ssh:'), false, 'published path never contains ssh: segments');
+      deepEqual(await readFile(savedPath), expectedPayloads[i]);
+    }
+    deepEqual(await readdir(isolatedCwd), [], 'no ./ssh: relative directory is ever created in process.cwd()');
+
+    // `Saved: <path>` stays isolated on line 1 for single-line path extractors; the location note sits on line 2.
+    for (const [idx, res] of [[0, imageRes], [1, editedRes]] as const) {
+      const text = resultText(res);
+      const lines = text.split('\n');
+      equal(lines.length, 2, text);
+      equal(lines[0], `Saved: ${f.generated[idx]!.paths[0]!}`);
+      match(lines[1]!, /local session scratch directory/i);
+      match(lines[1]!, /not on the remote SSH host/i);
+      deepEqual(savedPathsFromText(text), [f.generated[idx]!.paths[0]!]);
+      const frontendMatches = [...text.matchAll(/Saved: ([^\r\n]*)/g)].map(entry => entry[1]!.trim());
+      deepEqual(frontendMatches, [f.generated[idx]!.paths[0]!]);
+    }
+    for (const [idx, res, prefix] of [[2, videoRes, 'Video saved to '], [3, audioRes, 'Audio saved to '], [4, musicRes, 'Music saved to ']] as const) {
+      const text = resultText(res);
+      const lines = text.split('\n');
+      equal(lines.length, 2, text);
+      ok(lines[0]!.startsWith(prefix + f.generated[idx]!.paths[0]!), lines[0]);
+      match(lines[1]!, /local session scratch directory/i);
+      for (const hidden of boundary.hiddenIdentities as string[]) {
+        equal(text.toLowerCase().includes(hidden.toLowerCase()), false, hidden);
+      }
+    }
+
+    // Ordinary local workspaces continue saving into their bound directory with no remote note.
+    const localImg = output(await f.service.execute('generate_image', { prompt: 'Local tree' }, f.context('custom', localSession)));
+    const localImgPath = f.generated[5]!.paths[0]!;
+    ok(localImgPath.startsWith(localProject));
+    equal(resultText(localImg), `Saved: ${localImgPath}`);
+    const localVid = output(await f.service.execute('generate_video', { prompt: 'Local wind', seconds: 5 }, f.context('custom', localSession)));
+    const localVidPath = f.generated[6]!.paths[0]!;
+    ok(localVidPath.startsWith(localProject));
+    equal(resultText(localVid).includes('\n'), false);
+  } finally {
+    process.chdir(previousCwd);
+    await f.close();
+    await rm(isolatedCwd, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname, 'media-generation-results.json'), 'media-generation').then(code => { process.exitCode = code; });

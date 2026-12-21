@@ -1,10 +1,13 @@
 import { kvSet } from '../main/services/settings';
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SessionArtifactPaths } from '../main/services/artifact-paths';
 import { BotsService } from '../main/services/bots';
 import { MediaFiles } from '../main/services/media-files';
 import { createConversationMediaLifecycle, createConversationMediaScope } from '../main/services/media-scope';
+import { localScratchDir } from '../main/services/session-init';
 import { mobileMediaPreview } from '../main/services/mobile/previews';
 import { mobileFixture } from './mobile-fixture';
 import { sessionVisualizationsDir } from '../main/services/visualizations';
@@ -399,6 +402,135 @@ h.test('shared media pool serves pooled images across local, deleted-workdir, SS
     await expectRefused('deleted-workdir-session', nonMediaInPool, 'non-media file inside media pool is refused');
     await expectRefused('deleted-workdir-session', outsideSecret, 'file outside media pool stays refused when workdir is missing');
     await expectRefused(`__draft_project__:${root}`, pooledPng, 'draft workspace scope cannot read shared media pool');
+  } finally {
+    files.close();
+    media.close();
+  }
+});
+
+h.test('SSH conversations preview own localScratchDir media (.png, .mp4, .mp3, .wav) and onPublished ledger entries locally without widening scope', async () => {
+  // Keep configRoot un-canonicalized on macOS (/var/folders -> /private/var/folders)
+  // to exercise realpath normalization across both FileService and MediaFiles.
+  const root = await mkdtemp(join(tmpdir(), 'klaus-ssh-scratch-scope-'));
+  roots.push(root);
+  const pngBytes = Buffer.from(PNG_FIXTURE_BASE64, 'base64');
+  const mp4Bytes = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(12)]);
+  const mp3Bytes = Buffer.concat([Buffer.from([0xff, 0xfb, 0x90, 0x64]), Buffer.alloc(24)]);
+  const wavBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WAVE'), Buffer.alloc(8)]);
+
+  const ownScratch = localScratchDir('ssh-owner', root);
+  const foreignScratch = localScratchDir('ssh-foreign', root);
+  const unpreparedScratch = localScratchDir('ssh-unprepared', root);
+  const outsideDir = join(root, 'outside');
+  await mkdir(outsideDir, { recursive: true });
+
+  const ownPng = join(ownScratch, 'render.png');
+  const ownMp4 = join(ownScratch, 'clip.mp4');
+  const ownMp3 = join(ownScratch, 'speech.mp3');
+  const ownWav = join(ownScratch, 'music.wav');
+  const ownJson = join(ownScratch, 'notes.json');
+  const foreignPng = join(foreignScratch, 'foreign.png');
+  const unpreparedPng = join(unpreparedScratch, 'unprepared.png');
+  const outsidePng = join(outsideDir, 'outside.png');
+  const publishedPng = join(outsideDir, 'published-by-ledger.png');
+
+  await writeFile(ownPng, pngBytes);
+  await writeFile(ownMp4, mp4Bytes);
+  await writeFile(ownMp3, mp3Bytes);
+  await writeFile(ownWav, wavBytes);
+  await writeFile(ownJson, '{"secret":true}');
+  await writeFile(foreignPng, pngBytes);
+  await writeFile(unpreparedPng, pngBytes);
+  await writeFile(outsidePng, pngBytes);
+  await writeFile(publishedPng, pngBytes);
+  const escapeLink = fileAlias(outsidePng, join(ownScratch, 'escape.png'));
+
+  const workspaces = new WorkspaceStore({
+    configRoot: root,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  workspaces.bindSession('ssh-owner', { workdir: 'ssh://fixture@example.test/srv/app' });
+  workspaces.bindSession('ssh-foreign', { workdir: 'ssh://fixture@example.test/srv/foreign' });
+  workspaces.bindSession('ssh-unprepared', { workdir: 'ssh://fixture@example.test/srv/unprepared' });
+
+  const artifactPaths = new SessionArtifactPaths({ canonicalize: path => realpathSync(path) });
+  // Simulate runtime.ts wiring `onPublished: (id, paths) => artifactPaths.recordMany(id, paths)`.
+  artifactPaths.recordMany('ssh-owner', [publishedPng]);
+
+  const scope = createConversationMediaScope({
+    configRoot: root,
+    prepareSessionMedia: async id => id !== 'ssh-unprepared',
+    resolveSessionDirectory: id => workspaces.resolveSessionDirectory(id),
+    extraRoots: id => workspaces.extraRoots(id),
+    producedBySession: (path, id) => artifactPaths.has(id, path),
+  });
+  const media = new MediaFiles(scope);
+  let sshTouched = false;
+  const sshFiles = {
+    listDir: async () => { sshTouched = true; throw new Error('unexpected ssh listDir'); },
+    stat: async () => { sshTouched = true; throw new Error('unexpected ssh stat'); },
+    read: async () => { sshTouched = true; throw new Error('unexpected ssh read'); },
+  } as unknown as import('../main/services/ssh-files').SshFileService;
+  const files = registerFileHandlers(new ChannelRegistry(), {
+    workspaces,
+    push: () => {},
+    openPath: async () => {},
+    revealPath: async () => {},
+    trashPath: async () => {},
+    openPreviewWindow: async () => {},
+    requestSession: async () => ({}),
+    mediaScope: scope,
+    producedBySession: (path, id) => artifactPaths.has(id, path),
+    toFileUrl: (path, sessionId) => media.grant(path, sessionId),
+    sshOwner: () => 1,
+    sshFiles,
+  });
+
+  try {
+    for (const [filePath, expectedBytes] of [
+      [ownPng, pngBytes],
+      [ownMp4, mp4Bytes],
+      [ownMp3, mp3Bytes],
+      [ownWav, wavBytes],
+    ] as const) {
+      const grant = await files.artifactFileUrl({ sessionId: 'ssh-owner', filePath }) as { ok?: boolean; url?: string; error?: string };
+      assert(grant.ok && grant.url, `SSH conversation previews ${filePath}: ${grant.error || 'missing URL'}`);
+      assertEqual(sshTouched, false, `local scratch preview for ${filePath} never touches SSH`);
+      const response = await media.respond(new Request(grant.url!));
+      assertEqual(response.status, 200, `klaus-media serves ${filePath}`);
+      assertEqual(Buffer.compare(Buffer.from(await response.arrayBuffer()), expectedBytes), 0, `exact bytes for ${filePath}`);
+      assertEqual(await files.previewFilePath('ssh-owner', filePath), await realpath(filePath), `turn-end preview path resolves ${filePath}`);
+    }
+
+    // Remote SSH workspace paths remain rejected by local previewFilePath.
+    let remoteRejected = false;
+    try { await files.previewFilePath('ssh-owner', '/srv/app/remote.png'); } catch { remoteRejected = true; }
+    assertEqual(remoteRejected, true, 'remote SSH path is still rejected by local previewFilePath');
+
+    // `onPublished` -> `SessionArtifactPaths` authorizes the exact published file for the owning session only.
+    const ledgerUrl = await media.grant(publishedPng, 'ssh-owner');
+    assertEqual((await media.respond(new Request(ledgerUrl))).status, 200, 'onPublished ledger admits owning session');
+    assertEqual(await scope(await realpath(publishedPng), 'ssh-foreign'), false, 'onPublished ledger stays isolated per session');
+
+    const expectBlocked = async (sessionId: string, filePath: string, expectedDirectStatus: number, label: string) => {
+      try {
+        const res = await files.artifactFileUrl({ sessionId, filePath }) as { ok?: boolean };
+        assert(!res.ok, label);
+      } catch {
+        // Hard IpcHandlerError refusal (e.g. path outside remote workspace) is also valid denial.
+      }
+      const direct = await media.respond(new Request(`klaus-media://localhost/${Buffer.from(filePath).toString('base64url')}?s=${encodeURIComponent(sessionId)}`));
+      assertEqual(direct.status, expectedDirectStatus, `${label} (direct protocol)`);
+    };
+
+    await expectBlocked('ssh-owner', foreignPng, 403, 'cross-session localScratchDir media is refused');
+    await expectBlocked('ssh-owner', escapeLink, 403, 'symlink escaping localScratchDir is refused');
+    await expectBlocked('ssh-owner', ownJson, 404, 'non-media file inside localScratchDir is refused');
+    await expectBlocked('ssh-owner', outsidePng, 403, 'arbitrary external local file is refused');
+    await expectBlocked('ssh-unprepared', unpreparedPng, 403, 'unprepared SSH session cannot read localScratchDir');
+    assertEqual(sshTouched, false, 'refused local paths never trigger SSH transport');
   } finally {
     files.close();
     media.close();

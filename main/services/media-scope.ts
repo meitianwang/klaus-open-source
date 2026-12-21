@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { goalOwnedRoot } from '../sessions/goal-objectives';
 import { isDraftWorkspaceScopeId, pathInside } from './workspaces';
+import { localScratchDirPath } from './session-init';
 import { sessionVisualizationsDir } from './visualizations';
 
 export interface ConversationMediaScopeDeps {
@@ -27,6 +28,11 @@ async function pathMatchesRoots(path: string, roots: readonly string[]): Promise
   return false;
 }
 
+function sshLocalScratchRoot(deps: ConversationMediaScopeDeps, sessionId: string, bound: string): string[] {
+  if (!sessionId || sessionId.startsWith('__') || isDraftWorkspaceScopeId(sessionId) || !bound.startsWith('ssh://')) return [];
+  try { return [localScratchDirPath(sessionId, deps.configRoot)]; } catch { return []; }
+}
+
 function candidateAssociatedRoots(deps: ConversationMediaScopeDeps, associatedId: string): string[] {
   const roots = [
     goalOwnedRoot(deps.configRoot, associatedId),
@@ -34,7 +40,10 @@ function candidateAssociatedRoots(deps: ConversationMediaScopeDeps, associatedId
     join(deps.configRoot, 'widgets', associatedId),
     sessionVisualizationsDir(deps.configRoot, associatedId),
   ];
-  try { roots.push(deps.resolveSessionDirectory(associatedId)); } catch { /* Unbound or malformed IDs add no root. */ }
+  try {
+    const bound = deps.resolveSessionDirectory(associatedId);
+    roots.push(bound, ...sshLocalScratchRoot(deps, associatedId, bound));
+  } catch { /* Unbound or malformed IDs add no root. */ }
   try { roots.push(...deps.extraRoots(associatedId)); } catch { /* Optional extra roots may be absent. */ }
   return roots;
 }
@@ -55,8 +64,10 @@ export function createConversationMediaScope(deps: ConversationMediaScopeDeps) {
     if (sessionId) roots.push(goalOwnedRoot(deps.configRoot, sessionId));
     const primaryPrepared = Boolean(sessionId) && await deps.prepareSessionMedia(sessionId);
     if (primaryPrepared) {
+      const bound = deps.resolveSessionDirectory(sessionId);
       roots.push(
-        deps.resolveSessionDirectory(sessionId),
+        bound,
+        ...sshLocalScratchRoot(deps, sessionId, bound),
         ...deps.extraRoots(sessionId),
         join(deps.configRoot, 'uploads'),
         remotePreviewSessionDir(deps.configRoot, sessionId),

@@ -113,6 +113,16 @@ describe('show_widget snapshots and restricted media', () => {
       await assert.rejects(f.service.run({ title: 'Template', mode: 'patch', old_html: 'missing', new_html: 'b' }, sessionId, 'bad-6'))
       result(await f.service.run({ title: 'Repeated', widget_code: '<b>same</b><b>same</b>' }, sessionId, 'repeat-1'))
       await assert.rejects(f.service.run({ title: 'Repeated', mode: 'patch', old_html: 'same', new_html: 'other' }, sessionId, 'repeat-2'))
+
+      // An SSH-bound workdir cannot resolve relative project widget paths via cwd,
+      // while absolute skill widget templates remain authorized.
+      const sshWidgets = new WidgetService(f.root, () => 'ssh://fixture@example.test/srv/app')
+      await assert.rejects(
+        sshWidgets.run({ title: 'RemoteRelative', widget_path: 'card.html' }, sessionId, 'ssh-rel-1'),
+        /Invalid widget project directory/,
+      )
+      const sshSkill = result(await sshWidgets.run({ title: 'RemoteSkill', widget_path: skillTemplate }, sessionId, 'ssh-skill-1'))
+      assert.match(await readFile(sshSkill.path, 'utf8'), /Skill widget/)
     } finally { await f.close() }
   })
 

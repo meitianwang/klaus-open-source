@@ -523,10 +523,14 @@ export function sessionDir(rendererId: string, configRoot: string = configRootFr
  * path model only understands local absolute paths, so a remote binding is
  * served to it through the host's remote_* tools instead of as a cwd.
  */
-export function localScratchDir(rendererId: string, configRoot: string = configRootFrom()): string {
+export function localScratchDirPath(rendererId: string, configRoot: string = configRootFrom()): string {
   const safe = rendererId.startsWith('__') ? '__klaus__' : rendererId.replace(/[^a-zA-Z0-9_-]/gu, '_');
   if (!safe) throw new Error('A session ID is required');
-  const directory = join(configRoot, 'sessions', safe);
+  return join(configRoot, 'sessions', safe);
+}
+
+export function localScratchDir(rendererId: string, configRoot: string = configRootFrom()): string {
+  const directory = localScratchDirPath(rendererId, configRoot);
   mkdirSync(directory, { recursive: true });
   return directory;
 }

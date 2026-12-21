@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { HandlerContext } from '../ipc/registry';
 import type { Json } from '../ipc/contract';
 import type { WorkspaceStore } from '../services/workspaces';
+import { localScratchDirPath } from '../services/session-init';
 import { VisualCapabilityServer } from '../visuals/capability-server';
 import { message, record, text, type Data } from '../visuals/data';
 import { object, string } from '../services/service-types';
@@ -48,6 +49,7 @@ export interface Model3DServiceOptions {
   emit(channel: string, payload: Json): void;
   enabled?(): boolean;
   renderTimeoutMs?: number;
+  onPublished?: (sessionId: string, paths: string[]) => void;
 }
 
 interface PendingRender {
@@ -928,13 +930,16 @@ export class Model3DService {
       throw new Error('The 3D task was released while rendering.');
     }
     if (bytes.length > MAX_RENDER_BYTES) throw new Error('The render exceeded 64 MiB and was not published.');
-    const directory = await this.options.workspaces.sessionDirectory(sessionId);
+    const bound = await this.options.workspaces.sessionDirectory(sessionId);
+    const isRemoteWorkspace = bound.startsWith('ssh://');
+    const directory = isRemoteWorkspace ? localScratchDirPath(sessionId, this.options.configRoot) : bound;
     const name = `model3d-render-${Date.now()}-${randomUUID().slice(0, 8)}.${format}`;
     const visible = join(directory, name);
     await this.options.workspaces.withDirectoryOperation(async () => [directory], async () => {
       await mkdir(directory, { recursive: true });
       await writeFile(visible, bytes, { mode: 0o600 });
     });
+    try { this.options.onPublished?.(sessionId, [visible]); } catch { /* A notification failure does not undo a completed render. */ }
     // The render succeeded off-screen regardless of whether the user is looking at
     // the panel. Reporting that distinction back is what keeps the agent honest:
     // a valid image file is not evidence the panel is open, and saying "orbit it
@@ -942,6 +947,9 @@ export class Model3DService {
     const panelNote = rendered.panelVisible
       ? 'The 3D panel is open and showing this scene.'
       : 'The 3D panel is NOT open, so the user cannot see the scene; they only have this image. Tell them how to open the panel instead of claiming it is already visible.';
+    const locationNote = isRemoteWorkspace
+      ? "\nNote: Stored in this computer's local session scratch directory, not on the remote SSH host."
+      : '';
     return {
       path: visible,
       saved: visible,
@@ -950,7 +958,7 @@ export class Model3DService {
       // and the Files panel lists it.
       contentItems: [
         { type: 'inputImage', imageUrl: `data:${format === 'png' ? 'image/png' : 'image/jpeg'};base64,${bytes.toString('base64')}` },
-        { type: 'inputText', text: `Saved: ${visible}\n${panelNote}` },
+        { type: 'inputText', text: `Saved: ${visible}${locationNote}\n${panelNote}` },
       ],
     } as Json;
   }

@@ -2,6 +2,9 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Json } from '../main/ipc/contract';
+import { ChannelRegistry } from '../main/ipc/registry';
+import { registerSessionHandlers } from '../main/ipc/handlers/sessions';
+import { WorkspaceStore } from '../main/services/workspaces';
 import { attachedReferencePaths, defaultExportFileName, editPrepareFromRow, exportThread, planEditResend, renderThreadText, resolveEditTarget, userMessageUuidForTurn, withoutAttachedReferenceBlock } from '../main/sessions/lifecycle';
 import { Harness, assert, assertDeepEqual, assertEqual, assertRejects } from './harness';
 
@@ -397,6 +400,57 @@ h.test('mid-turn steers, question answers, additional context, and same-turn row
   assert(typeof legacyRewindT2 !== 'string', 'legacy history rewind plan succeeds without turnIds');
   if (typeof legacyRewindT2 === 'string') return;
   assertEqual(legacyRewindT2.numTurns, 1, 'legacy history without turnIds does not overcount steers/qa/context');
+});
+
+h.test('session:export suggests the local session scratch directory instead of an ssh:// URI for SSH-bound conversations', async () => {
+  const configRoot = await mkdtemp(join(tmpdir(), 'klaus-export-ssh-root-'));
+  const isolatedCwd = await mkdtemp(join(tmpdir(), 'klaus-export-ssh-cwd-'));
+  const previousCwd = process.cwd();
+  try {
+    process.chdir(isolatedCwd);
+    const workspaces = new WorkspaceStore({
+      configRoot,
+      push: () => {},
+      onSessionWorkdirChanged: () => {},
+      pickDirectory: async () => null,
+    });
+    const sessionId = 'ssh-export-session';
+    workspaces.bindSession(sessionId, { workdir: 'ssh://fixture@example.test/srv/app' });
+    let suggestedPath = '';
+    const destination = join(configRoot, 'exported-ssh-thread.txt');
+    const registry = new ChannelRegistry();
+    registerSessionHandlers(registry, {
+      sessions: {
+        exportMessages: async (id: string) => {
+          assertEqual(id, sessionId, 'export reads the requested session');
+          return messages('remote deployment check');
+        },
+        directory: (id: string) => workspaces.sessionDirectory(id),
+      } as never,
+      state: {} as never,
+      events: {} as never,
+      configRoot,
+      chooseExportPath: async defaultPath => {
+        suggestedPath = defaultPath;
+        return destination;
+      },
+    });
+    const result = await registry.lookup('session:export')!({
+      channel: 'session:export',
+      role: 'main',
+      senderId: 1,
+      args: [{ sessionId }],
+    }) as { ok: boolean; filePath: string };
+    assert(result.ok, 'session:export completes for SSH session');
+    assertEqual(suggestedPath, join(configRoot, 'sessions', sessionId, 'remote-deployment-check.txt'), 'default save dialog path points to localScratchDir');
+    assertEqual(suggestedPath.includes('ssh:'), false, 'suggested export path never contains an ssh: colon segment');
+    assertEqual(await readFile(destination, 'utf8'), 'User:\nremote deployment check\n\nAssistant:\nanswer remote deployment check', 'exported transcript bytes match');
+    assertDeepEqual(await readdir(isolatedCwd), [], 'no ./ssh: directory is created in process.cwd()');
+  } finally {
+    process.chdir(previousCwd);
+    await rm(configRoot, { recursive: true, force: true });
+    await rm(isolatedCwd, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(__dirname,'session-lifecycle-result.json'),'session-lifecycle').then(code=>{process.exitCode=code;});

@@ -7,7 +7,7 @@ import type { HostState } from '../../services/host-state';
 import type { SessionService } from '../../sessions/service';
 import type { SessionEventPump } from '../../sessions/events';
 import { exportThread } from '../../sessions/lifecycle';
-import { sessionDir } from '../../services/session-init';
+import { localScratchDir } from '../../services/session-init';
 import { kvGet, kvSet, isFailure } from '../../services/settings';
 import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions, serializeSidebarUnreadSessions } from '../../../shared/sidebar-preferences';
 import { emptyInterruptedRecoverySnapshot, type InterruptedRecoverySnapshot, type RecoveryResolveRequest, type RecoveryResolveResult } from '../../../contracts/session-recovery';
@@ -185,7 +185,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
           await mkdir(directory, { recursive: true, mode: 0o700 }); context.assertCurrent?.();
           return join(directory, basename(defaultPath));
         } : deps.chooseExportPath,
-        directory: async () => { const path = await sessions.directory(id); return path.startsWith('ssh://') ? sessionDir(id, deps.configRoot) : path; } });
+        directory: async () => { const path = await sessions.directory(id); return path.startsWith('ssh://') ? localScratchDir(id, deps.configRoot) : path; } });
     },
     'chat:rewind-from': context => {
       const value = payload(context); return sessions.rewind(requiredString(value, 'sessionId'), typeof value.messageUuid === 'string' ? value.messageUuid : '', 'conversation', false, typeof value.turnId === 'string' ? value.turnId : '');

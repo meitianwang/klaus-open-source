@@ -2010,6 +2010,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (channel === 'model3d:render-request') sendToMainWindow(sessionMainWindow(string(object(value)?.sessionId)), channel, value);
       else emit(channel, value);
     }, enabled: () => model3dEnabled,
+    onPublished: (sessionId, paths) => artifactPaths.recordMany(sessionId, paths),
   });
   early.add(() => model3d.shutdown());
   registerModel3DHandlers(registry, { service: model3d });
@@ -2818,6 +2819,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     trae: createTraeMediaFacade(() => sessions.engine()),
     minimax: createMinimaxMediaFacade(() => sessions.engine()),
     bailian: createBailianMediaFacade(() => sessions.engine()),
+    onPublished: (sessionId, paths) => artifactPaths.recordMany(sessionId, paths),
   });
   early.add(() => mediaGeneration?.close());
   registerMediaGenerationTools(dynamicTools, mediaGeneration, (_name, engineId, signal) => {

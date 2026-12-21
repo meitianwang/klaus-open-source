@@ -114,7 +114,7 @@ export class WidgetService {
     // A remote workdir cannot supply a local project root. Absolute skill
     // templates still have their own independent authorization below.
     const roots = [join(this.configRoot, 'skills')]
-    if (!isSpecialLocalPath(workdir)) roots.unshift(join(workdir, '.klaus', 'widgets'))
+    if (!workdir.startsWith('ssh://') && !isSpecialLocalPath(workdir)) roots.unshift(join(workdir, '.klaus', 'widgets'))
     else if (!isAbsolute(value)) throw new Error('Invalid widget project directory.')
     const candidate = isAbsolute(value) ? value : resolve(workdir, value)
     const realFile = await realpath(candidate)

@@ -27,6 +27,7 @@ import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
 import { object, string, errorMessage, type JsonObject, type ServicePush } from './service-types';
 import { isDraftWorkspaceScopeId, normalizeProjectPath, pathInside, WorkspaceStore } from './workspaces';
+import { localScratchDirPath } from './session-init';
 import { sessionVisualizationsDir } from './visualizations';
 import { readInlineVisPage } from './inline-vis-read';
 import { containRemote, type SshFileService, type SshWorkdir } from './ssh-files';
@@ -184,10 +185,10 @@ export class FileService {
     if (this.closed) throw new IpcHandlerError('SERVICE_CLOSED', 'The file service is closed');
     try {
       const windows = (this.deps.platform ?? process.platform) === 'win32';
-      const filePath = string(payload.filePath);
+      const sessionId = string(payload.sessionId), filePath = string(payload.filePath);
       // SSH targets use POSIX names and must not be probed by a local directory lease.
       const remoteFile = windows && /^\/(?![\\/]|\?{1,2}[\\/])/.test(filePath)
-        && !!this.remoteOf(payload) && !this.isLocalPooledMediaPath(filePath);
+        && !!this.remoteOf(payload) && !await this.isLocalReadonlyRemoteBypass(sessionId, filePath);
       if (windows && !remoteFile && [filePath, string(payload.previewPath), string(payload.newName)].some(isSpecialWindowsPath)) {
         throw new FileRefusal('invalid path');
       }
@@ -221,21 +222,43 @@ export class FileService {
     if (!READONLY_EXTENSIONS.has(extname(path).slice(1).toLowerCase())) return false;
     return pathInside(path, join(this.deps.workspaces.configRoot, 'media'));
   }
-  private async checkedPooledMedia(sessionId: string, path: string): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
-    const mediaDir = join(this.deps.workspaces.configRoot, 'media');
+  private sshSessionLocalScratchDir(sessionId: string): string | null {
+    if (!sessionId || sessionId.startsWith('__') || isDraftWorkspaceScopeId(sessionId)) return null;
+    try {
+      const bound = this.deps.workspaces.resolveSessionDirectory(sessionId);
+      return bound.startsWith('ssh://') ? localScratchDirPath(sessionId, this.deps.workspaces.configRoot) : null;
+    } catch {
+      return null;
+    }
+  }
+  private async isLocalSshScratchMediaPath(sessionId: string, path: string): Promise<boolean> {
+    if (!this.deps.mediaScope || !path || path.includes('\0') || !isAbsolute(path)) return false;
+    if (!READONLY_EXTENSIONS.has(extname(path).slice(1).toLowerCase())) return false;
+    const scratchDir = this.sshSessionLocalScratchDir(sessionId);
+    if (!scratchDir) return false;
+    if (pathInside(path, scratchDir)) return true;
+    try { return pathInside(path, await realpath(scratchDir)); } catch { return false; }
+  }
+  private async isLocalReadonlyRemoteBypass(sessionId: string, path: string): Promise<boolean> {
+    return this.isLocalPooledMediaPath(path) || await this.isLocalSshScratchMediaPath(sessionId, path);
+  }
+  private async checkedLocalReadonlyMediaRoot(sessionId: string, path: string, dir: string): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
     let realPath: string;
     try { realPath = await realpath(path); } catch (error) {
       if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new FileRefusal('file not found');
       throw error;
     }
-    let realMediaDir: string;
-    try { realMediaDir = await realpath(mediaDir); } catch {
+    let realDir: string;
+    try { realDir = await realpath(dir); } catch {
       throw new FileRefusal('path outside preview scope');
     }
-    if (!pathInside(realPath, realMediaDir) || !this.deps.mediaScope || !await this.deps.mediaScope(realPath, sessionId)) {
+    if (!pathInside(realPath, realDir) || !this.deps.mediaScope || !await this.deps.mediaScope(realPath, sessionId)) {
       throw new FileRefusal('path outside preview scope');
     }
-    return { root: realMediaDir, scopeRoot: realMediaDir, path: resolve(path), realPath, sessionId };
+    return { root: realDir, scopeRoot: realDir, path: resolve(path), realPath, sessionId };
+  }
+  private checkedPooledMedia(sessionId: string, path: string): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
+    return this.checkedLocalReadonlyMediaRoot(sessionId, path, join(this.deps.workspaces.configRoot, 'media'));
   }
   private async checked(payload: JsonObject, preview = false): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
     const sessionId = string(payload.sessionId), path = string(payload.filePath);
@@ -250,8 +273,12 @@ export class FileService {
       if (preview && this.isLocalPooledMediaPath(path)) return this.checkedPooledMedia(sessionId, path);
       throw error;
     }
-    if (preview && root.startsWith('ssh://') && this.isLocalPooledMediaPath(path)) {
-      return this.checkedPooledMedia(sessionId, path);
+    if (preview && root.startsWith('ssh://')) {
+      if (this.isLocalPooledMediaPath(path)) return this.checkedPooledMedia(sessionId, path);
+      const scratchDir = this.sshSessionLocalScratchDir(sessionId);
+      if (scratchDir && await this.isLocalSshScratchMediaPath(sessionId, path)) {
+        return this.checkedLocalReadonlyMediaRoot(sessionId, path, scratchDir);
+      }
     }
     // Every folder the session's workspace spans is in scope; a plain session
     // has exactly one.
@@ -1031,8 +1058,8 @@ export class FileService {
   }
   artifactFileUrl(payload: JsonObject): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
-      const filePath = string(payload.filePath);
-      const remote = this.isLocalPooledMediaPath(filePath) ? null : this.remoteOf(payload);
+      const sessionId = string(payload.sessionId), filePath = string(payload.filePath);
+      const remote = await this.isLocalReadonlyRemoteBypass(sessionId, filePath) ? null : this.remoteOf(payload);
       if (remote) return this.remoteArtifactUrl(remote, payload);
       const checked = await this.checked(payload, true);
       const info = await stat(checked.realPath);
@@ -1108,7 +1135,9 @@ export class FileService {
    */
   async previewFilePath(sessionId: string, filePath: string): Promise<string> {
     const result = await this.run({ sessionId, filePath }, async (): Promise<Json> => {
-      if (this.remoteOf({ sessionId, filePath })) return { error: 'This file lives on another computer.' };
+      if (!await this.isLocalReadonlyRemoteBypass(sessionId, filePath) && this.remoteOf({ sessionId, filePath })) {
+        return { error: 'This file lives on another computer.' };
+      }
       const checked = await this.checked({ sessionId, filePath }, true);
       if (!(await stat(checked.realPath)).isFile()) return { error: 'not a file' };
       return { ok: true, filePath: checked.realPath };
@@ -1119,7 +1148,10 @@ export class FileService {
   }
   openArtifactDefaultApp(payload: JsonObject): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
-      if (this.remoteOf(payload)) throw new IpcHandlerError('REMOTE_WORKSPACE', 'This file lives on another computer; it cannot be opened by this one’s Finder.');
+      const sessionId = string(payload.sessionId), filePath = string(payload.filePath);
+      if (!await this.isLocalReadonlyRemoteBypass(sessionId, filePath) && this.remoteOf(payload)) {
+        throw new IpcHandlerError('REMOTE_WORKSPACE', 'This file lives on another computer; it cannot be opened by this one’s Finder.');
+      }
       const checked = await this.checked(payload, true);
       if (!(await stat(checked.realPath)).isFile()) return { error: 'not a file' };
       await this.deps.openPath(checked.realPath);
