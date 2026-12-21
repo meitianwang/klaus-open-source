@@ -23,7 +23,7 @@ import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
 import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
 import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
 import { sanitizeMobilePushLabel, sanitizeMobilePushPreviewText, type MobilePushKind, type MobilePushPermissionPreview } from './push';
-import { mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, MobileSettingsStore, type MobileSettings } from './settings';
+import { mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, relayURL, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
 import { MobileTaskStreams, taskCursor } from './task-stream';
 import { REMOTE_THREAD_OPERATIONS, type RemoteThreadOperation } from '../remote-thread-client';
@@ -51,7 +51,7 @@ export interface MobileBridgeDeps {
   friendRevoked?: (friendshipId: string) => Promise<void>;
   friendConnected?: () => void;
   friendDisconnected?: () => void;
-  configRoot: string; relayURL: string | (() => string); dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
+  configRoot: string; serverURL?: string | (() => string); relayURL: string | (() => string); dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
   ensureEngineOwner?: (signal: AbortSignal) => Promise<void>;
   account(): MobileAccount | undefined; env?: NodeJS.ProcessEnv; fetch?: typeof fetch; platform?: NodeJS.Platform;
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number;
@@ -377,13 +377,20 @@ export class MobileBridgeService {
       this.deps.machineIdentifier ?? (() => readMobileMachineIdentifier(platform)),
     );
   }
+  private resolveControlServerURL(config: MobileSettings): string {
+    if (config.relayOverride) return relayURL(config.relayOverride);
+    if (this.deps.serverURL !== undefined) {
+      return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
+    }
+    return config.relayURL;
+  }
   private async cloud(config: MobileSettings, path: string, init: RequestInit): Promise<{ status: number; body: JsonObject }> {
     const account = this.deps.account();
     if (!account?.token) throw new Error('account_required');
     const headers = new Headers(init.headers);
     headers.set('authorization', 'Bearer ' + account.token);
     if (init.body !== undefined) headers.set('content-type', 'application/json');
-    const response = await (this.deps.fetch ?? fetch)(config.relayURL + path, {
+    const response = await (this.deps.fetch ?? fetch)(this.resolveControlServerURL(config) + path, {
       ...init,
       headers,
       redirect: 'error',

@@ -1016,4 +1016,89 @@ describe('remote-desktop-v2 host transport, SQLite cache, and repository clone',
       rmSync(clientDir, { recursive: true, force: true });
     }
   });
+
+  it('routes device discovery to serverURL and relay WebSocket upgrades to relayURL with dynamic rollback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'klaus-rd-plane-split-'));
+    const controlHttpPaths: string[] = [];
+    const relayHttpPaths: string[] = [];
+    const controlUpgrades: string[] = [];
+    const relayUpgrades: string[] = [];
+
+    const controlServer = createHttpServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      controlHttpPaths.push(`${req.method} ${path}`);
+      if (req.method === 'GET' && path === '/api/mobile/devices') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          devices: [{
+            id: 'peer-host',
+            relayId: 'fixture-split-relay',
+            name: 'Remote Mac',
+            platform: 'darwin',
+            status: 'online',
+            features: { desktopSessions: DESKTOP_REMOTE_PROTOCOL_VERSION },
+          }],
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    controlServer.on('upgrade', (req, socket) => {
+      controlUpgrades.push(new URL(req.url ?? '/', 'http://127.0.0.1').pathname);
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+
+    const relayServer = createHttpServer((req, res) => {
+      relayHttpPaths.push(`${req.method} ${new URL(req.url ?? '/', 'http://127.0.0.1').pathname}`);
+      res.writeHead(404).end();
+    });
+    relayServer.on('upgrade', (req, socket) => {
+      relayUpgrades.push(new URL(req.url ?? '/', 'http://127.0.0.1').pathname);
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+
+    await Promise.all([
+      new Promise<void>(resolve => controlServer.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>(resolve => relayServer.listen(0, '127.0.0.1', resolve)),
+    ]);
+    const controlOrigin = `http://127.0.0.1:${(controlServer.address() as { port: number }).port}`;
+    const relayOrigin = `http://127.0.0.1:${(relayServer.address() as { port: number }).port}`;
+    let activeRelayOrigin = relayOrigin;
+
+    const client = new RemoteDesktopClient({
+      configRoot: root,
+      serverURL: () => controlOrigin,
+      relayURL: () => activeRelayOrigin,
+      account: () => ({ userId: 'u-split', token: 'tok-split' }),
+      enabled: () => true,
+      push: () => {},
+      machineIdentifier: async () => 'local-machine',
+      retryDelaysMs: [5000],
+    });
+
+    try {
+      await client.reconnect({ hostId: 'peer-host' });
+      await waitFor(() => relayUpgrades.length >= 1, 3000, 'Dedicated relay upgrade');
+      assert.equal(relayHttpPaths.length, 0, 'Dedicated relay must not receive /api/mobile/devices discovery');
+      assert(controlHttpPaths.includes('GET /api/mobile/devices'));
+      assert.equal(relayUpgrades[0], '/api/mobile/relay/fixture-split-relay/ws');
+      assert.equal(controlUpgrades.length, 0);
+
+      // Roll back relayURL dynamically to controlOrigin and trigger a fresh reconnect.
+      activeRelayOrigin = controlOrigin;
+      await client.reconnect({ hostId: 'peer-host' });
+      await waitFor(() => controlUpgrades.length >= 1, 3000, 'Fallback controlServer relay upgrade');
+      assert.equal(controlUpgrades[0], '/api/mobile/relay/fixture-split-relay/ws');
+      assert.equal(relayHttpPaths.length, 0);
+    } finally {
+      await client.close();
+      controlServer.closeAllConnections();
+      relayServer.closeAllConnections();
+      await Promise.all([
+        new Promise<void>(resolve => controlServer.close(() => resolve())),
+        new Promise<void>(resolve => relayServer.close(() => resolve())),
+      ]);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

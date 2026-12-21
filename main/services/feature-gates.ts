@@ -35,7 +35,9 @@ const FIRST_REFRESH_DELAY_MS = 5 * 1000;
 
 interface GateCache {
   features?: Record<string, boolean>;
+  relayUrl?: string;
   accountId?: string | null;
+  serverUrl?: string | null;
   fetchedAt?: number;
 }
 
@@ -46,6 +48,8 @@ export interface FeatureGatesDeps {
   /** Current account id, or null for guest/signed-out. The cache is bound to
    *  it because the server resolves gates per user. */
   accountId(): string | null;
+  /** Active control-plane server origin so cached endpoints never cross sites or regions. */
+  serverUrl?(): string;
   push(features: Record<string, boolean>): void;
   onChanged?(features: Record<string, boolean>): void;
   log(message: string): void;
@@ -77,21 +81,42 @@ function booleanMap(value: unknown): Record<string, boolean> | undefined {
   return result;
 }
 
+function normalizeServerKey(value: string | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().replace(/\/+$/u, '').toLowerCase();
+  return trimmed || null;
+}
+
+function extractRelayUrl(endpoints: unknown): string | undefined {
+  if (endpoints === null || typeof endpoints !== 'object' || Array.isArray(endpoints)) return undefined;
+  const raw = (endpoints as Record<string, unknown>).relayUrl;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
 export class FeatureGatesService {
   private serverFeatures: Record<string, boolean> | undefined;
+  private serverRelayUrl: string | undefined;
+  private boundServerKey: string | null = null;
   private timer?: NodeJS.Timeout;
   private firstTimer?: NodeJS.Timeout;
   private closed = false;
   private refreshing?: Promise<void>;
+  private refreshPending = false;
 
   constructor(private readonly deps: FeatureGatesDeps) {
     // Boot from cache synchronously so the very first snapshot the renderer
     // asks for already reflects the last known server answer. The cache is
-    // bound to the account that fetched it: a different user's rollout must
-    // never apply, so a mismatch leaves us at the fail-closed defaults.
+    // bound to the account and control-plane server that fetched it: another
+    // user's rollout or another region's endpoint must never bleed across.
     const cache = readCache(deps.configRoot);
-    if (cache && (cache.accountId ?? null) === deps.accountId()) {
+    const currentServerKey = deps.serverUrl ? normalizeServerKey(deps.serverUrl()) : null;
+    const serverMatches = !deps.serverUrl || (cache?.serverUrl ?? null) === currentServerKey;
+    if (cache && (cache.accountId ?? null) === deps.accountId() && serverMatches) {
       this.serverFeatures = booleanMap(cache.features);
+      this.serverRelayUrl = typeof cache.relayUrl === 'string' && cache.relayUrl.trim() ? cache.relayUrl.trim() : undefined;
+      this.boundServerKey = currentServerKey;
     }
   }
 
@@ -104,6 +129,14 @@ export class FeatureGatesService {
     return this.snapshot().features[feature] === true;
   }
 
+  /** Raw `endpoints.relayUrl` advertised by the current control-plane server, if any. */
+  relayUrl(): string | undefined {
+    if (this.deps.serverUrl && this.boundServerKey !== normalizeServerKey(this.deps.serverUrl())) {
+      return undefined;
+    }
+    return this.serverRelayUrl;
+  }
+
   start(): void {
     if (this.closed || this.timer) return;
     this.firstTimer = setTimeout(() => { void this.refresh(); }, this.deps.firstRefreshDelayMs ?? FIRST_REFRESH_DELAY_MS);
@@ -112,11 +145,13 @@ export class FeatureGatesService {
     this.timer.unref();
   }
 
-  /** Account change: the server resolves gates per user, so drop the previous
-   *  user's answers synchronously (fail-closed until the new pull lands) and
-   *  re-pull. A whitelist entry must never bleed across accounts. */
+  /** Account or region change: drop the previous answers synchronously (fail-closed
+   *  until the new pull lands) and re-pull so neither gates nor relay endpoints
+   *  can bleed across accounts or service regions. */
   async accountChanged(): Promise<void> {
     this.serverFeatures = undefined;
+    this.serverRelayUrl = undefined;
+    this.boundServerKey = null;
     this.deps.push(this.snapshot().features);
     this.deps.onChanged?.(this.snapshot().features);
     await this.refresh();
@@ -124,29 +159,52 @@ export class FeatureGatesService {
 
   async refresh(): Promise<void> {
     if (this.closed) return;
-    // Collapse concurrent refreshes (timer + account change can overlap).
-    this.refreshing ??= (async () => {
+    if (this.refreshing) {
+      this.refreshPending = true;
+      await this.refreshing;
+      return;
+    }
+    // Collapse concurrent refreshes while re-running if account or region changed mid-flight.
+    this.refreshing = (async () => {
       try {
-        const accountId = this.deps.accountId();
-        const result = this.deps.clientConfig();
-        const resolved = await result;
-        if (this.closed) return;
-        if (this.deps.accountId() !== accountId) return; // account moved mid-flight
-        const record = resolved as { ok?: unknown; config?: unknown };
-        if (record?.ok !== true) { this.deps.log('client config unavailable; keeping last known gates'); return; }
-        const config = record.config as { features?: unknown } | undefined;
-        const features = booleanMap(config?.features);
-        if (!features) { this.deps.log('client config carried no feature map; keeping last known gates'); return; }
-        const previous = JSON.stringify(this.snapshot().features);
-        this.serverFeatures = features;
-        writePrivateJson(cachePath(this.deps.configRoot), { features, accountId, fetchedAt: Date.now() } satisfies GateCache);
-        if (JSON.stringify(this.snapshot().features) !== previous) {
-          const snapshot = this.snapshot().features;
-          this.deps.push(snapshot);
-          this.deps.onChanged?.(snapshot);
-        }
-      } catch (error) {
-        this.deps.log(`feature gate refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        do {
+          this.refreshPending = false;
+          if (this.closed) return;
+          const accountId = this.deps.accountId();
+          const serverKey = this.deps.serverUrl ? normalizeServerKey(this.deps.serverUrl()) : null;
+          try {
+            const resolved = await this.deps.clientConfig();
+            if (this.closed) return;
+            const currentServerKey = this.deps.serverUrl ? normalizeServerKey(this.deps.serverUrl()) : null;
+            if (this.deps.accountId() !== accountId || currentServerKey !== serverKey) {
+              continue;
+            }
+            const record = resolved as { ok?: unknown; config?: unknown };
+            if (record?.ok !== true) { this.deps.log('client config unavailable; keeping last known gates'); continue; }
+            const config = record.config as { features?: unknown; endpoints?: unknown } | undefined;
+            const features = booleanMap(config?.features);
+            if (!features) { this.deps.log('client config carried no feature map; keeping last known gates'); continue; }
+            const previous = JSON.stringify(this.snapshot().features);
+            const relayUrl = extractRelayUrl(config?.endpoints);
+            this.serverFeatures = features;
+            this.serverRelayUrl = relayUrl;
+            this.boundServerKey = serverKey;
+            writePrivateJson(cachePath(this.deps.configRoot), {
+              features,
+              ...(relayUrl ? { relayUrl } : {}),
+              accountId,
+              ...(this.deps.serverUrl ? { serverUrl: serverKey } : {}),
+              fetchedAt: Date.now(),
+            } satisfies GateCache);
+            if (JSON.stringify(this.snapshot().features) !== previous) {
+              const snapshot = this.snapshot().features;
+              this.deps.push(snapshot);
+              this.deps.onChanged?.(snapshot);
+            }
+          } catch (error) {
+            this.deps.log(`feature gate refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        } while (this.refreshPending && !this.closed);
       } finally {
         this.refreshing = undefined;
       }

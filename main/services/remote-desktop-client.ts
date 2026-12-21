@@ -45,6 +45,7 @@ import { object, string, type JsonObject } from './service-types';
 export interface RemoteDesktopClientDeps {
   configRoot: string;
   serverURL: string | (() => string);
+  relayURL?: string | (() => string);
   scopeAccount?: (accountId: string) => string;
   account(): MobileAccount | undefined;
   enabled(): boolean;
@@ -232,6 +233,12 @@ export class RemoteDesktopClient {
 
   private resolveServerURL(): string {
     return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
+  }
+
+  private resolveRelayURL(): string {
+    const raw = this.deps.relayURL;
+    if (raw === undefined) return this.resolveServerURL();
+    return relayURL(typeof raw === 'function' ? raw() : raw);
   }
 
   private overlayHostState(row: CachedRemoteDeviceRow, connectedSet?: ReadonlySet<string>): JsonObject {
@@ -1339,7 +1346,7 @@ export class RemoteDesktopClient {
     const startRelay = (): Promise<DialedTransport> | null => {
       if (!allowRelay || relayStarted || !host.relayId || (connection.relayRetryAt ?? 0) > Date.now()) return null;
       relayStarted = true;
-      const url = new URL(this.resolveServerURL() + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
+      const url = new URL(this.resolveRelayURL() + '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/ws');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       return this.dialCandidate(connection, url, 'relay', undefined, combined, undefined, acquireNegotiationSlot);
     };

@@ -7,7 +7,7 @@ export { parseRetryAfter } from '../retry-after';
 import type { FriendMessage } from '../../../shared/friends';
 import { errorMessage, object, string, type JsonObject } from '../service-types';
 import { MOBILE_BODY_LIMIT, MOBILE_FEATURES, type MobileAccount } from './protocol';
-import { localMachineIdentities, mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, type MobileSettings } from './settings';
+import { localMachineIdentities, mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, relayURL, type MobileSettings } from './settings';
 import { responseText, sendSocket, stopSocket, type SocketWriteObservation } from './transport';
 import { MobilePushOutbox, type MobilePushNotice } from './push';
 import { diagnosticFrame, MobileLoadDiagnostics, type DiagnosticMetadata } from './load-diagnostics';
@@ -44,7 +44,10 @@ interface RelayDeps {
   friendRevoked?: (friendshipId: string) => Promise<void>;
   friendConnected?: () => void;
   friendDisconnected?: () => void;
-  configRoot: string; account(): MobileAccount | undefined; fetch?: typeof fetch; platform?: NodeJS.Platform;
+  configRoot: string;
+  serverURL?: string | (() => string);
+  relayURL?: string | (() => string);
+  account(): MobileAccount | undefined; fetch?: typeof fetch; platform?: NodeJS.Platform;
   machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number; accountReadyRetryMs?: number;
   replacedBackoffInitialMs?: number;
   authorizationExpired?: () => void;
@@ -444,10 +447,24 @@ export class MobileRelay {
       await delay(backoff * (0.5 + Math.random() * 0.5), undefined, { signal: this.abort.signal }).catch(() => {});
     }
   }
+  private resolveRelayOrigin(): string {
+    if (this.config.relayOverride) return relayURL(this.config.relayOverride);
+    if (this.deps.relayURL !== undefined) {
+      return relayURL(typeof this.deps.relayURL === 'function' ? this.deps.relayURL() : this.deps.relayURL);
+    }
+    return relayURL(this.config.relayURL);
+  }
+  private resolveControlOrigin(): string {
+    if (this.config.relayOverride) return relayURL(this.config.relayOverride);
+    if (this.deps.serverURL !== undefined) {
+      return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
+    }
+    return this.resolveRelayOrigin();
+  }
   private connection(): Promise<{ stable: boolean; replaced: boolean }> {
     return new Promise(resolve => {
       if (!this.live() || !this.identity) { resolve({ stable: false, replaced: false }); return; }
-      const url = new URL(this.config.relayURL + '/api/mobile/relay/' + encodeURIComponent(this.config.relayId) + '/desktop');
+      const url = new URL(this.resolveRelayOrigin() + '/api/mobile/relay/' + encodeURIComponent(this.config.relayId) + '/desktop');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(url, { headers: { authorization: 'Bearer ' + this.identity.account.token, 'x-klaus-device-id': this.identity.deviceId }, maxPayload: FRAME_LIMIT, perMessageDeflate: false, followRedirects: false, handshakeTimeout: this.deps.requestTimeoutMs ?? 30_000 });
       this.socket = socket; let openedAt: number | undefined;
@@ -719,9 +736,10 @@ export class MobileRelay {
     if (!this.live()) return false;
     const deviceId = this.identity.deviceId;
     const machineFingerprint = this.identity.machineFingerprint;
+    const controlOrigin = this.resolveControlOrigin();
     const post = async (path: string, body: JsonObject): Promise<{ status: number; body?: JsonObject }> => {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
-      const response = await (this.deps.fetch ?? fetch)(this.config.relayURL + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
+      const response = await (this.deps.fetch ?? fetch)(controlOrigin + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
       const retryAt = response.ok ? undefined : parseRetryAfter(response.headers.get('retry-after'))
         ?? (response.status === 429 ? Date.now() + 60_000 : undefined);
       if (retryAt !== undefined) this.retryAt = retryAt;
@@ -742,7 +760,7 @@ export class MobileRelay {
     };
     const directAd = this.config.allowDesktopRemoteExecution ? this.deps.directAdvertisement?.() ?? null : null;
     const defaultName = this.deps.hostname ?? readDefaultMobileDeviceName(platform);
-    let result = await post('register', { deviceId, name: defaultName, platform, relayId: this.config.relayId, relayUrl: this.config.relayURL,
+    let result = await post('register', { deviceId, name: defaultName, platform, relayId: this.config.relayId, relayUrl: this.config.relayOverride || controlOrigin,
       features: {
         ...MOBILE_FEATURES,
         friendsMessaging: this.deps.friendMessage ? 3 : 0,

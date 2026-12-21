@@ -52,6 +52,7 @@ import { RetiredPrivateSessions } from '../services/retired-private-sessions';
 import { registerThreadTools, ThreadToolsService, withThreadToolsGate, type ThreadToolContext } from '../services/thread-tools';
 import { createSidebarOrganizationController } from '../services/sidebar-organization';
 import { RemoteThreadClient } from '../services/remote-thread-client';
+import { resolveTrustedRelayOrigin } from '../services/relay-endpoint';
 import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
@@ -2666,6 +2667,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     openExternal: url => shell.openExternal(url),
     onRegionChanged: region => {
       updater.setRegion(region);
+      void featureGates?.accountChanged();
       emit('app:preferences-changed', { key: 'server_region' });
     },
     onAuthChanged: async change => {
@@ -2745,6 +2747,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (typeof user?.id === 'string') return account.scopeAccountId(user.id);
       return account.region() === 'international' ? 'international:__guest__' : null;
     },
+    serverUrl: () => account.serverUrl,
     push: features => emit('feature-gates:updated', { features }),
     onChanged: () => teamCollaboration?.refreshGate(),
     log: message => log.write('feature-gates', message),
@@ -3128,7 +3131,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   registerBotsHandlers(registry, bots);
   early.add(() => bots?.close());
-  remoteThreads = new RemoteThreadClient({ configRoot, serverURL: () => account.serverUrl, account: communicationAccount,
+  const resolveRelayBaseUrl = (): string => resolveTrustedRelayOrigin(account.serverUrl, featureGates?.relayUrl());
+  remoteThreads = new RemoteThreadClient({ configRoot, serverURL: () => account.serverUrl, relayURL: resolveRelayBaseUrl, account: communicationAccount,
     enabled: () => threadToolsEnabled(configRoot) && communicationSettings.read().enabled,
     authorizationExpired: communicationAuthorizationExpired,
   });
@@ -3136,6 +3140,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   remoteDesktop = new RemoteDesktopClient({
     configRoot,
     serverURL: () => account.serverUrl,
+    relayURL: resolveRelayBaseUrl,
     scopeAccount: id => account.scopeAccountId(id),
     account: communicationAccount,
     attachments,
@@ -3208,7 +3213,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     sessionTitle: sessionId => notifications?.titleFor(sessionId),
     friendMessage: (message, signal) => friends!.receive(message, signal), media, files, digram,
     desktopNative: native.remote, desktopExecution: remoteExecution,
-    composerPredictions, bots, configRoot, relayURL: () => account.serverUrl,
+    composerPredictions, bots, configRoot, serverURL: () => account.serverUrl, relayURL: resolveRelayBaseUrl,
     hostname: profileScopedDevice ? `${readDefaultMobileDeviceName()} (dev preview)` : undefined,
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),

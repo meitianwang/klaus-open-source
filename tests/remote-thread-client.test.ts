@@ -340,6 +340,86 @@ h.test('disabling communication aborts a pending remote response without accepti
   } finally { await f.close(); }
 });
 
+h.test('separates control-plane discovery from same-region relay data-plane traffic and rolls back dynamically', async () => {
+  let activeServerUrl = 'https://klaus-ai.cn';
+  let activeRelayUrl = 'https://relay.klaus-ai.cn';
+  const f = await fixture({
+    serverURL: () => activeServerUrl,
+    relayURL: () => activeRelayUrl,
+  });
+  try {
+    f.state.devices = [peer({
+      relayId: 'relay-split-123456',
+      relayBaseUrl: 'https://klaus-ai.cn.evil.com/steal',
+      relayUrl: 'https://klaus-ai.cn.evil.com',
+    })];
+    f.state.handler = request => {
+      if (request.url.endsWith('/api/mobile/devices')) return json({ devices: f.state.devices });
+      if (request.url.endsWith('/attachments')) return json({ path: '/tmp/uploaded-note.txt', size: 5 });
+      return json({ ok: true });
+    };
+
+    await f.client.request('other-computer', 'list_threads', {}, 'caller', signal(), 'req-split-1');
+    const uploaded = await f.client.uploadAttachment(
+      'other-computer',
+      { name: 'note.txt', mimeType: 'text/plain', data: Buffer.from('hello').toString('base64') },
+      signal(),
+    );
+    assert.equal(uploaded.path, '/tmp/uploaded-note.txt');
+    assert.deepEqual(
+      f.requests.map(r => [r.init.method, r.url]),
+      [
+        ['GET', 'https://klaus-ai.cn/api/mobile/devices'],
+        ['POST', 'https://relay.klaus-ai.cn/api/mobile/relay/relay-split-123456/thread-tools/list_threads'],
+        ['GET', 'https://klaus-ai.cn/api/mobile/devices'],
+        ['POST', 'https://relay.klaus-ai.cn/api/mobile/relay/relay-split-123456/attachments'],
+      ],
+    );
+
+    // Clearing relayURL rolls back immediately to account.serverUrl.
+    f.requests.length = 0;
+    activeRelayUrl = '';
+    await f.client.request('other-computer', 'read_thread', { threadId: 't1' }, 'caller', signal(), 'req-rollback-1');
+    assert.deepEqual(
+      f.requests.map(r => r.url),
+      [
+        'https://klaus-ai.cn/api/mobile/devices',
+        'https://klaus-ai.cn/api/mobile/relay/relay-split-123456/thread-tools/read_thread',
+      ],
+    );
+
+    // Cross-region, suffix-spoofed, or plain-HTTP relay candidates are rejected back to serverURL.
+    for (const rejected of [
+      'https://relay.klaus-ai.site',
+      'https://klaus-ai.cn.evil.com',
+      'http://relay.klaus-ai.cn',
+      ['https://fixture-user', 'fixture-pass@relay.klaus-ai.cn'].join(':'),
+    ]) {
+      f.requests.length = 0;
+      activeRelayUrl = rejected;
+      await f.client.request('other-computer', 'list_projects', {}, 'caller', signal());
+      assert.equal(f.requests[0]!.url, 'https://klaus-ai.cn/api/mobile/devices');
+      assert.equal(f.requests[1]!.url, 'https://klaus-ai.cn/api/mobile/relay/relay-split-123456/thread-tools/list_projects');
+    }
+
+    // Switching to international region routes discovery to klaus-ai.site and only trusts *.klaus-ai.site relays.
+    f.requests.length = 0;
+    activeServerUrl = 'https://klaus-ai.site';
+    activeRelayUrl = 'https://relay.klaus-ai.cn';
+    await f.client.request('other-computer', 'list_threads', {}, 'caller', signal());
+    assert.equal(f.requests[0]!.url, 'https://klaus-ai.site/api/mobile/devices');
+    assert.equal(f.requests[1]!.url, 'https://klaus-ai.site/api/mobile/relay/relay-split-123456/thread-tools/list_threads');
+
+    f.requests.length = 0;
+    activeRelayUrl = 'https://relay.klaus-ai.site';
+    await f.client.request('other-computer', 'list_threads', {}, 'caller', signal());
+    assert.equal(f.requests[0]!.url, 'https://klaus-ai.site/api/mobile/devices');
+    assert.equal(f.requests[1]!.url, 'https://relay.klaus-ai.site/api/mobile/relay/relay-split-123456/thread-tools/list_threads');
+  } finally {
+    await f.close();
+  }
+});
+
 void h.finish(join(__dirname, 'remote-thread-client-result.json'), 'remote-thread-client').then(code => { clearTimeout(deadline); process.exitCode = code; }, error => {
   clearTimeout(deadline); process.stderr.write(String(error) + '\n'); process.exitCode = 1;
 });

@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { CLIENT_DEFAULTS, FeatureGatesService, type FeatureGatesDeps } from '../main/services/feature-gates';
+import { resolveTrustedRelayOrigin } from '../main/services/relay-endpoint';
 import { registerFeatureGateHandlers } from '../main/ipc/handlers/feature-gates';
 import { Harness } from './harness';
 
@@ -209,6 +210,203 @@ void (async () => {
     try {
       assert.deepEqual(service.snapshot(), { features: { teamCollaboration: false, adaptiveThreadTitles: false } });
     } finally { service.close(); }
+  });
+
+  await h.test('resolveTrustedRelayOrigin enforces same-region HTTPS allowlisting and rejects spoofing', () => {
+    assert.equal(resolveTrustedRelayOrigin('https://klaus-ai.cn', 'https://relay.klaus-ai.cn'), 'https://relay.klaus-ai.cn');
+    assert.equal(resolveTrustedRelayOrigin('https://klaus-ai.cn/', '  https://relay.klaus-ai.cn/  '), 'https://relay.klaus-ai.cn');
+    assert.equal(resolveTrustedRelayOrigin('https://api.klaus-ai.cn', 'https://klaus-ai.cn'), 'https://klaus-ai.cn');
+
+    for (const invalidDomestic of [
+      undefined,
+      null,
+      42,
+      '',
+      '   ',
+      'https://klaus-ai.site',
+      'https://relay.klaus-ai.site',
+      'https://klaus-ai.cn.evil.com',
+      'https://relay.klaus-ai.cn.evil.com',
+      'https://evilklaus-ai.cn',
+      'http://relay.klaus-ai.cn',
+      'wss://relay.klaus-ai.cn',
+      'ftp://relay.klaus-ai.cn',
+      ['https://fixture-user', 'fixture-pass@relay.klaus-ai.cn'].join(':'),
+      'https://token@relay.klaus-ai.cn',
+      'https://relay.klaus-ai.cn:8443',
+      'https://relay.klaus-ai.cn//',
+      'https://relay.klaus-ai.cn/api/mobile/relay',
+      'https://relay.klaus-ai.cn?next=1',
+      'https://relay.klaus-ai.cn#frag',
+    ]) {
+      assert.equal(
+        resolveTrustedRelayOrigin('https://klaus-ai.cn', invalidDomestic),
+        'https://klaus-ai.cn',
+        `expected domestic fallback for ${String(invalidDomestic)}`,
+      );
+    }
+
+    assert.equal(resolveTrustedRelayOrigin('https://klaus-ai.site', 'https://relay.klaus-ai.site'), 'https://relay.klaus-ai.site');
+    for (const invalidIntl of [
+      'https://klaus-ai.cn',
+      'https://relay.klaus-ai.cn',
+      'https://klaus-ai.site.evil.com',
+      'https://evilklaus-ai.site',
+      'http://relay.klaus-ai.site',
+      'https://relay.klaus-ai.site:9443',
+    ]) {
+      assert.equal(
+        resolveTrustedRelayOrigin('https://klaus-ai.site', invalidIntl),
+        'https://klaus-ai.site',
+        `expected international fallback for ${invalidIntl}`,
+      );
+    }
+
+    // Custom HTTPS deployments only allow exact origin matches.
+    assert.equal(
+      resolveTrustedRelayOrigin('https://enterprise.example.org:8443', 'https://enterprise.example.org:8443/'),
+      'https://enterprise.example.org:8443',
+    );
+    assert.equal(
+      resolveTrustedRelayOrigin('https://enterprise.example.org:8443', 'https://relay.enterprise.example.org:8443'),
+      'https://enterprise.example.org:8443',
+    );
+    assert.equal(
+      resolveTrustedRelayOrigin('https://enterprise.example.org:8443', 'https://relay.klaus-ai.cn'),
+      'https://enterprise.example.org:8443',
+    );
+
+    // Plain HTTP is rejected everywhere except exact same-origin local loopback fixtures.
+    assert.equal(resolveTrustedRelayOrigin('http://127.0.0.1:4100', 'http://127.0.0.1:4100/'), 'http://127.0.0.1:4100');
+    assert.equal(resolveTrustedRelayOrigin('http://localhost:4100', 'http://localhost:4100'), 'http://localhost:4100');
+    assert.equal(resolveTrustedRelayOrigin('http://127.0.0.1:4100', 'http://127.0.0.1:4101'), 'http://127.0.0.1:4100');
+    assert.equal(resolveTrustedRelayOrigin('http://127.0.0.1:4100', 'http://localhost:4100'), 'http://127.0.0.1:4100');
+    assert.equal(resolveTrustedRelayOrigin('http://127.0.0.1:4100', 'https://relay.klaus-ai.cn'), 'http://127.0.0.1:4100');
+  });
+
+  await h.test('FeatureGatesService tracks endpoints.relayUrl, clears on empty rollback, and isolates across server switches', async () => {
+    const configRoot = mkdtempSync(join(tmpdir(), 'klaus-feature-gates-relay-'));
+    let accountId: string | null = 'domestic:alice';
+    let currentServer = 'https://klaus-ai.cn';
+    let response: Json = {
+      ok: true,
+      config: {
+        features: { teamCollaboration: true },
+        endpoints: { relayUrl: '  https://relay.klaus-ai.cn  ' },
+      },
+    };
+    const service = new FeatureGatesService({
+      configRoot,
+      clientConfig: async () => response,
+      accountId: () => accountId,
+      serverUrl: () => currentServer,
+      push: () => {},
+      log: () => {},
+    });
+    try {
+      assert.equal(service.relayUrl(), undefined);
+      await service.refresh();
+      assert.equal(service.relayUrl(), 'https://relay.klaus-ai.cn');
+
+      // Transient outage retains the last known relayUrl.
+      response = { ok: false, error: 'temporary_failure' };
+      await service.refresh();
+      assert.equal(service.relayUrl(), 'https://relay.klaus-ai.cn');
+
+      // Clearing endpoints.relayUrl in platform_settings rolls back immediately without restart.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: true },
+          endpoints: { relayUrl: '' },
+        },
+      };
+      await service.refresh();
+      assert.equal(service.relayUrl(), undefined);
+      const clearedCache = JSON.parse(readFileSync(join(configRoot, 'feature-gates.json'), 'utf8')) as Record<string, unknown>;
+      assert.equal('relayUrl' in clearedCache, false);
+
+      // Re-enable dedicated relay and verify cache isolation across regions.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: true },
+          endpoints: { relayUrl: 'https://relay.klaus-ai.cn' },
+        },
+      };
+      await service.refresh();
+      assert.equal(service.relayUrl(), 'https://relay.klaus-ai.cn');
+
+      const coldSameRegion = new FeatureGatesService({
+        configRoot,
+        clientConfig: async () => ({ ok: false }),
+        accountId: () => 'domestic:alice',
+        serverUrl: () => 'https://klaus-ai.cn/',
+        push: () => {},
+        log: () => {},
+      });
+      assert.equal(coldSameRegion.relayUrl(), 'https://relay.klaus-ai.cn');
+      coldSameRegion.close();
+
+      const coldOtherRegion = new FeatureGatesService({
+        configRoot,
+        clientConfig: async () => ({ ok: false }),
+        accountId: () => 'domestic:alice',
+        serverUrl: () => 'https://klaus-ai.site',
+        push: () => {},
+        log: () => {},
+      });
+      assert.equal(coldOtherRegion.relayUrl(), undefined);
+      coldOtherRegion.close();
+
+      // Switching serverUrl drops the previous region's relayUrl immediately and re-pulls after an in-flight request.
+      let releaseDomestic!: (value: Json) => void;
+      let calls = 0;
+      const switchedService = new FeatureGatesService({
+        configRoot,
+        clientConfig: () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise<Json>(resolve => { releaseDomestic = resolve; });
+          }
+          return Promise.resolve({
+            ok: true,
+            config: {
+              features: { teamCollaboration: false },
+              endpoints: { relayUrl: '' },
+            },
+          });
+        },
+        accountId: () => accountId,
+        serverUrl: () => currentServer,
+        push: () => {},
+        log: () => {},
+      });
+      try {
+        assert.equal(switchedService.relayUrl(), 'https://relay.klaus-ai.cn');
+        const firstRefresh = switchedService.refresh();
+        currentServer = 'https://klaus-ai.site';
+        accountId = 'international:alice';
+        // Synchronous read before accountChanged finishes already refuses cross-region relayUrl.
+        assert.equal(switchedService.relayUrl(), undefined);
+        const switchPromise = switchedService.accountChanged();
+        releaseDomestic({
+          ok: true,
+          config: {
+            features: { teamCollaboration: true },
+            endpoints: { relayUrl: 'https://relay.klaus-ai.cn' },
+          },
+        });
+        await Promise.all([firstRefresh, switchPromise]);
+        assert.equal(calls, 2);
+        assert.equal(switchedService.relayUrl(), undefined);
+        assert.equal(switchedService.enabled('teamCollaboration'), false);
+      } finally {
+        switchedService.close();
+      }
+    } finally {
+      service.close();
+    }
   });
 
   process.exitCode = await h.finish(join(__dirname, 'feature-gates-result.json'), 'feature-gates');

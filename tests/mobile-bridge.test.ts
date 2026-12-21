@@ -7,7 +7,7 @@ import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { MOBILE_BRIDGE_CHANNELS } from '../main/ipc/handlers/mobile-bridge';
 import { REMOTE_THREAD_OPERATIONS } from '../main/services/remote-thread-client';
 import { MOBILE_FEATURES, attachmentUpload, elicitationResponse, mediaItems, permissionResponse, questionAnswer } from '../main/services/mobile/protocol';
@@ -18,6 +18,7 @@ import type { Json } from '../main/ipc/contract';
 import { projectRows, projectWorkspaceGroups } from '../main/services/mobile/projection';
 import { ensureProfileScopedDeviceSeed, formatFallbackDeviceName, mobileDeviceId, MobileSettingsStore, readDefaultMobileDeviceName } from '../main/services/mobile/settings';
 import { MobileRelay } from '../main/services/mobile/relay';
+import { MobileBridgeService } from '../main/services/mobile/service';
 import { ClientMessageChunks, ReliableDelivery, ReliableDeliveryStore, stopSocket } from '../main/services/mobile/transport';
 import { activeFollowEvents, followQuestions } from '../main/services/mobile/follow-snapshot';
 import { MobileTaskStreams } from '../main/services/mobile/task-stream';
@@ -2889,6 +2890,155 @@ void (async () => {
       assert.equal(recordedOps.length >= 2, true);
       await stopSocket(client.socket);
     } finally { await f.close(); }
+  });
+  await h.test('separates control-plane device endpoints from the relay WebSocket data plane and rolls back dynamically', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'klaus-mobile-plane-split-'));
+    const controlHttpPaths: string[] = [];
+    const relayHttpPaths: string[] = [];
+    const controlUpgrades: string[] = [];
+    const relayUpgrades: string[] = [];
+    const registerBodies: JsonObject[] = [];
+    const activeDesktopSockets = new Set<WebSocket>();
+
+    const controlWs = new WebSocketServer({ noServer: true });
+    const relayWs = new WebSocketServer({ noServer: true });
+
+    const controlServer = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      controlHttpPaths.push(`${req.method} ${path}`);
+      const chunks: Buffer[] = [];
+      req.on('data', chunk => chunks.push(Buffer.from(chunk)));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? object(JSON.parse(raw)) : {};
+        res.setHeader('content-type', 'application/json');
+        if (req.method === 'POST' && path === '/api/mobile/devices/register') {
+          registerBodies.push(body);
+          res.writeHead(200).end(JSON.stringify({ ok: true, device: { id: body.deviceId, name: 'Studio Mac', isCurrent: true } }));
+          return;
+        }
+        if (req.method === 'POST' && path === '/api/mobile/devices/heartbeat') {
+          res.writeHead(200).end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'GET' && path === '/api/mobile/devices') {
+          res.writeHead(200).end(JSON.stringify({
+            devices: [{ id: 'peer-1', name: 'Office Mac', platform: 'darwin', status: 'online', lastSeenAt: 100, appVersion: '0.8.13', isCurrent: false }],
+          }));
+          return;
+        }
+        if (req.method === 'POST' && path === '/api/mobile/devices/rename') {
+          res.writeHead(200).end(JSON.stringify({ ok: true, device: { id: body.deviceId, name: body.name, isCurrent: false } }));
+          return;
+        }
+        if (req.method === 'DELETE' && path === '/api/mobile/devices/peer-1') {
+          res.writeHead(200).end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && path === '/api/mobile/devices/unregister') {
+          res.writeHead(200).end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404).end(JSON.stringify({ error: 'not_found' }));
+      });
+    });
+    controlServer.on('upgrade', (req, socket, head) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      controlUpgrades.push(path);
+      if (!path.startsWith('/api/mobile/relay/') || !path.endsWith('/desktop')) {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      controlWs.handleUpgrade(req, socket, head, ws => {
+        activeDesktopSockets.add(ws);
+        ws.on('close', () => activeDesktopSockets.delete(ws));
+      });
+    });
+
+    // Dedicated relay server strictly exposes only /api/mobile/relay/* WebSocket upgrades.
+    const relayServer = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      relayHttpPaths.push(`${req.method} ${path}`);
+      res.writeHead(404).end('not_found');
+    });
+    relayServer.on('upgrade', (req, socket, head) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      relayUpgrades.push(path);
+      if (!path.startsWith('/api/mobile/relay/') || !path.endsWith('/desktop')) {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      relayWs.handleUpgrade(req, socket, head, ws => {
+        activeDesktopSockets.add(ws);
+        ws.on('close', () => activeDesktopSockets.delete(ws));
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>(resolve => controlServer.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>(resolve => relayServer.listen(0, '127.0.0.1', resolve)),
+    ]);
+    const controlOrigin = `http://127.0.0.1:${(controlServer.address() as { port: number }).port}`;
+    const relayOrigin = `http://127.0.0.1:${(relayServer.address() as { port: number }).port}`;
+    let activeRelayOrigin = relayOrigin;
+
+    const owner = { engine: { isClosed: () => false } as never, generation: 1 };
+    const bridge = new MobileBridgeService({
+      configRoot: root,
+      serverURL: () => controlOrigin,
+      relayURL: () => activeRelayOrigin,
+      account: () => ({ userId: 'u-split', token: 'tok-split' }),
+      dispatch: async () => ({}),
+      engineOwner: () => owner,
+      machineIdentifier: async () => 'split-machine',
+    });
+
+    try {
+      await bridge.set({ enabled: true, port: 0 });
+      await waitFor(() => relayUpgrades.length === 1 && activeDesktopSockets.size === 1, 4000, 'Dedicated relay connected');
+      const status = object(await bridge.get());
+      assert.equal(object(status.settings).relayConnected, true);
+      assert.equal(controlUpgrades.length, 0);
+      assert.equal(relayHttpPaths.length, 0, 'Dedicated relay must never receive control-plane HTTP traffic');
+      assert.equal(registerBodies.length >= 1, true);
+      assert.equal(registerBodies[0]!.relayUrl, controlOrigin, 'Device registration persists control-plane origin instead of dedicated relay URL');
+
+      const listed = object(await bridge.listDevices());
+      assert.equal(listed.ok, true);
+      assert.equal((listed.devices as Json[]).length, 1);
+
+      const renamed = object(await bridge.renameDevice({ deviceId: 'peer-1', name: 'Home Mac' }));
+      assert.equal(renamed.ok, true);
+
+      const removed = object(await bridge.removeDevice({ deviceId: 'peer-1' }));
+      assert.equal(removed.ok, true);
+
+      assert.equal(relayHttpPaths.length, 0, 'Device list, rename, and remove must all stay on controlServer');
+      assert(controlHttpPaths.includes('GET /api/mobile/devices'));
+      assert(controlHttpPaths.includes('POST /api/mobile/devices/rename'));
+      assert(controlHttpPaths.includes('DELETE /api/mobile/devices/peer-1'));
+
+      // Dynamically roll back relayURL to controlOrigin and drop the active relay socket: reconnect lands on controlServer.
+      activeRelayOrigin = controlOrigin;
+      for (const ws of activeDesktopSockets) ws.terminate();
+      await waitFor(() => controlUpgrades.length === 1, 10_000, 'Reconnected to controlServer after relayURL rollback');
+
+      await bridge.set({ enabled: false });
+      assert(controlHttpPaths.includes('POST /api/mobile/devices/unregister'));
+      assert.equal(relayHttpPaths.length, 0);
+    } finally {
+      await bridge.close();
+      for (const ws of activeDesktopSockets) ws.terminate();
+      controlWs.close();
+      relayWs.close();
+      controlServer.closeAllConnections();
+      relayServer.closeAllConnections();
+      await Promise.all([
+        new Promise<void>(resolve => controlServer.close(() => resolve())),
+        new Promise<void>(resolve => relayServer.close(() => resolve())),
+      ]);
+      await rm(root, { recursive: true, force: true });
+    }
   });
   process.exitCode = await h.finish(join(__dirname, 'mobile-bridge-result.json'), 'mobile-bridge'); clearTimeout(deadline);
 })().catch(error => { clearTimeout(deadline); process.stderr.write(String(error) + '\n'); process.exitCode = 1; });

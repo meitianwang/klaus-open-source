@@ -5,6 +5,7 @@ import { decodeBinary } from '../ipc/binary';
 import { uploadLimit } from './attachments';
 import { MOBILE_ATTACHMENT_LIMIT, MOBILE_BODY_LIMIT, MobileError, type MobileAccount } from './mobile/protocol';
 import { isSamePhysicalMachinePeer, localMachineIdentities, mobileDeviceId, readMobileMachineIdentifier, relayURL } from './mobile/settings';
+import { resolveTrustedRelayOrigin } from './relay-endpoint';
 import { responseText } from './mobile/transport';
 
 export type RemoteThreadOperation = 'list_threads' | 'list_archived_threads' | 'read_thread' | 'send_message_to_thread' | 'list_projects' | 'create_thread';
@@ -19,7 +20,7 @@ export interface RemoteThreadHost {
   platform?: string | null; appVersion?: string | null; lastSeenAt?: number | null;
 }
 export interface RemoteThreadClientDeps {
-  configRoot: string; serverURL: string | (() => string); account(): MobileAccount | undefined; enabled(): boolean;
+  configRoot: string; serverURL: string | (() => string); relayURL?: string | (() => string); account(): MobileAccount | undefined; enabled(): boolean;
   fetch?: typeof fetch; platform?: NodeJS.Platform; machineIdentifier?: () => Promise<string | undefined>;
   requestTimeoutMs?: number; authorizationExpired?: () => void;
 }
@@ -88,6 +89,12 @@ export class RemoteThreadClient {
   private resolveServerURL(): string {
     return relayURL(typeof this.deps.serverURL === 'function' ? this.deps.serverURL() : this.deps.serverURL);
   }
+  private resolveRelayURL(): string {
+    const server = this.resolveServerURL();
+    if (this.deps.relayURL === undefined) return server;
+    const candidate = typeof this.deps.relayURL === 'function' ? this.deps.relayURL() : this.deps.relayURL;
+    return relayURL(resolveTrustedRelayOrigin(server, candidate));
+  }
 
   discover(signal: AbortSignal): Promise<{ localHostId: string | null; hosts: RemoteThreadHost[] }> {
     return this.run<{ localHostId: string | null; hosts: RemoteThreadHost[] }>(signal, async context => {
@@ -112,7 +119,7 @@ export class RemoteThreadClient {
       const body = JSON.stringify({ caller: { hostId: localHostId, threadId: callerThreadId }, requestId, arguments: args });
       if (Buffer.byteLength(body) > REQUEST_BYTES) throw new MobileError(413, 'remote_request_too_large', 'The remote conversation request is too large.');
       context.check();
-      return this.cloud(context, localHostId, '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/thread-tools/' + operation, { method: 'POST', body }, RESPONSE_BYTES);
+      return this.cloud(this.resolveRelayURL(), context, localHostId, '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/thread-tools/' + operation, { method: 'POST', body }, RESPONSE_BYTES);
     });
   }
 
@@ -135,7 +142,7 @@ export class RemoteThreadClient {
       if (host.status !== 'online') throw new MobileError(503, 'remote_host_offline', 'The remote computer is offline or reconnecting.');
       if (host.features.threadCommunication !== 1) throw new MobileError(409, 'remote_threads_unsupported', 'The remote computer needs an update to support conversation communication.');
       if (!host.relayId) throw invalidResponse();
-      const res = await this.cloud(context, localHostId, '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/attachments', { method: 'POST', body }, RESPONSE_BYTES);
+      const res = await this.cloud(this.resolveRelayURL(), context, localHostId, '/api/mobile/relay/' + encodeURIComponent(host.relayId) + '/attachments', { method: 'POST', body }, RESPONSE_BYTES);
       if (typeof res.path !== 'string' || !res.path.trim() || res.path.length > 4096 || res.path.includes('\0')) throw invalidResponse();
       return { path: res.path, name: file.name, mimeType: file.mimeType || baseMime, size: typeof res.size === 'number' && Number.isFinite(res.size) ? res.size : 0 };
     }, undefined, Math.max(this.deps.requestTimeoutMs ?? 30_000, 120_000));
@@ -186,7 +193,7 @@ export class RemoteThreadClient {
     const machineId = await abortable(readMachine().catch(() => undefined), context.signal);
     const localMachine = localMachineIdentities(context.account.userId, platform, machineId);
     context.check();
-    const body = await this.cloud(context, localHostId, '/api/mobile/devices', { method: 'GET' }, DISCOVERY_BYTES);
+    const body = await this.cloud(this.resolveServerURL(), context, localHostId, '/api/mobile/devices', { method: 'GET' }, DISCOVERY_BYTES);
     if (!Array.isArray(body.devices) || body.devices.length > DEVICE_LIMIT) throw invalidResponse();
     const hosts: DiscoveredHost[] = [], seen = new Set<string>();
     for (const row of body.devices) {
@@ -209,11 +216,11 @@ export class RemoteThreadClient {
     return { localHostId, hosts };
   }
 
-  private async cloud(context: RequestContext, localHostId: string, path: string, init: RequestInit, limit: number): Promise<JsonObject> {
+  private async cloud(baseURL: string, context: RequestContext, localHostId: string, path: string, init: RequestInit, limit: number): Promise<JsonObject> {
     context.check();
     const headers = new Headers({ authorization: 'Bearer ' + context.account.token, 'x-klaus-device-id': localHostId, accept: 'application/json' });
     if (init.body !== undefined) headers.set('content-type', 'application/json');
-    const fetched = (this.deps.fetch ?? fetch)(this.resolveServerURL() + path, { ...init, headers, redirect: 'error', signal: context.signal });
+    const fetched = (this.deps.fetch ?? fetch)(baseURL + path, { ...init, headers, redirect: 'error', signal: context.signal });
     void fetched.then(response => { if (context.signal.aborted) void response.body?.cancel().catch(() => {}); }, () => {});
     const response = await abortable(fetched, context.signal);
     context.check();
