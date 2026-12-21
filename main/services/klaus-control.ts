@@ -29,6 +29,14 @@ export interface KlausControlDependencies {
   threadTool(name: ThreadToolName, payload: JsonObject, context: ControlCallContext): Promise<Json>;
   navigate(payload: { view: string; tab?: string }, context: ControlCallContext): Promise<void>;
   preferencesChanged(key: string, context: ControlCallContext): void | Promise<void>;
+  authorizeWriteAction?(args: {
+    key: string;
+    action: string;
+    payload: JsonObject;
+    asked: JsonObject;
+    opConfirm: boolean;
+    context: ControlCallContext;
+  }): void | Promise<void>;
   quickInput: {
     shortcuts(): Json | Promise<Json>;
     card(): Json | Promise<Json>;
@@ -154,6 +162,11 @@ export class KlausControlService {
       throw new Error(`Unknown ${write ? 'write' : 'read'} action ${key}.${action}.\n${describe(surface)}`);
     }
     const payload: JsonObject = { ...object(args.arguments) };
+    if (op.confirm && context.unattended) confirmAgreement(`${key}.${action}`, args, context);
+    if (write && this.deps.authorizeWriteAction) {
+      await this.deps.authorizeWriteAction({ key, action, payload, asked: args, opConfirm: op.confirm, context });
+      context.assertCurrent();
+    }
     if (op.confirm) confirmAgreement(`${key}.${action}`, args, context);
     if (key === 'setting') {
       const row = string(payload.key);

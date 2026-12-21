@@ -31,6 +31,7 @@ import {
   type BotLookAroundCadence,
   type BotMemorySnapshot,
   type BotNotificationPolicy,
+  type BotStandingRulesConfig,
   type BotTidyUpCadence,
   type BotTone,
   type BotUpdateInput,
@@ -47,6 +48,7 @@ import {
 } from './BotWorkerModelPicker'
 import { FieldInfoButton } from './FieldInfoButton'
 import { BotFollowupChecksSection } from './BotFollowupChecksSection'
+import { BotStandingRulesEditor } from './BotStandingRulesEditor'
 import {
   acceptBotSuggestion,
   activeNeedsYouItems,
@@ -270,6 +272,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [notificationPolicy, setNotificationPolicy] = useState<BotNotificationPolicy>(() =>
     normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY),
   )
+  const [standingRules, setStandingRules] = useState<BotStandingRulesConfig | null>(bot.standingRules ?? null)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() =>
     parseBotWorkerModelDraft(bot.workerModel),
   )
@@ -448,6 +451,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     if (canSync('notificationPolicy')) {
       setNotificationPolicy(normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY))
     }
+    if (canSync('standingRules')) setStandingRules(bot.standingRules ?? null)
     if (canSync('workerModel')) setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
     if (canSync('skills')) setSkills(bot.skills)
     if (canSync('lookAround')) {
@@ -765,6 +769,17 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               </button>
             </div>
           </div>
+
+          <BotStandingRulesEditor
+            idPrefix="bot-settings"
+            autonomy={autonomy}
+            value={standingRules}
+            onChange={next => {
+              setStandingRules(next)
+              markDirty('standingRules')
+              queueBotPatch({ standingRules: next }, 'immediate')
+            }}
+          />
 
           <BotNotificationPolicySection
             value={notificationPolicy}

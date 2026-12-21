@@ -58,6 +58,7 @@ export interface BotLiveContextSnapshot {
   description?: string;
   skills?: readonly string[];
   autonomy?: 'ask' | 'auto';
+  standingRulesBlock?: string;
   peersBlock?: string;
   itemsBlock?: string;
   workersBlock?: string;
@@ -73,6 +74,7 @@ function cloneLiveContextSnapshot(snapshot: BotLiveContextSnapshot): BotLiveCont
     description: snapshot.description ?? '',
     skills: snapshot.skills ? [...snapshot.skills] : [],
     autonomy: snapshot.autonomy ?? 'ask',
+    standingRulesBlock: snapshot.standingRulesBlock ?? '',
     peersBlock: snapshot.peersBlock ?? '',
     itemsBlock: snapshot.itemsBlock ?? '',
     workersBlock: snapshot.workersBlock ?? '',
@@ -213,6 +215,12 @@ export function buildBotLiveContextUpdateReminder(
         ? 'Autonomy preference updated: act directly within authorized workspace boundaries and report concise outcomes.'
         : 'Autonomy preference updated: confirm with the user before destructive, irreversible, or externally visible actions.',
     );
+  }
+
+  const prevStandingRules = (previous.standingRulesBlock ?? '').trim();
+  const currStandingRules = (current.standingRulesBlock ?? '').trim();
+  if (prevStandingRules !== currStandingRules && currStandingRules) {
+    blocks.push(`Standing action rules updated:\n${currStandingRules}`);
   }
 
   if (previous.memoryMarkdown.trim() !== current.memoryMarkdown.trim()) {

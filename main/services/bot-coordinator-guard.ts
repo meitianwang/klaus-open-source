@@ -23,7 +23,13 @@ export const BOT_COORDINATOR_GUARD_MATCHER = [
 ].join('|');
 
 const GUARD_SCRIPT_FILENAME = '.coordinator-guard.cjs';
-const GUARD_SCRIPT_VERSION = 'v3';
+const GUARD_SCRIPT_VERSION = 'v4';
+const PROTECTED_BOT_CONFIG_FILES = new Set([
+  'bot.json',
+  '.coordinator-guard.cjs',
+  '.worker-standing-rules-guard.cjs',
+  '.standing-approvals.json',
+]);
 
 export interface CoordinatorGuardPolicy {
   botDir: string;
@@ -260,6 +266,14 @@ export function evaluateCoordinatorToolGuard(
     if (!isWithinAnyRoot(target, writableRoots)) {
       return { decision: 'block', reason: buildPathBlockReason(policy.botDir, rawTarget || target) };
     }
+    const targetCanonical = canonicalizePath(target);
+    const targetBase = targetCanonical.split(/[\\/]/).pop() ?? '';
+    if (PROTECTED_BOT_CONFIG_FILES.has(targetBase)) {
+      return {
+        decision: 'block',
+        reason: 'Coordinator boundary: Bot configuration and standing-rule control files (bot.json) can only be edited by the user in Bot Settings.',
+      };
+    }
     return { decision: 'allow' };
   }
 
@@ -274,6 +288,14 @@ export function evaluateCoordinatorToolGuard(
       const resolved = resolveAgainstCwd(rawTarget, baseCwd, home);
       if (!isWithinAnyRoot(resolved, writableRoots)) {
         return { decision: 'block', reason: buildPathBlockReason(policy.botDir, rawTarget) };
+      }
+      const targetCanonical = canonicalizePath(resolved);
+      const targetBase = targetCanonical.split(/[\\/]/).pop() ?? '';
+      if (PROTECTED_BOT_CONFIG_FILES.has(targetBase)) {
+        return {
+          decision: 'block',
+          reason: 'Coordinator boundary: Bot configuration and standing-rule control files (bot.json) can only be edited by the user in Bot Settings.',
+        };
       }
     }
     return { decision: 'allow' };
@@ -443,6 +465,10 @@ process.stdin.on('end', () => {
         : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
       const target = rawTarget ? resolveAgainstCwd(rawTarget, baseCwd, home) : baseCwd;
       if (!isWithinAnyRoot(target, writableRoots)) blockPath(botDir, rawTarget || target);
+      const base = path.basename(canonicalizePath(target));
+      if (base === 'bot.json' || base === '.coordinator-guard.cjs' || base === '.worker-standing-rules-guard.cjs' || base === '.standing-approvals.json') {
+        emitBlock('Coordinator boundary: Bot configuration and standing-rule control files (bot.json) can only be edited by the user in Bot Settings.');
+      }
       process.exit(0);
     }
 
@@ -458,6 +484,10 @@ process.stdin.on('end', () => {
       for (const rawTarget of targets) {
         const resolved = resolveAgainstCwd(rawTarget, baseCwd, home);
         if (!isWithinAnyRoot(resolved, writableRoots)) blockPath(botDir, rawTarget);
+        const base = path.basename(canonicalizePath(resolved));
+        if (base === 'bot.json' || base === '.coordinator-guard.cjs' || base === '.worker-standing-rules-guard.cjs' || base === '.standing-approvals.json') {
+          emitBlock('Coordinator boundary: Bot configuration and standing-rule control files (bot.json) can only be edited by the user in Bot Settings.');
+        }
       }
       process.exit(0);
     }

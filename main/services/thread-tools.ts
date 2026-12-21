@@ -157,6 +157,18 @@ export interface ThreadToolsDeps {
     homeSessionId?: string | null;
     role?: 'coordinator' | 'automation';
   } | null;
+  /** Optional active standing-rule provenance lines for a delegating Bot. */
+  botStandingRulesProvenanceLines?(botId: string): readonly string[];
+  /** Pre-register a newly created Worker conversation before engine session initialization builds hooks/instructions. */
+  onBeforeBotWorkerInit?(botId: string, threadId: string, title?: string): (() => void) | void;
+  /** Enforce the non-overridable cross-model switch approval gate on `send_message_to_thread`. */
+  authorizeBotModelOverride?(args: {
+    botId: string;
+    callerSessionId: string;
+    targetThreadId: string;
+    requestedModel: string;
+    unattended: boolean;
+  }): Promise<void> | void;
   /**
    * Resolve and validate an explicit model target (`"<source>:<modelId>"`, `"<source>"`,
    * or a bare model identifier) against the local catalog before creating a conversation.
@@ -1562,6 +1574,16 @@ export class ThreadToolsService {
             ? (await this.deps.resolveCreateThreadModel(args.model, args.threadId, caller)).selection
             : args.model)
           : undefined;
+        if (attribution && resolvedModel !== undefined && this.deps.authorizeBotModelOverride) {
+          await this.deps.authorizeBotModelOverride({
+            botId: attribution.botId,
+            callerSessionId: caller,
+            targetThreadId: args.threadId,
+            requestedModel: resolvedModel,
+            unattended: Boolean(context.unattended),
+          });
+          check();
+        }
         const thinkingOverride = resolvedModel && modelSource(resolvedModel)
           ? persistedThinkingLevel(args.thinking)
           : undefined;
@@ -1581,6 +1603,7 @@ export class ThreadToolsService {
               sourceThreadId: caller,
               unattended: Boolean(context.unattended),
               channel: 'coordinator',
+              standingRulesLines: this.deps.botStandingRulesProvenanceLines?.(attribution.botId),
             })],
           } : {}),
           ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
@@ -1786,7 +1809,8 @@ export class ThreadToolsService {
     }
     const thinkingOverride = persistedThinkingLevel(args.thinking);
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
-    const row = object(await this.deps.sessions.newSession({
+    const newSessionFn = this.deps.sessions.newSession as (options: Record<string, unknown>) => Promise<Json>;
+    const row = object(await newSessionFn({
       ...(workdir === undefined ? {} : { workdir }),
       ...(targetWorkspaceId === undefined ? {} : { workspaceId: targetWorkspaceId }),
       ...(args.title === undefined ? {} : { title: args.title }),
@@ -1799,6 +1823,9 @@ export class ThreadToolsService {
           : {}),
       } : {}),
       ...(thinkingOverride ? { thinkingOverride, preserveThinkingDefault: true } : {}),
+      ...(attribution && this.deps.onBeforeBotWorkerInit ? {
+        beforeInit: (rendererId: string) => this.deps.onBeforeBotWorkerInit!(attribution.botId, rendererId, args.title),
+      } : {}),
       hostMetadata: {
         delegatedFrom: context.sessionId,
         ...(attribution ? {
@@ -1828,6 +1855,7 @@ export class ThreadToolsService {
           sourceThreadId: context.sessionId,
           unattended: Boolean(context.unattended),
           channel: 'coordinator',
+          standingRulesLines: this.deps.botStandingRulesProvenanceLines?.(attribution.botId),
         })],
       } : {}),
       ...(args.model === undefined || modelPinnedOnSession ? {} : { model: args.model }),

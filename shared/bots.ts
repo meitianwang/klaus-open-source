@@ -10,6 +10,9 @@
  */
 
 import { deviceIdentity, parseDeviceIdentity } from '../contracts/desktop-remote';
+import type { BotStandingRulesConfig } from './bot-standing-rules';
+
+export * from './bot-standing-rules';
 
 export const LOCAL_WORKER_HOST_ID = 'local';
 
@@ -272,6 +275,7 @@ export interface BotRecord {
   skills: string[];
   autonomy: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
+  standingRules?: BotStandingRulesConfig;
   workerModel?: string | null;
   paused: boolean;
   boundChannels: string[];
@@ -306,6 +310,7 @@ export interface BotCreateInput {
   skills?: string[];
   autonomy?: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
+  standingRules?: BotStandingRulesConfig | null;
   workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
@@ -326,6 +331,7 @@ export interface BotUpdateInput {
   skills?: string[];
   autonomy?: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
+  standingRules?: BotStandingRulesConfig | null;
   workerModel?: string | null;
   paused?: boolean;
   boundChannels?: string[];

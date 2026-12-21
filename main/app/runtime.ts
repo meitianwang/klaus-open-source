@@ -1079,7 +1079,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       !workspaces.remoteBinding(rendererId) ? workspaceDependencyNote() : '',
       bots?.contextNoteForSession(rendererId) ?? '',
     ].filter(Boolean).join('\n\n'),
-    sessionCommandHooks: rendererId => bots?.coordinatorCommandHooksForSession(rendererId) ?? [],
+    sessionCommandHooks: rendererId => [
+      ...(bots?.coordinatorCommandHooksForSession(rendererId) ?? []),
+      ...(bots?.standingRuleCommandHooksForSession(rendererId) ?? []),
+    ],
     spawnOptions: () => ({
       command: engineExecutable,
       args: [], env: desktopEngineEnvironment(configRoot),
@@ -1359,6 +1362,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (archived) emitStorageChatsChanged({ kind: 'archived', sessionIds: [id] });
     },
     botAttribution: callerId => bots?.attributionForCaller(callerId) ?? null,
+    botStandingRulesProvenanceLines: botId => bots?.standingRulesProvenanceLinesForBot(botId) ?? [],
+    onBeforeBotWorkerInit: (botId, threadId, title) => bots?.registerPendingWorkerSession(botId, threadId, title),
+    authorizeBotModelOverride: info => bots?.authorizeWorkerModelOverride(info),
     resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId) => {
       const preferredSource = callerSessionId
         ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
@@ -1447,6 +1453,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   for (const spec of FRIEND_TOOL_SPECS) dynamicTools.register(spec, async (args, engineId, signal, callId, turnId) => {
     if (!friends) throw new IpcHandlerError('APP_STARTING', 'Friends messaging is starting');
     const context = hostToolContext(engineId, signal);
+    bots?.authorizeDynamicToolCall(string(spec.name), context.sessionId, context.unattended);
     const identity = JSON.stringify([turnId || state.runningSubmissionId(context.sessionId) || randomUUID(), callId]);
     return friends.execute(string(spec.name), object(args) ?? {}, { ...context, toolCallId: callId }, identity);
     // A drafted message or directory request waits on the owner, who may be away;
@@ -1494,8 +1501,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       ? (bots?.coordinatorBotForSession(callerSessionId) ?? bots?.automationBotForSession(callerSessionId))
       : null;
     const name = String(object(spec)?.name);
-    if (name === 'CronDelete') return executeCronTool(cronStore, name, args, async id =>
-      (await deleteCronTaskWithSessions(cronStore, id, 'tool', cronCleanup)).deleted);
+    if (name === 'CronDelete') {
+      if (callerSessionId) {
+        const callerCtx = hostToolContext(engineId, signal);
+        bots?.authorizeDynamicToolCall('CronDelete', callerSessionId, callerCtx.unattended);
+      }
+      return executeCronTool(cronStore, name, args, async id =>
+        (await deleteCronTaskWithSessions(cronStore, id, 'tool', cronCleanup)).deleted);
+    }
     const result = executeCronTool(cronStore, name, args, undefined, callerBot ? { botId: callerBot.id } : undefined);
     emit('app:preferences-changed', { key: 'cron' });
     if (callerBot) bots?.notifyChanged();
@@ -4083,6 +4096,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     preferencesChanged: async (key, context) => {
       context.assertCurrent(); await configuration.settingsChanged(key); emit('app:preferences-changed', { key });
       if (key === 'language') refreshMenus();
+    },
+    authorizeWriteAction: ({ key, action, payload, asked, context }) => {
+      bots?.authorizeKlausControlWriteAction({
+        sessionId: context.sessionId,
+        unattended: context.unattended,
+        key,
+        action,
+        payload,
+        asked,
+      });
     },
     quickInput: {
       shortcuts: () => ['main', 'quickInput'].map(slot => ({ ...shortcuts!.state(slot as 'main' | 'quickInput') })),

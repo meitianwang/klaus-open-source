@@ -12,6 +12,7 @@ import {
   type BotGlyph,
   type BotListSnapshot,
   type BotNotificationPolicy,
+  type BotStandingRulesConfig,
   type BotTemplateId,
   type BotTone,
 } from '../../../../shared/bots'
@@ -21,6 +22,7 @@ import { BotGroupCreateView, BotGroupRoomStage } from './BotGroupRoom'
 import { BotNotificationPolicySection } from './BotNotificationPolicySection'
 import { BotRightPanel } from './BotRightPanel'
 import { FieldInfoButton } from './FieldInfoButton'
+import { BotStandingRulesEditor } from './BotStandingRulesEditor'
 import {
   BotWorkerModelPicker,
   parseBotWorkerModelDraft,
@@ -149,6 +151,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
   const [skillDraft, setSkillDraft] = useState('')
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
   const [notificationPolicy, setNotificationPolicy] = useState<BotNotificationPolicy>(DEFAULT_BOT_NOTIFICATION_POLICY)
+  const [standingRules, setStandingRules] = useState<BotStandingRulesConfig | null>(null)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
   const [submitting, setSubmitting] = useState(false)
 
@@ -172,6 +175,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
     setAddingSkill(false)
     setSkillDraft('')
     setAutonomy(tpl.autonomy)
+    setStandingRules(null)
   }
 
   const commitPendingSkills = (base: readonly string[], rawDraft: string): string[] => {
@@ -218,6 +222,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
         skills: finalSkills,
         autonomy,
         notificationPolicy,
+        ...(standingRules ? { standingRules } : {}),
         workerModel: resolvedWorkerModel.value,
         templateId: selectedTemplate,
       })
@@ -500,6 +505,14 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
           </button>
         </div>
       </div>
+
+      <BotStandingRulesEditor
+        idPrefix="create-bot"
+        autonomy={autonomy}
+        value={standingRules}
+        disabled={submitting}
+        onChange={setStandingRules}
+      />
 
       <BotNotificationPolicySection
         value={notificationPolicy}
