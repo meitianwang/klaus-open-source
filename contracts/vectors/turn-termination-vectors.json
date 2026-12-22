@@ -24,6 +24,19 @@
   "failureProjection": {
     "_why": "A failed Turn is terminal but is not a user interruption, so it remains a terminal api_error and is persisted as failed. Continue eligibility is an independent renderer decision: a failed Turn may start a recovery Turn through explicit continue-if-idle admission without being mislabeled as interrupted.",
     "source": "turn/failed notification",
+    "goalReadFailures": {
+      "_why": "A submission can fail before turn/started. The host must match its submissionId to the pending clientMessageId and end that turn exactly once. Show a remedy without exposing the profile path or database internals.",
+      "cases": [
+        {
+          "message": "This version of Klaus can't read your saved goals. Update Klaus, then resend your message.",
+          "key": "error_goal_storage_version"
+        },
+        {
+          "message": "Klaus couldn't read your saved goals. Restart Klaus, then resend your message.",
+          "key": "error_goal_storage_unavailable"
+        }
+      ]
+    },
     "byErrorCode": {
       "aborted": [
         "interrupted"

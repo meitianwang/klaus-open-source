@@ -401,7 +401,14 @@ export class SessionEventPump {
           terminalIds.add(alias.submissionId);
           terminalIds.add(alias.engineTurnId);
         }
-        if (typeof rawSessionId === 'string') this.deps.state.settleSubmittedTurn(sessionId, rawSessionId, terminalIds);
+        if (typeof rawSessionId === 'string') {
+          // A submission may fail before turn/started can identify the pending input.
+          if (chat.type === 'api_error' && rawTurnId && alias?.submissionId !== rawTurnId) {
+            const clientId = this.deps.state.turnClientMessageId(sessionId, rawSessionId, rawTurnId);
+            if (clientId) chat.clientMessageId = clientId;
+          }
+          this.deps.state.settleSubmittedTurn(sessionId, rawSessionId, terminalIds);
+        }
         // A terminal event is the engine's own word that a turn ended, so it
         // ALWAYS reaches the renderer and is applied under the turnId it carries. Dropping it
         // on an identity mismatch (the pre-2026-10-06 guard) froze the renderer in a running

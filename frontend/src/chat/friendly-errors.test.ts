@@ -1,9 +1,10 @@
 // Envelope failures must never reach the transcript as transport jargon: the
 // auth and network families get actionable localized sentences, and other
-// startup failures keep their inner reason under a friendly prefix. Bare
-// engine strings keep their existing kind-based wording.
+// startup failures keep their inner reason under a friendly prefix. Saved
+// goal errors must also be safe to display without an envelope.
 import { describe, expect, test } from 'bun:test'
 import { I18N } from '../i18n/messages'
+import termination from '../../../contracts/vectors/turn-termination-vectors.json'
 import { friendlyErrorText, parseHostEnvelope } from './friendly-errors'
 
 const ENVELOPE_AUTH =
@@ -31,6 +32,21 @@ describe('parseHostEnvelope', () => {
 
 for (const language of ['en', 'zh'] as const) {
   const translate = (key: string) => I18N[language][key]
+  test(`goal errors explain how to recover without disclosing storage details in ${language}`, () => {
+    for (const { message, key } of termination.failureProjection.goalReadFailures.cases) {
+      const text = friendlyErrorText(message, translate)
+      expect(text).toBe(translate(key))
+      expect(providerErrorText(message, 'unknown', translate)).toBe(translate(key))
+      expect(text).toContain(language === 'zh' ? '重新发送' : 'resend')
+    }
+    const legacy = 'goal storage /private/profile: unsupported goal database schema version 12'
+    for (const raw of [legacy, 'goal accounting failed: ' + legacy, "channel 'session:new' failed: app-server rpc error -32000: " + legacy]) {
+      expect(friendlyErrorText(raw, translate)).toBe(translate('error_goal_storage_version'))
+      expect(providerErrorText(raw, 'unknown', translate)).toBe(translate('error_goal_storage_version'))
+    }
+    expect(friendlyErrorText('goal turn admission failed: goal storage /private/profile: permission denied', translate))
+      .toBe(translate('error_goal_storage_unavailable'))
+  })
   test(`auth envelope failures map to actionable copy in ${language}`, () => {
     expect(friendlyErrorText(ENVELOPE_AUTH, translate)).toBe(translate('error_auth_expired'))
     expect(translate('error_auth_expired')).not.toContain('app-server')

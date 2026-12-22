@@ -1916,6 +1916,37 @@ h.test('followUp sends a prefixed submissionId and returns the bare messageId', 
   await service.shutdown();
 });
 
+h.test('a failure before turn start carries the pending input identity even before the ACK', async () => {
+  class EarlyFailureClient extends FakeClient {
+    override async requestWithTimeout(method: string, params: Json): Promise<unknown> {
+      const reply = await super.requestWithTimeout(method, params);
+      const request = object(params);
+      if (method === 'turn/submit' && request?.mode === 'start-if-idle') {
+        this.emit('event', { type: 'productEvent', method: 'turn/failed', params: {
+          sessionId: request.sessionId, submissionId: request.submissionId,
+          detail: { type: 'turn.failed', error: { code: 'internal', message: 'Cannot read saved goals' } },
+        } });
+      }
+      return reply;
+    }
+  }
+  const client = new EarlyFailureClient().reply('session/start', { sessionId: 'early-failure' }).replySubmit('start-if-idle');
+  const { service, state } = serviceWith(client, byoRoot());
+  const forwarded: Json[] = [], forwarder = new ChatEventForwarder((_channel, events) => forwarded.push(...events as Json[]));
+  const pump = new SessionEventPump({ state, currentGeneration: () => 1, emit: () => {}, log: () => {}, forwarder });
+  client.on('event', event => pump.receive(event, 1));
+  const id = String(object(await service.newSession())!.id);
+  const clientMessageId = 'client:early-failure';
+  await service.send(id, { text: 'hello', displayMetadata: { clientMessageId } });
+  forwarder.flush();
+  const failures = forwarded.map(object).filter(event => event?.type === 'api_error' && event.terminal);
+  assertEqual(failures.length, 1, 'one terminal failure');
+  assertEqual(failures[0]?.clientMessageId, clientMessageId, 'the renderer can settle the optimistic row');
+  assertEqual(failures[0]?.turnId, rowAt(client.sentSubmit('start-if-idle'), 0, 'failed submission').submissionId, 'exact submission');
+  assertEqual(state.isWorking(id), false, 'the ACK cannot reopen a failed submission');
+  await service.shutdown();
+});
+
 h.test('submitted identities join early starts, canonical input and terminal inspection before the ACK', async () => {
   class EarlyLifecycleClient extends FakeClient {
     override async requestWithTimeout(method: string, params: Json): Promise<unknown> {

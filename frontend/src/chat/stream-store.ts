@@ -1403,6 +1403,9 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         units = appendOrReplaceLiveError(units, {
           type: 'live-error',
           key: nextKey('er'),
+          // Pre-start failures have no saved turn. Keep the error with its
+          // optimistic message when the history refresh returns no new rows.
+          ...(!prev.activeTurnId && event.clientMessageId ? { submissionUuid: event.clientMessageId } : {}),
           text: String(event.error ?? '').trim(),
           kind: typeof event.kind === 'string' ? event.kind : undefined,
           errorDetails: detailsForApiError(event),
@@ -2165,7 +2168,7 @@ function appendOrReplaceLiveError(
   nextError: Extract<LiveUnit, { type: 'live-error' }>,
 ): LiveUnit[] {
   const last = units[units.length - 1]
-  if (last?.type === 'live-error' && !last.submissionUuid && sameLiveErrorSignature(last, nextError)) {
+  if (last?.type === 'live-error' && last.submissionUuid === nextError.submissionUuid && sameLiveErrorSignature(last, nextError)) {
     return [...units.slice(0, -1), { ...nextError, key: last.key }]
   }
   return [...units, nextError]

@@ -1,8 +1,8 @@
 // User-facing wording for host envelope failures. The transport prefixes
 // ("channel 'x' failed: app-server rpc error -32000: ...") are diagnostics for
 // logs; the transcript shows a sentence that names the problem and the remedy
-// instead of the wire jargon. Bare engine strings keep their existing
-// kind-based wording, so only envelope-wrapped host failures are remapped.
+// instead of the wire jargon. Goal failures can also arrive directly from
+// a turn or from saved history.
 
 import { knownModelSourceErrorText } from '../app/model-source-errors'
 
@@ -51,12 +51,17 @@ export function isNetworkFailureText(text: string): boolean {
 }
 
 /**
- * Map an envelope failure to localized, actionable copy. Returns undefined when
- * the text is not an envelope failure or not one of these families, so callers
- * keep their own wording.
+ * Map known failures to localized, actionable copy. Leave other messages
+ * to the caller's kind-based formatting.
  */
 export function friendlyErrorText(raw: string, t: (key: string) => string): string | undefined {
   const { channel, inner, enveloped } = parseHostEnvelope(raw)
+  // Older sessions embedded the database path and schema in the message.
+  // Classify before general network and startup errors can echo that path.
+  if (inner.startsWith("This version of Klaus can't read your saved goals.") ||
+      /\bunsupported goal database schema version\b/i.test(inner)) return t('error_goal_storage_version')
+  if (inner.startsWith("Klaus couldn't read your saved goals.") ||
+      /^(?:goal [\w -]+ failed:\s*)?goal storage\b/i.test(inner)) return t('error_goal_storage_unavailable')
   if (!enveloped) return undefined
   const detail = stripInternalErrorPrefixes(inner)
   const sourceError = knownModelSourceErrorText(detail, t)

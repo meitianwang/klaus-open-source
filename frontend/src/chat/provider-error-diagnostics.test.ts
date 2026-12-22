@@ -41,6 +41,32 @@ function session(id: string): string {
   return value
 }
 
+for (const ackFirst of [true, false]) {
+  test(`a failure before turn start ends only its own pending input (ACK first: ${ackFirst})`, async () => {
+    const sessionId = session(`early-failure-${ackFirst}`)
+    const clientMessageId = 'client:pending'
+    const error = "Klaus couldn't read your saved goals. Restart Klaus, then resend your message."
+    store.beginPendingUserTurn(sessionId, { text: 'hello', uuid: clientMessageId, clientMessageId })
+    if (ackFirst) store.finishPendingUserTurn(sessionId, clientMessageId, 'accepted')
+    store.ingestChatEvent({ type: 'session_runtime_status', status: 'idle', sessionId, turnId: null })
+    store.ingestChatEvent({ type: 'api_error', sessionId, turnId: 'other', clientMessageId: 'client:other', terminal: true, error })
+    expect(store.hasPendingTurnStart(sessionId)).toBe(true)
+    expect(store.getSessionStream(sessionId).running).toBe(true)
+    const failure = { type: 'api_error', sessionId, turnId: 'submission', clientMessageId, terminal: true, error } as const
+    store.ingestChatEvent(failure)
+    if (!ackFirst) store.finishPendingUserTurn(sessionId, clientMessageId, 'accepted')
+    await flush()
+    store.ingestChatEvent(failure)
+    await flush()
+    const state = store.getSessionStream(sessionId)
+    expect(store.hasPendingTurnStart(sessionId)).toBe(false)
+    expect(state.running).toBe(false)
+    expect(state.lastTerminalStatus).toBe('failed')
+    expect(state.liveUnits.filter(unit => unit.type === 'live-user')).toHaveLength(1)
+    expect(state.liveUnits.filter(unit => unit.type === 'live-error').map(unit => unit.text)).toEqual([error])
+  })
+}
+
 for (const status of [413, undefined]) {
   test(`terminal payload diagnostics retain identity with HTTP status ${status ?? 'absent'}`, async () => {
     const sessionId = session(`live-${status ?? 'stream'}`)

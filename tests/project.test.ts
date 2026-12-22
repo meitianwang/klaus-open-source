@@ -321,6 +321,21 @@ h.test('a failed turn projects per the committed error-code mapping', () => {
   assertEqual(apiError.turnId, 'turn-vector', 'and the fallback is what produced this turnId');
 });
 
+h.test('a goal read failure before turn start settles the accepted submission', () => {
+  const vector = loadVector('turn-termination-vectors.json');
+  const failure = vector.failureProjection as Record<string, Json>;
+  const { cases } = failure.goalReadFailures as { cases: { message: string }[] };
+  for (const { message } of cases) {
+    const frames = projectEngineEvent({
+      type: 'productEvent', method: 'turn/failed',
+      params: { sessionId: 'chat', submissionId: 'pending', detail: { type: 'turn.failed', error: { code: 'internal', message } } },
+    });
+    assertDeepEqual(frames, [
+      { type: 'api_error', sessionId: 'chat', turnId: 'pending', terminal: true, error: message, kind: 'unknown' },
+    ], 'only one terminal error, correlated without a core turn id');
+  }
+});
+
 h.test('a failed turn with an EMPTY message still reads as a failure', () => {
   // main.rs:4236-4247: the engine can settle a failed turn with message:"" (a provider
   // error body carrying no text), and `unwrap_or` only covers the ABSENT case. Without

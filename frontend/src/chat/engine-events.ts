@@ -116,6 +116,7 @@ export interface InterruptedEvent extends SessionScoped { type: 'interrupted'; t
 export interface ApiErrorEvent extends SessionScoped {
   type: 'api_error'
   error: string
+  clientMessageId?: string
   kind?: string
   turnId?: string
   terminal?: boolean
