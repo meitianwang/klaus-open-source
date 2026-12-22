@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { cursorErrorText } from '../app/cursor-errors'
 import { knownAntigravityErrorText } from '../app/antigravity-errors'
 import { I18N } from '../i18n/messages'
+import { _resetPrivacyModeForTests, formatPrivacyAccountLabel } from './sidebar/privacy-mode'
 
 // The subscription usage popover shows one block per stored account when the
 // login carries a queue, and falls back to the single block otherwise. These
@@ -27,6 +28,7 @@ function usageRenderer(translate: (key: string) => string = key => key, language
   escapeHtml: (text: string) => String(text),
   cursorErrorText,
   knownAntigravityErrorText,
+  formatPrivacyAccountLabel,
   usageWindowLabel: (window: { label?: string; id?: string }) => window.label || window.id || 'Five hour window',
   usageFormatTime: (time?: number) => time === undefined ? '' : 'billing-cycle-reset',
   tt: translate,
@@ -187,6 +189,48 @@ describe('multi-account subscription usage', () => {
     expect(html).toContain('usage_account_current')
     expect(html).toContain('58% usage_remaining')
     expect(html.match(/usage_claude_login_required/g)?.length).toBe(1)
+  })
+
+  test('privacy mode masks subscription and Antigravity usage account labels and restores them when off', () => {
+    try {
+      _resetPrivacyModeForTests(true)
+      const maskedClaude = renderer.renderUsageSnapshot({
+        mode: 'subscription',
+        provider: {
+          state: 'ok',
+          accounts: [
+            { id: 'a', label: 'first@example.test', isCurrent: true, state: 'ok', windows: [{ usedPercent: 40 }] },
+          ],
+        },
+      })
+      expect(maskedClaude).toContain('f***@e***.test')
+      expect(maskedClaude).not.toContain('first@example.test')
+
+      const maskedAg = renderer.renderUsageSnapshot({
+        mode: 'antigravity',
+        provider: {
+          state: 'ok',
+          accounts: [
+            { id: 'ag1', label: 'dev@workspace.io', isCurrent: true, state: 'ok', pools: [] },
+          ],
+        },
+      })
+      expect(maskedAg).toContain('d***@w***.io')
+      expect(maskedAg).not.toContain('dev@workspace.io')
+    } finally {
+      _resetPrivacyModeForTests(false)
+    }
+
+    const restored = renderer.renderUsageSnapshot({
+      mode: 'subscription',
+      provider: {
+        state: 'ok',
+        accounts: [
+          { id: 'a', label: 'first@example.test', isCurrent: true, state: 'ok', windows: [{ usedPercent: 40 }] },
+        ],
+      },
+    })
+    expect(restored).toContain('first@example.test')
   })
 
   test('a failed source without account rows still shows the aggregate error', () => {

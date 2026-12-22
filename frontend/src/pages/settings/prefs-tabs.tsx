@@ -17,6 +17,8 @@ import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { PREDICTION_FEATURE_MODEL_ROW, TITLE_FEATURE_MODEL_ROW, VOICE_REFINEMENT_FEATURE_MODEL_ROW } from './feature-models-state'
 import { draftPolishSettingsText } from './draft-polish-settings-copy'
 import { RuntimeSettingsTab } from './runtime-tab'
+import { privacyText } from '../../i18n/privacy-mode-messages'
+import { setPrivacyMode, usePrivacyMode } from '../../chat/sidebar/privacy-mode'
 
 const w = () => window as any
 
@@ -102,6 +104,7 @@ interface PrefsData {
 
 export function PreferencesTab() {
   const t = useT()
+  const privacyMode = usePrivacyMode()
   const [data, setData, beginRead] = useSettingsSnapshot<PrefsData | null>('preferences:data', null)
   const featureModels = useFeatureModelSettings()
   const [loadError, setLoadError] = useState('')
@@ -326,6 +329,15 @@ export function PreferencesTab() {
       <div className="settings-section">
         <div className="settings-section-title">{t('pref_section_app')}</div>
         <div className={styles['pref-card']}>
+          {toggleRow('pref-privacy-mode', privacyText('privacy_mode_title', t), privacyText('privacy_mode_desc', t), privacyMode, async (checked) => {
+            if (busyKey) return
+            setBusyKey('privacy-mode')
+            try {
+              await setPrivacyMode(checked)
+            } finally {
+              setBusyKey('')
+            }
+          })}
           {toggleRow('pref-login-item', t('pref_login_item'), t('pref_login_item_desc'), data.loginItem, async (checked) => {
             if (busyKey) return
             setBusyKey('login-item')

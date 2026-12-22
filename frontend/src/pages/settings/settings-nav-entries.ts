@@ -20,7 +20,7 @@ export const NAV_ENTRIES: NavEntry[] = [
   // account itself, not inside the friends page or the profile card.
   { kind: 'tab', stab: 'friends', i18n: 'friends', icon: 'settings-nav-friends' },
   { kind: 'group', i18n: 'settings_group_general' },
-  { kind: 'tab', stab: 'preferences', i18n: 'preferences', icon: 'settings-nav-preferences' },
+  { kind: 'tab', stab: 'preferences', i18n: 'preferences', icon: 'settings-nav-preferences', searchKeys: ['privacy_mode_title', 'privacy_mode_search_keywords'] },
   { kind: 'tab', stab: 'keyboard', i18n: 'keyboard_shortcuts_settings', icon: 'settings-nav-keyboard' },
   { kind: 'tab', stab: 'voiceInput', i18n: 'voice_settings', icon: 'settings-nav-voice-input' },
   { kind: 'tab', stab: 'storage', i18n: 'storage_settings', icon: 'settings-nav-storage' },

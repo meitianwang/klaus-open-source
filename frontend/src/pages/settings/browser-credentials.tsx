@@ -13,6 +13,7 @@ import { icon } from '../../icons/registry'
 import styles from './browser-credentials.module.css'
 import { logHostDiagnostic } from './settings-error-text'
 import { RuntimeChoice } from './runtime-tab'
+import { formatPrivacyAccountLabel, usePrivacyMode } from '../../chat/sidebar/privacy-mode'
 
 interface Props {
   api: BrowserCredentialsApi
@@ -64,6 +65,7 @@ function field(
 
 /** Saved passwords on their own page, grouped by origin behind a disclosure row. */
 export function BrowserPasswordManager({ api, labels }: Props) {
+  const privacyMode = usePrivacyMode()
   const [passwords, setPasswords] = useState<BrowserPasswordSummary[]>([])
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -266,7 +268,7 @@ export function BrowserPasswordManager({ api, labels }: Props) {
                   {group.items.map(item => (
                     <li key={item.id} className={styles.row}>
                       <div className={styles.rowMain}>
-                        <strong>{item.username}{item.label ? ` · ${item.label}` : ''}</strong>
+                        <strong>{privacyMode ? formatPrivacyAccountLabel(item.username) : item.username}{item.label ? ` · ${item.label}` : ''}</strong>
                         {revealed?.id === item.id ? <code>{revealed.value}</code> : null}
                       </div>
                       <div className={styles.actions}>

@@ -30,6 +30,15 @@ import { loadIdentity, type ProfileIdentity } from './identity'
 import { loadProfileActivity } from './activity-read'
 import { ProfileEditor } from './ProfileEditor'
 import { clearSettingsSnapshots, useSettingsSnapshot } from '../settings/settings-snapshot'
+import { maskHandle } from '../../../../shared/privacy-mode'
+import { privacyText } from '../../i18n/privacy-mode-messages'
+import {
+  PRIVACY_AVATAR_SVG,
+  PRIVACY_MENU_EYE_SLASH_SVG,
+  PRIVACY_MENU_EYE_SVG,
+  togglePrivacyMode,
+  usePrivacyMode,
+} from '../../chat/sidebar/privacy-mode'
 import styles from './profile.module.css'
 
 export const PROFILE_VISIBLE_EVENT = 'klaus:profile-visible'
@@ -614,6 +623,7 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
   const modelsHeadingId = useId()
   const activityHeadingId = useId()
   const t = useT()
+  const privacyMode = usePrivacyMode()
   const [identity, setIdentity, beginIdentityRead] = useSettingsSnapshot<ProfileIdentity | null>('account:profile:identity', null)
   const [activity, , beginActivityRead] = useSettingsSnapshot<ProfileActivity | null>('account:profile:activity', null)
   const [identityError, setIdentityError] = useState('')
@@ -846,22 +856,39 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
           )}
           {(!identityError || identity) && (
             <>
-              <div className={styles.avatar} aria-hidden="true">
-                {identity?.avatar ? (
-                  <img
-                    key={identity.avatar}
-                    src={identity.avatar}
-                    alt=""
-                    onError={event => {
-                      event.currentTarget.style.display = 'none'
-                    }}
+              <div
+                className={`${styles.avatar}${privacyMode ? ` ${styles.avatarPrivacy}` : ''}`}
+                data-privacy-masked={privacyMode ? 'true' : undefined}
+                aria-hidden="true"
+              >
+                {privacyMode ? (
+                  <span
+                    className={styles.privacyAvatarGlyph}
+                    dangerouslySetInnerHTML={{ __html: PRIVACY_AVATAR_SVG }}
                   />
-                ) : null}
-                <span>{profileInitials(identity?.displayName || '')}</span>
+                ) : (
+                  <>
+                    {identity?.avatar ? (
+                      <img
+                        key={identity.avatar}
+                        src={identity.avatar}
+                        alt=""
+                        onError={event => {
+                          event.currentTarget.style.display = 'none'
+                        }}
+                      />
+                    ) : null}
+                    <span>{profileInitials(identity?.displayName || '')}</span>
+                  </>
+                )}
               </div>
               <div className={styles.identityBody}>
                 <div className={styles.identityTitleRow}>
-                  <h1>{identity?.displayName || t('loading')}</h1>
+                  <h1 data-privacy-masked={privacyMode ? 'true' : undefined}>
+                    {privacyMode
+                      ? privacyText('privacy_mode_demo_name', t)
+                      : (identity?.displayName || t('loading'))}
+                  </h1>
                   {activity && activity.currentStreakDays > 0 ? (
                     <span className={styles.streakPill}>
                       <span className={styles.streakDot} aria-hidden="true" />
@@ -873,7 +900,11 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
                   ) : null}
                 </div>
                 <div className={styles.identityMetaRow}>
-                  {identity?.handle ? <p className={styles.handle}>{'@' + identity.handle}</p> : null}
+                  {identity?.handle ? (
+                    <p className={styles.handle} data-privacy-masked={privacyMode ? 'true' : undefined}>
+                      {'@' + (privacyMode ? maskHandle(identity.handle) : identity.handle)}
+                    </p>
+                  ) : null}
                   {identity?.isGuest ? (
                     <>
                       {identity.handle ? <span className={styles.metaDot} aria-hidden="true">·</span> : null}
@@ -977,6 +1008,20 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
           ) : null}
           <button
             type="button"
+            className={`${styles.privacyToggleButton}${privacyMode ? ` ${styles.privacyToggleButtonActive}` : ''}`}
+            data-profile-privacy-toggle
+            aria-pressed={privacyMode}
+            onClick={() => { void togglePrivacyMode({ notify: true }) }}
+          >
+            <span
+              className={styles.privacyToggleIcon}
+              aria-hidden="true"
+              dangerouslySetInnerHTML={{ __html: privacyMode ? PRIVACY_MENU_EYE_SLASH_SVG : PRIVACY_MENU_EYE_SVG }}
+            />
+            <span>{privacyText('privacy_mode_menu_label', t)}</span>
+          </button>
+          <button
+            type="button"
             className={styles.editButton}
             data-profile-edit
             disabled={!identity}
@@ -987,6 +1032,22 @@ export function ProfilePage({ embedded = false }: { embedded?: boolean }) {
           </button>
         </div>
       </div>
+      {privacyMode ? (
+        <div className={styles.privacyBanner} role="status" data-profile-privacy-banner>
+          <span className={styles.privacyBannerText}>
+            <Icon name="settings-nav-system-auth" size={15} />
+            <span>{privacyText('privacy_mode_active_banner', t)}</span>
+          </span>
+          <button
+            type="button"
+            className={styles.privacyBannerAction}
+            data-profile-privacy-off
+            onClick={() => { void togglePrivacyMode({ notify: true }) }}
+          >
+            {privacyText('privacy_mode_turn_off', t)}
+          </button>
+        </div>
+      ) : null}
       {accountActionError ? (
         <div className={styles.error} role="alert">
           {accountActionError}

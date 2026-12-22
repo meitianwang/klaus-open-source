@@ -2,6 +2,7 @@ import { VOICE_SELECTABLE_SOURCES } from '../../../shared/voice-input';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../../../shared/sidebar-preferences';
 import { UPDATER_AUTO_DOWNLOAD_KEY } from '../../../shared/updater-preferences';
 import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
+import { PRIVACY_MODE_KEY } from '../../../shared/privacy-mode';
 import type { Json } from '../../ipc/contract';
 import { DEFAULT_WEB_SEARCH_SOURCE, WEB_SEARCH_SOURCES } from '../../../contracts/web-search-settings';
 
@@ -18,6 +19,7 @@ export const PREFERENCES: Preference[] = [
   pref('uiFontSize', 'appearance.ui_font_size', integer(11, 16), '14', 'account menu', 'The interface font size.'),
   pref('codeFontSize', 'appearance.code_font_size', integer(8, 24), '13', 'account menu', 'The font size in code blocks and diffs.'),
   pref('language', 'language', choice('zh', 'en'), 'en', 'account menu', 'The interface language and the engine language hint.'),
+  pref('privacyMode', PRIVACY_MODE_KEY, switchValue, 'off', 'account menu, preferences', 'Mask personal identity details (display name, email, phone/account ID, and avatar) across the interface for screen recording and demos without altering stored account credentials.'),
   pref('notifications', 'notification.desktop', switchValue, 'on', 'preferences', 'Notify on completion, failure, input requests and channel disconnection.'),
   pref('notificationSound', 'notification.sound', switchValue, 'on', 'preferences', 'Play a completion sound while the user is away.'),
   pref('friendToast', 'notification.friendToast', switchValue, 'on', 'preferences', 'Show an in-app toast when a friend message arrives while a window is focused.'),

@@ -357,6 +357,8 @@ import {
 } from './remote-device-projects'
 import { initAuthScreen, hideBootScreen, showLoginScreen, hideLoginScreen, seedIdentityKv, beginAccountLogin } from './auth-screen'
 import { initGuestSignin, syncGuestSigninUi } from './sidebar/guest-signin'
+import { bootstrapPrivacyMode, formatPrivacyAccountLabel } from './sidebar/privacy-mode'
+import { PRIVACY_MODE_KEY } from '../../../shared/privacy-mode'
 import { initFeatureGates, type FeatureGateController } from './sidebar/feature-gate'
 import { initWorkspacePanel, hideWorkspaceMainView, showWorkspaceMainView, isWorkspaceMainActive, loadWorkspace, loadArtifacts, loadWorkspaceFile, scheduleWorkspaceReload, selectedWorkspaceFile, handleWorkspaceChangeEvent, closeWorkspaceContextMenu, fileIconSvg, folderIconSvg, workspaceRelativePath, workspaceRootFor, setWorkspaceRoot, hasOpenWorkspaceTabs, openWorkspaceFilePath } from './workspace-panel'
 import composerStyles from './composer/composer.module.css'
@@ -5454,6 +5456,7 @@ async function init() {
   refreshCronTasksForSidebar()
   sidebarReady = true
   renderSessionList()
+  await bootstrapPrivacyMode()
   if (typeof window.bootstrapProfile === 'function') window.bootstrapProfile()
   // 启动落在"虚拟新对话"状态而不是自动续上次 session。
   // currentSessionId = null + welcome 屏，sidebar 不高亮任何项；用户点击具体
@@ -22630,7 +22633,7 @@ function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: stri
       // own allowance window, so the popover shows one block per account and
       // marks the one requests actually authenticate with.
       body = data.accounts.map((row, index) => {
-        const label = escapeHtml(String(row.label || tt('usage_provider_claude')))
+        const label = escapeHtml(formatPrivacyAccountLabel(String(row.label || ''), tt('usage_provider_claude'), index))
         const current = row.isCurrent ? `<span class="usage-plan-badge">${escapeHtml(tt('usage_account_current'))}</span>` : ''
         const inner = row.state === 'error'
           ? `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))}${row.error ? ` · ${escapeHtml(claudeUsageErrorText(String(row.error)).slice(0, 320))}` : ''}</div>`
@@ -22640,7 +22643,7 @@ function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: stri
       }).join('')
     } else if (mode === 'antigravity' && Array.isArray(data.accounts) && data.accounts.length > 0) {
       body = data.accounts.map((row: any, index: number) => {
-        const label = escapeHtml(String(row.label || tt('antigravity_account_fallback')))
+        const label = escapeHtml(formatPrivacyAccountLabel(String(row.label || ''), tt('antigravity_account_fallback'), index))
         const rowPlan = row.plan ? `<span class="usage-plan-badge">${escapeHtml(String(row.plan))}</span>` : ''
         const current = row.isCurrent ? `<span class="usage-plan-badge">${escapeHtml(tt('usage_account_current'))}</span>` : ''
         const inner = row.state === 'error'
@@ -22806,7 +22809,7 @@ function openUsageDashboard(anchorBtn: HTMLElement) {
   const onAuthChange = () => { void loadUsageDashboardInto(body, pop, 'auth-change') }
   const onSessionChange = () => { void loadUsageDashboardInto(body, pop, 'session-change') }
   const unsubscribePreferences = klausApi.on.appPreferencesChanged?.(({ key }: { key?: string }) => {
-    if (key === 'auth_mode') onAuthChange()
+    if (key === 'auth_mode' || key === PRIVACY_MODE_KEY) onAuthChange()
     else if (key === 'composer.main_model') onSessionChange()
   })
   const close = () => {
@@ -22818,6 +22821,7 @@ function openUsageDashboard(anchorBtn: HTMLElement) {
     document.removeEventListener('keydown', onKey)
     document.removeEventListener('click', onDocClick)
     window.removeEventListener('klaus:auth-mode-changed', onAuthChange)
+    window.removeEventListener('klaus:privacy-mode-change', onAuthChange)
     window.removeEventListener('klaus:session-change', onSessionChange)
     window.removeEventListener('klaus:draft-device-changed', onSessionChange)
     unsubscribePreferences?.()
@@ -22829,6 +22833,7 @@ function openUsageDashboard(anchorBtn: HTMLElement) {
   document.addEventListener('keydown', onKey)
   document.addEventListener('click', onDocClick)
   window.addEventListener('klaus:auth-mode-changed', onAuthChange)
+  window.addEventListener('klaus:privacy-mode-change', onAuthChange)
   window.addEventListener('klaus:session-change', onSessionChange)
   window.addEventListener('klaus:draft-device-changed', onSessionChange)
   pop.querySelector('[data-refresh]')?.addEventListener('click', (e) => { e.stopPropagation(); void loadUsageDashboardInto(body, pop, 'refresh') })

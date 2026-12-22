@@ -19,6 +19,7 @@ import { embeddedAuthCode, knownEngineSourceProseErrorText, resolveAuthErrorKey 
 import { activateLocalModelSource, activateModelSource, KlsSelect } from './model-shared'
 import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
+import { formatPrivacyAccountLabel, usePrivacyMode } from '../../chat/sidebar/privacy-mode'
 
 const w = () => window as any
 
@@ -1022,6 +1023,7 @@ export function SourceProxyGuardStrip({ mode }: { mode: 'subscription' | 'antigr
 
 export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnLogin = true }: { mode: string; reloadSeq: number; reload: () => void; activateModelOnLogin?: boolean }) {
   const t = useT()
+  const privacyMode = usePrivacyMode()
   const source = SUBSCRIPTION_SOURCES[mode]
   // Seeded from the cross-remount cache: a remount paints the last known
   // credential state instead of a skeleton, and the read below confirms it.
@@ -1386,7 +1388,7 @@ export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnL
             // repeating the head email up here would show one address twice,
             // so a queued login headlines its account count instead.
             ? <><strong>{t('sub_accounts_count').replace('{count}', String(accounts.length))}</strong><span className="badge">{t(mode === 'antigravity' ? 'antigravity_credential_saved' : 'auth_logged_in')}</span></>
-            : <><strong>{status.account || t(source.accountFallback)}</strong><span className="badge">{t(mode === 'antigravity' ? 'antigravity_credential_saved' : 'auth_logged_in')}</span></>
+            : <><strong>{privacyMode ? formatPrivacyAccountLabel(status.account, t(source.accountFallback)) : (status.account || t(source.accountFallback))}</strong><span className="badge">{t(mode === 'antigravity' ? 'antigravity_credential_saved' : 'auth_logged_in')}</span></>
           : <strong>{t(source.notLoggedIn)}</strong>}
         {mode === 'workbuddy' && status.loggedIn && (status.region === 'cn' || status.region === 'intl')
           ? <span className="badge">{t(`workbuddy_region_${status.region}`)}</span> : null}
@@ -1401,13 +1403,17 @@ export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnL
         ? <p role="alert" className="card-meta">{t('bailian_key_invalid')}</p> : null}
       {accounts.length > 1 ? (
         <div className={styles['account-list']} id={`${prefix}-account-list`}>
-          {accounts.map(row => {
+          {accounts.map((row, rowIndex) => {
             const isSwitching = switchingAccountId === row.id
             const isRemoving = removingAccountId === row.id
             return (
               <div className={styles['account-row']} key={row.id} data-account-id={row.id}>
                 <div className={`${styles['account-row-identity']}${isRemoving ? ` ${styles['account-row-identity-removing']}` : ''}`}>
-                  <span className={styles['account-row-name']}>{row.email || row.displayName || t(source.accountFallback)}</span>
+                  <span className={styles['account-row-name']}>
+                    {privacyMode
+                      ? formatPrivacyAccountLabel(row.email || row.displayName, t(source.accountFallback), rowIndex)
+                      : (row.email || row.displayName || t(source.accountFallback))}
+                  </span>
                   {row.isCurrent ? <span className="badge">{t('sub_account_current')}</span> : null}
                   {row.needsLogin ? <span className="badge">{t('sub_account_expired')}</span> : null}
                 </div>

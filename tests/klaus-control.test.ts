@@ -677,6 +677,23 @@ void (async () => {
       assert.equal(dispatched!.payload.value, 'off');
       assert.equal(dispatched!.channel, 'settings:kv:set');
     });
+    await h.test('the privacyMode switch defaults off, needs no agreement, and reports immediate effect', async () => {
+      const pref = PREFERENCES.find(entry => entry.name === 'privacyMode');
+      assert.ok(pref, 'the preference is registered');
+      assert.equal(pref!.row, 'appearance.privacy_mode');
+      assert.equal(pref!.unset, 'off');
+      assert.equal(pref!.values.kind, 'switch');
+      assert.match(takesEffect(pref!.row), /immediately/i);
+      assert.equal(normalizePreference(pref!, 'on'), 'on');
+      assert.equal(normalizePreference(pref!, 'off'), 'off');
+
+      const f = fixture();
+      assert.equal(object(await f.action('preference', 'set', { name: 'privacyMode', value: 'on' })).success, true);
+      const dispatched = f.calls.find(call => call.payload.key === 'appearance.privacy_mode');
+      assert.ok(dispatched);
+      assert.equal(dispatched!.payload.value, 'on');
+      assert.equal(dispatched!.channel, 'settings:kv:set');
+    });
     await h.test('pre-authorization, allowed apps and hooks require agreement', async () => {
       const f = fixture();
       for (const [key, action] of [['permission', 'addRule'], ['permission', 'deleteRule'], ['computerUse', 'addAllowedApp'], ['hook', 'set'], ['hook', 'setProject']]) {

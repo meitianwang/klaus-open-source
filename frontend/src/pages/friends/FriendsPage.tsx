@@ -13,6 +13,9 @@ import { FRIEND_INVITE_EVENT, takeQueuedFriendInvite } from './invite'
 import { decodeImageFile, decodeVideoFrame } from './qr-scan'
 import { writeClipboardText } from '../../clipboard'
 import { startGuestSignin } from '../../chat/sidebar/guest-signin'
+import { maskEmail, maskInviteLink } from '../../../../shared/privacy-mode'
+import { privacyText } from '../../i18n/privacy-mode-messages'
+import { usePrivacyMode } from '../../chat/sidebar/privacy-mode'
 import {
   FRIENDS_SIDEBAR_ACTION_EVENT,
   FRIENDS_SIDEBAR_SELECT_EMPTY_EVENT,
@@ -108,6 +111,7 @@ function AddFriendDialog({ onClose, onAdded, runtime, onPickDirectory, initialEm
  *  text card (name, email, payload) for pasting into a chat. */
 export function MyQrDialog({ onClose, onSelfInvite }: { onClose: () => void; onSelfInvite: (email: string) => void }) {
   const t = useT()
+  const privacyMode = usePrivacyMode()
   const [card, setCard] = useState<FriendCard | null>(null), [error, setError] = useState('')
   const [saving, setSaving] = useState(false), [sharing, setSharing] = useState(false), [notice, setNotice] = useState('')
   const [copied, setCopied] = useState(false)
@@ -145,11 +149,21 @@ export function MyQrDialog({ onClose, onSelfInvite }: { onClose: () => void; onS
     {!card && !error && <p className={styles.muted} role="status">{t('friends_my_qr_loading')}</p>}
     {card && !card.signedIn && <p className={styles.formError} role="alert">{t('friends_my_qr_unsigned')}</p>}
     {card?.signedIn && <div className={styles.qrCard}>
-      <div className={styles.qrIdentity}><FriendAvatar large name={card.displayName} url={card.avatarUrl} /><div><strong>{card.displayName || t('friends_no_nickname')}</strong><p>{card.email}</p></div></div>
+      <div className={styles.qrIdentity}>
+        <FriendAvatar
+          large
+          name={privacyMode ? privacyText('privacy_mode_demo_name', t) : card.displayName}
+          url={privacyMode ? null : card.avatarUrl}
+        />
+        <div>
+          <strong>{privacyMode ? privacyText('privacy_mode_demo_name', t) : (card.displayName || t('friends_no_nickname'))}</strong>
+          <p>{privacyMode ? maskEmail(card.email) : card.email}</p>
+        </div>
+      </div>
       <img className={styles.qrImage} src={card.qrDataUrl} alt={t('friends_my_qr_title')} />
       <div className={styles.inviteRow}>
         <span className={styles.inviteLabel}>{t('friends_my_qr_link')}</span>
-        <a className={styles.inviteLink} href={card.payload} onClick={event => { event.preventDefault(); onSelfInvite(card.email) }}>{card.payload}</a>
+        <a className={styles.inviteLink} href={card.payload} onClick={event => { event.preventDefault(); onSelfInvite(card.email) }}>{privacyMode ? maskInviteLink(card.payload) : card.payload}</a>
         <button className="kls-btn kls-btn-secondary" onClick={() => void copy()}>{t(copied ? 'friends_my_qr_link_copied' : 'friends_my_qr_link_copy')}</button>
       </div>
       <p className={styles.muted}>{t('friends_my_qr_link_hint')}</p>

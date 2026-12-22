@@ -690,11 +690,14 @@ export function renderExternalSenderAvatarHtml(localRender: unknown, modelText?:
  * sent it" with a face. The profile bootstrap publishes the stored avatar on
  * `window` so this string builder can read it without a store subscription.
  */
-function profileAvatar(): { url: string; name: string } {
+function profileAvatar(): { url: string; name: string; privacyMasked: boolean } {
   const published = typeof window !== 'undefined' ? (window as any).__klausProfileAvatar : undefined
+  const privacyMasked = published?.privacyMasked === true
+    || (typeof document !== 'undefined' && document.documentElement?.dataset?.privacyMode === 'on')
+  if (privacyMasked) return { url: '', name: '', privacyMasked: true }
   const url = published && typeof published.url === 'string' ? published.url : ''
   const name = published && typeof published.name === 'string' ? published.name : ''
-  return { url, name }
+  return { url, name, privacyMasked: false }
 }
 
 function profileAvatarImg(): string {
@@ -798,9 +801,9 @@ export function renderDelegationSenderAvatarHtml(
  * side already says so.
  */
 export function renderOwnerSenderAvatarHtml(): string {
-  const { name } = profileAvatar()
-  const initial = escapeHtml(name.trim().slice(0, 1)) || 'U'
-  return `<div class="${styles['external-sender-col']}" data-owner-sender-col aria-hidden="true">`
+  const { name, privacyMasked } = profileAvatar()
+  const initial = privacyMasked ? 'D' : (escapeHtml(name.trim().slice(0, 1)) || 'U')
+  return `<div class="${styles['external-sender-col']}" data-owner-sender-col${privacyMasked ? ' data-privacy-masked="true"' : ''} aria-hidden="true">`
     + `<span class="${styles['transcript-avatar']}">${initial}${profileAvatarImg()}</span>`
     + `</div>`
 }

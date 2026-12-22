@@ -1294,6 +1294,30 @@ body:has(#sidebar[data-rail-section]:not([data-rail-section="chats"])) .titlebar
 .user-menu-item:hover { background: var(--bg-hover); }
 .user-menu-item:focus-visible { outline: none; box-shadow: inset 0 0 0 999px var(--bg-hover); }
 .user-menu-item svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--fg-tertiary); }
+.user-menu-privacy-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.user-menu-privacy-state {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  color: var(--fg-tertiary);
+}
+.user-menu-privacy.is-privacy-active .user-menu-privacy-icon svg {
+  color: var(--text-accent);
+}
+.user-menu-privacy.is-privacy-active .user-menu-privacy-state {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--theme-accent) 14%, transparent);
+  color: var(--text-accent);
+}
 /* Logout is destructive — red text + icon, danger wash on hover. */
 #menu-logout,
 #menu-logout svg { color: var(--error-fg); }
@@ -1420,6 +1444,20 @@ body:has(#sidebar[data-rail-section]:not([data-rail-section="chats"])) .titlebar
   font-size: var(--text-small);
   font-weight: var(--weight-semibold);
   flex-shrink: 0;
+}
+.sidebar-avatar.is-privacy-avatar {
+  background: color-mix(in srgb, var(--fg) 10%, var(--bg-elevated));
+  color: var(--fg-secondary);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--theme-accent) 42%, var(--border));
+}
+.sidebar-avatar .privacy-avatar-glyph {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex-shrink: 0;
+}
+html[data-privacy-mode="on"] [data-owner-sender-col] img {
+  display: none !important;
 }
 .sidebar-username {
   font-size: var(--text-body);
