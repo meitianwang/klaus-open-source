@@ -1164,6 +1164,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       bots?.noteDirectUserTurnStarted(id);
       threadWaitSignals.input(id);
     },
+    onTurnContinued: (id, turnAliases) => {
+      bots?.noteWorkerContinued(id, { turnAliases });
+    },
     pushChatEvents: list => chat.enqueue(list),
     hostCapabilitiesRevision: () => mcpRevision,
     hostCapabilities: async (id, cwd, configValues) => {

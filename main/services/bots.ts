@@ -1214,6 +1214,52 @@ export class BotsService {
     }
   }
 
+  noteWorkerContinued(
+    sessionId: string | null | undefined,
+    options?: { hostId?: string | null; turnAliases?: Iterable<string> },
+  ): boolean {
+    if (!sessionId) return false;
+    this.ensureExistingWorkerLedgersHydrated();
+    const continued = this.workerLifecycle.noteWorkerContinued(sessionId, options);
+    if (!continued) return false;
+    const { worker, rearmedWakeup } = continued;
+    const bot = this.get(worker.botId);
+    if (!bot) return true;
+    const workerKey = workerSessionKey(worker.threadId, worker.hostId);
+    let updatedAny = false;
+    if (rearmedWakeup) {
+      const items = this.listItems(bot.id);
+      const linkedItems = items.filter(item => {
+        if (item.id.startsWith('run-') || item.purpose === 'decision' || item.needsYouReason === 'decision') {
+          return false;
+        }
+        const matchesSession = item.linkedSessionIds.includes(workerKey)
+          || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
+        if (!matchesSession) return false;
+        if (item.status === 'canceled') return true;
+        return tracksWorkerStatus(item) && (item.status === 'waiting' || item.status === 'needs_you');
+      });
+      for (const linked of linkedItems) {
+        this.upsertItem({
+          botId: bot.id,
+          id: linked.id,
+          status: 'working',
+          question: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+        });
+        updatedAny = true;
+      }
+    }
+    if (!updatedAny) {
+      this.notifyChanged();
+    }
+    this.deps.log?.(
+      `bot worker continued (bot=${worker.botId}, worker=${workerKey}, rearmedWakeup=${rearmedWakeup}, turnGeneration=${worker.turnGeneration})`,
+    );
+    return true;
+  }
+
   notificationOwnerForSession(
     sessionId: string | null | undefined,
   ): { bot: BotDetail; role: 'coordinator' | 'worker' | 'automation' } | null {
@@ -4515,6 +4561,10 @@ export class BotsService {
       } else {
         this.notifyChanged();
       }
+      return;
+    }
+    if (reason === 'resumed_working') {
+      this.notifyChanged();
     }
   }
 

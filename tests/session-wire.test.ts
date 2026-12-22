@@ -41,6 +41,7 @@ import type { RpcRequestOptions } from '../main/engine/request-scheduler';
 
 import { assert, assertDeepEqual, assertEqual, assertRejects, Harness, waitFor } from './harness';
 import { HostState } from '../main/services/host-state';
+import { BotsService } from '../main/services/bots';
 import {
   SessionService,
   type EngineAttacherLike,
@@ -8566,6 +8567,215 @@ h.test('concurrent archive closes the race window so in-flight send and delegati
     const archived = object(await archivePromise)!;
     assertEqual(archived.ok, true, 'archive completes cleanly');
     assertEqual(client.sent('turn/submit').length, 0, 'no turn started after archive settled');
+  } finally {
+    await service.shutdown();
+  }
+});
+
+h.test('continueTurn notifies BotsService only after confirmed admission and preserves stopped state on failure until retry succeeds', async () => {
+  const root = byoRoot();
+  const wakeups: Array<{ sessionId: string; text: string }> = [];
+  const continuedCalls: Array<{ sessionId: string; aliases: readonly string[] | undefined }> = [];
+  let currentTime = 1_760_002_000_000;
+
+  const bots = new BotsService({
+    configRoot: root,
+    now: () => currentTime,
+    sessions: {
+      async newSession() {
+        return { id: 'bot-home-wire' };
+      },
+      async deliverDelegation(sessionId, request) {
+        wakeups.push({ sessionId, text: request.text });
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+      async rename() { return null; },
+    },
+  });
+
+  const { bot } = await bots.create({ name: 'Wire Bot', role: 'Coordinator' });
+  const home = await bots.ensureHomeSession(bot.id);
+  const workerId = 'worker-continue-wire';
+
+  bots.recordDispatchedThread(bot.id, {
+    callerSessionId: home.sessionId,
+    threadId: workerId,
+    title: 'Wire continue task',
+    workdir: root,
+    prompt: 'Wire continue task',
+  });
+  const linkedItem = bots.upsertItem({
+    botId: bot.id,
+    title: 'Wire continue task',
+    status: 'working',
+    linkedSessionIds: [workerId],
+  }).item;
+
+  currentTime += 2_000;
+  bots.noteEngineTurnStarted(workerId, ['turn-stop-1']);
+  bots.observeChatEvents([{ type: 'interrupted', sessionId: workerId, turnId: 'turn-stop-1' }]);
+  assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'stopped', 'worker starts in stopped state');
+  assertEqual(bots.listItems(bot.id).find(i => i.id === linkedItem.id)?.status, 'canceled', 'linked item is canceled on stop');
+
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'live-worker-wire' })
+    .reply('session/queueSnapshot', { queueSnapshot: { status: 'authoritative', revision: 1, items: [] } })
+    .reply('session/reconfigure', { ok: true });
+
+  let failContinue = true;
+  let emitStartedBeforeReply = false;
+  let nextTurnId = 'turn-cont-2';
+  const originalRequest = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method: string, params: Json) => {
+    if (method === 'turn/submit') {
+      if (failContinue) {
+        throw new Error('simulated continue failure');
+      }
+      const submissionId = typeof (params as { submissionId?: unknown })?.submissionId === 'string'
+        ? (params as { submissionId: string }).submissionId
+        : 'sub-cont';
+      const turnId = nextTurnId;
+      if (emitStartedBeforeReply) {
+        // Mirror production event order: BotsService observes turn/started before startTurnLocked confirms.
+        bots.noteEngineTurnStarted(workerId, [submissionId, turnId]);
+        client.emit('event', {
+          type: 'productEvent',
+          method: 'turn/started',
+          params: { sessionId: 'live-worker-wire', submissionId, turnId, detail: { turnId } },
+        });
+      }
+      return { status: 'started', submissionId, turnId: submissionId };
+    }
+    return originalRequest(method, params);
+  };
+
+  const { service, state } = serviceWith(client, root, undefined, {
+    onInput: id => { bots.noteDirectUserTurnStarted(id); },
+    onTurnContinued: (id, aliases) => {
+      continuedCalls.push({ sessionId: id, aliases });
+      bots.noteWorkerContinued(id, { turnAliases: aliases });
+    },
+  });
+
+  try {
+    await service.client();
+    state.rememberSession(workerId, 'live-worker-wire', {});
+
+    // Scenario B: continueTurn throws -> must NOT mutate worker/item or clear pre-stop Bot management.
+    await assertRejects(() => service.continueTurn(workerId), 'failed continueTurn propagates error');
+    assertEqual(continuedCalls.length, 0, 'failed continueTurn never invokes onTurnContinued');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'stopped', 'worker remains stopped after failed continueTurn');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.lastSummary, '已手动停止', 'stop summary preserved on failed continueTurn');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, false, 'awaitingBotWakeup stays false on failed continueTurn');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.wasAwaitingBotWakeupBeforeStop, true, 'pre-stop Bot flag preserved on failed continueTurn');
+    assertEqual(bots.listItems(bot.id).find(i => i.id === linkedItem.id)?.status, 'canceled', 'linked item stays canceled on failed continueTurn');
+    assertEqual(wakeups.length, 0, 'failed continueTurn triggers zero Bot wakeups');
+
+    // Scenario B -> A retry: switch model and retry continueTurn -> succeeds, restores state, revives item, wakes Bot once.
+    setSessionModel(workerId, 'codex:gpt-5.4', 'codex', root);
+    failContinue = false;
+    emitStartedBeforeReply = true;
+    nextTurnId = 'turn-cont-2';
+    currentTime += 5_000;
+    const retryRes = object(await service.continueTurn(workerId))!;
+    assertEqual(retryRes.ok, true, 'retry continueTurn succeeds');
+    assertEqual(continuedCalls.length, 1, 'confirmed continueTurn invokes onTurnContinued strictly once');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'working', 'worker restored to working');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.lastSummary, null, 'stale stop summary cleared');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, true, 'awaitingBotWakeup re-armed');
+    assertEqual(bots.listItems(bot.id).find(i => i.id === linkedItem.id)?.status, 'working', 'canceled linked item revived to working');
+    assertEqual(bots.isBotManagedWorkerTurn(workerId, 'turn-cont-2'), true, 'continued turn is marked Bot-managed');
+
+    // Finish continued turn -> Bot woken strictly once.
+    currentTime += 3_000;
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-cont-2', messageId: 'mw-2', text: 'Completed after retry.' },
+      { type: 'done', sessionId: workerId, turnId: 'turn-cont-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assertEqual(wakeups.length, 1, 'continued Bot-managed turn wakes Bot strictly once');
+    assertEqual(bots.listItems(bot.id).find(i => i.id === linkedItem.id)?.status, 'done', 'linked item moves to done');
+
+    // Scenario C: User takes over with direct send, stops, and continues -> status restores to working, 0 Bot wakeups.
+    state.clearTurnRunning(workerId);
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: workerId,
+      title: 'Wire continue task',
+      workdir: root,
+      prompt: 'Wire continue task',
+    });
+    nextTurnId = 'turn-user-3';
+    await service.send(workerId, { text: 'User taking over directly' });
+    state.clearTurnRunning(workerId);
+    bots.observeChatEvents([{ type: 'interrupted', sessionId: workerId, turnId: 'turn-user-3' }]);
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'stopped', 'taken-over worker enters stopped');
+
+    nextTurnId = 'turn-user-4';
+    const userContRes = object(await service.continueTurn(workerId))!;
+    assertEqual(userContRes.ok, true, 'user-taken-over continueTurn succeeds');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'working', 'taken-over worker restores to working');
+    assertEqual(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, false, 'taken-over worker stays unmanaged');
+    assertEqual(bots.isBotManagedWorkerTurn(workerId, 'turn-user-4'), false, 'taken-over continued turn stays unmanaged');
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'turn-user-4', messageId: 'mw-4', text: 'Done for user.' },
+      { type: 'done', sessionId: workerId, turnId: 'turn-user-4' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assertEqual(wakeups.length, 1, 'user-taken-over continued turn adds 0 Bot wakeups');
+  } finally {
+    await bots.close();
+    await service.shutdown();
+  }
+});
+
+h.test('continueTurn on queued turns fires onTurnContinued only when session/resumeQueued admits a turn', async () => {
+  const root = byoRoot();
+  const continuedCalls: Array<{ sessionId: string; aliases: readonly string[] | undefined }> = [];
+  const client = new FakeClient()
+    .reply('session/start', { sessionId: 'live-queued-cont' })
+    .reply('session/queueSnapshot', {
+      queueSnapshot: {
+        status: 'authoritative',
+        revision: 2,
+        items: [{ state: 'pending', message: { uuid: 'q-1', priority: 'now', value: 'Queued turn' } }],
+      },
+    })
+    .reply('session/reconfigure', { ok: true });
+
+  let resumeOutcome: Json = { pendingResume: { started: false, reason: 'interrupted' } };
+  const originalRequest = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method: string, params: Json) => {
+    if (method === 'session/resumeQueued') {
+      return resumeOutcome;
+    }
+    return originalRequest(method, params);
+  };
+
+  const { service, state } = serviceWith(client, root, undefined, {
+    onTurnContinued: (id, aliases) => {
+      continuedCalls.push({ sessionId: id, aliases });
+    },
+  });
+
+  try {
+    await service.client();
+    state.rememberSession('queued-cont-thread', 'live-queued-cont', {});
+
+    // Refused/interrupted queued resume does NOT fire onTurnContinued.
+    const refused = object(await service.continueTurn('queued-cont-thread'))!;
+    assertEqual(refused.ok, false, 'interrupted queued resume reports failure');
+    assertEqual(continuedCalls.length, 0, 'interrupted queued resume never invokes onTurnContinued');
+
+    // Admitted queued resume fires onTurnContinued once with turn aliases.
+    resumeOutcome = { pendingResume: { started: true, turnId: 'queued-turn-9' } };
+    const admitted = object(await service.continueTurn('queued-cont-thread'))!;
+    assertEqual(admitted.ok, true, 'admitted queued resume succeeds');
+    assertEqual(continuedCalls.length, 1, 'admitted queued resume invokes onTurnContinued strictly once');
+    assert(
+      Array.isArray(continuedCalls[0]?.aliases) && continuedCalls[0]!.aliases!.includes('queued-turn-9'),
+      'admitted queued resume passes resumed turnId alias',
+    );
   } finally {
     await service.shutdown();
   }

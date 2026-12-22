@@ -341,7 +341,7 @@ interface TurnStartObservation {
   queueId?: string;
   retryUnconfirmed?: boolean;
   beforeIssue?(): void;
-  admitted?(): void;
+  admitted?(turnAliases?: readonly string[]): void;
 }
 
 class UnconfirmedQueuedTurnError extends Error {
@@ -477,6 +477,8 @@ export interface SessionServiceDeps {
    * not fire this.
    */
   onInput?: (rendererId: string) => void;
+  /** Fires only after `continueTurn` confirms that the engine admitted a resumed turn. */
+  onTurnContinued?: (rendererId: string, turnAliases?: readonly string[]) => void;
   projectHistory?: (history: Json, rendererId: string, scope?: {kind:'page'|'items';cursor?:string;turns?:Json[];hasMore?:boolean;nextCursor?:string}) => Json;
   hostCapabilities?: (rendererId: string, cwd: string, configValues?: Record<string, Json>) => Promise<Json>;
   hostCapabilitiesRevision?: () => number;
@@ -5226,6 +5228,24 @@ export class SessionService {
       if (snapshot?.status !== 'authoritative' || !Array.isArray(snapshot.items)) throw new IpcHandlerError('QUEUE_UNAVAILABLE', 'Queued messages cannot be inspected before continuing');
       const installed = this.deps.state.installQueueSnapshot(rendererId, snapshot);
       if (installed) this.deps.pushChatEvents([queueSnapshotEvent(rendererId, installed)]);
+      let notifiedContinued = false;
+      const notifyContinued = (turnAliases?: readonly string[]): void => {
+        if (notifiedContinued || this.pendingTurns.isStopped(rendererId)) return;
+        notifiedContinued = true;
+        this.deps.onTurnContinued?.(rendererId, turnAliases);
+      };
+      const buildStartObservation = (): TurnStartObservation | undefined => (
+        onAdmitted || this.deps.onTurnContinued
+          ? {
+            confirmed: false,
+            admitted: turnAliases => {
+              if (this.pendingTurns.isStopped(rendererId)) return;
+              notifyContinued(turnAliases);
+              onAdmitted?.();
+            },
+          }
+          : undefined
+      );
       if (!hasPendingMainTurn(snapshot)) {
         if (onEmpty) {
           await validate?.();
@@ -5239,14 +5259,17 @@ export class SessionService {
           await validate?.();
           const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
           if (goalOutcome === 'scheduled') {
-            if (onAdmitted && !this.pendingTurns.isStopped(rendererId)) onAdmitted();
+            if (!this.pendingTurns.isStopped(rendererId)) {
+              notifyContinued();
+              onAdmitted?.();
+            }
             return { ok: true };
           }
         } else {
           await validate?.();
         }
         await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
-          onAdmitted ? { confirmed: false, admitted: () => { if (!this.pendingTurns.isStopped(rendererId)) onAdmitted(); } } : undefined, 'continue-if-idle');
+          buildStartObservation(), 'continue-if-idle');
         return { ok: true };
       }
       await this.refreshSkillsNow(rendererId, client, engineId);
@@ -5264,13 +5287,17 @@ export class SessionService {
       const observeAdmission = (event: ClientEvent): void => {
         if (event.type !== 'rawSessionEvent' && event.type !== 'sessionEvent' && event.type !== 'engineEvent') return;
         const params = object(event.params), envelope = object(params?.event) ?? params;
+        const pendingResume = object(envelope?.pendingResume);
         if (params?.sessionId !== engineId || (envelope?.submissionId ?? envelope?.id) !== submissionId
-          || object(envelope?.pendingResume)?.started !== true) return;
+          || pendingResume?.started !== true) return;
         if (admitted || this.pendingTurns.isStopped(rendererId) || this.closing || this.deps.state.liveSession(rendererId) !== engineId) return;
         try { this.ensureCurrentClient(client); } catch { return; }
         admitted = true;
         this.deps.state.markTurnRunning(rendererId, submissionId);
         this.sideTasks.working(rendererId, true);
+        const turnAliases = [submissionId, pendingResume?.turnId]
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+        notifyContinued(turnAliases);
         onAdmitted?.();
       };
       client.on('event', observeAdmission);
@@ -5294,17 +5321,23 @@ export class SessionService {
           if (onEmpty) return onEmpty();
           const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
           if (goalOutcome === 'scheduled') {
-            if (onAdmitted && !this.pendingTurns.isStopped(rendererId)) onAdmitted();
+            if (!this.pendingTurns.isStopped(rendererId)) {
+              notifyContinued();
+              onAdmitted?.();
+            }
             return { ok: true };
           }
           await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
-            onAdmitted ? { confirmed: false, admitted: () => { if (!this.pendingTurns.isStopped(rendererId)) onAdmitted(); } } : undefined, 'continue-if-idle');
+            buildStartObservation(), 'continue-if-idle');
         } else {
           if (!admitted) {
             // Direct terminal replies are supported by fixtures and compatible engines.
             admitted = true;
             this.deps.state.markTurnRunning(rendererId, submissionId);
             this.sideTasks.working(rendererId, true);
+            const turnAliases = [submissionId, outcome.turnId]
+              .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+            notifyContinued(turnAliases);
             onAdmitted?.();
           }
           try { await this.resumeStalledGoalOnContinue(rendererId, engineId); } catch { /* Queued turn is already running. */ }
@@ -5496,10 +5529,11 @@ export class SessionService {
     this.notificationStartingTurns.set(rendererId, { ...(turnId ? { facadeId: turnId } : {}), aliases: new Set(turnId ? [turnId] : []) });
     this.deps.state.markTurnRunning(rendererId, turnId);
     this.sideTasks.working(rendererId, true);
-    const confirm = (): void => {
+    const confirm = (extraAliases?: readonly string[]): void => {
       if (!observation || observation.confirmed) return;
       observation.confirmed = true;
-      observation.admitted?.();
+      const aliases = extraAliases && extraAliases.length > 0 ? [turnId, ...extraAliases] : [turnId];
+      observation.admitted?.(aliases);
       if (this.sideTasks.acceptTurn(rendererId, sideTitle)) this.deps.pushChatEvents([{ type: 'session_title_updated', sessionId: rendererId, title: this.sideTasks.get(rendererId)!.title }]);
     };
     const observe = (event: ClientEvent): void => {
@@ -5507,7 +5541,12 @@ export class SessionService {
       const params = object(event.params);
       if (this.closing || this.deps.state.liveSession(rendererId) !== engineId) return;
       try { this.ensureCurrentClient(client); } catch { return; }
-      if (params?.sessionId === engineId && params.submissionId === turnId) confirm();
+      if (params?.sessionId === engineId && params.submissionId === turnId) {
+        const detail = object(params?.detail);
+        const extra = [params?.turnId, detail?.turnId]
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+        confirm(extra);
+      }
     };
     if (observation) client.on('event', observe);
     try {
@@ -5532,7 +5571,7 @@ export class SessionService {
       if (typeof started?.turnId !== 'string' || !started.turnId) throw new IpcHandlerError('TURN_START_FAILED', 'The engine did not return a turn identity');
       if (this.deps.state.runningSubmissionId(rendererId) === turnId) this.deps.state.markTurnSubmissionId(rendererId, started.turnId);
       if (turnId && started.turnId !== turnId) throw new IpcHandlerError('TURN_START_FAILED', 'The engine returned a different messaging turn identity');
-      confirm();
+      confirm(started.turnId !== turnId ? [started.turnId] : undefined);
       if (this.sideTasks.acceptTurn(rendererId, sideTitle)) {
         this.deps.pushChatEvents([{ type: 'session_title_updated', sessionId: rendererId, title: this.sideTasks.get(rendererId)!.title }]);
       }

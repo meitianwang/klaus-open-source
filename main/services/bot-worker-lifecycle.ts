@@ -35,6 +35,8 @@ export interface TrackedBotWorker {
   workdir: string | null;
   status: BotWorkerStatus;
   awaitingBotWakeup: boolean;
+  wasAwaitingBotWakeupBeforeStop?: boolean;
+  lastContinuedAt?: number;
   lastSummary: string | null;
   pendingQuestion: string | null;
   pendingRequestIds: string[];
@@ -118,6 +120,12 @@ export interface WorkerStatusChangeSignal {
 export interface WorkerObservationOutcome {
   wakeup: WorkerWakeupSignal | null;
   statusChange: WorkerStatusChangeSignal | null;
+}
+
+export interface WorkerContinuedResult {
+  worker: TrackedBotWorker;
+  rearmedWakeup: boolean;
+  previousStatus: BotWorkerStatus;
 }
 
 const MAX_WORKERS_PER_BOT = 40;
@@ -646,6 +654,7 @@ export class BotWorkerLifecycleStore {
   private readonly lastWakeupAtByThread = new Map<string, number>();
   private readonly botManagedTurnIds = new Map<string, number>();
   private readonly directUserTurnIds = new Map<string, number>();
+  private readonly recentStartedTurnAliasesByThread = new Map<string, string[]>();
   private readonly streamingByWorker = new Map<string, StreamingWorkerTurnState>();
   private readonly pendingChannelWakeups = new Map<string, PendingChannelWakeupState[]>();
 
@@ -707,6 +716,7 @@ export class BotWorkerLifecycleStore {
       if (this.workerByThreadId.get(key)?.botId === botId) {
         this.workerByThreadId.delete(key);
       }
+      this.recentStartedTurnAliasesByThread.delete(key);
       this.streamingByWorker.delete(key);
     }
     this.workersByBot.delete(botId);
@@ -761,6 +771,10 @@ export class BotWorkerLifecycleStore {
           workdir: typeof obj?.workdir === 'string' && obj.workdir.trim() ? obj.workdir.trim() : null,
           status: normalizeWorkerStatus(obj?.status),
           awaitingBotWakeup: obj?.awaitingBotWakeup === true,
+          wasAwaitingBotWakeupBeforeStop: obj?.wasAwaitingBotWakeupBeforeStop === true,
+          ...(typeof obj?.lastContinuedAt === 'number' && Number.isFinite(obj.lastContinuedAt) && obj.lastContinuedAt > 0
+            ? { lastContinuedAt: Math.round(obj.lastContinuedAt) }
+            : {}),
           lastSummary: lastSummary && isLocalizableWorkerFailure(lastSummary)
             ? workerFailureText(lastSummary, this.isChineseLocale()) : lastSummary || null,
           pendingQuestion: typeof obj?.pendingQuestion === 'string' && obj.pendingQuestion.trim() ? obj.pendingQuestion.trim() : null,
@@ -1010,15 +1024,23 @@ export class BotWorkerLifecycleStore {
     if (!key) return;
     const worker = this.workerByThreadId.get(key);
     const now = this.now();
+    const cleanedAliases: string[] = [];
+    for (const alias of turnAliases) {
+      const clean = typeof alias === 'string' ? alias.trim() : '';
+      if (clean && !cleanedAliases.includes(clean)) cleanedAliases.push(clean);
+    }
+    if (cleanedAliases.length > 0) {
+      this.recentStartedTurnAliasesByThread.set(key, cleanedAliases);
+    }
     if (worker?.awaitingBotWakeup) {
-      for (const alias of turnAliases) {
+      for (const alias of cleanedAliases) {
         this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, alias, now);
       }
       return;
     }
     this.lastWakeupAtByThread.delete(key);
     if (worker) {
-      for (const alias of turnAliases) {
+      for (const alias of cleanedAliases) {
         this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, key, alias, now);
       }
     }
@@ -1028,15 +1050,18 @@ export class BotWorkerLifecycleStore {
     const key = parseWorkerSessionKey(threadId, hostId).sessionKey;
     if (!key) return;
     this.lastWakeupAtByThread.delete(key);
+    this.recentStartedTurnAliasesByThread.delete(key);
     const worker = this.workerByThreadId.get(key);
     if (!worker) return;
     const hadState =
       worker.awaitingBotWakeup
+      || worker.wasAwaitingBotWakeupBeforeStop === true
       || worker.status === 'waiting'
       || worker.status === 'needs_input'
       || worker.pendingRequestIds.length > 0
       || worker.pendingQuestion !== null;
     worker.awaitingBotWakeup = false;
+    worker.wasAwaitingBotWakeupBeforeStop = false;
     if (worker.status === 'waiting' || worker.status === 'needs_input') {
       worker.status = 'done';
     }
@@ -1055,6 +1080,77 @@ export class BotWorkerLifecycleStore {
       worker.updatedAt = this.now();
       this.persist(worker.botId);
     }
+  }
+
+  noteWorkerContinued(
+    threadId: string,
+    options?: { hostId?: string | null; turnAliases?: Iterable<string> },
+  ): WorkerContinuedResult | null {
+    const key = parseWorkerSessionKey(threadId, options?.hostId).sessionKey;
+    if (!key) return null;
+    const worker = this.workerByThreadId.get(key);
+    if (!worker) return null;
+    const now = this.now();
+    const previousStatus = worker.status;
+    const rearmedWakeup = worker.awaitingBotWakeup || worker.wasAwaitingBotWakeupBeforeStop === true;
+
+    worker.status = 'working';
+    worker.awaitingBotWakeup = rearmedWakeup;
+    worker.wasAwaitingBotWakeupBeforeStop = false;
+    worker.lastSummary = null;
+    worker.pendingQuestion = null;
+    worker.pendingRequestIds = [];
+    worker.usageLimitResetAt = null;
+    worker.remoteOffline = false;
+    worker.remoteOfflineSince = null;
+    worker.turnGeneration += 1;
+    worker.lastContinuedAt = now;
+    worker.updatedAt = now;
+
+    const held = this.heldWakeupsByBot.get(worker.botId);
+    if (held && held.some(item => heldWakeupKeyOf(item) === key)) {
+      this.heldWakeupsByBot.set(
+        worker.botId,
+        held.filter(item => heldWakeupKeyOf(item) !== key),
+      );
+    }
+
+    const existingStream = this.streamingByWorker.get(key);
+    if (existingStream?.turnId && worker.reportedTurnKeys.includes(existingStream.turnId)) {
+      this.streamingByWorker.delete(key);
+    }
+
+    const activeAliases = new Set<string>();
+    if (options?.turnAliases) {
+      for (const alias of options.turnAliases) {
+        const clean = typeof alias === 'string' ? alias.trim() : '';
+        if (clean && !worker.reportedTurnKeys.includes(clean)) activeAliases.add(clean);
+      }
+    }
+    for (const alias of this.recentStartedTurnAliasesByThread.get(key) ?? []) {
+      if (alias && !worker.reportedTurnKeys.includes(alias)) activeAliases.add(alias);
+    }
+    if (existingStream?.turnId && !worker.reportedTurnKeys.includes(existingStream.turnId)) {
+      activeAliases.add(existingStream.turnId);
+    }
+
+    if (rearmedWakeup) {
+      for (const alias of activeAliases) {
+        this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, alias, now);
+      }
+    } else {
+      this.lastWakeupAtByThread.delete(key);
+      for (const alias of activeAliases) {
+        this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, key, alias, now);
+      }
+    }
+
+    this.persist(worker.botId);
+    return {
+      worker: { ...worker },
+      rearmedWakeup,
+      previousStatus,
+    };
   }
 
   isBotManagedWorkerTurn(threadId: string, turnId?: string | null, now = this.now(), hostId?: string | null): boolean {
@@ -1199,6 +1295,7 @@ export class BotWorkerLifecycleStore {
       if (isRemoteWorkerHostId(worker.hostId)) continue;
       if (worker.status !== 'working' && worker.status !== 'needs_input') continue;
       if (isSessionWorking(worker.threadId)) continue;
+      worker.wasAwaitingBotWakeupBeforeStop = worker.awaitingBotWakeup;
       worker.status = 'stopped';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;
@@ -1206,7 +1303,9 @@ export class BotWorkerLifecycleStore {
       worker.usageLimitResetAt = null;
       worker.lastSummary = isChinese ? '应用重启前未完成，已停止' : 'Interrupted by app restart';
       worker.updatedAt = now;
-      this.streamingByWorker.delete(workerKeyOf(worker));
+      const workerKey = workerKeyOf(worker);
+      this.recentStartedTurnAliasesByThread.delete(workerKey);
+      this.streamingByWorker.delete(workerKey);
       reconciled.push({ ...worker });
     }
     if (reconciled.length > 0) {
@@ -1275,6 +1374,7 @@ export class BotWorkerLifecycleStore {
       workdir: args.workdir ?? existing?.workdir ?? null,
       status: 'working',
       awaitingBotWakeup: true,
+      wasAwaitingBotWakeupBeforeStop: false,
       lastSummary: existing?.lastSummary ?? null,
       pendingQuestion: null,
       pendingRequestIds: [],
@@ -1306,6 +1406,7 @@ export class BotWorkerLifecycleStore {
         held.filter(item => heldWakeupKeyOf(item) !== key),
       );
     }
+    this.recentStartedTurnAliasesByThread.delete(key);
     this.streamingByWorker.delete(key);
     this.persist(args.botId);
     return worker;
@@ -1377,6 +1478,7 @@ export class BotWorkerLifecycleStore {
       workdir: existing?.workdir ?? (typeof args.workdir === 'string' && args.workdir.trim() ? args.workdir.trim() : null),
       status: 'working',
       awaitingBotWakeup: true,
+      wasAwaitingBotWakeupBeforeStop: false,
       lastSummary: existing?.lastSummary ?? null,
       pendingQuestion: null,
       pendingRequestIds: [],
@@ -1414,6 +1516,7 @@ export class BotWorkerLifecycleStore {
     if (existingStream?.turnId) {
       this.recordTurnOwnership(this.botManagedTurnIds, this.directUserTurnIds, key, existingStream.turnId, now);
     }
+    this.recentStartedTurnAliasesByThread.delete(key);
     this.streamingByWorker.delete(key);
     this.persist(args.botId);
     return worker;
@@ -1586,12 +1689,31 @@ export class BotWorkerLifecycleStore {
     worker.pendingRequestIds = [];
     worker.usageLimitResetAt = null;
     worker.awaitingBotWakeup = true;
+    worker.wasAwaitingBotWakeupBeforeStop = false;
     worker.updatedAt = this.now();
     this.persist(worker.botId);
     return {
       reason: wasWaiting ? 'resumed_working' : 'request_resolved',
       worker: { ...worker },
       clearedAllPendingRequests: true,
+    };
+  }
+
+  private resumeStoppedWorkerOnLiveEvent(worker: TrackedBotWorker): WorkerStatusChangeSignal | null {
+    if (worker.status !== 'stopped') return null;
+    worker.status = 'working';
+    worker.lastSummary = null;
+    worker.pendingQuestion = null;
+    worker.pendingRequestIds = [];
+    worker.usageLimitResetAt = null;
+    // Never enable awaitingBotWakeup from raw stream events alone; only explicit
+    // dispatch, follow-up, or confirmed continuation may arm coordinator wakeups.
+    worker.updatedAt = this.now();
+    this.persist(worker.botId);
+    return {
+      reason: 'resumed_working',
+      worker: { ...worker },
+      clearedAllPendingRequests: false,
     };
   }
 
@@ -1669,6 +1791,11 @@ export class BotWorkerLifecycleStore {
       }
       if (manualRemoteTurn && !worker.awaitingBotWakeup) {
         this.lastWakeupAtByThread.delete(workerKey);
+        if (worker.wasAwaitingBotWakeupBeforeStop) {
+          worker.wasAwaitingBotWakeupBeforeStop = false;
+          worker.updatedAt = this.now();
+          this.persist(worker.botId);
+        }
         if (eventTurnId) {
           this.recordTurnOwnership(this.directUserTurnIds, this.botManagedTurnIds, workerKey, eventTurnId);
         }
@@ -1676,6 +1803,7 @@ export class BotWorkerLifecycleStore {
       if (worker.status === 'waiting' || worker.status === 'needs_input') {
         if (manualRemoteTurn && !worker.awaitingBotWakeup) {
           worker.status = 'working';
+          worker.wasAwaitingBotWakeupBeforeStop = false;
           worker.pendingQuestion = null;
           worker.pendingRequestIds = [];
           worker.usageLimitResetAt = null;
@@ -1692,10 +1820,24 @@ export class BotWorkerLifecycleStore {
         }
         return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
       }
+      if (type === 'stream_mode' && string(ev?.mode) === 'requesting' && worker.status === 'stopped') {
+        return { wakeup: null, statusChange: this.resumeStoppedWorkerOnLiveEvent(worker) };
+      }
       if (type === 'user_message' && (worker.status === 'stopped' || worker.status === 'done' || worker.status === 'failed')) {
+        if (worker.status === 'stopped') {
+          worker.lastSummary = null;
+        }
         worker.status = 'working';
         worker.updatedAt = this.now();
         this.persist(worker.botId);
+        return {
+          wakeup: null,
+          statusChange: {
+            reason: 'resumed_working',
+            worker: { ...worker },
+            clearedAllPendingRequests: false,
+          },
+        };
       }
       return { wakeup: null, statusChange: null };
     }
@@ -1703,7 +1845,17 @@ export class BotWorkerLifecycleStore {
       stream.turnId = eventTurnId;
     }
 
-    if (type === 'text_delta' && ev?.phase !== 'analysis' && ev?.phase !== 'reasoning') {
+    if (type === 'stream_mode' && string(ev?.mode) === 'requesting' && worker.status === 'stopped') {
+      return { wakeup: null, statusChange: this.resumeStoppedWorkerOnLiveEvent(worker) };
+    }
+
+    if (type === 'text_delta') {
+      if (ev?.phase === 'analysis' || ev?.phase === 'reasoning') {
+        const statusChange = worker.status === 'stopped'
+          ? this.resumeStoppedWorkerOnLiveEvent(worker)
+          : null;
+        return { wakeup: null, statusChange };
+      }
       const msgKey = string(ev?.messageId).trim() || `part-${string(ev?.phase).trim() || 'answer'}`;
       const existing = stream.messagesById.get(msgKey);
       if (!existing) {
@@ -1717,7 +1869,9 @@ export class BotWorkerLifecycleStore {
       stream.lastUsageLimit = null;
       const statusChange = (worker.status === 'needs_input' || worker.status === 'waiting')
         ? this.transitionWaitingToWorking(worker)
-        : null;
+        : worker.status === 'stopped'
+          ? this.resumeStoppedWorkerOnLiveEvent(worker)
+          : null;
       return { wakeup: null, statusChange };
     }
 
@@ -1738,7 +1892,9 @@ export class BotWorkerLifecycleStore {
       stream.lastUsageLimit = null;
       const statusChange = (worker.status === 'needs_input' || worker.status === 'waiting')
         ? this.transitionWaitingToWorking(worker)
-        : null;
+        : worker.status === 'stopped'
+          ? this.resumeStoppedWorkerOnLiveEvent(worker)
+          : null;
       return { wakeup: null, statusChange };
     }
 
@@ -1758,15 +1914,25 @@ export class BotWorkerLifecycleStore {
         || worker.status === 'needs_input'
         || worker.status === 'waiting'
         || worker.awaitingBotWakeup;
+      worker.wasAwaitingBotWakeupBeforeStop =
+        worker.awaitingBotWakeup
+        || (worker.status === 'stopped' && worker.wasAwaitingBotWakeupBeforeStop === true);
       worker.status = 'stopped';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
       worker.lastSummary = isChinese ? '已手动停止' : 'Stopped by user';
+      const interruptedKeys = new Set<string>();
       const interruptedTurnId = eventTurnId || stream.turnId;
-      if (interruptedTurnId && !worker.reportedTurnKeys.includes(interruptedTurnId)) {
-        worker.reportedTurnKeys = [...worker.reportedTurnKeys, interruptedTurnId].slice(-MAX_REPORTED_TURN_KEYS);
+      if (interruptedTurnId) interruptedKeys.add(interruptedTurnId);
+      for (const alias of this.recentStartedTurnAliasesByThread.get(workerKey) ?? []) {
+        if (alias) interruptedKeys.add(alias);
+      }
+      for (const turnKey of interruptedKeys) {
+        if (!worker.reportedTurnKeys.includes(turnKey)) {
+          worker.reportedTurnKeys = [...worker.reportedTurnKeys, turnKey].slice(-MAX_REPORTED_TURN_KEYS);
+        }
       }
       worker.updatedAt = this.now();
       if (wasActive) {
@@ -1778,6 +1944,7 @@ export class BotWorkerLifecycleStore {
           );
         }
       }
+      this.recentStartedTurnAliasesByThread.delete(workerKey);
       this.streamingByWorker.delete(workerKey);
       this.persist(worker.botId);
       return {
@@ -1825,6 +1992,7 @@ export class BotWorkerLifecycleStore {
       }
       worker.status = 'waiting';
       worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = shouldWakeCoordinator;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = limitInfo.resetAt;
@@ -1834,6 +2002,7 @@ export class BotWorkerLifecycleStore {
         worker.reportedTurnKeys = [...worker.reportedTurnKeys, explicitTurnId].slice(-MAX_REPORTED_TURN_KEYS);
       }
       worker.updatedAt = now;
+      this.recentStartedTurnAliasesByThread.delete(workerKey);
       this.streamingByWorker.delete(workerKey);
       this.persist(worker.botId);
       return {
@@ -1871,6 +2040,7 @@ export class BotWorkerLifecycleStore {
     }
     worker.status = kind;
     worker.awaitingBotWakeup = false;
+    worker.wasAwaitingBotWakeupBeforeStop = kind === 'failed' ? shouldWakeCoordinator : false;
     worker.pendingQuestion = null;
     worker.pendingRequestIds = [];
     worker.usageLimitResetAt = null;
@@ -1880,6 +2050,7 @@ export class BotWorkerLifecycleStore {
       worker.reportedTurnKeys = [...worker.reportedTurnKeys, explicitTurnId].slice(-MAX_REPORTED_TURN_KEYS);
     }
     worker.updatedAt = now;
+    this.recentStartedTurnAliasesByThread.delete(workerKey);
     this.streamingByWorker.delete(workerKey);
     this.persist(worker.botId);
 
@@ -2000,6 +2171,7 @@ export class BotWorkerLifecycleStore {
         || worker.awaitingBotWakeup;
       worker.status = 'stopped';
       worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = false;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
@@ -2014,6 +2186,7 @@ export class BotWorkerLifecycleStore {
           held.filter(item => heldWakeupKeyOf(item) !== key),
         );
       }
+      this.recentStartedTurnAliasesByThread.delete(key);
       this.streamingByWorker.delete(key);
       this.persist(worker.botId);
       return {
@@ -2106,6 +2279,9 @@ export class BotWorkerLifecycleStore {
       if (worker.status === 'needs_input' || worker.status === 'waiting') {
         return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
       }
+      if (worker.status === 'stopped') {
+        return { wakeup: null, statusChange: this.resumeStoppedWorkerOnLiveEvent(worker) };
+      }
       if (clearedOffline) {
         worker.updatedAt = now;
         this.persist(worker.botId);
@@ -2119,12 +2295,14 @@ export class BotWorkerLifecycleStore {
         const shouldWakeCoordinator = worker.awaitingBotWakeup;
         worker.status = 'failed';
         worker.awaitingBotWakeup = false;
+        worker.wasAwaitingBotWakeupBeforeStop = shouldWakeCoordinator;
         worker.pendingQuestion = null;
         worker.pendingRequestIds = [];
         worker.usageLimitResetAt = null;
         worker.lastSummary = errorDetail;
         worker.turnGeneration += 1;
         worker.updatedAt = now;
+        this.recentStartedTurnAliasesByThread.delete(key);
         this.streamingByWorker.delete(key);
         this.persist(worker.botId);
         return {
@@ -2168,6 +2346,9 @@ export class BotWorkerLifecycleStore {
         || worker.status === 'needs_input'
         || worker.status === 'waiting'
         || worker.awaitingBotWakeup;
+      worker.wasAwaitingBotWakeupBeforeStop =
+        worker.awaitingBotWakeup
+        || (worker.status === 'stopped' && worker.wasAwaitingBotWakeupBeforeStop === true);
       worker.status = 'stopped';
       worker.awaitingBotWakeup = false;
       worker.pendingQuestion = null;
@@ -2187,6 +2368,7 @@ export class BotWorkerLifecycleStore {
           );
         }
       }
+      this.recentStartedTurnAliasesByThread.delete(key);
       this.streamingByWorker.delete(key);
       this.persist(worker.botId);
       return {
@@ -2216,6 +2398,7 @@ export class BotWorkerLifecycleStore {
         const detail = formatUsageLimitSummary(errorDetail, limitInfo.resetAt, now, args.isChinese);
         worker.status = 'waiting';
         worker.awaitingBotWakeup = false;
+        worker.wasAwaitingBotWakeupBeforeStop = shouldWakeCoordinator;
         worker.pendingQuestion = null;
         worker.pendingRequestIds = [];
         worker.usageLimitResetAt = limitInfo.resetAt;
@@ -2225,6 +2408,7 @@ export class BotWorkerLifecycleStore {
           worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
         }
         worker.updatedAt = now;
+        this.recentStartedTurnAliasesByThread.delete(key);
         this.streamingByWorker.delete(key);
         this.persist(worker.botId);
         return {
@@ -2249,6 +2433,7 @@ export class BotWorkerLifecycleStore {
       const detail = truncateCleanly(workerFailureText(errorDetail, args.isChinese), 400);
       worker.status = 'failed';
       worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = shouldWakeCoordinator;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
@@ -2258,6 +2443,7 @@ export class BotWorkerLifecycleStore {
         worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
       }
       worker.updatedAt = now;
+      this.recentStartedTurnAliasesByThread.delete(key);
       this.streamingByWorker.delete(key);
       this.persist(worker.botId);
       return {
@@ -2296,6 +2482,7 @@ export class BotWorkerLifecycleStore {
       }
       worker.status = 'done';
       worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = false;
       worker.pendingQuestion = null;
       worker.pendingRequestIds = [];
       worker.usageLimitResetAt = null;
@@ -2305,6 +2492,7 @@ export class BotWorkerLifecycleStore {
         worker.reportedTurnKeys = [...worker.reportedTurnKeys, newestTurnId].slice(-MAX_REPORTED_TURN_KEYS);
       }
       worker.updatedAt = now;
+      this.recentStartedTurnAliasesByThread.delete(key);
       this.streamingByWorker.delete(key);
       this.persist(worker.botId);
       return {

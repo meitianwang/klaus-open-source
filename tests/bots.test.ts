@@ -6568,3 +6568,334 @@ test('ensureHomeSession verifies explicit unarchive result and falls back to a f
     await bots.close();
   });
 });
+
+test('stopped or restarted Bot-managed worker restores running state, revives canceled item, and wakes Bot once on continue', async () => {
+  await withTempEnv(async dir => {
+    const wakeups: Array<{ sessionId: string; text: string }> = [];
+    let currentTime = 1_760_000_000_000;
+
+    const createService = () => new BotsService({
+      configRoot: dir,
+      now: () => currentTime,
+      sessions: {
+        async newSession() {
+          return { id: 'bot-home-1' };
+        },
+        async deliverDelegation(sessionId, request) {
+          wakeups.push({ sessionId, text: request.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async rename() { return null; },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Release Bot', role: 'Coordinator' });
+    const home = await bots.ensureHomeSession(bot.id);
+    const workerId = 'worker-manual-stop-1';
+
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: workerId,
+      title: 'Fix release gate',
+      workdir: dir,
+      prompt: 'Fix release gate',
+    });
+    const createdItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Fix release gate',
+      status: 'working',
+      linkedSessionIds: [workerId],
+    }).item;
+
+    // Manual stop while Bot-managed -> stopped + canceled item + remembers pre-stop Bot management.
+    currentTime += 5_000;
+    bots.noteEngineTurnStarted(workerId, ['sub-1', 'turn-1']);
+    bots.observeChatEvents([{ type: 'interrupted', sessionId: workerId, turnId: 'turn-1' }]);
+
+    const stoppedWorker = bots.workerLifecycle.ownerForWorker(workerId);
+    assert.equal(stoppedWorker?.status, 'stopped');
+    assert.equal(stoppedWorker?.lastSummary, '已手动停止');
+    assert.equal(stoppedWorker?.awaitingBotWakeup, false);
+    assert.equal(stoppedWorker?.wasAwaitingBotWakeupBeforeStop, true);
+    assert.equal(bots.listItems(bot.id).find(i => i.id === createdItem.id)?.status, 'canceled');
+
+    // Persisted workers.json stores wasAwaitingBotWakeupBeforeStop for restart resilience.
+    const persistedAfterStop = JSON.parse(readFileSync(join(bot.botDir, 'workers.json'), 'utf8')) as {
+      workers: Array<{ threadId: string; wasAwaitingBotWakeupBeforeStop?: boolean; awaitingBotWakeup?: boolean }>;
+    };
+    const storedStopped = persistedAfterStop.workers.find(w => w.threadId === workerId);
+    assert.equal(storedStopped?.awaitingBotWakeup, false);
+    assert.equal(storedStopped?.wasAwaitingBotWakeupBeforeStop, true);
+
+    // Switch session model and simulate confirmed continuation where engine emits turn/started first.
+    pinSessionModel(dir, workerId, 'codex:gpt-5.4');
+    assert.equal(readSessionModel(workerId, dir).mode, 'codex:gpt-5.4');
+    currentTime += 3_000;
+    bots.noteEngineTurnStarted(workerId, ['sub-2', 'turn-2']);
+    assert.equal(bots.noteWorkerContinued(workerId, { turnAliases: ['sub-2', 'turn-2'] }), true);
+
+    const resumedWorker = bots.workerLifecycle.ownerForWorker(workerId);
+    assert.equal(resumedWorker?.status, 'working');
+    assert.equal(resumedWorker?.lastSummary, null);
+    assert.equal(resumedWorker?.awaitingBotWakeup, true);
+    assert.equal(resumedWorker?.wasAwaitingBotWakeupBeforeStop, false);
+    assert.equal(resumedWorker?.lastContinuedAt, currentTime);
+    assert.equal(bots.listItems(bot.id).find(i => i.id === createdItem.id)?.status, 'working');
+    assert.equal(bots.isBotManagedWorkerTurn(workerId, 'turn-2'), true);
+
+    // Live activity updates normally because awaitingBotWakeup is re-armed.
+    currentTime += 2_000;
+    bots.observeChatEvents([{
+      type: 'tool_start',
+      sessionId: workerId,
+      turnId: 'turn-2',
+      toolName: 'bash',
+      input: { command: 'npm test' },
+    }]);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.lastActivity?.kind, 'command');
+
+    // Late completion event from the previously stopped turn is ignored and does not trigger wakeup.
+    currentTime += 1_000;
+    bots.observeChatEvents([{ type: 'done', sessionId: workerId, turnId: 'turn-1' }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'working');
+    assert.equal(wakeups.length, 0);
+
+    // Real completion of the continued turn wakes Bot strictly once.
+    currentTime += 2_000;
+    bots.observeChatEvents([
+      {
+        type: 'text_delta',
+        sessionId: workerId,
+        turnId: 'turn-2',
+        messageId: 'msg-2',
+        text: 'All checks passed after model switch.',
+      },
+      { type: 'done', sessionId: workerId, turnId: 'turn-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 1);
+    assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'done');
+    assert.equal(bots.listItems(bot.id).find(i => i.id === createdItem.id)?.status, 'done');
+
+    // Duplicate or trailing done events cannot trigger a second wakeup.
+    bots.observeChatEvents([
+      { type: 'done', sessionId: workerId, turnId: 'turn-2' },
+      { type: 'done', sessionId: workerId },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 1);
+
+    // Restart reconciliation persists wasAwaitingBotWakeupBeforeStop across cold reload.
+    const restartWorkerId = 'worker-restart-1';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: restartWorkerId,
+      title: 'Restarted build job',
+      workdir: dir,
+      prompt: 'Restarted build job',
+    });
+    const restartItem = bots.upsertItem({
+      botId: bot.id,
+      title: 'Restarted build job',
+      status: 'working',
+      linkedSessionIds: [restartWorkerId],
+    }).item;
+    currentTime += 5_000;
+    bots.reconcileInterruptedWorkersOnStartup();
+    assert.equal(bots.workerLifecycle.ownerForWorker(restartWorkerId)?.status, 'stopped');
+    assert.equal(bots.workerLifecycle.ownerForWorker(restartWorkerId)?.wasAwaitingBotWakeupBeforeStop, true);
+    assert.equal(bots.listItems(bot.id).find(i => i.id === restartItem.id)?.status, 'canceled');
+    await bots.close();
+
+    // Reload a fresh BotsService instance from disk (simulating post-restart 24h recovery banner resume).
+    const reloaded = createService();
+    currentTime += 10_000;
+    reloaded.noteEngineTurnStarted(restartWorkerId, ['sub-restart-2', 'turn-restart-2']);
+    assert.equal(reloaded.noteWorkerContinued(restartWorkerId, { turnAliases: ['sub-restart-2', 'turn-restart-2'] }), true);
+    const restartedWorker = reloaded.workerLifecycle.ownerForWorker(restartWorkerId);
+    assert.equal(restartedWorker?.status, 'working');
+    assert.equal(restartedWorker?.lastSummary, null);
+    assert.equal(restartedWorker?.awaitingBotWakeup, true);
+    assert.equal(reloaded.listItems(bot.id).find(i => i.id === restartItem.id)?.status, 'working');
+    assert.equal(reloaded.isBotManagedWorkerTurn(restartWorkerId, 'turn-restart-2'), true);
+
+    reloaded.observeChatEvents([
+      {
+        type: 'text_delta',
+        sessionId: restartWorkerId,
+        turnId: 'turn-restart-2',
+        messageId: 'msg-restart-2',
+        text: 'Recovered after app restart.',
+      },
+      { type: 'done', sessionId: restartWorkerId, turnId: 'turn-restart-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 2, 'restarted worker continuation woke Bot strictly once');
+    assert.equal(reloaded.listItems(bot.id).find(i => i.id === restartItem.id)?.status, 'done');
+
+    await reloaded.close();
+  });
+});
+
+test('direct user takeover clears pre-stop Bot management and stream fallback never enables coordinator wakeup', async () => {
+  await withTempEnv(async dir => {
+    const wakeups: Array<{ sessionId: string; text: string }> = [];
+    let currentTime = 1_760_001_000_000;
+
+    const createService = () => new BotsService({
+      configRoot: dir,
+      now: () => currentTime,
+      sessions: {
+        async newSession() {
+          return { id: 'bot-home-takeover' };
+        },
+        async deliverDelegation(sessionId, request) {
+          wakeups.push({ sessionId, text: request.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async rename() { return null; },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Takeover Guard Bot', role: 'Coordinator' });
+    const home = await bots.ensureHomeSession(bot.id);
+
+    // Path 1: User takes over a running Bot worker with a direct message, then stops and continues it -> 0 Bot wakeups.
+    const worker1 = 'worker-user-takeover-1';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: worker1,
+      title: 'Manual takeover task',
+      workdir: dir,
+      prompt: 'Manual takeover task',
+    });
+    currentTime += 1_000;
+    bots.noteDirectUserTurnStarted(worker1);
+    bots.observeChatEvents([{ type: 'interrupted', sessionId: worker1, turnId: 'user-turn-1' }]);
+    assert.equal(bots.workerLifecycle.ownerForWorker(worker1)?.status, 'stopped');
+
+    currentTime += 1_000;
+    bots.noteEngineTurnStarted(worker1, ['user-turn-2']);
+    assert.equal(bots.noteWorkerContinued(worker1, { turnAliases: ['user-turn-2'] }), true);
+    assert.equal(bots.workerLifecycle.ownerForWorker(worker1)?.status, 'working');
+    assert.equal(bots.workerLifecycle.ownerForWorker(worker1)?.lastSummary, null);
+    assert.equal(bots.workerLifecycle.ownerForWorker(worker1)?.awaitingBotWakeup, false);
+    assert.equal(bots.isBotManagedWorkerTurn(worker1, 'user-turn-2'), false);
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: worker1, turnId: 'user-turn-2', messageId: 'm1', text: 'User continued work.' },
+      { type: 'done', sessionId: worker1, turnId: 'user-turn-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 0, 'continued user-taken-over worker never wakes Bot');
+
+    // Path 2: Bot worker stops (persisting wasAwaitingBotWakeupBeforeStop), THEN user sends a direct message ->
+    // clears persisted pre-stop flag even across reload, so later stop + continue still yields 0 Bot wakeups.
+    const worker2 = 'worker-user-takeover-2';
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: worker2,
+      title: 'Stopped then taken over',
+      workdir: dir,
+      prompt: 'Stopped then taken over',
+    });
+    currentTime += 1_000;
+    bots.observeChatEvents([{ type: 'interrupted', sessionId: worker2, turnId: 'bot-turn-1' }]);
+    bots.noteDirectUserTurnStarted(worker2);
+    await bots.close();
+
+    const reloaded = createService();
+    const persisted = JSON.parse(readFileSync(join(bot.botDir, 'workers.json'), 'utf8')) as {
+      workers: Array<{ threadId: string; wasAwaitingBotWakeupBeforeStop?: boolean }>;
+    };
+    assert.equal(persisted.workers.find(w => w.threadId === worker2)?.wasAwaitingBotWakeupBeforeStop, false);
+    reloaded.observeChatEvents([{ type: 'interrupted', sessionId: worker2, turnId: 'user-turn-3' }]);
+    assert.equal(reloaded.noteWorkerContinued(worker2, { turnAliases: ['user-turn-4'] }), true);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker2)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker2)?.awaitingBotWakeup, false);
+    reloaded.observeChatEvents([{ type: 'done', sessionId: worker2, turnId: 'user-turn-4' }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 0, 'persisted pre-stop Bot flag stayed cleared after direct user takeover');
+
+    // Path 3: Stream fallback flips stopped -> working on requesting/text_delta/tool_start without enabling Bot wakeup.
+    const worker3 = 'worker-stream-fallback';
+    reloaded.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: worker3,
+      title: 'Fallback status sync',
+      workdir: dir,
+      prompt: 'Fallback status sync',
+    });
+    reloaded.noteDirectUserTurnStarted(worker3);
+    reloaded.observeChatEvents([{ type: 'interrupted', sessionId: worker3, turnId: 'fb-turn-1' }]);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.status, 'stopped');
+
+    // 3a. stream_mode: requesting flips stopped -> working without arming wakeup.
+    reloaded.observeChatEvents([{ type: 'stream_mode', sessionId: worker3, mode: 'requesting', turnId: 'fb-turn-2' }]);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.lastSummary, null);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.awaitingBotWakeup, false);
+    reloaded.observeChatEvents([{ type: 'interrupted', sessionId: worker3, turnId: 'fb-turn-2' }]);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.status, 'stopped');
+
+    // 3b. text_delta flips stopped -> working without arming wakeup.
+    reloaded.observeChatEvents([{ type: 'text_delta', sessionId: worker3, turnId: 'fb-turn-3', messageId: 'fb-m3', text: 'Running again' }]);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.awaitingBotWakeup, false);
+    reloaded.observeChatEvents([{ type: 'interrupted', sessionId: worker3, turnId: 'fb-turn-3' }]);
+
+    // 3c. tool_start flips stopped -> working without arming wakeup, and done produces 0 Bot wakeups.
+    reloaded.observeChatEvents([{ type: 'tool_start', sessionId: worker3, turnId: 'fb-turn-4', toolName: 'read' }]);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker3)?.awaitingBotWakeup, false);
+    reloaded.observeChatEvents([{ type: 'done', sessionId: worker3, turnId: 'fb-turn-4' }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 0, 'stream fallback never enables awaitingBotWakeup on unmanaged workers');
+
+    // Path 4: Failed Bot-managed worker also preserves pre-stop Bot management for explicit continuation.
+    const worker4 = 'worker-failed-continue';
+    reloaded.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: worker4,
+      title: 'Recoverable failed task',
+      workdir: dir,
+      prompt: 'Recoverable failed task',
+    });
+    const failedItem = reloaded.upsertItem({
+      botId: bot.id,
+      title: 'Recoverable failed task',
+      status: 'working',
+      linkedSessionIds: [worker4],
+    }).item;
+    reloaded.observeChatEvents([{
+      type: 'api_error',
+      sessionId: worker4,
+      turnId: 'fail-turn-1',
+      terminal: true,
+      error: 'Upstream timeout',
+    }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 1, 'failure notified Bot once');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker4)?.status, 'failed');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker4)?.wasAwaitingBotWakeupBeforeStop, true);
+    assert.equal(reloaded.listItems(bot.id).find(i => i.id === failedItem.id)?.status, 'needs_you');
+
+    assert.equal(reloaded.noteWorkerContinued(worker4, { turnAliases: ['fail-turn-2'] }), true);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker4)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker4)?.lastSummary, null);
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(worker4)?.awaitingBotWakeup, true);
+    assert.equal(reloaded.listItems(bot.id).find(i => i.id === failedItem.id)?.status, 'working');
+    reloaded.observeChatEvents([
+      { type: 'text_delta', sessionId: worker4, turnId: 'fail-turn-2', messageId: 'fm2', text: 'Retry succeeded.' },
+      { type: 'done', sessionId: worker4, turnId: 'fail-turn-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(wakeups.length, 2, 'continued failed worker woke Bot strictly once on completion');
+    assert.equal(reloaded.listItems(bot.id).find(i => i.id === failedItem.id)?.status, 'done');
+
+    await reloaded.close();
+  });
+});
+
