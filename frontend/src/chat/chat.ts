@@ -69,6 +69,8 @@ import { beginPendingUserTurn, movePendingUserTurn, bindPendingUserTurn, finishP
 import { composerDraftFromDisplayMetadata } from './transcript/TranscriptView'
 import { transcriptChromeState, transcriptContentPresence } from './transcript/chrome-state'
 import { TranscriptScrollController, registerTranscriptScrollController } from './transcript-scroll-controller'
+import { attachScrollToTopButton, type ScrollToTopHandle } from './transcript/scroll-to-top'
+import { initCompactionSummaryPanel } from './panels/compaction-summary-panel'
 import { mountOuterScrollbar } from './outer-scrollbar'
 import { catalogNeedsLoading, isThinkingLevelValue, isThinkingLevelForModel, mainModelMenuValue, mountModelSelect, type MainModelItem, type ModelSelectApi } from './composer/model-select'
 import { checkComposerModelConfiguration, createModelCatalogCache, createModelReadinessCache, isLikelyNetworkError, openComposerModelSettings } from './composer/model-readiness'
@@ -2268,6 +2270,7 @@ installBrowserTabFaviconFallback(document)
 let messagesEl = document.getElementById('messages') as HTMLElement
 // Scroll-to-bottom 浮标：消息区离开底部时亮起，点击吸回最新。
 const scrollToBottomBtn = document.getElementById('scroll-to-bottom') as HTMLButtonElement | null
+const scrollToTopBtn = document.getElementById('scroll-to-top') as HTMLButtonElement | null
 // A ChatSurface bundles everything one conversation view needs so the main
 // transcript and the side-chat panel can render and stream independently: its
 // target container, a session-id getter, and (attached by the factory) its own
@@ -2618,6 +2621,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
   let sidePermissionApi: PermissionSelectApi | null = null
   let sideFollowUpQueueApi: FollowUpQueueApi | null = null
   let sideScrollController: TranscriptScrollController | null = null
+  let sideScrollToTop: ScrollToTopHandle | null = null
   let releaseScrollController: (() => void) | undefined
   let sideOuterScrollbar: ReturnType<typeof mountOuterScrollbar> | undefined
   let sideScrollbarRegion: HTMLElement | null = null
@@ -2802,6 +2806,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
   sideWindowsSandboxBanner = mountWindowsSandboxBanner(clone, () => windowsSandboxContext(sideSurfaceSessionId ? sessionWorkdir(sideSurfaceSessionId) : null, sideSurfaceSessionId))
 
   const floatButton = clone.querySelector<HTMLElement>('#side-scroll-to-bottom')
+  const topFloatButton = clone.querySelector<HTMLElement>('#side-scroll-to-top')
   runtime.bindViewport = sideScrollEl => {
     const region = document.getElementById('side-chat-panel')
     if (sideScrollController?.scrollEl === sideScrollEl) {
@@ -2816,14 +2821,24 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       return
     }
     releaseScrollController?.()
+    sideScrollToTop?.destroy()
+    sideScrollToTop = null
     sideScrollController?.destroy()
     sideOuterScrollbar?.destroy()
+    const isSideVisible = () => !sideScrollEl.hidden && sideScrollEl.clientHeight > 0 && runtime.root?.hidden !== true
     sideScrollController = new TranscriptScrollController({
       scrollEl: sideScrollEl,
       floatButton,
       responseSpacer: true,
-      isVisible: () => !sideScrollEl.hidden && sideScrollEl.clientHeight > 0 && runtime.root?.hidden !== true,
+      isVisible: isSideVisible,
     })
+    sideScrollToTop = typeof attachScrollToTopButton === 'function'
+      ? attachScrollToTopButton({
+          controller: sideScrollController,
+          button: topFloatButton,
+          isVisible: isSideVisible,
+        })
+      : null
     releaseScrollController = registerTranscriptScrollController(sideScrollController)
     sideScrollbarRegion = region
     sideOuterScrollbar = mountOuterScrollbar({
@@ -4144,11 +4159,17 @@ if (welcomeEl) {
 }
 
 // Each scroll surface owns one controller shared by its transcript roots.
+const isMainMessagesVisible = () => messagesEl.style.display !== 'none'
 const mainScrollController = new TranscriptScrollController({
   scrollEl: messagesEl,
   floatButton: scrollToBottomBtn,
-  isVisible: () => messagesEl.style.display !== 'none',
+  isVisible: isMainMessagesVisible,
   responseSpacer: true,
+})
+const mainScrollToTop = attachScrollToTopButton({
+  controller: mainScrollController,
+  button: scrollToTopBtn,
+  isVisible: isMainMessagesVisible,
 })
 registerTranscriptScrollController(mainScrollController)
 // Outer proxy scrollbar for the main transcript: the column's native scrollbar
@@ -4163,7 +4184,7 @@ mountOuterScrollbar({
 })
 // The side controller is created after its composer and floating button exist.
 
-function updateScrollToBottomBtn() { mainScrollController.syncFloatButton() }
+function updateScrollToBottomBtn() { mainScrollController.syncFloatButton(); mainScrollToTop.sync() }
 
 function navigateToTurn(target: HTMLElement) {
   if (!target?.isConnected || !messagesEl.contains(target) || target.dataset.navTurn !== 'true') return false
@@ -16081,6 +16102,7 @@ specDocuments.setSession(window.currentSessionId)
 
 function clearSpecPanel(path = '') { specDocuments.clear(path) }
 function activateSpecPanel(document: { sessionId: string | null; path: string }) { return specDocuments.activate(document) }
+initCompactionSummaryPanel({ openPanel: () => openArtifactsPanel('compaction-summary') })
 
 function openSpecPanel({ sessionId, path }: { sessionId: string | null; path: string }) {
   if (!path) return
@@ -24728,11 +24750,11 @@ initNovelStudioPanel({
 // this list out, and each of them silently coerced any mode it had not been
 // taught to 'monitor' — so adding a surface meant remembering all three or
 // watching the new tab open on the summary instead.
-const PANEL_MODES = new Set(['monitor', 'bot-home', 'bot-chats', 'bot-persona', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal'])
+const PANEL_MODES = new Set(['monitor', 'bot-home', 'bot-chats', 'bot-persona', 'workspace', 'diff', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal', 'compaction-summary'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
-const TRANSIENT_PANEL_MODES = new Set(['bot-home', 'bot-chats', 'bot-persona', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal'])
+const TRANSIENT_PANEL_MODES = new Set(['bot-home', 'bot-chats', 'bot-persona', 'browser', 'terminal', 'digram', 'model3d', 'side-chat', 'subagent', 'background-process', 'spec', 'canvas', 'prototype', 'video-editing', 'ppt', 'design', 'photo-editing', 'motion-graphics', 'equity-research', 'novel-studio', 'planning', 'goal', 'compaction-summary'])
 // Modes whose open/collapsed state is NOT the summary's persisted preference:
 // they are surfaces the user entered on purpose, so leaving one must not teach
 // the panel to come back collapsed next session.
@@ -25091,7 +25113,7 @@ function saveArtifactsStateFor(sessionId: string) {
     // Native editor surfaces persist their tabs with the owning chat, so
     // their mode restores like any other surface and re-activates the parked
     // document instead of stranding the panel on an empty body.
-    mode: mode === 'subagent' || mode === 'background-process' || mode === 'spec' || mode === 'canvas' || mode === 'planning' || mode === 'goal' || (!botTarget && isBotOnlyPanelMode(mode)) ? fallback : mode,
+    mode: mode === 'subagent' || mode === 'background-process' || mode === 'spec' || mode === 'compaction-summary' || mode === 'canvas' || mode === 'planning' || mode === 'goal' || (!botTarget && isBotOnlyPanelMode(mode)) ? fallback : mode,
     collapsed: artifactsPanel.classList.contains('collapsed'),
   })
 }

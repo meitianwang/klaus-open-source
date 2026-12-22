@@ -3020,6 +3020,31 @@ h.test('compaction checkpoint output never reaches the transcript as a reply', (
   }
 });
 
+h.test('compact_boundary preserves summary full text on compactionSummary while keeping transcript text empty', () => {
+  const projected = projectSessionHistory(
+    {
+      history: [
+        { type: 'compact_boundary', uuid: 'cb-with-summary', summary: '  # Context Checkpoint\n\n- Decision A\n- Decision B  ' },
+        { type: 'compact_boundary', uuid: 'cb-legacy-empty', summary: '   ' },
+        { type: 'compact_boundary', uuid: 'cb-legacy-missing' },
+      ],
+      historyTurnIds: {},
+    },
+    'r',
+  ) as Record<string, Json>;
+
+  const messages = projected.messages as Json[];
+  assertEqual(messages.length, 3, 'all three compaction boundaries survive');
+  const withSummary = rowAt(messages, 0, 'boundary with summary');
+  assertEqual(withSummary.kind, 'compaction', 'stays a compaction marker');
+  assertEqual(withSummary.text, '', 'transcript text remains empty');
+  assertEqual(withSummary.compactionSummary, '# Context Checkpoint\n\n- Decision A\n- Decision B', 'trimmed summary attaches for sidebar inspection');
+  const legacyEmpty = rowAt(messages, 1, 'boundary with whitespace summary');
+  assertEqual('compactionSummary' in legacyEmpty, false, 'whitespace-only summary omits compactionSummary');
+  const legacyMissing = rowAt(messages, 2, 'boundary without summary');
+  assertEqual('compactionSummary' in legacyMissing, false, 'legacy boundary without summary omits compactionSummary');
+});
+
 h.test('compaction file recovery stays a typed row across marked and legacy history', () => {
   const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/compaction-file-restore-vectors.json'), 'utf8'));
   const text = vector.prefix + vector.file;

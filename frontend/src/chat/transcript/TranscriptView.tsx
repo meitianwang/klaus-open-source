@@ -120,11 +120,12 @@ import { friendsRuntimeSnapshot, subscribeFriendsRuntime } from '../../pages/fri
 import { friendOutgoingActionPending, friendOutgoingActionsRevision, performFriendOutgoingAction, subscribeFriendOutgoingActions } from '../../pages/friends/outgoing-actions'
 import { renderComposerReferencePillHtml } from '../composer/reference-pill'
 import { t as translate } from '../../i18n'
+import { translateTranscriptReading } from '../../i18n/transcript-reading-messages'
 import { mergeTurnSequence, type TurnSequenceRef } from './turn-sequence'
 
 type LiveUnit = (StoreLiveUnit
   | (AgentLifecycleEvent & { type: 'live-agent-event'; key: string; turnId?: string })
-  | { type: 'live-compaction'; key: string; turnId?: string; trigger: string; state: 'running' | 'completed' }
+  | { type: 'live-compaction'; key: string; turnId?: string; trigger: string; state: 'running' | 'completed'; summaryText?: string | null; summaryUuid?: string | null }
   | { type: 'live-delegation'; key: string; turnId?: string; delegation: DelegationEnvelope }) & { agentEvents?: AgentLifecycleEvent[]; laterAgentIds?: string[]; friendFollowUp?: boolean }
 
 /**
@@ -2884,19 +2885,44 @@ export function TurnWorkDivider({ startedAtMs, completedAtMs = null }: { started
   )
 }
 
-export function CompactionEvent({ loading, trigger, restoredText }: {
-  loading: boolean; trigger?: string; restoredText?: string
+export function CompactionEvent({ loading, trigger, restoredText, hasSummary, onOpenSummary }: {
+  loading: boolean
+  trigger?: string
+  restoredText?: string
+  hasSummary?: boolean
+  onOpenSummary?: () => void
 }) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
   const label = t(loading ? 'compaction_in_progress' : trigger === 'auto' ? 'compaction_completed_auto' : 'compaction_completed')
+  const openLabel = translateTranscriptReading('compaction_summary_open')
   const contents = <><Icon name="compaction" size={16} /><span className={styles['compaction-label']}>{label}</span></>
   return <div className={`msg-group system ${styles['compaction-row']}`} data-state={loading ? 'running' : 'completed'}>
     {loading ? <div className={`${styles['compaction-pill']} is-loading`} role="status" aria-live="polite">{contents}</div>
-      : restoredText ? <button type="button" className={`${styles['compaction-pill']} is-clickable`} onClick={() => setExpanded(value => !value)}
-          aria-expanded={expanded} aria-label={`${label} · ${t('compaction_restored_files')}`}>
-          {contents}<Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
-        </button> : <div className={styles['compaction-pill']}>{contents}</div>}
+      : restoredText ? <div className={styles['compaction-head-row']}>
+          <button type="button" className={`${styles['compaction-pill']} is-clickable`} onClick={() => setExpanded(value => !value)}
+            aria-expanded={expanded} aria-label={`${label} · ${t('compaction_restored_files')}`}>
+            {contents}<Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
+          </button>
+          {onOpenSummary ? (
+            <button type="button" className={styles['compaction-summary-action']} onClick={onOpenSummary}
+              data-compaction-summary-trigger="true" data-has-summary={hasSummary ? 'true' : 'false'}
+              aria-label={`${label} · ${openLabel}`}>
+              <span>{openLabel}</span>
+              <Icon name="spec-panel" size={12} />
+            </button>
+          ) : null}
+        </div>
+      : onOpenSummary ? <button type="button" className={`${styles['compaction-pill']} is-clickable ${styles['compaction-summary-pill']}`}
+          onClick={onOpenSummary} data-compaction-summary-trigger="true" data-has-summary={hasSummary ? 'true' : 'false'}
+          aria-label={`${label} · ${openLabel}`}>
+          {contents}
+          <span className={styles['compaction-summary-cue']}>
+            <span>{openLabel}</span>
+            <Icon name="spec-panel" size={12} />
+          </span>
+        </button>
+      : <div className={styles['compaction-pill']}>{contents}</div>}
     {expanded && restoredText ? <div className={styles['compaction-restored']}>
       <span>{t('compaction_restored_files')}</span>
       <pre>{restoredText}</pre>
@@ -3397,8 +3423,23 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     return unit.agentEvent ? <AgentLifecycleRow event={unit.agentEvent} events={unit.agentEvents} turnId={unit.turnId} laterAgentIds={unit.laterAgentIds} /> : null
   }
   if (unit.type === 'compaction') {
-    return <CompactionEvent loading={!!msg.isCompactionStart} trigger={msg.compactionTrigger || msg.trigger}
-      restoredText={unit.restoredText} />
+    const trigger = msg.compactionTrigger || msg.trigger || 'auto'
+    const summaryText = typeof msg.compactionSummary === 'string' && msg.compactionSummary.trim() ? msg.compactionSummary.trim() : null
+    const summaryId = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : typeof msg.id === 'string' && msg.id ? msg.id : unit.key
+    const onOpenSummary = !msg.isCompactionStart && !readOnly && sessionId
+      ? () => {
+          void w().KlausPanelTabs?.openCompactionSummary?.({
+            sessionId,
+            key: summaryId,
+            summaryId,
+            trigger,
+            summaryText,
+            isLive: false,
+          })
+        }
+      : undefined
+    return <CompactionEvent loading={!!msg.isCompactionStart} trigger={trigger}
+      restoredText={unit.restoredText} hasSummary={Boolean(summaryText)} onOpenSummary={onOpenSummary} />
   }
   if (unit.type === 'compact-file-restore') {
     return <div className={`msg-group system ${styles['compaction-row']}`}>
@@ -3409,7 +3450,8 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     </div>
   }
   if (unit.type === 'compact-summary') {
-    return <CompactSummaryCard text={msg.text || ''} sessionId={sessionId} />
+    const summaryId = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : typeof msg.id === 'string' && msg.id ? msg.id : unit.key
+    return <CompactSummaryCard text={msg.text || ''} sessionId={sessionId} summaryId={summaryId} readOnly={readOnly} />
   }
   if (unit.type === 'turn-status') {
     return <TurnTerminalStatus durationMs={msg?.durationMs} />
@@ -4230,7 +4272,7 @@ export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImag
 }
 
 
-function CompactSummaryCard({ text, sessionId }: { text: string; sessionId?: string }) {
+function CompactSummaryCard({ text, sessionId, summaryId, readOnly }: { text: string; sessionId?: string; summaryId?: string; readOnly?: boolean }) {
   const t = useT()
   const bodyRef = useRef<HTMLDivElement>(null)
   const [hasToggle, setHasToggle] = useState(false)
@@ -4239,11 +4281,36 @@ function CompactSummaryCard({ text, sessionId }: { text: string; sessionId?: str
     const body = bodyRef.current
     if (body && body.scrollHeight > body.clientHeight + 2) setHasToggle(true)
   }, [text])
+  const openSidebarLabel = translateTranscriptReading('compaction_summary_open_sidebar')
+  const canOpenSidebar = !readOnly && Boolean(sessionId)
   return (
     <div className={`msg-group system ${styles['compact-summary-row']}`}>
       <div className={`${styles['compact-summary-card']}${hasToggle ? ' has-toggle' : ''}${expanded ? ' expanded' : ''}`}>
-        <RawHtml className={`${styles['compact-summary-head']}`}
-          html={`${rawIconHtml('compact-summary')}<span>${escapeHtml(t('compact_summary_title') || 'Conversation summary')}</span>`} />
+        <div className={styles['compact-summary-head-row']}>
+          <RawHtml className={`${styles['compact-summary-head']}`}
+            html={`${rawIconHtml('compact-summary')}<span>${escapeHtml(t('compact_summary_title') || 'Conversation summary')}</span>`} />
+          {canOpenSidebar ? (
+            <button
+              type="button"
+              className={styles['compact-summary-sidebar-btn']}
+              data-compaction-summary-trigger="true"
+              aria-label={openSidebarLabel}
+              onClick={() => {
+                void w().KlausPanelTabs?.openCompactionSummary?.({
+                  sessionId: sessionId || '',
+                  key: summaryId || `${sessionId}:compact-summary`,
+                  summaryId,
+                  trigger: 'auto',
+                  summaryText: text,
+                  isLive: false,
+                })
+              }}
+            >
+              <span>{openSidebarLabel}</span>
+              <Icon name="spec-panel" size={12} />
+            </button>
+          ) : null}
+        </div>
         <RawHtml className={`${styles['compact-summary-body']}`} ref={bodyRef} html={renderMarkdownHtml(text, sessionId)} />
         {hasToggle ? (
           <button type="button" className={`${styles['compact-summary-toggle']}`} onClick={() => setExpanded(v => !v)}>
@@ -5099,7 +5166,24 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
   if (unit.type === 'live-proposed-plan') return <ProposedPlanView plan={unit.plan} sessionId={sessionId} />
   if (unit.type === 'live-delegation') return <LiveDelegationView delegation={unit.delegation} sessionId={sessionId} />
   if (unit.type === 'live-agent-event') return <AgentLifecycleRow event={unit} events={unit.agentEvents} turnId={unit.turnId} laterAgentIds={unit.laterAgentIds} />
-  if (unit.type === 'live-compaction') return <CompactionEvent loading={unit.state === 'running'} trigger={unit.trigger} />
+  if (unit.type === 'live-compaction') {
+    const summaryText = typeof unit.summaryText === 'string' && unit.summaryText.trim() ? unit.summaryText.trim() : null
+    const summaryId = unit.summaryUuid || unit.key
+    const onOpenSummary = unit.state === 'completed' && !unitProps.readOnly && sessionId
+      ? () => {
+          void w().KlausPanelTabs?.openCompactionSummary?.({
+            sessionId,
+            key: summaryId,
+            summaryId,
+            trigger: unit.trigger || 'auto',
+            summaryText,
+            isLive: true,
+          })
+        }
+      : undefined
+    return <CompactionEvent loading={unit.state === 'running'} trigger={unit.trigger}
+      hasSummary={Boolean(summaryText)} onOpenSummary={onOpenSummary} />
+  }
   if (unit.type === 'live-permission') {
     return <PermissionCard req={unit.req} startedAt={unit.startedAt} resolved={unit.resolved} sessionId={sessionId} />
   }

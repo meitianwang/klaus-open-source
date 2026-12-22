@@ -537,6 +537,7 @@ function buildHistoryMessages(
     }
 
     if (kind === 'compact_boundary') {
+      const summary = str(message.summary).trim();
       const row: JsonObject = {
         id: `${sessionId}-${index}`,
         uuid: optUuid(message),
@@ -547,6 +548,7 @@ function buildHistoryMessages(
         isCompactionStart: false,
         compactionTrigger: 'auto',
       };
+      if (summary) row.compactionSummary = summary;
       const boundaryTurnId = turnIdFor(message, turnIds);
       if (boundaryTurnId !== undefined) row.turnId = boundaryTurnId;
       out.push(row);

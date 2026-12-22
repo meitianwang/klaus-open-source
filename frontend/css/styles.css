@@ -3764,6 +3764,53 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
   display: block;
   animation: kls-spin 0.8s linear infinite;
 }
+/* Scroll-to-top affordance: aligned to the composer's trailing edge on the same
+   baseline above the composer so it never overlaps the centered scroll-to-bottom
+   control, even in narrow split panes, and travels with the composer wrapper. */
+#scroll-to-top, :is(#side-scroll-to-top, #left-side-scroll-to-top) {
+  position: absolute;
+  bottom: 100%;
+  margin-bottom: 8px;
+  right: 16px;
+  translate: 0 6px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, translate 150ms ease;
+  z-index: 20;
+  cursor: pointer;
+}
+#scroll-to-top.visible, :is(#side-scroll-to-top, #left-side-scroll-to-top).visible {
+  opacity: 1;
+  translate: 0 0;
+  pointer-events: auto;
+}
+#scroll-to-top:hover, :is(#side-scroll-to-top, #left-side-scroll-to-top):hover {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--fg) 16%, var(--border));
+}
+#scroll-to-top:focus-visible, :is(#side-scroll-to-top, #left-side-scroll-to-top):focus-visible {
+  outline: 2px solid var(--input-focus);
+  outline-offset: 2px;
+}
+#scroll-to-top svg, :is(#side-scroll-to-top, #left-side-scroll-to-top) svg {
+  width: 14px;
+  height: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #scroll-to-top, :is(#side-scroll-to-top, #left-side-scroll-to-top) {
+    transition: none;
+  }
+}
 [data-theme="dark"] #input-wrapper, [data-theme="dark"] :is(#side-input-wrapper, #left-side-input-wrapper) {
   --input-chip-bg: color-mix(in srgb, var(--bg-hover) 72%, var(--bg-elevated));
   --input-chip-hover: color-mix(in srgb, var(--input-chip-bg) 88%, var(--fg));
@@ -10230,7 +10277,8 @@ body.artifacts-maximized.maximized-composer-eligible .artifacts-panel:not(.colla
   background: transparent;
 }
 
-.maximized-composer-card #scroll-to-bottom {
+.maximized-composer-card #scroll-to-bottom,
+.maximized-composer-card #scroll-to-top {
   display: none !important;
 }
 
@@ -10457,6 +10505,24 @@ body.artifacts-maximized.maximized-composer-eligible .artifacts-panel:not(.colla
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+/* Compaction summary is an in-memory read-only document tab in the right panel. */
+.artifacts-panel[data-mode="compaction-summary"] .artifacts-section { display: none; }
+.artifacts-panel:not([data-mode="compaction-summary"]) #compaction-summary-panel { display: none; }
+.artifacts-panel[data-mode="compaction-summary"] .artifacts-body {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+#compaction-summary-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
 }
 /* Canvas uses the shared panel chrome, while an isolated child webview paints
    exactly over the host rectangle below it. */

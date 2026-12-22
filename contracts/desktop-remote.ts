@@ -92,6 +92,7 @@ export const DESKTOP_REMOTE_PANEL_KINDS = [
   'planning',
   'goal',
   'spec',
+  'compaction-summary',
 ] as const;
 
 export const DESKTOP_REMOTE_FORBIDDEN_PANEL_KINDS = [

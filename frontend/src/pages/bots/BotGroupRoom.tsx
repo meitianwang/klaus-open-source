@@ -10,6 +10,8 @@ import { isLargePastedText, PASTE_RESTORE_CHAR_LIMIT, pastedTextPreview } from '
 import { applyComposerSubmitState, composerSubmitState } from '../../chat/composer/submit-state'
 import { imagePreviewOptionsFromElement, openImagePreview } from '../../chat/image-preview'
 import { renderMarkdownHtml } from '../../chat/markdown'
+import { shouldShowScrollToTop } from '../../chat/transcript/scroll-to-top'
+import { ensureTranscriptReadingMessages } from '../../i18n/transcript-reading-messages'
 import { icon as klausIcon } from '../../icons/registry'
 import { useT } from '../../i18n'
 import {
@@ -1121,6 +1123,7 @@ function BotGroupRoomStageBody() {
   const [composerError, setComposerError] = useState<string | null>(null)
   const [dropActive, setDropActive] = useState(false)
   const [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [showJumpTop, setShowJumpTop] = useState(false)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [mentionTrigger, setMentionTrigger] = useState<{ start: number; query: string } | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
@@ -1225,7 +1228,13 @@ function BotGroupRoomStageBody() {
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight
     }
-  }, [lastActivityDigest, messages.length, group?.id])
+    setShowJumpTop(shouldShowScrollToTop({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      visible: isGroupStageVisible,
+    }))
+  }, [lastActivityDigest, messages.length, group?.id, isGroupStageVisible])
 
   const membersForMention = useMemo(
     () => (group ? group.memberSnapshots.map(m => ({ id: m.botId, name: m.name, paused: m.paused })) : []),
@@ -1903,6 +1912,12 @@ function BotGroupRoomStageBody() {
           const dist = el.scrollHeight - el.scrollTop - el.clientHeight
           stickToBottomRef.current = dist < 72
           setShowJumpBottom(dist > 140)
+          setShowJumpTop(shouldShowScrollToTop({
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            visible: isGroupStageVisible,
+          }))
         }}
       >
         <div className={styles.groupMessagesColumn}>
@@ -2050,6 +2065,24 @@ function BotGroupRoomStageBody() {
         >
           <Icon name="chat-scroll-to-bottom" size={14} />
           <Icon name="chat-scroll-to-bottom-spin" size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`${styles.groupScrollTopBtn}${showJumpTop ? ` ${styles.groupScrollTopBtnVisible}` : ''}`}
+          aria-hidden={showJumpTop ? 'false' : 'true'}
+          tabIndex={showJumpTop ? 0 : -1}
+          aria-label={(() => { ensureTranscriptReadingMessages(); return t('scroll_to_top') })()}
+          onClick={() => {
+            stickToBottomRef.current = false
+            const el = scrollRef.current
+            if (!el) return
+            const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+            if (reduced || typeof el.scrollTo !== 'function') el.scrollTop = 0
+            else el.scrollTo({ top: 0, behavior: 'smooth' })
+          }}
+        >
+          <Icon name="up" size={14} />
         </button>
 
         <div className={styles.groupComposerInner}>

@@ -78,7 +78,7 @@ type LiveUnitValue =
   | { type: 'live-planning-question'; key: string; request: PlanningQuestionRequest }
   | { type: 'live-proposed-plan'; key: string; plan: ProposedPlan }
   | ({ type: 'live-agent-event' } & AgentTimelineRecord)
-  | { type: 'live-compaction'; key: string; trigger: string; state: 'running' | 'completed' }
+  | { type: 'live-compaction'; key: string; trigger: string; state: 'running' | 'completed'; summaryText?: string | null; summaryUuid?: string | null }
   // turnTail：done 时本轮最后一段 assistant text 挂操作栏（attachCopyToTurnTail）
   // 与 klaus 引擎的本回合用量/停止原因（appendTurnUsageMeta，无 usage 为 null）。
   | { type: 'live-text'; key: string; text: string; cwd?: string; streaming: boolean; messageId?: string; startedAtMs?: number; phase?: 'commentary' | 'partial_answer' | 'final_answer'; inlineVis?: InlineVisFragment[]; turnTail?: { ts: number; meta: null | { turnTokens: number; usage: any; stopReason: string } }; aborted?: boolean }
@@ -2080,14 +2080,26 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         }
       })
       break
-    case 'compact_boundary':
+    case 'compact_boundary': {
+      const summaryText = typeof event.summaryText === 'string' && event.summaryText.trim() ? event.summaryText.trim() : null
+      const summaryUuid = typeof event.summaryUuid === 'string' && event.summaryUuid.trim() ? event.summaryUuid.trim() : null
       patchSession(sessionId, prev => ({
         historyStale: true, compactionPendingTrigger: null,
         liveUnits: prev.liveUnits.some(unit => unit.type === 'live-compaction' && unit.state === 'running')
-          ? prev.liveUnits.map(unit => unit.type === 'live-compaction' && unit.state === 'running' ? { ...unit, state: 'completed' as const } : unit)
-          : [...prev.liveUnits, { type: 'live-compaction', key: nextKey('compaction'), trigger: event.trigger || 'auto', state: 'completed' }],
+          ? prev.liveUnits.map(unit => unit.type === 'live-compaction' && unit.state === 'running'
+            ? { ...unit, state: 'completed' as const, ...(summaryText ? { summaryText } : {}), ...(summaryUuid ? { summaryUuid } : {}) }
+            : unit)
+          : [...prev.liveUnits, {
+            type: 'live-compaction',
+            key: nextKey('compaction'),
+            trigger: event.trigger || 'auto',
+            state: 'completed',
+            ...(summaryText ? { summaryText } : {}),
+            ...(summaryUuid ? { summaryUuid } : {}),
+          }],
       }))
       break
+    }
     case 'compaction_end':
       // Only a boundary proves history was compacted; a no-op also emits end.
       patchSession(sessionId, prev => ({ historyStale: true, compactionPendingTrigger: null,

@@ -90,6 +90,7 @@ const KINDS: Record<string, { fixed: boolean; mode: string; labelKey: string; pe
   planning: { fixed: false, mode: 'planning', labelKey: 'planning_title', persist: false, owned: true },
   goal: { fixed: false, mode: 'goal', labelKey: 'composer_goal', persist: false, owned: true },
   spec: { fixed: false, mode: 'spec', labelKey: 'spec_plan_review_title', persist: false, owned: true },
+  'compaction-summary': { fixed: false, mode: 'compaction-summary', labelKey: 'compaction_summary_tab_title', persist: false, owned: true },
   canvas: { fixed: false, mode: 'canvas', labelKey: 'canvas_title', persist: false, owned: true },
   prototype: { fixed: false, mode: 'prototype', labelKey: 'prototype_title', persist: true, owned: true },
   'video-editing': { fixed: false, mode: 'video-editing', labelKey: 'video_editing_title', persist: true, owned: true },
@@ -131,6 +132,7 @@ const ICONS: Record<string, string> = {
   subagent: icon('subagent-kind-background'),
   'background-process': icon('tool-bash'),
   spec: icon('spec'),
+  'compaction-summary': icon('compact-summary'),
   planning: icon('plan'),
   goal: icon('goal'),
   canvas: icon('canvas'),
@@ -843,6 +845,10 @@ async function activateTab(tab: Tab | null, { reloadCanvas = false } = {}) {
       if (token !== restoreToken || !tabs.includes(tab) || tab.key !== path || sessionId !== (w().getCurrentSessionId?.() ?? null) || currentMode() !== 'spec') return false
       break
     }
+    case 'compaction-summary': {
+      w().klausActivateCompactionSummaryPanel?.({ sessionId: tab.sessionId ?? w().getCurrentSessionId?.() ?? undefined, key: tab.key })
+      break
+    }
     case 'canvas': {
       const token = restoreToken
       const sessionId = w().getCurrentSessionId?.() ?? null
@@ -977,6 +983,9 @@ async function closeTab(tab: Tab | null) {
         break
       case 'spec':
         w().klausCloseSpecPanel?.(tab.key)
+        break
+      case 'compaction-summary':
+        w().klausCloseCompactionSummaryPanel?.(tab.key)
         break
       case 'canvas':
         await w().klausCloseCanvasPanel?.(tab.key)
@@ -1768,6 +1777,37 @@ async function closeSpec(path: string) {
   await closeTab(find('spec', path))
 }
 
+async function openCompactionSummary(request: {
+  key?: string
+  sessionId?: string
+  summaryId?: string
+  trigger?: string
+  summaryText?: string | null
+  isLive?: boolean
+  ordinal?: number
+} = {}) {
+  activeScope()
+  const sessionId = request.sessionId || w().getCurrentSessionId?.() || ''
+  const key = (request.key || request.summaryId || `${sessionId || 'session'}:compaction`).trim()
+  if (!key) return false
+  w().klausRegisterCompactionSummary?.({
+    key,
+    sessionId,
+    summaryId: request.summaryId,
+    trigger: request.trigger,
+    summaryText: request.summaryText,
+    isLive: request.isLive,
+    ordinal: request.ordinal,
+  })
+  const baseTitle = tt('compaction_summary_tab_title')
+  const title = request.ordinal && request.ordinal > 1 ? `${baseTitle} #${request.ordinal}` : baseTitle
+  const tab = ensure('compaction-summary', key, { title })
+  if (!tab) return false
+  tab.sessionId = sessionId || null
+  tab.title = title
+  return activateTab(tab)
+}
+
 async function openCanvas({ path, title }: { path?: string; title?: string } = {}) {
   if (!path) return false
   const token = ++canvasOpenToken
@@ -1947,11 +1987,12 @@ function clearNovelStudios() {
 function clearSpecs() {
   activeScope()
   for (let i = tabs.length - 1; i >= 0; i--) {
-    if (!['spec', 'planning', 'goal'].includes(tabs[i].kind)) continue
+    if (!['spec', 'planning', 'goal', 'compaction-summary'].includes(tabs[i].kind)) continue
     forgetMru(tabs[i].id)
     tabs.splice(i, 1)
   }
-  if (activeId && /^(spec|planning|goal):/.test(activeId)) activeId = null
+  if (activeId && /^(spec|planning|goal|compaction-summary):/.test(activeId)) activeId = null
+  w().klausClearCompactionSummaries?.()
   publish()
 }
 
@@ -2001,6 +2042,8 @@ function onModeChanged(mode: string) {
           ? (w().klausActiveGoalId?.() || '')
         : kind === 'spec'
           ? (w().klausActiveSpecPath?.() || '')
+        : kind === 'compaction-summary'
+          ? (w().klausActiveCompactionSummaryKey?.() || '')
         : kind === 'canvas'
           ? (w().klausActiveCanvasPath?.() || '')
         : kind === 'prototype'
@@ -2741,6 +2784,7 @@ if (maximized) applyMaximized()
   openSpec,
   closeSpec,
   clearSpecs,
+  openCompactionSummary,
   openCanvas,
   closeCanvas,
   clearCanvases,

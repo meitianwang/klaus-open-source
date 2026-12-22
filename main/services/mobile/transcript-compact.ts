@@ -501,6 +501,10 @@ export function compactMobileMessage(rawMessage: Json): Json {
     delete next.thinking;
     changed = true;
   }
+  if ('compactionSummary' in next && next.compactionSummary !== undefined) {
+    delete next.compactionSummary;
+    changed = true;
+  }
   if (Array.isArray(message.toolCalls)) {
     delete next.toolCalls;
     changed = true;
