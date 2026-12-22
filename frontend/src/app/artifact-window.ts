@@ -1,7 +1,13 @@
 // Standalone artifact preview window. Loads file via klausApi.artifacts.read,
 // renders markdown / HTML / SVG / Office / XMind / CSV / source code, and
 // supports source/preview toggle plus in-place document editing.
+import {
+  inspectMemoryIndexBudget,
+  isMemoryIndexPath,
+  type MemoryIndexBudget,
+} from '../../../contracts/memory-index-budget'
 import { parseDelimitedSpreadsheet, serializeDelimitedSpreadsheet } from '../../../contracts/office-formula'
+import { formatMemoryIndexBudgetPlainText } from '../i18n/memory-index-budget-messages'
 import {
   isInPlaceWritableOfficeExtension,
   isRecognizedUnsupportedMediaExtension,
@@ -754,7 +760,23 @@ syncToggle()
       }
     } else if (view === 'preview') renderPreview()
     else renderSource()
-    truncEl.style.display = data?.truncated ? 'block' : 'none'
+    const memoryBudget: MemoryIndexBudget | null = kind === 'memory' && isMemoryIndexPath(filePath)
+      ? (data?.indexBudget && typeof data.indexBudget === 'object'
+        ? (data.indexBudget as MemoryIndexBudget)
+        : inspectMemoryIndexBudget(content, typeof data?.size === 'number' ? data.size : undefined))
+      : null
+    if (data?.truncated) {
+      truncEl.textContent = text('artifacts_truncated', 'Showing first 256 KB only')
+      truncEl.style.display = 'block'
+      delete truncEl.dataset.memoryIndexWarning
+    } else if (memoryBudget?.exceeded) {
+      truncEl.textContent = formatMemoryIndexBudgetPlainText(memoryBudget, key => text(key, key))
+      truncEl.style.display = 'block'
+      truncEl.dataset.memoryIndexWarning = 'true'
+    } else {
+      truncEl.style.display = 'none'
+      delete truncEl.dataset.memoryIndexWarning
+    }
   } catch (err) {
     console.error('[artifact] load threw:', err, { kind, filePath, sessionId })
     bodyEl.textContent = `${text('artifacts_load_failed', 'Failed to load file')} (${err instanceof Error ? err.message : String(err)})`

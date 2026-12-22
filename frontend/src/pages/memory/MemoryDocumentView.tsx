@@ -1,16 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
+import {
+  inspectMemoryIndexBudget,
+  isMemoryIndexPath,
+  type MemoryIndexBudget,
+} from '../../../../contracts/memory-index-budget'
 import { classifyLink, render } from '../../app/artifact-markdown'
 import { attachHtmlDocumentToc } from '../../chat/markdown-toc'
 import { writeClipboardText } from '../../clipboard'
 import { rawIconHtml } from '../../components/Icon'
 import { useT } from '../../i18n'
 import { consumePendingMemoryAnchor, MEMORY_DREAM_EVENT, normalizeMemorySelectionKey, resolveRelativeMemoryPath, selectMemoryFile } from './data'
+import { MemoryIndexBudgetBanner } from './MemoryIndexBudgetBanner'
 import styles from './memory.module.css'
 
 interface MemoryDocument {
   content: string
   filePath?: string
   truncated?: boolean
+  size?: number
+  indexBudget?: MemoryIndexBudget
 }
 
 const documents = new Map<string, MemoryDocument>()
@@ -70,6 +78,9 @@ export function MemoryDocumentView({ filePath }: { filePath: string }) {
   }, [cacheKey, filePath])
 
   const source = doc?.content ?? ''
+  const indexBudget = doc && isMemoryIndexPath(resolvedPath || filePath)
+    ? (doc.indexBudget ?? inspectMemoryIndexBudget(doc.content, doc.size))
+    : null
   const stripped = source.replace(/^\uFEFF?---[^\S\r\n]*\r?\n[\s\S]*?^---[^\S\r\n]*(?:\r?\n|$)/m, (match, offset) => offset === 0 ? '' : match)
   let html = ''
   if (doc) {
@@ -140,6 +151,7 @@ export function MemoryDocumentView({ filePath }: { filePath: string }) {
       <div ref={scroll} className={styles['memory-doc-scroll']}>
         {error && <p role="alert">{t(error)}</p>}
         {!doc && !error && loadingPath === filePath && <p role="status">{t('artifacts_loading')}</p>}
+        <MemoryIndexBudgetBanner budget={indexBudget} variant="document" />
         {doc?.truncated && <p className={styles['memory-doc-truncated']}>{t('artifacts_truncated')}</p>}
         <article ref={article} className={`${styles['memory-doc-article']} md`} dangerouslySetInnerHTML={{ __html: html }} />
       </div>

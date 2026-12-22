@@ -302,6 +302,19 @@
   line-height: 1.4;
 }
 
+.memoryWarnBadge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  line-height: 16px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .dot {
   width: 7px;
   height: 7px;

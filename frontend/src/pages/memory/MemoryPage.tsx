@@ -12,8 +12,14 @@ import {
 } from './data'
 import type { DreamRun, DreamSkillDistilled, DreamSkillReview, MemoryFileInfo, Vividness } from './data'
 import { highlightSynapsesForRow, renderSynapses, stopSynapsePulses } from './synapse'
-import { MEMORY_SIDEBAR_FILTER_EVENT, MEMORY_SIDEBAR_SYNC_EVENT } from '../../chat/sidebar/secondary-module-panes'
+import {
+  MEMORY_SIDEBAR_FILTER_EVENT,
+  MEMORY_SIDEBAR_SYNC_EVENT,
+  loadMemoryGroups,
+  type MemoryGroup,
+} from '../../chat/sidebar/secondary-module-panes'
 import { MemoryDocumentView } from './MemoryDocumentView'
+import { MemoryIndexBudgetBanner } from './MemoryIndexBudgetBanner'
 import { getSelectedMemoryFile, selectMemoryFile, subscribeMemorySelection } from './data'
 import styles from './memory.module.css'
 
@@ -71,6 +77,7 @@ export function MemoryPage() {
   const selectedFile = useSyncExternalStore(subscribeMemorySelection, getSelectedMemoryFile)
   const t = useT()
   const [currentDream, setCurrentDreamState] = useState<DreamRun | null>(() => getCurrentDream())
+  const [memoryGroups, setMemoryGroups] = useState<MemoryGroup[]>([])
   const [history, setHistory] = useState<HistoryPageState>({ rows: [], hasMore: true, cursor: null, loadedOnce: false })
   const [isLoadingPage, setIsLoadingPage] = useState(false)
   const [historyError, setHistoryError] = useState('')
@@ -178,6 +185,7 @@ export function MemoryPage() {
       w().showToast?.(err instanceof Error ? err.message : t('memory_history_load_failed'))
     }
     stopSynapsePulses()
+    void loadMemoryGroups(true).then(groups => setMemoryGroups(groups)).catch(() => {})
     await loadNextHistoryPage({ reset: true })
   }, [loadNextHistoryPage])
 
@@ -204,6 +212,7 @@ export function MemoryPage() {
       setCurrentDreamState(snap)
       if (visibleRef.current && wasRunning && snap.status !== 'running') {
         // Just terminated — refresh history so the new row materializes.
+        void loadMemoryGroups(true).then(groups => setMemoryGroups(groups)).catch(() => {})
         void loadNextHistoryPage({ reset: true })
       }
     }
@@ -663,6 +672,17 @@ export function MemoryPage() {
         bodyHtml={timeFilterBodyHtml}
       />
 
+      {memoryGroups
+        .filter(group => group.indexBudget?.exceeded)
+        .map(group => (
+          <MemoryIndexBudgetBanner
+            key={group.indexPath}
+            budget={group.indexBudget}
+            scopeLabel={memoryGroups.length > 1 && group.label ? group.label : undefined}
+            variant="overview"
+            onOpenFile={() => selectMemoryFile(group.indexPath)}
+          />
+        ))}
       {renderCurrentCard()}
       <div id="memory-history" className={styles['memory-history']} ref={historyElRef}>
         {/* Synapse 覆盖层宿主：React 只渲染这个空壳，SVG 子树归 synapse.ts 独管。 */}

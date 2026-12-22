@@ -4,9 +4,12 @@ import {
   subscribeSessionApprovalPrompts,
   type SessionPendingPromptItem,
 } from '../../chat/approval-prompts-bridge'
+import { inspectMemoryIndexBudget } from '../../../../contracts/memory-index-budget'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
+import '../../i18n/memory-index-budget-messages'
+import { MemoryIndexBudgetBanner } from '../memory/MemoryIndexBudgetBanner'
 import {
   BOT_GROUP_MEMBER_MIN,
   BOT_LOOK_AROUND_CADENCES,
@@ -499,6 +502,8 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     setSubview('main')
   }
 
+  const memoryIndexBudget = useMemo(() => inspectMemoryIndexBudget(memoryMarkdown), [memoryMarkdown])
+
   if (subview === 'soul' || subview === 'memory') {
     const isSoul = subview === 'soul'
     const fileName = isSoul ? 'SOUL.md' : 'MEMORY.md'
@@ -535,6 +540,9 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
           </button>
         </div>
         <div className={styles.subviewEditorWrap}>
+          {!isSoul ? (
+            <MemoryIndexBudgetBanner budget={memoryIndexBudget} variant="compact" />
+          ) : null}
           {isSoul ? (
             <textarea
               className={styles.subviewTextarea}
@@ -838,6 +846,11 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                 <div className={styles.drillRowTitleLine}>
                   <span className={styles.drillRowTitle}>{t('bots_config_memory_row')}</span>
                   <span className={styles.drillRowFileBadge}>MEMORY.md</span>
+                  {memoryIndexBudget.exceeded ? (
+                    <span className={styles.drillRowWarnBadge} data-memory-index-badge="exceeded">
+                      {t('memory_index_budget_badge')}
+                    </span>
+                  ) : null}
                 </div>
                 <div className={styles.drillRowPreview}>{memoryMetaLine}</div>
               </div>

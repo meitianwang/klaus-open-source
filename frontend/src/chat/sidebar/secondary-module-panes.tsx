@@ -1,6 +1,11 @@
 import { createRoot } from 'react-dom/client'
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  inspectMemoryIndexBudget,
+  type MemoryIndexBudget,
+} from '../../../../contracts/memory-index-budget'
 import { useT } from '../../i18n'
+import { formatMemoryIndexBudgetCompactMeta } from '../../i18n/memory-index-budget-messages'
 import { Icon } from '../../components/Icon'
 import { CRON_PAGE_RELOAD_EVENT, confirmDeleteCronTask, cronRunErrorText, sortTasksFlat, type CronStatus, type CronTask, type CronRun } from '../../pages/cron/data'
 import { isChannelConfigured, type ChannelPresentationState } from '../../pages/channels/channel-state'
@@ -1094,11 +1099,12 @@ function ChannelsSecondaryPane() {
   )
 }
 
-interface MemoryGroup {
+export interface MemoryGroup {
   dir: string
   label: string
   indexPath: string
   entries: MemorySidebarFileEntry[]
+  indexBudget?: MemoryIndexBudget
 }
 
 let cachedMemoryGroups: MemoryGroup[] | null = null
@@ -1109,7 +1115,7 @@ export function resetMemorySidebarCacheForTests(): void {
   inFlightMemoryGroups = null
 }
 
-function loadMemoryGroups(refresh = false): Promise<MemoryGroup[]> {
+export function loadMemoryGroups(refresh = false): Promise<MemoryGroup[]> {
   if (!refresh && inFlightMemoryGroups) return inFlightMemoryGroups
   if (!refresh && cachedMemoryGroups) return Promise.resolve(cachedMemoryGroups)
   const api = window.klaus
@@ -1132,7 +1138,10 @@ function loadMemoryGroups(refresh = false): Promise<MemoryGroup[]> {
       try {
         const result = await readFile(indexPath)
         if (result?.ok && typeof result.content === 'string' && result.content.trim()) {
-          return { ...candidate, indexPath, entries: parseMemoryIndexMarkdown(result.content, candidate.dir) }
+          const indexBudget = result.indexBudget && typeof result.indexBudget === 'object'
+            ? (result.indexBudget as MemoryIndexBudget)
+            : inspectMemoryIndexBudget(result.content, typeof result.size === 'number' ? result.size : undefined)
+          return { ...candidate, indexPath, indexBudget, entries: parseMemoryIndexMarkdown(result.content, candidate.dir) }
         }
       } catch {}
       return null
@@ -1211,7 +1220,17 @@ function MemorySecondaryPane() {
           <div className={styles.groupLabel}>{groups.length > 1 && group.label ? `${t('context_cat_memory')} · ${group.label}` : t('context_cat_memory')}</div>
           <button type="button" data-memory-path={group.indexPath} className={rowClass(group.indexPath)} onClick={() => selectMemoryFile(group.indexPath)}>
             <Icon name="overview-ref-memory" />
-            <span className={styles.rowStack}><span className={styles.rowLabel}>{t('memory_file_label_index')}</span><span className={styles.rowMeta}>MEMORY.md</span></span>
+            <span className={styles.rowStack}>
+              <span className={styles.rowLabel}>{t('memory_file_label_index')}</span>
+              <span className={styles.rowMeta}>
+                {group.indexBudget?.exceeded
+                  ? `MEMORY.md · ${formatMemoryIndexBudgetCompactMeta(group.indexBudget, t)}`
+                  : 'MEMORY.md'}
+              </span>
+            </span>
+            {group.indexBudget?.exceeded ? (
+              <span className={styles.memoryWarnBadge} data-memory-index-badge="exceeded">{t('memory_index_budget_badge')}</span>
+            ) : null}
           </button>
           {group.entries.map(entry => <button type="button" key={entry.path} data-memory-path={entry.path} className={rowClass(entry.path)} onClick={() => selectMemoryFile(entry.path)}>
             <Icon name="chat-file" />

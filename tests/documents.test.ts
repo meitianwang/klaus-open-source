@@ -43,6 +43,60 @@ h.test('memory readers preserve committed relative absolute and bounded preview 
     assertDeepEqual(missing, { ...vector.missing, error: expectedError }, 'missing stat error vector');
   } finally { await f.service.close(); }
 });
+h.test('memory index readers measure MEMORY.md by UTF-8 bytes and line count without altering topic files', async () => {
+  const f = await fixture();
+  try {
+    await mkdir(join(f.root, 'agent-memory'), { recursive: true });
+    await mkdir(join(f.root, 'projects/demo/memory'), { recursive: true });
+
+    const exact200Lines = Array.from({ length: 200 }, (_, i) => `- [item-${i}](item-${i}.md)`).join('\n');
+    await writeFile(join(f.root, 'agent-memory/MEMORY.md'), exact200Lines, 'utf8');
+    const withinResp = await f.invoke('memory:read-file', { relPath: 'agent-memory/MEMORY.md' });
+    assertEqual(withinResp.ok, true, 'within-budget MEMORY.md read ok');
+    assertDeepEqual(withinResp.indexBudget, {
+      lineCount: 200,
+      maxLines: 200,
+      byteCount: Buffer.byteLength(exact200Lines, 'utf8'),
+      maxBytes: 25000,
+      lineExceeded: false,
+      byteExceeded: false,
+      exceeded: false,
+    }, '200 lines within 25KB stays unflagged');
+
+    // 9,000 Chinese characters: UTF-16 length is 9,000 (< 25,000), 1 line (<= 200),
+    // yet UTF-8 byte count is 27,000 (> 25,000).
+    const multibyteIndex = '记'.repeat(9000);
+    assert(multibyteIndex.length < 25000, 'UTF-16 code units are below 25000');
+    await writeFile(join(f.root, 'agent-memory/MEMORY.md'), multibyteIndex, 'utf8');
+    const multibyteResp = await f.invoke('memory:read-file', { relPath: 'agent-memory/MEMORY.md' });
+    assertDeepEqual(multibyteResp.indexBudget, {
+      lineCount: 1,
+      maxLines: 200,
+      byteCount: 27000,
+      maxBytes: 25000,
+      lineExceeded: false,
+      byteExceeded: true,
+      exceeded: true,
+    }, 'multibyte UTF-8 overflow triggers byteExceeded');
+
+    const over200Lines = Array.from({ length: 201 }, (_, i) => `line-${i}`).join('\n');
+    await writeFile(join(f.root, 'projects/demo/memory/MEMORY.md'), over200Lines, 'utf8');
+    const linesResp = await f.invoke('memory:read-file', { relPath: 'projects/demo/memory/MEMORY.md' });
+    assertDeepEqual(linesResp.indexBudget, {
+      lineCount: 201,
+      maxLines: 200,
+      byteCount: Buffer.byteLength(over200Lines, 'utf8'),
+      maxBytes: 25000,
+      lineExceeded: true,
+      byteExceeded: false,
+      exceeded: true,
+    }, '201 lines triggers lineExceeded');
+
+    await writeFile(join(f.root, 'agent-memory/topic.md'), multibyteIndex, 'utf8');
+    const topicResp = await f.invoke('memory:read-file', { relPath: 'agent-memory/topic.md' });
+    assertEqual(topicResp.indexBudget, undefined, 'topic markdown files omit indexBudget');
+  } finally { await f.service.close(); }
+});
 h.test('memory preview uses its canonical path and refuses a symlink out of its owned roots', async () => {
   const f = await fixture();
   try {

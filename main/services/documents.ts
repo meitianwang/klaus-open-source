@@ -6,6 +6,10 @@ import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { pathInside } from './workspaces';
 import { isSpecialLocalPath } from './windows-file-target';
+import {
+  inspectMemoryIndexBudget,
+  isMemoryIndexPath,
+} from '../../contracts/memory-index-budget';
 import { errorMessage, string, type JsonObject } from './service-types';
 
 const MEMORY_LIMIT = 256 * 1024, SPEC_LIMIT = 8 * 1024 * 1024;
@@ -128,7 +132,16 @@ export class DocumentService {
       try {
         const path = await this.memoryPath(input);
         const { bytes, size } = await this.bytes(path, MEMORY_LIMIT); this.active();
-        return { ok: true, content: bytes.toString('utf8'), truncated: size > MEMORY_LIMIT, size, ...(payload.includePath === true ? { filePath: path } : {}) };
+        const content = bytes.toString('utf8');
+        const indexBudget = isMemoryIndexPath(path) ? inspectMemoryIndexBudget(content, size) : undefined;
+        return {
+          ok: true,
+          content,
+          truncated: size > MEMORY_LIMIT,
+          size,
+          ...(payload.includePath === true ? { filePath: path } : {}),
+          ...(indexBudget ? { indexBudget: { ...indexBudget } } : {}),
+        };
       } catch (error) { return { ok: false, error: errorMessage(error) }; }
     });
   }

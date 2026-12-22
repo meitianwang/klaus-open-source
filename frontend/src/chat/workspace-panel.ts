@@ -1,5 +1,10 @@
 import { findPdfQuotePage } from './workspace-pdf-quote'
+import {
+  inspectMemoryIndexBudget,
+  isWorkspaceMemoryIndexPath,
+} from '../../../contracts/memory-index-budget'
 import { parseDelimitedSpreadsheet, serializeDelimitedSpreadsheet } from '../../../contracts/office-formula'
+import { formatMemoryIndexBudgetPlainText } from '../i18n/memory-index-budget-messages'
 import { isInPlaceWritableOfficeExtension, isRecognizedUnsupportedMediaExtension, isTextSpreadsheetExtension, type OfficePreviewPayload } from '../../../contracts/office-preview'
 import type { WorkspaceOfficeViewState, mountOfficeViewer } from './workspace-office-viewer'
 import {
@@ -856,8 +861,22 @@ function updateWorkspaceFileChromeForTab(tab: WorkspaceTab | null) {
   }
   updateWorkspaceDocumentNotice(tab)
   if (workspaceFileTruncated) {
-    workspaceFileTruncated.textContent = tt('artifacts_truncated')
-    workspaceFileTruncated.hidden = !tab.truncated
+    const memoryBudget = !tab.directKind && tab.loaded && isWorkspaceMemoryIndexPath(tab.path)
+      ? inspectMemoryIndexBudget(tab.dirty ? tab.draftContent : tab.savedContent)
+      : null
+    if (tab.truncated) {
+      workspaceFileTruncated.textContent = tt('artifacts_truncated')
+      workspaceFileTruncated.hidden = false
+      delete workspaceFileTruncated.dataset.memoryIndexWarning
+    } else if (memoryBudget?.exceeded) {
+      workspaceFileTruncated.textContent = formatMemoryIndexBudgetPlainText(memoryBudget, tt)
+      workspaceFileTruncated.hidden = false
+      workspaceFileTruncated.dataset.memoryIndexWarning = 'true'
+    } else {
+      workspaceFileTruncated.hidden = true
+      workspaceFileTruncated.textContent = ''
+      delete workspaceFileTruncated.dataset.memoryIndexWarning
+    }
   }
 }
 
