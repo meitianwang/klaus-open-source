@@ -3,7 +3,7 @@ import { FileService, type FileDeps } from '../../services/files';
 import { object } from '../../services/service-types';
 
 export const FILE_CHANNELS = [
-  'workspace:list', 'workspace:search', 'workspace:open', 'workspace:reveal', 'workspace:rename', 'workspace:delete',
+  'workspace:list', 'workspace:search', 'workspace:complete-path', 'workspace:open', 'workspace:reveal', 'workspace:rename', 'workspace:delete',
   'workspace:write', 'workspace:get-excludes', 'workspace:set-excludes', 'artifacts:read',
   'artifacts:authorize-preview', 'artifacts:unwatch-preview', 'artifacts:file-url', 'artifacts:widget-url', 'artifacts:reveal', 'artifacts:open-default',
   'artifacts:open-workspace', 'artifacts:open-window', 'artifacts:save-copy', 'artifacts:write-office', 'artifacts:save-office-as',
@@ -14,6 +14,7 @@ export function registerFileHandlers(registry: ChannelRegistry, deps: FileDeps &
   const files = deps.files ?? new FileService(deps);
   registry.register('workspace:list', ctx => files.list(object(ctx.args[0])), 'files');
   registry.register('workspace:search', ctx => files.search(object(ctx.args[0]), ctx.role === 'main' ? ctx.senderId : undefined), 'files');
+  registry.register('workspace:complete-path', ctx => files.completePath(object(ctx.args[0])), 'files');
   registry.register('workspace:open', ctx => files.open(object(ctx.args[0])), 'files');
   registry.register('workspace:reveal', ctx => files.open(object(ctx.args[0]), true), 'files');
   registry.register('workspace:rename', ctx => files.rename(object(ctx.args[0])), 'files');

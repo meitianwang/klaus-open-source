@@ -43,4 +43,17 @@ describe('composer picker queries', () => {
     expect(composerQueryInDocument(state)).toEqual({ prefix: '@', start: 4, end: 19, query: 'My Folder/src/' })
     expect(composerQueryInDocument(state, { prefix: '@', position: 5 })).toEqual({ prefix: '@', start: 4, end: 19, query: 'My Folder/src/' })
   })
+
+  test('recognizes external ~/ ../ /abs and Windows drive @-queries across continuous drill-down', () => {
+    expect(composerQueryInText('@~/', 3)).toEqual({ prefix: '@', start: 0, end: 3, query: '~/' })
+    expect(composerQueryInText('inspect @~/Desktop/My Folder (1)/', 33)).toEqual({
+      prefix: '@',
+      start: 8,
+      end: 33,
+      query: '~/Desktop/My Folder (1)/',
+    })
+    expect(composerQueryInText('@../sibling-repo/src/', 21)?.query).toBe('../sibling-repo/src/')
+    expect(composerQueryInText('@/Users/me/.config/', 19)?.query).toBe('/Users/me/.config/')
+    expect(composerQueryInText('@C:\\Users\\alice\\', 16)?.query).toBe('C:\\Users\\alice\\')
+  })
 })

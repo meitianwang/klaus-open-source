@@ -10,7 +10,7 @@ export interface ComposerQuery {
 
 const QUERY = /(?:^|\s)([/@$])([\p{L}\p{N}\p{M}.:_/\\-]*)$/u
 const SLASH_QUERY = /(?:^|\s)(\/)(?!\s)([\p{L}\p{N}\p{M}.:_\\ -]*)$/u
-const MENTION_QUERY = /(?:^|\s)(@)([\p{L}\p{N}\p{M}.:_/\\ -]*)$/u
+const MENTION_QUERY = /(?:^|\s)(@)([\p{L}\p{N}\p{M}.:_/\\~+(),' -]*)$/u
 
 /** Match only the editable text immediately before an empty selection. */
 export function composerQueryInText(text: string, start: number, end = start): ComposerQuery | null {
@@ -31,7 +31,7 @@ export function composerQueryInDocument(state: EditorState, continuation?: { pre
   if (continuation && continuation.position < $from.pos) {
     const anchor = state.doc.resolve(continuation.position)
     const value = state.doc.textBetween(continuation.position, $from.pos, '\n', '\uFFFC')
-    if (anchor.sameParent($from) && value[0] === continuation.prefix && /^[\p{L}\p{N}\p{M}.:_/\\ -]*$/u.test(value.slice(1))) {
+    if (anchor.sameParent($from) && value[0] === continuation.prefix && /^[\p{L}\p{N}\p{M}.:_/\\~+(),' -]*$/u.test(value.slice(1))) {
       const projection = projectComposerDocument(state.doc)
       return { prefix: continuation.prefix, start: projection.textOffset(continuation.position),
         end: projection.textOffset($from.pos), query: value.slice(1) }

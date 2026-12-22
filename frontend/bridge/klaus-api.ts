@@ -1070,6 +1070,8 @@ expose('klaus', {
   workspace: {
     list: (sessionId: string, filePath?: string) => call('workspace:list', { sessionId, ...(filePath ? { filePath } : {}) }),
     search: (sessionId: string, query: string, mentionRoot?: string) => call('workspace:search', { sessionId, query, ...(mentionRoot ? { mentionRoot } : {}) }),
+    completePath: (payload: { query: string; sessionId?: string | null; root?: string | null; limit?: number }) =>
+      call('workspace:complete-path', payload),
     open: (sessionId: string, filePath: string) => call('workspace:open', { sessionId, filePath }),
     reveal: (sessionId: string, filePath: string) => call('workspace:reveal', { sessionId, filePath }),
     rename: (sessionId: string, filePath: string, newName: string) =>

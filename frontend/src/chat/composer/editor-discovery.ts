@@ -1,3 +1,4 @@
+import { isExternalPathMentionQuery } from '../../../../contracts/external-path-completion'
 import type { ComposerTextControl } from './contenteditable-control'
 import type { SlashCommandInfo } from '../engine-events'
 import type { ComposerQuery } from './composer-query'
@@ -16,6 +17,7 @@ export interface EditorDiscoveryContext {
 export function routeComposerPickerKey(event: KeyboardEvent, options: {
   composing: boolean; visible: boolean
   context?: boolean
+  allowTabComplete?: boolean
   alternateNavigation?: boolean
   navigate(direction: number): void
   select(intent: 'insert' | 'complete'): void
@@ -26,7 +28,7 @@ export function routeComposerPickerKey(event: KeyboardEvent, options: {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || options.composing || !options.visible
     || event.metaKey || event.ctrlKey && !alternate || event.altKey || event.shiftKey) return false
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || alternate) options.navigate(event.key === 'ArrowDown' || alternate && event.key.toLowerCase() === 'n' ? 1 : -1)
-  else if (event.key === 'Enter' || event.key === 'Tab' && !options.context) options.select(event.key === 'Tab' ? 'complete' : 'insert')
+  else if (event.key === 'Enter' || event.key === 'Tab' && (!options.context || options.allowTabComplete)) options.select(event.key === 'Tab' ? 'complete' : 'insert')
   else if (event.key === 'Escape') options.escape()
   else return false
   event.preventDefault()
@@ -145,10 +147,16 @@ export function createEditorDiscovery(options: {
         return
       }
       if (entry.kind === 'category' && entry.category) { setScope(entry.category); return }
-      if (entry.isDir && intent === 'complete') {
+      if (entry.isDir && (intent === 'complete' || entry.externalPath)) {
         const path = /[\\/]$/.test(entry.rel) ? entry.rel : `${entry.rel}/`
-        control.continueQuery('@', value.query.start)
-        control.replaceRange(value.query.start + 1, value.query.end, path, 'insertReplacementText')
+        if (synthetic) {
+          synthetic = null
+          control.replaceRange(value.query.start, value.query.end, `@${path}`, 'insertReplacementText')
+          control.continueQuery('@', value.query.start)
+        } else {
+          control.continueQuery('@', value.query.start)
+          control.replaceRange(value.query.start + 1, value.query.end, path, 'insertReplacementText')
+        }
         input.focus()
         void refresh()
         return
@@ -166,6 +174,7 @@ export function createEditorDiscovery(options: {
       const selectable = event.key === 'Escape' || (menu.activeIndex?.() ?? 0) >= 0
       return routeComposerPickerKey(event, { composing: control.composing, visible: selectable && mode !== null && menu.isOpen() && !!published && current(published),
         context: mode === 'workspace',
+        allowTabComplete: mode === 'workspace' && !!published && isExternalPathMentionQuery(published.query.query),
         navigate: direction => menu.navigate(direction), select: intent => menu.clickActive(intent),
         escape: () => { if (mode === 'workspace' && scope) setScope(null); else hide(true) } })
     },

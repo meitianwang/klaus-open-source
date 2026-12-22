@@ -3711,6 +3711,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "ppt:save-file": "owner PPT panel save dialog",
   "ppt:transport-ready": "owner PPT panel readiness handshake",
   "session:mention-candidates": "renderer @-menu candidate read for the composing owner",
+  "workspace:complete-path": "owner composer @-menu single-directory path completion for explicit external path prefixes",
   "session:runtime-state": "renderer runtime-state projection for its own mounted conversation",
   "settings:browser-use:autofill-delete": "owner browser settings tab deletes one autofill entry",
   "settings:browser-use:autofill-profile": "owner browser settings tab reads one autofill profile",

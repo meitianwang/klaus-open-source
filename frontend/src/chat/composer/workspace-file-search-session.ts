@@ -1,3 +1,4 @@
+import { isExternalPathMentionQuery } from '../../../../contracts/external-path-completion'
 import type { FileHitRow } from './mention-queries'
 
 /**
@@ -41,6 +42,7 @@ export class WorkspaceFileSearchSession {
     private readonly sessionId: string | null,
     private readonly root?: string,
     private readonly remoteSearch?: (sessionId: string, query: string, root: string) => Promise<{ hits: FileHitRow[]; truncated?: boolean }>,
+    private readonly externalPathSearch?: (query: string, limit: number) => Promise<{ hits: FileHitRow[]; truncated?: boolean }>,
   ) {}
 
   get isTruncated(): boolean {
@@ -74,6 +76,15 @@ export class WorkspaceFileSearchSession {
   async search(query: string, limit = 40): Promise<FileHitRow[]> {
     if (this.closing) return []
     const myToken = ++this.token
+    if (isExternalPathMentionQuery(query)) {
+      if (this.root?.startsWith('ssh://') || !this.externalPathSearch) return []
+      const result = await this.externalPathSearch(query, limit)
+      if (myToken !== this.token || this.closing) return []
+      this.truncated = Boolean(result?.truncated)
+      return Array.isArray(result?.hits)
+        ? result.hits.slice(0, limit).map(hit => ({ ...hit, externalPath: true }))
+        : []
+    }
     if (this.root?.startsWith('ssh://')) {
       if (!this.remoteSearch) throw new Error('SSH search unavailable')
       const scope = this.sessionId || '__draft_project__:' + this.root
@@ -82,6 +93,7 @@ export class WorkspaceFileSearchSession {
       this.truncated = !!result.truncated
       return result.hits.slice(0, limit).map(hit => ({ ...hit, remoteRoot: this.root }))
     }
+    if (!this.sessionId && !this.root) return []
     const nativeId = await this.ensureOpen()
     if (!nativeId || myToken !== this.token || this.closing) return []
     const hits = await this.engine.workspaceFileSearchSessionQuery(nativeId, query, limit, 5_000)

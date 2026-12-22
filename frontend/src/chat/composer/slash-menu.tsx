@@ -42,11 +42,13 @@ import { BrowserTabIcon } from './browser-tab-icon'
 import { isManualCompactCommand, manualCompactPresentation, type ManualCompactState } from './manual-compact-command'
 import { contextPieSvg } from '../../icons/dynamic'
 import { browserTabMentionSection } from './browser-tab-section'
+import { isExternalPathMentionQuery, isRootlessExternalPathMentionQuery } from '../../../../contracts/external-path-completion'
 import { contextCommandQueryKey, contextMenuSections, shouldCloseEmptyContextMenu } from './context-menu-model'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../../app/overlay-registry'
 
 export interface MentionEntry {
   remoteRoot?: string
+  externalPath?: boolean
   name: string
   path: string
   rel: string
@@ -215,8 +217,9 @@ function useFileSearchSession(
     settledFor: { owner: object; query: string } | null
   }>({ data: undefined, isError: false, settledFor: null })
   const sessionRef = useRef<WorkspaceFileSearchSession | null>(null)
-  const available = enabled && !!(sessionId || root)
-  const owner = useMemo(() => ({}), [available, sessionId, root, openFileSearchSession])
+  const hasWorkspace = Boolean(sessionId || root)
+  const available = enabled && !!(sessionId || root || isRootlessExternalPathMentionQuery(query))
+  const owner = useMemo(() => ({}), [available, hasWorkspace, sessionId, root, openFileSearchSession])
 
   useEffect(() => {
     if (!available) return
@@ -253,9 +256,12 @@ function MentionMenu({ request, actions, store }: {
   const { query, scope, sessionId, root } = request
   const selectMention = (entry: MentionEntry) => {
     const current = store.getState().mentionRequest
-    if (current?.query === query && current.scope === scope && current.sessionId === sessionId && current.root === root && current.fileRoot === request.fileRoot) actions.onSelectMention(entry)
+    if (current?.query === query && current.scope === scope && current.sessionId === sessionId && current.root === root && current.fileRoot === request.fileRoot) {
+      actions.onSelectMention(entry, entry.externalPath && entry.isDir ? 'complete' : 'insert')
+    }
   }
   const isCategoryLevel = scope === null
+  const isExternalPathQuery = isExternalPathMentionQuery(query)
   // useT() re-renders this component on a language change, but the `t` it
   // returns is a stable module-level function, so any memo keyed on `t` would
   // NOT recompute and would keep labels in the old language. Key the
@@ -354,14 +360,14 @@ function MentionMenu({ request, actions, store }: {
     queryKey: conversationsQueryKey(conversationQuery),
     queryFn: ({ signal }) => fetchConversationRows(conversationQuery, signal),
     staleTime: CONVERSATIONS_STALE_MS,
-    enabled: isCategoryLevel && !!normalizedQuery && conversationQuery === normalizedQuery,
+    enabled: isCategoryLevel && !isExternalPathQuery && !!normalizedQuery && conversationQuery === normalizedQuery,
   })
   const conversationData = normalizedQuery && conversationQuery === normalizedQuery ? conversations.data : undefined
-  const conversationsPending = !!normalizedQuery && (conversationQuery !== normalizedQuery || conversations.isFetching)
-  const conversationsFailed = !!normalizedQuery && conversationQuery === normalizedQuery && conversations.isError
+  const conversationsPending = !isExternalPathQuery && !!normalizedQuery && (conversationQuery !== normalizedQuery || conversations.isFetching)
+  const conversationsFailed = !isExternalPathQuery && !!normalizedQuery && conversationQuery === normalizedQuery && conversations.isError
   const browserTabs = useQuery({
     ...browserTabsQueryOptions(sessionId, query),
-    enabled: isCategoryLevel,
+    enabled: isCategoryLevel && !isExternalPathQuery,
   })
   useEffect(() => {
     if (!isCategoryLevel) return
@@ -379,7 +385,7 @@ function MentionMenu({ request, actions, store }: {
       const capped = rows.slice(0, 40)
       if (capped.length > 0) return [{ key: 'files', labelKey: null, rows: capped }]
       if (files.isError) return [{ key: 'files', labelKey: null, rows: [], state: { kind: 'error', labelKey: 'mention_group_files_error' } }]
-      if (!sessionId && !root) return []
+      if (!sessionId && !root && !isRootlessExternalPathMentionQuery(query)) return []
       if (files.isFetching) return [{ key: 'files', labelKey: null, rows: [], state: { kind: 'loading', labelKey: 'mention_group_files_loading' } }]
       // An honest "nothing matches" inside a category shows no rows; chat.ts's
       // empty-query rule still governs whether the menu stays open.
@@ -855,7 +861,7 @@ export function mountSlashMenu(container: HTMLElement | null, actions: SlashMenu
       if (s.mode === 'workspace') {
         const entry = s.mentionSelectable[s.activeIdx]
         if (!entry) return false
-        actions.onSelectMention(entry, intent)
+        actions.onSelectMention(entry, entry.externalPath && entry.isDir ? 'complete' : intent)
         return true
       }
       // slash 模式 active 索引按「分组展开后的可选择项顺序」计——与渲染一致。

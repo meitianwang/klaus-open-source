@@ -12,7 +12,8 @@ export interface WorkspaceReferenceTarget {
 /** Keep the authored target in the input, including repeated occurrences. */
 export function workspaceReference(target: WorkspaceReferenceTarget): Omit<ComposerReferenceToken, 'range'> {
   const rel = target.isDir ? target.rel.replace(/[\\/]+$/, '') || target.rel : target.rel
-  const name = target.name || rel.split(/[\\/]/).filter(Boolean).pop() || rel
+  const cleanTargetName = target.isDir && target.name ? target.name.replace(/[\\/]+$/, '') || target.name : target.name
+  const name = cleanTargetName || rel.split(/[\\/]/).filter(Boolean).pop() || rel
   const kind = target.isDir ? 'folder' : 'file'
   const remoteRoot = target.remoteRoot?.startsWith('ssh://') ? target.remoteRoot : undefined
   const path = !remoteRoot && target.path && /^(?:\/|[A-Za-z]:[\\/]|~[\\/])/.test(target.path) ? target.path : undefined

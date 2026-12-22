@@ -20,8 +20,18 @@ import { inspectPdfHeader, parseCsvTsvBuffer, parseOfficeBuffer, parsePdfBuffer,
 import { createHash } from 'node:crypto';
 import { constants, watch } from 'node:fs';
 import { copyFile, lstat, mkdir, open, opendir, realpath, rename, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseDeviceIdentity } from '../../contracts/desktop-remote';
+import {
+  DEFAULT_EXTERNAL_PATH_RESULT_LIMIT,
+  EXTERNAL_PATH_CACHE_MAX_DIRS,
+  EXTERNAL_PATH_CACHE_TTL_MS,
+  MAX_EXTERNAL_PATH_RESULT_LIMIT,
+  MAX_EXTERNAL_PATH_SCAN_ENTRIES,
+  splitExternalPathQuery,
+} from '../../contracts/external-path-completion';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { isFailure, kvGet, kvSet } from './settings';
@@ -82,6 +92,10 @@ interface WorkspaceWatcher { close(): void; on(event: 'error', listener: (error:
 
 export interface FileDeps {
   platform?: NodeJS.Platform;
+  /** Optional home directory override for deterministic isolated unit tests. */
+  homeDir?: string;
+  /** Optional drive-letter directory mapping for cross-platform Windows path tests. */
+  driveRoots?: Record<string, string>;
   workspaces: WorkspaceStore;
   push: ServicePush;
   openPath: (path: string) => Promise<void>;
@@ -175,6 +189,7 @@ function validBasename(name: string): boolean {
 export class FileService {
   private closed = false;
   private readonly searchSnapshots = new Map<string, { key: string; created: number; promise: Promise<{ hits: JsonObject[]; truncated: boolean }> }>();
+  private readonly externalDirCache = new Map<string, { entries: Array<{ name: string; isDir: boolean }>; truncated: boolean; expiresAt: number }>();
   private readonly watchers = new Map<string, WatchEntry>();
   private readonly previewWatches = new Map<string, Map<string, PreviewWatchEntry>>();
   private readonly pendingWrites = new Map<string, Promise<void>>();
@@ -550,6 +565,160 @@ export class FileService {
     const searchRoots = (remote ? [remote.workdir.path] : [root, ...this.deps.workspaces.extraRoots(sessionId)])
       .map(path => path.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '')).sort((a, b) => b.length - a.length);
     return { hits: this.rankSearch(hits, query, searchRoots), truncated };
+  }
+
+  /**
+   * Single-directory external `@` path completion (`~/`, `./`, `../`, `/abs`,
+   * and Windows drive paths). Never touches the local filesystem when the
+   * requesting conversation belongs to an `ssh://` workspace or remote host.
+   */
+  async completePath(payload: JsonObject): Promise<Json> {
+    const empty = { hits: [] as JsonObject[], truncated: false };
+    if (this.closed || payload.remoteHost === true) return empty;
+    const rawQuery = string(payload.query);
+    const rawRoot = string(payload.root).trim();
+    const sessionId = string(payload.sessionId).trim();
+    if (rawRoot.startsWith('ssh://')) return empty;
+    if (sessionId && parseDeviceIdentity(sessionId)) return empty;
+
+    let sessionDir = '';
+    if (sessionId) {
+      if (this.deps.workspaces.remoteBinding(sessionId)) return empty;
+      try {
+        sessionDir = await this.deps.workspaces.sessionDirectory(sessionId);
+      } catch {
+        try {
+          sessionDir = this.deps.workspaces.resolveSessionDirectory(sessionId);
+        } catch {
+          sessionDir = '';
+        }
+      }
+      if (sessionDir.startsWith('ssh://') || parseDeviceIdentity(sessionDir)) return empty;
+    }
+
+    const platform = this.deps.platform ?? process.platform;
+    const windows = platform === 'win32';
+    if (windows && (/^[\\/]{2}/.test(rawQuery) || isSpecialWindowsPath(rawQuery))) return empty;
+
+    const split = splitExternalPathQuery(rawQuery);
+    if (!split) return empty;
+
+    let parentDir = '';
+    let joinEntry: (dir: string, name: string) => string = windows ? win32.join : join;
+    if (split.kind === 'home') {
+      const home = (this.deps.homeDir ?? homedir()).trim();
+      if (!home) return empty;
+      const useWin = windows && !home.startsWith('/');
+      joinEntry = useWin ? win32.join : join;
+      parentDir = split.dirPart
+        ? (useWin ? win32.resolve(home, split.dirPart) : resolve(home, split.dirPart))
+        : home;
+    } else if (split.kind === 'relative') {
+      const candidateBase = sessionDir || rawRoot;
+      if (!candidateBase || candidateBase.includes('://')) return empty;
+      const validBase = windows ? win32.isAbsolute(candidateBase) || isAbsolute(candidateBase) : isAbsolute(candidateBase);
+      if (!validBase) return empty;
+      const useWin = windows && !candidateBase.startsWith('/');
+      joinEntry = useWin ? win32.join : join;
+      parentDir = useWin ? win32.resolve(candidateBase, split.dirPart) : resolve(candidateBase, split.dirPart);
+    } else if (split.kind === 'windows-drive') {
+      const mapped = split.driveLetter ? this.deps.driveRoots?.[split.driveLetter] : undefined;
+      if (mapped) {
+        joinEntry = join;
+        const subSegments = split.dirPart.slice(2).split(/[\\/]+/).filter(Boolean);
+        parentDir = subSegments.length ? resolve(mapped, ...subSegments) : mapped;
+      } else if (windows) {
+        joinEntry = win32.join;
+        parentDir = win32.resolve(split.dirPart);
+      } else {
+        return empty;
+      }
+    } else {
+      joinEntry = windows ? win32.join : join;
+      parentDir = windows ? win32.resolve(split.dirPart) : resolve(split.dirPart);
+    }
+
+    if (!parentDir || (windows && isSpecialWindowsPath(parentDir))) return empty;
+
+    const now = Date.now();
+    let cached = this.externalDirCache.get(parentDir);
+    if (!cached || cached.expiresAt <= now) {
+      const entries: Array<{ name: string; isDir: boolean }> = [];
+      let scanTruncated = false;
+      try {
+        const dir = await opendir(parentDir, { bufferSize: 128 });
+        let scanned = 0;
+        for await (const dirent of dir) {
+          if (this.closed) return empty;
+          scanned += 1;
+          if (scanned > MAX_EXTERNAL_PATH_SCAN_ENTRIES) {
+            scanTruncated = true;
+            break;
+          }
+          const entryName = dirent.name;
+          if (!entryName || entryName === '.' || entryName === '..') continue;
+          let isDir = false;
+          let isFile = false;
+          if (dirent.isDirectory()) {
+            isDir = true;
+          } else if (dirent.isFile()) {
+            isFile = true;
+          } else if (dirent.isSymbolicLink()) {
+            try {
+              const target = await stat(joinEntry(parentDir, entryName));
+              isDir = target.isDirectory();
+              isFile = target.isFile();
+            } catch {
+              continue;
+            }
+          }
+          if (!isDir && !isFile) continue;
+          entries.push({ name: entryName, isDir });
+        }
+      } catch {
+        return empty;
+      }
+      if (this.externalDirCache.size >= EXTERNAL_PATH_CACHE_MAX_DIRS) {
+        const oldestKey = this.externalDirCache.keys().next().value;
+        if (oldestKey !== undefined) this.externalDirCache.delete(oldestKey);
+      }
+      cached = { entries, truncated: scanTruncated, expiresAt: Date.now() + EXTERNAL_PATH_CACHE_TTL_MS };
+      this.externalDirCache.set(parentDir, cached);
+    }
+
+    const showDotfiles = split.namePrefix.startsWith('.');
+    const needle = split.namePrefix.toLowerCase();
+    const matched = cached.entries.filter((entry) => {
+      if (!showDotfiles && entry.name.startsWith('.')) return false;
+      if (needle && !entry.name.toLowerCase().startsWith(needle)) return false;
+      return true;
+    });
+
+    matched.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      if (split.namePrefix) {
+        const aExact = a.name.startsWith(split.namePrefix);
+        const bExact = b.name.startsWith(split.namePrefix);
+        if (aExact !== bExact) return aExact ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    const rawLimit = typeof payload.limit === 'number' && Number.isFinite(payload.limit)
+      ? Math.floor(payload.limit)
+      : DEFAULT_EXTERNAL_PATH_RESULT_LIMIT;
+    const limit = Math.max(1, Math.min(MAX_EXTERNAL_PATH_RESULT_LIMIT, rawLimit));
+    const hits: JsonObject[] = matched.slice(0, limit).map(entry => ({
+      name: entry.name,
+      rel: `${split.displayPrefix}${entry.name}`,
+      path: joinEntry(parentDir, entry.name),
+      isDir: entry.isDir,
+      externalPath: true,
+    }));
+    return {
+      hits,
+      truncated: cached.truncated || matched.length > limit,
+    };
   }
   private rankSearch(hits: JsonObject[], query: string, searchRoots: string[]): JsonObject[] {
     const score = (hit: JsonObject): number => {
@@ -1421,5 +1590,5 @@ export class FileService {
     if (entry.timer) clearTimeout(entry.timer); entry.watcher.close(); this.watchers.delete(sessionId);
   }
   watcherCount(): number { return this.watchers.size; }
-  close(): void { this.closed = true; this.mentionSnapshots.clear(); this.searchSnapshots.clear(); this.unlisten(); for (const id of this.watchers.keys()) this.stopWatching(id); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
+  close(): void { this.closed = true; this.mentionSnapshots.clear(); this.searchSnapshots.clear(); this.externalDirCache.clear(); this.unlisten(); for (const id of this.watchers.keys()) this.stopWatching(id); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
 }

@@ -133,6 +133,7 @@ import { composerKeyWasHandled, installContenteditableTextControl, type Composer
 import type { InlineTokenSnapshot } from './composer/inline-token'
 import { composerDocumentText, composerTokenDataWithinDepth, mergeComposerDocuments, restoreComposerDocument, type ComposerDocumentSnapshot } from './composer/document-model'
 import { composerQueryInText, sameComposerQuery } from './composer/composer-query'
+import { isExternalPathMentionQuery } from '../../../contracts/external-path-completion'
 import { createEditorDiscovery, routeComposerPickerKey, type EditorDiscoveryContext } from './composer/editor-discovery'
 import { composerDraftFromControl } from './composer/document-draft'
 import { AttachmentHistory, installAttachmentHistory } from './composer/attachment-history'
@@ -2578,6 +2579,14 @@ async function resolveEditorMentionReference(entry: MentionEntry, sessionId: str
       value: botReferenceValue(entry.name, entry.botId),
     }
     if (entry.kind) return null
+    if (entry.externalPath && !entry.remoteRoot && entry.path && /^(?:\/|[A-Za-z]:[\\/])/.test(entry.path)) {
+      if (sessionId) {
+        if (parseDeviceIdentity(sessionId)) throw new Error(tt('composer_load_failed'))
+        const result = await klausApi.session.getResolvedWorkdir(sessionId)
+        if (result?.workdir?.includes('://')) throw new Error(tt('composer_load_failed'))
+      }
+      return workspaceReference({ ...entry, path: entry.path })
+    }
     if (!sessionId) throw new Error(tt('composer_load_failed'))
     const result = await klausApi.session.getResolvedWorkdir(sessionId)
     if (entry.remoteRoot) {
@@ -17376,10 +17385,18 @@ function showWorkspaceMentionMenu(trigger: { start: number; end: number; query?:
 
 /** Open the selected workspace without creating a conversation for discovery. */
 function openWorkspaceFileSearchSession(sessionId: string | null, root?: string): WorkspaceFileSearchSession | null {
-  if (!sessionId && !root) return null
   const workdir = root || (sessionId ? sessionWorkdir(sessionId) : null)
+  const isRemoteHost = Boolean(
+    (sessionId && parseDeviceIdentity(sessionId))
+    || (!sessionId && getDraftDevice())
+    || (workdir && (workdir.startsWith('ssh://') || parseDeviceProjectKey(workdir) || parseDeviceIdentity(workdir))),
+  )
+  if (!sessionId && !root && isRemoteHost) return null
   const searchRoot = workdir?.startsWith('ssh://') ? workdir : sessionId ? undefined : root
-  return new WorkspaceFileSearchSession(klausApi.engine, sessionId, searchRoot, klausApi.workspace.search)
+  const externalPathSearch = isRemoteHost
+    ? undefined
+    : (query: string, limit: number) => klausApi.workspace.completePath({ query, sessionId, root: workdir || root || null, limit })
+  return new WorkspaceFileSearchSession(klausApi.engine, sessionId, searchRoot, klausApi.workspace.search, externalPathSearch)
 }
 
 /**
@@ -17455,16 +17472,31 @@ function selectWorkspaceMentionItem(entry: MentionEntry, intent: 'insert' | 'com
     setWorkspaceMentionScope(entry.category)
     return
   }
-  if (intent === 'complete' && entry.isDir) {
+  if ((intent === 'complete' || entry.externalPath) && entry.isDir) {
     const path = /[\\/]$/.test(entry.rel) ? entry.rel : `${entry.rel}/`
-    mainComposerControl?.continueQuery('@', trigger.start)
-    if (mainComposerControl) mainComposerControl.replaceRange(trigger.start + 1, trigger.end, path, 'insertReplacementText')
-    else {
-      setInputValue(inputEl.value.slice(0, trigger.start + 1) + path + inputEl.value.slice(trigger.end))
-      inputEl.setSelectionRange(trigger.start + 1 + path.length, trigger.start + 1 + path.length)
-      inputEl.dispatchEvent(new Event('input'))
+    if (syntheticMention) {
+      syntheticMention = null
+      btnComposerPlus?.classList.remove('open')
+      btnComposerPlus?.setAttribute('aria-expanded', 'false')
+      if (mainComposerControl) {
+        mainComposerControl.replaceRange(trigger.start, trigger.end, `@${path}`, 'insertReplacementText')
+        mainComposerControl.continueQuery('@', trigger.start)
+      } else {
+        setInputValue(inputEl.value.slice(0, trigger.start) + `@${path}` + inputEl.value.slice(trigger.end))
+        inputEl.setSelectionRange(trigger.start + 1 + path.length, trigger.start + 1 + path.length)
+        inputEl.dispatchEvent(new Event('input'))
+      }
+    } else {
+      mainComposerControl?.continueQuery('@', trigger.start)
+      if (mainComposerControl) mainComposerControl.replaceRange(trigger.start + 1, trigger.end, path, 'insertReplacementText')
+      else {
+        setInputValue(inputEl.value.slice(0, trigger.start + 1) + path + inputEl.value.slice(trigger.end))
+        inputEl.setSelectionRange(trigger.start + 1 + path.length, trigger.start + 1 + path.length)
+        inputEl.dispatchEvent(new Event('input'))
+      }
     }
     inputEl.focus()
+    handleWorkspaceMentionMenu()
     return
   }
   if (entry.kind === 'browser-tab' && entry.browserTab) {
@@ -20740,6 +20772,7 @@ function handleComposerPickerKeydown(event: KeyboardEvent) {
   const selectable = event.key === 'Escape' || (slashMenuApi?.activeIndex() ?? -1) >= 0
   routeComposerPickerKey(event, { composing: mainComposerControl?.composing || false, visible: selectable && !!slashMenuApi?.isOpen() && current,
     context: composerMenuMode === 'workspace',
+    allowTabComplete: composerMenuMode === 'workspace' && !!query && isExternalPathMentionQuery(query.query),
     navigate: navigateSlashMenu, select: intent => { slashMenuApi?.clickActive(intent) },
     escape: () => {
       if (composerMenuMode === 'workspace' && workspaceMentionScope) setWorkspaceMentionScope(null)

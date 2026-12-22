@@ -307,7 +307,10 @@ void (async () => {
       // 872 adds `settings:browser-use:cookies` and `settings:browser-use:cookies-delete` for per-site cookie inspection and deletion in the built-in browser partition.
       // 873 adds `browser-use:element-picker` for interactive page element picking into the chat composer.
       // 874 adds `bots:followup-check-cancel` for owner UI one-click cancellation of scheduled Bot follow-up checks.
-      assert.equal(channels.size, 874);
+      // 875 adds `workspace:complete-path`, the owner composer @-menu's bounded single-directory
+      // path completion for explicit external path prefixes (`~/`, `../`, `/abs`, drive roots),
+      // excluded in CONTROL_EXCLUSIONS because model file tools read directories directly.
+      assert.equal(channels.size, 875);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

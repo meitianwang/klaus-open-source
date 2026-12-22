@@ -42,7 +42,7 @@ export interface DeviceRow { id: string; name: string; platform: string; status:
 export interface ConversationRow { id: string; title: string }
 export interface BrowserTabsResult { tabs: BrowserTabMention[]; errors: Array<{ browserId: string; message: string; code?: string }> }
 /** A file hit as the host returns it: a secondary root's rel is already prefixed. */
-export interface FileHitRow { rel: string; name: string; isDir: boolean; remoteRoot?: string }
+export interface FileHitRow { rel: string; name: string; isDir: boolean; path?: string; externalPath?: boolean; remoteRoot?: string }
 
 // --- Query keys ---
 
@@ -316,12 +316,13 @@ export function projectBrowserTabRows(rows: BrowserTabMention[]): MentionEntry[]
   }))
 }
 
-/** File hits are already host-prefixed; the projection only tags kind/isDir. */
+/** File hits are already host-prefixed; external directories carry a trailing `/` for scanability. */
 export function projectFileRows(rows: FileHitRow[]): MentionEntry[] {
   return rows.map((row): MentionEntry => ({
-    name: row.name,
-    path: row.rel,
+    name: row.externalPath && row.isDir && !/[\\/]$/.test(row.name) ? `${row.name}/` : row.name,
+    path: row.path || row.rel,
     rel: row.rel,
+    ...(row.externalPath ? { externalPath: true } : {}),
     ...(row.remoteRoot ? { remoteRoot: row.remoteRoot } : {}),
     isDir: row.isDir,
   }))

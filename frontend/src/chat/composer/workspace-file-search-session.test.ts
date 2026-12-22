@@ -183,4 +183,69 @@ describe('WorkspaceFileSearchSession', () => {
     expect(session.isTruncated).toBe(true)
     await session.close()
   })
+
+  test('routes explicit external path prefixes to externalPathSearch without opening a native snapshot and blocks SSH roots', async () => {
+    const { engine, calls } = stubEngine()
+    const externalCalls: string[] = []
+    const localSession = new WorkspaceFileSearchSession(
+      engine,
+      'chat-local',
+      undefined,
+      undefined,
+      async (query) => {
+        externalCalls.push(query)
+        return {
+          hits: [
+            { name: 'Desktop', rel: '~/Desktop', path: '/Users/test/Desktop', isDir: true },
+            { name: 'notes.md', rel: '~/notes.md', path: '/Users/test/notes.md', isDir: false },
+          ],
+          truncated: false,
+        }
+      },
+    )
+    const externalHits = await localSession.search('~/')
+    expect(externalHits.map(h => `${h.rel}:${h.externalPath}`)).toEqual(['~/Desktop:true', '~/notes.md:true'])
+    expect(calls).toEqual([])
+    expect(externalCalls).toEqual(['~/'])
+
+    // Ordinary keyword queries still open and query the native workspace snapshot.
+    expect(await localSession.search('main')).toEqual([{ rel: 'main.ts', name: 'main.ts', isDir: false }])
+    expect(calls).toEqual(['start', 'query:main'])
+    await localSession.close()
+
+    // Projectless draft (`sessionId: null, root: undefined`) serves `~/` while returning `[]` for ordinary keywords.
+    const draftCalls: string[] = []
+    const draftEngine = stubEngine()
+    const projectlessSession = new WorkspaceFileSearchSession(
+      draftEngine.engine,
+      null,
+      undefined,
+      undefined,
+      async (query) => {
+        draftCalls.push(query)
+        return { hits: [{ name: 'Downloads', rel: '~/Downloads', path: '/Users/test/Downloads', isDir: true }] }
+      },
+    )
+    expect(await projectlessSession.search('readme')).toEqual([])
+    expect(draftEngine.calls).toEqual([])
+    expect((await projectlessSession.search('~/Do'))[0]?.rel).toBe('~/Downloads')
+    expect(draftCalls).toEqual(['~/Do'])
+
+    // SSH workspace roots never invoke externalPathSearch even if a callback is supplied.
+    let sshExternalTouched = false
+    const sshSession = new WorkspaceFileSearchSession(
+      draftEngine.engine,
+      'chat-ssh',
+      'ssh://user@remote/repo',
+      async (_scope, query) => ({ hits: [{ rel: query, name: query, isDir: false }] }),
+      async () => {
+        sshExternalTouched = true
+        return { hits: [{ name: 'leak', rel: '~/leak', isDir: false }] }
+      },
+    )
+    expect(await sshSession.search('~/')).toEqual([])
+    expect(await sshSession.search('/etc/')).toEqual([])
+    expect(await sshSession.search('../')).toEqual([])
+    expect(sshExternalTouched).toBe(false)
+  })
 })

@@ -1,3 +1,4 @@
+import { isExternalPathMentionQuery } from '../../../../contracts/external-path-completion'
 import type { MentionEntry } from './slash-menu'
 import type { MentionSection } from './mention-sections'
 
@@ -37,6 +38,16 @@ function sourcePriority(section: string, entry: MentionEntry, query: string): nu
 
 /** Empty queries retain source headings; searches become one ranked result list. */
 export function contextMenuSections(sections: MentionSection[], query: string): MentionSection[] {
+  if (isExternalPathMentionQuery(query)) {
+    const filesSection = sections.find(section => section.key === 'files')
+    const rows = (filesSection?.rows ?? []).slice(0, 40)
+    return [{
+      key: 'files',
+      labelKey: null,
+      rows,
+      ...(!rows.length && filesSection?.state ? { state: filesSection.state } : {}),
+    }]
+  }
   const needle = query.trim().toLocaleLowerCase()
   if (!needle) return sections.map(section => {
     const limit = ['conversations', 'files', 'skills'].includes(section.key) ? 0

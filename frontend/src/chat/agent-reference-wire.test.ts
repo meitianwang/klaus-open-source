@@ -64,7 +64,7 @@ describe('agent reference chip wire', () => {
     const filesBlock = SLASH_MENU.slice(filesAnchor, SLASH_MENU.indexOf('\n', filesAnchor))
     expect(filesBlock).toContain('!isCategoryLevel || !!normalizedQuery, sessionId, request.fileRoot ?? root, query')
     const searchHook = SLASH_MENU.slice(SLASH_MENU.indexOf('function useFileSearchSession('), filesAnchor)
-    expect(searchHook).toContain('const available = enabled && !!(sessionId || root)')
+    expect(searchHook).toContain('const available = enabled && !!(sessionId || root || isRootlessExternalPathMentionQuery(query))')
     expect(searchHook).toContain('if (!available) return')
     // The chat.ts handler no longer carries a session gate either.
     const handlerAnchor = CHAT.indexOf('function handleWorkspaceMentionMenu()')

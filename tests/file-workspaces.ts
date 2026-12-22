@@ -123,11 +123,11 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       assert(paths.includes(join(f.dir, 'hidden/match.ts')) && !paths.includes(join(f.dir, 'dist/match.ts')), 'changing exclusions invalidates the search snapshot');
     } finally { f.files.close(); }
   });
-  h.test('files/workspaces register 39 real channels and enforce duplicate ownership', async () => {
+  h.test('files/workspaces register 40 real channels and enforce duplicate ownership', async () => {
     const f = await fixture(freshRoot());
     try {
       assertDeepEqual(f.registry.channels(), [...FILE_CHANNELS, ...WORKSPACE_CHANNELS].sort(), 'actual registrations');
-      assertEqual(f.registry.size(), 39, 'registered channels');
+      assertEqual(f.registry.size(), 40, 'registered channels');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdir'), { path: null }, 'cancelled picker');
       assertDeepEqual(await invoke(f.registry, 'session:pick-workdirs'), { paths: [] }, 'cancelled multi picker');
       assertDeepEqual(await invoke(f.registry, 'workspace:list', {}), { error: 'invalid sessionId' }, 'invalid arguments reach service');
@@ -1136,5 +1136,132 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       const unwatchRemote = object(await invoke(f.registry, 'artifacts:unwatch-preview', { sessionId: 'ssh-sess', filePath: '/srv/repo/readme.md' }));
       assertEqual(unwatchRemote.ok, true, 'unwatch on SSH session is a safe no-op');
     } finally { f.files.close(); }
+  });
+
+  h.test('workspace:complete-path enumerates single-layer ~/ ../ /abs and Windows drive prefixes with dotfile, symlink, limit, EACCES and SSH isolation guards', async () => {
+    const root = freshRoot();
+    const fakeHome = join(root, 'fake-home');
+    const fakeDriveC = join(root, 'fake-drive-c');
+    const siblingRepo = join(root, 'sibling-repo');
+    await mkdir(join(fakeHome, 'Desktop', 'SubFolder'), { recursive: true });
+    await mkdir(join(fakeHome, 'Documents'), { recursive: true });
+    await mkdir(join(fakeHome, '.config'), { recursive: true });
+    await writeFile(join(fakeHome, 'alpha.txt'), 'alpha');
+    await writeFile(join(fakeHome, '.zshrc'), 'export FOO=1');
+    await writeFile(join(fakeHome, 'Desktop', 'notes.md'), '# Notes');
+    await symlink(join(fakeHome, 'Desktop'), join(fakeHome, 'DesktopLink'), 'dir');
+    await symlink(join(fakeHome, 'missing-target-404'), join(fakeHome, 'BrokenLink'));
+
+    await mkdir(join(siblingRepo, 'src'), { recursive: true });
+    await writeFile(join(siblingRepo, 'package.json'), '{}');
+
+    await mkdir(join(fakeDriveC, 'Users', 'alice'), { recursive: true });
+    await writeFile(join(fakeDriveC, 'Users', 'readme.txt'), 'win');
+
+    const f = await fixture(root, {
+      homeDir: fakeHome,
+      driveRoots: { C: fakeDriveC },
+    });
+    const lockedDir = join(fakeHome, 'LockedVault');
+    await mkdir(lockedDir, { recursive: true });
+    await writeFile(join(lockedDir, 'secret.txt'), 'hidden');
+    let chmodApplied = false;
+    try {
+      // 1. Ordinary non-path queries never enumerate external directories.
+      const ordinary = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: 'Desktop' }));
+      assertDeepEqual(ordinary.hits, [], 'ordinary @keyword query does not trigger external opendir');
+
+      // 2. `~/` lists directories first, hides dotfiles, skips broken symlinks, and resolves valid symlinks.
+      const homeRoot = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/' }));
+      const homeHits = (homeRoot.hits as Json[]).map(object);
+      assertDeepEqual(
+        homeHits.map(item => `${item.name}:${item.isDir ? 'dir' : 'file'}`),
+        ['Desktop:dir', 'DesktopLink:dir', 'Documents:dir', 'LockedVault:dir', 'alpha.txt:file'],
+        'directories sort ahead of files, dotfiles stay hidden, and broken symlinks are skipped',
+      );
+      assertEqual(homeHits[0]?.rel, '~/Desktop', 'home entry preserves ~/ rel prefix');
+      assertEqual(homeHits[0]?.path, join(fakeHome, 'Desktop'), 'home entry carries canonical local path');
+      assertEqual(homeHits[0]?.externalPath, true, 'externalPath marker set');
+
+      // 3. Prefix filtering (`~/De`) and dotfile reveal (`~/.`) on demand.
+      const deFiltered = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/De' }));
+      assertDeepEqual((deFiltered.hits as Json[]).map(item => object(item).rel), ['~/Desktop', '~/DesktopLink'], 'unfinished basename prefix filters single layer');
+
+      const dotReveal = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/.' }));
+      assertDeepEqual(
+        (dotReveal.hits as Json[]).map(item => `${object(item).name}:${object(item).isDir ? 'dir' : 'file'}`),
+        ['.config:dir', '.zshrc:file'],
+        'dotfiles appear only when unfinished segment begins with a dot',
+      );
+
+      // 4. Next-level drill-down (`~/Desktop/`), relative `../` and absolute `/abs` paths.
+      const desktopLevel = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/Desktop/' }));
+      assertDeepEqual(
+        (desktopLevel.hits as Json[]).map(item => `${object(item).rel}:${object(item).isDir ? 'dir' : 'file'}`),
+        ['~/Desktop/SubFolder:dir', '~/Desktop/notes.md:file'],
+        'drilling into ~/Desktop/ lists its immediate children directory-first',
+      );
+
+      const parentRel = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '../sibling-repo/' }));
+      assertDeepEqual(
+        (parentRel.hits as Json[]).map(item => `${object(item).rel}:${object(item).isDir ? 'dir' : 'file'}`),
+        ['../sibling-repo/src:dir', '../sibling-repo/package.json:file'],
+        '../ relative navigation resolves against the bound local workspace root',
+      );
+
+      const absQuery = `${siblingRepo}/`;
+      const absRes = object(await invoke(f.registry, 'workspace:complete-path', { query: absQuery }));
+      assertDeepEqual(
+        (absRes.hits as Json[]).map(item => object(item).name),
+        ['src', 'package.json'],
+        'absolute path works even without a sessionId (projectless local draft)',
+      );
+
+      // 5. Windows drive root (`C:/Users/` and `C:\Users\`).
+      const winForward = object(await invoke(f.registry, 'workspace:complete-path', { query: 'C:/Users/' }));
+      assertDeepEqual((winForward.hits as Json[]).map(item => object(item).rel), ['C:/Users/alice', 'C:/Users/readme.txt'], 'C:/ forward-slash completion');
+      const winBack = object(await invoke(f.registry, 'workspace:complete-path', { query: 'C:\\Users\\a' }));
+      assertDeepEqual((winBack.hits as Json[]).map(item => object(item).rel), ['C:\\Users\\alice'], 'C:\\ backslash prefix completion');
+
+      // 6. Result limit truncation and large directory handling.
+      const crowdedDir = join(fakeHome, 'Crowded');
+      await mkdir(crowdedDir, { recursive: true });
+      for (let i = 0; i < 50; i += 1) {
+        await writeFile(join(crowdedDir, `item-${String(i).padStart(2, '0')}.txt`), String(i));
+      }
+      await mkdir(join(crowdedDir, 'zed-folder'));
+      const crowded = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/Crowded/', limit: 15 }));
+      const crowdedHits = (crowded.hits as Json[]).map(object);
+      assertEqual(crowdedHits.length, 15, 'result count capped at requested limit');
+      assertEqual(crowded.truncated, true, 'truncated flag set when matches exceed limit');
+      assertEqual(crowdedHits[0]?.name, 'zed-folder', 'directory still ranks ahead of 50 alphabetically earlier files');
+
+      // 7. Missing directory (`ENOENT`) and permission-denied (`EACCES`) return empty without throwing.
+      const missingRes = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/NoSuchFolder/' }));
+      assertDeepEqual(missingRes, { hits: [], truncated: false }, 'ENOENT returns clean empty result');
+
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        await chmod(lockedDir, 0o000);
+        chmodApplied = true;
+        const deniedRes = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 's', query: '~/LockedVault/' }));
+        assertDeepEqual(deniedRes, { hits: [], truncated: false }, 'EACCES returns clean empty result without throwing');
+      }
+
+      // 8. SSH & remote device physical isolation: never expose local filesystem paths.
+      f.workspaces.bindSession('ssh-bound', { workdir: 'ssh://ops@prod.example.com/var/app' });
+      for (const sshQuery of ['~/', `${fakeHome}/`, '../']) {
+        const blockedSession = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 'ssh-bound', query: sshQuery }));
+        assertDeepEqual(blockedSession, { hits: [], truncated: false }, `SSH session blocked local path completion for ${sshQuery}`);
+      }
+      const blockedDraft = object(await invoke(f.registry, 'workspace:complete-path', { root: 'ssh://ops@prod.example.com/var/app', query: '~/' }));
+      assertDeepEqual(blockedDraft, { hits: [], truncated: false }, 'SSH draft root blocked local path completion');
+      const blockedRemoteDevice = object(await invoke(f.registry, 'workspace:complete-path', { sessionId: 'device:remote-mac:sess-9', query: '~/' }));
+      assertDeepEqual(blockedRemoteDevice, { hits: [], truncated: false }, 'remote computer session blocked local path completion');
+    } finally {
+      if (chmodApplied) {
+        try { await chmod(lockedDir, 0o755); } catch { /* ignore cleanup error */ }
+      }
+      f.files.close();
+    }
   });
 }

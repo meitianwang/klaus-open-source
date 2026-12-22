@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 874,
+    "registeredInvoke": 875,
     "registeredPush": 100,
     "roles": 16
   },
@@ -970,6 +970,7 @@
         "workbuddy-auth:poll",
         "workbuddy-auth:start",
         "workbuddy-auth:status",
+        "workspace:complete-path",
         "workspace:delete",
         "workspace:get-excludes",
         "workspace:list",

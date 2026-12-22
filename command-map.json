@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 874,
+    "invokeDeclared": 875,
     "pushDeclared": 100
   },
   "rows": [
@@ -3406,6 +3406,10 @@
     },
     {
       "channel": "workbuddy-auth:status",
+      "kind": "invoke"
+    },
+    {
+      "channel": "workspace:complete-path",
       "kind": "invoke"
     },
     {
