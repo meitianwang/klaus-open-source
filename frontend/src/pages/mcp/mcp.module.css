@@ -324,6 +324,68 @@
 /* 已安装态的凭据重灌提示（留空沿用/填写覆盖）：表单上方的次墨小字。 */
 .mcp-state-env-hint { margin-bottom: 8px; font-size: var(--text-caption); color: var(--fg-tertiary); }
 
+.mcp-form-modal :global(.mcp-env-row) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto 28px; }
+.mcp-form-modal :global(.mcp-env-row[data-secret-row="true"]) { grid-template-columns: minmax(0, 1fr) auto 28px; }
+.mcp-form-modal :global(.mcp-env-row[data-secret-row="true"] [data-ev]) { grid-row: 2; grid-column: 1 / -1; }
+.mcp-form-modal :global(input[data-secret-saved="true"])::placeholder { color: var(--fg); opacity: 1; }
+
+.mcp-field-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 6px;
+}
+
+.mcp-field-head :global(.kls-field-label) { margin-bottom: 0; }
+
+.mcp-field-head-meta {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+}
+
+.mcp-secret-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--status-ok) 14%, var(--bg-surface));
+  color: var(--fg-secondary);
+  font-size: var(--text-caption); font-weight: var(--weight-medium); line-height: 1.4;
+  white-space: nowrap;
+}
+
+.mcp-secret-badge.is-cleared {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.mcp-secret-action-btn {
+  padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  background: var(--bg-surface); color: var(--fg-secondary);
+  font-family: var(--font); font-size: var(--text-caption); font-weight: var(--weight-medium);
+  line-height: 1.4; cursor: pointer; white-space: nowrap;
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+
+.mcp-secret-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover); color: var(--fg); border-color: var(--fg-quaternary);
+}
+
+.mcp-secret-action-btn:disabled { opacity: 0.5; cursor: default; }
+
+.mcp-secret-action-btn.is-active {
+  background: color-mix(in srgb, var(--status-ok) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--status-ok) 36%, var(--border));
+  color: var(--fg);
+}
+
+.mcp-connected-creds {
+  width: 100%; margin-bottom: 14px; text-align: left;
+}
+
+.mcp-creds-toggle-row {
+  display: flex; justify-content: flex-end; margin-bottom: 8px;
+}
+
+.mcp-creds-save-row {
+  margin-top: 10px;
+}
+
 /* 设备授权条目里手填令牌降为折叠备选：summary 同次墨小字语汇。 */
 .mcp-state-env-fold > summary {
   cursor: pointer; list-style: none; margin-bottom: 8px;

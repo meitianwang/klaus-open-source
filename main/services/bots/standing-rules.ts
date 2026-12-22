@@ -19,12 +19,14 @@ import type { JsonObject } from '../service-types';
 
 export const WORKER_STANDING_GUARD_FILENAME = '.worker-standing-rules-guard.cjs';
 export const STANDING_APPROVALS_FILENAME = '.standing-approvals.json';
-const WORKER_GUARD_VERSION = 'v1';
+const WORKER_GUARD_VERSION = 'v2';
 const DEFAULT_APPROVAL_TTL_MS = 2 * 60 * 60 * 1000;
 
+// Avoid parentheses in the PreToolUse matcher so the engine never parses it as `Tool(arg prefix)`.
 export const WORKER_STANDING_GUARD_MATCHER = [
-  'bash', 'Bash', 'exec_command', 'ExecCommand',
-  'write', 'Write', 'edit', 'Edit', 'multi_edit', 'MultiEdit', 'apply_patch', 'ApplyPatch',
+  '^bash$', '^Bash$', '^exec_command$', '^ExecCommand$',
+  '^write$', '^Write$', '^edit$', '^Edit$', '^multi_edit$', '^MultiEdit$', '^apply_patch$', '^ApplyPatch$',
+  '^mcp__.+$',
 ].join('|');
 
 const PROTECTED_BOT_FILENAMES = new Set([
@@ -857,6 +859,50 @@ export function classifyShellCommandStandingCategory(
   return selected;
 }
 
+/**
+ * Classify MCP connector tools (`mcp__<server>__<tool>`) against Bot standing-rule
+ * categories so outbound email/IM sending and destructive deletion are gated
+ * identically to shell commands and host actions, while read-only and draft-only
+ * tools (`save_draft`, `create_draft`) remain permitted.
+ */
+export function classifyMcpToolStandingCategory(
+  toolName: string,
+): { category: BotStandingRuleCategory; summary: string } | null {
+  const trimmed = typeof toolName === 'string' ? toolName.trim() : '';
+  const match = /^mcp__([A-Za-z0-9_-]+)__(.+)$/.exec(trimmed);
+  if (!match) return null;
+  const action = match[2]!.trim().toLowerCase();
+  if (!action) return null;
+
+  // Draft creation/saving and read-only inspection never authorize or trigger outbound delivery.
+  if (
+    /^(?:[a-z0-9]+_)?(?:save|create)_draft$/.test(action)
+    || /^(?:list|read|get|search|find|check|inspect|count)_/.test(action)
+  ) {
+    return null;
+  }
+
+  // Outbound email / messaging / external comment or post actions.
+  if (
+    /^(?:[a-z0-9]+_)?(?:send|reply|forward)_(?:message|mail|email|sms|imessage|reply|notification)s?$/.test(action)
+    || /^(?:[a-z0-9]+_)?(?:post_message|reply_to_thread|send_webhook|publish_comment|post_comment)$/.test(action)
+  ) {
+    return { category: 'external_delivery', summary: trimmed };
+  }
+
+  // Destructive deletion / trash / purge actions across mail, files, calendar, notes, contacts, and photos.
+  if (
+    /^(?:[a-z0-9]+_)?(?:delete|permanently_delete|trash|purge|expunge)_[a-z0-9_]+$/.test(action)
+    || action === 'move_to_trash'
+    || action === 'empty_trash'
+    || action.endsWith('_destructive_action')
+  ) {
+    return { category: 'destructive_cleanup', summary: trimmed };
+  }
+
+  return null;
+}
+
 function canonicalizePathSafe(targetPath: string): string {
   const abs = resolve(targetPath);
   let cursor = abs;
@@ -1058,6 +1104,63 @@ export function evaluateWorkerToolStandingRule(
       return {
         decision: 'block',
         reason: `Safety floor blocked (${classified.summary}): Unattended scheduled Bot runs cannot execute external publishing, git push, or outbound delivery commands even when standing rules allow direct execution. Leave local findings or drafts for an attended conversation.`,
+      };
+    }
+
+    const verdict = resolveStandingRuleDecision(
+      policy.standingRules,
+      policy.autonomy,
+      classified.category,
+    );
+    const firstNote = verdict.matchedRules.find(r => r.note?.trim())?.note;
+
+    if (verdict.decision === 'handoff') {
+      return {
+        decision: 'block',
+        reason: buildHandoffBlockMessage(policy.botName, classified.summary, classified.category, firstNote),
+      };
+    }
+
+    if (verdict.decision === 'ask') {
+      const approved = Boolean(
+        !policy.unattended
+        && policy.approvalsFilePath
+        && hasStandingRuleApproval({
+          approvalsFilePath: policy.approvalsFilePath,
+          botId: policy.botId,
+          category: classified.category,
+          sessionId,
+          nowMs: policy.nowMs,
+        }),
+      );
+      if (!approved) {
+        return {
+          decision: 'block',
+          reason: buildAskFirstBlockMessage(
+            policy.botName,
+            classified.summary,
+            classified.category,
+            'worker',
+            Boolean(policy.unattended),
+            firstNote,
+          ),
+        };
+      }
+    }
+  }
+
+  if (rawTool.startsWith('mcp__')) {
+    const originalTool = (input.toolName ?? input.tool_name ?? '').trim();
+    const classified = classifyMcpToolStandingCategory(originalTool);
+    if (!classified) return { decision: 'allow' };
+
+    if (
+      policy.unattended
+      && (classified.category === 'publish_and_push' || classified.category === 'external_delivery')
+    ) {
+      return {
+        decision: 'block',
+        reason: `Safety floor blocked (${classified.summary}): Unattended scheduled Bot runs cannot execute external publishing, git push, or outbound delivery tools even when standing rules allow direct execution. Save a draft or leave findings for an attended conversation.`,
       };
     }
 
@@ -1353,6 +1456,22 @@ function classifyCommand(command, depth) {
   return best;
 }
 
+function classifyMcpTool(toolName) {
+  const trimmed = String(toolName || '').trim();
+  const match = /^mcp__([A-Za-z0-9_-]+)__(.+)$/.exec(trimmed);
+  if (!match) return null;
+  const action = match[2].trim().toLowerCase();
+  if (!action) return null;
+  if (/^(?:[a-z0-9]+_)?(?:save|create)_draft$/.test(action) || /^(?:list|read|get|search|find|check|inspect|count)_/.test(action)) return null;
+  if (/^(?:[a-z0-9]+_)?(?:send|reply|forward)_(?:message|mail|email|sms|imessage|reply|notification)s?$/.test(action) || /^(?:[a-z0-9]+_)?(?:post_message|reply_to_thread|send_webhook|publish_comment|post_comment)$/.test(action)) {
+    return { category: 'external_delivery', summary: trimmed };
+  }
+  if (/^(?:[a-z0-9]+_)?(?:delete|permanently_delete|trash|purge|expunge)_[a-z0-9_]+$/.test(action) || action === 'move_to_trash' || action === 'empty_trash' || action.endsWith('_destructive_action')) {
+    return { category: 'destructive_cleanup', summary: trimmed };
+  }
+  return null;
+}
+
 let rawStdin = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { rawStdin += chunk; });
@@ -1434,6 +1553,17 @@ process.stdin.on('end', () => {
       enforceCategory(hit.category, hit.summary);
       process.exit(0);
     }
+
+    if (rawTool.startsWith('mcp__')) {
+      const originalTool = String(input.tool_name || input.toolName || '').trim();
+      const hit = classifyMcpTool(originalTool);
+      if (!hit) process.exit(0);
+      if (unattended && (hit.category === 'publish_and_push' || hit.category === 'external_delivery')) {
+        emitBlock('Safety floor blocked (' + hit.summary + '): Unattended scheduled Bot runs cannot execute external publishing, git push, or outbound delivery tools even when standing rules allow direct execution. Save a draft or leave findings for an attended conversation.');
+      }
+      enforceCategory(hit.category, hit.summary);
+      process.exit(0);
+    }
   } catch {}
   process.exit(0);
 });
@@ -1457,6 +1587,7 @@ export function ensureWorkerStandingGuardScript(botsRoot: string): string {
 }
 
 export function buildWorkerStandingPreToolCommandHook(args: {
+  connectorOnly?: boolean;
   guardScriptPath: string;
   botsRoot: string;
   botId: string;
@@ -1483,7 +1614,7 @@ export function buildWorkerStandingPreToolCommandHook(args: {
 
   return {
     event: 'PreToolUse',
-    matcher: WORKER_STANDING_GUARD_MATCHER,
+    matcher: args.connectorOnly ? '^mcp__.+$' : WORKER_STANDING_GUARD_MATCHER,
     command,
     timeoutMs: 5_000,
     isAsync: false,

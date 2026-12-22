@@ -78,7 +78,7 @@ const tools = new Map();
 function tool(name, description, readOnlyHint, fields, required, run) {
   if (!name.startsWith(`${service}_`) && !(service === 'drive' && /^(docs|sheets)_/.test(name))) return;
   const properties = Object.fromEntries(Object.entries(fields).map(([key, type]) => [key, typeof type === 'string' ? { type } : type]));
-  tools.set(name, { spec: { name, description, annotations: { readOnlyHint }, inputSchema: { type: 'object', properties, required, additionalProperties: false } }, run });
+  tools.set(name, { spec: { name, description, annotations: { readOnlyHint, ...(['gmail_send_message', 'calendar_delete_event'].includes(name) ? { destructiveHint: true } : {}) }, inputSchema: { type: 'object', properties, required, additionalProperties: false } }, run });
 }
 const page = { pageToken: 'string', maxResults: 'integer' };
 const eventFields = { calendarId: 'string', eventId: 'string', event: 'object' };

@@ -27,6 +27,7 @@ export interface McpServer {
   name: string
   config?: McpServerConfig
   enabled?: boolean
+  savedSecretKeys?: string[]
 }
 
 export interface McpStatus {
@@ -52,6 +53,8 @@ export interface McpBuiltinEntry {
   needsUv?: boolean
   auth?: string
   envKeys?: Array<{ key: string; label: string; secret?: boolean }>
+  savedSecretKeys?: string[]
+  configuredValues?: Record<string, string>
   deviceAuth?: { provider?: string; registerUrl?: string; ready?: boolean } | null
 }
 

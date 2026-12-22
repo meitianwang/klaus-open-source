@@ -8,16 +8,29 @@ import { registeredRoots } from '../extensions/scopes';
 import { errorMessage, object, string, type EngineRequest, type JsonObject } from '../service-types';
 import type { WorkspaceStore } from '../workspaces';
 import { carryEnabled, enabled, resolveServerTables, serverConfig, setEnabled, setToolEnabled, validServerName, type McpDeclarations } from './entries';
-import { installBuiltinEntry } from './builtin-config';
+import { prepareBuiltinInstall } from './builtin-config';
+import {
+  declaredSecretKeys,
+  extractLegacyPlaintextSecrets,
+  hydrateServerSecrets,
+  loadKnownCatalogEntries,
+  McpSecretStore,
+  validateClearSecretsInput,
+  validateSecretEnvInput,
+  type McpSecretCipher, type SecretChange,
+} from './secret-store';
 
 export interface McpConfigurationDeps {
   workspaces: WorkspaceStore;
   resourcesRoot?: string;
   configRoot?: string;
   marketBaseUrl?: () => string;
+  secretCipher?: McpSecretCipher;
   request: EngineRequest;
   /** Reload live declarations and mark other sessions stale after the durable write. */
   onChanged: (cwd?: string) => void | Promise<void>;
+  /** Optional hook invoked after a catalog/built-in server is installed or updated. */
+  onBuiltinInstalled?: (id: string) => void | Promise<void>;
   /** Read the existing renderer thread's cwd without activating another session. */
   resolveCwd?: (sessionId: string) => Promise<string>;
   diagnostic?: (path: string, error: unknown) => void;
@@ -65,12 +78,45 @@ function importConflict(name: string, previous: Json, incoming: Json): string | 
   return name + ': already exists with a different configuration';
 }
 
+function stripEnvKeys(config: JsonObject, keys: Iterable<string>): void {
+  if (!record(config.env)) return;
+  const envObj = config.env;
+  for (const key of keys) {
+    if (Object.hasOwn(envObj, key)) delete envObj[key];
+  }
+  if (Object.keys(envObj).length === 0) delete config.env;
+}
+
 /** Config ownership stays split: engine user/local sections and a project-owned JSON file. */
 export class McpConfigurationService {
   private readonly mutations: DirectoryMutations;
+  private readonly secretStore: McpSecretStore;
+  private readonly registeredCatalog = new Map<string, JsonObject>();
   private readonly pending = new Set<Promise<unknown>>();
   private closed = false;
-  constructor(private readonly deps: McpConfigurationDeps) { this.mutations = new DirectoryMutations(deps.workspaces); }
+
+  constructor(private readonly deps: McpConfigurationDeps) {
+    this.mutations = new DirectoryMutations(deps.workspaces);
+    this.secretStore = new McpSecretStore(deps.configRoot ?? deps.workspaces.configRoot, deps.secretCipher);
+  }
+
+  registerCatalogEntries(entries: readonly JsonObject[]): void {
+    for (const raw of entries) {
+      const entry = object(raw);
+      if (typeof entry.id === 'string' && entry.id) {
+        this.registeredCatalog.set(entry.id, structuredClone(entry));
+      }
+    }
+  }
+
+  private get configRoot(): string {
+    return this.deps.configRoot ?? this.deps.workspaces.configRoot;
+  }
+
+  private catalogEntries(): Promise<Map<string, JsonObject>> {
+    return loadKnownCatalogEntries(this.configRoot, [...this.registeredCatalog.values()]);
+  }
+
   private active(): void { if (this.closed) throw new IpcHandlerError('SERVICE_CLOSED', 'The MCP configuration service is closed'); }
   private track<T>(action: () => Promise<T>): Promise<T> {
     try { this.active(); } catch (error) { return Promise.reject(error); }
@@ -111,44 +157,171 @@ export class McpConfigurationService {
     return { key, aliases, entry: table(projects[key], 'project entry') };
   }
   private local(values: JsonObject, cwd: string): JsonObject { return table(this.localProject(values, cwd).entry.mcpServers, 'local mcpServers'); }
-  list(): Promise<Json> { return this.track(async () => rows(table((await this.snapshot()).values.mcpServers, 'mcpServers'), true)); }
-  installBuiltin(id: string, entry: JsonObject, environment: JsonObject, signal?: AbortSignal): Promise<Json> {
+
+  private async scrub(servers: JsonObject, changes = new Map<string, SecretChange>()) {
+    const catalog = await this.catalogEntries();
+    for (const [name, raw] of Object.entries(servers)) {
+      const { extracted, sanitized, changed } = extractLegacyPlaintextSecrets(raw, catalog.get(name));
+      if (!changed) continue;
+      const explicit = changes.get(name);
+      for (const key of explicit?.clear ?? []) delete extracted[key];
+      changes.set(name, { ...explicit, updates: { ...extracted, ...explicit?.updates } });
+      own(servers, name, sanitized);
+    }
+    return changes;
+  }
+
+  private async saveServers(snapshot: ConfigSnapshot, servers: JsonObject, changes = new Map<string, SecretChange>()) {
+    await this.scrub(servers, changes);
+    return this.secretStore.commit(servers, changes, () => this.write(snapshot, [
+      { keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' },
+    ]));
+  }
+
+  private async readAndMigrateUserServers(providedValues?: JsonObject) {
+    const values = providedValues ?? (await this.snapshot()).values;
+    const userServers = table(values.mcpServers, 'mcpServers');
+    const changes = await this.scrub(userServers);
+    if (!changes.size) return { values, userServers };
+    return this.mutations.run(async () => {
+      const fresh = await this.snapshot();
+      const servers = table(fresh.values.mcpServers, 'mcpServers');
+      const updates = await this.scrub(servers);
+      if (updates.size) await this.saveServers(fresh, servers, updates);
+      return { values: fresh.values, userServers: servers };
+    });
+  }
+
+  list(): Promise<Json> {
+    return this.track(async () => {
+      const { userServers } = await this.readAndMigrateUserServers();
+      const savedByServer = await this.secretStore.allSavedSecretKeys();
+      return Object.entries(userServers).map(([name, rawConfig]) => {
+        const config = structuredClone(object(rawConfig));
+        const savedKeys = savedByServer[name] ?? [];
+        if (savedKeys.length > 0) {
+          stripEnvKeys(config, savedKeys);
+        }
+        return {
+          name,
+          config,
+          enabled: enabled(rawConfig),
+          ...(savedKeys.length > 0 ? { savedSecretKeys: savedKeys } : {}),
+        };
+      });
+    });
+  }
+
+  installBuiltin(
+    id: string,
+    entry: JsonObject,
+    environment: JsonObject,
+    signal?: AbortSignal,
+    clearSecrets: readonly string[] = [],
+  ): Promise<Json> {
     return this.run(async (): Promise<Json> => {
       try {
         signal?.throwIfAborted();
         if (!validServerName(id) || id.length > 128 || entry.id !== id) throw new Error('Invalid builtin MCP identity');
-        const snapshot = await this.snapshot(), servers = table(snapshot.values.mcpServers, 'mcpServers');
+        this.registerCatalogEntries([entry]);
+        const snapshot = await this.snapshot();
+        const servers = table(snapshot.values.mcpServers, 'mcpServers');
+        const savedKeys = new Set(await this.secretStore.savedSecretKeys(id));
         signal?.throwIfAborted();
-        own(servers, id, installBuiltinEntry(id, Object.hasOwn(servers, id) ? servers[id] : undefined, entry, environment));
-        await this.write(snapshot, [{ keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' }]);
-        await this.refresh(); return { ok: true };
+        const prepared = prepareBuiltinInstall(
+          id,
+          Object.hasOwn(servers, id) ? servers[id] : undefined,
+          entry,
+          environment,
+          { savedSecretKeys: savedKeys, clearSecrets },
+        );
+        if (Object.keys(prepared.secretUpdates).length > 0 && !this.secretStore.isAvailable()) {
+          throw new Error('System credential encryption is unavailable; refusing to store connector secrets in plaintext');
+        }
+        own(servers, id, prepared.config);
+        await this.deps.onBuiltinInstalled?.(id);
+        await this.saveServers(snapshot, servers, new Map([[id, {
+          updates: prepared.secretUpdates, clear: prepared.clearedSecretKeys,
+        }]]));
+        await this.refresh();
+        return { ok: true };
       } catch (error) { return failed(error); }
     }).catch((error): Json => failed(error));
   }
+
   create(payload: JsonObject): Promise<Json> {
     const name = string(payload.name);
     return this.run(async (): Promise<Json> => {
       try {
         if (!name) throw new Error('name is required'); if (!validServerName(name)) throw new Error(NAME_ERROR);
+        const secretEnv = validateSecretEnvInput(payload.secretEnv);
+        if (Object.keys(secretEnv).length > 0 && !this.secretStore.isAvailable()) {
+          throw new Error('System credential encryption is unavailable; refusing to store connector secrets in plaintext');
+        }
         const snapshot = await this.snapshot(), servers = table(snapshot.values.mcpServers, 'mcpServers');
         if (Object.hasOwn(servers, name)) throw new Error('MCP server "' + name + '" already exists');
-        own(servers, name, Object.fromEntries(Object.entries(payload).filter(([key]) => key !== 'name')));
-        await this.write(snapshot, [{ keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' }]);
+        const nextConfig = Object.fromEntries(
+          Object.entries(payload).filter(([key]) => key !== 'name' && key !== 'secretEnv' && key !== 'clearSecrets'),
+        );
+        stripEnvKeys(nextConfig, Object.keys(secretEnv));
+        own(servers, name, nextConfig);
+        await this.saveServers(snapshot, servers, new Map([[name, { updates: secretEnv }]]));
         await this.refresh(); return { ok: true, name };
       } catch (error) { return { ...failed(error), name }; }
     }).catch((error): Json => ({ ...failed(error), name }));
   }
-  private edit(payload: JsonObject, transform: (entry: Json, servers: JsonObject, name: string) => void): Promise<Json> {
+
+  private edit(
+    payload: JsonObject,
+    transform: (entry: Json, servers: JsonObject, name: string) => void | SecretChange | Promise<SecretChange | void>,
+  ): Promise<Json> {
     return this.run(async () => {
       const name = string(payload.name), snapshot = await this.snapshot(), servers = table(snapshot.values.mcpServers, 'mcpServers');
       if (!Object.hasOwn(servers, name)) throw missingServer(name);
-      transform(servers[name]!, servers, name);
-      await this.write(snapshot, [{ keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' }]); await this.refresh(); return { ok: true };
+      const change = await transform(servers[name]!, servers, name);
+      await this.saveServers(snapshot, servers, change ? new Map([[name, change]]) : undefined);
+      await this.refresh(); return { ok: true };
     }).catch(failed);
   }
+
   update(payload: JsonObject): Promise<Json> {
-    return this.edit(payload, (previous, servers, name) => { const next = structuredClone(payload.config === undefined ? {} : payload.config); carryEnabled(previous, next); own(servers, name, next); });
+    return this.edit(payload, async (previous, servers, name) => {
+      const secretEnv = validateSecretEnvInput(payload.secretEnv);
+      const clearSecrets = validateClearSecretsInput(payload.clearSecrets);
+      const catalog = await this.catalogEntries();
+      const catalogSecrets = declaredSecretKeys(catalog.get(name));
+      const existingSaved = new Set(await this.secretStore.savedSecretKeys(name));
+      const next = object(structuredClone(payload.config === undefined ? {} : payload.config));
+
+      // Never allow an already-secret or catalog-declared secret env key to fall back into config.toml plaintext.
+      if (record(next.env)) {
+        for (const [k, v] of Object.entries(next.env)) {
+          if ((catalogSecrets.has(k) || existingSaved.has(k)) && typeof v === 'string') {
+            if (v.length > 0 && v !== '${' + k + '}') {
+              own(secretEnv as unknown as JsonObject, k, v);
+            }
+            delete next.env[k];
+          }
+        }
+        if (Object.keys(next.env).length === 0) delete next.env;
+      }
+      stripEnvKeys(next, Object.keys(secretEnv));
+
+      if (Object.keys(secretEnv).length > 0 && !this.secretStore.isAvailable()) {
+        throw new Error('System credential encryption is unavailable; refusing to store connector secrets in plaintext');
+      }
+      carryEnabled(previous, next);
+      own(servers, name, next);
+      if (clearSecrets.length) setEnabled(next, false);
+      const target = (row: JsonObject) => [row.type ?? 'stdio', row.command, row.args ?? [], row.url, row.env ?? {}];
+      if ([...existingSaved].some(key => !secretEnv[key] && !clearSecrets.includes(key))
+        && !isDeepStrictEqual(target(object(previous)), target(next))) {
+        throw new Error('Re-enter credentials when changing the server target');
+      }
+      return { updates: secretEnv, clear: clearSecrets };
+    });
   }
+
   toggle(payload: JsonObject): Promise<Json> {
     if (typeof payload.enabled !== 'boolean') return Promise.resolve(failed('enabled must be a boolean'));
     return this.edit(payload, entry => { if (!record(entry)) throw new Error('Invalid MCP server object'); setEnabled(entry, payload.enabled === true); });
@@ -159,7 +332,10 @@ export class McpConfigurationService {
     return this.edit(payload, entry => { if (!record(entry)) throw new Error('Invalid MCP server object'); setToolEnabled(entry, string(payload.toolName), payload.enabled === true); });
   }
   remove(payload: JsonObject): Promise<Json> {
-    return this.edit(payload, (_, servers, name) => { delete servers[name]; }).then(result => {
+    return this.edit(payload, (_, servers, name) => {
+      delete servers[name];
+      return { remove: true };
+    }).then(result => {
       if (object(result).saved === true) throw new IpcHandlerError('MCP_RELOAD_FAILED', string(object(result).error)); return object(result).ok === true;
     });
   }
@@ -178,7 +354,7 @@ export class McpConfigurationService {
         }
         else { own(servers, name, config); imported.push(name); }
       }
-      if (imported.length) { await this.write(snapshot, [{ keyPath: 'mcpServers', value: servers, mergeStrategy: 'replace' }]); await this.refresh(); }
+      if (imported.length) { await this.saveServers(snapshot, servers); await this.refresh(); }
       return { ok: !errors.length, imported, errors };
     }).catch(error => ({ ok: false, imported: error instanceof SavedConfigurationError ? imported : [], errors: [errorMessage(error)], ...(error instanceof SavedConfigurationError ? { saved: true, reloadRequired: true } : {}) }));
   }
@@ -264,17 +440,36 @@ export class McpConfigurationService {
       }))) as Json;
     });
   }
-  resolvedServerSet(cwd: string, configValues?: JsonObject, extraRoots: string[] = []): Promise<McpDeclarations> {
+  resolvedServerSet(cwd: string, configValues?: JsonObject, extraRoots: string[] = [], hydrate = true): Promise<McpDeclarations> {
     return this.track(async () => {
       if (cwd) cwd = this.cwd(cwd);
-      const values = configValues ?? (await this.snapshot()).values;
+      const { values, userServers } = await this.readAndMigrateUserServers(configValues);
       const project = cwd ? await this.mergedProject([cwd, ...extraRoots]) : {};
-      return resolveServerTables(table(values.mcpServers, 'mcpServers'), project, cwd ? this.local(values, cwd) : {}, {
+      const local = cwd ? this.local(values, cwd) : {};
+      const protectedNames = new Set<string>();
+      const unavailable: McpDeclarations['skipped'] = [];
+      const saved = await this.secretStore.allSavedSecretKeys();
+      for (const [name, raw] of Object.entries(userServers)) {
+        const keys = saved[name];
+        if (!keys || !enabled(raw) || Object.hasOwn(project, name) || Object.hasOwn(local, name)) continue;
+        if (!hydrate) { protectedNames.add(name); continue; }
+        const secrets = await this.secretStore.getServerSecrets(name, object(raw));
+        if (keys.some(key => !Object.hasOwn(secrets, key))) {
+          delete userServers[name];
+          unavailable.push({ name, scope: 'user', reason: 'credentials-unavailable' });
+          continue;
+        }
+        own(userServers, name, hydrateServerSecrets(raw, secrets));
+      }
+      const resolved = resolveServerTables(userServers, project, local, {
         resourcesRoot: this.deps.resourcesRoot,
         configRoot: this.deps.configRoot,
         marketBaseUrl: this.deps.marketBaseUrl?.(),
         isElectron: Boolean(process.versions.electron),
       });
+      resolved.skipped.push(...unavailable);
+      if (protectedNames.size) resolved.protectedNames = protectedNames;
+      return resolved;
     });
   }
   /** Project tables of every root the session spans; later member folders override earlier ones. A broken member file cannot hide the others, but the session's own root failing is authoritative. */
@@ -291,9 +486,23 @@ export class McpConfigurationService {
   oauthServerConfig(name: string, cwd: string, extraRoots: string[] = []): Promise<JsonObject | undefined> {
     return this.track(async () => {
       if (cwd) cwd = this.cwd(cwd);
-      const values = (await this.snapshot()).values;
+      const { values, userServers } = await this.readAndMigrateUserServers();
       let raw: Json | undefined;
-      for (const source of [table(values.mcpServers, 'mcpServers'), cwd ? await this.mergedProject([cwd, ...extraRoots]) : {}, cwd ? this.local(values, cwd) : {}]) if (Object.hasOwn(source, name)) raw = source[name];
+      let isUserScope = false;
+      for (const [scopeName, source] of [
+        ['user', userServers],
+        ['project', cwd ? await this.mergedProject([cwd, ...extraRoots]) : {}],
+        ['local', cwd ? this.local(values, cwd) : {}],
+      ] as const) {
+        if (Object.hasOwn(source, name)) {
+          raw = source[name];
+          isUserScope = scopeName === 'user';
+        }
+      }
+      if (isUserScope && raw !== undefined && ['http', 'sse'].includes(string(object(raw).type))) {
+        const storedSecrets = await this.secretStore.getServerSecrets(name, object(raw));
+        raw = hydrateServerSecrets(raw, storedSecrets);
+      }
       const parsed = serverConfig(name, raw);
       return parsed && ['http', 'sse'].includes(string(parsed.transport)) ? parsed : undefined;
     });

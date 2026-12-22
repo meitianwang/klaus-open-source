@@ -9,6 +9,7 @@
 // 不许不同。
 import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
+import { requiresConfirmation } from '../../../../shared/connector-confirmation'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
@@ -196,6 +197,7 @@ function McpToolModeSelect({
 }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
+  const mandatory = requiresConfirmation(`mcp__${toggleServer}__${toolName}`)
   const [currentMode, setCurrentMode] = useState<'auto' | 'ask' | 'off'>(mode)
   useEffect(() => {
     setCurrentMode(mode)
@@ -219,6 +221,7 @@ function McpToolModeSelect({
       const enabled = await w().klaus.mcp.setToolEnabled(toggleServer, toolName, target !== 'off')
       if (enabled?.ok !== true) throw new Error(enabled?.error || t('settings_failed'))
       enabledChanged = true
+      if (mandatory) return
       const rule = target === 'ask'
         ? await w().klaus.settings.permissions.add({ toolName: fullName, behavior: 'ask' })
         : await w().klaus.settings.permissions.delete({ toolName: fullName, behavior: 'ask' })
@@ -240,11 +243,11 @@ function McpToolModeSelect({
       align="end"
       block
       className="mcp-tool-mode"
-      value={currentMode}
+      value={mandatory && currentMode !== 'off' ? 'ask' : currentMode}
       disabled={busy}
       ariaLabel={t('mcp_tool_approval_title')}
       items={[
-        { value: 'auto', label: t('mcp_tool_approval_auto') },
+        ...(mandatory ? [] : [{ value: 'auto', label: t('mcp_tool_approval_auto') }]),
         { value: 'ask', label: t('mcp_tool_approval_ask') },
         { value: 'off', label: t('mcp_tool_approval_off') },
       ]}

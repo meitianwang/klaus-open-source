@@ -21,6 +21,10 @@ export function createConnectorsRuntime(registry: ChannelRegistry, deps: {
   onElicitationCancelled?(sessionId: string, requestId: string): void;
   /** Optional per-session connector filter (for example, per-Bot connector scoping). */
   isAllowedForSession?(sessionId: string, connectorId: string): boolean;
+  /** Optional standing-rule / safety-floor check before executing an in-process connector tool. */
+  authorizeToolCall?(sessionId: string, connectorId: string, toolName: string): void;
+  /** Seed default `ask` permission rules once when enabling a connector with outbound/destructive tools. */
+  ensureDefaultAskRules?(serverNames: readonly string[]): void | Promise<void>;
   onChanged(): Promise<void>; log(kind: string, detail: string): void;
 }) {
   let closed = false, shutdownFlight: Promise<void> | undefined;
@@ -43,7 +47,9 @@ export function createConnectorsRuntime(registry: ChannelRegistry, deps: {
             throw new Error('This connector tool is disabled');
           }
         };
-        assertCurrent(); const directory = await deps.directory(context.sessionId); assertCurrent();
+        assertCurrent();
+        deps.authorizeToolCall?.(context.sessionId, id, name);
+        const directory = await deps.directory(context.sessionId); assertCurrent();
         return macos.call(id, name, args, { ...context, assertCurrent, ...(isAbsolute(directory) ? { workdir: directory } : {}) });
       },
     }));

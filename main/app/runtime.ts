@@ -1171,7 +1171,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const declarations = await mcp.resolvedServerSet(cwd, values, workspaces.extraRoots(id));
       await refreshDigramEnabled(values);
       for (const skipped of declarations.skipped) if (skipped.reason !== 'disabled') log.write('mcp-declaration', `${skipped.scope}/${skipped.name}: ${skipped.reason}`);
-      return combineHostCapabilities(declarations.servers, await Promise.all([browserMcp.hostCapabilities(id), digram.hostCapabilities(id), model3d.hostCapabilities(id), prototype.hostCapabilities(id), videoEditing.hostCapabilities(id), ppt.hostCapabilities(id), design.hostCapabilities(id), photoEditing.hostCapabilities(id), motionGraphics.hostCapabilities(id), equityResearch.hostCapabilities(id), novelStudio.hostCapabilities(id), computerUse!.hostCapabilities(id), connectors!.hostCapabilities(id)]));
+      const connectorCaps = await connectors!.hostCapabilities(id);
+      await permissionRules.ensureDefaultConnectorAskRules([
+        ...declarations.servers.map(s => string(object(s)?.name)),
+        ...(Array.isArray(connectorCaps.mcpServers) ? connectorCaps.mcpServers.map(s => string(object(s)?.name)) : []),
+      ]);
+      return combineHostCapabilities(declarations.servers, [...await Promise.all([browserMcp.hostCapabilities(id), digram.hostCapabilities(id), model3d.hostCapabilities(id), prototype.hostCapabilities(id), videoEditing.hostCapabilities(id), ppt.hostCapabilities(id), design.hostCapabilities(id), photoEditing.hostCapabilities(id), motionGraphics.hostCapabilities(id), equityResearch.hostCapabilities(id), novelStudio.hostCapabilities(id), computerUse!.hostCapabilities(id)]), connectorCaps]);
     },
     projectHistory: (history, id, scope) => {
       workspaces.restoreAssistantCwds(id, history);
@@ -1667,6 +1672,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     resourcesRoot: resourceRoot(), configRoot, marketBaseUrl: () => account.serverUrl,
     workspaces, request: (method, params) => sessions.request(method, object(params) ?? {}),
     resolveCwd: async id => { await sessions.threadRow(id); return workspaces.resolveSessionDirectory(id); },
+    onBuiltinInstalled: id => permissionRules.ensureDefaultConnectorAskRules([id]),
     onChanged: async cwd => {
       mcpRevision++;
       const bindings = state.bindings().filter(binding => cwd === undefined || resolve(workspaces.resolveSessionDirectory(binding.rendererId)) === resolve(cwd));
@@ -2262,6 +2268,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onElicitationCancelled: (sessionId, requestId) => events.cancelHostQuestion(sessionId, requestId),
     isAllowedForSession: (sessionId, connectorId) => bots ? bots.isConnectorAllowedForSession(sessionId, connectorId) : true,
+    authorizeToolCall: (sessionId, connectorId, toolName) => bots?.authorizeConnectorToolCall(sessionId, connectorId, toolName, unattended(sessionId)),
+    ensureDefaultAskRules: serverNames => permissionRules.ensureDefaultConnectorAskRules(serverNames),
     onChanged: async () => {
       mcpRevision++;
       await refreshBoundHostCapabilities('connectors', state.bindings());

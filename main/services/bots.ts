@@ -95,6 +95,7 @@ import {
 import {
   STANDING_APPROVALS_FILENAME,
   buildWorkerStandingPreToolCommandHook,
+  classifyMcpToolStandingCategory,
   ensureWorkerStandingGuardScript,
   evaluateBotCrossModelDelegation,
   evaluateBotDynamicToolAction,
@@ -1608,14 +1609,15 @@ export class BotsService {
   standingRuleCommandHooksForSession(rendererId: string | null | undefined): JsonObject[] {
     if (!rendererId) return [];
     if (this.isLookAroundSession(rendererId) || this.isTidyUpSession(rendererId)) return [];
-    if (this.coordinatorBotForSession(rendererId)) return [];
+    const coordinator = this.coordinatorBotForSession(rendererId);
     const followupBotId = this.followupChecks.botIdForSession(rendererId);
     const followupBot = followupBotId ? this.get(followupBotId) : null;
     const automationBot = followupBot ? null : this.automationBotForSession(rendererId);
-    const bot = followupBot ?? automationBot ?? this.workerBotForSession(rendererId);
+    const bot = coordinator ?? followupBot ?? automationBot ?? this.workerBotForSession(rendererId);
     if (!bot) return [];
     return [
       buildWorkerStandingPreToolCommandHook({
+        connectorOnly: Boolean(coordinator),
         guardScriptPath: this.workerStandingGuardScriptPath,
         botsRoot: this.botsRoot(),
         botId: bot.id,
@@ -1696,17 +1698,30 @@ export class BotsService {
   }
 
   authorizeDynamicToolCall(toolName: string, sessionId: string, unattended = false): void {
-    const category = toolName === 'send_message_to_friend' || toolName === 'reply_to_friend'
-      ? 'external_delivery'
-      : (toolName === 'CronDelete' ? 'destructive_cleanup' : null);
+    const mcpClassified = toolName.startsWith('mcp__')
+      ? classifyMcpToolStandingCategory(toolName)
+      : null;
+    const category = mcpClassified?.category
+      ?? (toolName === 'send_message_to_friend' || toolName === 'reply_to_friend'
+        ? 'external_delivery'
+        : (toolName === 'CronDelete' ? 'destructive_cleanup' : null));
     if (!category) return;
     const botContext = this.actionEvaluationContextForSession(sessionId, unattended);
     if (!botContext) return;
+    if (botContext.unattended && (category === 'external_delivery' || category === 'publish_and_push')) {
+      throw new Error(
+        `Safety floor blocked (${toolName}): Unattended scheduled Bot runs cannot execute external publishing or outbound delivery tools even when standing rules allow direct execution. Save a draft or leave findings for an attended conversation.`,
+      );
+    }
     evaluateBotDynamicToolAction({
       botContext,
       toolName,
       category,
     });
+  }
+
+  authorizeConnectorToolCall(sessionId: string, connectorId: string, toolName: string, unattended = false): void {
+    this.authorizeDynamicToolCall(`mcp__klaus-${connectorId}__${toolName}`, sessionId, unattended);
   }
 
   authorizeWorkerModelOverride(args: {

@@ -1,3 +1,5 @@
+import { testSecretCipher } from './mcp-configuration';
+import { readFile } from 'node:fs/promises';
 // Actual engine persistence plus loopback device authorization. No provider account or browser.
 import assert from 'node:assert/strict';
 import { mkdir, readdir } from 'node:fs/promises';
@@ -23,7 +25,7 @@ void (async () => {
   const workspaces = new WorkspaceStore({ configRoot: f.root, onSessionWorkdirChanged: () => {}, push: () => {}, pickDirectory: async () => null });
   let changes = 0, holdReload = false, queueHeld = false;
   const held = deferred();
-  const configuration = new McpConfigurationService({ workspaces, request, onChanged: async () => { changes++; if (holdReload) { queueHeld = true; await held.promise; } } });
+  const configuration = new McpConfigurationService({ secretCipher: testSecretCipher(), workspaces, request, onChanged: async () => { changes++; if (holdReload) { queueHeld = true; await held.promise; } } });
   const seed: JsonObject[] = [{ id: 'github', auth: 'apikey', config: { type: 'http', url: f.origin + '/mcp', headers: { Authorization: 'Bearer ${GITHUB_PAT}' } }, envKeys: [{ key: 'GITHUB_PAT', secret: true }],
     deviceAuth: { provider: 'github', scope: 'repo read:org read:user', tokenEnvKey: 'GITHUB_PAT', defaultClientId: 'fixture-public-client', registerUrl: f.origin + '/register' } }];
   builtins = new McpBuiltinService({ configRoot: f.root, mcp: configuration, endpoint: () => undefined, seed,
@@ -39,7 +41,8 @@ void (async () => {
       assert.equal(object(await f.service.start({ id: 'github' })).ok, true);
       const [authorized, ordinary] = await Promise.all([f.service.wait({ id: 'github' }), configuration.create({ name: 'ordinary', type: 'http', url: f.origin + '/other-mcp' })]);
       assert.deepEqual(authorized, { ok: true }); assert.equal(object(ordinary).ok, true);
-      const stored = await servers(); assert.equal(tokenOf(stored), 'Bearer fixture-access-fixture-device-1');
+      const stored = await servers(); assert.equal(tokenOf(stored), 'Bearer ${GITHUB_PAT}'); assert.equal(object((await configuration.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer fixture-access-fixture-device-1');
+      assert(!(await readFile(join(f.root, 'config.toml'), 'utf8')).includes('fixture-access-'));
       assert.equal(object(stored.ordinary).url, f.origin + '/other-mcp'); assert.equal(changes, 2);
     });
     await h.test('real reauthorization replaces only declared credential slots and restores enabled state', async () => {
@@ -48,7 +51,7 @@ void (async () => {
       assert.equal(object(await configuration.toggle({ name: 'github', enabled: false })).ok, true);
       assert.equal(object(await f.service.start({ id: 'github' })).ok, true); assert.deepEqual(await f.service.wait({ id: 'github' }), { ok: true });
       const stored = await servers(), github = object(stored.github);
-      assert.equal(tokenOf(stored), 'Bearer fixture-access-fixture-device-2'); assert.equal(object(github.headers).Extra, 'keep');
+      assert.equal(tokenOf(stored), 'Bearer ${GITHUB_PAT}'); assert.equal(object((await configuration.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer fixture-access-fixture-device-2'); assert.equal(object(github.headers).Extra, 'keep');
       assert.deepEqual(github.disabledTools, ['write']); assert.equal(github.timeout, 37); assert.equal(github.enabled, undefined);
       assert.equal(object((await builtins.list() as JsonObject[])[0]!).enabled, true);
       assert((await readdir(f.root)).every(name => !/device.*(json|token)/i.test(name)), 'device service creates no second credential ledger');
@@ -67,7 +70,7 @@ void (async () => {
       f.service.cancel({ id: 'github' }); assert.deepEqual(await waiting, { ok: false, error: 'cancelled' });
       holdReload = false; held.resolve(); assert.equal(object(await barrier).ok, true);
       await f.service.close();
-      const stored = await servers(); assert.equal(tokenOf(stored), 'Bearer fixture-access-fixture-device-2'); assert.equal(object(stored.barrier).url, f.origin + '/barrier-mcp');
+      const stored = await servers(); assert.equal(tokenOf(stored), 'Bearer ${GITHUB_PAT}'); assert.equal(object((await configuration.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer fixture-access-fixture-device-2'); assert.equal(object(stored.barrier).url, f.origin + '/barrier-mcp');
     });
     await h.test('device and MCP shutdown leave no extra engine or external HTTP operation', async () => {
       await f.service.close(); await builtins.close(); await configuration.close(); await manager.shutdownAll();

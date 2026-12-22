@@ -355,6 +355,10 @@ test('Worker runtime guardrail enforces "drafting != sending/publishing", unlock
       KLAUS_BOT_UNATTENDED: '0',
     };
 
+    for (const [action, expected] of [['send_message', 'block'], ['delete_message', 'block'], ['create_draft', null]] as const) {
+      const call = { tool_name: 'mcp__klaus-macos-mail__' + action, cwd: repoDir, session_id: workerId, tool_input: {} };
+      assert.equal(runGuardSubprocess(guardScript, guardEnv, call).parsed?.decision ?? null, expected);
+    }
     // 1. Local drafting, file edits, `git commit`, `npm test`, and scratch `rm -rf dist` are ALLOWED (`act`).
     for (const allowedCall of [
       { tool_name: 'write', cwd: repoDir, session_id: workerId, tool_input: { path: join(repoDir, 'draft-reply.md'), content: 'Draft comment' } },

@@ -3,8 +3,10 @@
 // 一张卡，只有内容区按条目类型不同。表单类（手动添加、JSON 导入）不套那张卡。
 import { useEffect, useId, useRef, useState } from 'react'
 import type { RefObject } from 'react'
+import { requiresConfirmation } from '../../../../shared/connector-confirmation'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT, t as tGlobal } from '../../i18n'
+import '../../i18n/mcp-connector-messages'
 import { icon, strokeGlyph24 } from '../../icons/registry'
 import { rawIconHtml } from '../../components/Icon'
 import { MCP_GENERIC_SERVER_ICON } from '../../components/McpEntry'
@@ -275,6 +277,14 @@ export function McpProjectDetailModal({ server, onClose }: { server: ProjectMcpS
 
 // ==================== 手动添加/编辑表单弹窗 ====================
 
+interface EnvRowItem {
+  k: string
+  v: string
+  secret: boolean
+  saved: boolean
+  cleared: boolean
+}
+
 export function McpEditModal({ existing, onClose }: {
   existing: McpServer | null
   onClose: () => void
@@ -289,9 +299,20 @@ export function McpEditModal({ existing, onClose }: {
   const [type, setType] = useState(initialType)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [envRows, setEnvRows] = useState<Array<{ k: string; v: string }>>(
-    () => Object.entries(cfg.env || {}).map(([k, v]) => ({ k, v: String(v) })),
-  )
+  const [envRows, setEnvRows] = useState<EnvRowItem[]>(() => {
+    const savedKeys = new Set(existing?.savedSecretKeys || [])
+    const plainRows: EnvRowItem[] = Object.entries(cfg.env || {})
+      .filter(([k]) => !savedKeys.has(k))
+      .map(([k, v]) => ({ k, v: String(v), secret: false, saved: false, cleared: false }))
+    const secretRows: EnvRowItem[] = [...savedKeys].map(k => ({
+      k,
+      v: '',
+      secret: true,
+      saved: true,
+      cleared: false,
+    }))
+    return [...plainRows, ...secretRows]
+  })
   const typeHostRef = useRef<HTMLDivElement>(null)
   const typeSelRef = useRef<any>(null)
   const nameRef = useRef<HTMLInputElement>(null)
@@ -320,10 +341,18 @@ export function McpEditModal({ existing, onClose }: {
   const pasteEnv = async () => {
     try {
       const text = await readClipboardText()
-      const parsed: Array<{ k: string; v: string }> = []
+      const parsed: EnvRowItem[] = []
       text.trim().split('\n').forEach(line => {
         const eq = line.indexOf('=')
-        if (eq > 0) parsed.push({ k: line.slice(0, eq).trim(), v: line.slice(eq + 1).trim() })
+        if (eq > 0) {
+          parsed.push({
+            k: line.slice(0, eq).trim(),
+            v: line.slice(eq + 1).trim(),
+            secret: false,
+            saved: false,
+            cleared: false,
+          })
+        }
       })
       if (parsed.length) setEnvRows(rows => [...rows, ...parsed])
     } catch {
@@ -340,11 +369,34 @@ export function McpEditModal({ existing, onClose }: {
       setError(message); showToast(message); nameRef.current?.focus(); return
     }
     const ty = typeSelRef.current?.getValue?.() || type
+    const plainEnv = envRows
+      .filter(row => !row.secret)
+      .map(row => ({ key: row.k, value: row.v }))
+    const secretEnv: Record<string, string> = {}
+    const clearSecrets: string[] = []
+    const retainedSavedKeys = new Set<string>()
+    for (const row of envRows) {
+      if (!row.secret) continue
+      const key = row.k.trim()
+      if (!key) continue
+      if (row.saved) retainedSavedKeys.add(key)
+      if (row.v.length > 0) {
+        secretEnv[key] = row.v
+      } else if (row.saved && row.cleared) {
+        clearSecrets.push(key)
+      }
+    }
+    for (const prevSavedKey of existing?.savedSecretKeys || []) {
+      if (!retainedSavedKeys.has(prevSavedKey) && !Object.hasOwn(secretEnv, prevSavedKey) && !clearSecrets.includes(prevSavedKey)) {
+        clearSecrets.push(prevSavedKey)
+      }
+    }
+
     const built = buildMcpServerConfig(cfg as Record<string, unknown>, {
       type: ty,
       commandLine: cmdRef.current?.value || '',
       url: urlRef.current?.value || '',
-      env: envRows.map(row => ({ key: row.k, value: row.v })),
+      env: plainEnv,
       timeout: timeoutRef.current?.value || '',
       alwaysLoad: !!(document.getElementById('mcpm-always-load') as HTMLInputElement | null)?.checked,
     })
@@ -357,8 +409,12 @@ export function McpEditModal({ existing, onClose }: {
     setBusy(true)
     try {
       const result = isEdit
-        ? await w().klaus.mcp.update(name, newCfg)
-        : await w().klaus.mcp.create({ name, ...newCfg })
+        ? await w().klaus.mcp.update(name, newCfg, { secretEnv, clearSecrets })
+        : await w().klaus.mcp.create({
+            name,
+            ...newCfg,
+            ...(Object.keys(secretEnv).length ? { secretEnv } : {}),
+          })
       if (result?.ok !== true) throw new Error(result?.error || t('settings_failed'))
       showToast(t('settings_saved') || 'Saved')
       onClose()
@@ -417,9 +473,52 @@ export function McpEditModal({ existing, onClose }: {
             </label>
             <div id="mcpm-env-rows">
               {envRows.map((row, i) => (
-                <div className="mcp-env-row" key={i}>
-                  <input className="kls-input" placeholder="KEY" value={row.k} data-ek disabled={busy} onChange={e => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, k: e.target.value } : r))} />
-                  <input className="kls-input" placeholder="value" value={row.v} data-ev disabled={busy} onChange={e => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, v: e.target.value } : r))} />
+                <div className="mcp-env-row" key={i} data-secret-row={row.secret ? 'true' : 'false'}>
+                  <input
+                    className="kls-input"
+                    placeholder="KEY"
+                    value={row.k}
+                    data-ek
+                    readOnly={row.saved}
+                    disabled={busy}
+                    onChange={e => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, k: e.target.value } : r))}
+                  />
+                  <input
+                    className="kls-input"
+                    type={row.secret ? 'password' : 'text'}
+                    autoComplete={row.secret ? 'new-password' : 'off'}
+                    placeholder={row.saved
+                      ? (row.cleared ? t('mcp_secret_cleared_placeholder') : t('mcp_secret_saved_placeholder'))
+                      : 'value'}
+                    value={row.v}
+                    data-ev
+                    data-secret-saved={row.saved && !row.cleared ? 'true' : 'false'}
+                    disabled={busy}
+                    onChange={e => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, v: e.target.value, ...(e.target.value ? { cleared: false } : {}) } : r))}
+                  />
+                  {row.saved ? (
+                    <button
+                      type="button"
+                      className={styles['mcp-secret-action-btn']}
+                      data-secret-clear={row.k}
+                      disabled={busy}
+                      onClick={() => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, v: '', cleared: !r.cleared } : r))}
+                    >
+                      {row.cleared ? t('mcp_secret_undo_clear_btn') : t('mcp_secret_clear_btn')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`${styles['mcp-secret-action-btn']}${row.secret ? ' ' + styles['is-active'] : ''}`}
+                      data-secret-mode
+                      aria-pressed={row.secret}
+                      aria-label={t('mcp_secret_toggle_mode_aria').replace('{key}', row.k || 'KEY')}
+                      disabled={busy}
+                      onClick={() => setEnvRows(rows => rows.map((r, j) => j === i ? { ...r, secret: !r.secret } : r))}
+                    >
+                      {row.secret ? t('mcp_secret_mode_secret') : t('mcp_secret_mode_plain')}
+                    </button>
+                  )}
                   <button
                     type="button" className="mcp-env-del" aria-label={t('remove')}
                     disabled={busy}
@@ -429,7 +528,7 @@ export function McpEditModal({ existing, onClose }: {
                 </div>
               ))}
             </div>
-            <button type="button" className="kls-field-add-btn" id="mcpm-env-add" disabled={busy} onClick={() => setEnvRows(rows => [...rows, { k: '', v: '' }])}>{t('mcp_field_env_add')}</button>
+            <button type="button" className="kls-field-add-btn" id="mcpm-env-add" disabled={busy} onClick={() => setEnvRows(rows => [...rows, { k: '', v: '', secret: false, saved: false, cleared: false }])}>{t('mcp_field_env_add')}</button>
           </div>
           <div className="kls-field">
             <label className="kls-field-label">{t('mcp_field_timeout')} <span className="kls-field-optional">{t('mcp_field_timeout_optional')}</span></label>
@@ -591,13 +690,13 @@ function ConnectorRow({ item, status, refresh }: {
     if (busy) return
     setBusy(true)
     let enabledChanged = false
-    const previousMode = tool.enabled === false ? 'off' : tool.approval === 'ask' ? 'ask' : 'auto'
+    const previousMode = tool.enabled === false ? 'off' : requiresConfirmation(tool.fullName) || tool.approval === 'ask' ? 'ask' : 'auto'
     try {
       const result = await w().klaus.connectors.setToolEnabled(item.id, tool.name, mode !== 'off')
       requireActionOk(result, t('settings_failed'))
       enabledChanged = true
       const fullName = tool.fullName
-      if (fullName) {
+      if (fullName && !requiresConfirmation(fullName)) {
         const rule = mode === 'ask'
           ? await w().klaus.settings.permissions.add({ toolName: fullName, behavior: 'ask' })
           : await w().klaus.settings.permissions.delete({ toolName: fullName, behavior: 'ask' })
@@ -618,7 +717,7 @@ function ConnectorRow({ item, status, refresh }: {
   const renderTool = (tool: ConnectorTool) => {
     const label = (isZh ? tool.labelZh || tool.labelEn : tool.labelEn || tool.labelZh) || tool.name
     const tip = (isZh ? tool.descZh || tool.descEn : tool.descEn || tool.descZh) || ''
-    const mode = tool.enabled === false ? 'off' : tool.approval === 'ask' ? 'ask' : 'auto'
+    const mode = tool.enabled === false ? 'off' : requiresConfirmation(tool.fullName) || tool.approval === 'ask' ? 'ask' : 'auto'
     return (
       <div className={styles['connector-tool-item']} {...(tip ? { title: tip } : {})} key={tool.name}>
         <span className={styles['connector-tool-label']}>{label}</span>
@@ -631,7 +730,7 @@ function ConnectorRow({ item, status, refresh }: {
           disabled={busy}
           ariaLabel={t('mcp_tool_approval_title')}
           items={[
-            { value: 'auto', label: t('mcp_tool_approval_auto') },
+            ...(requiresConfirmation(tool.fullName) ? [] : [{ value: 'auto', label: t('mcp_tool_approval_auto') }]),
             { value: 'ask', label: t('mcp_tool_approval_ask') },
             { value: 'off', label: t('mcp_tool_approval_off') },
           ]}
@@ -872,6 +971,16 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
   }))
   const [busy, setBusy] = useState(false)
   const [connecting, setConnecting] = useState<'' | 'enable' | 'retry'>('')
+  const [savedSecrets, setSavedSecrets] = useState<ReadonlySet<string>>(() => new Set(entry.savedSecretKeys || []))
+  const [clearedSecrets, setClearedSecrets] = useState<ReadonlySet<string>>(() => new Set())
+  const [editingCredentials, setEditingCredentials] = useState(false)
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {}
+    for (const k of entry.envKeys || []) {
+      init[k.key] = k.secret ? '' : (entry.configuredValues?.[k.key] ?? '')
+    }
+    return init
+  })
   const bodyRef = useRef<HTMLDivElement>(null)
   const mountedRef = useRef(true)
   const deviceFlowActiveRef = useRef(false)
@@ -905,15 +1014,69 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     showToast(actionError(error, t('settings_failed')))
   }
 
-  // 收集凭据输入：全空返 null（沿用已存），有值返 env 对象（重灌配置）。
-  const collectEnv = (): Record<string, string> | null => {
+  const buildCredentialMutation = (isInstall: boolean): { env: Record<string, string>; clearSecrets: string[] } | null => {
+    const keys = entryRef.current.envKeys || []
+    if (isInstall) {
+      const env: Record<string, string> = {}
+      for (const k of keys) {
+        env[k.key] = fieldValues[k.key] ?? ''
+      }
+      return { env, clearSecrets: [] }
+    }
+    const clearList = [...clearedSecrets].filter(k => !(fieldValues[k] ?? '').length)
+    let changed = clearList.length > 0
+    for (const k of keys) {
+      const val = fieldValues[k.key] ?? ''
+      if (k.secret) {
+        if (val.length > 0) changed = true
+      } else {
+        const prev = entryRef.current.configuredValues?.[k.key] ?? ''
+        if (val !== prev) changed = true
+      }
+    }
+    if (!changed) return null
     const env: Record<string, string> = {}
-    let hasValue = false
-    bodyRef.current?.querySelectorAll<HTMLInputElement>('[data-envkey]').forEach(el => {
-      env[el.dataset.envkey || ''] = el.value
-      if (el.value.trim()) hasValue = true
+    for (const k of keys) {
+      const val = fieldValues[k.key] ?? ''
+      if (k.secret) {
+        if (val.length > 0) env[k.key] = val
+      } else if (val.length > 0) {
+        env[k.key] = val
+      }
+    }
+    return { env, clearSecrets: clearList }
+  }
+
+  const commitLocalCredentialState = (mutation: { env: Record<string, string>; clearSecrets: string[] }) => {
+    const keys = entryRef.current.envKeys || []
+    const secretSet = new Set(keys.filter(k => k.secret).map(k => k.key))
+    const nextSaved = new Set(savedSecrets)
+    for (const clr of mutation.clearSecrets) nextSaved.delete(clr)
+    for (const [k, v] of Object.entries(mutation.env)) {
+      if (secretSet.has(k) && v.length > 0) nextSaved.add(k)
+    }
+    const nextConfigured: Record<string, string> = { ...(entryRef.current.configuredValues || {}) }
+    for (const k of keys) {
+      if (!k.secret) {
+        nextConfigured[k.key] = fieldValues[k.key] ?? ''
+      }
+    }
+    setSavedSecrets(nextSaved)
+    setClearedSecrets(new Set())
+    setFieldValues(prev => {
+      const next = { ...prev }
+      for (const sKey of secretSet) next[sKey] = ''
+      return next
     })
-    return hasValue ? env : null
+    const missingRequiredSecret = [...secretSet].some(k => !nextSaved.has(k))
+    entryRef.current = {
+      ...entryRef.current,
+      installed: true,
+      enabled: !missingRequiredSecret,
+      savedSecretKeys: [...nextSaved],
+      configuredValues: nextConfigured,
+    }
+    return !missingRequiredSecret
   }
 
   // 设备授权：未配 client_id 先引导填；拿到 user_code 就地切等码视图并开浏览器，
@@ -945,7 +1108,11 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     }
     showToast(t('mcp_authorize_done'))
     try {
-      entryRef.current = { ...entryRef.current, installed: true, enabled: true }
+      const saved = (entryRef.current.envKeys ?? []).filter(k => k.secret).map(k => k.key)
+      setSavedSecrets(new Set(saved))
+      setClearedSecrets(new Set())
+      setFieldValues(prev => ({ ...prev, ...Object.fromEntries(saved.map(key => [key, ''])) }))
+      entryRef.current = { ...entryRef.current, installed: true, enabled: true, savedSecretKeys: saved }
       const probed = await probeMarketStatus(entryRef.current.id)
       reloadMcpView()
       if (!probed) render(computeMarketEntryState(entryRef.current))
@@ -994,14 +1161,11 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
 
   const onInstall = async () => {
     setBusy(true)
-    const env: Record<string, string> = {}
-    bodyRef.current?.querySelectorAll<HTMLInputElement>('[data-envkey]').forEach(el => { env[el.dataset.envkey || ''] = el.value })
+    const mutation = buildCredentialMutation(true)!
     try {
-      const result = await w().klaus.mcp.builtinInstall(entryRef.current.id, env)
+      const result = await w().klaus.mcp.builtinInstall(entryRef.current.id, mutation.env)
       requireActionOk(result, t('settings_failed'))
-      // Installing a catalog entry persists it as enabled. Reflect the host
-      // contract immediately, then replace the optimistic state with a probe.
-      entryRef.current = { ...entryRef.current, installed: true, enabled: true }
+      commitLocalCredentialState(mutation)
       const probed = await probeMarketStatus(entryRef.current.id)
       reloadMcpView()
       const state = computeMarketEntryState(entryRef.current, probed || undefined)
@@ -1015,12 +1179,18 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     setBusy(true)
     setConnecting('enable')
     try {
-      // Fresh credentials are installed before enablement; an empty form keeps
-      // the stored values.
-      const envUpdate = collectEnv()
-      if (envUpdate) {
-        const installed = await w().klaus.mcp.builtinInstall(entryRef.current.id, envUpdate)
+      // Fresh credentials are installed before enablement; leaving encrypted fields blank retains stored secrets.
+      const mutation = buildCredentialMutation(false)
+      let readyToEnable = true
+      if (mutation) {
+        const installed = await w().klaus.mcp.builtinInstall(entryRef.current.id, mutation.env, mutation.clearSecrets)
         requireActionOk(installed, t('settings_failed'))
+        readyToEnable = commitLocalCredentialState(mutation)
+      }
+      if (!readyToEnable) {
+        reloadMcpView()
+        render('off')
+        return
       }
       const toggled = await w().klaus.mcp.toggle(entryRef.current.id, true)
       requireActionOk(toggled, t('settings_failed'))
@@ -1045,6 +1215,36 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     }
   }
 
+  const onSaveCredentials = async () => {
+    const mutation = buildCredentialMutation(false)
+    if (!mutation) {
+      setEditingCredentials(false)
+      return
+    }
+    setBusy(true)
+    try {
+      const installed = await w().klaus.mcp.builtinInstall(entryRef.current.id, mutation.env, mutation.clearSecrets)
+      requireActionOk(installed, t('settings_failed'))
+      const staysEnabled = commitLocalCredentialState(mutation)
+      setEditingCredentials(false)
+      showToast(t('mcp_credentials_updated_toast'))
+      if (!staysEnabled) {
+        reloadMcpView()
+        render('off')
+        return
+      }
+      const reconnected = await w().klaus.mcp.reconnect()
+      requireActionOk(reconnected, t('settings_failed'), true)
+      const probed = await probeMarketStatus(entryRef.current.id)
+      reloadMcpView()
+      if (!probed) render(computeMarketEntryState(entryRef.current))
+      else if (probed.status === 'failed' || probed.error) render('failed', probed.error)
+      else render('on')
+    } catch (error) {
+      failAction(error)
+    }
+  }
+
   const onDisconnect = async () => {
     setBusy(true)
     try {
@@ -1052,6 +1252,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
       const result = await w().klaus.mcp.toggle(entryRef.current.id, false)
       requireActionOk(result, t('settings_failed'))
       entryRef.current = { ...entryRef.current, enabled: false }
+      setEditingCredentials(false)
       showToast(t('mcp_disconnected_toast'))
       reloadMcpView()
       render('off')
@@ -1064,10 +1265,17 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     setBusy(true)
     setConnecting('retry')
     try {
-      const envUpdate = collectEnv()
-      if (envUpdate) {
-        const installed = await w().klaus.mcp.builtinInstall(entryRef.current.id, envUpdate)
+      const mutation = buildCredentialMutation(false)
+      let readyToEnable = true
+      if (mutation) {
+        const installed = await w().klaus.mcp.builtinInstall(entryRef.current.id, mutation.env, mutation.clearSecrets)
         requireActionOk(installed, t('settings_failed'))
+        readyToEnable = commitLocalCredentialState(mutation)
+      }
+      if (!readyToEnable) {
+        reloadMcpView()
+        render('off')
+        return
       }
       const reconnected = await w().klaus.mcp.reconnect()
       requireActionOk(reconnected, t('settings_failed'), true)
@@ -1142,30 +1350,115 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     // 填写覆盖）——PAT 填错/过期时不用卸载重装就能换凭据。
     // 支持设备授权的条目（GitHub）：手填降为备选，折叠在「或手动填入令牌」下。
     const canDeviceAuth = !!entryRef.current.deviceAuth && (state === 'install' || state === 'off' || state === 'failed')
-    const showEnv = (entry.envKeys || []).length > 0
-      && (state === 'install' || state === 'off' || state === 'failed')
-    const envFields = (entry.envKeys || []).map(k => (
-      <div className="kls-field" key={k.key}>
-        <label className="kls-field-label">{k.label}</label>
-        <input className="kls-input" type={k.secret ? 'password' : 'text'} data-envkey={k.key} placeholder={k.key} />
-      </div>
-    ))
-    const envBlock = !showEnv
-      ? null
-      : canDeviceAuth
-        ? (
-          <details className={`${styles['mcp-state-env']} ${styles['mcp-state-env-fold']}`}>
-            <summary>{t('mcp_device_manual_token')}</summary>
-            {state !== 'install' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
-            {envFields}
-          </details>
-        )
-        : (
-          <div className={styles['mcp-state-env']}>
-            {state !== 'install' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
-            {envFields}
+    const hasEnvKeys = (entry.envKeys || []).length > 0
+    const showEnv = hasEnvKeys && (state === 'install' || state === 'off' || state === 'failed' || (state === 'on' && editingCredentials))
+    const envFields = (entry.envKeys || []).map(k => {
+      const isSecret = !!k.secret
+      const isSaved = isSecret && savedSecrets.has(k.key)
+      const isCleared = isSaved && clearedSecrets.has(k.key)
+      const val = fieldValues[k.key] ?? ''
+      const placeholder = isSaved
+        ? (isCleared ? t('mcp_secret_cleared_placeholder') : t('mcp_secret_saved_placeholder'))
+        : k.key
+      return (
+        <div className="kls-field" key={k.key}>
+          <div className={styles['mcp-field-head']}>
+            <label className="kls-field-label">{k.label}</label>
+            {isSaved ? (
+              <span className={styles['mcp-field-head-meta']}>
+                <span
+                  className={`${styles['mcp-secret-badge']}${isCleared ? ' ' + styles['is-cleared'] : ''}`}
+                  data-secret-badge={k.key}
+                >
+                  {isCleared ? t('mcp_secret_cleared_badge') : t('mcp_secret_saved_badge')}
+                </span>
+                <button
+                  type="button"
+                  className={styles['mcp-secret-action-btn']}
+                  data-secret-clear={k.key}
+                  disabled={busy}
+                  onClick={() => {
+                    setClearedSecrets(prev => {
+                      const next = new Set(prev)
+                      if (next.has(k.key)) next.delete(k.key)
+                      else next.add(k.key)
+                      return next
+                    })
+                    setFieldValues(prev => ({ ...prev, [k.key]: '' }))
+                  }}
+                >
+                  {isCleared ? t('mcp_secret_undo_clear_btn') : t('mcp_secret_clear_btn')}
+                </button>
+              </span>
+            ) : null}
           </div>
-        )
+          <input
+            className="kls-input"
+            type={isSecret ? 'password' : 'text'}
+            autoComplete={isSecret ? 'new-password' : 'off'}
+            data-envkey={k.key}
+            data-secret-saved={isSaved && !isCleared ? 'true' : 'false'}
+            value={val}
+            placeholder={placeholder}
+            disabled={busy}
+            onChange={e => {
+              const nextVal = e.target.value
+              setFieldValues(prev => ({ ...prev, [k.key]: nextVal }))
+              if (isSecret && nextVal.length > 0 && clearedSecrets.has(k.key)) {
+                setClearedSecrets(prev => {
+                  const next = new Set(prev)
+                  next.delete(k.key)
+                  return next
+                })
+              }
+            }}
+          />
+        </div>
+      )
+    })
+    const envBlock = state === 'on'
+      ? (hasEnvKeys ? (
+          <div className={styles['mcp-connected-creds']}>
+            <div className={styles['mcp-creds-toggle-row']}>
+              <button
+                type="button"
+                className={styles['mcp-secret-action-btn']}
+                data-toggle-credentials
+                disabled={busy}
+                onClick={() => setEditingCredentials(v => !v)}
+              >
+                {editingCredentials ? t('mcp_update_credentials_hide') : t('mcp_update_credentials_toggle')}
+              </button>
+            </div>
+            {editingCredentials ? (
+              <div className={styles['mcp-state-env']}>
+                <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div>
+                {envFields}
+                <div className={styles['mcp-creds-save-row']}>
+                  <EntryAction kind="secondary" disabled={busy} onClick={() => { void onSaveCredentials() }}>
+                    {t('mcp_save_credentials_cta')}
+                  </EntryAction>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null)
+      : !showEnv
+        ? null
+        : canDeviceAuth
+          ? (
+            <details className={`${styles['mcp-state-env']} ${styles['mcp-state-env-fold']}`}>
+              <summary>{t('mcp_device_manual_token')}</summary>
+              {state !== 'install' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {envFields}
+            </details>
+          )
+          : (
+            <div className={styles['mcp-state-env']}>
+              {state !== 'install' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {envFields}
+            </div>
+          )
     const middle = state === 'failed'
       ? <div className={styles['mcp-state-error']}><McpErrorBlock error={error} showUvHint={!!entry.needsUv && uvMissingRef.current} /></div>
       : <EntryPoints descKeys={['mcp_enable_point1_desc', 'mcp_enable_point2_desc', 'mcp_enable_point3_desc']} />

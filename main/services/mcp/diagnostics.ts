@@ -35,8 +35,18 @@ export class McpDiagnosticsService {
         const lines = [`time: ${new Date().toISOString()}`, `server: ${name}`, `platform: ${process.platform} ${process.arch}`,
           `config: ${row ? 'engine user scope' : 'not found in engine user scope'}`, `transport: ${row ? transport : '-'}`];
         if (row && ['http', 'sse'].includes(transport)) lines.push(`url: ${endpoint(config.url)}`, `oauth: ${Object.hasOwn(config, 'oauth') ? 'enabled' : 'none'}`);
-        else if (row) lines.push(`command: ${typeof config.command === 'string' ? basename(config.command).replace(/[\r\n\0]/g, '') : '-'}`,
-          `argumentCount: ${Array.isArray(config.args) ? config.args.length : 0}`, `envKeys: ${Object.keys(object(config.env)).filter(key => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key)).join(', ') || '-'}`);
+        else if (row) {
+          const savedSecretKeys = Array.isArray(row.savedSecretKeys)
+            ? (row.savedSecretKeys as unknown[]).filter((k): k is string => typeof k === 'string')
+            : [];
+          const envKeyNames = [...new Set([...Object.keys(object(config.env)), ...savedSecretKeys])]
+            .filter(key => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key));
+          lines.push(
+            `command: ${typeof config.command === 'string' ? basename(config.command).replace(/[\r\n\0]/g, '') : '-'}`,
+            `argumentCount: ${Array.isArray(config.args) ? config.args.length : 0}`,
+            `envKeys: ${envKeyNames.join(', ') || '-'}`,
+          );
+        }
         lines.push(`lastErrorCategory: ${category(payload.lastError)}`);
         const env = this.deps.environment ?? process.env;
         for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy']) if (env[key]) lines.push(`env.${key}: ${endpoint(env[key])}`);

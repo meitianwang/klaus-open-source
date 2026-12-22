@@ -1,3 +1,4 @@
+import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
@@ -26,12 +27,28 @@ function keySegments(path: string): string[] {
   }
   return [...out, current];
 }
+export function testSecretCipher() {
+  const key = randomBytes(32);
+  return {
+    isAvailable: () => true,
+    encrypt(value: string) {
+      const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
+      const body = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), body]);
+    },
+    decrypt(data: Buffer) {
+      const cipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+      cipher.setAuthTag(data.subarray(12, 28));
+      return Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString('utf8');
+    },
+  };
+}
 export function mcpConfigurationFixture(root: string, initial: JsonObject = {}, extra: Partial<McpConfigurationDeps> = {}) {
   let values = structuredClone(initial), version = 0, refuse = false, conflict = false;
   const calls: Array<{ method: string; params: JsonObject }> = [], changes: Array<string | undefined> = [];
   const workspaces = new WorkspaceStore({ configRoot: root, push: () => {}, pickDirectory: async () => null, onSessionWorkdirChanged: () => {} });
   const registry = new ChannelRegistry();
-  const service = registerMcpConfigurationHandlers(registry, { workspaces, onChanged: cwd => { changes.push(cwd); }, request: async (method, raw) => {
+  const service = registerMcpConfigurationHandlers(registry, { workspaces, secretCipher: testSecretCipher(), onChanged: cwd => { changes.push(cwd); }, request: async (method, raw) => {
     const params = object(raw); calls.push({ method, params: structuredClone(params) });
     if (method === 'config/read') return { version: String(version), values: structuredClone(values) };
     assertEqual(method, 'config/batchWrite', 'only named config methods');

@@ -1685,7 +1685,13 @@ expose('klaus', {
     status: () => call('mcp:status'),
     list: () => call('mcp:list'),
     create: (input: any) => call('mcp:create', input),
-    update: (name: string, config: any) => call('mcp:update', { name, config }),
+    update: (name: string, config: any, options?: { secretEnv?: Record<string, string>; clearSecrets?: string[] }) =>
+      call('mcp:update', {
+        name,
+        config,
+        ...(options?.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
+        ...(options?.clearSecrets?.length ? { clearSecrets: options.clearSecrets } : {}),
+      }),
     toggle: (name: string, enabled: boolean) => call('mcp:toggle', { name, enabled }),
     // 单个工具的启停：写这条 server 自己的 disabledTools，引擎从同一份 init 读并在
     // tools/list 后过滤，与 connectors.setToolEnabled 同形，但作用于用户自建的 MCP server。
@@ -1695,8 +1701,8 @@ expose('klaus', {
     importJson: (json: string) => call('mcp:import', { json }),
     revokeAuth: (name: string) => call('mcp:revokeAuth', { name }),
     builtinList: () => call('mcp:builtin:list'),
-    builtinInstall: (id: string, env: Record<string, string>) =>
-      call('mcp:builtin:install', { id, env }),
+    builtinInstall: (id: string, env: Record<string, string>, clearSecrets?: string[]) =>
+      call('mcp:builtin:install', { id, env, ...(clearSecrets?.length ? { clearSecrets } : {}) }),
     uvCheck: () => call('mcp:uv:check'),
     // klaus 引擎 MCP OAuth 桥：列出 needs-auth server / 主动触发某 server 授权。
     klausNeedsAuth: () => call('mcp:klaus:needs-auth'),

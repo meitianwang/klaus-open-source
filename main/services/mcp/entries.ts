@@ -67,6 +67,8 @@ export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpSer
   return result;
 }
 export interface McpDeclarations {
+  /** Status projection only; never forward runtime diagnostics that may contain a secret URL or argument. */
+  protectedNames?: ReadonlySet<string>;
   servers: JsonObject[];
   skipped: Array<{ name: string; reason: string; scope: 'user' | 'project' | 'local' }>;
 }

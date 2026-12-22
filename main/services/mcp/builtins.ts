@@ -8,6 +8,7 @@ import { atomicDocument, managedPath, optionalDocument } from '../extensions/fil
 import { object, errorMessage, type JsonObject } from '../service-types';
 import { enabled, serverConfig, validServerName } from './entries';
 import type { McpConfigurationService } from './configuration';
+import { extractConfiguredNonSecretValues, validateClearSecretsInput } from './secret-store';
 
 export interface McpBuiltinDependencies {
   configRoot: string; mcp: McpConfigurationService;
@@ -35,7 +36,10 @@ function clean(raw: unknown): JsonObject | undefined {
 export class McpBuiltinService {
   private readonly pending = new PendingAcquisitions();
   private refreshFlight?: Promise<void>;
-  constructor(private readonly deps: McpBuiltinDependencies) {}
+  constructor(private readonly deps: McpBuiltinDependencies) {
+    const cleanedSeed = (deps.seed ?? []).map(clean).filter((row): row is JsonObject => !!row);
+    if (cleanedSeed.length > 0) this.deps.mcp.registerCatalogEntries(cleanedSeed);
+  }
   private refresh(signal: AbortSignal): Promise<void> {
     if (this.refreshFlight) return this.refreshFlight;
     const flight = (async () => {
@@ -47,6 +51,7 @@ export class McpBuiltinService {
         // Remote markup never executes inside the privileged settings page.
         delete row.iconSvg; return row;
       });
+      this.deps.mcp.registerCatalogEntries(items);
       signal.throwIfAborted(); await atomicDocument(this.deps.configRoot, cacheName, JSON.stringify({ items, approvedCatalog: true }));
     })();
     this.refreshFlight = flight;
@@ -70,17 +75,38 @@ export class McpBuiltinService {
         }
       }
     } catch (error) { this.deps.log('MCP catalog cache unavailable: ' + (error instanceof SyntaxError ? 'Invalid JSON' : errorMessage(error))); }
+    if (rows.length > 0) this.deps.mcp.registerCatalogEntries(rows);
     return rows;
   }
   list(): Promise<Json> {
     return this.pending.run(async signal => {
       try { await this.refresh(signal); } catch (error) { this.deps.log('MCP catalog refresh unavailable: ' + (error instanceof SyntaxError ? 'Invalid JSON' : errorMessage(error))); }
       signal.throwIfAborted();
-      const [catalog, installed] = await Promise.all([this.catalog(), this.deps.mcp.list()]);
-      const servers = new Map((Array.isArray(installed) ? installed : []).map(row => [object(row).name, object(row).config]));
+      // Register every declared secret slot before projecting installed values.
+      const catalog = await this.catalog();
+      const installed = await this.deps.mcp.list();
+      const installedRows = new Map(
+        (Array.isArray(installed) ? installed : []).map(raw => {
+          const item = object(raw);
+          return [item.name, item] as const;
+        }),
+      );
       return Promise.all(catalog.map(async entry => {
-        const row: JsonObject = { id: entry.id!, envKeys: entry.envKeys ?? [], installed: servers.has(entry.id), enabled: servers.has(entry.id) && enabled(servers.get(entry.id)),
-          needsUv: (this.deps.platform ?? process.platform) === 'win32' && ['uv', 'uvx'].includes(String(object(entry.config).command)) };
+        const installedRow = installedRows.get(entry.id);
+        const storedConfig = installedRow ? object(installedRow.config) : undefined;
+        const savedSecretKeys = Array.isArray(installedRow?.savedSecretKeys)
+          ? (installedRow.savedSecretKeys as unknown[]).filter((k): k is string => typeof k === 'string')
+          : [];
+        const configuredValues = storedConfig ? extractConfiguredNonSecretValues(storedConfig, entry) : {};
+        const row: JsonObject = {
+          id: entry.id!,
+          envKeys: entry.envKeys ?? [],
+          installed: installedRows.has(entry.id),
+          enabled: installedRows.has(entry.id) && enabled(storedConfig),
+          needsUv: (this.deps.platform ?? process.platform) === 'win32' && ['uv', 'uvx'].includes(String(object(entry.config).command)),
+          ...(savedSecretKeys.length > 0 ? { savedSecretKeys } : {}),
+          ...(Object.keys(configuredValues).length > 0 ? { configuredValues } : {}),
+        };
         for (const key of ['category', 'nameZh', 'nameEn', 'descZh', 'descEn', 'iconSvg', 'link', 'auth']) row[key] = entry[key] ?? null;
         const device = object(entry.deviceAuth);
         if (device.provider === 'github' || device.provider === 'google') row.deviceAuth = { provider: device.provider, registerUrl: device.registerUrl ?? null,
@@ -94,9 +120,12 @@ export class McpBuiltinService {
       const active = outerSignal ? AbortSignal.any([signal, outerSignal]) : signal; active.throwIfAborted();
       if (typeof payload.id !== 'string' || !validServerName(payload.id)) return { ok: false, error: 'Invalid builtin MCP identity' };
       if (payload.env !== undefined && (payload.env === null || typeof payload.env !== 'object' || Array.isArray(payload.env))) return { ok: false, error: 'Catalog environment values must be an object' };
+      let clearSecrets: string[] = [];
+      try { clearSecrets = validateClearSecretsInput(payload.clearSecrets); }
+      catch (error) { return { ok: false, error: errorMessage(error) }; }
       const entry = (await this.catalog()).find(row => row.id === payload.id); active.throwIfAborted();
       if (!entry) return { ok: false, error: 'Unknown built-in id: ' + payload.id };
-      return this.deps.mcp.installBuiltin(payload.id, entry, object(payload.env), active);
+      return this.deps.mcp.installBuiltin(payload.id, entry, object(payload.env), active, clearSecrets);
     });
   }
   uvCheck(): Promise<Json> {

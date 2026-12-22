@@ -4,6 +4,10 @@ import { SerialMutations, errorMessage, object, string, type EngineRequest, type
 export const PERMISSION_BEHAVIORS = ['allow', 'deny', 'ask'] as const;
 export type PermissionRules = Record<typeof PERMISSION_BEHAVIORS[number], string[]>;
 export interface PermissionRulesDeps { request: EngineRequest; onChanged?: () => void | Promise<void> }
+
+import { DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER, requiresConfirmation } from '../../shared/connector-confirmation';
+export { DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER };
+
 const LEGACY_BACKGROUND_ALIASES: Record<string, string> = {
   killshell: 'TaskStop',
   killbash: 'TaskStop',
@@ -58,6 +62,23 @@ export class PermissionRulesService {
   list(): Promise<JsonObject> {
     return this.snapshot().then(rules => ({ ok: true, ...Object.fromEntries(PERMISSION_BEHAVIORS.map(behavior => [behavior, rules[behavior].map(raw => ({ ...parsePermissionRule(raw), source: 'userSettings' }))])) }));
   }
+
+  ensureDefaultConnectorAskRules(serverNames: readonly string[]): Promise<void> {
+    const tools = new Set(serverNames.flatMap(name => Object.hasOwn(DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER, name)
+      ? DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER[name]! : []));
+    if (!tools.size) return Promise.resolve();
+    return this.track(() => this.mutations.run(async () => {
+      const current = await this.snapshot();
+      const missing = [...tools].filter(name => !current.ask.includes(name));
+      if (!missing.length) return;
+      const updated = permissionRulesSnapshot(await this.deps.request('engine/addPermissionRules', {
+        behavior: 'ask', rules: missing.map(toolName => ({ toolName })),
+      }));
+      if (missing.some(name => !updated.ask.includes(name))) throw new Error('Could not enforce connector confirmation rules');
+      await this.deps.onChanged?.();
+    }));
+  }
+
   private edit(payload: JsonObject, remove: boolean): Promise<JsonObject> {
     return this.track(() => this.mutations.run(async (): Promise<JsonObject> => {
       this.active(); const toolName = string(payload.toolName).trim(), behavior = string(payload.behavior);
@@ -66,6 +87,7 @@ export class PermissionRulesService {
       if (payload.ruleContent !== undefined && payload.ruleContent !== null && typeof payload.ruleContent !== 'string') throw new Error('ruleContent must be a string');
       if (payload.source !== undefined && payload.source !== null && payload.source !== 'userSettings') throw new Error("source '" + String(payload.source) + "' requires a project cwd — not wired in this shell yet");
       const content = string(payload.ruleContent).trim();
+      if (remove && behavior === 'ask' && requiresConfirmation(toolName)) throw new Error('This action requires confirmation');
       let saved = false;
       let mutationError: unknown;
       let mutationFailed = false;

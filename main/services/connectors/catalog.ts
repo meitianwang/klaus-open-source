@@ -60,7 +60,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除提醒",
         "labelEn": "Delete reminder",
         "descZh": "删除提醒事项",
-        "descEn": "Delete a reminder"
+        "descEn": "Delete a reminder",
+        "destructiveHint": true
       },
       {
         "name": "create_reminder_list",
@@ -74,7 +75,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除提醒列表",
         "labelEn": "Delete reminder list",
         "descZh": "删除提醒事项列表（及其中所有提醒）",
-        "descEn": "Delete a reminder list (and its reminders)"
+        "descEn": "Delete a reminder list (and its reminders)",
+        "destructiveHint": true
       }
     ]
   },
@@ -135,7 +137,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除事件",
         "labelEn": "Delete event",
         "descZh": "删除日历事件",
-        "descEn": "Delete a calendar event"
+        "descEn": "Delete a calendar event",
+        "destructiveHint": true
       }
     ]
   },
@@ -210,7 +213,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除备忘录",
         "labelEn": "Delete note",
         "descZh": "删除指定的备忘录",
-        "descEn": "Delete a specific note"
+        "descEn": "Delete a specific note",
+        "destructiveHint": true
       },
       {
         "name": "create_folder",
@@ -231,7 +235,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除文件夹",
         "labelEn": "Delete folder",
         "descZh": "删除文件夹（及里面的所有备忘录）",
-        "descEn": "Delete a folder (and all its notes)"
+        "descEn": "Delete a folder (and all its notes)",
+        "destructiveHint": true
       },
       {
         "name": "save_attachment",
@@ -285,7 +290,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "发送邮件",
         "labelEn": "Send message",
         "descZh": "直接发送一封邮件（跳过草稿）",
-        "descEn": "Send an email directly (no draft step)"
+        "descEn": "Send an email directly (no draft step)",
+        "destructiveHint": true
       },
       {
         "name": "mark_read",
@@ -306,7 +312,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除邮件",
         "labelEn": "Delete message",
         "descZh": "删除邮件（移到垃圾箱）",
-        "descEn": "Delete a message (moves to Trash)"
+        "descEn": "Delete a message (moves to Trash)",
+        "destructiveHint": true
       }
     ]
   },
@@ -360,7 +367,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除联系人",
         "labelEn": "Delete contact",
         "descZh": "删除联系人",
-        "descEn": "Delete a contact"
+        "descEn": "Delete a contact",
+        "destructiveHint": true
       }
     ]
   },
@@ -400,7 +408,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "发送消息",
         "labelEn": "Send message",
         "descZh": "发送 iMessage 到指定手机号/邮箱/联系人",
-        "descEn": "Send iMessage to phone / email / buddy"
+        "descEn": "Send iMessage to phone / email / buddy",
+        "destructiveHint": true
       }
     ]
   },
@@ -576,7 +585,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "移到废纸篓",
         "labelEn": "Move to Trash",
         "descZh": "将指定路径移到废纸篓（可恢复）",
-        "descEn": "Move a path to the Trash (recoverable)"
+        "descEn": "Move a path to the Trash (recoverable)",
+        "destructiveHint": true
       }
     ]
   },
@@ -742,7 +752,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除集合",
         "labelEn": "Delete container",
         "descZh": "删除相册或文件夹",
-        "descEn": "Delete an album or folder"
+        "descEn": "Delete an album or folder",
+        "destructiveHint": true
       },
       {
         "name": "photos_add_assets_to_album",
@@ -833,7 +844,8 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "删除照片",
         "labelEn": "Delete assets",
         "descZh": "删除照片/视频（按照片 App 行为进入最近删除等）",
-        "descEn": "Delete assets according to Photos.app behavior"
+        "descEn": "Delete assets according to Photos.app behavior",
+        "destructiveHint": true
       },
       {
         "name": "photos_recover_recently_deleted",
@@ -847,14 +859,16 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
         "labelZh": "永久删除",
         "labelEn": "Permanent delete",
         "descZh": "从最近删除中永久删除资源",
-        "descEn": "Permanently delete assets from Recently Deleted"
+        "descEn": "Permanently delete assets from Recently Deleted",
+        "destructiveHint": true
       },
       {
         "name": "photos_batch_destructive_action",
         "labelZh": "批量破坏操作",
         "labelEn": "Batch destructive",
         "descZh": "批量删除/隐藏等高风险操作",
-        "descEn": "High-risk batch delete/hide actions"
+        "descEn": "High-risk batch delete/hide actions",
+        "destructiveHint": true
       }
     ]
   },

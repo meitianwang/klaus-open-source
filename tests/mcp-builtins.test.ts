@@ -1,3 +1,4 @@
+import { PermissionRulesService } from '../main/services/permission-rules';
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -8,6 +9,7 @@ import { McpDiagnosticsService } from '../main/services/mcp/diagnostics';
 import { registerMcpBuiltinHandlers } from '../main/ipc/handlers/mcp-builtins';
 import { object, type JsonObject } from '../main/services/service-types';
 import { Harness, waitFor } from './harness';
+import { projectMcpStatus } from '../main/services/mcp/runtime';
 import { mcpConfigurationFixture } from './mcp-configuration';
 
 const h = new Harness(), cleanups: Array<() => Promise<unknown>> = [];
@@ -77,14 +79,15 @@ h.test('builtin install and ordinary MCP creation share one versioned engine con
   const f = await fixture({ untouched: true, plugins: { keep: true } });
   const results = await Promise.all([f.builtins.install({ id: 'github', env: { TOKEN: 'first-token' } }), f.service.create({ name: 'ordinary', command: 'fixture' })]);
   assert(results.every(row => object(row).ok === true)); assert.equal(Object.keys(servers(f)).length, 2);
-  assert.equal(object(object(servers(f).github).headers).Authorization, 'Bearer first-token');
+  assert.equal(object(object(servers(f).github).headers).Authorization, 'Bearer ${TOKEN}');
+  assert.equal(object((await f.service.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer first-token');
   assert.deepEqual(f.values().plugins, { keep: true }); assert.equal(f.values().untouched, true); assert.equal(f.changes.length, 2);
   assert.deepEqual(f.calls.filter(row => row.method === 'config/batchWrite').map(row => row.params.expectedVersion), ['0', '1']);
 });
 h.test('reauthorization replaces declared credentials and retains user fields and disabled-tool policy', async () => {
   const f = await fixture({ mcpServers: { github: { ...object(http.config), headers: { Authorization: 'Bearer old-token', Extra: 'keep' }, disabledTools: ['write'], timeout: 37, enabled: false } } });
   assert.equal(object(await f.builtins.install({ id: 'github', env: { TOKEN: 'new-token' } })).ok, true);
-  assert.deepEqual(object(servers(f).github).headers, { Authorization: 'Bearer new-token', Extra: 'keep' });
+  assert.deepEqual(object(servers(f).github).headers, { Authorization: 'Bearer ${TOKEN}', Extra: 'keep' });
   assert.equal(object(servers(f).github).enabled, undefined); assert.equal(object(servers(f).github).timeout, 37);
   assert.deepEqual(object(servers(f).github).disabledTools, ['write']);
 });
@@ -128,7 +131,8 @@ h.test('saved configuration and failed runtime reload remain distinguishable', a
   try {
     const result = object(await config.service.installBuiltin('github', http, { TOKEN: 'saved-token' }));
     assert.equal(result.ok, false); assert.equal(result.saved, true); assert.equal(result.reloadRequired, true);
-    assert.equal(object(object(object(config.values().mcpServers).github).headers).Authorization, 'Bearer saved-token');
+    assert.equal(object(object(object(config.values().mcpServers).github).headers).Authorization, 'Bearer ${TOKEN}');
+    assert.equal(object((await config.service.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer saved-token');
   } finally { await config.service.close(); }
 });
 h.test('uv detection checks actual executable files and Windows PATH conventions', async () => {
@@ -142,9 +146,15 @@ h.test('uv detection checks actual executable files and Windows PATH conventions
 });
 h.test('diagnostic files retain transport categories without copying credentials or URL secret paths', async () => {
   const secret = 'never-include-fixture-secret';
-  const f = await fixture({ mcpServers: { remote: { type: 'http', url: `https://user:${secret}@fixture.invalid/${secret}?token=${secret}#${secret}`, headers: { Authorization: secret }, oauth: {} },
+  const endpoint = (host: string) => {
+    const url = new URL('https://' + host);
+    url.username = 'user'; url.password = secret; url.pathname = '/' + secret;
+    return url;
+  };
+  const remote = endpoint('fixture.invalid'); remote.searchParams.set('token', secret); remote.hash = secret;
+  const f = await fixture({ mcpServers: { remote: { type: 'http', url: remote.href, headers: { Authorization: secret }, oauth: {} },
     local: { command: '/bin/fixture', args: [secret], env: { TOKEN: secret } } } });
-  const diagnostics = new McpDiagnosticsService({ configRoot: f.root, mcp: f.service, environment: { HTTPS_PROXY: `https://user:${secret}@proxy.invalid/${secret}`, NO_PROXY: secret } });
+  const diagnostics = new McpDiagnosticsService({ configRoot: f.root, mcp: f.service, environment: { HTTPS_PROXY: endpoint('proxy.invalid').href, NO_PROXY: secret } });
   try {
     for (const name of ['remote', 'local', 'absent']) {
       const result = object(await diagnostics.bundle({ name, lastError: '401: ' + secret })); assert.equal(result.ok, true);
@@ -168,6 +178,54 @@ h.test('all six declared handlers route to owners and retired trust calls remain
   for (const channel of ['mcp:builtin:list', 'mcp:builtin:install', 'mcp:uv:check', 'mcp:diagnose:bundle', 'mcp:trust:decide', 'mcp:trust:reset']) assert(f.registry.lookup(channel));
   for (const channel of ['mcp:trust:decide', 'mcp:trust:reset']) assert.deepEqual(await f.registry.lookup(channel)!({ channel, args: [{ cwd: '/unregistered', allowed: true }], senderId: 1, role: 'main' }), { ok: true });
   assert.deepEqual(f.calls, []);
+});
+
+h.test('legacy command, argument, header and URL credentials migrate before display or launch', async () => {
+  const f = await fixture({ mcpServers: {
+    github: { ...object(http.config), headers: { Authorization: 'Bearer fixture-private-header' } },
+    slack: { command: 'npx', env: { SLACK_TEAM_ID: 'team', SLACK_BOT_TOKEN: 'fixture-private-env' } },
+    feishu: { command: 'npx', args: ['-y', '@larksuiteoapi/lark-mcp', 'mcp', '-a', 'app', '-s', 'fixture-private-args'] },
+    amap: { type: 'http', url: 'https://mcp.amap.com/mcp?key=fixture-private-url' },
+  } });
+  const rows = await f.service.list();
+  const encrypted = await readFile(join(f.root, 'mcp-secrets.bin'), 'utf8');
+  assert(!JSON.stringify([rows, f.values(), f.calls, encrypted, await f.builtins.list()]).includes('fixture-private-'));
+  assert.equal(Object.keys(JSON.parse(encrypted).servers).length, 4);
+  const launched = JSON.stringify((await f.service.resolvedServerSet('')).servers);
+  for (const slot of ['header', 'env', 'args', 'url']) assert(launched.includes('fixture-private-' + slot));
+  const redirected = f.values();
+  object(object(redirected.mcpServers).slack).command = 'unrelated';
+  const blocked = await f.service.resolvedServerSet('', redirected);
+  assert(!blocked.servers.some(row => row.name === 'slack'));
+  assert(blocked.skipped.some(row => row.name === 'slack' && row.reason === 'credentials-unavailable'));
+  const projected = projectMcpStatus([{ name: 'amap', state: 'failed', error: 'fixture-private-url', tools: [] }], await f.service.resolvedServerSet('', undefined, [], false), []);
+  assert(!JSON.stringify(projected).includes('fixture-private-url'));
+  assert.equal(object(await f.builtins.install({ id: 'github', env: { TOKEN: '' } })).ok, true);
+  f.refuse(true);
+  assert.equal(object(await f.builtins.install({ id: 'github', env: { TOKEN: 'replacement' } })).ok, false);
+  f.refuse(false);
+  assert.equal(object((await f.service.oauthServerConfig('github', ''))?.headers).Authorization, 'Bearer fixture-private-header');
+  assert.equal(object(await f.builtins.install({ id: 'github', clearSecrets: ['TOKEN'] })).ok, true);
+  assert.equal(object(servers(f).github).enabled, false);
+  assert(!JSON.stringify(await f.service.oauthServerConfig('github', '')).includes('fixture-private-'));
+});
+
+h.test('mandatory connector asks precede automatic grants and survive attempted removal', async () => {
+  const rules = { ask: [] as string[], allow: ['mcp__klaus-macos-mail__send_message'], deny: [] };
+  const service = new PermissionRulesService({ request: async (method, args) => {
+    if (method === 'engine/addPermissionRules') {
+      assert.equal(object(args).behavior, 'ask');
+      rules.ask.push(...(object(args).rules as JsonObject[]).map(r => String(r.toolName)));
+    }
+    return rules;
+  } });
+  try {
+    const names = ['klaus-macos-mail'];
+    await service.ensureDefaultConnectorAskRules(names);
+    await service.ensureDefaultConnectorAskRules(names);
+    assert.deepEqual(rules.ask, names.flatMap(name => ['send_message', 'delete_message'].map(action => `mcp__${name}__${action}`)));
+    assert.equal((await service.remove({ toolName: rules.ask[0]!, behavior: 'ask' })).ok, false);
+  } finally { await service.close(); }
 });
 
 void h.finish(join(__dirname, 'mcp-builtins-result.json'), 'mcp-builtins').then(async code => {

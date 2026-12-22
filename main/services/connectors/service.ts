@@ -23,6 +23,8 @@ export interface ConnectorServiceDeps {
   runtimeActive?: () => Promise<boolean>;
   runtimeStatus: () => Promise<unknown>;
   onChanged: () => void | Promise<void>;
+  /** Enforce confirmation before enabling outbound or destructive tools. */
+  ensureDefaultAskRules?: (serverNames: readonly string[]) => void | Promise<void>;
   photosReadWriteStatus?: () => Promise<'authorized' | 'limited' | 'denied' | 'restricted' | 'not-determined' | 'unavailable'>;
 }
 const enabledKey = (id: string): string => 'connector:' + id + ':enabled';
@@ -62,7 +64,7 @@ export class ConnectorService {
         return { ...entry, serverName, availableOnThisPlatform: entry.platform === this.platform, enabled: settings.get(enabledKey(entry.id)) === '1', runtimeAvailable: capability !== undefined,
           tools: entry.tools.map(tool => {
             const name = string(tool.name), effect = capability?.tools.find(row => row.name === name), fullName = 'mcp__' + serverName + '__' + name;
-            return { ...tool, enabled: !denied.includes(name), fullName, approval: mcpToolRequiresApproval(rules.ask, fullName) ? 'ask' : 'auto', readOnly: effect?.readOnly ?? false, destructive: effect?.destructive ?? false };
+            return { ...tool, enabled: !denied.includes(name), fullName, approval: mcpToolRequiresApproval(rules.ask, fullName) ? 'ask' : 'auto', readOnly: effect?.readOnly ?? false, destructive: effect?.destructive ?? (tool.destructiveHint === true) };
           }),
         };
       }));
@@ -80,7 +82,11 @@ export class ConnectorService {
     return this.mutate(async () => {
       const id = string(payload.id), entry = this.entry(id); if (typeof payload.enabled !== 'boolean') throw new Error('enabled must be a boolean');
       if (payload.enabled && entry.platform !== this.platform) throw new Error('Connector "' + id + '" is not available on ' + this.platform);
-      if (payload.enabled && !await this.capability(id)) throw new Error(unavailable(id)); this.active();
+      const cap = payload.enabled ? await this.capability(id) : undefined;
+      if (payload.enabled && !cap) throw new Error(unavailable(id)); this.active();
+      if (payload.enabled) {
+        await this.deps.ensureDefaultAskRules?.([cap?.serverName ?? ('klaus-' + id)]);
+      }
       withSettingsTransaction(this.deps.configRoot, db => { db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(enabledKey(id), payload.enabled ? '1' : ''); });
     });
   }

@@ -41,8 +41,9 @@ const mailCases = [
   { tool: 'delete_message', args: { id: '123' }, reply: 'ok' },
 ];
 h.test('Mail and Messages pin all twelve contracts with submission-only send descriptions', async () => {
-  strict.equal(createHash('sha256').update(JSON.stringify(MACOS_TOOL_CONTRACTS['macos-mail'])).digest('hex'), '541b6d23a213d2c26a68ddc1eb53dd365e5b246b1485fc2e5ac90580f618f67f');
-  strict.equal(createHash('sha256').update(JSON.stringify(MACOS_TOOL_CONTRACTS['macos-messages'])).digest('hex'), '8faca59a34ec91cea2b51c90893ffd09a75ed34fc7a3c51e08252ea174aeba87');
+  strict.equal(createHash('sha256').update(JSON.stringify(MACOS_TOOL_CONTRACTS['macos-mail'])).digest('hex'), 'bf71733a05bb95954b5f997ce8727c527e449467db36ab5e06719455ef11fc0b');
+  strict.equal(createHash('sha256').update(JSON.stringify(MACOS_TOOL_CONTRACTS['macos-messages'])).digest('hex'), '3d80b81d8b3b1711c435202081575e8d43949df30680d8e7e3a9d8b9e11cb605');
+  strict.equal(MACOS_TOOL_CONTRACTS['macos-mail'].find(tool => tool.name === 'send_message')!.annotations.destructiveHint, true);
   const { service } = fixture(); strict.equal((await service.capability('macos-mail'))?.tools.length, 8); strict.equal((await service.capability('macos-messages'))?.tools.length, 4);
 });
 h.test('Mail JSON keeps multiline metadata and preserves the original text body result', async () => {

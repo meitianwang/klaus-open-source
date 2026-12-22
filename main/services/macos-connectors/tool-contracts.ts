@@ -1548,7 +1548,7 @@ export const MACOS_TOOL_CONTRACTS: Record<'macos-finder' | 'macos-shortcuts' | '
     },
     {
       "annotations": {
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": false
@@ -1732,7 +1732,7 @@ export const MACOS_TOOL_CONTRACTS: Record<'macos-finder' | 'macos-shortcuts' | '
     },
     {
       "annotations": {
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": false

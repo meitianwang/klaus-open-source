@@ -56,7 +56,10 @@ export function projectMcpStatus(servers: JsonObject[], declarations: McpDeclara
     const tools: JsonObject[] = records(server.tools).map(tool => ({ name: string(tool.name), description: typeof tool.description === 'string' ? tool.description : null, exposure: typeof tool.exposure === 'string' ? tool.exposure : null, enabled: true, approval: approval(string(tool.name)) }));
     for (const raw of denied) { const full = 'mcp__' + name + '__' + raw; if (!tools.some(tool => tool.name === full)) tools.push({ name: full, description: null, exposure: null, enabled: false, approval: approval(full) }); }
     const row: JsonObject = { name, status: state(string(server.state)), toolCount: tools.length, tools };
-    for (const field of ['authStatus', 'error', 'failureReason']) if (typeof server[field] === 'string') row[field] = server[field]!;
+    for (const field of ['authStatus', 'error', 'failureReason']) {
+      if (typeof server[field] !== 'string') continue;
+      row[field] = field !== 'authStatus' && declarations.protectedNames?.has(name) && server[field] ? 'Connector connection failed' : server[field]!;
+    }
     if (server.state === 'needs-auth') row.klausNeedsAuth = true; return row;
   });
   for (const skipped of declarations.skipped) rows.push({ name: skipped.name, status: 'disconnected', toolCount: 0, tools: [], ...(skipped.reason === 'disabled' ? {} : { error: 'unsupported transport: ' + skipped.reason }) });
@@ -154,7 +157,7 @@ export class McpRuntimeService {
   }
   status(): Promise<Json> {
     return this.track(async () => {
-      const context = await this.deps.context(), declarations = await this.deps.configuration.resolvedServerSet(context.cwd); this.current(context);
+      const context = await this.deps.context(), declarations = await this.deps.configuration.resolvedServerSet(context.cwd, undefined, [], false); this.current(context);
       if (!context.engineId) return projectMcpStatus([], declarations, []);
       this.bound(context);
       const [servers, permissions] = await Promise.all([this.visibleRuntime(context), this.query('engine/permissionRules', {})]);
