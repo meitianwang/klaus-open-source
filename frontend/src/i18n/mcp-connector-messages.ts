@@ -1,10 +1,28 @@
 import { I18N } from './index'
 
 export const MCP_CONNECTOR_MESSAGES: Record<string, [string, string]> = {
+  email_address: ['Email address', '邮箱地址'],
+  email_auth_code: ['App password', '授权码或应用专用密码'],
+  email_auth_hint: ['Enter the code from your email settings', '在邮箱设置里获取授权码'],
+  email_provider: ['Mail servers', '收发服务器'],
+  email_provider_auto: ['Detect from email address', '根据邮箱地址自动识别'],
+  email_provider_tencent: ['Tencent Business Email', '腾讯企业邮'],
+  email_provider_aliyun: ['Alibaba Mail for Business', '阿里企业邮'],
+  email_provider_custom: ['Custom servers', '自定义服务器'],
+  email_imap_host: ['IMAP server', 'IMAP 收信服务器'],
+  email_imap_port: ['IMAP port', 'IMAP 端口'],
+  email_smtp_host: ['SMTP server', 'SMTP 发信服务器'],
+  email_smtp_port: ['SMTP port', 'SMTP 端口'],
+  email_auth_guide: [
+    'Enable IMAP and SMTP in your mailbox settings. Use an app password for Gmail. For a company domain, choose your provider. Personal Outlook and Hotmail no longer support password sign-in for IMAP.',
+    '先在邮箱设置里开启 IMAP 和 SMTP。Gmail 请用应用专用密码，公司域名请选企业邮服务商。个人 Outlook 和 Hotmail 已不支持用密码登录 IMAP。',
+  ],
+  email_tls_guide: ['Use TLS (993/465) or STARTTLS (143/587).', '默认使用 TLS（993/465），也支持 STARTTLS（143/587）。'],
+  email_change_guide: ['Re-enter the app password if you change the address or servers.', '更改邮箱地址或收发服务器时，请重新输入授权码。'],
   mcp_secret_saved_badge: ['Encrypted', '已加密保存'],
   mcp_secret_cleared_badge: ['Will clear on save', '保存后将清空'],
   mcp_secret_saved_placeholder: [
-    'Encrypted · Leave blank to keep or type to replace',
+    'Encrypted · Blank keeps it; type to replace',
     '已加密保存，留空保持不变；输入新值可更新',
   ],
   mcp_secret_cleared_placeholder: [

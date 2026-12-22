@@ -11,6 +11,7 @@
     "dist/preload/main.js", "dist/preload/artifact.js", "dist/preload/canvas.js", "dist/preload/quick-input.js", "dist/preload/recorder.js", "dist/preload/pet.js"
   ],
   "requiredResourceFiles": [
+    "mcp-servers/email-mcp.cjs",
     "mcp-servers/google-workspace-mcp.cjs",
     "manual/klaus-manual.md",
     "workspace-skills/docx/SKILL.md", "workspace-skills/docx/scripts/docx_tool.py",

@@ -43,6 +43,7 @@
     "test:services": "npm run build && node scripts/run-tests.mjs services",
     "test:session": "npm run build && node scripts/run-tests.mjs session-wire",
     "package:installer": "node scripts/package-installer.mjs",
+    "build:email-mcp": "node scripts/build-email-mcp.mjs",
     "build:frontend": "vite build --config vite.config.mts",
     "dev:frontend": "vite --config vite.config.mts",
     "typecheck:frontend": "tsc --noEmit -p tsconfig.frontend.json",
@@ -108,10 +109,14 @@
     "electron": "44.2.0",
     "electron-builder": "26.15.3",
     "esbuild": "^0.28.2",
+    "happy-dom": "^20.11.1",
     "highlight.js": "11.11.1",
+    "iconv-lite": "^0.7.3",
+    "imapflow": "^2.15.1",
     "katex": "0.17.0",
     "lodash-es": "4.18.1",
     "lucide-static": "^1.33.0",
+    "mailparser": "^3.15.7",
     "marked": "15.0.12",
     "mermaid": "^12.2.0",
     "prosemirror-commands": "^1.7.2",
@@ -135,8 +140,7 @@
     "typescript": "^5.6.0",
     "vite": "^8.2.1",
     "xatlas-web": "0.1.0",
-    "zustand": "5.0.14",
-    "happy-dom": "^20.11.1"
+    "zustand": "5.0.14"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "0.20.0",

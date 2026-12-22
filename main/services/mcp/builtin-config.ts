@@ -1,3 +1,4 @@
+import { emailSettings } from '../../../shared/email-presets';
 import type { Json } from '../../ipc/contract';
 import { object, type JsonObject } from '../service-types';
 import { setEnabled, serverConfig } from './entries';
@@ -91,7 +92,7 @@ export function prepareBuiltinInstall(
   options: { savedSecretKeys?: ReadonlySet<string>; clearSecrets?: readonly string[] } = {},
 ): PreparedBuiltinInstall {
   const template = object(entry.config);
-  const environment = object(input);
+  const environment = { ...object(input) };
   const declared = new Set(
     (Array.isArray(entry.envKeys) ? entry.envKeys : [])
       .map(row => object(row).key)
@@ -102,6 +103,23 @@ export function prepareBuiltinInstall(
   const effectiveSavedSecrets = new Set(
     [...(options.savedSecretKeys ?? [])].filter(key => !clearSet.has(key)),
   );
+
+  if (id === 'email') {
+    const prior = object(object(previous).env);
+    const settings = emailSettings({ ...prior, ...environment });
+    const slot = 'EMAIL_AUTH_CODE';
+    const keys = [...Object.keys(settings), slot];
+    const env = object(template.env);
+    if (!secretKeys.has(slot) || template.command !== '@klaus/runtime-node' || template.type !== 'stdio'
+      || JSON.stringify(template.args) !== JSON.stringify(['@klaus/mcp-servers/email-mcp.cjs'])
+      || keys.length !== Object.keys(env).length || keys.some(key => env[key] !== '${' + key + '}')
+      || Object.keys(prior).some(key => !keys.includes(key))) throw new Error('Invalid email connector target');
+    if (!clearSet.has(slot) && !environment[slot]) {
+      if (!effectiveSavedSecrets.has(slot)) throw new Error('An email app password is required');
+      if (Object.entries(settings).some(([key, value]) => value !== prior[key])) throw new Error('Re-enter the app password when changing email settings');
+    }
+    Object.assign(environment, settings);
+  }
 
   const secretUpdates: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const [key, value] of Object.entries(environment)) {

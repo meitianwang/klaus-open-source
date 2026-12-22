@@ -322,6 +322,7 @@
 .mcp-state-env { width: 100%; text-align: left; margin-bottom: 14px; }
 
 /* 已安装态的凭据重灌提示（留空沿用/填写覆盖）：表单上方的次墨小字。 */
+.email-guide { margin-top: 8px; font-size: var(--text-caption); line-height: 1.55; color: var(--fg-secondary); }
 .mcp-state-env-hint { margin-bottom: 8px; font-size: var(--text-caption); color: var(--fg-tertiary); }
 
 .mcp-form-modal :global(.mcp-env-row) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto 28px; }

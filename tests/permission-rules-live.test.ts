@@ -97,6 +97,19 @@ h.test('real session permission reload uses the engine store and refuses invalid
   } finally { await engine.client.requestWithTimeout('session/close', { sessionId }, 10_000); }
   await assertRejects(() => engine.client.requestWithTimeout('session/reloadPermissionRules', { sessionId }, 10_000), 'closed binding does not revive');
 });
+h.test('live email tools retain mandatory confirmation even with automatic grants', async () => {
+  const names = ['klaus-macos-mail', 'email'];
+  const tools = names.flatMap(server => ['send_message', 'delete_message'].map(action => 'mcp__' + server + '__' + action));
+  await service.add({ toolName: tools[0]!, behavior: 'allow' });
+  await service.ensureDefaultConnectorAskRules(names);
+  const sessionId = 'mail-confirmation';
+  await engine.client.requestWithTimeout('session/start', { init: { threadId: sessionId, cwd: root } }, 10000);
+  try {
+    const rules = await engine.client.requestWithTimeout('session/reloadPermissionRules', { sessionId }, 10000) as { ask: string[] };
+    assertDeepEqual([...rules.ask].sort(), tools.sort(), 'live session requires all four confirmations, not draft or read');
+    for (const toolName of tools) assertEqual((await service.remove({ toolName, behavior: 'ask' })).ok, false, 'cannot remove mandatory confirmation');
+  } finally { await engine.client.requestWithTimeout('session/close', { sessionId }, 10000); }
+});
 h.test('permission service and actual engine close leave no process owner', async () => {
   await service.close(); await manager.shutdownAll(); assertEqual(manager.liveProcessCount(), 0, 'all reaped');
 });

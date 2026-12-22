@@ -220,7 +220,7 @@ h.test('mandatory connector asks precede automatic grants and survive attempted 
     return rules;
   } });
   try {
-    const names = ['klaus-macos-mail'];
+    const names = ['klaus-macos-mail', 'email'];
     await service.ensureDefaultConnectorAskRules(names);
     await service.ensureDefaultConnectorAskRules(names);
     assert.deepEqual(rules.ask, names.flatMap(name => ['send_message', 'delete_message'].map(action => `mcp__${name}__${action}`)));

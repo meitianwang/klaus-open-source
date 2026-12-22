@@ -71,6 +71,11 @@ function parseDocument(raw: string | undefined): StoredSecretsDocument {
  */
 const STATIC_KNOWN_SECRET_CATALOG: readonly JsonObject[] = [
   {
+    id: 'email',
+    config: { command: '@klaus/runtime-node', args: ['@klaus/mcp-servers/email-mcp.cjs'] },
+    envKeys: [{ key: 'EMAIL_AUTH_CODE', secret: true }],
+  },
+  {
     id: 'google-gmail',
     config: { command: '@klaus/runtime-node', args: ['@klaus/mcp-servers/google-workspace-mcp.cjs', '--service', 'gmail'], env: { GOOGLE_REFRESH_TOKEN: '${GOOGLE_REFRESH_TOKEN}' } },
     envKeys: [{ key: 'GOOGLE_REFRESH_TOKEN', secret: true }],

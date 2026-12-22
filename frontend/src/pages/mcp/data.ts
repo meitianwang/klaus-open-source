@@ -534,6 +534,7 @@ export async function probeMarketStatus(id: string): Promise<McpStatus | null> {
 
 // ---- 连接器图标（Klaus macOS 连接器视觉语言的细线字形，键：connector id / group id） ----
 const CONNECTOR_ICON_NAMES: Record<string, string> = {
+  email: 'macos-mail',
   'google-gmail': 'macos-mail',
   'google-calendar': 'macos-calendar',
   // Reminders — notepad with a ring tab on top
