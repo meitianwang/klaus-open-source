@@ -71,7 +71,11 @@ describe('progressive activity disclosure mounting', () => {
 
 describe('composer and streaming main-thread guards in chat.ts', () => {
   test('does not recompute send button state on every raw streaming activity packet', () => {
-    expect(CHAT_TS).toContain('if (continuingSessions.delete(event.sessionId)) updateSendBtn()')
+    const start = CHAT_TS.indexOf('} else if (isRunActivityEvent(event)) {')
+    expect(start).toBeGreaterThan(-1)
+    const activity = CHAT_TS.slice(start, CHAT_TS.indexOf('\n    }', start))
+    expect(activity).toMatch(/if \(continuingSessions\.delete\(event\.sessionId\)\) \{\s*if \(typeof syncGoalContinueSession === 'function'\) syncGoalContinueSession\(event\.sessionId\)\s*updateSendBtn\(\)\s*\}/)
+    expect(activity.match(/updateSendBtn\(\)/g)).toHaveLength(1)
     expect(CHAT_TS).not.toContain('continuingSessions.delete(event.sessionId)\n      updateSendBtn()')
   })
 
