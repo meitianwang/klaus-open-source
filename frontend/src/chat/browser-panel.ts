@@ -28,7 +28,7 @@ export { noteBrowserPanelManualResize, reclampBrowserAutoWidth }
 
 // ---- window.klaus 最小面（bridge 无导出类型，结构化声明本域用到的通道） ----
 interface BrowserBounds { x: number; y: number; width: number; height: number }
-interface BrowserTabInfo { id: string; title?: string; url?: string; active?: boolean; loading?: boolean }
+interface BrowserTabInfo { id: string; title?: string; url?: string; active?: boolean; loading?: boolean; muted?: boolean; audible?: boolean }
 let lastHandledBrowserQuoteId: string | undefined
 let lastHandledPickedElementId: string | undefined
 interface BrowserUseState {
@@ -768,6 +768,7 @@ export function initBrowserPanel(injected: BrowserPanelDeps): void {
       // quite correctly rejects its UI state. Visibility cleanup is window-wide,
       // though, and must not be rejected with it.
       if (state.visible) void hideBrowserRuntime({ ensureDetached: true })
+      else if (browserOpenSurface().visible) updateBrowserPanelState(state)
       return
     }
     if (!updateBrowserPanelState(state)) return

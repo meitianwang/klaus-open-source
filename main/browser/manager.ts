@@ -28,6 +28,7 @@ import { boundedTabFavicon, cachedTabFaviconScript } from './tab-favicon';
 import { deleteBrowserCookies, listBrowserCookies, parseBrowserCookieDeleteRequest, parseBrowserCookiesQuery } from './cookies';
 import { BROWSER_ELEMENT_PICKER_CHANNELS } from '../../contracts/browser-element-picker';
 import { BrowserElementPickerController, type ElementPickerTargetPage } from './element-picker-controller';
+import { BrowserTabAudioController, type BrowserTabAudioTarget, type BrowserTabMuteSource } from './tab-audio';
 import type { BrowserDataKind, BrowserDownloadAction, BrowserDownloadQuery, BrowserHistorySource, BrowserVisitSource } from '../../contracts/browser-history';
 
 export interface BrowserPage {
@@ -114,6 +115,7 @@ export class BrowserManager {
   private readonly dialogPreloadId: string;
   private readonly elementPickerPreloadId: string;
   private readonly elementPicker: BrowserElementPickerController;
+  private readonly tabAudio: BrowserTabAudioController;
   private readonly onElementPickerIpc: (event: IpcMainEvent, payload: unknown) => void;
   private readonly pages = new Map<number, BrowserPage>();
   /** Credential-submission exclusivity query, registered by the data-management owner. */
@@ -183,6 +185,13 @@ export class BrowserManager {
       onPicked: picked => {
         if (!this.disposed) this.options.emit('browser-use:state', json({ ...this.state(), pickedElement: picked }));
       },
+    });
+    this.tabAudio = new BrowserTabAudioController({
+      resolvePage: handle => {
+        const target = this.pages.get(handle);
+        return target ? this.audioTargetPage(target) : undefined;
+      },
+      onStateChange: () => this.publish(),
     });
     this.onElementPickerIpc = (event, payload) => {
       if (this.disposed || event.sender.isDestroyed() || event.sender.session !== this.browserSession) return;
@@ -531,7 +540,8 @@ export class BrowserManager {
       browserUseActive: this.activeOperations.has(sessionId),
       ...this.activeOperations.get(sessionId),
       tabs: this.listPages(sessionId).map(page => ({ id: page.id, active: page.handle === conversation.active,
-        url: page.view.webContents.getURL() || 'about:blank', title: page.view.webContents.getTitle(), loading: page.view.webContents.isLoading() })),
+        url: page.view.webContents.getURL() || 'about:blank', title: page.view.webContents.getTitle(), loading: page.view.webContents.isLoading(),
+        ...this.tabAudio.getState(page.handle) })),
     };
   }
 
@@ -600,15 +610,15 @@ export class BrowserManager {
     return page;
   }
 
-  async ensurePage(sessionId: string, signal?: AbortSignal): Promise<BrowserPage> {
+  async ensurePage(sessionId: string, signal?: AbortSignal, options: { agent?: boolean } = {}): Promise<BrowserPage> {
     if (signal?.aborted) throw new BrowserError('cancelled', 'The browser operation was cancelled.');
     this.requireAvailable();
     const active = this.conversation(sessionId).active;
     if (active !== undefined) { const page = this.page(sessionId, active); await page.ready; return page; }
-    return this.createTab(sessionId, 'about:blank', true, signal);
+    return this.createTab(sessionId, 'about:blank', true, signal, options);
   }
 
-  private addPage(sessionId: string, contents?: WebContents, activate = true, keepInactive = false): BrowserPage {
+  private addPage(sessionId: string, contents?: WebContents, activate = true, keepInactive = false, agent = false): BrowserPage {
     this.requireAvailable();
     const preferences: Electron.WebPreferences = {
       session: this.browserSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -628,6 +638,7 @@ export class BrowserManager {
     if (activate) this.elementPicker.stop({ sessionId, publish: false });
     if (activate || (!keepInactive && conversation.active === undefined)) conversation.active = handle;
     this.bindPage(page);
+    if (agent) this.tabAudio.applyAgentAutoMute(page.handle, { publish: false });
     // A fresh WebContents has no live document yet. Attaching then awaiting
     // Page.enable before loadURL deadlocks initialization on Electron 44.
     page.ready = (contents ? Promise.resolve() : view.webContents.loadURL('about:blank'))
@@ -640,16 +651,16 @@ export class BrowserManager {
     return page;
   }
 
-  async createTab(sessionId: string, input: unknown = 'about:blank', activate = true, signal?: AbortSignal): Promise<BrowserPage> {
+  async createTab(sessionId: string, input: unknown = 'about:blank', activate = true, signal?: AbortSignal, options: { agent?: boolean } = {}): Promise<BrowserPage> {
     if (signal?.aborted) throw new BrowserError('cancelled', 'The browser operation was cancelled.');
     const url = this.assertNavigation(input);
-    const page = this.addPage(sessionId, undefined, activate);
+    const page = this.addPage(sessionId, undefined, activate, false, options.agent === true);
     try { await page.ready; if (signal?.aborted) throw new BrowserError('cancelled', 'The browser operation was cancelled.'); await this.navigate(page, url, {}, signal); return page; }
     catch (error) { this.closeTab(sessionId, page.handle); throw error; }
   }
 
   async createPreviewTab(sessionId: string): Promise<BrowserPage> {
-    const page = this.addPage(sessionId, undefined, false, true);
+    const page = this.addPage(sessionId, undefined, false, true, true);
     try { await page.ready; return page; }
     catch (error) { this.closeTab(sessionId, page.handle); throw error; }
   }
@@ -733,6 +744,15 @@ export class BrowserManager {
     for (const event of ['did-start-loading', 'did-stop-loading', 'page-title-updated']) {
       contents.on(event as 'did-start-loading', () => this.publish());
     }
+    contents.on('audio-state-changed', event => {
+      this.tabAudio.onAudioStateChanged(page.handle, Boolean(event.audible));
+    });
+    contents.on('media-started-playing', () => {
+      this.tabAudio.onMediaPlaybackChanged(page.handle);
+    });
+    contents.on('media-paused', () => {
+      this.tabAudio.onMediaPlaybackChanged(page.handle);
+    });
     contents.on('did-start-loading', () => {
       this.elementPicker.stop({ pageHandle: page.handle, publish: false });
       // A new document lays out at its natural scale; the settled probe
@@ -790,7 +810,7 @@ export class BrowserManager {
           // Electron documents this adoption field in setWindowOpenHandler's
           // createWindow example; its constructor option type does not include it.
           const adopted = (options as Electron.BrowserWindowConstructorOptions & { webContents?: WebContents }).webContents;
-          const child = this.addPage(page.owner, adopted, details.disposition !== 'background-tab');
+          const child = this.addPage(page.owner, adopted, details.disposition !== 'background-tab', false, agentPopup);
           if (agentPopup) {
             this.pendingMainFrameAuthorizations.set(child.handle, this.operationSignals.get(page.owner));
             this.agentPageLeases.add(child.handle);
@@ -882,6 +902,18 @@ export class BrowserManager {
     return this.ok(sessionId);
   }
 
+  setTabMuted(sessionId: string, handle: number | string, muted: boolean, source: BrowserTabMuteSource = 'user'): BrowserObject {
+    this.requireAvailable();
+    const page = this.page(sessionId, handle);
+    this.tabAudio.setMuted(page.handle, muted, source);
+    return this.ok(sessionId);
+  }
+
+  applyAgentAutoMute(page: BrowserPage): boolean {
+    if (!this.alive(page)) return false;
+    return this.tabAudio.applyAgentAutoMute(page.handle);
+  }
+
   closeTab(sessionId: string, handle?: number | string): BrowserObject {
     const tracked = this.find(sessionId, handle);
     if (tracked && tracked.owner !== sessionId) throw new BrowserError('refused_by_policy', 'The tab belongs to another task.');
@@ -906,6 +938,7 @@ export class BrowserManager {
   private forget(page: BrowserPage): void {
     if (!this.pages.has(page.handle)) return;
     this.elementPicker.stop({ pageHandle: page.handle, publish: false });
+    this.tabAudio.forget(page.handle);
     this.dialogs.release(page.contentsId);
     this.downloads.release(page.id);
     this.navigationSerials.delete(page.handle);
@@ -1412,6 +1445,18 @@ export class BrowserManager {
     this.activeOperations.delete(sessionId);
   }
 
+  private audioTargetPage(page: BrowserPage): BrowserTabAudioTarget {
+    return {
+      handle: page.handle,
+      isAlive: () => this.alive(page),
+      isAudioMuted: () => this.alive(page) && page.view.webContents.isAudioMuted(),
+      setAudioMuted: muted => {
+        if (this.alive(page)) page.view.webContents.setAudioMuted(muted);
+      },
+      isCurrentlyAudible: () => this.alive(page) && page.view.webContents.isCurrentlyAudible(),
+    };
+  }
+
   private pickerTargetPage(page: BrowserPage): ElementPickerTargetPage {
     return {
       handle: page.handle,
@@ -1440,6 +1485,7 @@ export class BrowserManager {
     if (this.disposed) return;
     this.disposed = true;
     this.elementPicker.stop({ publish: false });
+    this.tabAudio.clear();
     ipcMain.removeListener(BROWSER_ELEMENT_PICKER_CHANNELS.event, this.onElementPickerIpc);
     this.control.abort();
     this.abortAgentOperations();

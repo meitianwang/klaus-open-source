@@ -6,6 +6,7 @@ import { createStore } from 'zustand/vanilla'
 import { selectSideTaskQuoteTarget, type SideTaskQuotePanel } from '../../../../contracts/side-task-quotes'
 import { isRemotePanelAllowed, isRemoteScope } from '../remote-surface-capabilities'
 import * as sideTaskCrossRef from './side-task-cross-reference'
+import * as browserTabAudio from './browser-tab-audio'
 import vectors from '../../../../contracts/vectors/side-task-quote-routing-vectors.json'
 
 // Execute the actual registry and its drag/drop mutation, without mounting React.
@@ -26,6 +27,7 @@ export function createPanelTabsFixture(window: any, panel: any) {
     '../remote-surface-capabilities': { isRemotePanelAllowed, isRemoteScope },
     './panels.module.css': {},
     './side-task-cross-reference': sideTaskCrossRef,
+    './browser-tab-audio': browserTabAudio,
   }
   const api = runInNewContext(script, {
     window, CustomEvent, exports: {}, require: (name: string) => {

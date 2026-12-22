@@ -9,7 +9,7 @@ const executable = require('electron');
 const root = fileURLToPath(new URL('..', import.meta.url));
 const suites = [
   'source-isolation', 'source-selection-memory', 'antigravity', 'trae', 'kiro', 'media-inputs', 'composer-predictions', 'draft-polish', 'prediction-query', 'owned-edit-menu', 'text-context-menu', 'menu-diagnostics', 'native-content-find',
-  'browser-file-upload', 'browser-file-upload-extension', 'browser-debugger-session', 'browser-settings', 'browser-history', 'browser-cookies', 'browser-element-picker', 'browser-input-cancellation', 'browser-profile-import', 'browser-profile-import-service', ...(process.platform === 'darwin' ? ['browser-profile-decryptor'] : []), 'browser-profile-import-helper', 'browser-credentials', 'browser-extensions', 'browser-fit-zoom', 'browser-emulation-override',
+  'browser-file-upload', 'browser-file-upload-extension', 'browser-debugger-session', 'browser-settings', 'browser-history', 'browser-cookies', 'browser-element-picker', 'browser-tab-audio', 'browser-input-cancellation', 'browser-profile-import', 'browser-profile-import-service', ...(process.platform === 'darwin' ? ['browser-profile-decryptor'] : []), 'browser-profile-import-helper', 'browser-credentials', 'browser-extensions', 'browser-fit-zoom', 'browser-emulation-override',
   'power-save', 'desktop-log', 'session-view-interests',
   'voice-chat',
   'workspace-dependencies', 'workspace-dependency-tools', 'workspace-dependency-settings', 'workspace-skills',

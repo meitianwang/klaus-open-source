@@ -6,6 +6,7 @@ export interface BrowserBounds { x: number; y: number; width: number; height: nu
 export interface BrowserScope { sessionId?: string; targetId?: string; focusRevision?: number }
 export interface BrowserTabState {
   id: string; active: boolean; url: string; title: string; loading: boolean;
+  muted?: boolean; audible?: boolean;
 }
 export interface BrowserState {
   enabled: boolean; visible: boolean; conversationId: string; focusRevision: number;

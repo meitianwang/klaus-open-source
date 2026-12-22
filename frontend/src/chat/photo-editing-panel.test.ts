@@ -53,6 +53,7 @@ function tabsFixture() {
     '../../app/window-state': { windowStateKey: (key: string) => key }, '../../icons/registry': { icon: () => '' },
     '../subagent-avatar': {}, '../subagent-identity': {}, '../subagent-state': { subscribeSubagents() {} }, './panels.module.css': {},
     './side-task-cross-reference': { attachSideTaskComposerDropZone() {}, isMainComposerElement: () => false, isReferencableSideTask: () => false, isSideTaskOwnedBySession: () => false },
+    './browser-tab-audio': { browserTabAudioAriaLabel: () => '', browserTabAudioIcon: () => '', browserTabMuteMenuLabel: () => '', hasBrowserTabAudioControl: () => false },
   }
   const runtime = runInNewContext(script, {
     window, CustomEvent, exports: {},

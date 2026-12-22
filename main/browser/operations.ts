@@ -288,7 +288,7 @@ export class BrowserOperations {
     if (kind === 'read_urls') {
       const selected = (): number | undefined => this.manager.listPages(sessionId).find(page => page.id === this.manager.state(sessionId).tabId)?.handle;
       const value = await readUrls({
-        create: async () => { const page = await this.manager.createTab(sessionId, 'about:blank', false, signal); return { id: page.handle, cdp: page.cdp }; },
+        create: async () => { const page = await this.manager.createTab(sessionId, 'about:blank', false, signal, { agent: true }); return { id: page.handle, cdp: page.cdp }; },
         navigate: async (page, url, fields, signal) => {
           this.manager.page(sessionId, page.id);
           await this.manager.authorize(sessionId, url, 'browsing', signal);
@@ -308,17 +308,19 @@ export class BrowserOperations {
       const action = fields.action ?? 'get';
       if (action === 'get') return this.answer(sessionId, { value: this.manager.dialogs.state(page) }, page);
       if (!['accept', 'dismiss'].includes(String(action))) throw new BrowserError('invalid_request', 'Dialog action must be get, accept or dismiss.');
+      this.manager.applyAgentAutoMute(page);
       this.manager.dialogs.answer(page, action === 'accept', typeof fields.promptText === 'string' ? fields.promptText : '', typeof fields.dialogId === 'string' ? fields.dialogId : undefined);
       return this.answer(sessionId, { value: { accepted: action === 'accept' } }, page);
     }
 
-    const page = handle === undefined ? await this.manager.ensurePage(sessionId, signal) : this.manager.page(sessionId, handle);
+    const page = handle === undefined ? await this.manager.ensurePage(sessionId, signal, { agent: true }) : this.manager.page(sessionId, handle);
     await page.ready;
     await this.manager.authorize(sessionId, kind === 'navigate' ? String(fields.url) : page.view.webContents.getURL(), 'browsing', signal);
     if (kind === 'download' && !['list', 'wait', 'cancel'].includes(String(fields.action)) && !fields.waitOnly)
       await this.manager.authorize(sessionId, page.view.webContents.getURL(), 'downloads', signal);
     if (kind === 'webmcp') await this.manager.authorize(sessionId, page.view.webContents.getURL(), 'siteTools', signal);
     if (kind === 'cdp') await this.manager.authorize(sessionId, page.view.webContents.getURL(), 'debug', signal);
+    this.manager.applyAgentAutoMute(page);
     const cdp = page.cdp;
     const activePageBefore = this.manager.state(sessionId).tabId;
     const frame = typeof fields.frameTargetId === 'string' ? fields.frameTargetId : typeof target.frameTargetId === 'string' ? target.frameTargetId : undefined;
@@ -381,9 +383,14 @@ export class BrowserOperations {
     let page: BrowserPage | undefined;
     if (action === 'new') {
       await this.manager.authorize(sessionId, String(fields.url ?? 'about:blank'), undefined, signal);
-      page = await this.manager.createTab(sessionId, fields.url ?? 'about:blank', true, signal);
+      page = await this.manager.createTab(sessionId, fields.url ?? 'about:blank', true, signal, { agent: true });
     }
-    else if (action === 'select') { if (handle === undefined) throw new BrowserError('invalid_request', 'Selecting a tab requires tabId.'); this.manager.selectTab(sessionId, handle); page = this.manager.page(sessionId, handle); }
+    else if (action === 'select') {
+      if (handle === undefined) throw new BrowserError('invalid_request', 'Selecting a tab requires tabId.');
+      this.manager.selectTab(sessionId, handle);
+      page = this.manager.page(sessionId, handle);
+      this.manager.applyAgentAutoMute(page);
+    }
     else if (action === 'close' || action === 'finalize') {
       const pages = this.manager.listPages(sessionId);
       if (action === 'close') {
@@ -434,7 +441,8 @@ export class BrowserOperations {
       if (sessionId !== this.manager.conversationId) throw new BrowserError('stale_scope', 'A background task cannot change the visible browser panel.');
       if (!fields.visible) this.manager.hide();
       else {
-        const page = await this.manager.ensurePage(sessionId);
+        const page = await this.manager.ensurePage(sessionId, undefined, { agent: true });
+        this.manager.applyAgentAutoMute(page);
         await this.manager.requestPanel(sessionId, page);
         const revision = this.manager.focusRevision;
         const until = Date.now() + 1500;

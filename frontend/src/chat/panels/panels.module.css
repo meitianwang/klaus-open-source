@@ -183,6 +183,80 @@ body:global(.artifacts-maximized) :global(.panel-resizer) {
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent calc(100% - 6px));
 }
 
+/* Browser tab audio indicator sits in normal flex flow before the reserved
+   close-button slot so it never shifts or collides with the hover close button. */
+.artifacts-tab-has-audio {
+  max-width: 178px;
+  padding-right: 22px;
+  gap: 4px;
+}
+
+.artifacts-tab-has-audio .artifacts-tab-trigger {
+  flex: 1 1 auto;
+}
+
+.artifacts-tab-has-audio:hover .artifacts-tab-label,
+.artifacts-tab-has-audio:focus-within .artifacts-tab-label {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+.artifacts-tab-audio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+
+.artifacts-tab-audio svg {
+  width: 13px;
+  height: 13px;
+}
+
+.artifacts-tab-audio:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.artifacts-tab-audio:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 999px var(--bg-hover);
+  color: var(--fg);
+}
+
+.artifacts-tab-audio-audible {
+  color: var(--info);
+  background: var(--info-bg);
+}
+
+.artifacts-tab-audio-audible:hover {
+  background: color-mix(in srgb, var(--info) 20%, transparent);
+  color: var(--info);
+}
+
+.artifacts-tab-audio-muted {
+  color: var(--fg-tertiary);
+}
+
+.artifacts-tab-audio-muted[data-browser-audible="true"] {
+  color: var(--fg-secondary);
+  background: var(--bg-hover);
+}
+
+.artifacts-tab-audio-muted:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
 .artifacts-tab-close {
   display: inline-flex;
   align-items: center;

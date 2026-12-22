@@ -148,6 +148,10 @@ export function registerBrowserHandlers(registry: ChannelRegistry, deps: Browser
     if (action === 'new') await manager.createTab(owner, fields.url ?? 'about:blank');
     else if (action === 'select') manager.selectTab(owner, string(fields.tabId, 'tabId'));
     else if (action === 'close') manager.closeTab(owner, fields.tabId === undefined ? undefined : string(fields.tabId, 'tabId'));
+    else if (action === 'mute') {
+      if (typeof fields.muted !== 'boolean') throw new BrowserError('invalid_request', 'muted must be a boolean.');
+      manager.setTabMuted(owner, string(fields.tabId, 'tabId'), fields.muted, 'user');
+    }
     else if (action !== 'list') throw new BrowserError('invalid_request', `Unknown browser tabs action: ${String(action)}`);
     return { ...manager.ok(owner), tabs: manager.state(owner).tabs };
   });

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import * as remoteCapabilities from '../remote-surface-capabilities'
 import * as sideTaskCrossRef from './side-task-cross-reference'
+import * as browserTabAudio from './browser-tab-audio'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { JsxEmit, ModuleKind, ScriptTarget, transpileModule } from 'typescript'
@@ -47,6 +48,7 @@ function createScopeFixture(
     '../subagent-avatar': {}, '../subagent-identity': {},
     '../subagent-state': { subscribeSubagents() {} }, './panels.module.css': {},
     './side-task-cross-reference': sideTaskCrossRef,
+    './browser-tab-audio': browserTabAudio,
   }
   const api = runInNewContext(script, {
     window, CustomEvent, exports: {}, require: (name: string) => {

@@ -44,6 +44,7 @@ import { subscribeSubagents } from '../subagent-state'
 import styles from './panels.module.css'
 import type { SideTaskQuotePanel } from '../../../../contracts/side-task-quotes'
 import { attachSideTaskComposerDropZone, isMainComposerElement, isReferencableSideTask, isSideTaskOwnedBySession } from './side-task-cross-reference'
+import { browserTabAudioAriaLabel, browserTabAudioIcon, browserTabMuteMenuLabel, hasBrowserTabAudioControl } from './browser-tab-audio'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -154,6 +155,8 @@ interface Tab {
   pending: boolean
   running?: boolean
   unread?: boolean
+  muted?: boolean
+  audible?: boolean
   placement?: 'left' | 'right'
   sessionId?: string | null
   revision?: number
@@ -689,6 +692,8 @@ function ensureInScope(scope: ThreadTabScope, kind: string, key = '', patch: Par
       pending: !!patch.pending,
       running: !!patch.running,
       unread: !!patch.unread,
+      ...(patch.muted !== undefined ? { muted: !!patch.muted } : {}),
+      ...(patch.audible !== undefined ? { audible: !!patch.audible } : {}),
       placement: patch.placement || 'right',
     }
     // Fixed tabs lead the strip in declaration order; instance tabs append in
@@ -707,6 +712,8 @@ function ensureInScope(scope: ThreadTabScope, kind: string, key = '', patch: Par
     if ('pending' in patch) tab.pending = !!patch.pending
     if ('running' in patch) tab.running = !!patch.running
     if ('unread' in patch) tab.unread = !!patch.unread
+    if ('muted' in patch) tab.muted = !!patch.muted
+    if ('audible' in patch) tab.audible = !!patch.audible
     if ('placement' in patch) tab.placement = patch.placement || 'right'
   }
   return tab
@@ -1431,7 +1438,7 @@ function pruneVolatileTabsOnLeave(scope: ThreadTabScope): void {
       const id = descriptorId('browser', key)
       remap.set(tab.id, id)
       if (!kept.some(item => item.id === id)) {
-        kept.push({ ...tab, id, key, pending: true, title: browserTitleFor(url, tab.title) })
+        kept.push({ ...tab, id, key, pending: true, muted: false, audible: false, title: browserTitleFor(url, tab.title) })
       }
       continue
     }
@@ -1561,7 +1568,7 @@ function syncTerminals(count = 0) {
 }
 
 // Browser pages: one outer tab per host-side tab in the active conversation.
-function syncBrowserTabs(list: Array<{ id: string; url?: string; title?: string }> = [], activeTabId: string | null = null) {
+function syncBrowserTabs(list: Array<{ id: string; url?: string; title?: string; muted?: boolean; audible?: boolean }> = [], activeTabId: string | null = null) {
   activeScope()
   const live = Array.isArray(list) ? list : []
   const liveIds = new Set(live.map(item => item.id))
@@ -1578,7 +1585,12 @@ function syncBrowserTabs(list: Array<{ id: string; url?: string; title?: string 
     if (!liveIds.has(tab.key)) { forgetMru(tab.id); tabs.splice(i, 1) }
   }
   for (const item of live) {
-    ensure('browser', item.id, { url: item.url || '', title: browserTitleFor(item.url || '', item.title) })
+    ensure('browser', item.id, {
+      url: item.url || '',
+      title: browserTitleFor(item.url || '', item.title),
+      muted: !!item.muted,
+      audible: !!item.audible,
+    })
   }
   if (currentMode() === 'browser' && activeTabId) {
     const tab = find('browser', activeTabId)
@@ -1586,6 +1598,29 @@ function syncBrowserTabs(list: Array<{ id: string; url?: string; title?: string 
   }
   if (activeId && !tabs.some(tab => tab.id === activeId)) activeId = null
   publish()
+}
+
+async function setBrowserTabMuted(tab: Tab | null | undefined, muted: boolean): Promise<boolean> {
+  if (!tab || tab.kind !== 'browser' || tab.pending) return false
+  const hook = w().klausSetBrowserTabMuted
+  if (typeof hook === 'function') {
+    const result = await hook(tab.key, muted)
+    return result !== false
+  }
+  const tabsApi = w().klaus?.browserUse?.tabs
+  if (typeof tabsApi !== 'function') return false
+  const res = await tabsApi({ action: 'mute', tabId: tab.key, muted })
+    .catch((err: unknown) => ({ ok: false, error: (err as Error | null)?.message || String(err) }))
+  if (!res?.ok) {
+    w().showToast?.(res?.error || tt('settings_failed'))
+    return false
+  }
+  if (Array.isArray(res.state?.tabs)) {
+    syncBrowserTabs(res.state.tabs, res.state.tabId || null)
+  } else if (Array.isArray(res.tabs)) {
+    syncBrowserTabs(res.tabs, w().klausActiveBrowserTabId?.() || null)
+  }
+  return true
 }
 
 // Side tasks publish their independent lifecycle and attention state.
@@ -2101,11 +2136,19 @@ function buildContextItems(tab: Tab): CtxItem[] {
   const index = tabs.findIndex(item => item.id === tab.id)
   const others = tabs.filter(item => item.id !== tab.id && !isFixed(item) && item.placement === tab.placement)
   const right = tabs.slice(index + 1).filter(item => !isFixed(item) && item.placement === tab.placement)
-  const items: CtxItem[] = [
-    { label: tt('artifacts_tab_close'), disabled: isFixed(tab), run: () => closeTab(tab) },
+  const items: CtxItem[] = []
+  if (tab.kind === 'browser' && !tab.pending) {
+    const nextMuted = !tab.muted
+    items.push({
+      label: browserTabMuteMenuLabel(!!tab.muted),
+      run: () => setBrowserTabMuted(tab, nextMuted),
+    })
+  }
+  items.push(
+    { label: tt('artifacts_tab_close'), disabled: isFixed(tab), separated: items.length > 0, run: () => closeTab(tab) },
     { label: tt('artifacts_tab_close_others'), disabled: others.length === 0, run: () => closeMany(others) },
     { label: tt('artifacts_tab_close_right'), disabled: right.length === 0, run: () => closeMany(right) },
-  ]
+  )
   // A side task is temporary by design; converting it forks its transcript into
   // a standalone session, which is the only way to keep it.
   if (tab.kind === 'side-task') {
@@ -2465,61 +2508,87 @@ function PanelTabsStrip() {
       <div id="artifacts-tabs-scroll" className={styles['artifacts-tabs-scroll']} ref={scrollerRef} role="tablist"
         onDragOver={event => { if (findById(draggingId || '')?.placement === 'left') event.preventDefault() }}
         onDrop={event => dropSideTask(event, 'right')}>
-        {snap.tabs.filter(view => view.placement !== 'left').map(view => (
-          <div
-            key={view.id}
-            className={[
-              styles['artifacts-tab'],
-              view.fixed ? 'artifacts-tab-fixed' : styles['artifacts-tab-instance'],
-              view.kind === 'side-task' ? 'artifacts-tab-side' : '',
-              view.active ? 'active' : '',
-            ].filter(Boolean).join(' ')}
-            data-tab-id={view.id}
-            data-panel-tab={view.kind}
-            role="presentation"
-            draggable={!view.fixed}
-            onClick={() => { void activateTab(findById(view.id)) }}
-            // Middle click closes, matching every tab strip the user already knows.
-            onAuxClick={(event) => {
-              if (event.button !== 1 || view.fixed) return
-              event.preventDefault()
-              void closeTab(findById(view.id))
-            }}
-            onContextMenu={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              const tab = findById(view.id)
-              if (!tab) return
-              setCtxMenu({ x: event.clientX, y: event.clientY, items: buildContextItems(tab) })
-            }}
-            onDragStart={view.fixed ? undefined : onTabDragStart(view)}
-            onDragEnd={view.fixed ? undefined : onTabDragEnd()}
-            onDragOver={onTabDragOver(view)}
-            onDragLeave={onTabDragLeave()}
-            onDrop={onTabDrop(view)}
-          >
-            <button type="button" className={styles['artifacts-tab-trigger']} role="tab" aria-selected={view.active ? 'true' : 'false'}>
-              <SideTabStatus view={view} />
-              <span className={styles['artifacts-tab-label']}>{view.title}</span>
-              {view.badge ? <span className={styles['artifacts-tab-countdown']}>{view.badge}</span> : null}
-            </button>
-            {!view.fixed ? (
-              <span className={styles['artifacts-tab-actions']}>
+        {snap.tabs.filter(view => view.placement !== 'left').map(view => {
+          const showAudioControl = hasBrowserTabAudioControl(view)
+          return (
+            <div
+              key={view.id}
+              className={[
+                styles['artifacts-tab'],
+                view.fixed ? 'artifacts-tab-fixed' : styles['artifacts-tab-instance'],
+                showAudioControl ? styles['artifacts-tab-has-audio'] : '',
+                view.kind === 'side-task' ? 'artifacts-tab-side' : '',
+                view.active ? 'active' : '',
+              ].filter(Boolean).join(' ')}
+              data-tab-id={view.id}
+              data-panel-tab={view.kind}
+              data-browser-muted={view.kind === 'browser' && view.muted ? 'true' : undefined}
+              data-browser-audible={view.kind === 'browser' && view.audible ? 'true' : undefined}
+              role="presentation"
+              draggable={!view.fixed}
+              onClick={() => { void activateTab(findById(view.id)) }}
+              // Middle click closes, matching every tab strip the user already knows.
+              onAuxClick={(event) => {
+                if (event.button !== 1 || view.fixed) return
+                event.preventDefault()
+                void closeTab(findById(view.id))
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                const tab = findById(view.id)
+                if (!tab) return
+                setCtxMenu({ x: event.clientX, y: event.clientY, items: buildContextItems(tab) })
+              }}
+              onDragStart={view.fixed ? undefined : onTabDragStart(view)}
+              onDragEnd={view.fixed ? undefined : onTabDragEnd()}
+              onDragOver={onTabDragOver(view)}
+              onDragLeave={onTabDragLeave()}
+              onDrop={onTabDrop(view)}
+            >
+              <button type="button" className={styles['artifacts-tab-trigger']} role="tab" aria-selected={view.active ? 'true' : 'false'}>
+                <SideTabStatus view={view} />
+                <span className={styles['artifacts-tab-label']}>{view.title}</span>
+                {view.badge ? <span className={styles['artifacts-tab-countdown']}>{view.badge}</span> : null}
+              </button>
+              {showAudioControl ? (
                 <button
                   type="button"
-                  className={styles['artifacts-tab-close']}
-                  aria-label={`${tt('artifacts_tab_close')}: ${view.title}`}
+                  className={[
+                    styles['artifacts-tab-audio'],
+                    view.muted ? styles['artifacts-tab-audio-muted'] : styles['artifacts-tab-audio-audible'],
+                  ].join(' ')}
+                  data-browser-audio-toggle="true"
+                  data-browser-audio-state={view.muted ? 'muted' : 'audible'}
+                  data-browser-audible={view.audible ? 'true' : 'false'}
+                  aria-pressed={view.muted ? 'true' : 'false'}
+                  aria-label={browserTabAudioAriaLabel(view)}
                   onClick={(event) => {
                     event.preventDefault()
                     event.stopPropagation()
-                    void closeTab(findById(view.id))
+                    void setBrowserTabMuted(findById(view.id), !view.muted)
                   }}
-                  dangerouslySetInnerHTML={{ __html: icon('row-close-x') }}
+                  dangerouslySetInnerHTML={{ __html: browserTabAudioIcon(!!view.muted) }}
                 />
-              </span>
-            ) : null}
-          </div>
-        ))}
+              ) : null}
+              {!view.fixed ? (
+                <span className={styles['artifacts-tab-actions']}>
+                  <button
+                    type="button"
+                    className={styles['artifacts-tab-close']}
+                    aria-label={`${tt('artifacts_tab_close')}: ${view.title}`}
+                    onClick={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      void closeTab(findById(view.id))
+                    }}
+                    dangerouslySetInnerHTML={{ __html: icon('row-close-x') }}
+                  />
+                </span>
+              ) : null}
+            </div>
+          )
+        })}
       </div>
       {/* Overflow affordance: the strip scrolls, and this lists every tab so a
           clipped one is still reachable. */}
@@ -2657,6 +2726,7 @@ if (maximized) applyMaximized()
   forgetSession,
   syncTerminals,
   syncBrowserTabs,
+  setBrowserTabMuted: (id: string, muted: boolean) => { const tab = find('browser', id); return setBrowserTabMuted(tab, muted) },
   syncSideTasks,
   moveSideTask: (id: string, placement: 'left' | 'right') => { const tab = find('side-task', id); if (tab) return moveSideTask(tab, placement) },
   sideTaskQuotePanels,
