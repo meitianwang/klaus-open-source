@@ -974,6 +974,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
   const [savedSecrets, setSavedSecrets] = useState<ReadonlySet<string>>(() => new Set(entry.savedSecretKeys || []))
   const [clearedSecrets, setClearedSecrets] = useState<ReadonlySet<string>>(() => new Set())
   const [editingCredentials, setEditingCredentials] = useState(false)
+  const [operatorType, setOperatorType] = useState('unionId')
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {}
     for (const k of entry.envKeys || []) {
@@ -1021,10 +1022,15 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
 
   const buildCredentialMutation = (isInstall: boolean): { env: Record<string, string>; clearSecrets: string[] } | null => {
     const keys = entryRef.current.envKeys || []
+    const credentialValue = (key: string) => {
+      const value = fieldValues[key] ?? ''
+      if (entry.id !== 'dingtalk-docs' || key !== 'DINGTALK_OPERATOR' || !value) return value
+      return operatorType + ':' + value.trim()
+    }
     if (isInstall) {
       const env: Record<string, string> = {}
       for (const k of keys) {
-        env[k.key] = fieldValues[k.key] ?? ''
+        env[k.key] = credentialValue(k.key)
       }
       return { env, clearSecrets: [] }
     }
@@ -1044,7 +1050,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     for (const k of keys) {
       const val = fieldValues[k.key] ?? ''
       if (k.secret) {
-        if (val.length > 0) env[k.key] = val
+        if (val.length > 0) env[k.key] = credentialValue(k.key)
       } else if (val.length > 0) {
         env[k.key] = val
       }
@@ -1073,7 +1079,9 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
       for (const sKey of secretSet) next[sKey] = ''
       return next
     })
-    const missingRequiredSecret = [...secretSet].some(k => !nextSaved.has(k))
+    const missingRequiredSecret = entry.id === 'dingtalk-docs'
+      ? !nextSaved.has('DINGTALK_OPERATOR')
+      : [...secretSet].some(k => !nextSaved.has(k))
     entryRef.current = {
       ...entryRef.current,
       installed: true,
@@ -1358,6 +1366,8 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     const hasEnvKeys = (entry.envKeys || []).length > 0
     const showEnv = hasEnvKeys && (state === 'install' || state === 'off' || state === 'failed' || (state === 'on' && editingCredentials))
     const isWecom = entry.id === 'wecom-docs'
+    const isDingTalk = entry.id === 'dingtalk-docs'
+    const hasGuide = entry.id === 'email' || isWecom || isDingTalk
     const envFields = (entry.envKeys || []).map(k => {
       if (entry.id === 'email' && k.key === 'EMAIL_PROVIDER') {
         return <div className="kls-field" key={k.key}>
@@ -1371,14 +1381,15 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
         </div>
       }
       if (entry.id === 'email' && /^EMAIL_(IMAP|SMTP)_/.test(k.key) && fieldValues.EMAIL_PROVIDER !== 'custom') return null
-      const label = entry.id === 'email' || isWecom ? t(k.key.toLowerCase()) : k.label
       const isSecret = !!k.secret
       const isSaved = isSecret && savedSecrets.has(k.key)
+      const isOperator = isDingTalk && k.key === 'DINGTALK_OPERATOR'
+      const label = isOperator && isSaved ? t('dingtalk_replace_identity') : hasGuide ? t(k.key.toLowerCase()) : k.label
       const isCleared = isSaved && clearedSecrets.has(k.key)
       const val = fieldValues[k.key] ?? ''
       const placeholder = isSaved
         ? (isCleared ? t('mcp_secret_cleared_placeholder') : t('mcp_secret_saved_placeholder'))
-        : isWecom ? t(k.key.toLowerCase() + '_hint')
+        : isWecom || isDingTalk ? t(k.key.toLowerCase() + '_hint')
         : entry.id !== 'email' ? k.key : k.key === 'EMAIL_ADDRESS' ? 'user@example.com'
           : isSecret ? t('email_auth_hint') : k.key.includes('IMAP') ? 'imap.example.com' : 'smtp.example.com'
       return (
@@ -1413,6 +1424,12 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
               </span>
             ) : null}
           </div>
+          {isOperator && (
+            <DropdownSelect block disabled={busy} value={operatorType} style={{ marginBottom: 6 }}
+              ariaLabel={t('dingtalk_identity_type')}
+              items={['unionId', 'userId', 'mobile'].map(value => ({ value, label: t('dingtalk_' + value) }))}
+              onChange={value => { setOperatorType(value); setFieldValues(prev => ({ ...prev, DINGTALK_OPERATOR: '' })) }} />
+          )}
           <input
             className="kls-input"
             type={isSecret ? 'password' : 'text'}
@@ -1438,6 +1455,10 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
         </div>
       )
     })
+    if (isDingTalk) envFields.push(<div key="ding-guide" className={styles['credential-guide']}>
+      {t('dingtalk_credentials_guide')}
+      <details><summary>{t('dingtalk_permissions')}</summary>{t('dingtalk_permissions_guide')}</details>
+    </div>)
     if (isWecom) envFields.push(<div key="wecom-guide" className={styles['credential-guide']}>{t('wecom_bot_guide')}</div>)
     const envBlock = state === 'on'
       ? (hasEnvKeys ? (
@@ -1455,7 +1476,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
             </div>
             {editingCredentials ? (
               <div className={styles['mcp-state-env']}>
-                {entry.id !== 'email' && !isWecom && <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div>}
+                {!hasGuide && <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div>}
                 {envFields}
                 <div className={styles['mcp-creds-save-row']}>
                   <EntryAction kind="secondary" disabled={busy} onClick={() => { void onSaveCredentials() }}>
@@ -1472,19 +1493,19 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
           ? (
             <details className={`${styles['mcp-state-env']} ${styles['mcp-state-env-fold']}`}>
               <summary>{t('mcp_device_manual_token')}</summary>
-              {state !== 'install' && entry.id !== 'email' && !isWecom ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {state !== 'install' && !hasGuide ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
               {envFields}
             </details>
           )
           : (
             <div className={styles['mcp-state-env']}>
-              {state !== 'install' && entry.id !== 'email' && !isWecom ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {state !== 'install' && !hasGuide ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
               {envFields}
             </div>
           )
     const middle = state === 'failed'
       ? <div className={styles['mcp-state-error']}><McpErrorBlock error={error} showUvHint={!!entry.needsUv && uvMissingRef.current} /></div>
-      : (entry.id === 'email' || isWecom) && showEnv ? null : <EntryPoints descKeys={['mcp_enable_point1_desc', 'mcp_enable_point2_desc', 'mcp_enable_point3_desc']} />
+      : hasGuide && showEnv ? null : <EntryPoints descKeys={['mcp_enable_point1_desc', 'mcp_enable_point2_desc', 'mcp_enable_point3_desc']} />
     const deviceAuthAction = canDeviceAuth
       ? <EntryAction disabled={busy} onClick={() => { void onDeviceAuth() }}>{t('mcp_device_auth_cta').replace('{name}', text.name)}</EntryAction>
       : null

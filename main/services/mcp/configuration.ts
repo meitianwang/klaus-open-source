@@ -8,6 +8,7 @@ import { registeredRoots } from '../extensions/scopes';
 import { errorMessage, object, string, type EngineRequest, type JsonObject } from '../service-types';
 import type { WorkspaceStore } from '../workspaces';
 import { carryEnabled, enabled, resolveServerTables, serverConfig, setEnabled, setToolEnabled, validServerName, type McpDeclarations } from './entries';
+import { dingTalkLaunchSecrets, dingTalkServer, isDingTalkTarget, prepareDingTalk } from './dingtalk';
 import { isWecomTarget, wecomKeys, wecomServer } from './wecom';
 import { prepareBuiltinInstall } from './builtin-config';
 import {
@@ -229,13 +230,10 @@ export class McpConfigurationService {
         const servers = table(snapshot.values.mcpServers, 'mcpServers');
         const savedKeys = new Set(await this.secretStore.savedSecretKeys(id));
         signal?.throwIfAborted();
-        const prepared = prepareBuiltinInstall(
-          id,
-          Object.hasOwn(servers, id) ? servers[id] : undefined,
-          entry,
-          environment,
-          { savedSecretKeys: savedKeys, clearSecrets },
-        );
+        const previous = Object.hasOwn(servers, id) ? servers[id] : undefined;
+        const prepared = id === dingTalkServer
+          ? prepareDingTalk(this.configRoot, previous, entry, environment, savedKeys, clearSecrets)
+          : prepareBuiltinInstall(id, previous, entry, environment, { savedSecretKeys: savedKeys, clearSecrets });
         if (Object.keys(prepared.secretUpdates).length > 0 && !this.secretStore.isAvailable()) {
           throw new Error('System credential encryption is unavailable; refusing to store connector secrets in plaintext');
         }
@@ -264,6 +262,7 @@ export class McpConfigurationService {
         const nextConfig = Object.fromEntries(
           Object.entries(payload).filter(([key]) => key !== 'name' && key !== 'secretEnv' && key !== 'clearSecrets'),
         );
+        if (name === dingTalkServer) throw new Error('Configure DingTalk in the connector catalog');
         if (name === wecomServer) {
           if (!isWecomTarget(nextConfig) || Object.keys(object(nextConfig.env)).length || wecomKeys.some(key => !secretEnv[key])) {
             throw new Error('Configure WeCom with encrypted credentials in the connector catalog');
@@ -293,6 +292,7 @@ export class McpConfigurationService {
 
   update(payload: JsonObject): Promise<Json> {
     return this.edit(payload, async (previous, servers, name) => {
+      if (name === dingTalkServer) throw new Error('Edit DingTalk credentials in the connector catalog');
       const secretEnv = validateSecretEnvInput(payload.secretEnv);
       const clearSecrets = validateClearSecretsInput(payload.clearSecrets);
       const catalog = await this.catalogEntries();
@@ -355,7 +355,8 @@ export class McpConfigurationService {
       if (!record(candidates)) return { ok: false, imported: [], errors: ['Expected mcpServers object'] };
       const snapshot = await this.snapshot(), servers = table(snapshot.values.mcpServers, 'mcpServers'), errors: string[] = [];
       for (const [name, config] of Object.entries(candidates)) {
-        if (!validServerName(name)) errors.push(name + ': invalid name');
+        if (name === dingTalkServer) errors.push('Configure DingTalk in the connector catalog');
+        else if (!validServerName(name)) errors.push(name + ': invalid name');
         else if (Object.hasOwn(servers, name)) {
           const conflict = importConflict(name, servers[name]!, config);
           if (conflict) errors.push(conflict);
@@ -390,6 +391,9 @@ export class McpConfigurationService {
     return this.run(async () => {
       const name = string(payload.name), config = structuredClone(payload.config === undefined ? {} : payload.config);
       const creating = mutation === 'create' || mutation === 'import';
+      if (name === dingTalkServer && (creating || mutation === 'update')) {
+        throw new Error('Configure DingTalk in the connector catalog');
+      }
       if (creating) { if (!name) throw new Error('name is required'); if (!validServerName(name)) throw new Error(NAME_ERROR); }
       if (mutation === 'toggle' && typeof payload.enabled !== 'boolean') throw new Error('enabled must be a boolean');
       // A workspace-scoped mutation writes the group's primary folder, the same
@@ -459,10 +463,16 @@ export class McpConfigurationService {
       const saved = await this.secretStore.allSavedSecretKeys();
       for (const [name, raw] of Object.entries(userServers)) {
         const keys = saved[name];
-        if (!keys || !enabled(raw) || Object.hasOwn(project, name) || Object.hasOwn(local, name)) continue;
+        if (!enabled(raw) || Object.hasOwn(project, name) || Object.hasOwn(local, name)) continue;
+        if (!keys && name !== dingTalkServer) continue;
         if (!hydrate) { protectedNames.add(name); continue; }
-        const secrets = await this.secretStore.getServerSecrets(name, object(raw));
-        if (keys.some(key => !Object.hasOwn(secrets, key))) {
+        const stored = await this.secretStore.getServerSecrets(name, object(raw));
+        let secrets: Record<string, string> | undefined = stored;
+        if (keys?.some(key => !Object.hasOwn(stored, key))) secrets = undefined;
+        else if (name === dingTalkServer) {
+          secrets = isDingTalkTarget(object(raw)) ? dingTalkLaunchSecrets(this.configRoot, stored) : undefined;
+        }
+        if (!secrets) {
           delete userServers[name];
           unavailable.push({ name, scope: 'user', reason: 'credentials-unavailable' });
           continue;

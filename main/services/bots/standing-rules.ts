@@ -875,6 +875,9 @@ export function classifyMcpToolStandingCategory(
   const action = match[2]!.trim().toLowerCase();
   if (!action) return null;
 
+  if (DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['dingtalk-docs']!.includes(trimmed.toLowerCase())) {
+    return { category: action === 'delete_event' ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };
+  }
   if (DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['wecom-docs']!.includes(trimmed.toLowerCase())) {
     const destructive = action === 'cancel_schedule' || action === 'overwrite_document';
     return { category: destructive ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };
@@ -1462,6 +1465,7 @@ function classifyCommand(command, depth) {
   return best;
 }
 
+const dingTalkWrites = new Set(${JSON.stringify(DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['dingtalk-docs'])});
 const wecomWrites = new Set(${JSON.stringify(DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['wecom-docs'])});
 function classifyMcpTool(toolName) {
   const trimmed = String(toolName || '').trim();
@@ -1469,6 +1473,9 @@ function classifyMcpTool(toolName) {
   if (!match) return null;
   const action = match[2].trim().toLowerCase();
   if (!action) return null;
+  if (dingTalkWrites.has(trimmed.toLowerCase())) {
+    return { category: action === 'delete_event' ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };
+  }
   if (wecomWrites.has(trimmed.toLowerCase())) {
     const destructive = action === 'cancel_schedule' || action === 'overwrite_document';
     return { category: destructive ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };

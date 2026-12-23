@@ -1,5 +1,10 @@
 // These actions require an explicit decision even under automatic grants.
 export const DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER: Readonly<Record<string, readonly string[]>> = {
+  'dingtalk-docs': [
+    'mcp__dingtalk-docs__create_event',
+    'mcp__dingtalk-docs__update_event',
+    'mcp__dingtalk-docs__delete_event',
+  ],
   'wecom-docs': [
     'mcp__wecom-docs__create_document',
     'mcp__wecom-docs__append_document',

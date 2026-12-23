@@ -361,6 +361,14 @@ test('Worker runtime guardrail enforces "drafting != sending/publishing", unlock
       KLAUS_BOT_UNATTENDED: '0',
     };
 
+    for (const action of ['create_event', 'update_event', 'delete_event', 'list_events', 'read_document']) {
+      const tool_name = 'mcp__dingtalk-docs__' + action;
+      const readOnly = action === 'list_events' || action === 'read_document';
+      const call = { tool_name, cwd: repoDir, session_id: workerId, tool_input: {} };
+      assert.equal(classifyMcpToolStandingCategory(tool_name)?.category ?? null,
+        readOnly ? null : action === 'delete_event' ? 'destructive_cleanup' : 'external_delivery');
+      assert.equal(runGuardSubprocess(guardScript, guardEnv, call).parsed?.decision ?? null, readOnly ? null : 'block');
+    }
     for (const action of ['create_document', 'append_document', 'overwrite_document', 'create_schedule', 'update_schedule', 'cancel_schedule', 'read_document', 'list_schedules']) {
       const tool_name = 'mcp__wecom-docs__' + action;
       const readOnly = action === 'read_document' || action === 'list_schedules';

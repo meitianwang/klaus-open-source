@@ -6,6 +6,7 @@ import type { SkillMarketEndpoint } from '../../skills-market/service';
 import { fetchExtensionText, PendingAcquisitions } from '../extensions/acquisition';
 import { atomicDocument, managedPath, optionalDocument } from '../extensions/file-store';
 import { object, errorMessage, type JsonObject } from '../service-types';
+import { dingTalkServer, validDingTalkCatalog } from './dingtalk';
 import { isWecomCatalogEntry, wecomServer } from './wecom';
 import { enabled, serverConfig, validServerName } from './entries';
 import type { McpConfigurationService } from './configuration';
@@ -22,6 +23,7 @@ export interface McpBuiltinDependencies {
 const cacheName = 'mcp-market-catalog.json';
 function clean(raw: unknown): JsonObject | undefined {
   const entry = object(raw), id = entry.id;
+  if (id === dingTalkServer && !validDingTalkCatalog(entry)) return undefined;
   if (id === wecomServer && !isWecomCatalogEntry(entry)) return undefined;
   if (typeof id !== 'string' || !validServerName(id) || id.length > 128 || !serverConfig(id, entry.config)) return undefined;
   for (const key of ['category', 'nameZh', 'nameEn', 'descZh', 'descEn', 'iconSvg', 'link', 'auth']) {

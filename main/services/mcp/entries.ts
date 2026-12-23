@@ -1,3 +1,4 @@
+import { dingTalkScript, dingTalkServer, isDingTalkTarget } from './dingtalk';
 import { isWecomTarget, wecomScript, wecomServer } from './wecom';
 import { join } from 'node:path';
 import { object, string, type JsonObject } from '../service-types';
@@ -29,6 +30,7 @@ const bundledServer = /^@klaus\/mcp-servers\/([a-z0-9-]+\.cjs)$/;
 /** Transport follows its declaration; a URL alone is an invalid stdio entry. */
 export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpServerRuntimeOptions): JsonObject | undefined {
   const entry = object(raw), transport = string(entry.type, 'stdio');
+  if (name === dingTalkServer && !isDingTalkTarget(entry)) return undefined;
   let protocol: 'auto' | '2026-07-28' | undefined;
   if (entry.protocol !== undefined) {
     if (entry.protocol !== 'auto' && entry.protocol !== '2026-07-28') return undefined;
@@ -39,6 +41,7 @@ export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpSer
   if (transport === 'stdio' && typeof entry.command === 'string') {
     const args = Array.isArray(entry.args) ? entry.args.filter((value): value is string => typeof value === 'string') : undefined;
     // The server name is part of each mandatory approval rule. Reject aliases.
+    if (args?.includes(dingTalkScript) && name !== dingTalkServer) return undefined;
     if (args?.includes(wecomScript) && (name !== wecomServer || !isWecomTarget(entry))) return undefined;
     if (entry.command.startsWith('@klaus/') && entry.command !== '@klaus/runtime-node') return undefined;
     if (args?.some(arg => arg.startsWith('@klaus/') && !bundledServer.test(arg))) return undefined;

@@ -1,6 +1,26 @@
 import { I18N } from './index'
 
 export const MCP_CONNECTOR_MESSAGES: Record<string, [string, string]> = {
+  dingtalk_operator: ['Your DingTalk identity', '本人钉钉身份'],
+  dingtalk_replace_identity: ['Replace identity (optional)', '更换本人身份（可选）'],
+  dingtalk_identity_type: ['Identifier type for new input', '本次输入的身份类型'],
+  dingtalk_unionId: ['unionId · No directory lookup', 'unionId（免查通讯录）'],
+  dingtalk_userId: ['UserId', '员工 UserId'],
+  dingtalk_mobile: ['Mobile number', '手机号'],
+  dingtalk_operator_hint: ['Enter the selected ID or mobile number', '填写所选类型的 ID 或手机号'],
+  dingtalk_client_id: ['Client ID', '应用 ID（Client ID）'],
+  dingtalk_client_secret: ['Client Secret', '应用密钥（Client Secret）'],
+  dingtalk_client_id_hint: ['Optional with DingTalk chat', '已配置钉钉聊天通道可留空'],
+  dingtalk_client_secret_hint: ['Enter the matching secret if using a separate app', '使用独立应用时填写对应密钥'],
+  dingtalk_credentials_guide: [
+    'Leave both app fields blank on setup to use DingTalk chat. To use another app, fill in both. Clear both saved fields to switch back.',
+    '首次配置时，两个应用字段留空即可复用钉钉聊天通道。使用独立应用请同时填写两项。清空两项已保存的凭据可切回复用。',
+  ],
+  dingtalk_permissions: ['Required app permissions', '应用所需权限'],
+  dingtalk_permissions_guide: [
+    'Ask an admin to grant Calendar.Event.Read and Calendar.Event.Write for events, Wiki.Workspace.Read and Wiki.Node.Read for browsing, Storage.File.Read for document blocks and Document.WorkspaceDocument.Read to open document links. UserId needs qyapi_get_member. Mobile lookup also needs qyapi_get_member_by_mobile. Republish the app after changes.',
+    '请管理员在钉钉开放平台开通日程读写 Calendar.Event.Read 和 Calendar.Event.Write、知识库浏览 Wiki.Workspace.Read 和 Wiki.Node.Read、文档块读取 Storage.File.Read。通过链接读文档还需 Document.WorkspaceDocument.Read。用 UserId 需开通 qyapi_get_member，用手机号还需 qyapi_get_member_by_mobile。修改后请重新发布应用。',
+  ],
   wecom_bot_id: ['Bot ID', '机器人 ID（Bot ID）'],
   wecom_bot_secret: ['Secret', '机器人密钥（Secret）'],
   wecom_bot_id_hint: ['Enter the smart bot ID', '填写智能机器人的 Bot ID'],

@@ -1,3 +1,4 @@
+import { dingTalkCatalog, dingTalkServer } from './dingtalk';
 import { wecomKeys, wecomScript, wecomServer } from './wecom';
 import { safeStorage } from 'electron';
 import { createHash } from 'node:crypto';
@@ -468,6 +469,7 @@ export async function loadKnownCatalogEntries(
     if (typeof item.id === 'string') map.set(item.id, item);
   }
   // A stale or malformed catalog must never downgrade either bot credential.
+  map.set(dingTalkServer, dingTalkCatalog);
   map.set(wecomServer, {
     id: wecomServer,
     config: { command: '@klaus/runtime-node', args: [wecomScript] },
