@@ -91,6 +91,28 @@ describe('activity command result metadata', () => {
 })
 
 describe('activity text and accessibility', () => {
+  test('script rows describe the work and keep code inside the disclosure', () => {
+    const args = { code: 'findDuplicates(rows)', description: '  检查表格中的重复项  ' }
+    const script = tool({ toolName: 'REPL', args })
+    const collapsed = render(script, false, 'zh')
+    expect(collapsed).toContain('已完成 · 检查表格中的重复项')
+    expect(collapsed).not.toMatch(/repl|findDuplicates/i)
+    expect(render(script, true, 'zh')).toContain(args.code)
+    const presentation = activityToolPresentation(script)
+    expect(activityToolSummary(presentation, 'running', false, 'zh')).toBe('进行中 · 检查表格中的重复项')
+    expect(activityToolSummary(presentation, 'error', false, 'zh')).toBe('执行失败 · 检查表格中的重复项')
+    expect(activityToolSummary(presentation, 'interrupted', false, 'zh')).toBe('已停止 · 检查表格中的重复项')
+    expect(activityToolSummary(presentation, 'skipped', false, 'zh')).toBe('已跳过 · 检查表格中的重复项')
+    expect(activityToolSummary(presentation, 'awaiting-approval', false, 'zh')).toBe('等待批准 · 检查表格中的重复项')
+  })
+
+  test('script rows without a description identify the action without printing code', () => {
+    const script = tool({ toolName: 'functions.REPL', args: { code: 'findDuplicates(rows)' } })
+    expect(render(script, false, 'zh')).toContain('已运行脚本')
+    expect(render(script)).toContain('Ran script')
+    expect(render(script)).not.toContain('findDuplicates')
+  })
+
   test('Chinese search rows keep the active and completed location wording distinct', () => {
     const presentation = activityToolPresentation(tool({ toolName: 'grep', args: { pattern: 'needle', path: 'apps/tauri' } }))
     expect(activityToolSummary(presentation, 'running', false, 'zh')).toBe('正在 apps/tauri 中搜索“needle”')

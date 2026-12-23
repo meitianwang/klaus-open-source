@@ -5,7 +5,7 @@ export interface SemanticActivity {
   action: string
   icon: string
   target: string
-  category: 'browser' | 'web' | 'memory' | 'design' | 'diagram' | 'video' | 'dependencies' | 'schedule' | 'friend' | 'orchestration'
+  category: 'browser' | 'web' | 'memory' | 'design' | 'diagram' | 'video' | 'dependencies' | 'schedule' | 'friend' | 'orchestration' | 'script'
   /** For a friend send: what kind of message it was, or that the owner chose not to send it. */
   friendOutcome?: 'request' | 'notice' | 'reply' | 'progress' | 'question' | 'declined'
 }
@@ -69,6 +69,7 @@ export function unwrapIndirectToolCall(toolName: string, input?: unknown): Unwra
 
 type ActionText = [icon: string, chinese: string, active: string, completed: string, verb: string]
 const ACTIONS: Record<string, ActionText> = {
+  repl: ['tool-bash', '运行脚本', 'Running script', 'Ran script', 'run script'],
   orchestrate_execution: ['tool-agent', '执行阶段', 'Running stage', 'Completed stage', 'run stage'],
   web_search: ['tool-web', '搜索网页', 'Searching the web', 'Searched the web', 'search the web'],
   web_fetch: ['tool-web', '读取网页', 'Reading webpage', 'Read webpage', 'read webpage'],
@@ -291,6 +292,10 @@ export function semanticActivity(toolName: string, input?: unknown, output?: str
   if (name === 'webfetch' || name === 'fetch_url') name = 'web_fetch'
   if (!Object.hasOwn(ACTIONS, name)) return null
   const args = activityRecord(input)
+  if (name === 'repl') {
+    const description = typeof args.description === 'string' ? args.description.trim().replace(/\s+/g, ' ') : ''
+    return { action: name, icon: ACTIONS[name][0], category: 'script', target: description.slice(0, 120) }
+  }
   if (name === 'browser_tabs') {
     if (args.action === 'new') name = 'browser_new_tab'
     else if (args.action === 'close' || args.action === 'finalize') name = 'browser_close'
@@ -336,6 +341,15 @@ export function semanticActivity(toolName: string, input?: unknown, output?: str
       : FRIEND_TOOLS.has(name) ? 'friend' : name === 'save_memory' ? 'memory' : 'dependencies' }
 }
 
+const SCRIPT_STATUS: Record<string, [zh: string, en: string]> = {
+  running: ['进行中', 'In progress'],
+  done: ['已完成', 'Completed'],
+  error: ['执行失败', 'Failed'],
+  interrupted: ['已停止', 'Stopped'],
+  skipped: ['已跳过', 'Skipped'],
+  'awaiting-approval': ['等待批准', 'Awaiting approval'],
+}
+
 const FRIEND_DONE_LABELS: Record<NonNullable<SemanticActivity['friendOutcome']>, [zh: string, en: string]> = {
   request: ['已向 {name} 发送请求', 'Sent a request to {name}'],
   notice: ['已通知 {name}', 'Notified {name}'],
@@ -347,6 +361,10 @@ const FRIEND_DONE_LABELS: Record<NonNullable<SemanticActivity['friendOutcome']>,
 
 export function semanticActivityLabel(activity: SemanticActivity, state: string, locale: string): string {
   const [, zh, active, completed, verb] = ACTIONS[activity.action]
+  if (activity.category === 'script' && activity.target) {
+    const [chinese, english] = SCRIPT_STATUS[state] ?? SCRIPT_STATUS.done
+    return `${locale.startsWith('zh') ? chinese : english} · ${activity.target}`
+  }
   if (activity.friendOutcome && activity.target && (state === 'done' || activity.friendOutcome === 'declined')) {
     const [chinese, english] = FRIEND_DONE_LABELS[activity.friendOutcome]
     return (locale.startsWith('zh') ? chinese : english).replace('{name}', activity.target)

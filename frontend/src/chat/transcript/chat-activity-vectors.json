@@ -1178,6 +1178,25 @@
       "iconTool": "mcp__browser-use__screenshot"
     },
     {
+      "name": "script-summary-shows-the-described-work",
+      "tools": [
+        {
+          "toolName": "read",
+          "args": { "path": "/rows.csv" }
+        },
+        {
+          "toolName": "REPL",
+          "args": {
+            "description": "Check for duplicate rows",
+            "code": "findDuplicates(rows)"
+          }
+        }
+      ],
+      "en": "Read files, completed · Check for duplicate rows",
+      "zh": "已读取文件，已完成 · Check for duplicate rows",
+      "iconTool": "read"
+    },
+    {
       "name": "repl-mcp-is-command-source",
       "tools": [
         {
