@@ -3209,6 +3209,10 @@ void (async () => {
       await f.enable();
       const boot = await f.request('GET', '/api/mobile/bootstrap');
       assert.equal(boot.status, 200);
+      assert.equal(object(boot.body.features).botNotificationPolicy, 1);
+      assert.equal(object(boot.body.features).botStandingRules, 1);
+      assert.equal(object(boot.body.features).botFollowupChecks, 1);
+      assert.equal(object(boot.body.features).botAutomationRunNow, 1);
       assert.equal(object(boot.body.features).draftPolish, 1);
       assert.equal(object(boot.body.features).goalControl, 1);
       assert.equal(object(boot.body.features).sessionRecovery, 1);
