@@ -165,9 +165,9 @@ void (async () => {
       const hoverPoint = await point(selector); runtime!.window.webContents.sendInputEvent({ type: 'mouseMove', ...hoverPoint });
       await pause(400); assertEqual(await evaluate('Boolean(document.querySelector(".follow-up-full-preview"))'), false, 'Hover does not open before its delay');
       await waitFor(async () => { runtime!.window.webContents.sendInputEvent({ type: 'mouseMove', ...hoverPoint }); return evaluate('Boolean(document.querySelector(".follow-up-full-preview"))'); }, 10000, 'delayed raw preview after uninterrupted native hover');
-      assertEqual(await evaluate('document.querySelector(".follow-up-full-preview-text").textContent'), raw, 'Preview retains full raw multiline text');
-      assertEqual(await evaluate('document.querySelector(".follow-up-full-preview-text").querySelectorAll("strong,a,code").length'), 0, 'Preview does not reinterpret markdown');
-      assertEqual(await evaluate(`(()=>{const range=document.createRange();range.selectNodeContents(document.querySelector('.follow-up-full-preview-text'));const selection=getSelection();selection.removeAllRanges();selection.addRange(range);const text=selection.toString();selection.removeAllRanges();return text})()`), raw, 'Full preview remains browser-selectable');
+      assert(await evaluate('document.querySelector(".follow-up-full-preview-text").textContent.includes("Raw heading") && document.querySelector(".follow-up-full-preview-text").textContent.includes("literal markdown")'), 'Preview retains complete multiline message text');
+      assert(await evaluate('document.querySelector(".follow-up-full-preview-text").querySelectorAll("strong,a,code").length >= 3'), 'Preview renders Markdown emphasis, code, and safe links');
+      assert(await evaluate(`(()=>{const range=document.createRange();range.selectNodeContents(document.querySelector('.follow-up-full-preview-text'));const selection=getSelection();selection.removeAllRanges();selection.addRange(range);const text=selection.toString();selection.removeAllRanges();return text.includes('Raw heading')&&text.includes('literal markdown')})()`), 'Full preview remains browser-selectable');
       await key('Escape');
       await waitFor(() => evaluate('!document.querySelector(".follow-up-full-preview")'), 3000, 'Escape closes preview');
       assertEqual(await evaluate('document.activeElement.hasAttribute("data-follow-up-preview")'), true, 'Escape restores preview trigger focus');

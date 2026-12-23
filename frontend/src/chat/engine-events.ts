@@ -428,6 +428,7 @@ export interface RustQueueSnapshotItem {
   message?: {
     uuid?: string
     delivery?: 'user' | 'delegation'
+    displayMetadata?: Record<string, unknown> | null
     value?: unknown
     mode?: string
     priority?: string

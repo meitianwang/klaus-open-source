@@ -4,6 +4,7 @@ import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-
 import { restrictToVerticalAxis, restrictToFirstScrollableAncestor } from '@dnd-kit/modifiers'
 import { CSS } from '@dnd-kit/utilities'
 import { QueueMessagePreview } from './queue-message-preview'
+import { collapseQueuePreviewLine } from './follow-up-line-collapse'
 import { createPortal } from 'react-dom'
 import { mountRetainedIsland, useRetainedOpenState } from './retained-island'
 import { createRoot } from 'react-dom/client'
@@ -44,6 +45,8 @@ export interface FollowUpRow {
    */
   preview: string
   fullText?: string
+  /** True when hover/focus full-message popovers are suppressed (e.g. background status rows). */
+  previewDisabled?: boolean
   composerReferences?: ComposerReferenceToken[]
   /** What to show when there is no text: a paste preview or an attachment count. */
   summary: string
@@ -600,26 +603,40 @@ export function QueueRow({ row, handlers, drag, reorderable, queueingEnabled, se
             as literal asterisks makes the row harder to recognise at a glance. The
             pipeline escapes raw HTML, so the text stays inert. A row with no words
             of its own shows the attachment summary instead. */}
-        <QueueMessagePreview text={row.fullText ?? row.preview} summary={row.summaryOnly ? row.summary : row.preview}
-          disabled={!!drag.dragId}>
-        {row.summaryOnly ? (
-          <span
-            className="composer-status-row-title follow-up-queue-preview is-summary"
-            {...pausedTip(row)}
-          >
-            {row.summary}
+        {row.previewDisabled ? (
+          <span className="follow-up-preview-trigger composer-status-row-title">
+            <span
+              className="composer-status-row-title follow-up-queue-preview is-summary"
+              {...pausedTip(row)}
+            >
+              {row.summaryOnly ? row.summary : collapseQueuePreviewLine(row.preview)}
+            </span>
           </span>
-        ) : (
-          <RawHtml
-            tag="span"
-            className="composer-status-row-title follow-up-queue-preview follow-up-queue-markdown"
-            html={renderReferencePreview(row.preview, row.composerReferences, text => renderMarkdownHtml(text, sessionId).replace(/<a\b[^>]*>/g, '<span>').replace(/<\/a>/g, '</span>'), reference =>
-              (window as any).renderComposerReferencePillHtml?.(reference)
-              || `<span class="slash-pill composer-reference-pill">${reference.kind === 'browser-tab' ? browserTabIconHtml(reference.browserTab?.faviconUrl, 'slash-pill-icon') : ''}<span class="slash-pill-label">${escapeHtml(reference.name)}</span></span>`)}
-            {...pausedTip(row)}
-          />
-        )}
-        </QueueMessagePreview>
+        ) : (() => {
+          const inlinePreview = row.summaryOnly ? '' : collapseQueuePreviewLine(row.preview)
+          return (
+            <QueueMessagePreview text={row.fullText ?? row.preview} summary={row.summaryOnly ? row.summary : inlinePreview}
+              sessionId={sessionId} disabled={!!drag.dragId}>
+            {row.summaryOnly ? (
+              <span
+                className="composer-status-row-title follow-up-queue-preview is-summary"
+                {...pausedTip(row)}
+              >
+                {row.summary}
+              </span>
+            ) : (
+              <RawHtml
+                tag="span"
+                className="composer-status-row-title follow-up-queue-preview follow-up-queue-markdown"
+                html={renderReferencePreview(inlinePreview, row.composerReferences, text => renderMarkdownHtml(text, sessionId).replace(/<a\b[^>]*>/g, '<span>').replace(/<\/a>/g, '</span>'), reference =>
+                  (window as any).renderComposerReferencePillHtml?.(reference)
+                  || `<span class="slash-pill composer-reference-pill">${reference.kind === 'browser-tab' ? browserTabIconHtml(reference.browserTab?.faviconUrl, 'slash-pill-icon') : ''}<span class="slash-pill-label">${escapeHtml(reference.name)}</span></span>`)}
+                {...pausedTip(row)}
+              />
+            )}
+            </QueueMessagePreview>
+          )
+        })()}
         {!row.readOnly || row.removable ? <span className="composer-status-row-actions">
           {!row.readOnly && !row.dispatching ? <>
           <button

@@ -1,11 +1,66 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { RawHtml } from '../../components/RawHtml'
+import { renderMarkdownHtml } from '../markdown'
 
-/** A nonmodal, selectable preview that remains open while reading or copying. */
-export function QueueMessagePreview({ text, summary, children, disabled }: {
+const DANGEROUS_ELEMENTS_RE = /<(script|iframe|object|embed|style)\b[^>]*>[\s\S]*?<\/\1>|<(script|iframe|object|embed|style)\b[^>]*\/?>/gi
+const INLINE_EVENT_ATTR_RE = /\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi
+const ANCHOR_TAG_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi
+const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+const SAFE_LINK_PROTOCOL_RE = /^(?:https?:\/\/|mailto:)/i
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : ''
+    })
+    .replace(/&#(\d+);?/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : ''
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n')
+    .replace(/&amp;/gi, '&')
+}
+
+function escapeAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * Render full queued Markdown for the detail popover, reusing the shared session
+ * Markdown pipeline while enforcing strict link/HTML sanitization and wrapping
+ * tables in horizontal scroll containers so wide tables never overflow the card.
+ */
+export function renderQueuePreviewMarkdownHtml(source: string, sessionId?: string): string {
+  const rawHtml = renderMarkdownHtml(source, sessionId)
+  const stripped = rawHtml
+    .replace(DANGEROUS_ELEMENTS_RE, '')
+    .replace(INLINE_EVENT_ATTR_RE, '')
+    .replace(ANCHOR_TAG_RE, (_full, attrs: string, inner: string) => {
+      const hrefMatch = HREF_ATTR_RE.exec(attrs)
+      const rawHref = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim()
+      const normalizedHref = decodeBasicHtmlEntities(rawHref).replace(/[\u0000-\u0020\u007f]+/g, '')
+      if (!SAFE_LINK_PROTOCOL_RE.test(normalizedHref)) {
+        return `<span class="follow-up-preview-inert-link">${inner}</span>`
+      }
+      const cleanHref = decodeBasicHtmlEntities(rawHref).trim()
+      return `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer">${inner}</a>`
+    })
+
+  return stripped
+    .replace(/<table(?=\s|>)/gi, '<div class="follow-up-preview-table-wrap"><table')
+    .replace(/<\/table>/gi, '</table></div>')
+}
+
+/** A nonmodal, selectable Markdown preview that remains open while reading or copying. */
+export function QueueMessagePreview({ text, summary, sessionId, children, disabled }: {
   text: string
   summary: string
+  sessionId?: string
   children: ReactNode
   disabled: boolean
 }) {
@@ -17,6 +72,10 @@ export function QueueMessagePreview({ text, summary, children, disabled }: {
   const restoringFocus = useRef(false)
   const [open, setOpen] = useState(false)
   const fullText = text.trim() ? text : summary
+  const previewHtml = useMemo(
+    () => (open ? renderQueuePreviewMarkdownHtml(fullText, sessionId) : ''),
+    [open, fullText, sessionId],
+  )
   const cancel = () => { clearTimeout(timer.current); timer.current = undefined }
   const available = () => !!trigger.current && !disabled && !!fullText
     && (fullText !== summary || fullText.includes('\n') || trigger.current.scrollWidth > trigger.current.clientWidth
@@ -49,16 +108,17 @@ export function QueueMessagePreview({ text, summary, children, disabled }: {
     const panel = content.current
     const anchor = trigger.current.getBoundingClientRect()
     const rightLimit = effectiveViewportRight(anchor.left)
-    const width = Math.min(432 + 40, Math.max(240, rightLimit - 32))
+    const width = Math.min(520, Math.max(240, rightLimit - 32))
     panel.style.width = `${width}px`
-    const above = anchor.top - 30, below = window.innerHeight - anchor.bottom - 30
+    const above = anchor.top - 24, below = window.innerHeight - anchor.bottom - 24
     const placeAbove = above >= 180 || above >= below
-    panel.style.maxHeight = `${Math.max(40, placeAbove ? above : below)}px`
+    const maxAvailableHeight = Math.max(40, placeAbove ? above : below)
+    panel.style.maxHeight = `${Math.min(440, maxAvailableHeight)}px`
     const rect = panel.getBoundingClientRect()
     panel.style.left = `${Math.max(16, Math.min(anchor.left, rightLimit - rect.width - 16))}px`
     panel.style.top = `${Math.max(16, Math.min(window.innerHeight - rect.height - 16,
       placeAbove ? anchor.top - rect.height - 14 : anchor.bottom + 14))}px`
-  }, [open, fullText])
+  }, [open, fullText, previewHtml])
 
   useEffect(() => {
     if (!open) return
@@ -135,7 +195,7 @@ export function QueueMessagePreview({ text, summary, children, disabled }: {
     {open && typeof document !== 'undefined' ? createPortal(
       <div ref={content} id={id} role="dialog" aria-modal="false" aria-label={fullText}
         tabIndex={-1} className="follow-up-full-preview" onPointerEnter={cancel} onPointerLeave={event => { exitPoint.current = { x: event.clientX, y: event.clientY, from: 'content' }; scheduleClose() }}>
-        <div className="follow-up-full-preview-text">{fullText}</div>
+        <RawHtml tag="div" className="follow-up-full-preview-text follow-up-full-preview-md" html={previewHtml} />
       </div>, document.body,
     ) : null}
   </>

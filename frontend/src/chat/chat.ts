@@ -14186,10 +14186,8 @@ function renderQueueInto(api: FollowUpQueueApi | null, sessionId: string | null)
   const banner = engineRows.length > 0 && !runningSessions.has(sessionId || '') ? tt('follow_up_engine_pending_header')
     : snapshot?.interrupted && rows.length > 0 ? tt('follow_up_interrupted_header') : null
   api.render([...engineRows.map(row => ({ id: `engine:${row.id}`, readOnly: true, removable: row.removable, mutationPending: clientQueueMutationPending(sessionId || '', `engine:${row.id}`), paused: false,
-    pausedTitle: '', pausedDetail: '', dispatching: row.reserved, preview: row.text,
-    // A quote-only engine row has no request text of its own; count its selections
-    // with the same label a client row uses, instead of rendering nothing.
-    summary: row.summaryOnly ? ttCount('follow_up_summary_selections', row.selectionCount || 0) : '',
+    pausedTitle: '', pausedDetail: '', dispatching: row.reserved, preview: row.text, fullText: row.fullText, previewDisabled: row.previewDisabled,
+    summary: row.summary ?? (row.summaryOnly ? ttCount('follow_up_summary_selections', row.selectionCount || 0) : ''),
     summaryOnly: !!row.summaryOnly, thumbnail: null })), ...rows.map((row) => {
     const mutationPending = clientQueueMutationPending(sessionId || '', row.id)
     // The host only sends `pausedReason` for a genuine delivery failure — a row
@@ -14212,7 +14210,7 @@ function renderQueueInto(api: FollowUpQueueApi | null, sessionId: string | null)
       dispatching: row.dispatching,
       unconfirmed: row.unconfirmed || row.item.followUpState === 'unconfirmed',
       preview: content.text,
-      fullText: typeof row.item.displayText === 'string' ? row.item.displayText : content.text,
+      fullText: typeof row.item.displayText === 'string' ? row.item.displayText : (content.fullText ?? content.text),
       composerReferences: queuedComposerReferences(row.item, content.text),
       summary: content.summary,
       summaryOnly: content.summaryOnly,

@@ -2456,9 +2456,52 @@ body.artifacts-open .welcome-composer-slot {
 .follow-up-warning .composer-status-row-icon { color: var(--warning); }
 .follow-up-preview-trigger { appearance: none; border: 0; background: transparent; font: inherit; line-height: 20px; padding: 4px 0; text-align: start; cursor: default; display: block; }
 .follow-up-preview-trigger:focus-visible { outline: 2px solid var(--input-focus); outline-offset: -2px; border-radius: 4px; }
-.follow-up-preview-trigger > .follow-up-queue-preview { display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.follow-up-full-preview { position: fixed; z-index: 1250; padding: 20px; border: .5px solid var(--border); border-radius: 25px; background: var(--bg-elevated); color: var(--fg); box-shadow: var(--shadow-md); overflow: auto; overscroll-behavior: contain; user-select: text; font: 14px/1.625 var(--font); }
-.follow-up-full-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.follow-up-preview-trigger > .follow-up-queue-preview { display: block; width: 100%; max-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-up-full-preview {
+  position: fixed;
+  z-index: 1250;
+  box-sizing: border-box;
+  max-width: calc(100vw - 32px);
+  padding: 16px 18px;
+  border: .5px solid var(--border);
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: var(--shadow-md);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  font: 13.5px/1.56 var(--font);
+}
+.follow-up-full-preview-text { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.follow-up-preview-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.follow-up-preview-table-wrap:first-child { margin-top: 0; }
+.follow-up-preview-table-wrap:last-child { margin-bottom: 0; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) .follow-up-preview-table-wrap > table {
+  margin: 0;
+  width: 100%;
+  min-width: max-content;
+  border: 0;
+}
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) .follow-up-preview-table-wrap :is(th, td) {
+  border-top: 0;
+  border-left: 0;
+}
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) .follow-up-preview-table-wrap :is(th, td):last-child {
+  border-right: 0;
+}
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) .follow-up-preview-table-wrap tbody tr:last-child :is(th, td) {
+  border-bottom: 0;
+}
+.follow-up-preview-inert-link { color: var(--fg-secondary); text-decoration: underline; }
 .follow-up-queue-inner[data-dragging="true"] .follow-up-preview-trigger { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .follow-up-queue-slot { transition: none; } }
 .follow-up-queue-item.is-dragging { opacity: 0.58; }
@@ -2494,12 +2537,24 @@ body.artifacts-open .welcome-composer-slot {
    h1 is a two-em block that stretched the row into a five-line wall. Inline
    elements are left alone so code keeps its own size and strong keeps its weight. */
 .follow-up-queue-markdown,
-.follow-up-queue-markdown :is(h1, h2, h3, h4, h5, h6, p, blockquote, ul, ol, li, pre, table, div) {
+.follow-up-queue-markdown :is(h1, h2, h3, h4, h5, h6, p, blockquote, ul, ol, li, pre, table, thead, tbody, tfoot, tr, th, td, caption, figure, details, summary, div) {
   display: inline;
   margin: 0;
+  padding: 0;
+  border: 0;
   font-size: inherit;
   font-weight: inherit;
   line-height: inherit;
+}
+.follow-up-queue-markdown :is(th, td)::after {
+  content: " ";
+}
+.follow-up-queue-markdown :is(hr, br, img, .md-media-figures) {
+  display: none;
+}
+.follow-up-queue-markdown .katex-display {
+  display: inline;
+  margin: 0;
 }
 .follow-up-queue-markdown code {
   font-family: var(--font-mono);
@@ -2662,78 +2717,80 @@ The "Queue paused" header is separated from the rows under it. */
 .msg-group.user .sent-user-stack .msg.user:has(.msg-user-md) {
   white-space: normal;
 }
-.msg.user .msg-user-md {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) {
   white-space: normal;
   overflow-wrap: anywhere;
   color: var(--fg);
   font-size: var(--text-body);
   line-height: 1.56;
 }
-.msg.user .msg-user-md > :first-child { margin-top: 0 !important; }
-.msg.user .msg-user-md > :last-child { margin-bottom: 0 !important; }
-.msg.user .msg-user-md p { margin: 0 0 6px; }
-.msg.user .msg-user-md > p + p { margin-top: 7px; }
-.msg.user .msg-user-md :is(h1, h2, h3, h4, h5, h6) {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) > :first-child { margin-top: 0 !important; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) > :last-child { margin-bottom: 0 !important; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) p { margin: 0 0 6px; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) > p + p { margin-top: 7px; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(h1, h2, h3, h4, h5, h6) {
   margin: 10px 0 4px;
   font-weight: var(--weight-semibold);
   color: var(--fg);
   line-height: 1.38;
 }
-.msg.user .msg-user-md h1 { font-size: 1.07em; }
-.msg.user .msg-user-md h2 { font-size: 1.02em; }
-.msg.user .msg-user-md :is(h3, h4, h5, h6) { font-size: 0.98em; }
-.msg.user .msg-user-md strong { font-weight: var(--weight-semibold); }
-.msg.user .msg-user-md :is(ul, ol) {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) h1 { font-size: 1.07em; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) h2 { font-size: 1.02em; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(h3, h4, h5, h6) { font-size: 0.98em; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) strong { font-weight: var(--weight-semibold); }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(ul, ol) {
   margin: 4px 0 6px;
   padding-left: 1.38em;
 }
-.msg.user .msg-user-md li {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) li {
   margin: 2px 0;
   padding-inline-start: 0.18em;
 }
-.msg.user .msg-user-md li > p { margin: 0 0 3px; }
-.msg.user .msg-user-md li > p:last-child { margin-bottom: 0; }
-.msg.user .msg-user-md blockquote {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) li > p { margin: 0 0 3px; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) li > p:last-child { margin-bottom: 0; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) blockquote {
   border-left: 2.5px solid color-mix(in srgb, var(--fg) 22%, transparent);
   padding-left: 10px;
   margin: 6px 0;
   color: var(--fg-secondary);
 }
-.msg.user .msg-user-md hr {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) hr {
   border: 0;
   border-top: 1px solid var(--border);
   margin: 8px 0;
 }
-.msg.user .msg-user-md table {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) table {
   border-collapse: collapse;
   margin: 6px 0;
   font-size: var(--text-small);
   width: 100%;
 }
-.msg.user .msg-user-md :is(th, td) {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(th, td) {
   border: 1px solid var(--border);
-  padding: 4px 8px;
+  padding: 5px 10px;
   text-align: left;
 }
-.msg.user .msg-user-md th {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(th, td)[align="center"] { text-align: center; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) :is(th, td)[align="right"] { text-align: right; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) th {
   background: color-mix(in srgb, var(--fg) 5%, transparent);
   font-weight: var(--weight-semibold);
 }
-.msg.user .msg-user-md a {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) a {
   color: var(--text-accent);
   color: color-mix(in srgb, var(--text-accent) 80%, var(--fg) 20%);
   font-weight: var(--weight-medium);
   text-decoration: none;
   cursor: pointer;
 }
-.msg.user .msg-user-md a:hover {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) a:hover {
   text-decoration-line: underline;
   text-decoration-style: dashed;
   text-decoration-color: currentColor;
   text-decoration-thickness: 0.5px;
   text-underline-offset: 2px;
 }
-.msg.user .msg-user-md code:not(pre code) {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) code:not(pre code) {
   background: color-mix(in srgb, var(--fg) 6.5%, var(--bg) 93.5%);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 10%, transparent);
   padding: 1px 5px;
@@ -2742,7 +2799,7 @@ The "Queue paused" header is separated from the rows under it. */
   font-size: var(--code-font-size);
   font-weight: var(--weight-normal);
 }
-.msg.user .msg-user-md pre {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) pre {
   background: color-mix(in srgb, var(--bg) 74%, var(--code-bg) 26%);
   border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
   color: var(--fg);
@@ -2755,9 +2812,9 @@ The "Queue paused" header is separated from the rows under it. */
   margin: 6px 0;
   position: relative;
 }
-.msg.user .msg-user-md .code-block { margin: 6px 0; }
-.msg.user .msg-user-md pre code,
-.msg.user .msg-user-md pre code.hljs {
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) .code-block { margin: 6px 0; }
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) pre code,
+:is(.msg.user .msg-user-md, .follow-up-full-preview-md) pre code.hljs {
   background: transparent !important;
   box-shadow: none !important;
   color: var(--fg) !important;
@@ -2952,59 +3009,59 @@ The "Queue paused" header is separated from the rows under it. */
   background: transparent !important;
   color: var(--fg) !important;
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-comment,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-code,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-formula,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-quote {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-comment,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-code,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-formula,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-quote {
   color: var(--fg-tertiary);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-doctag,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-keyword,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta .hljs-keyword,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-template-tag,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-type,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-variable.language_ {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-doctag,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-keyword,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta .hljs-keyword,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-template-tag,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-type,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-variable.language_ {
   color: var(--syntax-keyword);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.class_,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.class_.inherited__,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.function_,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-name,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-section {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.class_,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.class_.inherited__,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-title.function_,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-name,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-section {
   color: var(--syntax-type);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-attr,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-attribute,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-literal,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-number,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-variable,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-attr,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-class,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-id {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-attr,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-attribute,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-literal,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-number,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-variable,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-attr,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-class,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-selector-id {
   color: var(--syntax-number);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-operator,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-punctuation,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-tag {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-operator,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-punctuation,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-tag {
   color: var(--syntax-operator);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-regexp,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-string,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta .hljs-string {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-regexp,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-string,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-meta .hljs-string {
   color: var(--syntax-string);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-built_in,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-symbol,
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-property {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-built_in,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-symbol,
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-property {
   color: var(--syntax-property);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-addition {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-addition {
   color: var(--theme-diff-added);
   background-color: var(--theme-diff-added-bg);
 }
-:is(.msg.assistant, .msg.user .msg-user-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-deletion {
+:is(.msg.assistant, .msg.user .msg-user-md, .follow-up-full-preview-md, .friend-card-body .md, .friend-agent-followup .md) .hljs-deletion {
   color: var(--theme-diff-removed);
   background-color: var(--theme-diff-removed-bg);
 }

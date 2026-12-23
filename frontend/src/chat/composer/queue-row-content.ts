@@ -10,6 +10,7 @@
 // The media URL resolver is injected so this module stays free of `window` and can
 // be exercised in a plain unit test.
 import { ttCount } from '../../app/i18n'
+import { collapseQueuePreviewLine } from './follow-up-line-collapse'
 import { normalizeComposerReferences, type ComposerReferenceToken } from './reference-token'
 
 const tt = (key: string): string => (window as any).tt?.(key) || key
@@ -50,10 +51,12 @@ export function queuedComposerReferences(item: QueuedRowSource | null | undefine
 
 export interface QueuedRowContent {
   /**
-   * The row's own text, when it has any. Rendered as markdown by the caller: the
-   * pipeline escapes raw HTML, so a queued `<script>` stays inert text.
+   * The row's single-line preview text, when it has any. Rendered as markdown by the
+   * caller: the pipeline escapes raw HTML, so a queued `<script>` stays inert text.
    */
   text: string
+  /** Complete untrimmed multi-line text preserved for the hover/focus preview popover. */
+  fullText?: string
   /**
    * Shown instead of `text` when the row carries no words of its own — a count of
    * selections or images, or the preview of a large paste.
@@ -125,7 +128,7 @@ export function queuedRowContent(
   const thumbnail = queuedRowThumbnail(item, options.resolveMediaUrl)
 
   if (text) {
-    return { text, summary: '', summaryOnly: false, thumbnail }
+    return { text: collapseQueuePreviewLine(text), fullText: text, summary: '', summaryOnly: false, thumbnail }
   }
 
   // A large paste has no displayable text by design (that is why it became a
