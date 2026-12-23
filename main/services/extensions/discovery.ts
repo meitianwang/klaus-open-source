@@ -11,6 +11,9 @@ import { hookInitFromRow, type HookRow } from './hooks-state';
 export const HOOK_EVENTS = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStop', 'PreCompact', 'PostCompact', 'Notification', 'SubagentStart', 'Setup', 'TaskCreated', 'TaskCompleted', 'WorktreeCreate', 'WorktreeRemove'];
 const PERMISSION_MODES = ['default', 'plan', 'acceptEdits', 'bypassPermissions', 'dontAsk'];
 export const DEFAULT_EXTENSION_SCAN_TIMEOUT_MS = 30_000;
+const DEFAULT_ROOT_SCAN_BUDGET_CAP_MS = 10_000;
+const DEFAULT_FILE_SCAN_BUDGET_CAP_MS = 2_000;
+const DEFAULT_BUNDLED_SKILLS_RESERVE_CAP_MS = 5_000;
 const SCAN_TIMEOUT = Symbol('extension-scan-timeout');
 
 /**
@@ -47,7 +50,15 @@ export function resolveSkillInvocationMode(
   return parseSkillModeOverride(rawPreference) ?? (frontmatterDisableModelInvocation ? 'manual' : 'auto');
 }
 
+function splitBudgetMs(remainingMs: number, remainingItems: number, capMs: number): number {
+  if (remainingMs <= 0 || remainingItems <= 0) return 0;
+  if (remainingItems === 1) return Math.min(remainingMs, capMs);
+  return Math.min(capMs, Math.max(1, Math.floor(remainingMs / remainingItems)));
+}
+
 async function withScanDeadline<T>(promise: Promise<T>, deadlineAt: number): Promise<T | typeof SCAN_TIMEOUT> {
+  // Suppress unhandled rejection if the underlying I/O promise rejects after the deadline fires.
+  void promise.then(() => {}, () => {});
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) return SCAN_TIMEOUT;
   let timer: NodeJS.Timeout | undefined;
@@ -76,6 +87,10 @@ export interface DiscoveryDeps {
   hookTrust?: HookTrustGate;
   /** Hard time budget (ms) for session-startup extension directory scans. Defaults to 30s. */
   scanTimeoutMs?: number;
+  /** Optional directory-listing hook for deterministic testing of slow filesystems. */
+  readDirectory?: (dirPath: string) => Promise<string[]>;
+  /** Optional file-reading hook for deterministic testing of slow filesystems. */
+  readOptionalDocument?: (filePath: string) => Promise<string | undefined>;
 }
 /** The slice of the trust ledger session injection consults. */
 export interface HookTrustGate {
@@ -211,15 +226,22 @@ export function hooksFromDocument(document: unknown): JsonObject[] {
 export class ExtensionDiscovery {
   private readonly skillCache = new Map<string, Promise<JsonObject[]>>();
   private readonly skillUiByPath = new Map<string, SkillUiMetadata>();
+  private skillGeneration = 0;
   /** Invalidated promises are detached before a replacement scan can start. */
-  invalidateSkills(): void { this.skillCache.clear(); this.skillUiByPath.clear(); }
+  invalidateSkills(): void { this.skillGeneration++; this.skillCache.clear(); this.skillUiByPath.clear(); }
   constructor(readonly deps: DiscoveryDeps) {}
+  private listDir(dirPath: string): Promise<string[]> {
+    return (this.deps.readDirectory ?? directoryNames)(dirPath);
+  }
+  private readOptDoc(filePath: string): Promise<string | undefined> {
+    return (this.deps.readOptionalDocument ?? optionalDocument)(filePath);
+  }
   private async names(root: string, relative: string): Promise<string[]> {
-    try { return await directoryNames(await managedPath(root, relative)); }
+    try { return await this.listDir(await managedPath(root, relative)); }
     catch (error) { this.deps.diagnostic?.(join(root, relative), error); return []; }
   }
   private async document(root: string, relative: string): Promise<string | undefined> {
-    try { return await optionalDocument(await managedPath(root, relative)); }
+    try { return await this.readOptDoc(await managedPath(root, relative)); }
     catch (error) { this.deps.diagnostic?.(join(root, relative), error); return undefined; }
   }
   private scanTimeoutMs(): number {
@@ -253,73 +275,127 @@ export class ExtensionDiscovery {
     return structuredClone(await pending);
   }
   private async loadSkills(projectRoots: string[], includeBuiltins: boolean, deadlineAt: number, onTimeout?: () => void): Promise<JsonObject[]> {
+    const generation = this.skillGeneration;
     const result: JsonObject[] = [], seen = new Set<string>();
     let timedOut = false;
-    for (const [root, relative] of [...projectRoots.map(root => [root, '.klaus/skills'] as const), [this.deps.configRoot, 'skills'] as const]) {
-      const names = await withScanDeadline(this.names(root, relative), deadlineAt);
-      if (names === SCAN_TIMEOUT) {
+    const totalBudgetMs = Math.max(0, deadlineAt - Date.now());
+    const hasBundledRoots = includeBuiltins && (this.deps.bundledSkillRoots?.length ?? 0) > 0;
+    // Reserve a dedicated budget slice for application-bundled skills so slow
+    // project or user skill roots cannot suppress built-in workspace skills.
+    const bundledReserveMs = hasBundledRoots && totalBudgetMs > 0
+      ? Math.min(DEFAULT_BUNDLED_SKILLS_RESERVE_CAP_MS, Math.max(1, Math.floor(totalBudgetMs * 0.25)))
+      : 0;
+    const nonBundledDeadline = deadlineAt - bundledReserveMs;
+    const roots: Array<readonly [string, string]> = [
+      ...projectRoots.map(root => [root, '.klaus/skills'] as const),
+      [this.deps.configRoot, 'skills'] as const,
+    ];
+    for (let rootIndex = 0; rootIndex < roots.length; rootIndex++) {
+      const [root, relative] = roots[rootIndex]!;
+      const remainingNonBundled = nonBundledDeadline - Date.now();
+      if (remainingNonBundled <= 0) {
         timedOut = true;
         this.warnTimeout('skills', join(root, relative));
         break;
       }
-      for (const name of names) {
+      const remainingRoots = roots.length - rootIndex;
+      const rootBudgetMs = remainingRoots > 1
+        ? splitBudgetMs(remainingNonBundled, remainingRoots, DEFAULT_ROOT_SCAN_BUDGET_CAP_MS)
+        : remainingNonBundled;
+      const rootDeadline = Date.now() + rootBudgetMs;
+      const names = await withScanDeadline(this.names(root, relative), rootDeadline);
+      if (names === SCAN_TIMEOUT) {
+        timedOut = true;
+        this.warnTimeout('skills', join(root, relative));
+        continue;
+      }
+      for (let fileIndex = 0; fileIndex < names.length; fileIndex++) {
+        const name = names[fileIndex]!;
         const relativePath = join(relative, name, 'SKILL.md');
-        const raw = await withScanDeadline(this.document(root, relativePath), deadlineAt);
-        if (raw === SCAN_TIMEOUT) {
+        const remainingRoot = rootDeadline - Date.now();
+        if (remainingRoot <= 0) {
           timedOut = true;
           this.warnTimeout('skills', join(root, relativePath));
           break;
+        }
+        const fileBudgetMs = splitBudgetMs(remainingRoot, names.length - fileIndex, DEFAULT_FILE_SCAN_BUDGET_CAP_MS);
+        const raw = await withScanDeadline(this.document(root, relativePath), Date.now() + fileBudgetMs);
+        if (raw === SCAN_TIMEOUT) {
+          timedOut = true;
+          this.warnTimeout('skills', join(root, relativePath));
+          continue;
         }
         if (raw === undefined) continue;
         let skill: JsonObject | undefined;
         try { skill = skillFromMarkdown(raw, join(root, relativePath), name); }
         catch (error) { this.deps.diagnostic?.(join(root, relativePath), error); continue; }
         if (skill && !seen.has(string(skill.name))) {
-          if (typeof skill.path === 'string') this.skillUiByPath.set(skill.path, skillUiFromMarkdown(raw));
+          if (typeof skill.path === 'string' && this.skillGeneration === generation) {
+            this.skillUiByPath.set(skill.path, skillUiFromMarkdown(raw));
+          }
           result.push(skill); seen.add(string(skill.name));
         }
       }
-      if (timedOut) break;
     }
     if (includeBuiltins) {
-      const bundled = timedOut ? [] : await this.bundledSkills(deadlineAt, () => { timedOut = true; });
+      const bundled = await this.bundledSkills(deadlineAt, () => { timedOut = true; }, generation);
       for (const skill of [...bundled.filter(skill => this.skillEnabled(skill)), ...BUILTIN_SKILLS]) if (!seen.has(string(skill.name))) { result.push(structuredClone(skill)); seen.add(string(skill.name)); }
     }
     if (timedOut) onTimeout?.();
     return result;
   }
-  async bundledSkills(deadlineAt = this.newDeadline(), onTimeout?: () => void): Promise<JsonObject[]> {
+  async bundledSkills(deadlineAt = this.newDeadline(), onTimeout?: () => void, expectedGeneration = this.skillGeneration): Promise<JsonObject[]> {
     const result: JsonObject[] = [];
-    for (const root of this.deps.bundledSkillRoots ?? []) {
-      const namesOrTimeout = await withScanDeadline(
-        directoryNames(root).catch(error => { this.deps.diagnostic?.(root, error); return [] as string[]; }),
-        deadlineAt,
-      );
-      if (namesOrTimeout === SCAN_TIMEOUT) {
+    const roots = this.deps.bundledSkillRoots ?? [];
+    for (let rootIndex = 0; rootIndex < roots.length; rootIndex++) {
+      const root = roots[rootIndex]!;
+      const remainingTotal = deadlineAt - Date.now();
+      if (remainingTotal <= 0) {
         this.warnTimeout('bundled-skills', root);
         onTimeout?.();
         break;
       }
-      let timedOut = false;
-      for (const name of namesOrTimeout) {
+      const remainingRoots = roots.length - rootIndex;
+      const rootBudgetMs = remainingRoots > 1
+        ? splitBudgetMs(remainingTotal, remainingRoots, DEFAULT_ROOT_SCAN_BUDGET_CAP_MS)
+        : remainingTotal;
+      const rootDeadline = Date.now() + rootBudgetMs;
+      const namesOrTimeout = await withScanDeadline(
+        this.listDir(root).catch(error => { this.deps.diagnostic?.(root, error); return [] as string[]; }),
+        rootDeadline,
+      );
+      if (namesOrTimeout === SCAN_TIMEOUT) {
+        this.warnTimeout('bundled-skills', root);
+        onTimeout?.();
+        continue;
+      }
+      for (let fileIndex = 0; fileIndex < namesOrTimeout.length; fileIndex++) {
+        const name = namesOrTimeout[fileIndex]!;
         const relativePath = join(name, 'SKILL.md');
-        const raw = await withScanDeadline(this.document(root, relativePath), deadlineAt);
+        const remainingRoot = rootDeadline - Date.now();
+        if (remainingRoot <= 0) {
+          this.warnTimeout('bundled-skills', join(root, relativePath));
+          onTimeout?.();
+          break;
+        }
+        const fileBudgetMs = splitBudgetMs(remainingRoot, namesOrTimeout.length - fileIndex, DEFAULT_FILE_SCAN_BUDGET_CAP_MS);
+        const raw = await withScanDeadline(this.document(root, relativePath), Date.now() + fileBudgetMs);
         if (raw === SCAN_TIMEOUT) {
           this.warnTimeout('bundled-skills', join(root, relativePath));
           onTimeout?.();
-          timedOut = true;
-          break;
+          continue;
         }
         if (raw === undefined) continue;
         try {
           const skill = skillFromMarkdown(raw, join(root, relativePath), name);
           if (skill && !result.some(row => row.name === skill.name)) {
-            if (typeof skill.path === 'string') this.skillUiByPath.set(skill.path, skillUiFromMarkdown(raw));
+            if (typeof skill.path === 'string' && this.skillGeneration === expectedGeneration) {
+              this.skillUiByPath.set(skill.path, skillUiFromMarkdown(raw));
+            }
             result.push(skill);
           }
         } catch (error) { this.deps.diagnostic?.(join(root, relativePath), error); }
       }
-      if (timedOut) break;
     }
     return result;
   }

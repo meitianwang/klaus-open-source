@@ -7,6 +7,7 @@ import { ChannelRegistry } from '../main/ipc/registry';
 import { registerNativeHandlers } from '../main/ipc/handlers/native';
 import type { NativeCapabilities } from '../main/native/service';
 import { DEFAULT_EXTENSION_SCAN_TIMEOUT_MS, ExtensionDiscovery } from '../main/services/extensions/discovery';
+import { directoryNames, optionalDocument } from '../main/services/extensions/file-store';
 import { DEFAULT_FILE_LIST_TIMEOUT_MS, FileService } from '../main/services/files';
 import { WorkspaceStore } from '../main/services/workspaces';
 
@@ -200,6 +201,123 @@ test('FileService.list respects listTimeoutMs budget and returns truncated parti
     assert.equal(full.timedOut, undefined);
     assert.equal(full.tree.length, 1);
     assert.equal(full.tree[0]!.name, 'a.txt');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Discovery isolates stalled skill roots/files, preserves bundledSkillRoots, evicts timed-out cache, and ignores late results', async () => {
+  const root = await tempDir('disc-isolation');
+  const configRoot = join(root, 'config');
+  const slowProject = join(root, 'proj-slow');
+  const healthyProject = join(root, 'proj-healthy');
+  const bundledRoot = join(root, 'bundled');
+  try {
+    await mkdir(join(slowProject, '.klaus', 'skills', 'stalled-skill'), { recursive: true });
+    await writeFile(
+      join(slowProject, '.klaus', 'skills', 'stalled-skill', 'SKILL.md'),
+      '---\nname: stalled-skill\ndescription: Stalled\n---\nBody\n',
+    );
+    await mkdir(join(slowProject, '.klaus', 'skills', 'sibling-skill'), { recursive: true });
+    await writeFile(
+      join(slowProject, '.klaus', 'skills', 'sibling-skill', 'SKILL.md'),
+      '---\nname: sibling-skill\ndescription: Sibling\n---\nBody\n',
+    );
+    await mkdir(join(healthyProject, '.klaus', 'skills', 'healthy-proj'), { recursive: true });
+    await writeFile(
+      join(healthyProject, '.klaus', 'skills', 'healthy-proj', 'SKILL.md'),
+      '---\nname: healthy-proj\ndescription: Healthy project skill\n---\nBody\n',
+    );
+    await mkdir(join(configRoot, 'skills', 'user-skill'), { recursive: true });
+    await writeFile(
+      join(configRoot, 'skills', 'user-skill', 'SKILL.md'),
+      '---\nname: user-skill\ndescription: User skill\n---\nBody\n',
+    );
+    await mkdir(join(bundledRoot, 'bundled-skill'), { recursive: true });
+    await writeFile(
+      join(bundledRoot, 'bundled-skill', 'SKILL.md'),
+      '---\nname: bundled-skill\ndescription: Bundled workspace skill\n---\nBody\n',
+    );
+
+    // 1) Stalled project root directory listing skips that root and continues loading
+    //    healthy extra project roots, user skills, and bundledSkillRoots.
+    let stallSlowProjectDir = true;
+    const warnings: string[] = [];
+    const rootIsolation = new ExtensionDiscovery({
+      configRoot,
+      bundledSkillRoots: [bundledRoot],
+      scanTimeoutMs: 400,
+      diagnostic: (_path, err) => { warnings.push(err instanceof Error ? err.message : String(err)); },
+      readDirectory: (dirPath) => {
+        if (stallSlowProjectDir && dirPath.includes('proj-slow')) {
+          return new Promise<string[]>(() => {});
+        }
+        return directoryNames(dirPath);
+      },
+    });
+    const partial = await rootIsolation.skills(slowProject, true, [healthyProject]);
+    const partialNames = partial.map((skill) => String(skill.name));
+    assert.ok(!partialNames.includes('stalled-skill'));
+    assert.ok(partialNames.includes('healthy-proj'), `missing healthy-proj in ${partialNames.join(',')}`);
+    assert.ok(partialNames.includes('user-skill'), `missing user-skill in ${partialNames.join(',')}`);
+    assert.ok(partialNames.includes('bundled-skill'), `missing bundled-skill in ${partialNames.join(',')}`);
+    assert.ok(warnings.some((msg) => msg.includes('exceeded')));
+
+    // Cache-poisoning guard: after the slow root recovers, the next call must not reuse the timed-out partial result.
+    stallSlowProjectDir = false;
+    const recovered = await rootIsolation.skills(slowProject, true, [healthyProject]);
+    const recoveredNames = recovered.map((skill) => String(skill.name));
+    assert.ok(recoveredNames.includes('stalled-skill'), `recovered scan should include stalled-skill: ${recoveredNames.join(',')}`);
+    assert.ok(recoveredNames.includes('sibling-skill'));
+    assert.ok(recoveredNames.includes('bundled-skill'));
+
+    // 2) Single stalled SKILL.md skips only that file, keeps sibling + user + bundled skills,
+    //    and a late-resolving promise for the timed-out file never pollutes skillUiByPath or results.
+    let releaseLateRead: ((value: string | undefined) => void) | undefined;
+    const fileIsolation = new ExtensionDiscovery({
+      configRoot,
+      bundledSkillRoots: [bundledRoot],
+      scanTimeoutMs: 400,
+      readOptionalDocument: (filePath) => {
+        if (filePath.includes('stalled-skill')) {
+          return new Promise<string | undefined>((resolve) => {
+            releaseLateRead = resolve;
+          });
+        }
+        return optionalDocument(filePath);
+      },
+    });
+    const filePartial = await fileIsolation.skills(slowProject, true);
+    const filePartialNames = filePartial.map((skill) => String(skill.name));
+    assert.ok(!filePartialNames.includes('stalled-skill'));
+    assert.ok(filePartialNames.includes('sibling-skill'), `missing sibling-skill in ${filePartialNames.join(',')}`);
+    assert.ok(filePartialNames.includes('user-skill'), `missing user-skill in ${filePartialNames.join(',')}`);
+    assert.ok(filePartialNames.includes('bundled-skill'), `missing bundled-skill in ${filePartialNames.join(',')}`);
+
+    // Late resolution after timeout must not pollute internal UI metadata or cached results.
+    releaseLateRead?.('---\nname: stalled-skill\ndescription: Late stale payload\ndisplayName: Polluted\n---\nLate\n');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const uiMap = (fileIsolation as unknown as { skillUiByPath: Map<string, unknown> }).skillUiByPath;
+    for (const [pathKey] of uiMap) {
+      assert.ok(!pathKey.includes('stalled-skill'), `late timed-out skill must not populate skillUiByPath: ${pathKey}`);
+    }
+
+    // 3) Even when every project and user skill root hangs, bundledSkillRoots still loads
+    //    using its reserved budget slice.
+    const allExternalStalled = new ExtensionDiscovery({
+      configRoot,
+      bundledSkillRoots: [bundledRoot],
+      scanTimeoutMs: 400,
+      readDirectory: (dirPath) => {
+        if (dirPath.includes('proj-slow') || dirPath.includes(join('config', 'skills'))) {
+          return new Promise<string[]>(() => {});
+        }
+        return directoryNames(dirPath);
+      },
+    });
+    const bundledOnly = await allExternalStalled.skills(slowProject, true);
+    const bundledOnlyNames = bundledOnly.map((skill) => String(skill.name));
+    assert.ok(bundledOnlyNames.includes('bundled-skill'), `bundled-skill must load despite all external roots timing out: ${bundledOnlyNames.join(',')}`);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
