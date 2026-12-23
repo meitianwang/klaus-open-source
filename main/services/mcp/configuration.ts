@@ -8,6 +8,7 @@ import { registeredRoots } from '../extensions/scopes';
 import { errorMessage, object, string, type EngineRequest, type JsonObject } from '../service-types';
 import type { WorkspaceStore } from '../workspaces';
 import { carryEnabled, enabled, resolveServerTables, serverConfig, setEnabled, setToolEnabled, validServerName, type McpDeclarations } from './entries';
+import { isWecomTarget, wecomKeys, wecomServer } from './wecom';
 import { prepareBuiltinInstall } from './builtin-config';
 import {
   declaredSecretKeys,
@@ -263,6 +264,12 @@ export class McpConfigurationService {
         const nextConfig = Object.fromEntries(
           Object.entries(payload).filter(([key]) => key !== 'name' && key !== 'secretEnv' && key !== 'clearSecrets'),
         );
+        if (name === wecomServer) {
+          if (!isWecomTarget(nextConfig) || Object.keys(object(nextConfig.env)).length || wecomKeys.some(key => !secretEnv[key])) {
+            throw new Error('Configure WeCom with encrypted credentials in the connector catalog');
+          }
+          await this.deps.onBuiltinInstalled?.(name);
+        }
         stripEnvKeys(nextConfig, Object.keys(secretEnv));
         own(servers, name, nextConfig);
         await this.saveServers(snapshot, servers, new Map([[name, { updates: secretEnv }]]));
@@ -305,6 +312,7 @@ export class McpConfigurationService {
         }
         if (Object.keys(next.env).length === 0) delete next.env;
       }
+      if (name === wecomServer && !isWecomTarget(next)) throw new Error('Invalid WeCom connector target');
       stripEnvKeys(next, Object.keys(secretEnv));
 
       if (Object.keys(secretEnv).length > 0 && !this.secretStore.isAvailable()) {

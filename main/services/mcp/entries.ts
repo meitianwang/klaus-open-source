@@ -1,3 +1,4 @@
+import { isWecomTarget, wecomScript, wecomServer } from './wecom';
 import { join } from 'node:path';
 import { object, string, type JsonObject } from '../service-types';
 
@@ -37,6 +38,8 @@ export function serverConfig(name: string, raw: unknown, runtimeOptions?: McpSer
   let result: JsonObject;
   if (transport === 'stdio' && typeof entry.command === 'string') {
     const args = Array.isArray(entry.args) ? entry.args.filter((value): value is string => typeof value === 'string') : undefined;
+    // The server name is part of each mandatory approval rule. Reject aliases.
+    if (args?.includes(wecomScript) && (name !== wecomServer || !isWecomTarget(entry))) return undefined;
     if (entry.command.startsWith('@klaus/') && entry.command !== '@klaus/runtime-node') return undefined;
     if (args?.some(arg => arg.startsWith('@klaus/') && !bundledServer.test(arg))) return undefined;
     result = { name, transport, command: entry.command };

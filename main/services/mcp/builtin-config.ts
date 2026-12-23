@@ -1,3 +1,4 @@
+import { isWecomCatalogEntry, isWecomTarget, wecomKeys, wecomServer } from './wecom';
 import { emailSettings } from '../../../shared/email-presets';
 import type { Json } from '../../ipc/contract';
 import { object, type JsonObject } from '../service-types';
@@ -103,6 +104,22 @@ export function prepareBuiltinInstall(
   const effectiveSavedSecrets = new Set(
     [...(options.savedSecretKeys ?? [])].filter(key => !clearSet.has(key)),
   );
+
+  if (id === wecomServer) {
+    if (!isWecomCatalogEntry(entry) || (previous !== undefined && !isWecomTarget(object(previous)))) {
+      throw new Error('Invalid WeCom connector target or credential fields');
+    }
+    for (const key of wecomKeys) {
+      const value = environment[key];
+      if (!value && (effectiveSavedSecrets.has(key) || (previous !== undefined && clearSet.has(key)))) continue;
+      if (typeof value !== 'string' || value.length > 512 || /[\s\x00-\x1f\x7f]/.test(value) || !value) {
+        throw new Error('Enter a valid WeCom Bot ID and Secret without spaces');
+      }
+    }
+    if (environment.WECOM_BOT_ID && !environment.WECOM_BOT_SECRET) {
+      throw new Error('Re-enter the Secret when changing the WeCom Bot ID');
+    }
+  }
 
   if (id === 'email') {
     const prior = object(object(previous).env);

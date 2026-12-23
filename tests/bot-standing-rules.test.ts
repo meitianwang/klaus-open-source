@@ -17,6 +17,7 @@ import { isHostSystemReminderBody } from '../contracts/thread-delegation';
 import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
 import { BotsService } from '../main/services/bots';
 import {
+  classifyMcpToolStandingCategory,
   classifyKlausControlWriteAction,
   classifyShellCommandStandingCategory,
   ensureWorkerStandingGuardScript,
@@ -360,6 +361,15 @@ test('Worker runtime guardrail enforces "drafting != sending/publishing", unlock
       KLAUS_BOT_UNATTENDED: '0',
     };
 
+    for (const action of ['create_document', 'append_document', 'overwrite_document', 'create_schedule', 'update_schedule', 'cancel_schedule', 'read_document', 'list_schedules']) {
+      const tool_name = 'mcp__wecom-docs__' + action;
+      const readOnly = action === 'read_document' || action === 'list_schedules';
+      const destructive = action === 'overwrite_document' || action === 'cancel_schedule';
+      const call = { tool_name, cwd: repoDir, session_id: workerId, tool_input: {} };
+      assert.equal(classifyMcpToolStandingCategory(tool_name)?.category ?? null,
+        readOnly ? null : destructive ? 'destructive_cleanup' : 'external_delivery');
+      assert.equal(runGuardSubprocess(guardScript, guardEnv, call).parsed?.decision ?? null, readOnly ? null : 'block');
+    }
     for (const server of ['klaus-macos-mail', 'email']) {
       for (const [action, expected] of [['send_message', 'block'], ['delete_message', 'block'], [server === 'email' ? 'save_draft' : 'create_draft', null]] as const) {
         const call = { tool_name: 'mcp__' + server + '__' + action, cwd: repoDir, session_id: workerId, tool_input: {} };

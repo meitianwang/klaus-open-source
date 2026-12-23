@@ -1,6 +1,14 @@
 import { I18N } from './index'
 
 export const MCP_CONNECTOR_MESSAGES: Record<string, [string, string]> = {
+  wecom_bot_id: ['Bot ID', '机器人 ID（Bot ID）'],
+  wecom_bot_secret: ['Secret', '机器人密钥（Secret）'],
+  wecom_bot_id_hint: ['Enter the smart bot ID', '填写智能机器人的 Bot ID'],
+  wecom_bot_secret_hint: ['Enter the matching Secret', '填写对应的 Secret'],
+  wecom_bot_guide: [
+    'Grant the bot Docs and Calendar access in WeCom. It can edit documents it created or members shared for editing. Chat history is unavailable.',
+    '请在企业微信的智能机器人设置中授权文档和日程。仅可编辑机器人创建或成员已共享并允许编辑的在线文档。无法读取聊天记录。',
+  ],
   email_address: ['Email address', '邮箱地址'],
   email_auth_code: ['App password', '授权码或应用专用密码'],
   email_auth_hint: ['Enter the code from your email settings', '在邮箱设置里获取授权码'],

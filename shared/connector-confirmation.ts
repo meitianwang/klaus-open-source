@@ -1,5 +1,13 @@
 // These actions require an explicit decision even under automatic grants.
 export const DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER: Readonly<Record<string, readonly string[]>> = {
+  'wecom-docs': [
+    'mcp__wecom-docs__create_document',
+    'mcp__wecom-docs__append_document',
+    'mcp__wecom-docs__overwrite_document',
+    'mcp__wecom-docs__create_schedule',
+    'mcp__wecom-docs__update_schedule',
+    'mcp__wecom-docs__cancel_schedule',
+  ],
   email: ['mcp__email__send_message', 'mcp__email__delete_message'],
   'klaus-macos-mail': [
     'mcp__klaus-macos-mail__send_message',

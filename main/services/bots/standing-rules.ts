@@ -16,6 +16,7 @@ import {
   type BotStandingRulesConfig,
 } from '../../../shared/bot-standing-rules';
 import type { JsonObject } from '../service-types';
+import { DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER } from '../../../shared/connector-confirmation';
 
 export const WORKER_STANDING_GUARD_FILENAME = '.worker-standing-rules-guard.cjs';
 export const STANDING_APPROVALS_FILENAME = '.standing-approvals.json';
@@ -874,6 +875,11 @@ export function classifyMcpToolStandingCategory(
   const action = match[2]!.trim().toLowerCase();
   if (!action) return null;
 
+  if (DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['wecom-docs']!.includes(trimmed.toLowerCase())) {
+    const destructive = action === 'cancel_schedule' || action === 'overwrite_document';
+    return { category: destructive ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };
+  }
+
   // Draft creation/saving and read-only inspection never authorize or trigger outbound delivery.
   if (
     /^(?:[a-z0-9]+_)?(?:save|create)_draft$/.test(action)
@@ -1456,12 +1462,17 @@ function classifyCommand(command, depth) {
   return best;
 }
 
+const wecomWrites = new Set(${JSON.stringify(DEFAULT_CONNECTOR_ASK_TOOLS_BY_SERVER['wecom-docs'])});
 function classifyMcpTool(toolName) {
   const trimmed = String(toolName || '').trim();
   const match = /^mcp__([A-Za-z0-9_-]+)__(.+)$/.exec(trimmed);
   if (!match) return null;
   const action = match[2].trim().toLowerCase();
   if (!action) return null;
+  if (wecomWrites.has(trimmed.toLowerCase())) {
+    const destructive = action === 'cancel_schedule' || action === 'overwrite_document';
+    return { category: destructive ? 'destructive_cleanup' : 'external_delivery', summary: trimmed };
+  }
   if (/^(?:[a-z0-9]+_)?(?:save|create)_draft$/.test(action) || /^(?:list|read|get|search|find|check|inspect|count)_/.test(action)) return null;
   if (/^(?:[a-z0-9]+_)?(?:send|reply|forward)_(?:message|mail|email|sms|imessage|reply|notification)s?$/.test(action) || /^(?:[a-z0-9]+_)?(?:post_message|reply_to_thread|send_webhook|publish_comment|post_comment)$/.test(action)) {
     return { category: 'external_delivery', summary: trimmed };

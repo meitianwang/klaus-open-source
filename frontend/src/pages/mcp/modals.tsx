@@ -1357,6 +1357,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
     const canDeviceAuth = !!entryRef.current.deviceAuth && (state === 'install' || state === 'off' || state === 'failed')
     const hasEnvKeys = (entry.envKeys || []).length > 0
     const showEnv = hasEnvKeys && (state === 'install' || state === 'off' || state === 'failed' || (state === 'on' && editingCredentials))
+    const isWecom = entry.id === 'wecom-docs'
     const envFields = (entry.envKeys || []).map(k => {
       if (entry.id === 'email' && k.key === 'EMAIL_PROVIDER') {
         return <div className="kls-field" key={k.key}>
@@ -1364,19 +1365,20 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
           <DropdownSelect block disabled={busy} value={fieldValues.EMAIL_PROVIDER || 'auto'}
             ariaLabel={t('email_provider')} items={['auto', 'tencent', 'aliyun', 'custom'].map(value => ({ value, label: t('email_provider_' + value) }))}
             onChange={value => setFieldValues(prev => ({ ...prev, EMAIL_PROVIDER: value }))} />
-          <div className={styles['email-guide']}>{t('email_auth_guide')}</div>
-          {fieldValues.EMAIL_PROVIDER === 'custom' && <div className={styles['email-guide']}>{t('email_tls_guide')}</div>}
-          {savedSecrets.has('EMAIL_AUTH_CODE') && <div className={styles['email-guide']}>{t('email_change_guide')}</div>}
+          <div className={styles['credential-guide']}>{t('email_auth_guide')}</div>
+          {fieldValues.EMAIL_PROVIDER === 'custom' && <div className={styles['credential-guide']}>{t('email_tls_guide')}</div>}
+          {savedSecrets.has('EMAIL_AUTH_CODE') && <div className={styles['credential-guide']}>{t('email_change_guide')}</div>}
         </div>
       }
       if (entry.id === 'email' && /^EMAIL_(IMAP|SMTP)_/.test(k.key) && fieldValues.EMAIL_PROVIDER !== 'custom') return null
-      const label = entry.id === 'email' ? t(k.key.toLowerCase()) : k.label
+      const label = entry.id === 'email' || isWecom ? t(k.key.toLowerCase()) : k.label
       const isSecret = !!k.secret
       const isSaved = isSecret && savedSecrets.has(k.key)
       const isCleared = isSaved && clearedSecrets.has(k.key)
       const val = fieldValues[k.key] ?? ''
       const placeholder = isSaved
         ? (isCleared ? t('mcp_secret_cleared_placeholder') : t('mcp_secret_saved_placeholder'))
+        : isWecom ? t(k.key.toLowerCase() + '_hint')
         : entry.id !== 'email' ? k.key : k.key === 'EMAIL_ADDRESS' ? 'user@example.com'
           : isSecret ? t('email_auth_hint') : k.key.includes('IMAP') ? 'imap.example.com' : 'smtp.example.com'
       return (
@@ -1436,6 +1438,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
         </div>
       )
     })
+    if (isWecom) envFields.push(<div key="wecom-guide" className={styles['credential-guide']}>{t('wecom_bot_guide')}</div>)
     const envBlock = state === 'on'
       ? (hasEnvKeys ? (
           <div className={styles['mcp-connected-creds']}>
@@ -1452,7 +1455,7 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
             </div>
             {editingCredentials ? (
               <div className={styles['mcp-state-env']}>
-                {entry.id !== 'email' && <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div>}
+                {entry.id !== 'email' && !isWecom && <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div>}
                 {envFields}
                 <div className={styles['mcp-creds-save-row']}>
                   <EntryAction kind="secondary" disabled={busy} onClick={() => { void onSaveCredentials() }}>
@@ -1469,19 +1472,19 @@ export function McpMarketStateModal({ entry, initialStatus, onClose }: {
           ? (
             <details className={`${styles['mcp-state-env']} ${styles['mcp-state-env-fold']}`}>
               <summary>{t('mcp_device_manual_token')}</summary>
-              {state !== 'install' && entry.id !== 'email' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {state !== 'install' && entry.id !== 'email' && !isWecom ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
               {envFields}
             </details>
           )
           : (
             <div className={styles['mcp-state-env']}>
-              {state !== 'install' && entry.id !== 'email' ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
+              {state !== 'install' && entry.id !== 'email' && !isWecom ? <div className={styles['mcp-state-env-hint']}>{t('mcp_env_update_hint')}</div> : null}
               {envFields}
             </div>
           )
     const middle = state === 'failed'
       ? <div className={styles['mcp-state-error']}><McpErrorBlock error={error} showUvHint={!!entry.needsUv && uvMissingRef.current} /></div>
-      : entry.id === 'email' && showEnv ? null : <EntryPoints descKeys={['mcp_enable_point1_desc', 'mcp_enable_point2_desc', 'mcp_enable_point3_desc']} />
+      : (entry.id === 'email' || isWecom) && showEnv ? null : <EntryPoints descKeys={['mcp_enable_point1_desc', 'mcp_enable_point2_desc', 'mcp_enable_point3_desc']} />
     const deviceAuthAction = canDeviceAuth
       ? <EntryAction disabled={busy} onClick={() => { void onDeviceAuth() }}>{t('mcp_device_auth_cta').replace('{name}', text.name)}</EntryAction>
       : null

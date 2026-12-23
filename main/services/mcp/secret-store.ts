@@ -1,3 +1,4 @@
+import { wecomKeys, wecomScript, wecomServer } from './wecom';
 import { safeStorage } from 'electron';
 import { createHash } from 'node:crypto';
 import { chmod } from 'node:fs/promises';
@@ -466,6 +467,12 @@ export async function loadKnownCatalogEntries(
   for (const item of extraEntries) {
     if (typeof item.id === 'string') map.set(item.id, item);
   }
+  // A stale or malformed catalog must never downgrade either bot credential.
+  map.set(wecomServer, {
+    id: wecomServer,
+    config: { command: '@klaus/runtime-node', args: [wecomScript] },
+    envKeys: wecomKeys.map(key => ({ key, secret: true })),
+  });
   return map;
 }
 
