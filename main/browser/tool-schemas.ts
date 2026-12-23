@@ -128,6 +128,22 @@ export const BROWSER_INPUT_SCHEMAS: Record<string, BrowserObject> = {
     ...tab,
   }, ['action']),
 
+  secret_fill: schema({
+    fieldLabel: text('Human-readable label describing the sensitive field shown in the secure input dialog (e.g. "2FA verification code", "Temporary API key", "PIN").'),
+    fieldHint: text('Optional short explanation of what the user is entering or why the page requested it.'),
+    kind: text('Sensitive input category for masking and UI labeling.', { enum: ['password','otp','pin','api_key','secret'], default: 'secret' }),
+    clear: bool('Replace any existing value in the target input before filling.', { default: true }),
+    submit: bool('Press Enter after filling the target input.', { default: false }),
+    selector: locator.selector, ref: locator.ref, refId: locator.refId, locator: locator.locator,
+    name: locator.name, role: locator.role, label: locator.label, placeholder: locator.placeholder, testId: locator.testId,
+    exact: locator.exact, within: locator.within, has: locator.has, hasNot: locator.hasNot,
+    hasText: locator.hasText, hasNotText: locator.hasNotText, any: locator.any, or: locator.or, and: locator.and,
+    nth: locator.nth, first: locator.first, last: locator.last, visible: locator.visible, enabled: locator.enabled,
+    strict: locator.strict, state: locator.state,
+    timeoutMs: number('Prompt wait deadline in milliseconds (up to 120000).', { default: 120000, maximum: 120000 }),
+    ...frame, ...tab,
+  }),
+
   // Retained names are explicit unavailable placeholders, not silent schema lookalikes.
   gif_creator: schema(), upload_image: schema(), shortcuts_list: schema(), shortcuts_execute: schema(),
 };

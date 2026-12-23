@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 876,
-    "pushDeclared": 100
+    "invokeDeclared": 877,
+    "pushDeclared": 102
   },
   "rows": [
     {
@@ -418,6 +418,10 @@
     },
     {
       "channel": "browser-use:screenshot",
+      "kind": "invoke"
+    },
+    {
+      "channel": "browser-use:secret-fill-answer",
       "kind": "invoke"
     },
     {
@@ -3550,6 +3554,14 @@
     },
     {
       "channel": "browser-use:permission-request",
+      "kind": "push"
+    },
+    {
+      "channel": "browser-use:secret-fill-cancelled",
+      "kind": "push"
+    },
+    {
+      "channel": "browser-use:secret-fill-request",
       "kind": "push"
     },
     {

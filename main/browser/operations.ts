@@ -10,6 +10,7 @@ import { browserInputSchema } from './tool-schemas';
 import { browserOperationRequestsPanel } from './panel-contract';
 import { answerEnvelope } from './page-capture';
 import { parseBrowserTabMention } from '../../shared/browser-tab-mention';
+import { runBrowserSecretFill } from './secret-fill';
 
 const ALL_OPERATIONS = [
   'navigate', 'back', 'forward', 'reload', 'snapshot', 'screenshot', 'click', 'type', 'eval',
@@ -19,11 +20,12 @@ const ALL_OPERATIONS = [
   'file_upload', 'shortcuts_list', 'shortcuts_execute', 'switch_browser', 'list_connected_browsers',
   'select_browser', 'browser_for_url', 'capabilities', 'visibility', 'history', 'tabs_content',
   'read_urls', 'claim_tab', 'resolve_tab', 'content_export', 'download', 'clipboard', 'dialog', 'permission', 'mark_tab',
-  'ax_state', 'ax_action', 'management',
+  'ax_state', 'ax_action', 'management', 'secret_fill',
 ] as const;
 
 const UNAVAILABLE_OPERATIONS = new Set(['gif_creator', 'upload_image', 'shortcuts_list', 'shortcuts_execute']);
 const EXTERNAL_ONLY_OPERATIONS = new Set(['history', 'claim_tab', 'tabs_content', 'mark_tab', 'management']);
+const IAB_ONLY_OPERATIONS = new Set(['secret_fill']);
 
 const DESCRIPTIONS: Record<string, string> = {
   navigate: 'Navigate this task\'s tab to an http(s) URL or about:blank. This is the browser navigation path: never type a URL or browser shortcut into a web page. Optional numeric tabId.',
@@ -71,6 +73,7 @@ const DESCRIPTIONS: Record<string, string> = {
   ax_state: 'Read the page as accessibility text with integer element indices; the primary observation for driving a page. Defaults to the diff from the previous state (~ changed, + added, removed ID ranges); disableDiffing returns the full tree. Title and URL are always included. Indices belong to the returned snapshot: after any action or navigation, re-read the state instead of reusing old indices. The runtime waits for the page to settle before capturing. mode screenshot or both attaches a capture.',
   ax_action: 'Act on an element index from the latest ax_state using real browser input: click (clickCount, mouseButton, held key combination, hold duration 0-30s), type_text, set_value, paste (format text/md/html), press_key (xdotool-style keys such as Return, super+c, KP_0; optional hold duration), scroll (element index or point, direction, pages), select_text (prefix/suffix, selectionType), secondary_action (exact exposed name such as Scroll to Visible), drag (start point to end point). A failed action returns a fresh accessibility state with the error; re-derive indices from it.',
   management: 'Manage the connected external Chrome browser itself through the allowlisted extension backend: bookmarks, tabGroups, tabs and windows. action call runs one allowlisted method with positional args; action audit_trail returns the recorded change ledger (newest first). Mutations respect task ownership: shared tab groups are refused, windows stay normal and non-incognito, and bookmark URLs must be http(s).',
+  secret_fill: 'Prompt the user in the desktop app with a masked input dialog to enter a sensitive value (PIN, temporary API key, 2FA/OTP code, or password) directly into the target built-in browser field. Never ask for secrets in chat; plaintext goes directly to the webpage and is never returned to the model or written to session history.',
   gif_creator: 'NOT IMPLEMENTED in this client: no GIF or frame-recording capture exists. Take repeated screenshot calls instead and describe the sequence.',
   upload_image: 'NOT IMPLEMENTED in this client: browser-side image upload has no separate tool. Use file_upload on the page\'s file input or chooser.',
   shortcuts_list: 'NOT IMPLEMENTED in this client: browser shortcut discovery is unavailable. Drive the page directly with locator, click and type.',
@@ -85,6 +88,7 @@ const CAPABILITY_DOCUMENTATION: Record<string, string> = {
   cdp: 'cdp sends one allowlisted page-scoped CDP method with params, or reads buffered page events with {action:"events", methods, limit, afterSequence}. Browser-wide, target-discovery and policy-bypass domains are refused; cookie methods require explicit per-origin URLs and Fetch interception cannot claim Document requests, which stay host-reserved for managed navigation. While a credential submission is in flight, raw Fetch, Network and Target commands are refused. Raw CDP access requires the developer setting.',
   pageAssets: 'page_assets lists page-owned images, stylesheets, fonts and other assets; action bundle/export/save downloads selected kinds or assetIds through the page login and reports individual failures.',
   webmcp: 'webmcp lists readable page-declared agent tools across the page and its authorized frames, or calls one by name (or registrationId for a native registration) with input. Opaque native registries are reported explicitly instead of guessed.',
+  secret_fill: 'Prompt the user in the desktop app with a masked input dialog to enter a sensitive value (PIN, temporary API key, 2FA/OTP code, or password) directly into the target built-in browser field. Never ask for secrets in chat; plaintext goes directly to the webpage and is never returned to the model or written to session history.',
 };
 
 export function browserTools(): BrowserObject[] {
@@ -259,7 +263,7 @@ export class BrowserOperations {
         return this.answer(sessionId, { value: action === 'documentation' ? { id, documentation } : { ...entry, documentation } }, undefined, undefined, requested);
       }
       if (action !== 'list') throw new BrowserError('invalid_request', 'capabilities action must be list, get or documentation.');
-      const supported = ALL_OPERATIONS.filter(operation => !UNAVAILABLE_OPERATIONS.has(operation) && (requested !== 'iab' || !EXTERNAL_ONLY_OPERATIONS.has(operation)));
+      const supported = ALL_OPERATIONS.filter(operation => !UNAVAILABLE_OPERATIONS.has(operation) && (requested !== 'iab' || !EXTERNAL_ONLY_OPERATIONS.has(operation)) && (requested === 'iab' || !IAB_ONLY_OPERATIONS.has(operation)));
       return this.answer(sessionId, { value: { browserId: requested, selectedBrowserId: this.selected.get(sessionId) ?? 'iab', supported, unavailable: ALL_OPERATIONS.filter(operation => !(supported as readonly string[]).includes(operation)), capabilities: declarations, modeLimits: {
         screenshot: 'Cross-process frames are cropped inside their visible owner; fullPage addresses the top-level tab. Rotated cross-process frame crops are unavailable.',
         download: 'URL, filename, original media/canvas/SVG/blob, exact page-owned handles and wait/cancel. External Chrome cannot attribute arbitrary human downloads; use an extension-owned handle. Page media limit: 256 MiB.',
@@ -274,6 +278,7 @@ export class BrowserOperations {
       return this.answer(sessionId, { value: result });
     }
     if (requested !== 'iab') {
+      if (kind === 'secret_fill') throw new BrowserError('unavailable', 'secret_fill is available only in the built-in browser.');
       if (!this.chrome) throw new BrowserError('unavailable', `External browser '${String(requested)}' is not connected. No built-in-browser fallback was performed.`);
       return this.chrome.execute(sessionId, String(requested), kind, fields, target, signal);
     }
@@ -326,6 +331,31 @@ export class BrowserOperations {
     const frame = typeof fields.frameTargetId === 'string' ? fields.frameTargetId : typeof target.frameTargetId === 'string' ? target.frameTargetId : undefined;
     if (frame && ['navigate','back','forward','reload','resize','permission'].includes(kind)) throw new BrowserError('invalid_request', 'This operation addresses the whole tab, not frameTargetId.');
     const perform = async (): Promise<BrowserObject> => {
+      if (kind === 'secret_fill') {
+        const result = await runBrowserSecretFill({
+          cdp,
+          frame,
+          fields,
+          signal,
+          sessionId,
+          getPageUrl: () => page.view.webContents.getURL(),
+          getPageTitle: () => page.view.webContents.getTitle(),
+          watchOriginChange: (expectedOrigin, onOriginChanged) =>
+            this.manager.watchPageOriginChange(page, expectedOrigin, onOriginChanged),
+          requestSecretFill: (prompt, inject) => this.manager.requestSecretFill(prompt, inject),
+        });
+        this.assertActive(signal);
+        this.manager.publish();
+        if (browserOperationRequestsPanel(kind, fields)) {
+          await this.manager.requestPanel(sessionId, page);
+        }
+        const response: BrowserObject = {
+          url: page.view.webContents.getURL(),
+          title: page.view.webContents.getTitle(),
+          value: result as unknown as BrowserObject,
+        };
+        return this.answer(sessionId, response, page);
+      }
       const { value, screenshot, typed } = await performPageOperation({
         cdp, frame, signal,
         authorizeUpload: (url, signal) => this.manager.authorize(sessionId, url, 'uploads', signal),

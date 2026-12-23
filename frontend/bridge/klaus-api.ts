@@ -1579,6 +1579,14 @@ expose('klaus', {
     onPermissionCancelled: (cb: (event: { requestId: string }) => void): Unsubscribe => subscribe('browser-use:permission-cancelled', cb),
     answerPermission: (requestId: string, allowed: boolean) =>
       call('browser-use:permission-answer', { requestId, allowed }),
+    // Masked sensitive-input prompts for built-in browser tasks. Plaintext
+    // travels only from this dialog to the host and straight into the webpage.
+    onSecretFillRequest: (cb: (request: import('../../contracts/browser-secret-fill').BrowserSecretFillRequest) => void): Unsubscribe =>
+      subscribe('browser-use:secret-fill-request', (request: import('../../contracts/browser-secret-fill').BrowserSecretFillRequest) => cb(request)),
+    onSecretFillCancelled: (cb: (event: import('../../contracts/browser-secret-fill').BrowserSecretFillCancelled) => void): Unsubscribe =>
+      subscribe('browser-use:secret-fill-cancelled', (event: import('../../contracts/browser-secret-fill').BrowserSecretFillCancelled) => cb(event)),
+    answerSecretFill: (payload: import('../../contracts/browser-secret-fill').BrowserSecretFillAnswer): Promise<import('../../contracts/browser-secret-fill').BrowserSecretFillAnswerAck> =>
+      call('browser-use:secret-fill-answer', payload),
   },
   runPreview: {
     state: (scope: { sessionId: string; toolCallId: string; focusRevision: number }) =>

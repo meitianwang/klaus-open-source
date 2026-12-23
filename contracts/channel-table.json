@@ -6,8 +6,8 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 876,
-    "registeredPush": 100,
+    "registeredInvoke": 877,
+    "registeredPush": 102,
     "roles": 16
   },
   "pushChannels": [
@@ -22,6 +22,8 @@
     "browser-use:open-panel",
     "browser-use:permission-cancelled",
     "browser-use:permission-request",
+    "browser-use:secret-fill-cancelled",
+    "browser-use:secret-fill-request",
     "browser-use:state",
     "canvas:open-panel",
     "canvas:send-to-chat",
@@ -242,6 +244,7 @@
         "browser-use:permission-answer",
         "browser-use:reload",
         "browser-use:screenshot",
+        "browser-use:secret-fill-answer",
         "browser-use:set-bounds",
         "browser-use:set-conversation",
         "browser-use:show",
@@ -1008,6 +1011,8 @@
         "browser-use:open-panel",
         "browser-use:permission-cancelled",
         "browser-use:permission-request",
+        "browser-use:secret-fill-cancelled",
+        "browser-use:secret-fill-request",
         "browser-use:state",
         "canvas:open-panel",
         "canvas:send-to-chat",

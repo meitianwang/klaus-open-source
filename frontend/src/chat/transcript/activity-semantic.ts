@@ -105,6 +105,7 @@ const ACTIONS: Record<string, ActionText> = {
   browser_clipboard: ['tool-browser', '访问浏览器剪贴板', 'Accessing browser clipboard', 'Accessed browser clipboard', 'access browser clipboard'],
   browser_dialog: ['tool-browser', '处理网页对话框', 'Handling browser dialog', 'Handled browser dialog', 'handle browser dialog'],
   browser_permission: ['tool-browser', '更新网页权限', 'Updating browser permission', 'Updated browser permission', 'update browser permission'],
+  browser_secret_fill: ['tool-browser', '安全填写网页内容', 'Requesting secure webpage input', 'Filled webpage field securely', 'securely fill webpage input'],
   browser_history: ['tool-browser', '读取浏览历史', 'Reading browser history', 'Read browser history', 'read browser history'],
   browser_tabs_content: ['tool-web', '读取标签页内容', 'Reading browser tabs', 'Read browser tabs', 'read browser tabs'],
   browser_read_urls: ['tool-web', '读取网页', 'Reading webpages', 'Read webpages', 'read webpages'],

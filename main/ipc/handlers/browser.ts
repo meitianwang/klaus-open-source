@@ -3,6 +3,8 @@ import type { Json } from '../contract';
 import type { ChromeBrowserService } from '../../browser/chrome-browser';
 import { BrowserManager } from '../../browser/manager';
 import type { PendingBrowserPermissions } from '../../browser/permission-requests';
+import type { PendingBrowserSecretFills } from '../../browser/secret-fill';
+import type { BrowserSecretFillAnswer } from '../../../contracts/browser-secret-fill';
 import type { RunPreview } from '../../browser/run-preview';
 import { BrowserError, json, message, object, string, type BrowserObject } from '../../browser/types';
 import { BrowserTabMentionService } from '../../browser/tab-mentions';
@@ -21,6 +23,8 @@ export interface BrowserHandlerDependencies {
   chrome?: ChromeBrowserService;
   /** Settles the permission questions the renderer's own dialog answers. */
   permissions?: PendingBrowserPermissions;
+  /** Settles masked secret-fill prompts answered by the owning window. */
+  secretFills?: PendingBrowserSecretFills;
   getSettings?: () => Promise<Json> | Json;
   /** Must wait for the engine's plugin mutation result; never write its ledger. */
   setEnabled?: (enabled: boolean) => Promise<Json>;
@@ -105,6 +109,21 @@ export function registerBrowserHandlers(registry: ChannelRegistry, deps: Browser
     // An unknown or already-settled id is a no-op the renderer cannot act on
     // (its dialog outlived the question), not a channel failure.
     return { ok: true, settled: deps.permissions.answer(requestId, fields.allowed === true) };
+  });
+  register('browser-use:secret-fill-answer', async (fields, context) => {
+    if (!deps.secretFills) throw new BrowserError('unavailable', 'Browser secure input prompts are not connected to the host.');
+    const action = fields.action === 'submit' ? 'submit' : fields.action === 'cancel' ? 'cancel' : null;
+    const answerPayload: BrowserSecretFillAnswer = {
+      requestId: typeof fields.requestId === 'string' ? fields.requestId : '',
+      ...(typeof fields.sessionId === 'string' ? { sessionId: fields.sessionId } : {}),
+      action: action ?? 'cancel',
+      ...(typeof fields.value === 'string' ? { value: fields.value } : {}),
+    };
+    if ('value' in fields) delete fields.value;
+    if (!action) {
+      return { ok: false, settled: false, status: 'failed', code: 'invalid_request', error: 'Action must be submit or cancel.' };
+    }
+    return deps.secretFills.answer(context.senderId, answerPayload);
   });
   register('browser-use:hide', () => manager.hide());
   register('browser-use:set-bounds', fields => manager.setBounds(fields.bounds));

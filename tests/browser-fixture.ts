@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { BrowserManager, type BrowserPage } from '../main/browser/manager';
+import { PendingBrowserSecretFills } from '../main/browser/secret-fill';
+import type { BrowserSecretFillRequest } from '../contracts/browser-secret-fill';
 import { RunPreview } from '../main/browser/run-preview';
 import { BrowserMcpServer } from '../main/browser/mcp';
 import { registerBrowserHandlers } from '../main/ipc/handlers/browser';
@@ -79,6 +81,34 @@ async function main(): Promise<number> {
     if (pathname === '/cross-redirect') {
       response.writeHead(302, { Location: `http://localhost:${port}/redirect-target` }); response.end(); return;
     }
+    if (pathname === '/secret-fill-fixture') {
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.end(`<!doctype html><title>Secret Fill Fixture</title>
+        <form id="sf-form">
+          <label for="sf-otp">One-time verification code</label>
+          <input id="sf-otp" type="password" autocomplete="off" />
+        </form>
+        <script>
+          const el = document.getElementById('sf-otp');
+          const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          window.__sfEvents = [];
+          window.__sfFrameworkState = '';
+          // Mimic a controlled framework input overriding the instance value property.
+          Object.defineProperty(el, 'value', {
+            configurable: true,
+            get() { return nativeDesc.get.call(this); },
+            set(v) { nativeDesc.set.call(this, v); }
+          });
+          el.addEventListener('input', () => {
+            window.__sfEvents.push('input');
+            window.__sfFrameworkState = nativeDesc.get.call(el);
+          });
+          el.addEventListener('change', () => {
+            window.__sfEvents.push('change');
+          });
+        </script>`);
+      return;
+    }
     if (pathname === '/ax-fixture') {
       response.writeHead(200, { 'Content-Type': 'text/html' });
       response.end(`<!doctype html><title>AX fixture</title>
@@ -132,10 +162,20 @@ async function main(): Promise<number> {
   const sitePermissions = new Map<string, 'granted' | 'denied'>();
   const openedDownloads: string[] = [];
   const revealedDownloads: string[] = [];
+  const secretFillRequests: BrowserSecretFillRequest[] = [];
+  const secretFillCancelled: Array<{ requestId: string; reason: string }> = [];
+  const secretFills = new PendingBrowserSecretFills(undefined, (requestId, reason) => {
+    secretFillCancelled.push({ requestId, reason });
+  });
   let manager!: BrowserManager;
   manager = new BrowserManager({
     window, configRoot: profile!, enabled: () => enabled, dialogTimeoutMs: 3000,
     requestPermission: async request => { permissionRequests.push(request.permission); return false; },
+    requestSecretFill: (prompt, inject) => {
+      const parked = secretFills.request({ ...prompt, windowId: window.webContents.id, inject });
+      secretFillRequests.push(parked.request);
+      return { result: parked.result, cancel: parked.cancel };
+    },
     sitePermission: (origin, permission) => sitePermissions.get(`${origin}\u0000${permission}`),
     sitePermissionDenials: permission => [...sitePermissions]
       .filter(([key, setting]) => setting === 'denied' && key.endsWith(`\u0000${permission}`))
@@ -158,7 +198,7 @@ async function main(): Promise<number> {
   const preview = new RunPreview(manager, (sessionId, toolCallId) => pushes.push({ channel: 'run-preview:changed', payload: { sessionId, toolCallId } }));
   const operations = mcp.operations;
   const registry = new ChannelRegistry();
-  registerBrowserHandlers(registry, { manager, preview, getSettings: () => ({ enabled, chromeEnabled: false }) });
+  registerBrowserHandlers(registry, { manager, preview, secretFills, getSettings: () => ({ enabled, chromeEnabled: false }) });
   const invoke = async (channel: string, payload: Json = {}): Promise<BrowserObject> => {
     const handler = registry.lookup(channel); assert(handler, `${channel} is registered`);
     return object(await handler({ role: 'main', senderId: window.webContents.id, channel, args: [payload] }));
@@ -706,6 +746,79 @@ async function main(): Promise<number> {
     await manager.clearData('cookies');
     assertEqual((await manager.browserSession.cookies.get({ url: base })).length, 0, 'IAB cookie cleared');
     assert((await session.defaultSession.cookies.get({ url: base })).some(cookie => cookie.name === 'app_only'), 'app cookie retained');
+  });
+
+  h.test('secret_fill injects into a real WebContentsView input without leaking plaintext and blocks cross-origin navigation', async () => {
+    const SECRET = 'OTP-REAL-948271-KLS';
+    const sfPage = await manager.createTab('secret-fill-e2e', `${base}/secret-fill-fixture`);
+    try {
+      const beforeCount = secretFillRequests.length;
+      let earlyResult: BrowserObject | null = null;
+      const pendingFill = operations.execute('secret-fill-e2e', 'secret_fill', {
+        selector: '#sf-otp',
+        fieldLabel: 'One-time verification code',
+        kind: 'otp',
+      }).then(res => { earlyResult = res; return res; });
+      await waitFor(() => secretFillRequests.length > beforeCount || earlyResult !== null, 4000, 'secret-fill request parked');
+      assert(secretFillRequests.length > beforeCount, `secret-fill did not park; earlyResult=${JSON.stringify(earlyResult)}`);
+      const req = secretFillRequests[secretFillRequests.length - 1]!;
+      assertEqual(req.origin, base, 'verified top-level origin');
+      assertEqual(req.hostname, '127.0.0.1', 'verified hostname');
+
+      const ack = await invoke('browser-use:secret-fill-answer', {
+        requestId: req.requestId,
+        sessionId: 'secret-fill-e2e',
+        action: 'submit',
+        value: SECRET,
+      });
+      assertEqual(ack.ok, true, 'secret-fill answer ack ok');
+      assertEqual(ack.status, 'filled', 'secret-fill answer status filled');
+
+      // Replay with the same requestId is refused.
+      const replay = await invoke('browser-use:secret-fill-answer', {
+        requestId: req.requestId,
+        sessionId: 'secret-fill-e2e',
+        action: 'submit',
+        value: SECRET,
+      });
+      assertEqual(replay.ok, false, 'replay rejected');
+      assertEqual(replay.status, 'expired', 'replay status expired');
+
+      const toolAnswer = await pendingFill;
+      const toolResult = object(response(toolAnswer).value);
+      assertEqual(toolResult.filled, true, 'tool result filled=true');
+      assertEqual(toolResult.status, 'filled', 'tool result status=filled');
+
+      // Real Chromium input received plaintext and dispatched input + change events.
+      assertEqual(await sfPage.cdp.evaluate('window.__sfFrameworkState'), SECRET, 'framework input state received secret');
+      assertDeepEqual(await sfPage.cdp.evaluate('window.__sfEvents'), ['input', 'change'], 'input and change events fired');
+
+      // Zero plaintext leakage in model-facing answer, CDP console, or CDP events.
+      const serializedAnswer = JSON.stringify(toolAnswer);
+      const serializedCdp = JSON.stringify({ console: sfPage.cdp.console, events: sfPage.cdp.events });
+      assert(!serializedAnswer.includes(SECRET) && !serializedAnswer.includes('948271'), 'MCP answer contains zero plaintext');
+      assert(!serializedCdp.includes(SECRET) && !serializedCdp.includes('948271'), 'CDP console/events contain zero plaintext');
+
+      // Cross-origin navigation while waiting (127.0.0.1 -> localhost) cancels and refuses injection.
+      const beforeCross = secretFillRequests.length;
+      const crossFill = operations.execute('secret-fill-e2e', 'secret_fill', {
+        selector: '#sf-otp',
+        fieldLabel: 'One-time verification code',
+        kind: 'otp',
+      });
+      await waitFor(() => secretFillRequests.length > beforeCross, 4000, 'second secret-fill request parked');
+      const crossReq = secretFillRequests[secretFillRequests.length - 1]!;
+      await manager.navigate(sfPage, `http://localhost:${port}/secret-fill-fixture`);
+      const crossAnswer = await crossFill;
+      const crossResult = object(response(crossAnswer).value);
+      assertEqual(crossResult.filled, false, 'cross-origin navigation prevented fill');
+      assertEqual(crossResult.status, 'origin_changed', 'cross-origin status reported');
+      assert(secretFillCancelled.some(ev => ev.requestId === crossReq.requestId && ev.reason === 'origin_changed'), 'renderer received origin_changed cancellation');
+      assertEqual(await sfPage.cdp.evaluate('window.__sfFrameworkState'), '', 'cross-origin page input remains empty');
+    } finally {
+      secretFills.clear();
+      manager.releaseConversation('secret-fill-e2e');
+    }
   });
 
   h.test('download history uses the product shape and removing a row keeps the file', async () => {

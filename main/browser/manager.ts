@@ -11,6 +11,8 @@ import { BrowserDataStore } from './history-store';
 import type { BrowserCdp } from './page-operations';
 import { permissionCommand } from './page-advanced';
 import { BrowserPermissionDecisions } from './permission-requests';
+import { parseSecretFillOrigin, type BrowserSecretFillCancelReason, type BrowserSecretFillResult } from '../../contracts/browser-secret-fill';
+import type { SecretFillInjectResult, SecretFillParkOptions } from './secret-fill';
 import {
   PERMISSION_QUERY_ASK_NAMES,
   PERMISSION_QUERY_SCRIPT_KEY,
@@ -62,7 +64,7 @@ interface PanelOpenWaiter {
   resolve(opened: boolean): void;
 }
 export interface BrowserPermissionRequest { sessionId: string; permission: string; origin: string; pageUrl: string }
-const AGENT_INPUT_OPERATIONS = new Set(['click', 'type', 'form_input', 'computer', 'locator', 'press', 'file_upload', 'ax_action']);
+const AGENT_INPUT_OPERATIONS = new Set(['click', 'type', 'form_input', 'computer', 'locator', 'press', 'file_upload', 'ax_action', 'secret_fill']);
 const AGENT_NAVIGATION_OPERATIONS = new Set(['navigate']);
 const AGENT_POPUP_OPERATIONS = new Set([...AGENT_INPUT_OPERATIONS, 'eval', 'navigate']);
 export type BrowserAuthorizationResource = 'browsing' | 'downloads' | 'uploads' | 'siteTools' | 'debug';
@@ -94,6 +96,13 @@ export interface BrowserManagerOptions {
    */
   authorize?: (sessionId: string, url: string, resource: BrowserAuthorizationResource, signal?: AbortSignal) => Promise<void> | void;
   requestPermission?: (request: BrowserPermissionRequest) => Promise<boolean>;
+  requestSecretFill?: (
+    prompt: Omit<SecretFillParkOptions, 'inject'>,
+    inject: (secret: string) => Promise<SecretFillInjectResult>,
+  ) => {
+    result: Promise<BrowserSecretFillResult>;
+    cancel: (reason: BrowserSecretFillCancelReason) => boolean;
+  };
   downloadDirectory?: () => string;
   promptForUserDownloads?: () => boolean;
   chooseDownloadPath?: (request: BrowserDownloadPathRequest) => Promise<string | null | undefined>;
@@ -1328,6 +1337,60 @@ export class BrowserManager {
 
   /** True while a credential submission is in flight; raw CDP stays closed during that window. */
   credentialGuardActive(): boolean { return this.credentialGuard?.() === true; }
+
+  /** Park a masked secret-fill prompt in the owning main window. */
+  requestSecretFill(
+    prompt: Omit<SecretFillParkOptions, 'inject'>,
+    inject: (secret: string) => Promise<SecretFillInjectResult>,
+  ): { result: Promise<BrowserSecretFillResult>; cancel: (reason: BrowserSecretFillCancelReason) => boolean } {
+    if (!this.options.requestSecretFill) {
+      throw new BrowserError('unavailable', 'Browser secure input prompts are not connected to this window.');
+    }
+    return this.options.requestSecretFill(prompt, inject);
+  }
+
+  /**
+   * Watch a page for cross-origin top-level navigations or destruction while a
+   * secret-fill prompt is waiting on the user.
+   */
+  watchPageOriginChange(page: BrowserPage, expectedOrigin: string, onOriginChanged: () => void): () => void {
+    const contents = page.view.webContents;
+    if (contents.isDestroyed()) {
+      onOriginChanged();
+      return () => {};
+    }
+    let fired = false;
+    const trigger = (): void => {
+      if (fired) return;
+      fired = true;
+      onOriginChanged();
+    };
+    const checkUrl = (url: string): void => {
+      const parsed = parseSecretFillOrigin(url);
+      if (!parsed || parsed.origin !== expectedOrigin) trigger();
+    };
+    const onStartNav = (_event: Electron.Event, url: string, _isInPlace: boolean, isMainFrame: boolean): void => {
+      if (isMainFrame) checkUrl(url);
+    };
+    const onRedirect = (_event: Electron.Event, url: string, _isInPlace: boolean, isMainFrame: boolean): void => {
+      if (isMainFrame) checkUrl(url);
+    };
+    const onDidNavigate = (_event: Electron.Event, url: string): void => {
+      checkUrl(url);
+    };
+    contents.on('did-start-navigation', onStartNav);
+    contents.on('did-redirect-navigation', onRedirect);
+    contents.on('did-navigate', onDidNavigate);
+    contents.once('destroyed', trigger);
+    return () => {
+      if (!contents.isDestroyed()) {
+        contents.removeListener('did-start-navigation', onStartNav);
+        contents.removeListener('did-redirect-navigation', onRedirect);
+        contents.removeListener('did-navigate', onDidNavigate);
+        contents.removeListener('destroyed', trigger);
+      }
+    };
+  }
 
   importHistory(sourceKey: string, rows: readonly import('../../contracts/browser-import').BrowserImportHistoryEntry[], signal?: AbortSignal): Promise<{ applied: number; skipped: number }> {
     return this.data.importVisits(sourceKey, rows, signal);

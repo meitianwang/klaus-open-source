@@ -3884,6 +3884,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "friends:pending-access-requests": "owner UI read of the directory requests still waiting for an answer on this computer",
   "friends:request-reply": "owner UI request that Klaus reply to a friend task that closed without a result (reusing the task's original grant), or that Klaus handle a request waiting in one of the owner's own conversations as an owner turn there",
   "browser-use:permission-answer": "the owner-drawn page-permission dialog's answer transport; the user's decision on a page permission is never an answer an agent submits",
+  "browser-use:secret-fill-answer": "the owner-drawn masked secret-fill dialog's answer transport; sensitive user input travels only from the desktop window to the host and is never submitted by an agent",
   "friends:my-card": "owner's own scannable add-me card; it carries no capability over any friendship",
   "friends:save-qr-card": "owner UI save of their own QR image through the system file dialog",
   "friends:share-qr-card": "owner UI copy of their own invite card text to the clipboard",

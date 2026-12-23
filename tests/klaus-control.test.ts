@@ -311,7 +311,10 @@ void (async () => {
       // path completion for explicit external path prefixes (`~/`, `../`, `/abs`, drive roots),
       // excluded in CONTROL_EXCLUSIONS because model file tools read directories directly.
       // 876 adds `session:scan-missing` for owner UI local JSONL session index reconciliation.
-      assert.equal(channels.size, 876);
+      // 877 adds `browser-use:secret-fill-answer`, the owner renderer's masked credential
+      // form submission channel, excluded in CONTROL_EXCLUSIONS because only the user in
+      // the owning window may answer a parked secret-fill prompt.
+      assert.equal(channels.size, 877);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

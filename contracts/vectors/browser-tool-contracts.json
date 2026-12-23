@@ -1,5 +1,5 @@
 {
-  "_why": "Pins browser-tool discovery and Electron input behavior. Typed locators encode an omitted selector as an empty string; decoding must preserve their accessible criteria while direct empty selectors remain invalid. Typed log timestamps use integer milliseconds while raw event timestamps retain source precision. Capability queries identify the requested backend without changing selection and never advertise unavailable operations as supported. Management stays an external-only operation routed through the extension's allowlisted backend with an audit trail, and capability answers declare per-surface capability ids alongside the operation lists. Browser computer scroll uses a viewport-centered wheel event by default because a synthesized gesture at the top-left could stall on document editors.",
+  "_why": "Pins browser-tool discovery and Electron input behavior. Typed locators encode an omitted selector as an empty string; decoding must preserve their accessible criteria while direct empty selectors remain invalid. Typed log timestamps use integer milliseconds while raw event timestamps retain source precision. Capability queries identify the requested backend without changing selection and never advertise unavailable operations as supported. Management stays an external-only operation routed through the extension's allowlisted backend with an audit trail, and capability answers declare per-surface capability ids alongside the operation lists. Browser computer scroll uses a viewport-centered wheel event by default because a synthesized gesture at the top-left could stall on document editors. secret_fill stays built-in-only and declares only field targeting and prompt metadata without plaintext value or text parameters.",
   "browserTargetedOperations": ["navigate", "back", "forward", "reload", "click", "type", "locator", "snapshot", "read_page", "screenshot", "console", "network", "eval", "computer", "tabs", "new_tab", "close", "history", "tabs_content", "claim_tab", "mark_tab", "file_upload", "download", "batch", "visibility", "read_urls", "ax_state", "ax_action", "management"],
   "capabilityQueries": {
     "unavailable": ["gif_creator", "upload_image", "shortcuts_list", "shortcuts_execute"],
@@ -46,7 +46,7 @@
     "tabs", "new_tab", "locator", "element_info", "wait_for", "page_text", "batch", "resize", "close", "gif_creator",
     "upload_image", "file_upload", "shortcuts_list", "shortcuts_execute", "switch_browser", "list_connected_browsers", "select_browser", "browser_for_url", "capabilities", "visibility",
     "history", "tabs_content", "read_urls", "claim_tab", "resolve_tab", "content_export", "download", "clipboard", "dialog", "permission", "mark_tab",
-    "ax_state", "ax_action", "management"
+    "ax_state", "ax_action", "management", "secret_fill"
   ],
   "mustDeclare": {
     "navigate": ["url", "waitUntil", "viewport", "tabId", "target"],
@@ -102,7 +102,8 @@
     "mark_tab": ["status", "tabId", "name"],
     "ax_state": ["mode", "disableDiffing", "maxChars", "fast", "save", "fullPage", "format", "tabId"],
     "ax_action": ["action", "elementIndex", "snapshotId", "point", "text", "value", "format", "key", "duration", "direction", "pages", "clickCount", "mouseButton", "prefix", "suffix", "selectionType", "name", "timeoutMs", "tabId"],
-    "management": ["action", "namespace", "method", "args", "browserId"]
+    "management": ["action", "namespace", "method", "args", "browserId"],
+    "secret_fill": ["fieldLabel", "fieldHint", "kind", "selector", "ref", "label", "placeholder", "role", "clear", "submit", "timeoutMs", "frames", "tabId"]
   },
   "defaults": {
     "click.timeoutMs": 3000,

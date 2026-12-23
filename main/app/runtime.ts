@@ -233,6 +233,7 @@ import type { VoiceOptions } from '../services/voice/service';
 import { NativeSubscriptionCredentials } from '../native/credentials';
 import { BrowserManager } from '../browser/manager';
 import { PendingBrowserPermissions } from '../browser/permission-requests';
+import { PendingBrowserSecretFills } from '../browser/secret-fill';
 import { BrowserAccessController } from '../browser/access';
 import { AnnotationSessionManager } from '../browser/annotation-session';
 import { RunPreview, RUN_PREVIEW_TOOL_SPEC } from '../browser/run-preview';
@@ -2082,6 +2083,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (['set-origin-policy', 'remove-origin-policy', 'set-approval-mode', 'add-origin', 'remove-origin', 'set-site-permission'].includes(action ?? '')) {
         browserAccess.invalidate();
         browserPermissions.clear();
+        browserSecretFills.clear();
         browser.refreshPermissions();
       }
       emit('settings:browser-use:changed', browserSnapshot());
@@ -2102,6 +2104,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   // renderer and wait for its answer channel.
   const browserPermissions = new PendingBrowserPermissions(undefined, requestId => emit('browser-use:permission-cancelled', { requestId }));
   early.add(() => browserPermissions.clear());
+  const browserSecretFills = new PendingBrowserSecretFills(undefined, (requestId, reason) => emit('browser-use:secret-fill-cancelled', { requestId, reason }));
+  early.add(() => browserSecretFills.clear());
   const browserAccess = new BrowserAccessController({
     access: (url, resource) => browserPreferences.access(url, resource),
     request: async (sessionId, origin, resource, signal) => {
@@ -2133,12 +2137,23 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       sendToMainWindow(mainWindows.get(browser.windowId) ?? window, 'browser-use:permission-request', { requestId, ...request });
       return answered;
     },
+    requestSecretFill: (prompt, inject) => {
+      const ownerWindow = mainWindows.get(browser.windowId) ?? window;
+      const parked = browserSecretFills.request({
+        ...prompt,
+        windowId: ownerWindow.webContents.id,
+        inject,
+      });
+      sendToMainWindow(ownerWindow, 'browser-use:secret-fill-request', parked.request as unknown as Json);
+      return { result: parked.result, cancel: parked.cancel };
+    },
   });
   early.add(() => { browserRuntimeAvailable = false; browser.dispose(); });
   syncBrowserPluginState = async () => {
     await browserPreferences.refreshEnabled();
     browserAccess.invalidate();
     browserPermissions.clear();
+    browserSecretFills.clear();
     browser.refreshPermissions();
     emit('settings:browser-use:changed', browserSnapshot());
     browser.publish();
@@ -2211,7 +2226,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (passive !== undefined) return passive;
       browser.adoptWindow(owner); return undefined;
     },
-    manager: browser, data: browserData, annotations: browserAnnotations, preview: runPreview, sites: new SiteOpener(configRoot, browser), chrome: browserMcp.chrome, permissions: browserPermissions, getSettings: () => browserSnapshot(),
+    manager: browser, data: browserData, annotations: browserAnnotations, preview: runPreview, sites: new SiteOpener(configRoot, browser), chrome: browserMcp.chrome, permissions: browserPermissions, secretFills: browserSecretFills, getSettings: () => browserSnapshot(),
     setEnabled: async enabled => withBrowserAvailability(await browserPreferences.setEnabled(enabled)),
     mutateSettings: async (action, value) => withBrowserAvailability(await browserPreferences.mutate(action, value)),
     chooseDownloadDirectory: async () => {

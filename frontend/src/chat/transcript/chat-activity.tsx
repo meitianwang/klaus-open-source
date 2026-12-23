@@ -49,7 +49,7 @@ const NATIVE_DETAIL_TOOLS = new Set([
   'browser_file_upload', 'browser_shortcuts_list', 'browser_shortcuts_execute',
   'browser_switch_browser', 'browser_list_connected_browsers', 'browser_select_browser',
   'browser_history', 'browser_tabs_content', 'browser_content_export', 'browser_download',
-  'browser_clipboard', 'browser_dialog', 'browser_mark_tab', 'browser_permission',
+  'browser_clipboard', 'browser_dialog', 'browser_mark_tab', 'browser_permission', 'browser_secret_fill',
   // Native and imported aliases with an existing dedicated transcript icon.
   'task_output', 'taskoutput', 'task_stop', 'taskstop', 'taskget', 'tasklist',
   'croncreate', 'cronlist', 'crondelete', 'think', 'advisor', 'pushnotification',
