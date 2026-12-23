@@ -95,6 +95,8 @@ import { applySessionRecencyIn, recordCompletedSessionReply, recordInitialSessio
 import { SessionTitles, applySessionTitlesIn, normalizeSessionTitle, readSessionTitle, seedProvisionalSessionTitleIn } from '../services/session-titles';
 import { kvGet, kvSet, withSettingsDb, withSettingsTransaction } from '../services/settings';
 import { readSessionListSnapshot, writeSessionListSnapshot, type SessionListScope } from '../services/session-list-cache';
+import { createMissingSessionScanner, scanAndBackfillMissingSessions } from './missing-sessions';
+import type { MissingSessionScanResult } from '../../contracts/missing-sessions';
 import { queueSnapshotEvent } from './queue';
 import { FollowUps, type FollowUpReply } from './follow-ups';
 import { hasPendingMainTurn, PendingTurns, type PendingTurnRequest } from './pending-turns';
@@ -592,6 +594,7 @@ export class SessionService {
   private readonly announcedSetupNotices = new Set<string>();
   private readonly sessionSnapshots = new Map<SessionListScope, Json[]>();
   private readonly sessionListReads = new Map<SessionListScope, Promise<Json[]>>();
+  private readonly runMissingSessionScan = createMissingSessionScanner(() => this.performMissingSessionScan());
   /** Titles acknowledged on this host, newer than a snapshot that has not converged yet. */
   private readonly mentionTitles = new MentionTitleOverrides();
   /**
@@ -4210,6 +4213,49 @@ export class SessionService {
 
   async listArchivedSessions(): Promise<Json[]> {
     return this.listSessionPageRecovering('archived');
+  }
+
+  /**
+   * Reconcile valid rollout `.jsonl` files against the current host session index.
+   * Concurrent calls share one in-flight scan; existing indexed rows and `.jsonl` files are never mutated.
+   */
+  async scanMissingSessions(): Promise<MissingSessionScanResult> {
+    return this.runMissingSessionScan();
+  }
+
+  private async performMissingSessionScan(): Promise<MissingSessionScanResult> {
+    let indexedActiveIds: Set<string> | undefined;
+    let indexedArchivedIds: Set<string> | undefined;
+    try {
+      const [activeRows, archivedRows] = await Promise.all([
+        this.listSessionPageRecovering('active'),
+        this.listSessionPageRecovering('archived'),
+      ]);
+      indexedActiveIds = new Set(activeRows.map(row => String(object(row)?.id ?? '')).filter(Boolean));
+      indexedArchivedIds = new Set(archivedRows.map(row => String(object(row)?.id ?? '')).filter(Boolean));
+    } catch {
+      // Fall back to persisted snapshots in `scanAndBackfillMissingSessions` if the engine is unreachable.
+    }
+    const result = scanAndBackfillMissingSessions({
+      configRoot: this.configRoot,
+      indexedActiveIds,
+      indexedArchivedIds,
+      excludedIds: this.deleted,
+      isSideTask: id => this.isSideTask(id),
+    });
+    if (result.recovered > 0) {
+      this.sessionSnapshots.delete('active');
+      this.sessionSnapshots.delete('archived');
+      try {
+        await Promise.all([
+          this.listSessionPageRecovering('active'),
+          this.listSessionPageRecovering('archived'),
+        ]);
+      } catch {
+        // Keep the freshly backfilled snapshots in settings.db if the engine is currently unavailable.
+      }
+    }
+    return result;
   }
 
   /**

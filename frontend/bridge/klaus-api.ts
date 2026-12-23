@@ -414,6 +414,8 @@ expose('klaus', {
     recoveryResolve: (request: import('../../contracts/session-recovery').RecoveryResolveRequest): Promise<import('../../contracts/session-recovery').RecoveryResolveResult> =>
       call('session:recovery-resolve', request),
     listArchived: () => call('session:list-archived'),
+    scanMissing: (): Promise<import('../../contracts/missing-sessions').MissingSessionScanResult> =>
+      call('session:scan-missing'),
     retainView: (sessionId: string, viewId: string) => call('session:view-retain', { sessionId, viewId }),
     releaseView: (sessionId: string, viewId: string) => call('session:view-release', { sessionId, viewId }),
     /** Fork a conversation into a branch. Optional cut fields select the exact

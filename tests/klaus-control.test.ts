@@ -310,7 +310,8 @@ void (async () => {
       // 875 adds `workspace:complete-path`, the owner composer @-menu's bounded single-directory
       // path completion for explicit external path prefixes (`~/`, `../`, `/abs`, drive roots),
       // excluded in CONTROL_EXCLUSIONS because model file tools read directories directly.
-      assert.equal(channels.size, 875);
+      // 876 adds `session:scan-missing` for owner UI local JSONL session index reconciliation.
+      assert.equal(channels.size, 876);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

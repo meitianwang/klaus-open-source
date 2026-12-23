@@ -903,6 +903,44 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
 
 const modelSelectRoots = new Map<HTMLElement, Root>()
 
+export interface MainModelPaletteModelItem {
+  value: string
+  label: string
+  description?: string
+  active: boolean
+  available: boolean
+  reason?: string
+}
+
+export interface MainModelPaletteThinkingItem {
+  value: string
+  label: string
+  active: boolean
+}
+
+export interface MainModelPaletteSnapshot {
+  disabled: boolean
+  loading: boolean
+  unavailable: boolean
+  currentModelValue: string
+  currentModelLabel: string
+  currentThinkingLabel: string
+  models: MainModelPaletteModelItem[]
+  thinkingLevels: MainModelPaletteThinkingItem[]
+}
+
+export interface MainModelPaletteBridge {
+  getSnapshot(): MainModelPaletteSnapshot
+  selectModel(value: string): Promise<void>
+  selectThinkingLevel(level: string): Promise<void>
+}
+
+let activeMainModelPaletteBridge: MainModelPaletteBridge | null = null
+
+export function getMainModelPaletteBridge(): MainModelPaletteBridge | null {
+  return activeMainModelPaletteBridge
+}
+
 /**
  * 挂载模型菜单到 root（对齐 bindMainModelMenu 签名与返回 api）。root 的
  * title/data-i18n-title 迁到 trigger（旧版同款处理）；open 类经 store 订阅
@@ -1104,30 +1142,79 @@ export function mountModelSelect(
     reactRoot = createRoot(root)
     modelSelectRoots.set(root, reactRoot)
   }
+  const saveModel = (mode: string) => {
+    syncScope()
+    const state = store.getState()
+    if (!isMainModelValue(mode)) return Promise.resolve()
+    if (!state.items.some(item => modelOptionHasValue(item, mode))) return Promise.resolve()
+    const optimisticThinking = optimisticThinkingForModelSelection(
+      state.items,
+      state.value,
+      state.thinkingLevel,
+      state.rememberedModels,
+      mode,
+    )
+    return modelSaver.save({ value: mode, thinkingLevel: optimisticThinking }, (next, id) => w().klaus.session.setMainModel(next.value, id))
+  }
+  const saveThinkingLevel = async (level: string) => {
+    syncScope()
+    if (store.getState().thinkingPending) return
+    const revision = ++thinkingSaveRevision
+    store.setState({ thinkingPending: true })
+    try { await thinkingSelection.choose(level) }
+    finally { if (revision === thinkingSaveRevision) store.setState({ thinkingPending: false }) }
+  }
+
+  let ownedPaletteBridge: MainModelPaletteBridge | null = null
+  if (root.id === 'main-model-select') {
+    ownedPaletteBridge = {
+      getSnapshot: () => {
+        const state = store.getState()
+        const selectedItem = modelOptionForValue(state.items, state.value) || null
+        const rememberedModes: Record<string, string> = {}
+        for (const [key, entry] of Object.entries(state.rememberedModels)) rememberedModes[key] = entry.value
+        const visibleItems = visibleAntigravityModelOptions(modelOptionsForRemembered(state.items, state.value, rememberedModes))
+        const thinkingPresentation = mainModelThinkingPresentation(selectedItem, state.thinkingLevel)
+        const currentModelLabel = state.loading ? '' : mainModelSelectionLabel(state.items, state.value, tt, state.unavailable)
+        const currentThinkingLabel = thinkingPresentation.showBadge ? thinkingPresentation.label : ''
+        const models: MainModelPaletteModelItem[] = visibleItems.map(item => ({
+          value: String(item.value),
+          label: item.label || (item.i18nKey ? tt(item.i18nKey) : '') || String(item.value),
+          ...(item.description ? { description: item.description } : {}),
+          active: modelOptionHasValue(item, state.value),
+          available: modelOptionIsSelectable(item),
+          ...(item.reason ? { reason: item.reason } : {}),
+        }))
+        const thinkingLevels: MainModelPaletteThinkingItem[] = state.loading
+          ? []
+          : thinkingPresentation.rows.map(row => ({
+            value: row.value,
+            label: row.label,
+            active: row.selected,
+          }))
+        return {
+          disabled: state.disabled,
+          loading: state.loading,
+          unavailable: state.unavailable,
+          currentModelValue: state.value,
+          currentModelLabel,
+          currentThinkingLabel,
+          models,
+          thinkingLevels,
+        }
+      },
+      selectModel: saveModel,
+      selectThinkingLevel: saveThinkingLevel,
+    }
+    activeMainModelPaletteBridge = ownedPaletteBridge
+  }
+
   const activity = mountRetainedIsland(reactRoot, () => (
     <ModelSelectMenu
       store={store}
       onEmptyClick={onEmptyClick}
-      saveModel={mode => {
-        syncScope()
-        const state = store.getState()
-        const optimisticThinking = optimisticThinkingForModelSelection(
-          state.items,
-          state.value,
-          state.thinkingLevel,
-          state.rememberedModels,
-          mode,
-        )
-        return modelSaver.save({ value: mode, thinkingLevel: optimisticThinking }, (next, id) => w().klaus.session.setMainModel(next.value, id))
-      }}
-      saveThinkingLevel={async level => {
-        syncScope()
-        if (store.getState().thinkingPending) return
-        const revision = ++thinkingSaveRevision
-        store.setState({ thinkingPending: true })
-        try { await thinkingSelection.choose(level) }
-        finally { if (revision === thinkingSaveRevision) store.setState({ thinkingPending: false }) }
-      }}
+      saveModel={saveModel}
+      saveThinkingLevel={saveThinkingLevel}
       saveUltraMode={async enabled => {
         syncScope()
         if (store.getState().ultraPending) return
@@ -1164,6 +1251,9 @@ export function mountModelSelect(
     },
     dispose() {
       close()
+      if (ownedPaletteBridge && activeMainModelPaletteBridge === ownedPaletteBridge) {
+        activeMainModelPaletteBridge = null
+      }
       visibleEffects.dispose()
       activity.dispose()
       modelSelectRoots.delete(root)

@@ -3966,6 +3966,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "session:mark-read": "marking a conversation read is the user's attention state",
   "session:recovery-state": "renderer recovery dialog hydration for interrupted local turns after restart or update",
   "session:recovery-resolve": "resuming or dismissing interrupted local turns is the user's explicit recovery decision",
+  "session:scan-missing": "scanning local session files and backfilling missing index entries is an explicit user maintenance action",
   "chat:send": "turn transport",
   "chat:interrupt": "turn transport",
   "chat:continue": "turn transport",

@@ -6,17 +6,24 @@ import { matchFragments, matchScore } from './matcher'
 import {
   CHATS_MAX_RESULTS,
   RECENT_GROUP_LIMIT,
+  buildCommandMenuLocations,
   chatSearchPlan,
   filterCommands,
+  filterOptions,
   flattenRows,
   isImportQuery,
+  isSubViewMode,
+  rankLocations,
   rankSessions,
   rowSearchScore,
+  shortenDisplayPath,
   splitSessionGroups,
   type CommandMenuCommand,
+  type CommandMenuOption,
   type CommandMenuSection,
   type CommandMenuSession,
 } from './model'
+import { buildQuickActionCommands } from './providers'
 
 const session = (id: string, title: string, extra: Partial<CommandMenuSession> = {}): CommandMenuSession => ({
   id, title, projectLabel: null, pinned: false, updatedAt: Number(id), ...extra,
@@ -108,5 +115,147 @@ describe('command filtering', () => {
   test('the reserved import query is recognized', () => {
     expect(isImportQuery('import', true)).toBe(true)
     expect(isImportQuery('import', false)).toBe(false)
+  })
+})
+
+describe('saved workspaces & projects locations', () => {
+  test('distinguishes multi-root workspaces from single-directory projects and deduplicates cleanly', () => {
+    const locations = buildCommandMenuLocations(
+      [
+        { id: 'ws-main', name: 'Core Platform', roots: ['/Users/alice/workspace/api/', '/Users/alice/workspace/web', '/Users/alice/workspace/api'] },
+        { id: 'ws-main', name: 'Duplicate Workspace', roots: ['/Users/alice/workspace/other'] },
+      ],
+      [
+        { path: '/Users/alice/workspace/api/' },
+        { path: '/Users/alice/workspace/web', label: 'Web Frontend' },
+        { path: '/Users/alice/workspace/mobile/' },
+        { path: '/Users/alice/workspace/mobile' },
+      ],
+      { '/Users/alice/workspace/mobile': 'Mobile App' },
+    )
+
+    expect(locations.map(loc => `${loc.kind}:${loc.id}:${loc.name}`)).toEqual([
+      'workspace:ws-main:Core Platform',
+      'project:/Users/alice/workspace/web:Web Frontend',
+      'project:/Users/alice/workspace/mobile:Mobile App',
+    ])
+    expect(locations[0].roots).toEqual(['/Users/alice/workspace/api', '/Users/alice/workspace/web'])
+    expect(locations[0].pathSummary).toBe('~/workspace/api +1')
+    expect(locations[2].pathSummary).toBe('~/workspace/mobile')
+  })
+
+  test('shortens deep home paths cleanly', () => {
+    expect(shortenDisplayPath('/Users/alice/work/engineering/platform/packages/service-gateway')).toBe('~/…/packages/service-gateway')
+  })
+
+  test('fuzzy-matches workspace names, project names, and member folder keywords', () => {
+    const locations = buildCommandMenuLocations(
+      [{ id: 'ws-1', name: 'Payments Suite', roots: ['/Users/alice/src/billing-api', '/Users/alice/src/checkout-ui'] }],
+      [{ path: '/Users/alice/src/docs-portal', label: 'Docs Portal' }],
+    )
+
+    expect(rankLocations(locations, '', 6).map(r => r.location.id)).toEqual(['ws-1', '/Users/alice/src/docs-portal'])
+    expect(rankLocations(locations, 'pay', 6).map(r => r.location.id)).toEqual(['ws-1'])
+    expect(rankLocations(locations, 'checkout', 6).map(r => r.location.id)).toEqual(['ws-1'])
+    expect(rankLocations(locations, 'docs', 6).map(r => r.location.id)).toEqual(['/Users/alice/src/docs-portal'])
+    expect(rankLocations(locations, 'zzz', 6)).toEqual([])
+  })
+})
+
+describe('sub-views and quick action providers', () => {
+  test('all secondary modes disable chat search and report as sub-views', () => {
+    expect(isSubViewMode('root')).toBe(false)
+    for (const mode of ['files', 'model', 'thinking', 'theme'] as const) {
+      expect(isSubViewMode(mode)).toBe(true)
+      expect(chatSearchPlan(mode, false, 'hello')).toBeNull()
+      expect(chatSearchPlan(mode, true, 'hello')).toBeNull()
+    }
+  })
+
+  test('filters sub-view options by label, description, and keywords', () => {
+    const options: CommandMenuOption[] = [
+      { id: 'm1', label: 'Claude Sonnet', description: 'Fast', keywords: ['anthropic'], select: () => {} },
+      { id: 'm2', label: 'Gemini Pro', description: 'Reasoning', keywords: ['google'], select: () => {} },
+    ]
+    expect(filterOptions(options, '').map(o => o.id)).toEqual(['m1', 'm2'])
+    expect(filterOptions(options, 'gem').map(o => o.id)).toEqual(['m2'])
+    expect(filterOptions(options, 'anthropic').map(o => o.id)).toEqual(['m1'])
+    expect(filterOptions(options, 'nope')).toEqual([])
+  })
+
+  test('builds quick actions conditionally from active capabilities and marks sub-view entries', () => {
+    const entered: string[] = []
+    const full = buildQuickActionCommands({
+      newChat: () => {},
+      openFolder: () => {},
+      enterMode: mode => entered.push(mode),
+      modelSnapshot: {
+        disabled: false,
+        loading: false,
+        unavailable: false,
+        currentModelValue: 'custom:sonnet',
+        currentModelLabel: 'Sonnet 4',
+        currentThinkingLabel: 'Medium',
+        models: [{ value: 'custom:sonnet', label: 'Sonnet 4', active: true, available: true }],
+        thinkingLevels: [
+          { value: 'low', label: 'Low', active: false },
+          { value: 'medium', label: 'Medium', active: true },
+        ],
+      },
+      themeChoice: 'dark',
+      canSwitchTheme: true,
+      keybindingActions: {
+        newProject: () => {},
+        toggleSidebar: () => {},
+        toggleWorkPanel: () => {},
+        settings: () => {},
+        keyboardShortcuts: () => {},
+      },
+    })
+
+    const ids = full.map(c => c.id)
+    expect(ids).toEqual([
+      'newChat',
+      'switchModel',
+      'thinkingLevel',
+      'newProject',
+      'openFolder',
+      'searchFiles',
+      'appearanceTheme',
+      'toggleSidebar',
+      'toggleWorkPanel',
+      'openSettings',
+      'keyboardShortcuts',
+    ])
+    expect(full.find(c => c.id === 'switchModel')?.opensSubView).toBe(true)
+    expect(full.find(c => c.id === 'thinkingLevel')?.opensSubView).toBe(true)
+    expect(full.find(c => c.id === 'appearanceTheme')?.opensSubView).toBe(true)
+    expect(full.find(c => c.id === 'switchModel')?.subtitle).toBe('Sonnet 4')
+
+    full.find(c => c.id === 'switchModel')?.run()
+    full.find(c => c.id === 'thinkingLevel')?.run()
+    full.find(c => c.id === 'appearanceTheme')?.run()
+    expect(entered).toEqual(['model', 'thinking', 'theme'])
+
+    // Gracefully omits model / thinking actions when unavailable or unsupported.
+    const minimal = buildQuickActionCommands({
+      newChat: () => {},
+      openFolder: () => {},
+      enterMode: () => {},
+      modelSnapshot: {
+        disabled: false,
+        loading: false,
+        unavailable: false,
+        currentModelValue: 'custom:fast',
+        currentModelLabel: 'Fast',
+        currentThinkingLabel: '',
+        models: [{ value: 'custom:fast', label: 'Fast', active: true, available: true }],
+        thinkingLevels: [],
+      },
+      themeChoice: 'system',
+      canSwitchTheme: false,
+      keybindingActions: {},
+    })
+    expect(minimal.map(c => c.id)).toEqual(['newChat', 'switchModel', 'openFolder', 'searchFiles'])
   })
 })

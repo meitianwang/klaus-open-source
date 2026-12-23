@@ -90,6 +90,7 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       return { unreadSessionIds: next };
     },
     'session:list-archived': () => sessions.listArchivedSessions(),
+    'session:scan-missing': () => sessions.scanMissingSessions() as unknown as Promise<Json>,
     'session:recovery-state': () => (deps.recoveryState?.() ?? emptyInterruptedRecoverySnapshot()) as unknown as Json,
     'session:recovery-resolve': async context => {
       const value = payload(context);

@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 875,
+    "invokeDeclared": 876,
     "pushDeclared": 100
   },
   "rows": [
@@ -2430,6 +2430,10 @@
     },
     {
       "channel": "session:runtime-state",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:scan-missing",
       "kind": "invoke"
     },
     {

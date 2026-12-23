@@ -4,7 +4,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
-import { rawIconHtml } from '../../components/Icon'
+import { commandMenuExtText, useCommandMenuExtText, type CommandMenuExtKey } from '../../i18n/command-menu-ext-messages'
+import type { MissingSessionScanResult } from '../../../../contracts/missing-sessions'
+import { Icon, rawIconHtml } from '../../components/Icon'
 import { SettingsPage } from './kv'
 import { useSettingsSnapshot } from './settings-snapshot'
 import { ensureSettingsAccountListener } from '../profile/ProfilePage'
@@ -24,14 +26,43 @@ interface ArchivedSession {
   createdAt?: number
 }
 
+export function formatMissingSessionScanMessage(
+  result: MissingSessionScanResult,
+  te: (key: CommandMenuExtKey, vars?: Record<string, string | number>) => string = commandMenuExtText,
+): string {
+  const scanned = Math.max(0, Number(result.scanned) || 0)
+  const recovered = Math.max(0, Number(result.recovered) || 0)
+  const active = Math.max(0, Number(result.recoveredActive) || 0)
+  const archived = Math.max(0, Number(result.recoveredArchived) || 0)
+  const skipped = Math.max(0, Number(result.skipped) || 0)
+
+  let base: string
+  if (recovered === 0) {
+    base = te('missing_sessions_none_found', { scanned })
+  } else if (active > 0 && archived > 0) {
+    base = te('missing_sessions_recovered_split', { recovered, active, archived, scanned })
+  } else if (recovered === 1) {
+    base = te('missing_sessions_recovered_one', { scanned })
+  } else {
+    base = te('missing_sessions_recovered_many', { recovered, scanned })
+  }
+  if (skipped > 0) {
+    base += te('missing_sessions_skipped_suffix', { skipped })
+  }
+  return base
+}
+
 export function ArchivedSessionsTab() {
   const t = useT()
+  const te = useCommandMenuExtText()
   const [archived, setArchived, beginRead] = useSettingsSnapshot<ArchivedSession[] | null>('account:archived-sessions', null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [reloadSequence, setReloadSequence] = useState(0)
   const [query, setQuery] = useState('')
   const [selectedProject, setSelectedProject] = useState('all')
   const [deleteAllPending, setDeleteAllPending] = useState(false)
+  const [scanPending, setScanPending] = useState(false)
+  const [scanFeedback, setScanFeedback] = useState<{ kind: 'success' | 'neutral' | 'error'; text: string } | null>(null)
   const [, setTick] = useState(0)
   // 生命周期控制器跨渲染持有（isPending 驱动行 busy 态；bump 强制重渲）。
   const lifecycleRef = useRef<any>(null)
@@ -207,21 +238,71 @@ export function ArchivedSessionsTab() {
     setArchived(next)
   }
 
+  const scanMissing = async () => {
+    if (scanPending) return
+    const runner = w().klaus?.session?.scanMissing
+    if (typeof runner !== 'function') return
+    setScanPending(true)
+    try {
+      const result: MissingSessionScanResult = await runner()
+      const text = formatMissingSessionScanMessage(result, te)
+      setScanFeedback({ kind: result.recovered > 0 ? 'success' : 'neutral', text })
+      if (result.recovered > 0) {
+        setReloadSequence(value => value + 1)
+        await w().updateSessionInList?.()
+      }
+    } catch (error: any) {
+      const reason = error?.message || String(error || '')
+      setScanFeedback({ kind: 'error', text: te('missing_sessions_scan_failed', { reason }) })
+    } finally {
+      setScanPending(false)
+    }
+  }
+
   return (
     <SettingsPage
       title={t('archived_sessions')} subtitle={t('archived_settings_desc')}
       actions={
-        <button
-          type="button" className={styles['archived-settings-delete-all']} aria-busy={deleteAllPending}
-          disabled={!archived.length || deleteAllPending}
-          onClick={() => { void deleteAll() }}
-        >
-          <Raw name="trash" />
-          {t('archived_delete_all')}
-        </button>
+        <div className={styles['archived-settings-header-actions']}>
+          <button
+            type="button"
+            className={styles['archived-settings-scan']}
+            aria-busy={scanPending}
+            disabled={scanPending || deleteAllPending}
+            onClick={() => { void scanMissing() }}
+          >
+            <Icon name="scan" size={15} />
+            <span>{scanPending ? te('missing_sessions_scanning') : te('missing_sessions_scan_btn')}</span>
+          </button>
+          <button
+            type="button" className={styles['archived-settings-delete-all']} aria-busy={deleteAllPending}
+            disabled={!archived.length || deleteAllPending || scanPending}
+            onClick={() => { void deleteAll() }}
+          >
+            <Raw name="trash" />
+            {t('archived_delete_all')}
+          </button>
+        </div>
       }
     >
       {errorNotice}
+      {scanFeedback ? (
+        <div
+          className={`${styles['archived-settings-scan-notice']}${scanFeedback.kind === 'error' ? ` ${styles['archived-settings-scan-notice-error']}` : scanFeedback.kind === 'success' ? ` ${styles['archived-settings-scan-notice-success']}` : ''}`}
+          role={scanFeedback.kind === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+        >
+          <span>{scanFeedback.text}</span>
+          <button
+            type="button"
+            className={styles['archived-settings-scan-dismiss']}
+            aria-label={te('missing_sessions_dismiss_aria')}
+            onClick={() => setScanFeedback(null)}
+          >
+            <Icon name="close" size={13} />
+          </button>
+        </div>
+      ) : null}
       <div className={styles['archived-settings-toolbar']}>
         <label className={styles['archived-settings-search']}>
           <Raw name="archived-search" />

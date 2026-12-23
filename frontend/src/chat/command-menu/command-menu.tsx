@@ -2,46 +2,70 @@
 //
 // State machine:
 //   - root without chat-search intent: unified placeholder; empty query lists
-//     "Recent chats" (max 7 rows), the "Quick actions" group and every command
-//     group whose members match the query;
+//     "Recent chats" (max 7 rows), saved "Workspaces & projects" (max 6 rows),
+//     and "Quick actions"; typing fuzzy-matches across all three groups;
 //   - root WITH chat-search intent (the titlebar search button): chat
-//     placeholder, a "Chats" group whose
-//     empty-query fallback is pinned then recent chats, plus the "Quick
-//     actions" group while the query is empty;
-//   - files mode (the "Search files" quick action): engine FileIndex results
-//     replace every other group.
-// Fuzzy matching and ranking come from ./matcher (an insert/delete-aware
-// fuzzy matcher), never a plain substring filter.
+//     placeholder, a "Chats" group whose empty-query fallback is pinned then
+//     recent chats, plus saved "Workspaces & projects" and "Quick actions";
+//   - sub-views (`files`, `model`, `thinking`, `theme`): secondary lists inside
+//     the same dialog with live filtering and `Escape` returning to `root`.
+// Fuzzy matching and ranking come from ./matcher, never a plain substring filter.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../../components/Icon'
-import { t } from '../../i18n'
+import { useT } from '../../i18n'
+import { useCommandMenuExtText } from '../../i18n/command-menu-ext-messages'
+import type { MainModelPaletteSnapshot } from '../composer/model-select'
 import { WorkspaceFileSearchSession } from '../composer/workspace-file-search-session'
 import { matchFragments } from './matcher'
 import {
+  LOCATIONS_EMPTY_LIMIT,
+  LOCATIONS_SEARCH_LIMIT,
+  QUICK_ACTION_IDS,
   RECENT_GROUP_LIMIT,
   chatSearchPlan,
   filterCommands,
+  filterOptions,
   flattenRows,
   isImportQuery,
-  QUICK_ACTION_IDS,
+  isSubViewMode,
+  rankLocations,
   rankSessions,
   splitSessionGroups,
   type CommandMenuCommand,
+  type CommandMenuLocation,
   type CommandMenuMode,
+  type CommandMenuOption,
   type CommandMenuRow,
   type CommandMenuSection,
   type CommandMenuSession,
   type FileSearchResult,
 } from './model'
+import {
+  buildQuickActionCommands,
+  currentThemeChoice,
+  readModelPaletteOptions,
+  readModelPaletteSnapshot,
+  readThemePaletteOptions,
+  readThinkingPaletteOptions,
+  type ThemeChoice,
+} from './providers'
 import styles from './command-menu.module.css'
 
 export interface CommandMenuDeps {
   sessions(): CommandMenuSession[]
+  locations?(): CommandMenuLocation[]
   switchSession(id: string): void
+  openLocation?(location: CommandMenuLocation): void
   newChat(): void
   openFolder(): void
   openFile(path: string): void
+  modelSnapshot?(): MainModelPaletteSnapshot | null
+  selectModel?(value: string): void
+  selectThinkingLevel?(level: string): void
+  themeChoice?(): ThemeChoice
+  selectTheme?(choice: ThemeChoice): void
+  keybindingActions?(): Record<string, (() => void) | undefined> | undefined
 }
 
 interface Props {
@@ -82,6 +106,8 @@ export function CommandMenu({
   open, mode, chatSearchIntent, query, highlighted, deps,
   onQueryChange, onModeChange, onHighlightedChange, onRowsChange, onClose,
 }: Props) {
+  const t = useT()
+  const te = useCommandMenuExtText()
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const [fileResults, setFileResults] = useState<FileSearchResult[]>([])
@@ -89,59 +115,129 @@ export function CommandMenu({
   const fileSessionRef = useRef<WorkspaceFileSearchSession | null>(null)
 
   const sessions = useMemo(() => (open ? deps.sessions() : []), [open, deps, query])
+  const locations = useMemo(() => (open ? (deps.locations?.() ?? []) : []), [open, deps, query])
+  const modelSnapshot = useMemo(
+    () => (open ? (deps.modelSnapshot ? deps.modelSnapshot() : readModelPaletteSnapshot()) : null),
+    [open, deps, mode, query],
+  )
+  const themeChoice = useMemo<ThemeChoice>(
+    () => (open ? (deps.themeChoice ? deps.themeChoice() : currentThemeChoice()) : 'system'),
+    [open, deps, mode, query],
+  )
 
   const trimmed = query.trim()
   const plan = chatSearchPlan(mode, chatSearchIntent, query)
   const searching = plan !== null && trimmed.length > 0
 
   const ranked = useMemo(
-    () => rankSessions(sessions, mode === 'files' ? '' : query, plan?.maxResults ?? sessions.length),
+    () => rankSessions(sessions, mode === 'root' ? query : '', plan?.maxResults ?? sessions.length),
     [sessions, query, mode, plan?.maxResults],
   )
 
-  // Registry: the three suggested quick actions. There is no "Search chats…"
-  // row here — it has no keybinding of its own, so the desktop reaches chat
-  // search through the header button instead.
+  const rankedLocations = useMemo(() => {
+    if (mode !== 'root') return []
+    const limit = trimmed.length > 0 ? LOCATIONS_SEARCH_LIMIT : LOCATIONS_EMPTY_LIMIT
+    return rankLocations(locations, query, limit)
+  }, [locations, mode, query, trimmed])
+
+  const enterSubView = useCallback((nextMode: CommandMenuMode) => {
+    onModeChange(nextMode)
+    onQueryChange('')
+  }, [onModeChange, onQueryChange])
+
+  const returnToRoot = useCallback(() => {
+    onModeChange('root')
+    onQueryChange('')
+  }, [onModeChange, onQueryChange])
+
   const commands = useMemo<CommandMenuCommand[]>(() => {
-    if (mode === 'files') return []
-    const all: CommandMenuCommand[] = [
-      {
-        id: 'newChat',
-        title: t('command_menu_new_chat'),
-        keywords: ['new chat'],
-        icon: 'edit',
-        run: () => deps.newChat(),
-      },
-      {
-        id: 'openFolder',
-        title: t('command_menu_open_folder'),
-        keywords: ['open folder'],
-        icon: 'folder-open',
-        run: () => deps.openFolder(),
-      },
-      {
-        id: 'searchFiles',
-        title: t('command_menu_search_files'),
-        keywords: ['search files'],
-        icon: 'search',
-        run: () => { onModeChange('files'); onQueryChange('') },
-      },
-    ]
+    if (mode !== 'root') return []
+    const canSwitchTheme = Boolean(deps.selectTheme || (typeof window !== 'undefined' && typeof (window as any).setAppearanceThemeChoice === 'function'))
+    const all = buildQuickActionCommands({
+      newChat: () => deps.newChat(),
+      openFolder: () => deps.openFolder(),
+      enterMode: enterSubView,
+      modelSnapshot,
+      themeChoice,
+      keybindingActions: deps.keybindingActions?.(),
+      canSwitchTheme,
+    })
     if (isImportQuery(query, false)) return []
     return filterCommands(all, trimmed.length > 0 ? query : '')
-  }, [mode, query, trimmed, deps, onModeChange, onQueryChange])
+  }, [mode, query, trimmed, deps, enterSubView, modelSnapshot, themeChoice])
 
   const quickActions = useMemo(
     () => commands.filter(command => QUICK_ACTION_IDS.includes(command.id)),
     [commands],
   )
 
+  const subViewOptions = useMemo<CommandMenuOption[]>(() => {
+    if (!open) return []
+    if (mode === 'model') {
+      const select = (value: string) => { deps.selectModel?.(value) }
+      const raw = deps.modelSnapshot
+        ? (modelSnapshot && !modelSnapshot.disabled && !modelSnapshot.loading
+          ? modelSnapshot.models.map(item => ({
+            id: item.value,
+            label: item.label,
+            description: !item.available
+              ? (item.reason || te('cm_unavailable_tag'))
+              : item.active
+                ? te('cm_current_tag')
+                : item.description,
+            keywords: [item.value, item.description ?? ''].filter(Boolean),
+            icon: 'sparkle',
+            active: item.active,
+            disabled: !item.available,
+            select: () => { if (item.available) select(item.value) },
+          }))
+          : [])
+        : readModelPaletteOptions(select)
+      return filterOptions(raw, query)
+    }
+    if (mode === 'thinking') {
+      const select = (level: string) => { deps.selectThinkingLevel?.(level) }
+      const raw = deps.modelSnapshot
+        ? (modelSnapshot && !modelSnapshot.disabled && !modelSnapshot.loading
+          ? modelSnapshot.thinkingLevels.map(level => ({
+            id: level.value,
+            label: level.label,
+            description: level.active ? te('cm_current_tag') : undefined,
+            keywords: [level.value, level.label],
+            icon: 'plan',
+            active: level.active,
+            select: () => select(level.value),
+          }))
+          : [])
+        : readThinkingPaletteOptions(select)
+      return filterOptions(raw, query)
+    }
+    if (mode === 'theme') {
+      const select = (choice: ThemeChoice) => { deps.selectTheme?.(choice) }
+      const entries: Array<{ id: ThemeChoice; label: string; desc: string; icon: string; keywords: string[] }> = [
+        { id: 'system', label: te('cm_theme_system'), desc: te('cm_theme_system_desc'), icon: 'chat-theme-choice-2', keywords: ['system', 'auto', 'theme', '系统', '自动'] },
+        { id: 'light', label: te('cm_theme_light'), desc: te('cm_theme_light_desc'), icon: 'chat-theme-choice-3', keywords: ['light', 'day', 'theme', '浅色', '明亮'] },
+        { id: 'dark', label: te('cm_theme_dark'), desc: te('cm_theme_dark_desc'), icon: 'chat-theme-choice', keywords: ['dark', 'night', 'theme', '深色', '暗色'] },
+      ]
+      const raw: CommandMenuOption[] = deps.themeChoice
+        ? entries.map(entry => ({
+          id: entry.id,
+          label: entry.label,
+          description: themeChoice === entry.id ? te('cm_current_tag') : entry.desc,
+          keywords: entry.keywords,
+          icon: entry.icon,
+          active: themeChoice === entry.id,
+          select: () => select(entry.id),
+        }))
+        : readThemePaletteOptions(select)
+      return filterOptions(raw, query)
+    }
+    return []
+  }, [open, mode, query, deps, modelSnapshot, themeChoice, te])
+
   // Files mode: drive a persistent workspace search session, exactly like the
   // composer @-menu's file group. The tree is walked once when files mode is
-  // entered; each keystroke only re-ranks that snapshot. Unlike the @-menu, this
-  // panel searches with whatever session is current (possibly none), and a null
-  // sessionId is passed through to the host, which falls back to CANONICAL_CWD —
-  // mirroring the one-shot channel it replaces.
+  // entered; each keystroke only re-ranks that snapshot.
   useEffect(() => {
     if (!open || mode !== 'files') {
       const previous = fileSessionRef.current
@@ -163,7 +259,6 @@ export function CommandMenu({
     }
   }, [open, mode])
 
-  // Re-rank the held snapshot on every query change while files mode is open.
   useEffect(() => {
     const session = fileSessionRef.current
     if (!open || mode !== 'files' || !session || trimmed.length === 0) { setFileResults([]); setFilesLoading(false); return }
@@ -185,19 +280,29 @@ export function CommandMenu({
       out.push({ key: 'files', label: null, loading: filesLoading, rows: fileResults.map(file => ({ kind: 'file', file })) })
       return out
     }
-    // Chats group: present whenever the
-    // search plan exists — always in chat-search intent, from two typed
-    // characters in plain root mode. Empty query lists pinned then recent.
+    if (mode === 'model' || mode === 'thinking' || mode === 'theme') {
+      if (subViewOptions.length > 0) {
+        out.push({
+          key: mode,
+          label: null,
+          rows: subViewOptions.map(option => ({ kind: 'option' as const, option })),
+        })
+      }
+      return out
+    }
+    // Chats group: present whenever the search plan exists — always in
+    // chat-search intent, from two typed characters in plain root mode.
     if (plan !== null) {
       const groups = splitSessionGroups(ranked)
-      const rows: CommandMenuRow[] = [
+      const chatRows: CommandMenuRow[] = [
         ...groups.pinned.map(r => ({ kind: 'session' as const, session: r.session, fragments: r.fragments })),
         ...groups.recent.map(r => ({ kind: 'session' as const, session: r.session, fragments: r.fragments })),
       ]
-      out.push({ key: 'chats', label: t('command_menu_chats_group'), loading: searching || undefined, rows })
+      if (chatRows.length > 0 || trimmed.length === 0) {
+        out.push({ key: 'chats', label: t('command_menu_chats_group'), loading: searching || undefined, rows: chatRows })
+      }
     } else if (trimmed.length === 0 && !chatSearchIntent) {
-      // Plain root, query below the search threshold: recent
-      // chats only, capped at seven.
+      // Plain root, empty query: recent chats capped at seven.
       const recent = rankSessions(sessions.filter(session => !session.pinned), '', RECENT_GROUP_LIMIT)
       if (recent.length > 0) {
         out.push({
@@ -207,8 +312,15 @@ export function CommandMenu({
         })
       }
     }
-    // Quick actions: always listed, rows filtered by
-    // the query like every other group.
+    // Saved workspaces & projects group: searchable in both unified and chat-search modes.
+    if (rankedLocations.length > 0) {
+      out.push({
+        key: 'locations',
+        label: te('cm_group_locations'),
+        rows: rankedLocations.map(r => ({ kind: 'location' as const, location: r.location, fragments: r.fragments })),
+      })
+    }
+    // Quick actions: always listed, filtered by the query like every other group.
     if (quickActions.length > 0) {
       out.push({
         key: 'suggested',
@@ -217,7 +329,7 @@ export function CommandMenu({
       })
     }
     return out
-  }, [mode, trimmed, chatSearchIntent, ranked, sessions, quickActions, plan, searching, fileResults, filesLoading])
+  }, [mode, trimmed, chatSearchIntent, ranked, rankedLocations, sessions, quickActions, subViewOptions, plan, searching, fileResults, filesLoading, t, te])
 
   const rows = useMemo(() => flattenRows(sections), [sections])
 
@@ -238,22 +350,44 @@ export function CommandMenu({
   }, [highlighted, rows])
 
   const selectRow = useCallback((row: CommandMenuRow) => {
-    if (row.kind === 'session') { onClose(); deps.switchSession(row.session.id) }
-    else if (row.kind === 'command') {
-      // The files switcher keeps the menu open (it only swaps the panel's
-      // mode); every other action closes first.
-      if (row.command.id === 'searchFiles') row.command.run()
-      else { onClose(); row.command.run() }
-    } else { onClose(); deps.openFile(row.file.path) }
+    if (row.kind === 'session') {
+      onClose()
+      deps.switchSession(row.session.id)
+      return
+    }
+    if (row.kind === 'location') {
+      onClose()
+      deps.openLocation?.(row.location)
+      return
+    }
+    if (row.kind === 'command') {
+      if (row.command.opensSubView || row.command.id === 'searchFiles') {
+        row.command.run()
+      } else {
+        onClose()
+        row.command.run()
+      }
+      return
+    }
+    if (row.kind === 'option') {
+      if (row.option.disabled) return
+      onClose()
+      row.option.select()
+      return
+    }
+    onClose()
+    deps.openFile(row.file.path)
   }, [deps, onClose])
 
   const onKeyDown = useCallback((event: React.KeyboardEvent) => {
-    // While an input method composition is active (pinyin candidates and
-    // similar), Enter, Escape and the arrow keys belong to the IME: the key
-    // that confirms a candidate must not activate the highlighted row, move
-    // the highlight or close the panel.
+    // While an input method composition is active, Enter, Escape and arrows belong to the IME.
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-    if (event.key === 'Escape') { event.preventDefault(); onClose(); return }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (isSubViewMode(mode)) returnToRoot()
+      else onClose()
+      return
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       if (rows.length === 0) return
@@ -267,17 +401,40 @@ export function CommandMenu({
       const row = highlighted != null ? rows[highlighted] : null
       if (row) selectRow(row)
     }
-  }, [rows, highlighted, onClose, onHighlightedChange, selectRow])
+  }, [mode, rows, highlighted, returnToRoot, onClose, onHighlightedChange, selectRow])
 
   if (!open) return null
 
+  const subViewHeaderTitle = mode === 'files'
+    ? t('command_menu_search_files')
+    : mode === 'model'
+      ? te('cm_group_models')
+      : mode === 'thinking'
+        ? te('cm_group_thinking')
+        : mode === 'theme'
+          ? te('cm_group_theme')
+          : null
+
   const placeholder = mode === 'files'
     ? t('command_menu_file_placeholder')
-    : chatSearchIntent
-      ? t('command_menu_chat_placeholder')
-      : t('command_menu_unified_placeholder')
+    : mode === 'model'
+      ? te('cm_placeholder_model')
+      : mode === 'thinking'
+        ? te('cm_placeholder_thinking')
+        : mode === 'theme'
+          ? te('cm_placeholder_theme')
+          : chatSearchIntent
+            ? t('command_menu_chat_placeholder')
+            : t('command_menu_unified_placeholder')
 
   const showEmpty = rows.length === 0 && !filesLoading
+  const emptyText = mode === 'model'
+    ? (trimmed ? t('command_menu_no_results') : te('cm_empty_models'))
+    : mode === 'thinking'
+      ? (trimmed ? t('command_menu_no_results') : te('cm_empty_thinking'))
+      : mode === 'root' && sessions.length === 0 && locations.length === 0 && quickActions.length === 0
+        ? t('command_menu_no_chats')
+        : t('command_menu_no_results')
 
   return createPortal(
     <div className={styles['cm-overlay']} onPointerDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
@@ -286,8 +443,23 @@ export function CommandMenu({
         role="dialog"
         aria-modal="true"
         aria-label={t('command_menu_title')}
+        data-cm-mode={mode}
         onKeyDown={onKeyDown}
       >
+        {subViewHeaderTitle ? (
+          <div className={styles['cm-subview-bar']}>
+            <button
+              type="button"
+              className={styles['cm-subview-back']}
+              aria-label={te('cm_back_aria')}
+              onClick={returnToRoot}
+            >
+              <Icon name="back" size={14} />
+            </button>
+            <span className={styles['cm-subview-title']}>{subViewHeaderTitle}</span>
+            <span className={styles['cm-subview-hint']}>{te('cm_esc_back_hint')}</span>
+          </div>
+        ) : null}
         <input
           ref={inputRef}
           className={styles['cm-input']}
@@ -328,9 +500,43 @@ export function CommandMenu({
                       onClick={() => selectRow(row)}
                     >
                       <span className={styles['cm-row-title']}>
-                        <HighlightedTitle title={row.session.title} query={mode === 'files' ? '' : query} />
+                        <HighlightedTitle title={row.session.title} query={mode === 'root' ? query : ''} />
                       </span>
                       {row.session.projectLabel ? <span className={styles['cm-row-desc']}>{row.session.projectLabel}</span> : null}
+                    </button>
+                  )
+                }
+                if (row.kind === 'location') {
+                  const isWorkspace = row.location.kind === 'workspace'
+                  const badge = isWorkspace ? te('cm_badge_workspace') : te('cm_badge_project')
+                  const rootDetail = isWorkspace && row.location.roots.length > 0
+                    ? te(row.location.roots.length === 1 ? 'cm_workspace_folders_one' : 'cm_workspace_folders_many', { count: row.location.roots.length })
+                    : ''
+                  const desc = isWorkspace
+                    ? (row.location.pathSummary ? `${rootDetail} · ${row.location.pathSummary}` : rootDetail)
+                    : row.location.pathSummary
+                  return (
+                    <button
+                      key={`l-${row.location.key}`}
+                      type="button"
+                      data-cm-row={index}
+                      data-cm-location-kind={row.location.kind}
+                      className={rowClass}
+                      role="option"
+                      aria-selected={active}
+                      onPointerMove={() => onHighlightedChange(index)}
+                      onClick={() => selectRow(row)}
+                    >
+                      <span className={styles['cm-row-icon']}>
+                        <Icon name={isWorkspace ? 'project-sb-workspace' : 'folder'} size={16} />
+                      </span>
+                      <span className={styles['cm-row-title']}>
+                        <HighlightedTitle title={row.location.name} query={query} />
+                      </span>
+                      <span className={`${styles['cm-kind-badge']}${isWorkspace ? ` ${styles['cm-kind-badge-workspace']}` : ''}`}>
+                        {badge}
+                      </span>
+                      {desc ? <span className={styles['cm-row-desc']}>{desc}</span> : null}
                     </button>
                   )
                 }
@@ -340,6 +546,7 @@ export function CommandMenu({
                       key={`c-${row.command.id}`}
                       type="button"
                       data-cm-row={index}
+                      data-cm-command={row.command.id}
                       className={rowClass}
                       role="option"
                       aria-selected={active}
@@ -347,7 +554,45 @@ export function CommandMenu({
                       onClick={() => selectRow(row)}
                     >
                       <span className={styles['cm-row-icon']}><Icon name={row.command.icon} size={16} /></span>
-                      <span className={styles['cm-row-title']}>{row.command.title}</span>
+                      <span className={styles['cm-row-title']}>
+                        <HighlightedTitle title={row.command.title} query={query} />
+                      </span>
+                      {row.command.subtitle ? <span className={styles['cm-row-desc']}>{row.command.subtitle}</span> : null}
+                      {row.command.opensSubView ? (
+                        <span className={styles['cm-row-chevron']} aria-hidden="true">
+                          <Icon name="chevron-right" size={14} />
+                        </span>
+                      ) : null}
+                    </button>
+                  )
+                }
+                if (row.kind === 'option') {
+                  const optionClass = `${rowClass}${row.option.disabled ? ` ${styles['cm-row-disabled']}` : ''}`
+                  return (
+                    <button
+                      key={`o-${row.option.id}`}
+                      type="button"
+                      data-cm-row={index}
+                      data-cm-option={row.option.id}
+                      className={optionClass}
+                      role="option"
+                      aria-selected={active}
+                      aria-disabled={row.option.disabled || undefined}
+                      onPointerMove={() => onHighlightedChange(index)}
+                      onClick={() => selectRow(row)}
+                    >
+                      {row.option.icon ? (
+                        <span className={styles['cm-row-icon']}><Icon name={row.option.icon} size={16} /></span>
+                      ) : null}
+                      <span className={styles['cm-row-title']}>
+                        <HighlightedTitle title={row.option.label} query={query} />
+                      </span>
+                      {row.option.description ? <span className={styles['cm-row-desc']}>{row.option.description}</span> : null}
+                      {row.option.active ? (
+                        <span className={styles['cm-row-check']} aria-hidden="true">
+                          <Icon name="check" size={14} />
+                        </span>
+                      ) : null}
                     </button>
                   )
                 }
@@ -373,11 +618,7 @@ export function CommandMenu({
             </section>
           ))}
           {showEmpty && (
-            <div className={styles['cm-empty']}>
-              {mode !== 'files' && sessions.length === 0
-                ? t('command_menu_no_chats')
-                : t('command_menu_no_results')}
-            </div>
+            <div className={styles['cm-empty']}>{emptyText}</div>
           )}
         </div>
       </div>

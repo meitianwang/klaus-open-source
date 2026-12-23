@@ -3,17 +3,22 @@
 //
 // State machine:
 //   - mode `root` without chat-search intent (⌘K): unified placeholder; empty
-//     query lists a "Recent chats" group (max 7, no shortcut badges), the
-//     "Quick actions" group and every command that matches the query;
-//   - mode `root` WITH chat-search intent (header search button / the
-//     "Search chats…" row): the chat
+//     query lists a "Recent chats" group (max 7), saved "Workspaces & projects"
+//     (max 6), and the "Quick actions" group; typing fuzzy-matches across chats,
+//     saved workspaces/projects, and all commands;
+//   - mode `root` WITH chat-search intent (header search button): the chat
 //     placeholder, a "Chats" group whose empty-query fallback is pinned then
-//     recent chats and whose rows carry ⌘1..⌘9 badges, plus "Quick actions";
-//   - mode `files` (the "Search files" quick action): engine FileIndex results.
+//     recent chats, plus saved "Workspaces & projects" and "Quick actions";
+//   - sub-views (`files`, `model`, `thinking`, `theme`): in-panel secondary lists
+//     with live filtering and `Escape` returning to `root`.
 
 import { matchScore, matchFragments, type MatchFragment } from './matcher'
 
-export type CommandMenuMode = 'root' | 'files'
+export type CommandMenuMode = 'root' | 'files' | 'model' | 'thinking' | 'theme'
+
+export function isSubViewMode(mode: CommandMenuMode): boolean {
+  return mode !== 'root'
+}
 
 export interface CommandMenuSession {
   id: string
@@ -24,13 +29,53 @@ export interface CommandMenuSession {
   updatedAt: number
 }
 
+export interface CommandMenuLocation {
+  /** Stable key: `ws:<id>` for multi-root workspaces, normalized path for projects. */
+  key: string
+  kind: 'workspace' | 'project'
+  /** Workspace ID for workspaces, normalized folder path for single-directory projects. */
+  id: string
+  name: string
+  /** Short human-readable path or root-count summary shown on the right. */
+  pathSummary: string
+  roots: string[]
+  /** Extra search strings (full path, member folder names) matched alongside `name`. */
+  keywords?: string[]
+}
+
+export interface RawWorkspaceRecord {
+  id?: unknown
+  name?: unknown
+  roots?: unknown
+}
+
+export interface RawProjectRecord {
+  path?: unknown
+  label?: unknown
+}
+
 export interface CommandMenuCommand {
   id: string
   title: string
+  /** Optional right-hand state summary (e.g. active model or theme). */
+  subtitle?: string
   /** Extra search keywords matched alongside the command title. */
   keywords?: string[]
   icon: string
+  /** Whether selecting this action enters an in-panel sub-view instead of closing. */
+  opensSubView?: boolean
   run(): void
+}
+
+export interface CommandMenuOption {
+  id: string
+  label: string
+  description?: string
+  keywords?: string[]
+  icon?: string
+  active?: boolean
+  disabled?: boolean
+  select(): void
 }
 
 export interface FileSearchResult {
@@ -50,9 +95,13 @@ export const ROOT_MAX_RESULTS = 9
 export const CHATS_MAX_RESULTS = 9
 /** The recent-chats group in plain root mode caps at seven rows. */
 export const RECENT_GROUP_LIMIT = 7
+/** Default cap for the saved workspaces & projects group when the query is empty. */
+export const LOCATIONS_EMPTY_LIMIT = 6
+/** Cap for fuzzy-matched workspaces & projects when searching. */
+export const LOCATIONS_SEARCH_LIMIT = 8
 
 export function chatSearchPlan(mode: CommandMenuMode, chatSearchIntent: boolean, query: string): ChatSearchPlan | null {
-  if (mode === 'files') return null
+  if (mode !== 'root') return null
   const trimmed = query.trim()
   if (chatSearchIntent) {
     return { includeContentResults: trimmed.length > 0, maxResults: CHATS_MAX_RESULTS }
@@ -74,6 +123,124 @@ export function rowSearchScore(values: string[], query: string): number {
   let best = matchScore(values[0] ?? '', trimmed)
   for (const extra of values.slice(1)) best = Math.max(best, matchScore(extra, trimmed))
   return best
+}
+
+function normalizePath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('ssh://')) {
+    const rest = trimmed.slice('ssh://'.length)
+    const slash = rest.indexOf('/')
+    if (slash < 0) return trimmed
+    return `ssh://${rest.slice(0, slash)}${rest.slice(slash).replace(/\/+$/, '') || '/'}`
+  }
+  if (/^[a-zA-Z]:[/\\]/.test(trimmed) || trimmed.startsWith('\\\\')) {
+    const cleaned = trimmed.replace(/[\\/]+$/, '')
+    return /^[a-zA-Z]:$/.test(cleaned) ? `${cleaned}\\` : cleaned
+  }
+  return trimmed.replace(/\/+$/, '') || '/'
+}
+
+function pathCompareKey(path: string): string {
+  const normalized = normalizePath(path)
+  return /^[a-zA-Z]:[/\\]/.test(normalized) || normalized.startsWith('\\\\')
+    ? normalized.toLowerCase()
+    : normalized
+}
+
+export function basenameOfPath(path: string): string {
+  const normalized = normalizePath(path)
+  if (!normalized || normalized === '/') return normalized
+  const parts = normalized.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? normalized
+}
+
+export function shortenDisplayPath(path: string): string {
+  const normalized = normalizePath(path)
+  if (!normalized) return ''
+  // Shorten macOS / Linux home directory prefixes (`/Users/<name>` or `/home/<name>`) to `~`.
+  const shortened = normalized.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
+  if (shortened.length <= 44) return shortened
+  const segments = shortened.split('/').filter(Boolean)
+  if (segments.length >= 3) {
+    const prefix = shortened.startsWith('~') ? '~' : ''
+    return `${prefix ? `${prefix}/…/` : '…/'}${segments.slice(-2).join('/')}`
+  }
+  return `…${shortened.slice(-42)}`
+}
+
+/**
+ * Normalize and deduplicate saved local workspaces (multi-root workspace sets)
+ * and saved local single-directory projects for the command menu.
+ */
+export function buildCommandMenuLocations(
+  workspaces: readonly RawWorkspaceRecord[],
+  projects: readonly RawProjectRecord[],
+  labels?: Record<string, string>,
+): CommandMenuLocation[] {
+  const result: CommandMenuLocation[] = []
+  const seenKeys = new Set<string>()
+  const workspaceMemberKeys = new Set<string>()
+
+  for (const raw of workspaces) {
+    const id = typeof raw?.id === 'string' ? raw.id.trim() : ''
+    if (!id) continue
+    const key = `ws:${id}`
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    const rawRoots = Array.isArray(raw?.roots) ? raw.roots : []
+    const roots = [...new Set(rawRoots
+      .filter((item): item is string => typeof item === 'string')
+      .map(normalizePath)
+      .filter(Boolean))]
+    for (const root of roots) workspaceMemberKeys.add(pathCompareKey(root))
+    const rawName = typeof raw?.name === 'string' ? raw.name.trim() : ''
+    const name = rawName || (roots[0] ? basenameOfPath(roots[0]) : id)
+    const primary = roots[0] ? shortenDisplayPath(roots[0]) : ''
+    const pathSummary = roots.length > 1
+      ? (primary ? `${primary} +${roots.length - 1}` : `${roots.length}`)
+      : primary
+    const keywords = [
+      ...roots,
+      ...roots.map(basenameOfPath),
+      'workspace',
+    ]
+    result.push({
+      key,
+      kind: 'workspace',
+      id,
+      name,
+      pathSummary,
+      roots,
+      keywords,
+    })
+  }
+
+  for (const raw of projects) {
+    const rawPath = typeof raw?.path === 'string' ? raw.path : ''
+    const path = normalizePath(rawPath)
+    if (!path) continue
+    const compare = pathCompareKey(path)
+    if (seenKeys.has(compare)) continue
+    const explicitLabel = (typeof raw?.label === 'string' ? raw.label.trim() : '')
+      || (labels && typeof labels[path] === 'string' ? labels[path]!.trim() : '')
+    // Avoid duplicating bare workspace member folders unless explicitly labeled.
+    if (workspaceMemberKeys.has(compare) && !explicitLabel) continue
+    seenKeys.add(compare)
+    const name = explicitLabel || basenameOfPath(path) || path
+    const pathSummary = shortenDisplayPath(path)
+    result.push({
+      key: path,
+      kind: 'project',
+      id: path,
+      name,
+      pathSummary,
+      roots: [path],
+      keywords: [path, basenameOfPath(path), 'project'],
+    })
+  }
+
+  return result
 }
 
 export interface RankedSession {
@@ -103,6 +270,39 @@ export function rankSessions(sessions: CommandMenuSession[], query: string, limi
   return ranked.slice(0, limit)
 }
 
+export interface RankedLocation {
+  location: CommandMenuLocation
+  score: number
+  fragments: MatchFragment[] | null
+}
+
+/**
+ * Rank saved workspaces and projects for the current query.
+ * Empty query preserves saved sidebar/registry order up to `limit`.
+ */
+export function rankLocations(locations: readonly CommandMenuLocation[], query: string, limit: number): RankedLocation[] {
+  const trimmed = query.trim()
+  if (trimmed.length === 0) {
+    return locations.slice(0, limit).map(location => ({ location, score: 0, fragments: null }))
+  }
+  const ranked: RankedLocation[] = []
+  for (const location of locations) {
+    const nameScore = matchScore(location.name, trimmed)
+    const extraScore = rowSearchScore([location.pathSummary, ...(location.keywords ?? [])], trimmed)
+    // Prefer direct name hits over path-only hits.
+    const score = nameScore > 0 ? nameScore + 1000 : extraScore
+    if (score > 0) {
+      ranked.push({
+        location,
+        score,
+        fragments: nameScore > 0 ? matchFragments(location.name, trimmed) : null,
+      })
+    }
+  }
+  ranked.sort((a, b) => b.score - a.score || a.location.name.localeCompare(b.location.name))
+  return ranked.slice(0, limit)
+}
+
 /** Pinned group first, then recents, for the empty-query chat list. */
 export function splitSessionGroups(results: RankedSession[]): { pinned: RankedSession[]; recent: RankedSession[] } {
   return {
@@ -115,19 +315,49 @@ export function filterCommands(commands: CommandMenuCommand[], query: string): C
   const trimmed = query.trim()
   if (trimmed.length === 0) return commands
   return commands
-    .map(command => ({ command, score: rowSearchScore([command.title, ...(command.keywords ?? [])], trimmed) }))
+    .map(command => ({
+      command,
+      score: rowSearchScore([command.title, command.subtitle ?? '', ...(command.keywords ?? [])], trimmed),
+    }))
     .filter(entry => entry.score > 0)
     .sort((a, b) => b.score - a.score)
     .map(entry => entry.command)
 }
 
+export function filterOptions(options: readonly CommandMenuOption[], query: string): CommandMenuOption[] {
+  const trimmed = query.trim()
+  if (trimmed.length === 0) return [...options]
+  return options
+    .map(option => ({
+      option,
+      score: rowSearchScore([option.label, option.description ?? '', ...(option.keywords ?? [])], trimmed),
+    }))
+    .filter(entry => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map(entry => entry.option)
+}
+
 /** Quick actions shown under the "Quick actions" heading on an empty query. */
-export const QUICK_ACTION_IDS = ['newChat', 'openFolder', 'searchFiles']
+export const QUICK_ACTION_IDS = [
+  'newChat',
+  'switchModel',
+  'thinkingLevel',
+  'newProject',
+  'openFolder',
+  'searchFiles',
+  'appearanceTheme',
+  'toggleSidebar',
+  'toggleWorkPanel',
+  'openSettings',
+  'keyboardShortcuts',
+]
 
 /** A flat, keyboard-navigable row list: section headers are not rows. */
 export type CommandMenuRow =
   | { kind: 'session'; session: CommandMenuSession; fragments: MatchFragment[] | null }
+  | { kind: 'location'; location: CommandMenuLocation; fragments: MatchFragment[] | null }
   | { kind: 'command'; command: CommandMenuCommand }
+  | { kind: 'option'; option: CommandMenuOption }
   | { kind: 'file'; file: FileSearchResult }
 
 export interface CommandMenuSection {
@@ -140,4 +370,3 @@ export interface CommandMenuSection {
 export function flattenRows(sections: CommandMenuSection[]): CommandMenuRow[] {
   return sections.flatMap(section => section.rows)
 }
-

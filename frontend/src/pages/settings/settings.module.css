@@ -275,6 +275,71 @@
   display: flex;
   align-items: center;
 }
+.archived-settings-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.archived-settings-scan {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  background: var(--bg-elevated);
+  font-size: var(--text-small);
+  cursor: pointer;
+}
+.archived-settings-scan:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+.archived-settings-scan:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.archived-settings-scan-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+}
+.archived-settings-scan-notice-success {
+  border-color: color-mix(in srgb, var(--theme-accent, var(--fg)) 32%, var(--border));
+  color: var(--fg);
+}
+.archived-settings-scan-notice-error {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  color: var(--danger);
+}
+.archived-settings-scan-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  opacity: .7;
+  cursor: pointer;
+}
+.archived-settings-scan-dismiss:hover {
+  opacity: 1;
+  background: var(--bg-hover);
+}
 .archived-settings-delete-all {
   display: inline-flex;
   align-items: center;

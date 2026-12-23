@@ -1,0 +1,147 @@
+import { useLang, type Lang } from './index'
+
+export const COMMAND_MENU_EXT_COPY = {
+  en: {
+    // Sections
+    cm_group_locations: 'Workspaces & projects',
+    cm_group_models: 'Switch model',
+    cm_group_thinking: 'Thinking level',
+    cm_group_theme: 'Appearance theme',
+    // Location badges & summaries
+    cm_badge_workspace: 'Workspace',
+    cm_badge_project: 'Project',
+    cm_workspace_folders_one: '1 folder',
+    cm_workspace_folders_many: '{count} folders',
+    // Quick actions
+    cm_action_switch_model: 'Switch model',
+    cm_action_thinking_level: 'Adjust thinking level',
+    cm_action_new_project: 'Add project',
+    cm_action_theme: 'Switch appearance theme',
+    cm_action_toggle_sidebar: 'Toggle sidebar',
+    cm_action_toggle_work_panel: 'Toggle work panel',
+    cm_action_open_settings: 'Open settings',
+    cm_action_keyboard_shortcuts: 'Keyboard shortcuts',
+    cm_action_archived_sessions: 'Archived sessions',
+    // Sub-views
+    cm_back_aria: 'Back to command menu',
+    cm_esc_back_hint: 'Esc to go back',
+    cm_placeholder_model: 'Filter models…',
+    cm_placeholder_thinking: 'Filter thinking levels…',
+    cm_placeholder_theme: 'Filter appearance themes…',
+    cm_empty_models: 'No models available right now',
+    cm_empty_thinking: 'Thinking level is not configurable for the current model',
+    cm_current_tag: 'Current',
+    cm_unavailable_tag: 'Unavailable',
+    // Theme options
+    cm_theme_system: 'System',
+    cm_theme_system_desc: 'Follow OS appearance',
+    cm_theme_light: 'Light',
+    cm_theme_light_desc: 'Light interface',
+    cm_theme_dark: 'Dark',
+    cm_theme_dark_desc: 'Dark interface',
+    // Thinking level labels (fallback when global dictionary lacks a key)
+    cm_thinking_off: 'Off',
+    cm_thinking_minimal: 'Minimal',
+    cm_thinking_low: 'Low',
+    cm_thinking_medium: 'Medium',
+    cm_thinking_high: 'High',
+    cm_thinking_xhigh: 'Extra High',
+    cm_thinking_max: 'Max',
+    cm_thinking_on: 'On',
+    // Find missing sessions (Archived / Sessions management)
+    missing_sessions_scan_btn: 'Find missing sessions',
+    missing_sessions_scanning: 'Scanning…',
+    missing_sessions_recovered_one: 'Recovered 1 missing session ({scanned} files scanned).',
+    missing_sessions_recovered_many: 'Recovered {recovered} missing sessions ({scanned} files scanned).',
+    missing_sessions_recovered_split: 'Recovered {recovered} missing sessions ({active} active, {archived} archived; {scanned} files scanned).',
+    missing_sessions_none_found: 'No missing sessions found ({scanned} files scanned).',
+    missing_sessions_skipped_suffix: ' Skipped {skipped} unreadable or empty files.',
+    missing_sessions_scan_failed: 'Could not scan for missing sessions: {reason}',
+    missing_sessions_dismiss_aria: 'Dismiss scan result',
+  },
+  zh: {
+    // Sections
+    cm_group_locations: '工作区与项目',
+    cm_group_models: '切换模型',
+    cm_group_thinking: '调整思考级别',
+    cm_group_theme: '切换外观主题',
+    // Location badges & summaries
+    cm_badge_workspace: '工作区',
+    cm_badge_project: '项目',
+    cm_workspace_folders_one: '1 个目录',
+    cm_workspace_folders_many: '{count} 个目录',
+    // Quick actions
+    cm_action_switch_model: '切换模型',
+    cm_action_thinking_level: '调整思考级别',
+    cm_action_new_project: '添加项目',
+    cm_action_theme: '切换外观主题',
+    cm_action_toggle_sidebar: '切换侧边栏',
+    cm_action_toggle_work_panel: '切换右侧工作面板',
+    cm_action_open_settings: '打开设置',
+    cm_action_keyboard_shortcuts: '快捷键设置',
+    cm_action_archived_sessions: '归档会话',
+    // Sub-views
+    cm_back_aria: '返回命令面板',
+    cm_esc_back_hint: 'Esc 返回',
+    cm_placeholder_model: '搜索模型…',
+    cm_placeholder_thinking: '搜索思考级别…',
+    cm_placeholder_theme: '搜索外观主题…',
+    cm_empty_models: '当前暂无可切换的模型',
+    cm_empty_thinking: '当前模型暂不支持调整思考级别',
+    cm_current_tag: '当前',
+    cm_unavailable_tag: '暂不可用',
+    // Theme options
+    cm_theme_system: '跟随系统',
+    cm_theme_system_desc: '随系统外观自动切换',
+    cm_theme_light: '浅色',
+    cm_theme_light_desc: '浅色界面',
+    cm_theme_dark: '深色',
+    cm_theme_dark_desc: '深色界面',
+    // Thinking level labels
+    cm_thinking_off: '关闭',
+    cm_thinking_minimal: '极简',
+    cm_thinking_low: '低',
+    cm_thinking_medium: '中',
+    cm_thinking_high: '高',
+    cm_thinking_xhigh: '极高',
+    cm_thinking_max: '最高',
+    cm_thinking_on: '开启',
+    // Find missing sessions (Archived / Sessions management)
+    missing_sessions_scan_btn: '找回丢失会话',
+    missing_sessions_scanning: '正在扫描…',
+    missing_sessions_recovered_one: '已找回 1 条会话（共扫描 {scanned} 个文件）。',
+    missing_sessions_recovered_many: '已找回 {recovered} 条会话（共扫描 {scanned} 个文件）。',
+    missing_sessions_recovered_split: '已找回 {recovered} 条会话（活跃 {active} 条、归档 {archived} 条，共扫描 {scanned} 个文件）。',
+    missing_sessions_none_found: '未发现丢失会话（共扫描 {scanned} 个文件）。',
+    missing_sessions_skipped_suffix: '已跳过 {skipped} 个空文件或异常文件。',
+    missing_sessions_scan_failed: '扫描丢失会话失败：{reason}',
+    missing_sessions_dismiss_aria: '关闭扫描结果提示',
+  },
+} as const
+
+export type CommandMenuExtKey = keyof typeof COMMAND_MENU_EXT_COPY.en
+
+function activeLang(): Lang {
+  if (typeof window === 'undefined') return 'en'
+  return (window as { currentLang?: string }).currentLang === 'zh' ? 'zh' : 'en'
+}
+
+export function commandMenuExtText(
+  key: CommandMenuExtKey,
+  vars?: Record<string, string | number>,
+  langOverride?: Lang,
+): string {
+  const lang = langOverride ?? activeLang()
+  let text: string = COMMAND_MENU_EXT_COPY[lang]?.[key] ?? COMMAND_MENU_EXT_COPY.en[key] ?? key
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      text = text.replaceAll(`{${name}}`, String(value))
+    }
+  }
+  return text
+}
+
+export function useCommandMenuExtText(): (key: CommandMenuExtKey, vars?: Record<string, string | number>) => string {
+  const lang = useLang()
+  return (key, vars) => commandMenuExtText(key, vars, lang)
+}

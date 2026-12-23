@@ -16,7 +16,7 @@
   left: 50%;
   transform: translateX(-50%);
   width: min(640px, calc(100vw - 48px));
-  max-height: min(480px, calc(100vh - 96px));
+  max-height: min(520px, calc(100vh - 96px));
   display: flex;
   flex-direction: column;
   background: var(--bg-elevated);
@@ -24,6 +24,50 @@
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+}
+
+.cm-subview-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+
+.cm-subview-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.cm-subview-back:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.cm-subview-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-small);
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-subview-hint {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--fg-tertiary);
 }
 
 .cm-input {
@@ -102,6 +146,10 @@
   background: var(--bg-hover);
 }
 
+.cm-row-disabled {
+  opacity: 0.5;
+}
+
 .cm-row-icon {
   display: inline-flex;
   flex: 0 0 auto;
@@ -125,15 +173,43 @@
   font-weight: 600;
 }
 
+.cm-kind-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-secondary);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+.cm-kind-badge-workspace {
+  color: var(--theme-accent, var(--fg));
+  background: color-mix(in srgb, var(--theme-accent, var(--fg)) 12%, transparent);
+}
+
 .cm-row-desc {
   flex: 0 1 auto;
-  max-width: 30%;
+  max-width: 36%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-small);
   color: var(--fg-tertiary);
   text-align: end;
+}
+
+.cm-row-chevron,
+.cm-row-check {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-tertiary);
+}
+
+.cm-row-check {
+  color: var(--theme-accent, var(--fg));
 }
 
 .cm-empty {

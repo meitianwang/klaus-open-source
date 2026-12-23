@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 875,
+    "registeredInvoke": 876,
     "registeredPush": 100,
     "roles": 16
   },
@@ -731,6 +731,7 @@
         "session:recovery-state",
         "session:rename",
         "session:runtime-state",
+        "session:scan-missing",
         "session:set-collaboration-mode",
         "session:set-fast-mode",
         "session:set-main-model",
