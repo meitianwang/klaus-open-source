@@ -59,6 +59,19 @@ export interface ThreadToolContext {
   signal: AbortSignal;
   assertCurrent(): void;
 }
+export type ThreadCreateSessionOptions = {
+  workdir?: string;
+  workspaceId?: string;
+  title?: string;
+  projectRoot?: string;
+  modelOverride?: string;
+  inheritModelFromSessionId?: string;
+  inheritModelFallbackSessionId?: string;
+  thinkingOverride?: string;
+  preserveThinkingDefault?: boolean;
+  beforeInit?: (rendererId: string) => (() => void) | void;
+  hostMetadata?: JsonObject;
+};
 export interface ThreadToolsDeps {
   /** Account-authorized peer hosts. Inbound requests never use this route. */
   remote?: Pick<RemoteThreadClient, 'discover' | 'request'> & Partial<Pick<RemoteThreadClient, 'uploadAttachment'>>;
@@ -70,7 +83,7 @@ export interface ThreadToolsDeps {
     listSessions(): Promise<Json[]>;
     listArchivedSessions(): Promise<Json[]>;
     deliverDelegation(targetId: string, request: DelegationDeliveryRequest): Promise<DelegationDeliveryResult>;
-    newSession(options: JsonObject): Promise<Json>;
+    newSession(options: ThreadCreateSessionOptions): Promise<Json>;
     forkSession(rendererId: string, beforeMessageUuid?: string): Promise<Json>;
     rename(id: string, title: string): Promise<null>;
     setPinned(id: string, pinned: boolean): Promise<Json>;
@@ -1809,8 +1822,7 @@ export class ThreadToolsService {
     }
     const thinkingOverride = persistedThinkingLevel(args.thinking);
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
-    const newSessionFn = this.deps.sessions.newSession as (options: Record<string, unknown>) => Promise<Json>;
-    const row = object(await newSessionFn({
+    const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),
       ...(targetWorkspaceId === undefined ? {} : { workspaceId: targetWorkspaceId }),
       ...(args.title === undefined ? {} : { title: args.title }),

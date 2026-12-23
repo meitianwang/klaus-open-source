@@ -8,7 +8,7 @@ import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../mai
 import { parseDelegationEnvelope } from '../contracts/thread-delegation';
 import type { RemoteThreadOperation } from '../main/services/remote-thread-client';
 import { object, type JsonObject } from '../main/services/service-types';
-import { ThreadToolsService, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
+import { ThreadToolsService, type ThreadCreateSessionOptions, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
 import { createSidebarOrganizationController } from '../main/services/sidebar-organization';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { AttachmentService } from '../main/services/attachments';
@@ -87,7 +87,7 @@ function fixture(hostId: string) {
         delivered.push({ targetId, request: clone(request) });
         return model.deliver ? model.deliver(targetId, request) : successfulDelivery;
       },
-      async newSession(options) { created.push(clone(options)); return { id: `created-${created.length}` }; },
+      async newSession(options) { created.push(object(JSON.parse(JSON.stringify(options)) as Json)); return { id: `created-${created.length}` }; },
       async forkSession() { throw new Error('Unexpected fork'); },
       async rename() { throw new Error('Unexpected rename'); },
       async setPinned() { throw new Error('Unexpected pin'); },
@@ -686,7 +686,7 @@ h.test('sidebar organization and project tools manage custom sections, ordering,
       async deliverDelegation() { return successfulDelivery; },
       async newSession(options) {
         const id = `created-ws-${createdSessions.length + 1}`;
-        createdSessions.push(clone(options));
+        createdSessions.push(object(JSON.parse(JSON.stringify(options)) as Json));
         if (typeof options.workspaceId === 'string' && options.workspaceId) {
           workspaces.bindSession(id, { workspaceId: options.workspaceId, ...(typeof options.workdir === 'string' && options.workdir ? { workdir: options.workdir } : {}) });
         } else if (typeof options.workdir === 'string' && options.workdir) {
@@ -773,6 +773,167 @@ h.test('sidebar organization and project tools manage custom sections, ordering,
   body(await toolService.execute('delete_sidebar_section', { sectionId }, context()));
   assert.equal(sidebarOrganization.snapshot().customSections.length, 0);
   assert.ok(changedKeys.includes('sidebar.preferences'));
+});
+
+h.test('create_thread preserves prototype receiver `this` on sessions.newSession across local worktree, local, legacy bot, and remote host paths', async () => {
+  // Mirrors production `SessionService` where `newSession` is a class prototype method
+  // that accesses `this.directories.run(...)`. Detaching `this.deps.sessions.newSession`
+  // before calling it drops `this` in strict mode and throws
+  // `TypeError: Cannot read properties of undefined (reading 'directories')`.
+  class PrototypeBoundSessions {
+    private readonly directories = {
+      run: async <T>(paths: () => Promise<string[]>, op: () => Promise<T>): Promise<T> => {
+        const resolved = await paths();
+        this.leasedPaths.push(resolved);
+        return op();
+      },
+    };
+    readonly leasedPaths: string[][] = [];
+    readonly created: Array<{ id: string; options: ThreadCreateSessionOptions }> = [];
+    readonly delivered: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    private seq = 0;
+
+    constructor(private readonly defaultDir: string) {}
+
+    async request(): Promise<Json> { return page('local', 't-proto', true); }
+    async listSessions(): Promise<Json[]> { return []; }
+    async listArchivedSessions(): Promise<Json[]> { return []; }
+    async deliverDelegation(targetId: string, request: DelegationDeliveryRequest): Promise<DelegationDeliveryResult> {
+      this.delivered.push({ targetId, request });
+      return successfulDelivery;
+    }
+    async newSession(options: ThreadCreateSessionOptions): Promise<Json> {
+      const id = `proto-session-${++this.seq}`;
+      return this.directories.run(
+        async () => [options.workdir ?? this.defaultDir],
+        async () => {
+          options.beforeInit?.(id);
+          this.created.push({ id, options });
+          return { id };
+        },
+      );
+    }
+    async forkSession(): Promise<Json> { throw new Error('Unexpected fork'); }
+    async rename(): Promise<null> { return null; }
+    async setPinned(): Promise<Json> { return { ok: true }; }
+    async setArchived(): Promise<Json> { return { ok: true }; }
+    async directory(): Promise<string> { return this.defaultDir; }
+  }
+
+  const localRepo = join(root, 'proto-local-repo');
+  const localWorktree = join(root, 'proto-local-wt-1');
+  const remoteRepo = join(root, 'proto-remote-repo');
+  mkdirSync(localRepo, { recursive: true });
+  mkdirSync(localWorktree, { recursive: true });
+  mkdirSync(remoteRepo, { recursive: true });
+
+  const localSessions = new PrototypeBoundSessions(localRepo);
+  const remoteSessions = new PrototypeBoundSessions(remoteRepo);
+  const beforeInitCalls: Array<{ botId: string; threadId: string; title?: string }> = [];
+  const dispatchedCalls: Array<{ botId: string; threadId: string; workdir?: string }> = [];
+
+  const remoteService = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    sessions: remoteSessions,
+    projectRoots: () => [remoteRepo],
+    remote: {
+      discover: async () => ({
+        localHostId: 'device-win',
+        hosts: [{ id: 'device-mac', name: 'LocalMac', status: 'online', features: { threadCommunication: 1 } }],
+      }),
+      request: async () => { throw new Error('Unexpected outbound remote request'); },
+    },
+  });
+  services.push(remoteService);
+
+  const localService = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    sessions: localSessions,
+    projectRoots: () => [localRepo],
+    createWorktree: async () => ({ ok: true, path: localWorktree, branch: 'wt/test', repoRoot: localRepo }),
+    botAttribution: callerId => (callerId === 'bot-home' ? {
+      botId: 'bot-dev',
+      botName: 'Dev Bot',
+      botTone: 'cobalt',
+      botGlyph: 'code',
+      homeSessionId: 'bot-home',
+    } : null),
+    botStandingRulesProvenanceLines: () => ['Local drafting: Act directly'],
+    onBeforeBotWorkerInit: (botId, threadId, title) => {
+      beforeInitCalls.push({ botId, threadId, title });
+    },
+    onBotThreadDispatched: (botId, info) => {
+      dispatchedCalls.push({ botId, threadId: info.threadId, workdir: info.workdir });
+    },
+    remote: {
+      discover: async () => ({
+        localHostId: 'device-mac',
+        hosts: [{ id: 'device-win', name: 'HomeWindows', status: 'online', features: { threadCommunication: 1 } }],
+      }),
+      request: async (hostId, operation, args, callerThreadId, signal) => {
+        assert.equal(hostId, 'device-win');
+        return remoteService.receiveRemote(operation, {
+          caller: { hostId: 'device-mac', threadId: callerThreadId },
+          requestId: `proto-req-${Date.now()}-${Math.random()}`,
+          arguments: clone(args),
+        }, { accountId: 'acct-proto', localHostId: 'device-win', signal, assertCurrent: () => {} });
+      },
+    },
+  });
+  services.push(localService);
+
+  // 1. Bot-attributed local worktree target (invokes `beforeInit` + `this.directories.run`).
+  const wtRes = body(await localService.execute('create_thread', {
+    target: { type: 'project', projectId: JSON.stringify(['local', localRepo]), environment: { type: 'worktree' } },
+    title: 'Worktree worker',
+    prompt: 'Implement fix in isolated worktree',
+  }, context({ sessionId: 'bot-home' })));
+  assert.equal(wtRes.ok, true);
+  assert.equal(wtRes.threadId, 'proto-session-1');
+  assert.deepEqual(beforeInitCalls, [{ botId: 'bot-dev', threadId: 'proto-session-1', title: 'Worktree worker' }]);
+  assert.deepEqual(dispatchedCalls, [{ botId: 'bot-dev', threadId: 'proto-session-1', workdir: localWorktree }]);
+  assert.deepEqual(localSessions.leasedPaths[0], [localWorktree]);
+
+  // 2. Plain local target without Bot attribution (regular chat caller).
+  const localRes = body(await localService.execute('create_thread', {
+    target: { type: 'project', projectId: JSON.stringify(['local', localRepo]), environment: { type: 'local' } },
+    title: 'Plain local worker',
+    prompt: 'Inspect repository',
+  }, context({ sessionId: 'regular-chat' })));
+  assert.equal(localRes.ok, true);
+  assert.equal(localRes.threadId, 'proto-session-2');
+  assert.deepEqual(localSessions.leasedPaths[1], [localRepo]);
+
+  // 3. Bot-attributed local target with minimal/legacy wiring (no `onBeforeBotWorkerInit` or standing rules).
+  const legacySessions = new PrototypeBoundSessions(localRepo);
+  const legacyService = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    sessions: legacySessions,
+    projectRoots: () => [localRepo],
+    botAttribution: () => ({ botId: 'bot-legacy', botName: 'Legacy Bot', botTone: 'cobalt', botGlyph: 'code' }),
+  });
+  services.push(legacyService);
+  const legacyRes = body(await legacyService.execute('create_thread', {
+    target: { type: 'project', projectId: JSON.stringify(['local', localRepo]), environment: { type: 'local' } },
+    prompt: 'Run legacy check',
+  }, context({ sessionId: 'legacy-home' })));
+  assert.equal(legacyRes.ok, true);
+  assert.equal(legacyRes.threadId, 'proto-session-1');
+  assert.deepEqual(legacySessions.leasedPaths[0], [localRepo]);
+
+  // 4. Remote host target (`environment: { type: 'local' }`) where the remote host also uses `PrototypeBoundSessions`.
+  const remoteRes = body(await localService.execute('create_thread', {
+    target: { type: 'project', projectId: JSON.stringify(['device-win', remoteRepo]), environment: { type: 'local' } },
+    title: 'Remote Windows worker',
+    prompt: 'Run remote verification',
+  }, context({ sessionId: 'bot-home' })));
+  assert.equal(remoteRes.ok, true);
+  assert.equal(remoteRes.hostId, 'device-win');
+  assert.equal(remoteRes.threadId, 'proto-session-1');
+  assert.deepEqual(remoteSessions.leasedPaths[0], [remoteRepo]);
 });
 
 void h.finish(join(root, 'result.json'), 'remote-thread-tools').then(async code => {

@@ -245,20 +245,22 @@ test('dual-layer prompt injection covers coordinator baseline, live delta remind
     assert.equal(isHostSystemReminderBody(deltaReminder), true);
 
     // 3. Dispatched Worker receives standing rules + PreToolUse hook on its VERY FIRST turn (`beforeInit`) AND in delegation provenance.
-    const threadTools = new ThreadToolsService({
-      sessions: {
-        request: async () => ({}),
-        listSessions: async () => [],
-        listArchivedSessions: async () => [],
-        deliverDelegation: async (targetId, request) => {
-          h.deliveries.push({ targetId, request });
-          return { ok: true, route: 'turn' as const, archived: false, overridesApplied: false };
-        },
-        newSession: async options => {
+    // Use a class prototype receiver reading `this.directories` to match production `SessionService`.
+    class StandingRulesSessions {
+      private readonly directories = {
+        run: async <T>(_paths: () => Promise<string[]>, op: () => Promise<T>): Promise<T> => op(),
+      };
+      async request() { return {}; }
+      async listSessions() { return []; }
+      async listArchivedSessions() { return []; }
+      async deliverDelegation(targetId: string, request: DelegationDeliveryRequest) {
+        h.deliveries.push({ targetId, request });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: false };
+      }
+      async newSession(options: import('../main/services/thread-tools').ThreadCreateSessionOptions) {
+        return this.directories.run(async () => [options.workdir ?? repoDir], async () => {
           const id = `worker-${h.createdSessions.length + 1}`;
-          if (typeof options.beforeInit === 'function') {
-            (options.beforeInit as (rid: string) => void)(id);
-          }
+          options.beforeInit?.(id);
           h.createdSessions.push({
             id,
             options: { ...options },
@@ -269,13 +271,16 @@ test('dual-layer prompt injection covers coordinator baseline, live delta remind
             contextAtInit: h.bots.contextNoteForSession(id),
           });
           return { id };
-        },
-        forkSession: async () => ({ id: 'fork-1' }),
-        rename: async () => null,
-        setPinned: async () => ({ ok: true }),
-        setArchived: async () => ({ ok: true }),
-        directory: async () => repoDir,
-      },
+        });
+      }
+      async forkSession() { return { id: 'fork-1' }; }
+      async rename() { return null; }
+      async setPinned() { return { ok: true }; }
+      async setArchived() { return { ok: true }; }
+      async directory() { return repoDir; }
+    }
+    const threadTools = new ThreadToolsService({
+      sessions: new StandingRulesSessions(),
       isPrivateThread: () => false,
       projectRoots: () => [repoDir],
       botAttribution: callerId => h.bots.attributionForCaller(callerId),
