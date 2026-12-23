@@ -103,11 +103,14 @@ function makeRequest(overrides: Partial<BrowserSecretFillRequest> = {}): Browser
 async function setReactInputValue(input: HTMLInputElement, value: string): Promise<void> {
   await act(async () => {
     input.focus?.()
+    input.dispatchEvent(new happyWindow.Event('focusin', { bubbles: true }) as unknown as Event)
+    input.dispatchEvent(new happyWindow.KeyboardEvent('keydown', { key: 'a', bubbles: true }) as unknown as Event)
     const setter = Object.getOwnPropertyDescriptor(happyWindow.HTMLInputElement.prototype, 'value')?.set
     if (setter) setter.call(input, value)
     else input.value = value
     input.dispatchEvent(new happyWindow.InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }) as unknown as Event)
     input.dispatchEvent(new happyWindow.Event('change', { bubbles: true }) as unknown as Event)
+    input.dispatchEvent(new happyWindow.KeyboardEvent('keyup', { key: 'a', bubbles: true }) as unknown as Event)
   })
 }
 
