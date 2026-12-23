@@ -2244,8 +2244,8 @@ expose('klaus', {
       subscribe('updater:status', (status: any) => cb(status)),
     sessionRecoveryState: (cb: (snapshot: import('../../contracts/session-recovery').InterruptedRecoverySnapshot) => void): Unsubscribe =>
       subscribe('session:recovery-state', (snapshot: import('../../contracts/session-recovery').InterruptedRecoverySnapshot) => cb(snapshot)),
-    updaterConfirmInstall: (cb: (request: { requestId: string; version: string; activeSessionCount: number }) => void): Unsubscribe =>
-      subscribe('updater:confirm-install', (request: { requestId: string; version: string; activeSessionCount: number }) => cb(request)),
+    updaterConfirmInstall: (cb: (request: { requestId: string; version: string; activeSessionCount: number; activeCronCount?: number }) => void): Unsubscribe =>
+      subscribe('updater:confirm-install', (request: { requestId: string; version: string; activeSessionCount: number; activeCronCount?: number }) => cb(request)),
     updaterConfirmInstallCancelled: (cb: (event: { requestId: string }) => void): Unsubscribe =>
       subscribe('updater:confirm-install-cancelled', (event: { requestId: string }) => cb(event)),
     pluginProgress: (cb: (progress: any) => void): Unsubscribe =>

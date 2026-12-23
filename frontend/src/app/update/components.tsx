@@ -226,9 +226,16 @@ export function UpdateConfirmInstallModal({ request }: { request: UpdateInstallC
 
   const product = distribution.productName || 'Klaus'
   const count = Math.max(1, request.activeSessionCount)
+  const cronCount = Math.max(0, request.activeCronCount ?? 0)
   const titleText = fill(t('update_confirm_install_title'), { product })
-  const bodyKey = count === 1 ? 'update_confirm_install_body_one' : 'update_confirm_install_body_many'
-  const bodyText = fill(t(bodyKey), { count: String(count), version: request.version })
+  const bodyKey = cronCount > 0
+    ? (cronCount === 1 ? 'update_confirm_install_body_cron_one' : 'update_confirm_install_body_cron_many')
+    : (count === 1 ? 'update_confirm_install_body_one' : 'update_confirm_install_body_many')
+  const bodyText = fill(t(bodyKey), {
+    count: String(count),
+    cronCount: String(cronCount),
+    version: request.version,
+  })
 
   return <ModalPortal>
     <div className={styles.backdrop} onClick={event => { if (event.target === event.currentTarget) onCancel() }}>

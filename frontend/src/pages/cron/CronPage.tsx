@@ -11,8 +11,8 @@ import { rawIconHtml } from '../../components/Icon'
 import {
   CRON_PAGE_RELOAD_EVENT, CRON_PAGE_VISIBLE_EVENT, channelLabelOf, confirmDeleteCronTask,
   cronExecutionMode, cronExecutionTarget, cronPermissionPreset, cronRunErrorText,
-  effectiveCronRunStatus, humanizeSchedule, nextSelectedCronTaskId, relFromNow,
-  sortTasksFlat, taskMatchesSearch,
+  cronRunSleepPauseText, effectiveCronRunStatus, humanizeSchedule, nextSelectedCronTaskId,
+  relFromNow, sortTasksFlat, taskMatchesSearch,
 } from './data'
 import type { CronRun, CronStatus, CronTask } from './data'
 import { CronTaskFormModal } from './form'
@@ -467,6 +467,7 @@ export function CronPage() {
     const next = task.enabled ? (status.nextRuns[task.id] ?? null) : null
     const last = lastRunByTask.get(task.id)
     const failed = !!last && effectiveCronRunStatus(last) === 'failed'
+    const sleepPauseText = !running ? cronRunSleepPauseText(last, t) : ''
     const assignedBotName = botNameOf(task)
 
     // Row anatomy: title + schedule summary, status line
@@ -504,6 +505,12 @@ export function CronPage() {
                 <span className={styles['cron-row-meta-failed']}>{t('cron_last_failed')}</span>
               </>
             )}
+            {sleepPauseText && (
+              <>
+                <span className={styles['cron-row-sep']}>·</span>
+                <span>{sleepPauseText}</span>
+              </>
+            )}
           </div>
         </button>
         <button
@@ -524,6 +531,7 @@ export function CronPage() {
     const running = status.running.includes(task.id)
     const next = task.enabled ? (status.nextRuns[task.id] ?? null) : null
     const last = lastRunByTask.get(task.id)
+    const sleepPauseText = !running ? cronRunSleepPauseText(last, t) : ''
     const meta: string[] = [humanizeSchedule(task.schedule) || t('cron_custom_schedule')]
     const assignedBotName = botNameOf(task)
     if (assignedBotName) meta.push(`Bot: ${assignedBotName}`)
@@ -554,6 +562,12 @@ export function CronPage() {
                 <span className={effectiveCronRunStatus(last) === 'failed' ? styles['cron-row-meta-failed'] : ''}>
                   {`${effectiveCronRunStatus(last) === 'failed' ? t('cron_last_failed') : effectiveCronRunStatus(last) === 'stopped' ? t('cron_last_stopped') : t('cron_last_success')} ${relFromNow(last.startedAt)}`}
                 </span>
+                {sleepPauseText && (
+                  <>
+                    <span className={styles['cron-row-sep']}>·</span>
+                    <span>{sleepPauseText}</span>
+                  </>
+                )}
               </>
             )}
           </div>

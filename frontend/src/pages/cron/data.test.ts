@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   buildCronChannelSelectState, confirmDeleteCronTask, cronExecutionMode, resolveCronChannelBindingSelection, selectedCronChannelId,
   compileSchedule, cronDeleteSucceeded, cronExecutionTarget, cronExecutionValue, cronPermissionPreset, cronRunErrorText,
-  effectiveCronRunStatus, navigateToCronRunSession, nextSelectedCronTaskId, parseCronExecutionValue, parseSchedule,
+  cronRunSleepPauseText, effectiveCronRunStatus, formatCronSleepDuration, navigateToCronRunSession, nextSelectedCronTaskId, parseCronExecutionValue, parseSchedule,
   resolvedCronTaskTimezone, retainedCronTaskFields,
 } from './data'
 import type { CronTask } from './data'
@@ -287,5 +287,27 @@ describe('scheduled task delete interaction', () => {
     expect(deleted).toBe(false)
     expect(onConfirmResult).toBe(false)
     expect(toasts).toEqual([{ message: 'disk busy', opts: { tone: 'danger' } }])
+  })
+})
+
+describe('cron sleep pause formatting and keep-awake copy', () => {
+  test('formats sleep duration and pause hint in zh and en while staying empty below 1s', () => {
+    const zh = (key: string) => I18N.zh[key] ?? key
+    const en = (key: string) => I18N.en[key] ?? key
+    expect(formatCronSleepDuration(0, zh)).toBe('')
+    expect(formatCronSleepDuration(999, en)).toBe('')
+    expect(cronRunSleepPauseText({ sleepMs: 0 }, zh)).toBe('')
+    expect(cronRunSleepPauseText({ sleepMs: 45_000 }, zh)).toBe('含电脑休眠暂停 45 秒')
+    expect(cronRunSleepPauseText({ sleepMs: 6 * 3_600_000 + 30 * 60_000 }, zh)).toBe('含电脑休眠暂停 6 小时 30 分钟')
+    expect(cronRunSleepPauseText({ sleepMs: 2 * 3_600_000 }, en)).toBe('Paused 2h while computer slept')
+    expect(cronRunSleepPauseText({ sleepMs: 3_900_000 }, en)).toBe('Paused 1h 5m while computer slept')
+  })
+
+  test('keep-awake setting copy documents lid-close battery sleep boundary in zh and en', () => {
+    expect(I18N.zh.pref_keep_awake_desc).toContain('合盖睡眠')
+    expect(I18N.zh.pref_keep_awake_desc).toContain('电池模式')
+    expect(I18N.en.pref_keep_awake_desc).toContain('lid is closed on battery')
+    expect(I18N.en.cron_keep_awake).toBeTruthy()
+    expect(I18N.zh.cron_keep_awake).toBeTruthy()
   })
 })

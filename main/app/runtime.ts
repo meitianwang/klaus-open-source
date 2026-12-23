@@ -31,10 +31,13 @@ import { PendingUpdateInstallConfirmations } from '../updater/confirm-requests';
 import {
   armProcessExitWatchdog,
   DEFAULT_FORCED_EXIT_MS,
+  DEFAULT_UPDATE_CRON_GRACE_MS,
   DEFAULT_UPDATE_DRAIN_DEADLINE_MS,
   DEFAULT_UPDATE_EDITOR_FLUSH_MS,
+  runOrderedUpdateDrain,
   stopWindowsGitFsMonitors,
   UpdateQuitState,
+  waitForCronBeforeUpdate,
   withShutdownDeadline,
 } from '../updater/quit-state';
 import type { UpdateStatus } from '../updater/service';
@@ -384,7 +387,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const cursorDiagnostics = new CursorDiagnostics(cursorLog);
   early.add(() => cursorLog.close());
   void cursorDiagnostics.captureBuild(resourceRoot(), engineExecutable, app.getVersion());
-  const stopResponsivenessMonitor = monitorHostResponsiveness(log);
+  const stopResponsivenessMonitor = monitorHostResponsiveness(log, { powerMonitor });
   early.add(stopResponsivenessMonitor);
   try { log.write('system-trust', JSON.stringify({ additionalIssuers: configureSystemTrust() })); }
   catch { log.write('system-trust', 'System certificate lookup failed; retaining the existing certificate authorities'); }
@@ -1525,7 +1528,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }, { namespace: HOST_DEFERRED_TOOL_NAMESPACES.cron, deferLoading: true });
   early.add(() => dynamicTools?.close());
   cronRuntime = new CronRuntime({
-    store: cronStore, newSession: options => {
+    store: cronStore,
+    powerMonitor,
+    newSession: options => {
       const automation = object(options.hostMetadata?.automation) ?? {};
       const model = string(automation.model), thinking = string(automation.thinking);
       const ownerBotId = string(automation.botId || options.hostMetadata?.initiatedByBotId);
@@ -4536,13 +4541,23 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   confirmBeforeInstall = async (version: string, signal: AbortSignal): Promise<boolean> => {
     if (signal.aborted) return false;
     const activeLocalSessions = state.runningSessions().filter(id => !id.startsWith('__') && !id.startsWith('channel-'));
-    if (activeLocalSessions.length === 0) return true;
+    const activeCronCount = cronRuntime?.runningCount() ?? 0;
+    const activeSessionSet = new Set(activeLocalSessions);
+    for (const sessionId of cronRuntime?.runningSessionIds() ?? []) {
+      if (!sessionId.startsWith('__') && !sessionId.startsWith('channel-')) activeSessionSet.add(sessionId);
+    }
+    const activeSessionCount = Math.max(activeSessionSet.size, activeCronCount);
+    if (activeSessionCount === 0 && activeCronCount === 0) return true;
     show();
     const targetWindow = focusedMainWindow();
     if (!targetWindow || targetWindow.isDestroyed() || targetWindow.webContents.isDestroyed()) return false;
     if (targetWindow.isMinimized()) targetWindow.restore();
     targetWindow.focus();
-    const prompt = { version, activeSessionCount: activeLocalSessions.length };
+    const prompt = {
+      version,
+      activeSessionCount,
+      ...(activeCronCount > 0 ? { activeCronCount } : {}),
+    };
     const waitController = new AbortController();
     const abortWait = (): void => { waitController.abort(); };
     signal.addEventListener('abort', abortWait, { once: true });
@@ -4583,6 +4598,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   clearAbortedInstallState = () => {
     preparingUpdate = false;
+    cronRuntime?.resumeScheduling();
     quitState.reset();
     const running = resumableSessions();
     activeTurnStore.clearAfterAbort(running);
@@ -4595,6 +4611,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return updateDrainPromise ??= (async () => {
       preparingUpdate = true;
       quitState.allowQuitTemporarily({ allowWithoutPrompt: true, skipDrainBeforeQuit: true });
+      await waitForCronBeforeUpdate(cronRuntime, {
+        graceMs: DEFAULT_UPDATE_CRON_GRACE_MS,
+        log: message => log.write('updater-cron-grace', message),
+      });
       const running = resumableSessions();
       activeTurnStore.saveForInstall(running);
       await resumeLedger.freeze();
@@ -4644,32 +4664,32 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       log.write('updater-fast-drain', 'Releasing engine, database, and native locks for update handoff');
 
       const drainOutcome = await withShutdownDeadline(async () => {
-        const results = await Promise.allSettled([
-          dynamicTools?.close(),
-          sessions.shutdown(),
-          engine.shutdownAll(),
-          native.shutdown(),
-          credentials.close(1_500),
-          mobile?.close(),
-          remoteDesktop?.close(),
-          mcpRuntime?.close(),
-          browserMcp?.shutdown(),
-          ssh.shutdown(),
-          computerUse?.shutdown(),
-          pip?.shutdown(),
-          digram?.shutdown(),
-          model3d?.shutdown(),
-          cronRuntime?.close(),
-          channels.close(),
-          channelTurns.close(),
-          petActivityStore.flush(),
-          desktopPet?.shutdown(),
-        ]);
-        for (const result of results) {
-          if (result.status === 'rejected') {
-            log.write('updater-fast-drain-error', String(result.reason));
-          }
-        }
+        await runOrderedUpdateDrain({
+          engineOwners: [
+            () => cronRuntime?.close(),
+            () => dynamicTools?.close(),
+          ],
+          shutdownSessions: () => sessions.shutdown(),
+          shutdownEngineFallback: () => engine.shutdownAll(),
+          independentOwners: [
+            () => native.shutdown(),
+            () => credentials.close(1_500),
+            () => mobile?.close(),
+            () => remoteDesktop?.close(),
+            () => mcpRuntime?.close(),
+            () => browserMcp?.shutdown(),
+            () => ssh.shutdown(),
+            () => computerUse?.shutdown(),
+            () => pip?.shutdown(),
+            () => digram?.shutdown(),
+            () => model3d?.shutdown(),
+            () => channels.close(),
+            () => channelTurns.close(),
+            () => petActivityStore.flush(),
+            () => desktopPet?.shutdown(),
+          ],
+          onError: error => log.write('updater-fast-drain-error', String(error)),
+        });
       }, DEFAULT_UPDATE_DRAIN_DEADLINE_MS, error => log.write('updater-fast-drain-error', String(error)));
 
       if (!drainOutcome.completed) {

@@ -8,7 +8,76 @@ export const DEFAULT_QUIT_LEASE_MS = 60_000;
 export const DEFAULT_FORCED_EXIT_MS = 10_000;
 export const DEFAULT_UPDATE_DRAIN_DEADLINE_MS = 5_000;
 export const DEFAULT_UPDATE_EDITOR_FLUSH_MS = 2_500;
+export const DEFAULT_UPDATE_CRON_GRACE_MS = 15_000;
 export const DEFAULT_WINDOWS_GIT_CLEANUP_MS = 2_500;
+
+export interface UpdateCronDrainTarget {
+  runningCount(): number;
+  pauseScheduling(): void;
+  waitForIdle(timeoutMs: number, signal?: AbortSignal): Promise<{ drained: boolean; remaining: number; waitedMs: number }>;
+}
+
+/**
+ * Pause new scheduled triggers and give any in-flight scheduled runs a bounded
+ * grace window to finish cleanly before update teardown interrupts them.
+ */
+export async function waitForCronBeforeUpdate(
+  cron: UpdateCronDrainTarget | undefined,
+  options: { graceMs?: number; signal?: AbortSignal; log?: (message: string) => void } = {},
+): Promise<{ waited: boolean; drained: boolean; remaining: number; waitedMs: number }> {
+  if (!cron) return { waited: false, drained: true, remaining: 0, waitedMs: 0 };
+  cron.pauseScheduling();
+  const initialRunning = cron.runningCount();
+  if (initialRunning <= 0) {
+    return { waited: false, drained: true, remaining: 0, waitedMs: 0 };
+  }
+  const graceMs = Math.max(0, options.graceMs ?? DEFAULT_UPDATE_CRON_GRACE_MS);
+  options.log?.(`Waiting up to ${graceMs}ms for ${initialRunning} running scheduled task(s) to finish before update`);
+  const result = await cron.waitForIdle(graceMs, options.signal);
+  options.log?.(
+    result.drained
+      ? `Running scheduled task(s) finished cleanly in ${result.waitedMs}ms before update`
+      : `Update grace window ended after ${result.waitedMs}ms with ${result.remaining} scheduled task(s) still active; proceeding with ordered shutdown`,
+  );
+  return { waited: true, ...result };
+}
+
+/**
+ * Drain host owners for an update handoff in strict dependency order so
+ * engine-dependent teardown (`cronRuntime`, `dynamicTools`) finishes before
+ * `sessions.shutdown()`, and `engine.shutdownAll()` never races session close.
+ */
+export async function runOrderedUpdateDrain(steps: {
+  engineOwners: ReadonlyArray<() => Promise<unknown> | unknown>;
+  shutdownSessions: () => Promise<unknown>;
+  shutdownEngineFallback: () => Promise<unknown>;
+  independentOwners: ReadonlyArray<() => Promise<unknown> | unknown>;
+  onError?: (error: unknown) => void;
+}): Promise<void> {
+  const report = (results: PromiseSettledResult<unknown>[]): void => {
+    for (const result of results) {
+      if (result.status === 'rejected') steps.onError?.(result.reason);
+    }
+  };
+  const independentPromise = Promise.allSettled(
+    steps.independentOwners.map(run => Promise.resolve().then(() => run())),
+  );
+  const ownerResults = await Promise.allSettled(
+    steps.engineOwners.map(run => Promise.resolve().then(() => run())),
+  );
+  report(ownerResults);
+  try {
+    await steps.shutdownSessions();
+  } catch (error) {
+    steps.onError?.(error);
+  }
+  try {
+    await steps.shutdownEngineFallback();
+  } catch (error) {
+    steps.onError?.(error);
+  }
+  report(await independentPromise);
+}
 
 export interface AllowQuitOptions {
   allowWithoutPrompt?: boolean;

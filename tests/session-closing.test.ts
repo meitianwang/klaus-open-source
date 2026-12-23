@@ -273,4 +273,38 @@ h.test('storage cleanup leaves voice-owned conversations bound and uninterrupted
   } finally { await f.close(); }
 });
 
+h.test('shutdown does not throw undefined.generation if engine detaches mid-interrupt', async () => {
+  const logs: Array<{ kind: string; detail: string }> = [];
+  const closingGenerations: number[] = [];
+  let triggerDetach!: () => void;
+  const f = await fixture({
+    log: (kind, detail) => { logs.push({ kind, detail }); },
+    onClosing: async (_id, _engineId, generation) => { closingGenerations.push(generation); },
+  });
+  const baseRequest = f.client.requestWithTimeout.bind(f.client);
+  f.state.markTurnRunning('one', 'turn-1');
+  f.client.requestWithTimeout = async (method, value) => {
+    if (method === 'turn/interrupt') {
+      // Simulate concurrent engine teardown clearing `attached` while interrupt is awaiting.
+      triggerDetach();
+      f.client.closed = true;
+      return { submissionId: 'fixture-interrupt' };
+    }
+    return baseRequest(method, value);
+  };
+  triggerDetach = () => {
+    f.client.emit('event', { type: 'streamClosed', reason: 'engine exited during update drain' });
+  };
+  try {
+    await f.sessions.shutdown();
+    deepEqual(closingGenerations, [1]);
+    equal(
+      logs.some(entry => entry.kind === 'session-shutdown-cleanup-failed' && entry.detail.includes('generation')),
+      false,
+    );
+  } finally {
+    await f.media.close();
+  }
+});
+
 void h.finish(join(__dirname, 'session-closing-results.json'), 'session-closing').then(code => { process.exitCode = code; });

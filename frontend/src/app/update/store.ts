@@ -13,6 +13,7 @@ export interface UpdateInstallConfirmation {
   requestId: string
   version: string
   activeSessionCount: number
+  activeCronCount?: number
 }
 
 export interface UpdateSnapshot {
@@ -247,10 +248,12 @@ export function presentInstallConfirmation(request: UpdateInstallConfirmation | 
     emit()
     return
   }
+  const activeCronCount = Math.max(0, Math.floor(Number(request.activeCronCount) || 0))
   pendingConfirmation = {
     requestId: request.requestId,
     version: String(request.version ?? ''),
     activeSessionCount: Math.max(1, Math.floor(Number(request.activeSessionCount) || 1)),
+    ...(activeCronCount > 0 ? { activeCronCount } : {}),
   }
   emit()
 }

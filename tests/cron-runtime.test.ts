@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1203,6 +1204,109 @@ h.test('Bot-bound tasks omit botCoordinatorId from hostMetadata, preserve execut
   f.runtime.observeChat([{ type: 'done', sessionId: 'bot-reuse-sess-1' }]);
   await waitFor(() => (f.runtime.status().running as Json[]).length === 0, 1000, 'second bot run settled');
   await f.runtime.close();
+});
+h.test('CronRuntime suppresses transient dark-wake misfires, tracks sleepMs on runs, and supports bounded waitForIdle', async () => {
+  const power = new EventEmitter();
+  const root = mkdtempSync(join(tmpdir(), 'klaus-cron-sleep-')); roots.push(root);
+  const store = new CronStore(root);
+  const sent: string[] = [];
+  const reports: Array<{ sleepMs?: number; status: string }> = [];
+  let now = Date.UTC(2026, 11, 23, 1, 0, 0);
+  let seq = 0;
+  const runtime = new CronRuntime({
+    store,
+    powerMonitor: power,
+    wakeSettleMs: 20_000,
+    sleepJumpThresholdMs: 30_000,
+    now: () => now,
+    newSession: async () => ({ id: `sleep-sess-${++seq}` }),
+    send: async id => { sent.push(id); },
+    interrupt: async () => {},
+    rendererId: id => id,
+    push: () => {},
+    log: () => {},
+    onBotRunSettled: (_botId, report) => { reports.push({ sleepMs: report.sleepMs, status: report.status }); },
+  });
+  store.upsertTask({
+    id: 'sleep-patrol',
+    name: 'Sleep patrol',
+    schedule: '*/5 * * * *',
+    prompt: 'Check status',
+    enabled: true,
+    botId: 'bot-ops',
+    createdAt: now - 60_000,
+  });
+
+  // 1. Enter system sleep and wake briefly for 14s (transient dark wake), then sleep again.
+  power.emit('suspend');
+  now += 10 * 60_000; // 01:10:00 (missed 01:05 and 01:10)
+  power.emit('resume');
+  for (let sec = 1; sec <= 14; sec++) {
+    now += 1_000;
+    runtime.tick({ timerDriven: true });
+  }
+  assertEqual(sent.length, 0, 'transient 14s wake inside 20s settle window does not launch scheduled tasks');
+
+  power.emit('suspend');
+  now += 60 * 60_000; // 02:10:14
+  power.emit('resume');
+  // Stay awake 15s (still settling) -> still zero launches.
+  for (let sec = 1; sec <= 15; sec++) {
+    now += 1_000;
+    runtime.tick({ timerDriven: true });
+  }
+  assertEqual(sent.length, 0, 'task waits until full wake settle window passes');
+
+  // Pass the 20s settle window -> triggers once cleanly.
+  now += 6_000;
+  runtime.tick({ timerDriven: true });
+  await waitFor(() => sent.length === 1, 1000, 'stable wake triggers scheduled task once');
+  assertEqual(runtime.runningCount(), 1, 'runningCount reports active cron run');
+  assertDeepEqual(runtime.runningSessionIds(), ['sleep-sess-1'], 'runningSessionIds exposes active bound session');
+
+  // 2. While the run is active, computer sleeps for 2 hours and resumes.
+  power.emit('suspend');
+  now += 2 * 60 * 60_000;
+  power.emit('resume');
+  now += 5_000;
+
+  // Bounded waitForIdle times out cleanly while the run is still active.
+  const timedOut = await runtime.waitForIdle(20);
+  assertEqual(timedOut.drained, false, 'waitForIdle returns drained=false on timeout');
+  assertEqual(timedOut.remaining, 1, 'remaining count reflects still-active run');
+
+  // Natural completion resolves waitForIdle and records sleepMs in cron_runs and BotRunReport.
+  const waiting = runtime.waitForIdle(1_000);
+  runtime.observeChat([{ type: 'done', sessionId: 'sleep-sess-1' }]);
+  const drained = await waiting;
+  assertEqual(drained.drained, true, 'waitForIdle resolves drained=true once active run completes');
+  assertEqual(drained.remaining, 0, 'no active runs remain');
+
+  const recordedRun = store.listRuns({ taskId: 'sleep-patrol', limit: 1 })[0]!;
+  assertEqual(recordedRun.sleepMs, 2 * 60 * 60_000, 'cron_runs persists exact sleepMs pause duration');
+  assertEqual(reports[0]?.sleepMs, 2 * 60 * 60_000, 'BotRunReport forwards sleepMs');
+
+  // 3. Unannounced timer-driven clock jump (without OS suspend event) also settles before launching.
+  now += 10 * 60_000; // jump 10 minutes
+  runtime.tick({ timerDriven: true });
+  assertEqual(sent.length, 1, 'unannounced clock jump enters settle window without immediate launch');
+  now += 10_000;
+  runtime.tick({ timerDriven: true });
+  assertEqual(sent.length, 1, 'still settling 10s after clock jump');
+  runtime.pauseScheduling();
+  now += 15_000;
+  runtime.tick({ timerDriven: true });
+  assertEqual(sent.length, 1, 'pauseScheduling blocks triggers during update handoff');
+  runtime.resumeScheduling();
+  now += 1_000;
+  runtime.tick({ timerDriven: true });
+  await waitFor(() => sent.length === 2, 1000, 'resuming scheduling dispatches deferred run after settle window');
+  runtime.observeChat([{ type: 'done', sessionId: 'sleep-sess-2' }]);
+  await waitFor(() => runtime.runningCount() === 0, 1000, 'second run settled');
+
+  await runtime.close();
+  assertEqual(power.listenerCount('suspend'), 0, 'close detaches suspend listener');
+  assertEqual(power.listenerCount('resume'), 0, 'close detaches resume listener');
 });
 void (async () => {
   const failed = await h.finish(join(__dirname, 'cron-runtime-result.json'), 'cron-runtime');

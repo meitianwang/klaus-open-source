@@ -92,6 +92,7 @@ export interface CronRun {
   error?: string
   startedAt: number
   durationMs?: number
+  sleepMs?: number
   triggerType?: string
 }
 
@@ -261,6 +262,37 @@ export function fmtDate(y: number, m: number, d: number): string { return `${y}-
 export function startOfDay(d: Date): Date { const x = new Date(d); x.setHours(0, 0, 0, 0); return x }
 export function formatTime(ms: number): string { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}` }
 export function fmtDuration(v: number): string { return v >= 1000 ? (v / 1000).toFixed(1) + 's' : v + 'ms' }
+
+/** Format system-sleep pause duration recorded on a cron run; empty when under 1s. */
+export function formatCronSleepDuration(sleepMs: number | null | undefined, translate: (key: string) => string = t): string {
+  if (typeof sleepMs !== 'number' || !Number.isFinite(sleepMs) || sleepMs < 1000) return ''
+  const totalSeconds = Math.round(sleepMs / 1000)
+  if (totalSeconds < 60) {
+    return translate('cron_sleep_duration_seconds').replace('{count}', String(totalSeconds))
+  }
+  const totalMinutes = Math.round(totalSeconds / 60)
+  if (totalMinutes < 60) {
+    return translate('cron_sleep_duration_minutes').replace('{count}', String(totalMinutes))
+  }
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  if (minutes === 0) {
+    return translate('cron_sleep_duration_hours').replace('{count}', String(hours))
+  }
+  return translate('cron_sleep_duration_hours_minutes')
+    .replace('{hours}', String(hours))
+    .replace('{minutes}', String(minutes))
+}
+
+/** Human-readable sleep-pause note for a cron run, or empty when no sleep occurred. */
+export function cronRunSleepPauseText(
+  run: Pick<CronRun, 'sleepMs'> | null | undefined,
+  translate: (key: string) => string = t,
+): string {
+  const duration = formatCronSleepDuration(run?.sleepMs, translate)
+  if (!duration) return ''
+  return translate('cron_sleep_pause_hint').replace('{duration}', duration)
+}
 
 function localeOf(): string {
   const l = w().getLang?.() || 'en'

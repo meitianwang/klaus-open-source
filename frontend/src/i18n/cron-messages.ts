@@ -4,6 +4,17 @@ export const cronEn: Record<string, string> = {
   cron_form_reuse_session_toggle: 'Reuse the same conversation',
   cron_form_reuse_session_hint: 'Off: each run starts a new conversation. On: runs continue in one conversation and keep earlier context. If it is deleted or archived, a new one starts automatically.',
   cron_detail_reuse_session: 'Same conversation',
+  cron_awake_hint: 'Scheduled tasks only run while the computer stays awake',
+  cron_keep_awake: 'Prevent sleep while running',
+  pref_keep_awake_desc: 'Prevent idle system sleep while tasks run so long jobs don’t pause. Only prevents idle sleep and cannot stop a laptop from sleeping when the lid is closed on battery.',
+  power_remote_keep_awake: 'Keep this computer awake while plugged in',
+  power_remote_keep_awake_desc: 'Stay awake on power adapter while remote control is on so this computer stays reachable',
+  power_update_failed: 'Could not update sleep prevention',
+  cron_sleep_pause_hint: 'Paused {duration} while computer slept',
+  cron_sleep_duration_seconds: '{count}s',
+  cron_sleep_duration_minutes: '{count}m',
+  cron_sleep_duration_hours: '{count}h',
+  cron_sleep_duration_hours_minutes: '{hours}h {minutes}m',
 }
 
 export const cronZh: Record<string, string> = {
@@ -12,4 +23,15 @@ export const cronZh: Record<string, string> = {
   cron_form_reuse_session_toggle: '沿用同一会话',
   cron_form_reuse_session_hint: '关：每次运行新建会话。开：在同一个会话里续跑并保留历史上下文；如果该会话被删除或归档，会自动新建。',
   cron_detail_reuse_session: '沿用同一会话',
+  cron_awake_hint: '定时任务仅在电脑保持唤醒时运行',
+  cron_keep_awake: '运行时防止系统休眠',
+  pref_keep_awake_desc: '任务运行期间防止系统空闲休眠，避免长任务中断；仅防空闲休眠，无法阻止笔记本在电池模式下合盖睡眠',
+  power_remote_keep_awake: '接通电源时保持此电脑唤醒',
+  power_remote_keep_awake_desc: '接通电源且开启远程控制时阻止电脑休眠，确保随时可连接',
+  power_update_failed: '无法更新防休眠状态',
+  cron_sleep_pause_hint: '含电脑休眠暂停 {duration}',
+  cron_sleep_duration_seconds: '{count} 秒',
+  cron_sleep_duration_minutes: '{count} 分钟',
+  cron_sleep_duration_hours: '{count} 小时',
+  cron_sleep_duration_hours_minutes: '{hours} 小时 {minutes} 分钟',
 }

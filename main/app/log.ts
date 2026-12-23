@@ -3,25 +3,154 @@ import { rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 
-/** Measure host stalls independently of RPC response time, without recording user content. */
-export function monitorHostResponsiveness(log: Pick<DesktopLog, 'write'>, intervalMs = 10_000, thresholdMs = 250): () => void {
+export interface PowerSuspendSource {
+  on(event: 'suspend' | 'resume', listener: () => void): unknown;
+  removeListener(event: 'suspend' | 'resume', listener: () => void): unknown;
+}
+
+export interface HostResponsivenessOptions {
+  intervalMs?: number;
+  thresholdMs?: number;
+  powerMonitor?: PowerSuspendSource;
+  /** Minimum unexpected wall-clock jump (beyond intervalMs) treated as inferred sleep when OS events are missed. */
+  sleepJumpThresholdMs?: number;
+  now?: () => number;
+  wallNow?: () => number;
+  cpuUsage?: (previous?: NodeJS.CpuUsage) => NodeJS.CpuUsage;
+  rssBytes?: () => number;
+}
+
+/**
+ * Measure host stalls independently of RPC response time, without recording user content.
+ * Intervals that span OS suspend/resume (or large wall-clock jumps with low CPU) are
+ * recorded as `host-sleep` rather than `host-responsiveness` event-loop stalls.
+ */
+export function monitorHostResponsiveness(
+  log: Pick<DesktopLog, 'write'>,
+  intervalOrOptions: number | HostResponsivenessOptions = 10_000,
+  thresholdMsArg = 250,
+): () => void {
+  const options: HostResponsivenessOptions = typeof intervalOrOptions === 'number'
+    ? { intervalMs: intervalOrOptions, thresholdMs: thresholdMsArg }
+    : intervalOrOptions;
+  const intervalMs = options.intervalMs ?? 10_000;
+  const thresholdMs = options.thresholdMs ?? 250;
+  const sleepJumpThresholdMs = options.sleepJumpThresholdMs ?? 30_000;
+  const monoNow = options.now ?? (() => performance.now());
+  const wallNow = options.wallNow ?? (() => Date.now());
+  const readCpu = options.cpuUsage ?? (previous => process.cpuUsage(previous));
+  const readRss = options.rssBytes ?? (() => process.memoryUsage().rss);
+
   const delay = monitorEventLoopDelay({ resolution: 20 });
-  let cpu = process.cpuUsage(), sampledAt = performance.now();
+  let cpu = readCpu(), sampledAt = monoNow(), sampledWallAt = wallNow();
+  let suspended = false;
+  let suspendedAtMono: number | null = null;
+  let suspendedAtWall: number | null = null;
+  let intervalSpannedSleep = false;
+  let intervalSleepMs = 0;
+
+  const safeWrite = (kind: string, payload: Record<string, unknown>): void => {
+    try { log.write(kind, JSON.stringify(payload)); }
+    catch { /* Diagnostics cannot stall normal work. */ }
+  };
+
+  const onSuspend = (): void => {
+    if (suspended) return;
+    suspended = true;
+    suspendedAtMono = monoNow();
+    suspendedAtWall = wallNow();
+    intervalSpannedSleep = true;
+    safeWrite('host-sleep', { event: 'suspend', category: 'system-sleep' });
+  };
+
+  const onResume = (): void => {
+    const monoAt = monoNow(), wallAt = wallNow();
+    const sleepMs = suspended
+      ? Math.max(
+        0,
+        suspendedAtWall !== null ? wallAt - suspendedAtWall : 0,
+        suspendedAtMono !== null ? monoAt - suspendedAtMono : 0,
+      )
+      : 0;
+    suspended = false;
+    suspendedAtMono = null;
+    suspendedAtWall = null;
+    intervalSpannedSleep = true;
+    intervalSleepMs += sleepMs;
+    delay.reset();
+    safeWrite('host-sleep', { event: 'resume', category: 'system-sleep', sleepMs });
+  };
+
+  options.powerMonitor?.on('suspend', onSuspend);
+  options.powerMonitor?.on('resume', onResume);
+
   delay.enable();
   const timer = setInterval(() => {
-    const elapsedMs = performance.now() - sampledAt;
+    const monoAt = monoNow(), wallAt = wallNow();
+    const elapsedMs = Math.max(0, monoAt - sampledAt);
+    const wallElapsedMs = Math.max(0, wallAt - sampledWallAt);
     const maxDelayMs = Math.max(delay.max / 1e6, elapsedMs - intervalMs);
-    const usage = process.cpuUsage(cpu);
-    cpu = process.cpuUsage(); sampledAt = performance.now();
-    if (maxDelayMs >= thresholdMs) {
-      try { log.write('host-responsiveness', JSON.stringify({ maxDelayMs, meanDelayMs: delay.mean / 1e6,
-        elapsedMs, cpuMs: (usage.user + usage.system) / 1000, rssBytes: process.memoryUsage().rss })); }
-      catch { /* Diagnostics cannot stall normal work. */ }
+    const usage = readCpu(cpu);
+    cpu = readCpu();
+    sampledAt = monoAt;
+    sampledWallAt = wallAt;
+    const cpuMs = (usage.user + usage.system) / 1000;
+    const rssBytes = readRss();
+
+    const activeSleepMs = suspended
+      ? Math.max(
+        0,
+        suspendedAtWall !== null ? wallAt - suspendedAtWall : 0,
+        suspendedAtMono !== null ? monoAt - suspendedAtMono : 0,
+      )
+      : 0;
+    if (suspended) {
+      suspendedAtMono = monoAt;
+      suspendedAtWall = wallAt;
     }
+    const recordedSleepMs = intervalSleepMs + activeSleepMs;
+    const wallOverageMs = Math.max(0, wallElapsedMs - intervalMs);
+    const inferredSleep = !suspended && !intervalSpannedSleep
+      && wallOverageMs >= sleepJumpThresholdMs
+      && cpuMs < Math.max(5_000, wallOverageMs * 0.25);
+
+    if (suspended || intervalSpannedSleep || inferredSleep) {
+      const sleepMs = recordedSleepMs > 0 ? recordedSleepMs : wallOverageMs;
+      if (sleepMs >= thresholdMs || maxDelayMs >= thresholdMs) {
+        safeWrite('host-sleep', {
+          event: 'interval',
+          category: 'system-sleep',
+          reason: suspended || intervalSpannedSleep ? 'power-suspend' : 'clock-jump',
+          sleepMs,
+          elapsedMs,
+          wallElapsedMs,
+          maxDelayMs,
+          cpuMs,
+          rssBytes,
+        });
+      }
+    } else if (maxDelayMs >= thresholdMs) {
+      safeWrite('host-responsiveness', {
+        category: 'event-loop-stall',
+        maxDelayMs,
+        meanDelayMs: delay.mean / 1e6,
+        elapsedMs,
+        cpuMs,
+        rssBytes,
+      });
+    }
+
+    intervalSpannedSleep = suspended;
+    intervalSleepMs = 0;
     delay.reset();
   }, intervalMs);
   timer.unref();
-  return () => { clearInterval(timer); delay.disable(); };
+  return () => {
+    clearInterval(timer);
+    delay.disable();
+    options.powerMonitor?.removeListener('suspend', onSuspend);
+    options.powerMonitor?.removeListener('resume', onResume);
+  };
 }
 
 export interface DesktopLogOptions {

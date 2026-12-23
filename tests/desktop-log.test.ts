@@ -1,7 +1,8 @@
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DesktopLog } from '../main/app/log';
+import { DesktopLog, monitorHostResponsiveness } from '../main/app/log';
 import { assert, assertDeepEqual, assertEqual, Harness, waitFor } from './harness';
 
 const h = new Harness();
@@ -79,6 +80,65 @@ h.test('write errors cannot strand shutdown or admit later diagnostic records', 
     log.write('late', 'ignored after failure');
     assert((await stat(join(root, filename))).isDirectory(), 'the failed log never replaces the existing directory');
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+h.test('monitorHostResponsiveness classifies power suspend and low-CPU clock jumps as host-sleep instead of event-loop stalls', async () => {
+  const records: Array<{ kind: string; detail: Record<string, unknown> }> = [];
+  const power = new EventEmitter();
+  let mono = 1_000;
+  let wall = 1_700_000_000_000;
+  let cpuUserUs = 0;
+  const stop = monitorHostResponsiveness(
+    { write: (kind, detail) => { records.push({ kind, detail: JSON.parse(detail) as Record<string, unknown> }); } },
+    {
+      intervalMs: 25,
+      thresholdMs: 50,
+      sleepJumpThresholdMs: 5_000,
+      powerMonitor: power,
+      now: () => mono,
+      wallNow: () => wall,
+      cpuUsage: previous => ({
+        user: cpuUserUs - (previous?.user ?? 0),
+        system: 0,
+      }),
+      rssBytes: () => 42_000_000,
+    },
+  );
+  try {
+    // 1. OS suspend + 30-minute clamshell sleep + resume with minimal CPU.
+    power.emit('suspend');
+    mono += 1_800_000;
+    wall += 1_800_000;
+    cpuUserUs += 10_000; // 10ms CPU
+    power.emit('resume');
+    await waitFor(() => records.some(r => r.kind === 'host-sleep' && r.detail.event === 'interval'), 1000, 'sleep interval logged');
+    assertEqual(records.some(r => r.kind === 'host-responsiveness'), false, 'suspend interval is not logged as host-responsiveness');
+    const sleepInterval = records.find(r => r.kind === 'host-sleep' && r.detail.event === 'interval')!;
+    assertEqual(sleepInterval.detail.category, 'system-sleep', 'tagged as system-sleep');
+    assertEqual(sleepInterval.detail.reason, 'power-suspend', 'attributed to power-suspend');
+    assert((sleepInterval.detail.sleepMs as number) >= 1_800_000, 'records full sleep duration');
+
+    // 2. Unannounced clock jump (missed OS suspend event) with low CPU.
+    const beforeJump = records.length;
+    mono += 120_000;
+    wall += 120_000;
+    cpuUserUs += 5_000; // 5ms CPU across 2min wall jump
+    await waitFor(() => records.slice(beforeJump).some(r => r.kind === 'host-sleep' && r.detail.reason === 'clock-jump'), 1000, 'clock-jump interval logged');
+    assertEqual(records.slice(beforeJump).some(r => r.kind === 'host-responsiveness'), false, 'low-CPU clock jump is not logged as event-loop stall');
+
+    // 3. Real JS stall (no suspend, modest elapsed overage below jump threshold).
+    const beforeStall = records.length;
+    mono += 400;
+    wall += 400;
+    cpuUserUs += 350_000; // 350ms CPU
+    await waitFor(() => records.slice(beforeStall).some(r => r.kind === 'host-responsiveness'), 1000, 'real stall logged');
+    const stall = records.slice(beforeStall).find(r => r.kind === 'host-responsiveness')!;
+    assertEqual(stall.detail.category, 'event-loop-stall', 'real stall keeps host-responsiveness classification');
+  } finally {
+    stop();
+  }
+  assertEqual(power.listenerCount('suspend'), 0, 'stop removes suspend listener');
+  assertEqual(power.listenerCount('resume'), 0, 'stop removes resume listener');
 });
 
 void h.finish(join(__dirname, 'desktop-log-result.json'), 'desktop-log').then(code => { process.exitCode = code; });

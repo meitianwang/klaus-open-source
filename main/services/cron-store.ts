@@ -36,6 +36,7 @@ export interface BotRunReport {
   runId: number;
   sessionId: string;
   startedAt: number;
+  sleepMs?: number;
   status: 'success' | 'failed' | 'stopped';
   error: string | null;
   reply: string;
@@ -57,6 +58,9 @@ function ensureColumns(db: DatabaseSync): void {
   // A NULL owner marks pre-snapshot history. Migrations may resume after any statement.
   for (const name of ['owner_bot', 'report_policy', 'report_reply']) {
     if (!runColumns.some(column => column.name === name)) db.exec(`ALTER TABLE cron_runs ADD COLUMN ${name} TEXT`);
+  }
+  if (!runColumns.some(column => column.name === 'sleep_ms')) {
+    db.exec('ALTER TABLE cron_runs ADD COLUMN sleep_ms INTEGER NOT NULL DEFAULT 0');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_cron_pending_reports ON cron_runs(id) WHERE report_policy IS NOT NULL');
   const columns = db.prepare('PRAGMA table_info(cron_tasks)').all() as Array<{ name: string }>;
@@ -167,6 +171,7 @@ function task(row: Record<string, unknown>): JsonObject {
 function run(row: Record<string, unknown>): JsonObject {
   return { id: Number(row.id), taskId: string(row.task_id), taskName: string(row.task_name), sessionId: string(row.session_id),
     startedAt: Number(row.started_at), finishedAt: integer(row.finished_at) ?? null, durationMs: integer(row.duration_ms) ?? null,
+    sleepMs: integer(row.sleep_ms) ?? 0,
     triggerType: string(row.trigger_type), status: string(row.status), error: optional(row.error) };
 }
 
@@ -319,7 +324,7 @@ export class CronStore {
       else if (status === 'success') where.push("status='success' AND COALESCE(error,'')=''");
       else if (status) { where.push('status=?'); values.push(status); }
       values.push(Math.max(1, Math.min(1000, integer(filters.limit) ?? 200)), Math.max(0, integer(filters.offset) ?? 0));
-      return db.prepare(`SELECT id,task_id,task_name,session_id,started_at,finished_at,duration_ms,trigger_type,status,error FROM cron_runs${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY started_at DESC,id DESC LIMIT ? OFFSET ?`).all(...values).map(run);
+      return db.prepare(`SELECT id,task_id,task_name,session_id,started_at,finished_at,duration_ms,sleep_ms,trigger_type,status,error FROM cron_runs${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY started_at DESC,id DESC LIMIT ? OFFSET ?`).all(...values).map(run);
     });
   }
   pruneRuns(filters: JsonObject = {}): Json {
@@ -342,21 +347,25 @@ export class CronStore {
     });
   }
   bindSession(runId: number, sessionId: string): void { this.operation(true, db => { db.prepare('UPDATE cron_runs SET session_id=? WHERE id=?').run(sessionId, runId); }); }
-  finishRun(runId: number, status: string, durationMs: number, error: string | null = null, reply = ''): void {
+  finishRun(runId: number, status: string, durationMs: number, error: string | null = null, reply = '', sleepMs = 0): void {
+    const normalizedSleepMs = Number.isFinite(sleepMs) ? Math.max(0, Math.round(sleepMs)) : 0;
     this.operation(true, db => {
-      db.prepare(`UPDATE cron_runs SET finished_at=?,duration_ms=?,status=?,error=?,
+      db.prepare(`UPDATE cron_runs SET finished_at=?,duration_ms=?,sleep_ms=?,status=?,error=?,
         report_reply=CASE WHEN report_policy IS NOT NULL THEN ? END WHERE id=? AND status='running'`)
-        .run(Date.now(), durationMs, status, error, reply.slice(-4000), runId);
+        .run(Date.now(), durationMs, normalizedSleepMs, status, error, reply.slice(-4000), runId);
     });
   }
   pendingBotReports(): BotRunReport[] {
     return this.operation(false, db => db.prepare(`SELECT * FROM cron_runs WHERE report_policy IS NOT NULL
-      AND status!='running' ORDER BY id`).all().map(row => ({
-      recovered: true, runId: Number(row.id), botId: string(row.owner_bot), taskId: string(row.task_id), taskName: string(row.task_name),
-      sessionId: string(row.session_id).startsWith('cron-run-') ? '' : string(row.session_id),
-      startedAt: Number(row.started_at), status: string(row.status) as BotRunReport['status'],
-      error: optional(row.error), reply: string(row.report_reply), notificationPolicy: string(row.report_policy),
-    })));
+      AND status!='running' ORDER BY id`).all().map(row => {
+      const sleepMs = integer(row.sleep_ms) ?? 0;
+      return {
+        recovered: true, runId: Number(row.id), botId: string(row.owner_bot), taskId: string(row.task_id), taskName: string(row.task_name),
+        sessionId: string(row.session_id).startsWith('cron-run-') ? '' : string(row.session_id),
+        startedAt: Number(row.started_at), ...(sleepMs > 0 ? { sleepMs } : {}), status: string(row.status) as BotRunReport['status'],
+        error: optional(row.error), reply: string(row.report_reply), notificationPolicy: string(row.report_policy),
+      };
+    }));
   }
   acknowledgeBotReport(runId: number): void {
     this.operation(true, db => {

@@ -1,3 +1,4 @@
+import type { PowerSuspendSource } from '../app/log';
 import { requireInterruptConfirmation } from '../sessions/turn-interrupt';
 import { Cron } from 'croner';
 import { presetRuntimePolicy } from '../../contracts/runtime-settings';
@@ -23,6 +24,9 @@ interface Running {
   bound: boolean; cancelled: boolean; terminal: boolean; softError: string | null; reply: string;
   selfArchiveRequested: boolean;
   suppressOriginal?: boolean;
+  sleepMs: number;
+  sleepStartedAt: number | null;
+  sleepAccountedUntil: number;
   turnIds: Set<string>;
   settle(outcome: Outcome): void; outcome: Promise<Outcome>; done: Promise<void>;
   ready: Promise<void>; readyResolve(): void; readyReject(error: unknown): void; interrupting?: Promise<void>;
@@ -57,8 +61,16 @@ export interface CronRuntimeDeps {
   onBotRunStarted?(botId: string, run: { taskId: string; taskName: string; sessionId: string; triggerType: string; runId: number; startedAt: number }): void;
   onBotRunSettled?(botId: string, outcome: BotRunReport): void;
   duplicateBotNotifications?(): boolean;
+  powerMonitor?: PowerSuspendSource;
+  /** Quiet window after resume/time-jump before dispatching scheduled runs, avoiding transient dark-wake launches. */
+  wakeSettleMs?: number;
+  /** Minimum wall-clock jump between ticks treated as an unannounced sleep interval. */
+  sleepJumpThresholdMs?: number;
   now?: () => number;
 }
+
+export const DEFAULT_CRON_WAKE_SETTLE_MS = 20_000;
+export const DEFAULT_CRON_SLEEP_JUMP_THRESHOLD_MS = 30_000;
 
 /** One clock and one run per task, sharing the desktop's sole engine owner. */
 export class CronRuntime {
@@ -67,11 +79,78 @@ export class CronRuntime {
   private readonly knownRunSessions = new Set<string>();
   private readonly startupInterruptedSessions = new Set<string>();
   private readonly now: () => number;
+  private readonly wakeSettleMs: number;
+  private readonly sleepJumpThresholdMs: number;
+  private readonly jumpDetectionEnabled: boolean;
   private lastTick: number;
+  private suspended = false;
+  private wakeSettleUntil = 0;
+  private wakeDeferFrom: number | null = null;
+  private schedulingPaused = false;
+  private readonly onSuspendListener = (): void => { this.handleSystemSuspend(); };
+  private readonly onResumeListener = (): void => { this.handleSystemResume(); };
+  private powerAttached = false;
   private timer?: NodeJS.Timeout;
   private closed = false;
   private closePromise?: Promise<void>;
-  constructor(private readonly deps: CronRuntimeDeps) { this.now = deps.now ?? Date.now; this.lastTick = this.now(); }
+  constructor(private readonly deps: CronRuntimeDeps) {
+    this.now = deps.now ?? Date.now;
+    this.wakeSettleMs = Math.max(0, deps.wakeSettleMs ?? DEFAULT_CRON_WAKE_SETTLE_MS);
+    this.sleepJumpThresholdMs = Math.max(2_000, deps.sleepJumpThresholdMs ?? DEFAULT_CRON_SLEEP_JUMP_THRESHOLD_MS);
+    this.jumpDetectionEnabled = Boolean(deps.powerMonitor || deps.sleepJumpThresholdMs !== undefined);
+    this.lastTick = this.now();
+    if (deps.powerMonitor) {
+      deps.powerMonitor.on('suspend', this.onSuspendListener);
+      deps.powerMonitor.on('resume', this.onResumeListener);
+      this.powerAttached = true;
+    }
+  }
+  private detachPowerMonitor(): void {
+    if (!this.powerAttached || !this.deps.powerMonitor) return;
+    this.powerAttached = false;
+    this.deps.powerMonitor.removeListener('suspend', this.onSuspendListener);
+    this.deps.powerMonitor.removeListener('resume', this.onResumeListener);
+  }
+  private handleSystemSuspend(): void {
+    if (this.closed || this.suspended) return;
+    const at = this.now();
+    this.suspended = true;
+    this.wakeSettleUntil = 0;
+    this.wakeDeferFrom ??= this.lastTick;
+    for (const entry of this.running.values()) {
+      if (!entry.terminal && entry.sleepStartedAt === null) {
+        entry.sleepStartedAt = at;
+      }
+    }
+    this.deps.log('scheduler: system suspended; deferring scheduled triggers until stable wake');
+  }
+  private handleSystemResume(): void {
+    if (this.closed) return;
+    const at = this.now();
+    let maxSleepMs = 0;
+    for (const entry of this.running.values()) {
+      if (entry.sleepStartedAt !== null) {
+        const delta = Math.max(0, at - entry.sleepStartedAt);
+        entry.sleepMs += delta;
+        entry.sleepStartedAt = null;
+        entry.sleepAccountedUntil = Math.max(entry.sleepAccountedUntil, at);
+        if (delta > maxSleepMs) maxSleepMs = delta;
+      }
+    }
+    this.suspended = false;
+    this.wakeDeferFrom ??= this.lastTick;
+    this.lastTick = Math.max(this.lastTick, at);
+    this.wakeSettleUntil = at + this.wakeSettleMs;
+    this.deps.log(`scheduler: system resumed${maxSleepMs > 0 ? ` (paused=${maxSleepMs}ms)` : ''}; settling ${this.wakeSettleMs}ms before scheduled triggers`);
+  }
+  private finalizeSleepMs(entry: Running, finishedAt: number, totalDurationMs: number): number {
+    let sleepMs = entry.sleepMs;
+    if (entry.sleepStartedAt !== null) {
+      sleepMs += Math.max(0, finishedAt - entry.sleepStartedAt);
+      entry.sleepStartedAt = null;
+    }
+    return Math.min(totalDurationMs, Math.max(0, Math.round(sleepMs)));
+  }
   start(): void {
     if (this.timer || this.closed) return;
     for (const sessionId of this.deps.store.recoverInterruptedRunSessions()) {
@@ -82,7 +161,7 @@ export class CronRuntime {
     }
     this.lastTick = this.now();
     this.timer = setInterval(() => {
-      try { this.tick(); } catch (error) { this.deps.log(`scheduler: ${errorMessage(error)}`); }
+      try { this.tick({ timerDriven: true }); } catch (error) { this.deps.log(`scheduler: ${errorMessage(error)}`); }
     }, 1000);
     this.timer.unref();
   }
@@ -114,6 +193,58 @@ export class CronRuntime {
     return { running: [...this.running.keys()], nextRuns: Object.fromEntries(this.deps.store.listTasks().map(task => [string(task.id),
       task.enabled ? nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, this.now()) : null])) };
   }
+  runningCount(): number {
+    return this.running.size;
+  }
+  runningSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const entry of this.running.values()) {
+      if (entry.bound && entry.sessionId) ids.push(entry.sessionId);
+    }
+    return ids;
+  }
+  pauseScheduling(): void {
+    this.schedulingPaused = true;
+  }
+  resumeScheduling(): void {
+    if (this.closed) return;
+    this.schedulingPaused = false;
+  }
+  /** Wait for currently active runs to finish naturally within a bounded window. */
+  async waitForIdle(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ drained: boolean; remaining: number; waitedMs: number }> {
+    const started = this.now();
+    const entries = [...this.running.values()];
+    if (entries.length === 0) {
+      return { drained: true, remaining: 0, waitedMs: 0 };
+    }
+    if (timeoutMs <= 0 || signal?.aborted) {
+      return { drained: false, remaining: this.running.size, waitedMs: 0 };
+    }
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    const allSettled = Promise.allSettled(entries.map(entry => entry.done)).then(() => true);
+    const bounded = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+      if (signal) {
+        onAbort = () => resolve(false);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    try {
+      await Promise.race([allSettled, bounded]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+    return {
+      drained: this.running.size === 0,
+      remaining: this.running.size,
+      waitedMs: Math.max(0, this.now() - started),
+    };
+  }
   private rememberRunSession(id: string): void {
     if (!id) return;
     this.knownRunSessions.delete(id);
@@ -139,17 +270,42 @@ export class CronRuntime {
     entry.selfArchiveRequested = archived;
     return true;
   }
-  tick(): void {
-    if (this.closed) return;
+  tick(options?: { timerDriven?: boolean }): void {
+    if (this.closed || this.schedulingPaused || this.suspended) return;
     const now = this.now(), from = this.lastTick;
+    if (now < this.wakeSettleUntil) {
+      if (now > from) this.lastTick = now;
+      return;
+    }
+    if (this.wakeSettleUntil === 0 && now > from && (options?.timerDriven || this.jumpDetectionEnabled)
+      && now - from >= this.sleepJumpThresholdMs) {
+      for (const entry of this.running.values()) {
+        if (entry.terminal || entry.sleepStartedAt !== null) continue;
+        const jumpStart = Math.max(from + 1000, entry.startedAt, entry.sleepAccountedUntil);
+        if (now > jumpStart) {
+          entry.sleepMs += now - jumpStart;
+          entry.sleepAccountedUntil = now;
+        }
+      }
+      this.wakeDeferFrom ??= from;
+      this.lastTick = now;
+      if (this.wakeSettleMs > 0) {
+        this.wakeSettleUntil = now + this.wakeSettleMs;
+        this.deps.log(`scheduler: clock jump ${now - from}ms detected; settling ${this.wakeSettleMs}ms before scheduled triggers`);
+        return;
+      }
+    }
     // Advance even when every task is busy, so missed slots do not queue a second run.
-    if (now <= from) return;
-    this.lastTick = now;
+    if (this.wakeDeferFrom === null && now <= from) return;
+    const scanFrom = this.wakeDeferFrom !== null ? Math.min(from, this.wakeDeferFrom) : from;
+    this.wakeDeferFrom = null;
+    this.wakeSettleUntil = 0;
+    this.lastTick = Math.max(from, now);
     for (const task of this.deps.store.listTasks()) {
       if (task.enabled !== true || this.running.has(string(task.id))) continue;
       const botId = typeof task.botId === 'string' && task.botId.trim() ? task.botId.trim() : null;
       if (botId && this.deps.resolveBot?.(botId)?.paused === true) continue;
-      const next = nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, Math.max(from, Number(task.createdAt) || from));
+      const next = nextScheduledSlot(string(task.schedule), typeof task.timezone === 'string' ? task.timezone : null, Math.max(scanFrom, Number(task.createdAt) || scanFrom));
       if (next !== null && next <= now) {
         const boundId = task.reuseSession === true && typeof task.sessionId === 'string' ? task.sessionId.trim() : '';
         if (boundId && this.deps.isSessionBusy?.(boundId) === true) {
@@ -188,7 +344,9 @@ export class CronRuntime {
     const ready = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
     void ready.catch(() => {});
     const entry: Running = { task, ...row, startedAt, turnIds: new Set(), trigger, bound: false, cancelled: false,
-      terminal: false, softError: null, reply: '', selfArchiveRequested: false, settle, outcome, done: Promise.resolve(), ready, readyResolve, readyReject };
+      terminal: false, softError: null, reply: '', selfArchiveRequested: false,
+      sleepMs: 0, sleepStartedAt: this.suspended ? startedAt : null, sleepAccountedUntil: startedAt,
+      settle, outcome, done: Promise.resolve(), ready, readyResolve, readyReject };
     this.running.set(taskId, entry);
     // Runs carry no wall-clock deadline: a scheduled run lives until its session
     // settles (turn done, interrupt, terminal api error, auth failure or engine
@@ -322,13 +480,16 @@ export class CronRuntime {
       await entry.interrupting;
     }
     try {
-      this.deps.store.finishRun(entry.runId, result.status, Math.max(0, this.now() - entry.startedAt), result.error, entry.reply);
+      const finishedAt = this.now();
+      const durationMs = Math.max(0, finishedAt - entry.startedAt);
+      const sleepMs = this.finalizeSleepMs(entry, finishedAt, durationMs);
+      this.deps.store.finishRun(entry.runId, result.status, durationMs, result.error, entry.reply, sleepMs);
       const botId = string(entry.task.botId).trim();
       const suppress = entry.suppressOriginal;
       if (botId) {
         this.publishReport({
           botId, taskId, taskName, runId: entry.runId, sessionId: entry.bound ? entry.sessionId : '',
-          startedAt: entry.startedAt, ...result, reply: entry.reply.slice(-4000), notificationPolicy: string(entry.task.notificationPolicy),
+          startedAt: entry.startedAt, ...(sleepMs > 0 ? { sleepMs } : {}), ...result, reply: entry.reply.slice(-4000), notificationPolicy: string(entry.task.notificationPolicy),
         });
       }
       if (entry.task.deleteAfterRun === true) this.deps.store.disableTask(taskId);
@@ -347,7 +508,7 @@ export class CronRuntime {
           this.deps.log(`run ${entry.runId} self-archive failed: ${errorMessage(error)}`);
         }
       }
-      this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}${selfArchived ? ' archived=true' : ''}`);
+      this.deps.log(`run ${entry.runId} task=${taskId} status=${result.status}${sleepMs > 0 ? ` sleepMs=${sleepMs}` : ''}${selfArchived ? ' archived=true' : ''}`);
       if (!suppress && !this.closed && result.status !== 'stopped' && !selfArchived && (!botId || entry.bound)) {
         this.deps.notifyOutcome?.({ sessionId: entry.sessionId, taskName, status: result.status, error: result.error, reply: entry.reply || (botId ? taskName : ''),
           notificationPolicy: typeof entry.task.notificationPolicy === 'string' ? entry.task.notificationPolicy : undefined,
@@ -401,7 +562,10 @@ export class CronRuntime {
   }
   close(): Promise<void> {
     return this.closePromise ??= (async () => {
-      this.closed = true; if (this.timer) clearInterval(this.timer);
+      this.closed = true;
+      this.schedulingPaused = true;
+      this.detachPowerMonitor();
+      if (this.timer) clearInterval(this.timer);
       const entries = [...this.running.values()];
       await Promise.all(entries.map(entry => this.cancel(entry, { status: 'stopped', error: null })));
       await Promise.all(entries.map(entry => entry.done));

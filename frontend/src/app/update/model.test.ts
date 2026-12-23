@@ -240,6 +240,12 @@ describe('update notice behaviour beyond the pinned cases', () => {
       presentInstallConfirmation({ requestId: 'uic-4', version: '1.1.0', activeSessionCount: 1 })
       applyUpdateStatus(statusFor({ state: 'installing' }))
       expect(updateSnapshot().pendingConfirmation).toBeNull()
+
+      applyUpdateStatus(statusFor({ state: 'downloaded' }))
+      presentInstallConfirmation({ requestId: 'uic-5', version: '1.1.0', activeSessionCount: 2, activeCronCount: 1 })
+      expect(updateSnapshot().pendingConfirmation).toEqual({
+        requestId: 'uic-5', version: '1.1.0', activeSessionCount: 2, activeCronCount: 1,
+      })
     } finally {
       resetUpdateNotices()
       if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window

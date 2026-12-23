@@ -1034,7 +1034,8 @@ export class SessionService {
   private resumePendingTurn(request: PendingTurnRequest): Promise<unknown> {
     return this.directories.run(async () => this.resourceRoots(request.sessionId), () => this.mutate(request.sessionId, async () => {
       request.assertCurrent();
-      const client = this.attached!.client;
+      const client = this.attached?.client;
+      if (!client || client.isClosed()) throw new IpcHandlerError('ENGINE_DISCONNECTED', 'The engine is unavailable');
       if (this.deps.state.inferencePending(request.sessionId) || this.deps.runtimePolicyProjection?.applies(request.sessionId)) {
         // A saved model changes at inference admission. An empty completed turn must
         // not activate another provider or produce an authorization error by itself.
@@ -1796,8 +1797,9 @@ export class SessionService {
   }
   private async closeLiveSessionNow(id: string, shuttingDown = false): Promise<void> {
     this.pendingTurns.stop(id);
-    const client = this.attached?.client, engineId = this.deps.state.liveSession(id);
-    if (!client || !engineId) return;
+    const attached = this.attached;
+    const client = attached?.client, generation = attached?.generation, engineId = this.deps.state.liveSession(id);
+    if (!client || generation === undefined || !engineId) return;
     const ensureClosingClient = (): void => {
       if (!shuttingDown) this.ensureCurrentClient(client);
       else if (client.isClosed() || this.attached?.client !== client) throw new IpcHandlerError('ENGINE_DISCONNECTED', 'The engine disconnected during shutdown');
@@ -1809,14 +1811,14 @@ export class SessionService {
       let closingTimer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          Promise.resolve().then(() => this.deps.onClosing?.(id, engineId, this.attached!.generation)),
+          Promise.resolve().then(() => this.deps.onClosing?.(id, engineId, generation)),
           new Promise<never>((_resolve, reject) => { closingTimer = setTimeout(() => reject(new Error('Conversation cleanup exceeded its shutdown deadline')), 15_000); }),
         ]);
       } catch (error) {
         // Core close still owns the final pause and descendant drain if a host cleanup hook fails.
         this.deps.log?.('session-shutdown-cleanup-failed', JSON.stringify({ sessionId: id, error: errorMessage(error) }));
       } finally { if (closingTimer) clearTimeout(closingTimer); }
-    } else await this.deps.onClosing?.(id, engineId, this.attached!.generation);
+    } else await this.deps.onClosing?.(id, engineId, generation);
     ensureClosingClient();
     const pending = this.deps.state.takePendingForSession(id);
     let timer: NodeJS.Timeout | undefined;
@@ -3326,7 +3328,11 @@ export class SessionService {
           this.pendingTurns.stop(rendererId);
           const client = await this.client();
           signal?.throwIfAborted();
-          await this.deps.onClosing?.(rendererId, stale, this.attached!.generation);
+          const attached = this.attached;
+          if (!attached || attached.client !== client) {
+            throw new IpcHandlerError('ENGINE_DISCONNECTED', 'The session belongs to a previous engine connection');
+          }
+          await this.deps.onClosing?.(rendererId, stale, attached.generation);
           this.ensureCurrentClient(client);
           try { await client.requestWithTimeout('session/close', { sessionId: stale }, SESSION_CLOSE_TIMEOUT_MS); }
           catch (error) {

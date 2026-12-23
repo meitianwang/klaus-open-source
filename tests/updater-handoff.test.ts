@@ -9,8 +9,10 @@ import { PlatformUpdateInstaller, type FileIdentitySnapshot } from '../main/upda
 import { parseReleaseEnvelope } from '../main/updater/policy';
 import {
   armProcessExitWatchdog,
+  runOrderedUpdateDrain,
   stopWindowsGitFsMonitors,
   UpdateQuitState,
+  waitForCronBeforeUpdate,
   withShutdownDeadline,
 } from '../main/updater/quit-state';
 import { Harness } from './harness';
@@ -379,6 +381,74 @@ void (async () => {
       (app as unknown as EventEmitter).emit('quit');
       await rm(directory, { recursive: true, force: true });
     }
+  });
+  await h.test('waitForCronBeforeUpdate grants bounded grace to active cron runs and runOrderedUpdateDrain enforces shutdown ordering', async () => {
+    // 1. Idle cron skips waiting immediately.
+    let paused = false;
+    const idle = await waitForCronBeforeUpdate({
+      runningCount: () => 0,
+      pauseScheduling: () => { paused = true; },
+      waitForIdle: async () => { throw new Error('should not wait when idle'); },
+    });
+    equal(paused, true);
+    deepEqual(idle, { waited: false, drained: true, remaining: 0, waitedMs: 0 });
+
+    // 2. Active cron gets bounded grace window and reports natural completion.
+    const logs: string[] = [];
+    let receivedGrace = 0;
+    const drained = await waitForCronBeforeUpdate({
+      runningCount: () => 2,
+      pauseScheduling: () => {},
+      waitForIdle: async ms => {
+        receivedGrace = ms;
+        return { drained: true, remaining: 0, waitedMs: 120 };
+      },
+    }, { graceMs: 5_000, log: message => logs.push(message) });
+    equal(receivedGrace, 5_000);
+    deepEqual(drained, { waited: true, drained: true, remaining: 0, waitedMs: 120 });
+    equal(logs.length, 2);
+
+    // 3. Strict shutdown ordering: engine owners finish before sessions.shutdown, which finishes before engine fallback.
+    const sequence: string[] = [];
+    const ownerGate = deferred();
+    const sessionGate = deferred();
+    const errors: unknown[] = [];
+    const drainPromise = runOrderedUpdateDrain({
+      engineOwners: [
+        async () => {
+          sequence.push('cron:start');
+          await ownerGate.promise;
+          sequence.push('cron:end');
+        },
+        async () => {
+          sequence.push('tools:end');
+        },
+      ],
+      shutdownSessions: async () => {
+        sequence.push('sessions:start');
+        await sessionGate.promise;
+        sequence.push('sessions:end');
+      },
+      shutdownEngineFallback: async () => {
+        sequence.push('engine:fallback');
+      },
+      independentOwners: [
+        async () => { sequence.push('independent'); },
+      ],
+      onError: error => errors.push(error),
+    });
+    await turn();
+    ok(!sequence.includes('sessions:start'), 'sessions.shutdown waits for engine owners');
+    ok(!sequence.includes('engine:fallback'), 'engine fallback never runs before sessions.shutdown');
+    ownerGate.resolve();
+    await turn();
+    ok(sequence.includes('sessions:start'), 'sessions.shutdown starts once engine owners finish');
+    ok(!sequence.includes('engine:fallback'), 'engine fallback still waits for sessions.shutdown');
+    sessionGate.resolve();
+    await drainPromise;
+    equal(errors.length, 0);
+    ok(sequence.indexOf('cron:end') < sequence.indexOf('sessions:start'));
+    ok(sequence.indexOf('sessions:end') < sequence.indexOf('engine:fallback'));
   });
   process.exitCode = await h.finish(join(__dirname, 'updater-handoff.result.json'), 'updater-handoff');
 })();

@@ -9,6 +9,7 @@
 export interface UpdateInstallConfirmationPrompt {
   version: string;
   activeSessionCount: number;
+  activeCronCount?: number;
 }
 
 export interface PendingUpdateInstallConfirmation extends UpdateInstallConfirmationPrompt {
