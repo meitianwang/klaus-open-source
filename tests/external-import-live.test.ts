@@ -1,6 +1,9 @@
 // Actual engine import, followed by an actual model turn against a loopback SSE provider.
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { externalProviders } from '../main/external-agent-import/providers';
+import { importedThreadId, readExternalTranscript } from '../main/external-agent-import/transcripts';
+import { vectors } from './external-import-fixture';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EngineManager, type ManagedEngine } from '../main/engine/manager';
@@ -59,22 +62,26 @@ h.test('real engine imports through one named method without creating a model re
   assertEqual(object(rows[0]!.externalSource).timestampMs, 1_700_000_000_000, 'original message time');
   assertEqual(object(rows[1]!.externalSource).sourceMessageId, 'source-answer', 'original source message identity');
 });
-h.test('actual resume preserves imported prompt and a real loopback model turn appends to it', async () => {
+async function continueImport(threadId: string): Promise<string> {
+  const previous = requests.length;
   const started = object(await request('session/start', { resume: threadId, init: { threadId, cwd: root,
     provider: { type: 'anthropic', model: 'fixture-import-model', baseUrl }, auth: { type: 'api_key', key: 'fixture-only-key' },
     config: { autoMemory: false, autoDream: false, memoryRecall: false, memory: { enabled: false }, thinking: false, maxOutputTokens: 1024 } } }));
-  assertEqual(started.sessionId, threadId, 'same durable thread resumed'); assertEqual(requests.length, 0, 'resume does not run inference');
+  assertEqual(started.sessionId, threadId, 'same durable thread resumed'); assertEqual(requests.length, previous, 'resume does not run inference');
   let completed: unknown;
   const receive = (event: ClientEvent): void => { if (event.type === 'turnCompleted' && object(event.params).sessionId === threadId) completed = event.params; };
   engine.client.on('event', receive);
   try {
     await request('session/subscribe', { sessionId: threadId }); await request('turn/start', { sessionId: threadId, input: 'Continue this imported conversation' });
     await waitFor(() => completed !== undefined, 20_000, 'actual model terminal event');
-    assertEqual(requests.length, 1, 'one real provider request');
-    assert(JSON.stringify(requests[0]!.messages).includes('Original imported question'), 'original history reaches the actual model prompt');
-    const result = await read(); assertEqual((result.turns as JsonObject[])[0]!.status, 'completed', 'actual new turn completed');
+    assertEqual(requests.length, previous + 1, 'one real provider request');
+    const result = object(await request('engine/readThread', { threadId, limit: 10 })); assertEqual((result.turns as JsonObject[])[0]!.status, 'completed', 'actual new turn completed');
     assert(items(result).some(row => row.text === 'Actual loopback provider continuation.'), 'provider answer persisted alongside imported text');
+    return JSON.stringify(requests[previous]!.messages);
   } finally { engine.client.off('event', receive); await request('session/close', { sessionId: threadId }); }
+}
+h.test('actual resume preserves imported prompt and a real loopback model turn appends to it', async () => {
+  assert((await continueImport(threadId)).includes('Original imported question'), 'original history reaches the actual model prompt');
 });
 h.test('real engine restart gives an idempotent import receipt and refuses changed source content', async () => {
   await manager.release(engine.key); await attach();
@@ -93,6 +100,51 @@ h.test('real archive and unarchive retain the import while native deletion remov
   assert(readFileSync(join(root, 'sessions', files[0]!), 'utf8').includes('external_session_import_complete'), 'engine retains import receipt');
   assertEqual(object(await requestAcknowledged(engine.client, 'session/deleteSession', { threadId }, 'deleted', 20_000)).deleted, true, 'real delete terminal');
   await assertRejects(read, 'deleted thread is absent'); assert(!JSON.stringify(await request('engine/listSessions', {})).includes(threadId), 'deleted import leaves listing');
+});
+h.test('reopening a compacted source preserves every page and sends only its latest summary and tail', async () => {
+  const vector = object(object((await vectors()).reference.importInterpretation).compactHistory);
+  const path = join(root, '.claude/projects/fixture/session.jsonl');
+  mkdirSync(join(root, '.claude/projects/fixture'), { recursive: true });
+  const records = vector.records as JsonObject[];
+  const oldQuestion = 'Old question ' + 'x'.repeat(128 * 1024);
+  records[0]!.message = { content: oldQuestion };
+  records.push(
+    { type: 'system', subtype: 'compact_boundary', uuid: 'b3', parentUuid: 'tail' },
+    { type: 'user', uuid: 's3', parentUuid: 'missing', isCompactSummary: true, message: { content: 'Detached text' } },
+  );
+  writeFileSync(path, records.map(row => JSON.stringify(row)).join('\n'));
+  const providers = externalProviders(root);
+  const parsed = await readExternalTranscript(providers.find(p => p.id === 'claude-code')!, path,
+    { home: root, configRoot: root, providers }, new AbortController().signal);
+  const id = importedThreadId(parsed.path, parsed.contentSha256);
+  const payload = { threadId: id, cwd: root, messages: parsed.messages.map(message => ({ ...message })),
+    source: { providerId: 'claude-code', format: 'claude-jsonl', path: parsed.path, contentSha256: parsed.contentSha256 } };
+  assertEqual(object(await request('engine/importExternalSession', payload)).alreadyImported, false, 'fresh import');
+  await manager.release(engine.key);
+  await attach();
+  assertEqual(object(await request('engine/importExternalSession', payload)).alreadyImported, true, 'exact retry after restart');
+  const history: JsonObject[] = [];
+  let cursor: string | undefined;
+  do {
+    const reply = object(await request('engine/readThread', { threadId: id, ...(cursor ? { cursor } : {}), limit: 1 }));
+    const rows = items(reply);
+    assert(rows.length > 0, 'nonempty history page');
+    history.unshift(...rows);
+    cursor = object(reply.page).nextCursor as string | undefined;
+    assert(history.length <= parsed.messages.length, 'each page advances');
+  } while (cursor);
+  const expected = [oldQuestion, ...(vector.history as string[]).slice(1), 'Detached text'];
+  assertDeepEqual(history.map(row => row.summary ?? row.text ?? (row.content as JsonObject[])[0]!.text), expected, 'full paged transcript');
+  const saved = object(await request('engine/readThreadHistory', { threadId: id, limit: 10 }));
+  assertDeepEqual((saved.history as JsonObject[]).map(row => row.type),
+    ['user', 'assistant', 'compact_boundary', 'user', 'compact_boundary', 'user', 'user'], 'native display boundaries');
+  const prompt = await continueImport(id);
+  for (const old of ['Old question', 'Old reply', 'First summary', 'Between summaries']) {
+    assert(!prompt.includes(old), 'retired text leaked into the request: ' + old);
+  }
+  for (const current of ['Latest summary', 'Remember this', 'After compaction', 'Detached text', 'Continue this imported conversation']) {
+    assertEqual(prompt.split(current).length, 2, 'expected one copy of ' + current);
+  }
 });
 h.test('external import live gate reaps its unique engine owner', async () => {
   await manager.shutdownAll(); assertEqual(manager.liveProcessCount(), 0, 'no engine process remains');

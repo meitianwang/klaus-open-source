@@ -412,6 +412,21 @@
     "projectRule": "An external cwd is historical session metadata, never a new Klaus project. Only an existing registered project ancestor may own the imported session; missing cwd remains readable.",
     "foreignModelSelection": "opus[1m]",
     "modelRule": "An external model selector is source-specific and cannot be written as Klaus's unqualified global model.",
+    "compactHistory": {
+      "rule": "Only paired mainline text summaries replace the running prompt. The complete history remains readable.",
+      "records": [
+        {"type":"user","uuid":"start","parentUuid":null,"message":{"content":"Old question"}},
+        {"type":"assistant","uuid":"answer","parentUuid":"start","message":{"id":"provider-id","content":"Old reply"}},
+        {"type":"system","subtype":"compact_boundary","uuid":"b1","parentUuid":null,"logicalParentUuid":"answer","compactMetadata":{"trigger":"auto"}},
+        {"type":"user","uuid":"s1","parentUuid":"b1","isCompactSummary":true,"message":{"role":"user","content":"First summary"}},
+        {"type":"user","uuid":"between","parentUuid":"s1","message":{"content":"Between summaries"}},
+        {"type":"system","subtype":"compact_boundary","uuid":"b2","parentUuid":"between"},
+        {"type":"user","uuid":"s2","parentUuid":"b2","isCompactSummary":true,"message":{"content":[{"type":"text","text":"Latest summary"},{"type":"text","text":"Remember this"}]}},
+        {"type":"user","uuid":"tail","parentUuid":"s2","message":{"content":"After compaction"}}
+      ],
+      "history": ["Old question", "Old reply", "First summary", "Between summaries", "Latest summary\n\nRemember this", "After compaction"],
+      "boundaries": ["s1", "s2"]
+    },
     "titleCases": [
       {
         "input": "<environment_context>\nworkspace details\n</environment_context>\nhi, how can I fix this?",

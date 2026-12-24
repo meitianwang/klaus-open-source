@@ -5703,6 +5703,10 @@
               "text"
             ],
             "properties": {
+              "isCompactSummary": {
+                "description": "A complete summary verified against the source transcript's mainline.",
+                "type": "boolean"
+              },
               "role": {
                 "$ref": "#/definitions/ExternalSessionRole"
               },

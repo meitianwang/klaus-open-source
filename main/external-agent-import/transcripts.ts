@@ -19,7 +19,7 @@ import {
 import { directory, sourceBytes, unique, withinSource } from './files';
 import type { ExternalProvider } from './providers';
 
-export interface ExternalMessage { role: 'user' | 'assistant'; text: string; timestampMs?: number; sourceMessageId?: string }
+export interface ExternalMessage { role: 'user' | 'assistant'; text: string; timestampMs?: number; sourceMessageId?: string; isCompactSummary?: true }
 export interface ExternalTranscript {
   path: string;
   contentSha256: string;
@@ -210,6 +210,74 @@ export function externalText(content: unknown): { text: string; onlyToolResult: 
     }
   }
   return { text: parts.map(text => text.trim()).filter(Boolean).join('\n\n'), onlyToolResult };
+}
+
+function isTextSummary(content: unknown): boolean {
+  return typeof content === 'string' || (Array.isArray(content) && content.length > 0
+    && content.every(block => object(block).type === 'text' && typeof object(block).text === 'string'));
+}
+
+function completeRecord(record: JsonObject): boolean {
+  const metadata = record.compactMetadata;
+  if (record.isMeta === true || record.isVisibleInTranscriptOnly === true || record.isPartial === true
+    || record.preservedSegment != null) return false;
+  if (metadata == null) return true;
+  return typeof metadata === 'object' && !Array.isArray(metadata)
+    && metadata.preservedSegment == null && metadata.isPartial !== true;
+}
+
+interface SourceLink {
+  parent: string | undefined;
+  summary?: ExternalMessage;
+}
+
+// A later message can branch from an earlier parent. Keep only source links
+// while streaming and promote summaries on the final mainline after parsing.
+class ImportCompactionChain {
+  private tip: string | undefined;
+  private pending = false;
+  private sessionId: string | undefined;
+  private readonly links = new Map<string, SourceLink>();
+
+  interrupt(): void { this.pending = false; }
+
+  advance(record: JsonObject): SourceLink | undefined {
+    const pending = this.pending;
+    this.pending = false;
+    if (record.isSidechain === true || record.agentId != null) return;
+    const marker = record.type === 'system' && record.subtype === 'compact_boundary';
+    const message = record.type === 'user' || record.type === 'assistant';
+    if (!marker && !message && (record.uuid == null || !('parentUuid' in record))) return;
+
+    const session = string(record.sessionId);
+    if (session && this.sessionId && session !== this.sessionId) return;
+    const id = string(record.uuid);
+    if (!id.trim() || id.trim() !== id || this.links.has(id)) return;
+
+    // A full marker can reset the physical parent while retaining the logical
+    // link to the previous leaf. Neither half of a pair may start a fork.
+    const parent = record.parentUuid ?? record.logicalParentUuid ?? undefined;
+    if (parent !== undefined && (typeof parent !== 'string' || !this.links.has(parent))) return;
+    if (record.logicalParentUuid != null && record.logicalParentUuid !== parent) return;
+    if (parent === undefined && (this.tip !== undefined || marker)) return;
+    if (parent !== this.tip && (!message || record.isCompactSummary === true || record.isMeta === true)) return;
+
+    const link: SourceLink = { parent };
+    this.links.set(id, link);
+    if (session) this.sessionId ??= session;
+    this.tip = id;
+    this.pending = marker && completeRecord(record);
+    if (pending && record.type === 'user' && record.isCompactSummary === true && completeRecord(record)) return link;
+  }
+
+  markMainline(): void {
+    let id = this.tip;
+    while (id !== undefined) {
+      const link = this.links.get(id)!;
+      if (link.summary) link.summary.isCompactSummary = true;
+      id = link.parent;
+    }
+  }
 }
 
 function codexAssistantText(value: unknown): string {
@@ -952,6 +1020,7 @@ export async function readExternalTranscript(
   let auxiliary = false;
   const seenObjectives = new Set<string>();
   const messages: ExternalMessage[] = [];
+  const compaction = provider.format === 'claude-jsonl' ? new ImportCompactionChain() : undefined;
 
   const { contentSha256, mtimeMs: mtime } = await streamTranscriptLines(path, compressed, signal, line => {
     if (auxiliary || !line.trim()) return;
@@ -961,7 +1030,7 @@ export async function readExternalTranscript(
       return;
     }
     let record: JsonObject;
-    try { record = object(JSON.parse(line)); } catch { return; }
+    try { record = object(JSON.parse(line)); } catch { compaction?.interrupt(); return; }
     const kind = string(record.type), payload = object(record.payload);
     if (provider.format === 'codex-jsonl') {
       if (kind === 'session_meta') {
@@ -993,8 +1062,10 @@ export async function readExternalTranscript(
       if (typeof record.sessionId === 'string') sourceSessionId ??= record.sessionId;
       if (kind === 'custom-title' && string(record.customTitle).trim()) title = string(record.customTitle).trim();
       if (kind === 'ai-title' && string(record.aiTitle).trim()) aiTitle = string(record.aiTitle).trim();
+      const paired = compaction?.advance(record);
       if (!['user', 'assistant'].includes(kind) || record.isMeta === true || record.isSidechain === true) return;
-      const body = object(record.message), rendered = externalText(Object.keys(body).length ? body.content : record.content);
+      const body = object(record.message), content = Object.keys(body).length ? body.content : record.content;
+      const rendered = externalText(content);
       if (!rendered.text) return;
       const timestamp = timestampMs(record.timestamp) ?? (typeof record.timestamp_ms === 'number' ? timestampMs(record.timestamp_ms) : undefined);
       const id = string(body.id) || string(record.uuid);
@@ -1006,6 +1077,9 @@ export async function readExternalTranscript(
         ...(timestamp === undefined ? {} : { timestampMs: timestamp }),
         ...(id ? { sourceMessageId: id } : {}),
       });
+      if (paired && (body.role === undefined || body.role === 'user') && isTextSummary(content)) {
+        paired.summary = messages.at(-1)!;
+      }
       if (first === undefined && role === 'user') {
         const candidate = titleCandidate(messages.at(-1)!.text);
         if (candidate && !candidate.startsWith('[external unsupported block: ')) first = candidate;
@@ -1031,6 +1105,7 @@ export async function readExternalTranscript(
   }
 
   validateMessages(messages);
+  compaction?.markMainline();
   const sawUser = messages.some(message => message.role === 'user');
   const savedTitle = sourceSessionId ? savedTitles.get(sourceSessionId) : undefined;
   const resolvedTitle = title || aiTitle || savedTitle

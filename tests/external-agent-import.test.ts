@@ -167,6 +167,63 @@ void (async () => {
       await assert.rejects(readFile(join(f.root, 'projects', String(request.threadId) + '.jsonl')), { code: 'ENOENT' });
     } finally { await f.close(); }
   });
+  await h.test('only adjacent connected mainline text summaries become import boundaries', async () => {
+    const f = await importFixture();
+    try {
+      const vector = object(object((await vectors()).reference.importInterpretation).compactHistory);
+      const records = vector.records as JsonObject[];
+      const path = join(f.home, '.claude/projects/project/summary.jsonl');
+      const context = { home: f.home, configRoot: f.root, providers: f.service.catalog.providers };
+      const parse = async (rows: JsonObject[]) => {
+        await put(path, rows.map(row => JSON.stringify({ sessionId: 'main', ...row })).join('\n'));
+        return (await readExternalTranscript(f.service.catalog.provider('claude-code'), path, context, signal())).messages;
+      };
+      const boundaries = async (rows: JsonObject[]) => (await parse(rows)).filter(row => row.isCompactSummary).map(row => row.sourceMessageId);
+      assert.deepEqual((await parse(records)).map(row => row.text), vector.history);
+      assert.deepEqual(await boundaries(records), vector.boundaries);
+      const prefix = records.slice(0, 5), marker = records[5]!, summary = records[6]!;
+      assert.deepEqual(await boundaries(prefix), ['s1']);
+      assert.deepEqual(await boundaries(records.slice(0, 2)), []);
+      assert.deepEqual(await boundaries([records[0]!, { ...records[3]!, parentUuid: 'start' }]), []);
+      const rejected: Record<string, JsonObject[]> = {
+        orphan: [summary],
+        detached: [{ ...marker, parentUuid: 'not-present' }, summary],
+        stale: [{ ...marker, parentUuid: 'answer' }, summary],
+        conflict: [{ ...marker, logicalParentUuid: 'start' }, summary],
+        wrongParent: [marker, { ...summary, parentUuid: 'b1' }],
+        missingParent: [marker, { ...summary, parentUuid: null }],
+        duplicate: [marker, { ...summary, uuid: 's1' }],
+        intervening: [marker, { type: 'custom-title', customTitle: 'Example' }, summary],
+        foreign: [marker, { ...summary, sessionId: 'other' }],
+        sideMarker: [{ ...marker, isSidechain: true }, summary],
+        sideSummary: [marker, { ...summary, isSidechain: true }],
+        agent: [marker, { ...summary, agentId: 'worker' }],
+        preserved: [{ ...marker, compactMetadata: { preservedSegment: { headUuid: 'answer' } } }, summary],
+        displayOnly: [marker, { ...summary, isVisibleInTranscriptOnly: true }],
+        partial: [marker, { ...summary, isPartial: true }],
+        ordinary: [marker, { ...summary, isCompactSummary: false }],
+        wrongRole: [marker, { ...summary, message: { role: 'assistant', content: 'Wrong role' } }],
+        empty: [marker, { ...summary, message: { content: '  ' } }],
+        stripped: [marker, { ...summary, message: { content: '<system-reminder>hidden</system-reminder>' } }],
+      };
+      for (const type of ['thinking', 'tool_use', 'tool_result', 'image']) {
+        rejected[type] = [marker, { ...summary, message: { content: [{ type: 'text', text: 'Mixed' }, { type }] } }];
+      }
+      for (const [reason, rows] of Object.entries(rejected)) {
+        assert.deepEqual(await boundaries([...prefix, ...rows, records[7]!]), ['s1'], reason);
+      }
+      const fork = { type: 'user', uuid: 'fork', parentUuid: 'between', message: { content: 'New branch' } };
+      assert.deepEqual(await boundaries([...records, fork]), ['s1']);
+      assert.deepEqual(await boundaries([...records, { ...fork, isSidechain: true }]), vector.boundaries);
+      assert.deepEqual(await boundaries([...records, { ...fork, parentUuid: 'start' }]), []);
+      const broken = [...records];
+      broken[4] = { ...broken[4], parentUuid: null };
+      assert.deepEqual(await boundaries(broken), ['s1']);
+      const side = [marker, summary].map(row => ({ ...row, isSidechain: true }));
+      assert.deepEqual(await parse([...prefix, ...side]), await parse(prefix));
+      assert.deepEqual(await boundaries([...prefix, ...side, marker, summary]), vector.boundaries);
+    } finally { await f.close(); }
+  });
   await h.test('projectless imports create no project binding or sidebar root', async () => {
     const f = await importFixture(); try {
       const path = join(f.home, '.claude/projects/projectless.jsonl'); await put(path, transcript(f.home));
