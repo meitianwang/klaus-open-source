@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import { matchFragments, matchScore } from './matcher'
 import {
   CHATS_MAX_RESULTS,
+  QUICK_ACTION_IDS,
   RECENT_GROUP_LIMIT,
   buildCommandMenuLocations,
   chatSearchPlan,
@@ -210,6 +211,8 @@ describe('sub-views and quick action providers', () => {
         toggleWorkPanel: () => {},
         settings: () => {},
         keyboardShortcuts: () => {},
+        newWindow: () => {},
+        reopenClosedWindow: () => {},
       },
     })
 
@@ -226,7 +229,12 @@ describe('sub-views and quick action providers', () => {
       'toggleWorkPanel',
       'openSettings',
       'keyboardShortcuts',
+      'newWindow',
+      'reopenClosedWindow',
     ])
+    for (const id of ids) expect(QUICK_ACTION_IDS).toContain(id)
+    expect(filterCommands(full, 'new window').map(c => c.id)).toContain('newWindow')
+    expect(filterCommands(full, '恢复').map(c => c.id)).toContain('reopenClosedWindow')
     expect(full.find(c => c.id === 'switchModel')?.opensSubView).toBe(true)
     expect(full.find(c => c.id === 'thinkingLevel')?.opensSubView).toBe(true)
     expect(full.find(c => c.id === 'appearanceTheme')?.opensSubView).toBe(true)

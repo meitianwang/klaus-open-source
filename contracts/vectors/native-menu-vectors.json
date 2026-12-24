@@ -31,6 +31,7 @@
         null,
         "Open Folder",
         null,
+        "Reopen Closed Window",
         "Close"
       ],
       "window": [
@@ -82,6 +83,7 @@
         null,
         "打开文件夹",
         null,
+        "重新打开关闭的窗口",
         "关闭"
       ],
       "window": [

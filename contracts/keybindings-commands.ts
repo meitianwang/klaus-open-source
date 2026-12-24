@@ -363,6 +363,22 @@ export const KLAUS_COMMANDS: KeybindingCommand[] = [
 
   // ------------------------------------------------------------------- app ---
   {
+    id: 'newWindow',
+    titleI18n: 'kb_cmd_new_window',
+    descriptionI18n: 'kb_cmd_new_window_desc',
+    kind: 'renderer',
+    group: 'app',
+  },
+  {
+    id: 'reopenClosedWindow',
+    titleI18n: 'kb_cmd_reopen_closed_window',
+    descriptionI18n: 'kb_cmd_reopen_closed_window_desc',
+    kind: 'renderer',
+    group: 'app',
+    shortcutScope: 'app',
+    defaultKeybindings: [{ key: 'CmdOrCtrl+Shift+T' }],
+  },
+  {
     id: 'showKeyboardShortcuts',
     titleI18n: 'kb_cmd_show_keyboard_shortcuts',
     descriptionI18n: 'kb_cmd_show_keyboard_shortcuts_desc',

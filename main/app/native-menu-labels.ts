@@ -66,6 +66,7 @@ const EN: NativeMenuLabels = {
     newBrowserTab: 'Open Browser Tab',
     focusBrowserAddressBar: 'Focus Browser Address Bar',
     reloadBrowserPage: 'Reload Browser Page',
+    reopenClosedWindow: 'Reopen Closed Window',
   },
   update: { check: 'Check for Updates…', checking: 'Checking for Updates…', downloading: 'Downloading Update…', installing: 'Installing Update…' },
 };
@@ -111,6 +112,7 @@ const ZH: NativeMenuLabels = {
     newBrowserTab: '打开浏览器标签页',
     focusBrowserAddressBar: '聚焦浏览器地址栏',
     reloadBrowserPage: '重新加载浏览器页面',
+    reopenClosedWindow: '重新打开关闭的窗口',
   },
   update: { check: '检查更新…', checking: '正在检查更新…', downloading: '正在下载更新…', installing: '正在安装更新…' },
 };

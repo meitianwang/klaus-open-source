@@ -72,6 +72,7 @@ import { transcriptChromeState, transcriptContentPresence } from './transcript/c
 import { TranscriptScrollController, registerTranscriptScrollController } from './transcript-scroll-controller'
 import { attachScrollToTopButton, type ScrollToTopHandle } from './transcript/scroll-to-top'
 import { initCompactionSummaryPanel } from './panels/compaction-summary-panel'
+import { createWindowRestoreClient } from './panels/window-restore-client'
 import { mountOuterScrollbar } from './outer-scrollbar'
 import { catalogNeedsLoading, isThinkingLevelValue, isThinkingLevelForModel, mainModelMenuValue, mountModelSelect, type MainModelItem, type ModelSelectApi } from './composer/model-select'
 import { checkComposerModelConfiguration, createModelCatalogCache, createModelReadinessCache, isLikelyNetworkError, openComposerModelSettings } from './composer/model-readiness'
@@ -929,7 +930,8 @@ initApprovals({
 })
 
 let switchSeq = 0  // monotonic; each switchSession run captures this and bails out if a newer click superseded it mid-await
-let sidebarCollapsed = localStorage.getItem('klaus_sidebar_collapsed') === '1'
+const SIDEBAR_COLLAPSED_STORAGE_KEY = windowStateKey('klaus_sidebar_collapsed')
+let sidebarCollapsed = (localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) ?? localStorage.getItem('klaus_sidebar_collapsed')) === '1'
 const PANEL_RESIZE_MIN_MAIN_WIDTH = PANEL_MIN_MAIN_WIDTH
 const SIDEBAR_WIDTH_STORAGE_KEY = windowStateKey('klaus_sidebar_width')
 const ARTIFACTS_PANEL_WIDTH_STORAGE_KEY = windowStateKey('klaus_artifacts_panel_width')
@@ -1171,10 +1173,11 @@ function bindPanelResizer(config: { handleId: string; panelId: string; cssProper
       document.body.classList.remove('panel-resizing')
       if (!didMove) return
       if (config.panelId === 'sidebar') {
-        persistLocalValue('klaus_sidebar_collapsed', sidebarCollapsed ? '1' : '0')
+        persistLocalValue(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? '1' : '0')
         if (!sidebarCollapsed) {
           persistLocalValue(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarTargetWidth))
         }
+        windowRestoreClient.scheduleReport()
         return
       }
       const isCollapsed = panel.classList.contains('collapsed')
@@ -1185,6 +1188,7 @@ function bindPanelResizer(config: { handleId: string; panelId: string; cssProper
         // included); only the persisted ratio/legacy width clamp back.
         setRightPanelWidthPx(width, { persist: true, updateRatio: true, clamp: false })
       }
+      windowRestoreClient.scheduleReport()
     }
 
     window.addEventListener('pointermove', onPointerMove)
@@ -1198,10 +1202,11 @@ function bindPanelResizer(config: { handleId: string; panelId: string; cssProper
     if (config.panelId === 'sidebar') {
       if (sidebarCollapsed) {
         sidebarCollapsed = false
-        persistLocalValue('klaus_sidebar_collapsed', '0')
+        persistLocalValue(SIDEBAR_COLLAPSED_STORAGE_KEY, '0')
       }
       setSidebarWidthPx(SIDEBAR_DEFAULT_WIDTH, { persist: true })
       updateSidebarToggleState()
+      windowRestoreClient.scheduleReport()
       return
     }
     noteBrowserPanelManualResize()
@@ -1477,6 +1482,11 @@ function persistDrafts() {
   const obj = {}
   for (const [k, v] of sessionDrafts) (obj as Record<string, unknown>)[k] = v
   persistLocalValue(windowStateKey('klaus_session_drafts'), JSON.stringify(obj))
+  if (pendingWelcomeDraftFlush) {
+    const flush = pendingWelcomeDraftFlush
+    pendingWelcomeDraftFlush = null
+    flush()
+  }
 }
 function schedulePersistDrafts() {
   if (persistDraftsTimer !== null) return
@@ -5464,10 +5474,17 @@ async function init() {
   renderSessionList()
   await bootstrapPrivacyMode()
   if (typeof window.bootstrapProfile === 'function') window.bootstrapProfile()
-  // 启动落在"虚拟新对话"状态而不是自动续上次 session。
-  // currentSessionId = null + welcome 屏，sidebar 不高亮任何项；用户点击具体
-  // session 才进入历史，发送第一条消息时 send() 会 lazy 创建实体。
-  enterNewChatState()
+  // Start in a virtual new chat unless this window was explicitly launched as
+  // a closed-window restore (`restoreWindow=1`), avoiding an extra async IPC
+  // round-trip on the normal startup path.
+  if (windowRestoreClient.isRestoreLaunch()) {
+    const restoredFromSnapshot = await windowRestoreClient.bootstrap()
+    if (!restoredFromSnapshot) enterNewChatState()
+  } else {
+    enterNewChatState()
+    windowRestoreClient.pruneEvictedInBackground()
+  }
+  windowRestoreClient.scheduleReport()
 
   // A renderer reload has no live running-state cache. Recover all known
   // sessions so background requests regain their badge before being opened.
@@ -9160,9 +9177,56 @@ function commandMenuProjectLabel(session: SessionInfo): string | null {
   openChannels: () => { openChannelsSetupView() },
   openCron: () => { openCronSetupView() },
   openMemory: () => { document.getElementById('btn-memory')?.click() },
+  newWindow: () => { void windowRestoreClient.runNewWindow() },
+  reopenClosedWindow: () => { void windowRestoreClient.runReopenClosed() },
   showKeyboardShortcuts: () => { (window as any).klausShowKeyboardShortcutsDialog?.() },
   logOut: () => { document.getElementById('menu-logout')?.click() },
 }
+
+const windowRestoreClient = createWindowRestoreClient({
+  readState: () => {
+    const panel = document.getElementById('artifacts-panel')
+    const activeId = window.currentSessionId || null
+    const known = activeId ? findKnownSession(activeId) : null
+    const rawTabs = (window.KlausPanelTabs as any)?.getTabIds?.()
+    return {
+      activeSessionId: activeId,
+      workdir: activeId ? (known?.workdir ?? null) : pendingNewChatWorkdir,
+      workspaceId: currentEditableWorkspaceId(),
+      sidebarCollapsed,
+      sidebarWidth: Math.round(sidebarTargetWidth),
+      rightPanelCollapsed: panel ? panel.classList.contains('collapsed') : undefined,
+      rightPanelWidth: panel && !panel.classList.contains('collapsed') ? Math.round(panel.getBoundingClientRect().width || 0) || null : null,
+      rightPanelMode: panel?.dataset.mode || null,
+      ...(Array.isArray(rawTabs) ? { rightPanelTabs: rawTabs.filter((id: unknown): id is string => typeof id === 'string') } : {}),
+      draftKey: activeId ? `klaus_draft_${activeId}` : WELCOME_DRAFT_KEY,
+    }
+  },
+  getSessions: () => sessions,
+  getAvailableLocations: () => ({
+    workdirs: new Set(projectRoots),
+    workspaceIds: new Set(projectWorkspaces.map(ws => ws.id)),
+  }),
+  applyLayout: bootstrap => {
+    if (typeof bootstrap.sidebarCollapsed === 'boolean') {
+      sidebarCollapsed = bootstrap.sidebarCollapsed
+      updateSidebarToggleState()
+    }
+    if (typeof bootstrap.sidebarWidth === 'number' && Number.isFinite(bootstrap.sidebarWidth)) {
+      setSidebarWidthPx(bootstrap.sidebarWidth, { persist: true })
+    }
+    if (typeof bootstrap.rightPanelWidth === 'number' && Number.isFinite(bootstrap.rightPanelWidth)) {
+      setRightPanelWidthPx(bootstrap.rightPanelWidth, { persist: true, updateRatio: true, clamp: true })
+    }
+  },
+  switchSession: async sessionId => {
+    await switchSession(sessionId)
+    return window.currentSessionId === sessionId
+  },
+  enterNewChatState: opts => enterNewChatState(opts),
+  openBrowserPanel: () => { void (window as any).klausOpenBrowserTab?.() },
+  showNotice: message => showToast(message),
+})
 
 const chatNavigation = new SessionNavigation()
 let lastContentFindSurface: 'chat' | 'panel' = 'chat'
@@ -10635,6 +10699,7 @@ async function switchSession(id: string) {
   }
   activeChatPanelSurfacePreservedForOverlay = false
   window.KlausPanelTabs?.beginSessionSwitch?.(leavingGroupScope ?? window.currentSessionId, id)
+  windowRestoreClient.scheduleReport()
 
   // Leaving a conversation abandons an edit of one of its sent messages, BEFORE the draft
   // is written: while editing, the composer holds that message's content, so stashing it
@@ -10852,6 +10917,7 @@ async function switchSession(id: string) {
   if (typeof syncApprovalReturnBar === 'function') syncApprovalReturnBar()
   } finally {
     if (turnNavigationLease) turnNavigationController?.resume(turnNavigationLease, window.currentSessionId)
+    windowRestoreClient.scheduleReport()
   }
 }
 
@@ -11014,6 +11080,7 @@ function enterNewChatState(options: { workdir?: string | null; workspaceId?: str
   else inputEl.focus()
   } finally {
     if (turnNavigationLease) turnNavigationController?.resume(turnNavigationLease, window.currentSessionId)
+    windowRestoreClient.scheduleReport()
   }
 }
 
@@ -20271,8 +20338,9 @@ function setSidebarCollapsedExplicit(next: boolean) {
   sidebarCollapsed = next
   responsiveLayoutState.sidebarAutoCollapsible = false
   responsiveLayoutState.autoCollapsedSidebar = false
-  persistLocalValue('klaus_sidebar_collapsed', sidebarCollapsed ? '1' : '0')
+  persistLocalValue(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? '1' : '0')
   updateSidebarToggleState()
+  windowRestoreClient.scheduleReport()
 }
 
 function hideAllNonChatViews() {
@@ -20931,8 +20999,9 @@ document.getElementById('sidebar-toggle')?.addEventListener('click', () => {
   sidebarCollapsed = !sidebarCollapsed
   responsiveLayoutState.sidebarAutoCollapsible = false
   responsiveLayoutState.autoCollapsedSidebar = false
-  persistLocalValue('klaus_sidebar_collapsed', sidebarCollapsed ? '1' : '0')
+  persistLocalValue(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? '1' : '0')
   updateSidebarToggleState()
+  windowRestoreClient.scheduleReport()
 })
 
 // User menu

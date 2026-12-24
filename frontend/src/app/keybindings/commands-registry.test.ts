@@ -28,6 +28,10 @@ import {
 } from '../../../../contracts/keybindings'
 import { FIND_COMMAND_ID, HOST_COMMAND_IDS, KLAUS_COMMANDS } from '../../../../contracts/keybindings-commands'
 import { I18N } from '../../i18n/messages'
+import { WINDOW_RESTORE_MESSAGES } from '../../i18n/window-restore-messages'
+
+const ALL_EN: Record<string, string> = { ...I18N.en, ...WINDOW_RESTORE_MESSAGES.en }
+const ALL_ZH: Record<string, string> = { ...I18N.zh, ...WINDOW_RESTORE_MESSAGES.zh }
 
 const PLATFORMS: KeybindingPlatform[] = ['macOS', 'windows', 'linux']
 
@@ -67,8 +71,8 @@ describe('command registry invariants', () => {
     for (const command of KLAUS_COMMANDS) {
       for (const key of [command.titleI18n, command.descriptionI18n, command.menuTitleI18n]) {
         if (key == null) continue
-        if (I18N.en[key] == null) missing.push(`en:${key}`)
-        if (I18N.zh[key] == null) missing.push(`zh:${key}`)
+        if (ALL_EN[key] == null) missing.push(`en:${key}`)
+        if (ALL_ZH[key] == null) missing.push(`zh:${key}`)
       }
     }
     expect(missing).toEqual([])
@@ -83,11 +87,11 @@ describe('command registry invariants', () => {
     const isThreadNumber = (command: KeybindingCommand) => /^thread[1-9]$/.test(command.id);
     const descriptions = KLAUS_COMMANDS
       .filter(command => !isThreadNumber(command))
-      .map(command => I18N.en[command.descriptionI18n] ?? command.descriptionI18n);
+      .map(command => ALL_EN[command.descriptionI18n] ?? command.descriptionI18n);
     const duplicates = descriptions.filter((value, index) => descriptions.indexOf(value) !== index);
     expect(duplicates).toEqual([]);
     // Titles are unique even within the numbered family (Go to chat 1..9).
-    const titles = KLAUS_COMMANDS.map(command => I18N.en[command.titleI18n] ?? command.titleI18n);
+    const titles = KLAUS_COMMANDS.map(command => ALL_EN[command.titleI18n] ?? command.titleI18n);
     const titleDupes = titles.filter((value, index) => titles.indexOf(value) !== index);
     expect(titleDupes).toEqual([]);
   })
@@ -296,6 +300,7 @@ describe('every command can actually run', () => {
     keyboardShortcuts: 'fallback', openSkills: 'fallback', openSlashCommands: 'fallback',
     openAgents: 'fallback', openMcp: 'fallback', openPlugins: 'fallback',
     openChannels: 'fallback', openCron: 'fallback', openMemory: 'fallback',
+    newWindow: 'fallback', reopenClosedWindow: 'fallback',
     logOut: 'fallback',
     showKeyboardShortcuts: 'dialog host',
     // Registered by the surface that owns the action, also as a fallback handler.

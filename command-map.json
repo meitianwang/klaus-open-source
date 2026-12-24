@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 877,
+    "invokeDeclared": 881,
     "pushDeclared": 102
   },
   "rows": [
@@ -3386,6 +3386,22 @@
     },
     {
       "channel": "voice:transcribe",
+      "kind": "invoke"
+    },
+    {
+      "channel": "window:consume-restore-state",
+      "kind": "invoke"
+    },
+    {
+      "channel": "window:new",
+      "kind": "invoke"
+    },
+    {
+      "channel": "window:reopen-closed",
+      "kind": "invoke"
+    },
+    {
+      "channel": "window:report-state",
       "kind": "invoke"
     },
     {

@@ -32,7 +32,7 @@ const SIMPLE_COMMANDS = [
   'toggleChangesPanel', 'toggleOverviewPanel', 'toggleBrowserPanel',
   'settings', 'keyboardShortcuts', 'openSkills', 'openSlashCommands', 'openAgents',
   'openMcp', 'openPlugins', 'openChannels', 'openCron', 'openMemory',
-  'showKeyboardShortcuts', 'logOut',
+  'newWindow', 'reopenClosedWindow', 'showKeyboardShortcuts', 'logOut',
 ] as const;
 
 /**

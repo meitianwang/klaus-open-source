@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 877,
+    "registeredInvoke": 881,
     "registeredPush": 102,
     "roles": 16
   },
@@ -967,6 +967,10 @@
         "voice:session:start",
         "voice:session:stop",
         "voice:transcribe",
+        "window:consume-restore-state",
+        "window:new",
+        "window:reopen-closed",
+        "window:report-state",
         "window:setTitleBarColors",
         "workbuddy-auth:import-local",
         "workbuddy-auth:logout",

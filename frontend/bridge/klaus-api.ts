@@ -1620,10 +1620,16 @@ expose('klaus', {
     reportComposerFocus: (owned: boolean) => call('composer:edit-focus', { owned }),
   },
 
-  // Window chrome（Windows titleBarOverlay 跟随主题真实颜色；macOS no-op）
+  // Window chrome & restoration
   window: {
     setTitleBarColors: (color: string, symbolColor: string) =>
       call('window:setTitleBarColors', { color, symbolColor }),
+    openNew: () => call('window:new'),
+    reopenClosed: (opts?: { preferBrowserTab?: boolean; conversationId?: string }) =>
+      call('window:reopen-closed', opts ?? {}),
+    reportState: (report: Record<string, unknown>) =>
+      call('window:report-state', report),
+    consumeRestoreState: () => call('window:consume-restore-state'),
   },
 
   // Integrated terminal

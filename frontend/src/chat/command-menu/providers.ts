@@ -2,6 +2,7 @@
 // Lives in the `composer-modules` chunk so desktop main bundle stays untouched.
 import { getMainModelPaletteBridge, type MainModelPaletteSnapshot } from '../composer/model-select'
 import { commandMenuExtText } from '../../i18n/command-menu-ext-messages'
+import { windowRestoreText } from '../../i18n/window-restore-messages'
 import { t } from '../../i18n'
 import {
   buildCommandMenuLocations,
@@ -263,6 +264,26 @@ export function buildQuickActionCommands(ctx: QuickActionsContext): CommandMenuC
       keywords: ['shortcuts', 'keybindings', 'hotkeys', '快捷键'],
       icon: 'code',
       run: () => kb.keyboardShortcuts?.(),
+    })
+  }
+
+  if (typeof kb?.newWindow === 'function') {
+    actions.push({
+      id: 'newWindow',
+      title: windowRestoreText('cm_action_new_window'),
+      keywords: ['new window', 'window', 'open window', '新建窗口', '新窗口'],
+      icon: 'resource-external',
+      run: () => kb.newWindow?.(),
+    })
+  }
+
+  if (typeof kb?.reopenClosedWindow === 'function') {
+    actions.push({
+      id: 'reopenClosedWindow',
+      title: windowRestoreText('cm_action_reopen_closed_window'),
+      keywords: ['reopen', 'restore', 'closed window', 'closed tab', 'undo close', '恢复', '已关闭窗口', '重新打开', '浏览器标签'],
+      icon: 'import-history',
+      run: () => kb.reopenClosedWindow?.(),
     })
   }
 

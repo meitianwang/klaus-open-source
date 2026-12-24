@@ -31,6 +31,13 @@ import { deleteBrowserCookies, listBrowserCookies, parseBrowserCookieDeleteReque
 import { BROWSER_ELEMENT_PICKER_CHANNELS } from '../../contracts/browser-element-picker';
 import { BrowserElementPickerController, type ElementPickerTargetPage } from './element-picker-controller';
 import { BrowserTabAudioController, type BrowserTabAudioTarget, type BrowserTabMuteSource } from './tab-audio';
+import { BrowserClosedTabHistory } from './tab-history';
+import {
+  sanitizeBrowserWindowTabState,
+  sanitizeRestorableBrowserUrl,
+  type BrowserTabSnapshot,
+  type BrowserWindowTabState,
+} from '../../contracts/window-restore';
 import type { BrowserDataKind, BrowserDownloadAction, BrowserDownloadQuery, BrowserHistorySource, BrowserVisitSource } from '../../contracts/browser-history';
 
 export interface BrowserPage {
@@ -111,6 +118,8 @@ export interface BrowserManagerOptions {
   dialogTimeoutMs?: number;
   /** Runtime owns registered main windows and their lifetime. */
   managedWindows?: boolean;
+  /** Invoked when Cmd/Ctrl+Shift+T is pressed while a managed browser view has focus. */
+  onReopenClosedShortcut?: (conversationId: string) => void;
 }
 
 export type BrowserOperationLease = (() => void) & { readonly signal: AbortSignal };
@@ -125,6 +134,7 @@ export class BrowserManager {
   private readonly elementPickerPreloadId: string;
   private readonly elementPicker: BrowserElementPickerController;
   private readonly tabAudio: BrowserTabAudioController;
+  private readonly closedTabs = new BrowserClosedTabHistory();
   private readonly onElementPickerIpc: (event: IpcMainEvent, payload: unknown) => void;
   private readonly pages = new Map<number, BrowserPage>();
   /** Credential-submission exclusivity query, registered by the data-management owner. */
@@ -268,7 +278,10 @@ export class BrowserManager {
       if (saved.current !== fields.conversationId) saved.wantedVisible = false;
       saved.current = fields.conversationId;
     } else if (channel === 'browser-use:set-bounds') saved.bounds = browserBounds(fields.bounds);
-    else if (channel === 'browser-use:hide') saved.wantedVisible = false;
+    else if (channel === 'browser-use:show' && !window.isFocused() && !this.options.window.isDestroyed() && this.options.window.isFocused()) {
+      saved.bounds = browserBounds(fields.bounds);
+      saved.wantedVisible = true;
+    } else if (channel === 'browser-use:hide') saved.wantedVisible = false;
     else if (channel !== 'browser-use:state' && channel !== 'browser-use:view-available') return undefined;
     if (channel === 'browser-use:view-available') return { available: this.isAvailable(), rendering: 'native' };
     const state = json({ ...this.state(saved.current), visible: false, presentationTransferred: true });
@@ -834,6 +847,18 @@ export class BrowserManager {
       if (input.type === 'keyDown' && input.key === 'Escape' && this.elementPicker.isActive(undefined, page.handle)) {
         event.preventDefault();
         this.elementPicker.stop({ pageHandle: page.handle });
+        return;
+      }
+      if (
+        input.type === 'keyDown' &&
+        !input.isAutoRepeat &&
+        input.shift &&
+        !input.alt &&
+        (process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta) &&
+        input.key.toLowerCase() === 't'
+      ) {
+        event.preventDefault();
+        this.options.onReopenClosedShortcut?.(page.owner);
       }
     });
     contents.on('context-menu', (_event, params) => {
@@ -937,11 +962,97 @@ export class BrowserManager {
     }
     if (!tracked && handle !== undefined) return this.ok(sessionId);
     const page = this.page(sessionId, handle);
+    const closedUrl = this.alive(page) ? page.view.webContents.getURL() : '';
+    const closedTitle = this.alive(page) ? page.view.webContents.getTitle() : '';
+    this.closedTabs.record(page.owner, closedUrl, closedTitle, { navigationAllowed: this.options.navigationAllowed });
     this.forget(page);
     page.cdp.dispose();
     const contents = page.view.webContents;
     if (contents && !contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
     return this.ok(sessionId);
+  }
+
+  hasClosedTab(sessionId = this.current): boolean {
+    if (this.disposed) return false;
+    return this.closedTabs.has(sessionId, this.options.navigationAllowed);
+  }
+
+  async reopenClosedTab(sessionId = this.current): Promise<{ reopened: boolean; tabId?: string; url?: string }> {
+    this.requireAvailable();
+    const entry = this.closedTabs.pop(sessionId, this.options.navigationAllowed);
+    if (!entry) return { reopened: false };
+    const page = await this.createTab(sessionId, entry.url, true);
+    if (sessionId === this.current) {
+      this.wantedVisible = true;
+      this.present();
+    }
+    this.publish();
+    return { reopened: true, tabId: page.id, url: entry.url };
+  }
+
+  isBrowserViewFocused(windowId?: number): boolean {
+    if (this.disposed || !this.shown || !this.alive(this.shown)) return false;
+    if (windowId !== undefined && this.options.window.webContents.id !== windowId) return false;
+    return this.state().visible && this.shown.view.webContents.isFocused();
+  }
+
+  snapshotForWindow(windowId: number, fallbackConversationId?: string | null): BrowserWindowTabState | null {
+    if (this.disposed) return null;
+    const isActiveHost = !this.options.window.isDestroyed() && this.options.window.webContents.id === windowId;
+    const saved = this.presentations.get(windowId);
+    const conversationId = isActiveHost
+      ? this.current
+      : saved?.current || (fallbackConversationId ?? '');
+    if (!conversationId) return null;
+    const conversation = this.conversations.get(conversationId);
+    const openPages = this.listPages(conversationId);
+    const tabs: BrowserTabSnapshot[] = [];
+    for (const page of openPages) {
+      const cleanUrl = sanitizeRestorableBrowserUrl(page.view.webContents.getURL());
+      if (!cleanUrl) continue;
+      if (this.options.navigationAllowed && this.options.navigationAllowed(cleanUrl) === false) continue;
+      tabs.push({
+        url: cleanUrl,
+        title: page.view.webContents.getTitle() || cleanUrl,
+        ...(conversation?.active === page.handle ? { active: true } : {}),
+      });
+    }
+    const closedTabs = this.closedTabs.snapshot(conversationId);
+    if (tabs.length === 0 && closedTabs.length === 0) return null;
+    const visible = isActiveHost ? this.wantedVisible : (saved?.wantedVisible ?? false);
+    return sanitizeBrowserWindowTabState({
+      conversationId,
+      tabs,
+      closedTabs,
+      visible,
+    });
+  }
+
+  async restoreWindowSnapshot(snapshot: BrowserWindowTabState): Promise<void> {
+    if (this.disposed || !this.isAvailable()) return;
+    const clean = sanitizeBrowserWindowTabState(snapshot);
+    if (!clean) return;
+    const owner = clean.conversationId;
+    if (clean.closedTabs.length > 0) {
+      this.closedTabs.restore(owner, clean.closedTabs, this.options.navigationAllowed);
+    }
+    if (clean.tabs.length > 0 && this.listPages(owner).length === 0) {
+      let activeHandle: number | undefined;
+      for (const tab of clean.tabs) {
+        if (this.disposed || !this.isAvailable()) break;
+        if (this.options.navigationAllowed && this.options.navigationAllowed(tab.url) === false) continue;
+        try {
+          const page = await this.createTab(owner, tab.url, Boolean(tab.active));
+          if (tab.active) activeHandle = page.handle;
+        } catch {
+          // Skip individual tabs that fail to reopen so the window still restores cleanly.
+        }
+      }
+      if (activeHandle !== undefined && this.pages.has(activeHandle)) {
+        this.conversation(owner).active = activeHandle;
+      }
+    }
+    this.publish();
   }
 
   private forget(page: BrowserPage): void {
@@ -1549,6 +1660,7 @@ export class BrowserManager {
     this.disposed = true;
     this.elementPicker.stop({ publish: false });
     this.tabAudio.clear();
+    this.closedTabs.clear();
     ipcMain.removeListener(BROWSER_ELEMENT_PICKER_CHANNELS.event, this.onElementPickerIpc);
     this.control.abort();
     this.abortAgentOperations();

@@ -350,6 +350,8 @@ export const QUICK_ACTION_IDS = [
   'toggleWorkPanel',
   'openSettings',
   'keyboardShortcuts',
+  'newWindow',
+  'reopenClosedWindow',
 ]
 
 /** A flat, keyboard-navigable row list: section headers are not rows. */

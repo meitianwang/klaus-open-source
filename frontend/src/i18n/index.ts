@@ -5,6 +5,7 @@
 // 字典单一来源在 ./messages。
 import { useSyncExternalStore } from 'react'
 import { I18N } from './messages'
+import { WINDOW_RESTORE_MESSAGES } from './window-restore-messages'
 
 export type Lang = 'en' | 'zh'
 
@@ -15,7 +16,13 @@ function currentLang(): Lang {
 
 export function t(key: string): string {
   const lang = currentLang()
-  return I18N[lang]?.[key] ?? I18N.en?.[key] ?? key
+  return (
+    I18N[lang]?.[key]
+    ?? WINDOW_RESTORE_MESSAGES[lang]?.[key]
+    ?? I18N.en?.[key]
+    ?? WINDOW_RESTORE_MESSAGES.en?.[key]
+    ?? key
+  )
 }
 
 /** BCP 47 tag for Intl formatters (durations, numbers) that must follow the UI language. */

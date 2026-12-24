@@ -63,6 +63,7 @@ import { appRoot } from '../paths';
 import { appUrl } from './protocol';
 import { isTrustedAppUrl } from './trusted-origin';
 import { blocksWidgetFrameNavigation } from './widget-navigation';
+import { clampWindowBoundsToDisplays, type WindowBoundsSnapshot } from '../../contracts/window-restore';
 
 /** The window roles, matching the contract's `roles[].role`. */
 export type WindowRoleName = 'main' | 'artifact' | 'quick-input' | 'canvas' | 'prototype' | 'video-editing' | 'ppt' | 'design' | 'photo-editing' | 'motion-graphics' | 'equity-research' | 'novel-studio' | 'recorder' | 'overlay' | 'pet' | 'voice-chat';
@@ -207,11 +208,23 @@ function defaultOpaqueBackgroundColor(): string {
   return nativeTheme.shouldUseDarkColors ? '#181818' : '#ffffff';
 }
 
-export function createMainWindow(productName = 'Klaus'): BrowserWindow {
+export interface CreateMainWindowOptions {
+  bounds?: WindowBoundsSnapshot;
+}
+
+export function createMainWindow(productName = 'Klaus', options: CreateMainWindowOptions = {}): BrowserWindow {
+  let clampedBounds: WindowBoundsSnapshot | undefined;
+  if (options.bounds) {
+    const primary = screen.getPrimaryDisplay();
+    const others = screen.getAllDisplays().filter(d => d.id !== primary.id);
+    const workAreas = [primary, ...others].map(d => d.workArea);
+    clampedBounds = clampWindowBoundsToDisplays(options.bounds, workAreas, { width: 480, height: 600 });
+  }
   const window = createTrustedWindow({
     title: productName,
-    width: 1280,
-    height: 820,
+    width: clampedBounds?.width ?? 1280,
+    height: clampedBounds?.height ?? 820,
+    ...(clampedBounds ? { x: clampedBounds.x, y: clampedBounds.y } : {}),
     minWidth: 480,
     minHeight: 600,
     show: false,

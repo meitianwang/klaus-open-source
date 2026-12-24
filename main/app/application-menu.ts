@@ -42,6 +42,7 @@ export function applicationMenuTemplate(options: ApplicationMenuOptions): Array<
       command('newChat'),
       { label: labels.actions.temporaryChat, accelerator: 'CmdOrCtrl+Shift+N', enabled: false },
       gated('newProject'), separator(), command('openFolder'), separator(),
+      command('reopenClosedWindow'),
       { role: 'close', label: labels.actions.close },
     ] },
     options.editMenu,

@@ -180,6 +180,12 @@ import { computerUseHelperPath, engineBinDir, manualPath, pipProducerPath, recor
 import { resolveFixtureEngineBinary } from '../engine/fixture-binary';
 import { appUrl, serveFrontend } from './protocol';
 import { createArtifactWindow, createMainWindow, createQuickInputWindow, createRecorderWindow, createPetWindow, createVoiceChatWindow } from './windows';
+import { ClosedWindowStore, WindowRestoreCoordinator } from './window-restore';
+import {
+  sanitizeWindowRendererStateReport,
+  type ClosedWindowSnapshot,
+  type ReopenClosedActionResult,
+} from '../../contracts/window-restore';
 import { DesktopPetRuntime } from './desktop-pet';
 import { DesktopPetRealtime, registerPetRealtimeHandlers } from '../pets/realtime';
 import { registerVoiceChatHandlers } from '../ipc/handlers/voice-chat';
@@ -344,6 +350,8 @@ export interface DesktopRuntime {
   model3d: Model3DService;
   show(): void;
   openMainWindow(): Promise<BrowserWindow>;
+  reopenClosedTarget(options?: { senderId?: number; preferBrowserTab?: boolean; conversationId?: string }): Promise<ReopenClosedActionResult>;
+  closedWindowStore: ClosedWindowStore;
   focusedMainWindow(): BrowserWindow;
   runMainWindowCommand(commandId: string): void;
   showQuickInput(): Promise<{ ok: boolean; error?: string }>;
@@ -1857,8 +1865,39 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     await subscriptions.wait(targetId, channel, signal);
     signal?.throwIfAborted(); await delivery.deliver(targetId, channel, value, signal);
   };
+  const closedWindowStore = new ClosedWindowStore({ configRoot, log: detail => log.write('window-restore', detail) });
+  const windowRestore = new WindowRestoreCoordinator(closedWindowStore);
   const sessionMainWindow = (id: string): BrowserWindow => mainWindows.get(conversationOwners.get(id) ?? -1) ?? focusedMainWindow();
   function runMainWindowCommand(commandId: string): void {
+    if (commandId === 'newWindow') {
+      void openMainWindow().catch(error => log.write('menu-command', `newWindow: ${String(error)}`));
+      return;
+    }
+    if (commandId === 'reopenClosedWindow') {
+      void (async () => {
+        const focused = BrowserWindow.getFocusedWindow();
+        const focusedMain = focused && mainWindows.get(focused.webContents.id) === focused ? focused : undefined;
+        let preferBrowserTab = focusedMain ? browser.isBrowserViewFocused(focusedMain.webContents.id) : false;
+        if (
+          !preferBrowserTab &&
+          focusedMain &&
+          focusedMain.isVisible() &&
+          !focusedMain.webContents.isDestroyed() &&
+          browser.windowId === focusedMain.webContents.id &&
+          browser.state().visible
+        ) {
+          try {
+            preferBrowserTab = Boolean(
+              await focusedMain.webContents.executeJavaScript('Boolean(window.klausIsBrowserSurfaceFocused?.())', true),
+            );
+          } catch {
+            preferBrowserTab = false;
+          }
+        }
+        await reopenClosedTarget({ senderId: focusedMain?.webContents.id, preferBrowserTab });
+      })().catch(error => log.write('menu-command', `reopenClosedWindow: ${String(error)}`));
+      return;
+    }
     void deliverToFocusedMain('keymap:run-command', { commandId })
       .catch(error => log.write('menu-command', `${commandId}: ${String(error)}`));
   }
@@ -2146,6 +2185,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
       sendToMainWindow(ownerWindow, 'browser-use:secret-fill-request', parked.request as unknown as Json);
       return { result: parked.result, cancel: parked.cancel };
+    },
+    onReopenClosedShortcut: conversationId => {
+      void reopenClosedTarget({ preferBrowserTab: true, conversationId })
+        .catch(error => log.write('window-restore-shortcut', String(error)));
     },
   });
   early.add(() => { browserRuntimeAvailable = false; browser.dispose(); });
@@ -4176,12 +4219,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return result;
   }, roleOf: windows.resolver(), windowOp };
   invokeLease.bind(binding);
-  const attachMainWindow = (owner: BrowserWindow, primary = false): void => {
+  const attachMainWindow = (owner: BrowserWindow, primary = false, logicalWindowId = primary ? 'primary' : randomUUID()): void => {
     owner.webContents.on('console-message', (_event, _level, message) => {
       if (isTrustedAppUrl(owner.webContents.mainFrame.url)) cursorDiagnostics.renderer(message);
     });
     const id = owner.webContents.id;
     mainWindows.set(id, owner); windows.register(id, 'main'); broadcaster.addTarget({ id, role: 'main' });
+    windowRestore.registerWindow(id, logicalWindowId, primary);
     const closeTextContextMenu = installTextContextMenu(owner, template => Menu.buildFromTemplate(template), {
       copyLink: async (url, title) => { await clipboard.write([new ClipboardItem({ 'text/plain': url, 'electron application/bookmark': { title, url } })]); },
       search: async text => { const url = new URL('https://www.google.com/search'); url.searchParams.set('q', text); await shell.openExternal(url.toString()); },
@@ -4196,8 +4240,35 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     });
     owner.on('resize', () => { if (!owner.webContents.isDestroyed()) owner.webContents.send(HOST_CHANNELS.resized); });
     owner.on('close', event => {
-      if (!closing && primary) { event.preventDefault(); owner.hide(); }
-      else if (!closing && browser.windowId === id) browser.adoptWindow(window);
+      if (!closing && primary) {
+        event.preventDefault();
+        owner.hide();
+        refreshMenus();
+        return;
+      }
+      if (!closing && !primary) {
+        const record = windowRestore.getWindowRecord(id);
+        const rawBounds = owner.isMaximized() || owner.isFullScreen() ? owner.getNormalBounds() : owner.getBounds();
+        const fallbackSessionId = [...conversationOwners.entries()].find(([, ownerId]) => ownerId === id)?.[0] ?? null;
+        const activeSessionId = record?.rendererState.activeSessionId ?? fallbackSessionId;
+        const browserSnapshot = browser.snapshotForWindow(id, activeSessionId);
+        closedWindowStore.push({
+          windowId: logicalWindowId,
+          closedAtMs: Date.now(),
+          bounds: {
+            x: rawBounds.x,
+            y: rawBounds.y,
+            width: rawBounds.width,
+            height: rawBounds.height,
+            ...(owner.isMaximized() ? { maximized: true } : {}),
+            ...(owner.isFullScreen() ? { fullScreen: true } : {}),
+          },
+          ...(record?.rendererState ?? { activeSessionId: null }),
+          activeSessionId,
+          ...(browserSnapshot ? { browser: browserSnapshot } : {}),
+        });
+        if (browser.windowId === id) browser.adoptWindow(window);
+      }
     });
     owner.webContents.once('destroyed', () => sessions.releaseViewOwner(id));
     const detachQuestions = (): void => {
@@ -4226,6 +4297,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       closeTextContextMenu(); textContextMenusByWindow.delete(id);
       detachQuestions(); subscriptions.clearOwner(id); delivery.closeOwner(id); windows.unregister(id); broadcaster.removeTarget(id);
       mainWindows.delete(id); nativeMenuStates.delete(id); browser.forgetWindow(id);
+      windowRestore.unregisterWindow(id);
       composerCommandsByWindow.get(id)?.close(); composerCommandsByWindow.delete(id);
       imageZoomByWindow.get(id)?.close(); imageZoomByWindow.delete(id);
       const service = canvasByWindow.get(id); canvasByWindow.delete(id);
@@ -4242,16 +4314,90 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       log.write('renderer-gone', JSON.stringify({ ...details, senderId: id }));
     });
   };
-  attachMainWindow(window, true);
-  async function openMainWindow(): Promise<BrowserWindow> {
+  attachMainWindow(window, true, 'primary');
+  async function openMainWindow(openOptions?: { restore?: ClosedWindowSnapshot }): Promise<BrowserWindow> {
     if (closing) throw new IpcHandlerError('WINDOW_CLOSED', 'The application is shutting down');
-    const owner = createMainWindow(edition.productName);
-    attachMainWindow(owner);
+    const restore = openOptions?.restore;
+    if (restore) {
+      const liveId = windowRestore.findLiveWebContentsIdByLogicalId(restore.windowId);
+      if (liveId !== undefined) {
+        const existing = mainWindows.get(liveId);
+        if (existing && !existing.isDestroyed()) {
+          if (existing.isMinimized()) existing.restore();
+          existing.show();
+          existing.focus();
+          return existing;
+        }
+      }
+    }
+    const logicalWindowId = restore?.windowId ?? randomUUID();
+    const owner = createMainWindow(edition.productName, restore ? { bounds: restore.bounds } : undefined);
+    attachMainWindow(owner, false, logicalWindowId);
+    if (restore) windowRestore.stageBootstrap(restore);
+    const params = new URLSearchParams({ windowId: logicalWindowId });
+    if (restore) params.set('restoreWindow', '1');
     try {
-      await owner.loadURL(appUrl('index.html') + '?' + new URLSearchParams({ windowId: randomUUID() }));
+      await owner.loadURL(appUrl('index.html') + '?' + params.toString());
       if (closing || owner.isDestroyed()) throw new IpcHandlerError('WINDOW_CLOSED', 'The application window closed while loading');
-      lastMainWindow = owner; owner.show(); owner.focus(); return owner;
-    } catch (error) { if (!owner.isDestroyed()) owner.destroy(); throw error; }
+      lastMainWindow = owner;
+      owner.show();
+      if (restore?.bounds.fullScreen) owner.setFullScreen(true);
+      else if (restore?.bounds.maximized) owner.maximize();
+      owner.focus();
+      if (restore?.browser) {
+        void browser.restoreWindowSnapshot(restore.browser)
+          .catch(error => log.write('window-restore-browser', String(error)));
+      }
+      refreshMenus();
+      return owner;
+    } catch (error) {
+      if (!owner.isDestroyed()) owner.destroy();
+      throw error;
+    }
+  }
+  async function reopenClosedTarget(
+    request: { senderId?: number; preferBrowserTab?: boolean; conversationId?: string } = {},
+  ): Promise<ReopenClosedActionResult> {
+    if (closing) return { ok: false, action: 'none', error: 'The application is shutting down' };
+    const focused = request.senderId !== undefined
+      ? mainWindows.get(request.senderId)
+      : (() => {
+          const current = BrowserWindow.getFocusedWindow();
+          return current && mainWindows.get(current.webContents.id) === current ? current : undefined;
+        })();
+    const browserFocused = request.preferBrowserTab === true
+      || (focused ? browser.isBrowserViewFocused(focused.webContents.id) : false);
+    const targetConversationId = request.conversationId
+      || (focused ? (windowRestore.getWindowRecord(focused.webContents.id)?.rendererState.activeSessionId ?? browser.conversationId) : browser.conversationId);
+    if (browserFocused && browser.isAvailable() && targetConversationId && browser.hasClosedTab(targetConversationId)) {
+      const reopened = await browser.reopenClosedTab(targetConversationId);
+      if (reopened.reopened) {
+        return {
+          ok: true,
+          action: 'reopened-browser-tab',
+          ...(reopened.tabId ? { tabId: reopened.tabId } : {}),
+          ...(reopened.url ? { url: reopened.url } : {}),
+        };
+      }
+    }
+    const snapshot = closedWindowStore.pop();
+    if (snapshot) {
+      try {
+        await openMainWindow({ restore: snapshot });
+        return { ok: true, action: 'reopened-window', windowId: snapshot.windowId };
+      } catch (error) {
+        closedWindowStore.push(snapshot);
+        throw error;
+      }
+    }
+    if (!window.isDestroyed() && !window.isVisible()) {
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+      refreshMenus();
+      return { ok: true, action: 'shown-primary', windowId: 'primary' };
+    }
+    return { ok: true, action: 'none' };
   }
   registry.registerAll({
     'app:content-find': async context => {
@@ -4272,6 +4418,30 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       owner.setBackgroundColor(color);
       if (process.platform === 'win32') owner.setTitleBarOverlay({ color, symbolColor });
       return null;
+    },
+    'window:new': async context => {
+      if (context.role !== 'main') throw new IpcHandlerError('FORBIDDEN_CHANNEL', 'Opening windows belongs to main windows');
+      const opened = await openMainWindow();
+      const record = windowRestore.getWindowRecord(opened.webContents.id);
+      return { ok: true, windowId: record?.logicalWindowId ?? '' };
+    },
+    'window:reopen-closed': async context => {
+      if (context.role !== 'main') throw new IpcHandlerError('FORBIDDEN_CHANNEL', 'Reopening closed targets belongs to main windows');
+      const value = object(context.args[0]) ?? {};
+      const preferBrowserTab = value.preferBrowserTab === true;
+      const conversationId = typeof value.conversationId === 'string' && value.conversationId.trim() ? value.conversationId.trim() : undefined;
+      return await reopenClosedTarget({ senderId: context.senderId, preferBrowserTab, conversationId }) as unknown as Json;
+    },
+    'window:report-state': context => {
+      if (context.role !== 'main') throw new IpcHandlerError('FORBIDDEN_CHANNEL', 'Window state reporting belongs to main windows');
+      const report = sanitizeWindowRendererStateReport(context.args[0]);
+      if (!report) throw new IpcHandlerError('BAD_REQUEST', 'Invalid window state snapshot');
+      windowRestore.reportRendererState(context.senderId, report);
+      return { ok: true };
+    },
+    'window:consume-restore-state': context => {
+      if (context.role !== 'main') throw new IpcHandlerError('FORBIDDEN_CHANNEL', 'Window restore bootstrap belongs to main windows');
+      return windowRestore.consumeRestoreForWindow(context.senderId) as unknown as Json;
     },
     'app:native-menu-state': context => {
       if (context.role !== 'main') throw new IpcHandlerError('FORBIDDEN_CHANNEL', 'Native menu state belongs to main windows');
@@ -4855,7 +5025,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   log.write('ready', JSON.stringify({ version: app.getVersion(), node: process.versions.node, electron: process.versions.electron, implementedChannels: registry.size() }));
   return {
     window, registry, sessions, engine, browser, canvas, prototype, videoEditing, ppt, design, photoEditing, motionGraphics, equityResearch, novelStudio, digram, model3d, nativeCounts: native.counts,
-    show, openMainWindow, focusedMainWindow, runMainWindowCommand, showQuickInput, deliver: (id, channel, value) => delivery.deliver(id, channel, value),
+    show, openMainWindow, reopenClosedTarget, closedWindowStore, focusedMainWindow, runMainWindowCommand, showQuickInput, deliver: (id, channel, value) => delivery.deliver(id, channel, value),
     openDeepLink: url => {
       const action = parseDeepLink(url, edition.protocol);
       if (!action) return;

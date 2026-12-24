@@ -314,7 +314,9 @@ void (async () => {
       // 877 adds `browser-use:secret-fill-answer`, the owner renderer's masked credential
       // form submission channel, excluded in CONTROL_EXCLUSIONS because only the user in
       // the owning window may answer a parked secret-fill prompt.
-      assert.equal(channels.size, 877);
+      // 881 adds `window:new`, `window:reopen-closed`, `window:report-state`, and
+      // `window:consume-restore-state` for owner desktop window lifecycle and restoration.
+      assert.equal(channels.size, 881);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {
