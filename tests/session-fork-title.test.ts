@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
-import { assertEqual, assertRejects, Harness } from './harness';
+import { assertDeepEqual, assertEqual, assertRejects, Harness } from './harness';
 import { HostState } from '../main/services/host-state';
 import { SessionService, type EngineAttacherLike, type EngineClientLike } from '../main/sessions/service';
 import { readSessionModel, readSessionThinkingLevel, setSessionModel } from '../main/services/session-store';
@@ -77,7 +77,10 @@ class ForkFakeClient extends EventEmitter implements EngineClientLike {
       case 'session/subagentLifecycle': return { subagentLifecycle: { agents: [] } };
       case 'session/backgroundProcesses': return { backgroundProcesses: { processes: [] } };
       case 'config/read': return { resolved: {}, sources: {} };
-      case 'model/selection/resolve': return { source: 'custom', selection: 'custom:fixture-default' };
+      case 'model/selection/resolve': {
+        const { source, selection } = params as { source: string; selection: string };
+        return { source, selection: selection === 'auto' ? 'custom:fixture-default' : selection };
+      }
       case 'engine/listSessions':
         return { sessions: { items: [{ id: 'source', createdAt: 1, updatedAt: 2, title: this.sourceTitle }], nextCursor: null } };
       case 'engine/readSessionSummary':
@@ -106,6 +109,8 @@ h.test('a branch title carries the visible suffix and the raw source title as pr
   const client = new ForkFakeClient('Retained source title');
   const service = serviceWith(client, byoRoot());
   const fork = await service.forkSession('source') as Record<string, Json>;
+  const start = client.sent('session/start')[0] as { init: Record<string, Json> };
+  assertEqual(start.init.modelSelection, 'custom:fixture-default', 'an automatic selection starts with the default model');
   assertEqual(fork.title, 'Retained source title · Branch', 'the stored branch title says it is a branch');
   const provenance = fork.forkedFrom as Record<string, Json>;
   assertEqual(provenance.sessionId, 'source', 'provenance points at the source conversation');
@@ -161,26 +166,24 @@ h.test('an explicit ledger title wins over a stale engine title, matching the se
 
 h.test('a branch forwards turn and post-message cut options and inherits source composer preferences', async () => {
   const root = byoRoot();
-  withSettingsDb(root, db => {
-    db.exec(`CREATE TABLE IF NOT EXISTS custom_main_models (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
-      base_url TEXT NOT NULL, api_key TEXT NOT NULL, updated_at INTEGER NOT NULL
-    )`);
-    db.prepare('INSERT INTO custom_main_models VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('picked-custom', 'Picked Model', 'openai-compatible', 'picked-v1', 'https://api.example.invalid/v1', 'fixture-credential', 1);
-  });
   setSessionModel('source', 'custom:picked-custom', 'custom', root, { thinkingLevel: 'high', updateDefaults: false });
   const client = new ForkFakeClient('Turn cut source');
   const service = serviceWith(client, root);
 
   const byTurn = await service.forkSession('source', { lastTurnId: 'turn-2' }) as Record<string, Json>;
+  assertDeepEqual(client.sent('model/selection/resolve'), [{ source: 'custom', selection: 'custom:picked-custom' }],
+    'the branch resolves the explicit parent selection');
   const forkCall = client.sent('session/forkSession')[0] as Record<string, Json>;
   assertEqual(forkCall.lastTurnId, 'turn-2', 'lastTurnId reaches session/forkSession');
   assertEqual(forkCall.beforeMessageUuid, undefined, 'no beforeMessageUuid is synthesized on a turn cut');
   assertEqual(readSessionModel(String(byTurn.id), root).mode, 'custom:picked-custom', 'the branch inherits the source session model');
   assertEqual(readSessionThinkingLevel(String(byTurn.id), root), 'high', 'the branch inherits the source thinking level');
 
-  await service.forkSession('source', { afterMessageUuid: 'assistant-2' });
+  const byMessage = await service.forkSession('source', { afterMessageUuid: 'assistant-2' }) as Record<string, Json>;
+  assertEqual(readSessionModel(String(byMessage.id), root).mode, 'custom:picked-custom', 'the message cut keeps the source model');
+  const starts = client.sent('session/start') as Array<{ init: Record<string, Json> }>;
+  assertDeepEqual(starts.map(start => start.init.modelSelection), ['custom:picked-custom', 'custom:picked-custom'],
+    'both cut types start with the inherited model');
   const postMsgCall = client.sent('session/forkSession')[1] as Record<string, Json>;
   assertEqual(postMsgCall.afterMessageUuid, 'assistant-2', 'afterMessageUuid reaches session/forkSession');
 
