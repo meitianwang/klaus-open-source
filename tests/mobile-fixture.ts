@@ -18,7 +18,7 @@ import { MediaFiles } from '../main/services/media-files';
 import { mobileMediaPreview } from '../main/services/mobile/previews';
 import { pathInside } from '../main/services/workspaces';
 
-export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'draftPolish' | 'botsOverview' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
+export async function mobileFixture(options: Pick<MobileBridgeDeps, 'appVersion' | 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'draftPolish' | 'botsOverview' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-mobile-fixture-')));
   const attachments = new AttachmentService(new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null }));
   const media = new MediaFiles(async (path, sessionId) => ['s1', 's2'].includes(sessionId) && pathInside(path, root));
@@ -76,7 +76,7 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'sessionInte
     friendRevoked: options.friendRevoked, friendConnected: options.friendConnected, friendDisconnected: options.friendDisconnected,
     connectionChanged: options.connectionChanged,
     sessionInterestChanged: options.sessionInterestChanged,
-    ensureEngineOwner: options.ensureEngineOwner ? async signal => { await options.ensureEngineOwner!(signal); ownerAvailable = true; } : undefined, machineIdentifier: async () => 'fixture-machine', hostname: 'Fixture desktop', heartbeatMs: 60, retryDelaysMs: [20, 40], requestTimeoutMs: 1500,
+    ensureEngineOwner: options.ensureEngineOwner ? async signal => { await options.ensureEngineOwner!(signal); ownerAvailable = true; } : undefined, machineIdentifier: async () => 'fixture-machine', hostname: 'Fixture desktop', appVersion: options.appVersion, heartbeatMs: 60, retryDelaysMs: [20, 40], requestTimeoutMs: 1500,
     composerRetryDelaysMs: options.composerRetryDelaysMs, socketHeartbeatMs: options.socketHeartbeatMs, socketPongTimeoutMs: options.socketPongTimeoutMs, log: options.log,
     diagnosticsEnabled: options.diagnosticsEnabled,
     threadRequest: options.threadRequest,

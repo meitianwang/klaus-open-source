@@ -17,7 +17,7 @@ import { PNG_FIXTURE_BASE64 } from './fixtures/media';
 import type { Json } from '../main/ipc/contract';
 import { projectRows, projectWorkspaceGroups } from '../main/services/mobile/projection';
 import { ensureProfileScopedDeviceSeed, formatFallbackDeviceName, mobileDeviceId, MobileSettingsStore, readDefaultMobileDeviceName } from '../main/services/mobile/settings';
-import { MobileRelay } from '../main/services/mobile/relay';
+import { DEFAULT_FULL_REGISTER_INTERVAL_MS, DEFAULT_HEARTBEAT_MS, HEARTBEAT_JITTER_RATIO, jitterHeartbeatDelay, MobileRelay } from '../main/services/mobile/relay';
 import { MobileBridgeService } from '../main/services/mobile/service';
 import { ClientMessageChunks, ReliableDelivery, ReliableDeliveryStore, stopSocket } from '../main/services/mobile/transport';
 import { activeFollowEvents, followQuestions } from '../main/services/mobile/follow-snapshot';
@@ -1643,7 +1643,7 @@ void (async () => {
     try {
       f.account({ token: 'fixture-token', userId: 'fixture-user' }); await f.enable();
       await waitFor(() => !!f.relays[0]?.frames.length, 1000, 'Relay connected'); const relay = f.relays[0]!;
-      await waitFor(() => f.cloudRequests.filter(row => row.path.endsWith('/register')).length >= 2, 1000, 'Periodic HTTP registration heartbeat');
+      await waitFor(() => f.cloudRequests.some(row => row.path.endsWith('/heartbeat')), 1000, 'Periodic lightweight HTTP heartbeat');
       const sendPong = relay.socket.pong.bind(relay.socket);
       relay.socket.pong = () => { sendPong('wrong-generation'); };
       await waitFor(() => f.relays.length > 1, 1500, 'A missed socket pong reconnects');
@@ -3271,6 +3271,342 @@ void (async () => {
       const wsResolved = await client.next('action_result');
       assert.equal(wsResolved.action, 'session_recovery_resolve');
       assert.deepEqual(object(wsResolved.result).resumedIds, ['s1']);
+    } finally {
+      await f.close();
+    }
+  });
+  await h.test('heartbeat jitter stays bounded well below the 45s online TTL and spreads scheduled ticks', async () => {
+    const serverOnlineTtlMs = 45_000;
+    assert.equal(DEFAULT_HEARTBEAT_MS, 20_000);
+    assert.equal(HEARTBEAT_JITTER_RATIO, 0.125);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => 0), 17_500);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => 0.5), 20_000);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => 1), 22_500);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => -2), 17_500);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => 5), 22_500);
+    assert.equal(jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => Number.NaN), 20_000);
+
+    let minDelay = Number.POSITIVE_INFINITY;
+    let maxDelay = 0;
+    for (let i = 0; i <= 200; i++) {
+      const value = jitterHeartbeatDelay(DEFAULT_HEARTBEAT_MS, () => i / 200);
+      minDelay = Math.min(minDelay, value);
+      maxDelay = Math.max(maxDelay, value);
+      assert.ok(value >= 17_500 && value <= 22_500, `jittered delay ${value} out of expected [17500, 22500]`);
+      assert.ok(value < serverOnlineTtlMs, `jittered delay ${value} must remain far below 45s TTL`);
+    }
+    assert.equal(minDelay, 17_500);
+    assert.equal(maxDelay, 22_500);
+
+    const f = await mobileFixture();
+    const scheduledWaits: number[] = [];
+    const rngSamples = [0, 0.5, 1];
+    let rngIndex = 0;
+    let virtualNow = 1_700_000_000_000;
+    let nextGateResolve: (() => void) | undefined;
+    const waitGates: Array<() => void> = [];
+    const relay = new MobileRelay({ ...new MobileSettingsStore(f.root, f.relayURL, {}).read(), enabled: true, localBaseURL: 'http://127.0.0.1:1' }, {
+      configRoot: f.root,
+      account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine',
+      heartbeatMs: DEFAULT_HEARTBEAT_MS,
+      random: () => rngSamples[Math.min(rngIndex++, rngSamples.length - 1)]!,
+      now: () => virtualNow,
+      sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        scheduledWaits.push(ms);
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        waitGates.push(() => {
+          signal.removeEventListener('abort', onAbort);
+          virtualNow += ms;
+          resolve();
+        });
+        nextGateResolve?.();
+        nextGateResolve = undefined;
+      }),
+      fetch: async () => new Response('{"ok":true}', { status: 200 }),
+    });
+    const releaseTick = async (expectedCount: number): Promise<void> => {
+      while (scheduledWaits.length < expectedCount) {
+        await new Promise<void>(resolve => { nextGateResolve = resolve; });
+      }
+      waitGates.shift()!();
+    };
+    try {
+      relay.start();
+      await waitFor(() => f.relays.length === 1, 2000, 'relay connected');
+      await releaseTick(1);
+      await releaseTick(2);
+      await waitFor(() => scheduledWaits.length >= 3, 2000, 'three jittered waits scheduled');
+      assert.deepEqual(scheduledWaits.slice(0, 3), [17_500, 20_000, 22_500]);
+      assert.ok(scheduledWaits.every(ms => ms >= 17_500 && ms <= 22_500 && ms < serverOnlineTtlMs));
+    } finally {
+      await relay.close();
+      await f.close();
+    }
+  });
+  await h.test('relay uses full register with appVersion on startup, metadata change, periodic sync, and reconnect, and lightweight heartbeat otherwise', async () => {
+    const f = await mobileFixture();
+    const calls: Array<{ endpoint: string; body: JsonObject }> = [];
+    const resolvedNames: string[] = [];
+    let directAd: JsonObject | null = { version: 1, port: 4100 };
+    let serverDeviceName = 'Initial Mac';
+    let virtualNow = 1_700_000_000_000;
+    const waitGates: Array<{ ms: number; release: () => void }> = [];
+    const relay = new MobileRelay({
+      ...new MobileSettingsStore(f.root, f.relayURL, {}).read(),
+      enabled: true,
+      allowDesktopRemoteExecution: true,
+      localBaseURL: 'http://127.0.0.1:1',
+    }, {
+      configRoot: f.root,
+      account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine',
+      hostname: 'Studio Mac',
+      appVersion: '0.8.14',
+      heartbeatMs: DEFAULT_HEARTBEAT_MS,
+      fullRegisterIntervalMs: DEFAULT_FULL_REGISTER_INTERVAL_MS,
+      random: () => 0.5,
+      now: () => virtualNow,
+      retryDelaysMs: [10],
+      directAdvertisement: () => directAd,
+      deviceNameResolved: name => { resolvedNames.push(name); },
+      sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        waitGates.push({
+          ms,
+          release: () => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+        });
+      }),
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const endpoint = url.pathname.split('/').pop() ?? '';
+        const body = object(JSON.parse(String(init?.body ?? '{}')));
+        calls.push({ endpoint, body });
+        if (endpoint === 'register') {
+          return new Response(JSON.stringify({ device: { id: body.deviceId, name: serverDeviceName } }), { status: 200 });
+        }
+        return new Response('{"ok":true}', { status: 200 });
+      },
+    });
+    const runHeartbeatTick = async (advanceMs: number): Promise<void> => {
+      await waitFor(() => waitGates.length > 0, 2000, 'heartbeat gate queued');
+      const gate = waitGates.shift()!;
+      virtualNow += advanceMs;
+      gate.release();
+    };
+    try {
+      relay.start();
+      await waitFor(() => f.relays.length === 1 && calls.length === 1, 2000, 'initial full register and socket open');
+      assert.equal(calls[0]!.endpoint, 'register');
+      assert.equal(calls[0]!.body.appVersion, '0.8.14');
+      assert.equal(calls[0]!.body.name, 'Studio Mac');
+      assert.deepEqual(object(calls[0]!.body.features).desktopDirect, { version: 1, port: 4100 });
+      assert.deepEqual(resolvedNames, ['Initial Mac']);
+
+      // Two routine ticks use lightweight heartbeat with only deviceId and relayId.
+      await runHeartbeatTick(20_000);
+      await waitFor(() => calls.length === 2, 2000, 'first routine heartbeat');
+      assert.equal(calls[1]!.endpoint, 'heartbeat');
+      assert.deepEqual(Object.keys(calls[1]!.body).sort(), ['deviceId', 'relayId']);
+
+      await runHeartbeatTick(20_000);
+      await waitFor(() => calls.length === 3, 2000, 'second routine heartbeat');
+      assert.equal(calls[2]!.endpoint, 'heartbeat');
+
+      // Changing direct advertisement (features) triggers an immediate full register.
+      directAd = { version: 1, port: 4200 };
+      await runHeartbeatTick(20_000);
+      await waitFor(() => calls.length === 4, 2000, 'metadata-change full register');
+      assert.equal(calls[3]!.endpoint, 'register');
+      assert.equal(calls[3]!.body.appVersion, '0.8.14');
+      assert.deepEqual(object(calls[3]!.body.features).desktopDirect, { version: 1, port: 4200 });
+
+      // Next routine tick returns to lightweight heartbeat.
+      await runHeartbeatTick(20_000);
+      await waitFor(() => calls.length === 5, 2000, 'heartbeat after metadata sync');
+      assert.equal(calls[4]!.endpoint, 'heartbeat');
+
+      // Reaching the periodic full-sync interval (5 minutes) triggers a full register.
+      serverDeviceName = 'Renamed Studio Mac';
+      await runHeartbeatTick(DEFAULT_FULL_REGISTER_INTERVAL_MS);
+      await waitFor(() => calls.length === 6, 2000, 'periodic full register');
+      assert.equal(calls[5]!.endpoint, 'register');
+      assert.equal(calls[5]!.body.appVersion, '0.8.14');
+      assert.equal(resolvedNames.at(-1), 'Renamed Studio Mac');
+
+      // Routine tick right after periodic full sync goes back to lightweight heartbeat.
+      await runHeartbeatTick(20_000);
+      await waitFor(() => calls.length === 7, 2000, 'heartbeat after periodic sync');
+      assert.equal(calls[6]!.endpoint, 'heartbeat');
+
+      // Dropping the relay socket forces a full register on reconnect.
+      f.relays[0]!.socket.terminate();
+      await waitFor(() => calls.length === 8 && f.relays.length === 2, 2000, 'reconnect full register');
+      assert.equal(calls[7]!.endpoint, 'register');
+      assert.equal(calls[7]!.body.appVersion, '0.8.14');
+    } finally {
+      await relay.close();
+      await f.close();
+    }
+  });
+  await h.test('lightweight heartbeat 404 self-heals via full register and resumes lightweight heartbeat', async () => {
+    const f = await mobileFixture();
+    const calls: Array<{ endpoint: string; body: JsonObject }> = [];
+    let heartbeatAttempts = 0;
+    let virtualNow = 1_700_000_000_000;
+    const waitGates: Array<() => void> = [];
+    const relay = new MobileRelay({
+      ...new MobileSettingsStore(f.root, f.relayURL, {}).read(),
+      enabled: true,
+      localBaseURL: 'http://127.0.0.1:1',
+    }, {
+      configRoot: f.root,
+      account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine',
+      appVersion: '0.8.14',
+      heartbeatMs: DEFAULT_HEARTBEAT_MS,
+      fullRegisterIntervalMs: DEFAULT_FULL_REGISTER_INTERVAL_MS,
+      random: () => 0.5,
+      now: () => virtualNow,
+      sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        waitGates.push(() => {
+          signal.removeEventListener('abort', onAbort);
+          virtualNow += ms;
+          resolve();
+        });
+      }),
+      fetch: async (input, init) => {
+        const endpoint = new URL(String(input)).pathname.split('/').pop() ?? '';
+        const body = object(JSON.parse(String(init?.body ?? '{}')));
+        calls.push({ endpoint, body });
+        if (endpoint === 'heartbeat') {
+          heartbeatAttempts++;
+          if (heartbeatAttempts === 2) {
+            return new Response(JSON.stringify({ error: 'device_not_found' }), { status: 404 });
+          }
+          return new Response('{"ok":true}', { status: 200 });
+        }
+        return new Response(JSON.stringify({ device: { id: body.deviceId, name: 'Healed Mac' } }), { status: 200 });
+      },
+    });
+    const tick = async (): Promise<void> => {
+      await waitFor(() => waitGates.length > 0, 2000, 'heartbeat gate');
+      waitGates.shift()!();
+    };
+    try {
+      relay.start();
+      await waitFor(() => f.relays.length === 1 && calls.length === 1, 2000, 'initial register');
+      assert.equal(calls[0]!.endpoint, 'register');
+
+      // Tick 1: healthy lightweight heartbeat.
+      await tick();
+      await waitFor(() => calls.length === 2, 2000, 'first heartbeat');
+      assert.equal(calls[1]!.endpoint, 'heartbeat');
+
+      // Tick 2: server returns 404 device_not_found -> immediate fallback to full register in the same tick.
+      await tick();
+      await waitFor(() => calls.length === 4, 2000, '404 heartbeat followed by immediate self-healing register');
+      assert.equal(calls[2]!.endpoint, 'heartbeat');
+      assert.equal(calls[3]!.endpoint, 'register');
+      assert.equal(calls[3]!.body.appVersion, '0.8.14');
+
+      // Tick 3: resumes lightweight heartbeat cleanly.
+      await tick();
+      await waitFor(() => calls.length === 5, 2000, 'resumed lightweight heartbeat');
+      assert.equal(calls[4]!.endpoint, 'heartbeat');
+    } finally {
+      await relay.close();
+      await f.close();
+    }
+  });
+  await h.test('lightweight heartbeat preserves 429 Retry-After cooldown without double-firing register', async () => {
+    const f = await mobileFixture();
+    const calls: string[] = [];
+    const waits: number[] = [];
+    let heartbeatCount = 0;
+    let virtualNow = 1_700_000_000_000;
+    const waitGates: Array<{ ms: number; release: () => void }> = [];
+    const relay = new MobileRelay({
+      ...new MobileSettingsStore(f.root, f.relayURL, {}).read(),
+      enabled: true,
+      localBaseURL: 'http://127.0.0.1:1',
+    }, {
+      configRoot: f.root,
+      account: () => ({ token: 'fixture-account-token', userId: 'fixture-user' }),
+      machineIdentifier: async () => 'fixture-machine',
+      heartbeatMs: DEFAULT_HEARTBEAT_MS,
+      fullRegisterIntervalMs: DEFAULT_FULL_REGISTER_INTERVAL_MS,
+      random: () => 0.5,
+      now: () => virtualNow,
+      sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        waits.push(ms);
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        waitGates.push({
+          ms,
+          release: () => {
+            signal.removeEventListener('abort', onAbort);
+            virtualNow += ms;
+            resolve();
+          },
+        });
+      }),
+      fetch: async input => {
+        const endpoint = new URL(String(input)).pathname.split('/').pop() ?? '';
+        calls.push(endpoint);
+        if (endpoint === 'heartbeat') {
+          heartbeatCount++;
+          if (heartbeatCount === 1) {
+            return new Response('{"error":"rate_limited"}', { status: 429, headers: { 'Retry-After': '60' } });
+          }
+        }
+        return new Response('{"ok":true}', { status: 200 });
+      },
+    });
+    const tick = async (): Promise<void> => {
+      await waitFor(() => waitGates.length > 0, 2000, 'heartbeat gate');
+      waitGates.shift()!.release();
+    };
+    try {
+      relay.start();
+      await waitFor(() => f.relays.length === 1 && calls.length === 1, 2000, 'initial register');
+      assert.deepEqual(calls, ['register']);
+
+      // Tick 1 hits 429 Retry-After: 60 -> no fallback register, next wait honors the 60s cooldown.
+      await tick();
+      await waitFor(() => waits.length >= 2, 2000, 'cooldown wait scheduled after 429');
+      assert.deepEqual(calls, ['register', 'heartbeat']);
+      assert.ok(waits[1]! >= 60_000, `expected 429 cooldown wait >= 60000ms, got ${waits[1]}`);
+
+      // After cooldown completes, heartbeat recovers and returns to normal ~20s cadence.
+      await tick();
+      await waitFor(() => calls.length === 3 && waits.length >= 3, 2000, 'recovery heartbeat after cooldown');
+      assert.deepEqual(calls, ['register', 'heartbeat', 'heartbeat']);
+      assert.equal(waits[2], 20_000);
+    } finally {
+      await relay.close();
+      await f.close();
+    }
+  });
+  await h.test('MobileBridgeService forwards appVersion into device registration payload', async () => {
+    const f = await mobileFixture({ appVersion: '0.8.15' });
+    try {
+      f.account({ token: 'fixture-token', userId: 'fixture-user' });
+      f.updateStatus(await f.bridge.set({ enabled: true }));
+      await waitFor(() => f.cloudRequests.some(row => row.path === '/api/mobile/devices/register'), 2000, 'register request');
+      const registerRequest = f.cloudRequests.find(row => row.path === '/api/mobile/devices/register')!;
+      assert.equal(registerRequest.payload.appVersion, '0.8.15');
     } finally {
       await f.close();
     }

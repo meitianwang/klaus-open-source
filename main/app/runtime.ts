@@ -3374,6 +3374,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     cronRunNow: id => cronRuntime ? cronRuntime.runNow(id) : Promise.resolve({ ok: false, error: 'Automation scheduler is unavailable' }),
     configRoot, serverURL: () => account.serverUrl, relayURL: resolveRelayBaseUrl,
     hostname: profileScopedDevice ? `${readDefaultMobileDeviceName()} (dev preview)` : undefined,
+    appVersion: app.getVersion(),
     friendRevoked: friendshipId => friends!.revokeIncoming(friendshipId),
     friendDisconnected: () => friends!.transportDisconnected(),
     friendConnected: () => { void friends!.reconcileAuthorization().catch(error => log.write('friends-reconcile', String(error))); },

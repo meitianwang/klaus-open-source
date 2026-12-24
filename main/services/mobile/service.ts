@@ -55,7 +55,7 @@ export interface MobileBridgeDeps {
   configRoot: string; serverURL?: string | (() => string); relayURL: string | (() => string); dispatch: MobileDispatch; desktopDispatch?: MobileDispatch; engineOwner(): MobileEngineOwner | undefined;
   ensureEngineOwner?: (signal: AbortSignal) => Promise<void>;
   account(): MobileAccount | undefined; env?: NodeJS.ProcessEnv; fetch?: typeof fetch; platform?: NodeJS.Platform;
-  machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number;
+  machineIdentifier?: () => Promise<string | undefined>; hostname?: string; appVersion?: string; heartbeatMs?: number; fullRegisterIntervalMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number;
   authorizationExpired?: () => void;
   /**
    * Live relay reachability per device id. The cloud list derives status from

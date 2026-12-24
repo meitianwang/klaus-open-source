@@ -34,8 +34,38 @@ const RELAY_CLOSE_DESKTOP_REPLACED = 4000;
 /** Cooldown floor when a duplicate desktop claims the same bridge, avoiding rapid slot ping-pong. */
 const RELAY_REPLACED_BACKOFF_INITIAL_MS = 60_000;
 const RELAY_REPLACED_BACKOFF_CAP_MS = 300_000;
+/** Default routine device keepalive interval; stays well within the 45s server online TTL even at max jitter. */
+export const DEFAULT_HEARTBEAT_MS = 20_000;
+/** Bounded symmetric jitter ratio (±12.5%, i.e. ±2.5s at 20s) to decorrelate devices behind a shared NAT. */
+export const HEARTBEAT_JITTER_RATIO = 0.125;
+/** Periodic full registration sync interval while routine keepalives use the lightweight heartbeat endpoint. */
+export const DEFAULT_FULL_REGISTER_INTERVAL_MS = 5 * 60_000;
 /** Ceiling on draining writers after the relay is told to stop. */
 const SHUTDOWN_DRAIN_MS = 5_000;
+
+/**
+ * Computes a jittered keepalive delay within `±HEARTBEAT_JITTER_RATIO` of `intervalMs`.
+ * Accepts an injectable RNG for deterministic testing.
+ */
+export function jitterHeartbeatDelay(
+  intervalMs: number,
+  random: () => number = Math.random,
+): number {
+  const base = Math.max(1, Math.round(intervalMs));
+  const sample = random();
+  const clamped = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;
+  const spread = base * HEARTBEAT_JITTER_RATIO;
+  return Math.max(1, Math.round(base + (clamped * 2 - 1) * spread));
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(item => stableStringify(item)).join(',') + ']';
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return '{' + entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(',') + '}';
+}
 
 type RelayPowerPhase = 'connecting' | 'connected' | 'disconnected' | 'error';
 interface RelayDeps {
@@ -48,8 +78,13 @@ interface RelayDeps {
   serverURL?: string | (() => string);
   relayURL?: string | (() => string);
   account(): MobileAccount | undefined; fetch?: typeof fetch; platform?: NodeJS.Platform;
-  machineIdentifier?: () => Promise<string | undefined>; hostname?: string; heartbeatMs?: number; retryDelaysMs?: number[]; requestTimeoutMs?: number; accountReadyRetryMs?: number;
+  machineIdentifier?: () => Promise<string | undefined>; hostname?: string; appVersion?: string;
+  heartbeatMs?: number; fullRegisterIntervalMs?: number;
+  retryDelaysMs?: number[]; requestTimeoutMs?: number; accountReadyRetryMs?: number;
   replacedBackoffInitialMs?: number;
+  random?: () => number;
+  now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   authorizationExpired?: () => void;
   socketHeartbeatMs?: number; socketPongTimeoutMs?: number;
   directAdvertisement?: () => JsonObject | null;
@@ -102,7 +137,9 @@ export class MobileRelay {
   private closing?: Promise<void>;
   private identity?: { account: MobileAccount; deviceId: string; machineFingerprint: string | null };
   private heartbeating = false;
-  private registration?: Promise<boolean>;
+  private registration?: { forceFull: boolean; promise: Promise<boolean> };
+  private lastFullRegisterAt?: number;
+  private lastFullRegisterDigest?: string;
   private outbox?: MobilePushOutbox;
   /** Server-specified earliest retry time, cleared once it is honoured. */
   private retryAt?: number;
@@ -389,14 +426,23 @@ export class MobileRelay {
   private account(): MobileAccount | undefined {
     const current = this.deps.account(); return current?.token && current.userId ? current : undefined;
   }
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+  private random(): number {
+    return this.deps.random ? this.deps.random() : Math.random();
+  }
+  private sleep(ms: number, signal: AbortSignal): Promise<void> {
+    return this.deps.sleep ? this.deps.sleep(ms, signal) : delay(ms, undefined, { signal });
+  }
   private async supervise(): Promise<void> {
     let attempt = 0;
     let enrollPolls = 0;
     let replacedAttempts = 0;
     while (this.live()) {
-      if (this.retryAt && this.retryAt > Date.now()) {
-        const wait = this.retryAt - Date.now() + Math.floor(Math.random() * RETRY_AFTER_JITTER_MS);
-        await delay(Math.min(wait, 2_147_483_647), undefined, { signal: this.abort.signal }).catch(() => {});
+      if (this.retryAt && this.retryAt > this.now()) {
+        const wait = this.retryAt - this.now() + Math.floor(this.random() * RETRY_AFTER_JITTER_MS);
+        await this.sleep(Math.min(wait, 2_147_483_647), this.abort.signal).catch(() => {});
         continue;
       }
       this.retryAt = undefined;
@@ -407,7 +453,7 @@ export class MobileRelay {
       let phase: 'enroll' | 'connection' = 'enroll';
       this.powerChanged('connecting');
       try {
-        if (await this.register()) {
+        if (await this.register(true)) {
           if (!this.heartbeating) { this.heartbeating = true; this.track(this.heartbeat()); }
           phase = 'connection';
           const outcome = await this.connection();
@@ -474,7 +520,8 @@ export class MobileRelay {
       socket.once('unexpected-response', (_request, response) => {
         response.destroy();
         if (!this.live()) return;
-        this.retryAt = parseRetryAfter(response.headers['retry-after'] ?? null) ?? (response.statusCode === 429 ? Date.now() + 60_000 : undefined);
+        this.retryAt = parseRetryAfter(response.headers['retry-after'] ?? null, this.now())
+          ?? (response.statusCode === 429 ? this.now() + 60_000 : undefined);
         if (response.statusCode === 401) {
           this.stop();
           this.deps.authorizationExpired?.();
@@ -715,11 +762,30 @@ export class MobileRelay {
       if (error) local.diagnostics.finish(item.diagnostic, 'send_failed');
     });
   }
-  private register(): Promise<boolean> {
-    if (this.retryAt && this.retryAt > Date.now()) return Promise.resolve(false);
-    return this.registration ??= this.postRegistration().finally(() => { this.registration = undefined; });
+  private register(forceFull: boolean): Promise<boolean> {
+    if (this.retryAt !== undefined) {
+      if (this.retryAt > this.now()) return Promise.resolve(false);
+      this.retryAt = undefined;
+    }
+    const existing = this.registration;
+    if (existing) {
+      if (!forceFull || existing.forceFull) return existing.promise;
+      return existing.promise.catch(() => false).then(() => {
+        if (!this.live()) return false;
+        return this.register(true);
+      });
+    }
+    const entry: { forceFull: boolean; promise: Promise<boolean> } = {
+      forceFull,
+      promise: Promise.resolve(false),
+    };
+    entry.promise = this.postRegistration(forceFull).finally(() => {
+      if (this.registration === entry) this.registration = undefined;
+    });
+    this.registration = entry;
+    return entry.promise;
   }
-  private async postRegistration(): Promise<boolean> {
+  private async postRegistration(forceFull: boolean): Promise<boolean> {
     const account = this.account(); if (!account) { this.stop(); return false; }
     const platform = this.deps.platform ?? process.platform;
     if (!this.identity) {
@@ -740,9 +806,14 @@ export class MobileRelay {
     const post = async (path: string, body: JsonObject): Promise<{ status: number; body?: JsonObject }> => {
       if (!this.live()) throw new DOMException('Account changed', 'AbortError');
       const response = await (this.deps.fetch ?? fetch)(controlOrigin + '/api/mobile/devices/' + path, { method: 'POST', headers: { authorization: 'Bearer ' + account.token, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000)]) });
-      const retryAt = response.ok ? undefined : parseRetryAfter(response.headers.get('retry-after'))
-        ?? (response.status === 429 ? Date.now() + 60_000 : undefined);
-      if (retryAt !== undefined) this.retryAt = retryAt;
+      const now = this.now();
+      if (response.ok) {
+        this.retryAt = undefined;
+      } else {
+        const retryAt = parseRetryAfter(response.headers.get('retry-after'), now)
+          ?? (response.status === 429 ? now + 60_000 : undefined);
+        if (retryAt !== undefined) this.retryAt = retryAt;
+      }
       let parsed: JsonObject | undefined;
       if (path === 'register' && response.status >= 200 && response.status < 300) {
         const text = await responseText(response, 32 * 1024).catch(() => '');
@@ -760,7 +831,14 @@ export class MobileRelay {
     };
     const directAd = this.config.allowDesktopRemoteExecution ? this.deps.directAdvertisement?.() ?? null : null;
     const defaultName = this.deps.hostname ?? readDefaultMobileDeviceName(platform);
-    let result = await post('register', { deviceId, name: defaultName, platform, relayId: this.config.relayId, relayUrl: this.config.relayOverride || controlOrigin,
+    const appVersion = this.deps.appVersion?.trim() || undefined;
+    const registerBody: JsonObject = {
+      deviceId,
+      name: defaultName,
+      platform,
+      relayId: this.config.relayId,
+      relayUrl: this.config.relayOverride || controlOrigin,
+      ...(appVersion ? { appVersion } : {}),
       features: {
         ...MOBILE_FEATURES,
         friendsMessaging: this.deps.friendMessage ? 3 : 0,
@@ -768,26 +846,90 @@ export class MobileRelay {
         desktopControlSafety: 1,
         ...(machineFingerprint ? { machineFingerprint } : {}),
         ...(directAd ? { desktopDirect: directAd } : {}),
-      } });
-    let status = result.status;
-    if (status >= 200 && status < 300) {
-      const resolvedName = string(object(result.body?.device).name).trim();
-      if (resolvedName) this.deps.deviceNameResolved?.(resolvedName);
+      },
+    };
+    const digest = createHash('sha256')
+      .update(controlOrigin)
+      .update('\0')
+      .update(stableStringify(registerBody))
+      .digest('hex');
+
+    const sendFullRegister = async (allowLegacyHeartbeatFallback: boolean): Promise<boolean> => {
+      const result = await post('register', registerBody);
+      let status = result.status;
+      if (status >= 200 && status < 300) {
+        this.lastFullRegisterAt = this.now();
+        this.lastFullRegisterDigest = digest;
+        const resolvedName = string(object(result.body?.device).name).trim();
+        if (resolvedName) this.deps.deviceNameResolved?.(resolvedName);
+      } else if (
+        allowLegacyHeartbeatFallback
+        && !this.deps.friendMessage
+        && !this.retryAt
+        && ![401, 403, 429].includes(status)
+      ) {
+        status = (await post('heartbeat', { deviceId, relayId: this.config.relayId })).status;
+      }
+      if (status === 401) {
+        this.error = 'Account authorization expired';
+        this.stop();
+        this.deps.authorizationExpired?.();
+        return false;
+      }
+      return this.live() && status >= 200 && status < 300;
+    };
+
+    const fullSyncIntervalMs = Math.max(1, this.deps.fullRegisterIntervalMs ?? DEFAULT_FULL_REGISTER_INTERVAL_MS);
+    const needsFullRegister = forceFull
+      || this.lastFullRegisterAt === undefined
+      || this.lastFullRegisterDigest !== digest
+      || (this.now() - this.lastFullRegisterAt) >= fullSyncIntervalMs;
+    if (needsFullRegister) {
+      return sendFullRegister(true);
     }
-    if (!this.deps.friendMessage && !this.retryAt && ![401, 403, 429].includes(status) && (status < 200 || status >= 300)) status = (await post('heartbeat', { deviceId, relayId: this.config.relayId })).status;
-    if (status === 401) { this.error = 'Account authorization expired'; this.stop(); this.deps.authorizationExpired?.(); return false; }
-    return this.live() && status >= 200 && status < 300;
+
+    const heartbeatResult = await post('heartbeat', { deviceId, relayId: this.config.relayId });
+    if (heartbeatResult.status >= 200 && heartbeatResult.status < 300) {
+      return this.live();
+    }
+    if (heartbeatResult.status === 401) {
+      this.error = 'Account authorization expired';
+      this.stop();
+      this.deps.authorizationExpired?.();
+      return false;
+    }
+    if ((heartbeatResult.status === 404 || heartbeatResult.status === 405) && !this.retryAt) {
+      // Device record is missing on the server (or endpoint unavailable): immediately re-register.
+      this.lastFullRegisterAt = undefined;
+      this.lastFullRegisterDigest = undefined;
+      return sendFullRegister(false);
+    }
+    return false;
   }
   private async heartbeat(): Promise<void> {
-    const interval = this.deps.heartbeatMs ?? 20_000;
-    let wait = interval;
+    const interval = this.deps.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    let backoff = interval;
+    let wait = jitterHeartbeatDelay(interval, () => this.random());
     while (this.live()) {
-      await delay(wait, undefined, { signal: this.abort.signal }).catch(() => {});
+      await this.sleep(wait, this.abort.signal).catch(() => {});
       if (!this.live()) break;
       // The supervisor owns registration during disconnects, including eviction cooldowns.
-      if (!this.connected) { wait = interval; continue; }
-      const registered = await this.register().catch(() => false);
-      wait = registered ? interval : Math.min(120_000, wait * (1.5 + Math.random() * 0.5));
+      if (!this.connected) {
+        backoff = interval;
+        wait = jitterHeartbeatDelay(interval, () => this.random());
+        continue;
+      }
+      const registered = await this.register(false).catch(() => false);
+      if (registered) {
+        backoff = interval;
+        wait = jitterHeartbeatDelay(interval, () => this.random());
+      } else {
+        backoff = Math.min(120_000, Math.round(backoff * (1.5 + this.random() * 0.5)));
+        const retryRemaining = this.retryAt !== undefined ? Math.max(0, this.retryAt - this.now()) : 0;
+        wait = retryRemaining > 0
+          ? Math.min(2_147_483_647, retryRemaining + Math.floor(this.random() * Math.min(RETRY_AFTER_JITTER_MS, Math.max(1, interval))))
+          : backoff;
+      }
       if (this.live() && this.connected) this.sendNotices();
     }
   }

@@ -182,6 +182,7 @@ export function createMobileRuntime(deps: {
   registry: ChannelRegistry; router: IpcRouter; sessions: SessionService; configRoot: string;
   serverURL?: string | (() => string); relayURL: string | (() => string); account(): MobileAccount | undefined; isClosing(): boolean; authorizationExpired?(): void;
   hostname?: string;
+  appVersion?: string;
   log?: (event: string, fields: JsonObject) => void;
   diagnosticsEnabled?: () => boolean;
   threadTools?: Pick<ThreadToolsService, 'receiveRemote'>;
@@ -223,6 +224,7 @@ export function createMobileRuntime(deps: {
     friendRevoked: deps.friendRevoked, friendConnected: deps.friendConnected, friendDisconnected: deps.friendDisconnected,
     configRoot: deps.configRoot, serverURL: deps.serverURL, relayURL: deps.relayURL, account: deps.account,
     hostname: deps.hostname,
+    appVersion: deps.appVersion,
     authorizationExpired: deps.authorizationExpired,
     deviceStatus: deps.deviceStatus,
     desktopNative: deps.desktopExecution ?? deps.desktopNative,
