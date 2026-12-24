@@ -78,7 +78,7 @@ export function ChangesEntry({ sessionId }: { sessionId: string }) {
     }
     void load()
     const dispose = (window as any).klaus.on?.chatEvent?.((event: any) => {
-      if (event.sessionId !== sessionId && event.sessionId !== (window as any).getCurrentSessionId?.()) return
+      if (event.sessionId !== sessionId) return
       if (!['diff_update', 'tool_end', 'done', 'workspace:changed', 'workspace:invalidated'].includes(event.type)) return
       clearTimeout(timer); timer = setTimeout(() => void load(), 250)
     })

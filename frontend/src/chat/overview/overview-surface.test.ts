@@ -42,4 +42,11 @@ describe('overview surface', () => {
     expect(ROW_TITLE_TSX).toContain("from '../sidebar/marquee-text'")
     expect(ROW_TITLE_TSX).toContain('animateOnGroupHover')
   })
+
+  test('subagent rows do not mount branch diff polling for child agent ids', () => {
+    const changesSummary = readFrontendFile('src/pages/diff/changes-summary.tsx')
+    expect(SUBAGENTS_TS).not.toContain('mountChangesEntry')
+    expect(changesSummary).toContain('if (event.sessionId !== sessionId) return')
+    expect(changesSummary).not.toContain('getCurrentSessionId')
+  })
 })

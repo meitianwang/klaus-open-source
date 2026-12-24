@@ -1,4 +1,3 @@
-import { mountChangesEntry } from '../../pages/diff/changes-summary'
 import reviewStyles from '../../pages/diff/diff.module.css'
 import { tt } from '../../app/i18n'
 import { icon } from '../../icons/registry'
@@ -149,7 +148,6 @@ interface RowHandle {
   task: AgentTask
   row: HTMLElement
   group: HTMLElement
-  changesDispose: (() => void) | null
   displayKey: string
   status: SubagentDisplayStatus | null
   statusWrap: HTMLElement
@@ -211,14 +209,12 @@ function buildRow(taskId: string, task: AgentTask): RowHandle {
   `
   const group = document.createElement('div')
   group.className = reviewStyles['changes-agent-group']
-  const changesHost = document.createElement('div')
-  group.append(row, changesHost)
+  group.append(row)
   const handle: RowHandle = {
     taskId,
     task,
     row,
     group,
-    changesDispose: mountChangesEntry(changesHost, conversationId),
     displayKey: subagentRowDisplayKey(taskId, task),
     status: null,
     statusWrap: row.querySelector<HTMLElement>(`.${styles['subagent-row-status']}`) as HTMLElement,
@@ -238,8 +234,6 @@ function buildRow(taskId: string, task: AgentTask): RowHandle {
 }
 
 function disposeHandle(handle: RowHandle): void {
-  handle.changesDispose?.()
-  handle.changesDispose = null
   handle.clockDispose?.()
   handle.titleDispose?.()
   handle.clockDispose = null

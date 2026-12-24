@@ -114,6 +114,9 @@ function recordedEventPatch(kind: string, diff: unknown): string | null {
   } catch { return null; }
 }
 
+/** The engine's `engine/readThread` facade caps `limit` at 10 turns per page. */
+const READ_THREAD_PAGE_LIMIT = 10;
+
 /** Unloaded conversations remain readable without resuming their provider.
  *  `turnId` pins one turn's record; without it the newest turn with recorded
  *  changes wins. */
@@ -122,7 +125,7 @@ export async function readLastTurnFromHistory(sessionId: string, cwd: string,
   let cursor: string | undefined;
   const pages = new Map<string, Json>(), seen = new Set<string>();
   for (;;) {
-    const params = { threadId: sessionId, limit: 100, ...(cursor ? { cursor } : {}) };
+    const params = { threadId: sessionId, limit: READ_THREAD_PAGE_LIMIT, ...(cursor ? { cursor } : {}) };
     const reply = await request('engine/readThread', params);
     pages.set(cursor ?? '', reply);
     const page = object(reply), thread = object(page.thread);
@@ -176,7 +179,7 @@ export async function readLastTurnChanges(sessionId: string, cwd: string,
     let cursor: string | undefined;
     const seen = new Set<string>();
     for (;;) {
-      const page = object(await request('engine/readThread', { threadId: sessionId, limit: 100, ...(cursor ? { cursor } : {}) }));
+      const page = object(await request('engine/readThread', { threadId: sessionId, limit: READ_THREAD_PAGE_LIMIT, ...(cursor ? { cursor } : {}) }));
       const thread = object(page.thread);
       if (thread.id !== sessionId || !Array.isArray(page.turns)) throw new Error('The engine returned a different turn history');
       const turn = page.turns.map(object).find(row => row.id === turnId);

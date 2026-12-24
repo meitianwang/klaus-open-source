@@ -36,16 +36,21 @@ h.test('latest available turn snapshots survive commits and keep repositories wi
   deepEqual(calls, ['session/fileChanges']);
 });
 h.test('historical changes compose recorded events, and unavailable snapshots stay unknown', async () => {
-  const result = await readLastTurnChanges('thread', '/a', async (method): Promise<Json> => method === 'session/fileChanges'
-    ? { fileChanges: [{ turnId: 'old-turn', files: [
-      { path: '/a/file', kind: 'modify', added: 1, removed: 1 },
-      { path: '/b/missing', kind: 'modify', added: null, removed: null },
-    ] }] }
-    : { thread: { id: 'thread' }, turns: [{ id: 'old-turn', items: [
+  const result = await readLastTurnChanges('thread', '/a', async (method, params): Promise<Json> => {
+    if (method === 'session/fileChanges') {
+      return { fileChanges: [{ turnId: 'old-turn', files: [
+        { path: '/a/file', kind: 'modify', added: 1, removed: 1 },
+        { path: '/b/missing', kind: 'modify', added: null, removed: null },
+      ] }] };
+    }
+    equal(method, 'engine/readThread');
+    ok(typeof params.limit === 'number' && params.limit >= 1 && params.limit <= 10, `expected engine/readThread limit within 1..10, got ${String(params.limit)}`);
+    return { thread: { id: 'thread' }, turns: [{ id: 'old-turn', items: [
       { type: 'fileChange', status: 'completed', changes: [{ path: '/a/file', kind: { type: 'update' }, diff: patch('old\n', 'first\n') }] },
       { type: 'fileChange', status: 'completed', changes: [{ path: '/a/file', kind: { type: 'update' }, diff: patch('first\n', 'final\n') }] },
       { type: 'fileChange', status: 'declined', changes: [{ path: '/a/file', diff: patch('final\n', 'wrong\n') }] },
-    ] }], page: { nextCursor: null } });
+    ] }], page: { nextCursor: null } };
+  });
   equal(applyPatch('old\n', result.files[0]!.turnDiff!), 'final\n');
   deepEqual({ added: result.files[1]!.added, removed: result.files[1]!.removed, patch: result.files[1]!.turnDiff },
     { added: null, removed: null, patch: null });
@@ -71,9 +76,10 @@ h.test('reverted snapshots produce an empty current comparison without displayin
 });
 h.test('unloaded conversations use durable named reads without provider activation and skip a newer no-edit turn', async () => {
   const calls: string[] = [];
-  const result = await readLastTurnFromHistory('thread', '/a', async (method): Promise<Json> => {
+  const result = await readLastTurnFromHistory('thread', '/a', async (method, params): Promise<Json> => {
     calls.push(method);
     equal(method, 'engine/readThread');
+    ok(typeof params.limit === 'number' && params.limit >= 1 && params.limit <= 10, `expected engine/readThread limit within 1..10, got ${String(params.limit)}`);
     return { thread: { id: 'thread' }, turns: [
       { id: 'no-edits', items: [{ type: 'agentMessage', text: 'Done' }] },
       { id: 'changed', items: [{ type: 'fileChange', status: 'completed', changes: [
