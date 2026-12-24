@@ -14,6 +14,7 @@ import type {
   BotGroupListSnapshot,
   BotGroupMessage,
   BotGroupPushEvent,
+  BotGroupQuote,
   BotGroupRoomDetail,
   BotGroupSendInput,
   BotGroupSummary,
@@ -90,6 +91,7 @@ export interface BotGroupAttachmentDraft {
 export interface BotGroupComposerDraft {
   text: string
   attachments: BotGroupAttachmentDraft[]
+  quotes?: BotGroupQuote[]
 }
 
 export type BotManualLookFeedback =
@@ -1869,17 +1871,30 @@ export function noteBotGroupSurfaceHidden(groupId: string | null | undefined): v
 }
 
 export function getBotGroupDraft(groupId: string | null | undefined, s: BotsClientState = state): BotGroupComposerDraft {
-  if (!groupId) return { text: '', attachments: [] }
-  return s.draftsByGroupId[groupId] ?? { text: '', attachments: [] }
+  if (!groupId) return { text: '', attachments: [], quotes: [] }
+  const existing = s.draftsByGroupId[groupId]
+  if (!existing) return { text: '', attachments: [], quotes: [] }
+  return {
+    text: existing.text,
+    attachments: existing.attachments,
+    quotes: existing.quotes ?? [],
+  }
 }
 
 export function setBotGroupDraft(groupId: string, draft: BotGroupComposerDraft): void {
   if (!groupId) return
-  const trimmedEmpty = !draft.text && draft.attachments.length === 0
+  const quotes = draft.quotes ?? []
+  const trimmedEmpty = !draft.text && draft.attachments.length === 0 && quotes.length === 0
   if (trimmedEmpty && !state.draftsByGroupId[groupId]) return
   const nextDrafts = { ...state.draftsByGroupId }
   if (trimmedEmpty) delete nextDrafts[groupId]
-  else nextDrafts[groupId] = draft
+  else {
+    nextDrafts[groupId] = {
+      text: draft.text,
+      attachments: draft.attachments,
+      ...(quotes.length > 0 ? { quotes } : {}),
+    }
+  }
   state = { ...state, draftsByGroupId: nextDrafts }
   emit()
 }

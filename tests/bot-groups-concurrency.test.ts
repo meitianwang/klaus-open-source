@@ -276,3 +276,165 @@ test('BotGroupsService defaults new groups to first Bot lead, streams wave turns
     await bots.close();
   });
 });
+
+test('BotGroupsService preserves quotes across reloads, excludes quotes from @Bot mention routing, supports quote-only sends, and formats speaker context into prompts and room history', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    let fakeNow = 1_770_100_000_000;
+    const sentBySession = new Map<string, string[]>();
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: `home-q-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+
+    const { bot: botA } = await bots.create({ name: 'Alpha Bot', tone: 'cobalt', glyph: 'code' });
+    const { bot: botB } = await bots.create({ name: 'Beta Bot', tone: 'ember', glyph: 'video' });
+    const { bot: botC } = await bots.create({ name: 'Gamma Bot', tone: 'aurora', glyph: 'bot' });
+
+    const createGroupsService = () => {
+      let svc!: BotGroupsService;
+      svc = new BotGroupsService({
+        configRoot,
+        now: () => (fakeNow += 100),
+        listBots: () => bots.list().bots,
+        getBot: id => bots.get(id),
+        registerCoordinatorSession: (sessionId, botId) => bots.registerCoordinatorSession(sessionId, botId),
+        async newSession() { return { id: `grp-q-sess-${++seq}` }; },
+        async send(sessionId, prompt) {
+          const list = sentBySession.get(sessionId) ?? [];
+          list.push(prompt);
+          sentBySession.set(sessionId, list);
+          queueMicrotask(() => {
+            svc.observeChatEvents([
+              { sessionId, type: 'message_complete', messageId: `reply-${++seq}`, text: `Ack from ${sessionId}` },
+              { sessionId, type: 'done' },
+            ]);
+          });
+          return { ok: true };
+        },
+        async interrupt() { return { ok: true }; },
+        async retireSession() { return { ok: true }; },
+        isChineseLocale: () => false,
+        isViewingGroup: () => true,
+        emitGroupEvent: () => {},
+      });
+      return svc;
+    };
+
+    const groups = createGroupsService();
+    const { group } = await groups.create({
+      name: 'Quote Test Room',
+      botIds: [botA.id, botB.id, botC.id],
+      replyMode: { kind: 'mentions' },
+    });
+
+    const roomMeta = groups.getRoom({ id: group.id }).group;
+    const sessA = roomMeta.members.find(m => m.botId === botA.id)!.sessionId;
+    const sessB = roomMeta.members.find(m => m.botId === botB.id)!.sessionId;
+    const sessC = roomMeta.members.find(m => m.botId === botC.id)!.sessionId;
+
+    // 1. In `mentions` mode, quoting a snippet that literally contains `@Beta Bot` while
+    //    only addressing `@Alpha Bot` in body text must wake ONLY Alpha Bot (never Beta Bot!).
+    const send1 = await groups.sendMessage({
+      groupId: group.id,
+      text: '@Alpha Bot please verify this detail',
+      quotes: [
+        {
+          speakerName: 'Beta Bot',
+          speakerKind: 'bot',
+          botId: botB.id,
+          text: 'Earlier note: @Beta Bot and @Gamma Bot should freeze schema v3.',
+          messageId: 'prev-msg-1',
+          turnId: 'prev-turn-1',
+        },
+        {
+          speakerName: 'You',
+          speakerKind: 'user',
+          text: 'Keep API backward compatible.',
+          messageId: 'prev-msg-0',
+        },
+      ],
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    assert.deepEqual(send1.message.turns.map(t => t.botId), [botA.id]);
+    assert.equal(sentBySession.get(sessA)?.length, 1);
+    assert.equal(sentBySession.get(sessB)?.length ?? 0, 0);
+    assert.equal(sentBySession.get(sessC)?.length ?? 0, 0);
+
+    // Prompt sent to Alpha Bot must carry <quoted_messages> with explicit speaker attribution and quoted text.
+    const promptToA = sentBySession.get(sessA)![0]!;
+    assert.match(promptToA, /<quoted_messages>/);
+    assert.match(promptToA, /Peer Bot: Beta Bot/);
+    assert.match(promptToA, /freeze schema v3/);
+    assert.match(promptToA, /Owner \(You\)/);
+    assert.match(promptToA, /Keep API backward compatible/);
+
+    // 2. Next message addresses @Gamma Bot; incremental room history must preserve the prior
+    //    owner message's quoted excerpts and speaker attribution.
+    await groups.sendMessage({
+      groupId: group.id,
+      text: '@Gamma Bot summarize what we just discussed',
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const promptToC = sentBySession.get(sessC)![0]!;
+    assert.match(promptToC, /<quoted_room_history>/);
+    assert.match(promptToC, /\[Quoted from Peer Bot: Beta Bot\]: Earlier note: @Beta Bot and @Gamma Bot should freeze schema v3\./);
+    assert.match(promptToC, /\[Quoted from Owner \(You\)\]: Keep API backward compatible\./);
+
+    // 3. Switch replyMode to lead owner (`botA`) and send a quote-only message (empty `text`)
+    //    whose quote contains `@Beta Bot`: succeeds without error, wakes ONLY lead Bot (`botA`),
+    //    never wakes `botB`, and updates lastMessagePreview.
+    await groups.update({ id: group.id, replyMode: { kind: 'bot', botId: botA.id } });
+    const sendQuoteOnly = await groups.sendMessage({
+      groupId: group.id,
+      text: '',
+      quotes: [
+        {
+          speakerName: 'Beta Bot',
+          speakerKind: 'bot',
+          botId: botB.id,
+          text: 'Standalone quote mentioning @Beta Bot for follow-up',
+        },
+      ],
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    assert.equal(sendQuoteOnly.message.text, '');
+    assert.equal(sendQuoteOnly.message.quotes?.length, 1);
+    assert.deepEqual(sendQuoteOnly.message.turns.map(t => t.botId), [botA.id]);
+    assert.equal(sentBySession.get(sessB)?.length ?? 0, 0);
+    assert.match(sendQuoteOnly.group.lastMessagePreview, /Standalone quote mentioning @Beta Bot/);
+
+    await groups.close();
+
+    // 4. Reload from disk with a fresh BotGroupsService instance and verify quotes persist intact.
+    const reloadedGroups = createGroupsService();
+    const reloadedRoom = reloadedGroups.getRoom({ id: group.id });
+    const persistedMsg1 = reloadedRoom.messages.find(m => m.id === send1.message.id)!;
+    assert.equal(persistedMsg1.quotes?.length, 2);
+    assert.equal(persistedMsg1.quotes![0]!.speakerName, 'Beta Bot');
+    assert.equal(persistedMsg1.quotes![0]!.speakerKind, 'bot');
+    assert.equal(persistedMsg1.quotes![0]!.botId, botB.id);
+    assert.equal(persistedMsg1.quotes![0]!.messageId, 'prev-msg-1');
+    assert.equal(persistedMsg1.quotes![0]!.turnId, 'prev-turn-1');
+    assert.equal(persistedMsg1.quotes![1]!.speakerKind, 'user');
+    assert.equal(persistedMsg1.quotes![1]!.text, 'Keep API backward compatible.');
+
+    const persistedQuoteOnly = reloadedRoom.messages.find(m => m.id === sendQuoteOnly.message.id)!;
+    assert.equal(persistedQuoteOnly.text, '');
+    assert.equal(persistedQuoteOnly.quotes?.length, 1);
+    assert.equal(persistedQuoteOnly.quotes![0]!.text, 'Standalone quote mentioning @Beta Bot for follow-up');
+
+    await reloadedGroups.close();
+    await bots.close();
+  });
+});
+

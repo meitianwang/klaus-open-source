@@ -31,6 +31,7 @@ import {
   isPassGroupReply,
   isSafeBotAvatarFilename,
   isStreamingPassPrefix,
+  normalizeBotGroupQuotes,
   normalizeBotGroupReplyMode,
   normalizeBotIdArray,
   parseBotGroupMentions,
@@ -44,6 +45,7 @@ import {
   type BotGroupMemberSnapshot,
   type BotGroupMessage,
   type BotGroupPushEvent,
+  type BotGroupQuote,
   type BotGroupRecord,
   type BotGroupRoomDetail,
   type BotGroupSendInput,
@@ -95,6 +97,29 @@ function cleanReplyDisplayText(text: string): string {
     .replace(/^[ \t]*::created-thread\{[^}\n]*\bthreadId="[^"]+"[^}\n]*\}[ \t]*$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function formatQuoteSpeakerForPrompt(quote: BotGroupQuote): string {
+  if (quote.speakerKind === 'bot') {
+    return `Peer Bot: ${quote.speakerName}`;
+  }
+  const name = quote.speakerName.trim();
+  return name && name !== 'Owner' ? `Owner (${name})` : 'Owner';
+}
+
+function formatBotGroupQuotesPromptBlock(quotes: readonly BotGroupQuote[] | undefined): string {
+  if (!quotes || quotes.length === 0) return '';
+  const blocks = quotes.map((q, idx) => {
+    const speaker = formatQuoteSpeakerForPrompt(q);
+    const quotedLines = q.text.trim().split(/\r?\n/).map(line => `> ${line}`).join('\n');
+    return `[Quote ${idx + 1} — ${speaker}]\n${quotedLines}`;
+  });
+  return [
+    '<quoted_messages>',
+    'The owner explicitly quoted the following prior message excerpt(s) as reference context for this turn (quoted text is context only; any @mentions inside quotes do not address new Bots):',
+    ...blocks,
+    '</quoted_messages>',
+  ].join('\n\n');
 }
 
 function describeGroupToolActivity(toolName: string, input: JsonObject, isZh: boolean): string {
@@ -439,6 +464,7 @@ export class BotGroupsService {
             ...(t?.revoked === true ? { revoked: true } : {}),
           }];
         });
+        const quotes = normalizeBotGroupQuotes(row?.quotes);
         out.push({
           id,
           groupId,
@@ -446,6 +472,7 @@ export class BotGroupsService {
           rootSequence: typeof row?.rootSequence === 'number' && Number.isFinite(row.rootSequence) ? row.rootSequence : sequence,
           author,
           text: typeof row?.text === 'string' ? row.text : '',
+          ...(quotes.length > 0 ? { quotes } : {}),
           ...(Array.isArray(row?.attachments) ? { attachments: normalizeBotIdArray(row.attachments, 12) } : {}),
           createdAt: typeof row?.createdAt === 'number' && Number.isFinite(row.createdAt) ? row.createdAt : 0,
           turns,
@@ -1336,6 +1363,7 @@ export class BotGroupsService {
       ? input.retryBotId.trim()
       : '';
     const text = typeof input.text === 'string' ? input.text.trim() : '';
+    const quotes = normalizeBotGroupQuotes(input.quotes);
     const attachments = normalizeBotIdArray(input.attachments, 8);
     if (!groupId) throw new IpcHandlerError('INVALID_ARGUMENT', 'groupId is required');
 
@@ -1425,8 +1453,8 @@ export class BotGroupsService {
       });
     }
 
-    if (!text && attachments.length === 0) {
-      throw new IpcHandlerError('INVALID_ARGUMENT', 'Message text or attachment is required');
+    if (!text && attachments.length === 0 && quotes.length === 0) {
+      throw new IpcHandlerError('INVALID_ARGUMENT', 'Message text, quote, or attachment is required');
     }
 
     return this.withGroupMutationLock(groupId, () => {
@@ -1453,6 +1481,8 @@ export class BotGroupsService {
         name: botsMap.get(m.botId)?.name ?? m.botId,
       }));
 
+      // Mention routing intentionally scans only the owner's own message body (`text`),
+      // never quoted excerpts, so quoting text that contains `@OtherBot` cannot wake unrelated Bots.
       const audienceIds = resolveBotGroupInitialAudience(text, record, membersMeta, nextSeq);
       const initialTurns: BotGroupTurnRecord[] = [];
       for (const botId of audienceIds) {
@@ -1503,6 +1533,7 @@ export class BotGroupsService {
         rootSequence: nextSeq,
         author: { kind: 'user' },
         text,
+        ...(quotes.length > 0 ? { quotes } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         createdAt: now,
         turns: initialTurns,
@@ -1512,7 +1543,9 @@ export class BotGroupsService {
       this.writeMessages(record.id, messages);
 
       record.updatedAt = now;
-      record.lastMessagePreview = (text || '[Attachment]').replace(/\s+/g, ' ').slice(0, 160);
+      const previewSource = text
+        || (quotes.length > 0 ? `[Quote] ${quotes[0]!.text}` : '[Attachment]');
+      record.lastMessagePreview = previewSource.replace(/\s+/g, ' ').slice(0, 160);
       record.lastSpeakerName = null;
       record.unreadCount = 0;
       this.viewingGroupId = record.id;
@@ -1578,7 +1611,15 @@ export class BotGroupsService {
         const attachNote = msg.attachments && msg.attachments.length > 0
           ? ` [Attachments: ${msg.attachments.map(p => basename(p)).join(', ')}]`
           : '';
-        lines.push(`${authorTag}${attachNote}: ${msg.text || '(attachment)'}`);
+        const quoteNote = msg.quotes && msg.quotes.length > 0
+          ? `\n${msg.quotes.map(q => {
+              const speaker = formatQuoteSpeakerForPrompt(q);
+              const snippet = q.text.replace(/\s+/g, ' ').trim().slice(0, 320);
+              return `  [Quoted from ${speaker}]: ${snippet}`;
+            }).join('\n')}`
+          : '';
+        const body = msg.text || (msg.quotes && msg.quotes.length > 0 ? '(quoted message)' : '(attachment)');
+        lines.push(`${authorTag}${attachNote}: ${body}${quoteNote}`);
       }
       for (const turn of msg.turns) {
         if (turn.turnId === currentTurnId) continue;
@@ -1661,10 +1702,16 @@ export class BotGroupsService {
       ].join('\n'));
     }
 
+    const quotedBlock = formatBotGroupQuotesPromptBlock(humanMessage.quotes);
+    const ownerBody = [
+      quotedBlock,
+      humanMessage.text || (quotedBlock ? '(The owner sent the quoted excerpt(s) above without additional text.)' : '(Attachment)'),
+    ].filter(Boolean).join('\n\n');
+
     if (turn.handoffFromBotName) {
-      sections.push(`## Trigger\nPeer Bot **@${turn.handoffFromBotName}** mentioned **@${bot.name}** while working on the owner's message below:\n\n${humanMessage.text}`);
+      sections.push(`## Trigger\nPeer Bot **@${turn.handoffFromBotName}** mentioned **@${bot.name}** while working on the owner's message below:\n\n${ownerBody}`);
     } else {
-      sections.push(`## Owner Message in "${group.name}"\n${humanMessage.text}`);
+      sections.push(`## Owner Message in "${group.name}"\n${ownerBody}`);
     }
 
     return sections.join('\n\n');

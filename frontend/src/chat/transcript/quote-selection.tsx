@@ -27,12 +27,24 @@ const QUOTABLE_SELECTOR = '.msg.assistant, .msg.user'
 
 // 引用 chip 不携带来源元数据（Klaus 引擎协议没有这个通道）：此处仅把选中
 // 文本作为引用 chip 注入，出处不做装饰。
-export type QuoteSurface = 'main' | 'side'
+export type QuoteSurface = 'main' | 'side' | 'custom'
 
-function nearestQuotable(node: Node | null, container: HTMLElement): Element | null {
+export interface QuotableSelectionResult {
+  text: string
+  rect: DOMRect
+  sourceEl: Element
+}
+
+export interface QuotableSelectionOptions {
+  selector?: string
+  clamp?: boolean
+  strictSingleQuotable?: boolean
+}
+
+function nearestQuotable(node: Node | null, container: HTMLElement, selector = QUOTABLE_SELECTOR): Element | null {
   if (!node) return null
   const el = node instanceof Element ? node : node.parentElement
-  const found = el?.closest(QUOTABLE_SELECTOR) as Element | null
+  const found = el?.closest(selector) as Element | null
   if (!found || !container.contains(found)) return null
   return found
 }
@@ -64,25 +76,33 @@ function clampRangeEndToQuotable(range: Range, quotable: Element, at: 'start' | 
   return true
 }
 
-// 校验选区并取定位 rect：非空文本 + 起止同一条可引用消息（越界的一端按
-// decideSelectionClamp 收口）。clamp 只在校验通过时改写活选区，让高亮与
-// 最终引用文本一致；拖拽过程中的 selectionchange 不传 clamp，避免跟手抢夺。
-function quotableSelection(container: HTMLElement | null, clamp = false): { text: string; rect: DOMRect } | null {
+// Validate the live selection and resolve its anchor rect + owning quotable element.
+// When `strictSingleQuotable` is enabled, both endpoints must stay strictly inside
+// the exact same quotable bubble (no stray-end clamping and no cross-bubble quotes).
+export function resolveQuotableSelection(
+  container: HTMLElement | null,
+  options: QuotableSelectionOptions = {},
+): QuotableSelectionResult | null {
   if (!container) return null
+  const selector = options.selector || QUOTABLE_SELECTOR
+  const allowClamp = Boolean(options.clamp) && !options.strictSingleQuotable
   const sel = container.ownerDocument.defaultView?.getSelection?.()
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null
   const range = sel.getRangeAt(0)
-  const startQuotable = nearestQuotable(range.startContainer, container)
-  const endQuotable = nearestQuotable(range.endContainer, container)
-  const decision = clamp ? decideSelectionClamp(startQuotable, endQuotable) : startQuotable && startQuotable === endQuotable ? 'keep' : 'reject'
+  const startQuotable = nearestQuotable(range.startContainer, container, selector)
+  const endQuotable = nearestQuotable(range.endContainer, container, selector)
+  const decision = allowClamp
+    ? decideSelectionClamp(startQuotable, endQuotable)
+    : startQuotable && startQuotable === endQuotable ? 'keep' : 'reject'
   if (decision === 'reject') return null
   const quoteEl = decision === 'clamp-start' ? endQuotable : startQuotable
-  if (decision !== 'keep' && quoteEl && !clampRangeEndToQuotable(range, quoteEl, decision === 'clamp-end' ? 'end' : 'start', container.ownerDocument)) return null
+  if (!quoteEl) return null
+  if (decision !== 'keep' && !clampRangeEndToQuotable(range, quoteEl, decision === 'clamp-end' ? 'end' : 'start', container.ownerDocument)) return null
   const text = sel.toString().trim()
   if (!text) return null
   const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0)
   if (rects.length === 0) return null
-  return { text, rect: rects[rects.length - 1] }
+  return { text, rect: rects[rects.length - 1], sourceEl: quoteEl }
 }
 
 function clearSelection(container: HTMLElement | null) {
@@ -90,23 +110,48 @@ function clearSelection(container: HTMLElement | null) {
   container.ownerDocument.defaultView?.getSelection()?.removeAllRanges()
 }
 
-export function QuoteSelectionToolbar({ container, surface, sessionId }: { container: HTMLElement; surface: QuoteSurface; sessionId: string }) {
+export interface QuoteSelectionToolbarProps {
+  container: HTMLElement
+  surface: QuoteSurface
+  sessionId?: string
+  quotableSelector?: string
+  strictSingleQuotable?: boolean
+  hideSecondaryActions?: boolean
+  addToChatLabel?: string
+  onAddToChat?: (text: string, sourceEl: Element) => void
+}
+
+export function QuoteSelectionToolbar({
+  container,
+  surface,
+  sessionId = '',
+  quotableSelector,
+  strictSingleQuotable = false,
+  hideSecondaryActions = false,
+  addToChatLabel,
+  onAddToChat,
+}: QuoteSelectionToolbarProps) {
   const currentSession = useCallback(() => {
     if (surface === 'main') return w().currentSessionId
-    return w().klausSideSurfaceSessionId?.(w().klausSideSurfacePlacement?.(sessionId))
+    if (surface === 'side') return w().klausSideSurfaceSessionId?.(w().klausSideSurfacePlacement?.(sessionId))
+    return undefined
   }, [surface, sessionId])
   const addSelection = useCallback((text: string) => {
     if (surface === 'side') {
       const placement = w().klausSideSurfacePlacement?.(sessionId)
       if (w().klausSideSurfaceSessionId?.(placement) === sessionId) w().klausSideComposerAddSelection?.(text, placement)
-    } else w().klausQuoteAddToChat?.(text)
+    } else if (surface === 'main') {
+      w().klausQuoteAddToChat?.(text)
+    }
   }, [surface, sessionId])
-  useLayoutEffect(() => registerVisualizationQuotes(container, sessionId, currentSession, addSelection),
-    [container, sessionId, currentSession, addSelection])
+  useLayoutEffect(() => {
+    if (surface === 'custom' || onAddToChat || !sessionId) return undefined
+    return registerVisualizationQuotes(container, sessionId, currentSession, addSelection)
+  }, [container, surface, sessionId, onAddToChat, currentSession, addSelection])
   const t = useT()
-  const [sel, setSel] = useState<{ text: string; rect: DOMRect } | null>(null)
+  const [sel, setSel] = useState<QuotableSelectionResult | null>(null)
   const barRef = useRef<HTMLDivElement | null>(null)
-  const selRef = useRef<{ text: string; rect: DOMRect } | null>(null)
+  const selRef = useRef<QuotableSelectionResult | null>(null)
   selRef.current = sel
   const pointerDownRef = useRef(false)
   const frameRef = useRef<number | null>(null)
@@ -123,9 +168,13 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
     frameRef.current = win.requestAnimationFrame(() => {
       frameRef.current = null
       if (pointerDownRef.current) return
-      setSel(quotableSelection(container, true))
+      setSel(resolveQuotableSelection(container, {
+        selector: quotableSelector,
+        clamp: true,
+        strictSingleQuotable,
+      }))
     })
-  }, [container])
+  }, [container, quotableSelector, strictSingleQuotable])
 
   useEffect(() => {
     const doc = container.ownerDocument
@@ -186,6 +235,12 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
   const commitAddToChat = () => {
     const selected = selRef.current
     if (!selected) return
+    if (onAddToChat) {
+      clearSelection(container)
+      onAddToChat(selected.text, selected.sourceEl)
+      hide()
+      return
+    }
     addSelection(selected.text)
     // The composer service owns the deferred focus handoff, so hiding the
     // toolbar must not clear the caret it is about to restore.
@@ -242,9 +297,9 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
     >
       <button type="button" className={styles['quote-toolbar-btn']} onClick={commitAddToChat}>
         <Icon name="quoted-text" size={16} />
-        {t('quote_add_to_chat') || 'Add to Chat'}
+        {addToChatLabel || t('quote_add_to_chat') || 'Add to Chat'}
       </button>
-      {surface === 'main' ? (
+      {!hideSecondaryActions && surface === 'main' ? (
         <>
           <span className={styles['quote-toolbar-separator']} role="separator" aria-hidden="true" />
           <button type="button" className={styles['quote-toolbar-btn']} onClick={handleAskInSideTask}>
@@ -252,7 +307,7 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
             {t('quote_ask_in_side_task') || 'Ask in Side Task'}
           </button>
         </>
-      ) : (
+      ) : !hideSecondaryActions && surface === 'side' ? (
         <>
           <span className={styles['quote-toolbar-separator']} role="separator" aria-hidden="true" />
           <button type="button" className={styles['quote-toolbar-btn']} onClick={handleAddToMainChat}>
@@ -260,7 +315,7 @@ export function QuoteSelectionToolbar({ container, surface, sessionId }: { conta
             {t('quote_add_to_main_chat') || 'Add to Main Chat'}
           </button>
         </>
-      )}
+      ) : null}
     </div>,
     container.ownerDocument.body,
   )

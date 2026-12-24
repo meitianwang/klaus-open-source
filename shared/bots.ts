@@ -1204,6 +1204,19 @@ export interface BotGroupTurnRecord {
   revoked?: boolean;
 }
 
+export const BOT_GROUP_MAX_QUOTES_PER_MESSAGE = 6;
+export const BOT_GROUP_QUOTE_MAX_CHARS = 4000;
+export const BOT_GROUP_QUOTE_SPEAKER_MAX_CHARS = 80;
+
+export interface BotGroupQuote {
+  speakerName: string;
+  speakerKind: 'user' | 'bot';
+  botId?: string;
+  text: string;
+  messageId?: string;
+  turnId?: string;
+}
+
 export interface BotGroupMessage {
   id: string;
   groupId: string;
@@ -1211,6 +1224,7 @@ export interface BotGroupMessage {
   rootSequence: number;
   author: { kind: 'user' } | { kind: 'bot'; botId: string; botName: string };
   text: string;
+  quotes?: BotGroupQuote[];
   attachments?: string[];
   createdAt: number;
   turns: BotGroupTurnRecord[];
@@ -1243,9 +1257,45 @@ export interface BotGroupSendInput {
   groupId: string;
   messageId?: string;
   text: string;
+  quotes?: BotGroupQuote[];
   attachments?: string[];
   retryMessageId?: string;
   retryBotId?: string;
+}
+
+export function normalizeBotGroupQuotes(raw: unknown): BotGroupQuote[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BotGroupQuote[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const text = typeof obj.text === 'string' ? obj.text.trim().slice(0, BOT_GROUP_QUOTE_MAX_CHARS) : '';
+    if (!text) continue;
+    const speakerKind: 'user' | 'bot' = obj.speakerKind === 'bot' ? 'bot' : 'user';
+    const botId = typeof obj.botId === 'string' && obj.botId.trim()
+      ? obj.botId.trim().slice(0, 128)
+      : undefined;
+    const rawSpeakerName = typeof obj.speakerName === 'string'
+      ? obj.speakerName.replace(/\s+/g, ' ').trim().slice(0, BOT_GROUP_QUOTE_SPEAKER_MAX_CHARS)
+      : '';
+    const speakerName = rawSpeakerName || (speakerKind === 'bot' ? (botId ?? 'Bot') : 'Owner');
+    const messageId = typeof obj.messageId === 'string' && obj.messageId.trim()
+      ? obj.messageId.trim().slice(0, 128)
+      : undefined;
+    const turnId = typeof obj.turnId === 'string' && obj.turnId.trim()
+      ? obj.turnId.trim().slice(0, 128)
+      : undefined;
+    out.push({
+      speakerName,
+      speakerKind,
+      ...(botId ? { botId } : {}),
+      text,
+      ...(messageId ? { messageId } : {}),
+      ...(turnId ? { turnId } : {}),
+    });
+    if (out.length >= BOT_GROUP_MAX_QUOTES_PER_MESSAGE) break;
+  }
+  return out;
 }
 
 export type BotGroupPushEvent =

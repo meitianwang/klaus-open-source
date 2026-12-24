@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 let decideSelectionClamp: typeof import('./quote-selection').decideSelectionClamp
+let resolveQuotableSelection: typeof import('./quote-selection').resolveQuotableSelection
 let previousWindow: unknown
 beforeAll(async () => {
   previousWindow = (globalThis as any).window
   ;(globalThis as any).window = previousWindow ?? { addEventListener() {}, removeEventListener() {} }
-  ;({ decideSelectionClamp } = await import('./quote-selection'))
+  ;({ decideSelectionClamp, resolveQuotableSelection } = await import('./quote-selection'))
 })
 afterAll(() => { (globalThis as any).window = previousWindow })
 
@@ -38,6 +39,74 @@ describe('decideSelectionClamp', () => {
 
   test('跨两条消息拒绝', () => {
     expect(decideSelectionClamp(stub('a'), stub('b'))).toBe('reject')
+  })
+})
+
+describe('resolveQuotableSelection with custom selector and strict single-bubble mode', () => {
+  function makeMockEnv(startBubble: Element | null, endBubble: Element | null, text = 'quoted snippet') {
+    const bubbles = new Set<Element>([startBubble, endBubble].filter(Boolean) as Element[])
+    const makeNode = (owner: Element | null) => ({
+      parentElement: {
+        closest: (selector: string) => (selector === '[data-bot-group-quotable="true"]' ? owner : null),
+      },
+    })
+    const rect = { left: 100, top: 80, width: 120, height: 18, right: 220, bottom: 98 } as DOMRect
+    const range = {
+      startContainer: makeNode(startBubble),
+      endContainer: makeNode(endBubble),
+      getClientRects: () => [rect],
+    }
+    const selection = {
+      rangeCount: 1,
+      isCollapsed: false,
+      getRangeAt: () => range,
+      toString: () => text,
+    }
+    const container = {
+      contains: (el: Element) => bubbles.has(el),
+      ownerDocument: {
+        defaultView: {
+          getSelection: () => selection,
+        },
+      },
+    } as unknown as HTMLElement
+    return { container, rect }
+  }
+
+  test('resolves selection strictly within a single custom quotable bubble and returns sourceEl', () => {
+    const bubbleA = stub('bubble-a')
+    const { container } = makeMockEnv(bubbleA, bubbleA, '  Single bubble excerpt  ')
+    const result = resolveQuotableSelection(container, {
+      selector: '[data-bot-group-quotable="true"]',
+      clamp: true,
+      strictSingleQuotable: true,
+    })
+    expect(result).not.toBeNull()
+    expect(result?.text).toBe('Single bubble excerpt')
+    expect(result?.sourceEl).toBe(bubbleA)
+  })
+
+  test('rejects cross-bubble selection in strictSingleQuotable mode', () => {
+    const bubbleA = stub('bubble-a')
+    const bubbleB = stub('bubble-b')
+    const { container } = makeMockEnv(bubbleA, bubbleB, 'Spans across two bubbles')
+    const result = resolveQuotableSelection(container, {
+      selector: '[data-bot-group-quotable="true"]',
+      clamp: true,
+      strictSingleQuotable: true,
+    })
+    expect(result).toBeNull()
+  })
+
+  test('rejects stray endpoint outside quotable bubble when strictSingleQuotable is true', () => {
+    const bubbleA = stub('bubble-a')
+    const { container } = makeMockEnv(bubbleA, null, 'Overshot into neighbor chrome')
+    const result = resolveQuotableSelection(container, {
+      selector: '[data-bot-group-quotable="true"]',
+      clamp: true,
+      strictSingleQuotable: true,
+    })
+    expect(result).toBeNull()
   })
 })
 

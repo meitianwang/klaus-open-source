@@ -2412,6 +2412,81 @@
   margin: -8px 0 -8px 2px;
 }
 
+.groupComposerQuotes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: -4px 0 2px;
+}
+
+.groupComposerQuotePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(100%, 360px);
+  height: 28px;
+  padding: 0 6px 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg-elevated));
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1;
+  min-width: 0;
+}
+
+:global([data-theme="dark"]) .groupComposerQuotePill {
+  background: color-mix(in srgb, var(--fg) 7%, var(--bg-elevated));
+}
+
+.groupComposerQuoteIcon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-tertiary);
+  flex-shrink: 0;
+}
+
+.groupComposerQuoteSpeaker {
+  font-weight: var(--weight-semibold);
+  color: var(--fg);
+  flex-shrink: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupComposerQuotePreview {
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.groupComposerQuoteRemove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.groupComposerQuoteRemove:hover {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
+
 .groupInputLine {
   position: relative;
   display: grid;
@@ -3015,6 +3090,127 @@
 
 .groupHumanStack .groupHumanBubble {
   max-width: 100%;
+}
+
+.groupHumanBubbleWrap {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.groupHumanActionBar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.groupHumanRow:hover .groupHumanActionBar,
+.groupHumanRow:focus-within .groupHumanActionBar {
+  opacity: 1;
+}
+
+.groupSentQuotesList {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.groupSentQuoteCard {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 168px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--fg) 3%, var(--bg-elevated));
+  color: var(--fg-secondary);
+  text-align: left;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.groupSentQuoteCard:hover {
+  border-color: var(--border);
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--fg) 5%, var(--bg-elevated));
+}
+
+:global([data-theme="dark"]) .groupSentQuoteCard {
+  background: color-mix(in srgb, var(--fg) 5%, var(--bg-elevated));
+}
+
+:global([data-theme="dark"]) .groupSentQuoteCard:hover {
+  background: color-mix(in srgb, var(--fg) 8%, var(--bg-elevated));
+}
+
+.groupSentQuoteHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.groupSentQuoteSpeakerWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  color: var(--fg-secondary);
+}
+
+.groupSentQuoteSpeaker {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupSentQuoteChevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-tertiary);
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.groupSentQuoteCardExpanded .groupSentQuoteChevron {
+  transform: rotate(180deg);
+}
+
+.groupSentQuotePreview {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--fg-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupSentQuoteFull {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-top: 2px;
 }
 
 .groupHumanAttachmentGrid {

@@ -11,13 +11,17 @@ import { isLargePastedText, PASTE_RESTORE_CHAR_LIMIT, pastedTextPreview } from '
 import { applyComposerSubmitState, composerSubmitState } from '../../chat/composer/submit-state'
 import { imagePreviewOptionsFromElement, openImagePreview } from '../../chat/image-preview'
 import { renderMarkdownHtml } from '../../chat/markdown'
+import { QuoteSelectionToolbar } from '../../chat/transcript/quote-selection'
 import { shouldShowScrollToTop } from '../../chat/transcript/scroll-to-top'
+import { botGroupQuoteText } from '../../i18n/bot-group-quote-messages'
 import { ensureTranscriptReadingMessages } from '../../i18n/transcript-reading-messages'
 import { icon as klausIcon } from '../../icons/registry'
 import { useT } from '../../i18n'
 import {
   BOT_GROUP_BROADCAST_KEYWORDS,
+  BOT_GROUP_MAX_QUOTES_PER_MESSAGE,
   BOT_GROUP_MEMBER_MIN,
+  BOT_GROUP_QUOTE_MAX_CHARS,
   detectActiveBotGroupMentionQuery,
   formatDefaultBotGroupName,
   isRemoteWorkerHostId,
@@ -26,6 +30,7 @@ import {
   type BotGlyph,
   type BotGroupMemberSnapshot,
   type BotGroupMessage,
+  type BotGroupQuote,
   type BotGroupReplyMode,
   type BotGroupSummary,
   type BotGroupTurnActivity,
@@ -597,18 +602,89 @@ function handleMarkdownBodyClick(e: React.MouseEvent<HTMLDivElement>): void {
   }
 }
 
+export const BOT_GROUP_QUOTABLE_SELECTOR = '[data-bot-group-quotable="true"]'
+
+export function buildBotGroupQuoteFromElement(
+  selectedText: string,
+  sourceEl: Element | null | undefined,
+  fallbackUserLabel = botGroupQuoteText('quote_speaker_you'),
+): BotGroupQuote | null {
+  const text = selectedText.trim().slice(0, BOT_GROUP_QUOTE_MAX_CHARS)
+  if (!text || !sourceEl) return null
+  const speakerKind = sourceEl.getAttribute('data-quote-speaker-kind') === 'bot' ? 'bot' : 'user'
+  const botId = sourceEl.getAttribute('data-quote-bot-id')?.trim() || undefined
+  const rawSpeakerName = sourceEl.getAttribute('data-quote-speaker-name')?.trim() || ''
+  const speakerName = rawSpeakerName || (speakerKind === 'bot' ? (botId || 'Bot') : fallbackUserLabel)
+  const messageId = sourceEl.getAttribute('data-quote-message-id')?.trim() || undefined
+  const turnId = sourceEl.getAttribute('data-quote-turn-id')?.trim() || undefined
+  return {
+    speakerName,
+    speakerKind,
+    ...(botId ? { botId } : {}),
+    text,
+    ...(messageId ? { messageId } : {}),
+    ...(turnId ? { turnId } : {}),
+  }
+}
+
+function quoteSingleLinePreview(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+export function GroupSentQuoteCard({ quote }: { quote: BotGroupQuote }) {
+  const [expanded, setExpanded] = useState(false)
+  const speakerLabel = quote.speakerKind === 'user'
+    ? (quote.speakerName && quote.speakerName !== 'Owner' ? quote.speakerName : botGroupQuoteText('quote_speaker_you'))
+    : quote.speakerName
+  const preview = quoteSingleLinePreview(quote.text)
+
+  return (
+    <button
+      type="button"
+      className={`${styles.groupSentQuoteCard}${expanded ? ` ${styles.groupSentQuoteCardExpanded}` : ''}`}
+      data-group-sent-quote-card="true"
+      data-quote-speaker-kind={quote.speakerKind}
+      data-quote-expanded={expanded ? 'true' : 'false'}
+      aria-expanded={expanded}
+      aria-label={botGroupQuoteText(expanded ? 'quote_collapse_aria' : 'quote_view_full_aria')}
+      onClick={() => setExpanded(prev => !prev)}
+    >
+      <span className={styles.groupSentQuoteHeader}>
+        <span className={styles.groupSentQuoteSpeakerWrap}>
+          <Icon name="quoted-text" size={12} />
+          <span className={styles.groupSentQuoteSpeaker}>{speakerLabel}</span>
+        </span>
+        <span className={styles.groupSentQuoteChevron} aria-hidden="true">
+          <Icon name="chevron-down" size={12} />
+        </span>
+      </span>
+      {expanded ? (
+        <span className={styles.groupSentQuoteFull} data-group-sent-quote-full="true">
+          {quote.text}
+        </span>
+      ) : (
+        <span className={styles.groupSentQuotePreview} data-group-sent-quote-preview="true">
+          {preview}
+        </span>
+      )}
+    </button>
+  )
+}
+
 function GroupMemberTurnBubble({
   groupId,
   messageId,
   turn,
   fallbackSessionId,
   onMentionBot,
+  onQuoteTurn,
 }: {
   groupId: string
   messageId: string
   turn: BotGroupTurnRecord
   fallbackSessionId?: string
   onMentionBot: (botName: string) => void
+  onQuoteTurn: (quote: BotGroupQuote) => void
 }) {
   const t = useT()
   const [copied, setCopied] = useState(false)
@@ -697,6 +773,12 @@ function GroupMemberTurnBubble({
         {html ? (
           <div
             className={`md ${styles.groupTurnMarkdown}`}
+            data-bot-group-quotable="true"
+            data-quote-speaker-name={speakerName}
+            data-quote-speaker-kind="bot"
+            data-quote-bot-id={turn.botId}
+            data-quote-message-id={messageId}
+            data-quote-turn-id={turn.turnId}
             onClick={handleMarkdownBodyClick}
             dangerouslySetInnerHTML={{ __html: html }}
           />
@@ -742,6 +824,24 @@ function GroupMemberTurnBubble({
             >
               <span>@{t('bots_group_turn_reply_at')}</span>
             </button>
+            {cleanedText && (
+              <button
+                type="button"
+                className={styles.groupTurnActionBtn}
+                data-group-turn-quote={turn.turnId}
+                onClick={() => onQuoteTurn({
+                  speakerName,
+                  speakerKind: 'bot',
+                  botId: turn.botId,
+                  text: cleanedText.slice(0, BOT_GROUP_QUOTE_MAX_CHARS),
+                  messageId,
+                  turnId: turn.turnId,
+                })}
+              >
+                <Icon name="quoted-text" size={12} />
+                <span>{botGroupQuoteText('quote_btn')}</span>
+              </button>
+            )}
             {cleanedText && (
               <button
                 type="button"
@@ -1114,6 +1214,7 @@ function BotGroupRoomStageBody() {
   const savedGroupDraft = getBotGroupDraft(group?.id, snap)
   const draft = savedGroupDraft.text
   const attachments = savedGroupDraft.attachments
+  const draftQuotes = savedGroupDraft.quotes ?? []
 
   const [sending, setSending] = useState(false)
   const [stoppingGroup, setStoppingGroup] = useState(false)
@@ -1130,9 +1231,14 @@ function BotGroupRoomStageBody() {
   const [mentionTrigger, setMentionTrigger] = useState<{ start: number; query: string } | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
 
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
   const stageRootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const messagesColumnRef = useRef<HTMLDivElement>(null)
+  const setScrollNode = useCallback((el: HTMLDivElement | null) => {
+    scrollRef.current = el
+    setScrollEl(el)
+  }, [])
   const editorRootRef = useRef<HTMLDivElement>(null)
   const editorControlRef = useRef<ComposerTextControl | null>(null)
   const voiceBtnRef = useRef<HTMLButtonElement>(null)
@@ -1167,9 +1273,11 @@ function BotGroupRoomStageBody() {
 
   const updateDraftText = useCallback((nextText: string) => {
     if (!group) return
+    const current = getBotGroupDraft(group.id)
     setBotGroupDraft(group.id, {
       text: nextText,
-      attachments: getBotGroupDraft(group.id).attachments,
+      attachments: current.attachments,
+      quotes: current.quotes ?? [],
     })
   }, [group])
 
@@ -1180,10 +1288,79 @@ function BotGroupRoomStageBody() {
       setBotGroupDraft(group.id, {
         text: current.text,
         attachments: updater(current.attachments),
+        quotes: current.quotes ?? [],
       })
     },
     [group],
   )
+
+  const focusComposerEnd = useCallback(() => {
+    const focusNow = () => {
+      const el = editorRootRef.current as unknown as HTMLTextAreaElement | null
+      if (!el) return
+      el.focus()
+      const len = typeof el.value === 'string' ? el.value.length : 0
+      try {
+        el.setSelectionRange?.(len, len)
+      } catch {
+        // Ignore non-selectable nodes in synthetic test environments.
+      }
+    }
+    focusNow()
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(focusNow)
+    }
+  }, [])
+
+  const appendDraftQuote = useCallback((quote: BotGroupQuote) => {
+    if (!group) return
+    const text = quote.text.trim().slice(0, BOT_GROUP_QUOTE_MAX_CHARS)
+    if (!text) return
+    const normalized: BotGroupQuote = { ...quote, text }
+    const current = getBotGroupDraft(group.id)
+    const existingQuotes = current.quotes ?? []
+    const alreadyExists = existingQuotes.some(q => (
+      q.text === normalized.text
+      && q.speakerKind === normalized.speakerKind
+      && (q.botId ?? '') === (normalized.botId ?? '')
+      && (q.messageId ?? '') === (normalized.messageId ?? '')
+      && (q.turnId ?? '') === (normalized.turnId ?? '')
+    ))
+    if (!alreadyExists) {
+      if (existingQuotes.length >= BOT_GROUP_MAX_QUOTES_PER_MESSAGE) {
+        setComposerError(
+          botGroupQuoteText('quote_limit_reached').replace('{max}', String(BOT_GROUP_MAX_QUOTES_PER_MESSAGE)),
+        )
+        focusComposerEnd()
+        return
+      }
+      setComposerError(null)
+      setBotGroupDraft(group.id, {
+        text: current.text,
+        attachments: current.attachments,
+        quotes: [...existingQuotes, normalized],
+      })
+    }
+    focusComposerEnd()
+  }, [group, focusComposerEnd])
+
+  const removeDraftQuote = useCallback((index: number) => {
+    if (!group) return
+    const current = getBotGroupDraft(group.id)
+    const existingQuotes = current.quotes ?? []
+    if (index < 0 || index >= existingQuotes.length) return
+    setComposerError(null)
+    setBotGroupDraft(group.id, {
+      text: current.text,
+      attachments: current.attachments,
+      quotes: existingQuotes.filter((_, idx) => idx !== index),
+    })
+  }, [group])
+
+  const handleSelectionAddToChat = useCallback((selectedText: string, sourceEl: Element) => {
+    const quote = buildBotGroupQuoteFromElement(selectedText, sourceEl, botGroupQuoteText('quote_speaker_you'))
+    if (quote) appendDraftQuote(quote)
+  }, [appendDraftQuote])
 
   const isGroupRunning = useMemo(() => {
     if (!group) return false
@@ -1669,7 +1846,7 @@ function BotGroupRoomStageBody() {
     }
   }, [isGroupStageVisible, group?.id])
 
-  const hasDraftContent = Boolean(draft.trim()) || attachments.length > 0
+  const hasDraftContent = Boolean(draft.trim()) || attachments.length > 0 || draftQuotes.length > 0
 
   const continuableMessageId = useMemo(() => {
     if (isGroupRunning || sending || stoppingGroup || hasDraftContent || uploadingCount > 0) return null
@@ -1709,19 +1886,24 @@ function BotGroupRoomStageBody() {
     const liveValue = (editorRootRef.current as unknown as HTMLTextAreaElement | null)?.value ?? liveDraft.text
     const trimmed = liveValue.trim()
     const attachmentPaths = liveDraft.attachments.map(a => a.path)
-    if (!trimmed && attachmentPaths.length === 0) return
+    const quotesToSend = liveDraft.quotes ?? []
+    if (!trimmed && attachmentPaths.length === 0 && quotesToSend.length === 0) return
     if (uploadingCount > 0) {
       setWaitingForUpload(true)
       return
     }
-    const snapshotDraft = { text: liveValue, attachments: [...liveDraft.attachments] }
+    const snapshotDraft = {
+      text: liveValue,
+      attachments: [...liveDraft.attachments],
+      quotes: [...quotesToSend],
+    }
     stopRequestedDuringSendRef.current = false
     setWaitingForUpload(false)
     setSending(true)
     setComposerError(null)
     clearEscArm()
     editorControlRef.current?.restoreText('')
-    setBotGroupDraft(group.id, { text: '', attachments: [] })
+    setBotGroupDraft(group.id, { text: '', attachments: [], quotes: [] })
     setMentionTrigger(null)
     stickToBottomRef.current = true
     setShowJumpBottom(false)
@@ -1729,6 +1911,7 @@ function BotGroupRoomStageBody() {
       await sendBotGroupMessage({
         groupId: group.id,
         text: trimmed,
+        ...(quotesToSend.length > 0 ? { quotes: quotesToSend } : {}),
         ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
       })
       if (stopRequestedDuringSendRef.current) {
@@ -1753,7 +1936,7 @@ function BotGroupRoomStageBody() {
     if (!waitingForUpload || !group) return
     const liveDraft = getBotGroupDraft(group.id)
     const liveValue = (editorRootRef.current as unknown as HTMLTextAreaElement | null)?.value ?? liveDraft.text
-    const hasSendable = Boolean(liveValue.trim()) || liveDraft.attachments.length > 0
+    const hasSendable = Boolean(liveValue.trim()) || liveDraft.attachments.length > 0 || (liveDraft.quotes?.length ?? 0) > 0
     const decision = resolveDeferredSend(
       { invertFollowUp: false },
       uploadingCount > 0 ? [{ uploading: true }] : [],
@@ -1982,7 +2165,7 @@ function BotGroupRoomStageBody() {
     <div ref={stageRootRef} className={styles.groupStageRoot} data-bot-group-stage={group.id}>
       <div
         key={group.id}
-        ref={scrollRef}
+        ref={setScrollNode}
         className={styles.groupMessagesScroll}
         onScroll={e => {
           const el = e.currentTarget
@@ -2059,10 +2242,19 @@ function BotGroupRoomStageBody() {
               const visibleTurns = msg.turns.filter(tr => tr.status !== 'passed')
               const allPassed = msg.turns.length > 0 && visibleTurns.length === 0
               const msgAttachments = msg.attachments ?? []
+              const msgQuotes = msg.quotes ?? []
+              const userSpeakerLabel = botGroupQuoteText('quote_speaker_you')
               return (
                 <div key={msg.id} className={styles.groupExchangeBlock} data-group-message-seq={msg.sequence}>
                   <div className={styles.groupHumanRow}>
                     <div className={styles.groupHumanStack}>
+                      {msgQuotes.length > 0 && (
+                        <div className={styles.groupSentQuotesList} data-group-sent-quotes="true">
+                          {msgQuotes.map((q, qIdx) => (
+                            <GroupSentQuoteCard key={`${msg.id}-q-${qIdx}`} quote={q} />
+                          ))}
+                        </div>
+                      )}
                       {msgAttachments.length > 0 && (
                         <div className={`kls-attach-row ${styles.groupHumanAttachmentGrid}`}>
                           {msgAttachments.map(attPath => {
@@ -2108,7 +2300,35 @@ function BotGroupRoomStageBody() {
                           })}
                         </div>
                       )}
-                      {msg.text && <div className={styles.groupHumanBubble}>{msg.text}</div>}
+                      {msg.text && (
+                        <div className={styles.groupHumanBubbleWrap}>
+                          <div className={styles.groupHumanActionBar}>
+                            <button
+                              type="button"
+                              className={styles.groupTurnActionBtn}
+                              data-group-human-quote={msg.id}
+                              onClick={() => appendDraftQuote({
+                                speakerName: userSpeakerLabel,
+                                speakerKind: 'user',
+                                text: msg.text.slice(0, BOT_GROUP_QUOTE_MAX_CHARS),
+                                messageId: msg.id,
+                              })}
+                            >
+                              <Icon name="quoted-text" size={12} />
+                              <span>{botGroupQuoteText('quote_btn')}</span>
+                            </button>
+                          </div>
+                          <div
+                            className={styles.groupHumanBubble}
+                            data-bot-group-quotable="true"
+                            data-quote-speaker-name={userSpeakerLabel}
+                            data-quote-speaker-kind="user"
+                            data-quote-message-id={msg.id}
+                          >
+                            {msg.text}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                   {visibleTurns.length > 0 && (
@@ -2121,6 +2341,7 @@ function BotGroupRoomStageBody() {
                           turn={turn}
                           fallbackSessionId={group.members.find(m => m.botId === turn.botId)?.sessionId || group.members[0]?.sessionId}
                           onMentionBot={insertMemberChipMention}
+                          onQuoteTurn={appendDraftQuote}
                         />
                       ))}
                     </div>
@@ -2134,6 +2355,18 @@ function BotGroupRoomStageBody() {
           )}
         </div>
       </div>
+
+      {scrollEl && isGroupStageVisible ? (
+        <QuoteSelectionToolbar
+          container={scrollEl}
+          surface="custom"
+          quotableSelector={BOT_GROUP_QUOTABLE_SELECTOR}
+          strictSingleQuotable
+          hideSecondaryActions
+          addToChatLabel={botGroupQuoteText('quote_add_to_chat')}
+          onAddToChat={handleSelectionAddToChat}
+        />
+      ) : null}
 
       <div className={styles.groupComposerWrap}>
         <button
@@ -2260,6 +2493,43 @@ function BotGroupRoomStageBody() {
                 }
               }}
             />
+
+            {draftQuotes.length > 0 && (
+              <div className={styles.groupComposerQuotes} data-group-composer-quotes="true">
+                {draftQuotes.map((q, idx) => {
+                  const speakerLabel = q.speakerKind === 'user'
+                    ? (q.speakerName && q.speakerName !== 'Owner' ? q.speakerName : botGroupQuoteText('quote_speaker_you'))
+                    : q.speakerName
+                  return (
+                    <div
+                      key={`${q.messageId ?? 'm'}-${q.turnId ?? 't'}-${idx}`}
+                      className={styles.groupComposerQuotePill}
+                      data-group-draft-quote-index={idx}
+                      data-quote-speaker-kind={q.speakerKind}
+                    >
+                      <span className={styles.groupComposerQuoteIcon} aria-hidden="true">
+                        <Icon name="quoted-text" size={13} />
+                      </span>
+                      <span className={styles.groupComposerQuoteSpeaker}>{speakerLabel}</span>
+                      <span className={styles.groupComposerQuotePreview}>{quoteSingleLinePreview(q.text)}</span>
+                      <button
+                        type="button"
+                        className={styles.groupComposerQuoteRemove}
+                        data-group-draft-quote-remove={idx}
+                        aria-label={botGroupQuoteText('quote_remove_aria')}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={e => {
+                          e.stopPropagation()
+                          removeDraftQuote(idx)
+                        }}
+                      >
+                        <Icon name="workdir-clear" size={12} />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
 
             {hasVisibleAttachments && (
               <div className={`kls-attach-row ${styles.groupComposerAttachments}`}>
