@@ -32,7 +32,7 @@ export const DESKTOP_REMOTE_CHANNELS = [
   'chat:send', 'chat:upload', 'chat:upload-path',
   'chat:pasted-text-create', 'chat:pasted-text-read', 'chat:pasted-text-remove', 'chat:pasted-text-release',
   'chat:interrupt', 'chat:continue', 'chat:follow-up',
-  'chat:edit-message', 'chat:edit-prepare', 'chat:edit-queued', 'chat:rewind-from',
+  'chat:edit-message', 'chat:edit-prepare', 'chat:edit-queued', 'chat:rewind-from', 'chat:rewind-preview',
   'chat:queue-snapshot', 'chat:queued-follow-ups', 'chat:remove-queued', 'chat:reorder-queued',
   'chat:client-queue-add', 'chat:client-queue-clear', 'chat:client-queue-deliver', 'chat:client-queue-remove',
   'chat:client-queue-reorder', 'chat:client-queue-restore', 'chat:client-queue-resume', 'chat:client-queue-snapshot',

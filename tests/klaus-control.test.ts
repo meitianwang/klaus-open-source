@@ -316,7 +316,8 @@ void (async () => {
       // the owning window may answer a parked secret-fill prompt.
       // 881 adds `window:new`, `window:reopen-closed`, `window:report-state`, and
       // `window:consume-restore-state` for owner desktop window lifecycle and restoration.
-      assert.equal(channels.size, 881);
+      // 882 adds `chat:rewind-preview`, the owner rewind dialog's read-only file-checkpoint preview.
+      assert.equal(channels.size, 882);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

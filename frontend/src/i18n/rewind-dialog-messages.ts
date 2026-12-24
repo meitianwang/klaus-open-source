@@ -1,0 +1,33 @@
+export const rewindDialogEn: Record<string, string> = {
+  rewind_dialog_title: 'Rewind to This Message',
+  rewind_dialog_desc: 'This message and its attachments will return to your input box, and later messages will be removed from conversation context.',
+  rewind_dialog_scope_group_label: 'Rewind scope',
+  rewind_dialog_scope_conversation_title: 'Conversation only',
+  rewind_dialog_scope_conversation_desc: 'Keep current workspace files on disk unchanged.',
+  rewind_dialog_scope_both_title: 'Conversation and workspace files',
+  rewind_dialog_scope_both_desc: 'Restore {count} modified workspace file(s) to the snapshot taken before this message.',
+  rewind_dialog_files_heading: 'Workspace files to restore ({count})',
+  rewind_dialog_files_more: '+{count} more file(s)',
+  rewind_dialog_no_file_changes: 'No workspace file differences were detected between now and this message snapshot. Files on disk will remain unchanged.',
+  rewind_dialog_no_checkpoint: 'No workspace file snapshot is available for this point. Only conversation history will be rewound; files on disk remain unchanged.',
+  rewind_dialog_confirm_conversation: 'Rewind Conversation',
+  rewind_dialog_confirm_both: 'Rewind & Restore Files',
+  rewind_dialog_failed_prefix: 'Rewind failed: ',
+}
+
+export const rewindDialogZh: Record<string, string> = {
+  rewind_dialog_title: '回退到这条消息',
+  rewind_dialog_desc: '这条消息及其附件会回填至输入框，之后的消息将从当前会话上下文中移除。',
+  rewind_dialog_scope_group_label: '选择回退范围',
+  rewind_dialog_scope_conversation_title: '仅回退对话',
+  rewind_dialog_scope_conversation_desc: '保留磁盘上的当前工作区文件不做修改。',
+  rewind_dialog_scope_both_title: '同时还原对话与文件',
+  rewind_dialog_scope_both_desc: '将 {count} 个受影响的工作区文件还原至发送此消息前的快照。',
+  rewind_dialog_files_heading: '将还原的工作区文件（{count}）',
+  rewind_dialog_files_more: '另有 {count} 个文件…',
+  rewind_dialog_no_file_changes: '当前工作区与该消息发送前的快照之间没有文件差异，磁盘文件将保持不变。',
+  rewind_dialog_no_checkpoint: '该回退点没有可用的工作区文件快照，本次仅回退对话历史，磁盘文件保持不变。',
+  rewind_dialog_confirm_conversation: '仅回退对话',
+  rewind_dialog_confirm_both: '回退并还原文件',
+  rewind_dialog_failed_prefix: '回退失败：',
+}

@@ -3934,19 +3934,39 @@ export class SessionService {
   private async rewindLocked(rendererId: string, messageUuid: string, scope: 'both' | 'conversation' | 'files', previewOnly = false, turnId = ''): Promise<Json> {
       if (this.deps.state.isWorking(rendererId)) throw new IpcHandlerError('SESSION_BUSY', 'Stop the current turn before changing its history or files');
       const engineId = await this.resolveSessionNow(rendererId, false), client = await this.client();
-      const raw = await this.request('session/history', { sessionId: engineId });
+      let raw = await this.request('session/history', { sessionId: engineId });
       this.ensureCurrentClient(client);
-      const messages = rawHistoryMessages(raw);
-      // A stopped turn leaves the renderer holding its optimistic bubble, whose
-      // client-only uuid the engine never persisted; the turn id stamped on that
-      // bubble is the handle the engine's own uuid map resolves, exactly as the
-      // edit path does. An unresolved turn still refuses by name.
-      const turnIds = historyTurnIds(raw);
+      let messages = rawHistoryMessages(raw);
+      let turnIds = historyTurnIds(raw);
+      const hasCompactBoundary = messages.some(message => object(message)?.type === 'compact_boundary');
       let targetUuid = messageUuid;
-      let plan = planRewind(messages, targetUuid, turnIds);
-      if (plan === 'uuid-not-found' && turnId) {
+      let plan = hasCompactBoundary ? 'uuid-not-found' : planRewind(messages, targetUuid, turnIds);
+      if (plan === 'uuid-not-found' && turnId && !hasCompactBoundary) {
         const resolved = userMessageUuidForTurn(messages, turnIds, turnId);
         if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved, turnIds); }
+      }
+      if (hasCompactBoundary || plan === 'uuid-not-found') {
+        // An active prompt snapshot after compaction hides pre-compaction messages and
+        // collapses earlier user-turn counts. Load the complete original rollout history
+        // so cross-compaction targets resolve their draft and exact total turn count.
+        try {
+          const follow = object(await this.request('session/follow', { sessionId: engineId, includeOriginalHistory: true }));
+          this.ensureCurrentClient(client);
+          const snapshot = object(follow?.snapshot);
+          if (snapshot && (Array.isArray(snapshot.history) || Array.isArray(snapshot.messages))) {
+            raw = snapshot as Json;
+            messages = rawHistoryMessages(raw);
+            turnIds = historyTurnIds(raw);
+          }
+        } catch {
+          // Fall back to the active history snapshot when original-history follow is unavailable.
+        }
+        targetUuid = messageUuid;
+        plan = planRewind(messages, targetUuid, turnIds);
+        if (plan === 'uuid-not-found' && turnId) {
+          const resolved = userMessageUuidForTurn(messages, turnIds, turnId);
+          if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved, turnIds); }
+        }
       }
       if (typeof plan === 'string') return previewOnly ? { canRewind: false, files: [], droppedTurns: 0, error: plan } : { ok: false, text: null, reason: plan };
       let files: Json[] = [];
@@ -3977,7 +3997,7 @@ export class SessionService {
       if (outcome.error || (scope !== 'files' && outcome.droppedTurns !== plan.numTurns) || (scope !== 'conversation' && !outcome.filesRestored)) {
         return { ok: false, reason: outcome.error ?? 'The engine did not complete the requested rewind', conversationChanged: changed, text, displayMetadata, ...restoredDraft, outcome };
       }
-      return { ok: true, text, displayMetadata, ...restoredDraft, ...(scope === 'files' ? { files } : {}), outcome };
+      return { ok: true, text, displayMetadata, ...restoredDraft, ...(scope !== 'conversation' ? { files } : {}), outcome };
   }
 
   /**

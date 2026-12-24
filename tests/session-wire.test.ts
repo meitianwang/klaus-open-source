@@ -4452,20 +4452,105 @@ h.test('approval authorization forwards the original denied event through one na
   assertEqual(requests.length,1,'a stale renderer cannot inject an authorization');
   await assertRejects(() => Promise.resolve(handler({channel:'approval-review:approve',role:'main',senderId:1,args:[{sessionId:'selected-chat',event:[]}]})),'invalid event envelopes are rejected');
 });
-h.test('message rewind channel never selects file restoration, even for a supplied scope', async () => {
-  const scopes: string[] = [];
+h.test('message rewind channels support file preview and conversation/both scopes while rejecting invalid scopes', async () => {
+  const calls: Array<{ scope: string; previewOnly: boolean }> = [];
   const registry = new ChannelRegistry();
   registerSessionHandlers(registry, {
-    sessions: { rewind: async (_sessionId: string, _messageUuid: string, scope: string) => { scopes.push(scope); return {ok:true}; } } as unknown as SessionService,
+    sessions: {
+      rewind: async (_sessionId: string, _messageUuid: string, scope: string, previewOnly = false) => {
+        calls.push({ scope, previewOnly });
+        return previewOnly ? { canRewind: true, files: ['notes.txt'], droppedTurns: 2 } : { ok: true };
+      },
+    } as unknown as SessionService,
     state: {} as HostState, events: {} as SessionEventPump, configRoot: byoRoot(), chooseExportPath: async () => undefined,
   });
-  const handler = registry.lookup('chat:rewind-from');
-  assert(handler, 'message rewind handler is registered');
-  for (const scope of [undefined, 'both']) {
-    const args: Json[] = [{sessionId:'thread',messageUuid:'u',...(scope ? {scope} : {})}];
-    await handler({channel:'chat:rewind-from',role:'main',senderId:1,args});
+  const previewHandler = registry.lookup('chat:rewind-preview');
+  const rewindHandler = registry.lookup('chat:rewind-from');
+  assert(previewHandler, 'message rewind preview handler is registered');
+  assert(rewindHandler, 'message rewind handler is registered');
+  await previewHandler({ channel: 'chat:rewind-preview', role: 'main', senderId: 1, args: [{ sessionId: 'thread', messageUuid: 'u1' }] });
+  for (const scope of [undefined, 'conversation', 'both']) {
+    const args: Json[] = [{ sessionId: 'thread', messageUuid: 'u1', ...(scope ? { scope } : {}) }];
+    await rewindHandler({ channel: 'chat:rewind-from', role: 'main', senderId: 1, args });
   }
-  assertDeepEqual(scopes,['conversation','conversation'],'the channel cannot restore files');
+  await assertRejects(
+    () => Promise.resolve(rewindHandler({ channel: 'chat:rewind-from', role: 'main', senderId: 1, args: [{ sessionId: 'thread', messageUuid: 'u1', scope: 'files' }] })),
+    'unsupported standalone files scope is rejected at the channel boundary',
+  );
+  assertDeepEqual(calls, [
+    { scope: 'both', previewOnly: true },
+    { scope: 'conversation', previewOnly: false },
+    { scope: 'conversation', previewOnly: false },
+    { scope: 'both', previewOnly: false },
+  ], 'preview and dual rewind scopes reach the session service');
+});
+
+h.test('rewind resolves pre-compaction messages across compact_boundary via original history snapshot', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('session/history', {
+      history: [
+        { type: 'compact_boundary', uuid: 'cb-1', summary: 'Compacted earlier turns' },
+        { type: 'user', uuid: 'u3', content: [{ type: 'text', text: 'post-compact prompt' }] },
+        { type: 'assistant', uuid: 'a3', content: [{ type: 'text', text: 'post-compact reply' }] },
+      ],
+      historyTurnIds: { u3: 't3', a3: 't3' },
+    })
+    .reply('session/follow', {
+      mode: 'snapshot',
+      streamId: 's',
+      revision: 4,
+      snapshot: {
+        coveredMessageIds: ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'],
+        activeItems: [],
+        history: [
+          { type: 'user', uuid: 'u1', content: [{ type: 'text', text: 'first prompt' }] },
+          { type: 'assistant', uuid: 'a1', content: [{ type: 'text', text: 'first reply' }] },
+          { type: 'user', uuid: 'u2', content: [{ type: 'text', text: 'second pre-compact prompt' }] },
+          { type: 'assistant', uuid: 'a2', content: [{ type: 'text', text: 'second reply' }] },
+          { type: 'user', uuid: 'u3', content: [{ type: 'text', text: 'post-compact prompt' }] },
+          { type: 'assistant', uuid: 'a3', content: [{ type: 'text', text: 'post-compact reply' }] },
+        ],
+        historyTurnIds: { u1: 't1', a1: 't1', u2: 't2', a2: 't2', u3: 't3', a3: 't3' },
+      },
+    })
+    .reply('session/rewindPreview', {
+      rewindPreview: { canRewind: true, files: ['src/feature.ts'], droppedTurns: 2 },
+    })
+    .replyAcknowledged('session/rewind', {
+      rewound: { scope: 'both', droppedTurns: 2, remainingTurns: 1, filesRestored: true },
+    });
+  const { service, state } = serviceWith(client, root);
+  await service.client();
+  state.rememberSession('thread', 'live', {});
+  const original = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method, params) => {
+    if (method !== 'session/rewind') return original(method, params);
+    const result = await original(method, params);
+    client.emit('event', {
+      type: 'rawSessionEvent',
+      params: {
+        event: {
+          submissionId: 'fixture-submission',
+          rewound: { scope: 'both', droppedTurns: 2, remainingTurns: 1, filesRestored: true },
+        },
+      },
+    });
+    return result;
+  };
+
+  const preview = await service.rewind('thread', 'u2', 'both', true) as { canRewind: boolean; files: string[]; droppedTurns: number };
+  assertEqual(preview.canRewind, true, 'pre-compaction preview succeeds');
+  assertDeepEqual(preview.files, ['src/feature.ts'], 'preview lists changed workspace files');
+  assertEqual(preview.droppedTurns, 2, 'preview counts both pre- and post-compaction turns from u2');
+
+  const outcome = await service.rewind('thread', 'u2', 'both', false) as { ok: boolean; text: string; files?: string[] };
+  assertEqual(outcome.ok, true, 'cross-compaction rewind with both scope succeeds');
+  assertEqual(outcome.text, 'second pre-compact prompt', 'restores pre-compaction message text to composer');
+  assertDeepEqual(outcome.files, ['src/feature.ts'], 'both-scope outcome includes restored file list');
+  const sentRewind = client.sent('session/rewind')[0] as { numTurns: number; scope: string };
+  assertEqual(sentRewind.numTurns, 2, 'engine receives full cross-compaction turn count');
+  assertEqual(sentRewind.scope, 'both', 'engine receives requested both scope');
 });
 
 // ---------------------------------------------------------------------------

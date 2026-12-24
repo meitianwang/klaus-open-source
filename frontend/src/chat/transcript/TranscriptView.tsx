@@ -15,6 +15,7 @@ import { TranscriptFrameIndex } from './transcript-frame-index'
 import { handleSubmittedContentClick } from './submitted-content-actions'
 import { restoreComposerDocument, snapshotComposerDocument } from '../composer/document-model'
 import { ApprovalReviewCard, ApprovalReviewNotice } from './approval-review'
+import { fetchRewindPreview, promptRewindScope } from './rewind-confirm-dialog'
 import { approvalReview, type ApprovalReview } from '../../../../contracts/approval-review'
 import { knownCursorErrorText } from '../../app/cursor-errors'
 import { knownAntigravityErrorText } from '../../app/antigravity-errors'
@@ -518,11 +519,20 @@ async function runMessageAction(action: string, sessionId: string, uuid: string,
     if (!uuid || actionInFlight.has(lockKey)) return
     actionInFlight.add(lockKey)
     try {
-      if (!(await w().klausDialog.confirm({ message: tGlobalText('msg_rewind_confirm') }))) return
       const liveTurnId = liveTurnIdForMessage(sessionId, uuid)
+      const preview = await fetchRewindPreview(api, sessionId, uuid, liveTurnId)
+      if (preview && !preview.canRewind && (preview.error === 'uuid-not-found' || preview.error === 'turn-not-in-history')) {
+        await loadSessionHistory(sessionId, { reconcile: true })
+        await w().klausDialog.alert(tGlobalText('msg_rewind_stale'))
+        return
+      }
+      const chosenScope = await promptRewindScope(preview)
+      if (!chosenScope) return
       const res = liveTurnId
-        ? await api.chat.rewindFrom(sessionId, uuid, liveTurnId)
-        : await api.chat.rewindFrom(sessionId, uuid)
+        ? await api.chat.rewindFrom(sessionId, uuid, liveTurnId, ...(chosenScope === 'both' ? ['both' as const] : []))
+        : chosenScope === 'both'
+          ? await api.chat.rewindFrom(sessionId, uuid, undefined, 'both')
+          : await api.chat.rewindFrom(sessionId, uuid)
       if (!res?.ok && !res?.conversationChanged) {
         if (res?.reason === 'unsupported-by-engine') { await w().klausDialog.alert(tGlobalText('msg_rewind_unsupported')); return }
         if (res?.reason === 'uuid-not-found' || res?.reason === 'turn-not-in-history') {
@@ -530,7 +540,8 @@ async function runMessageAction(action: string, sessionId: string, uuid: string,
           await w().klausDialog.alert(tGlobalText('msg_rewind_stale'))
           return
         }
-        await w().klausDialog.alert(`撤销失败：${res?.reason || 'unknown'}`)
+        const prefix = tGlobalText('rewind_dialog_failed_prefix')
+        await w().klausDialog.alert(`${prefix && prefix !== 'rewind_dialog_failed_prefix' ? prefix : 'Rewind failed: '}${res?.reason || 'unknown'}`)
         return
       }
       try {

@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 881,
+    "registeredInvoke": 882,
     "registeredPush": 102,
     "roles": 16
   },
@@ -300,6 +300,7 @@
         "chat:remove-queued",
         "chat:reorder-queued",
         "chat:rewind-from",
+        "chat:rewind-preview",
         "chat:send",
         "chat:side-question",
         "chat:side-question:cancel",

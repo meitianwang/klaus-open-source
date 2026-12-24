@@ -1,9 +1,15 @@
 [
   {
-    "name": "message rewind removes conversation context without inspecting files",
+    "name": "message rewind defaults to conversation scope while preserving workspace files",
+    "preview": {
+      "canRewind": true,
+      "files": ["src/app.ts", "README.md"],
+      "droppedTurns": 2
+    },
+    "chosenScope": "conversation",
     "confirmed": true,
-    "expectedCalls": ["confirm:msg_rewind_confirm", "rewind:s1:u1"],
-    "reason": "A rewind must reconcile frozen renderer history so removed messages cannot remain actionable, and restore the complete draft including media, files and text cards even when the body is empty.",
+    "expectedCalls": ["preview:s1:u1", "confirmRewind:2", "rewind:s1:u1"],
+    "reason": "A rewind previews workspace file diffs first, defaults safely to conversation-only unless the user picks file restoration, reconciles frozen renderer history, and restores the complete draft including media, files and text cards even when the body is empty.",
     "expectedAfterSuccess": {
       "history": [],
       "liveUnits": [],
@@ -61,8 +67,25 @@
     ]
   },
   {
+    "name": "message rewind with both scope restores conversation and workspace files together",
+    "preview": {
+      "canRewind": true,
+      "files": ["src/app.ts"],
+      "droppedTurns": 3
+    },
+    "chosenScope": "both",
+    "confirmed": true,
+    "expectedCalls": ["preview:s1:u1", "confirmRewind:1", "rewind:s1:u1::both"]
+  },
+  {
     "name": "canceling conversation rewind leaves context and files untouched",
+    "preview": {
+      "canRewind": false,
+      "files": [],
+      "droppedTurns": 1
+    },
+    "chosenScope": null,
     "confirmed": false,
-    "expectedCalls": ["confirm:msg_rewind_confirm"]
+    "expectedCalls": ["preview:s1:u1", "confirmRewind:0"]
   }
 ]

@@ -338,10 +338,13 @@ expose('klaus', {
     /** Drop ledger ownership after submit; the sent message keeps the file. */
     pastedTextRelease: (paths: string[]) =>
       call('chat:pasted-text-release', { paths }),
-    /** Truncate transcript at the target user message, keeping files on disk.
+    /** Preview workspace file changes that rewinding to this user message would restore. */
+    rewindPreview: (sessionId: string, messageUuid: string, turnId?: string) =>
+      call('chat:rewind-preview', { sessionId, messageUuid, ...(turnId ? { turnId } : {}) }),
+    /** Truncate transcript at the target user message, optionally restoring workspace files from its pre-turn checkpoint.
      *  Returns the removed draft's text, media/file paths and display metadata for composer restoration. */
-    rewindFrom: (sessionId: string, messageUuid: string, turnId?: string) =>
-      call('chat:rewind-from', { sessionId, messageUuid, ...(turnId ? { turnId } : {}) }),
+    rewindFrom: (sessionId: string, messageUuid: string, turnId?: string, scope?: 'conversation' | 'both') =>
+      call('chat:rewind-from', { sessionId, messageUuid, ...(turnId ? { turnId } : {}), ...(scope ? { scope } : {}) }),
     /**
      * Edit the LAST user message in place: truncate the conversation from it and
      * re-send the edited text as a new turn. Files the

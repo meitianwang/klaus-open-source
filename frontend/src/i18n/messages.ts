@@ -28,6 +28,7 @@ import { sidebarEn, sidebarZh } from './sidebar-messages'
 import { instructionsEn, instructionsZh } from './instructions-messages'
 import { skillModeEn, skillModeZh } from './skill-mode-messages'
 import { sideTaskCrossReferenceEn, sideTaskCrossReferenceZh } from './side-task-cross-reference-messages'
+import { rewindDialogEn, rewindDialogZh } from './rewind-dialog-messages'
 
 import { coreEn } from './messages-en'
 import { coreZh } from './messages-zh'
@@ -58,6 +59,7 @@ export const I18N: { en: Record<string, string>; zh: Record<string, string> } = 
     ...instructionsEn,
     ...skillModeEn,
     ...sideTaskCrossReferenceEn,
+    ...rewindDialogEn,
     ...coreEn,
   },
   zh: {
@@ -85,6 +87,7 @@ export const I18N: { en: Record<string, string>; zh: Record<string, string> } = 
     ...instructionsZh,
     ...skillModeZh,
     ...sideTaskCrossReferenceZh,
+    ...rewindDialogZh,
     ...coreZh,
   },
 }

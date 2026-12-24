@@ -6973,6 +6973,151 @@ single repository — `disabled` + `disabledReason`). The row keeps its
   font-size: var(--text-small);
 }
 
+/* Rewind confirmation dialog: dual-scope radio cards and workspace snapshot diff list. */
+.rewind-dialog-card {
+  width: min(92vw, 440px);
+}
+.rewind-dialog-lead {
+  margin-bottom: 12px;
+}
+.rewind-scope-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.rewind-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-family: var(--font);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.rewind-scope-option:hover {
+  background: var(--bg-hover);
+}
+.rewind-scope-option.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
+.rewind-scope-option[data-rewind-scope="both"].is-selected {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg-surface));
+}
+.rewind-scope-option:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--input-focus) 22%, transparent);
+}
+.rewind-scope-radio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong, var(--fg-tertiary));
+  background: var(--bg-elevated);
+  transition: border-color 0.14s ease;
+}
+.rewind-scope-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: transparent;
+  transition: background 0.14s ease, transform 0.14s ease;
+  transform: scale(0.5);
+}
+.rewind-scope-option.is-selected .rewind-scope-radio {
+  border-color: var(--accent);
+}
+.rewind-scope-option.is-selected .rewind-scope-radio-dot {
+  background: var(--accent);
+  transform: scale(1);
+}
+.rewind-scope-option[data-rewind-scope="both"].is-selected .rewind-scope-radio {
+  border-color: var(--danger);
+}
+.rewind-scope-option[data-rewind-scope="both"].is-selected .rewind-scope-radio-dot {
+  background: var(--danger);
+}
+.rewind-scope-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rewind-scope-title {
+  font-size: var(--text-body-sm);
+  font-weight: var(--weight-medium);
+  color: var(--fg);
+  line-height: 1.35;
+}
+.rewind-scope-desc {
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+.rewind-files-box {
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+[data-theme="dark"] .rewind-files-box,
+[data-theme="dark"] .rewind-fallback-note {
+  background: rgba(255, 255, 255, 0.04);
+}
+.rewind-files-heading {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--fg-secondary);
+  margin-bottom: 6px;
+  line-height: 1.35;
+}
+.rewind-files-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 172px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rewind-files-item {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-caption);
+  color: var(--fg);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.rewind-files-more {
+  margin-top: 5px;
+  font-size: var(--text-caption);
+  color: var(--fg-tertiary);
+}
+.rewind-fallback-note {
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  line-height: 1.5;
+}
+
 .suggestion-dialog-card {
   width: min(92vw, 560px);
 }

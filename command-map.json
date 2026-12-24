@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 881,
+    "invokeDeclared": 882,
     "pushDeclared": 102
   },
   "rows": [
@@ -654,6 +654,10 @@
     },
     {
       "channel": "chat:rewind-from",
+      "kind": "invoke"
+    },
+    {
+      "channel": "chat:rewind-preview",
       "kind": "invoke"
     },
     {

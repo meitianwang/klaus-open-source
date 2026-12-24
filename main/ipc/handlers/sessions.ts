@@ -188,8 +188,19 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
         } : deps.chooseExportPath,
         directory: async () => { const path = await sessions.directory(id); return path.startsWith('ssh://') ? localScratchDir(id, deps.configRoot) : path; } });
     },
+    'chat:rewind-preview': context => {
+      const value = payload(context);
+      if (value.messageUuid != null && typeof value.messageUuid !== 'string') throw new IpcHandlerError('BAD_REQUEST', 'messageUuid must be a string');
+      if (value.turnId != null && typeof value.turnId !== 'string') throw new IpcHandlerError('BAD_REQUEST', 'turnId must be a string');
+      return sessions.rewind(requiredString(value, 'sessionId'), typeof value.messageUuid === 'string' ? value.messageUuid : '', 'both', true, typeof value.turnId === 'string' ? value.turnId : '');
+    },
     'chat:rewind-from': context => {
-      const value = payload(context); return sessions.rewind(requiredString(value, 'sessionId'), typeof value.messageUuid === 'string' ? value.messageUuid : '', 'conversation', false, typeof value.turnId === 'string' ? value.turnId : '');
+      const value = payload(context);
+      if (value.messageUuid != null && typeof value.messageUuid !== 'string') throw new IpcHandlerError('BAD_REQUEST', 'messageUuid must be a string');
+      if (value.turnId != null && typeof value.turnId !== 'string') throw new IpcHandlerError('BAD_REQUEST', 'turnId must be a string');
+      const scope = value.scope === undefined ? 'conversation' : value.scope;
+      if (scope !== 'conversation' && scope !== 'both') throw new IpcHandlerError('BAD_REQUEST', 'scope must be conversation or both');
+      return sessions.rewind(requiredString(value, 'sessionId'), typeof value.messageUuid === 'string' ? value.messageUuid : '', scope, false, typeof value.turnId === 'string' ? value.turnId : '');
     },
     'chat:edit-prepare': context => {
       const value = payload(context);

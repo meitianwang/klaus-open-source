@@ -268,7 +268,13 @@ describe('the Edit entry point in the action bar', () => {
 describe('message rewind scope contract', () => {
   const vectors = JSON.parse(readFileSync(fileURLToPath(new URL(
     '../../../../contracts/vectors/message-rewind-scope-vectors.json', import.meta.url,
-  )), 'utf8')) as Array<{ name: string; confirmed: boolean; expectedCalls: string[] }>
+  )), 'utf8')) as Array<{
+    name: string
+    preview: { canRewind: boolean; files: string[]; droppedTurns: number }
+    chosenScope: 'conversation' | 'both' | null
+    confirmed: boolean
+    expectedCalls: string[]
+  }>
 
   for (const vector of vectors) test(vector.name, async () => {
     const window = (globalThis as any).window
@@ -279,16 +285,20 @@ describe('message rewind scope contract', () => {
     try {
       window.tt = (key: string) => key
       window.klaus = { chat: {
-        rewindFrom: async (...args: string[]) => {
-          calls.push(`rewind:${args.join(':')}`)
+        rewindPreview: async (...args: string[]) => {
+          calls.push(`preview:${args.join(':')}`)
+          return vector.preview
+        },
+        rewindFrom: async (...args: Array<string | undefined>) => {
+          calls.push(`rewind:${args.map(a => a ?? '').join(':')}`)
           throw Error('test request captured')
         },
       } }
       window.klausDialog = {
-        confirm: async ({ message }: { message: string }) => {
-          calls.push(`confirm:${message}`)
-          if (!vector.confirmed) finish()
-          return vector.confirmed
+        confirmRewind: async (preview: { files: string[] }) => {
+          calls.push(`confirmRewind:${preview.files.length}`)
+          if (!vector.chosenScope) finish()
+          return vector.chosenScope
         },
         alert: async () => { finish() },
       }
@@ -301,6 +311,29 @@ describe('message rewind scope contract', () => {
     } finally {
       Object.assign(window, previous)
     }
+  })
+
+  test('renderRewindDialogCardHtml renders dual scope radios with file list when file diffs exist, and fallback notice without radios otherwise', async () => {
+    const { renderRewindDialogCardHtml } = await import('./rewind-confirm-dialog')
+    const withFilesHtml = renderRewindDialogCardHtml({
+      canRewind: true,
+      files: ['src/index.ts', 'docs/guide.md'],
+      droppedTurns: 2,
+    }, 'conversation')
+    expect(withFilesHtml).toContain('role="radiogroup"')
+    expect(withFilesHtml).toContain('data-rewind-scope="conversation"')
+    expect(withFilesHtml).toContain('data-rewind-scope="both"')
+    expect(withFilesHtml).toContain('src/index.ts')
+    expect(withFilesHtml).not.toContain('<select')
+
+    const noCheckpointHtml = renderRewindDialogCardHtml({
+      canRewind: false,
+      files: [],
+      droppedTurns: 1,
+      error: 'No file checkpoint is available',
+    })
+    expect(noCheckpointHtml).not.toContain('role="radiogroup"')
+    expect(noCheckpointHtml).toContain('rewind-fallback-note')
   })
 })
 
@@ -430,7 +463,7 @@ describe('message rewind after an interrupted turn', () => {
           'history', ...(confirmed ? ['rewind'] : []),
           ...(result.ok && confirmed ? ['composer:first'] : []),
           ...(cleared ? ['history'] : []),
-          ...(!result.ok && confirmed ? [`alert:${result.reason === 'uuid-not-found' || result.reason === 'turn-not-in-history' ? 'msg_rewind_stale' : `撤销失败：${result.reason}`}`] : []),
+          ...(!result.ok && confirmed ? [`alert:${result.reason === 'uuid-not-found' || result.reason === 'turn-not-in-history' ? 'msg_rewind_stale' : `Rewind failed: ${result.reason}`}`] : []),
         ])
       } finally {
         Object.assign(window, previous)

@@ -3988,6 +3988,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "chat:client-queue-deliver": "turn transport",
   "chat:client-queue-clear": "turn transport",
   "chat:rewind-from": "turn transport",
+  "chat:rewind-preview": "turn transport; read-only file-checkpoint preview for chat:rewind-from",
   "chat:edit-message": "turn transport; truncates the conversation and re-runs the edited message, leaving files alone",
   // The read that refills the composer for the edit above: one sent user message's text and
   // attachment paths. It mutates nothing and carries no capability of its own, so it is
