@@ -8,6 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 describe('sidebar submenu and titlebar menu style contract', () => {
   const css = readFileSync(resolve(__dirname, 'sidebar.module.css'), 'utf8')
   const chatTs = readFileSync(resolve(__dirname, '../chat.ts'), 'utf8')
+  const dialogsMenusTs = readFileSync(resolve(__dirname, '../chat-dialogs-menus.ts'), 'utf8')
 
   test('submenu panel, item, divider, and chevron classes match between chat.ts DOM builders and global CSS rules', () => {
     expect(chatTs).toContain("panel.className = 'sidebar-submenu-panel'")
@@ -23,9 +24,9 @@ describe('sidebar submenu and titlebar menu style contract', () => {
   })
 
   test('session context menu attaches submenus directly to the live menu element and titlebar chevron accepts pointer events', () => {
-    expect(chatTs).toContain("attachSidebarSubmenu(menu, tt('session_menu_move_to_project')")
-    expect(chatTs).toContain("attachSidebarSubmenu(menu, tt('session_menu_move_to_section')")
-    expect(chatTs).not.toContain('attachSidebarSubmenu(tempParent,')
+    expect(dialogsMenusTs).toContain("attachSidebarSubmenu(menu, tt('session_menu_move_to_project')")
+    expect(dialogsMenusTs).toContain("attachSidebarSubmenu(menu, tt('session_menu_move_to_section')")
+    expect(dialogsMenusTs).not.toContain('attachSidebarSubmenu(tempParent,')
     expect(css).toMatch(/:global\(\.titlebar-session-menu-btn\)\s*\{[^}]*pointer-events:\s*auto;/s)
   })
 })

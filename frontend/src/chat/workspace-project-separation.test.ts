@@ -4,14 +4,15 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const CHAT_TS = readFileSync(fileURLToPath(new URL('./chat.ts', import.meta.url)), 'utf8')
+const PROJECT_MODALS_TS = readFileSync(fileURLToPath(new URL('./project-modals.ts', import.meta.url)), 'utf8')
 
 describe('workspace and standalone project separation', () => {
   test('workspace folder picks never register projects', () => {
-    const addHandler = CHAT_TS.slice(
-      CHAT_TS.indexOf("modal.querySelector('#project-modal-add-folder')"),
-      CHAT_TS.indexOf("const dropzone = modal.querySelector<HTMLElement>('#project-modal-dropzone')"),
+    const addHandler = PROJECT_MODALS_TS.slice(
+      PROJECT_MODALS_TS.indexOf("modal.querySelector('#project-modal-add-folder')"),
+      PROJECT_MODALS_TS.indexOf("const dropzone = modal.querySelector<HTMLElement>('#project-modal-dropzone')"),
     )
-    expect(addHandler).toContain('await pickProjectWorkdirs()')
+    expect(addHandler).toContain('await deps.pickProjectWorkdirs()')
     expect(addHandler).not.toContain('pickAndRegisterProjectWorkdir')
     expect(addHandler).not.toContain('projects?.add')
   })

@@ -17,7 +17,7 @@
 // 二条只按显式清单断言，不做「zh 值必须含中文」的全体扫描——那种扫描会把占位符
 // （user@host[:port]）和厂商名全判成错。
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { I18N } from '../../i18n/messages'
 
 const BUILTIN_SKILL_DIR_NAMES = [
   'canvas',
@@ -50,30 +50,7 @@ const ZH_MUST_TRANSLATE = [
 const hasCjk = (value: string) => /[\u3400-\u4dbf\u4e00-\u9fff]/.test(value)
 
 function dictionary(block: 'en' | 'zh'): Map<string, string> {
-  const source = readFileSync(
-    new URL('../../i18n/messages.ts', import.meta.url),
-    'utf8',
-  )
-  const start = source.indexOf(`  ${block}: {`)
-  expect(start).toBeGreaterThan(-1)
-  let depth = 0
-  let end = start
-  for (let i = start; i < source.length; i += 1) {
-    if (source[i] === '{') depth += 1
-    else if (source[i] === '}') {
-      depth -= 1
-      if (depth === 0) {
-        end = i
-        break
-      }
-    }
-  }
-  const entries = new Map<string, string>()
-  const pattern = /([A-Za-z0-9_]+):\s*'((?:[^'\\]|\\.)*)'/g
-  for (const match of source.slice(start, end).matchAll(pattern)) {
-    entries.set(match[1]!, match[2]!)
-  }
-  return entries
+  return new Map(Object.entries(I18N[block]))
 }
 
 let table: Record<string, Record<string, [string, string]>>

@@ -31,11 +31,12 @@ import { pickAntigravityModelMetadata } from '../../../shared/antigravity-model-
 import { pickTraeModelMetadata, traeThinkingLevels, traeThinkingLevel } from '../../../shared/trae-model-catalog'
 import { pickKiroModelMetadata, kiroThinkingLevels, kiroThinkingLevel, isKiroRoutingAlias } from '../../../shared/kiro-model-catalog'
 import { isAutomaticCursorSelection } from './composer/model-selection-values'
-import { knownKiroAuthErrorText } from '../app/kiro-errors'
-import { knownAntigravityErrorText } from '../app/antigravity-errors'
 import { cronRunErrorText } from '../pages/cron/data'
-import { createUsageSnapshotCache, driveUsageDashboardLoad, rerenderUsageDashboardIfDisplayed, type UsageLoadReason } from './usage-popover-cache'
-import { computeUserSubmenuPosition, readNativeOverlayInsetRight } from './user-submenu-layout'
+import { rerenderUsageDashboardIfDisplayed } from './usage-popover-cache'
+import { createUsageDashboardController, renderUsageSnapshot } from './usage-dashboard'
+import { createProjectModalsController, type ProjectEditorTarget, type ProjectMenuEntry } from './project-modals'
+import { createSubagentTranscriptViewController } from './subagent-transcript-view'
+import { createSessionContextMenuController, createUserMenuSubmenusController, openSuggestionDialog as openSuggestionDialogModal } from './chat-dialogs-menus'
 import { coerceRemotePanelMode, isRemoteScope } from './remote-surface-capabilities'
 //
 // 渲染域已全部绞杀进同目录的 React 组件树（transcript/composer/sidebar/panels），
@@ -75,7 +76,6 @@ import { mountOuterScrollbar } from './outer-scrollbar'
 import { catalogNeedsLoading, isThinkingLevelValue, isThinkingLevelForModel, mainModelMenuValue, mountModelSelect, type MainModelItem, type ModelSelectApi } from './composer/model-select'
 import { checkComposerModelConfiguration, createModelCatalogCache, createModelReadinessCache, isLikelyNetworkError, openComposerModelSettings } from './composer/model-readiness'
 import { effectiveModelSource } from '../pages/settings/model-shared'
-import { cursorErrorText } from '../app/cursor-errors'
 import { mountWindowsSandboxBanner, type WindowsSandboxBannerMount } from './composer/windows-sandbox-banner'
 import { mountPermissionSelect, permissionPresetFromResponse, type PermissionSelectApi, type PermissionPreset } from './composer/permission-select'
 import { syntheticContextQuery, resolveSyntheticContextQuery, type SyntheticContextQuery } from './composer/context-menu-model'
@@ -325,10 +325,9 @@ import { initBackgroundProcessMonitor } from './background-process-monitor'
 import { initMonitorSummary, noteToolReference, noteCommandReference, reconcilePlanSection, renderPlanRows, initSubagentSection, renderSubagentSection, sessionHasArtifactPath, subagentConversationId, subagentDisplayName, subagentDisplayStatus, subagentTaskText, noteMemoryWriteReference } from './overview'
 import { endResourcesForSession } from './end-resources'
 import { handleSystemOpenFiles } from './system-file-open'
-import { normalizeSubagentAvatarIds, preserveSubagentAvatarId, subagentAvatarHtml } from './subagent-avatar'
+import { normalizeSubagentAvatarIds, preserveSubagentAvatarId } from './subagent-avatar'
 import { notifySubagentsChanged } from './subagent-state'
-import { paintSubagentModel } from './subagent-model'
-import { coalesceSubagentTaskAliases, navigateToSubagentConversation } from './subagent-navigation'
+import { coalesceSubagentTaskAliases } from './subagent-navigation'
 import { initVoice, registerVoiceComposer, flushVoiceLearning, clearVoiceLearning, cancelVoiceForChat } from './voice'
 import { mountVoiceChat } from './voice-chat/view'
 import { activityToolDisplayName, activityToolPresentation } from './transcript/activity-tool-model'
@@ -359,7 +358,7 @@ import {
 } from './remote-device-projects'
 import { initAuthScreen, hideBootScreen, showLoginScreen, hideLoginScreen, seedIdentityKv, beginAccountLogin } from './auth-screen'
 import { initGuestSignin, syncGuestSigninUi } from './sidebar/guest-signin'
-import { bootstrapPrivacyMode, formatPrivacyAccountLabel } from './sidebar/privacy-mode'
+import { bootstrapPrivacyMode } from './sidebar/privacy-mode'
 import { PRIVACY_MODE_KEY } from '../../../shared/privacy-mode'
 import { initFeatureGates, type FeatureGateController } from './sidebar/feature-gate'
 import { initWorkspacePanel, hideWorkspaceMainView, showWorkspaceMainView, isWorkspaceMainActive, loadWorkspace, loadArtifacts, loadWorkspaceFile, scheduleWorkspaceReload, selectedWorkspaceFile, handleWorkspaceChangeEvent, closeWorkspaceContextMenu, fileIconSvg, folderIconSvg, workspaceRelativePath, workspaceRootFor, setWorkspaceRoot, hasOpenWorkspaceTabs, openWorkspaceFilePath } from './workspace-panel'
@@ -379,9 +378,7 @@ import { sessionRunningChanges, sidebarSessionWorking } from './session-running-
 import { applyLiveTaskToolEnd, dropLiveTaskPending, forgetTaskItems, hasTaskItems, noteLiveTaskToolInputDelta, noteLiveTaskToolStart, setTaskItems, taskItems, taskNumberLabel, taskPlanIdentity, type TaskPlanIdentity } from './task-state'
 import { escapeHtml, showToast } from '../app/ui-shared'
 import { normalizeProjectMcpData } from '../pages/mcp/project-status'
-import { buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'
 import { isHiddenBuiltinSlashCommand } from '../pages/slash-commands/helpers'
-import mcpStyles from '../pages/mcp/mcp.module.css'
 const chatProductContracts = window.KlausRendererProductContracts
 // 与壳层 cloud.rs 的 DEFAULT_BASE_URL 保持一致。
 // --- State ---
@@ -608,7 +605,6 @@ let externalImportRefreshBound = false
 // entries). Mirrors Tasks panel permanence.
 let tasksBySession = new Map<string, Record<string, AgentTask>>()  // sessionId → Record<taskId, AgentTaskSnapshot>
 // The active task-specific subagent tab owns this optional detail resource.
-let activeSubagentTaskId: string | null = null
 
 // Debounce timers for per-session disk saves (keyed by sessionId).
 const _agentSaveTimers = new Map()
@@ -678,8 +674,7 @@ function mergeAgentTasks(sessionId: string, newTasks: Record<string, AgentTask>)
   // snapshot (engine evicted them from appState.tasks after evictAfter).
   tasksBySession.set(sessionId, existing)
   if (window.currentSessionId === sessionId && Object.keys(aliases).length) {
-    if (activeSubagentTaskId) activeSubagentTaskId = aliases[activeSubagentTaskId] || activeSubagentTaskId
-    if (viewingAgentSessionId === sessionId && viewingAgentTaskId) viewingAgentTaskId = aliases[viewingAgentTaskId] || viewingAgentTaskId
+    subagentTranscriptView.remapTaskAliases(sessionId, aliases)
     ;(window.KlausPanelTabs as any)?.remapSubagentTasks?.(aliases)
   }
   seedSubagentTasks(sessionId, existing)
@@ -1413,16 +1408,11 @@ function refreshRemoteHostProjects(hostId: string, options: { render?: boolean; 
   return loadRemoteHostProjects(hostId, normalizeProjectWorkdir, () => {
     if (options.render !== false) renderSessionList()
     if (options.refreshWorkdir !== false) void refreshWorkdirButton()
-    if (projectPickerEl) renderProjectPicker()
+    if (projectModals.isProjectPickerOpen()) projectModals.renderProjectPicker()
   })
 }
 let projectMenuEl: HTMLElement | null = null
 let projectMenuCloseHandlers: { onMouseDown: (e: MouseEvent) => void; onKeyDown: (e: KeyboardEvent) => void; onResize: () => void } | null = null
-let projectPickerEl: HTMLElement | null = null
-let projectPickerCloseHandlers: { onPointerDown: (e: PointerEvent) => void; onKeyDown: (e: KeyboardEvent) => void; onClose: () => void } | null = null
-let projectPickerSearch = ''
-// 会话已发消息（锁定）时，popover 走只读分支：只展示锁定提示，不给项目切换。
-let projectPickerReadOnly = false
 
 // 当前显示的非对话页面。null 表示在对话页。侧栏 nav 高亮和 session 高亮互斥
 // 都看它：非 null 时给对应 btn-* 加 .active、所有任务行不再绘制 active；
@@ -1597,7 +1587,6 @@ function persistComposerDraft(options?: { debounceStorage?: boolean }) {
   }
   persistQueuedEditDraft(window.currentSessionId, draft, pendingFiles)
 }
-let userMenuOpen = false
 
 function syncBusyForCurrentSession() {
   // A live goal loop occupies the session between its turns as well: the engine
@@ -4096,10 +4085,6 @@ const slashMenu = document.getElementById('slash-menu') as HTMLElement
 const slashInputLine = document.getElementById('slash-input-line')
 const slashToken = document.getElementById('slash-token')
 const slashTokenLabel = document.getElementById('slash-token-label')
-let sessionContextMenu: HTMLElement | null = null
-let sessionContextMenuCleanup: (() => void) | null = null
-let sessionContextRow: HTMLElement | null = null
-let sessionContextInitialTitle: string | undefined = undefined
 let composerTokenLayerEl = document.getElementById('composer-token-layer')
 if (!composerTokenLayerEl && slashInputLine && inputEl) {
   composerTokenLayerEl = document.createElement('div')
@@ -5533,8 +5518,7 @@ async function init() {
 // pill 自行订阅 auth-mode-changed / models-changed / 语言切换重渲。
 // 设置页切了 auth_mode / 登录 / 登出后触发这两个事件刷新输入区模型选择。
 window.addEventListener('klaus:auth-mode-changed', () => {
-  usageSnapshotCache.clear()
-  sessionUsageModes.clear()
+  usageDashboard.clearCache()
   composerPredictions?.recheck?.()
   for (const runtime of sidePaneRuntimes.values()) runtime.recheckPredictions?.()
   invalidateComposerPreferenceReads()
@@ -7430,180 +7414,105 @@ async function removeWorkspaceProject(workspace: { id: string; name: string; roo
   }
 }
 
-function showProjectMenu(project: { key?: string; workdir: string; name: string; hostId?: string | null; isWorkspace?: boolean; workspaceId?: string | null }, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
-  closeProjectMenu()
-  if (!anchor && !point) return
-  const menu = document.createElement('div')
-  menu.className = 'project-menu'
+const projectModals = createProjectModalsController({
+  getKlausApi: () => klausApi,
+  getBtnWorkdir: () => btnWorkdir,
+  getProjectRoots: () => projectRoots,
+  getProjectWorkspaces: () => projectWorkspaces,
+  getSidebarCustomSections: () => sidebarPreferences.customSections,
+  refreshProjectWorkspaces,
+  normalizeProjectWorkdir,
+  isSshProjectWorkdir: workdir => isSshProjectWorkdir(workdir ?? null),
+  projectWorkdirComparisonKey,
+  workdirDisplayName,
+  basenameOf,
+  workspaceContainerKey,
+  workspaceIdFromKey,
+  workspaceById,
+  deviceProjectKey,
+  parseFolderGroupKey,
+  pickProjectWorkdirs,
+  updateSessionInList,
+  renderSessionList,
+  refreshWorkdirButton,
+  canEditProjectForCurrentConversation,
+  setProjectForCurrentNewConversation,
+  setWorkspaceForCurrentNewConversation,
+  removeWorkspaceProject,
+  removeProject,
+  currentEditableProjectWorkdir,
+  currentEditableWorkspaceId,
+  currentComposerHostId,
+  remoteProjectRowsForHost,
+  projectRowsFromSessions,
+  hasRemoteHostProjectRegistry,
+  refreshRemoteHostProjects,
+  remoteHostWorkspaces,
+  addProjectFromProjectPicker,
+  connectRemoteDeviceFromProjectPicker,
+  connectSshFromProjectPicker,
+  hideSlashMenu,
+  hideComposerPlusMenu,
+  closeMainModelMenu: () => mainModelApi?.close?.(),
+  effectiveViewportRight,
+  closeProjectMenu,
+  projectGroupSessionIds,
+  isSidebarSessionCompleteUnread,
+  startProjectNewChat,
+  currentProjectSectionPlacement,
+  moveProjectToSidebarSection: (targetKey, sectionKey) => moveProjectToSidebarSection(targetKey, sectionKey as 'projects' | 'pinned' | `custom:${string}`),
+  customSectionKey,
+  openCustomSectionModal,
+  attachSidebarSubmenu,
+  markSessionsReadInGroup,
+  archiveSessionsInGroup,
+  getCachedDeviceHosts: () => cachedDevices().hosts,
+  reconnectSidebarRemoteDevice,
+  attachSidebarMenuChrome,
+  icons: {
+    folder: projectFolderIconSvg,
+    workspace: projectWorkspaceIconSvg,
+    ssh: projectSshIconSvg,
+    search: projectSearchIconSvg,
+    add: projectAddIconSvg,
+    noProject: projectNoProjectIconSvg,
+    pickerCheck: projectPickerCheckIconSvg,
+  },
+})
 
-  const addItem = (label: string, onClick: () => void | Promise<void>, options: { danger?: boolean; disabled?: boolean } = {}) => {
-    const item = document.createElement('button')
-    item.type = 'button'
-    item.className = 'project-menu-item' + (options.danger ? ' danger' : '')
-    if (options.disabled) item.disabled = true
-    item.textContent = label
-    item.addEventListener('click', async (e) => {
-      e.stopPropagation()
-      if (options.disabled) return
-      closeProjectMenu()
-      await onClick()
-    })
-    menu.appendChild(item)
-  }
-
-  const targetKey = project.key || (project.hostId ? deviceProjectKey(project.hostId, project.workdir) : project.workdir)
-  const folderParsed = parseFolderGroupKey(targetKey)
-  const wsId = project.workspaceId || workspaceIdFromKey(targetKey)
-  const wsRecord = wsId && !project.hostId ? workspaceById(wsId, null) : null
-  const isLocalSavedProject = !project.hostId && !folderParsed
-  const groupSessionIds = projectGroupSessionIds(targetKey)
-  const hasUnread = groupSessionIds.some(id => isSidebarSessionCompleteUnread(id))
-
-  addItem(tt('project_menu_new_chat'), async () => startProjectNewChat(targetKey))
-
-  if (isLocalSavedProject) {
-    const placement = currentProjectSectionPlacement(targetKey)
-    const isPinned = placement === 'pinned'
-    addItem(isPinned ? tt('project_menu_unpin') : tt('project_menu_pin'), () => {
-      moveProjectToSidebarSection(targetKey, isPinned ? 'projects' : 'pinned')
-    })
-    addItem(tt('project_menu_edit'), async () => {
-      if (wsRecord) {
-        await openProjectEditorModal({ kind: 'workspace', id: wsRecord.id, name: wsRecord.name, roots: wsRecord.roots })
-      } else {
-        await openProjectEditorModal({ kind: 'bare', path: project.workdir, name: project.name })
-      }
-    })
-    const sectionSubmenuEntries: SidebarSubmenuEntry[] = [
-      {
-        kind: 'item',
-        label: tt('pinned_chats'),
-        checked: placement === 'pinned',
-        dataAttr: { 'data-move-project-section': 'pinned' },
-        onClick: () => moveProjectToSidebarSection(targetKey, 'pinned'),
-      },
-      ...sidebarPreferences.customSections.map((sec): SidebarSubmenuEntry => {
-        const secKey = customSectionKey(sec.id)
-        return {
-          kind: 'item',
-          label: sec.name,
-          checked: placement === secKey,
-          dataAttr: { 'data-move-project-section': secKey },
-          onClick: () => moveProjectToSidebarSection(targetKey, secKey),
-        }
-      }),
-      {
-        kind: 'item',
-        label: tt('projects'),
-        checked: placement === 'projects',
-        dataAttr: { 'data-move-project-section': 'projects' },
-        onClick: () => moveProjectToSidebarSection(targetKey, 'projects'),
-      },
-      { kind: 'divider' },
-      {
-        kind: 'item',
-        label: tt('sidebar_new_section'),
-        onClick: () => openCustomSectionModal(null, (created) => {
-          moveProjectToSidebarSection(targetKey, customSectionKey(created.id))
-        }),
-      },
-    ]
-    attachSidebarSubmenu(menu, tt('project_menu_move_to_section'), sectionSubmenuEntries, closeProjectMenu, {
-      itemClassName: 'project-menu-item',
-      dataSubmenu: 'project-move-section',
-    })
-  }
-
-  // ssh:// 项目、0文件夹项目与远程设备项目没有本地目录可以在 Finder 里展示，隐掉该项。
-  if (project.workdir && !isSshProjectWorkdir(project.workdir) && !project.hostId) {
-    addItem(tt('project_menu_reveal'), async () => {
-      await klausApi.artifacts?.reveal?.(project.workdir).catch((err: unknown) => console.warn('[projects] reveal failed:', err))
-    })
-  }
-  if (project.workdir) {
-    addItem(tt('project_menu_copy_path'), async () => {
-      await writeClipboardText(project.workdir).catch((err: unknown) => console.warn('[projects] copy path failed:', err))
-    })
-  }
-
-  addItem(tt('project_menu_mark_read'), () => markSessionsReadInGroup(groupSessionIds), { disabled: !hasUnread })
-  addItem(tt('project_menu_archive_threads'), () => archiveSessionsInGroup(project.name, groupSessionIds), { disabled: groupSessionIds.length === 0 })
-
-  if (project.hostId && !folderParsed) {
-    const remoteHostId = project.hostId
-    const host = cachedDevices().hosts.find(item => item.id === remoteHostId)
-    const hostName = host?.name || remoteHostId
-    addItem(tt('device_section_add_project').replace('{device}', hostName), async () => {
-      await connectRemoteDeviceFromProjectPicker(remoteHostId)
-    })
-    if (host && host.status !== 'online') {
-      addItem(tt('device_reconnect_action'), async () => reconnectSidebarRemoteDevice(remoteHostId))
-    }
-  }
-  if (!folderParsed) {
-    addItem(tt('project_menu_remove'), async () => {
-      if (wsRecord) await removeWorkspaceProject(wsRecord)
-      else await removeProject(project)
-    }, { danger: true })
-  }
-
-  attachSidebarMenuChrome(menu, anchor, point)
+function showProjectMenu(project: ProjectMenuEntry, anchor: HTMLElement, point: { x: number; y: number } | null = null) {
+  projectModals.showProjectMenu(project, anchor, point)
 }
 
 function closeProjectPicker() {
-  if (projectPickerCloseHandlers) {
-    document.removeEventListener('pointerdown', projectPickerCloseHandlers.onPointerDown, true)
-    document.removeEventListener('keydown', projectPickerCloseHandlers.onKeyDown, true)
-    window.removeEventListener('resize', projectPickerCloseHandlers.onClose, true)
-    document.removeEventListener('scroll', projectPickerCloseHandlers.onClose, true)
-  }
-  projectPickerCloseHandlers = null
-  projectPickerEl?.remove()
-  projectPickerEl = null
-  projectPickerSearch = ''
-  btnWorkdir?.classList.remove('open')
-  btnWorkdir?.setAttribute('aria-expanded', 'false')
+  projectModals.closeProjectPicker()
 }
 
-function positionProjectPicker() {
-  if (!projectPickerEl || !btnWorkdir) return
-  const rect = btnWorkdir.getBoundingClientRect()
-  projectPickerEl.style.left = `${Math.max(8, rect.left)}px`
-  projectPickerEl.style.top = `${Math.max(8, rect.bottom + 8)}px`
-  requestAnimationFrame(() => {
-    if (!projectPickerEl || !btnWorkdir) return
-    const panel = projectPickerEl.getBoundingClientRect()
-    const anchor = btnWorkdir.getBoundingClientRect()
-    const left = Math.min(Math.max(8, anchor.left), Math.max(8, effectiveViewportRight(anchor.left) - panel.width - 8))
-    const topAbove = anchor.top - panel.height - 8
-    const topBelow = anchor.bottom + 8
-    const top = topAbove >= 8
-      ? topAbove
-      : Math.min(topBelow, Math.max(8, window.innerHeight - panel.height - 8))
-    projectPickerEl.style.left = `${left}px`
-    projectPickerEl.style.top = `${top}px`
-  })
+function renderProjectPicker() {
+  projectModals.renderProjectPicker()
 }
 
-function projectPickerItems() {
-  const query = projectPickerSearch.trim().toLowerCase()
-  const current = currentEditableProjectWorkdir()
-  const hostId = currentComposerHostId()
-  const items = hostId ? remoteProjectRowsForHost(hostId) : projectRowsFromSessions()
-  if (hostId && !hasRemoteHostProjectRegistry(hostId)) {
-    void refreshRemoteHostProjects(hostId)
-  }
-  if (!query) return items
-  return items.filter(project => {
-    const name = String(project.name || '').toLowerCase()
-    const workdir = String(project.workdir || '').toLowerCase()
-    return name.includes(query) || workdir.includes(query)
-  }).sort((a, b) => {
-    const aSelected = normalizeProjectWorkdir(a.workdir) === current
-    const bSelected = normalizeProjectWorkdir(b.workdir) === current
-    if (aSelected !== bSelected) return aSelected ? -1 : 1
-    return 0
-  })
+function openProjectPicker() {
+  return projectModals.openProjectPicker()
+}
+
+function openProjectEditorModal(
+  existing: ProjectEditorTarget | null,
+  onSavedProject?: (projectKey: string) => void | Promise<void>,
+) {
+  return projectModals.openProjectEditorModal(existing, onSavedProject)
+}
+
+function openWorkspaceEditor(existing: { id: string; name: string; roots: string[] } | null) {
+  return projectModals.openWorkspaceEditor(existing)
+}
+
+function openProjectMcpModal(
+  cwd: string,
+  existing: { name?: string; config?: Record<string, unknown> & { type?: string; command?: string; args?: string[]; url?: string; env?: Record<string, string>; timeout?: number; alwaysLoad?: boolean }; scope?: string } | null,
+  scope: string | null,
+) {
+  projectModals.openProjectMcpModal(cwd, existing, scope)
 }
 
 function revealProjectChoiceInSidebar(workdir: string | null, options: { draft?: boolean } = {}) {
@@ -7859,725 +7768,6 @@ async function connectSshFromProjectPicker() {
   try { window.dispatchEvent(new CustomEvent('klaus:projects-changed')) } catch {}
   await setProjectForCurrentNewConversation(picked.workdir)
   await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
-}
-
-// Workspace editor: name a group, select existing projects, or pick folders
-// without registering them as standalone projects. The first folder is the cwd;
-// v1 accepts local absolute paths only, so ssh:// roots are excluded.
-type ProjectEditorTarget =
-  | { kind: 'workspace'; id: string; name: string; roots: string[] }
-  | { kind: 'bare'; path: string; name: string }
-
-async function openProjectEditorModal(
-  existing: ProjectEditorTarget | null,
-  onSavedProject?: (projectKey: string) => void | Promise<void>,
-) {
-  await refreshProjectWorkspaces({ render: false, refreshWorkdir: false })
-  const isEdit = !!existing
-  let name = existing?.name || ''
-  const selected: string[] = (
-    existing?.kind === 'workspace'
-      ? existing.roots
-      : existing?.kind === 'bare' && existing.path
-        ? [existing.path]
-        : []
-  )
-    .map((r) => normalizeProjectWorkdir(r))
-    .filter((r): r is string => !!r)
-
-  const modal = document.createElement('div')
-  modal.className = 'kls-modal-overlay'
-  modal.setAttribute('data-project-editor-modal', isEdit ? 'edit' : 'create')
-  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
-  function close() { modal.remove(); document.removeEventListener('keydown', onKey, true) }
-
-  function render() {
-    const available = projectRoots
-      .map((r) => normalizeProjectWorkdir(r))
-      .filter((r): r is string => !!r && !isSshProjectWorkdir(r) && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(r)))
-    const selectedHtml = selected.length
-      ? selected.map((root, i) => `
-        <div class="kls-project-folder-row" data-project-folder-row="${escapeHtml(root)}">
-          <span class="project-picker-icon">${projectFolderIconSvg()}</span>
-          <div class="kls-project-folder-info">
-            <div class="kls-project-folder-name">${escapeHtml(workdirDisplayName(root))}</div>
-            <div class="kls-project-folder-path">${escapeHtml(root)}</div>
-          </div>
-          ${i === 0
-            ? `<span class="kls-project-primary-badge" data-primary-badge="">${escapeHtml(tt('project_modal_primary_badge'))}</span>`
-            : `<button type="button" class="kls-project-make-primary" data-make-primary="${escapeHtml(root)}">${escapeHtml(tt('project_modal_make_primary'))}</button>`}
-          <button type="button" class="kls-modal-close" data-folder-remove="${escapeHtml(root)}" aria-label="${escapeHtml(tt('project_menu_remove'))}">${klausIcon('close', { size: 14 })}</button>
-        </div>`).join('')
-      : ''
-    const availableHtml = available.map((root) => `
-      <button type="button" class="project-picker-item" data-folder-select="${escapeHtml(root)}" style="display:flex;align-items:center;gap:8px;width:100%;text-align:left">
-        <span class="project-picker-icon">${projectFolderIconSvg()}</span>
-        <span class="project-picker-label">${escapeHtml(workdirDisplayName(root))}</span>
-      </button>`).join('')
-    modal.innerHTML = `
-      <div class="kls-modal">
-        <div class="kls-modal-head">
-          <div>
-            <h3 class="kls-modal-title">${escapeHtml(isEdit ? tt('project_modal_edit_title') : tt('project_modal_create_title'))}</h3>
-            <p class="kls-modal-subtitle">${escapeHtml(tt('project_modal_subtitle'))}</p>
-          </div>
-          <button type="button" class="kls-modal-close" data-close aria-label="${escapeHtml(tt('sidebar_section_cancel'))}">${klausIcon('close', { size: 18 })}</button>
-        </div>
-        <div class="kls-modal-body">
-          <div class="kls-field">
-            <label class="kls-field-label" for="project-modal-name">${escapeHtml(tt('project_modal_name_label'))}</label>
-            <input class="kls-input" id="project-modal-name" placeholder="${escapeHtml(tt('project_modal_name_placeholder'))}" value="${escapeHtml(name)}">
-          </div>
-          <div class="kls-field">
-            <label class="kls-field-label">${escapeHtml(tt('project_modal_folders_label'))}</label>
-            <div class="kls-field-hint" style="margin-bottom:8px">${escapeHtml(tt('project_modal_folders_hint'))}</div>
-            ${selectedHtml ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">${selectedHtml}</div>` : ''}
-            <div class="kls-project-modal-dropzone" id="project-modal-dropzone">
-              <div class="kls-project-modal-empty">${escapeHtml(selected.length === 0 ? tt('project_modal_no_folders') : tt('project_modal_drop_hint'))}</div>
-              <button type="button" class="kls-submit-btn kls-submit-secondary kls-project-add-folder-btn" id="project-modal-add-folder">${escapeHtml(tt('project_modal_add_folder'))}</button>
-            </div>
-            ${availableHtml ? `<div class="project-picker-section-label" style="margin-top:8px">${escapeHtml(tt('workspace_available_label'))}</div><div class="project-picker-list">${availableHtml}</div>` : ''}
-          </div>
-        </div>
-        <div class="kls-modal-foot" style="display:flex;gap:8px;justify-content:flex-end;align-items:center">
-          ${isEdit ? `<button type="button" class="kls-submit-btn kls-submit-danger-ghost" id="project-modal-delete" style="margin-right:auto">${escapeHtml(tt('project_menu_remove'))}</button>` : ''}
-          <button type="button" class="kls-submit-btn kls-submit-secondary" data-close>${escapeHtml(tt('sidebar_section_cancel'))}</button>
-          <button type="button" class="kls-submit-btn" id="project-modal-submit">${escapeHtml(isEdit ? tt('project_modal_save_submit') : tt('project_modal_create_submit'))}</button>
-        </div>
-      </div>`
-
-    modal.querySelector<HTMLInputElement>('#project-modal-name')?.addEventListener('input', (e) => {
-      name = (e.target as HTMLInputElement).value
-    })
-    modal.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', close))
-    modal.querySelectorAll<HTMLButtonElement>('[data-folder-select]').forEach((btn) => btn.addEventListener('click', () => {
-      const root = normalizeProjectWorkdir(btn.getAttribute('data-folder-select') || '')
-      if (root && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(root))) {
-        selected.push(root)
-        if (!name.trim() && selected.length === 1) name = basenameOf(root) || root
-      }
-      render()
-    }))
-    modal.querySelectorAll<HTMLButtonElement>('[data-folder-remove]').forEach((btn) => btn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      const root = btn.getAttribute('data-folder-remove') || ''
-      const idx = selected.indexOf(root)
-      if (idx >= 0) selected.splice(idx, 1)
-      render()
-    }))
-    modal.querySelectorAll<HTMLButtonElement>('[data-make-primary]').forEach((btn) => btn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      const root = btn.getAttribute('data-make-primary') || ''
-      const idx = selected.indexOf(root)
-      if (idx > 0) {
-        selected.splice(idx, 1)
-        selected.unshift(root)
-      }
-      render()
-    }))
-    modal.querySelector('#project-modal-add-folder')?.addEventListener('click', async () => {
-      for (const added of await pickProjectWorkdirs()) {
-        if (!selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(added))) {
-          selected.push(added)
-          if (!name.trim() && selected.length === 1) name = basenameOf(added) || added
-        }
-      }
-      render()
-    })
-
-    const dropzone = modal.querySelector<HTMLElement>('#project-modal-dropzone')
-    if (dropzone) {
-      dropzone.addEventListener('dragover', (ev) => {
-        ev.preventDefault()
-        dropzone.classList.add('is-dragover')
-      })
-      dropzone.addEventListener('dragleave', () => {
-        dropzone.classList.remove('is-dragover')
-      })
-      dropzone.addEventListener('drop', (ev) => {
-        ev.preventDefault()
-        dropzone.classList.remove('is-dragover')
-        const files = Array.from(ev.dataTransfer?.files || [])
-        let changed = false
-        for (const f of files) {
-          const rawPath = (f as File & { path?: string }).path
-          const norm = normalizeProjectWorkdir(rawPath || null)
-          if (norm && !selected.some(s => projectWorkdirComparisonKey(s) === projectWorkdirComparisonKey(norm))) {
-            selected.push(norm)
-            if (!name.trim() && selected.length === 1) name = basenameOf(norm) || norm
-            changed = true
-          }
-        }
-        if (changed) render()
-      })
-    }
-
-    modal.querySelector('#project-modal-submit')?.addEventListener('click', async () => {
-      const trimmedName = name.trim()
-      if (selected.length === 0 && !trimmedName) {
-        await window.klausDialog.alert(tt('project_modal_name_required'))
-        return
-      }
-      const effectiveName = trimmedName || (selected[0] ? (basenameOf(selected[0]) || selected[0]) : 'Project')
-      try {
-        if (existing?.kind === 'bare') {
-          if (selected.length === 1 && projectWorkdirComparisonKey(selected[0]!) === projectWorkdirComparisonKey(existing.path)) {
-            const res = await klausApi.projects.add(selected[0]!, effectiveName)
-            if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
-            await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
-            close()
-            await onSavedProject?.(selected[0]!)
-            return
-          }
-          const res = await klausApi.workspaces.save({
-            name: effectiveName,
-            roots: selected,
-            replaceProjectPath: existing.path,
-          })
-          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
-          const savedId = typeof res?.id === 'string' ? res.id : null
-          await Promise.all([
-            refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
-            updateSessionInList(),
-          ])
-          renderSessionList()
-          void refreshWorkdirButton()
-          close()
-          if (savedId) await onSavedProject?.(workspaceContainerKey(savedId))
-          return
-        }
-
-        if (existing?.kind === 'workspace') {
-          const res = await klausApi.workspaces.save({
-            id: existing.id,
-            name: effectiveName,
-            roots: selected,
-          })
-          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
-          const savedId = typeof res?.id === 'string' ? res.id : existing.id
-          await Promise.all([
-            refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
-            updateSessionInList(),
-          ])
-          renderSessionList()
-          void refreshWorkdirButton()
-          close()
-          await onSavedProject?.(workspaceContainerKey(savedId))
-          return
-        }
-
-        // Creating a brand-new project
-        if (selected.length === 1) {
-          const folder = selected[0]!
-          const res = await klausApi.projects.add(folder, trimmedName || undefined)
-          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
-          await refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
-          close()
-          if (onSavedProject) {
-            await onSavedProject(folder)
-          } else if (canEditProjectForCurrentConversation()) {
-            await setProjectForCurrentNewConversation(folder)
-          }
-          return
-        }
-
-        const res = await klausApi.workspaces.save({
-          name: effectiveName,
-          roots: selected,
-        })
-        if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
-        await refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
-        const savedId = typeof res?.id === 'string' ? res.id : null
-        close()
-        if (savedId) {
-          if (onSavedProject) {
-            await onSavedProject(workspaceContainerKey(savedId))
-          } else if (canEditProjectForCurrentConversation()) {
-            await setWorkspaceForCurrentNewConversation(savedId)
-          }
-        }
-      } catch (err) {
-        await window.klausDialog.alert((err as Error | null)?.message || String(err))
-      }
-    })
-
-    modal.querySelector('#project-modal-delete')?.addEventListener('click', async () => {
-      if (!existing) return
-      close()
-      if (existing.kind === 'workspace') {
-        await removeWorkspaceProject({ id: existing.id, name: existing.name, roots: existing.roots })
-      } else {
-        await removeProject({ key: existing.path, workdir: existing.path, name: existing.name })
-      }
-    })
-  }
-
-  document.body.appendChild(modal)
-  modal.addEventListener('mousedown', (e) => { if (e.target === modal) close() })
-  document.addEventListener('keydown', onKey, true)
-  render()
-}
-
-async function openWorkspaceEditor(existing: { id: string; name: string; roots: string[] } | null) {
-  await openProjectEditorModal(existing ? { kind: 'workspace', ...existing } : null)
-}
-
-function focusProjectPickerSearch(caret = projectPickerSearch.length) {
-  const input = projectPickerEl?.querySelector('.project-picker-search input')
-  if (!input) return
-  ;(input as HTMLElement | null)?.focus()
-  const nextCaret = Math.max(0, Math.min(Number(caret) || 0, (input as HTMLInputElement).value.length))
-  try { (input as HTMLInputElement).setSelectionRange(nextCaret, nextCaret) } catch {}
-}
-
-// 改动项目级 MCP 后：提示需新开会话生效（无文件监听，引擎在会话装配时重读）。openProjectMcpModal 现只
-// 从「管理 MCP」设置页的项目区打开，故其提交后若该页正开着就刷新它（settings.js reloadMcpView）。
-function afterProjectMcpChange() {
-  window.showToast?.(tt('mcp_project_needs_new_session'))
-  if (document.getElementById('mcp-view')?.classList.contains('active') && typeof window.reloadMcpView === 'function') window.reloadMcpView()
-}
-
-// 项目级 / 本地私有 MCP 添加/编辑弹窗（精简版，复用全局 kls-modal CSS 与 window.klsSelect）。
-// scope: 'project'（写 <cwd>/.klaus/mcp.json 团队共享）| 'local'（写 ~/.klaus/config.toml 的 projects.<cwd>.mcpServers，私有不提交）。
-// 添加时可在弹窗内切换作用域；编辑时作用域锁定（对应文件已定）。
-function openProjectMcpModal(cwd: string, existing: { name?: string; config?: Record<string, unknown> & { type?: string; command?: string; args?: string[]; url?: string; env?: Record<string, string>; timeout?: number; alwaysLoad?: boolean }; scope?: string } | null, scope: string | null) {
-  const isEdit = !!existing
-  const cfg: Record<string, unknown> & { type?: string; command?: string; args?: string[]; url?: string; env?: Record<string, string>; timeout?: number; alwaysLoad?: boolean } = existing?.config || {}
-  const type = cfg.type || 'stdio'
-  let curScope = scope === 'local' ? 'local' : 'project'
-  const cmdStr = type === 'stdio' ? formatMcpCommandLine(cfg.command || '', cfg.args || []) : ''
-  const url = cfg.url || ''
-  const envEntries = Object.entries(cfg.env || {})
-  const timeout = cfg.timeout || ''
-
-  const modal = document.createElement('div')
-  modal.className = 'kls-modal-overlay'
-  modal.innerHTML = `
-    <div class="kls-modal ${mcpStyles['mcp-form-modal']}" role="dialog" aria-modal="true" aria-labelledby="pmcp-title">
-      <div class="kls-modal-head">
-        <div>
-          <h3 class="kls-modal-title" id="pmcp-title">${isEdit ? escapeHtml(tt('mcp_edit_title')) : escapeHtml(curScope === 'local' ? tt('mcp_local_add') : tt('mcp_project_add'))}</h3>
-          <p class="kls-modal-subtitle" id="pmcp-subtitle">${escapeHtml(curScope === 'local' ? tt('mcp_local_modal_subtitle') : tt('mcp_project_modal_subtitle'))}</p>
-        </div>
-        <button type="button" class="kls-modal-close" data-close aria-label="${escapeHtml(tt('cancel'))}">
-          ${klausIcon('close', { size: 18 })}
-        </button>
-      </div>
-      <div class="kls-modal-body">
-        <div class="kls-field">
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_scope'))}</label>
-          <div id="pmcp-scope" class="kls-select kls-select-block"></div>
-        </div>
-        <div class="kls-field">
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_type'))}</label>
-          <div id="pmcp-type" class="kls-select kls-select-block"></div>
-        </div>
-        <div class="kls-field">
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_name'))} <span class="kls-required">*</span></label>
-          <input class="kls-input" id="pmcp-name" placeholder="${escapeHtml(tt('mcp_field_name_placeholder'))}" value="${escapeHtml(existing?.name || '')}" ${isEdit ? 'readonly' : ''}>
-        </div>
-        <div class="kls-field" id="pmcp-cmd-wrap" ${type !== 'stdio' ? 'hidden' : ''}>
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_command'))} <span class="kls-required">*</span></label>
-          <textarea class="kls-input kls-input-area" id="pmcp-cmd" rows="2" placeholder="npx -y @modelcontextprotocol/server-filesystem">${escapeHtml(cmdStr)}</textarea>
-          <div class="kls-field-hint">${escapeHtml(tt('mcp_field_command_hint'))}</div>
-        </div>
-        <div class="kls-field" id="pmcp-url-wrap" ${type === 'stdio' ? 'hidden' : ''}>
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_url'))} <span class="kls-required">*</span></label>
-          <input class="kls-input" id="pmcp-url" placeholder="https://..." value="${escapeHtml(url)}">
-        </div>
-        <div class="kls-field">
-          <label class="kls-field-label kls-field-label-row">
-            <span>${escapeHtml(tt('mcp_field_env'))} <span class="kls-field-optional">${escapeHtml(tt('mcp_field_env_optional'))}</span></span>
-            <button type="button" class="kls-field-inline-btn" id="pmcp-env-paste">${escapeHtml(tt('mcp_field_env_paste'))}</button>
-          </label>
-          <div id="pmcp-env-rows"></div>
-          <button type="button" class="kls-field-add-btn" id="pmcp-env-add">${escapeHtml(tt('mcp_field_env_add'))}</button>
-        </div>
-        <div class="kls-field">
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_timeout'))} <span class="kls-field-optional">${escapeHtml(tt('mcp_field_timeout_optional'))}</span></label>
-          <input class="kls-input" id="pmcp-timeout" type="number" placeholder="60" value="${escapeHtml(String(timeout))}">
-        </div>
-        <div class="kls-field">
-          <label class="kls-field-label">${escapeHtml(tt('mcp_field_always_load'))} <span class="kls-field-optional">${escapeHtml(tt('mcp_field_always_load_optional'))}</span></label>
-          <label class="kls-checkbox"><input type="checkbox" id="pmcp-always-load" ${cfg.alwaysLoad === true ? 'checked' : ''}> ${escapeHtml(tt('mcp_field_always_load_hint'))}</label>
-        </div>
-      </div>
-      <div class="${mcpStyles['mcp-form-error']}" id="pmcp-error" role="alert" hidden></div>
-      <div class="kls-modal-foot">
-        <button type="button" class="kls-submit-btn" id="pmcp-submit">${isEdit ? escapeHtml(tt('mcp_save_submit')) : escapeHtml(tt('mcp_add_submit'))}</button>
-      </div>
-    </div>
-  `
-  document.body.appendChild(modal)
-  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  let busy = false
-
-  const titleEl = modal.querySelector('#pmcp-title')
-  const subtitleEl = modal.querySelector('#pmcp-subtitle')
-  // 作用域选择（添加时可切 project/local；编辑时锁定当前作用域，文件已定不可迁移）。
-  const scopeSel = window.klsSelect!.bind(modal.querySelector('#pmcp-scope'), {
-    items: [
-      { value: 'project', label: tt('mcp_scope_project_option') },
-      { value: 'local', label: tt('mcp_scope_local_option') },
-    ],
-    value: curScope,
-    disabled: isEdit,
-    onChange: (v: string) => {
-      curScope = v === 'local' ? 'local' : 'project'
-      if (!isEdit && titleEl) titleEl.textContent = curScope === 'local' ? tt('mcp_local_add') : tt('mcp_project_add')
-      if (subtitleEl) subtitleEl.textContent = curScope === 'local' ? tt('mcp_local_modal_subtitle') : tt('mcp_project_modal_subtitle')
-    },
-  })
-
-  const cmdWrap = modal.querySelector<HTMLElement>('#pmcp-cmd-wrap')
-  const urlWrap = modal.querySelector<HTMLElement>('#pmcp-url-wrap')
-  const typeSel = window.klsSelect!.bind(modal.querySelector('#pmcp-type'), {
-    items: [
-      { value: 'stdio', label: 'STDIO' },
-      { value: 'sse', label: 'SSE' },
-      { value: 'http', label: 'HTTP' },
-    ],
-    value: type,
-    disabled: isEdit,
-    onChange: (v: string) => { cmdWrap!.hidden = v !== 'stdio'; urlWrap!.hidden = v === 'stdio' },
-  })
-
-  const envRows = modal.querySelector('#pmcp-env-rows')
-  const appendEnvRow = (k: string, v: string) => {
-    const row = document.createElement('div')
-    row.className = 'mcp-env-row'
-    row.innerHTML = `
-      <input class="kls-input" placeholder="KEY" value="${escapeHtml(k || '')}" data-ek>
-      <input class="kls-input" placeholder="value" value="${escapeHtml(v || '')}" data-ev>
-      <button type="button" class="mcp-env-del" aria-label="${escapeHtml(tt('remove'))}">
-        ${klausIcon('close', { size: 14 })}
-      </button>`
-    row.querySelector('.mcp-env-del')!.addEventListener('click', () => row.remove())
-    envRows!.appendChild(row)
-  }
-  if (envEntries.length) envEntries.forEach(([k, v]) => appendEnvRow(k, String(v)))
-  modal.querySelector('#pmcp-env-add')!.addEventListener('click', () => appendEnvRow('', ''))
-  modal.querySelector('#pmcp-env-paste')!.addEventListener('click', async () => {
-    try {
-      const text = await readClipboardText()
-      text.trim().split('\n').forEach((line: string) => {
-        const eq = line.indexOf('=')
-        if (eq > 0) appendEnvRow(line.slice(0, eq).trim(), line.slice(eq + 1).trim())
-      })
-    } catch {
-      window.showToast?.(tt('clipboard_read_failed'))
-    }
-  })
-
-  const submitBtn = modal.querySelector<HTMLButtonElement>('#pmcp-submit')!
-  const closeBtn = modal.querySelector<HTMLButtonElement>('[data-close]')!
-  const errorEl = modal.querySelector<HTMLElement>('#pmcp-error')!
-  const showFormError = (message: string, target?: HTMLElement | null) => {
-    errorEl.textContent = message
-    errorEl.hidden = false
-    modal.querySelector('.kls-modal')?.setAttribute('aria-describedby', 'pmcp-error')
-    window.showToast?.(message)
-    target?.focus()
-  }
-  const setBusy = (next: boolean) => {
-    busy = next
-    submitBtn.disabled = next
-    closeBtn.disabled = next
-    for (const select of [scopeSel, typeSel]) {
-      const disabled = next || isEdit
-      select.close()
-      select.el.classList.toggle('is-disabled', disabled)
-      const trigger = select.el.querySelector<HTMLButtonElement>('.kls-select-trigger')
-      if (trigger) {
-        trigger.disabled = disabled
-        trigger.setAttribute('aria-disabled', disabled ? 'true' : 'false')
-      }
-    }
-    modal.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('.kls-modal-body input, .kls-modal-body textarea')
-      .forEach(control => { control.disabled = next })
-    modal.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>('.mcp-env-del, #pmcp-env-add, #pmcp-env-paste').forEach(control => { control.disabled = next })
-  }
-  const onModalKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      if (!busy) closeModal()
-      return
-    }
-    if (event.key !== 'Tab') return
-    const focusable = [...modal.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-      .filter(element => !element.hidden && element.getClientRects().length > 0)
-    if (!focusable.length) return
-    const first = focusable[0]
-    const last = focusable[focusable.length - 1]
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
-  }
-  function closeModal() {
-    if (!modal.isConnected) return
-    document.removeEventListener('keydown', onModalKeyDown, true)
-    scopeSel.destroy()
-    typeSel.destroy()
-    modal.remove()
-    previousFocus?.focus()
-  }
-  modal.querySelector('[data-close]')!.addEventListener('click', closeModal)
-  modal.addEventListener('click', (e) => { if (e.target === modal && !busy) closeModal() })
-  document.addEventListener('keydown', onModalKeyDown, true)
-  modal.querySelector<HTMLInputElement>('#pmcp-name')?.focus()
-
-  submitBtn.addEventListener('click', async () => {
-    if (busy) return
-    errorEl.hidden = true
-    modal.querySelector('.kls-modal')?.removeAttribute('aria-describedby')
-    const name = modal.querySelector<HTMLInputElement>('#pmcp-name')!.value.trim()
-    if (!name) { showFormError(tt('settings_mcp_name_required'), modal.querySelector<HTMLElement>('#pmcp-name')); return }
-    const t = typeSel.getValue()
-    const env: Array<{ key: string; value: string }> = []
-    modal.querySelectorAll('#pmcp-env-rows .mcp-env-row').forEach((r) => {
-      const k = r.querySelector<HTMLInputElement>('[data-ek]')?.value.trim() || ''
-      const v = r.querySelector<HTMLInputElement>('[data-ev]')?.value || ''
-      env.push({ key: k, value: v })
-    })
-    const built = buildMcpServerConfig(cfg, {
-      type: t,
-      commandLine: modal.querySelector<HTMLInputElement>('#pmcp-cmd')!.value,
-      url: modal.querySelector<HTMLInputElement>('#pmcp-url')!.value,
-      env,
-      timeout: modal.querySelector<HTMLInputElement>('#pmcp-timeout')!.value,
-      alwaysLoad: !!modal.querySelector<HTMLInputElement>('#pmcp-always-load')?.checked,
-    })
-    if (!built.ok) {
-      const target = modal.querySelector<HTMLElement>(built.field === 'command' ? '#pmcp-cmd' : '#pmcp-url')
-      showFormError(tt(built.field === 'command' ? 'mcp_field_command_required' : 'mcp_field_url_required'), target)
-      return
-    }
-    const newCfg = built.config
-
-    setBusy(true)
-    try {
-      const api = scopeSel.getValue() === 'local' ? klausApi.mcp?.local : klausApi.mcp?.project
-      const res = isEdit
-        ? await api?.update?.(cwd, name, newCfg)
-        : await api?.create?.(cwd, name, newCfg)
-      if (res?.ok !== true) throw new Error(res?.error || tt('settings_failed'))
-      closeModal()
-      afterProjectMcpChange()
-    } catch (error) {
-      showFormError((error as Error | null)?.message || String(error || tt('settings_failed')))
-    } finally {
-      setBusy(false)
-    }
-  })
-}
-
-function renderProjectPicker() {
-  if (!projectPickerEl) return
-  // 只读分支（会话已锁定）：只展示锁定提示，不渲染项目列表/切换动作。项目 MCP 的管理已移到设置「管理 MCP」页。
-  if (projectPickerReadOnly) {
-    projectPickerEl.innerHTML = `
-      <div class="project-picker-empty">${escapeHtml(tt('workdir_new_chat_only'))}</div>`
-    return
-  }
-  const current = currentEditableProjectWorkdir()
-  const currentWorkspaceId = currentEditableWorkspaceId()
-  const items = projectPickerItems()
-  const listHtml = items.length
-    ? items.map(project => {
-      const workdir = normalizeProjectWorkdir(project.workdir)
-      // When a workspace is active its primary root equals `current`; suppress
-      // the bare-project highlight so only the workspace row reads as selected.
-      const selected = !currentWorkspaceId && !!workdir && workdir === current
-      return `
-        <button type="button" class="project-picker-item${selected ? ' is-selected' : ''}" data-project-workdir="${escapeHtml(workdir || '')}">
-          <span class="project-picker-icon">${isSshProjectWorkdir(workdir) ? projectSshIconSvg() : projectFolderIconSvg()}</span>
-          <span class="project-picker-label">${escapeHtml(project.name || workdir || '')}</span>
-          ${selected ? `<span class="project-picker-check">${projectPickerCheckIconSvg()}</span>` : ''}
-        </button>`
-    }).join('')
-    : `<div class="project-picker-empty">${escapeHtml(tt('project_picker_empty'))}</div>`
-  // Workspace section: multi-folder containers, filtered by the same search box
-  // (name or any root path). Shown above the bare-project list, stacked-folder
-  // glyph marking them apart.
-  const wsQuery = projectPickerSearch.trim().toLowerCase()
-  const activeHostId = currentComposerHostId()
-  const availableWorkspaces = activeHostId ? remoteHostWorkspaces(activeHostId) : projectWorkspaces
-  const wsItems = availableWorkspaces.filter((ws) => !wsQuery
-    || ws.name.toLowerCase().includes(wsQuery)
-    || ws.roots.some((root) => root.toLowerCase().includes(wsQuery)))
-  const workspaceListHtml = wsItems.length
-    ? `<div class="project-picker-section-label">${escapeHtml(tt('workspace_section_label'))}</div>` + wsItems.map(ws => {
-      const selected = ws.id === currentWorkspaceId
-      return `
-        <button type="button" class="project-picker-item${selected ? ' is-selected' : ''}" data-workspace-id="${escapeHtml(ws.id)}">
-          <span class="project-picker-icon">${projectWorkspaceIconSvg()}</span>
-          <span class="project-picker-label">${escapeHtml(ws.name || ws.roots[0] || '')}</span>
-          ${selected ? `<span class="project-picker-check">${projectPickerCheckIconSvg()}</span>` : ''}
-        </button>`
-    }).join('') + `<div class="project-picker-separator"></div>`
-    : ''
-  const noProjectSelected = !current && !currentWorkspaceId
-  projectPickerEl.innerHTML = `
-    <label class="project-picker-search">
-      <span class="project-picker-search-icon">${projectSearchIconSvg()}</span>
-      <input type="search" value="${escapeHtml(projectPickerSearch)}" placeholder="${escapeHtml(tt('project_search_placeholder'))}" autocomplete="off">
-    </label>
-    ${workspaceListHtml}
-    <div class="project-picker-list">${listHtml}</div>
-    <div class="project-picker-separator"></div>
-    <button type="button" class="project-picker-item project-picker-action" data-project-action="add">
-      <span class="project-picker-icon">${projectAddIconSvg()}</span>
-      <span class="project-picker-label">${escapeHtml(tt('project_add_new'))}</span>
-    </button>
-    ${!activeHostId ? `<button type="button" class="project-picker-item project-picker-action" data-project-action="workspace">
-      <span class="project-picker-icon">${projectWorkspaceIconSvg()}</span>
-      <span class="project-picker-label">${escapeHtml(tt('workspace_set'))}</span>
-    </button>` : ''}
-    <button type="button" class="project-picker-item project-picker-action" data-project-action="remote-device">
-      <span class="project-picker-icon">${klausIcon('run-mode-local')}</span>
-      <span class="project-picker-label">${escapeHtml(tt('project_connect_remote_device'))}</span>
-    </button>
-    <button type="button" class="project-picker-item project-picker-action" data-project-action="ssh">
-      <span class="project-picker-icon">${projectSshIconSvg()}</span>
-      <span class="project-picker-label">${escapeHtml(tt('project_connect_ssh'))}</span>
-    </button>
-    <button type="button" class="project-picker-item project-picker-action${noProjectSelected ? ' is-selected' : ''}" data-project-action="none">
-      <span class="project-picker-icon">${projectNoProjectIconSvg()}</span>
-      <span class="project-picker-label">${escapeHtml(tt('project_no_project'))}</span>
-      ${noProjectSelected ? `<span class="project-picker-check">${projectPickerCheckIconSvg()}</span>` : ''}
-    </button>`
-
-  const input = projectPickerEl.querySelector('input')
-  input?.addEventListener('input', () => {
-    const caret = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length
-    projectPickerSearch = input.value || ''
-    renderProjectPicker()
-    focusProjectPickerSearch(caret)
-  })
-  input?.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      closeProjectPicker()
-    }
-  })
-  projectPickerEl.querySelectorAll('[data-project-workdir]').forEach((item) => {
-    item.addEventListener('click', async () => {
-      const workdir = item.getAttribute('data-project-workdir') || ''
-      try {
-        await setProjectForCurrentNewConversation(workdir)
-        closeProjectPicker()
-      } catch (err) {
-        console.warn('[projects] select failed:', err)
-        await window.klausDialog.alert((err as Error | null)?.message || String(err))
-      }
-    })
-  })
-  projectPickerEl.querySelectorAll('[data-workspace-id]').forEach((item) => {
-    item.addEventListener('click', async () => {
-      const id = item.getAttribute('data-workspace-id') || ''
-      try {
-        await setWorkspaceForCurrentNewConversation(id)
-        closeProjectPicker()
-      } catch (err) {
-        console.warn('[workspaces] select failed:', err)
-        await window.klausDialog.alert((err as Error | null)?.message || String(err))
-      }
-    })
-  })
-  projectPickerEl.querySelector('[data-project-action="add"]')?.addEventListener('click', async () => {
-    try {
-      await addProjectFromProjectPicker()
-      closeProjectPicker()
-    } catch (err) {
-      console.warn('[projects] add from picker failed:', err)
-      await window.klausDialog.alert((err as Error | null)?.message || String(err))
-    }
-  })
-  projectPickerEl.querySelector('[data-project-action="workspace"]')?.addEventListener('click', async () => {
-    // The editor takes over interaction; collapse the picker first to avoid two
-    // stacked popovers.
-    closeProjectPicker()
-    try {
-      await openWorkspaceEditor(null)
-    } catch (err) {
-      console.warn('[workspaces] editor failed:', err)
-      await window.klausDialog.alert((err as Error | null)?.message || String(err))
-    }
-  })
-  projectPickerEl.querySelector('[data-project-action="remote-device"]')?.addEventListener('click', async () => {
-    closeProjectPicker()
-    try {
-      await connectRemoteDeviceFromProjectPicker()
-    } catch (err) {
-      console.warn('[projects] remote computer connect failed:', err)
-      await window.klausDialog.alert((err as Error | null)?.message || String(err))
-    }
-  })
-  projectPickerEl.querySelector('[data-project-action="ssh"]')?.addEventListener('click', async () => {
-    // 弹窗接管交互，先收起 picker 避免两层浮层叠加。
-    closeProjectPicker()
-    try {
-      await connectSshFromProjectPicker()
-    } catch (err) {
-      console.warn('[projects] ssh connect failed:', err)
-      await window.klausDialog.alert((err as Error | null)?.message || String(err))
-    }
-  })
-  projectPickerEl.querySelector('[data-project-action="none"]')?.addEventListener('click', async () => {
-    try {
-      await setProjectForCurrentNewConversation(null)
-      closeProjectPicker()
-    } catch (err) {
-      console.warn('[projects] clear project failed:', err)
-      await window.klausDialog.alert((err as Error | null)?.message || String(err))
-    }
-  })
-}
-
-async function openProjectPicker() {
-  if (!btnWorkdir) return
-  if (projectPickerEl) {
-    closeProjectPicker()
-    return
-  }
-  const readOnly = !canEditProjectForCurrentConversation()
-  // 锁定（会话已发消息）态只弹 toast 提示，不展开项目选择器。
-  if (readOnly) {
-    window.showToast?.(tt('workdir_new_chat_only'))
-    return
-  }
-  hideSlashMenu()
-  hideComposerPlusMenu()
-  mainModelApi?.close?.()
-  if (!readOnly) await refreshProjectWorkspaces({ render: false, refreshWorkdir: false })
-  projectPickerSearch = ''
-  projectPickerReadOnly = readOnly
-  projectPickerEl = document.createElement('div')
-  projectPickerEl.className = `project-picker-popover${readOnly ? ' is-readonly' : ''}`
-  projectPickerEl.setAttribute('role', 'dialog')
-  projectPickerEl.setAttribute('aria-label', tt('project_picker_label'))
-  document.body.appendChild(projectPickerEl)
-  btnWorkdir.classList.add('open')
-  btnWorkdir.setAttribute('aria-expanded', 'true')
-  renderProjectPicker()
-  positionProjectPicker()
-  if (!readOnly) focusProjectPickerSearch()
-
-  const onPointerDown = (event: PointerEvent) => {
-    if (projectPickerEl?.contains(event.target as Node) || btnWorkdir?.contains(event.target as Node)) return
-    closeProjectPicker()
-  }
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') closeProjectPicker()
-  }
-  const onClose = () => closeProjectPicker()
-  projectPickerCloseHandlers = { onPointerDown, onKeyDown, onClose }
-  setTimeout(() => {
-    if (!projectPickerEl) return
-    document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('resize', onClose, true)
-    document.addEventListener('scroll', onClose, true)
-  }, 0)
 }
 
 async function addProjectFromPicker() {
@@ -10814,7 +10004,7 @@ function syncTitlebarSessionTitle() {
         const id = window.currentSessionId
         const s = id ? findKnownSession(id) : null
         if (!s) return
-        if (sessionContextMenu) {
+        if (sessionContextMenuCtrl.isSessionContextMenuOpen()) {
           closeSessionContextMenu()
           return
         }
@@ -10850,13 +10040,7 @@ subscribeInlineRename(() => {
 })
 
 function closeSessionContextMenu() {
-  sessionContextMenuCleanup?.()
-  sessionContextMenuCleanup = null
-  sessionContextMenu?.remove()
-  sessionContextMenu = null
-  sessionContextRow?.classList.remove('session-row-context')
-  sessionContextRow = null
-  sessionContextInitialTitle = undefined
+  sessionContextMenuCtrl.closeSessionContextMenu()
 }
 
 function sessionActionErrorText(error: unknown, fallbackKey: string) {
@@ -11270,17 +10454,39 @@ async function revealWorktreeFromMenu(session: SessionInfo) {
   if (res && res.ok === false) await window.klausDialog.alert(res.error || tt('settings_failed'))
 }
 
-// Session context-menu item icons — hollow path-fill on the 16×16 grid,
-// same icon language as the sidebar (fill=currentColor, evenodd, ≈1px walls).
-function sessionMenuItemIconSvg(action: string) {
-  const known = ['rename', 'pin', 'unpin', 'export', 'copy-id', 'fork', 'worktree-reveal', 'report', 'archive', 'delete']
-  return known.includes(action) ? klausIcon(`session-menu-${action}`) : ''
-}
+const sessionContextMenuCtrl = createSessionContextMenuController({
+  closeWorkspaceContextMenu,
+  isWorktreeSessionWorkdir,
+  isPinnedSession,
+  parseDeviceIdentity,
+  isChatOwnedSidebarSession,
+  workspaceContainerKey,
+  sessionProjectKey,
+  listLocalProjectsForMenu,
+  isWorkspaceStateKey,
+  projectWorkdirComparisonKey,
+  moveSessionToProjectInteractive: async (sessionId, projectKey) => { await moveSessionToProjectInteractive(sessionId, projectKey) },
+  openProjectEditorModal,
+  currentThreadSectionPlacement,
+  getSidebarCustomSections: () => sidebarPreferences.customSections,
+  customSectionKey,
+  moveThreadToSidebarSection: (sessionId, sectionKey) => moveThreadToSidebarSection(sessionId, sectionKey as 'pinned' | 'recent' | `custom:${string}`),
+  openCustomSectionModal,
+  attachSidebarSubmenu,
+  projectFolderIconSvg,
+  runSessionContextAction,
+  startSidebarSessionRename,
+  submitDebugReport,
+  archiveSessionFromMenu,
+  deleteSession,
+  sessionActionErrorText,
+  effectiveViewportRight,
+})
 
 function showPendingSubmissionContextMenu(
   event: MouseEvent, pending: PendingComposerSubmission, row: HTMLElement | null, initialTitleOverride?: string,
 ) {
-  showSessionContextMenu(event, null, row, initialTitleOverride, pending)
+  sessionContextMenuCtrl.showPendingSubmissionContextMenu(event, pending, row, initialTitleOverride)
 }
 
 function showSessionContextMenu(
@@ -11290,208 +10496,7 @@ function showSessionContextMenu(
   initialTitleOverride?: string,
   pending?: PendingComposerSubmission,
 ) {
-  e.preventDefault()
-  e.stopPropagation()
-  closeSessionContextMenu()
-  closeWorkspaceContextMenu()
-  sessionContextRow = row
-  sessionContextInitialTitle = initialTitleOverride
-  row?.classList.add('session-row-context')
-
-  const menu = document.createElement('div')
-  menu.className = 'workspace-context-menu session-context-menu'
-  menu.setAttribute('role', 'menu')
-  const isRust = true
-  const isWorktree = isWorktreeSessionWorkdir(session?.workdir)
-  const items = !session ? [
-    ['rename', tt('session_menu_rename')],
-    ['report', tt('debug_report_tooltip')],
-    ['archive', tt('session_menu_archive')],
-    ['delete', tt('session_menu_delete'), 'danger'],
-  ] : session.archived
-    ? [
-        ['export', tt('session_menu_export')],
-        ['copy-id', tt('session_menu_copy_id')],
-        ...(isRust ? [['fork', tt('session_menu_fork')]] : []),
-        ['delete', tt('session_menu_delete'), 'danger'],
-      ]
-    : [
-        ['rename', tt('session_menu_rename')],
-        [isPinnedSession(session) ? 'unpin' : 'pin', tt(isPinnedSession(session) ? 'session_menu_unpin' : 'session_menu_pin')],
-        ['export', tt('session_menu_export')],
-        ['copy-id', tt('session_menu_copy_id')],
-        ...(isRust ? [['fork', tt('session_menu_fork')]] : []),
-        // 并行工作树：创建统一走新会话页的 Worktree 模式；worktree 会话在此
-        // 只提供 Finder 展示，分支的合并由用户在 git 侧自行完成。
-        ...(isWorktree ? [['worktree-reveal', tt('session_menu_worktree_reveal')]] : []),
-        // 头部的导出/报告问题按钮已整体移除，统一收进这个菜单。
-        ['report', tt('debug_report_tooltip')],
-        ['archive', tt('session_menu_archive')],
-        // 永久删除与归档并存：删除走 deleteSession 的三分支确认
-        //（projectless wipe 勾选 / 项目会话只删会话文件 / worktree 移除隔离副本勾选）。
-        ['delete', tt('session_menu_delete'), 'danger'],
-      ]
-  menu.innerHTML = items.map(([action, label, tone]) =>
-    `<button type="button" role="menuitem" data-action="${action}" class="${tone === 'danger' ? 'danger' : ''}"><span class="menu-item-icon">${sessionMenuItemIconSvg(action)}</span><span class="menu-item-label">${escapeHtml(label)}</span></button>`
-  ).join('')
-
-  const isLocalActiveChat = !!session
-    && !session.archived
-    && !(typeof parseDeviceIdentity === 'function' && parseDeviceIdentity(session.id))
-    && isChatOwnedSidebarSession(session)
-
-  if (isLocalActiveChat && session) {
-    const pinAnchor = menu.querySelector('button[data-action="pin"], button[data-action="unpin"]')
-    const currentProjKey = session.workspaceId
-      ? workspaceContainerKey(session.workspaceId)
-      : sessionProjectKey(session)
-    const localProjects = listLocalProjectsForMenu()
-    const projectEntries: SidebarSubmenuEntry[] = [
-      ...localProjects.map((proj): SidebarSubmenuEntry => {
-        const isCurrent = !!currentProjKey && (
-          proj.key === currentProjKey
-          || (!proj.isWorkspace && !isWorkspaceStateKey(currentProjKey) && projectWorkdirComparisonKey(proj.key) === projectWorkdirComparisonKey(currentProjKey))
-        )
-        return {
-          kind: 'item',
-          label: proj.name,
-          checked: isCurrent,
-          dataAttr: { 'data-move-session-project': proj.key },
-          onClick: () => {
-            if (!isCurrent) void moveSessionToProjectInteractive(session.id, proj.key)
-          },
-        }
-      }),
-      ...(currentProjKey
-        ? [
-            ...(localProjects.length > 0 ? [{ kind: 'divider' as const }] : []),
-            {
-              kind: 'item' as const,
-              label: tt('session_menu_remove_from_project'),
-              dataAttr: { 'data-move-session-project': '' },
-              onClick: () => { void moveSessionToProjectInteractive(session.id, null) },
-            },
-          ]
-        : []),
-      ...(localProjects.length > 0 || currentProjKey ? [{ kind: 'divider' as const }] : []),
-      {
-        kind: 'item',
-        label: tt('session_menu_new_project_and_move'),
-        dataAttr: { 'data-move-session-new-project': '' },
-        onClick: () => {
-          void openProjectEditorModal(null, async (createdProjectKey) => {
-            await moveSessionToProjectInteractive(session.id, createdProjectKey)
-          })
-        },
-      },
-    ]
-
-    const sectionPlacement = currentThreadSectionPlacement(session)
-    const defaultSectionLabel = currentProjKey ? tt('projects') : tt('recent_chats')
-    const sectionEntries: SidebarSubmenuEntry[] = [
-      {
-        kind: 'item',
-        label: tt('pinned_chats'),
-        checked: sectionPlacement === 'pinned',
-        dataAttr: { 'data-move-session-section': 'pinned' },
-        onClick: () => moveThreadToSidebarSection(session.id, 'pinned'),
-      },
-      ...sidebarPreferences.customSections.map((sec): SidebarSubmenuEntry => {
-        const secKey = customSectionKey(sec.id)
-        return {
-          kind: 'item',
-          label: sec.name,
-          checked: sectionPlacement === secKey,
-          dataAttr: { 'data-move-session-section': secKey },
-          onClick: () => moveThreadToSidebarSection(session.id, secKey),
-        }
-      }),
-      {
-        kind: 'item',
-        label: defaultSectionLabel,
-        checked: sectionPlacement === 'default',
-        dataAttr: { 'data-move-session-section': 'recent' },
-        onClick: () => moveThreadToSidebarSection(session.id, 'recent'),
-      },
-      { kind: 'divider' },
-      {
-        kind: 'item',
-        label: tt('sidebar_new_section'),
-        onClick: () => openCustomSectionModal(null, (created) => {
-          moveThreadToSidebarSection(session.id, customSectionKey(created.id))
-        }),
-      },
-    ]
-
-    const moveProjBtn = attachSidebarSubmenu(menu, tt('session_menu_move_to_project'), projectEntries, closeSessionContextMenu, {
-      iconHtml: projectFolderIconSvg(),
-      itemClassName: '',
-      dataSubmenu: 'session-move-project',
-    })
-    const moveSecBtn = attachSidebarSubmenu(menu, tt('session_menu_move_to_section'), sectionEntries, closeSessionContextMenu, {
-      iconHtml: klausIcon('tc-cover-bookmark'),
-      itemClassName: '',
-      dataSubmenu: 'session-move-section',
-    })
-    if (pinAnchor && pinAnchor.nextSibling) {
-      const ref = pinAnchor.nextSibling
-      menu.insertBefore(moveProjBtn, ref)
-      menu.insertBefore(moveSecBtn, ref)
-    }
-  }
-
-  document.body.appendChild(menu)
-  sessionContextMenu = menu
-
-  for (const btn of menu.querySelectorAll('button[data-action]')) {
-    btn.addEventListener('click', async (ev) => {
-      ev.preventDefault()
-      ev.stopPropagation()
-      const action = (btn as HTMLElement).dataset.action
-      const targetRow = sessionContextRow
-      const targetInitialTitle = sessionContextInitialTitle
-      closeSessionContextMenu()
-      try {
-        if (session) await runSessionContextAction(action as string, session, targetRow, targetInitialTitle)
-        else if (pending) {
-          const id = pending.sessionId || pending.viewId
-          if (action === 'rename') startSidebarSessionRename(id, targetRow, targetInitialTitle)
-          else if (action === 'report') await submitDebugReport('')
-          else if (action === 'archive') await archiveSessionFromMenu(id)
-          else if (action === 'delete') await deleteSession(id)
-        }
-      } catch (error) {
-        await window.klausDialog.alert(sessionActionErrorText((error as Error | null)?.message || error, 'session_action_failed'))
-      }
-    })
-  }
-
-  const rect = menu.getBoundingClientRect()
-  const margin = 8
-  const left = Math.min(e.clientX, effectiveViewportRight(e.clientX) - rect.width - margin)
-  const top = Math.min(e.clientY, window.innerHeight - rect.height - margin)
-  menu.style.left = Math.max(margin, left) + 'px'
-  menu.style.top = Math.max(margin, top) + 'px'
-
-  const onPointerDown = (ev: PointerEvent) => {
-    if (menu.contains(ev.target as Node) || !!(ev.target as HTMLElement | null)?.closest?.('.sidebar-submenu-panel')) return
-    closeSessionContextMenu()
-  }
-  const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeSessionContextMenu() }
-  const onClose = () => closeSessionContextMenu()
-  setTimeout(() => {
-    if (sessionContextMenu !== menu) return
-    document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('resize', onClose, true)
-    document.addEventListener('scroll', onClose, true)
-    sessionContextMenuCleanup = () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('keydown', onKeyDown, true)
-      window.removeEventListener('resize', onClose, true)
-      document.removeEventListener('scroll', onClose, true)
-    }
-  }, 0)
+  sessionContextMenuCtrl.showSessionContextMenu(e, session, row, initialTitleOverride, pending)
 }
 
 ;(window as unknown as {
@@ -12663,9 +11668,6 @@ async function submitBtwQuestion(question: string) {
 
 // ==================== Send ====================
 
-const SUGGESTION_MAX_ATTACHMENTS = 8
-const SUGGESTION_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
-
 function supportEmailStatusMessage(email: FeedbackEmailStatus | null | undefined, notConfiguredKey: string) {
   if (email?.serverAccepted) {
     if (email?.sent) {
@@ -12769,203 +11771,11 @@ async function submitDebugReport(description: string | { description: string; at
   }
 }
 
-function renderSuggestionAttachments(listEl: HTMLElement, attachments: FeedbackAttachment[]) {
-  if (!listEl) return
-  if (!attachments.length) {
-    listEl.innerHTML = `<div class="suggestion-attachment-empty">${escapeHtml(tt('suggestion_no_attachments') || 'No attachments yet')}</div>`
-    return
-  }
-  listEl.innerHTML = attachments.map((attachment, idx: number) => {
-    const name = attachment.name || attachment.path?.split(/[\\/]/).pop() || 'attachment'
-    const meta = formatFileSize(attachment.size)
-    const isScreenshot = attachment.kind === 'screenshot' && attachment.previewUrl
-    if (isScreenshot) {
-      return `
-        <div class="suggestion-attachment-shot">
-          <button class="suggestion-shot-preview" type="button" data-preview-screenshot="${idx}" title="${escapeHtml(name)}">
-            <img src="${escapeHtml(attachment.previewUrl)}" alt="${escapeHtml(name)}">
-          </button>
-          <button class="suggestion-attachment-remove suggestion-shot-remove" type="button" data-remove-attachment="${idx}" title="${escapeHtml(tt('suggestion_attachment_remove') || 'Remove attachment')}">
-            ${klausIcon('close')}
-          </button>
-        </div>
-      `
-    }
-    const ext = fileExtLabel(name)
-    return `
-      <div class="suggestion-attachment-file">
-        <button class="suggestion-attachment-remove suggestion-file-remove" type="button" data-remove-attachment="${idx}" title="${escapeHtml(tt('suggestion_attachment_remove') || 'Remove attachment')}">
-          ${klausIcon('close')}
-        </button>
-        <div class="suggestion-file-card" title="${escapeHtml(name)}">
-          <span class="suggestion-file-name">${escapeHtml(name)}</span>
-          ${meta ? `<span class="suggestion-file-meta">${escapeHtml(meta)}</span>` : ''}
-          <span class="suggestion-file-ext">${escapeHtml(ext)}</span>
-        </div>
-      </div>
-    `
-  }).join('')
-  listEl.querySelectorAll<HTMLElement>('[data-remove-attachment]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = Number(btn.getAttribute('data-remove-attachment'))
-      if (!Number.isInteger(idx)) return
-      attachments.splice(idx, 1)
-      renderSuggestionAttachments(listEl, attachments)
-    })
-  })
-  listEl.querySelectorAll<HTMLElement>('[data-preview-screenshot]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = Number(btn.getAttribute('data-preview-screenshot'))
-      const attachment = Number.isInteger(idx) ? attachments[idx] : null
-      if (attachment?.previewUrl) openImagePreview(attachment.previewUrl)
-    })
-  })
-}
-
 function openSuggestionDialog() {
-  return new Promise((resolve: (v?: unknown) => void) => {
-    const root = document.getElementById('klaus-dialog-root') || document.body
-    const overlay = document.createElement('div')
-    const attachments: FeedbackAttachment[] = []
-    overlay.className = 'klaus-dialog-overlay suggestion-dialog-overlay'
-    overlay.innerHTML = `
-      <div class="klaus-dialog-backdrop"></div>
-      <div class="klaus-dialog-card suggestion-dialog-card" role="dialog" aria-modal="true">
-        <div class="klaus-dialog-title">${escapeHtml(tt('suggestion_title') || 'Submit suggestion')}</div>
-        <div class="klaus-dialog-message suggestion-dialog-message">${escapeHtml(tt('suggestion_prompt') || 'Tell the Klaus team what you would like improved.')}</div>
-        <textarea class="klaus-dialog-input klaus-dialog-textarea suggestion-dialog-textarea" id="suggestion-description" placeholder="${escapeHtml(tt('suggestion_placeholder') || 'What should Klaus improve?')}"></textarea>
-        <div class="suggestion-attachment-actions">
-          <button class="suggestion-action-btn" type="button" data-add-attachments>
-            ${klausIcon('suggestion-action-btn')}
-            <span>${escapeHtml(tt('suggestion_add_attachment') || 'Add attachment')}</span>
-          </button>
-          <button class="suggestion-action-btn" type="button" data-add-screenshot>
-            ${klausIcon('suggestion-action-btn-2')}
-            <span>${escapeHtml(tt('suggestion_add_screenshot') || 'Add screenshot')}</span>
-          </button>
-        </div>
-        <div class="suggestion-attachment-list"></div>
-        <div class="suggestion-form-error" aria-live="polite"></div>
-        <div class="klaus-dialog-footer suggestion-dialog-footer">
-          <button class="klaus-dialog-btn klaus-dialog-cancel" type="button">${escapeHtml(tt('cancel') || 'Cancel')}</button>
-          <button class="klaus-dialog-btn klaus-dialog-confirm" type="button">${escapeHtml(tt('suggestion_submit') || 'Submit')}</button>
-        </div>
-      </div>
-    `
-    root.appendChild(overlay)
-    requestAnimationFrame(() => overlay.classList.add('active'))
-
-    const textarea = overlay.querySelector<HTMLTextAreaElement>('#suggestion-description')
-    const errorEl = overlay.querySelector('.suggestion-form-error')
-    const listEl = overlay.querySelector('.suggestion-attachment-list')
-    const addAttachmentsBtn = overlay.querySelector('[data-add-attachments]')
-    const addScreenshotBtn = overlay.querySelector('[data-add-screenshot]')
-    renderSuggestionAttachments(listEl as HTMLElement, attachments)
-
-    let closed = false
-    const setError = (message: string) => { if (errorEl) errorEl.textContent = message || '' }
-    const close = (value: { description: string; attachments: FeedbackAttachment[] } | null) => {
-      if (closed) return
-      closed = true
-      overlay.classList.remove('active')
-      document.removeEventListener('keydown', onKey, true)
-      setTimeout(() => overlay.remove(), 160)
-      resolve(value)
-    }
-    const addAttachmentItems = (items: FeedbackAttachment[]) => {
-      let errorMessage = ''
-      for (const item of items || []) {
-        if (!item?.path || attachments.some(existing => existing.path === item.path)) continue
-        if (attachments.length >= SUGGESTION_MAX_ATTACHMENTS) {
-          errorMessage = (tt('suggestion_attachment_limit') || 'You can attach up to {count} files.')
-            .replace('{count}', String(SUGGESTION_MAX_ATTACHMENTS))
-          break
-        }
-        const nextTotal = attachments.reduce((sum, existing) => sum + (Number(existing.size) || 0), 0) + (Number(item.size) || 0)
-        if (nextTotal > SUGGESTION_MAX_ATTACHMENT_BYTES) {
-          errorMessage = (tt('suggestion_attachment_size_limit') || 'Attachments are limited to {size} total.')
-            .replace('{size}', formatFileSize(SUGGESTION_MAX_ATTACHMENT_BYTES))
-          continue
-        }
-        attachments.push({
-          path: item.path,
-          name: item.name,
-          size: item.size,
-          contentType: item.contentType,
-          previewUrl: item.previewUrl,
-          kind: item.kind,
-        })
-      }
-      renderSuggestionAttachments(listEl as HTMLElement, attachments)
-      setError(errorMessage)
-    }
-    const submit = () => {
-      const description = String(textarea?.value || '').trim()
-      if (!description) {
-        setError(tt('suggestion_required') || 'Please describe your suggestion before submitting.')
-        textarea?.focus()
-        return
-      }
-      close({
-        description,
-        attachments: attachments.map((item) => ({
-          path: item.path,
-          name: item.name,
-          size: item.size,
-          contentType: item.contentType,
-        })),
-      })
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        close(null)
-      } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault()
-        e.stopPropagation()
-        submit()
-      }
-    }
-
-    addAttachmentsBtn?.addEventListener('click', async () => {
-      ;(addAttachmentsBtn as HTMLButtonElement).disabled = true
-      setError('')
-      try {
-        const result = await klausApi.feedback.pickAttachments?.()
-        if (result?.ok) addAttachmentItems(result.attachments)
-        else setError(result?.error || tt('suggestion_attachment_error') || 'Failed to add attachment.')
-      } catch (err) {
-        setError((err as Error | null)?.message || String(err))
-      } finally {
-        ;(addAttachmentsBtn as HTMLButtonElement).disabled = false
-        textarea?.focus()
-      }
-    })
-    addScreenshotBtn?.addEventListener('click', async () => {
-      ;(addScreenshotBtn as HTMLButtonElement).disabled = true
-      setError('')
-      try {
-        overlay.style.visibility = 'hidden'
-        await new Promise((resolve: (v?: unknown) => void) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-        const result = await klausApi.feedback.captureScreenshot?.()
-        overlay.style.visibility = ''
-        if (result?.ok && result.attachment) addAttachmentItems([result.attachment])
-        else setError(result?.error || tt('suggestion_screenshot_error') || 'Failed to capture screenshot.')
-      } catch (err) {
-        overlay.style.visibility = ''
-        setError((err as Error | null)?.message || String(err))
-      } finally {
-        overlay.style.visibility = ''
-        ;(addScreenshotBtn as HTMLButtonElement).disabled = false
-        textarea?.focus()
-      }
-    })
-    overlay.querySelector('.klaus-dialog-backdrop')?.addEventListener('click', () => close(null))
-    overlay.querySelector('.klaus-dialog-cancel')?.addEventListener('click', () => close(null))
-    overlay.querySelector('.klaus-dialog-confirm')?.addEventListener('click', submit)
-    document.addEventListener('keydown', onKey, true)
-    setTimeout(() => textarea?.focus(), 0)
+  return openSuggestionDialogModal({
+    getKlausApi: () => klausApi,
+    formatFileSize,
+    fileExtLabel,
   })
 }
 
@@ -22126,210 +20936,21 @@ document.getElementById('sidebar-toggle')?.addEventListener('click', () => {
 })
 
 // User menu
-const USER_SUBMENU_IDS = ['user-menu-lang', 'user-menu-theme', 'user-menu-font']
-let languageSaveRevision = 0
-let resumeNativeForUserSubmenu: (() => void) | null = null
-
-function suspendNativeViewsForUserSubmenu() {
-  if (resumeNativeForUserSubmenu) return
-  const host = window as unknown as Record<string, (() => Promise<void> | void) | undefined>
-  const resumes: Array<() => Promise<void> | void> = []
-  for (const name of ['Browser', 'Canvas', 'Prototype', 'VideoEditing', 'Ppt', 'Design', 'PhotoEditing', 'MotionGraphics', 'EquityResearch', 'NovelStudio']) {
-    const suspend = host[`klausSuspend${name}ForOverlay`]
-    const resume = host[`klausResume${name}AfterOverlay`]
-    if (typeof suspend !== 'function' || typeof resume !== 'function') continue
-    try { void suspend() } catch {}
-    resumes.push(resume)
-  }
-  resumeNativeForUserSubmenu = () => {
-    for (const resume of resumes) {
-      try { void resume() } catch {}
-    }
-  }
-}
-
-function releaseNativeViewsForUserSubmenu() {
-  const release = resumeNativeForUserSubmenu
-  if (!release) return
-  resumeNativeForUserSubmenu = null
-  release()
-}
-
-function closeUserSubmenus() {
-  USER_SUBMENU_IDS.forEach((id: string) => {
-    const submenu = document.getElementById(id)
-    if (!submenu) return
-    submenu.classList.remove('open')
-    submenu.style.left = ''
-    submenu.style.top = ''
-    submenu.style.maxHeight = ''
-    submenu.style.overflowY = ''
-  })
-  releaseNativeViewsForUserSubmenu()
-}
-
-function closeUserMenu() {
-  userMenuOpen = false
-  document.getElementById('user-menu')?.classList.remove('open')
-  // The gear's selected look keys off aria-expanded (styles.css), so it has to
-  // drop with the menu no matter which path closed it.
-  document.getElementById('sidebar-user-settings')?.setAttribute('aria-expanded', 'false')
-  closeUserSubmenus()
-}
-registerOverlay('user-menu', closeUserMenu)
-
-// Submenus are fixed-position siblings of the menu, placed against the anchor
-// row's viewport rect. When a native panel view covers the space to the right
-// of the sidebar (e.g. a maximized Design Canvas, Presentation, or Browser),
-// stack the submenu above #user-menu inside the uncovered region instead of
-// rendering it invisibly behind the native view.
-function positionUserSubmenu(submenu: HTMLElement, anchor: HTMLElement) {
-  submenu.style.maxHeight = ''
-  submenu.style.overflowY = ''
-  submenu.style.left = '0px'
-  submenu.style.top = '0px'
-  const layout = computeUserSubmenuPosition({
-    anchorRect: anchor.getBoundingClientRect(),
-    menuRect: document.getElementById('user-menu')?.getBoundingClientRect() ?? null,
-    submenuSize: { width: submenu.offsetWidth, height: submenu.offsetHeight },
-    viewport: { width: window.innerWidth, height: window.innerHeight },
-    nativeInsetRight: resumeNativeForUserSubmenu ? 0 : readNativeOverlayInsetRight(),
-  })
-  if (layout.suspendNative) suspendNativeViewsForUserSubmenu()
-  submenu.style.left = `${layout.left}px`
-  submenu.style.top = `${layout.top}px`
-  submenu.style.maxHeight = layout.maxHeight !== null ? `${layout.maxHeight}px` : ''
-  submenu.style.overflowY = layout.maxHeight !== null ? 'auto' : ''
-}
-
-function toggleUserSubmenu(id: string) {
-  const submenu = document.getElementById(id)
-  if (!submenu) return null
-  const wasOpen = submenu.classList.contains('open')
-  closeUserSubmenus()
-  if (wasOpen) return null
-  submenu.classList.add('open')
-  return submenu
-}
-
-function initLangSubmenu() {
-  const submenu = document.getElementById('user-menu-lang')
-  if (!submenu) return
-  const checkSvg = klausIcon('check', { cls: 'menu-check' })
-  submenu.innerHTML = `
-    <button class="user-menu-item${window.currentLang === 'en' ? ' active' : ''}" data-lang="en"><span>English</span>${window.currentLang === 'en' ? checkSvg : ''}</button>
-    <button class="user-menu-item${window.currentLang === 'zh' ? ' active' : ''}" data-lang="zh"><span>中文</span>${window.currentLang === 'zh' ? checkSvg : ''}</button>
-  `
-  submenu.addEventListener('click', (e) => {
-    const btn = (e.target as HTMLElement).closest('[data-lang]')
-    if (btn) {
-      const lang = (btn as HTMLElement).dataset.lang
-      if (!lang || lang === window.currentLang) return
-      const previous = window.currentLang || 'zh'
-      const revision = ++languageSaveRevision
-      setLanguage(lang)
-      updateLangSubmenuActive(lang)
-      void Promise.resolve(klausApi?.settings?.kv?.set?.('language', lang)).then((result: any) => {
-        if (result?.ok === false || result?.error) throw new Error(result?.error || tt('preferences_save_failed'))
-      }).catch((error: any) => {
-        if (revision !== languageSaveRevision) return
-        setLanguage(previous)
-        updateLangSubmenuActive(previous)
-        showToast(error?.message || tt('preferences_save_failed'))
-      })
-    }
-  })
-}
-
-function updateLangSubmenuActive(lang: string) {
-  const submenu = document.getElementById('user-menu-lang')
-  if (submenu) {
-    const checkSvg = klausIcon('check', { cls: 'menu-check' })
-    submenu.querySelectorAll<HTMLElement>('[data-lang]').forEach((btn) => {
-      const isActive = btn.dataset.lang === lang
-      btn.classList.toggle('active', isActive)
-      const check = btn.querySelector('.menu-check')
-      if (isActive && !check) btn.innerHTML += checkSvg
-      else if (!isActive && check) check.remove()
-    })
-  }
-}
-
-// Theme submenu — light/dark/system on top, the palettes for the variant that
-// is actually in effect below. A palette is listed only for the variant that
-// has a seed for it, so switching variant re-renders the list.
-function themeChoiceIcon(choice: string) {
-  if (choice === 'dark') {
-    return `${klausIcon('chat-theme-choice')}`
-  }
-  if (choice === 'system') {
-    return `${klausIcon('chat-theme-choice-2')}`
-  }
-  return `${klausIcon('chat-theme-choice-3')}`
-}
-
-async function renderThemeSubmenu() {
-  const submenu = document.getElementById('user-menu-theme')
-  if (!submenu) return
-  const pref = await window.ensureAppearancePreferences?.()
-  const choice = pref.themeChoice
-  const check = klausIcon('check', { cls: 'menu-check' })
-  // Row markers must not reuse `data-theme-choice`: applyTheme writes that
-  // attribute on <html>, so closest() from a row would climb out of the menu
-  // and match the document root.
-  const choices = ['light', 'dark', 'system'].map((item) => `
-    <button class="user-menu-item${item === choice ? ' active' : ''}" data-theme-mode="${item}">${themeChoiceIcon(item)}<span>${tt(item)}</span>${check}</button>`).join('')
-  submenu.innerHTML = choices
-}
-
-async function syncThemeSubmenuActive() {
-  const submenu = document.getElementById('user-menu-theme')
-  if (!submenu) return
-  const pref = await window.ensureAppearancePreferences?.()
-  submenu.querySelectorAll<HTMLElement>('[data-theme-mode]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.themeMode === pref.themeChoice)
-  })
-}
-
-// Font submenu — the two size preferences as steppers, since a popup row has no
-// space for a labelled number field.
-function fontStepperRow(field: string, label: string) {
-  return `<div class="user-menu-row" data-font-row="${field}">
-    <span>${escapeHtml(label)}</span>
-    <span class="font-stepper">
-      <button type="button" data-font-field="${field}" data-font-step="-1" aria-label="-">${klausIcon('minus')}</button>
-      <span class="font-stepper-value"></span>
-      <button type="button" data-font-field="${field}" data-font-step="1" aria-label="+">${klausIcon('plus')}</button>
-    </span>
-  </div>`
-}
-
-async function renderFontSubmenu() {
-  const submenu = document.getElementById('user-menu-font')
-  if (!submenu) return
-  submenu.innerHTML = [
-    fontStepperRow('uiFontSize', tt('appearance_ui_font_size')),
-    fontStepperRow('codeFontSize', tt('appearance_code_font_size')),
-  ].join('')
-  await syncFontSubmenu()
-}
-
-// Values and bound states are written into the existing rows: stepping twice in
-// a row must keep working, which a re-render of the pressed button would break.
-async function syncFontSubmenu() {
-  const submenu = document.getElementById('user-menu-font')
-  if (!submenu) return
-  const pref = await window.ensureAppearancePreferences?.()
-  submenu.querySelectorAll<HTMLElement>('[data-font-row]').forEach((row) => {
-    const spec = window.KLAUS_APPEARANCE_FONT_FIELDS![row.dataset.fontRow!]
-    const value = pref[row.dataset.fontRow!]
-    const valueEl = row.querySelector('.font-stepper-value')
-    if (valueEl) valueEl.textContent = String(value)
-    row.querySelectorAll<HTMLButtonElement>('[data-font-step]').forEach((btn) => {
-      btn.disabled = Number(btn.dataset.fontStep) < 0 ? value <= spec.min : value >= spec.max
-    })
-  })
-}
+const userMenuSubmenus = createUserMenuSubmenusController({
+  getKlausApi: () => klausApi,
+})
+const {
+  closeUserSubmenus,
+  closeUserMenu,
+  positionUserSubmenu,
+  toggleUserSubmenu,
+  initLangSubmenu,
+  updateLangSubmenuActive,
+  renderThemeSubmenu,
+  syncThemeSubmenuActive,
+  renderFontSubmenu,
+  syncFontSubmenu,
+} = userMenuSubmenus
 
 document.getElementById('sidebar-profile')?.addEventListener('click', () => {
   closeUserMenu()
@@ -22339,10 +20960,10 @@ document.getElementById('sidebar-profile')?.addEventListener('click', () => {
 // The gear retains the account and application settings menu.
 document.getElementById('sidebar-user-settings')?.addEventListener('click', (e) => {
   e.stopPropagation()
-  if (userMenuOpen) {
+  if (userMenuSubmenus.isUserMenuOpen()) {
     closeUserMenu()
   } else {
-    userMenuOpen = true
+    userMenuSubmenus.setUserMenuOpen(true)
     claimOverlay('user-menu')
     document.getElementById('user-menu')?.classList.add('open')
     ;(e.currentTarget as HTMLElement).setAttribute('aria-expanded', 'true')
@@ -22351,513 +20972,16 @@ document.getElementById('sidebar-user-settings')?.addEventListener('click', (e) 
 
 // The quota popover follows this conversation's persisted model source.
 // A new-chat draft uses the source selected for the next conversation.
-function usageWindowLabel(win: { label?: string; id?: string; usedPercent?: number; qualifyWindow?: boolean }) {
-  // 显式 label（如 Codex 附加限额的模型名）优先于 id 的 i18n 映射；
-  // 同一附加模型同时携带多档周期时追加窗口名区分。
-  if (win.label) {
-    if (win.qualifyWindow && win.id && win.id !== 'window') {
-      const windowKey = `usage_window_${win.id}`
-      const windowLabel = tt(windowKey)
-      if (windowLabel !== windowKey) return `${win.label} · ${windowLabel}`
-    }
-    return win.label
-  }
-  const key = `usage_window_${win.id}`
-  const label = tt(key)
-  if (label !== key) return label
-  // A plan entitlement this build has no name for still reads as an
-  // entitlement, never as the raw code the service uses internally.
-  if ((win.id || '').startsWith('tokenplan_')) return tt('usage_window_plan_entitlement')
-  return tt('usage_window_generic')
-}
-
-function usageFormatTime(ms: number | undefined) {
-  if (ms === undefined || !Number.isFinite(ms)) return ''
-  try {
-    return new Date(ms).toLocaleString(window.currentLang === 'zh' ? 'zh-CN' : 'en-US', {
-      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-    })
-  } catch { return '' }
-}
-
-/** Localize a service window token such as `5h` into the label's own unit words. */
-function usageLocalizedDuration(token: string | undefined) {
-  const parsed = /^(\d+)([smhd])$/.exec(token || '')
-  if (!parsed) return token || ''
-  const zh = window.currentLang === 'zh'
-  const units: Record<string, [string, string]> = { s: ['s', '秒'], m: ['m', '分钟'], h: ['h', '小时'], d: ['d', '天'] }
-  const unit = units[parsed[2]!]!
-  return zh ? `${parsed[1]} ${unit[1]}` : `${parsed[1]}${unit[0]}`
-}
-
-/** Countdown to a window reset, floored to whole minutes and capped at two units. */
-function usageFormatCountdown(ms: number | undefined, now = Date.now()) {
-  if (ms === undefined || !Number.isFinite(ms)) return ''
-  const total = Math.floor(Math.max(0, ms - now) / 60000)
-  const days = Math.floor(total / 1440), hours = Math.floor((total % 1440) / 60), mins = total % 60
-  const zh = window.currentLang === 'zh'
-  const unit = (value: number, en: string, zhUnit: string) => zh ? `${value} ${zhUnit}` : `${value}${en}`
-  const text = days > 0 && hours > 0 ? `${unit(days, 'd', '天')} ${unit(hours, 'h', '小时')}`
-    : days > 0 ? unit(days, 'd', '天')
-      : hours > 0 && mins > 0 ? `${unit(hours, 'h', '小时')} ${unit(mins, 'm', '分钟')}`
-        : hours > 0 ? unit(hours, 'h', '小时')
-          : mins > 0 ? unit(mins, 'm', '分钟') : ''
-  if (!text) return tt('usage_resets_lt_minute')
-  return tt('usage_resets_in').replace('{duration}', text)
-}
-
-/** Shared-pool windows name their window kind; anything else keeps its reported label. */
-function antigravityWindowLabel(win: { windowKind?: string; windowToken?: string; label?: string; id?: string; usedPercent?: number }) {
-  if (win.windowKind === 'weekly') return tt('usage_window_weekly_limit')
-  if (win.windowKind === 'daily') return tt('usage_window_daily_limit')
-  if (win.windowKind === 'duration') return tt('usage_window_duration_limit').replace('{duration}', usageLocalizedDuration(win.windowToken))
-  return usageWindowLabel(win)
-}
-
-function renderUsageBarRow(label: string, valueText: string, usedPercent: number, options?: { fillClass?: string; labelSub?: string }) {
-  const usedPct = Math.min(100, Math.max(0, Number(usedPercent) || 0))
-  const remainingPct = 100 - usedPct
-  const fillClass = options?.fillClass !== undefined ? options.fillClass : (usedPct >= 90 ? 'high' : '')
-  const sub = options?.labelSub ? `<span class="usage-row-sub">${escapeHtml(options.labelSub)}</span>` : ''
-  return `
-    <div class="usage-row">
-      <div class="usage-row-top">
-        <span class="usage-row-label">${escapeHtml(label)}${sub}</span>
-        <span class="usage-row-value">${escapeHtml(valueText)}</span>
-      </div>
-      <div class="usage-bar"><div class="usage-bar-fill${fillClass ? ` ${fillClass}` : ''}" style="width:${remainingPct}%"></div></div>
-    </div>`
-}
-
-function renderUsageWindows(data: { windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }> }) {
-  const windows = Array.isArray(data.windows) ? data.windows : []
-  if (!windows.length) return `<div class="usage-empty">${escapeHtml(tt('usage_no_windows'))}</div>`
-  return windows.map((win: { usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }) => {
-    const usedPct = Math.min(100, Math.max(0, Number(win.usedPercent) || 0))
-    // The bar fill is remaining allowance, so the number beside it must say
-    // remaining too; mixing the two readings in one row is what confused users.
-    const parts = [`${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`]
-    const reset = usageFormatTime(win.resetsAt)
-    if (reset) parts.push(`${tt('usage_resets')} ${reset}`)
-    return renderUsageBarRow(usageWindowLabel(win), parts.join(' · '), usedPct)
-  }).join('')
-}
-
-function renderUsageCredits(labelKey: string, credits: { used?: number; total?: number; remaining?: number; unit?: string; usedPercent?: number } | null | undefined) {
-  if (!credits) return ''
-  const total = typeof credits.total === 'number' && Number.isFinite(credits.total) && credits.total > 0 ? credits.total : undefined
-  const reportedRemaining = typeof credits.remaining === 'number' && Number.isFinite(credits.remaining) && credits.remaining >= 0 ? credits.remaining : undefined
-  const unit = credits.unit ? ` ${credits.unit}` : ''
-  if (total === undefined) {
-    if (reportedRemaining === undefined) return ''
-    const fmtBalance = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 })
-    const value = `${fmtBalance(reportedRemaining)}${unit} ${tt('usage_remaining')}`
-    return `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(tt(labelKey))}</span><span class="usage-row-value">${escapeHtml(value)}</span></div></div>`
-  }
-  const fmt = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 })
-  const remaining = reportedRemaining ?? Math.max(0, total - Number(credits.used ?? 0))
-  const usedPct = Math.min(100, Math.max(0, typeof credits.usedPercent === 'number' && Number.isFinite(credits.usedPercent)
-    ? credits.usedPercent
-    : (total - remaining) / total * 100))
-  const value = `${fmt(remaining)} / ${fmt(total)}${unit} · ${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`
-  return renderUsageBarRow(tt(labelKey), value, usedPct)
-}
-
-
-function renderAntigravityUsageWindows(data: { windows?: Array<{ usedPercent?: number; remaining?: number | string; total?: number | string; used?: number | string; unit?: string; expiresAt?: number; resetsAt?: number; label?: string; id?: string; disabled?: boolean; unlimited?: boolean; description?: string; groupDescription?: string; groupLabel?: string; windowKind?: string; windowToken?: string; resetNotice?: boolean }> }, showLimits = false) {
-  const windows = Array.isArray(data.windows) ? data.windows : []
-  if (!windows.length) return `<div class="usage-empty">${escapeHtml(tt('usage_no_windows'))}</div>`
-  let html = ''
-  let lastGroup: string | undefined
-  for (const win of windows) {
-    const group = typeof win.groupLabel === 'string' && win.groupLabel.trim() ? win.groupLabel.trim() : undefined
-    if (group !== lastGroup) {
-      if (group !== undefined) html += `<div class="usage-group-head">${escapeHtml(group)}</div>`
-      lastGroup = group
-    }
-    const pooled = win.windowKind !== undefined
-    const usedPct = typeof win.usedPercent === 'number' && Number.isFinite(win.usedPercent) ? Math.min(100, Math.max(0, win.usedPercent)) : undefined
-    // The bar fill is remaining allowance, so the number beside it must say
-    // remaining too; mixing the two readings in one row is what confused users.
-    const formatAmount = (value: unknown): string | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value.toLocaleString()
-      : typeof value === 'string' && /^\d{1,19}$/.test(value) ? BigInt(value).toLocaleString() : undefined
-    const nativeRemaining = showLimits ? formatAmount(win.remaining) : undefined
-    const parts = win.disabled === true ? [tt('usage_account_restricted')]
-      : showLimits && win.unlimited === true ? [tt('usage_unlimited')]
-      : usedPct !== undefined ? [`${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`]
-        : nativeRemaining !== undefined ? [`${nativeRemaining} ${win.unit || ''} ${tt('usage_remaining')}`.replace(/\s+/g, ' ').trim()]
-          : typeof win.remaining === 'number' && Number.isFinite(win.remaining) ? [`${win.remaining.toLocaleString()} ${tt('usage_remaining')}`] : [tt('usage_quota_unknown')]
-    if (showLimits && formatAmount(win.total) !== undefined) parts.push(`${tt('trae_usage_limit')}: ${formatAmount(win.total)} ${win.unit || ''}`.trim())
-    const expiry = showLimits ? usageFormatTime(win.expiresAt) : ''
-    if (expiry) parts.push(`${tt('usage_expires')} ${expiry}`)
-    // A pooled window carries its reset as a countdown under the title only when
-    // the service attaches a reset notice to the bucket; untouched windows may
-    // still carry one, and silent buckets stay silent.
-    const countdown = pooled && win.resetNotice === true && win.disabled !== true ? usageFormatCountdown(win.resetsAt) : ''
-    const reset = pooled ? '' : usageFormatTime(win.resetsAt)
-    if (reset) parts.push(`${tt('usage_resets')} ${reset}`)
-    const label = pooled ? antigravityWindowLabel(win) : usageWindowLabel(win)
-    const remainingPct = usedPct !== undefined ? 100 - usedPct : undefined
-    const fillClass = pooled && remainingPct !== undefined ? (remainingPct < 10 ? 'high' : remainingPct < 25 ? 'warn' : '') : undefined
-    const row = usedPct !== undefined && win.disabled !== true && !(showLimits && win.unlimited === true) ? renderUsageBarRow(label, parts.join(' · '), usedPct, { fillClass, labelSub: countdown || undefined })
-      : `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(label)}</span><span class="usage-row-value">${escapeHtml(parts.join(' · '))}</span></div></div>`
-    const description = [win.groupDescription, win.description].filter(Boolean).join(' · ')
-    html += row + (description ? `<div class="usage-meta">${escapeHtml(description)}</div>` : '')
-  }
-  return html
-}
-
-function renderAntigravityUsageCredits(labelKey: string, credits: { used?: number | string; total?: number | string; remaining?: number | string; unit?: string; usedPercent?: number; pools?: Array<{ creditType?: string; creditAmount: string; minimumCreditAmountForUsage?: string }> } | null | undefined, showAmounts = false) {
-  if (!credits) return ''
-  if (showAmounts) {
-    const formatAmount = (value: unknown): string | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString()
-      : typeof value === 'string' && /^\d{1,19}$/.test(value) && BigInt(value) <= 9223372036854775807n ? BigInt(value).toLocaleString() : undefined
-    const parts = ([['remaining', 'usage_remaining'], ['used', 'usage_used'], ['total', 'trae_usage_limit']] as const).flatMap(([field, label]) => {
-      const amount = formatAmount(credits[field])
-      return amount === undefined ? [] : [`${tt(label)}: ${amount} ${credits.unit || ''}`.trim()]
-    })
-    return parts.length ? `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(tt(labelKey))}</span><span class="usage-row-value">${escapeHtml(parts.join(' · '))}</span></div></div>` : ''
-  }
-  if (credits.pools?.length) return credits.pools.map(pool => {
-    const label = pool.creditType === 'GOOGLE_ONE_AI' ? 'Google One AI' : tt(labelKey)
-    const amount = BigInt(pool.creditAmount).toLocaleString()
-    const minimum = pool.minimumCreditAmountForUsage === undefined ? '' : ` · ${tt('usage_credit_minimum')} ${BigInt(pool.minimumCreditAmountForUsage).toLocaleString()}`
-    return `<div class="usage-meta">${escapeHtml(label)}: ${escapeHtml(amount)} ${escapeHtml(tt('usage_remaining'))}${escapeHtml(minimum)}</div>`
-  }).join('')
-  const fmt = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 })
-  const total = typeof credits.total === 'number' && Number.isFinite(credits.total) && credits.total > 0 ? credits.total : undefined
-  const reported = typeof credits.remaining === 'number' && Number.isFinite(credits.remaining) && credits.remaining >= 0 ? credits.remaining : undefined
-  const remaining = reported ?? Math.max(0, (total ?? 0) - Number(credits.used ?? 0))
-  if (total === undefined) return `<div class="usage-meta">${escapeHtml(tt(labelKey))}: ${fmt(remaining)} ${escapeHtml(credits.unit || '')} ${escapeHtml(tt('usage_remaining'))}</div>`
-  const usedPct = Math.min(100, Math.max(0, typeof credits.usedPercent === 'number' ? credits.usedPercent : (total - remaining) / total * 100))
-  const value = `${fmt(remaining)} / ${fmt(total)} ${credits.unit ?? ''} · ${100 - Math.round(usedPct)}% ${tt('usage_remaining')}`
-  return renderUsageBarRow(tt(labelKey), value, usedPct)
-}
-
-function renderKiroUsageWindows(data: { windows?: Array<{ id?: string; label?: string; remaining?: number; total?: number; used?: number; usedPercent?: number; resetsAt?: number }> }) {
-  const rows = Array.isArray(data.windows) ? data.windows : []
-  if (!rows.length) return `<div class="usage-empty">${escapeHtml(tt('usage_no_windows'))}</div>`
-  const format = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 })
-  return rows.map(row => {
-    const labelKey = row.id?.endsWith('-monthly') ? 'kiro_usage_monthly'
-      : row.id?.endsWith('-trial') ? 'kiro_usage_trial'
-        : row.id?.includes('-prepaid-') ? 'kiro_usage_prepaid' : undefined
-    const label = labelKey ? tt(labelKey) : row.label || tt('kiro_usage_bonus')
-    const remaining = typeof row.remaining === 'number' && Number.isFinite(row.remaining) && row.remaining >= 0 ? format(row.remaining) : undefined
-    const total = typeof row.total === 'number' && Number.isFinite(row.total) && row.total > 0 ? format(row.total) : undefined
-    const parts = [remaining !== undefined
-      ? `${remaining}${total !== undefined ? ` / ${total}` : ''} ${tt('kiro_usage_unit')} ${tt('usage_remaining')}`
-      : total !== undefined ? `${tt('trae_usage_limit')}: ${total} ${tt('kiro_usage_unit')}` : tt('usage_quota_unknown')]
-    const reset = usageFormatTime(row.resetsAt)
-    if (reset) parts.push(`${tt('usage_resets')} ${reset}`)
-    if (typeof row.usedPercent === 'number') return renderUsageBarRow(label, parts.join(' · '), row.usedPercent)
-    return `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(label)}</span><span class="usage-row-value">${escapeHtml(parts.join(' · '))}</span></div></div>`
-  }).join('')
-}
-
-function renderTraeUsageCredits(credits: { remaining?: number | string; unlimited?: boolean } | null | undefined) {
-  const amount = credits?.remaining
-  const value = credits?.unlimited === true ? tt('usage_unlimited')
-    : typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 && amount <= Number.MAX_SAFE_INTEGER
-      ? amount.toLocaleString(undefined, { maximumFractionDigits: 2 })
-      : typeof amount === 'string' && /^\d{1,19}$/.test(amount) && BigInt(amount) <= 9223372036854775807n
-        ? BigInt(amount).toLocaleString() : tt('usage_quota_unknown')
-  return `<div class="usage-row"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(tt('trae_usage_available'))}</span><span class="usage-row-value">${escapeHtml(value)}</span></div></div>`
-}
-
-type ExtraCreditUsage = { billing: 'extraCredits'; enabled?: boolean; monthlyLimit?: number; usedCredits?: number }
-
-function renderUsageExtra(extraUsage: ExtraCreditUsage | undefined) {
-  if (extraUsage?.billing !== 'extraCredits') return ''
-  const format = (value: number) => value.toLocaleString(window.currentLang === 'zh' ? 'zh-CN' : 'en-US', { maximumSignificantDigits: 21 })
-  const amounts = ([
-    ['usage_extra_used', extraUsage.usedCredits],
-    ['usage_extra_monthly_limit', extraUsage.monthlyLimit],
-  ] as const).flatMap(([key, value]) => typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? [`${tt(key)}: ${format(value)} ${tt('usage_extra_credit_unit')}`] : [])
-  const status = typeof extraUsage.enabled === 'boolean'
-    ? `<span class="usage-row-value">${escapeHtml(tt(extraUsage.enabled ? 'usage_extra_enabled' : 'usage_extra_disabled'))}</span>` : ''
-  return `<div class="usage-extra" style="margin-top:10px"><div class="usage-row-top"><span class="usage-row-label">${escapeHtml(tt('usage_extra_title'))}</span>${status}</div>`
-    + (amounts.length ? `<div class="usage-meta">${escapeHtml(amounts.join(' · '))}</div>` : '')
-    + `<div class="usage-meta">${escapeHtml(tt('usage_extra_billing'))}</div></div>`
-}
-
-function claudeUsageErrorText(error: string) {
-  if (error === 'Claude login needs renewal; sign in again' || error === 'Usage request failed (HTTP 401)') return tt('usage_claude_login_required')
-  if (error === 'Usage request failed (HTTP 429)') return tt('usage_claude_rate_limited')
-  return error
-}
-
-function renderUsageProvider(name: string, data: { error?: string; plan?: string; state?: string } | null | undefined, bodyHtml: string) {
-  // 只展示源名 + 套餐档位；账号邮箱不在浮层里重复展示。
-  const plan = data?.plan
-    ? `<span class="usage-plan-badge">${escapeHtml(String(data.plan))}</span>` : ''
-  let body = bodyHtml
-  if (data?.state === 'signed_out' && !bodyHtml) {
-    body = `<div class="usage-empty">${escapeHtml(tt('usage_signed_out'))}</div>`
-  } else if (data?.state === 'error' && !bodyHtml) {
-    body = `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))}${data?.error ? ` · ${escapeHtml(String(data.error).slice(0, 160))}` : ''}</div>`
-  }
-  return `
-    <div class="usage-provider">
-      <div class="usage-provider-head">
-        <span class="usage-provider-name">${escapeHtml(name)}</span>
-        ${plan}
-      </div>
-      ${body}
-    </div>`
-}
-
-const USAGE_MODE_PROVIDER_KEYS = {
-  subscription: 'usage_provider_claude',
-  codex: 'usage_provider_codex',
-  cursor: 'usage_provider_cursor',
-  qoder: 'usage_provider_qoder',
-  qwenwork: 'usage_provider_qwenwork',
-  workbuddy: 'usage_provider_workbuddy',
-  antigravity: 'usage_provider_antigravity',
-  trae: 'usage_provider_trae',
-  kiro: 'usage_provider_kiro',
-  kimi: 'usage_provider_kimi',
-  bailian: 'usage_provider_bailian',
-  minimax: 'usage_provider_minimax',
-  zhipu: 'usage_provider_zhipu',
-  ark: 'usage_provider_ark',
-  custom: 'usage_provider_byok',
-}
-const USAGE_PRESET_MODE_NAMES = { deepseek: 'DeepSeek', qwen: 'Qwen' }
-
-function renderUsageSnapshot(snapshot: { mode: string; provider?: { state?: string; error?: string; plan?: string; subscriptionState?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }>; extraUsage?: ExtraCreditUsage; credits?: { used?: number; total?: number; remaining?: number; unlimited?: boolean; unit?: string; usedPercent?: number }; unlimited?: boolean; quotaAvailable?: boolean; expiresAt?: number; resetsAt?: number; models?: Array<{ name?: string; model?: string; provider?: string }>; accounts?: Array<{ id?: string; label?: string; isCurrent?: boolean; state?: string; error?: string; plan?: string; windows?: Array<{ usedPercent: number; resetsAt?: number; label?: string; id?: string; qualifyWindow?: boolean }>; extraUsage?: ExtraCreditUsage }> } }) {
-  const mode = snapshot.mode
-  const provider = snapshot.provider || { state: 'error', error: 'empty snapshot' }
-  let data = mode === 'cursor' && provider.error ? { ...provider, error: cursorErrorText(provider.error, tt) } : provider
-  if (mode === 'subscription' && data.error) data = { ...data, error: claudeUsageErrorText(data.error) }
-  if (mode === 'kiro' && data.error) data = { ...data, error: knownKiroAuthErrorText(data.error, tt) || data.error }
-  if (mode === 'antigravity' && data.error) data = { ...data, error: knownAntigravityErrorText(data.error, tt) || data.error }
-  if (mode === 'qwenwork' && data.error) {
-    const key = ({
-      qwenwork_login_expired: 'usage_qwenwork_login_required',
-      qwenwork_refresh_failed: 'usage_qwenwork_refresh_failed',
-      qwenwork_credential_changed: 'usage_qwenwork_credential_changed',
-      qwenwork_credential_write_failed: 'usage_qwenwork_credential_write_failed',
-    } as Record<string, string>)[data.error]
-    if (key) data = { ...data, error: tt(key) }
-  }
-  const nameKey = (USAGE_MODE_PROVIDER_KEYS as Record<string, string>)[mode]
-  const name = nameKey ? tt(nameKey) : ((USAGE_PRESET_MODE_NAMES as Record<string, string>)[mode] || mode)
-  let body = ''
-  const hasQueuedAccounts = (mode === 'subscription' || mode === 'antigravity') && Array.isArray(data.accounts) && data.accounts.length > 0
-  if (data.state === 'ok' || hasQueuedAccounts) {
-    if (mode === 'subscription' && Array.isArray(data.accounts) && data.accounts.length > 0) {
-      // A subscription login can carry a queue of accounts; each one keeps its
-      // own allowance window, so the popover shows one block per account and
-      // marks the one requests actually authenticate with.
-      body = data.accounts.map((row, index) => {
-        const label = escapeHtml(formatPrivacyAccountLabel(String(row.label || ''), tt('usage_provider_claude'), index))
-        const current = row.isCurrent ? `<span class="usage-plan-badge">${escapeHtml(tt('usage_account_current'))}</span>` : ''
-        const inner = row.state === 'error'
-          ? `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))}${row.error ? ` · ${escapeHtml(claudeUsageErrorText(String(row.error)).slice(0, 320))}` : ''}</div>`
-          : renderUsageWindows(row) + renderUsageExtra(row.extraUsage)
-        const gap = index > 0 ? ' style="margin-top:10px"' : ''
-        return `<div class="usage-account"${gap}><div class="usage-provider-head"><span class="usage-provider-name">${label}</span>${current}</div>${inner}</div>`
-      }).join('')
-    } else if (mode === 'antigravity' && Array.isArray(data.accounts) && data.accounts.length > 0) {
-      body = data.accounts.map((row: any, index: number) => {
-        const label = escapeHtml(formatPrivacyAccountLabel(String(row.label || ''), tt('antigravity_account_fallback'), index))
-        const rowPlan = row.plan ? `<span class="usage-plan-badge">${escapeHtml(String(row.plan))}</span>` : ''
-        const current = row.isCurrent ? `<span class="usage-plan-badge">${escapeHtml(tt('usage_account_current'))}</span>` : ''
-        const inner = row.state === 'error'
-          ? `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))}${row.error ? ` · ${escapeHtml(String(knownAntigravityErrorText(String(row.error), tt) || row.error).slice(0, 320))}` : ''}</div>`
-          : renderAntigravityUsageWindows(row) + (row.credits ? renderAntigravityUsageCredits('usage_qoder_personal', row.credits) : '')
-        const gap = index > 0 ? ' style="margin-top:10px"' : ''
-        return `<div class="usage-account"${gap}><div class="usage-provider-head"><span class="usage-provider-name">${label}</span>${rowPlan}${current}</div>${inner}</div>`
-      }).join('')
-    } else if (mode === 'kiro') {
-      body = renderKiroUsageWindows(data)
-    } else if (mode === 'trae') {
-      body = renderTraeUsageCredits(data.credits)
-    } else if (mode === 'antigravity') {
-      body = renderAntigravityUsageWindows(data)
-      if (data.credits) body += renderAntigravityUsageCredits('usage_qoder_personal', data.credits)
-    } else if (mode === 'subscription' || mode === 'codex' || mode === 'cursor' || mode === 'kimi' || mode === 'minimax') {
-      // Kimi and M Plan answer in the same window shape: one bar per allowance,
-      // each with its own reset. Their ratios are already projected onto usedPercent
-      // by the host, so this is the same read the two rate-limited sources use.
-      body = renderUsageWindows(data)
-      if (mode === 'subscription') body += renderUsageExtra(data.extraUsage)
-      // M Plan is one shared allowance across every modality, and which window a
-      // task draws on depends on the modality — video is weekly only. When the plan
-      // reports no window at all, say what the allowance covers rather than reading
-      // as a fetch that failed.
-      if (mode === 'minimax' && data.quotaAvailable === false) {
-        body = `<div class="usage-empty">${escapeHtml(tt('minimax_usage_console_hint'))}</div>`
-      } else if (mode === 'minimax') {
-        body += `<div class="usage-meta">${escapeHtml(tt('minimax_usage_console_hint'))}</div>`
-      }
-    } else if (mode === 'qoder' || mode === 'qwenwork' || mode === 'workbuddy') {
-      body = renderUsageCredits('usage_qoder_personal', data.credits)
-        + renderUsageCredits('usage_qoder_org', (data as { orgCredits?: { used?: number; total?: number; remaining?: number; unit?: string; usedPercent?: number } }).orgCredits)
-      // An enterprise account with no limit reports the plan and no pool: drawing
-      // a bar out of a -1 total would be nonsense, and "no usage window" would
-      // read as a failure to fetch.
-      if (!body) {
-        body = data.unlimited === true
-          ? `<div class="usage-empty">${escapeHtml(tt('usage_unlimited'))}</div>`
-          : `<div class="usage-empty">${escapeHtml(tt('usage_no_windows'))}</div>`
-      }
-      const expires = usageFormatTime(data.expiresAt)
-      if (expires) body += `<div class="usage-meta">${escapeHtml(tt('usage_expires'))} ${escapeHtml(expires)}</div>`
-    } else if (mode === 'custom') {
-      body = (data.models || []).map((m: { name?: string; model?: string; provider?: string; costUsd?: number }) => `
-        <div class="usage-byok-item">
-          <span class="usage-byok-name">${escapeHtml(m.name || m.model)}</span>
-          <span class="usage-byok-model">${escapeHtml(m.provider)} · ${escapeHtml(m.model)}</span>
-        </div>`).join('')
-        + `<div class="usage-meta">${escapeHtml(tt('usage_byok_metered'))}</div>`
-    } else if (mode === 'bailian') {
-      // Token Plan is a fixed monthly Credits pool, NOT pay-as-you-go. The plan
-      // key alone reaches no quota route, but a stored console session unlocks
-      // the console's own gateway, and then the host projects the pool as rate
-      // windows — so with windows this draws the same bar the Codex and Kimi
-      // gauges draw, and without them it says where the allowance actually
-      // lives instead of falling through to the BYO wording below, which would
-      // wrongly claim the user is billed per token.
-      body = data.windows && data.windows.length
-        ? renderUsageWindows(data)
-        : data.subscriptionState === 'expired' || data.subscriptionState === 'invalid_key'
-          ? `<div class="usage-empty">${escapeHtml(tt(data.subscriptionState === 'expired' ? 'bailian_subscription_expired' : 'bailian_key_invalid'))}</div>`
-          : `<div class="usage-empty">${escapeHtml(tt('bailian_usage_console_hint'))}</div>`
-    } else if (mode === 'zhipu') {
-      // Coding Plan meters credits against a rolling five-hour allowance and a
-      // weekly one, not per token. The engine reads both from the console's
-      // monitor route with the plan key, so with windows this draws the same bar
-      // the Codex and Kimi gauges draw; a connected plan whose read answered no
-      // window says where the allowance lives instead of falling through to the
-      // BYO wording, which would wrongly claim the user is billed per token.
-      body = data.windows && data.windows.length
-        ? renderUsageWindows(data)
-        : `<div class="usage-empty">${escapeHtml(tt('zhipu_usage_console_hint'))}</div>`
-    } else if (mode === 'ark') {
-      // Coding Plan's allowance is not readable with the plan key: measured with a
-      // live key, every candidate allowance route on the coding gateway answers 404,
-      // and the service's published usage APIs are control-plane actions wanting an
-      // account signature or a console session. The engine still probes those routes
-      // and projects windows if one ever answers, so draw them when present; until
-      // then this says where the allowance lives rather than falling through to the
-      // BYO wording, which would wrongly claim the user is billed per token.
-      body = data.windows && data.windows.length
-        ? renderUsageWindows(data)
-        : `<div class="usage-empty">${escapeHtml(tt('ark_usage_console_hint'))}</div>`
-    } else {
-      // 预置 key 型订阅（DeepSeek / ...）：上游按量计费，无额度接口。
-      body = `<div class="usage-empty">${escapeHtml(tt('usage_byok_metered'))}</div>`
-    }
-  }
-  return renderUsageProvider(name, mode === 'antigravity' && hasQueuedAccounts ? { ...data, plan: undefined } : data, body)
-}
-
-type UsageSnapshotPayload = Parameters<typeof renderUsageSnapshot>[0]
-const usageSnapshotCache = createUsageSnapshotCache<UsageSnapshotPayload>(typeof localStorage !== 'undefined' ? localStorage : null)
-const sessionUsageModes = new Map<string, string>()
-
-function usageSessionModeKey(sessionId: string | null | undefined, scope: string): string {
-  return `${scope}::${sessionId || ''}`
-}
-
-function resolveExpectedUsageMode(sessionId: string | null | undefined, scope: string): string | null {
-  const key = sessionId || ''
-  if (
-    composerPreferencesSnapshot
-    && (composerPreferencesSnapshot.sessionId || '') === key
-    && (composerPreferencesSnapshot.hostId || '') === scope
-    && composerPreferencesSnapshot.source
-  ) {
-    return composerPreferencesSnapshot.source
-  }
-  return sessionUsageModes.get(usageSessionModeKey(sessionId, scope)) ?? null
-}
-
-async function loadUsageDashboardInto(body: HTMLElement, popover?: HTMLElement | null, reason: UsageLoadReason = 'open') {
-  const sessionId = window.currentSessionId
-  const scope = currentComposerHostId(sessionId) || ''
-  const refreshBtn = (popover ?? body.closest('.usage-popover'))?.querySelector<HTMLElement>('[data-refresh]') ?? null
-  await driveUsageDashboardLoad({
-    body,
-    refreshBtn,
-    sessionId,
-    currentSessionId: () => window.currentSessionId,
-    scope,
-    currentScope: () => currentComposerHostId(window.currentSessionId) || '',
-    expectedMode: resolveExpectedUsageMode(sessionId, scope),
-    reason,
-    cache: usageSnapshotCache,
-    fetchSnapshot: (sid, opts) => klausApi.usage?.subscriptions?.(sid, opts),
-    renderSnapshot: renderUsageSnapshot,
-    renderLoading: () => (window as { klsLoading?: { render: () => string } }).klsLoading!.render(),
-    renderError: message => `<div class="usage-empty usage-error-text">${escapeHtml(tt('usage_error'))} · ${escapeHtml(message)}</div>`,
-    onResolvedMode: (sid, mode, resolvedScope) => { sessionUsageModes.set(usageSessionModeKey(sid, resolvedScope), mode) },
-  })
-}
+const usageDashboard = createUsageDashboardController({
+  getComposerPreferencesSnapshot: () => composerPreferencesSnapshot,
+  currentComposerHostId,
+  uncoveredViewportRight,
+  fetchSubscriptionsUsage: (sid, opts) => klausApi.subscriptions.usage(sid, opts),
+  onAppPreferencesChanged: cb => klausApi.app?.onPreferencesChanged?.(cb),
+})
 
 function openUsageDashboard(anchorBtn: HTMLElement) {
-  const existing = document.querySelector('.usage-popover')
-  if (existing) { existing.dispatchEvent(new CustomEvent('usage:close')); return }
-  const pop = document.createElement('div')
-  pop.className = 'usage-popover'
-  pop.setAttribute('role', 'dialog')
-  pop.setAttribute('aria-label', tt('usage_dashboard_aria'))
-  const rect = anchorBtn.getBoundingClientRect()
-  const popoverLeft = Math.max(8, Math.round(rect.right + 12))
-  if (popoverLeft + 340 > uncoveredViewportRight() - 8) {
-    pop.setAttribute('data-klaus-native-suspend', 'true')
-  }
-  pop.innerHTML = `
-    <div class="usage-popover-head">
-      <span class="usage-popover-title">${escapeHtml(tt('usage_dashboard_title'))}</span>
-      <button class="usage-popover-refresh" data-refresh aria-label="${escapeHtml(tt('usage_refresh'))}">
-        ${klausIcon('refresh', { size: 14 })}
-      </button>
-    </div>
-    <div class="usage-popover-body" id="usage-popover-body"></div>`
-  document.body.appendChild(pop)
-  anchorBtn.setAttribute('aria-expanded', 'true')
-  // Dock directly to the right of the primary-rail gauge button so the rail
-  // stays visible and the popover aligns with the user menu's x-origin.
-  pop.style.bottom = `${Math.max(10, Math.round(window.innerHeight - rect.bottom))}px`
-  pop.style.left = `${popoverLeft}px`
-  const body = pop.querySelector('#usage-popover-body') as HTMLElement
-  const onAuthChange = () => { void loadUsageDashboardInto(body, pop, 'auth-change') }
-  const onSessionChange = () => { void loadUsageDashboardInto(body, pop, 'session-change') }
-  const unsubscribePreferences = klausApi.on.appPreferencesChanged?.(({ key }: { key?: string }) => {
-    if (key === 'auth_mode' || key === PRIVACY_MODE_KEY) onAuthChange()
-    else if (key === 'composer.main_model') onSessionChange()
-  })
-  const close = () => {
-    unregisterOverlay('usage-popover')
-    pop.remove()
-    // Selected look keys off aria-expanded (styles.css); clear it on every
-    // close path, including the toggle-out branch below.
-    anchorBtn.setAttribute('aria-expanded', 'false')
-    document.removeEventListener('keydown', onKey)
-    document.removeEventListener('click', onDocClick)
-    window.removeEventListener('klaus:auth-mode-changed', onAuthChange)
-    window.removeEventListener('klaus:privacy-mode-change', onAuthChange)
-    window.removeEventListener('klaus:session-change', onSessionChange)
-    window.removeEventListener('klaus:draft-device-changed', onSessionChange)
-    unsubscribePreferences?.()
-  }
-  registerOverlay('usage-popover', close)
-  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
-  const onDocClick = (e: MouseEvent) => { if (!pop.contains(e.target as Node) && e.target !== anchorBtn && !anchorBtn.contains(e.target as Node)) close() }
-  pop.addEventListener('usage:close', close)
-  document.addEventListener('keydown', onKey)
-  document.addEventListener('click', onDocClick)
-  window.addEventListener('klaus:auth-mode-changed', onAuthChange)
-  window.addEventListener('klaus:privacy-mode-change', onAuthChange)
-  window.addEventListener('klaus:session-change', onSessionChange)
-  window.addEventListener('klaus:draft-device-changed', onSessionChange)
-  pop.querySelector('[data-refresh]')?.addEventListener('click', (e) => { e.stopPropagation(); void loadUsageDashboardInto(body, pop, 'refresh') })
-  void loadUsageDashboardInto(body, pop, 'open')
+  usageDashboard.openUsageDashboard(anchorBtn)
 }
 
 document.getElementById('sidebar-user-usage')?.addEventListener('click', (e) => {
@@ -22949,190 +21073,39 @@ document.getElementById('menu-logout')?.addEventListener('click', async () => {
 // Settings 侧栏（返回键 + tab 导航）绑定随骨架迁 React 岛
 // （src/pages/settings/settings-nav.tsx），此处不再持有静态 DOM 绑定。
 
+const subagentTranscriptView = createSubagentTranscriptViewController({
+  getTasksBySession: () => tasksBySession,
+  subagentDisplayName,
+  subagentDisplayStatus,
+  subagentConversationId,
+  subagentTaskText,
+  fetchAgentSnapshot: sessionId => klausApi.agents.snapshot(sessionId),
+  fetchAgentHistory: (sessionId, agentId) => klausApi.agents.history(sessionId, agentId),
+  mergeAgentTasks,
+  markAgentRead,
+  openArtifactsPanel,
+  notifySubagentsChanged,
+})
+subagentTranscriptView.registerGlobalPanel()
+
 function openSubagent(taskId: string) {
-  const sessionId = window.currentSessionId || ''
-  const task = (tasksBySession.get(sessionId) || {})[taskId]
-  if (!task) return
-  const title = subagentDisplayName(taskId, task)
-  const tabs = window.KlausPanelTabs as any
-  if (tabs?.openSubagent) {
-    void tabs.openSubagent(taskId, title)
-    return
-  }
-  void activateSubagent(taskId)
+  subagentTranscriptView.openSubagent(taskId)
 }
 
 function openSubagentConversation(conversationId: string) {
-  return navigateToSubagentConversation(conversationId, {
-    selectedSessionId: () => window.currentSessionId || '',
-    tasks: sessionId => tasksBySession.get(sessionId) || {},
-    snapshot: sessionId => klausApi.agents.snapshot(sessionId),
-    merge: mergeAgentTasks,
-    open: openSubagent,
-    unavailable: () => showToast(tt('subagent_conversation_unavailable')),
-  })
-}
-
-async function activateSubagent(taskId: string) {
-  const sessionId = window.currentSessionId || ''
-  const task = (tasksBySession.get(sessionId) || {})[taskId]
-  if (!task) return
-  activeSubagentTaskId = taskId
-  markAgentRead(sessionId, taskId)
-  openArtifactsPanel('subagent')
-  await enterTeammateView(taskId)
-}
-
-function closeSubagent(taskId: string) {
-  if (activeSubagentTaskId !== taskId) return
-  activeSubagentTaskId = null
-  exitTeammateView()
+  return subagentTranscriptView.openSubagentConversation(conversationId)
 }
 
 function closeAllSubagentTabs() {
-  activeSubagentTaskId = null
-  exitTeammateView()
-  window.KlausPanelTabs?.clearSubagents?.()
-  notifySubagentsChanged()
-}
-
-;(window as any).KlausSubagentPanel = {
-  activateByTaskId: (taskId: string) => activateSubagent(taskId),
-  closeByTaskId: (taskId: string) => closeSubagent(taskId),
-  getActiveTaskId: () => activeSubagentTaskId,
-  listTasks: () => Object.entries(tasksBySession.get(window.currentSessionId || '') || {}),
-  getTask: (taskId: string) => (tasksBySession.get(window.currentSessionId || '') || {})[taskId] || null,
-  getTaskByConversationId: (conversationId: string) => {
-    const tasks = tasksBySession.get(window.currentSessionId || '') || {}
-    const entry = Object.entries(tasks).find(([taskId, task]) => subagentConversationId(taskId, task) === conversationId)
-    return entry ? { taskId: entry[0], task: entry[1] } : null
-  },
-  loadTranscript: async (taskId: string) => {
-    const sessionId = window.currentSessionId || ''
-    const task = (tasksBySession.get(sessionId) || {})[taskId]
-    if (!task) return []
-    if (task.messages?.length) return task.messages
-    const result = task.agentId ? await klausApi.agents.history(sessionId, task.agentId) : null
-    return result?.messages || []
-  },
-  openByTaskId: (taskId: string) => openSubagent(taskId),
-  openByConversationId: (conversationId: string) => openSubagentConversation(conversationId),
-}
-
-// ==================== Sub-agent (teammate) transcript view ====================
-//
-// The chosen child has its own live store in the right panel. Opening it does
-// not interrupt the main transcript or change the parent's run state.
-let viewingAgentTaskId: string | null = null
-let viewingAgentSessionId: string | null = null
-let _teammateRefreshTimer: ReturnType<typeof setTimeout> | null = null
-
-function paintSubAgentBanner(taskId: string, task: AgentTask | null) {
-  const avatarEl = document.getElementById('subagent-panel-avatar')
-  const titleEl = document.getElementById('subagent-panel-title')
-  const descriptionEl = document.getElementById('subagent-panel-description')
-  const modelEl = document.getElementById('subagent-panel-model')
-  const name = task ? subagentDisplayName(taskId, task) : ''
-  if (avatarEl) {
-    const status = task ? subagentDisplayStatus(task) : ''
-    const avatarKey = task ? `${task.avatarId ?? ''}:${subagentConversationId(taskId, task)}:${status}` : ''
-    if (avatarEl.dataset.avatarKey !== avatarKey) {
-      avatarEl.dataset.avatarKey = avatarKey
-      avatarEl.innerHTML = task
-        ? subagentAvatarHtml(task.avatarId, 24, status, subagentConversationId(taskId, task))
-        : ''
-    }
-  }
-  if (titleEl) titleEl.textContent = name
-  if (descriptionEl) {
-    const description = task ? subagentTaskText(task) : ''
-    descriptionEl.textContent = description.replace(/\s+/g, ' ').trim() === name ? '' : description
-  }
-  if (modelEl) paintSubagentModel(modelEl, task)
+  subagentTranscriptView.closeAllSubagentTabs()
 }
 
 function updateTeammateBanner() {
-  const taskId = viewingAgentTaskId
-  const sessionId = viewingAgentSessionId
-  if (!taskId || !sessionId) return
-  const task = (tasksBySession.get(sessionId) || {})[taskId] || null
-  paintSubAgentBanner(taskId, task)
+  subagentTranscriptView.updateTeammateBanner()
 }
 
-// Legacy hook removed — side-tasks.js now uses klausSideSurfaceActivate +
-// renderHistoryMessage via withSurface, rendering the side task's transcript with
-// the exact same pipeline as the main chat (tool cards / thinking folds / etc.).
-
-// Every subagent uses the main transcript store and renderer. History is only
-// the initial/replay layer; normalized child events keep the mounted tree live.
-let teammateScrollController: TranscriptScrollController | null = null
-
-async function enterTeammateView(taskId: string) {
-  const sessionId = window.currentSessionId || ''
-  const task = (tasksBySession.get(sessionId) || {})[taskId]
-  if (!task) return
-  viewingAgentTaskId = taskId
-  viewingAgentSessionId = sessionId
-  cancelTeammateViewRefresh()
-  paintSubAgentBanner(taskId, task)
-  const subEl = document.getElementById('subagent-messages')
-  if (!subEl) return
-  subEl.setAttribute('data-klaus-tooltips', 'off')
-  const streamId = prepareSubagentStream(sessionId, taskId, task)
-  captureTranscriptViewport(subEl)
-  unmountReactTranscript(subEl)
-  subEl.innerHTML = ''
-  if (!teammateScrollController) {
-    teammateScrollController = new TranscriptScrollController({ scrollEl: subEl })
-    registerTranscriptScrollController(teammateScrollController)
-  }
-  teammateScrollController.resetForConversation(transcriptViewportState(streamId)?.distanceFromBottomPx ?? 0)
-  mountReactTranscript(streamId, subEl, { readOnly: true, contextSessionId: sessionId })
-  await loadSessionHistory(streamId)
-}
-
-// Task snapshots update the banner and attach a newly discovered child id.
-// Token and tool updates go straight to the child's existing stream store.
 function scheduleTeammateViewRefresh(sessionId: string) {
-  if (!viewingAgentTaskId || sessionId !== viewingAgentSessionId || _teammateRefreshTimer) return
-  _teammateRefreshTimer = setTimeout(() => {
-    _teammateRefreshTimer = null
-    void refreshTeammateView()
-  }, 100)
-}
-
-function cancelTeammateViewRefresh() {
-  if (!_teammateRefreshTimer) return
-  clearTimeout(_teammateRefreshTimer)
-  _teammateRefreshTimer = null
-}
-
-async function refreshTeammateView() {
-  const taskId = viewingAgentTaskId
-  const sessionId = viewingAgentSessionId
-  if (!taskId || !sessionId) return
-  const task = (tasksBySession.get(sessionId) || {})[taskId]
-  const subEl = document.getElementById('subagent-messages')
-  if (!task || !subEl) return
-  paintSubAgentBanner(taskId, task)
-  const streamId = prepareSubagentStream(sessionId, taskId, task)
-  mountReactTranscript(streamId, subEl, { readOnly: true, contextSessionId: sessionId })
-  if (getSessionStream(streamId).history === null || getSessionStream(streamId).historyStale) {
-    await loadSessionHistory(streamId)
-  }
-}
-
-function exitTeammateView() {
-  if (!viewingAgentTaskId) return
-  viewingAgentTaskId = null
-  viewingAgentSessionId = null
-  cancelTeammateViewRefresh()
-  const subEl = document.getElementById('subagent-messages')
-  if (subEl) {
-    unmountReactTranscript(subEl)
-    subEl.innerHTML = ''
-  }
-  paintSubAgentBanner('', null)
+  subagentTranscriptView.scheduleTeammateViewRefresh(sessionId)
 }
 
 // File attach

@@ -1,41 +1,24 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
-import ts from 'typescript'
-import { cursorErrorText } from '../app/cursor-errors'
-import { knownAntigravityErrorText } from '../app/antigravity-errors'
 import { I18N } from '../i18n/messages'
-import { _resetPrivacyModeForTests, formatPrivacyAccountLabel } from './sidebar/privacy-mode'
+import { _resetPrivacyModeForTests } from './sidebar/privacy-mode'
+import { renderUsageSnapshot, type UsageRenderEnv, type UsageSnapshotPayload } from './usage-dashboard'
 
 // The subscription usage popover shows one block per stored account when the
 // login carries a queue, and falls back to the single block otherwise. These
 // cases pin both shapes against the production renderer.
-const source = ts.createSourceFile('chat.ts', readFileSync(new URL('./chat.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
-const names = ['renderUsageBarRow', 'renderUsageWindows', 'renderUsageCredits', 'renderUsageExtra', 'renderAntigravityUsageWindows', 'renderAntigravityUsageCredits', 'usageFormatCountdown', 'usageLocalizedDuration', 'antigravityWindowLabel', 'claudeUsageErrorText', 'renderUsageProvider', 'renderUsageSnapshot', 'USAGE_MODE_PROVIDER_KEYS', 'USAGE_PRESET_MODE_NAMES']
-const code = ts.transpileModule(
-  names.map(name => {
-    const node = source.statements.find((statement): statement is ts.FunctionDeclaration | ts.VariableStatement =>
-      (ts.isFunctionDeclaration(statement) && statement.name?.text === name)
-      || (ts.isVariableStatement(statement) && statement.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === name)))
-    if (!node) throw new Error(`The production usage renderer must be identifiable: ${name}`)
-    return node.getText(source)
-  }).join('\n'),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-).outputText
-
 function usageRenderer(translate: (key: string) => string = key => key, language: 'en' | 'zh' = 'en') {
-  return runInNewContext(`${code}\n({ renderUsageSnapshot })`, {
-  escapeHtml: (text: string) => String(text),
-  cursorErrorText,
-  knownAntigravityErrorText,
-  formatPrivacyAccountLabel,
-  usageWindowLabel: (window: { label?: string; id?: string }) => window.label || window.id || 'Five hour window',
-  usageFormatTime: (time?: number) => time === undefined ? '' : 'billing-cycle-reset',
-  tt: translate,
-  window: { currentLang: language },
-}) as {
-  renderUsageSnapshot(snapshot: { mode: string; provider?: Record<string, unknown> }): string
-}
+  const env: UsageRenderEnv = {
+    escapeHtml: (text: string) => String(text),
+    windowLabel: (window: { label?: string; id?: string }) => window.label || window.id || 'Five hour window',
+    formatTime: (time?: number) => time === undefined ? '' : 'billing-cycle-reset',
+    tt: translate,
+    language: () => language,
+  }
+  return {
+    renderUsageSnapshot: (snapshot: { mode: string; provider?: Record<string, unknown> }) =>
+      renderUsageSnapshot(snapshot as UsageSnapshotPayload, env),
+  }
 }
 
 const renderer = usageRenderer()

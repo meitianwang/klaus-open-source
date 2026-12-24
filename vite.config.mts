@@ -268,7 +268,13 @@ export default defineConfig({
             { name: 'model3d-3d', test: /frontend\/src\/chat\/model3d\/(?:viewport|pathtrace)|node_modules\/(?:three|three-gpu-pathtracer|three-mesh-bvh|xatlas-web)\//, maxSize: 10_000 },
             { name: 'vendor', test: /node_modules/, maxSize: 400_000 },
             { name: 'office-viewer', test: /frontend[\\/]src[\\/]chat[\\/]workspace-office-viewer\.(?:ts|module\.css)(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            // Split base en/zh dictionaries into zero-import leaf chunks ahead of
+            // i18n-ext so messages.ts remains a small synchronous aggregator.
+            { name: 'i18n-core-en', test: /frontend[\\/]src[\\/]i18n[\\/]messages-en\.ts(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            { name: 'i18n-core-zh', test: /frontend[\\/]src[\\/]i18n[\\/]messages-zh\.ts(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'i18n-ext', test: /frontend[\\/]src[\\/]i18n[\\/](?!messages\.ts(?:$|\?))/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            { name: 'chat-modals', test: /frontend[\\/]src[\\/]chat[\\/](?:project-modals|chat-dialogs-menus)\.ts(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
+            { name: 'chat-views', test: /frontend[\\/]src[\\/]chat[\\/](?:usage-dashboard|subagent-transcript-view)\.ts(?:$|\?)/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'sidebar-modules', test: /frontend[\\/]src[\\/]chat[\\/]sidebar[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'transcript-modules', test: /frontend[\\/]src[\\/]chat[\\/]transcript[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },
             { name: 'composer-modules', test: /frontend[\\/]src[\\/]chat[\\/](?:composer|command-menu|panels|planning|goals|overview)[\\/]/, includeDependenciesRecursively: false, maxSize: 400_000 },

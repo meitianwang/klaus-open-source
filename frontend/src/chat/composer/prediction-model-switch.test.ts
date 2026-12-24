@@ -54,6 +54,7 @@ describe('composer prediction preservation across model and mode switches', () =
       applyRemoteSidebarUnreadChange: async () => {},
       applyRemoteSidebarProjectOrder: async () => {},
       composerPreferencesRevision: 0,
+      usageDashboard: { clearCache() {} },
       usageSnapshotCache: new Map(),
       sessionUsageModes: new Map(),
       sidePaneRuntimes: new Map(),

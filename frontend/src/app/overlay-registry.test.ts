@@ -88,12 +88,14 @@ test('composer pickers claim the registry instead of pairwise hides', () => {
 
 test('sidebar popovers and page dropdowns register with the registry', () => {
   const chat = src('../chat/chat.ts')
+  const dialogsMenus = src('../chat/chat-dialogs-menus.ts')
+  const usageDashboard = src('../chat/usage-dashboard.ts')
   const uiSelect = src('./ui-select.ts')
 
-  expect(chat).toContain("registerOverlay('user-menu', closeUserMenu)")
+  expect(dialogsMenus).toContain("registerOverlay('user-menu', closeUserMenu)")
   expect(chat).toContain("registerOverlay('slash-menu', hideSlashMenu)")
-  expect(chat).toContain("registerOverlay('usage-popover', close)")
-  expect(chat).toContain("unregisterOverlay('usage-popover')")
+  expect(usageDashboard).toContain("registerOverlay('usage-popover', close)")
+  expect(usageDashboard).toContain("unregisterOverlay('usage-popover')")
   expect(chat).toContain("claimOverlay('usage-popover')")
   expect(chat).toContain("claimOverlay('user-menu')")
   expect(chat).toContain('function openComposerPlusMenu()')

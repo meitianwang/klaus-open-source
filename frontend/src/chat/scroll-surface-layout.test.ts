@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 const INDEX_HTML = readFileSync(fileURLToPath(new URL('../../index.html', import.meta.url)), 'utf8')
 const STYLES_CSS = readFileSync(fileURLToPath(new URL('../../css/styles.css', import.meta.url)), 'utf8')
 const CHAT_TS = readFileSync(fileURLToPath(new URL('./chat.ts', import.meta.url)), 'utf8')
+const SUBAGENT_VIEW_TS = readFileSync(fileURLToPath(new URL('./subagent-transcript-view.ts', import.meta.url)), 'utf8')
 const OUTER_TS = readFileSync(fileURLToPath(new URL('./outer-scrollbar.ts', import.meta.url)), 'utf8')
 
 function cssRule(source: string, selector: string): string {
@@ -113,7 +114,7 @@ describe('outer proxy scrollbar', () => {
     expect(CHAT_TS).toContain("sideScrollController?.noteUserScrollIntent(direction === 'up' ? 'away' : 'toward')")
     expect(CHAT_TS).toContain('registerTranscriptScrollController(mainScrollController)')
     expect(CHAT_TS).toContain('registerTranscriptScrollController(sideScrollController)')
-    expect(CHAT_TS).toContain('registerTranscriptScrollController(teammateScrollController)')
+    expect(SUBAGENT_VIEW_TS).toContain('registerTranscriptScrollController(teammateScrollController)')
     expect(OUTER_TS).toContain('onUserScrollIntent?.(direction)')
     expect(OUTER_TS).toContain('scrollEl.scrollHeight > scrollEl.clientHeight + 1')
     // Two-way sync keeps a loop guard on both directions.

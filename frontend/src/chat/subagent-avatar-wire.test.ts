@@ -5,6 +5,7 @@ import { SUBAGENT_AVATAR_VARIANTS, subagentAvatarHtml } from './subagent-avatar'
 
 const read = (relativePath: string) => readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), 'utf8')
 const CHAT = read('./chat.ts')
+const SUBAGENT_VIEW = read('./subagent-transcript-view.ts')
 const OVERVIEW = read('./overview/subagents.ts')
 const TRANSCRIPT = read('./transcript/TranscriptView.tsx')
 const STYLES = read('../../css/styles.css')
@@ -29,7 +30,7 @@ describe('geometric subagent avatar wiring', () => {
     expect(OVERVIEW).toContain('subagentAvatarHtml(task.avatarId, 20, status, conversationId)')
     expect(TRANSCRIPT).toContain('avatarId={row.task?.avatarId}')
     expect(TRANSCRIPT).toContain('subagentAvatarHtml(avatarId, 16, status, conversationId)')
-    expect(CHAT).toContain('subagentAvatarHtml(task.avatarId, 24, status, subagentConversationId(taskId, task))')
+    expect(SUBAGENT_VIEW).toContain('subagentAvatarHtml(task.avatarId, 24, status, deps.subagentConversationId(taskId, task))')
   })
 
   test('uses static images without a runtime renderer or animation', () => {

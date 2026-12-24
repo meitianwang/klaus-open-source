@@ -1,27 +1,26 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
-import ts from 'typescript'
+import {
+  renderAntigravityUsageCredits,
+  renderAntigravityUsageWindows,
+  renderKiroUsageWindows,
+  renderTraeUsageCredits,
+  renderUsageBarRow,
+  renderUsageCredits,
+  renderUsageWindows,
+  usageWindowLabel,
+  type UsageRenderEnv,
+} from './usage-dashboard'
 
 const vectors = JSON.parse(readFileSync(new URL('../../../contracts/vectors/usage-display-vectors.json', import.meta.url), 'utf8')) as {
   cases: Array<{ usedPercent: number; remainingPercent: number; highUsage: boolean }>
 }
-const source = ts.createSourceFile('chat.ts', readFileSync(new URL('./chat.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
-const code = ts.transpileModule(
-  ['renderUsageBarRow', 'renderUsageWindows', 'renderUsageCredits', 'renderAntigravityUsageWindows', 'renderAntigravityUsageCredits', 'renderKiroUsageWindows', 'renderTraeUsageCredits', 'usageFormatCountdown', 'usageLocalizedDuration', 'antigravityWindowLabel'].map(name => {
-    const node = source.statements.find((statement): statement is ts.FunctionDeclaration =>
-      ts.isFunctionDeclaration(statement) && statement.name?.text === name)
-    if (!node) throw new Error(`The production usage renderer must be identifiable: ${name}`)
-    return node.getText(source)
-  }).join('\n'),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-).outputText
 
-const renderer = runInNewContext(`${code}\n({ renderUsageBarRow, renderUsageWindows, renderUsageCredits, renderAntigravityUsageWindows, renderAntigravityUsageCredits, renderKiroUsageWindows, renderTraeUsageCredits })`, {
+const defaultEnv: UsageRenderEnv = {
   escapeHtml: (text: string) => text,
-  usageWindowLabel: () => 'Weekly window',
-  usageFormatTime: (value?: number) => value === undefined ? '' : `date-${value}`,
-  window: { currentLang: 'en' },
+  windowLabel: () => 'Weekly window',
+  formatTime: (value?: number) => value === undefined ? '' : `date-${value}`,
+  language: () => 'en',
   tt: (key: string) => ({
     usage_used: 'used', usage_remaining: 'remaining', usage_resets: 'resets',
     usage_window_weekly_limit: 'Weekly limit', usage_window_daily_limit: 'Daily limit',
@@ -29,14 +28,16 @@ const renderer = runInNewContext(`${code}\n({ renderUsageBarRow, renderUsageWind
     usage_resets_lt_minute: 'Resets in <1m',
     kiro_usage_monthly: 'Monthly credits', kiro_usage_unit: 'credits',
   } as Record<string, string>)[key] || key,
-}) as {
-  renderKiroUsageWindows(data: { windows?: Array<{ id?: string; label?: string; remaining?: number; total?: number; used?: number; usedPercent?: number; resetsAt?: number }> }): string
-  renderTraeUsageCredits(credits: { remaining?: number | string; unlimited?: boolean } | null | undefined): string
-  renderUsageBarRow(label: string, value: string, usedPercent: number): string
-  renderUsageWindows(data: { windows: Array<{ usedPercent?: number; remaining?: number; disabled?: boolean; description?: string }> }): string
-  renderUsageCredits(label: string, credits: { usedPercent?: number; used?: number; total?: number; remaining?: number; unit?: string; pools?: Array<{ creditType?: string; creditAmount: string; minimumCreditAmountForUsage?: string }> }): string
-  renderAntigravityUsageWindows(data: { windows: Array<{ id?: string; usedPercent?: number; remaining?: number | string; total?: number | string; expiresAt?: number; resetsAt?: number; unlimited?: boolean; disabled?: boolean; description?: string; groupLabel?: string; windowKind?: string; windowToken?: string; resetNotice?: boolean }> }, showLimits?: boolean): string
-  renderAntigravityUsageCredits(label: string, credits: { usedPercent?: number; used?: number | string; total?: number | string; remaining?: number | string; unit?: string; pools?: Array<{ creditType?: string; creditAmount: string; minimumCreditAmountForUsage?: string }> }, showAmounts?: boolean): string
+}
+
+const renderer = {
+  renderKiroUsageWindows: (data: Parameters<typeof renderKiroUsageWindows>[0]) => renderKiroUsageWindows(data, defaultEnv),
+  renderTraeUsageCredits: (credits: Parameters<typeof renderTraeUsageCredits>[0]) => renderTraeUsageCredits(credits, defaultEnv),
+  renderUsageBarRow: (label: string, value: string, usedPercent: number) => renderUsageBarRow(label, value, usedPercent, undefined, defaultEnv),
+  renderUsageWindows: (data: Parameters<typeof renderUsageWindows>[0]) => renderUsageWindows(data, defaultEnv),
+  renderUsageCredits: (label: string, credits: Parameters<typeof renderUsageCredits>[1]) => renderUsageCredits(label, credits, defaultEnv),
+  renderAntigravityUsageWindows: (data: Parameters<typeof renderAntigravityUsageWindows>[0], showLimits?: boolean) => renderAntigravityUsageWindows(data, showLimits, defaultEnv),
+  renderAntigravityUsageCredits: (label: string, credits: Parameters<typeof renderAntigravityUsageCredits>[1], showAmounts?: boolean) => renderAntigravityUsageCredits(label, credits, showAmounts, defaultEnv),
 }
 
 function expectRemainingBar(html: string, remainingPercent: number, highUsage: boolean) {
@@ -205,19 +206,9 @@ test('Kiro zero-total windows omit 0 / 0 while keeping positive totals and bars 
 })
 
 test('usageWindowLabel resolves monthly/daily buckets and disambiguates multi-window model limits', () => {
-  const labelCode = ts.transpileModule(
-    ['usageWindowLabel', 'renderUsageBarRow', 'renderUsageWindows'].map(name => {
-      const node = source.statements.find((statement): statement is ts.FunctionDeclaration =>
-        ts.isFunctionDeclaration(statement) && statement.name?.text === name)
-      if (!node) throw new Error(`Missing production function: ${name}`)
-      return node.getText(source)
-    }).join('\n'),
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  ).outputText
-
-  const realLabels = runInNewContext(`${labelCode}\n({ usageWindowLabel, renderUsageWindows })`, {
+  const labelEnv: UsageRenderEnv = {
     escapeHtml: (text: string) => text,
-    usageFormatTime: () => '',
+    formatTime: () => '',
     tt: (key: string) => ({
       usage_remaining: 'remaining',
       usage_resets: 'resets',
@@ -227,9 +218,10 @@ test('usageWindowLabel resolves monthly/daily buckets and disambiguates multi-wi
       usage_window_month_total: 'Monthly allowance',
       usage_window_generic: 'Rate window',
     } as Record<string, string>)[key] || key,
-  }) as {
-    usageWindowLabel(win: { id?: string; label?: string; usedPercent?: number; qualifyWindow?: boolean }): string
-    renderUsageWindows(data: { windows: Array<{ id?: string; label?: string; usedPercent: number; qualifyWindow?: boolean }> }): string
+  }
+  const realLabels = {
+    usageWindowLabel: (win: { id?: string; label?: string; usedPercent?: number; qualifyWindow?: boolean }) => usageWindowLabel(win, labelEnv),
+    renderUsageWindows: (data: { windows: Array<{ id?: string; label?: string; usedPercent: number; qualifyWindow?: boolean }> }) => renderUsageWindows(data, labelEnv),
   }
 
   expect(realLabels.usageWindowLabel({ id: 'month_total' })).toBe('Monthly allowance')

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { I18N } from '../../i18n/messages'
 
 function source(relative: string): string {
   return readFileSync(new URL(relative, import.meta.url), 'utf8')
@@ -45,7 +46,6 @@ describe('plugin page interaction contract', () => {
     const transfer = source('./PluginTransfer.tsx')
     const host = source('../../../../main/services/extensions/plugins.ts')
     const tracker = source('../../../../main/services/extensions/transfer-progress.ts')
-    const messages = source('../../i18n/messages.ts')
     expect(page).not.toContain('PluginFeedback')
     expect(page).not.toContain('data-plugin-progress')
     expect(page).toContain('PluginTransferBanner')
@@ -62,9 +62,12 @@ describe('plugin page interaction contract', () => {
     expect(host).toContain('failureLog')
     expect(host).toContain('isCancelledByUser')
     expect(tracker).toContain('cancelledByUser')
-    expect((messages.match(/plugins_diagnose_query_update:/g) || []).length).toBe(2)
-    expect(messages).not.toContain('plugins_result_saved')
-    expect(messages).not.toContain('plugins_saving')
+    expect(I18N.en.plugins_diagnose_query_update).toBeTruthy()
+    expect(I18N.zh.plugins_diagnose_query_update).toBeTruthy()
+    expect(I18N.en.plugins_result_saved).toBeUndefined()
+    expect(I18N.zh.plugins_result_saved).toBeUndefined()
+    expect(I18N.en.plugins_saving).toBeUndefined()
+    expect(I18N.zh.plugins_saving).toBeUndefined()
   })
 
   test('browser detail enablement uses the engine-owned plugin mutation path', () => {

@@ -5,6 +5,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { I18N } from '../i18n/messages'
 import { createSidePaneComposerFixture } from './test-support/side-pane-composer-fixture'
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
@@ -67,6 +68,6 @@ test('side composer failures and drafts keep user-visible parity', () => {
   expect(chat).toContain('persistSideDraft(sideDraftScope, outgoing)')
   expect(chat).toContain('persistedSideDraft(scope)')
   expect(chat).toContain('persistSideDraft(sid, null)')
-  const messages = read('../i18n/messages.ts')
-  expect(messages.match(/chat_send_failed_prefix:/g)?.length).toBe(2)
+  expect(I18N.en.chat_send_failed_prefix).toBeTruthy()
+  expect(I18N.zh.chat_send_failed_prefix).toBeTruthy()
 })

@@ -17,7 +17,7 @@ describe('connector page interaction and layout contract', () => {
   const moduleCss = source('./mcp.module.css')
   const page = source('./McpPage.tsx')
   const modals = source('./modals.tsx')
-  const chat = source('../../chat/chat.ts')
+  const projectModals = source('../../chat/project-modals.ts')
   const connectorService = source('../../../../main/services/connectors/service.ts')
   const entryCard = source('../../components/McpEntry.tsx')
 
@@ -53,8 +53,8 @@ describe('connector page interaction and layout contract', () => {
   test('global and project editors share the lossless config builder', () => {
     expect(modals).toContain("buildMcpServerConfig, formatMcpCommandLine } from './server-form'")
     expect(modals).toContain('buildMcpServerConfig(cfg as Record<string, unknown>')
-    expect(chat).toContain("buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'")
-    expect(chat).toContain('buildMcpServerConfig(cfg,')
+    expect(projectModals).toContain("buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'")
+    expect(projectModals).toContain('buildMcpServerConfig(cfg,')
   })
 
   test('connector status joins use the host supplied server identity', () => {
@@ -101,6 +101,6 @@ describe('connector page interaction and layout contract', () => {
     expect(source('./entry-modal.tsx')).toContain('disabled={closeDisabled}')
     expect(modals).toContain('closeDisabled={busy}')
     expect(modals).toContain('defaultValue={cmdStr} disabled={busy}')
-    expect(chat).toContain("'.kls-modal-body input, .kls-modal-body textarea'")
+    expect(projectModals).toContain("'.kls-modal-body input, .kls-modal-body textarea'")
   })
 })
