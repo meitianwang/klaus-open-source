@@ -568,9 +568,10 @@ h.test('goal mutations preserve provenance and budget tri-state while the engine
     return { threadGoal: { threadId: 'renderer-id', goalId: 'generation', objective: 'User objective', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, createdAtMs: 1, updatedAtMs: 1 }, goalRevision: ++goalRevision, goalAdmission: 'scheduled' };
   };
   await f.queries.setGoal('renderer-id', { objective: 'User objective', submit: true, clientRequestId: 'submit-1', expectedGoalId: null, expectedGoalRevision: 0 });
-  const seeded = readSessionTitle('renderer-id', f.root);
-  assertEqual(seeded?.title, 'User objective', 'an explicit goal submission seeds the title a composer send would have');
-  assertEqual(seeded?.source, 'seed', 'goal-seeded titles carry seed provenance');
+  const provisional = readSessionTitle('renderer-id', f.root);
+  assertEqual(provisional?.title, 'User objective', 'the accepted objective supplies the initial display title');
+  assertEqual(provisional?.source, 'provisional', 'the first turn can replace the objective with a generated title');
+  assertEqual(provisional?.attemptedAt, null, 'goal admission alone does not claim a title generation attempt');
   const change = object(f.client.calls.find(row => row.method === 'session/setGoal')!.params);
   assert(!Object.hasOwn(change, 'tokenBudget'), 'absent budget stays absent');
   assertEqual(change.origin, 'user', 'user-control provenance is explicit');
@@ -579,6 +580,7 @@ h.test('goal mutations preserve provenance and budget tri-state while the engine
   assertEqual(change.expectedGoalId, null, 'absence precondition retained');
   assertEqual(change.expectedGoalRevision, 0, 'same-generation revision precondition retained');
   await f.queries.setGoal('renderer-id', { tokenBudget: null });
+  assertDeepEqual(readSessionTitle('renderer-id', f.root), provisional, 'a budget-only update preserves the title record');
   assertEqual(f.client.calls.filter(row => row.method === 'turn/submit').length, 0, 'the host cannot duplicate engine-owned goal admission');
   assertEqual(object(f.client.calls.filter(row => row.method === 'session/setGoal')[1]!.params).tokenBudget, null, 'explicit null removes the budget');
   f.forwarder.close();
