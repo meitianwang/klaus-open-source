@@ -15,6 +15,8 @@ import { windowStateKey } from '../app/window-state'
 import { configureInlineUserEditing, inlineUserEdits } from './transcript/inline-user-edit'
 import { inlineMessageEditFiles } from './composer/inline-message-edit'
 import { disposeAttachmentObjectUrl, pendingPastedTextEntry, settlePastedTextAttachment } from './composer/attachment-lifecycle'
+import { canAcceptWindowFileDrop, classifyWindowDragOver, findActiveBotGroupHost, findSideComposerTarget, hideGlobalDropOverlay, isDropLeavingWindow } from './composer/file-drop'
+import { resolveBotsRailClickTarget } from '../pages/bots/group-scroll'
 import { approvalReviewDenials } from './approval-review-state'
 import { ApprovalReturnTracker } from './approval-return'
 import { SessionNavigation } from './session-navigation'
@@ -20775,22 +20777,23 @@ document.getElementById('btn-rail-bots')?.addEventListener('click', () => {
   const snap = getBotsState()
   const attnGroupId = pickNextAttentionGroupId(alreadyOnBots && snap.subMode === 'group' ? snap.activeGroupId : null, snap)
   const attnBotId = pickNextAttentionBotId(alreadyOnBots && snap.subMode !== 'group' ? snap.activeBotId : null, snap)
-  if (attnGroupId) {
-    void openBotGroupRoom(attnGroupId)
-    return
-  }
-  if (
-    !attnBotId
-    && snap.activeTarget?.kind === 'group'
-    && snap.groups.some(g => g.id === (snap.activeTarget?.kind === 'group' ? snap.activeTarget.groupId : ''))
-  ) {
-    void openBotGroupRoom(snap.activeTarget.groupId)
+  const decision = resolveBotsRailClickTarget({
+    alreadyOnBots,
+    activeTarget: snap.activeTarget,
+    activeBotId: snap.activeBotId,
+    activeGroupId: snap.activeGroupId,
+    bots: snap.bots,
+    groups: snap.groups,
+    attnGroupId,
+    attnBotId,
+  })
+  if (decision.kind === 'group') {
+    void openBotGroupRoom(decision.groupId)
     return
   }
   pendingBotHomeNavigation = true
   syncPrimaryRailState()
-  const targetBotId = (alreadyOnBots ? attnBotId : null) ?? snap.activeBotId ?? attnBotId ?? snap.bots[0]?.id ?? 'default'
-  void openBotHomeChat(targetBotId, attnBotId && targetBotId === attnBotId ? { panelTab: 'bot-home' } : undefined)
+  void openBotHomeChat(decision.botId, decision.openHomeTab ? { panelTab: 'bot-home' } : undefined)
     .catch(() => {
       clearPendingBotHomeNavigation()
       openBotsOverlaySurface()
@@ -21736,35 +21739,66 @@ function renderPreviews() {
 // Drag-drop
 let internalWindowDragActive = false
 document.addEventListener('dragstart', () => { internalWindowDragActive = true }, true)
-document.addEventListener('dragend', () => { internalWindowDragActive = false; dropOverlay.classList.remove('active') }, true)
+document.addEventListener('dragend', () => { internalWindowDragActive = false; hideGlobalDropOverlay() }, true)
+window.addEventListener('blur', () => { internalWindowDragActive = false; hideGlobalDropOverlay() })
 document.addEventListener('dragover', (e) => {
-  if (internalWindowDragActive) return
   const types = Array.from(e.dataTransfer?.types || [])
-  if (!types.includes('Files') && !types.includes('text/uri-list')) return
-  e.preventDefault(); dropOverlay.classList.add('active')
-})
-document.addEventListener('dragleave', (e) => { if (e.relatedTarget === null) dropOverlay.classList.remove('active') })
-function handleComposerFileDrop(e: DragEvent) {
-  dropOverlay.classList.remove('active')
-  const isInternalDrag = typeof internalWindowDragActive !== 'undefined' && internalWindowDragActive
-  if (isInternalDrag) {
-    internalWindowDragActive = false
+  const decision = classifyWindowDragOver(types, internalWindowDragActive, e.target)
+  if (decision.clearInternalDrag) internalWindowDragActive = false
+  if (!decision.accept) return
+  const target = (e.target instanceof Element ? e.target : null)
+    ?? (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(e.clientX, e.clientY) : null)
+  const allowed = canAcceptWindowFileDrop({
+    doc: document,
+    currentNonChatView,
+    activeBotGroupRoomId,
+    workspaceMainActive: isWorkspaceMainActive(),
+    diffViewActive: Boolean(window.isDiffViewActive?.()),
+    target,
+  })
+  if (!allowed) {
+    hideGlobalDropOverlay()
     return
   }
+  e.preventDefault()
+  if (decision.showOverlay) dropOverlay.classList.add('active')
+})
+document.addEventListener('dragleave', (e) => {
+  if (isDropLeavingWindow(e, window)) hideGlobalDropOverlay()
+})
+function handleComposerFileDrop(e: DragEvent) {
+  dropOverlay.classList.remove('active')
   const types = Array.from(e.dataTransfer?.types || [])
   const hasFileType = types.includes('Files')
   const hasUriType = types.includes('text/uri-list')
   const hasHtmlType = types.includes('text/html')
-  if (e.defaultPrevented || (!hasFileType && !hasUriType && !hasHtmlType)) return
+  const hasImageType = types.some(type => type.toLowerCase().startsWith('image/'))
+  const isInternalDrag = typeof internalWindowDragActive !== 'undefined' && internalWindowDragActive
+  if (isInternalDrag) {
+    internalWindowDragActive = false
+    if (!hasFileType && !hasImageType) return
+  }
+  if (e.defaultPrevented || (!hasFileType && !hasUriType && !hasHtmlType && !hasImageType)) return
   const target = document.elementFromPoint(e.clientX, e.clientY) || e.target as Element | null
-  if (target?.closest('.inline-user-edit')) {
+  if (target?.closest?.('.inline-user-edit')) {
     // An overlay can receive the drop outside the editor's capture path.
-    if (hasFileType) e.preventDefault()
+    if (hasFileType || hasImageType) e.preventDefault()
     return
   }
+  if (typeof canAcceptWindowFileDrop === 'function') {
+    const allowed = canAcceptWindowFileDrop({
+      doc: document,
+      currentNonChatView: typeof currentNonChatView !== 'undefined' ? currentNonChatView : null,
+      activeBotGroupRoomId: typeof activeBotGroupRoomId !== 'undefined' ? activeBotGroupRoomId : undefined,
+      workspaceMainActive: typeof isWorkspaceMainActive === 'function' ? isWorkspaceMainActive() : false,
+      diffViewActive: Boolean((typeof window !== 'undefined' ? window : null)?.isDiffViewActive?.()),
+      target,
+    })
+    if (!allowed) return
+  }
 
-  const { files, directories, orderedFiles, hadZeroByteFile } = droppedFileEntries(e.dataTransfer)
-  if (!hasFileType && !files.length && !directories.length) {
+  const { files, directories, orderedFiles, hadZeroByteFile, zeroByteFileNames } = droppedFileEntries(e.dataTransfer)
+  if (!hasFileType && !hasImageType && !files.length && !directories.length) {
     // Only intercept non-Files drops when they actually carry local file:// URIs or inline data:image HTML.
     const probePaths = filePathsFromClipboardData(e.dataTransfer)
     const probeHtml = e.dataTransfer?.getData?.('text/html') || ''
@@ -21773,13 +21807,18 @@ function handleComposerFileDrop(e: DragEvent) {
   }
   e.preventDefault()
 
-  const botGroupHost = document.querySelector?.<HTMLElement>('#bot-group-room-host:not([hidden])') ?? null
-  const sideComposer = target?.closest('#side-input-wrapper') ?? null
+  const botGroupHost = typeof findActiveBotGroupHost === 'function'
+    ? findActiveBotGroupHost(document, typeof activeBotGroupRoomId !== 'undefined' ? activeBotGroupRoomId : undefined)
+    : (document.querySelector?.<HTMLElement>('#bot-group-room-host.active:not([hidden])') ?? null)
+  const sideComposer = typeof findSideComposerTarget === 'function'
+    ? findSideComposerTarget(target)
+    : (target?.closest?.('#side-input-wrapper') ?? target?.closest?.('#left-side-input-wrapper') ?? null)
 
   const deliverRecoveredFilesAndPaths = (recoveredFiles: File[], recoveredPaths: string[]): boolean => {
     if (!recoveredFiles.length && !recoveredPaths.length) return false
     if (botGroupHost) {
       if (recoveredFiles.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: recoveredFiles }))
+      if (recoveredPaths.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-file-paths-drop', { detail: recoveredPaths }))
       return true
     }
     if (sideComposer) {
@@ -21829,6 +21868,11 @@ function handleComposerFileDrop(e: DragEvent) {
   if (files.length > 0 || directories.length > 0 || hadZeroByteFile) {
     if (botGroupHost) {
       if (files.length) botGroupHost.dispatchEvent(new CustomEvent('bot-group-attachment-drop', { detail: files }))
+      if (directories.length) {
+        const dirNames = directories.map(entry => entry.name).filter(Boolean).join(', ')
+        if (dirNames) showToast(tt('attachment_directory_unsupported') + dirNames)
+      }
+      if (zeroByteFileNames.length) showToast(tt('drop_empty_file_skipped') + zeroByteFileNames.join(', '))
       return
     }
     const ready = directoryEntriesFromDrop(directories)
@@ -21846,6 +21890,7 @@ function handleComposerFileDrop(e: DragEvent) {
     if (!sideComposer && orderedFiles.length > 0 && typeof maximizedComposer !== 'undefined' && maximizedComposer?.isEligible()) {
       maximizedComposer.expand({ focusInput: true })
     }
+    if (zeroByteFileNames.length) showToast(tt('drop_empty_file_skipped') + zeroByteFileNames.join(', '))
     return
   }
 
@@ -21957,15 +22002,20 @@ function directoryEntriesFromDrop(directories: Array<{ name: string; file: File 
 }
 
 // Entry identity distinguishes a directory from an unrelated same-name file.
-function droppedFileEntries(data: DataTransfer | null): { files: File[]; directories: Array<{ name: string; file: File | null }>; orderedFiles: File[]; hadZeroByteFile: boolean } {
-  const files: File[] = [], directories: Array<{ name: string; file: File | null }> = [], orderedFiles: File[] = []
+function droppedFileEntries(data: DataTransfer | null): { files: File[]; directories: Array<{ name: string; file: File | null }>; orderedFiles: File[]; hadZeroByteFile: boolean; zeroByteFileNames: string[] } {
+  const files: File[] = [], directories: Array<{ name: string; file: File | null }> = [], orderedFiles: File[] = [], zeroByteFileNames: string[] = []
   let hadZeroByteFile = false
   const items = Array.from(data?.items || []).filter(item => item.kind === 'file')
   if (!items.length) {
     const rawFiles = Array.from(data?.files || [])
-    if (rawFiles.some(file => file.size === 0)) hadZeroByteFile = true
+    for (const file of rawFiles) {
+      if (file.size === 0) {
+        hadZeroByteFile = true
+        if (file.name) zeroByteFileNames.push(file.name)
+      }
+    }
     const fallback = rawFiles.filter(file => file.size !== 0)
-    return { files: fallback, directories, orderedFiles: fallback, hadZeroByteFile }
+    return { files: fallback, directories, orderedFiles: fallback, hadZeroByteFile, zeroByteFileNames }
   }
   for (const item of items) {
     const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean; name?: string } | null })
@@ -21974,11 +22024,14 @@ function droppedFileEntries(data: DataTransfer | null): { files: File[]; directo
     if (entry?.isDirectory) directories.push({ name: entry.name || file?.name || '', file })
     else if (file) {
       if (file.size !== 0) files.push(file)
-      else hadZeroByteFile = true
+      else {
+        hadZeroByteFile = true
+        if (file.name) zeroByteFileNames.push(file.name)
+      }
     }
     if (file) orderedFiles.push(file)
   }
-  return { files, directories, orderedFiles, hadZeroByteFile }
+  return { files, directories, orderedFiles, hadZeroByteFile, zeroByteFileNames }
 }
 
 function filesFromClipboardData(data: DataTransfer | null) {

@@ -9,6 +9,7 @@ import { removeDraftReply, canAnswerAsyncQuestion, closeAsyncQuestionPanel, decl
 import { submitDraftReply, submitAsyncQuestionPanel, declineAsyncQuestionRequest } from './async-question-controller'
 import { questionShortcutIntent } from './spec-questionnaire'
 import { attachmentSizeRejection, formatAttachmentSize, isInlineImage } from '../composer/attachment-policy'
+import { hideGlobalDropOverlay } from '../composer/file-drop'
 import styles from './transcript.module.css'
 
 const api = () => window as any
@@ -436,8 +437,8 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
     data-question-mode={asynchronous ? 'async' : 'required'} data-planning-request-id={adapter ? req.requestId : undefined}
     onPointerEnter={() => { if (asynchronous) updateAsyncQuestionUi(sessionId, ui => resetAsyncQuestionDeadline(ui, Date.now())) }}
     role="group" aria-labelledby={`question-title-${req.requestId}`} aria-busy={busy} onKeyDown={onKeyDown} onPaste={onPaste}
-    onDragOver={event => { if (Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.stopPropagation() } }}
-    onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); event.stopPropagation(); if (!busy) void addAttachments(Array.from(event.dataTransfer.files)) } }}>
+    onDragOver={event => { if (Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.stopPropagation(); hideGlobalDropOverlay() } }}
+    onDrop={event => { hideGlobalDropOverlay(); if (event.dataTransfer.files.length) { event.preventDefault(); event.stopPropagation(); if (!busy) void addAttachments(Array.from(event.dataTransfer.files)) } }}>
     <div className={styles['question-header']}>
       <div className={styles['question-title']} id={`question-title-${req.requestId}`}>{asynchronous ? <><Icon name="chat-question" /><span>{t('question_header')}</span></> : engineCopy?.title ?? q.question}</div>
       <div className={styles['question-navigation']}>

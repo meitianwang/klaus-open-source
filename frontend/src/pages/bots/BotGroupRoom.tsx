@@ -6,6 +6,7 @@ import { decideComposerPaste } from '../../chat/composer/clipboard-paste'
 import { composerKeyWasHandled, installContenteditableTextControl, type ComposerTextControl, type ContenteditableToken } from '../../chat/composer/contenteditable-control'
 import { resolveDeferredSend } from '../../chat/composer/deferred-send'
 import { resolveFileCardBadge } from '../../chat/composer/file-card-visuals'
+import { hideGlobalDropOverlay } from '../../chat/composer/file-drop'
 import { isLargePastedText, PASTE_RESTORE_CHAR_LIMIT, pastedTextPreview } from '../../chat/composer/pasted-text'
 import { applyComposerSubmitState, composerSubmitState } from '../../chat/composer/submit-state'
 import { imagePreviewOptionsFromElement, openImagePreview } from '../../chat/image-preview'
@@ -34,6 +35,7 @@ import {
 import { BotGroupAvatarPicker } from './BotAppearancePicker'
 import { BOT_TONE_COLORS, BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { FieldInfoButton } from './FieldInfoButton'
+import { computeGroupScrollMetrics, computeGroupScrollSync } from './group-scroll'
 import {
   createBotGroupAndOpen,
   findBotById,
@@ -1130,6 +1132,7 @@ function BotGroupRoomStageBody() {
 
   const stageRootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const messagesColumnRef = useRef<HTMLDivElement>(null)
   const editorRootRef = useRef<HTMLDivElement>(null)
   const editorControlRef = useRef<ComposerTextControl | null>(null)
   const voiceBtnRef = useRef<HTMLButtonElement>(null)
@@ -1138,6 +1141,7 @@ function BotGroupRoomStageBody() {
   const escArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const stopRequestedDuringSendRef = useRef(false)
   const stickToBottomRef = useRef(true)
+  const lastVisibleGroupKeyRef = useRef<string | null>(null)
   const pendingPrependScrollHeightRef = useRef<number | null>(null)
 
   const clearEscArm = useCallback(() => {
@@ -1204,29 +1208,58 @@ function BotGroupRoomStageBody() {
     setIsComposing(false)
     stopRequestedDuringSendRef.current = false
     clearEscArm()
-    stickToBottomRef.current = true
   }, [group?.id, clearEscArm])
 
   const lastActivityDigest = useMemo(() => {
-    const last = messages[messages.length - 1]
-    if (!last) return '0'
-    const turnSig = last.turns
-      .map(tr => `${tr.turnId}:${tr.status}:${tr.text.length}:${tr.createdThreadIds.length}:${tr.activities?.length ?? 0}`)
-      .join('|')
-    return `${messages.length}:${last.id}:${turnSig}`
+    if (messages.length === 0) return '0'
+    const tail = messages.slice(-6)
+    const sig = tail
+      .map(msg => {
+        const turnSig = msg.turns
+          .map(tr => `${tr.turnId}:${tr.status}:${tr.text.length}:${tr.createdThreadIds.length}:${tr.activities?.length ?? 0}`)
+          .join('|')
+        return `${msg.id}:${msg.attachments?.length ?? 0}:${turnSig}`
+      })
+      .join(';')
+    return `${messages.length}:${sig}`
   }, [messages])
 
-  useLayoutEffect(() => {
+  const pinScrollToBottomIfSticking = useCallback(() => {
     const el = scrollRef.current
-    if (!el) return
-    if (pendingPrependScrollHeightRef.current !== null) {
-      const prevHeight = pendingPrependScrollHeightRef.current
-      pendingPrependScrollHeightRef.current = null
-      el.scrollTop += Math.max(0, el.scrollHeight - prevHeight)
+    if (!el || !stickToBottomRef.current || pendingPrependScrollHeightRef.current !== null) return
+    if (el.scrollHeight <= 0 || el.clientHeight <= 0) return
+    el.scrollTop = el.scrollHeight
+    setShowJumpBottom(false)
+    setShowJumpTop(shouldShowScrollToTop({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      visible: isGroupStageVisible,
+    }))
+  }, [isGroupStageVisible])
+
+  useLayoutEffect(() => {
+    const visibleGroupKey = isGroupStageVisible && group ? group.id : null
+    const enteringGroup = visibleGroupKey !== null && visibleGroupKey !== lastVisibleGroupKeyRef.current
+    lastVisibleGroupKeyRef.current = visibleGroupKey
+    const el = scrollRef.current
+    if (!el || !visibleGroupKey) {
+      if (enteringGroup) stickToBottomRef.current = true
       return
     }
-    if (stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight
+    const sync = computeGroupScrollSync({
+      enteringGroup,
+      stickToBottom: stickToBottomRef.current,
+      pendingPrependScrollHeight: pendingPrependScrollHeightRef.current,
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    })
+    stickToBottomRef.current = sync.nextStickToBottom
+    if (sync.consumePrepend) pendingPrependScrollHeightRef.current = null
+    if (enteringGroup) setShowJumpBottom(false)
+    if (sync.nextScrollTop !== null) {
+      el.scrollTop = sync.nextScrollTop
     }
     setShowJumpTop(shouldShowScrollToTop({
       scrollTop: el.scrollTop,
@@ -1234,7 +1267,33 @@ function BotGroupRoomStageBody() {
       clientHeight: el.clientHeight,
       visible: isGroupStageVisible,
     }))
-  }, [lastActivityDigest, messages.length, group?.id, isGroupStageVisible])
+    if (!sync.needsSettlingFrame || typeof requestAnimationFrame !== 'function') return
+    let raf2 = 0
+    const raf1 = requestAnimationFrame(() => {
+      pinScrollToBottomIfSticking()
+      raf2 = requestAnimationFrame(() => {
+        pinScrollToBottomIfSticking()
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf1)
+      if (raf2) cancelAnimationFrame(raf2)
+    }
+  }, [lastActivityDigest, messages.length, group?.id, isGroupStageVisible, pinScrollToBottomIfSticking])
+
+  // Re-pin to bottom whenever async images, markdown blocks, or container reveal grow layout height.
+  useEffect(() => {
+    if (!isGroupStageVisible || !group) return
+    const scrollEl = scrollRef.current
+    const colEl = messagesColumnRef.current
+    if (!scrollEl || !colEl || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      pinScrollToBottomIfSticking()
+    })
+    ro.observe(colEl)
+    ro.observe(scrollEl)
+    return () => ro.disconnect()
+  }, [isGroupStageVisible, group?.id, pinScrollToBottomIfSticking])
 
   const membersForMention = useMemo(
     () => (group ? group.memberSnapshots.map(m => ({ id: m.botId, name: m.name, paused: m.paused })) : []),
@@ -1584,13 +1643,30 @@ function BotGroupRoomStageBody() {
     const host = stageRootRef.current?.closest('#bot-group-room-host') ?? stageRootRef.current
     if (!host) return
     const onHostDrop = (event: Event) => {
+      setDropActive(false)
       const files = (event as CustomEvent<File[]>).detail
       if (Array.isArray(files) && files.length > 0) {
         void uploadFilesRef.current(files)
       }
     }
+    const onHostPathsDrop = (event: Event) => {
+      setDropActive(false)
+      const paths = (event as CustomEvent<string[]>).detail
+      if (Array.isArray(paths) && paths.length > 0) {
+        void uploadFilePathsRef.current(paths)
+      }
+    }
+    const onResetDrop = () => setDropActive(false)
     host.addEventListener('bot-group-attachment-drop', onHostDrop)
-    return () => host.removeEventListener('bot-group-attachment-drop', onHostDrop)
+    host.addEventListener('bot-group-file-paths-drop', onHostPathsDrop)
+    window.addEventListener('dragend', onResetDrop, true)
+    window.addEventListener('blur', onResetDrop)
+    return () => {
+      host.removeEventListener('bot-group-attachment-drop', onHostDrop)
+      host.removeEventListener('bot-group-file-paths-drop', onHostPathsDrop)
+      window.removeEventListener('dragend', onResetDrop, true)
+      window.removeEventListener('blur', onResetDrop)
+    }
   }, [isGroupStageVisible, group?.id])
 
   const hasDraftContent = Boolean(draft.trim()) || attachments.length > 0
@@ -1905,13 +1981,15 @@ function BotGroupRoomStageBody() {
   return (
     <div ref={stageRootRef} className={styles.groupStageRoot} data-bot-group-stage={group.id}>
       <div
+        key={group.id}
         ref={scrollRef}
         className={styles.groupMessagesScroll}
         onScroll={e => {
           const el = e.currentTarget
-          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-          stickToBottomRef.current = dist < 72
-          setShowJumpBottom(dist > 140)
+          const metrics = computeGroupScrollMetrics(el)
+          if (!metrics.valid) return
+          stickToBottomRef.current = metrics.stickToBottom
+          setShowJumpBottom(metrics.showJumpBottom)
           setShowJumpTop(shouldShowScrollToTop({
             scrollTop: el.scrollTop,
             scrollHeight: el.scrollHeight,
@@ -1920,7 +1998,15 @@ function BotGroupRoomStageBody() {
           }))
         }}
       >
-        <div className={styles.groupMessagesColumn}>
+        <div
+          ref={messagesColumnRef}
+          className={styles.groupMessagesColumn}
+          onLoadCapture={e => {
+            if ((e.target as HTMLElement | null)?.tagName === 'IMG') {
+              pinScrollToBottomIfSticking()
+            }
+          }}
+        >
           {group.members.length < BOT_GROUP_MEMBER_MIN && (
             <div className={styles.groupSingleMemberNotice}>
               <span>{t('bots_group_single_member_notice')}</span>
@@ -2134,7 +2220,8 @@ function BotGroupRoomStageBody() {
             data-voice-surface="bot-group"
             data-bot-group-composer-card={group.id}
             onDragOver={e => {
-              if (e.dataTransfer?.types?.includes('Files')) {
+              const types = Array.from(e.dataTransfer?.types || [])
+              if (types.includes('Files') || types.includes('text/uri-list') || types.some(type => type.toLowerCase().startsWith('image/'))) {
                 e.preventDefault()
                 setDropActive(true)
               }
@@ -2146,10 +2233,18 @@ function BotGroupRoomStageBody() {
             }}
             onDrop={e => {
               setDropActive(false)
-              if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+              hideGlobalDropOverlay()
+              const rawFiles = Array.from(e.dataTransfer?.files || [])
+              const items = Array.from(e.dataTransfer?.items || []).filter(item => item.kind === 'file')
+              const hasDirectory = items.some(item => {
+                const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }).webkitGetAsEntry?.()
+                return Boolean(entry?.isDirectory)
+              })
+              const hasZeroByte = rawFiles.some(file => file.size === 0)
+              if (rawFiles.length > 0 && !hasDirectory && !hasZeroByte) {
                 e.preventDefault()
                 e.stopPropagation()
-                void uploadFiles(e.dataTransfer.files)
+                void uploadFiles(rawFiles)
               }
             }}
           >

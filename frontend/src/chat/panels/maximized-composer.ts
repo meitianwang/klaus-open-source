@@ -7,6 +7,8 @@
 // Mounted as a sibling of `#artifacts-panel` inside `#app` so the panel's
 // `[data-klaus-tooltips="off"]` observer never strips composer attributes.
 
+import { hideGlobalDropOverlay } from '../composer/file-drop'
+
 export type MaximizedComposerWaitKind = 'approval' | 'input'
 
 export interface MaximizedComposerEligibilityInput {
@@ -516,7 +518,7 @@ export function mountMaximizedComposer(deps: MaximizedComposerDeps): MaximizedCo
   strip.addEventListener('drop', (event) => {
     dragDepth = 0
     strip.classList.remove('is-drag-over')
-    doc.getElementById('drop-overlay')?.classList.remove('active')
+    hideGlobalDropOverlay(doc)
     const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
     if (!files.length) return
     event.preventDefault()

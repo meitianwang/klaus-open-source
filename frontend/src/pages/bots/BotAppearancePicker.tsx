@@ -8,6 +8,7 @@ import {
   type BotTone,
 } from '../../../../shared/bots'
 import { BotAvatar, BotGroupAvatar, BOT_TONE_COLORS, type BotGroupAvatarMember } from './BotAvatar'
+import { hideGlobalDropOverlay } from '../../chat/composer/file-drop'
 import styles from './bots.module.css'
 
 const MAX_SOURCE_IMAGE_BYTES = 20 * 1024 * 1024
@@ -304,6 +305,8 @@ export function BotAppearancePicker({
     if (disabled) return
     if (e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault()
+      e.stopPropagation()
+      hideGlobalDropOverlay()
       e.dataTransfer.dropEffect = 'copy'
       if (!fileDragOver) setFileDragOver(true)
     }
@@ -316,10 +319,12 @@ export function BotAppearancePicker({
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     setFileDragOver(false)
+    hideGlobalDropOverlay()
     if (disabled) return
     const file = e.dataTransfer?.files?.[0]
     if (!file) return
     e.preventDefault()
+    e.stopPropagation()
     void ingestImageFile(file)
   }
 
@@ -730,6 +735,8 @@ export function BotGroupAvatarPicker({
     if (disabled) return
     if (e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault()
+      e.stopPropagation()
+      hideGlobalDropOverlay()
       e.dataTransfer.dropEffect = 'copy'
       if (!fileDragOver) setFileDragOver(true)
     }
@@ -742,10 +749,12 @@ export function BotGroupAvatarPicker({
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     setFileDragOver(false)
+    hideGlobalDropOverlay()
     if (disabled) return
     const file = e.dataTransfer?.files?.[0]
     if (!file) return
     e.preventDefault()
+    e.stopPropagation()
     void ingestImageFile(file)
   }
 

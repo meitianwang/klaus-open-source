@@ -3,6 +3,7 @@ import { tt } from '../app/i18n'
 import { escapeHtml } from '../app/ui-shared'
 import { icon as klausIcon } from '../icons'
 import { buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'
+import { extractLocalFilePath, hideGlobalDropOverlay } from './composer/file-drop'
 import mcpStyles from '../pages/mcp/mcp.module.css'
 
 export type ProjectEditorTarget =
@@ -299,6 +300,8 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
       if (dropzone) {
         dropzone.addEventListener('dragover', (ev) => {
           ev.preventDefault()
+          ev.stopPropagation()
+          hideGlobalDropOverlay()
           dropzone.classList.add('is-dragover')
         })
         dropzone.addEventListener('dragleave', () => {
@@ -306,11 +309,13 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
         })
         dropzone.addEventListener('drop', (ev) => {
           ev.preventDefault()
+          ev.stopPropagation()
+          hideGlobalDropOverlay()
           dropzone.classList.remove('is-dragover')
           const files = Array.from(ev.dataTransfer?.files || [])
           let changed = false
           for (const f of files) {
-            const rawPath = (f as File & { path?: string }).path
+            const rawPath = extractLocalFilePath(f, klausApi.chat?.localFilePath)
             const norm = deps.normalizeProjectWorkdir(rawPath || null)
             if (norm && !selected.some(s => deps.projectWorkdirComparisonKey(s) === deps.projectWorkdirComparisonKey(norm))) {
               selected.push(norm)

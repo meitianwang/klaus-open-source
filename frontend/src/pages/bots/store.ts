@@ -1687,8 +1687,8 @@ export async function openBotGroupRoom(
     railSection: 'bots',
     groups: state.groups.map(g => (g.id === group.id ? { ...g, unreadCount: 0 } : g)),
   }
-  emit()
   win()?.klausOpenBotGroupRoomSurface?.(group.id, options?.panelTab)
+  emit()
   notifyBadgesAndStrip()
   await loadBotGroupRoom(group.id)
   if (navSeq !== botSurfaceNavSeq) return

@@ -4,6 +4,7 @@ import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { invalidateSkillsDataCache } from './data'
 import { localizeSkillName } from './localize'
+import { hideGlobalDropOverlay } from '../../chat/composer/file-drop'
 import styles from './skills.module.css'
 
 const w = () => window as any
@@ -203,10 +204,12 @@ export function SkillUploadModal({ onClose, onInstalled }: {
               event.preventDefault()
               if (!busy) fileInput.current?.click()
             }}
-            onDragOver={(event) => { event.preventDefault(); if (!busy) setDragover(true) }}
+            onDragOver={(event) => { event.preventDefault(); event.stopPropagation(); hideGlobalDropOverlay(); if (!busy) setDragover(true) }}
             onDragLeave={() => setDragover(false)}
             onDrop={(event) => {
               event.preventDefault()
+              event.stopPropagation()
+              hideGlobalDropOverlay()
               setDragover(false)
               if (!busy && event.dataTransfer?.files?.length) void handleFile(event.dataTransfer.files[0])
             }}

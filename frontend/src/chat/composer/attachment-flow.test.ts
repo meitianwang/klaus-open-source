@@ -7,6 +7,7 @@ import { isLargePastedText, pastedTextPreview, PASTE_RESTORE_CHAR_LIMIT } from '
 import { GoalInteractionClock } from '../goals/draft-review'
 import type { PendingFileEntry } from '../engine-events'
 import { AttachmentHistory } from './attachment-history'
+import { canAcceptWindowFileDrop, findActiveBotGroupHost, findSideComposerTarget } from './file-drop'
 
 const ast = createSourceFile('chat.ts', readFileSync(new URL('../chat.ts', import.meta.url), 'utf8'), ScriptTarget.ESNext, true)
 const lifecycle = createSourceFile('attachment-lifecycle.ts', readFileSync(new URL('./attachment-lifecycle.ts', import.meta.url), 'utf8'), ScriptTarget.ESNext, true)
@@ -36,6 +37,7 @@ function fixture() {
   const input = { value: 'before selected after', selectionStart: 7, selectionEnd: 15 }
   const context: any = {
     decideComposerPaste, isLargePastedText, pastedTextPreview, PASTE_RESTORE_CHAR_LIMIT,
+    canAcceptWindowFileDrop, findActiveBotGroupHost, findSideComposerTarget,
     window: { currentSessionId: 'one' }, goalInteractions: new GoalInteractionClock(),
     inputEl: input, mainComposerControl: { revision: 0, replaceRange(start: number, end: number, text: string) {
       input.value = input.value.slice(0, start) + text + input.value.slice(end); this.revision++
@@ -371,4 +373,128 @@ test('uploadFileEntry hydrates media preview URL once host transcodes or promote
   expect(entry.file.name).toBe('cache.jpg')
   expect(entry.file.type).toBe('image/jpeg')
   expect(entry.objectUrl).toBe('klaus-media://asset?path=%2Fuploads%2Fpromoted.jpg&s=one')
+})
+
+test('inactive #bot-group-room-host without hidden attr never hijacks normal/project/bot/friend chat drops', () => {
+  const f = fixture()
+  const groupEvents: any[] = []
+  const inactiveHost = {
+    hidden: false,
+    classList: { contains: () => false },
+    dispatchEvent: (event: any) => groupEvents.push(event),
+  }
+  f.context.activeBotGroupRoomId = null
+  f.context.document.querySelector = (selector: string) => selector.includes('.active') ? null : inactiveHost
+  const file = { name: 'spec.pdf', type: 'application/pdf', size: 42, arrayBuffer: async () => new ArrayBuffer(42) }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 40,
+    clientY: 80,
+    dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file', getAsFile: () => file }] },
+  })
+  expect(groupEvents).toEqual([])
+  expect(f.context.pendingFiles).toHaveLength(1)
+  expect(f.context.pendingFiles[0].file.name).toBe('spec.pdf')
+})
+
+test('active Bot group room receives dropped files and URI paths and surfaces directory/empty-file notices', () => {
+  const f = fixture()
+  const events: Array<{ type: string; detail: any }> = []
+  const toasts: string[] = []
+  f.context.showToast = (msg: string) => toasts.push(msg)
+  const activeHost = {
+    hidden: false,
+    classList: { contains: (cls: string) => cls === 'active' },
+    dispatchEvent: (event: any) => events.push({ type: event.type, detail: event.detail }),
+  }
+  f.context.activeBotGroupRoomId = 'group-1'
+  f.context.document.querySelector = (selector: string) => selector.includes('#bot-group-room-host.active') ? activeHost : null
+
+  const valid = { name: 'diagram.png', type: 'image/png', size: 120 }
+  const empty = { name: 'blank.txt', type: 'text/plain', size: 0 }
+  const folder = { name: 'docs', size: 0 }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 40,
+    clientY: 80,
+    dataTransfer: {
+      types: ['Files'],
+      files: [valid, empty, folder],
+      items: [
+        { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: false, name: valid.name }), getAsFile: () => valid },
+        { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: false, name: empty.name }), getAsFile: () => empty },
+        { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, name: folder.name }), getAsFile: () => folder },
+      ],
+    },
+  })
+  expect(events).toEqual([{ type: 'bot-group-attachment-drop', detail: [valid] }])
+  expect(toasts).toEqual(['attachment_directory_unsupporteddocs', 'drop_empty_file_skippedblank.txt'])
+
+  // URI path recovery also routes into the active Bot group room
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 40,
+    clientY: 80,
+    dataTransfer: {
+      types: ['text/uri-list'],
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/uri-list' ? 'file:///tmp/notes.md' : '',
+    },
+  })
+  expect(events[1]).toEqual({ type: 'bot-group-file-paths-drop', detail: ['/tmp/notes.md'] })
+})
+
+test('dropping an empty file in main chat reports a clear toast instead of failing silently', () => {
+  const f = fixture()
+  const toasts: string[] = []
+  f.context.showToast = (msg: string) => toasts.push(msg)
+  const empty = { name: '.env', type: 'text/plain', size: 0 }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 40,
+    clientY: 80,
+    dataTransfer: { types: ['Files'], files: [empty], items: [{ kind: 'file', getAsFile: () => empty }] },
+  })
+  expect(f.context.pendingFiles).toEqual([])
+  expect(toasts).toEqual(['drop_empty_file_skipped.env'])
+})
+
+test('left-docked side task panel and stale internal drag recovery route external file drops properly', () => {
+  const f = fixture()
+  const dropped: any[] = []
+  const leftWrapper = { dispatchEvent: (event: any) => dropped.push(event.detail) }
+  const leftPanel = { hidden: false, querySelector: () => leftWrapper }
+  f.context.internalWindowDragActive = true
+  f.context.document.elementFromPoint = () => ({
+    closest: (selector: string) => selector.includes('#left-side-chat-panel') ? leftPanel : null,
+  })
+  const file = { name: 'report.csv', type: 'text/csv', size: 64 }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 12,
+    clientY: 20,
+    dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file', getAsFile: () => file }] },
+  })
+  expect(dropped).toEqual([[file]])
+  expect(f.context.internalWindowDragActive).toBe(false)
+})
+
+test('non-chat full views (e.g. Friends directory or Settings) ignore background chat drops', () => {
+  const f = fixture()
+  f.context.currentNonChatView = 'friends'
+  const file = { name: 'secret.txt', type: 'text/plain', size: 10 }
+  f.api.handleComposerFileDrop({
+    defaultPrevented: false,
+    preventDefault() {},
+    clientX: 100,
+    clientY: 100,
+    dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file', getAsFile: () => file }] },
+  })
+  expect(f.context.pendingFiles).toEqual([])
 })
