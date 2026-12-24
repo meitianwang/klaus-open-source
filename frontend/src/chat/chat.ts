@@ -164,6 +164,7 @@ import { invalidatePluginMentions, invalidateDeviceMentions } from './composer/m
 import { WorkspaceFileSearchSession } from './composer/workspace-file-search-session'
 import { mountFollowUpQueue, type FollowUpQueueApi, type FollowUpQueueHandlers } from './composer/follow-up-queue'
 import { applyComposerSubmitState, composerSubmitState } from './composer/submit-state'
+import { summarizeResumableQueue } from './composer/resumable-queue'
 import { createTurnStopState } from './composer/turn-stop-state'
 import { createVisibilityScope } from './visibility-scope'
 import { clientMessageId as userMessageClientId } from '../../../contracts/message-identity'
@@ -2640,6 +2641,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     if (!sideFollowUpQueueApi) return
     if (!sideSurfaceSessionId || findKnownSession(sideSurfaceSessionId)?.archived) sideFollowUpQueueApi.render(null, null, followUpQueueMode === 'queue')
     else renderQueueInto(sideFollowUpQueueApi, sideSurfaceSessionId)
+    if (typeof updateSideSendButton === 'function') updateSideSendButton()
   }
   runtime.setSession = id => { sideSurfaceSessionId = id; runtime.sessionId = id; void sideComposerPredictions?.refresh() }
   runtime.refreshQueue = renderSideFollowUpQueue
@@ -3743,6 +3745,11 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     const serialized = sideComposerControl?.serializeSubmission()
     const references = serialized ? referencesFromEditor(serialized.text, serialized.tokens)
       : normalizeComposerReferences(value, [])
+    // Empty composer plus paused/pending queued items: resume the queue first
+    // (the host resume path coordinates interrupted turn continuation and queue dispatch).
+    if (!value.trim() && sidePendingFiles.length === 0 && !options.replay && resumeIdleSessionQueue(sid)) {
+      return
+    }
     // Empty composer plus a stopped or failed Turn: this press means continue.
     if (!value.trim() && sidePendingFiles.length === 0 && sessionContinueMode(sid)) {
       requestTurnContinue(sid)
@@ -3868,7 +3875,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     sideFriendIntentApi?.setDisabled(sideFriendSending)
     if (sideFriendSending) { sideSend.disabled = true; return }
     if (friendRefs.length) {
-      sideSend.classList.remove('busy', 'stopping', 'continue', 'continuing', 'running-submit')
+      sideSend.classList.remove('busy', 'stopping', 'resume-queue', 'resuming-queue', 'continue', 'continuing', 'running-submit')
       sideSend.disabled = sidePendingFiles.length > 0 || !hasFriendQuoteInstruction(sideInput?.value || '', friendRefs)
       sideSend.setAttribute('aria-label', friendSendLabel(friendRefs.map(reference => friendReferenceIdentity(reference).name), friendIntent, tt))
       return
@@ -3877,6 +3884,7 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
     document.getElementById('side-scroll-to-bottom')?.toggleAttribute('data-generating', !!running)
     const stopping = !!sideSurfaceSessionId && stoppingSessions.has(sideSurfaceSessionId)
     const hasContent = !!(sideInput?.value || '').trim() || sidePendingFiles.length > 0
+    const sideQueueSummary = sessionResumableQueueSummary(sideSurfaceSessionId)
     applyComposerSubmitState(sideSend, composerSubmitState({
       ownerReady: !!sideSurfaceSessionId, running: !!running, stopping,
       preparing,
@@ -3884,6 +3892,8 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       hasContent, uploading: hasUploadInFlight(sidePendingFiles), waitingForUpload: !!sidePendingSendAfterUpload,
       continueOffered: !!sideSurfaceSessionId && !hasContent && sessionContinueMode(sideSurfaceSessionId),
       continuing: !!sideSurfaceSessionId && continuingSessions.has(sideSurfaceSessionId),
+      resumableQueueCount: sideQueueSummary.count,
+      resumingQueue: sessionQueueResuming(sideSurfaceSessionId),
       followUpMode: followUpQueueMode,
     }), tt, { tooltip: false })
   }
@@ -12423,7 +12433,10 @@ function applyClientQueueSnapshot(sessionId: string, snapshot: { revision?: unkn
  * like a queue that never drains.
  */
 function repaintQueueIslands(sessionId: string | null) {
-  if (sessionId && sessionId === window.currentSessionId) renderFollowUpQueue()
+  if (sessionId && sessionId === window.currentSessionId) {
+    renderFollowUpQueue()
+    if (typeof updateSendBtn === 'function') updateSendBtn()
+  }
   if (sessionId && sideRuntimeForSession(sessionId)) renderSideFollowUpQueue()
 }
 
@@ -12920,6 +12933,46 @@ async function deliverQueuedFollowUp(sessionId: string, row: ClientQueueRow) {
  */
 async function resumeClientQueue(sessionId: string, dispatch = true) {
   return runClientQueueMutation<{ ok?: boolean }>(sessionId, null, () => klausApi.chat.clientQueueResume(sessionId, dispatch))
+}
+
+function sessionResumableQueueSummary(sessionId: string | null) {
+  if (!sessionId) return { count: 0, canResumeQueue: false, firstFailedRowId: null }
+  const running = runningSessions.has(sessionId) || Boolean(window.isSessionRunning?.(sessionId))
+  const archived = Boolean(findKnownSession(sessionId)?.archived)
+  const enginePendingCount = running || archived
+    ? 0
+    : engineFollowUpRows(engineQueueBySession.get(sessionId), hiddenLocallySentSteers(sessionId)).length
+  return summarizeResumableQueue({
+    running,
+    archived,
+    enginePendingCount,
+    clientSnapshot: clientQueueSnapshotFor(sessionId),
+  })
+}
+
+function sessionQueueResuming(sessionId: string | null): boolean {
+  if (!sessionId) return false
+  if (clientQueueMutationPending(sessionId, '*')) return true
+  const summary = sessionResumableQueueSummary(sessionId)
+  return Boolean(summary.firstFailedRowId && clientQueueMutationPending(sessionId, summary.firstFailedRowId))
+}
+
+function resumeIdleSessionQueue(sessionId: string | null): boolean {
+  if (!sessionId) return false
+  const summary = sessionResumableQueueSummary(sessionId)
+  if (summary.count <= 0 || sessionQueueResuming(sessionId)) return false
+  if (summary.canResumeQueue) {
+    void resumeClientQueue(sessionId, true)
+    return true
+  }
+  if (summary.firstFailedRowId) {
+    const row = clientQueueFor(sessionId).find(candidate => candidate.id === summary.firstFailedRowId)
+    if (row) {
+      void deliverQueuedFollowUp(sessionId, row)
+      return true
+    }
+  }
+  return false
 }
 
 async function clearClientQueue(sessionId: string) {
@@ -19629,7 +19682,7 @@ function updateSendBtn() {
   if (friendSendInFlight) { btnSend.disabled = true; return }
   const directFriends = composerReferenceEntries().filter(reference => reference.kind === 'friend')
   if (directFriends.length) {
-    btnSend.classList.remove('busy', 'stopping', 'esc-armed', 'continue', 'continuing', 'awaiting-upload', 'running-submit')
+    btnSend.classList.remove('busy', 'stopping', 'esc-armed', 'resume-queue', 'resuming-queue', 'continue', 'continuing', 'awaiting-upload', 'running-submit')
     btnSend.disabled = pendingFiles.length > 0 || !hasFriendQuoteInstruction(inputEl.value, directFriends)
     btnSend.removeAttribute('title')
     return
@@ -19644,10 +19697,11 @@ function updateSendBtn() {
   if (!pendingSubmission && goalPreparing && !(window.currentSessionId && getSessionStream(window.currentSessionId).running)) {
     composerContinueOffered = false
     btnSend.disabled = true
-    btnSend.classList.remove('stopping', 'esc-armed', 'continue', 'continuing', 'awaiting-upload', 'running-submit')
+    btnSend.classList.remove('stopping', 'esc-armed', 'resume-queue', 'resuming-queue', 'continue', 'continuing', 'awaiting-upload', 'running-submit')
     return
   }
   const stopping = !!(window.currentSessionId && stoppingSessions.has(window.currentSessionId))
+  const queueSummary = sessionResumableQueueSummary(window.currentSessionId || null)
   applyComposerSubmitState(btnSend, composerSubmitState({
     ownerReady: true, running: busy, stopping, preparing: !!pendingSubmission,
     cancelled: !!pendingSubmission?.cancelled, goalPreparing,
@@ -19655,6 +19709,8 @@ function updateSendBtn() {
     uploading: hasUploadInFlight(pendingFiles), waitingForUpload: !!pendingSendAfterUpload,
     continueOffered: composerContinueOffered,
     continuing: !!window.currentSessionId && continuingSessions.has(window.currentSessionId),
+    resumableQueueCount: queueSummary.count,
+    resumingQueue: sessionQueueResuming(window.currentSessionId || null),
     followUpMode: followUpQueueMode, escapeArmed: stopEscArmed(),
   }), tt, { tooltip: true })
   if (typeof syncGoalContinueAffordance === 'function') syncGoalContinueAffordance()
@@ -19780,6 +19836,9 @@ inputEl.addEventListener('keydown', (e) => {
     e.preventDefault()
     const sessionId = window.currentSessionId
     if (busy && sessionId && stoppingSessions.has(sessionId)) return
+    if (!busy && !hasComposerText() && pendingFiles.length === 0 && resumeIdleSessionQueue(sessionId || null)) {
+      return
+    }
     if (composerContinueMode()) {
       requestTurnContinue(sessionId || '')
       return
@@ -19948,6 +20007,8 @@ btnSend.addEventListener('click', () => {
     // composer, or with Escape.
     if (btnSend.classList.contains('running-submit')) void send()
     else requestTurnStop(window.currentSessionId || '')
+  } else if (!hasComposerText() && pendingFiles.length === 0 && resumeIdleSessionQueue(window.currentSessionId || null)) {
+    return
   } else if (composerContinueMode()) {
     requestTurnContinue(window.currentSessionId || '')
   } else {

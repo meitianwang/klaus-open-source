@@ -47,6 +47,9 @@ var persistedSideDraft = function persistedSideDraft() { return null; };
 var loadPersistedSideDrafts = function loadPersistedSideDrafts() { return {}; };
 var sideComposerPredictions = undefined;
 var sidePredictionModelSelections = new Map();
+var sessionResumableQueueSummary = function sessionResumableQueueSummary() { return { count: 0, canResumeQueue: false, firstFailedRowId: null }; };
+var sessionQueueResuming = function sessionQueueResuming() { return false; };
+var resumeIdleSessionQueue = function resumeIdleSessionQueue() { return false; };
 `
 
 /** Default local conversation without a draft device or pending mode change. */
@@ -88,4 +91,7 @@ export const chatRunnerStubContext = () => ({
   loadPersistedSideDrafts: () => ({}),
   sideComposerPredictions: undefined,
   sidePredictionModelSelections: new Map<string, string>(),
+  sessionResumableQueueSummary: () => ({ count: 0, canResumeQueue: false, firstFailedRowId: null }),
+  sessionQueueResuming: () => false,
+  resumeIdleSessionQueue: () => false,
 })

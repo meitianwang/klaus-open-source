@@ -13,7 +13,7 @@ import {
   isBotTaskSessionDuplicateNotificationEnabled,
 } from '../../../../shared/notification-preferences'
 import { useSettingsSnapshot } from './settings-snapshot'
-import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
+import { FeatureModelNotice, FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { PREDICTION_FEATURE_MODEL_ROW, TITLE_FEATURE_MODEL_ROW, VOICE_REFINEMENT_FEATURE_MODEL_ROW } from './feature-models-state'
 import { draftPolishSettingsText } from './draft-polish-settings-copy'
 import { RuntimeSettingsTab } from './runtime-tab'
@@ -240,6 +240,7 @@ export function PreferencesTab() {
             description={draftPolishSettingsText('editorPolishModelDesc')}
             idPrefix="feature-model-draft-polish"
           />
+          <FeatureModelNotice model={featureModels} inline />
         </div>
       </div>
       <div className="settings-section">

@@ -1,6 +1,7 @@
 import { modelOptionForValue, modelOptionIsSelectable } from '../../../../shared/cursor-model-catalog'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
+import '../../i18n/model-retry-messages'
 import { ModalPortal } from '../../components/ModalPortal'
 import {
   AUTH_MODE_ORDER, languageModelSelectItems, visibleLanguageModelOptions, KlsSelect, MODEL_TIERS, ModelSourceSelect, loadGlobalModelTierMappings,
@@ -324,8 +325,13 @@ export function GlobalModelTiers({ configureSource }: { configureSource: (source
           {orchestrator?.saveError || orchestratorError || (orchestratorSource !== USE_MEDIUM_MODEL && (orchestratorSourceRow?.status !== 'ready' || orchestratorMissing)) ? (
             <div className="pref-row">
               <p className={styles['tier-reason']} role="alert" style={{ margin: 0 }}>
-                {orchestrator?.saveError || orchestratorError || reasonText(orchestratorSourceRow?.reasonCode, orchestratorSourceRow?.reason) || t('orchestrator_model_unavailable')}
+                {orchestrator?.saveError || orchestratorError || reasonText(orchestratorSourceRow?.reasonCode, orchestratorSourceRow?.reason) || (orchestratorSourceRow?.status === 'error' ? t('model_catalog_source_error') : t('orchestrator_model_unavailable'))}
               </p>
+              {orchestratorSource !== USE_MEDIUM_MODEL && orchestratorSourceRow?.status === 'error' ? (
+                <button type="button" className="btn-xs" data-orchestrator-retry disabled={loading} onClick={() => { void state.load() }}>
+                  {t(loading ? 'model_catalog_retrying' : 'auth_status_retry')}
+                </button>
+              ) : null}
               {orchestratorSource !== USE_MEDIUM_MODEL && orchestratorSourceRow?.status !== 'ready' ? (
                 <button type="button" className="btn-xs" onClick={() => configure(orchestratorSource)}>{t('model_tiers_configure_source')}</button>
               ) : null}
@@ -370,6 +376,11 @@ export function GlobalModelTiers({ configureSource }: { configureSource: (source
                 </div>
                 {reason ? <p className={styles['tier-reason']}>{reason}</p> : null}
                 <div className={styles['tier-card-actions']}>
+                  {target && catalog?.status === 'error' ? (
+                    <button type="button" className="btn-xs" data-tier-retry={tier.tier} disabled={loading} onClick={() => { void state.load() }}>
+                      {t(loading ? 'model_catalog_retrying' : 'auth_status_retry')}
+                    </button>
+                  ) : null}
                   {target && status === 'unavailable' ? <button type="button" className="btn-xs" onClick={() => configure(target.source)}>{t('model_tiers_configure_source')}</button> : null}
                   <button type="button" className="btn-sm" disabled={!mapping || Boolean(loadError) || status === 'loading'} data-tier-edit={tier.tier}
                     aria-label={t('model_tiers_edit_label').replace('{tier}', t(tier.labelKey))}
@@ -422,7 +433,18 @@ export function GlobalModelTiers({ configureSource }: { configureSource: (source
               bindKey={JSON.stringify([advisorSource, advisorModelId, advisorSaving, Boolean(options), advisorSourceRow])}
               onChange={modelId => { void saveAdvisor(Boolean(advisor?.enabled), modelId ? `${advisorSource}:${modelId}` : '') }} />
           </div>
-          {advisor?.saveError || advisorError || advisorMissing ? <p className={styles['tier-reason']} role="alert">{advisor?.saveError || advisorError || t('advisor_model_unavailable')}</p> : null}
+          {advisorSourceRow?.status === 'error' ? (
+            <div className="pref-row">
+              <p className={styles['tier-reason']} role="alert" style={{ margin: 0 }}>
+                {reasonText(advisorSourceRow.reasonCode, advisorSourceRow.reason) || t('model_catalog_source_error')}
+              </p>
+              <button type="button" className="btn-xs" data-advisor-retry disabled={loading} onClick={() => { void state.load() }}>
+                {t(loading ? 'model_catalog_retrying' : 'auth_status_retry')}
+              </button>
+            </div>
+          ) : advisor?.saveError || advisorError || advisorMissing ? (
+            <p className={styles['tier-reason']} role="alert">{advisor?.saveError || advisorError || t('advisor_model_unavailable')}</p>
+          ) : null}
         </div>
       </div>
       </div>
@@ -451,6 +473,14 @@ export function GlobalModelTiers({ configureSource }: { configureSource: (source
                       value={editor.modelId} disabled={saving || source?.status !== 'ready' || Boolean(optionsError)}
                       bindKey={`model|${editor.source}|${editor.modelId}|${JSON.stringify(source)}|${saving}|${optionsError}`}
                       onChange={value => state.selectModel(value)} />
+                    {source?.status === 'error' ? (
+                      <div className={styles['tier-load-error']} role="alert" data-tier-modal-source-error>
+                        <span>{reasonText(source.reasonCode, source.reason) || t('model_catalog_source_error')}</span>
+                        <button type="button" className="btn-xs" data-tier-modal-retry disabled={loading} onClick={() => { void state.load() }}>
+                          {t(loading ? 'model_catalog_retrying' : 'auth_status_retry')}
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 {saveError ? <p className={styles['tier-load-error']} role="alert">{saveError}</p> : null}

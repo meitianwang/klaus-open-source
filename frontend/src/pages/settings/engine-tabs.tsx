@@ -7,7 +7,7 @@ import styles from './settings.module.css'
 import { settingsErrorText } from './settings-error-text'
 import { AUTO_MEMORY_DEFAULT } from './engine-memory-defaults'
 import { useSettingsSnapshot } from './settings-snapshot'
-import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
+import { FeatureModelNotice, FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { MEMORY_FEATURE_MODEL_ROW } from './feature-models-state'
 import { resolveWebSearchSettings } from '../../../../contracts/web-search-settings'
 import { SearchSourceRow } from './search-source-selection'
@@ -204,7 +204,7 @@ export function DreamSettingsTab() {
       />
       {/* 记忆与梦境的模型选择在同一页，和整理开关放一起。 */}
       <FeatureModelRow row={MEMORY_FEATURE_MODEL_ROW} model={memoryModel} />
-      {memoryModel.loadError || memoryModel.saveError ? <p className={styles['prediction-notice']} role="alert">{memoryModel.loadError || memoryModel.saveError}</p> : null}
+      <FeatureModelNotice model={memoryModel} inline />
       {/* 两个阈值留空 = 未设，引擎用自己的默认（24 小时 / 5 个会话）。 */}
       <PrefNumberRow
         id="klaus-dream-hours" label={t('klaus_dream_hours')} desc={t('klaus_dream_hours_desc')}

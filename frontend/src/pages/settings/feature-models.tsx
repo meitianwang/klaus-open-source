@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modelOptionForValue } from '../../../../shared/cursor-model-catalog'
 import { useT } from '../../i18n'
+import '../../i18n/model-retry-messages'
 import type { GlobalModelTierOptions } from '../../../bridge/types'
 import { KlsSelect, ModelSourceSelect, languageModelSelectItems, loadGlobalModelTierOptions, sourceLabel } from './model-shared'
 import { useSettingsSnapshot } from './settings-snapshot'
@@ -24,6 +25,8 @@ export interface FeatureModelController {
   sourceRows: any[]
   loadError: string
   saveError?: string
+  retrying: boolean
+  retry: () => void
   sourceChoices: Partial<Record<FeatureModelSlot, string>>
   setSourceChoice: (slot: FeatureModelSlot, source: string) => void
   clearSourceChoice: (slot: FeatureModelSlot) => void
@@ -37,10 +40,15 @@ export interface FeatureModelController {
 //
 // One controller feeds every surface that shows a task model. A caller that
 // already loaded the catalog passes it in; standalone callers let the hook load it.
-export function useFeatureModelSettings(options?: GlobalModelTierOptions | null): FeatureModelController {
+export function useFeatureModelSettings(
+  options?: GlobalModelTierOptions | null,
+  onRetryOptions?: () => void,
+): FeatureModelController {
   const t = useT()
   const [snapshot, setSnapshot, beginRead] = useSettingsSnapshot<FeatureModelsSnapshot | null>('model-defaults:feature-models', null)
-  const [loadError, setLoadError] = useState('')
+  const [settingsLoadError, setSettingsLoadError] = useState('')
+  const [catalogLoadError, setCatalogLoadError] = useState('')
+  const [retrying, setRetrying] = useState(false)
   const [loadedOptions, setLoadedOptions] = useState<GlobalModelTierOptions | null>(null)
   // Standalone use inside feature pages loads the catalogs itself; callers
   // with an existing model catalog can pass it in.
@@ -50,39 +58,81 @@ export function useFeatureModelSettings(options?: GlobalModelTierOptions | null)
   // stored reference instead of staying where the user just pointed it.
   const [sourceChoices, setSourceChoices] = useState<Partial<Record<FeatureModelSlot, string>>>({})
   const savePending = useRef(false)
+  const mountedRef = useRef(true)
+  const catalogSeqRef = useRef(0)
+  const retrySeqRef = useRef(0)
+  const optionsProvided = options !== undefined
+  const onRetryOptionsRef = useRef(onRetryOptions)
+  onRetryOptionsRef.current = onRetryOptions
+
   useEffect(() => {
-    let cancelled = false
-    const load = () => {
-      const publish = beginRead()
-      publish(current => current)
-      void w().klaus.settings.featureModels.get().then((reply: any) => {
-        if (reply?.ok === false || !reply?.settings) {
-          if (!cancelled && publish(current => current)) setLoadError(t('feature_models_load_failed'))
-          return
-        }
-        if (!cancelled && publish(current => current?.pending ? current : {
-          values: normalizedFeatureModelValues(reply.settings), saveError: current?.saveError,
-        })) setLoadError('')
-      }, () => { if (!cancelled && publish(current => current)) setLoadError(t('feature_models_load_failed')) })
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const loadSettings = useCallback(async () => {
+    const publish = beginRead()
+    publish(current => current)
+    try {
+      const reply = await w().klaus.settings.featureModels.get()
+      if (reply?.ok === false || !reply?.settings) {
+        if (mountedRef.current && publish(current => current)) setSettingsLoadError(t('feature_models_load_failed_retry'))
+        return
+      }
+      if (mountedRef.current && publish(current => current?.pending ? current : {
+        values: normalizedFeatureModelValues(reply.settings), saveError: current?.saveError,
+      })) setSettingsLoadError('')
+    } catch {
+      if (mountedRef.current && publish(current => current)) setSettingsLoadError(t('feature_models_load_failed_retry'))
     }
-    load()
-    window.addEventListener('klaus:models-changed', load)
-    return () => { cancelled = true; window.removeEventListener('klaus:models-changed', load) }
   }, [beginRead, t])
-  useEffect(() => {
-    if (options !== undefined) return
-    let cancelled = false
-    const load = () => {
-      void loadGlobalModelTierOptions().then(value => {
-        if (!cancelled) setLoadedOptions(value)
-      }, () => {
-        if (!cancelled) setLoadError(t('settings_section_load_failed'))
-      })
+
+  const loadCatalog = useCallback(async () => {
+    if (optionsProvided) return
+    const seq = ++catalogSeqRef.current
+    try {
+      const value = await loadGlobalModelTierOptions()
+      if (!mountedRef.current || seq !== catalogSeqRef.current) return
+      setLoadedOptions(value)
+      setCatalogLoadError('')
+    } catch {
+      if (!mountedRef.current || seq !== catalogSeqRef.current) return
+      setCatalogLoadError(t('settings_section_load_failed'))
     }
-    load()
-    window.addEventListener('klaus:models-changed', load)
-    return () => { cancelled = true; window.removeEventListener('klaus:models-changed', load) }
-  }, [options, t])
+  }, [optionsProvided, t])
+
+  useEffect(() => {
+    const refresh = () => { void loadSettings() }
+    refresh()
+    window.addEventListener('klaus:models-changed', refresh)
+    return () => { window.removeEventListener('klaus:models-changed', refresh) }
+  }, [loadSettings])
+
+  useEffect(() => {
+    if (optionsProvided) return
+    const refresh = () => { void loadCatalog() }
+    refresh()
+    window.addEventListener('klaus:models-changed', refresh)
+    return () => { window.removeEventListener('klaus:models-changed', refresh) }
+  }, [optionsProvided, loadCatalog])
+
+  const retry = useCallback(() => {
+    const seq = ++retrySeqRef.current
+    setSettingsLoadError('')
+    setCatalogLoadError('')
+    setRetrying(true)
+    const tasks: Promise<unknown>[] = [loadSettings()]
+    if (optionsProvided) {
+      onRetryOptionsRef.current?.()
+    } else {
+      tasks.push(loadCatalog())
+    }
+    void Promise.allSettled(tasks).finally(() => {
+      if (mountedRef.current && seq === retrySeqRef.current) setRetrying(false)
+    })
+  }, [loadSettings, loadCatalog, optionsProvided])
+
+  const loadError = settingsLoadError || catalogLoadError
   const values = snapshot?.values ?? EMPTY_FEATURE_MODEL_VALUES
   const saving = Boolean(snapshot?.pending)
   const sourceRows = useMemo(() => catalogOptions?.sources || [], [catalogOptions])
@@ -121,11 +171,46 @@ export function useFeatureModelSettings(options?: GlobalModelTierOptions | null)
   }
   return {
     values, saving, ready: Boolean(snapshot), options: catalogOptions || null, sourceRows, loadError,
-    saveError: snapshot?.saveError, sourceChoices,
+    saveError: snapshot?.saveError, retrying, retry, sourceChoices,
     setSourceChoice: (slot, source) => setSourceChoices(current => ({ ...current, [slot]: source })),
     clearSourceChoice: slot => setSourceChoices(current => { const choices = { ...current }; delete choices[slot]; return choices }),
     saveSlot,
   }
+}
+
+export function FeatureModelNotice({ model, inline = false }: {
+  model: FeatureModelController
+  inline?: boolean
+}) {
+  const t = useT()
+  if (!model.loadError && !model.saveError) return null
+  return (
+    <>
+      {model.loadError ? (
+        <div
+          className={`${styles['tier-load-error']} ${inline ? styles['feature-model-card-notice'] : ''}`}
+          role="alert"
+          data-feature-model-load-error
+        >
+          <span>{model.loadError}</span>
+          <button
+            type="button"
+            className="btn-sm"
+            data-feature-model-retry
+            disabled={model.retrying}
+            onClick={model.retry}
+          >
+            {t(model.retrying ? 'model_catalog_retrying' : 'auth_status_retry')}
+          </button>
+        </div>
+      ) : null}
+      {model.saveError ? (
+        <p className={`${styles['tier-reason']} ${inline ? styles['feature-model-card-notice'] : ''}`} role="alert">
+          {model.saveError}
+        </p>
+      ) : null}
+    </>
+  )
 }
 
 export function FeatureModelRow({ row, model, label, description, idPrefix }: {
@@ -142,12 +227,12 @@ export function FeatureModelRow({ row, model, label, description, idPrefix }: {
   const storedRef = parseFeatureModelReference(stored)
   const storedSourceRow = storedRef ? model.sourceRows.find(candidate => candidate.source === storedRef.source) : undefined
   const storedSelected = storedRef ? modelOptionForValue(storedSourceRow?.options || [], storedRef.modelId) : undefined
-  // A row reports missing only against a loaded catalog: the stored identity
-  // must parse, its source must be known, and its model must still be in that
-  // source's options.
-  const missing = Boolean(model.options) && Boolean(stored) && (!storedRef || !storedSourceRow || !storedSelected)
+  // A row reports missing only against a loaded, healthy source catalog: a
+  // timed-out or failed source fetch surfaces a retryable error instead.
+  const missing = Boolean(model.options) && Boolean(stored) && storedSourceRow?.status !== 'error' && (!storedRef || !storedSourceRow || !storedSelected)
   const source = effectiveRowSource(stored, model.sourceChoices[row.slot], model.sourceRows.map(candidate => candidate.source))
   const sourceRow = model.sourceRows.find(candidate => candidate.source === source)
+  const sourceFetchError = source !== '' && sourceRow?.status === 'error'
   const modelId = storedRef && storedRef.source === source ? storedRef.modelId : ''
   const modelItems = languageModelSelectItems(sourceRow?.options || [], source, modelId, t('model_tiers_pick_model'))
   return (
@@ -155,14 +240,27 @@ export function FeatureModelRow({ row, model, label, description, idPrefix }: {
       <div className={styles['pref-row-text']}>
         <div className={styles['pref-row-label']} id={`${prefix}-label`}>{resolvedLabel}</div>
         {description ? <div className={styles['pref-row-desc']} id={`${prefix}-desc`}>{description}</div> : null}
-        {missing ? <p className={styles['tier-reason']} role="alert">{t('feature_model_missing')}</p> : null}
+        {sourceFetchError ? (
+          <div className={styles['feature-model-inline-error']} role="alert" data-feature-model-source-error={source}>
+            <span>{sourceRow.reason || t('model_catalog_source_error')}</span>
+            <button
+              type="button"
+              className="btn-xs"
+              data-feature-model-retry
+              disabled={model.retrying}
+              onClick={model.retry}
+            >
+              {t(model.retrying ? 'model_catalog_retrying' : 'auth_status_retry')}
+            </button>
+          </div>
+        ) : missing ? <p className={styles['tier-reason']} role="alert">{t('feature_model_missing')}</p> : null}
       </div>
       <div className={styles['feature-model-controls']}>
         <ModelSourceSelect id={`${prefix}-source`} className={`kls-select ${styles['model-tier-select']}`}
           ariaLabel={`${resolvedLabel} ${t('model_tiers_source')}`}
           items={[{ value: '', label: t('feature_model_follow_main') }, ...model.sourceRows.map(candidate => ({ value: candidate.source, label: sourceLabel(candidate.source) }))]}
           value={source} disabled={!model.ready || model.saving || !model.options}
-          bindKey={`feature-source|${prefix}|${source}|${model.saving}|${Boolean(model.options)}`}
+          bindKey={`feature-source|${prefix}|${source}|${model.ready}|${model.saving}|${Boolean(model.options)}`}
           onChange={next => {
             model.setSourceChoice(row.slot, next)
             const keep = storedRef && storedRef.source === next ? storedRef.modelId : ''
@@ -173,7 +271,7 @@ export function FeatureModelRow({ row, model, label, description, idPrefix }: {
             ariaLabel={`${resolvedLabel} ${t('model_tiers_model')}`}
             items={modelItems} value={modelId}
             disabled={!model.ready || model.saving || !model.options || sourceRow?.status !== 'ready'}
-            bindKey={JSON.stringify([prefix, source, modelId, model.saving, Boolean(model.options), sourceRow])}
+            bindKey={JSON.stringify([prefix, source, modelId, model.ready, model.saving, Boolean(model.options), sourceRow])}
             onChange={next => {
               model.clearSourceChoice(row.slot)
               model.saveSlot(row.field, composeFeatureModelValue(source, next))
@@ -184,18 +282,19 @@ export function FeatureModelRow({ row, model, label, description, idPrefix }: {
   )
 }
 
-export function FeatureModelSettings({ options, slots, heading = true }: {
+export function FeatureModelSettings({ options, slots, heading = true, onRetryOptions }: {
   options?: GlobalModelTierOptions | null
   slots?: readonly FeatureModelSlot[]
   heading?: boolean
+  onRetryOptions?: () => void
 }) {
   const t = useT()
-  const model = useFeatureModelSettings(options)
-  const rows = slots ? FEATURE_MODEL_ROWS.filter(row => slots.includes(row.slot)) : FEATURE_MODEL_ROWS
+  const model = useFeatureModelSettings(options, onRetryOptions)
+  const rows = slots ? ALL_FEATURE_MODEL_ROWS.filter(row => slots.includes(row.slot)) : FEATURE_MODEL_ROWS
   const card = (
     <div className={`${styles['pref-card']} ${styles['default-model-card']}`} data-feature-models data-model-settings-card>
       {rows.map(row => <FeatureModelRow key={row.slot} row={row} model={model} />)}
-      {model.saveError || model.loadError ? <p className={styles['tier-reason']} role="alert">{model.saveError || model.loadError}</p> : null}
+      <FeatureModelNotice model={model} inline />
     </div>
   )
   if (!heading) return card

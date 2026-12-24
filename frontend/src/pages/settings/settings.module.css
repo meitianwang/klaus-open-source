@@ -741,6 +741,10 @@
 .tier-load-error { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-settings-description); overflow-wrap: anywhere; }
 .tier-load-error span { flex: 1; min-width: 0; }
 .tier-load-error button { flex-shrink: 0; }
+.feature-model-inline-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; color: var(--status-warning, var(--danger, #b45309)); font-size: var(--text-small); line-height: var(--leading-settings-description); overflow-wrap: anywhere; }
+.feature-model-inline-error span { flex: 0 1 auto; min-width: 0; }
+.feature-model-inline-error button { flex-shrink: 0; }
+.feature-model-card-notice { padding: 10px 14px; border-top: 1px solid var(--border-subtle, var(--border)); align-items: center; }
 /* The shared .kls-modal rule lives in a stylesheet that loads AFTER this CSS
    module bundle, and both selectors weigh the same, so a bare .tier-modal
    width was silently overridden back to the 540px default. Qualifying with

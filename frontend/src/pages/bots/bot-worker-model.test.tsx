@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { Window } from 'happy-dom'
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   isBotWorkerModelReference,
@@ -6,13 +9,16 @@ import {
   parseBotWorkerModelInput,
   splitBotWorkerModelReference,
 } from '../../../../shared/bots'
+import type { GlobalModelTierOptions } from '../../../bridge/types'
 import { botsEn, botsZh } from '../../i18n/bots-messages'
+import { modelRetryEn } from '../../i18n/model-retry-messages'
 import { BotRightPanel } from './BotRightPanel'
 import {
   BotWorkerModelPicker,
   parseBotWorkerModelDraft,
   resetBotWorkerModelCatalogCacheForTests,
   resolveBotWorkerModelDraft,
+  shouldCacheBotWorkerModelCatalog,
 } from './BotWorkerModelPicker'
 import { applyBotsSnapshot, setBotSettingsOpenInPanel, syncBotPanelSurfaceState } from './store'
 
@@ -164,4 +170,235 @@ test('BotWorkerModelPicker and BotRightPanel render follow and pinned states wit
   expect(panelHtml).toContain('gpt-5.4')
   expect(panelHtml).not.toContain(' title=')
   expect(panelHtml).not.toContain('data-klaus-tip')
+})
+
+async function withHappyDom<T>(run: (domWindow: Window) => Promise<T>): Promise<T> {
+  const keys = ['window', 'document', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'IS_REACT_ACT_ENVIRONMENT'] as const
+  const saved = new Map<string, unknown>()
+  for (const key of keys) saved.set(key, (globalThis as any)[key])
+  const domWindow = new Window({ url: 'http://localhost/' })
+  ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+  ;(globalThis as any).window = domWindow
+  ;(globalThis as any).document = domWindow.document
+  ;(globalThis as any).HTMLElement = domWindow.HTMLElement
+  ;(globalThis as any).Node = domWindow.Node
+  ;(globalThis as any).Event = domWindow.Event
+  ;(globalThis as any).CustomEvent = domWindow.CustomEvent
+  ;(domWindow as any).currentLang = 'en'
+  try {
+    return await run(domWindow)
+  } finally {
+    await domWindow.happyDOM.close()
+    for (const key of keys) {
+      const value = saved.get(key)
+      if (value === undefined) delete (globalThis as any)[key]
+      else (globalThis as any)[key] = value
+    }
+  }
+}
+
+const EMPTY_TIERS: GlobalModelTierOptions['tiers'] = {
+  high: { status: 'inherit', label: '' },
+  medium: { status: 'inherit', label: '' },
+  low: { status: 'inherit', label: '' },
+}
+
+test('shouldCacheBotWorkerModelCatalog rejects degraded catalogs that contain any errored source', () => {
+  expect(shouldCacheBotWorkerModelCatalog(null)).toBe(false)
+  expect(shouldCacheBotWorkerModelCatalog({
+    ok: true,
+    sources: [
+      { source: 'codex', status: 'error', reason: 'timeout', options: [] },
+      { source: 'custom', status: 'ready', options: [] },
+    ],
+    tiers: EMPTY_TIERS,
+  })).toBe(false)
+  expect(shouldCacheBotWorkerModelCatalog({
+    ok: true,
+    sources: [
+      { source: 'codex', status: 'ready', options: [] },
+      { source: 'cursor', status: 'unavailable', reason: 'Not signed in', options: [] },
+    ],
+    tiers: EMPTY_TIERS,
+  })).toBe(true)
+})
+
+test('BotWorkerModelPicker surfaces tierOptions() rejection instead of swallowing it and recovers on Retry', async () => {
+  resetBotWorkerModelCatalogCacheForTests()
+  await withHappyDom(async domWindow => {
+    let calls = 0
+    const healthyCatalog: GlobalModelTierOptions = {
+      ok: true,
+      sources: [
+        {
+          source: 'codex',
+          status: 'ready',
+          options: [{ modelId: 'gpt-5.4', label: 'GPT-5.4' }],
+        },
+      ],
+      tiers: EMPTY_TIERS,
+    }
+    ;(domWindow as any).settingsApi = {
+      models: {
+        tierOptions: async () => {
+          calls++
+          if (calls === 1) throw new Error('catalog fetch failed')
+          return healthyCatalog
+        },
+      },
+    }
+
+    const host = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(host)
+    const root = createRoot(host as unknown as Element)
+    try {
+      await act(async () => {
+        root.render(
+          <BotWorkerModelPicker
+            idPrefix="retry-reject"
+            draft={{ source: 'codex', modelId: '' }}
+            onChange={() => {}}
+          />,
+        )
+      })
+
+      const errBox = host.querySelector('[data-bot-worker-model-error]')
+      expect(errBox).not.toBeNull()
+      expect(errBox?.textContent).toContain(modelRetryEn.bots_worker_model_load_failed)
+      expect(host.innerHTML).not.toContain(' title=')
+      expect(host.innerHTML).not.toContain('data-klaus-tip')
+
+      const modelTrigger = host.querySelector('#retry-reject-model-trigger') as HTMLButtonElement | null
+      expect(modelTrigger?.disabled).toBe(true)
+
+      const retryBtn = host.querySelector('[data-bot-worker-model-retry]') as HTMLButtonElement | null
+      expect(retryBtn).not.toBeNull()
+
+      await act(async () => {
+        retryBtn!.click()
+      })
+
+      expect(calls).toBe(2)
+      expect(host.querySelector('[data-bot-worker-model-error]')).toBeNull()
+      const recoveredTrigger = host.querySelector('#retry-reject-model-trigger') as HTMLButtonElement | null
+      expect(recoveredTrigger?.disabled).toBe(false)
+    } finally {
+      await act(async () => { root.unmount() })
+      resetBotWorkerModelCatalogCacheForTests()
+    }
+  })
+})
+
+test('BotWorkerModelPicker does not cache per-source error snapshots across remounts and recovers via Retry', async () => {
+  resetBotWorkerModelCatalogCacheForTests()
+  await withHappyDom(async domWindow => {
+    let calls = 0
+    const erroredCatalog: GlobalModelTierOptions = {
+      ok: true,
+      sources: [
+        {
+          source: 'codex',
+          status: 'error',
+          reasonCode: 'MODEL_CATALOG_TIMEOUT',
+          reason: 'Timed out after 10s',
+          options: [],
+        },
+      ],
+      tiers: EMPTY_TIERS,
+    }
+    const healthyCatalog: GlobalModelTierOptions = {
+      ok: true,
+      sources: [
+        {
+          source: 'codex',
+          status: 'ready',
+          options: [{ modelId: 'gpt-5.4', label: 'GPT-5.4' }],
+        },
+      ],
+      tiers: EMPTY_TIERS,
+    }
+    ;(domWindow as any).settingsApi = {
+      models: {
+        tierOptions: async () => {
+          calls++
+          if (calls === 1) return erroredCatalog
+          return healthyCatalog
+        },
+      },
+    }
+
+    const host = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(host)
+    const root1 = createRoot(host as unknown as Element)
+    try {
+      await act(async () => {
+        root1.render(
+          <BotWorkerModelPicker
+            idPrefix="retry-timeout"
+            draft={{ source: 'codex', modelId: '' }}
+            onChange={() => {}}
+          />,
+        )
+      })
+
+      expect(calls).toBe(1)
+      const errBox = host.querySelector('[data-bot-worker-model-error]')
+      expect(errBox).not.toBeNull()
+      expect(errBox?.textContent).toContain('Timed out after 10s')
+      expect((host.querySelector('#retry-timeout-model-trigger') as HTMLButtonElement | null)?.disabled).toBe(true)
+
+      // Unmount and remount with a pending fetch: must NOT display stale cached error snapshot on first paint.
+      await act(async () => { root1.unmount() })
+
+      let resolveSecond!: (value: GlobalModelTierOptions) => void
+      const secondPromise = new Promise<GlobalModelTierOptions>(resolve => { resolveSecond = resolve })
+      ;(domWindow as any).settingsApi.models.tierOptions = () => {
+        calls++
+        return secondPromise
+      }
+
+      const root2 = createRoot(host as unknown as Element)
+      try {
+        await act(async () => {
+          root2.render(
+            <BotWorkerModelPicker
+              idPrefix="retry-timeout-remount"
+              draft={{ source: 'codex', modelId: '' }}
+              onChange={() => {}}
+            />,
+          )
+        })
+        expect(calls).toBe(2)
+        // Because degraded error snapshot was never cached, remounting does not show stale timeout text.
+        expect(host.querySelector('[data-bot-worker-model-error]')).toBeNull()
+        expect(host.textContent).not.toContain('Timed out after 10s')
+
+        await act(async () => {
+          resolveSecond(erroredCatalog)
+          await Promise.resolve()
+        })
+        expect(host.querySelector('[data-bot-worker-model-error]')?.textContent).toContain('Timed out after 10s')
+
+        // Now clicking in-place Retry recovers without leaving the drawer.
+        ;(domWindow as any).settingsApi.models.tierOptions = async () => {
+          calls++
+          return healthyCatalog
+        }
+        const retryBtn = host.querySelector('[data-bot-worker-model-retry]') as HTMLButtonElement | null
+        expect(retryBtn).not.toBeNull()
+        await act(async () => {
+          retryBtn!.click()
+        })
+
+        expect(calls).toBe(3)
+        expect(host.querySelector('[data-bot-worker-model-error]')).toBeNull()
+        expect((host.querySelector('#retry-timeout-remount-model-trigger') as HTMLButtonElement | null)?.disabled).toBe(false)
+        expect(modelRetryEn.bots_worker_model_load_failed.length).toBeGreaterThan(0)
+      } finally {
+        await act(async () => { root2.unmount() })
+      }
+    } finally {
+      resetBotWorkerModelCatalogCacheForTests()
+    }
+  })
 })

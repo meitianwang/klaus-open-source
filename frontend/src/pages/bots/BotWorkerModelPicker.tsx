@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modelOptionHasValue } from '../../../../shared/cursor-model-catalog'
 import { splitBotWorkerModelReference } from '../../../../shared/bots'
 import type { GlobalModelTierOptions } from '../../../bridge/types'
 import { DropdownSelect, type DropdownSelectItem } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
+import '../../i18n/model-retry-messages'
 import {
   languageModelSelectItems,
   loadGlobalModelTierOptions,
   modelSourceIconHtml,
   sourceLabel,
 } from '../settings/model-shared'
+import { settingsErrorText } from '../settings/settings-error-text'
 import { FieldInfoButton } from './FieldInfoButton'
 import styles from './bots.module.css'
 
@@ -36,6 +38,13 @@ export function resolveBotWorkerModelDraft(
 
 let cachedTierOptions: GlobalModelTierOptions | null = null
 
+export function shouldCacheBotWorkerModelCatalog(
+  catalog: GlobalModelTierOptions | null | undefined,
+): boolean {
+  if (!catalog || !Array.isArray(catalog.sources)) return false
+  return !catalog.sources.some(row => row.status === 'error')
+}
+
 export function resetBotWorkerModelCatalogCacheForTests(): void {
   cachedTierOptions = null
 }
@@ -56,30 +65,49 @@ export function BotWorkerModelPicker({
   disabled?: boolean
 }) {
   const t = useT()
-  const [catalog, setCatalog] = useState<GlobalModelTierOptions | null>(cachedTierOptions)
+  const [catalog, setCatalog] = useState<GlobalModelTierOptions | null>(() => (
+    shouldCacheBotWorkerModelCatalog(cachedTierOptions) ? cachedTierOptions : null
+  ))
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+
+  const loadCatalog = useCallback((clearCache = false) => {
+    const w = window as any
+    if (!w?.settingsApi?.models?.tierOptions) return
+    const seq = ++requestSeqRef.current
+    if (clearCache) cachedTierOptions = null
+    setLoadError('')
+    setLoading(true)
+    loadGlobalModelTierOptions()
+      .then(next => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        cachedTierOptions = shouldCacheBotWorkerModelCatalog(next) ? next : null
+        setCatalog(next)
+        setLoadError('')
+        setLoading(false)
+      })
+      .catch((error: unknown) => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        cachedTierOptions = null
+        setLoadError(settingsErrorText('bot-worker-model-catalog', error, 'bots_worker_model_load_failed'))
+        setLoading(false)
+      })
+  }, [])
 
   useEffect(() => {
-    let active = true
-    const w = window as any
-    if (!w?.settingsApi?.models?.tierOptions) return () => { active = false }
-
-    const load = () => {
-      loadGlobalModelTierOptions()
-        .then(next => {
-          cachedTierOptions = next
-          if (active) setCatalog(next)
-        })
-        .catch(() => {})
-    }
-    load()
-    window.addEventListener('klaus:models-changed', load)
-    window.addEventListener('klaus:auth-mode-changed', load)
+    mountedRef.current = true
+    const onRefresh = () => { loadCatalog(false) }
+    loadCatalog(false)
+    window.addEventListener('klaus:models-changed', onRefresh)
+    window.addEventListener('klaus:auth-mode-changed', onRefresh)
     return () => {
-      active = false
-      window.removeEventListener('klaus:models-changed', load)
-      window.removeEventListener('klaus:auth-mode-changed', load)
+      mountedRef.current = false
+      window.removeEventListener('klaus:models-changed', onRefresh)
+      window.removeEventListener('klaus:auth-mode-changed', onRefresh)
     }
-  }, [])
+  }, [loadCatalog])
 
   const sourceRows = catalog?.sources ?? []
   const sourceRow = sourceRows.find(row => row.source === draft.source)
@@ -149,9 +177,15 @@ export function BotWorkerModelPicker({
     })
   }
 
+  const sourceFetchError = Boolean(
+    draft.source
+    && catalog !== null
+    && sourceRow?.status === 'error',
+  )
   const sourceUnavailable = Boolean(
     draft.source
     && catalog !== null
+    && !sourceFetchError
     && (!sourceRow || sourceRow.status !== 'ready'),
   )
   const sourceLabelId = `${idPrefix}-source-label`
@@ -204,7 +238,7 @@ export function BotWorkerModelPicker({
               ariaLabelledBy={modelLabelId}
               placeholder={t('model_tiers_pick_model')}
               block
-              disabled={disabled || (catalog !== null && sourceRow?.status !== 'ready')}
+              disabled={disabled || loading || Boolean(loadError) || (catalog !== null && sourceRow?.status !== 'ready')}
               value={draft.modelId}
               items={modelItems}
               onChange={handleModelChange}
@@ -213,7 +247,22 @@ export function BotWorkerModelPicker({
         ) : null}
       </div>
 
-      {sourceUnavailable ? (
+      {loadError || sourceFetchError ? (
+        <div className={styles.workerModelError} role="alert" data-bot-worker-model-error>
+          <span className={styles.workerModelErrorText}>
+            {loadError || sourceRow?.reason || t('bots_worker_model_source_error')}
+          </span>
+          <button
+            type="button"
+            className={styles.workerModelRetryBtn}
+            data-bot-worker-model-retry
+            disabled={disabled || loading}
+            onClick={() => { loadCatalog(true) }}
+          >
+            {t(loading ? 'model_catalog_retrying' : 'auth_status_retry')}
+          </button>
+        </div>
+      ) : sourceUnavailable ? (
         <div className={styles.workerModelWarn} role="status">
           {sourceRow?.reason || t('bots_worker_model_source_unavailable')}
         </div>

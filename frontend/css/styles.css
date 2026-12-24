@@ -4930,6 +4930,33 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
 @media (prefers-reduced-motion: reduce) {
   #send.continue.continuing .icon-stopping, :is(#side-send, #left-side-send).continue.continuing .icon-stopping { animation: none; }
 }
+/* Idle + empty composer with paused queued items: keep the primary accent circle
+ * so the user immediately sees the button is active, while switching the glyph to
+ * the play triangle so resuming the queue reads differently from sending new text. */
+#send.resume-queue, :is(#side-send, #left-side-send).resume-queue {
+  background-color: var(--accent);
+  color: var(--accent-text);
+  opacity: 1;
+  cursor: pointer;
+}
+#send.resume-queue:hover:not(:disabled), :is(#side-send, #left-side-send).resume-queue:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+#send.resume-queue:disabled, :is(#side-send, #left-side-send).resume-queue:disabled {
+  background-color: var(--accent);
+  cursor: wait;
+  opacity: 0.62;
+}
+#send.resume-queue .icon-send, :is(#side-send, #left-side-send).resume-queue .icon-send { display: none; }
+#send.resume-queue .icon-continue, :is(#side-send, #left-side-send).resume-queue .icon-continue { display: block; }
+#send.resume-queue.resuming-queue .icon-continue, :is(#side-send, #left-side-send).resume-queue.resuming-queue .icon-continue { display: none; }
+#send.resume-queue.resuming-queue .icon-stopping, :is(#side-send, #left-side-send).resume-queue.resuming-queue .icon-stopping {
+  display: block;
+  animation: voice-busy-spin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  #send.resume-queue.resuming-queue .icon-stopping, :is(#side-send, #left-side-send).resume-queue.resuming-queue .icon-stopping { animation: none; }
+}
 /* Send pressed while an attachment is still uploading: the intent was accepted
  * and is parked until the upload settles (see composer/deferred-send.ts). The
  * button stays a disabled grey, so a breathing animation is what separates

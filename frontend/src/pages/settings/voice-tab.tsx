@@ -5,7 +5,7 @@ import { useLang, useT } from '../../i18n'
 import { SettingsPage, boolChecked, kvGet, kvSet, PrefToggleRow } from './kv'
 import { VOICE_DICTIONARY_TERM_MAX_LENGTH } from '../../../../shared/voice-input'
 import { dictionaryWords, parseDictionaryCsv, type DictionaryFilter, type DictionaryWord } from './voice-dictionary'
-import { FeatureModelRow, useFeatureModelSettings } from './feature-models'
+import { FeatureModelNotice, FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { VOICE_REFINEMENT_FEATURE_MODEL_ROW } from './feature-models-state'
 import { draftPolishSettingsText } from './draft-polish-settings-copy'
 import { useVoiceInputSource, VoiceInputSourceRow } from './voice-source-settings'
@@ -158,6 +158,7 @@ export function VoiceInputSettingsTab() {
           model={voiceRefinementModel}
           description={draftPolishSettingsText('voicePolishSharedDesc')}
         />
+        <FeatureModelNotice model={voiceRefinementModel} inline />
       </div>
       {personalizationError ? <p role="alert" className="card-meta">{personalizationError} <button type="button" className="btn-sm" onClick={() => { void loadPersonalization() }}>{t('auth_status_retry')}</button></p> : null}
       {voiceSource.error ? <p className="card-meta" role="alert">{voiceSource.error} <button type="button" className="btn-sm" onClick={voiceSource.reload}>{t('auth_status_retry')}</button></p> : null}
