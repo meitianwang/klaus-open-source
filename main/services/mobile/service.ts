@@ -16,7 +16,7 @@ import type { Json } from '../../ipc/contract';
 import { object, SerialMutations, string, type JsonObject } from '../service-types';
 import { modelSource, readSessionModel, THINKING_LEVELS } from '../session-store';
 import { composerMenu, isBotInternalSessionRow, MobileProjection, projectRows } from './projection';
-import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
+import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, extractMobileProviderCode, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, stripMobileErrorEnvelope, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
 import { MobileRelay } from './relay';
 import { DirectDesktopServer } from './direct-server';
 import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
@@ -632,9 +632,14 @@ export class MobileBridgeService {
       if (!sameOwner(owner, this.deps.engineOwner())) throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
       const row = object(answer);
       if (row.ok === false && channel !== 'chat:follow-up' && channel !== 'chat:continue' && !channel.startsWith('chat:client-queue-')) {
-        const code = string(row.error) || string(object(row.error).code) || 'desktop_error';
-        const detail = string(object(row.error).message) || (code === 'export_session_empty' ? 'This conversation has no messages to export.' : string(row.error));
-        throw new MobileError(code === 'export_session_empty' ? 422 : 500, code, detail || 'Desktop request failed');
+        const rawError = string(row.error);
+        const nestedError = object(row.error);
+        const strippedError = stripMobileErrorEnvelope(rawError);
+        const enveloped = Boolean(rawError) && strippedError !== rawError.trim();
+        const providerCode = string(nestedError.providerCode) || extractMobileProviderCode(rawError) || extractMobileProviderCode(string(nestedError.message));
+        const code = (enveloped ? (providerCode || 'desktop_error') : rawError) || string(nestedError.code) || 'desktop_error';
+        const detail = string(nestedError.message) || (code === 'export_session_empty' ? 'This conversation has no messages to export.' : rawError);
+        throw mobileError(new MobileError(code === 'export_session_empty' ? 422 : 500, code, detail || 'Desktop request failed', providerCode));
       }
       return answer;
     };
@@ -726,7 +731,23 @@ export class MobileBridgeService {
       }
       const result = await this.route(run, call, owner, request.method || '', url.pathname, object(payload), signal, url.searchParams);
       httpReply(response, result.status, result.body);
-    } catch (error) { const failure = mobileError(error); httpReply(response, failure.status, { error: { type: failure.code, message: failure.message } }); }
+    } catch (error) {
+      const failure = mobileError(error);
+      if (failure.rawMessage && failure.rawMessage !== failure.message) {
+        this.deps.log?.('http_request_rejected', {
+          code: failure.code,
+          ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+          rawError: failure.rawMessage,
+        });
+      }
+      httpReply(response, failure.status, {
+        error: {
+          type: failure.code,
+          message: failure.message,
+          ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+        },
+      });
+    }
     finally { response.removeListener('close', onClose); }
   }
   private assertReadCurrent(run: Run, owner: MobileEngineOwner, signal: AbortSignal, account: MobileAccount | undefined): void {
@@ -1542,13 +1563,29 @@ export class MobileBridgeService {
       const accepted = entry;
       this.track(run, entry.completion.finally(() => { accepted.settled = true; run.pendingSendBytes -= bytes; run.pendingSendCount--; }));
     }
-    const correlation: JsonObject = { sessionId, clientMessageId, requestId, type: 'send_message' };
+    const correlation: JsonObject = { sessionId, ...(clientMessageId ? { clientMessageId } : {}), requestId, type: 'send_message' };
     this.track(run, entry.completion.then(metadata => {
       if (peer) this.sendPeer(peer, { type: 'message_accepted', sessionId, clientMessageId, requestId, ...metadata });
     }, error => {
       if (peer) { this.socketError(peer, error, correlation, clientSeq); return; }
       if (run.controller.signal.aborted || !sameOwner(owner, this.deps.engineOwner())) return;
-      const failure = mobileError(error), frame = { type: 'error', code: failure.code, message: failure.message, requestId, sessionId, clientMessageId, action: 'send_message' };
+      const failure = mobileError(error);
+      this.deps.log?.('request_rejected', {
+        code: failure.code,
+        ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+        ...(failure.rawMessage && failure.rawMessage !== failure.message ? { rawError: failure.rawMessage } : {}),
+        requestId, sessionId, ...(clientMessageId ? { clientMessageId } : {}), action: 'send_message',
+      });
+      const frame: JsonObject = {
+        type: 'error',
+        code: failure.code,
+        ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+        message: failure.message,
+        requestId,
+        sessionId,
+        ...(clientMessageId ? { clientMessageId } : {}),
+        action: 'send_message',
+      };
       this.broadcast(run, frame, sessionId); this.taskStreams.publish(sessionId, frame);
     }));
     return { ok: true, accepted: true, sessionId, clientMessageId, requestId, ...(duplicate ? { duplicate: true } : {}) };
@@ -1918,11 +1955,29 @@ export class MobileBridgeService {
   private socketError(peer: Peer, error: unknown, request: JsonObject = {}, clientSeq?: number): void {
     if (peer.controller.signal.aborted && !peer.delivery) return;
     const failure = mobileError(error), correlation: JsonObject = {};
-    for (const key of ['sessionId', 'clientMessageId', 'requestId', 'transportRequestId'] as const) if (typeof request[key] === 'string') correlation[key] = request[key];
-    if (typeof request.type === 'string') correlation.action = request.type;
-    if (clientSeq !== undefined) correlation.clientSeq = clientSeq;
-    this.deps.log?.('request_rejected', { code: failure.code, ...correlation });
-    this.sendPeer(peer, diagnosticResponse({ type: 'error', code: failure.code, message: failure.message, ...correlation }, diagnosticRequest(request)));
+    const innerRequest = request.type === 'client_message' && request.message && typeof request.message === 'object' && !Array.isArray(request.message)
+      ? object(request.message)
+      : request;
+    const effectiveSeq = clientSeq ?? (request.type === 'client_message' && typeof request.seq === 'number' && Number.isSafeInteger(request.seq) ? request.seq : undefined);
+    for (const key of ['sessionId', 'clientMessageId', 'requestId', 'transportRequestId'] as const) {
+      const value = innerRequest[key];
+      if (typeof value === 'string' && value.trim()) correlation[key] = value.trim();
+    }
+    if (typeof innerRequest.type === 'string' && innerRequest.type.trim()) correlation.action = innerRequest.type.trim();
+    if (effectiveSeq !== undefined) correlation.clientSeq = effectiveSeq;
+    this.deps.log?.('request_rejected', {
+      code: failure.code,
+      ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+      ...(failure.rawMessage && failure.rawMessage !== failure.message ? { rawError: failure.rawMessage } : {}),
+      ...correlation,
+    });
+    this.sendPeer(peer, diagnosticResponse({
+      type: 'error',
+      code: failure.code,
+      ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+      message: failure.message,
+      ...correlation,
+    }, diagnosticRequest(innerRequest)));
   }
   /**
    * A peer advertises its segmented framing on envelopes it already sends. The
@@ -3050,7 +3105,17 @@ export class MobileBridgeService {
         return result;
       }).catch(error => {
         const failure = mobileError(error);
-        return { type: 'desktop_result', requestId, ...(operationSeq ? { operationSeq } : {}), ok: false, error: { code: failure.code, message: failure.message } };
+        return {
+          type: 'desktop_result',
+          requestId,
+          ...(operationSeq ? { operationSeq } : {}),
+          ok: false,
+          error: {
+            code: failure.code,
+            message: failure.message,
+            ...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
+          },
+        };
       }).then(result => {
         created.settled = true;
         if (policy === 'read') {

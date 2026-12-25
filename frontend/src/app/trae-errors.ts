@@ -1,5 +1,6 @@
 const TRAE_ERROR_KEYS = new Set([
   'trae_model_access_denied',
+  'trae_model_unavailable',
   'trae_quota_exhausted',
   'trae_request_rejected',
   'trae_auth_required',
@@ -18,7 +19,10 @@ const TRAE_TOOL_RESPONSE_ERRORS = new Set([
 export function knownTraeErrorText(error: unknown, translate: (key: string) => string): string | undefined {
   const raw = typeof error === 'string' ? error.trim() : '';
   const code = raw.toLowerCase().match(/\btrae_[a-z0-9_]+\b/g)?.find(value => TRAE_ERROR_KEYS.has(value) || TRAE_TOOL_RESPONSE_ERRORS.has(value));
-  return code ? translate(TRAE_TOOL_RESPONSE_ERRORS.has(code) ? 'trae_tool_response_invalid' : code) : undefined;
+  if (!code) return undefined;
+  if (TRAE_TOOL_RESPONSE_ERRORS.has(code)) return translate('trae_tool_response_invalid');
+  if (code === 'trae_model_unavailable') return translate('trae_service_unavailable');
+  return translate(code);
 }
 
 const TRAE_AUTH_ERROR_KEYS: Record<string, string> = {

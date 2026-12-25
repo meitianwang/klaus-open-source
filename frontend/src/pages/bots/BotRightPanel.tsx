@@ -69,6 +69,7 @@ import {
   markBotUpNextSeen,
   refreshBotActivity,
   replyToBotNeedsYouItem,
+  formatBotUserFacingError,
   resolveDispatchedSessionDisplayStatus,
   resolveNeedsYouQuickAction,
   respondToLiveWorkerAskPrompt,
@@ -340,7 +341,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
         try {
           await updateBotProfile({ id: botId, ...patch })
         } catch (error: any) {
-          ;(window as any).showToast?.(error?.message || String(error))
+          ;(window as any).showToast?.(formatBotUserFacingError(error))
         } finally {
           for (const key of keys) {
             if ((dirtySeqRef.current[key] ?? 0) === seqSnapshot[key]) {
@@ -404,7 +405,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
             await window.klaus.bots.writeMemory({ id: botId, memoryMarkdown: nextMem })
           }
         } catch (error: any) {
-          ;(window as any).showToast?.(error?.message || String(error))
+          ;(window as any).showToast?.(formatBotUserFacingError(error))
         } finally {
           if ((dirtySeqRef.current.memoryMarkdown ?? 0) === seq) {
             dirtyFieldsRef.current.delete('memoryMarkdown')
@@ -2329,7 +2330,7 @@ function BotGroupSettingsTabContent({ group }: { group: BotGroupSummary }) {
             setName(updated.name)
           }
         } catch (error: any) {
-          ;(window as any).showToast?.(error?.message || String(error))
+          ;(window as any).showToast?.(formatBotUserFacingError(error))
         } finally {
           for (const key of keys) {
             if ((dirtySeqRef.current[key] ?? 0) === seqSnapshot[key]) {

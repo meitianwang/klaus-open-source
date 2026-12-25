@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import { I18N } from '../i18n/messages'
 import termination from '../../../contracts/vectors/turn-termination-vectors.json'
-import { friendlyErrorText, parseHostEnvelope } from './friendly-errors'
+import { friendlyErrorText, parseHostEnvelope, userFacingHostErrorText } from './friendly-errors'
 
 const ENVELOPE_AUTH =
   "channel 'session:new' failed: app-server rpc error -32000: OAuth token refresh failed"
@@ -79,4 +79,25 @@ test('providerErrorText routes envelope auth failures through the friendly copy'
   const qoderUnsigned = "channel 'session:new' failed: app-server rpc error -32602: not signed in to a Qoder subscription — run `klaus login qoder`"
   expect(providerErrorText(qoderUnsigned, 'unknown', key => I18N.zh[key]))
     .toBe(I18N.zh.auth_err_source_not_signed_in.replace(/\{name\}/g, I18N.zh.auth_qoder))
+})
+
+test('userFacingHostErrorText and providerErrorText strip transport envelopes for chat toast and bot store errors', async () => {
+  const rawAntigravity = "channel 'chat:send' failed: app-server rpc error -32000: antigravity_model_unavailable"
+  const rawCursor = "channel 'chat:send' failed: app-server rpc error -32000: cursor_model_unavailable"
+  const rawGeneric = "channel 'chat:send' failed: app-server rpc error -32000: custom rejection"
+  for (const language of ['en', 'zh'] as const) {
+    const translate = (key: string) => I18N[language][key]
+    expect(providerErrorText(rawAntigravity, undefined, translate)).toBe(translate('antigravity_model_unavailable'))
+    expect(userFacingHostErrorText(new Error(rawAntigravity), translate)).toBe(translate('antigravity_model_unavailable'))
+    expect(userFacingHostErrorText(rawCursor, translate)).toBe(translate('cursor_model_service_unavailable'))
+    expect(providerErrorText(rawGeneric, undefined, translate)).toBe('custom rejection')
+    expect(userFacingHostErrorText(rawGeneric, translate)).toBe('custom rejection')
+    expect(userFacingHostErrorText(rawGeneric, translate)).not.toContain('app-server rpc error')
+    expect(userFacingHostErrorText(rawGeneric, translate)).not.toContain("channel '")
+  }
+  const { formatBotUserFacingError } = await import('../pages/bots/store')
+  const formatted = formatBotUserFacingError(new Error(rawAntigravity))
+  expect(formatted).not.toContain('app-server rpc error')
+  expect(formatted).not.toContain("channel '")
+  expect(formatted).not.toContain('antigravity_model_unavailable')
 })

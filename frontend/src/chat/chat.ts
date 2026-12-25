@@ -69,7 +69,7 @@ import { beginPendingUserTurn, movePendingUserTurn, bindPendingUserTurn, finishP
 // The transcript owns both halves of an edit's identity: which message the newest bubble
 // names (`editTargetFromRow`), and how a sent message's recorded display metadata maps
 // back onto composer chips. Reading them from there keeps one definition of each.
-import { composerDraftFromDisplayMetadata } from './transcript/TranscriptView'
+import { composerDraftFromDisplayMetadata, providerErrorText } from './transcript/TranscriptView'
 import { transcriptChromeState, transcriptContentPresence } from './transcript/chrome-state'
 import { TranscriptScrollController, registerTranscriptScrollController } from './transcript-scroll-controller'
 import { attachScrollToTopButton, type ScrollToTopHandle } from './transcript/scroll-to-top'
@@ -3796,8 +3796,10 @@ function initSideComposer(placement: SidePanePlacement = 'right', runtime = side
       else if ((pending.phase as PendingComposerSubmission['phase']) !== 'unconfirmed') { pending.phase = 'failed'; pending.error = error }
     } catch (err) {
       pending.phase = pending.phase === 'submitting' ? 'unconfirmed' : 'failed'
-      pending.error = pending.phase === 'unconfirmed' ? tt('submission_unconfirmed') : (err as Error)?.message || String(err)
-      showToast(tt('chat_send_failed_prefix') + ((err as Error | null)?.message || String(err)))
+      const rawErr = (err as Error | null)?.message || String(err)
+      const displayErr = providerErrorText(rawErr, undefined, tt) || tt('chat_error_generic')
+      pending.error = pending.phase === 'unconfirmed' ? tt('submission_unconfirmed') : displayErr
+      showToast(tt('chat_send_failed_prefix') + displayErr)
     } finally {
       if (pending.phase !== 'accepted' && !settledSideSubmissions.has(pending)) {
         settledSideSubmissions.add(pending)
@@ -12304,7 +12306,7 @@ async function submitTurnPayload(targetSessionId: string, payload: OutgoingPaylo
     // quietError 供队列派发/Retry 用：失败由行进入 paused 等 Retry，
     // 不再另弹错误气泡；普通发送路径保留 live-error 气泡。
     if (!options.quietError) {
-      if (options.skipOptimistic) window.showToast?.(message, { duration: 4000 })
+      if (options.skipOptimistic) window.showToast?.(providerErrorText(message, undefined, tt) || tt('chat_error_generic'), { duration: 4000 })
       if (window.currentSessionId === targetSessionId) inputEl.focus()
     }
     return message

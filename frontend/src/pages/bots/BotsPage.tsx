@@ -42,6 +42,7 @@ import {
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
+  formatBotUserFacingError,
   jumpFromBotToSession,
   openBotCreateView,
   openBotHomeChat,
@@ -227,7 +228,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
         templateId: selectedTemplate,
       })
     } catch (error: any) {
-      ;(window as any).showToast?.(error?.message || String(error))
+      ;(window as any).showToast?.(formatBotUserFacingError(error))
     } finally {
       setSubmitting(false)
     }

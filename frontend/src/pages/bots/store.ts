@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { questionAnswerKey } from '../../../../contracts/user-questions'
 import { resolvePendingApprovalPrompt, type SessionPendingPromptItem } from '../../chat/approval-prompts-bridge'
 import { isTurnInProgressRefusal } from '../../chat/send-refusal'
+import { userFacingHostErrorText } from '../../chat/friendly-errors'
 import { t as tGlobal } from '../../i18n'
 import { dismissActiveFieldInfo } from './FieldInfoButton'
 import type {
@@ -331,6 +332,11 @@ export function applyBotGroupsSnapshot(snapshot: BotGroupListSnapshot): void {
   notifyBadgesAndStrip()
 }
 
+export function formatBotUserFacingError(error: unknown, fallback?: string): string {
+  const formatted = userFacingHostErrorText(error, tGlobal)
+  return formatted || fallback || tGlobal('chat_error_generic')
+}
+
 export function handleBotGroupPushEvent(event: BotGroupPushEvent): void {
   if (!event || typeof event !== 'object') return
   if (event.type === 'groups-changed') {
@@ -386,7 +392,7 @@ export function handleBotGroupPushEvent(event: BotGroupPushEvent): void {
             text: event.text,
             createdThreadIds: event.createdThreadIds,
             ...(event.activities ? { activities: event.activities } : {}),
-            ...(event.error ? { error: event.error } : {}),
+            ...(event.error ? { error: formatBotUserFacingError(event.error) } : {}),
           }
         }),
       }
@@ -944,7 +950,7 @@ async function enqueueSessionFollowUp(
     if (queueResult && typeof queueResult === 'object' && queueResult.ok === false) {
       throw new Error(
         typeof queueResult.error === 'string' && queueResult.error
-          ? queueResult.error
+          ? formatBotUserFacingError(queueResult.error, tGlobal('follow_up_failed'))
           : tGlobal('follow_up_failed'),
       )
     }
@@ -963,7 +969,7 @@ async function enqueueSessionFollowUp(
     if (followUpResult && typeof followUpResult === 'object' && followUpResult.ok === false) {
       throw new Error(
         typeof followUpResult.error === 'string' && followUpResult.error
-          ? followUpResult.error
+          ? formatBotUserFacingError(followUpResult.error, tGlobal('follow_up_failed'))
           : tGlobal('follow_up_failed'),
       )
     }
@@ -1249,7 +1255,7 @@ export async function respondToLiveWorkerAskPrompt(
       })
   if (result?.ok === false) {
     const errMsg = typeof result?.error === 'string' && result.error.trim()
-      ? `${tGlobal('bots_home_options_submit_failed')}${result.error.trim()}`
+      ? `${tGlobal('bots_home_options_submit_failed')}${formatBotUserFacingError(result.error)}`
       : tGlobal('bots_home_options_submit_failed')
     throw new Error(errMsg)
   }
@@ -1827,7 +1833,7 @@ export async function confirmAndDissolveBotGroup(group: Pick<BotGroupSummary, 'i
           executed = true
           return true
         } catch (error: any) {
-          w?.showToast?.(error?.message || String(error))
+          w?.showToast?.(formatBotUserFacingError(error))
           return false
         }
       },
@@ -1837,7 +1843,7 @@ export async function confirmAndDissolveBotGroup(group: Pick<BotGroupSummary, 'i
       try {
         await deleteBotGroupRoom(group.id)
       } catch (error: any) {
-        w?.showToast?.(error?.message || String(error))
+        w?.showToast?.(formatBotUserFacingError(error))
         return false
       }
     }
@@ -1998,7 +2004,7 @@ export async function confirmAndDeleteBot(bot: Pick<BotDetail, 'id' | 'name'>): 
           executed = true
           return true
         } catch (error: any) {
-          w?.showToast?.(error?.message || String(error))
+          w?.showToast?.(formatBotUserFacingError(error))
           return false
         }
       },
@@ -2008,7 +2014,7 @@ export async function confirmAndDeleteBot(bot: Pick<BotDetail, 'id' | 'name'>): 
       try {
         await deleteBotProfile(bot.id)
       } catch (error: any) {
-        w?.showToast?.(error?.message || String(error))
+        w?.showToast?.(formatBotUserFacingError(error))
         return false
       }
     }
@@ -2146,7 +2152,7 @@ export async function replyToBotNeedsYouItem(
     const res = await win().klaus.settings.cron.runNow(quickAction.automation.id)
     if (!res || res.ok !== true) {
       const errMsg = typeof res?.error === 'string' && res.error.trim()
-        ? res.error.trim()
+        ? formatBotUserFacingError(res.error, tGlobal('bots_home_retry_failed'))
         : tGlobal('bots_home_retry_failed')
       throw new Error(errMsg)
     }

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import WebSocket, { WebSocketServer } from 'ws';
 import { MOBILE_BRIDGE_CHANNELS } from '../main/ipc/handlers/mobile-bridge';
 import { REMOTE_THREAD_OPERATIONS } from '../main/services/remote-thread-client';
-import { MOBILE_FEATURES, attachmentUpload, elicitationResponse, mediaItems, permissionResponse, questionAnswer } from '../main/services/mobile/protocol';
+import { MOBILE_FEATURES, attachmentUpload, elicitationResponse, extractMobileProviderCode, friendlyMobileErrorMessage, mainModel, mediaItems, mobileError, permissionResponse, questionAnswer, stripMobileErrorEnvelope } from '../main/services/mobile/protocol';
 import { mobileMediaPreview, MOBILE_MEDIA_PREVIEW_LIMIT } from '../main/services/mobile/previews';
 import type { JsonObject } from '../main/services/service-types';
 import { PNG_FIXTURE_BASE64 } from './fixtures/media';
@@ -3607,6 +3607,94 @@ void (async () => {
       await waitFor(() => f.cloudRequests.some(row => row.path === '/api/mobile/devices/register'), 2000, 'register request');
       const registerRequest = f.cloudRequests.find(row => row.path === '/api/mobile/devices/register')!;
       assert.equal(registerRequest.payload.appVersion, '0.8.15');
+    } finally {
+      await f.close();
+    }
+  });
+  await h.test('mobileError strips host/RPC envelopes, extracts providerCode, and maps friendly messages for legacy clients', async () => {
+    const raw = "channel 'chat:send' failed: app-server rpc error -32000: antigravity_model_unavailable";
+    assert.equal(stripMobileErrorEnvelope(raw), 'antigravity_model_unavailable');
+    assert.equal(extractMobileProviderCode(raw), 'antigravity_model_unavailable');
+    const converted = mobileError(new Error(raw));
+    assert.equal(converted.providerCode, 'antigravity_model_unavailable');
+    assert.equal(converted.rawMessage, raw);
+    assert(!converted.message.includes("channel 'chat:send' failed:"), converted.message);
+    assert(!converted.message.includes('app-server rpc error'), converted.message);
+    assert(!converted.message.includes('antigravity_model_unavailable'), converted.message);
+    assert.match(converted.message, /Antigravity model is unavailable/i);
+
+    const noModels = mobileError({ kind: 'server', message: 'app-server rpc error -32000: antigravity_no_models' });
+    assert.equal(noModels.code, 'engine_rpc_error');
+    assert.equal(noModels.providerCode, 'antigravity_no_models');
+    assert.match(noModels.message, /No Antigravity models/i);
+
+    const textCompletion = mobileError(new Error("channel 'chat:send' failed: app-server rpc error -32000: text_completion_model_unavailable"));
+    assert.equal(textCompletion.providerCode, 'text_completion_model_unavailable');
+    assert.match(textCompletion.message, /selected model is unavailable/i);
+
+    const genericStripped = mobileError(new Error("channel 'chat:send' failed: app-server rpc error -32000: custom desktop failure"));
+    assert.equal(genericStripped.providerCode, undefined);
+    assert.equal(genericStripped.message, 'custom desktop failure');
+    assert.equal(friendlyMobileErrorMessage('antigravity_model_unlisted'), 'This Antigravity model is not available for the signed-in account. Switch models and try again.');
+  });
+  await h.test('send_message failures strip RPC wrappers, include providerCode, and preserve sessionId/clientMessageId/action across sync and async paths', async () => {
+    const f = await mobileFixture();
+    try {
+      await f.enable();
+      const client = await resumePhone(f, 'rpc_error_phone');
+      const rawRpc = "channel 'chat:send' failed: app-server rpc error -32000: antigravity_model_unavailable";
+      f.intercept(async (channel, payload) => {
+        if (channel === 'chat:send' && payload.text === 'trigger antigravity') {
+          throw new Error(rawRpc);
+        }
+        return undefined;
+      });
+      // Async chat:send rejection via reliable WebSocket
+      client.socket.send(JSON.stringify({
+        type: 'client_message',
+        seq: 1,
+        message: { type: 'send_message', sessionId: 's1', clientMessageId: 'cm-rpc-1', text: 'trigger antigravity' },
+      }));
+      await client.next('client_ack');
+      await waitFor(() => client.messages.some(row => object(row.message).clientMessageId === 'cm-rpc-1' && object(row.message).type === 'error'), 1500, 'RPC send_message error frame');
+      const asyncErr = object(client.messages.find(row => object(row.message).clientMessageId === 'cm-rpc-1' && object(row.message).type === 'error')!.message);
+      assert.equal(asyncErr.action, 'send_message');
+      assert.equal(asyncErr.sessionId, 's1');
+      assert.equal(asyncErr.clientMessageId, 'cm-rpc-1');
+      assert.equal(asyncErr.clientSeq, 1);
+      assert.equal(asyncErr.providerCode, 'antigravity_model_unavailable');
+      assert(!string(asyncErr.message).includes("channel 'chat:send' failed:"), string(asyncErr.message));
+      assert(!string(asyncErr.message).includes('app-server rpc error'), string(asyncErr.message));
+      assert.match(string(asyncErr.message), /Antigravity model is unavailable/i);
+
+      // Synchronous acceptMessage rejection (empty message text) via reliable WebSocket
+      client.socket.send(JSON.stringify({
+        type: 'client_message',
+        seq: 2,
+        message: { type: 'send_message', sessionId: 's1', clientMessageId: 'cm-sync-2', text: '   ' },
+      }));
+      await client.next('client_ack');
+      await waitFor(() => client.messages.some(row => object(row.message).clientMessageId === 'cm-sync-2' && object(row.message).type === 'error'), 1500, 'Sync send_message error frame');
+      const syncErr = object(client.messages.find(row => object(row.message).clientMessageId === 'cm-sync-2' && object(row.message).type === 'error')!.message);
+      assert.equal(syncErr.action, 'send_message');
+      assert.equal(syncErr.sessionId, 's1');
+      assert.equal(syncErr.clientMessageId, 'cm-sync-2');
+      assert.equal(syncErr.clientSeq, 2);
+      assert.equal(syncErr.code, 'bad_request');
+
+      // HTTP /messages async rejection broadcasts correlated error frame with providerCode and friendly message
+      const httpAccepted = await f.request('POST', '/api/mobile/sessions/s1/messages', {
+        text: 'trigger antigravity',
+        clientMessageId: 'cm-http-3',
+      });
+      assert.equal(httpAccepted.status, 202);
+      await waitFor(() => client.messages.some(row => object(row.message).clientMessageId === 'cm-http-3' && object(row.message).type === 'error'), 1500, 'HTTP async broadcast error frame');
+      const httpErr = object(client.messages.find(row => object(row.message).clientMessageId === 'cm-http-3' && object(row.message).type === 'error')!.message);
+      assert.equal(httpErr.action, 'send_message');
+      assert.equal(httpErr.sessionId, 's1');
+      assert.equal(httpErr.clientMessageId, 'cm-http-3');
+      assert.equal(httpErr.providerCode, 'antigravity_model_unavailable');
+      assert(!string(httpErr.message).includes('app-server rpc error'), string(httpErr.message));
     } finally {
       await f.close();
     }

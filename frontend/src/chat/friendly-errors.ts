@@ -73,3 +73,27 @@ export function friendlyErrorText(raw: string, t: (key: string) => string): stri
   }
   return undefined
 }
+
+/**
+ * Format any host/IPC error for user-facing surfaces (toasts, bot panels, etc.):
+ * translates known model-source and host-envelope failures, and always strips
+ * internal `channel '...' failed:` and `app-server rpc error` transport wrappers.
+ */
+export function userFacingHostErrorText(error: unknown, t: (key: string) => string): string {
+  const raw = typeof error === 'string'
+    ? error.trim()
+    : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message.trim()
+      : String(error ?? '').trim()
+  if (!raw) return ''
+  const sourceError = knownModelSourceErrorText(raw, t)
+  if (sourceError !== undefined) return sourceError
+  const friendly = friendlyErrorText(raw, t)
+  if (friendly !== undefined) return friendly
+  const { inner, enveloped } = parseHostEnvelope(raw)
+  if (enveloped) {
+    const detail = stripInternalErrorPrefixes(inner)
+    if (detail) return detail
+  }
+  return raw
+}

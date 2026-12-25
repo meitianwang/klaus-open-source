@@ -39,12 +39,185 @@ export type MobileDispatch = (channel: string, args: Json[], context: MobileCall
 export type MobileCall = (channel: string, payload?: Json) => Promise<Json>;
 export interface MobileAccount { token: string; userId: string }
 
+const MOBILE_CHANNEL_PREFIX = /^channel '[^']+' failed:\s*/u;
+const MOBILE_RPC_PREFIX = /^app-server rpc error -?\d+:\s*/u;
+const MOBILE_INTERNAL_STAGE_PREFIX = /^administrator approval requirements failed:\s*/i;
+const MOBILE_PROVIDER_CODE_PATTERN = /\b((?:antigravity|cursor|kiro|trae|workbuddy|kimi|bailian|minimax|zhipu|ark|qoder|qwenwork|claude_cli|codex_cli|local_claude|text_completion)_[a-z0-9_]+|model_context_window_exceeded|proxy_guard_blocked|credential_[a-z0-9_]+)\b/iu;
+const MOBILE_AUTH_PROSE_PATTERN = /OAuth token refresh failed|OAuth refresh failed|refresh_token_invalidated|login_expired|Your session has ended|credential (?:is )?(?:missing|invalid|no longer stored)|requires (?:re-?)?login|not (?:logged in|signed in|authenticated)|holds no signed-in account/i;
+const MOBILE_NETWORK_PROSE_PATTERN = /timed? ?out|\btimeout\b|connection (?:refused|reset|closed|failed)|network (?:is )?unreachable|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|dns (?:lookup )?(?:failed|error)/i;
+
+export function stripMobileErrorEnvelope(raw: string): string {
+  let rest = raw.trim();
+  for (let i = 0; i < 4; i++) {
+    const next = rest
+      .replace(MOBILE_CHANNEL_PREFIX, '')
+      .replace(MOBILE_RPC_PREFIX, '')
+      .replace(MOBILE_INTERNAL_STAGE_PREFIX, '')
+      .trim();
+    if (next === rest) break;
+    rest = next;
+  }
+  return rest;
+}
+
+export function extractMobileProviderCode(raw: string): string | undefined {
+  const inner = stripMobileErrorEnvelope(raw);
+  if (!inner) return undefined;
+  const match = MOBILE_PROVIDER_CODE_PATTERN.exec(inner);
+  if (match?.[1]) return match[1].toLowerCase();
+  if (/^model_unavailable$/iu.test(inner)) return 'model_unavailable';
+  return undefined;
+}
+
+function mobileProviderDisplayName(code: string): string | undefined {
+  if (code.startsWith('antigravity_')) return 'Antigravity';
+  if (code.startsWith('cursor_')) return 'Cursor';
+  if (code.startsWith('kiro_')) return 'Kiro';
+  if (code.startsWith('trae_')) return 'TRAE';
+  if (code.startsWith('workbuddy_')) return 'WorkBuddy';
+  if (code.startsWith('kimi_')) return 'Kimi';
+  if (code.startsWith('bailian_')) return 'Bailian Token Plan';
+  if (code.startsWith('minimax_')) return 'MiniMax M Plan';
+  if (code.startsWith('zhipu_')) return 'Zhipu Coding Plan';
+  if (code.startsWith('ark_')) return 'Volcengine Ark Coding Plan';
+  if (code.startsWith('qoder_')) return 'Qoder';
+  if (code.startsWith('qwenwork_')) return 'QwenWork';
+  if (code.startsWith('claude_cli_') || code.startsWith('local_claude_')) return 'Claude';
+  if (code.startsWith('codex_cli_')) return 'Codex';
+  return undefined;
+}
+
+export function friendlyMobileErrorMessage(raw: string, explicitProviderCode?: string): string {
+  const inner = stripMobileErrorEnvelope(raw);
+  const code = (explicitProviderCode || extractMobileProviderCode(inner) || '').toLowerCase();
+  if (code) {
+    if (code === 'antigravity_no_models') {
+      return 'No Antigravity models are available for this account. Switch models or check your account login and proxy settings on desktop.';
+    }
+    if (code === 'antigravity_model_unavailable' || code === 'antigravity_native_model_unavailable') {
+      return 'This Antigravity model is unavailable right now. Switch models or check your account login and proxy settings on desktop.';
+    }
+    if (code === 'antigravity_model_not_offered' || code === 'antigravity_model_unlisted' || code === 'antigravity_model_invalid') {
+      return 'This Antigravity model is not available for the signed-in account. Switch models and try again.';
+    }
+    if (code.endsWith('_model_unavailable') || code === 'model_unavailable' || code === 'kiro_default_model_unavailable' || code === 'kiro_model_not_found') {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `This ${name} model is unavailable right now. Switch models or check your account login and proxy settings on desktop.`
+        : 'The selected model is unavailable right now. Switch models or check your account login and proxy settings on desktop.';
+    }
+    if (code === 'model_context_window_exceeded' || code === 'cursor_context_length_exceeded') {
+      return 'This conversation exceeds the model context window. Start a new chat or switch models.';
+    }
+    if (code === 'antigravity_proxy_blocked' || code === 'proxy_guard_blocked') {
+      return 'Network proxy protection blocked this request. Check your proxy settings on desktop.';
+    }
+    if (code === 'antigravity_region_unsupported' || code === 'trae_local_region_unsupported') {
+      return 'This model service is not available in the current region. Check your proxy settings or switch models.';
+    }
+    if (code === 'workbuddy_ip_limited') {
+      return 'WorkBuddy blocked the current IP address. Check your network or proxy settings on desktop.';
+    }
+    if (code === 'cursor_content_filter') {
+      return 'The model withheld this response due to content policy.';
+    }
+    if (code.includes('quota_exhausted') || code === 'cursor_usage_limit' || code === 'cursor_token_limit_exceeded') {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `${name} quota is exhausted. Switch models or check your account on desktop.`
+        : 'Model quota is exhausted. Switch models or check your account on desktop.';
+    }
+    if (code.includes('rate_limit')) {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `${name} rate limit reached. Retry shortly or switch models.`
+        : 'Model rate limit reached. Retry shortly or switch models.';
+    }
+    if (code.includes('model_access_denied') || code === 'antigravity_permission_denied' || code === 'cursor_permission_denied' || code === 'cursor_model_blocked' || code === 'cursor_model_authorization_failed') {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `This ${name} account cannot access the selected model. Switch models or check your account on desktop.`
+        : 'This account cannot access the selected model. Switch models or check your account on desktop.';
+    }
+    if (code === 'antigravity_account_disabled' || code === 'antigravity_account_restricted' || code === 'antigravity_verification_required') {
+      return 'This Antigravity account needs attention. Check your account on desktop or switch models.';
+    }
+    if (code === 'cursor_max_mode_required' || code === 'cursor_subscription_required' || code === 'cursor_usage_pricing_required') {
+      return 'Your current Cursor plan does not support this request. Check your plan or switch models.';
+    }
+    if (
+      code.includes('login_expired')
+      || code.includes('not_signed_in')
+      || code.includes('auth_required')
+      || code.includes('refresh_unavailable')
+      || code.includes('refresh_invalid')
+      || code.includes('refresh_failed')
+      || code.includes('credential_rejected')
+      || code.includes('key_rejected')
+      || code.includes('not_a_plan_key')
+      || code.includes('not_a_subscription_key')
+      || code.includes('api_key_empty')
+      || code.includes('needs_reimport')
+      || code.includes('credentials_expired')
+      || code.includes('credentials_not_found')
+      || code.includes('credentials_unavailable')
+      || code.includes('credentials_invalid')
+      || code.includes('keychain_denied')
+      || code.includes('auth_not_found')
+      || code.includes('local_not_found')
+      || code.includes('local_expired')
+      || code.includes('credential_changed')
+      || code.includes('account_changed')
+    ) {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `${name} sign-in or credentials need attention. Check Settings on desktop or switch models.`
+        : 'Model source sign-in or credentials need attention. Check Settings on desktop or switch models.';
+    }
+    if (code.includes('service_unavailable') || code.includes('transport_unavailable') || code.includes('egress_unavailable') || code.includes('timeout')) {
+      const name = mobileProviderDisplayName(code);
+      return name
+        ? `${name} is temporarily unreachable. Check your network or proxy settings and try again.`
+        : 'The model service is temporarily unreachable. Check your network or proxy settings and try again.';
+    }
+    const name = mobileProviderDisplayName(code);
+    if (name) return `The ${name} request failed. Retry shortly or switch models.`;
+  }
+  if (/proxy protection blocked the request/i.test(inner)) {
+    return 'Network proxy protection blocked this request. Check your proxy settings on desktop.';
+  }
+  if (MOBILE_AUTH_PROSE_PATTERN.test(inner)) {
+    return 'Your model source login has expired or is not signed in. Check Settings on desktop or switch models.';
+  }
+  if (MOBILE_NETWORK_PROSE_PATTERN.test(inner)) {
+    return 'Could not reach the model service. Check your network or proxy settings and try again.';
+  }
+  return inner || 'Desktop request failed';
+}
+
 export class MobileError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) { super(message); this.name = 'MobileError'; }
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly providerCode?: string,
+    readonly rawMessage?: string,
+  ) {
+    super(message);
+    this.name = 'MobileError';
+  }
 }
 export const badRequest = (message: string): MobileError => new MobileError(400, 'bad_request', message);
 export function mobileError(error: unknown): MobileError {
-  if (error instanceof MobileError) return error;
+  if (error instanceof MobileError) {
+    if (error.rawMessage !== undefined) return error;
+    const providerCode = error.providerCode ?? extractMobileProviderCode(error.message) ?? extractMobileProviderCode(error.code);
+    const cleaned = friendlyMobileErrorMessage(error.message, providerCode);
+    if (cleaned !== error.message || providerCode !== error.providerCode) {
+      return new MobileError(error.status, error.code, cleaned, providerCode, error.message);
+    }
+    return error;
+  }
   if (error instanceof Error && error.name === 'AbortError') return new MobileError(503, 'bridge_stopped', 'Mobile bridge stopped');
   const value = object(error), nested = object(value.error), kind = string(value.kind);
   if (kind === 'timeout') {
@@ -52,10 +225,20 @@ export function mobileError(error: unknown): MobileError {
     return new MobileError(504, 'engine_timeout', method ? `Desktop engine timed out (${method})` : 'Desktop engine timed out');
   }
   if (kind === 'closed') return new MobileError(503, 'engine_closed', 'Desktop engine connection closed');
-  if (kind === 'io') return new MobileError(503, 'engine_io_error', string(value.message) || 'Desktop engine I/O error');
-  if (kind === 'server') return new MobileError(502, 'engine_rpc_error', string(value.message) || 'Desktop engine RPC error');
-  return new MobileError(500, string(value.code) || string(nested.code) || 'desktop_error',
-    error instanceof Error ? error.message : string(nested.message) || string(value.message) || 'Desktop request failed');
+  if (kind === 'io') {
+    const raw = string(value.message) || 'Desktop engine I/O error';
+    const providerCode = extractMobileProviderCode(raw);
+    return new MobileError(503, 'engine_io_error', friendlyMobileErrorMessage(raw, providerCode), providerCode, raw);
+  }
+  if (kind === 'server') {
+    const raw = string(value.message) || 'Desktop engine RPC error';
+    const providerCode = string(value.providerCode) || string(nested.providerCode) || extractMobileProviderCode(raw);
+    return new MobileError(502, 'engine_rpc_error', friendlyMobileErrorMessage(raw, providerCode), providerCode, raw);
+  }
+  const raw = error instanceof Error ? error.message : string(nested.message) || string(value.message) || 'Desktop request failed';
+  const code = string(value.code) || string(nested.code) || 'desktop_error';
+  const providerCode = string(value.providerCode) || string(nested.providerCode) || extractMobileProviderCode(raw) || extractMobileProviderCode(code);
+  return new MobileError(500, code, friendlyMobileErrorMessage(raw, providerCode), providerCode, raw);
 }
 export function sameOwner(a: MobileEngineOwner | undefined, b: MobileEngineOwner | undefined): boolean {
   return !!a && !!b && a.engine === b.engine && a.generation === b.generation;

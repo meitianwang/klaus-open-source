@@ -1,7 +1,7 @@
 import { appendLocalMediaCacheKey, stampLocalMediaHtml } from '../../../bridge/media-url'
 import { deviceIdentity, parseDeviceIdentity } from '../../../bridge/remote-identity'
 import { localDeviceId } from '../device-names'
-import { friendlyErrorText } from '../friendly-errors'
+import { friendlyErrorText, parseHostEnvelope, stripInternalErrorPrefixes } from '../friendly-errors'
 import { noticeI18nKey } from '../notice-codes'
 import { pendingSubmissionRecovery } from '../composer/pending-submission'
 import { InlineUserEditor, openInlineUserEdit, useInlineUserEdit } from './inline-user-edit'
@@ -3191,7 +3191,9 @@ export function providerErrorText(raw: string, kind: string | undefined, t: (key
       : kind === 'invalid_request' ? 'provider_invalid' : undefined
   if (detailedKey) return raw ? `${t(detailedKey)} (${raw})` : t(detailedKey)
   const key = kind ? PROVIDER_KIND_MESSAGE_KEYS[kind] : undefined
-  return key ? t(key) : raw
+  if (key) return t(key)
+  const env = parseHostEnvelope(raw)
+  return env.enveloped ? (stripInternalErrorPrefixes(env.inner) || raw) : raw
 }
 
 /**

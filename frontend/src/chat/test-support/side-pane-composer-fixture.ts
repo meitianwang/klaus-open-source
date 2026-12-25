@@ -223,6 +223,7 @@ export function createSidePaneComposerFixture() {
       getPermissionMode: async () => ({}), getUltraMode: async () => ({ enabled: false }), touchSideTask: async () => ({}),
     } }, permissionPresetFromResponse: () => 'default',
     openCurrentModelSettings() {}, openApprovalReviewDenials() {}, showToast() {}, refreshClientQueueFromHost: async () => ({}),
+    providerErrorText: (raw: string) => raw,
   }
   vmApi = runInNewContext(script, context)
   vmApi.initSideComposer('right')

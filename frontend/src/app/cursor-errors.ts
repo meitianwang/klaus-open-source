@@ -19,6 +19,7 @@ const CURSOR_ERROR_KEYS: Record<string, string> = {
   cursor_adopted_credential_needs_reimport: 'cursor_import_expired',
   cursor_inference_not_enabled: 'cursor_inference_not_enabled',
   cursor_model_response_unsupported: 'cursor_model_response_unsupported',
+  cursor_model_unavailable: 'cursor_model_service_unavailable',
   cursor_model_authorization_failed: 'cursor_model_authorization_failed',
   cursor_context_length_exceeded: 'cursor_context_length_exceeded',
   cursor_token_limit_exceeded: 'cursor_token_limit_exceeded',
