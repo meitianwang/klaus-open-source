@@ -377,10 +377,11 @@ function DelegatedToolOutputCard({ delegation, locale, sessionId }: { delegation
   return <div ref={row} className={`msg-group user delegation ${transcriptStyles['external-sender-row']}`} data-external-sender="true">
     <RawHtml
       style={{ display: 'contents' }}
-      html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId)
-        + `<div class="${transcriptStyles['user-row-main']}">`
+      html={`<div class="${transcriptStyles['user-row-main']}">`
         + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId)
-        + bubbleHtml + '</div>'}
+        + `<div class="${transcriptStyles['user-row-body']}" data-user-row-body>`
+        + renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId)
+        + bubbleHtml + '</div></div>'}
       />
   </div>
 }

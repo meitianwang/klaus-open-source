@@ -12514,29 +12514,34 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
    flex slot beside it, and the provenance label sits above the bubble. Keyed
    on the row's data attribute because the row class is a CSS-module hash. Four
    classes beat the owner-side three-class rules. */
-.msg-group.user[data-external-sender="true"] .sent-user-stack { flex: 1 1 0; min-width: 0; align-items: flex-start; }
+.msg-group.user[data-external-sender="true"] .sent-user-stack { flex: 0 0 auto; min-width: 0; align-items: flex-start; }
 .msg-group.user[data-external-sender="true"] .msg-actions { flex-basis: 100%; justify-content: flex-start; }
 .msg-group.user[data-external-sender="true"] .delegation-label-row { justify-content: flex-start; }
 
 /* The sender avatar columns (friend on the left of an incoming row, the agent
    on cross-chat deliveries, the owner on the right of their own rows) hang in
    the gutter OUTSIDE the 720px content column: absolutely positioned against
-   the row, which the module stylesheet makes their containing block, so the
-   reading column keeps its full width and the avatar reads as margin
-   decoration, the way a group chat puts faces beside the sheet. The avatar is
-   28px wide and hangs 34px out of the row edge, so it needs a 62px gutter;
-   below a 844px-wide transcript column the gutter is narrower than that and
-   the column hides rather than colliding with the window edge or the side
-   rail. The query rides on #messages, the only surface that renders these
-   rows; its containment is safe because nothing inside it is positioned
-   against the viewport. Keyed on the columns' data attributes because their
-   class is a CSS-module hash. */
+   the bubble body wrapper ([data-user-row-body], top: 0) so provenance labels
+   sit cleanly above both the avatar and the bubble and the avatar top aligns
+   flush with the bubble top across reading modes (rows without a body wrapper
+   fall back to top: 12px on the row). The avatar is 28px wide and hangs 34px
+   out of the row edge, so it needs a 62px gutter; below a 844px-wide
+   transcript column the gutter is narrower than that and the column hides
+   rather than colliding with the window edge or the side rail. The query rides
+   on #messages, the only surface that renders these rows; its containment is
+   safe because nothing inside it is positioned against the viewport. Keyed on
+   the columns' data attributes because their class is a CSS-module hash. */
 #messages { container-type: inline-size; }
 .msg-group.user [data-external-sender-col],
 .msg-group.user [data-agent-sender-col],
 .msg-group.user [data-owner-sender-col] {
   position: absolute;
   top: 12px;
+}
+.msg-group.user [data-user-row-body] [data-external-sender-col],
+.msg-group.user [data-user-row-body] [data-agent-sender-col],
+.msg-group.user [data-user-row-body] [data-owner-sender-col] {
+  top: 0;
 }
 .msg-group.user [data-external-sender-col],
 .msg-group.user [data-agent-sender-col] { right: 100%; margin-right: 6px; }

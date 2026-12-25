@@ -3324,10 +3324,12 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
     >
       <div className={styles['user-row-main']}>
         <RawHtml style={{ display: 'contents' }} html={sourceTagHtml} />
-        {built.content ? <SubmittedMessageContent content={built.content} /> : <RawHtml style={{ display: 'contents' }} html={built.html} />}
+        <div className={styles['user-row-body']} data-user-row-body>
+          {built.content ? <SubmittedMessageContent content={built.content} /> : <RawHtml style={{ display: 'contents' }} html={built.html} />}
+          <RawHtml style={{ display: 'contents' }} html={ownerColumn} />
+        </div>
         <RawHtml style={{ display: 'contents' }} html={deliveryHtml + actions} />
       </div>
-      <RawHtml style={{ display: 'contents' }} html={ownerColumn} />
     </div>
   )
 }
@@ -3409,10 +3411,12 @@ function DelegationMessageRow({
       data-uuid={msg.uuid || undefined}
       data-external-sender="true"
     >
-      <RawHtml style={{ display: 'contents' }} html={senderAvatarHtml} />
       <div className={styles['user-row-main']}>
         <RawHtml style={{ display: 'contents' }} html={label} />
-        {built.content ? <SubmittedMessageContent content={built.content} /> : <RawHtml style={{ display: 'contents' }} html={built.html} />}
+        <div className={styles['user-row-body']} data-user-row-body>
+          <RawHtml style={{ display: 'contents' }} html={senderAvatarHtml} />
+          {built.content ? <SubmittedMessageContent content={built.content} /> : <RawHtml style={{ display: 'contents' }} html={built.html} />}
+        </div>
         <RawHtml style={{ display: 'contents' }} html={actions} />
       </div>
     </div>
@@ -5101,10 +5105,11 @@ function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationE
     <div ref={row} className={`msg-group user delegation ${styles['external-sender-row']}`} data-external-sender="true">
       <RawHtml
         style={{ display: 'contents' }}
-        html={renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId, delegation)
-          + `<div class="${styles['user-row-main']}">`
+        html={`<div class="${styles['user-row-main']}">`
           + renderDelegationLabelParsedHtml(delegation.sourceHostId, delegation.sourceThreadId, delegation)
-          + bubbleHtml + '</div>'}
+          + `<div class="${styles['user-row-body']}" data-user-row-body>`
+          + renderDelegationSenderAvatarHtml(delegation.sourceHostId, delegation.sourceThreadId, delegation)
+          + bubbleHtml + '</div></div>'}
       />
     </div>
   )

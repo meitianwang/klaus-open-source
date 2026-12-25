@@ -83,6 +83,22 @@ describe('transcript card alignment contract', () => {
     expect(titlebar).toContain('text-overflow: ellipsis;')
   })
 
+  test('delegation and user rows anchor sender avatars to the bubble body below any provenance label', () => {
+    const styles = readFileSync(new URL('../../../css/styles.css', import.meta.url), 'utf8')
+    const userRowBody = ruleBody(transcript, '.user-row-body')
+    expect(userRowBody).toContain('position: relative;')
+    expect(userRowBody).toContain('width: 100%;')
+    expect(userRowBody).toContain('max-width: 100%;')
+    expect(userRowBody).toContain('min-width: 0;')
+
+    const externalLabel = ruleBody(transcript, '.external-sender-row .delegation-label-row')
+    expect(externalLabel).toContain('justify-content: flex-start;')
+
+    expect(styles).toContain('.msg-group.user [data-user-row-body] [data-agent-sender-col]')
+    expect(styles).toContain('.msg-group.user [data-user-row-body] [data-owner-sender-col]')
+    expect(styles).toMatch(/\[data-user-row-body\] \[data-owner-sender-col\]\s*\{\s*top:\s*0;/)
+  })
+
   test('friend task approval cards span and center within the 720px transcript column', () => {
     const chatCss = readFileSync(new URL('../chat.module.css', import.meta.url), 'utf8')
     const approval = ruleBody(chatCss, '.friend-approval')

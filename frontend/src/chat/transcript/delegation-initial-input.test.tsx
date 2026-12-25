@@ -99,6 +99,28 @@ describe('a created conversation starts with an owner input', () => {
     expect(html).toContain('data-agent-sender-col')
     expect(html).toContain('data-external-sender="true"')
     expect(html).not.toContain('data-owner-sender="true"')
+    expect(html).toContain('data-user-row-body')
+    // Provenance label precedes the body anchor; avatar and bubble share the body anchor.
+    const labelIdx = html.indexOf('Sent by Klaus from another chat')
+    const bodyIdx = html.indexOf('data-user-row-body')
+    const avatarIdx = html.indexOf('data-agent-sender-col')
+    const bubbleIdx = html.indexOf('Also check the log.')
+    expect(labelIdx).toBeGreaterThan(-1)
+    expect(labelIdx).toBeLessThan(bodyIdx)
+    expect(bodyIdx).toBeLessThan(avatarIdx)
+    expect(avatarIdx).toBeLessThan(bubbleIdx)
+  })
+
+  test('initial-input user row also anchors the owner avatar below the provenance label', () => {
+    const html = renderToStaticMarkup(<transcript.StaticTranscriptView container={{} as HTMLElement} running={false} msgs={[marked()]} />)
+    const labelIdx = html.indexOf('Sent by Klaus from another chat')
+    const bodyIdx = html.indexOf('data-user-row-body')
+    const bubbleIdx = html.indexOf(prompt)
+    const ownerAvatarIdx = html.indexOf('data-owner-sender-col')
+    expect(labelIdx).toBeGreaterThan(-1)
+    expect(labelIdx).toBeLessThan(bodyIdx)
+    expect(bodyIdx).toBeLessThan(bubbleIdx)
+    expect(bubbleIdx).toBeLessThan(ownerAvatarIdx)
   })
 
   test('legacy creation promotes only the first input from its recorded creator', () => {

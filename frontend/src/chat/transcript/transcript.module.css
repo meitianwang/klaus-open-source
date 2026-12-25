@@ -2301,7 +2301,8 @@
   gap: 4px;
   max-width: 100%;
   min-width: 0;
-  padding: 0 1px 2px;
+  padding: 0 1px;
+  margin-bottom: 4px;
   font-size: var(--text-caption);
   color: var(--fg-quaternary);
   user-select: none;
@@ -2320,7 +2321,8 @@
   gap: 4px;
   max-width: min(calc(100% - 48px), 520px);
   min-width: 0;
-  padding: 0 1px 2px;
+  padding: 0 1px;
+  margin-bottom: 4px;
   font-size: var(--text-caption);
   color: var(--fg-quaternary);
   user-select: none;
@@ -2414,6 +2416,19 @@
   align-items: flex-end;
 }
 .external-sender-row .user-row-main { align-items: flex-start; }
+.external-sender-row .delegation-label-row { justify-content: flex-start; }
+/* Anchor the hanging sender avatar column to the bubble row rather than the
+   outer message group, so provenance labels sit above both avatar and bubble
+   and the avatar top aligns flush with the bubble top across reading modes. */
+.user-row-body {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+}
 /* The bubble/actions/label overrides for flipped rows live in the global
    stylesheet, keyed on the row's data-external-sender attribute: they target
    literal class names, and a compound `:global()` selector here is dropped by
