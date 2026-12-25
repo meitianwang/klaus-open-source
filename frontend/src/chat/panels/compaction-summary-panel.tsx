@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Icon } from '../../components/Icon'
 import { ensureTranscriptReadingMessages, translateTranscriptReading } from '../../i18n/transcript-reading-messages'
@@ -149,6 +149,7 @@ export function CompactionSummaryView({
 }: CompactionSummaryViewProps) {
   ensureTranscriptReadingMessages()
   const [copied, setCopied] = useState(false)
+  const bodyRef = useRef<HTMLElement | null>(null)
   const summaryText = normalizeSummaryText(doc?.summaryText)
   const hasSummary = summaryText.length > 0
   const trigger = doc?.trigger === 'manual' ? 'manual' : 'auto'
@@ -156,6 +157,7 @@ export function CompactionSummaryView({
 
   useEffect(() => {
     setCopied(false)
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
   }, [doc?.key, summaryText])
 
   useEffect(() => {
@@ -239,6 +241,7 @@ export function CompactionSummaryView({
       </header>
 
       <article
+        ref={bodyRef}
         className={styles.body}
         data-compaction-summary-body="true"
         tabIndex={0}

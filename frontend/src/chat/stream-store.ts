@@ -2081,20 +2081,22 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       })
       break
     case 'compact_boundary': {
+      const hasSummaryField = 'summaryText' in event
       const summaryText = typeof event.summaryText === 'string' && event.summaryText.trim() ? event.summaryText.trim() : null
       const summaryUuid = typeof event.summaryUuid === 'string' && event.summaryUuid.trim() ? event.summaryUuid.trim() : null
+      const summaryPatch = hasSummaryField ? { summaryText } : (summaryText ? { summaryText } : {})
       patchSession(sessionId, prev => ({
         historyStale: true, compactionPendingTrigger: null,
         liveUnits: prev.liveUnits.some(unit => unit.type === 'live-compaction' && unit.state === 'running')
           ? prev.liveUnits.map(unit => unit.type === 'live-compaction' && unit.state === 'running'
-            ? { ...unit, state: 'completed' as const, ...(summaryText ? { summaryText } : {}), ...(summaryUuid ? { summaryUuid } : {}) }
+            ? { ...unit, state: 'completed' as const, ...summaryPatch, ...(summaryUuid ? { summaryUuid } : {}) }
             : unit)
           : [...prev.liveUnits, {
             type: 'live-compaction',
             key: nextKey('compaction'),
             trigger: event.trigger || 'auto',
             state: 'completed',
-            ...(summaryText ? { summaryText } : {}),
+            ...summaryPatch,
             ...(summaryUuid ? { summaryUuid } : {}),
           }],
       }))

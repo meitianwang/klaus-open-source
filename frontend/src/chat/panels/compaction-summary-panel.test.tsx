@@ -2,7 +2,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { Window } from 'happy-dom'
 import { TRANSCRIPT_READING_MESSAGES } from '../../i18n/transcript-reading-messages'
 
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
@@ -16,6 +19,7 @@ let chatStreamStore: typeof import('../stream-store').chatStreamStore
 let getSessionStream: typeof import('../stream-store').getSessionStream
 let ingestChatEvent: typeof import('../stream-store').ingestChatEvent
 let CompactionEvent: typeof import('../transcript/TranscriptView').CompactionEvent
+let StaticTranscriptView: typeof import('../transcript/TranscriptView').StaticTranscriptView
 let TranscriptView: typeof import('../transcript/TranscriptView').TranscriptView
 
 let savedWindow: any
@@ -42,6 +46,7 @@ beforeAll(async () => {
   getSessionStream = streamMod.getSessionStream
   ingestChatEvent = streamMod.ingestChatEvent
   CompactionEvent = transcriptMod.CompactionEvent
+  StaticTranscriptView = transcriptMod.StaticTranscriptView
   TranscriptView = transcriptMod.TranscriptView
 })
 
@@ -252,11 +257,259 @@ describe('compaction transcript triggers and stream hydration', () => {
     }
     expect(transcriptHtml).toContain('data-compaction-summary-trigger="true"')
     expect(transcriptHtml).toContain('data-has-summary="true"')
-    expect(transcriptHtml).toContain('查看摘要')
+    const triggerMatch = transcriptHtml.match(/<button[^>]*data-compaction-summary-trigger="true"[^>]*>[\s\S]*?<\/button>/)
+    expect(triggerMatch).not.toBeNull()
+    const triggerHtml = triggerMatch![0]
+    expect(triggerHtml.replace(/<[^>]+>/g, '')).toBe('上下文已自动压缩')
+    expect(triggerHtml).not.toContain('title=')
+    expect(triggerHtml).not.toContain('data-klaus-tip')
+    const visibleText = transcriptHtml.replace(/<[^>]+>/g, '')
+    expect(visibleText).toContain('上下文已自动压缩')
+    expect(visibleText).not.toContain('查看摘要')
     expect(transcriptHtml).not.toContain('Unique summary body only for sidebar panel.')
   })
 
-  test('preserves restored-files disclosure alongside summary sidebar trigger when both are present', () => {
+  test('renders compaction row without summary as static non-clickable element', () => {
+    const sessionId = 'compaction-history-no-summary-test'
+    const sessionEntry = {
+      ...getSessionStream(sessionId),
+      history: [
+        { uuid: 'u1', role: 'user', text: 'Earlier message' },
+        {
+          uuid: 'cb-legacy-1',
+          role: 'user',
+          kind: 'compaction',
+          text: '',
+          compactionTrigger: 'auto',
+        },
+        { uuid: 'u2', role: 'user', text: 'Later message' },
+      ],
+    }
+    const initial = chatStreamStore.getInitialState()
+    const previousInitialSessions = initial.sessions
+    const previousStateSessions = chatStreamStore.getState().sessions
+    initial.sessions = { ...previousInitialSessions, [sessionId]: sessionEntry }
+    chatStreamStore.setState({ sessions: { ...previousStateSessions, [sessionId]: sessionEntry } })
+
+    const prevDoc = (globalThis as any).document
+    ;(globalThis as any).document = { getElementById: () => null }
+    let transcriptHtml = ''
+    try {
+      transcriptHtml = renderToStaticMarkup(
+        <TranscriptView sessionId={sessionId} container={{} as HTMLElement} />,
+      )
+    } finally {
+      initial.sessions = previousInitialSessions
+      chatStreamStore.setState({ sessions: previousStateSessions })
+      if (prevDoc === undefined) delete (globalThis as any).document
+      else (globalThis as any).document = prevDoc
+    }
+    expect(transcriptHtml).toContain('上下文已自动压缩')
+    expect(transcriptHtml).toContain('data-has-summary="false"')
+    expect(transcriptHtml).not.toContain('data-compaction-summary-trigger="true"')
+    expect(transcriptHtml.replace(/<[^>]+>/g, '')).not.toContain('查看摘要')
+
+    const directNoSummary = renderToStaticMarkup(
+      <CompactionEvent loading={false} trigger="manual" hasSummary={false} onOpenSummary={() => {}} />,
+    )
+    expect(directNoSummary).toContain('上下文已压缩完成')
+    expect(directNoSummary).not.toContain('<button')
+    expect(directNoSummary).not.toContain('data-compaction-summary-trigger')
+  })
+
+  test('read-only StaticTranscriptView keeps compaction boundary static even when summary exists', () => {
+    const html = renderToStaticMarkup(
+      <StaticTranscriptView
+        container={{} as HTMLElement}
+        running={false}
+        sessionId="readonly-compact-test"
+        msgs={[
+          { uuid: 'u1', role: 'user', text: 'Before' },
+          {
+            uuid: 'cb-ro-1',
+            role: 'user',
+            kind: 'compaction',
+            text: '',
+            compactionTrigger: 'auto',
+            compactionSummary: '## Saved Summary\n\nBody text.',
+          },
+          { uuid: 'u2', role: 'user', text: 'After' },
+        ]}
+      />,
+    )
+    expect(html).toContain('上下文已自动压缩')
+    expect(html).not.toContain('data-compaction-summary-trigger="true"')
+    expect(html.replace(/<[^>]+>/g, '')).not.toContain('查看摘要')
+  })
+
+  test('live compaction boundary respects summary availability for auto, manual, and empty cases', () => {
+    const manualSession = 'compaction-live-manual-empty-test'
+    ingestChatEvent({ type: 'compaction_start', sessionId: manualSession, trigger: 'manual' })
+    ingestChatEvent({
+      type: 'compact_boundary',
+      sessionId: manualSession,
+      trigger: 'manual',
+      summaryText: '',
+    })
+    const emptyUnit = getSessionStream(manualSession).liveUnits.find(u => u.type === 'live-compaction')
+    expect(emptyUnit?.type === 'live-compaction' ? emptyUnit.summaryText : 'missing').toBeNull()
+
+    const autoSession = 'compaction-live-auto-hydrate-test'
+    ingestChatEvent({ type: 'compaction_start', sessionId: autoSession, trigger: 'auto' })
+    ingestChatEvent({
+      type: 'compact_boundary',
+      sessionId: autoSession,
+      trigger: 'auto',
+    })
+    const autoUnit = getSessionStream(autoSession).liveUnits.find(u => u.type === 'live-compaction')
+    expect(autoUnit?.type === 'live-compaction' ? autoUnit.summaryText : 'defined').toBeUndefined()
+  })
+
+  test('clicking or keyboard-activating the compaction label itself opens the summary panel without a separate action pill', async () => {
+    const domWindow = new Window({ url: 'http://localhost/' })
+    const host = globalThis as Record<string, unknown>
+    const keys = [
+      'window',
+      'document',
+      'navigator',
+      'HTMLElement',
+      'Node',
+      'Event',
+      'MouseEvent',
+      'KeyboardEvent',
+      'CustomEvent',
+      'MutationObserver',
+      'ResizeObserver',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'getComputedStyle',
+      'IS_REACT_ACT_ENVIRONMENT',
+    ] as const
+    const saved = new Map<string, PropertyDescriptor | undefined>()
+    for (const key of keys) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+
+    host.window = domWindow
+    host.document = domWindow.document
+    ;(domWindow.document as any).fonts = { ready: Promise.resolve() }
+    host.navigator = domWindow.navigator
+    host.HTMLElement = domWindow.HTMLElement
+    host.Node = domWindow.Node
+    host.Event = domWindow.Event
+    host.MouseEvent = domWindow.MouseEvent
+    host.KeyboardEvent = domWindow.KeyboardEvent
+    host.CustomEvent = domWindow.CustomEvent
+    host.MutationObserver = domWindow.MutationObserver
+    host.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+    host.requestAnimationFrame = (cb: (ts: number) => void) => setTimeout(() => cb(Date.now()), 0)
+    host.cancelAnimationFrame = (id: number) => clearTimeout(id)
+    host.getComputedStyle = domWindow.getComputedStyle.bind(domWindow)
+    host.IS_REACT_ACT_ENVIRONMENT = true
+    ;(domWindow as any).currentLang = 'zh'
+
+    const openedRequests: any[] = []
+    ;(domWindow as any).KlausPanelTabs = {
+      openCompactionSummary: (req: any) => {
+        openedRequests.push(req)
+      },
+    }
+
+    const sessionId = 'compaction-click-trigger-test'
+    const sessionEntry = {
+      ...getSessionStream(sessionId),
+      history: [
+        { uuid: 'u1', role: 'user', text: 'First prompt' },
+        {
+          uuid: 'cb-auto-1',
+          role: 'user',
+          kind: 'compaction',
+          text: '',
+          compactionTrigger: 'auto',
+          compactionSummary: '## Auto Checkpoint\n\nAuto summary body.',
+        },
+        {
+          uuid: 'cb-manual-1',
+          role: 'user',
+          kind: 'compaction',
+          text: '',
+          compactionTrigger: 'manual',
+          compactionSummary: '## Manual Checkpoint\n\nManual summary body.',
+        },
+        {
+          uuid: 'cb-empty-1',
+          role: 'user',
+          kind: 'compaction',
+          text: '',
+          compactionTrigger: 'auto',
+        },
+        { uuid: 'u2', role: 'user', text: 'Next prompt' },
+      ],
+    }
+    const initial = chatStreamStore.getInitialState()
+    const previousInitialSessions = initial.sessions
+    const previousStateSessions = chatStreamStore.getState().sessions
+    initial.sessions = { ...previousInitialSessions, [sessionId]: sessionEntry }
+    chatStreamStore.setState({ sessions: { ...previousStateSessions, [sessionId]: sessionEntry } })
+
+    const container = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(container)
+    let root: Root | null = null
+    try {
+      await act(async () => {
+        root = createRoot(container as unknown as HTMLElement)
+        root.render(<TranscriptView sessionId={sessionId} container={container as unknown as HTMLElement} />)
+      })
+
+      const triggers = Array.from(container.querySelectorAll('button[data-compaction-summary-trigger="true"]')) as unknown as HTMLButtonElement[]
+      expect(triggers).toHaveLength(2)
+      expect(triggers[0].tagName).toBe('BUTTON')
+      expect(triggers[0].type).toBe('button')
+      expect(triggers[0].textContent?.trim()).toBe('上下文已自动压缩')
+      expect(triggers[1].textContent?.trim()).toBe('上下文已压缩完成')
+      expect(container.textContent).not.toContain('查看摘要')
+      expect(triggers[0].getAttribute('title')).toBeNull()
+      expect(triggers[0].getAttribute('data-klaus-tip')).toBeNull()
+
+      const staticNoSummary = container.querySelector('div[data-has-summary="false"]')
+      expect(staticNoSummary).not.toBeNull()
+      expect(staticNoSummary?.textContent?.trim()).toBe('上下文已自动压缩')
+
+      await act(async () => {
+        triggers[0].click()
+        triggers[1].click()
+      })
+      expect(openedRequests).toHaveLength(2)
+      expect(openedRequests[0]).toMatchObject({
+        sessionId,
+        key: 'cb-auto-1',
+        summaryId: 'cb-auto-1',
+        trigger: 'auto',
+        summaryText: '## Auto Checkpoint\n\nAuto summary body.',
+        isLive: false,
+      })
+      expect(openedRequests[1]).toMatchObject({
+        sessionId,
+        key: 'cb-manual-1',
+        summaryId: 'cb-manual-1',
+        trigger: 'manual',
+        summaryText: '## Manual Checkpoint\n\nManual summary body.',
+        isLive: false,
+      })
+    } finally {
+      await act(async () => {
+        root?.unmount()
+      })
+      container.remove()
+      await domWindow.happyDOM.close()
+      initial.sessions = previousInitialSessions
+      chatStreamStore.setState({ sessions: previousStateSessions })
+      for (const [key, desc] of saved) {
+        if (desc === undefined) delete host[key]
+        else Object.defineProperty(globalThis, key, desc)
+      }
+    }
+  })
+
+  test('preserves restored-files disclosure alongside compaction label summary trigger without a view-summary pill', () => {
     const html = renderToStaticMarkup(
       <CompactionEvent
         loading={false}
@@ -268,6 +521,7 @@ describe('compaction transcript triggers and stream hydration', () => {
     )
     expect(html).toContain('aria-expanded="false"')
     expect(html).toContain('data-compaction-summary-trigger="true"')
-    expect(html).toContain('查看摘要')
+    expect(html).toContain('压缩后重新读取的文件')
+    expect(html.replace(/<[^>]+>/g, '')).not.toContain('查看摘要')
   })
 })

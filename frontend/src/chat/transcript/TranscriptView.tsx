@@ -2907,33 +2907,52 @@ export function CompactionEvent({ loading, trigger, restoredText, hasSummary, on
   const [expanded, setExpanded] = useState(false)
   const label = t(loading ? 'compaction_in_progress' : trigger === 'auto' ? 'compaction_completed_auto' : 'compaction_completed')
   const openLabel = translateTranscriptReading('compaction_summary_open')
+  const canOpenSummary = Boolean(onOpenSummary && hasSummary)
   const contents = <><Icon name="compaction" size={16} /><span className={styles['compaction-label']}>{label}</span></>
   return <div className={`msg-group system ${styles['compaction-row']}`} data-state={loading ? 'running' : 'completed'}>
     {loading ? <div className={`${styles['compaction-pill']} is-loading`} role="status" aria-live="polite">{contents}</div>
-      : restoredText ? <div className={styles['compaction-head-row']}>
-          <button type="button" className={`${styles['compaction-pill']} is-clickable`} onClick={() => setExpanded(value => !value)}
-            aria-expanded={expanded} aria-label={`${label} · ${t('compaction_restored_files')}`}>
-            {contents}<Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
+      : canOpenSummary && restoredText ? <div className={styles['compaction-head-row']}>
+          <button
+            type="button"
+            className={`${styles['compaction-pill']} is-clickable ${styles['compaction-summary-pill']}`}
+            onClick={onOpenSummary}
+            data-compaction-summary-trigger="true"
+            data-has-summary="true"
+            aria-label={`${label} · ${openLabel}`}
+          >
+            {contents}
           </button>
-          {onOpenSummary ? (
-            <button type="button" className={styles['compaction-summary-action']} onClick={onOpenSummary}
-              data-compaction-summary-trigger="true" data-has-summary={hasSummary ? 'true' : 'false'}
-              aria-label={`${label} · ${openLabel}`}>
-              <span>{openLabel}</span>
-              <Icon name="spec-panel" size={12} />
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className={styles['compaction-restored-toggle']}
+            onClick={() => setExpanded(value => !value)}
+            aria-expanded={expanded}
+            aria-label={t('compaction_restored_files')}
+          >
+            <span>{t('compaction_restored_files')}</span>
+            <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
+          </button>
         </div>
-      : onOpenSummary ? <button type="button" className={`${styles['compaction-pill']} is-clickable ${styles['compaction-summary-pill']}`}
-          onClick={onOpenSummary} data-compaction-summary-trigger="true" data-has-summary={hasSummary ? 'true' : 'false'}
-          aria-label={`${label} · ${openLabel}`}>
+      : canOpenSummary ? <button
+          type="button"
+          className={`${styles['compaction-pill']} is-clickable ${styles['compaction-summary-pill']}`}
+          onClick={onOpenSummary}
+          data-compaction-summary-trigger="true"
+          data-has-summary="true"
+          aria-label={`${label} · ${openLabel}`}
+        >
           {contents}
-          <span className={styles['compaction-summary-cue']}>
-            <span>{openLabel}</span>
-            <Icon name="spec-panel" size={12} />
-          </span>
         </button>
-      : <div className={styles['compaction-pill']}>{contents}</div>}
+      : restoredText ? <button
+          type="button"
+          className={`${styles['compaction-pill']} is-clickable`}
+          onClick={() => setExpanded(value => !value)}
+          aria-expanded={expanded}
+          aria-label={`${label} · ${t('compaction_restored_files')}`}
+        >
+          {contents}<Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
+        </button>
+      : <div className={styles['compaction-pill']} data-has-summary="false">{contents}</div>}
     {expanded && restoredText ? <div className={styles['compaction-restored']}>
       <span>{t('compaction_restored_files')}</span>
       <pre>{restoredText}</pre>
@@ -3441,7 +3460,8 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
     const trigger = msg.compactionTrigger || msg.trigger || 'auto'
     const summaryText = typeof msg.compactionSummary === 'string' && msg.compactionSummary.trim() ? msg.compactionSummary.trim() : null
     const summaryId = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : typeof msg.id === 'string' && msg.id ? msg.id : unit.key
-    const onOpenSummary = !msg.isCompactionStart && !readOnly && sessionId
+    const hasSummary = Boolean(summaryText)
+    const onOpenSummary = !msg.isCompactionStart && !readOnly && sessionId && hasSummary
       ? () => {
           void w().KlausPanelTabs?.openCompactionSummary?.({
             sessionId,
@@ -3454,7 +3474,7 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
         }
       : undefined
     return <CompactionEvent loading={!!msg.isCompactionStart} trigger={trigger}
-      restoredText={unit.restoredText} hasSummary={Boolean(summaryText)} onOpenSummary={onOpenSummary} />
+      restoredText={unit.restoredText} hasSummary={hasSummary} onOpenSummary={onOpenSummary} />
   }
   if (unit.type === 'compact-file-restore') {
     return <div className={`msg-group system ${styles['compaction-row']}`}>
@@ -5185,7 +5205,11 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
   if (unit.type === 'live-compaction') {
     const summaryText = typeof unit.summaryText === 'string' && unit.summaryText.trim() ? unit.summaryText.trim() : null
     const summaryId = unit.summaryUuid || unit.key
-    const onOpenSummary = unit.state === 'completed' && !unitProps.readOnly && sessionId
+    // Live auto-compaction emits compact_boundary before history reloads, so an
+    // omitted summaryText hydrates from rollout on click; an explicit null/empty
+    // value means no summary exists.
+    const canOpenSummary = Boolean(summaryText) || unit.summaryText === undefined
+    const onOpenSummary = unit.state === 'completed' && !unitProps.readOnly && sessionId && canOpenSummary
       ? () => {
           void w().KlausPanelTabs?.openCompactionSummary?.({
             sessionId,
@@ -5198,7 +5222,7 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
         }
       : undefined
     return <CompactionEvent loading={unit.state === 'running'} trigger={unit.trigger}
-      hasSummary={Boolean(summaryText)} onOpenSummary={onOpenSummary} />
+      hasSummary={canOpenSummary} onOpenSummary={onOpenSummary} />
   }
   if (unit.type === 'live-permission') {
     return <PermissionCard req={unit.req} startedAt={unit.startedAt} resolved={unit.resolved} sessionId={sessionId} />
