@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
@@ -10,7 +11,8 @@ export interface RemoteNode { name: string; path: string; isDir: boolean; isFile
 export interface RemoteGrepHit { path: string; line: number; text: string }
 
 const LIST_ENTRY_LIMIT = 2000, WALK_PATH_LIMIT = 5000, GREP_HIT_LIMIT = 200, GREP_BYTE_LIMIT = 512 * 1024;
-const READ_CHUNK_BYTES = 512 * 1024, WRITE_CHUNK_CHARS = 20000, SEARCH_PATH_LIMIT = 5000;
+const READ_CHUNK_BYTES = 512 * 1024, WRITE_CHUNK_CHARS = 20000, MAX_COMMAND_BYTES = 32_768, SEARCH_PATH_LIMIT = 5000;
+const CLEANUP_TIMEOUT_MS = 5_000;
 
 /** Split an `ssh://user@host:port/abs/path` workdir into its transport target and remote root. */
 export function splitSshWorkdir(workdir: unknown): SshWorkdir | null {
@@ -27,6 +29,90 @@ export function splitSshWorkdir(workdir: unknown): SshWorkdir | null {
 const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 /** mtime in seconds via GNU or BSD stat; `word` must already be a quoted shell word. */
 const mtimeExpr = (word: string): string => `$(stat -c %Y ${word} 2>/dev/null || stat -f %m ${word} 2>/dev/null || printf 0)`;
+
+const CLEANUP_TRAP = 'rm_tmp=""; _cleanup() { _rc=$?; trap - EXIT; [ -n "$rm_tmp" ] && rm -f -- "$rm_tmp" >/dev/null 2>&1; exit "$_rc"; }; _abort() { trap - EXIT INT TERM HUP; [ -n "$rm_tmp" ] && rm -f -- "$rm_tmp" >/dev/null 2>&1; exit 130; }; trap _cleanup EXIT; trap _abort INT TERM HUP';
+
+const PREPARE_STAGE_SNIPPET = [
+  'd=${t%/*}; [ -n "$d" ] || d=/;',
+  '[ ! -d "$t" ] || { printf \'target is a directory\\n\' >&2; exit 21; };',
+  '[ ! -e "$t" ] || [ -w "$t" ] || { printf \'target is not writable\\n\' >&2; exit 13; };',
+  'mkdir -p -- "$d" || exit $?;',
+  '(umask 077; set -C; : > "$tmp") || exit $?;',
+  'rm_tmp=$tmp',
+].join(' ');
+
+function tempBasenameFor(targetPath: string, token: string): string {
+  const base = posix.basename(targetPath);
+  const suffix = `.klaus-tmp.${token}`;
+  const candidate = base && base !== '.' && base !== '..' ? `.${base}${suffix}` : suffix;
+  return Buffer.byteLength(candidate, 'utf8') <= 240 ? candidate : suffix;
+}
+
+function stageTargetVars(targetPath: string, tmpBasename: string): string {
+  return `t=${quote(targetPath)}; d=\${t%/*}; [ -n "$d" ] || d=/; tmp="\${d%/}/"${quote(tmpBasename)}`;
+}
+
+function commitTargetVars(resolvedTarget: string, remoteTmp: string): string {
+  if (posix.dirname(resolvedTarget) === posix.dirname(remoteTmp)) {
+    return `t=${quote(resolvedTarget)}; d=\${t%/*}; [ -n "$d" ] || d=/; tmp="\${d%/}/"${quote(posix.basename(remoteTmp))}`;
+  }
+  return `t=${quote(resolvedTarget)}; tmp=${quote(remoteTmp)}`;
+}
+
+/**
+ * Follow symlinks up to POSIX SYMLOOP_MAX so atomic `mv -f` updates the real
+ * destination in its own directory instead of replacing the symlink itself.
+ */
+function resolveSymlinkSnippet(token: string): string {
+  return [
+    'if [ -L "$t" ]; then',
+    '_n=0;',
+    'while [ -L "$t" ]; do',
+    '_n=$((_n+1)); [ "$_n" -le 40 ] || { printf \'too many levels of symbolic links\\n\' >&2; exit 40; };',
+    '_l=$(readlink -- "$t") || exit $?;',
+    'case "$_l" in /*) t=$_l ;; *) _d=${t%/*}; [ -n "$_d" ] || _d=/; t="${_d%/}/$_l" ;; esac;',
+    'done;',
+    '_d=${t%/*}; [ -n "$_d" ] || _d=/; _b=${t##*/};',
+    'if [ -d "$_d" ]; then _rd=$(cd -- "$_d" 2>/dev/null && pwd -P) && _d=$_rd; fi;',
+    'if [ -n "$_b" ]; then t="${_d%/}/$_b"; else t=$_d; fi;',
+    `tmp="\${_d%/}/.klaus-tmp.${token}";`,
+    'fi',
+  ].join(' ');
+}
+
+/** Verify exact byte size, preserve existing mode or apply umask, and atomically swap into place. */
+function commitStageSnippet(expectedBytes: number): string {
+  return [
+    `actual=$(wc -c < "$tmp" | tr -d ' \\t\\r\\n');`,
+    `[ "$actual" = "${expectedBytes}" ] || { printf 'remote write size mismatch: expected %s got %s\\n' ${expectedBytes} "$actual" >&2; exit 1; };`,
+    '[ ! -d "$t" ] || { printf \'target is a directory\\n\' >&2; exit 21; };',
+    '[ ! -e "$t" ] || [ -w "$t" ] || { printf \'target is not writable\\n\' >&2; exit 13; };',
+    'if [ -e "$t" ]; then m=$(stat -c %a "$t" 2>/dev/null || stat -f %Lp "$t" 2>/dev/null || true); case "$m" in \'\'|*[!0-7]*) ;; *) chmod "$m" "$tmp" || exit $? ;; esac; else chmod =rw "$tmp" || exit $?; fi;',
+    'mv -f -- "$tmp" "$t" || exit $?;',
+    'rm_tmp=""',
+  ].join(' ');
+}
+
+function ensureCommandLength(command: string): string {
+  if (Buffer.byteLength(command, 'utf8') > MAX_COMMAND_BYTES) {
+    throw new IpcHandlerError('BAD_REQUEST', 'remote path exceeds command length limit');
+  }
+  return command;
+}
+
+function chunkCapacity(prefix: string, suffix: string): number {
+  const overhead = Buffer.byteLength(prefix, 'utf8') + Buffer.byteLength(suffix, 'utf8');
+  const available = Math.min(WRITE_CHUNK_CHARS, MAX_COMMAND_BYTES - overhead);
+  return Math.floor(Math.max(0, available) / 4) * 4;
+}
+
+function shouldAttemptRemoteCleanup(error: unknown): boolean {
+  return error instanceof IpcHandlerError && (
+    error.code === 'REMOTE_COMMAND_FAILED'
+    || error.code === 'BAD_REQUEST'
+    || error.code === 'REMOTE_RESPONSE_INVALID'
+  );
+}
 /** Reject anything that is not contained in the remote root after normalization. */
 export function containRemote(root: string, requested: string): string {
   if (requested.includes('\0')) throw new IpcHandlerError('BAD_REQUEST', 'invalid remote path');
@@ -101,17 +187,103 @@ export class SshFileService {
     return { content, size, complete: offset + content.length >= size };
   }
 
+  /**
+   * Write a remote file via a same-directory hidden temporary file and atomic
+   * `mv -f`. Preserves existing permissions, follows symlinks so the real
+   * target is updated in place, verifies exact byte length before swapping,
+   * and leaves the existing file untouched if any chunk fails or disconnects.
+   */
   async write(senderId: number, workdir: SshWorkdir, requested: string, content: Buffer): Promise<void> {
     const path = containRemote(workdir.path, requested);
+    const token = randomBytes(8).toString('hex');
+    const tmpName = tempBasenameFor(path, token);
+    const stageVars = stageTargetVars(path, tmpName);
+    const resolveSymlink = resolveSymlinkSnippet(token);
+
+    if (content.length === 0) {
+      const emptyCommand = ensureCommandLength(
+        `${CLEANUP_TRAP}; ${stageVars}; ${resolveSymlink}; ${PREPARE_STAGE_SNIPPET}; ${commitStageSnippet(0)}`,
+      );
+      this.require(await this.run(senderId, workdir, emptyCommand));
+      return;
+    }
+
     const encoded = content.toString('base64');
-    const parent = posix.dirname(path);
-    let first = true;
-    for (let index = 0; index < encoded.length || first; index += WRITE_CHUNK_CHARS) {
-      first = false;
-      const chunk = encoded.slice(index, index + WRITE_CHUNK_CHARS);
-      const redirect = index === 0 ? '>' : '>>';
-      const command = `mkdir -p ${quote(parent)} && printf '%s' ${quote(chunk)} | base64 -d ${redirect} ${quote(path)}`;
-      this.require(await this.run(senderId, workdir, command));
+    const singlePrefix = `${CLEANUP_TRAP}; ${stageVars}; ${resolveSymlink}; ${PREPARE_STAGE_SNIPPET}; printf '%s' '`;
+    const singleSuffix = `' | base64 -d >> "$tmp" || exit $?; ${commitStageSnippet(content.length)}`;
+    const singleCap = chunkCapacity(singlePrefix, singleSuffix);
+    if (encoded.length <= singleCap) {
+      this.require(await this.run(senderId, workdir, ensureCommandLength(`${singlePrefix}${encoded}${singleSuffix}`)));
+      return;
+    }
+
+    const firstPrefix = `${CLEANUP_TRAP}; ${stageVars}; ${resolveSymlink}; ${PREPARE_STAGE_SNIPPET}; printf '%s' '`;
+    const firstSuffix = `' | base64 -d >> "$tmp" || exit $?; rm_tmp=""; printf '%s\\0%s' "$t" "$tmp"`;
+    const firstCap = chunkCapacity(firstPrefix, firstSuffix);
+    if (firstCap < 4) throw new IpcHandlerError('BAD_REQUEST', 'remote path exceeds command length limit');
+    const firstChunk = encoded.slice(0, firstCap);
+    const initOut = this.require(
+      await this.run(senderId, workdir, ensureCommandLength(`${firstPrefix}${firstChunk}${firstSuffix}`)),
+    ).toString('utf8');
+    const sep = initOut.indexOf('\0');
+    if (sep <= 0) throw new IpcHandlerError('REMOTE_RESPONSE_INVALID', 'missing staged target metadata');
+    const resolvedTarget = initOut.slice(0, sep);
+    const remoteTmp = initOut.slice(sep + 1);
+    if (!resolvedTarget.startsWith('/') || !remoteTmp.startsWith('/') || resolvedTarget.includes('\0') || remoteTmp.includes('\0')) {
+      throw new IpcHandlerError('REMOTE_RESPONSE_INVALID', 'invalid staged target metadata');
+    }
+
+    let offset = firstChunk.length;
+    let committed = false;
+    try {
+      const middlePrefix = `tmp=${quote(remoteTmp)}; [ -f "$tmp" ] || exit 4; printf '%s' '`;
+      const middleSuffix = `' | base64 -d >> "$tmp"`;
+      const middleCap = chunkCapacity(middlePrefix, middleSuffix);
+
+      const commitVars = commitTargetVars(resolvedTarget, remoteTmp);
+      const finalPrefix = `${CLEANUP_TRAP}; ${commitVars}; rm_tmp=$tmp; [ -f "$tmp" ] || exit 4; printf '%s' '`;
+      const finalSuffix = `' | base64 -d >> "$tmp" || exit $?; ${commitStageSnippet(content.length)}`;
+      const finalCap = chunkCapacity(finalPrefix, finalSuffix);
+
+      while (offset < encoded.length) {
+        const remaining = encoded.length - offset;
+        if (finalCap >= 4 && remaining <= finalCap) {
+          const chunk = encoded.slice(offset);
+          this.require(await this.run(senderId, workdir, ensureCommandLength(`${finalPrefix}${chunk}${finalSuffix}`)));
+          offset = encoded.length;
+          committed = true;
+          break;
+        }
+        if (middleCap < 4) throw new IpcHandlerError('BAD_REQUEST', 'remote path exceeds command length limit');
+        const chunk = encoded.slice(offset, offset + middleCap);
+        this.require(await this.run(senderId, workdir, ensureCommandLength(`${middlePrefix}${chunk}${middleSuffix}`)));
+        offset += chunk.length;
+      }
+
+      if (!committed) {
+        const commitOnly = ensureCommandLength(
+          `${CLEANUP_TRAP}; ${commitVars}; rm_tmp=$tmp; [ -f "$tmp" ] || exit 4; ${commitStageSnippet(content.length)}`,
+        );
+        this.require(await this.run(senderId, workdir, commitOnly));
+        committed = true;
+      }
+    } catch (error) {
+      if (!committed && shouldAttemptRemoteCleanup(error)) {
+        await this.cleanupTemp(senderId, workdir, remoteTmp);
+      }
+      throw error;
+    }
+  }
+
+  private async cleanupTemp(senderId: number, workdir: SshWorkdir, remoteTmp: string): Promise<void> {
+    const command = `rm -f -- ${quote(remoteTmp)}`;
+    if (Buffer.byteLength(command, 'utf8') > MAX_COMMAND_BYTES) return;
+    try {
+      if (typeof this.deps.pool.executeIfConnected === 'function') {
+        await this.deps.pool.executeIfConnected(senderId, workdir.target, command, CLEANUP_TIMEOUT_MS);
+      }
+    } catch {
+      // Best-effort cleanup; never obscure the original write failure or trigger a reconnect.
     }
   }
 

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,8 @@ import { WorkspaceStore } from '../main/services/workspaces';
 import { FileService } from '../main/services/files';
 import { SshConnectionPool } from '../main/services/ssh-pool';
 import { SshFileService, containRemote, splitSshWorkdir } from '../main/services/ssh-files';
+import { IpcHandlerError } from '../main/ipc/registry';
+import type { SshResult } from '../main/native/ssh';
 import { registerRemoteWorkspaceTools } from '../main/services/remote-tools';
 import { DynamicTools } from '../main/sessions/dynamic-tools';
 import { localScratchDir, remoteWorkspaceDirective } from '../main/services/session-init';
@@ -219,6 +221,358 @@ h.test('remote bindings resolve without a local directory and local-only surface
   try { workspaces.requireLocalSessionDirectory('remote-chat'); } catch (error) { code = (error as { code?: string }).code ?? ''; }
   assertEqual(code, vector.terminalRefusalCode, 'local-only consumers refuse with the committed code');
   assertEqual(workspaces.remoteBinding('missing'), null, 'unbound sessions are not remote');
+});
+
+async function listTempArtifacts(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter(name => name.includes('.klaus-tmp.'));
+}
+
+function runLocalSh(command: string): Promise<SshResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const out: Buffer[] = [], err: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+    child.once('error', reject);
+    child.once('close', (exitCode, signal) => resolve({
+      stdout: Buffer.concat(out), stderr: Buffer.concat(err),
+      exitCode, signal: signal ?? null, outputComplete: true,
+    }));
+  });
+}
+
+h.test('atomic SSH writes handle multi-chunk, empty files, modes, read-only targets, symlinks, and special paths over a real sshd', async () => {
+  if (!existsSync(sshFixtureBinary) || !existsSync(addonPath)) { h.info('remote-workspace', 'ssh fixture or native addon missing; skipped'); return; }
+  const fixture = await startSshd();
+  const holder: { pool: SshConnectionPool | null } = { pool: null };
+  const pool = poolFor(fixture.home, challenge => { holder.pool?.answerPrompt(11, challenge.requestId, 'fixture-password'); });
+  holder.pool = pool;
+  const files = new SshFileService({ pool });
+  pool.attachOwner(11);
+  const workdir = { target: { host: '127.0.0.1', user: 'fixture', port: fixture.port }, path: fixture.work };
+  try {
+    // 1. Multi-chunk create & overwrite (> 15 KiB) with binary + UTF-8 content
+    const largeCreate = Buffer.concat([Buffer.from('header-中文\n'), Buffer.alloc(48 * 1024, 0x5a), Buffer.from([0x00, 0xff, 0x0a])]);
+    await files.write(11, workdir, 'atomic/large.bin', largeCreate);
+    assert(Buffer.compare(await readFile(join(fixture.work, 'atomic/large.bin')), largeCreate) === 0, 'multi-chunk create matches exact bytes');
+    assertEqual((await listTempArtifacts(join(fixture.work, 'atomic'))).length, 0, 'no temp files left after multi-chunk create');
+
+    const largeOverwrite = Buffer.concat([Buffer.from('replaced-内容\n'), Buffer.alloc(52 * 1024, 0x6b), Buffer.from('tail')]);
+    await files.write(11, workdir, 'atomic/large.bin', largeOverwrite);
+    assert(Buffer.compare(await readFile(join(fixture.work, 'atomic/large.bin')), largeOverwrite) === 0, 'multi-chunk overwrite matches exact bytes');
+    assertEqual((await listTempArtifacts(join(fixture.work, 'atomic'))).length, 0, 'no temp files left after multi-chunk overwrite');
+
+    // 2. 0-byte create & overwrite
+    await files.write(11, workdir, 'atomic/empty-new.txt', Buffer.alloc(0));
+    assertEqual((await readFile(join(fixture.work, 'atomic/empty-new.txt'))).length, 0, '0-byte file created');
+    await writeFile(join(fixture.work, 'atomic/empty-overwrite.txt'), 'non-empty content');
+    await files.write(11, workdir, 'atomic/empty-overwrite.txt', Buffer.alloc(0));
+    assertEqual((await readFile(join(fixture.work, 'atomic/empty-overwrite.txt'))).length, 0, '0-byte overwrite truncates cleanly');
+    assertEqual((await listTempArtifacts(join(fixture.work, 'atomic'))).length, 0, 'no temp files left after 0-byte writes');
+
+    // 3. Preserve existing modes (0600 single-chunk, 0755 multi-chunk)
+    const secretPath = join(fixture.work, 'atomic/secret.key');
+    await writeFile(secretPath, 'old-secret');
+    await chmod(secretPath, 0o600);
+    await files.write(11, workdir, 'atomic/secret.key', Buffer.from('new-secret'));
+    assertEqual((await stat(secretPath)).mode & 0o777, 0o600, 'existing 0600 mode preserved');
+    assertEqual(await readFile(secretPath, 'utf8'), 'new-secret', '0600 file content updated');
+
+    const scriptPath = join(fixture.work, 'atomic/run.sh');
+    await writeFile(scriptPath, '#!/bin/sh\necho old\n');
+    await chmod(scriptPath, 0o755);
+    const largeScript = Buffer.from(`#!/bin/sh\n# ${'x'.repeat(22 * 1024)}\necho new\n`);
+    await files.write(11, workdir, 'atomic/run.sh', largeScript);
+    assertEqual((await stat(scriptPath)).mode & 0o777, 0o755, 'existing 0755 mode preserved across multi-chunk write');
+    assert(Buffer.compare(await readFile(scriptPath), largeScript) === 0, '0755 multi-chunk content updated');
+
+    // 4. Read-only target refused without altering content
+    const lockedPath = join(fixture.work, 'atomic/locked.txt');
+    await writeFile(lockedPath, 'immutable original');
+    await chmod(lockedPath, 0o444);
+    await assertRejects(() => files.write(11, workdir, 'atomic/locked.txt', Buffer.from('should fail')), 'read-only target is refused');
+    assertEqual(await readFile(lockedPath, 'utf8'), 'immutable original', 'read-only target content stays intact');
+    assertEqual((await listTempArtifacts(join(fixture.work, 'atomic'))).length, 0, 'no temp files left after read-only refusal');
+    await chmod(lockedPath, 0o644);
+
+    // 5. Symlink write-through: same-dir relative, multi-level cross-dir, dangling, and loop refusal
+    const symDir = join(fixture.work, 'sym');
+    const midDir = join(fixture.work, 'mid');
+    const targetDir = join(fixture.work, 'targets');
+    await mkdir(symDir, { recursive: true });
+    await mkdir(midDir, { recursive: true });
+    await mkdir(targetDir, { recursive: true });
+
+    const realSame = join(symDir, 'real-a.txt');
+    await writeFile(realSame, 'before-rel');
+    await chmod(realSame, 0o755);
+    await symlink('real-a.txt', join(symDir, 'rel-link.txt'));
+    const multiSymPayload = Buffer.from(`sym-updated-${'y'.repeat(20 * 1024)}`);
+    await files.write(11, workdir, 'sym/rel-link.txt', multiSymPayload);
+    assert((await lstat(join(symDir, 'rel-link.txt'))).isSymbolicLink(), 'relative symlink remains a symlink');
+    assert(Buffer.compare(await readFile(realSame), multiSymPayload) === 0, 'relative symlink target updated atomically');
+    assertEqual((await stat(realSame)).mode & 0o777, 0o755, 'relative symlink real target mode preserved');
+    assertEqual((await listTempArtifacts(symDir)).length, 0, 'no temp files left in symlink directory');
+
+    const finalTarget = join(targetDir, 'final.txt');
+    await writeFile(finalTarget, 'before-chain');
+    await symlink('../targets/final.txt', join(midDir, 'hop.txt'));
+    await symlink('../mid/hop.txt', join(symDir, 'chain.txt'));
+    await files.write(11, workdir, 'sym/chain.txt', Buffer.from('chained-update'));
+    assert((await lstat(join(symDir, 'chain.txt'))).isSymbolicLink(), 'outer chained symlink remains a symlink');
+    assert((await lstat(join(midDir, 'hop.txt'))).isSymbolicLink(), 'inner chained symlink remains a symlink');
+    assertEqual(await readFile(finalTarget, 'utf8'), 'chained-update', 'chained symlink real target updated');
+    assertEqual((await listTempArtifacts(symDir)).length, 0, 'no temp files left in outer symlink dir');
+    assertEqual((await listTempArtifacts(midDir)).length, 0, 'no temp files left in intermediate symlink dir');
+    assertEqual((await listTempArtifacts(targetDir)).length, 0, 'no temp files left in real target dir');
+
+    await symlink('../dangling-dir/created.txt', join(symDir, 'dangling.txt'));
+    await files.write(11, workdir, 'sym/dangling.txt', Buffer.from('created-through-dangling'));
+    assert((await lstat(join(symDir, 'dangling.txt'))).isSymbolicLink(), 'dangling symlink remains a symlink');
+    assertEqual(await readFile(join(fixture.work, 'dangling-dir/created.txt'), 'utf8'), 'created-through-dangling', 'dangling symlink target created');
+
+    await symlink('loop-b', join(symDir, 'loop-a'));
+    await symlink('loop-a', join(symDir, 'loop-b'));
+    await assertRejects(() => files.write(11, workdir, 'sym/loop-a', Buffer.from('nope')), 'symlink loop is rejected');
+    assert((await lstat(join(symDir, 'loop-a'))).isSymbolicLink(), 'symlink loop stays untouched');
+
+    // 6. Special characters in path (spaces, single quotes, $, CJK)
+    const specialRel = `dir with 'quotes' & 空间/file 'a''b' $var.txt`;
+    const specialPayload = Buffer.from(`special-${'z'.repeat(18 * 1024)}`);
+    await files.write(11, workdir, specialRel, specialPayload);
+    assert(Buffer.compare(await readFile(join(fixture.work, specialRel)), specialPayload) === 0, 'special-character path round-trips across chunks');
+    assertEqual((await listTempArtifacts(join(fixture.work, `dir with 'quotes' & 空间`))).length, 0, 'no temp files left in special-character dir');
+  } finally {
+    await pool.shutdown(5000);
+    fixture.stop();
+  }
+});
+
+h.test('mid-transfer SSH disconnect over a real sshd preserves the original file without reconnecting', async () => {
+  if (!existsSync(sshFixtureBinary) || !existsSync(addonPath)) { h.info('remote-workspace', 'ssh fixture or native addon missing; skipped'); return; }
+  const fixture = await startSshd();
+  const challenges: string[] = [];
+  const holder: { pool: SshConnectionPool | null } = { pool: null };
+  const pool = poolFor(fixture.home, challenge => { challenges.push(challenge.prompt); holder.pool?.answerPrompt(12, challenge.requestId, 'fixture-password'); });
+  holder.pool = pool;
+  pool.attachOwner(12);
+  const workdir = { target: { host: '127.0.0.1', user: 'fixture', port: fixture.port }, path: fixture.work };
+  const targetFile = join(fixture.work, 'important.dat');
+  await writeFile(targetFile, 'original-content-must-survive');
+  try {
+    // Establish initial authenticated connection before intercepting chunk 2.
+    const bootstrap = new SshFileService({ pool });
+    assertEqual((await bootstrap.read(12, workdir, 'important.dat')).content.toString('utf8'), 'original-content-must-survive', 'initial connection established');
+    const initialChallenges = challenges.length;
+
+    let writeExecCount = 0;
+    const wrappedPool = {
+      execute: async (senderId: number, target: typeof workdir.target, command: string, deadlineMs?: number) => {
+        writeExecCount += 1;
+        if (writeExecCount === 2) {
+          fixture.stop();
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        return pool.execute(senderId, target, command, deadlineMs);
+      },
+      executeIfConnected: (senderId: number, target: typeof workdir.target, command: string, deadlineMs?: number) =>
+        pool.executeIfConnected(senderId, target, command, deadlineMs),
+    } as unknown as SshConnectionPool;
+
+    const files = new SshFileService({ pool: wrappedPool });
+    const bigPayload = Buffer.alloc(45 * 1024, 0x42);
+    await assertRejects(() => files.write(12, workdir, 'important.dat', bigPayload), 'write fails when sshd drops mid-transfer');
+    assertEqual(await readFile(targetFile, 'utf8'), 'original-content-must-survive', 'original target file is untouched after disconnect');
+    assertEqual(challenges.length, initialChallenges, 'disconnect cleanup does not reconnect or prompt for credentials');
+    assertEqual(await pool.executeIfConnected(12, workdir.target, 'true'), null, 'executeIfConnected refuses to reconnect on closed transport');
+  } finally {
+    await pool.shutdown(5000);
+    fixture.stop();
+  }
+});
+
+h.test('dynamic command budgeting, round-trip counts, size verification, live cleanup, disconnect isolation, and concurrent writes', async () => {
+  if (process.platform === 'win32') return;
+  const root = await mkdtemp(join(tmpdir(), 'klaus-ssh-atomic-unit-')); roots.push(root);
+  const workdir = { target: { host: 'unit.example', user: 'u', port: 22 }, path: root };
+
+  type Interceptor = (command: string, index: number) => Promise<SshResult | null> | SshResult | null;
+  function createMockPool(intercept?: Interceptor) {
+    const commands: string[] = [];
+    const cleanups: string[] = [];
+    let connected = true;
+    const pool = {
+      execute: async (_senderId: number, _target: typeof workdir.target, command: string): Promise<SshResult> => {
+        if (!connected) throw new Error('UNEXPECTED_RECONNECT');
+        const idx = commands.length;
+        commands.push(command);
+        assert(Buffer.byteLength(command, 'utf8') <= 32_768, `command #${idx} exceeds 32768 bytes (${Buffer.byteLength(command, 'utf8')})`);
+        if (intercept) {
+          const override = await intercept(command, idx);
+          if (override) return override;
+        }
+        return runLocalSh(command);
+      },
+      executeIfConnected: async (_senderId: number, _target: typeof workdir.target, command: string): Promise<SshResult | null> => {
+        if (!connected) return null;
+        cleanups.push(command);
+        assert(Buffer.byteLength(command, 'utf8') <= 32_768, `cleanup command exceeds 32768 bytes`);
+        return runLocalSh(command);
+      },
+    } as unknown as SshConnectionPool;
+    return { pool, commands, cleanups, disconnect: () => { connected = false; } };
+  }
+
+  // 1. Round-trip counts: 0-byte (1 RT, no base64 -d), single-chunk (1 RT), multi-chunk (3 RT for 40 KiB)
+  {
+    const m0 = createMockPool();
+    await new SshFileService({ pool: m0.pool }).write(1, workdir, 'rt/empty.txt', Buffer.alloc(0));
+    assertEqual(m0.commands.length, 1, '0-byte write takes 1 round trip');
+    assert(!m0.commands[0]!.includes('base64 -d'), '0-byte write skips base64 -d');
+
+    const m1 = createMockPool();
+    await new SshFileService({ pool: m1.pool }).write(1, workdir, 'rt/small.txt', Buffer.alloc(10 * 1024, 0x61));
+    assertEqual(m1.commands.length, 1, 'single-chunk write takes 1 round trip');
+
+    const m3 = createMockPool();
+    const fortyK = Buffer.alloc(40 * 1024, 0x63);
+    await new SshFileService({ pool: m3.pool }).write(1, workdir, 'rt/multi.bin', fortyK);
+    assertEqual(m3.commands.length, 3, '40 KiB multi-chunk write folds commit into final chunk (3 round trips)');
+    assert(Buffer.compare(await readFile(join(root, 'rt/multi.bin')), fortyK) === 0, '40 KiB content matches');
+  }
+
+  // 2. Dynamic command length budget with long quoted paths
+  {
+    // Real filesystem path with spaces and heavy single-quoting (within macOS PATH_MAX)
+    const m = createMockPool();
+    const quotedSegment = `seg 'a''b''c' `.repeat(8).trim();
+    const segments = Array.from({ length: 5 }, (_, idx) => `${quotedSegment}-${idx}`);
+    const longRel = `${segments.join('/')}/final 'quoted' file.txt`;
+    const payload = Buffer.from(`long-path-${'q'.repeat(34 * 1024)}`);
+    await new SshFileService({ pool: m.pool }).write(1, workdir, longRel, payload);
+    assert(m.commands.length >= 3, 'long path splits cleanly into multiple budgeted chunks');
+    assert(Buffer.compare(await readFile(join(root, longRel)), payload) === 0, 'long quoted path content matches');
+    assertEqual((await listTempArtifacts(join(root, segments.join('/')))).length, 0, 'no temp files left in long path dir');
+
+    // Extreme 4,000-byte single-quote-heavy path (~15.5 KiB after shell quoting) that
+    // forces dynamic chunk sizing well below 20,000 chars to stay <= 32,768 bytes.
+    const extremePath = `${workdir.path}/${"'".repeat(3800)}/file.txt`;
+    const extremePayload = Buffer.alloc(50 * 1024, 0x71);
+    const extremeCommands: string[] = [];
+    const decodedChunks: Buffer[] = [];
+    const extremePool = {
+      execute: async (_senderId: number, _target: typeof workdir.target, command: string): Promise<SshResult> => {
+        extremeCommands.push(command);
+        assert(Buffer.byteLength(command, 'utf8') <= 32_768, `extreme command exceeds 32768 bytes (${Buffer.byteLength(command, 'utf8')})`);
+        const b64Match = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/u.exec(command);
+        if (b64Match) {
+          assert(b64Match[1]!.length < 20_000, 'dynamic budget shrinks base64 chunk below default 20,000 chars');
+          decodedChunks.push(Buffer.from(b64Match[1]!, 'base64'));
+        } else {
+          assert(command.includes('mv -f -- "$tmp" "$t"'), 'a chunkless command is only the final commit step');
+        }
+        const stdout = extremeCommands.length === 1
+          ? Buffer.from(`${extremePath}\0${extremePath.replace(/\/file\.txt$/u, '/.file.txt.klaus-tmp.0123456789abcdef')}`, 'utf8')
+          : Buffer.alloc(0);
+        return { stdout, stderr: Buffer.alloc(0), exitCode: 0, signal: null, outputComplete: true };
+      },
+      executeIfConnected: async () => null,
+    } as unknown as SshConnectionPool;
+    await new SshFileService({ pool: extremePool }).write(1, workdir, extremePath, extremePayload);
+    assert(extremeCommands.length >= 5, 'shrunk dynamic chunks split across more commands than fixed 20000-char chunking');
+    assert(Buffer.compare(Buffer.concat(decodedChunks), extremePayload) === 0, 'dynamically budgeted chunks reassemble to exact bytes');
+
+    // Path whose quoted form alone exceeds 32,768 bytes is refused up front with BAD_REQUEST
+    const mTooLong = createMockPool();
+    const impossible = `${"'".repeat(8500)}/file.txt`;
+    const err = await assertRejects(
+      () => new SshFileService({ pool: mTooLong.pool }).write(1, workdir, impossible, Buffer.from('x')),
+      'overlong quoted path rejected',
+    );
+    assert(err instanceof IpcHandlerError && err.code === 'BAD_REQUEST', 'overlong path throws BAD_REQUEST');
+    assertEqual(mTooLong.commands.length, 0, 'overlong path issues zero remote commands');
+  }
+
+  // 3. Mid-transfer remote error while connection stays alive: original intact + temp file cleaned via executeIfConnected
+  {
+    const failDir = join(root, 'mid-fail');
+    await mkdir(failDir, { recursive: true });
+    await writeFile(join(failDir, 'keep.txt'), 'keep-intact');
+    const m = createMockPool((_cmd, idx) => idx === 1
+      ? { stdout: Buffer.alloc(0), stderr: Buffer.from('No space left on device\n'), exitCode: 1, signal: null, outputComplete: true }
+      : null);
+    const err = await assertRejects(
+      () => new SshFileService({ pool: m.pool }).write(1, workdir, 'mid-fail/keep.txt', Buffer.alloc(40 * 1024, 0x41)),
+      'middle-chunk failure rejects',
+    );
+    assert(err instanceof IpcHandlerError && err.code === 'REMOTE_COMMAND_FAILED', 'remote failure preserves REMOTE_COMMAND_FAILED');
+    assertEqual(await readFile(join(failDir, 'keep.txt'), 'utf8'), 'keep-intact', 'original file preserved after middle-chunk error');
+    assertEqual(m.cleanups.length, 1, 'live connection triggers best-effort temp cleanup');
+    assertEqual((await listTempArtifacts(failDir)).length, 0, 'temp file removed from disk after live failure');
+  }
+
+  // 4. Size mismatch caught by wc -c before mv -f: original intact + temp file cleaned
+  {
+    const mismatchDir = join(root, 'mismatch');
+    await mkdir(mismatchDir, { recursive: true });
+    await writeFile(join(mismatchDir, 'verified.txt'), 'verified-original');
+    const m = createMockPool(async (_cmd, idx) => {
+      if (idx === 2) {
+        const temps = await listTempArtifacts(mismatchDir);
+        assertEqual(temps.length, 1, 'staged temp file exists before final chunk');
+        const tmpPath = join(mismatchDir, temps[0]!);
+        const current = await readFile(tmpPath);
+        await writeFile(tmpPath, current.subarray(0, current.length - 10));
+      }
+      return null;
+    });
+    const err = await assertRejects(
+      () => new SshFileService({ pool: m.pool }).write(1, workdir, 'mismatch/verified.txt', Buffer.alloc(40 * 1024, 0x44)),
+      'size mismatch rejects',
+    );
+    assert(err instanceof IpcHandlerError && err.code === 'REMOTE_COMMAND_FAILED' && err.message.includes('size mismatch'), 'wc -c mismatch reported clearly');
+    assertEqual(await readFile(join(mismatchDir, 'verified.txt'), 'utf8'), 'verified-original', 'original file preserved on size mismatch');
+    assertEqual((await listTempArtifacts(mismatchDir)).length, 0, 'temp file cleaned up on size mismatch');
+  }
+
+  // 5. Mid-transfer disconnect: original intact + zero reconnect / zero executeIfConnected calls
+  {
+    const dropDir = join(root, 'drop');
+    await mkdir(dropDir, { recursive: true });
+    await writeFile(join(dropDir, 'disconnect.txt'), 'survive-disconnect');
+    const m = createMockPool((_cmd, idx) => {
+      if (idx === 1) {
+        m.disconnect();
+        throw new Error('SSH_OPERATION_OUTCOME_UNKNOWN');
+      }
+      return null;
+    });
+    const err = await assertRejects(
+      () => new SshFileService({ pool: m.pool }).write(1, workdir, 'drop/disconnect.txt', Buffer.alloc(40 * 1024, 0x45)),
+      'disconnect rejects',
+    );
+    assert(err instanceof Error && err.message === 'SSH_OPERATION_OUTCOME_UNKNOWN', 'original transport error preserved');
+    assertEqual(await readFile(join(dropDir, 'disconnect.txt'), 'utf8'), 'survive-disconnect', 'original file preserved on transport disconnect');
+    assertEqual(m.commands.length, 2, 'no further execute calls after disconnect');
+    assertEqual(m.cleanups.length, 0, 'no cleanup or reconnect attempted after transport disconnect');
+  }
+
+  // 6. Concurrent multi-chunk writes to the same file never interleave bytes and leave no temp files
+  {
+    const concDir = join(root, 'concurrent');
+    await mkdir(concDir, { recursive: true });
+    const m = createMockPool();
+    const service = new SshFileService({ pool: m.pool });
+    const payloadA = Buffer.alloc(36 * 1024, 0x41);
+    const payloadB = Buffer.alloc(36 * 1024, 0x42);
+    await Promise.all([
+      service.write(1, workdir, 'concurrent/shared.bin', payloadA),
+      service.write(1, workdir, 'concurrent/shared.bin', payloadB),
+    ]);
+    const actual = await readFile(join(concDir, 'shared.bin'));
+    assert(Buffer.compare(actual, payloadA) === 0 || Buffer.compare(actual, payloadB) === 0, 'concurrent writes produce one complete uncorrupted file');
+    assertEqual((await listTempArtifacts(concDir)).length, 0, 'no temp files left after concurrent writes');
+  }
 });
 
 void (async () => {

@@ -81,6 +81,27 @@ export class SshConnectionPool {
     }
   }
 
+  /** Run a command only on an already-connected, healthy transport; never reconnects or prompts. */
+  async executeIfConnected(senderId: number, target: SshTarget, command: string, deadlineMs?: number): Promise<SshResult | null> {
+    if (this.closing || !this.owners.has(senderId)) return null;
+    const key = `${senderId}:${sshAuthority(target)}`;
+    const current = this.connections.get(key);
+    if (!current || current.failed) return null;
+    const report = current.transport.report();
+    if (report.closing || !report.connected || current.busy >= 8) return null;
+    current.busy += 1;
+    try {
+      await current.ready;
+      if (this.closing || !this.owners.has(senderId) || current.failed) return null;
+      const latest = current.transport.report();
+      if (latest.closing || !latest.connected) return null;
+      return deadlineMs === undefined ? await current.transport.execute(command) : await current.transport.execute(command, deadlineMs);
+    } finally {
+      current.busy -= 1;
+      if (current.failed || current.transport.report().closing) await this.stop(key, current, 5000);
+    }
+  }
+
   answerPrompt(senderId: number, requestId: string, password: string | null): boolean {
     const prompt = this.prompts.get(requestId);
     if (!prompt || prompt.owner !== senderId) return false;
