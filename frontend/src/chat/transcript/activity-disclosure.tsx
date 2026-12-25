@@ -25,11 +25,7 @@ function preserveAnchor(element: HTMLElement): void {
   requestAnimationFrame(follow)
 }
 
-/**
- * `bare` sections are zero-height decorations (a speaker face hung in the
- * gutter) that must not add the section spacing a persistent row carries.
- */
-export type ActivityDisclosureSection = { key: string; persistent: boolean; content: ReactNode; bare?: boolean }
+export type ActivityDisclosureSection = { key: string; persistent: boolean; content: ReactNode }
 
 function useDisclosureMotion(open: boolean, durationMs: number) {
   const [mounted, setMounted] = useState(open)
@@ -55,7 +51,7 @@ function CollapsibleSection({ open, allowMount = true, children }: { open: boole
   </div>
 }
 
-export function ActivityDisclosure({ open, onToggle, label, children, renderChildren, sections, headerBefore, enabled = true, variant = 'activity' }: {
+export function ActivityDisclosure({ open, onToggle, label, children, renderChildren, sections, headerBefore, headerGutter, enabled = true, variant = 'activity' }: {
   open: boolean
   onToggle: () => void
   label: ReactNode
@@ -63,13 +59,14 @@ export function ActivityDisclosure({ open, onToggle, label, children, renderChil
   renderChildren?: () => ReactNode
   sections?: ActivityDisclosureSection[]
   headerBefore?: string
+  headerGutter?: ReactNode
   enabled?: boolean
   variant?: 'activity' | 'turn'
 }) {
   const id = useId()
   const body = useRef<HTMLDivElement>(null)
   const { mounted, visible } = useDisclosureMotion(open, variant === 'turn' ? 150 : 300)
-  const collapsibleTotal = sections ? sections.reduce((acc, section) => acc + (section.bare || section.persistent ? 0 : 1), 0) : 0
+  const collapsibleTotal = sections ? sections.reduce((acc, section) => acc + (section.persistent ? 0 : 1), 0) : 0
   const startedClosedRef = useRef(!open)
   const [collapsibleLimit, setCollapsibleLimit] = useState<number>(() => (
     open ? Number.POSITIVE_INFINITY : PROGRESSIVE_SECTION_BATCH
@@ -116,12 +113,10 @@ export function ActivityDisclosure({ open, onToggle, label, children, renderChil
     {headerBefore === undefined ? header : null}
     {sections ? <div id={id} className={styles.sections}>
       {sections.map(section => {
-        const allowMount = Boolean(section.bare || section.persistent) || (++collapsibleSeen <= collapsibleLimit)
+        const allowMount = Boolean(section.persistent) || (++collapsibleSeen <= collapsibleLimit)
         return <Fragment key={section.key}>
-          {headerBefore === section.key ? <div className={styles.sectionHeader}>{header}</div> : null}
-          {section.bare
-          ? <div key="content" className={styles.bare}>{section.content}</div>
-          : section.persistent
+          {headerBefore === section.key ? <div className={styles.sectionHeader}>{headerGutter}{header}</div> : null}
+          {section.persistent
           ? <div key="content" className={styles.persistent}>{section.content}</div>
           : <CollapsibleSection key="content" open={open} allowMount={allowMount}>{allowMount ? section.content : null}</CollapsibleSection>}
         </Fragment>

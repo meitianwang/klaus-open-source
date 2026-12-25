@@ -158,7 +158,7 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
     expect(html.indexOf('data-activity-toggle="turn"')).toBeLessThan(html.indexOf('目前核对下来没有硬性阻塞问题。'))
   })
 
-  test('ordinary chat direct reply and message-less background turns select content, header-first, and flush leads', () => {
+  test('ordinary chat direct reply and message-less background turns anchor speaker faces directly on their target rows', () => {
     const html = renderSession('ordinary-chat-leads', {
       history: [
         { role: 'user', uuid: 'u-1', turnId: 't-direct', text: '打个招呼', timestamp: 1000 },
@@ -183,8 +183,55 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
 
     const dom = parse(html)
     const leads = dom.querySelectorAll('[data-turn-speaker-lead]').map(el => el.getAttribute('data-turn-speaker-lead'))
-    expect(leads).toEqual(['content', 'header-first', 'flush'])
+    expect(leads).toEqual(['content', 'header', 'content'])
     expect(dom.querySelectorAll('[data-turn-speaker-col] img[src="agent-avatar.png"]')).toHaveLength(3)
+  })
+
+  test('Chat (including worktree-init) and Bot turns mount speaker faces directly inside the same sectionHeader / divider containers', () => {
+    const bot = makeBot('bot-dev', 'bot-align-home', null)
+    botsStore.applyBotsSnapshot({ bots: [bot], order: [bot.id], seededDefault: true })
+
+    const runningFoldPatch: Partial<SessionStreamState> = {
+      history: [],
+      running: true,
+      activeTurnId: 't-run',
+      liveTurnId: 't-run',
+      turnStartedAt: 1000,
+      turnStartedAtMs: { 't-run': 1000 },
+      liveUnits: [
+        {
+          type: 'live-user',
+          key: 'live-u-1',
+          turnId: 't-run',
+          msg: { role: 'user', uuid: 'u-1', turnId: 't-run', text: '检查对齐', timestamp: 1000 },
+        },
+        {
+          type: 'live-text',
+          key: 'live-c-1',
+          turnId: 't-run',
+          text: '开始检查',
+          streaming: false,
+          phase: 'commentary',
+        },
+      ],
+    }
+
+    const chatDom = parse(renderSession('chat-align-wt', { ...runningFoldPatch, worktreeInit: { status: 'completed' } }))
+    const botDom = parse(renderSession('bot-align-home', runningFoldPatch))
+
+    const chatCol = chatDom.querySelector('[data-turn-speaker-col]')!
+    const botCol = botDom.querySelector('[data-turn-speaker-col]')!
+    const chatToggle = chatDom.querySelector('[data-activity-toggle="turn"]')!
+    const botToggle = botDom.querySelector('[data-activity-toggle="turn"]')!
+
+    expect(chatCol.getAttribute('data-turn-speaker-lead')).toBe('header')
+    expect(botCol.getAttribute('data-turn-speaker-lead')).toBe('header')
+    // Both Chat (even with worktree-init above) and Bot mount the speaker column
+    // as a direct sibling inside the same sectionHeader parent as the turn toggle,
+    // making vertical alignment immune to preceding row margins.
+    expect(chatCol.parentNode).toBe(chatToggle.parentNode)
+    expect(botCol.parentNode).toBe(botToggle.parentNode)
+    expect(chatCol.getAttribute('class')).toBe(botCol.getAttribute('class'))
   })
 
   test('Bot home chat keeps BotAvatar while a dispatched Worker sub-chat renders agent-avatar.png', () => {
@@ -288,7 +335,7 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
     expect(html.indexOf('data-turn-speaker-col')).toBeLessThan(html.indexOf('检查完毕。'))
   })
 
-  test('running ordinary chat turn renders agent-avatar.png as soon as the live work divider appears', () => {
+  test('running ordinary chat turn renders agent-avatar.png directly inside the live work divider', () => {
     const html = renderSession('ordinary-chat-running-divider', {
       history: [],
       running: true,
@@ -307,14 +354,16 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
     })
 
     const dom = parse(html)
-    const anchors = dom.querySelectorAll('[data-turn-speaker-lead]')
-    expect(anchors).toHaveLength(1)
-    expect(anchors[0]!.getAttribute('data-turn-speaker-lead')).toBe('divider')
-    expect(dom.querySelectorAll('[data-turn-speaker-col] img[src="agent-avatar.png"]')).toHaveLength(1)
-    expect(html.indexOf('开始执行')).toBeLessThan(html.indexOf('data-turn-speaker-col'))
-    expect(html.indexOf('data-turn-speaker-col')).toBeLessThan(html.indexOf('data-work-divider='))
+    const divider = dom.querySelector('[data-work-divider]')!
+    const speakerCol = divider.querySelector('[data-turn-speaker-col]')!
+    expect(speakerCol).toBeTruthy()
+    expect(speakerCol.getAttribute('data-turn-speaker-lead')).toBe('divider')
+    expect(speakerCol.querySelector('img[src="agent-avatar.png"]')).toBeTruthy()
+    expect(html.indexOf('开始执行')).toBeLessThan(html.indexOf('data-work-divider='))
+    expect(html.indexOf('data-work-divider=')).toBeLessThan(html.indexOf('data-turn-speaker-col'))
   })
-  test('a running turn with no opening message anchors the face on the divider and pads its frame, so the gutter rule must cancel the divider margin', () => {
+
+  test('a running turn with no opening message anchors directly inside the divider and shares the unified -2px header/divider rule', () => {
     const html = renderSession('ordinary-chat-running-no-opener', {
       history: [],
       running: true,
@@ -325,11 +374,11 @@ describe('transcript turn-start speaker avatar across ordinary chats and Bot hom
       liveUnits: [],
     })
     const dom = parse(html)
-    expect(dom.querySelectorAll('[data-turn-speaker-lead]').map(el => el.getAttribute('data-turn-speaker-lead'))).toEqual(['divider-first'])
+    const divider = dom.querySelector('[data-work-divider]')!
+    const speakerCol = divider.querySelector('[data-turn-speaker-col]')!
+    expect(speakerCol.getAttribute('data-turn-speaker-lead')).toBe('divider')
     expect(dom.querySelectorAll('[data-klaus-transcript-turn][data-turn-opener="none"]')).toHaveLength(1)
-    // Measured in a real layout (dist/live-tail-align-logs): the padded frame keeps the
-    // divider's top margin from collapsing through the anchor, so this lead needs top:-2px.
     const css = readFileSync(new URL('../../../css/styles.css', import.meta.url), 'utf8')
-    expect(css).toContain('[data-klaus-transcript-turn][data-turn-opener="none"] [data-turn-speaker-lead="divider-first"] > [data-turn-speaker-col] { top: -2px; }')
+    expect(css).toContain('[data-turn-speaker-col][data-turn-speaker-lead="header"],\n[data-turn-speaker-col][data-turn-speaker-lead="divider"] { top: -2px; }')
   })
 })

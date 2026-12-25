@@ -54,7 +54,7 @@
 .sections > .motion { transition-duration: 150ms; }
 .sections > .motion > .clip > .body, .persistent { padding-top: 8px; }
 .persistent > * { width: 100%; }
-.sectionHeader { margin-top: 8px; }
+.sectionHeader { position: relative; display: flex; align-items: center; margin-top: 8px; }
 .disclosure[data-enabled='false'] { margin-block: 0; color: inherit; font-size: inherit; }
 .disclosure[data-variant='activity'][data-enabled='false'] > .motion > .clip > .body {
   max-height: none;
@@ -64,9 +64,6 @@
   mask-image: none;
 }
 .disclosure[data-enabled='false'] > .sections > .persistent:first-child { padding-top: 0; }
-/* A bare decoration leading the list must not push the first real row down. */
-.bare { height: 0; }
-.disclosure[data-enabled='false'] > .sections > .bare:first-child + .persistent { padding-top: 0; }
 @media (prefers-reduced-motion: reduce) {
   .motion, .chevron { transition: none; }
 }

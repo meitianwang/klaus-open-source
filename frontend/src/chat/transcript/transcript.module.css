@@ -1381,6 +1381,7 @@
    no collapsible process disclosure. Deliberately not a centered pill, not
    followed by a horizontal rule, and not a separate message. */
 .turn-terminal-status {
+  position: relative;
   max-width: 720px;
   margin: 16px auto;
   padding: 0;
@@ -2465,14 +2466,13 @@ button.compaction-pill:hover {
 }
 
 /* Speaker avatar at the start of each assistant turn (BotAvatar in a Bot home
-   chat, agent-avatar.png in ordinary chats). The anchor is a zero-height box
-   inside the reading column, so the column keeps its exact geometry; the face
-   itself hangs in the left gutter (global stylesheet, keyed on
-   data-turn-speaker-col, beside the other sender columns). */
+   chat, agent-avatar.png in ordinary chats). Direct-content turns wrap their
+   first assistant section in this containing block so the face hangs in the
+   left gutter (global stylesheet, keyed on data-turn-speaker-col) without
+   affecting the 720px column geometry or collapsing against preceding rows. */
 .turn-speaker-anchor {
   position: relative;
   max-width: 720px;
-  height: 0;
   margin: 0 auto;
 }
 .turn-speaker-col {

@@ -2803,10 +2803,11 @@ export function terminalDurationLabel(durationMs: number): string | null {
 // collapsible process disclosure: left-aligned muted text with tabular numerals
 // and no horizontal rule. When collapsible process exists, the disclosure
 // header itself carries the same stopped label through TurnWorkLabel.
-export function TurnTerminalStatus({ startedAt = 0, finishedAt = 0, durationMs }: { startedAt?: number; finishedAt?: number; durationMs?: number }) {
+export function TurnTerminalStatus({ startedAt = 0, finishedAt = 0, durationMs, gutter }: { startedAt?: number; finishedAt?: number; durationMs?: number; gutter?: ReactNode }) {
   const validRange = Number.isFinite(startedAt) && Number.isFinite(finishedAt) && startedAt > 0 && finishedAt >= startedAt
   return (
     <div className={styles['turn-terminal-status']}>
+      {gutter}
       <span className={styles['turn-terminal-label']} role="status">
         <TurnWorkLabel
           interrupted
@@ -2888,9 +2889,10 @@ export function TurnWorkLabel({ startedAtMs, completedAtMs = null, durationMs, i
   return <span data-work-label={elapsed == null ? 'loading' : completedAtMs != null || validDuration != null ? 'completed' : 'working'}>{label}</span>
 }
 
-export function TurnWorkDivider({ startedAtMs, completedAtMs = null }: { startedAtMs: number | null; completedAtMs?: number | null }) {
+export function TurnWorkDivider({ startedAtMs, completedAtMs = null, gutter }: { startedAtMs: number | null; completedAtMs?: number | null; gutter?: ReactNode }) {
   return (
     <div className={styles['turn-terminal-status']} data-work-divider={startedAtMs == null ? 'loading' : 'working'}>
+      {gutter}
       <span className={styles['turn-terminal-label']}><TurnWorkLabel startedAtMs={startedAtMs} completedAtMs={completedAtMs} /></span>
     </div>
   )
@@ -6032,29 +6034,56 @@ const TranscriptTurnFrame = memo(function TranscriptTurnFrame({ renderKey, ident
   // therefore receive no turn-speaker anchor.
   const speakerBot = findBotByHomeSessionId(owner)
   const speakerIndex = orderedSections.findIndex(section => assistantSectionKeys.has(section.key))
+  let speakerHeaderGutter: ReactNode = null
   if (speakerIndex >= 0) {
-    // The face aligns with the first assistant line that follows it: the turn's
-    // time header/divider, or the reply itself (flush when nothing precedes it).
-    const leadKey = orderedSections[speakerIndex]?.key
-    const lead = leadKey === 'turn-work-header' && fold ? (speakerIndex === 0 ? 'header-first' : 'header')
-      : !fold && (leadKey === 'turn-work-header' || leadKey === 'turn-terminal-status') ? (speakerIndex === 0 ? 'divider-first' : 'divider')
-      : speakerIndex === 0 && !fold ? 'flush' : 'content'
-    orderedSections.splice(speakerIndex, 0, { key: 'turn-speaker', persistent: true, bare: true, content: (
-      <div className={styles['turn-speaker-anchor']} data-turn-speaker-lead={lead}>
-        <div className={styles['turn-speaker-col']} data-turn-speaker-col="" aria-hidden="true">
-          {speakerBot
-            ? <BotAvatar tone={speakerBot.tone} glyph={speakerBot.glyph} avatarUrl={speakerBot.avatarDataUrl} size={28} />
-            : <span className={styles['transcript-avatar']} data-agent-turn-avatar="">
-                <img src="agent-avatar.png" alt="" referrerPolicy="no-referrer" data-media-figure="" data-media-thumb="" />K
-              </span>}
-        </div>
+    // Anchor the speaker face directly inside the element it aligns with:
+    // - fold turns: inside ActivityDisclosure's .sectionHeader (24px toggle)
+    // - divider / terminal-status turns: inside .turn-terminal-status (24px row)
+    // - direct reply turns: inside a relative wrapper around the first assistant
+    //   section content (below .persistent's top padding)
+    // Mounting inside the target's padding box keeps the alignment identical across
+    // ordinary/project/Worker chats and Bot chats regardless of preceding margins
+    // (such as worktree-init, compaction rows, or message-less turn padding).
+    const speakerSection = orderedSections[speakerIndex]!
+    const leadKey = speakerSection.key
+    const renderSpeakerCol = (lead: 'header' | 'divider' | 'content') => (
+      <div className={styles['turn-speaker-col']} data-turn-speaker-col="" data-turn-speaker-lead={lead} aria-hidden="true">
+        {speakerBot
+          ? <BotAvatar tone={speakerBot.tone} glyph={speakerBot.glyph} avatarUrl={speakerBot.avatarDataUrl} size={28} />
+          : <span className={styles['transcript-avatar']} data-agent-turn-avatar="">
+              <img src="agent-avatar.png" alt="" referrerPolicy="no-referrer" data-media-figure="" data-media-thumb="" />K
+            </span>}
       </div>
-    ) })
+    )
+    if (leadKey === 'turn-work-header' && fold) {
+      speakerHeaderGutter = renderSpeakerCol('header')
+    } else if (!fold && leadKey === 'turn-work-header' && divider) {
+      orderedSections[speakerIndex] = {
+        ...speakerSection,
+        content: <TurnWorkDivider startedAtMs={divider.startedAtMs} completedAtMs={divider.completedAtMs} gutter={renderSpeakerCol('divider')} />,
+      }
+    } else if (!fold && leadKey === 'turn-terminal-status') {
+      orderedSections[speakerIndex] = {
+        ...speakerSection,
+        content: <TurnTerminalStatus durationMs={terminalDuration} startedAt={terminalUnit?.startedAt} finishedAt={terminalUnit?.finishedAt} gutter={renderSpeakerCol('divider')} />,
+      }
+    } else {
+      orderedSections[speakerIndex] = {
+        ...speakerSection,
+        content: (
+          <div className={styles['turn-speaker-anchor']}>
+            {renderSpeakerCol('content')}
+            {speakerSection.content}
+          </div>
+        ),
+      }
+    }
   }
   return <div ref={element} data-klaus-transcript-turn="" data-klaus-transcript-turn-id={saved?.turnId || live?.owner}
     data-klaus-transcript-turn-key={saved?.key} data-turn-opener={opensWithMessage ? undefined : 'none'}>
     <ActivityDisclosure variant="turn" enabled={!!fold} open={open} label={label}
       headerBefore={fold ? 'turn-work-header' : undefined}
+      headerGutter={speakerHeaderGutter}
       onToggle={() => savedFold ? setTurnCollapsed(unitProps.streamSessionId || unitProps.sessionId || '', foldKey, open)
         : liveProps?.onToggleFold(foldKey, open)} sections={orderedSections} />
     {liveProps?.turnMedia.length ? <TurnMediaBlock paths={liveProps.turnMedia} cacheKey={live?.owner || saved?.turnId || saved?.key} sessionId={liveProps.sessionId} /> : null}
