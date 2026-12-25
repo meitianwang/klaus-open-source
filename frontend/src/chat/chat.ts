@@ -21109,8 +21109,8 @@ const usageDashboard = createUsageDashboardController({
   getComposerPreferencesSnapshot: () => composerPreferencesSnapshot,
   currentComposerHostId,
   uncoveredViewportRight,
-  fetchSubscriptionsUsage: (sid, opts) => klausApi.subscriptions.usage(sid, opts),
-  onAppPreferencesChanged: cb => klausApi.app?.onPreferencesChanged?.(cb),
+  fetchSubscriptionsUsage: (sid, opts) => klausApi.usage?.subscriptions?.(sid, opts),
+  onAppPreferencesChanged: cb => klausApi.on.appPreferencesChanged?.(cb),
 })
 
 function openUsageDashboard(anchorBtn: HTMLElement) {
