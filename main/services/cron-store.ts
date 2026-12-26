@@ -372,6 +372,12 @@ export class CronStore {
       db.prepare('UPDATE cron_runs SET report_policy=NULL,report_reply=NULL WHERE id=?').run(runId);
     });
   }
+  isBotReportAcknowledged(runId: number): boolean {
+    return this.operation(false, db => {
+      const row = db.prepare('SELECT owner_bot,report_policy FROM cron_runs WHERE id=?').get(runId);
+      return Boolean(row && string(row.owner_bot) && row.report_policy === null);
+    });
+  }
   reapStaleRuns(now = Date.now()): number {
     return this.operation(true, db => Number(db.prepare("UPDATE cron_runs SET status='failed',finished_at=started_at,duration_ms=0,error='interrupted (app restart)' WHERE status='running' AND started_at<?").run(now - 24 * 60 * 60_000).changes));
   }

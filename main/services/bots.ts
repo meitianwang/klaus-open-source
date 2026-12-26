@@ -380,6 +380,7 @@ export interface BotsServiceDeps {
     listRuns(filters?: JsonObject, ownerBotId?: string): JsonObject[];
     botIdForSession?(sessionId: string): string | null;
     acknowledgeBotReport?(runId: number): void;
+    isBotReportAcknowledged?(runId: number): boolean;
   };
   cronRuntime?: {
     status(): JsonObject;
@@ -553,6 +554,7 @@ function parseOrder(raw: string | undefined): string[] {
 
 function tracksWorkerStatus(item: BotItem): boolean {
   if (item.purpose === 'decision' || item.needsYouReason === 'decision') return false;
+  if (item.linkedAutomationIds.length > 0 || item.id.startsWith('run-')) return false;
   if (item.status === 'needs_you') {
     return item.purpose === 'execution' || item.needsYouReason === 'worker_failed' || item.needsYouReason === 'worker_needs_input';
   }
@@ -690,6 +692,7 @@ export class BotsService {
   private readonly activeReports = new Map<string, { run: BotRunReport; aliases: Set<string> }>();
   private readonly reportRetries = new Map<string, NodeJS.Timeout>();
   private readonly reportAttempts = new Map<number, number>();
+  private readonly acknowledgedReportRunIds = new Set<number>();
   private remoteReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly remoteReconcileInFlight = new Map<string, Promise<number>>();
   private readonly pendingPostDispatchReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1230,7 +1233,12 @@ export class BotsService {
     if (rearmedWakeup) {
       const items = this.listItems(bot.id);
       const linkedItems = items.filter(item => {
-        if (item.id.startsWith('run-') || item.purpose === 'decision' || item.needsYouReason === 'decision') {
+        if (
+          item.id.startsWith('run-')
+          || item.linkedAutomationIds.length > 0
+          || item.purpose === 'decision'
+          || item.needsYouReason === 'decision'
+        ) {
           return false;
         }
         const matchesSession = item.linkedSessionIds.includes(workerKey)
@@ -5335,10 +5343,35 @@ export class BotsService {
       + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
   }
 
+  private isActiveReportRun(runId: number): boolean {
+    for (const entry of this.activeReports.values()) {
+      if (entry.run.runId === runId) return true;
+    }
+    return false;
+  }
+
+  private acknowledgeBotReport(runId: number): void {
+    this.acknowledgedReportRunIds.add(runId);
+    if (this.acknowledgedReportRunIds.size > 2048) {
+      const oldest = this.acknowledgedReportRunIds.values().next().value;
+      if (typeof oldest === 'number') this.acknowledgedReportRunIds.delete(oldest);
+    }
+    this.deps.cronStore?.acknowledgeBotReport?.(runId);
+  }
+
   onAutomationRunSettled(botId: string, run: BotRunReport): void {
-    if (botId !== run.botId || this.pendingReports.has(run.runId)) return;
+    if (
+      botId !== run.botId
+      || this.pendingReports.has(run.runId)
+      || this.acknowledgedReportRunIds.has(run.runId)
+      || this.isActiveReportRun(run.runId)
+    ) return;
     if (!this.get(botId)) {
-      this.deps.cronStore?.acknowledgeBotReport?.(run.runId);
+      this.acknowledgeBotReport(run.runId);
+      return;
+    }
+    if (this.deps.cronStore?.isBotReportAcknowledged?.(run.runId)) {
+      this.acknowledgedReportRunIds.add(run.runId);
       return;
     }
     if (run.sessionId && this.automationSessionToBot.get(run.sessionId) === botId) {
@@ -5383,14 +5416,14 @@ export class BotsService {
           ...(failed ? { needsYouReason: 'automation_failed', question: summary } : {}),
           linkedAutomationIds: [run.taskId], linkedSessionIds: run.sessionId ? [run.sessionId] : [],
         }, undefined, run.runId);
-      } else if (!run.recovered) return;
+      }
     } finally {
       if (deferUntilReport) {
         this.deferImmediateItemAlertDepth = Math.max(0, this.deferImmediateItemAlertDepth - 1);
       }
     }
     if (!notify) {
-      this.deps.cronStore?.acknowledgeBotReport?.(run.runId);
+      this.acknowledgeBotReport(run.runId);
       return;
     }
     this.pendingReports.set(run.runId, run);
@@ -5582,7 +5615,7 @@ export class BotsService {
         skipMobile: !reportFailed,
       });
     }
-    this.deps.cronStore?.acknowledgeBotReport?.(run.runId);
+    this.acknowledgeBotReport(run.runId);
     this.pendingReports.delete(run.runId);
     this.reportAttempts.delete(run.runId);
     this.flushReports(run.botId);

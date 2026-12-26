@@ -6899,3 +6899,278 @@ test('direct user takeover clears pre-stop Bot management and stream fallback ne
   });
 });
 
+test('reused scheduled session in worker ledger never hijacks automation cards or drops scheduled reports', async () => {
+  await withTempEnv(async dir => {
+    const deliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    let currentTime = 1_760_005_000_000;
+    const cronStore = new CronStore(dir);
+
+    const createService = () => new BotsService({
+      configRoot: dir,
+      cronStore,
+      now: () => currentTime,
+      sessions: {
+        async newSession() {
+          return { id: 'bot-home-cron-race' };
+        },
+        async deliverDelegation(targetId, request) {
+          deliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async rename() { return null; },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Patrol Coordinator', role: 'Coordinator' });
+    const home = await bots.ensureHomeSession(bot.id);
+    const reusedSessionId = 'cron-reused-session-1';
+    cronStore.upsertTask({
+      id: 'patrol-reuse-task',
+      name: 'Daily reuse patrol',
+      schedule: '0 9 * * *',
+      prompt: 'Run daily inspection.',
+      enabled: true,
+      reuseSession: true,
+      notificationPolicy: 'all_runs',
+      botId: bot.id,
+    });
+
+    // Register the reused scheduled session in workers.json via an earlier Bot follow-up,
+    // then settle that follow-up turn so awaitingBotWakeup becomes false.
+    assert.equal(bots.recordWorkerFollowUp(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: reusedSessionId,
+      prompt: 'Check the previous output again.',
+      title: 'Daily reuse patrol',
+    }), true);
+    bots.observeChatEvents([
+      { type: 'text_delta', sessionId: reusedSessionId, turnId: 'followup-turn-1', messageId: 'm-fu-1', text: 'Follow-up complete.' },
+      { type: 'done', sessionId: reusedSessionId, turnId: 'followup-turn-1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveries.length, 1, 'initial explicit Bot follow-up wakes coordinator once');
+    assert.equal(bots.workerLifecycle.ownerForWorker(reusedSessionId)?.awaitingBotWakeup, false);
+    const persistedWorkers = JSON.parse(readFileSync(join(bot.botDir, 'workers.json'), 'utf8')) as {
+      workers: Array<{ threadId: string; awaitingBotWakeup?: boolean }>;
+    };
+    assert.equal(
+      persistedWorkers.workers.find(w => w.threadId === reusedSessionId)?.awaitingBotWakeup,
+      false,
+    );
+
+    // Scenario 1: Worker completion fires before onAutomationRunSettled for a reused scheduled run.
+    deliveries.length = 0;
+    currentTime += 60_000;
+    const run1 = cronStore.createRun('patrol-reuse-task', 'Daily reuse patrol', 'scheduled', bot.id, 'all_runs', currentTime);
+    cronStore.bindSession(run1.runId, reusedSessionId);
+    bots.registerAutomationSession(reusedSessionId, bot.id);
+    bots.onAutomationRunStarted(bot.id, {
+      runId: run1.runId,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      triggerType: 'scheduled',
+    });
+
+    const cardBeforeWorkerEvent = bots.listItems(bot.id).find(item => item.id === `run-${run1.runId}`);
+    assert.equal(cardBeforeWorkerEvent?.status, 'working');
+    assert.deepEqual(cardBeforeWorkerEvent?.linkedAutomationIds, ['patrol-reuse-task']);
+
+    // Worker observer sees the scheduled turn finish while awaitingBotWakeup is false.
+    bots.observeChatEvents([
+      { type: 'stream_mode', sessionId: reusedSessionId, mode: 'requesting', turnId: 'cron-turn-1' },
+      { type: 'text_delta', sessionId: reusedSessionId, turnId: 'cron-turn-1', messageId: 'm-cron-1', text: 'All services healthy.' },
+      { type: 'done', sessionId: reusedSessionId, turnId: 'cron-turn-1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // Worker lifecycle must not clobber the automation card or append a worker system note.
+    const cardAfterWorkerEvent = bots.listItems(bot.id).find(item => item.id === `run-${run1.runId}`);
+    assert.equal(cardAfterWorkerEvent?.status, 'working');
+    assert.equal(cardAfterWorkerEvent?.notes.length, 0);
+    assert.equal(deliveries.length, 0);
+
+    // Scheduled settlement updates the card, queues the report, and acknowledges on completion.
+    cronStore.finishRun(run1.runId, 'success', 1500, null, 'All services healthy.');
+    bots.onAutomationRunSettled(bot.id, {
+      botId: bot.id,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      runId: run1.runId,
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      status: 'success',
+      error: null,
+      reply: 'All services healthy.',
+      notificationPolicy: 'all_runs',
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const cardAfterSettled = bots.listItems(bot.id).find(item => item.id === `run-${run1.runId}`);
+    assert.equal(cardAfterSettled?.status, 'done');
+    assert.equal(cardAfterSettled?.summary, 'All services healthy.');
+    assert.equal(cardAfterSettled?.notes.length, 0);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.request.reportRunId, run1.runId);
+    assert.equal(cronStore.pendingBotReports().length, 1);
+    assert.equal(cronStore.isBotReportAcknowledged(run1.runId), false);
+
+    bots.observeReportEvent(
+      {
+        type: 'turnCompleted',
+        params: {
+          sessionId: home.sessionId,
+          turnId: `delegation-report-${run1.runId}`,
+          result: { stopReason: 'completed', finalText: 'Daily patrol finished cleanly.' },
+        },
+      },
+      id => id,
+    );
+    assert.equal(cronStore.pendingBotReports().length, 0);
+    assert.equal(cronStore.isBotReportAcknowledged(run1.runId), true);
+
+    // Scenario 2: Card leaves `working` before onAutomationRunSettled for an unacknowledged normal (!recovered) run.
+    deliveries.length = 0;
+    currentTime += 60_000;
+    const run2 = cronStore.createRun('patrol-reuse-task', 'Daily reuse patrol', 'scheduled', bot.id, 'all_runs', currentTime);
+    cronStore.bindSession(run2.runId, reusedSessionId);
+    bots.onAutomationRunStarted(bot.id, {
+      runId: run2.runId,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      triggerType: 'scheduled',
+    });
+    bots.upsertItem({
+      botId: bot.id,
+      id: `run-${run2.runId}`,
+      status: 'done',
+      note: 'Marked done before settlement',
+      noteRole: 'user',
+    });
+    cronStore.finishRun(run2.runId, 'success', 900, null, 'Second patrol finished.');
+    const run2Report = {
+      botId: bot.id,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      runId: run2.runId,
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      status: 'success' as const,
+      error: null,
+      reply: 'Second patrol finished.',
+      notificationPolicy: 'all_runs',
+    };
+    // Duplicate settlement calls before completion enqueue only once.
+    bots.onAutomationRunSettled(bot.id, run2Report);
+    bots.onAutomationRunSettled(bot.id, run2Report);
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const earlyClosedCard = bots.listItems(bot.id).find(item => item.id === `run-${run2.runId}`);
+    assert.equal(earlyClosedCard?.status, 'done');
+    assert.equal(earlyClosedCard?.notes.at(-1)?.text, 'Marked done before settlement');
+    assert.equal(deliveries.length, 1, 'pre-settled card still delivers unacknowledged non-recovered report once');
+    assert.equal(deliveries[0]?.request.reportRunId, run2.runId);
+
+    bots.observeReportEvent(
+      {
+        type: 'turnCompleted',
+        params: {
+          sessionId: home.sessionId,
+          turnId: `delegation-report-${run2.runId}`,
+          result: { stopReason: 'completed', finalText: 'Second patrol acknowledged.' },
+        },
+      },
+      id => id,
+    );
+    assert.equal(cronStore.pendingBotReports().length, 0);
+    assert.equal(cronStore.isBotReportAcknowledged(run2.runId), true);
+
+    // Repeating settlement after acknowledgement in the same instance or after reload never redelivers.
+    bots.onAutomationRunSettled(bot.id, run2Report);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveries.length, 1);
+
+    // Non-notifying policy on an early-closed card still clears its pending receipt in CronStore.
+    currentTime += 60_000;
+    const run3 = cronStore.createRun('patrol-reuse-task', 'Daily reuse patrol', 'scheduled', bot.id, 'failed_runs_only', currentTime);
+    cronStore.bindSession(run3.runId, reusedSessionId);
+    bots.onAutomationRunStarted(bot.id, {
+      runId: run3.runId,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      triggerType: 'scheduled',
+    });
+    bots.upsertItem({ botId: bot.id, id: `run-${run3.runId}`, status: 'done' });
+    cronStore.finishRun(run3.runId, 'success', 700, null, 'Quiet run ok.');
+    bots.onAutomationRunSettled(bot.id, {
+      botId: bot.id,
+      taskId: 'patrol-reuse-task',
+      taskName: 'Daily reuse patrol',
+      runId: run3.runId,
+      sessionId: reusedSessionId,
+      startedAt: currentTime,
+      status: 'success',
+      error: null,
+      reply: 'Quiet run ok.',
+      notificationPolicy: 'failed_runs_only',
+    });
+    assert.equal(deliveries.length, 1);
+    assert.equal(cronStore.pendingBotReports().length, 0);
+    assert.equal(cronStore.isBotReportAcknowledged(run3.runId), true);
+
+    await bots.close();
+
+    const reloaded = createService();
+    reloaded.onAutomationRunSettled(bot.id, run2Report);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(deliveries.length, 1, 'already-acknowledged run in CronStore is not redelivered after reload');
+
+    // Scenario 3: Regular non-automation Worker cards keep normal status transitions and wakeups.
+    deliveries.length = 0;
+    const workerId = 'regular-worker-session-1';
+    reloaded.recordDispatchedThread(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: workerId,
+      title: 'Regular worker task',
+      workdir: dir,
+      prompt: 'Run regular worker task.',
+    });
+    const regularCard = reloaded.listItems(bot.id).find(item => item.linkedSessionIds.includes(workerId));
+    assert.ok(regularCard);
+    assert.deepEqual(regularCard.linkedAutomationIds, []);
+    assert.equal(regularCard.status, 'working');
+
+    reloaded.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'reg-turn-1', messageId: 'm-reg-1', text: 'Worker finished step 1.' },
+      { type: 'done', sessionId: workerId, turnId: 'reg-turn-1' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(reloaded.listItems(bot.id).find(item => item.id === regularCard.id)?.status, 'done');
+    assert.equal(deliveries.length, 1, 'regular worker completion wakes coordinator');
+
+    assert.equal(reloaded.recordWorkerFollowUp(bot.id, {
+      callerSessionId: home.sessionId,
+      threadId: workerId,
+      prompt: 'Now run step 2.',
+    }), true);
+    assert.equal(reloaded.listItems(bot.id).find(item => item.id === regularCard.id)?.status, 'working');
+    assert.equal(reloaded.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, true);
+
+    reloaded.observeChatEvents([
+      { type: 'text_delta', sessionId: workerId, turnId: 'reg-turn-2', messageId: 'm-reg-2', text: 'Worker finished step 2.' },
+      { type: 'done', sessionId: workerId, turnId: 'reg-turn-2' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(reloaded.listItems(bot.id).find(item => item.id === regularCard.id)?.status, 'done');
+    assert.equal(deliveries.length, 2, 'regular worker follow-up wakes coordinator');
+
+    await reloaded.close();
+  });
+});
+
