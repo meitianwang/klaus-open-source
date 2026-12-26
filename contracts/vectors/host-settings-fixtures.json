@@ -10,7 +10,8 @@
         "computer_use.denied_apps": "[\"Terminal\"]"
       },
       { "computer_use.pointer_speed": "slow" },
-      { "computer_use.pointer_speed": "invalid-speed" }
+      { "computer_use.pointer_speed": "invalid-speed" },
+      { "computer_use.yield_on_input": "0" }
     ],
     "mutations": [
       { "op": "setEnabled", "value": false },
@@ -22,7 +23,8 @@
           "deniedApps": ["Terminal"]
         }
       },
-      { "op": "setPointerSpeed", "value": "medium" }
+      { "op": "setPointerSpeed", "value": "medium" },
+      { "op": "setYieldOnInput", "value": false }
     ],
     "mutationSeed": {}
   },

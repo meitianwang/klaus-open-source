@@ -12,8 +12,34 @@ expose('klausQuickInput', {
   submit: (text: string) => call('quick-input:submit', { text }),
   hide: (activationId?: string) => call('quick-input:hide', { activationId }),
   getLanguage: () => call('quick-input:language'),
-  onFocus: (cb: (payload: { language: 'zh' | 'en'; activationId?: string; preserveDraft?: boolean }) => void) => {
-    subscribe('quick-input:focus', (payload: { language: 'zh' | 'en'; activationId?: string; preserveDraft?: boolean }) => cb(payload))
+  fastCommand: (text: string, sessionId?: string) => call('computer-use:fast-command', { text, ...(sessionId ? { sessionId } : {}) }),
+  resumeTurn: (sessionId?: string) => call('computer-use:resume-turn', sessionId ? { sessionId } : {}),
+  stopTurn: (sessionId?: string) => call('computer-use:stop-turn', sessionId ? { sessionId } : {}),
+  controlState: (sessionId?: string) => call('computer-use:control-state', sessionId ? { sessionId } : {}),
+  onFocus: (cb: (payload: {
+    language: 'zh' | 'en';
+    activationId?: string;
+    preserveDraft?: boolean;
+    companion?: {
+      mode: 'new-conversation' | 'control-companion';
+      sessionId?: string;
+      status?: 'controlling' | 'guiding' | 'paused';
+      guideCount: number;
+      appName?: string;
+    };
+  }) => void) => {
+    subscribe('quick-input:focus', (payload: {
+      language: 'zh' | 'en';
+      activationId?: string;
+      preserveDraft?: boolean;
+      companion?: {
+        mode: 'new-conversation' | 'control-companion';
+        sessionId?: string;
+        status?: 'controlling' | 'guiding' | 'paused';
+        guideCount: number;
+        appName?: string;
+      };
+    }) => cb(payload))
   },
   // Voice remains scoped to this attached renderer and its operation ids.
   voiceConfig: (operationId?: string) => call('voice:config:get', { operationId }),

@@ -26,10 +26,11 @@ export function elementText(node: Element): string {
   return parts.join(' ') + (actions.length ? `${parts.length <= 1 ? ' ' : ', '}Secondary Actions: ${actions.join(', ')}` : '');
 }
 const row = (element: Element) => '\t'.repeat(Math.min(8, Math.max(0, element.depth))) + elementText(element);
-export function stateText(state: AppSnapshot, previous?: AppSnapshot): string {
+export function stateText(state: AppSnapshot, previous?: AppSnapshot, options?: { imageOmitted?: boolean }): string {
   const { app, elements } = state, root = elements.find(element => element.path.startsWith('w')) ?? elements[0];
   const header = [`App=${app.bundleId || app.path || app.input} (pid ${app.pid ?? 'unknown'})`];
   header.push(`Screenshot: ${state.screenshot.width} x ${state.screenshot.height} pixels. Coordinates use this image.`);
+  if (options?.imageOmitted) header.push('The visible frame matches the previous screenshot in this turn, so the duplicate image was omitted to save context. Call get_app_state with force_screenshot: true to inspect the full image.');
   if (state.treeTruncated) header.push('The accessibility tree reached its output limit. Use the screenshot for controls omitted from this tree.');
   if (state.loading) header.push('The app still reports loading after the observation wait.');
   if (state.observationChanged) header.push('The app continued updating during capture. The tree is the latest observation; confirm the target in the screenshot before acting.');
@@ -50,7 +51,12 @@ export function stateText(state: AppSnapshot, previous?: AppSnapshot): string {
     else if (elementText(before) !== elementText(element) || before.focused !== element.focused) changes.push({ marker: '~', element });
   }
   for (const element of previous.elements) if (!current.has(element.path)) changes.push({ marker: '-', element });
-  if (!changes.length) return [...header, 'There has been no change in the accessibility tree. Check the screenshot to determine the visible result; some controls do not expose their contents through accessibility.', ...(focusedLine ? [focusedLine] : [])].join('\n');
+  if (!changes.length) {
+    const unchangedLine = options?.imageOmitted
+      ? 'There has been no change in the accessibility tree and no visible change since the previous screenshot in this turn; the duplicate image was omitted. Pass force_screenshot: true if you need to inspect raw pixels.'
+      : 'There has been no change in the accessibility tree. Check the screenshot to determine the visible result; some controls do not expose their contents through accessibility.';
+    return [...header, unchangedLine, ...(focusedLine ? [focusedLine] : [])].join('\n');
+  }
   if (changes.length > Math.ceil(Math.max(1, elements.length) * 0.6)) return [...full(), '', 'Most of the tree changed, so the full state is shown instead of a diff.', ...(focusedLine ? [focusedLine] : [])].join('\n');
   const count = (marker: string) => changes.filter(change => change.marker === marker).length;
   return [...header, 'The following is a diff from the accessibility tree you were last shown, with ~, +, and - marking changed, added, and removed elements.',

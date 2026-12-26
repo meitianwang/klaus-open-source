@@ -3490,7 +3490,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   early.add(async () => { if (!(await pip!.shutdown()).complete) throw new Error('Picture-in-Picture startup resources did not finish closing'); });
   const computerHelper = computerUseHelperPath(), recordingHelper = recordingHelperPath();
+  let quickInputRef: QuickInputRuntime | undefined;
   computerUse = await createComputerUseRuntime(registry, { configRoot,
+    onControlStateChange: () => { quickInputRef?.refreshCompanionState(); },
     // Only a phone-started turn is gated: a locally started session keeps working
     // the same way whether or not the screen happens to be locked.
     computerUseRefusal: sessionId => lockedScreenRefusal({
@@ -3564,9 +3566,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     invalidateDelivery: id => { subscriptions.clearOwner(id); delivery.closeOwner(id, 'Quick input renderer changed'); },
     attachVoiceOwner: voice.attachOwner, detachVoiceOwner: voice.detachOwner,
     deliverFocus: async (id, value) => { await subscriptions.wait(id, 'quick-input:focus'); await delivery.deliver(id, 'quick-input:focus', value); },
+    companionState: () => computerUse?.controlState() ?? { mode: 'new-conversation', guideCount: 0 },
+    fastCommand: value => computerUse?.fastCommand(value) ?? Promise.resolve({ handled: false, reason: 'inactive' }),
     submitToMain: submitQuickToMain,
     log: message => log.write('quick-input', message),
   });
+  quickInputRef = quickInput;
   early.add(async () => { if (!(await quickInput.shutdown()).complete) throw new Error('Quick input startup resources did not finish closing'); });
   const clipboardFiles = new ClipboardFiles({ read: options.readClipboardFiles ?? (() => clipboard.read()) });
   early.add(() => clipboardFiles.close());

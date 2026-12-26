@@ -287,7 +287,7 @@ class FakeWindow extends EventEmitter {
   visible = false; focused = false; destroyed = false; bounds: unknown; loading = false;
   autoLoad = true;
   isDestroyed() { return this.destroyed; } isVisible() { return this.visible; } isFocused() { return this.focused; }
-  show() { this.visible = true; } focus() { this.focused = true; }
+  show() { this.visible = true; } showInactive() { this.visible = true; } focus() { this.focused = true; }
   hide() { const visible = this.visible; this.visible = false; this.focused = false; if (visible) this.emit('hide'); }
   setBounds(bounds: unknown) { this.bounds = bounds; } setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {}
   async loadURL() { this.loading = true; this.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false }); if (this.autoLoad) queueMicrotask(() => this.finish()); }
@@ -493,6 +493,59 @@ h.test('drag pasteboard mode deduplicates changeCount and converts macOS TIFF dr
     }
   }
   await clipboard.close(); await f.runtime.shutdown();
+});
+
+h.test('quick input companion mode routes fast commands without main submission and hides without stopping control', async () => {
+  const win = new FakeWindow();
+  const focusPayloads: Array<{ companion?: { mode: string; status?: string; guideCount: number }; language: string }> = [];
+  let submitted = 0;
+  const fastCalls: Array<{ text: string; sessionId?: string }> = [];
+  let controlStopped = false;
+  const runtime = new QuickInputRuntime({
+    createWindow: () => win as unknown as BrowserWindow,
+    pageUrl: 'file:///quick-input.html',
+    workArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async (_ownerId, value) => { focusPayloads.push(value); },
+    companionState: () => ({ mode: 'control-companion', sessionId: 'sess-live', status: 'controlling', guideCount: 2, appName: 'Notes' }),
+    fastCommand: async payload => {
+      fastCalls.push(payload);
+      if (payload.text === '清标注') return { handled: true, action: 'clear_guides', feedback: '已清除标注' };
+      return { handled: false, reason: 'no-match' };
+    },
+    submitToMain: async () => { submitted++; },
+    log: () => {},
+  });
+  runtimes.add(runtime);
+  await runtime.show({ inactive: true });
+  assert.equal(win.visible, true);
+  assert.equal(win.focused, false, 'inactive show does not steal focus from controlled app');
+  assert.equal(focusPayloads.at(-1)?.companion?.mode, 'control-companion');
+  assert.equal((win.bounds as { width: number; height: number; y: number }).width, 680);
+  assert.equal((win.bounds as { width: number; height: number; y: number }).y, 900 - 144 - 28);
+
+  const fastRes = await runtime.submit(win.webContents.id, '清标注');
+  assert.equal(fastRes.ok, true);
+  assert.equal(fastRes.handledFastCommand, true);
+  assert.equal(fastRes.action, 'clear_guides');
+  assert.equal(submitted, 0, 'matched fast command never forwards to main chat submission');
+  assert.deepEqual(fastCalls[0], { text: '清标注', sessionId: 'sess-live' });
+
+  // Normal sentence falls through to main chat submission
+  const normalRes = await runtime.submit(win.webContents.id, '帮我点右上角保存');
+  assert.equal(normalRes.ok, true);
+  assert.equal(normalRes.handledFastCommand, undefined);
+  assert.equal(submitted, 1);
+
+  // Hiding the companion card never stops active screen control
+  await runtime.hide(win.webContents.id);
+  assert.equal(win.visible, false);
+  assert.equal(controlStopped, false);
 });
 
 void h.finish(join(root, 'result.json'), 'auxiliary').then(async code => {

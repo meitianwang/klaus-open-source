@@ -11,12 +11,12 @@ export interface Element {
 export interface AppSnapshot {
   app: AppIdentity; windowId: number; bounds: Bounds; elements: Element[];
   treeTruncated?: boolean; loading?: boolean; observationChanged?: boolean;
-  screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds };
+  screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds; lumaGrid?: string };
 }
 export interface DesktopSnapshot {
   /** The foreground application at capture time; null when no identity is resolvable. */
   app: AppIdentity | null;
-  screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number };
+  screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; lumaGrid?: string };
   /** Physical pixel rectangle spanned by all visible displays. */
   virtualBounds: Bounds;
   displays: Array<{ bounds: Bounds; width: number; height: number }>;

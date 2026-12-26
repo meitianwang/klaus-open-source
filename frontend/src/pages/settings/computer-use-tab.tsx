@@ -10,7 +10,7 @@ type PointerSpeed = 'slow' | 'medium' | 'fast'
 const POINTER_SPEEDS: readonly PointerSpeed[] = ['slow', 'medium', 'fast']
 interface AppDetails { name: string; iconDataUrl?: string }
 interface InstalledApp { name: string; path: string; bundleId?: string; running?: boolean; iconDataUrl?: string }
-interface Settings { allowedApps: string[]; pointerSpeed: PointerSpeed }
+interface Settings { allowedApps: string[]; pointerSpeed: PointerSpeed; yieldOnInput: boolean }
 const api = () => (window as any).settingsApi.computerUse
 const label = (app: string) => app === 'app:self' ? 'Klaus' : app.replace(/^(bundle:|path:|name:)/, '')
 const iconSource = (value: unknown) => typeof value === 'string' && value.length < 90_000
@@ -21,7 +21,11 @@ function normalizePointerSpeed(value: unknown): PointerSpeed {
 function settings(value: any): Settings {
   if (value?.ok === false || !Array.isArray(value?.allowedApps) || value.allowedApps.some((app: unknown) => typeof app !== 'string'))
     throw Error(value?.error || 'Invalid application settings')
-  return { allowedApps: value.allowedApps, pointerSpeed: normalizePointerSpeed(value.pointerSpeed) }
+  return {
+    allowedApps: value.allowedApps,
+    pointerSpeed: normalizePointerSpeed(value.pointerSpeed),
+    yieldOnInput: typeof value.yieldOnInput === 'boolean' ? value.yieldOnInput : true,
+  }
 }
 function catalog(value: any): InstalledApp[] {
   return (Array.isArray(value?.apps) ? value.apps : []).flatMap((app: any) => typeof app?.name === 'string'
@@ -37,6 +41,8 @@ export function ComputerUseSettingsTab() {
   const [apps, setApps] = useState<string[] | null>(null), [error, setError] = useState(false)
   const [pointerSpeed, setPointerSpeed] = useState<PointerSpeed>('fast')
   const [speedSaving, setSpeedSaving] = useState(false)
+  const [yieldOnInput, setYieldOnInput] = useState(true)
+  const [yieldSaving, setYieldSaving] = useState(false)
   const [pending, setPending] = useState<string | null>(null), [saving, setSaving] = useState(false)
   const [adding, setAdding] = useState(false), [appInput, setAppInput] = useState('')
   const [addError, setAddError] = useState(false)
@@ -58,6 +64,7 @@ export function ComputerUseSettingsTab() {
       if (alive.current && current === revision.current) {
         setApps(result.allowedApps)
         setPointerSpeed(result.pointerSpeed)
+        setYieldOnInput(result.yieldOnInput)
       }
     } catch { if (alive.current && current === revision.current) setError(true) }
   }, [])
@@ -149,6 +156,7 @@ export function ComputerUseSettingsTab() {
       const persisted = settings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
       setPointerSpeed(persisted.pointerSpeed)
+      setYieldOnInput(persisted.yieldOnInput)
       setApps(persisted.allowedApps)
     } catch {
       if (alive.current) {
@@ -157,6 +165,28 @@ export function ComputerUseSettingsTab() {
       }
     } finally {
       if (alive.current) setSpeedSaving(false)
+    }
+  }
+  const updateYieldOnInput = async (next: boolean) => {
+    if (yieldSaving || next === yieldOnInput) return
+    const previous = yieldOnInput
+    setYieldOnInput(next)
+    setYieldSaving(true)
+    revision.current++
+    try {
+      const result = await api().setYieldOnInput(next)
+      const persisted = settings(result?.ok === false ? result : result?.settings)
+      if (!alive.current) return
+      setYieldOnInput(persisted.yieldOnInput)
+      setPointerSpeed(persisted.pointerSpeed)
+      setApps(persisted.allowedApps)
+    } catch {
+      if (alive.current) {
+        setYieldOnInput(previous)
+        showToast(t('computer_use_yield_on_input_save_error'), { tone: 'danger' })
+      }
+    } finally {
+      if (alive.current) setYieldSaving(false)
     }
   }
   const allowed = new Set(apps ?? [])
@@ -186,6 +216,25 @@ export function ComputerUseSettingsTab() {
               </button>
             ))}
           </div>
+        </div>
+        <div className={`${styles.speedRow} ${styles.prefDivider}`}>
+          <div className={styles.speedCopy}>
+            <h2 id="computer-use-yield-on-input-title">{t('computer_use_yield_on_input_title')}</h2>
+            <p className={styles.speedDesc}>{t('computer_use_yield_on_input_desc')}</p>
+          </div>
+          <button
+            type="button"
+            id="computer-use-yield-on-input"
+            role="switch"
+            data-yield-on-input="true"
+            className={styles.switch}
+            aria-labelledby="computer-use-yield-on-input-title"
+            aria-checked={yieldOnInput}
+            disabled={apps === null || error || yieldSaving}
+            onClick={() => void updateYieldOnInput(!yieldOnInput)}
+          >
+            <span className={styles.switchThumb} aria-hidden="true" />
+          </button>
         </div>
       </div>
     </section>

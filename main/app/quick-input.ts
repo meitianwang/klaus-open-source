@@ -2,6 +2,29 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserWindow, Rectangle } from 'electron';
 import { IpcHandlerError } from '../ipc/registry';
 
+export type QuickInputCompanionState = {
+  mode: 'new-conversation' | 'control-companion';
+  sessionId?: string;
+  status?: 'controlling' | 'guiding' | 'paused';
+  guideCount: number;
+  appName?: string;
+};
+
+export type QuickInputFocusPayload = {
+  language: 'zh' | 'en';
+  preserveDraft: boolean;
+  activationId: string;
+  companion?: QuickInputCompanionState;
+};
+
+export type QuickInputSubmitResult = {
+  ok: boolean;
+  error?: string;
+  handledFastCommand?: boolean;
+  action?: string;
+  feedback?: string;
+};
+
 export interface QuickInputDependencies {
   createWindow(): BrowserWindow;
   pageUrl: string;
@@ -13,7 +36,11 @@ export interface QuickInputDependencies {
   invalidateDelivery(ownerId: number): void;
   attachVoiceOwner(ownerId: number): void | Promise<void>;
   detachVoiceOwner(ownerId: number, deadlineMs: number): Promise<{ complete: boolean }>;
-  deliverFocus(ownerId: number, value: { language: 'zh' | 'en'; preserveDraft: boolean; activationId: string }): Promise<void>;
+  deliverFocus(ownerId: number, value: QuickInputFocusPayload): Promise<void>;
+  /** Optional collaborative control state for companion mode. */
+  companionState?(): QuickInputCompanionState;
+  /** Optional zero-LLM fast-command router evaluated before main-window submission. */
+  fastCommand?(value: { text: string; sessionId?: string }): Promise<{ handled: boolean; action?: string; reason?: string; feedback?: string }>;
   /** Show the main window, wait for its subscriber, then acknowledge ipc:quick-input:submit.
    * Deduplicate submissionId before creating a conversation; never retry automatically.
    */
@@ -32,7 +59,7 @@ interface Owner {
   focus?: Ready;
   detach?: Promise<{ complete: boolean }>;
 }
-interface Submission { text: string; id: string; owner: Owner; activationId?: string; abort: AbortController; done: Promise<{ ok: boolean; error?: string }> }
+interface Submission { text: string; id: string; owner: Owner; activationId?: string; abort: AbortController; done: Promise<QuickInputSubmitResult> }
 function readiness(): Ready {
   let resolve!: () => void, reject!: (error: Error) => void;
   const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
@@ -158,16 +185,29 @@ export class QuickInputRuntime {
     });
     return owner;
   }
-  show(): Promise<{ ok: boolean; error?: string }> {
+  show(options?: { inactive?: boolean }): Promise<{ ok: boolean; error?: string }> {
     if (this.closing) return Promise.resolve({ ok: false, error: 'quick-input-closed' });
     if (this.showing) return this.showing.done;
     const abort = new AbortController();
-    const done = this.track(this.summon(abort).catch(error => ({ ok: false, error: errorText(error) })));
+    const done = this.track(this.summon(abort, options).catch(error => ({ ok: false, error: errorText(error) })));
     this.showing = { abort, done };
     void done.finally(() => { if (this.showing?.done === done) this.showing = undefined; });
     return done;
   }
-  private async summon(abort: AbortController): Promise<{ ok: boolean; error?: string }> {
+  /** Push refreshed companion status to an already-visible Quick Input window without clearing the draft. */
+  refreshCompanionState(): void {
+    const owner = this.current;
+    if (this.closing || !owner || owner.destroyed || !owner.attached || !owner.activationId || !owner.window.isVisible()) return;
+    const companion = this.deps.companionState?.();
+    if (!companion) return;
+    void this.track(this.deps.deliverFocus(owner.id, {
+      language: this.language(),
+      preserveDraft: true,
+      activationId: owner.activationId,
+      companion,
+    })).catch(error => this.deps.log(errorText(error)));
+  }
+  private async summon(abort: AbortController, options?: { inactive?: boolean }): Promise<{ ok: boolean; error?: string }> {
     const signal = abort.signal;
     for (const retired of this.owners) {
       if (retired.destroyed && !(await wait(this.detach(retired), signal, this.timeout)).complete) throw new Error('quick-input-owner-still-closing');
@@ -187,15 +227,31 @@ export class QuickInputRuntime {
       }));
       await wait(attachment, signal, this.timeout);
       owner.activationId = randomUUID();
-      const area = this.deps.workArea(), width = Math.min(680, Math.max(1, area.width)), height = Math.min(104, Math.max(1, area.height));
-      owner.window.setBounds({ width, height, x: Math.round(area.x + (area.width - width) / 2),
-        y: Math.round(Math.max(area.y, Math.min(area.y + area.height - height, area.y + area.height * 0.22))) });
-      owner.focus = readiness(); owner.focusing = true;
-      owner.window.show(); owner.window.focus();
-      if (owner.window.isFocused()) owner.focus.resolve();
-      // Windows can acknowledge focus after the previous hide's blur notification.
-      await wait(owner.focus.promise, signal, this.timeout); owner.focusing = false;
-      await wait(this.track(this.deps.deliverFocus(owner.id, { language: this.language(), preserveDraft: owner.preserveDraft, activationId: owner.activationId })), signal, this.timeout);
+      const companion = this.deps.companionState?.();
+      const isCompanion = companion?.mode === 'control-companion';
+      const area = this.deps.workArea();
+      const width = Math.min(680, Math.max(1, area.width));
+      const height = Math.min(isCompanion ? 144 : 104, Math.max(1, area.height));
+      const y = isCompanion
+        ? Math.round(Math.max(area.y, area.y + area.height - height - 28))
+        : Math.round(Math.max(area.y, Math.min(area.y + area.height - height, area.y + area.height * 0.22)));
+      owner.window.setBounds({ width, height, x: Math.round(area.x + (area.width - width) / 2), y });
+      if (options?.inactive === true && isCompanion) {
+        owner.window.showInactive();
+      } else {
+        owner.focus = readiness(); owner.focusing = true;
+        owner.window.show(); owner.window.focus();
+        if (owner.window.isFocused()) owner.focus.resolve();
+        // Windows can acknowledge focus after the previous hide's blur notification.
+        await wait(owner.focus.promise, signal, this.timeout); owner.focusing = false;
+      }
+      const focusPayload: QuickInputFocusPayload = {
+        language: this.language(),
+        preserveDraft: owner.preserveDraft,
+        activationId: owner.activationId,
+        ...(companion ? { companion } : {}),
+      };
+      await wait(this.track(this.deps.deliverFocus(owner.id, focusPayload)), signal, this.timeout);
       if (signal.aborted || owner.destroyed || !owner.attached || !owner.window.isVisible()) throw new Error('quick-input-cancelled');
       owner.preserveDraft = false; return { ok: true };
     } catch (error) {
@@ -219,7 +275,7 @@ export class QuickInputRuntime {
     if (!owner.destroyed) owner.window.hide();
     return { ok: true, ...await this.detach(owner) };
   }
-  submit(ownerId: number, value: unknown): Promise<{ ok: boolean; error?: string }> {
+  submit(ownerId: number, value: unknown): Promise<QuickInputSubmitResult> {
     const owner = this.requireOwner(ownerId), text = typeof value === 'string' ? value.trim() : '';
     if (!text) return Promise.resolve({ ok: false, error: 'empty' });
     if (text.length > 8000) return Promise.resolve({ ok: false, error: 'too-long' });
@@ -229,8 +285,18 @@ export class QuickInputRuntime {
     const submission: Submission = { text, id, owner, activationId: owner.activationId, abort, done: Promise.resolve({ ok: false }) };
     // Keep the same id after an ambiguous failure so an explicit user retry is deduplicable.
     this.retry = { text, id, owner }; this.submission = submission; owner.preserveDraft = true;
-    const done = this.track(Promise.resolve().then(async () => {
+    const done = this.track(Promise.resolve().then(async (): Promise<QuickInputSubmitResult> => {
       if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+      const companion = this.deps.companionState?.();
+      if (companion?.mode === 'control-companion' && this.deps.fastCommand) {
+        const fast = await this.deps.fastCommand({ text, ...(companion.sessionId ? { sessionId: companion.sessionId } : {}) });
+        if (abort.signal.aborted || owner.destroyed) throw new Error('quick-input-cancelled');
+        if (fast.handled) {
+          this.retry = undefined; owner.preserveDraft = false;
+          if (fast.action === 'stop' && owner.activationId === submission.activationId) await this.hide();
+          return { ok: true, handledFastCommand: true, ...(fast.action ? { action: fast.action } : {}), ...(fast.feedback ? { feedback: fast.feedback } : {}) };
+        }
+      }
       await this.deps.submitToMain({ text, submissionId: id }, abort.signal);
       if (abort.signal.aborted || owner.destroyed) throw new Error('quick-input-cancelled');
       this.retry = undefined; owner.preserveDraft = false;

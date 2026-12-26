@@ -34,6 +34,10 @@ export const COMPUTER_USE_TOOLS = [
         "disable_diff": {
           "description": "Return the full accessibility tree instead of the changes since the state you were last shown",
           "type": "boolean"
+        },
+        "force_screenshot": {
+          "description": "Always include the screenshot image even if the visible frame matches the previous observation in this turn",
+          "type": "boolean"
         }
       },
       "required": [
@@ -412,7 +416,12 @@ export const COMPUTER_USE_TOOLS = [
     "description": "Capture the entire desktop across all visible displays as one screenshot. Available only on Windows. Call once per assistant turn before sending desktop input; the desktop input tools use pixel coordinates from the latest desktop screenshot. Input goes to whichever application currently has focus, and no accessibility tree is provided.",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "force_screenshot": {
+          "description": "Always include the screenshot image even if the visible frame matches the previous desktop capture in this turn",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "name": "get_desktop_screenshot"

@@ -1385,6 +1385,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "args": "",
         "confirm": false,
         "currentSession": false
+      },
+      {
+        "action": "controlState",
+        "channel": "computer-use:control-state",
+        "args": "{ sessionId?: string } — current collaborative control and screen guide status",
+        "confirm": false,
+        "currentSession": false
       }
     ],
     "writes": [
@@ -1403,9 +1410,30 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "currentSession": false
       },
       {
+        "action": "setYieldOnInput",
+        "channel": "settings:computer-use:set-yield-on-input",
+        "args": "{ yieldOnInput: boolean } — pause unlocked screen control when physical keyboard or mouse input is detected",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
         "action": "clearScreenGuide",
         "channel": "settings:computer-use:clear-screen-guide",
         "args": "{ sessionId?: string } — clears active read-only screen guide overlays",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "resumeTurn",
+        "channel": "computer-use:resume-turn",
+        "args": "{ sessionId?: string } — resumes a soft-paused screen control turn",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "stopTurn",
+        "channel": "computer-use:stop-turn",
+        "args": "{ sessionId?: string } — stops the active screen control turn and clears guides",
         "confirm": false,
         "currentSession": false
       },
@@ -3769,6 +3797,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "session:view-release": "renderer-owned transcript lifetime release for its exact owner token",
   "settings:computer-use:app-details": "owner settings list resolves artwork only for saved app approvals",
   "settings:computer-use:list-apps": "owner settings picker enumerates local apps for the saved approval list",
+  "computer-use:fast-command": "interactive quick-input and voice local command transport; agents use their own Computer Use tools directly",
   "settings:computer-history:get": "owner settings tab reads the local observation timeline status",
   "settings:computer-history:set-enabled": "owner settings tab toggles local environment observation",
   "settings:computer-history:pause": "owner settings tab pauses local observation",

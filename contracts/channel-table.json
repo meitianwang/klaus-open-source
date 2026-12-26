@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 884,
+    "registeredInvoke": 889,
     "registeredPush": 102,
     "roles": 16
   },
@@ -340,9 +340,13 @@
         "computer-use-pip:get-state",
         "computer-use-pip:set-host-layout",
         "computer-use-pip:set-visibility",
+        "computer-use:control-state",
+        "computer-use:fast-command",
         "computer-use:record:discard",
         "computer-use:record:status",
         "computer-use:record:stop",
+        "computer-use:resume-turn",
+        "computer-use:stop-turn",
         "connectors:list",
         "connectors:preflight",
         "connectors:setToolEnabled",
@@ -824,6 +828,7 @@
         "settings:computer-use:remove-allowed-app",
         "settings:computer-use:set-enabled",
         "settings:computer-use:set-pointer-speed",
+        "settings:computer-use:set-yield-on-input",
         "settings:cron:delete",
         "settings:cron:keep-awake:get",
         "settings:cron:keep-awake:set",
@@ -1146,6 +1151,10 @@
       "entry": "quick-input.html",
       "bundle": "bridge/quick-input-api.ts",
       "invoke": [
+        "computer-use:control-state",
+        "computer-use:fast-command",
+        "computer-use:resume-turn",
+        "computer-use:stop-turn",
         "quick-input:hide",
         "quick-input:language",
         "quick-input:submit",

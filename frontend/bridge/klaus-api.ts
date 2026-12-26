@@ -1380,8 +1380,18 @@ expose('klaus', {
         call('settings:computer-use:set-enabled', { enabled }),
       setPointerSpeed: (pointerSpeed: 'slow' | 'medium' | 'fast') =>
         call('settings:computer-use:set-pointer-speed', { pointerSpeed }),
+      setYieldOnInput: (yieldOnInput: boolean) =>
+        call('settings:computer-use:set-yield-on-input', { yieldOnInput }),
       clearScreenGuide: (sessionId?: string) =>
         call('settings:computer-use:clear-screen-guide', sessionId ? { sessionId } : {}),
+      fastCommand: (text: string, sessionId?: string) =>
+        call('computer-use:fast-command', { text, ...(sessionId ? { sessionId } : {}) }),
+      resumeTurn: (sessionId?: string) =>
+        call('computer-use:resume-turn', sessionId ? { sessionId } : {}),
+      stopTurn: (sessionId?: string) =>
+        call('computer-use:stop-turn', sessionId ? { sessionId } : {}),
+      controlState: (sessionId?: string) =>
+        call('computer-use:control-state', sessionId ? { sessionId } : {}),
       // Saved app approvals are managed separately from the connector switch.
       addAllowedApp: (app: string) =>
         call('settings:computer-use:add-allowed-app', { app }),

@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { ComputerUsePolicyService, computerUseSafetyForbidden, type ComputerUseOperation } from './policy';
 import { appGuidanceFor, appGuidancePrefix } from './app-guides';
 import { actionLabel, stateText } from './format';
+import {
+  buildFrameFingerprint,
+  evaluateFrameGate,
+  parseLumaGrid,
+  type FrameGateState,
+} from './frame-gate';
 import { COMPUTER_USE_TOOLS } from './tools';
 import type { CapturedAudio } from './audio';
 import { normalizeKeyChord } from './keys';
@@ -45,6 +51,21 @@ interface Owner {
   escStopped?: string;
   /** Verbatim refusal wording of a stopped turn; absent means the Escape stop wording. */
   stopMessage?: string;
+  /** Soft-pause state triggered by physical user input or a fast pause command. */
+  yieldPaused?: { turnId: string; source: UserYieldPauseSource; pausedAtMs: number; message: string };
+  /** Per-app frame gate baselines for omitting unchanged duplicate screenshots within a turn. */
+  appFrameGates: Map<string, FrameGateState>;
+  /** Full-desktop frame gate baseline within a turn. */
+  desktopFrameGate?: FrameGateState;
+}
+export type UserYieldPauseSource = 'mouse' | 'keyboard' | 'wheel' | 'command';
+export interface ActiveControlSummary {
+  sessionId: string;
+  turnId?: string;
+  paused: boolean;
+  pauseSource?: UserYieldPauseSource;
+  hasScrollTarget: boolean;
+  appName?: string;
 }
 export interface ScreenGuideConnectorBridge {
   show(sessionId: string, args: Row, anchor: ScreenGuideAnchor): ScreenGuideShowResult;
@@ -98,6 +119,8 @@ export const LOCK_PAUSE_MESSAGES = {
   relocked: 'Physical keyboard or mouse input was detected, so the screen was re-locked and this Computer Use turn is paused. Ask the user to unlock the Mac manually; work can continue in a new turn.',
   relockFailed: 'Physical keyboard or mouse input was detected and this Computer Use turn is paused, but the screen could not be re-locked automatically. Ask the user to lock the Mac manually; work can continue in a new turn.',
 } as const;
+/** Model-readable soft-pause wording when unlocked physical user input takes over. */
+export const YIELD_PAUSE_MESSAGE = 'Computer Use paused because the user took control of the mouse or keyboard. Wait for the user to resume or send new instructions; do not call further Computer Use input tools while paused.';
 const text = (value: string): ComputerUseResult => ({ content: [{ type: 'text', text: value }] });
 const keyOf = (app: AppIdentity) => `${app.path}\0${app.pid ?? 0}`;
 function bounds(value: unknown): Bounds {
@@ -166,11 +189,12 @@ export function snapshot(value: unknown, expected: AppIdentity): AppSnapshot {
   if (imageBounds && (imageBounds.x < windowBounds.x || imageBounds.y < windowBounds.y
     || imageBounds.x + imageBounds.width > windowBounds.x + windowBounds.width
     || imageBounds.y + imageBounds.height > windowBounds.y + windowBounds.height)) throw new Error('Computer Use screenshot bounds extend outside the approved window');
+  const lumaGrid = typeof screenshot.lumaGrid === 'string' && parseLumaGrid(screenshot.lumaGrid) ? screenshot.lumaGrid : undefined;
   return { app, elements, windowId: number(row.windowId, 'window identifier', 1, Number.MAX_SAFE_INTEGER, true), bounds: windowBounds,
     ...(typeof row.treeTruncated === 'boolean' ? { treeTruncated: row.treeTruncated } : {}),
     ...(typeof row.loading === 'boolean' ? { loading: row.loading } : {}),
     ...(typeof row.observationChanged === 'boolean' ? { observationChanged: row.observationChanged } : {}),
-    screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}) } };
+    screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) } };
 }
 function enumValue(value: unknown, label: string, values: string[], fallback: string): string {
   if (value === undefined) return fallback;
@@ -239,7 +263,8 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     const display = object(item, 'display');
     return { bounds: bounds(display.bounds), width: number(display.width, 'display width', 1, 100_000, true), height: number(display.height, 'display height', 1, 100_000, true) };
   });
-  return { app, screenshot: { data, mimeType: 'image/jpeg', width, height }, virtualBounds, displays, sourceWidth, sourceHeight };
+  const lumaGrid = typeof screenshot.lumaGrid === 'string' && parseLumaGrid(screenshot.lumaGrid) ? screenshot.lumaGrid : undefined;
+  return { app, screenshot: { data, mimeType: 'image/jpeg', width, height, ...(lumaGrid ? { lumaGrid } : {}) }, virtualBounds, displays, sourceWidth, sourceHeight };
 }
 type DesktopCache = { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number };
   virtualBounds: Bounds; source: { width: number; height: number } };
@@ -325,7 +350,8 @@ export class ComputerUseConnector {
     if (this.owners.size >= 256) throw new Error('Computer Use session capacity exceeded');
     this.deps.policy.attachSession(sessionId);
     this.owners.set(sessionId, { resourceId: randomUUID(), generation: ++this.generation, sequence: 0, closing: false,
-      controllers: new Set(), pending: new Set(), states: new Map(), guidesSent: new Set(), taskScope: this.deps.policy.taskScopeIdentity(sessionId) });
+      controllers: new Set(), pending: new Set(), states: new Map(), guidesSent: new Set(), appFrameGates: new Map(),
+      taskScope: this.deps.policy.taskScopeIdentity(sessionId) });
   }
   call(name: string, payload: unknown, context: ComputerUseContext): Promise<ComputerUseResult> {
     // A locked screen refuses new work before any tool state is touched, so a
@@ -369,6 +395,10 @@ export class ComputerUseConnector {
       const turnId = string(context.turnId, 'turnId');
       // A physical Escape stop refuses the rest of this turn; the next turn starts clean.
       if (owner.escStopped === turnId) throw new Error(owner.stopMessage ?? this.escapeStopMessage());
+      if (owner.yieldPaused && owner.yieldPaused.turnId !== turnId) owner.yieldPaused = undefined;
+      if (owner.yieldPaused?.turnId === turnId && name !== 'clear_screen_guide' && name !== 'get_computer_use_policy') {
+        throw new Error(owner.yieldPaused.message);
+      }
       if (restricted) this.deps.policy.guardSession(context.sessionId);
       if (guideTools.has(name)) {
         const guide = this.deps.screenGuide;
@@ -496,6 +526,9 @@ export class ComputerUseConnector {
         const settings = this.deps.policy.sessionSettings(context.sessionId);
         if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
         if (name === 'get_desktop_screenshot') {
+          if (args.force_screenshot !== undefined && typeof args.force_screenshot !== 'boolean') {
+            throw new Error('Invalid Computer Use force_screenshot');
+          }
           // Only the native capture needs exclusive access. Approval concerns the
           // identity in this exact frame and must not hold up other sessions.
           const capture = this.tail.then(async () => {
@@ -531,11 +564,56 @@ export class ComputerUseConnector {
             owner.desktop = { turnId, app: state.app, screenshot: { width: state.screenshot.width, height: state.screenshot.height },
               virtualBounds: state.virtualBounds, source: { width: state.sourceWidth, height: state.sourceHeight } };
             owner.lastCaptureKind = 'desktop';
+            const fingerprint = buildFrameFingerprint({
+              jpegBase64: state.screenshot.data,
+              width: state.screenshot.width,
+              height: state.screenshot.height,
+              bounds: state.virtualBounds,
+              lumaGrid: state.screenshot.lumaGrid,
+            });
+            const gate = evaluateFrameGate({
+              previous: owner.desktopFrameGate,
+              current: fingerprint,
+              turnId,
+              forceScreenshot: args.force_screenshot === true,
+            });
+            owner.desktopFrameGate = gate.nextState;
             const focus = state.app ? `; input goes to ${state.app.name}` : '; no foreground application identity is available, so desktop input stays closed until an application window has focus';
-            return { content: [{ type: 'text', text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.` },
-              { type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType }],
-              structuredContent: { path, mimeType: state.screenshot.mimeType, saved: true },
-              _meta: { klaus: { computerUse: { app: state.app, screenshotMode: 'desktop', displayCount: state.displays.length, mapping } } } };
+            const omittedNote = gate.skipImage
+              ? '\nThe visible desktop matches the previous screenshot in this turn, so the duplicate image was omitted to save context. Call get_desktop_screenshot with force_screenshot: true to inspect the full image.'
+              : '';
+            const content: Array<Row> = [{
+              type: 'text',
+              text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${omittedNote}`,
+            }];
+            if (!gate.skipImage) {
+              content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
+            }
+            return {
+              content,
+              structuredContent: {
+                path,
+                mimeType: state.screenshot.mimeType,
+                saved: true,
+                ...(gate.skipImage ? { imageOmitted: true, unchanged: true, diffRatio: gate.diffRatio } : {}),
+              },
+              _meta: {
+                klaus: {
+                  computerUse: {
+                    app: state.app,
+                    screenshotMode: 'desktop',
+                    displayCount: state.displays.length,
+                    mapping,
+                    frameGate: {
+                      skipped: gate.skipImage,
+                      reason: gate.reason,
+                      diffRatio: gate.diffRatio,
+                      consecutiveSkipped: gate.consecutiveSkipped,
+                    },
+                  },
+                },
+              },
+            };
           } finally {
             if (owner.desktopApproval === controller) owner.desktopApproval = undefined;
             if (lease) this.deps.policy.release(lease);
@@ -581,11 +659,14 @@ export class ComputerUseConnector {
           });
           this.tail = operation.catch(() => {}); return await operation;
         } catch (error) {
-          // A user stop surfaces its own wording; it is never an uncertain action.
+          if (enteredNative && !completed && owner.desktopDrag?.dragging) {
+            await this.releaseDesktopDrag(owner);
+          }
+          // A user stop or soft pause surfaces its own wording; it is never an uncertain action.
           if (owner.escStopped === turnId) throw new Error(owner.stopMessage ?? this.escapeStopMessage());
+          if (owner.yieldPaused?.turnId === turnId) throw new Error(owner.yieldPaused.message);
           if (enteredNative && !completed) {
             owner.desktop = undefined;
-            if (owner.desktopDrag?.dragging) await this.releaseDesktopDrag(owner);
             if (error instanceof Error && 'computerUseActionStarted' in error && error.computerUseActionStarted === false)
               throw new Error(`No input was sent. Call get_desktop_screenshot before trying again. ${error.message}`);
             throw new Error(`The desktop input may have executed, but its completion was not confirmed. Call get_desktop_screenshot before deciding whether to try again. ${error instanceof Error ? error.message : 'Computer Use failed'}`);
@@ -619,6 +700,7 @@ export class ComputerUseConnector {
         }).join('\n') || 'No applications are available.');
       }
       if (args.disable_diff !== undefined && typeof args.disable_diff !== 'boolean') throw new Error('Invalid Computer Use disable_diff');
+      if (args.force_screenshot !== undefined && typeof args.force_screenshot !== 'boolean') throw new Error('Invalid Computer Use force_screenshot');
       const input = string(args.app, 'app').trim();
       const action = writes.has(name) ? validateAction(name, args) : undefined;
       this.deps.policy.guardInput(context.sessionId, input);
@@ -690,19 +772,67 @@ export class ComputerUseConnector {
           // tree stays available on request, and an action diffs against its own
           // pre-action observation so the effect of the input stays visible.
           const previous = action || args.disable_diff !== true ? cached?.snapshot : undefined;
-          const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous)}`;
+          const fingerprint = buildFrameFingerprint({
+            jpegBase64: state.screenshot.data,
+            width: state.screenshot.width,
+            height: state.screenshot.height,
+            bounds: image,
+            windowId: state.windowId,
+            lumaGrid: state.screenshot.lumaGrid,
+          });
+          const gate = evaluateFrameGate({
+            previous: owner.appFrameGates.get(stateKey),
+            current: fingerprint,
+            turnId,
+            forceScreenshot: args.force_screenshot === true,
+            disableDiff: args.disable_diff === true,
+          });
+          owner.appFrameGates.set(stateKey, gate.nextState);
+          if (owner.appFrameGates.size > 16) owner.appFrameGates.delete(owner.appFrameGates.keys().next().value!);
+          const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: gate.skipImage })}`;
           // First-visit app guidance rides along with the observation text, once
           // per app per session, so the know-how arrives with the first look.
           const guidance = state.app.bundleId !== undefined && !owner.guidesSent.has(state.app.bundleId) ? appGuidanceFor(state.app) : undefined;
           if (guidance !== undefined) owner.guidesSent.add(state.app.bundleId!);
-          return { content: [{ type: 'text', text: guidance === undefined ? observationText : appGuidancePrefix(guidance) + observationText }, { type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType }],
-            structuredContent: { path, mimeType: state.screenshot.mimeType, saved: true },
-            _meta: { klaus: { computerUse: { app: state.app, windowId: state.windowId, screenshotMode: 'alwaysInclude', elementCount: state.elements.length, mapping } } } };
+          const content: Array<Row> = [{
+            type: 'text',
+            text: guidance === undefined ? observationText : appGuidancePrefix(guidance) + observationText,
+          }];
+          if (!gate.skipImage) {
+            content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
+          }
+          return {
+            content,
+            structuredContent: {
+              path,
+              mimeType: state.screenshot.mimeType,
+              saved: true,
+              ...(gate.skipImage ? { imageOmitted: true, unchanged: true, diffRatio: gate.diffRatio } : {}),
+            },
+            _meta: {
+              klaus: {
+                computerUse: {
+                  app: state.app,
+                  windowId: state.windowId,
+                  screenshotMode: 'alwaysInclude',
+                  elementCount: state.elements.length,
+                  mapping,
+                  frameGate: {
+                    skipped: gate.skipImage,
+                    reason: gate.reason,
+                    diffRatio: gate.diffRatio,
+                    consecutiveSkipped: gate.consecutiveSkipped,
+                  },
+                },
+              },
+            },
+          };
         });
         this.tail = operation.catch(() => {}); return await operation;
       } catch (error) {
-        // A user stop surfaces its own wording; it is never an uncertain action.
+        // A user stop or soft pause surfaces its own wording; it is never an uncertain action.
         if (owner.escStopped === turnId) throw new Error(owner.stopMessage ?? this.escapeStopMessage());
+        if (owner.yieldPaused?.turnId === turnId) throw new Error(owner.yieldPaused.message);
         if (enteredAction) {
           for (const [key, entry] of owner.states) {
             if (entry.turnId === turnId && (key === keyOf(resolved) || sameApp(entry.snapshot.app, resolved))) owner.states.delete(key);
@@ -740,15 +870,154 @@ export class ComputerUseConnector {
   stopTurn(sessionId: string, turnId: string, message?: string): void {
     this.deps.screenGuide?.clearSession(sessionId);
     const owner = this.owners.get(sessionId);
-    if (!owner || owner.closing || owner.escStopped === turnId) return;
+    if (!owner || owner.closing) return;
+    owner.yieldPaused = undefined;
+    if (owner.escStopped === turnId) return;
     owner.escStopped = turnId;
     owner.stopMessage = message;
     const stop = new Error(message ?? this.escapeStopMessage());
     for (const controller of owner.controllers) controller.abort(stop);
+    if (owner.desktopDrag?.dragging) void this.releaseDesktopDrag(owner);
   }
   /** True when a physical Escape stop already refused this session's current turn. */
   turnStopped(sessionId: string, turnId: string): boolean {
     return this.owners.get(sessionId)?.escStopped === turnId;
+  }
+  /**
+   * Soft-pause collaborative screen control when the user touches mouse/keyboard
+   * or issues a local pause command. Aborts any in-flight native input cleanly
+   * (preserving mouse-up release) and keeps the session resumable.
+   */
+  pauseTurn(sessionId: string, turnId: string, source: UserYieldPauseSource = 'mouse'): boolean {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing || owner.escStopped === turnId) return false;
+    owner.yieldPaused = { turnId, source, pausedAtMs: Date.now(), message: YIELD_PAUSE_MESSAGE };
+    const pause = new Error(YIELD_PAUSE_MESSAGE);
+    for (const controller of owner.controllers) controller.abort(pause);
+    if (owner.desktopDrag?.dragging) void this.releaseDesktopDrag(owner);
+    return true;
+  }
+  /** Resume a soft-paused turn and invalidate frame gates so the next observation sends a fresh image. */
+  resumeTurn(sessionId: string, turnId?: string): { resumed: boolean; sessionId: string; turnId?: string } {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing || !owner.yieldPaused) return { resumed: false, sessionId };
+    if (turnId && owner.yieldPaused.turnId !== turnId) return { resumed: false, sessionId };
+    if (owner.escStopped === owner.yieldPaused.turnId) return { resumed: false, sessionId };
+    const resumedTurnId = owner.yieldPaused.turnId;
+    owner.yieldPaused = undefined;
+    owner.appFrameGates.clear();
+    owner.desktopFrameGate = undefined;
+    return { resumed: true, sessionId, turnId: resumedTurnId };
+  }
+  /** True while this session turn is soft-paused awaiting resume/stop. */
+  turnPaused(sessionId: string, turnId?: string): boolean {
+    const paused = this.owners.get(sessionId)?.yieldPaused;
+    if (!paused) return false;
+    return turnId ? paused.turnId === turnId : true;
+  }
+  /** Current control summary for companion UI and fast-command routing. */
+  activeControlSummary(sessionId: string): ActiveControlSummary | undefined {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing) return undefined;
+    const latestApp = owner.lastAppKey ? owner.states.get(owner.lastAppKey) : undefined;
+    const appName = owner.lastCaptureKind === 'desktop'
+      ? owner.desktop?.app?.name ?? latestApp?.snapshot.app.name
+      : latestApp?.snapshot.app.name ?? owner.desktop?.app?.name;
+    const hasScrollTarget = Boolean(
+      (owner.lastCaptureKind === 'desktop' && owner.desktop?.app && !owner.desktopClosed)
+      || latestApp,
+    );
+    return {
+      sessionId,
+      turnId: owner.yieldPaused?.turnId ?? (owner.lastCaptureKind === 'desktop' ? owner.desktop?.turnId : latestApp?.turnId),
+      paused: Boolean(owner.yieldPaused),
+      ...(owner.yieldPaused ? { pauseSource: owner.yieldPaused.source } : {}),
+      hasScrollTarget,
+      ...(appName ? { appName } : {}),
+    };
+  }
+  /**
+   * Execute a deterministic zero-LLM scroll on the already-observed active window
+   * or desktop target. Returns `no-target` when no observed surface exists so the
+   * caller can let the user's utterance fall through to the model.
+   */
+  async fastScroll(
+    sessionId: string,
+    direction: 'up' | 'down',
+    pages = 0.8,
+  ): Promise<{ ok: boolean; reason?: 'no-target' | 'paused' | 'stopped' | 'failed'; error?: string }> {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing || this.closing) return { ok: false, reason: 'no-target' };
+    if (owner.yieldPaused) return { ok: false, reason: 'paused' };
+    const safePages = Math.max(0.2, Math.min(3, Number.isFinite(pages) ? pages : 0.8));
+    const useDesktop = owner.lastCaptureKind === 'desktop' && this.deps.desktopAvailable && !owner.desktopClosed && owner.desktop?.app;
+    const cachedApp = owner.lastAppKey ? owner.states.get(owner.lastAppKey) : undefined;
+    if (!useDesktop && !cachedApp) return { ok: false, reason: 'no-target' };
+    const activeTurnId = useDesktop ? owner.desktop!.turnId : cachedApp!.turnId;
+    if (owner.escStopped === activeTurnId) return { ok: false, reason: 'stopped' };
+
+    const targetApp = useDesktop ? owner.desktop!.app! : cachedApp!.snapshot.app;
+    try {
+      this.deps.policy.guardSession(sessionId);
+      this.deps.policy.guardResolvedApp(sessionId, targetApp);
+    } catch (error) {
+      return { ok: false, reason: 'failed', error: error instanceof Error ? error.message : String(error) };
+    }
+
+    const controller = new AbortController();
+    owner.controllers.add(controller);
+    const previous = this.tail;
+    const task = previous.catch(() => {}).then(async () => {
+      if (this.closing || owner.closing || owner.escStopped === activeTurnId) return { ok: false as const, reason: 'stopped' as const };
+      if (owner.yieldPaused) return { ok: false as const, reason: 'paused' as const };
+      await this.deps.guardInteraction?.(sessionId, controller.signal);
+      if (useDesktop && owner.desktop?.app) {
+        const center = mapDesktopScreenshotPoint(
+          owner.desktop,
+          owner.desktop.screenshot.width / 2,
+          owner.desktop.screenshot.height / 2,
+        );
+        // Windows desktopAction negates delta_y before MOUSEEVENTF_WHEEL: positive scrolls down.
+        const deltaY = Math.round((direction === 'down' ? 1 : -1) * safePages * 3 * 120);
+        await this.deps.backend.request({
+          resourceId: owner.resourceId,
+          operationId: randomUUID(),
+          generation: owner.generation,
+          sequence: ++owner.sequence,
+          method: 'desktopAction',
+          args: { name: 'scroll', app: owner.desktop.app, x: center.x, y: center.y, delta_y: deltaY },
+        }, controller.signal);
+        return { ok: true as const };
+      }
+      if (!cachedApp) return { ok: false as const, reason: 'no-target' as const };
+      const snap = cachedApp.snapshot;
+      const point = mapAppScreenshotPoint(snap, snap.screenshot.width / 2, snap.screenshot.height / 2);
+      await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'action',
+        args: {
+          name: 'scroll',
+          app: snap.app,
+          windowId: snap.windowId,
+          windowBounds: snap.bounds,
+          direction,
+          pages: safePages,
+          point,
+        },
+      }, controller.signal);
+      return { ok: true as const };
+    }).catch(error => ({
+      ok: false as const,
+      reason: 'failed' as const,
+      error: error instanceof Error ? error.message : String(error),
+    })).finally(() => {
+      owner.controllers.delete(controller);
+    });
+    this.tail = task.then(() => {}, () => {});
+    return task;
   }
   async closeSession(sessionId: string, deadlineMs = 5000): Promise<{ complete: boolean }> {
     this.deps.screenGuide?.clearSession(sessionId);

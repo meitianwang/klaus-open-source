@@ -844,9 +844,49 @@ static void Walk(AXUIElementRef element, NSString *path, NSUInteger depth, NSMut
 // while UI text stays legible. Attachment captures stay lossless.
 static const double ObservationJpegQuality = 0.8;
 
+static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
+    if (!pixels) return nil;
+    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return nil;
+    NSData *result = nil;
+    const size_t width = CVPixelBufferGetWidth(pixels);
+    const size_t height = CVPixelBufferGetHeight(pixels);
+    const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixels);
+    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixels);
+    if (base && width > 0 && height > 0 && bytesPerRow >= width * 4) {
+        uint8_t grid[32 * 18];
+        for (size_t gy = 0; gy < 18; gy++) {
+            size_t y0 = (gy * height) / 18;
+            size_t y1 = ((gy + 1) * height) / 18;
+            if (y1 <= y0) y1 = y0 + 1 <= height ? y0 + 1 : height;
+            size_t stepY = (y1 - y0) > 8 ? (y1 - y0) / 8 : 1;
+            for (size_t gx = 0; gx < 32; gx++) {
+                size_t x0 = (gx * width) / 32;
+                size_t x1 = ((gx + 1) * width) / 32;
+                if (x1 <= x0) x1 = x0 + 1 <= width ? x0 + 1 : width;
+                size_t stepX = (x1 - x0) > 8 ? (x1 - x0) / 8 : 1;
+                uint64_t sum = 0;
+                uint64_t count = 0;
+                for (size_t y = y0; y < y1; y += stepY) {
+                    const uint8_t *row = base + y * bytesPerRow;
+                    for (size_t x = x0; x < x1; x += stepX) {
+                        const uint8_t *px = row + x * 4;
+                        sum += (uint64_t)((77u * px[2] + 150u * px[1] + 29u * px[0]) >> 8);
+                        count++;
+                    }
+                }
+                grid[gy * 32 + gx] = count > 0 ? (uint8_t)(sum / count) : 0;
+            }
+        }
+        result = [NSData dataWithBytes:grid length:sizeof(grid)];
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    return result;
+}
+
 @interface Screenshot : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) SCStream *stream;
 @property(nonatomic) NSData *image;
+@property(nonatomic) NSData *lumaGrid;
 @property(nonatomic) BOOL jpeg;
 @property(nonatomic) NSError *error;
 @property(nonatomic) BOOL done;
@@ -861,6 +901,7 @@ static const double ObservationJpegQuality = 0.8;
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer); if (!pixels) return;
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
     if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+    self.lumaGrid = ComputeLumaGridBGRA(pixels);
     CIImage *image = [CIImage imageWithCVPixelBuffer:pixels]; CGImageRef cg = [[CIContext contextWithOptions:nil] createCGImage:image fromRect:image.extent];
     if (!cg) return;
     NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:cg]; CGImageRelease(cg);
@@ -903,6 +944,9 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     }
     if (capture.error || !capture.image.length || capture.image.length > 15 * 1024 * 1024) Fail(@"Approved window capture failed");
     NSMutableDictionary *result = [@{@"data": [capture.image base64EncodedStringWithOptions:0], @"mimeType": jpeg ? @"image/jpeg" : @"image/png", @"width": @(capture.width), @"height": @(capture.height)} mutableCopy];
+    if (capture.lumaGrid.length == 32 * 18) {
+        result[@"lumaGrid"] = [capture.lumaGrid base64EncodedStringWithOptions:0];
+    }
     if (!CGRectEqualToRect(frame, bounds) && CGRectContainsRect(CGRectInset(bounds, -0.5, -0.5), frame)) {
         CGRect crop = CGRectIntersection(bounds, frame);
         if (!CGRectIsEmpty(crop)) result[@"bounds"] = Rectangle(crop);
@@ -992,10 +1036,13 @@ static void Set(AXUIElementRef element, CFStringRef name, CFTypeRef value) {
     Check(); ActionStarted = YES; AXError error = AXUIElementSetAttributeValue(element, name, value); PostedAt = NowMs();
     if (error != kAXErrorSuccess) Fail([NSString stringWithFormat:@"Accessibility attribute write failed (%d)", (int)error]);
 }
+static inline void StampOwnEvent(CGEventRef event) {
+    if (event) CGEventSetIntegerValueField(event, kCGEventSourceUserData, 0x4b4c4155);
+}
 static void PostEvent(CGEventRef event, NSRunningApplication *app, BOOL pointerChord) {
     if (!event) Fail(@"Native input event creation failed");
     @try {
-        Foreground(app); CGEventSetIntegerValueField(event, kCGEventSourceUserData, 0x4b4c4155); ActionStarted = YES;
+        Foreground(app); StampOwnEvent(event); ActionStarted = YES;
         CGEventType type = CGEventGetType(event);
         // AppKit/Chromium route pointer events through WindowServer hit testing.
         // Ordinary keys use direct-to-PID delivery. Pointer chords share the
@@ -1278,7 +1325,7 @@ static void Unicode(NSRunningApplication *app, NSString *value) {
         if (offset + count < value.length && CFStringIsSurrogateHighCharacter([value characterAtIndex:offset + count - 1])) count--;
         UniChar chars[20]; [value getCharacters:chars range:NSMakeRange(offset, count)];
         CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), 0, true); CGEventKeyboardSetUnicodeString(down, count, chars); Post(down, app);
-        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), 0, false); if (up) { CGEventKeyboardSetUnicodeString(up, count, chars); CGEventPostToPid(app.processIdentifier, up); CFRelease(up); PostedAt = NowMs(); }
+        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), 0, false); if (up) { CGEventKeyboardSetUnicodeString(up, count, chars); StampOwnEvent(up); CGEventPostToPid(app.processIdentifier, up); CFRelease(up); PostedAt = NowMs(); }
         offset += count;
     }
 }
@@ -1850,6 +1897,167 @@ static void WatchLockedUse(NSData *leftover) {
     CFRelease(watch.source); CFRelease(watch.tap); watch.tap = NULL; watch.source = NULL;
     EmitWatchFrame(@{@"event": @"stopped"});
 }
+
+@interface UserYieldWatch : NSObject
+@property(nonatomic) CFMachPortRef tap;
+@property(nonatomic) CFRunLoopSourceRef source;
+@property(nonatomic) BOOL stopRequested;
+@property(nonatomic) BOOL fired;
+@property(nonatomic) BOOL hasAnchor;
+@property(nonatomic) CGPoint anchorPoint;
+@property(nonatomic) BOOL hasOwnPoint;
+@property(nonatomic) CGPoint lastOwnPoint;
+@property(nonatomic) double lastOwnEventAt;
+@property(nonatomic) double armedAt;
+@property(nonatomic) double graceSec;
+@property(nonatomic) double moveThresholdPx;
+@property(nonatomic, copy) NSString *firedSource;
+@property(nonatomic) BOOL tapTimedOut;
+@property(nonatomic) BOOL accessLost;
+@end
+@implementation UserYieldWatch
+@end
+static CGEventRef UserYieldTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
+    (void)proxy;
+    UserYieldWatch *watch = (__bridge UserYieldWatch *)context;
+    if (watch.stopRequested) return event;
+    if (type == kCGEventTapDisabledByTimeout) {
+        if (watch.tap) CGEventTapEnable(watch.tap, true);
+        watch.tapTimedOut = YES;
+        return event;
+    }
+    if (type == kCGEventTapDisabledByUserInput) {
+        watch.accessLost = YES;
+        watch.stopRequested = YES;
+        return event;
+    }
+    if (watch.fired) return event;
+    const double now = CFAbsoluteTimeGetCurrent();
+    // Automation's own events carry the helper stamp and must never trigger a yield.
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0x4b4c4155) {
+        if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged
+            || type == kCGEventOtherMouseDragged || type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown
+            || type == kCGEventOtherMouseDown) {
+            CGPoint pt = CGEventGetLocation(event);
+            watch.lastOwnPoint = pt;
+            watch.hasOwnPoint = YES;
+            watch.lastOwnEventAt = now;
+            watch.anchorPoint = pt;
+            watch.hasAnchor = YES;
+        }
+        return event;
+    }
+    if (now - watch.armedAt < watch.graceSec) return event;
+    if (type == kCGEventKeyDown) {
+        // Physical Escape belongs to the higher-priority hard-stop watcher.
+        if (CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) == 53) return event;
+        watch.firedSource = @"keyboard";
+        watch.fired = YES;
+        return event;
+    }
+    if (type == kCGEventScrollWheel) {
+        watch.firedSource = @"wheel";
+        watch.fired = YES;
+        return event;
+    }
+    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown
+        || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
+        watch.firedSource = @"mouse";
+        watch.fired = YES;
+        return event;
+    }
+    if (type == kCGEventMouseMoved) {
+        CGPoint loc = CGEventGetLocation(event);
+        if (watch.hasOwnPoint && (now - watch.lastOwnEventAt) < 0.12) {
+            double ownDist = hypot(loc.x - watch.lastOwnPoint.x, loc.y - watch.lastOwnPoint.y);
+            if (ownDist < watch.moveThresholdPx) return event;
+        }
+        if (!watch.hasAnchor) {
+            watch.anchorPoint = loc;
+            watch.hasAnchor = YES;
+            return event;
+        }
+        double dist = hypot(loc.x - watch.anchorPoint.x, loc.y - watch.anchorPoint.y);
+        if (dist >= watch.moveThresholdPx) {
+            watch.firedSource = @"mouse";
+            watch.fired = YES;
+        }
+    }
+    return event;
+}
+static void WatchUserYield(NSDictionary *args, NSData *leftover) {
+    if (!CGPreflightListenEventAccess()) {
+        EmitWatchFrame(@{@"event": @"unavailable", @"reason": @"macos-input-monitoring-permission-required"});
+        return;
+    }
+    UserYieldWatch *watch = [UserYieldWatch new];
+    double threshold = 24.0;
+    if ([args[@"moveThresholdPx"] isKindOfClass:NSNumber.class]) {
+        double v = [args[@"moveThresholdPx"] doubleValue];
+        if (isfinite(v)) threshold = fmax(4.0, fmin(256.0, v));
+    }
+    double graceMs = 300.0;
+    if ([args[@"graceMs"] isKindOfClass:NSNumber.class]) {
+        double v = [args[@"graceMs"] doubleValue];
+        if (isfinite(v)) graceMs = fmax(0.0, fmin(5000.0, v));
+    }
+    watch.moveThresholdPx = threshold;
+    watch.graceSec = graceMs / 1000.0;
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown)
+        | CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventOtherMouseDown)
+        | CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventMouseMoved)
+        | CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventRightMouseDragged)
+        | CGEventMaskBit(kCGEventOtherMouseDragged);
+    watch.tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly, mask, UserYieldTapCallback, (__bridge void *)watch);
+    if (!watch.tap) { EmitWatchFrame(@{@"event": @"unavailable", @"reason": @"macos-event-tap-refused"}); return; }
+    watch.source = CFMachPortCreateRunLoopSource(NULL, watch.tap, 0);
+    if (!watch.source) {
+        CFMachPortInvalidate(watch.tap); CFRelease(watch.tap); watch.tap = NULL;
+        EmitWatchFrame(@{@"event": @"unavailable", @"reason": @"macos-event-tap-source-failed"}); return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), watch.source, kCFRunLoopCommonModes);
+    CGEventTapEnable(watch.tap, true);
+    watch.armedAt = CFAbsoluteTimeGetCurrent();
+    fprintf(stderr, "klaus-user-yield-watch-started\n");
+    fflush(stderr);
+    dispatch_source_t stdinSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
+    NSMutableData *pending = leftover.length ? [leftover mutableCopy] : [NSMutableData data];
+    const BOOL alreadyStopped = [[[NSString alloc] initWithData:pending encoding:NSUTF8StringEncoding] containsString:@"\"stop\":true"];
+    dispatch_source_set_event_handler(stdinSource, ^{
+        char buffer[256]; ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (count < 0) return;
+        if (count == 0) { watch.stopRequested = YES; dispatch_source_cancel(stdinSource); return; }
+        [pending appendBytes:buffer length:(NSUInteger)count];
+        if (pending.length > 4096) [pending setLength:4096];
+        if ([[[NSString alloc] initWithData:pending encoding:NSUTF8StringEncoding] containsString:@"\"stop\":true"]) {
+            watch.stopRequested = YES; dispatch_source_cancel(stdinSource);
+        }
+    });
+    dispatch_source_set_cancel_handler(stdinSource, ^{ watch.stopRequested = YES; });
+    dispatch_resume(stdinSource);
+    if (alreadyStopped) { watch.stopRequested = YES; dispatch_source_cancel(stdinSource); }
+    double limit = CFAbsoluteTimeGetCurrent() + 24 * 3600;
+    while (!watch.stopRequested && !Cancelled && getppid() == Parent && CFAbsoluteTimeGetCurrent() < limit) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        if (watch.tapTimedOut) {
+            watch.tapTimedOut = NO;
+            EmitWatchFrame(@{@"event": @"tapDisabled", @"reason": @"timeout"});
+        }
+        if (watch.fired && !watch.stopRequested) {
+            EmitWatchFrame(@{@"event": @"physicalInput", @"source": watch.firedSource ?: @"mouse"});
+            watch.stopRequested = YES;
+        }
+    }
+    if (watch.accessLost) {
+        EmitWatchFrame(@{@"event": @"unavailable", @"reason": @"native-input-access-lost"});
+    }
+    dispatch_source_cancel(stdinSource);
+    CGEventTapEnable(watch.tap, false);
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), watch.source, kCFRunLoopCommonModes);
+    CFMachPortInvalidate(watch.tap);
+    CFRelease(watch.source); CFRelease(watch.tap); watch.tap = NULL; watch.source = NULL;
+    EmitWatchFrame(@{@"event": @"stopped"});
+}
 // Long-lived history observation: records which application is in front and the
 // focused window's title (plus an http(s) document URL when the app exposes one)
 // as an interaction timeline. Only accessibility text is read - never
@@ -2094,6 +2302,7 @@ int main(void) {
             else if ([method isEqualToString:@"recordAudio"]) result = RecordAudio(args, leftover);
             else if ([method isEqualToString:@"watchEscape"]) { WatchEscape(leftover); return 0; }
             else if ([method isEqualToString:@"watchLockedUse"]) { WatchLockedUse(leftover); return 0; }
+            else if ([method isEqualToString:@"watchUserYield"]) { WatchUserYield(args, leftover); return 0; }
             else if ([method isEqualToString:@"watchHistory"]) { WatchHistory(leftover); return 0; }
             else Fail(@"Unknown Computer Use native method");
             Check(); response[@"ok"] = @YES; response[@"result"] = result ?: @{};

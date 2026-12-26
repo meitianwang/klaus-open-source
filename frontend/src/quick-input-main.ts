@@ -13,11 +13,74 @@ const hintSend = document.getElementById('qi-hint-send')!
 const hintClose = document.getElementById('qi-hint-close')!
 const micBtn = document.getElementById('qi-mic') as HTMLButtonElement | null
 const liveText = document.getElementById('qi-live-text')
+const companionBar = document.getElementById('qi-companion-bar') as HTMLElement | null
+const statusPill = document.getElementById('qi-status-pill') as HTMLElement | null
+const statusText = document.getElementById('qi-status-text') as HTMLElement | null
+const btnPauseResume = document.getElementById('qi-btn-pause-resume') as HTMLButtonElement | null
+const btnClearGuides = document.getElementById('qi-btn-clear-guides') as HTMLButtonElement | null
+const btnStop = document.getElementById('qi-btn-stop') as HTMLButtonElement | null
 let submitting = false, pageGeneration = 0, focusedOnce = false
 let activationId: string | undefined
+let feedbackTimer: ReturnType<typeof setTimeout> | undefined
+interface CompanionState {
+  mode: 'new-conversation' | 'control-companion'
+  sessionId?: string
+  status?: 'controlling' | 'guiding' | 'paused'
+  guideCount: number
+  appName?: string
+}
+let companionState: CompanionState = { mode: 'new-conversation', guideCount: 0 }
 const COPY = {
-  en: { placeholder: 'Ask Klaus anything…', send: 'Send', close: 'Close', micDenied: 'Microphone access is denied. Grant it in System Settings, then try again.', noCreds: 'Custom voice input needs a transcription key. Configure an OpenAI API model in Klaus Settings → Model Sources, or choose an account source in Settings → Voice.', failed: 'Transcription failed', submitFailed: 'Could not send', unconfirmed: 'Open the main Klaus window to check this message before sending again.', tooLarge: 'The recording is too large.', sourceUnavailable: 'The selected voice input source is unavailable. Choose a supported source in Klaus Settings → Voice.', sourceChanged: 'The voice input source changed. Start a new recording.', providerAuth: 'Sign in to the selected speech provider in Klaus Settings → Voice.', providerUsage: 'The selected speech provider reached a usage or billing limit. Check its account allowance before retrying.', providerFailed: 'The selected speech provider could not transcribe this recording. Check its account connection and try again.' },
-  zh: { placeholder: '让 Klaus 帮你做点什么…', send: '发送', close: '关闭', micDenied: '麦克风权限被拒绝，请在系统设置中授权后重试。', noCreds: '自定义语音输入需要转写密钥，请在 Klaus 设置 → 模型来源中添加 OpenAI API 模型，或在设置 → 语音中选择账号来源。', failed: '转写失败', submitFailed: '发送失败', unconfirmed: '请先在 Klaus 主窗口检查这条消息，再决定是否重新发送。', tooLarge: '录音过大。', sourceUnavailable: '所选语音输入来源不可用，请在 Klaus 设置 → 语音中选择受支持的来源。', sourceChanged: '语音输入来源已更改，请重新录音。', providerAuth: '请在 Klaus 设置 → 语音中登录所选语音服务。', providerUsage: '所选语音服务已达到用量或计费限制，请检查账号额度后重试。', providerFailed: '所选语音服务未能转写此录音，请检查账号连接后重试。' },
+  en: {
+    placeholder: 'Ask Klaus anything…',
+    companionPlaceholder: 'Say "stop", "clear guides", "scroll down", or type a follow-up…',
+    send: 'Send',
+    close: 'Close',
+    hideKeepControl: 'Hide (keeps control)',
+    statusControlling: 'Controlling screen',
+    statusGuiding: 'Screen guide active',
+    statusPaused: 'Paused — you have control',
+    pause: 'Pause',
+    resume: 'Resume',
+    clearGuides: 'Clear guides',
+    stop: 'Stop',
+    micDenied: 'Microphone access is denied. Grant it in System Settings, then try again.',
+    noCreds: 'Custom voice input needs a transcription key. Configure an OpenAI API model in Klaus Settings → Model Sources, or choose an account source in Settings → Voice.',
+    failed: 'Transcription failed',
+    submitFailed: 'Could not send',
+    unconfirmed: 'Open the main Klaus window to check this message before sending again.',
+    tooLarge: 'The recording is too large.',
+    sourceUnavailable: 'The selected voice input source is unavailable. Choose a supported source in Klaus Settings → Voice.',
+    sourceChanged: 'The voice input source changed. Start a new recording.',
+    providerAuth: 'Sign in to the selected speech provider in Klaus Settings → Voice.',
+    providerUsage: 'The selected speech provider reached a usage or billing limit. Check its account allowance before retrying.',
+    providerFailed: 'The selected speech provider could not transcribe this recording. Check its account connection and try again.',
+  },
+  zh: {
+    placeholder: '让 Klaus 帮你做点什么…',
+    companionPlaceholder: '说「停」「清标注」「往下滚」，或输入新指令…',
+    send: '发送',
+    close: '关闭',
+    hideKeepControl: '收起（不停止控屏）',
+    statusControlling: '正在控屏',
+    statusGuiding: '屏幕引导中',
+    statusPaused: '已暂停控制',
+    pause: '暂停',
+    resume: '继续',
+    clearGuides: '清标注',
+    stop: '停止',
+    micDenied: '麦克风权限被拒绝，请在系统设置中授权后重试。',
+    noCreds: '自定义语音输入需要转写密钥，请在 Klaus 设置 → 模型来源中添加 OpenAI API 模型，或在设置 → 语音中选择账号来源。',
+    failed: '转写失败',
+    submitFailed: '发送失败',
+    unconfirmed: '请先在 Klaus 主窗口检查这条消息，再决定是否重新发送。',
+    tooLarge: '录音过大。',
+    sourceUnavailable: '所选语音输入来源不可用，请在 Klaus 设置 → 语音中选择受支持的来源。',
+    sourceChanged: '语音输入来源已更改，请重新录音。',
+    providerAuth: '请在 Klaus 设置 → 语音中登录所选语音服务。',
+    providerUsage: '所选语音服务已达到用量或计费限制，请检查账号额度后重试。',
+    providerFailed: '所选语音服务未能转写此录音，请检查账号连接后重试。',
+  },
 }
 function voiceFailure(code: string): string {
   const key = voiceErrorKey(code), copy = COPY[lang]
@@ -29,11 +92,62 @@ function voiceFailure(code: string): string {
   return `${copy.failed}: ${code}`
 }
 let lang: 'en' | 'zh' = 'en'
+function renderCompanion() {
+  const copy = COPY[lang]
+  const active = companionState.mode === 'control-companion'
+  if (companionBar) companionBar.hidden = !active
+  input.placeholder = active ? copy.companionPlaceholder : copy.placeholder
+  hintSend.textContent = copy.send
+  hintClose.textContent = active ? copy.hideKeepControl : copy.close
+  if (!active) return
+  const status = companionState.status ?? 'controlling'
+  if (statusPill) statusPill.dataset.status = status
+  if (statusText) {
+    const base = status === 'paused' ? copy.statusPaused : status === 'guiding' ? copy.statusGuiding : copy.statusControlling
+    statusText.textContent = companionState.appName ? `${base} · ${companionState.appName}` : base
+  }
+  if (btnPauseResume) {
+    btnPauseResume.hidden = status === 'guiding'
+    btnPauseResume.textContent = status === 'paused' ? copy.resume : copy.pause
+  }
+  if (btnClearGuides) {
+    btnClearGuides.hidden = companionState.guideCount <= 0
+    btnClearGuides.textContent = copy.clearGuides
+  }
+  if (btnStop) {
+    btnStop.textContent = copy.stop
+  }
+}
+function showFeedback(text: string | undefined) {
+  if (!liveText || !text) return
+  if (feedbackTimer) clearTimeout(feedbackTimer)
+  liveText.hidden = false
+  liveText.textContent = text
+  feedbackTimer = setTimeout(() => {
+    if (state === 'idle' && liveText) {
+      liveText.hidden = true
+      liveText.textContent = ''
+    }
+  }, 2200)
+}
+async function refreshCompanionState() {
+  try {
+    const next = await api?.controlState?.(companionState.sessionId)
+    if (next && typeof next === 'object') {
+      companionState = {
+        mode: next.mode === 'control-companion' ? 'control-companion' : 'new-conversation',
+        sessionId: typeof next.sessionId === 'string' ? next.sessionId : undefined,
+        status: next.status === 'paused' || next.status === 'guiding' || next.status === 'controlling' ? next.status : undefined,
+        guideCount: typeof next.guideCount === 'number' ? next.guideCount : 0,
+        appName: typeof next.appName === 'string' ? next.appName : undefined,
+      }
+      renderCompanion()
+    }
+  } catch { /* ignore transient refresh errors */ }
+}
 function applyLanguage(next: unknown) {
   lang = next === 'zh' ? 'zh' : 'en'
-  input.placeholder = COPY[lang].placeholder
-  hintSend.textContent = COPY[lang].send
-  hintClose.textContent = COPY[lang].close
+  renderCompanion()
 }
 api?.getLanguage?.().then((value: unknown) => { if (!focusedOnce) applyLanguage(value) }).catch(() => {})
 
@@ -80,9 +194,18 @@ function hide() {
   pageGeneration++; cancelVoice()
   void api?.hide?.(activationId).catch(() => {})
 }
-api?.onFocus?.((payload: { language?: unknown; preserveDraft?: boolean; activationId?: string }) => {
+api?.onFocus?.((payload: { language?: unknown; preserveDraft?: boolean; activationId?: string; companion?: CompanionState }) => {
   focusedOnce = true; pageGeneration++
   activationId = payload?.activationId
+  companionState = payload?.companion
+    ? {
+        mode: payload.companion.mode === 'control-companion' ? 'control-companion' : 'new-conversation',
+        sessionId: payload.companion.sessionId,
+        status: payload.companion.status,
+        guideCount: payload.companion.guideCount ?? 0,
+        appName: payload.companion.appName,
+      }
+    : { mode: 'new-conversation', guideCount: 0 }
   applyLanguage(payload?.language); cancelVoice()
   if (!payload?.preserveDraft) input.value = ''
   submitting = false
@@ -158,17 +281,38 @@ function stopRecording() {
     void value.pipeline?.stop()
   }
 }
+function applyVoiceTranscript(trimmed: string) {
+  if (!trimmed) return
+  if (companionState.mode === 'control-companion' && !input.value.trim() && api?.fastCommand) {
+    const generation = pageGeneration
+    void api.fastCommand(trimmed, companionState.sessionId).then((res: { handled?: boolean; action?: string; feedback?: string } | undefined) => {
+      if (generation !== pageGeneration) return
+      if (res?.handled) {
+        showFeedback(res.feedback)
+        if (res.action === 'stop') hide()
+        else void refreshCompanionState()
+        return
+      }
+      input.value = trimmed
+      input.focus()
+    }).catch(() => {
+      if (generation !== pageGeneration) return
+      input.value = trimmed
+      input.focus()
+    })
+    return
+  }
+  const existing = input.value
+  input.value = existing + (existing && !/\s$/.test(existing) ? ' ' : '') + trimmed
+  input.focus()
+}
 function finishRecording(value: Capture, text: string | undefined) {
   release(value)
   if (!current(value)) return
   capture = undefined
   const trimmed = text?.trim()
-  if (trimmed) {
-    const existing = input.value
-    input.value = existing + (existing && !/\s$/.test(existing) ? ' ' : '') + trimmed
-    input.focus()
-  }
   setVoiceState('idle')
+  if (trimmed) applyVoiceTranscript(trimmed)
 }
 api?.onSessionEvent?.((event: { sessionId?: string; seq?: number; type?: string; text?: string; code?: string }) => {
   const value = capture
@@ -182,9 +326,34 @@ api?.onSessionEvent?.((event: { sessionId?: string; seq?: number; type?: string;
   if (event.type === 'error') { cancelVoice(); alert(voiceFailure(event.code || 'speech-failed')); return }
   if (event.type === 'final') {
     const text = event.text?.trim()
-    if (text) input.value += (input.value && !/\s$/.test(input.value) ? ' ' : '') + text
-    cancelVoice(); input.focus()
+    cancelVoice()
+    if (text) applyVoiceTranscript(text)
+    else input.focus()
   }
+})
+btnPauseResume?.addEventListener('click', () => {
+  if (companionState.mode !== 'control-companion') return
+  const work = companionState.status === 'paused'
+    ? api?.resumeTurn?.(companionState.sessionId)
+    : api?.fastCommand?.('pause', companionState.sessionId)
+  void Promise.resolve(work).then((res: { feedback?: string } | undefined) => {
+    showFeedback(res?.feedback)
+    void refreshCompanionState()
+  }).catch(() => {})
+})
+btnClearGuides?.addEventListener('click', () => {
+  if (companionState.mode !== 'control-companion') return
+  void Promise.resolve(api?.fastCommand?.('clear guides', companionState.sessionId)).then((res: { feedback?: string } | undefined) => {
+    showFeedback(res?.feedback)
+    void refreshCompanionState()
+  }).catch(() => {})
+})
+btnStop?.addEventListener('click', () => {
+  if (companionState.mode !== 'control-companion') return
+  void Promise.resolve(api?.stopTurn?.(companionState.sessionId)).then((res: { feedback?: string } | undefined) => {
+    showFeedback(res?.feedback)
+    hide()
+  }).catch(() => {})
 })
 micBtn?.addEventListener('click', () => {
   if (state === 'recording') stopRecording()
@@ -206,7 +375,13 @@ input.addEventListener('keydown', async event => {
   try {
     const result = await api?.submit?.(text)
     if (generation !== pageGeneration) return
-    if (result?.ok) input.value = ''
+    if (result?.ok) {
+      input.value = ''
+      if (result.handledFastCommand) {
+        showFeedback(result.feedback)
+        void refreshCompanionState()
+      }
+    }
     else alert(result?.error === 'quick-input-submission-unconfirmed' ? COPY[lang].unconfirmed : `${COPY[lang].submitFailed}: ${result?.error || 'unknown'}`)
   } catch (error: any) {
     if (generation === pageGeneration) alert(`${COPY[lang].submitFailed}: ${String(error?.message || error)}`)

@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 884,
+    "invokeDeclared": 889,
     "pushDeclared": 102
   },
   "rows": [
@@ -817,6 +817,14 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:control-state",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:fast-command",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:record:discard",
       "kind": "invoke"
     },
@@ -826,6 +834,14 @@
     },
     {
       "channel": "computer-use:record:stop",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:resume-turn",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:stop-turn",
       "kind": "invoke"
     },
     {
@@ -2794,6 +2810,10 @@
     },
     {
       "channel": "settings:computer-use:set-pointer-speed",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:set-yield-on-input",
       "kind": "invoke"
     },
     {

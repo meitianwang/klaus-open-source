@@ -340,8 +340,41 @@ static FrameBytes AcquireFrame(const CaptureDevices& devices,const GraphicsCaptu
     for(UINT row=0;row<bytes.height;row++)std::memcpy(bytes.pixels.data()+static_cast<size_t>(row)*bytes.width*4,source+static_cast<size_t>(row)*mapped.RowPitch,static_cast<size_t>(bytes.width)*4);
     return bytes;
 }
+static std::string ComputeLumaGridBGRA(const FrameBytes& frame) {
+    if (!frame.width || !frame.height || frame.pixels.size() < static_cast<size_t>(frame.width) * frame.height * 4) return {};
+    BYTE grid[32 * 18]{};
+    const size_t width = frame.width;
+    const size_t height = frame.height;
+    const size_t stride = width * 4;
+    const BYTE* base = frame.pixels.data();
+    for (size_t gy = 0; gy < 18; gy++) {
+        const size_t y0 = (gy * height) / 18;
+        size_t y1 = ((gy + 1) * height) / 18;
+        if (y1 <= y0) y1 = y0 + 1 <= height ? y0 + 1 : height;
+        const size_t stepY = (y1 - y0) > 8 ? (y1 - y0) / 8 : 1;
+        for (size_t gx = 0; gx < 32; gx++) {
+            const size_t x0 = (gx * width) / 32;
+            size_t x1 = ((gx + 1) * width) / 32;
+            if (x1 <= x0) x1 = x0 + 1 <= width ? x0 + 1 : width;
+            const size_t stepX = (x1 - x0) > 8 ? (x1 - x0) / 8 : 1;
+            uint64_t sum = 0;
+            uint64_t count = 0;
+            for (size_t y = y0; y < y1; y += stepY) {
+                const BYTE* row = base + y * stride;
+                for (size_t x = x0; x < x1; x += stepX) {
+                    const BYTE* px = row + x * 4;
+                    sum += static_cast<uint64_t>((77u * px[2] + 150u * px[1] + 29u * px[0]) >> 8);
+                    count++;
+                }
+            }
+            grid[gy * 32 + gx] = count > 0 ? static_cast<BYTE>(sum / count) : 0;
+        }
+    }
+    return Base64(grid, static_cast<DWORD>(sizeof(grid)));
+}
 // Scales to the observation long-edge budget and encodes one lossy JPEG frame.
 static JsonObject ScaleAndEncode(const FrameBytes& frame) {
+    auto lumaGrid = ComputeLumaGridBGRA(frame);
     auto factory=create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);com_ptr<IWICBitmap> bitmap;
     Require(factory->CreateBitmapFromMemory(frame.width,frame.height,GUID_WICPixelFormat32bppBGRA,static_cast<UINT>(static_cast<size_t>(frame.width)*4),static_cast<UINT>(static_cast<size_t>(frame.width)*frame.height*4),const_cast<BYTE*>(frame.pixels.data()),bitmap.put()),"Window bitmap encoding failed");
     double scale=std::min(1.0,2560.0/std::max(frame.width,frame.height));UINT width=static_cast<UINT>(std::max(1L,std::lround(frame.width*scale))),height=static_cast<UINT>(std::max(1L,std::lround(frame.height*scale)));
@@ -360,7 +393,9 @@ static JsonObject ScaleAndEncode(const FrameBytes& frame) {
     STATSTG stat{};Require(stream->Stat(&stat,STATFLAG_NONAME),"JPEG size is unavailable");if(!stat.cbSize.QuadPart||stat.cbSize.QuadPart>15*1024*1024)Fail("Window capture exceeds its byte limit");
     HGLOBAL memory=nullptr;Require(GetHGlobalFromStream(stream.get(),&memory),"JPEG buffer is unavailable");auto bytes=static_cast<const BYTE*>(GlobalLock(memory));if(!bytes)Fail("JPEG buffer is unavailable");
     Cleanup unlock{[&]{GlobalUnlock(memory);}};JsonObject result;result.Insert(L"data",S(to_hstring(Base64(bytes,static_cast<DWORD>(stat.cbSize.QuadPart)))));
-    result.Insert(L"mimeType",S(L"image/jpeg"));result.Insert(L"width",N(width));result.Insert(L"height",N(height));return result;
+    result.Insert(L"mimeType",S(L"image/jpeg"));result.Insert(L"width",N(width));result.Insert(L"height",N(height));
+    if (!lumaGrid.empty()) result.Insert(L"lumaGrid", S(to_hstring(lumaGrid)));
+    return result;
 }
 static JsonObject Capture(HWND window,const RECT& bounds) {
     Desktop();if(!GraphicsCaptureSession::IsSupported())Fail("Windows Graphics Capture is unavailable");
@@ -743,6 +778,141 @@ static void WatchEscape() {
     UnhookWindowsHookEx(EscapeHook);EscapeHook=nullptr;
     EmitWatchFrame("{\"event\":\"stopped\"}");
 }
+static constexpr UINT UserYieldEventMsg = WM_APP + 2;
+static constexpr WPARAM UserYieldSourceMouse = 1;
+static constexpr WPARAM UserYieldSourceKeyboard = 2;
+static constexpr WPARAM UserYieldSourceWheel = 3;
+static std::atomic<DWORD> YieldPumpThread{0};
+static std::atomic<bool> YieldFired{false};
+static HHOOK YieldMouseHook = nullptr;
+static HHOOK YieldKeyboardHook = nullptr;
+static double YieldArmedAt = 0;
+static double YieldGraceMs = 300.0;
+static double YieldMoveThresholdSq = 24.0 * 24.0;
+static bool YieldHasAnchor = false;
+static POINT YieldAnchor{0, 0};
+static bool YieldHasOwnPoint = false;
+static POINT YieldLastOwnPoint{0, 0};
+static double YieldLastOwnAt = 0;
+
+static void SignalUserYield(WPARAM source) {
+    if (!YieldFired.exchange(true)) {
+        PostThreadMessageW(YieldPumpThread.load(), UserYieldEventMsg, source, 0);
+    }
+}
+static LRESULT CALLBACK UserYieldKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) && !YieldFired.load(std::memory_order_relaxed)) {
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        // Helper-injected keys always carry 0x4b435541ull; Escape belongs to WatchEscape.
+        if (key->dwExtraInfo != 0x4b435541ull && key->vkCode != VK_ESCAPE) {
+            if (Now() - YieldArmedAt >= YieldGraceMs) {
+                SignalUserYield(UserYieldSourceKeyboard);
+            }
+        }
+    }
+    return CallNextHookEx(YieldKeyboardHook, code, wParam, lParam);
+}
+static LRESULT CALLBACK UserYieldMouseProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && !YieldFired.load(std::memory_order_relaxed)) {
+        const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        const double now = Now();
+        // Self-injected pointer/wheel/drag input carries 0x4b435541ull and never triggers yield.
+        if (mouse->dwExtraInfo == 0x4b435541ull) {
+            YieldLastOwnPoint = mouse->pt;
+            YieldHasOwnPoint = true;
+            YieldLastOwnAt = now;
+            YieldAnchor = mouse->pt;
+            YieldHasAnchor = true;
+            return CallNextHookEx(YieldMouseHook, code, wParam, lParam);
+        }
+        if (now - YieldArmedAt < YieldGraceMs) {
+            return CallNextHookEx(YieldMouseHook, code, wParam, lParam);
+        }
+        if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) {
+            SignalUserYield(UserYieldSourceMouse);
+        } else if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
+            SignalUserYield(UserYieldSourceWheel);
+        } else if (wParam == WM_MOUSEMOVE) {
+            // Non-own injected moves (e.g. remote desktop virtual cursors) do not trip soft pause.
+            if ((mouse->flags & LLMHF_INJECTED) == 0) {
+                if (YieldHasOwnPoint && (now - YieldLastOwnAt) < 120.0) {
+                    const double dxOwn = static_cast<double>(mouse->pt.x - YieldLastOwnPoint.x);
+                    const double dyOwn = static_cast<double>(mouse->pt.y - YieldLastOwnPoint.y);
+                    if (dxOwn * dxOwn + dyOwn * dyOwn < YieldMoveThresholdSq) {
+                        return CallNextHookEx(YieldMouseHook, code, wParam, lParam);
+                    }
+                }
+                if (!YieldHasAnchor) {
+                    YieldAnchor = mouse->pt;
+                    YieldHasAnchor = true;
+                } else {
+                    const double dx = static_cast<double>(mouse->pt.x - YieldAnchor.x);
+                    const double dy = static_cast<double>(mouse->pt.y - YieldAnchor.y);
+                    if (dx * dx + dy * dy >= YieldMoveThresholdSq) {
+                        SignalUserYield(UserYieldSourceMouse);
+                    }
+                }
+            }
+        }
+    }
+    return CallNextHookEx(YieldMouseHook, code, wParam, lParam);
+}
+static void WatchUserYield(const JsonObject& args) {
+    double threshold = 24.0;
+    if (args.HasKey(L"moveThresholdPx")) {
+        const double v = Number(args, L"moveThresholdPx", 4, 256);
+        threshold = v;
+    }
+    double graceMs = 300.0;
+    if (args.HasKey(L"graceMs")) {
+        graceMs = Number(args, L"graceMs", 0, 5000);
+    }
+    YieldMoveThresholdSq = threshold * threshold;
+    YieldGraceMs = graceMs;
+    YieldFired.store(false);
+    YieldHasAnchor = false;
+    YieldHasOwnPoint = false;
+    YieldLastOwnAt = 0;
+
+    MSG message{};
+    PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+    YieldPumpThread.store(GetCurrentThreadId());
+
+    YieldKeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, UserYieldKeyboardProc, GetModuleHandleW(nullptr), 0);
+    YieldMouseHook = SetWindowsHookExW(WH_MOUSE_LL, UserYieldMouseProc, GetModuleHandleW(nullptr), 0);
+    if (!YieldKeyboardHook || !YieldMouseHook) {
+        if (YieldKeyboardHook) { UnhookWindowsHookEx(YieldKeyboardHook); YieldKeyboardHook = nullptr; }
+        if (YieldMouseHook) { UnhookWindowsHookEx(YieldMouseHook); YieldMouseHook = nullptr; }
+        EmitWatchFrame("{\"event\":\"unavailable\",\"reason\":\"windows-user-yield-hook-refused\"}");
+        return;
+    }
+    YieldArmedAt = Now();
+    std::thread([] {
+        try {
+            for (;;) {
+                auto frame = Line(1024);
+                if (frame.find("\"stop\":true") != std::string::npos || std::cin.eof()) break;
+            }
+        } catch (...) {}
+        PostThreadMessageW(YieldPumpThread.load(), WM_QUIT, 0, 0);
+    }).detach();
+    fputs("klaus-user-yield-watch-started\n", stderr);
+    fflush(stderr);
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == UserYieldEventMsg) {
+            const char* source = message.wParam == UserYieldSourceKeyboard ? "keyboard"
+                : (message.wParam == UserYieldSourceWheel ? "wheel" : "mouse");
+            std::string payload = std::string("{\"event\":\"physicalInput\",\"source\":\"") + source + "\"}";
+            EmitWatchFrame(payload.c_str());
+            break;
+        }
+        TranslateMessage(&message);
+        DispatchMessage(&message);
+    }
+    if (YieldKeyboardHook) { UnhookWindowsHookEx(YieldKeyboardHook); YieldKeyboardHook = nullptr; }
+    if (YieldMouseHook) { UnhookWindowsHookEx(YieldMouseHook); YieldMouseHook = nullptr; }
+    EmitWatchFrame("{\"event\":\"stopped\"}");
+}
 static constexpr UINT HistoryWake = WM_APP + 1;
 static std::atomic<DWORD> HistoryPump{0};
 static std::atomic<bool> HistoryDirty{true}, HistoryStop{false};
@@ -966,6 +1136,7 @@ int main() {
         // The escape watch is long-lived, answers in framed stdout events and
         // owns stdin itself, so the one-shot cancel reader must not start.
         if(method==L"watchEscape"){WatchEscape();return 0;}
+        if(method==L"watchUserYield"){WatchUserYield(request.GetNamedObject(L"args"));return 0;}
         if(method==L"watchHistory"){WatchHistory();return 0;}
         // EOF or any later control frame cancels this one private operation. The
         // host keeps stdin open and waits for the actual process/stdio close.

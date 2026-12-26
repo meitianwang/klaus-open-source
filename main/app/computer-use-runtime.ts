@@ -17,8 +17,10 @@ import type { ComputerUseTaskScope } from '../services/computer-use/policy';
 import type { ComputerUseBackend } from '../services/computer-use/types';
 import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
 import { ComputerUseEscapeWatcher } from '../services/computer-use/escape-watch';
+import { fastCommandFeedback, matchFastCommand, type FastCommandResult } from '../services/computer-use/fast-commands';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
 import { ScreenGuideService } from '../services/computer-use/screen-guide';
+import { ComputerUseUserYieldWatcher } from '../services/computer-use/user-yield-watch';
 import { storeBytes } from '../services/media';
 import { HostMcpServer, type HostMcpCallContext } from '../services/mcp/host-server';
 import { RecordingConnector, RECORDING_TOOLS } from '../services/recording/connector';
@@ -27,6 +29,7 @@ import { RecordingService, type RecordingEnded } from '../services/recording/ser
 import type { PipService } from '../services/pip';
 import { RecorderPanel } from './recorder-panel';
 import { ComputerUseOverlay } from './computer-use-overlay';
+import { ComputerUseYieldBar } from './computer-use-yield-bar';
 import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 
@@ -49,6 +52,8 @@ export interface ComputerUseRuntimeDependencies {
   taskScope?(sessionId: string): ComputerUseTaskScope | undefined;
   /** Undefined when Computer Use is allowed; otherwise the reason it is refused. */
   computerUseRefusal?(sessionId: string): string | undefined;
+  /** Fires whenever active control, guide visibility, or soft-pause state changes. */
+  onControlStateChange?(): void;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -104,7 +109,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const screenGuide = new ScreenGuideService({
     displays: () => screenGuideOverlay.displays(),
     convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
-    onChange: (annotations, nowMs) => screenGuideOverlay.render(annotations, nowMs),
+    onChange: (annotations, nowMs) => {
+      screenGuideOverlay.render(annotations, nowMs);
+      deps.onControlStateChange?.();
+    },
   });
   const connector = new ComputerUseConnector({ policy, backend,
     screenGuide,
@@ -115,7 +123,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     escapeStopMessage: process.platform === 'win32' ? ESCAPE_STOP_MESSAGES.windows : ESCAPE_STOP_MESSAGES.macos,
     onAutoUnlocked: (sessionId, turnId) => {
       // The screen just went from locked to unlocked by automation: guard it with
-      // the re-lock watch and face the banner at every display for this turn.
+      // the re-lock watch (higher priority than unlocked user-yield) and face
+      // the banner at every display for this turn.
+      void userYieldWatcher.stop();
       lockedUseWatcher.ensure(sessionId, turnId);
       if (overlayOwner === sessionId) overlay.setAllDisplays(true);
     },
@@ -136,7 +146,195 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   // The banner belongs to the session whose call armed it, independent of whether the
   // escape watch itself could arm; that session's turn end or release hides it.
   let overlayOwner: string | undefined;
-  const hideOverlayFor = (id: string): void => { if (overlayOwner === id) { overlayOwner = undefined; overlay.hide(); } };
+  let overlayTurn: string | undefined;
+  let yieldBarOwner: { sessionId: string; turnId: string } | undefined;
+  const resolvedLanguage = (): 'zh' | 'en' => {
+    const lang = deps.language?.();
+    return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  };
+  const hideOverlayFor = (id: string): void => {
+    let changed = false;
+    if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); changed = true; }
+    if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
+    if (changed) deps.onControlStateChange?.();
+  };
+  const resolveActiveControlSession = (requested?: string): string | undefined => {
+    if (requested && owners.has(requested)) return requested;
+    if (yieldBarOwner?.sessionId) return yieldBarOwner.sessionId;
+    if (overlayOwner) return overlayOwner;
+    const activeGuides = screenGuide.list();
+    return activeGuides[0]?.sessionId;
+  };
+  const pauseActiveControl = (sessionId: string, turnId: string, source: 'mouse' | 'keyboard' | 'wheel' | 'command'): boolean => {
+    if (lockedUseWatcher.watching || connector.turnStopped(sessionId, turnId)) return false;
+    const paused = connector.pauseTurn(sessionId, turnId, source);
+    if (!paused) return false;
+    void userYieldWatcher.stop();
+    overlay.hide();
+    yieldBarOwner = { sessionId, turnId };
+    yieldBar.show();
+    deps.onControlStateChange?.();
+    return true;
+  };
+  const resumeActiveControl = (requestedSessionId?: string): { ok: boolean; resumed: boolean; sessionId?: string; feedback?: string } => {
+    const targetSessionId = requestedSessionId ?? yieldBarOwner?.sessionId ?? overlayOwner;
+    if (!targetSessionId) return { ok: false, resumed: false };
+    const result = connector.resumeTurn(targetSessionId, yieldBarOwner?.sessionId === targetSessionId ? yieldBarOwner.turnId : undefined);
+    if (!result.resumed) return { ok: false, resumed: false, sessionId: targetSessionId };
+    yieldBarOwner = undefined;
+    yieldBar.hide();
+    overlayOwner = targetSessionId;
+    overlayTurn = result.turnId ?? turns.get(targetSessionId);
+    overlay.show();
+    if (overlayTurn && !connector.turnStopped(targetSessionId, overlayTurn)) {
+      escapeWatcher.ensure(targetSessionId, overlayTurn);
+      if (policy.yieldOnInputEnabled() && !lockedUseWatcher.watching) {
+        userYieldWatcher.ensure(targetSessionId, overlayTurn);
+      }
+    }
+    deps.onControlStateChange?.();
+    const feedback = resolvedLanguage() === 'zh' ? '已继续控制' : 'Control resumed';
+    return { ok: true, resumed: true, sessionId: targetSessionId, feedback };
+  };
+  const stopActiveControl = (requestedSessionId?: string): { ok: boolean; stopped: boolean; sessionId?: string; feedback?: string } => {
+    const targetSessionId = resolveActiveControlSession(requestedSessionId);
+    const clearedGuides = targetSessionId ? screenGuide.clearSession(targetSessionId) : screenGuide.clearAll();
+    const turnId = targetSessionId
+      ? (yieldBarOwner?.sessionId === targetSessionId ? yieldBarOwner.turnId : undefined)
+        ?? (overlayOwner === targetSessionId ? overlayTurn : undefined)
+        ?? turns.get(targetSessionId)
+        ?? connector.activeControlSummary(targetSessionId)?.turnId
+      : undefined;
+    if (targetSessionId && turnId) {
+      connector.stopTurn(targetSessionId, turnId);
+    }
+    overlayOwner = undefined;
+    overlayTurn = undefined;
+    yieldBarOwner = undefined;
+    overlay.hide();
+    yieldBar.hide();
+    void escapeWatcher.stop();
+    void userYieldWatcher.stop();
+    void lockedUseWatcher.stop();
+    deps.onControlStateChange?.();
+    const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0);
+    return {
+      ok: stopped,
+      stopped,
+      ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+      feedback: fastCommandFeedback('stop', resolvedLanguage()),
+    };
+  };
+  const currentControlState = (requestedSessionId?: string): {
+    mode: 'new-conversation' | 'control-companion';
+    sessionId?: string;
+    status?: 'controlling' | 'guiding' | 'paused';
+    guideCount: number;
+    appName?: string;
+  } => {
+    const targetSessionId = resolveActiveControlSession(requestedSessionId);
+    const guides = targetSessionId ? screenGuide.list(targetSessionId) : screenGuide.list();
+    const guideCount = guides.length;
+    const summary = targetSessionId ? connector.activeControlSummary(targetSessionId) : undefined;
+    const paused = Boolean(
+      (yieldBarOwner && (!targetSessionId || yieldBarOwner.sessionId === targetSessionId))
+      || summary?.paused,
+    );
+    const controlling = Boolean(overlayOwner && (!targetSessionId || overlayOwner === targetSessionId));
+    if (!paused && !controlling && guideCount === 0) {
+      return { mode: 'new-conversation', guideCount: 0 };
+    }
+    const status = paused ? 'paused' : controlling ? 'controlling' : 'guiding';
+    return {
+      mode: 'control-companion',
+      ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+      status,
+      guideCount,
+      ...(summary?.appName ? { appName: summary.appName } : {}),
+    };
+  };
+  const dispatchFastCommand = async (payload: { text: string; sessionId?: string }): Promise<FastCommandResult> => {
+    const targetSessionId = resolveActiveControlSession(payload.sessionId);
+    const guideCount = (targetSessionId ? screenGuide.list(targetSessionId) : screenGuide.list()).length;
+    const summary = targetSessionId ? connector.activeControlSummary(targetSessionId) : undefined;
+    const controlActive = Boolean(
+      (overlayOwner && (!targetSessionId || overlayOwner === targetSessionId))
+      || (yieldBarOwner && (!targetSessionId || yieldBarOwner.sessionId === targetSessionId))
+      || summary?.paused,
+    );
+    const guidesVisible = guideCount > 0;
+    if (!controlActive && !guidesVisible) return { handled: false, reason: 'inactive' };
+    const matched = matchFastCommand(payload.text, { controlActive, guidesVisible });
+    if (!matched) return { handled: false, reason: 'no-match' };
+    const lang = resolvedLanguage();
+    switch (matched.kind) {
+      case 'stop': {
+        const stopped = stopActiveControl(targetSessionId);
+        return {
+          handled: stopped.stopped || controlActive || guidesVisible,
+          action: 'stop',
+          reason: 'executed',
+          feedback: fastCommandFeedback('stop', lang),
+        };
+      }
+      case 'pause': {
+        const turnId = targetSessionId
+          ? (overlayOwner === targetSessionId ? overlayTurn : undefined) ?? turns.get(targetSessionId) ?? summary?.turnId
+          : undefined;
+        if (!targetSessionId || !turnId) {
+          return { handled: false, action: 'pause', reason: 'no-target' };
+        }
+        const paused = pauseActiveControl(targetSessionId, turnId, 'command');
+        if (!paused) {
+          return { handled: false, action: 'pause', reason: 'failed' };
+        }
+        return {
+          handled: true,
+          action: 'pause',
+          reason: 'executed',
+          feedback: fastCommandFeedback('pause', lang),
+        };
+      }
+      case 'clear_guides': {
+        if (targetSessionId) screenGuide.clearSession(targetSessionId);
+        else screenGuide.clearAll();
+        return {
+          handled: true,
+          action: 'clear_guides',
+          reason: 'executed',
+          feedback: fastCommandFeedback('clear_guides', lang),
+        };
+      }
+      case 'scroll_up':
+      case 'scroll_down': {
+        if (!targetSessionId) return { handled: false, action: matched.kind, reason: 'no-target' };
+        const scroll = await connector.fastScroll(
+          targetSessionId,
+          matched.kind === 'scroll_up' ? 'up' : 'down',
+          matched.pages ?? 0.8,
+        );
+        if (!scroll.ok) {
+          return {
+            handled: false,
+            action: matched.kind,
+            reason: scroll.reason === 'no-target' ? 'no-target' : 'failed',
+          };
+        }
+        return {
+          handled: true,
+          action: matched.kind,
+          reason: 'executed',
+          feedback: fastCommandFeedback(matched.kind, lang),
+        };
+      }
+    }
+  };
+  const yieldBar = new ComputerUseYieldBar({
+    language: () => deps.language?.(),
+    log: message => deps.log('computer-use-yield-bar', message),
+    onResume: () => { resumeActiveControl(); },
+    onStop: () => { stopActiveControl(); },
+  });
   // One single-slot watcher: the most recent computer-use call owns the watch, and a
   // physical Escape stops the turn the watch is attributed to. Best-effort by design;
   // a missing permission degrades to "no emergency stop" with a log line.
@@ -146,8 +344,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onEscape: (sessionId, turnId) => {
       screenGuide.clearAll();
       connector.stopTurn(sessionId, turnId);
-      overlayOwner = undefined; overlay.hide();
+      overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
+      overlay.hide(); yieldBar.hide();
       void escapeWatcher.stop();
+      void userYieldWatcher.stop();
+      deps.onControlStateChange?.();
     },
     onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   // A second single-slot watcher, armed only after this session actually
@@ -159,8 +360,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onPhysicalInput: (sessionId, turnId, relocked) => {
       screenGuide.clearAll();
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
-      overlayOwner = undefined; overlay.hide();
+      overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
+      overlay.hide(); yieldBar.hide();
       void lockedUseWatcher.stop();
+      void userYieldWatcher.stop();
+      deps.onControlStateChange?.();
+    },
+    onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
+  // Unlocked collaborative yield watcher: soft-pauses control when physical
+  // keyboard/mouse input arrives (never locks the screen; lower priority than
+  // locked-use and physical Escape).
+  const userYieldWatcher = new ComputerUseUserYieldWatcher({ command: deps.command,
+    available: () => backend.availability().available,
+    log: message => deps.log('computer-use-yield', message),
+    onPhysicalInput: (sessionId, turnId, source) => {
+      if (!policy.yieldOnInputEnabled()) return;
+      pauseActiveControl(sessionId, turnId, source);
     },
     onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   const recordingNames = new Set(RECORDING_TOOLS.map(tool => tool.name));
@@ -206,11 +421,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (name === 'show_screen_guide' || name === 'clear_screen_guide') {
       return connector.call(name, args, context);
     }
-    // The in-use banner and the physical-stop watch share the turn's lifetime; an
-    // Escape-stopped turn must not re-arm either.
-    if (!connector.turnStopped(context.sessionId, context.turnId)) {
+    // The in-use banner and physical watchers share the turn's lifetime; an
+    // Escape-stopped or yield-paused turn must not re-arm them until resumed.
+    if (!connector.turnStopped(context.sessionId, context.turnId) && !connector.turnPaused(context.sessionId, context.turnId)) {
       escapeWatcher.ensure(context.sessionId, context.turnId);
-      overlayOwner = context.sessionId; overlay.show();
+      if (policy.yieldOnInputEnabled() && !lockedUseWatcher.watching) {
+        userYieldWatcher.ensure(context.sessionId, context.turnId);
+      }
+      overlayOwner = context.sessionId; overlayTurn = context.turnId; overlay.show();
+      deps.onControlStateChange?.();
     }
     const result = await connector.call(name, args, context);
     if (name === 'set_computer_use_policy') await recording.updatePolicy();
@@ -260,7 +479,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }, async selector => {
     try { return await appDetails.get(selector) as unknown as Json; }
     catch { return { name: selector === 'app:self' ? app.getName() : selector.replace(/^(bundle:|path:|name:)/, '') }; }
-  }, sessionId => (sessionId ? screenGuide.clearSession(sessionId) : screenGuide.clearAll()));
+  }, sessionId => (sessionId ? screenGuide.clearSession(sessionId) : screenGuide.clearAll()), {
+    fastCommand: dispatchFastCommand,
+    resumeTurn: resumeActiveControl,
+    stopTurn: stopActiveControl,
+    controlState: currentControlState,
+  });
   registerRecordingHandlers(registry, panel);
 
   async function releaseSession(id: string): Promise<void> {
@@ -268,7 +492,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (owner.closing) return owner.closing;
     owner.retiring = true; turns.delete(id);
     screenGuide.clearSession(id);
-    escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); hideOverlayFor(id);
+    escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
     const native = connector.closeSession(id), recorded = recording.stopSession(id), transport = mcp.releaseSession(id), audioRelease = audio.release(id);
     const work = (async () => {
       const results = await Promise.allSettled([native, recorded, transport, audioRelease]);
@@ -292,6 +516,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }
   return {
     policy, recording,
+    controlState: currentControlState,
+    fastCommand: dispatchFastCommand,
+    resumeTurn: resumeActiveControl,
+    stopTurn: stopActiveControl,
     async captureAppshot(sourceId?: string, signal = new AbortController().signal, applicationToken?: string, soundEnabled = true) {
       if (closing) throw new Error('Application capture is shutting down');
       const match = sourceId?.match(/^window:(\d+)(?::\d+)?$/), windowId = match ? Number(match[1]) : undefined;
@@ -332,7 +560,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         } else if (event.type === 'done' || event.type === 'interrupted' || (event.type === 'api_error' && event.terminal === true)) {
           if (turn) mcp.cancelTurn(id, turn); turns.delete(id);
           screenGuide.clearSession(id);
-          escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); hideOverlayFor(id);
+          escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
         }
       }
     },
@@ -343,9 +571,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       const task = (async () => {
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
-        const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close()]);
+        const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
         screenGuide.destroy();
         screenGuideOverlay.destroy();
+        yieldBar.destroy();
         overlay.destroy();
         const errors = [...results, ...reports].flatMap(result => result.status === 'rejected' ? [result.reason] : []);
         for (const error of errors) deps.log('computer-use-shutdown', String(error));

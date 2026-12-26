@@ -7,7 +7,8 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
       },
       {
         "enabled": false,
@@ -15,7 +16,8 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
       },
       {
         "enabled": true,
@@ -23,7 +25,8 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
       },
       {
         "enabled": true,
@@ -31,7 +34,8 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
       },
       {
         "enabled": true,
@@ -39,7 +43,8 @@
         "allowedApps": ["Notes", "Safari"],
         "deniedApps": ["Terminal"],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
       },
       {
         "enabled": true,
@@ -47,7 +52,8 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "slow"
+        "pointerSpeed": "slow",
+        "yieldOnInput": true
       },
       {
         "enabled": true,
@@ -55,7 +61,17 @@
         "allowedApps": [],
         "deniedApps": [],
         "managedDisabled": false,
-        "pointerSpeed": "fast"
+        "pointerSpeed": "fast",
+        "yieldOnInput": true
+      },
+      {
+        "enabled": true,
+        "availableOnThisPlatform": true,
+        "allowedApps": [],
+        "deniedApps": [],
+        "managedDisabled": false,
+        "pointerSpeed": "fast",
+        "yieldOnInput": false
       }
     ],
     "mutations": [
@@ -66,7 +82,8 @@
           "allowedApps": [],
           "deniedApps": [],
           "managedDisabled": false,
-          "pointerSpeed": "fast"
+          "pointerSpeed": "fast",
+          "yieldOnInput": true
         },
         "kv": {
           "computer_use.enabled": "0"
@@ -79,7 +96,8 @@
           "allowedApps": [],
           "deniedApps": [],
           "managedDisabled": false,
-          "pointerSpeed": "fast"
+          "pointerSpeed": "fast",
+          "yieldOnInput": true
         },
         "kv": {
           "computer_use.enabled": "1"
@@ -92,7 +110,8 @@
           "allowedApps": ["Notes", "Mail"],
           "deniedApps": ["Terminal"],
           "managedDisabled": false,
-          "pointerSpeed": "fast"
+          "pointerSpeed": "fast",
+          "yieldOnInput": true
         },
         "kv": {
           "computer_use.allowed_apps": "[\"Notes\",\"Mail\"]",
@@ -106,10 +125,25 @@
           "allowedApps": [],
           "deniedApps": [],
           "managedDisabled": false,
-          "pointerSpeed": "medium"
+          "pointerSpeed": "medium",
+          "yieldOnInput": true
         },
         "kv": {
           "computer_use.pointer_speed": "medium"
+        }
+      },
+      {
+        "settings": {
+          "enabled": true,
+          "availableOnThisPlatform": true,
+          "allowedApps": [],
+          "deniedApps": [],
+          "managedDisabled": false,
+          "pointerSpeed": "fast",
+          "yieldOnInput": false
+        },
+        "kv": {
+          "computer_use.yield_on_input": "0"
         }
       }
     ]

@@ -50,6 +50,7 @@ h.test('existing committed settings vectors keep the same keys, projection and m
     const f = fixture({}, false);
     const result = operation.op === 'setEnabled' ? await f.service.setEnabled({ enabled: operation.value })
       : operation.op === 'setPointerSpeed' ? await f.service.setPointerSpeed({ pointerSpeed: operation.value })
+      : operation.op === 'setYieldOnInput' ? await f.service.setYieldOnInput({ yieldOnInput: operation.value })
       : await f.service.setAppPolicy({ restricted_to_apps: operation.payload.allowedApps, blocked_apps: operation.payload.deniedApps });
     strict.equal(result.ok, true); strict.deepEqual(result.settings, expected.mutations[index].settings);
     strict.deepEqual(f.stored(), expected.mutations[index].kv);
@@ -311,17 +312,21 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
   const f = fixture(), registry = new ChannelRegistry();
   let clearedSessions: Array<string | undefined> = [];
   registerComputerUseSettingsHandlers(registry, f.service, undefined, undefined, sessionId => { clearedSessions.push(sessionId); return 2; });
-  strict.equal(registry.size(), 8); const router = new IpcRouter({ registry, roles: RoleTable.load() });
+  strict.equal(registry.size(), 13); const router = new IpcRouter({ registry, roles: RoleTable.load() });
   strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:get', [])).ok, true);
   const speedRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'slow' }]);
   strict.equal(speedRes.ok, true);
   strict.equal(f.service.pointerSpeed(), 'slow');
+  const yieldRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-yield-on-input', [{ yieldOnInput: false }]);
+  strict.equal(yieldRes.ok, true);
+  strict.equal(f.service.yieldOnInputEnabled(), false);
   const clearRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:clear-screen-guide', [{ sessionId: 'sess-1' }]);
   strict.equal(clearRes.ok, true);
   strict.deepEqual(clearedSessions, ['sess-1']);
   for (const role of ['canvas', 'recorder', 'quick-input']) {
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-enabled', [{ enabled: false }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'fast' }])).ok, false);
+    strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-yield-on-input', [{ yieldOnInput: true }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:clear-screen-guide', [])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:remove-allowed-app', [{ app: 'Notes' }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:app-details', [{ app: 'Notes' }])).ok, false);
@@ -329,6 +334,22 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
   }
   strict.equal(f.service.get().enabled, true);
   strict.equal(f.service.pointerSpeed(), 'slow');
+  strict.equal(f.service.yieldOnInputEnabled(), false);
+});
+h.test('yieldOnInput defaults to true, rejects non-boolean values, and persists cleanly across reads', async () => {
+  const f = fixture();
+  strict.equal(f.service.yieldOnInputEnabled(), true);
+  strict.equal(f.service.get().yieldOnInput, true);
+  const off = await f.service.setYieldOnInput({ yieldOnInput: false });
+  strict.equal(off.ok, true);
+  strict.equal(off.settings.yieldOnInput, false);
+  strict.equal(f.service.yieldOnInputEnabled(), false);
+  const on = await f.service.setYieldOnInput({ yieldOnInput: true });
+  strict.equal(on.ok, true);
+  strict.equal(on.settings.yieldOnInput, true);
+  strict.equal(f.service.yieldOnInputEnabled(), true);
+  await strict.rejects(Promise.resolve().then(() => f.service.setYieldOnInput({ yieldOnInput: 'yes' })), /boolean/);
+  strict.match(await f.service.describePolicy(), /Pause on user input: enabled/);
 });
 h.test('pointer speed defaults to fast, rejects invalid values, and persists cleanly across reads', async () => {
   const f = fixture();

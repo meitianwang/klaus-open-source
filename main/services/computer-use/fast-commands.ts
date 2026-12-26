@@ -1,0 +1,145 @@
+export type FastCommandKind = 'stop' | 'pause' | 'clear_guides' | 'scroll_up' | 'scroll_down';
+
+export interface FastCommandContext {
+  /** True while a Computer Use control turn is active or soft-paused. */
+  controlActive: boolean;
+  /** True while at least one read-only screen guide annotation is visible. */
+  guidesVisible: boolean;
+}
+
+export interface FastCommandMatch {
+  kind: FastCommandKind;
+  pages?: number;
+  normalized: string;
+}
+
+export type FastCommandReason = 'inactive' | 'no-match' | 'no-target' | 'executed' | 'failed';
+
+export interface FastCommandResult {
+  handled: boolean;
+  action?: FastCommandKind;
+  reason?: FastCommandReason;
+  feedback?: string;
+}
+
+const DEFAULT_SCROLL_PAGES = 0.8;
+const LARGE_SCROLL_PAGES = 1.5;
+const MAX_RAW_LENGTH = 24;
+const MAX_NORMALIZED_LENGTH = 18;
+const MAX_ENGLISH_WORDS = 5;
+
+const STOP_EXACT = new Set<string>([
+  '停', '停止', '停下', '停下来', '别动', '马上停', '立刻停', '停止操作', '停止控制', '停一下',
+  'stop', 'halt', 'abort', 'stop now', 'stop control', 'stop controlling',
+]);
+
+const PAUSE_EXACT = new Set<string>([
+  '暂停', '等一下', '等等', '稍等', '暂停操作', '暂停控制', '暂停一下',
+  'pause', 'hold on', 'wait', 'wait a second', 'pause control',
+]);
+
+const CLEAR_GUIDES_EXACT = new Set<string>([
+  '清标注', '清除标注', '清空标注', '清掉标注', '把标注清掉', '清掉圆圈', '把圆圈清掉', '清圆圈', '清除圆圈',
+  '清除引导', '清空引导', '清引导', '去掉标注', '消掉标注', '隐藏标注',
+  'clear guides', 'clear guide', 'clear annotations', 'clear annotation', 'clear overlay', 'hide guides',
+]);
+
+const SCROLL_DOWN_NORMAL = new Set<string>([
+  '往下滚', '向下滚', '往下滑', '向下滑', '下翻', '往下翻', '向下翻', '滚下去', '往下滚动', '向下滚动',
+  'scroll down', 'page down',
+]);
+
+const SCROLL_DOWN_LARGE = new Set<string>([
+  '往下多滚一点', '再往下多滚一点', '多往下滚', '多往下滚一点', '大幅往下滚', '往下滚多一点',
+  'scroll down more', 'scroll down a lot', 'scroll further down',
+]);
+
+const SCROLL_UP_NORMAL = new Set<string>([
+  '往上滚', '向上滚', '往上滑', '向上滑', '上翻', '往上翻', '向上翻', '滚上去', '往上滚动', '向上滚动',
+  'scroll up', 'page up',
+]);
+
+const SCROLL_UP_LARGE = new Set<string>([
+  '往上多滚一点', '再往上多滚一点', '多往上滚', '多往上滚一点', '大幅往上滚', '往上滚多一点',
+  'scroll up more', 'scroll up a lot', 'scroll further up',
+]);
+
+const QUESTION_PATTERN = /[?？]|吗$|呢$|是不是|能不能|可以吗|为什么|怎么|\b(?:what|why|how|should|could|would|can you|do you|is it)\b/i;
+const NEGATION_PATTERN = /(?:不要|不用|先不|先别|别停|别清|别滚|不是|没有|没必要|\b(?:don't|dont|do not|never|not|no)\b)/i;
+
+const LEADING_FILLERS = /^(?:(?:嗯|啊|哦|那个|麻烦|帮我|请|先|快|赶紧|马上|立刻|hey|ok|okay|please|just|klaus)[\s,，、。!！~～]*)+/iu;
+const TRAILING_FILLERS = /(?:[\s,，、。!！~～]*(?:吧|呀|啊|哦|呢|一下|一下子|please|now))+$/iu;
+
+function stripPunctuation(text: string): string {
+  return text
+    .replace(/^[\s"'`“”‘’.,，。!！~～、;；:：-]+/u, '')
+    .replace(/[\s"'`“”‘’.,，。!！~～、;；:：-]+$/u, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function lookupExact(candidate: string): FastCommandMatch | null {
+  if (STOP_EXACT.has(candidate)) return { kind: 'stop', normalized: candidate };
+  if (PAUSE_EXACT.has(candidate)) return { kind: 'pause', normalized: candidate };
+  if (CLEAR_GUIDES_EXACT.has(candidate)) return { kind: 'clear_guides', normalized: candidate };
+  if (SCROLL_DOWN_LARGE.has(candidate)) return { kind: 'scroll_down', pages: LARGE_SCROLL_PAGES, normalized: candidate };
+  if (SCROLL_DOWN_NORMAL.has(candidate)) return { kind: 'scroll_down', pages: DEFAULT_SCROLL_PAGES, normalized: candidate };
+  if (SCROLL_UP_LARGE.has(candidate)) return { kind: 'scroll_up', pages: LARGE_SCROLL_PAGES, normalized: candidate };
+  if (SCROLL_UP_NORMAL.has(candidate)) return { kind: 'scroll_up', pages: DEFAULT_SCROLL_PAGES, normalized: candidate };
+  return null;
+}
+
+function normalizePhrase(raw: string): string {
+  let value = stripPunctuation(raw.toLowerCase());
+  // Protect exact phrases (such as "别动" or "等一下") before stripping fillers.
+  if (value === '别动' || value === '先别动') return '别动';
+  if (lookupExact(value)) return value;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = stripPunctuation(value.replace(LEADING_FILLERS, '').replace(TRAILING_FILLERS, ''));
+    if (!next || next === value) break;
+    value = next;
+    if (lookupExact(value)) return value;
+  }
+  return value;
+}
+
+/**
+ * Match a deterministic, zero-LLM local command while screen control or a
+ * screen guide is active. Questions, negations, long sentences, and anything
+ * outside active control/guide sessions always fall through to the model.
+ */
+export function matchFastCommand(rawText: string, context: FastCommandContext): FastCommandMatch | null {
+  if (!context.controlActive && !context.guidesVisible) return null;
+  if (typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > MAX_RAW_LENGTH) return null;
+  if (QUESTION_PATTERN.test(trimmed)) return null;
+  const compact = stripPunctuation(trimmed.toLowerCase());
+  if (compact !== '别动' && compact !== '先别动' && NEGATION_PATTERN.test(trimmed)) return null;
+
+  const normalized = normalizePhrase(trimmed);
+  if (!normalized || normalized.length > MAX_NORMALIZED_LENGTH) return null;
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length > MAX_ENGLISH_WORDS) return null;
+
+  return lookupExact(normalized);
+}
+
+export function fastCommandFeedback(kind: FastCommandKind, language: 'zh' | 'en'): string {
+  if (language === 'zh') {
+    switch (kind) {
+      case 'stop': return '已停止控制';
+      case 'pause': return '已暂停控制';
+      case 'clear_guides': return '已清除标注';
+      case 'scroll_down': return '已向下滚动';
+      case 'scroll_up': return '已向上滚动';
+    }
+  }
+  switch (kind) {
+    case 'stop': return 'Control stopped';
+    case 'pause': return 'Control paused';
+    case 'clear_guides': return 'Screen guides cleared';
+    case 'scroll_down': return 'Scrolled down';
+    case 'scroll_up': return 'Scrolled up';
+  }
+}

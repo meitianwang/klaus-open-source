@@ -24,6 +24,12 @@ import { storeBytes } from '../main/services/media';
 const h = new Harness(), temporary = mkdtempSync(join(tmpdir(), 'klaus-computer-use-'));
 const app = { input: 'Fixture', name: 'Fixture', path: '/Applications/Fixture.app', bundleId: 'test.fixture', pid: 123 };
 const jpeg = '/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDABALChAYKDM9DAwOExo6PDcODRAYKDlFOA4RFh0zV1A+EhYlOERtZ00YIzdAUWhxXDFATldneXhlSFxfYnBkZ2P/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==';
+function variantJpeg(tag: number): string {
+  const bytes = Buffer.from(jpeg, 'base64');
+  // Insert a valid JPEG COM segment before EOI so dimensions stay 1x1 while SHA-256 changes.
+  const comment = Buffer.from([0xff, 0xfe, 0x00, 0x04, 0x4b, tag & 0xff]);
+  return Buffer.concat([bytes.subarray(0, bytes.length - 2), comment, bytes.subarray(bytes.length - 2)]).toString('base64');
+}
 const state = (): AppSnapshot => ({ app, windowId: 55, bounds: { x: -200, y: 10, width: 800, height: 400 },
   elements: [{ index: '0', path: 'w0', depth: 0, role: 'AXWindow', title: 'Fixture', settable: false, actions: [] },
     { index: '1', path: 'w0.0', depth: 1, role: 'AXTextField', roleDescription: 'text field', title: 'Input', value: 'first', settable: true,
@@ -361,6 +367,7 @@ h.test('paste requires an observed state and reaches the native action with its 
   const f = fixture();
   await strict.rejects(f.connector.call('paste', { app: app.input, text: 'hello' }, f.context()), /Call get_app_state/);
   await f.read();
+  f.currentState.screenshot.data = variantJpeg(1);
   const result = await f.connector.call('paste', { app: app.input, text: 'hello', format: 'html' }, f.context());
   const action = f.requests.filter(request => request.method === 'action').pop();
   strict.equal(action?.args.name, 'paste'); strict.equal(action?.args.text, 'hello'); strict.equal(action?.args.format, 'html');
@@ -1506,6 +1513,105 @@ h.test('screen guide anchors to Windows desktop capture and forwards pointerSpee
   strict.equal(deskActions.length, 3);
   strict.deepEqual(deskActions.map(action => action.args.pointerSpeed), ['medium', 'medium', 'medium']);
   guide.destroy();
+});
+
+h.test('frame change gate omits unchanged frames on app and desktop observations and honors force_screenshot', async () => {
+  const grid = (fill: number, mutate: Array<[number, number]> = []) => {
+    const bytes = new Uint8Array(576); bytes.fill(fill);
+    for (const [idx, val] of mutate) bytes[idx] = val;
+    return Buffer.from(bytes).toString('base64');
+  };
+  let currentGrid = grid(120);
+  let currentJpeg = jpeg;
+  const f = fixture(async request => {
+    if (request.method === 'resolve' || request.method === 'activate') return app;
+    if (request.method === 'state') {
+      const value = structuredClone(state());
+      value.screenshot.data = currentJpeg;
+      value.screenshot.lumaGrid = currentGrid;
+      return value;
+    }
+    if (request.method === 'desktopState') {
+      return {
+        app,
+        screenshot: { data: currentJpeg, mimeType: 'image/jpeg', width: 1, height: 1, lumaGrid: currentGrid },
+        virtualBounds: { x: 0, y: 0, width: 2, height: 2 },
+        displays: [{ bounds: { x: 0, y: 0, width: 2, height: 2 }, width: 2, height: 2 }],
+        sourceWidth: 2,
+        sourceHeight: 2,
+      };
+    }
+    return { applied: true };
+  }, { desktopAvailable: true });
+
+  // App observation: 1st sends image, 2nd identical omits image, 3rd minor jitter (<1.5%) omits image, force_screenshot sends image
+  const first = await f.connector.call('get_app_state', { app: app.input }, f.context('a', 'turn1'));
+  strict.equal(first.content.some(item => item.type === 'image'), true);
+  const second = await f.connector.call('get_app_state', { app: app.input }, f.context('a', 'turn1'));
+  strict.equal(second.content.some(item => item.type === 'image'), false);
+  strict.equal(second.structuredContent?.imageOmitted, true);
+  strict.equal(second.structuredContent?.unchanged, true);
+  strict.match(String(second.content[0]?.text), /force_screenshot: true/);
+
+  currentJpeg = variantJpeg(2);
+  currentGrid = grid(120, [[1, 230], [2, 230]]);
+  const jitter = await f.connector.call('get_app_state', { app: app.input }, f.context('a', 'turn1'));
+  strict.equal(jitter.content.some(item => item.type === 'image'), false);
+  strict.equal((jitter._meta?.klaus as { computerUse: { frameGate: { reason: string } } }).computerUse.frameGate.reason, 'within-threshold');
+
+  const forced = await f.connector.call('get_app_state', { app: app.input, force_screenshot: true }, f.context('a', 'turn1'));
+  strict.equal(forced.content.some(item => item.type === 'image'), true);
+  strict.equal(forced.structuredContent?.imageOmitted, undefined);
+
+  // Desktop observation: 1st sends image, 2nd omits, force_screenshot sends image
+  const d1 = await f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1'));
+  strict.equal(d1.content.some(item => item.type === 'image'), true);
+  const d2 = await f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1'));
+  strict.equal(d2.content.some(item => item.type === 'image'), false);
+  strict.equal(d2.structuredContent?.imageOmitted, true);
+  const d3 = await f.connector.call('get_desktop_screenshot', { force_screenshot: true }, f.context('a', 'turn1'));
+  strict.equal(d3.content.some(item => item.type === 'image'), true);
+});
+
+h.test('yield soft-pause blocks writes, releases held desktop drag before pausing, and resumeTurn restores control', async () => {
+  const f = desktopFixture();
+  const ctx = f.context('a', 'turn1');
+  await f.connector.call('get_desktop_screenshot', {}, ctx);
+  await f.connector.call('desktop_drag_handle', { op: 'start', x: 0.25, y: 0.25 }, ctx);
+
+  // User yield pause must release the held left button and refuse subsequent writes
+  f.connector.pauseTurn('a', 'turn1');
+  strict.equal(f.connector.turnPaused('a', 'turn1'), true);
+  await strict.rejects(f.connector.call('desktop_drag_handle', { op: 'move_to', x: 0.75, y: 0.5 }, ctx), /user took control of the mouse or keyboard/i);
+
+  // Wait for best-effort releaseDesktopDrag to finish and verify mouse_up was sent
+  await waitFor(() => f.requests.some(r => r.method === 'desktopAction' && r.args.name === 'mouse_up'), 1000, 'mouse_up release');
+  strict.equal(f.requests.some(r => r.method === 'desktopAction' && r.args.name === 'mouse_up'), true);
+
+  // Resuming restores control in the same turn and forces next screenshot to be fresh
+  strict.equal(f.connector.resumeTurn('a').resumed, true);
+  strict.equal(f.connector.turnPaused('a', 'turn1'), false);
+  const refreshed = await f.connector.call('get_desktop_screenshot', {}, ctx);
+  strict.equal(refreshed.content.some(item => item.type === 'image'), true);
+});
+
+h.test('fastScroll dispatches deterministic native scroll for active app or desktop target', async () => {
+  const f = desktopFixture();
+  const noTarget = await f.connector.fastScroll('a', 'down', 0.8);
+  strict.equal(noTarget.ok, false);
+  strict.equal(noTarget.reason, 'no-target');
+
+  await f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1'));
+  const down = await f.connector.fastScroll('a', 'down', 1.0);
+  strict.equal(down.ok, true);
+  const lastDesktopScroll = f.requests.filter(r => r.method === 'desktopAction' && r.args.name === 'scroll').pop();
+  strict.ok(lastDesktopScroll);
+  strict.ok(Number(lastDesktopScroll!.args.delta_y) > 0, 'Windows desktop scroll down uses positive delta_y');
+
+  const up = await f.connector.fastScroll('a', 'up', 1.0);
+  strict.equal(up.ok, true);
+  const lastUp = f.requests.filter(r => r.method === 'desktopAction' && r.args.name === 'scroll').pop();
+  strict.ok(Number(lastUp!.args.delta_y) < 0, 'Windows desktop scroll up uses negative delta_y');
 });
 
 void h.finish(join(temporary, 'result.json'), 'computer-use').then(async code => {

@@ -11,16 +11,22 @@ async function until(check: () => unknown) {
   while (!check()) { if (performance.now() > end) throw Error(`Timed out: ${document.body.innerText}`); await delay() }
 }
 const root = document.getElementById('fixture-root')!
-let stored = ['LM Studio', 'Shadowrocket'], speed: 'slow' | 'medium' | 'fast' = 'fast', reads = 0, metadata = 0, writes = 0, active = 0, peak = 0, failRead = false, failWrite = false
+let stored = ['LM Studio', 'Shadowrocket'], speed: 'slow' | 'medium' | 'fast' = 'fast', yieldOnInput = true, reads = 0, metadata = 0, writes = 0, active = 0, peak = 0, failRead = false, failWrite = false
 w.currentLang = 'zh'
 w.settingsApi = { computerUse: {
-  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return { allowedApps: [...stored], pointerSpeed: speed } },
+  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } },
   listApps: async () => ({ apps: [] }),
   setPointerSpeed: async (next: 'slow' | 'medium' | 'fast') => {
     writes++; await delay(60)
     if (failWrite) throw Error('fixture-save-speed')
     speed = next
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
+  },
+  setYieldOnInput: async (next: boolean) => {
+    writes++; await delay(60)
+    if (failWrite) throw Error('fixture-save-yield')
+    yieldOnInput = next
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
   },
   appDetails: async (app: string) => {
     metadata++; active++; peak = Math.max(peak, active); await delay(40); active--
@@ -30,13 +36,13 @@ w.settingsApi = { computerUse: {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     stored = stored.filter(row => row !== app)
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
   },
   addAllowedApp: async (app: string) => {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     if (!stored.includes(app.trim())) stored.push(app.trim())
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
   },
 } }
 const rows = () => Array.from(root.querySelectorAll<HTMLElement>('[data-app]'))
@@ -60,7 +66,21 @@ async function run() {
   assert(root.textContent?.includes('loading') === false && root.querySelector('[role=status]'), 'first frame shows localized loading')
   assert(!root.textContent?.includes('暂无'), 'loading does not flash the empty state')
   await until(() => rows().length === 2)
-  assert(!root.querySelector('input,[role=switch]'), 'settings page contains no connector or other switches')
+  assert(!root.querySelector('input'), 'settings page contains no raw connector checkbox input')
+  const switches = Array.from(root.querySelectorAll<HTMLButtonElement>('[role=switch]'))
+  assert(switches.length === 1 && switches[0]?.dataset.yieldOnInput === 'true', 'settings page exposes only the yield-on-input switch')
+  const yieldSwitch = () => root.querySelector<HTMLButtonElement>('#computer-use-yield-on-input')!
+  assert(yieldSwitch().getAttribute('aria-checked') === 'true', 'yield-on-input switch defaults to on')
+  yieldSwitch().click()
+  await until(() => yieldOnInput === false && yieldSwitch().getAttribute('aria-checked') === 'false')
+  assert(true, 'yield-on-input switch persists off state')
+  failWrite = true
+  yieldSwitch().click()
+  await until(() => yieldSwitch().getAttribute('aria-checked') === 'false' && Array.from(document.querySelectorAll('.toast-root[data-tone=danger]')).length > 0)
+  failWrite = false
+  yieldSwitch().click()
+  await until(() => yieldOnInput === true && yieldSwitch().getAttribute('aria-checked') === 'true')
+  await until(() => !document.querySelector('.toast-root'))
   const speedButton = (value: string) => root.querySelector<HTMLButtonElement>(`[data-pointer-speed="${value}"]`)!
   assert(speedButton('fast').getAttribute('aria-checked') === 'true', 'pointer speed defaults to fast')
   speedButton('slow').click()

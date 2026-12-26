@@ -44,6 +44,61 @@
       padding: 12px 16px 8px;
       -webkit-app-region: drag; /* 整卡可拖动；输入行内再取消 */
     }
+    .qi-companion {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      margin-bottom: 2px;
+      border-bottom: 1px solid var(--qi-border);
+      -webkit-app-region: no-drag;
+    }
+    .qi-companion[hidden] { display: none; }
+    .qi-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--qi-fg);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .qi-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: none;
+      background: #10b981;
+    }
+    .qi-status-pill[data-status="guiding"] .qi-status-dot { background: #3b82f6; }
+    .qi-status-pill[data-status="paused"] .qi-status-dot { background: #f59e0b; }
+    .qi-companion-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+    .qi-action-btn {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--qi-border);
+      background: transparent;
+      color: var(--qi-fg);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .qi-action-btn:hover:not(:disabled) { background: rgba(128, 128, 128, 0.14); }
+    .qi-action-btn[hidden] { display: none; }
+    .qi-action-btn.is-stop { color: #dc2626; border-color: rgba(220, 38, 38, 0.3); }
+    @media (prefers-color-scheme: dark) {
+      .qi-action-btn.is-stop { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
+    }
     .qi-row { display: flex; align-items: center; gap: 10px; -webkit-app-region: no-drag; }
     .qi-logo { width: 18px; height: 18px; flex: none; opacity: 0.85; }
     .qi-logo svg { width: 100%; height: 100%; fill: var(--qi-accent); }
@@ -109,6 +164,17 @@
 </head>
 <body>
   <div class="qi-card">
+    <div id="qi-companion-bar" class="qi-companion" hidden>
+      <span id="qi-status-pill" class="qi-status-pill" data-status="controlling">
+        <span class="qi-status-dot" aria-hidden="true"></span>
+        <span id="qi-status-text">Controlling screen</span>
+      </span>
+      <div class="qi-companion-actions">
+        <button id="qi-btn-pause-resume" class="qi-action-btn" type="button">Pause</button>
+        <button id="qi-btn-clear-guides" class="qi-action-btn" type="button">Clear guides</button>
+        <button id="qi-btn-stop" class="qi-action-btn is-stop" type="button">Stop</button>
+      </div>
+    </div>
     <div class="qi-row">
       <span class="qi-logo" aria-hidden="true">
         <svg viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z"/></svg>
