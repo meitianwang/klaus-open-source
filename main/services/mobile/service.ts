@@ -83,6 +83,7 @@ export interface MobileBridgeDeps {
   composerPredictions?: Pick<ComposerPredictions, 'allocateOwnerId' | 'availability' | 'source' | 'predict' | 'cancel' | 'detachOwner'>;
   draftPolish?: Pick<DraftPolishService, 'polish' | 'cancel'>;
   botsOverview?: () => JsonObject;
+  botsBroadcastThrottleMs?: number;
   botsRequest?: (op: string, payload: JsonObject, context: MobileCallContext) => Promise<JsonObject>;
   unreadChanged?: () => void;
   isDesktopViewingSession?: (sessionId: string, remoteOrigin: boolean) => boolean;
@@ -550,6 +551,12 @@ export class MobileBridgeService {
     this.run?.relay?.resetDiagnostics();
   }
   private async stop(): Promise<void> {
+    if (this.pendingBotsBroadcast) {
+      clearTimeout(this.pendingBotsBroadcast);
+      this.pendingBotsBroadcast = undefined;
+    }
+    for (const entry of this.pendingGroupDeltas.values()) clearTimeout(entry.timer);
+    this.pendingGroupDeltas.clear();
     const run = this.run; this.run = undefined; this.resolvedDeviceName = undefined; this.permissions.clear(); this.elicitations.clear(); this.working.clear(); this.observedOwner = undefined;
     this.deps.connectionChanged?.();
     if (!run) return;
@@ -3270,18 +3277,28 @@ export class MobileBridgeService {
   noteSessionMetadata(id: string): void { this.run?.catalog?.invalidate(id); }
 
   private readonly pendingGroupDeltas = new Map<string, { timer: NodeJS.Timeout; event: JsonObject }>();
+  private pendingBotsBroadcast?: NodeJS.Timeout;
 
   notifyBotsChanged(): void {
     const run = this.run;
     if (!run || run.controller.signal.aborted || !this.deps.botsOverview) return;
     if (![...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted)) return;
-    try {
-      const overview = this.deps.botsOverview();
-      const pendingGroupApprovalCounts = this.pendingGroupApprovalCountsForOverview(overview);
-      this.broadcast(run, { type: 'bots_changed', ...overview, pendingGroupApprovalCounts }, undefined, () => true, true);
-    } catch (error) {
-      this.deps.log?.('bots_broadcast_failed', { message: error instanceof Error ? error.message : String(error) });
-    }
+    if (this.pendingBotsBroadcast) return;
+    const delayMs = this.deps.botsBroadcastThrottleMs ?? 120;
+    const timer = setTimeout(() => {
+      if (this.pendingBotsBroadcast === timer) this.pendingBotsBroadcast = undefined;
+      if (this.run !== run || run.controller.signal.aborted || !this.deps.botsOverview) return;
+      if (![...run.peers].some(peer => !peer.desktopClientId && !peer.desktopOnly && !peer.controller.signal.aborted)) return;
+      try {
+        const overview = this.deps.botsOverview();
+        const pendingGroupApprovalCounts = this.pendingGroupApprovalCountsForOverview(overview);
+        this.broadcast(run, { type: 'bots_changed', ...overview, pendingGroupApprovalCounts }, undefined, () => true, true);
+      } catch (error) {
+        this.deps.log?.('bots_broadcast_failed', { message: error instanceof Error ? error.message : String(error) });
+      }
+    }, delayMs);
+    timer.unref();
+    this.pendingBotsBroadcast = timer;
   }
 
   notifyBotGroupEvent(event: JsonObject): void {

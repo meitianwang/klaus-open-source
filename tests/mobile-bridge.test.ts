@@ -2974,6 +2974,60 @@ void (async () => {
       await stopSocket(client.socket);
     } finally { await f.close(); }
   });
+  await h.test('coalesces burst notifyBotsChanged broadcasts on trailing edge and cancels timer on close', async () => {
+    let revision = 0;
+    let overviewReadCount = 0;
+    const f = await mobileFixture({
+      botsBroadcastThrottleMs: 120,
+      botsOverview: () => {
+        overviewReadCount += 1;
+        return {
+          bots: [{ id: 'default', name: `Bot rev ${revision}`, homeSessionId: 'bot-home-1' }],
+          groups: [],
+          summaryByBotId: { default: { needsYouCount: revision, activeItemCount: revision, unseenSuggestions: 0 } },
+        };
+      },
+    });
+    try {
+      await f.enable();
+      const client = await f.connect(); await client.next('hello');
+      const received: JsonObject[] = [];
+      client.socket.on('message', raw => {
+        try {
+          const parsed = object(JSON.parse(String(raw)));
+          if (parsed.type === 'bots_changed') received.push(parsed);
+        } catch { /* ignore non-json frames */ }
+      });
+
+      // Five rapid mutations within a single throttle window must collapse into one fresh frame.
+      for (let step = 1; step <= 5; step++) {
+        revision = step;
+        f.bridge.notifyBotsChanged();
+      }
+      assert.equal(overviewReadCount, 0, 'notifyBotsChanged must defer overview serialization to trailing edge');
+      const firstFrame = await client.next('bots_changed');
+      assert.equal(overviewReadCount, 1, 'burst must read botsOverview exactly once');
+      assert.equal(object(object(firstFrame.summaryByBotId).default).needsYouCount, 5);
+      await new Promise(resolve => setTimeout(resolve, 180));
+      assert.equal(received.length, 1, 'no duplicate trailing bots_changed frames after burst flush');
+
+      // A subsequent notification after the window flushes delivers the updated overview.
+      revision = 6;
+      f.bridge.notifyBotsChanged();
+      const secondFrame = await client.next('bots_changed');
+      assert.equal(overviewReadCount, 2);
+      assert.equal(object(object(secondFrame.summaryByBotId).default).needsYouCount, 6);
+
+      // Stopping/closing the service while a throttled broadcast is pending cancels the timer cleanly.
+      const readsBeforeClose = overviewReadCount;
+      revision = 7;
+      f.bridge.notifyBotsChanged();
+      await stopSocket(client.socket);
+      await f.bridge.close();
+      await new Promise(resolve => setTimeout(resolve, 180));
+      assert.equal(overviewReadCount, readsBeforeClose, 'pending bots_changed timer must be cancelled on stop/close');
+    } finally { await f.close(); }
+  });
   await h.test('separates control-plane device endpoints from the relay WebSocket data plane and rolls back dynamically', async () => {
     const root = await mkdtemp(join(tmpdir(), 'klaus-mobile-plane-split-'));
     const controlHttpPaths: string[] = [];

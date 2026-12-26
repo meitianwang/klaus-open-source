@@ -18,7 +18,7 @@ import { MediaFiles } from '../main/services/media-files';
 import { mobileMediaPreview } from '../main/services/mobile/previews';
 import { pathInside } from '../main/services/workspaces';
 
-export async function mobileFixture(options: Pick<MobileBridgeDeps, 'appVersion' | 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'draftPolish' | 'botsOverview' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
+export async function mobileFixture(options: Pick<MobileBridgeDeps, 'appVersion' | 'sessionInterestChanged' | 'connectionChanged' | 'friendMessage' | 'friendRevoked' | 'friendConnected' | 'friendDisconnected' | 'threadRequest' | 'inlineVisualizationPreview' | 'mediaPreview' | 'diagramPreview' | 'composerPredictions' | 'draftPolish' | 'botsOverview' | 'botsBroadcastThrottleMs' | 'botsRequest' | 'unreadChanged' | 'isDesktopViewingSession' | 'suppressPushNotice' | 'suppressSessionUnread' | 'sessionTitle' | 'socketHeartbeatMs' | 'socketPongTimeoutMs' | 'log' | 'diagnosticsEnabled' | 'catalogPage' | 'catalogRow' | 'catalogVisible' | 'isGroupMemberSession' | 'ensureEngineOwner' | 'composerRetryDelaysMs'> & { acknowledgeFriendHello?: boolean } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'klaus-mobile-fixture-')));
   const attachments = new AttachmentService(new WorkspaceStore({ configRoot: root, push: () => {}, onSessionWorkdirChanged: () => {}, pickDirectory: async () => null }));
   const media = new MediaFiles(async (path, sessionId) => ['s1', 's2'].includes(sessionId) && pathInside(path, root));
@@ -88,6 +88,7 @@ export async function mobileFixture(options: Pick<MobileBridgeDeps, 'appVersion'
     composerPredictions: options.composerPredictions,
     draftPolish: options.draftPolish,
     botsOverview: options.botsOverview,
+    botsBroadcastThrottleMs: options.botsBroadcastThrottleMs,
     botsRequest: options.botsRequest,
     unreadChanged: options.unreadChanged,
     isDesktopViewingSession: options.isDesktopViewingSession,
