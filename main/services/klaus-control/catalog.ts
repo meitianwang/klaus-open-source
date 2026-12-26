@@ -1396,6 +1396,20 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "currentSession": false
       },
       {
+        "action": "setPointerSpeed",
+        "channel": "settings:computer-use:set-pointer-speed",
+        "args": "{ pointerSpeed: 'slow' | 'medium' | 'fast' } — cursor pacing preset for pointer actions",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "clearScreenGuide",
+        "channel": "settings:computer-use:clear-screen-guide",
+        "args": "{ sessionId?: string } — clears active read-only screen guide overlays",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
         "action": "addAllowedApp",
         "channel": "settings:computer-use:add-allowed-app",
         "args": "{ app: string (an app name, or a `bundle:<id>` / `name:<name>` entry for an exact match) } — remembers an app approval",

@@ -1027,7 +1027,9 @@ static BOOL IsClickThroughHostOverlay(NSDictionary *info, pid_t hostPid, pid_t h
     if (helperPid > 0 && ownerPid == helperPid) return YES;
     if (hostPid > 0 && ownerPid == hostPid) {
         NSString *title = Clean(info[(__bridge NSString *)kCGWindowName]);
-        if ([title isEqualToString:@"Klaus Computer Use"] || [title isEqualToString:@"Klaus Computer Use Cursor"]) return YES;
+        if ([title isEqualToString:@"Klaus Computer Use"]
+            || [title isEqualToString:@"Klaus Computer Use Cursor"]
+            || [title isEqualToString:@"Klaus Screen Guide"]) return YES;
     }
     return NO;
 }
@@ -1102,10 +1104,44 @@ static void VerifyPointerTarget(NSRunningApplication *app, CGWindowID expectedWi
     }
     Fail(DescribePointerObstruction(onScreen, app.processIdentifier, app.localizedName ?: @"", expectedWindowId, kCGNullWindowID, @"", Parent));
 }
-static void Mouse(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect windowBounds, CGPoint point, NSString *button, NSUInteger count, CGEventFlags flags, double duration) {
+typedef struct {
+    NSUInteger moveSteps;
+    NSUInteger moveShortSteps;
+    double moveStepDelay;
+    NSUInteger dragSteps;
+    double dragStepDelay;
+    double settleDelay;
+} KlausPointerPacing;
+static KlausPointerPacing PointerPacingForSpeed(id rawSpeed) {
+    NSString *speed = [rawSpeed isKindOfClass:NSString.class] ? [((NSString *)rawSpeed) lowercaseString] : @"fast";
+    if ([speed isEqualToString:@"slow"]) return (KlausPointerPacing){ 16, 6, 0.028, 24, 0.035, 0.18 };
+    if ([speed isEqualToString:@"medium"]) return (KlausPointerPacing){ 8, 3, 0.018, 16, 0.022, 0.14 };
+    return (KlausPointerPacing){ 0, 0, 0.0, 12, 0.010, 0.12 };
+}
+static void MovePointerSmooth(NSRunningApplication *app, CGPoint target, KlausPointerPacing pacing) {
+    if (pacing.moveSteps == 0) return;
+    CGEventRef probe = CGEventCreate(NULL);
+    if (!probe) return;
+    CGPoint start = CGEventGetLocation(probe);
+    CFRelease(probe);
+    double dx = target.x - start.x, dy = target.y - start.y;
+    double dist = hypot(dx, dy);
+    if (dist <= 1.0) return;
+    NSUInteger steps = dist < 40.0 ? pacing.moveShortSteps : pacing.moveSteps;
+    for (NSUInteger step = 1; step < steps; step++) {
+        Check();
+        double fraction = (double)step / (double)steps;
+        CGPoint point = CGPointMake(start.x + dx * fraction, start.y + dy * fraction);
+        Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, kCGMouseButtonLeft), app);
+        Pause(pacing.moveStepDelay);
+    }
+}
+static void Mouse(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect windowBounds, CGPoint point, NSString *button, NSUInteger count, CGEventFlags flags, double duration, KlausPointerPacing pacing) {
     CGMouseButton btn = [button isEqualToString:@"right"] ? kCGMouseButtonRight : [button isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
     CGEventType down = btn == kCGMouseButtonRight ? kCGEventRightMouseDown : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
     CGEventType up = btn == kCGMouseButtonRight ? kCGEventRightMouseUp : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+    VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
+    MovePointerSmooth(app, point, pacing);
     VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
     Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, btn), app);
     for (NSUInteger i = 0; i < count; i++) {
@@ -1299,6 +1335,7 @@ static NSDictionary *Action(NSDictionary *args) {
             id focused = CopyAttribute(app, kAXFocusedUIElementAttribute);
             if (!IsElement(focused) || !CFEqual((__bridge CFTypeRef)observed, (__bridge CFTypeRef)focused)) Fail(@"Focused element changed; request fresh state before typing");
         }
+        KlausPointerPacing pacing = PointerPacingForSpeed(args[@"pointerSpeed"]);
         if ([name isEqualToString:@"click"]) {
             NSString *button = Text(args[@"mouse_button"]); NSUInteger count = (NSUInteger)Numeric(args[@"click_count"], 1, 5);
             NSArray *actions = nil;
@@ -1310,7 +1347,7 @@ static NSDictionary *Action(NSDictionary *args) {
             if ([actions containsObject:(__bridge NSString *)kAXPressAction]) {
                 Foreground(running); ActionStarted = YES; AXError error = AXUIElementPerformAction(element, kAXPressAction);
                 if (error != kAXErrorActionUnsupported && error != kAXErrorNotImplemented) PostedAt = NowMs();
-                if (error == kAXErrorSuccess) { Pause(0.12); return @{@"applied": @YES}; }
+                if (error == kAXErrorSuccess) { Pause(pacing.settleDelay); return @{@"applied": @YES}; }
                 if (error != kAXErrorActionUnsupported && error != kAXErrorNotImplemented) Fail(@"Accessibility press failed; action was not retried");
                 ActionStarted = NO;
             }
@@ -1318,8 +1355,8 @@ static NSDictionary *Action(NSDictionary *args) {
             if (!CGRectContainsPoint(rect, point)) Fail(@"Element click point is outside the approved window");
             VerifyPointerTarget(running, expectedWindowId, rect, point);
             double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0.03;
-            if (args[@"key"]) HoldChord(running, Text(args[@"key"]), YES, ^(CGEventFlags flags) { Mouse(running, expectedWindowId, rect, point, button, count, flags, duration); });
-            else Mouse(running, expectedWindowId, rect, point, button, count, 0, duration);
+            if (args[@"key"]) HoldChord(running, Text(args[@"key"]), YES, ^(CGEventFlags flags) { Mouse(running, expectedWindowId, rect, point, button, count, flags, duration, pacing); });
+            else Mouse(running, expectedWindowId, rect, point, button, count, 0, duration, pacing);
         } else if ([name isEqualToString:@"perform_secondary_action"]) {
             if (!element) Fail(@"An accessibility element is required"); NSString *requested = Text(args[@"action"]);
             NSArray *actions = Describe(element, Text(args[@"element"][@"path"]), 0)[@"actions"];
@@ -1358,15 +1395,25 @@ static NSDictionary *Action(NSDictionary *args) {
             CGPoint from = InputPoint(Dict(args[@"from"]), rect), to = InputPoint(Dict(args[@"to"]), rect);
             VerifyPointerTarget(running, expectedWindowId, rect, from);
             VerifyPointerTarget(running, expectedWindowId, rect, to);
+            MovePointerSmooth(running, from, pacing);
+            VerifyPointerTarget(running, expectedWindowId, rect, from);
+            CGPoint current = from;
             Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDown, from, kCGMouseButtonLeft), running);
-            @try { for (NSUInteger i = 1; i <= 12; i++) { double fraction = i / 12.0; CGPoint point = CGPointMake(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction);
-                Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDragged, point, kCGMouseButtonLeft), running); Pause(0.01); } }
-            @finally { CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, to, kCGMouseButtonLeft); if (up) { CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, up); CFRelease(up); PostedAt = NowMs(); } }
+            @try {
+                for (NSUInteger i = 1; i <= pacing.dragSteps; i++) {
+                    Check();
+                    double fraction = (double)i / (double)pacing.dragSteps;
+                    current = CGPointMake(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction);
+                    Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDragged, current, kCGMouseButtonLeft), running);
+                    Pause(pacing.dragStepDelay);
+                }
+            }
+            @finally { CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft); if (up) { CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, up); CFRelease(up); PostedAt = NowMs(); } }
         } else if ([name isEqualToString:@"press_key"]) Keyboard(running, Text(args[@"key"]), args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0);
         else if ([name isEqualToString:@"type_text"]) Unicode(running, Text(args[@"text"]));
         else if ([name isEqualToString:@"paste"]) Paste(running, Text(args[@"text"]), Text(args[@"format"]));
         else Fail(@"Unknown native input operation");
-        Pause(0.12); return unlocked ? @{@"applied": @YES, @"autoUnlocked": @YES} : @{@"applied": @YES};
+        Pause(pacing.settleDelay); return unlocked ? @{@"applied": @YES, @"autoUnlocked": @YES} : @{@"applied": @YES};
     } @finally { CFRelease(app); }
 }
 static NSDictionary *Appshot(NSDictionary *args) {

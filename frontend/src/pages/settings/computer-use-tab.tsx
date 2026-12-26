@@ -6,17 +6,22 @@ import { SettingsPage } from './kv'
 import { StorageButton, StorageDialog } from './storage-dialog'
 import styles from './computer-use.module.css'
 
+type PointerSpeed = 'slow' | 'medium' | 'fast'
+const POINTER_SPEEDS: readonly PointerSpeed[] = ['slow', 'medium', 'fast']
 interface AppDetails { name: string; iconDataUrl?: string }
 interface InstalledApp { name: string; path: string; bundleId?: string; running?: boolean; iconDataUrl?: string }
-interface Settings { allowedApps: string[] }
+interface Settings { allowedApps: string[]; pointerSpeed: PointerSpeed }
 const api = () => (window as any).settingsApi.computerUse
 const label = (app: string) => app === 'app:self' ? 'Klaus' : app.replace(/^(bundle:|path:|name:)/, '')
 const iconSource = (value: unknown) => typeof value === 'string' && value.length < 90_000
   && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value) ? value : undefined
+function normalizePointerSpeed(value: unknown): PointerSpeed {
+  return value === 'slow' || value === 'medium' || value === 'fast' ? value : 'fast'
+}
 function settings(value: any): Settings {
   if (value?.ok === false || !Array.isArray(value?.allowedApps) || value.allowedApps.some((app: unknown) => typeof app !== 'string'))
     throw Error(value?.error || 'Invalid application settings')
-  return value
+  return { allowedApps: value.allowedApps, pointerSpeed: normalizePointerSpeed(value.pointerSpeed) }
 }
 function catalog(value: any): InstalledApp[] {
   return (Array.isArray(value?.apps) ? value.apps : []).flatMap((app: any) => typeof app?.name === 'string'
@@ -30,6 +35,8 @@ function catalog(value: any): InstalledApp[] {
 export function ComputerUseSettingsTab() {
   const t = useT()
   const [apps, setApps] = useState<string[] | null>(null), [error, setError] = useState(false)
+  const [pointerSpeed, setPointerSpeed] = useState<PointerSpeed>('fast')
+  const [speedSaving, setSpeedSaving] = useState(false)
   const [pending, setPending] = useState<string | null>(null), [saving, setSaving] = useState(false)
   const [adding, setAdding] = useState(false), [appInput, setAppInput] = useState('')
   const [addError, setAddError] = useState(false)
@@ -48,7 +55,10 @@ export function ComputerUseSettingsTab() {
     setError(false)
     try {
       const result = settings(await api().get())
-      if (alive.current && current === revision.current) setApps(result.allowedApps)
+      if (alive.current && current === revision.current) {
+        setApps(result.allowedApps)
+        setPointerSpeed(result.pointerSpeed)
+      }
     } catch { if (alive.current && current === revision.current) setError(true) }
   }, [])
   useEffect(() => {
@@ -128,6 +138,27 @@ export function ComputerUseSettingsTab() {
       if (alive.current) setAddError(true)
     } finally { locked.current = false; if (alive.current) setSaving(false) }
   }
+  const updatePointerSpeed = async (next: PointerSpeed) => {
+    if (speedSaving || next === pointerSpeed) return
+    const previous = pointerSpeed
+    setPointerSpeed(next)
+    setSpeedSaving(true)
+    revision.current++
+    try {
+      const result = await api().setPointerSpeed(next)
+      const persisted = settings(result?.ok === false ? result : result?.settings)
+      if (!alive.current) return
+      setPointerSpeed(persisted.pointerSpeed)
+      setApps(persisted.allowedApps)
+    } catch {
+      if (alive.current) {
+        setPointerSpeed(previous)
+        showToast(t('computer_use_pointer_speed_save_error'), { tone: 'danger' })
+      }
+    } finally {
+      if (alive.current) setSpeedSaving(false)
+    }
+  }
   const allowed = new Set(apps ?? [])
   const needle = query.trim().toLowerCase()
   const filtered = (installed ?? []).filter(app => !needle || app.name.toLowerCase().includes(needle)
@@ -136,6 +167,28 @@ export function ComputerUseSettingsTab() {
       || left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }))
   const firstPick = filtered.find(app => !allowed.has(`path:${app.path}`) && !allowed.has(app.name))
   return <SettingsPage title={t('computer_use_title')} subtitle={t('computer_use_settings_desc')}>
+    <section aria-labelledby="computer-use-pointer-speed-title" className={styles.section}>
+      <div className={styles.card}>
+        <div className={styles.speedRow}>
+          <div className={styles.speedCopy}>
+            <h2 id="computer-use-pointer-speed-title">{t('computer_use_pointer_speed_title')}</h2>
+            <p className={styles.speedDesc}>{t('computer_use_pointer_speed_desc')}</p>
+          </div>
+          <div className={styles.speedGroup} role="radiogroup" aria-labelledby="computer-use-pointer-speed-title">
+            {POINTER_SPEEDS.map(option => (
+              <button key={option} type="button" role="radio"
+                className={styles.speedOption}
+                data-pointer-speed={option}
+                aria-checked={pointerSpeed === option}
+                disabled={apps === null || error || speedSaving}
+                onClick={() => void updatePointerSpeed(option)}>
+                {t(`computer_use_pointer_speed_${option}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
     <section aria-labelledby="computer-use-apps-title" className={styles.section}>
       <div className={styles.sectionHeader}>
         <h2 id="computer-use-apps-title" ref={heading} tabIndex={-1}>{t('computer_use_apps_title')}</h2>

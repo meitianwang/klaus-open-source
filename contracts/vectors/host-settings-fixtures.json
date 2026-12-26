@@ -8,7 +8,9 @@
       {
         "computer_use.allowed_apps": "[\"Notes\",\"Safari\"]",
         "computer_use.denied_apps": "[\"Terminal\"]"
-      }
+      },
+      { "computer_use.pointer_speed": "slow" },
+      { "computer_use.pointer_speed": "invalid-speed" }
     ],
     "mutations": [
       { "op": "setEnabled", "value": false },
@@ -19,7 +21,8 @@
           "allowedApps": ["Notes", "  Notes ", "Mail", ""],
           "deniedApps": ["Terminal"]
         }
-      }
+      },
+      { "op": "setPointerSpeed", "value": "medium" }
     ],
     "mutationSeed": {}
   },

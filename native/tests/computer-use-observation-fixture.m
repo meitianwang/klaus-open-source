@@ -76,6 +76,7 @@ int main(void) {
 
         NSDictionary *cuBorder = DetailedInfo(700, 901, 1000, bounds, YES, @"Klaus", @"Klaus Computer Use");
         NSDictionary *cuCursor = DetailedInfo(700, 902, 1000, bounds, YES, @"Klaus", @"Klaus Computer Use Cursor");
+        NSDictionary *cuGuide = DetailedInfo(700, 905, 1000, bounds, YES, @"Klaus", @"Klaus Screen Guide");
         NSDictionary *cuPip = DetailedInfo(700, 903, 1000, bounds, YES, @"Klaus", @"KlausPIPPanel");
         NSDictionary *helperWin = DetailedInfo(701, 904, 1000, bounds, YES, @"klaus-computer-use-helper", @"");
         NSDictionary *finderWin = DetailedInfo(800, 412, 0, bounds, YES, @"Finder", @"Downloads");
@@ -85,9 +86,21 @@ int main(void) {
         NSDictionary *dockWin = DetailedInfo(802, 416, 20, bounds, YES, @"Dock", @"Dock");
         Expect(IsClickThroughHostOverlay(cuBorder, 700, 701));
         Expect(IsClickThroughHostOverlay(cuCursor, 700, 701));
+        Expect(IsClickThroughHostOverlay(cuGuide, 700, 701));
         Expect(IsClickThroughHostOverlay(helperWin, 700, 701));
         Expect(!IsClickThroughHostOverlay(cuPip, 700, 701));
         Expect(!IsClickThroughHostOverlay(finderWin, 700, 701));
+
+        KlausPointerPacing fastPacing = PointerPacingForSpeed(@"fast");
+        KlausPointerPacing defaultPacing = PointerPacingForSpeed(nil);
+        KlausPointerPacing unknownPacing = PointerPacingForSpeed(@"turbo");
+        KlausPointerPacing mediumPacing = PointerPacingForSpeed(@"medium");
+        KlausPointerPacing slowPacing = PointerPacingForSpeed(@"slow");
+        Expect(fastPacing.moveSteps == 0 && fastPacing.dragSteps == 12 && fabs(fastPacing.settleDelay - 0.12) < 0.001);
+        Expect(defaultPacing.moveSteps == 0 && defaultPacing.dragSteps == 12);
+        Expect(unknownPacing.moveSteps == 0 && unknownPacing.dragSteps == 12);
+        Expect(mediumPacing.moveSteps == 8 && mediumPacing.moveShortSteps == 3 && mediumPacing.dragSteps == 16 && fabs(mediumPacing.settleDelay - 0.14) < 0.001);
+        Expect(slowPacing.moveSteps == 16 && slowPacing.moveShortSteps == 6 && slowPacing.dragSteps == 24 && fabs(slowPacing.settleDelay - 0.18) < 0.001);
 
         NSArray *hitWindows = @[cuBorder, cuPip, finderWin, floatingWin, sameAppModal, sameAppUntitled, dockWin];
         Expect([DescribePointerObstruction(hitWindows, 11, @"Fixture", 101, 412, @"com.apple.finder", 700)

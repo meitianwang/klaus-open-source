@@ -18,6 +18,7 @@ import type { ComputerUseBackend } from '../services/computer-use/types';
 import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
 import { ComputerUseEscapeWatcher } from '../services/computer-use/escape-watch';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
+import { ScreenGuideService } from '../services/computer-use/screen-guide';
 import { storeBytes } from '../services/media';
 import { HostMcpServer, type HostMcpCallContext } from '../services/mcp/host-server';
 import { RecordingConnector, RECORDING_TOOLS } from '../services/recording/connector';
@@ -26,6 +27,7 @@ import { RecordingService, type RecordingEnded } from '../services/recording/ser
 import type { PipService } from '../services/pip';
 import { RecorderPanel } from './recorder-panel';
 import { ComputerUseOverlay } from './computer-use-overlay';
+import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 
 export interface ComputerUseRuntimeDependencies {
@@ -95,7 +97,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const recordingConnector = new RecordingConnector(recording);
   const audio = new ComputerUseAudioRecorder({ command: deps.command, root: join(deps.configRoot, 'computer-use-audio'),
     available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
+  const screenGuideOverlay = new ScreenGuideOverlay({
+    log: message => deps.log('screen-guide-overlay', message),
+    onDisplayTopologyChanged: () => { screenGuide.clearAll(); },
+  });
+  const screenGuide = new ScreenGuideService({
+    displays: () => screenGuideOverlay.displays(),
+    convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
+    onChange: (annotations, nowMs) => screenGuideOverlay.render(annotations, nowMs),
+  });
   const connector = new ComputerUseConnector({ policy, backend,
+    screenGuide,
+    screenGuideCoordinateSpace: process.platform === 'win32' ? 'physical' : 'logical',
     // The full-desktop surface stitches every visible display and drives global
     // input; only the Windows native helper implements it.
     desktopAvailable: process.platform === 'win32',
@@ -131,11 +144,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => backend.availability().available,
     log: message => deps.log('computer-use-escape', message),
     onEscape: (sessionId, turnId) => {
+      screenGuide.clearAll();
       connector.stopTurn(sessionId, turnId);
       overlayOwner = undefined; overlay.hide();
       void escapeWatcher.stop();
     },
-    onIdleStop: sessionId => hideOverlayFor(sessionId) });
+    onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   // A second single-slot watcher, armed only after this session actually
   // auto-unlocked the screen: physical keyboard or mouse input during that
   // unlock re-locks natively and pauses the attributed turn.
@@ -143,11 +157,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => process.platform === 'darwin' && backend.availability().available,
     log: message => deps.log('computer-use-locked', message),
     onPhysicalInput: (sessionId, turnId, relocked) => {
+      screenGuide.clearAll();
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
       overlayOwner = undefined; overlay.hide();
       void lockedUseWatcher.stop();
     },
-    onIdleStop: sessionId => hideOverlayFor(sessionId) });
+    onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   const recordingNames = new Set(RECORDING_TOOLS.map(tool => tool.name));
   const mcp = new HostMcpServer({ name: 'computer-use', currentTurn: deps.currentTurn,
     onElicitationCancelled: (sessionId, requestId) => deps.onElicitationCancelled?.(sessionId, requestId),
@@ -185,6 +200,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (recordingNames.has(name)) throw new Error('Friend tasks cannot record computer activity');
     }
     if (recordingNames.has(name)) return recordingConnector.call(name, args, context);
+    // Read-only screen guide overlays never inject input and must not trigger
+    // the active-control banner. Any already-armed Escape watch still clears
+    // them immediately through onEscape and connector.stopTurn.
+    if (name === 'show_screen_guide' || name === 'clear_screen_guide') {
+      return connector.call(name, args, context);
+    }
     // The in-use banner and the physical-stop watch share the turn's lifetime; an
     // Escape-stopped turn must not re-arm either.
     if (!connector.turnStopped(context.sessionId, context.turnId)) {
@@ -239,13 +260,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }, async selector => {
     try { return await appDetails.get(selector) as unknown as Json; }
     catch { return { name: selector === 'app:self' ? app.getName() : selector.replace(/^(bundle:|path:|name:)/, '') }; }
-  });
+  }, sessionId => (sessionId ? screenGuide.clearSession(sessionId) : screenGuide.clearAll()));
   registerRecordingHandlers(registry, panel);
 
   async function releaseSession(id: string): Promise<void> {
     const owner = owners.get(id); if (!owner) return;
     if (owner.closing) return owner.closing;
     owner.retiring = true; turns.delete(id);
+    screenGuide.clearSession(id);
     escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); hideOverlayFor(id);
     const native = connector.closeSession(id), recorded = recording.stopSession(id), transport = mcp.releaseSession(id), audioRelease = audio.release(id);
     const work = (async () => {
@@ -309,6 +331,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           if (prior && prior !== turn) mcp.cancelTurn(id, prior); turns.set(id, turn);
         } else if (event.type === 'done' || event.type === 'interrupted' || (event.type === 'api_error' && event.terminal === true)) {
           if (turn) mcp.cancelTurn(id, turn); turns.delete(id);
+          screenGuide.clearSession(id);
           escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); hideOverlayFor(id);
         }
       }
@@ -321,6 +344,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close()]);
+        screenGuide.destroy();
+        screenGuideOverlay.destroy();
         overlay.destroy();
         const errors = [...results, ...reports].flatMap(result => result.status === 'rejected' ? [result.reason] : []);
         for (const error of errors) deps.log('computer-use-shutdown', String(error));

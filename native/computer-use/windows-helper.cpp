@@ -429,13 +429,60 @@ static void MouseButtons(const std::wstring& button,DWORD& down,DWORD& up) {
     down=MOUSEEVENTF_LEFTDOWN;up=MOUSEEVENTF_LEFTUP;
     if(button==L"right"){down=MOUSEEVENTF_RIGHTDOWN;up=MOUSEEVENTF_RIGHTUP;}else if(button==L"middle"){down=MOUSEEVENTF_MIDDLEDOWN;up=MOUSEEVENTF_MIDDLEUP;}else if(button!=L"left")Fail("Unsupported mouse button");
 }
-static void MouseClicks(const std::function<void()>& verify,POINT point,const std::wstring& button,int count) {
+struct PointerPacing {
+    int moveSteps;
+    int moveShortSteps;
+    int moveStepDelayMs;
+    int dragSteps;
+    int dragStepDelayMs;
+    int settleDelayMs;
+};
+static PointerPacing PointerPacingFromArgs(const JsonObject& args) {
+    std::wstring speed = L"fast";
+    if (args.HasKey(L"pointerSpeed")) {
+        auto value = args.GetNamedValue(L"pointerSpeed", JsonValue::CreateNullValue());
+        if (value.ValueType() == JsonValueType::String) {
+            speed = value.GetString().c_str();
+            for (auto& ch : speed) ch = static_cast<wchar_t>(towlower(ch));
+        }
+    }
+    if (speed == L"slow") return PointerPacing{ 16, 6, 28, 24, 35, 180 };
+    if (speed == L"medium") return PointerPacing{ 8, 3, 18, 16, 22, 140 };
+    return PointerPacing{ 0, 0, 0, 10, 15, 120 };
+}
+static void MovePointerSmooth(const std::function<void()>& verify, POINT target, const PointerPacing& pacing) {
+    if (pacing.moveSteps <= 0) return;
+    POINT start{};
+    if (!GetCursorPos(&start)) return;
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw < 2 || vh < 2) return;
+    if (start.x < vx || start.y < vy || start.x >= vx + vw || start.y >= vy + vh) return;
+    double dx = static_cast<double>(target.x - start.x), dy = static_cast<double>(target.y - start.y);
+    double dist = std::hypot(dx, dy);
+    if (dist <= 1.0) return;
+    int steps = dist < 40.0 ? pacing.moveShortSteps : pacing.moveSteps;
+    for (int step = 1; step < steps; step++) {
+        Check();
+        if (verify) verify();
+        double fraction = static_cast<double>(step) / static_cast<double>(steps);
+        POINT point{
+            start.x + static_cast<LONG>(std::lround(dx * fraction)),
+            start.y + static_cast<LONG>(std::lround(dy * fraction)),
+        };
+        std::vector<INPUT> move{ Pointer(point, MOUSEEVENTF_MOVE) };
+        Send(move);
+        Pause(pacing.moveStepDelayMs);
+    }
+}
+static void MouseClicks(const std::function<void()>& verify,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
     DWORD down,up;MouseButtons(button,down,up);
+    MovePointerSmooth(verify,point,pacing);
     for(int i=0;i<count;i++){verify();UINT accepted=0;std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,down),Pointer(point,up)};
         Cleanup cleanup{[&]{if(accepted==2){std::vector<INPUT> release{Pointer(point,up)};Send(release,true);}}};Send(events,false,&accepted);Pause(50);}
 }
-static void Mouse(HWND window,DWORD pid,POINT point,const std::wstring& button,int count) {
-    GuardNoMouseHeld();PointerTarget(window,pid,point);MouseClicks([&]{PointerTarget(window,pid,point);},point,button,count);
+static void Mouse(HWND window,DWORD pid,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
+    GuardNoMouseHeld();PointerTarget(window,pid,point);MouseClicks([&]{PointerTarget(window,pid,point);},point,button,count,pacing);
 }
 static bool Extended(WORD key) { return key==VK_LEFT||key==VK_RIGHT||key==VK_UP||key==VK_DOWN||key==VK_HOME||key==VK_END||key==VK_PRIOR||key==VK_NEXT||key==VK_DELETE||key==VK_LWIN; }
 static WORD KeyCode(const std::wstring& name) {
@@ -624,7 +671,7 @@ static JsonObject Action(const JsonObject& args) {
         auto invoke=element?Pattern<IUIAutomationInvokePattern>(element.get(),UIA_InvokePatternId):com_ptr<IUIAutomationInvokePattern>{};
         if(invoke&&count==1&&button==L"left"){Foreground(window,pid);Require(invoke->Invoke(),"Native Invoke failed; action was not retried");postedAt=Now();}
         else{POINT point{};if(element){RECT r{};Require(element->get_CurrentBoundingRectangle(&r),"Element bounds are unavailable");point={(r.left+r.right)/2,(r.top+r.bottom)/2};if(!PtInRect(&bounds,point))Fail("Element is outside the approved window");}
-            else point=Point(args.GetNamedObject(L"point"),bounds);Mouse(window,pid,point,button,count);}
+            else point=Point(args.GetNamedObject(L"point"),bounds);Mouse(window,pid,point,button,count,PointerPacingFromArgs(args));}
     }else if(name==L"perform_secondary_action"){if(!element)Fail("An accessibility element is required");Foreground(window,pid);Secondary(element.get(),Text(args,L"action",512));postedAt=Now();
     }else if(name==L"set_value"){
         if(!element)Fail("An accessibility element is required");auto pattern=Pattern<IUIAutomationValuePattern>(element.get(),UIA_ValuePatternId);BOOL readonly=TRUE;
@@ -649,12 +696,14 @@ static JsonObject Action(const JsonObject& args) {
             std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,direction==L"left"||direction==L"right"?MOUSEEVENTF_HWHEEL:MOUSEEVENTF_WHEEL,static_cast<DWORD>(delta))};Send(events);}
     }else if(name==L"drag"){
         GuardNoMouseHeld();
+        auto pacing=PointerPacingFromArgs(args);
         POINT from=Point(args.GetNamedObject(L"from"),bounds),to=Point(args.GetNamedObject(L"to"),bounds);PointerTarget(window,pid,from);PointerTarget(window,pid,to);
+        MovePointerSmooth([&]{Presence(args);PointerTarget(window,pid,from);},from,pacing);
         POINT current=from;UINT accepted=0;Cleanup release{[&]{if(accepted==2){std::vector<INPUT> input{Pointer(current,MOUSEEVENTF_LEFTUP)};Send(input,true);}}};
         std::vector<INPUT> begin{Pointer(from,MOUSEEVENTF_MOVE),Pointer(from,MOUSEEVENTF_LEFTDOWN)};Send(begin,false,&accepted);
-        for(int i=1;i<=10;i++){Presence(args);Foreground(window,pid);current={from.x+(to.x-from.x)*i/10,from.y+(to.y-from.y)*i/10};PointerTarget(window,pid,current);std::vector<INPUT> move{Pointer(current,MOUSEEVENTF_MOVE)};Send(move);Pause(15);}
+        for(int i=1;i<=pacing.dragSteps;i++){Check();Presence(args);Foreground(window,pid);current={from.x+(to.x-from.x)*i/pacing.dragSteps,from.y+(to.y-from.y)*i/pacing.dragSteps};PointerTarget(window,pid,current);std::vector<INPUT> move{Pointer(current,MOUSEEVENTF_MOVE)};Send(move);Pause(pacing.dragStepDelayMs);}
     }else Fail("Unknown Computer Use input operation");
-    Pause(120);JsonObject result;result.Insert(L"applied",B(true));return result;
+    Pause(PointerPacingFromArgs(args).settleDelayMs);JsonObject result;result.Insert(L"applied",B(true));return result;
 }
 // Long-lived escape watch: reports the physical Escape key as framed stdout
 // events until the host stops it. Input this helper posts itself carries the
@@ -842,12 +891,14 @@ static JsonObject DesktopState() {
 static JsonObject DesktopAction(const JsonObject& args) {
     auto name=Text(args,L"name");
     if(name!=L"mouse_up")Presence(args);
+    auto pacing=PointerPacingFromArgs(args);
     if(name==L"click"){
         DesktopIdentity(args);GuardNoMouseHeld();POINT point=DesktopPoint(args);
         auto button=args.HasKey(L"mouse_button")?Text(args,L"mouse_button"):std::wstring(L"left");
-        MouseClicks([]{},point,button,static_cast<int>(Number(args,L"click_count",1,3)));
+        MouseClicks([&]{Presence(args);},point,button,static_cast<int>(Number(args,L"click_count",1,3)),pacing);
     }else if(name==L"move"){
         DesktopIdentity(args);POINT point=DesktopPoint(args);
+        MovePointerSmooth([&]{Presence(args);},point,pacing);
         std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE)};Send(events);
     }else if(name==L"scroll"){
         DesktopIdentity(args);POINT point=DesktopPoint(args);LONG deltaX=0,deltaY=0;
@@ -875,13 +926,15 @@ static JsonObject DesktopAction(const JsonObject& args) {
             auto entry=path.GetObjectAt(index);
             if(entry.ValueType()!=JsonValueType::Object)Fail("Each drag path entry needs x and y coordinates");
             points.push_back(DesktopPoint(entry.GetObject()));}
+        MovePointerSmooth([&]{Presence(args);},points.front(),pacing);
         POINT current=points.front();UINT accepted=0;
         Cleanup release{[&]{if(accepted==2){std::vector<INPUT> input{Pointer(current,MOUSEEVENTF_LEFTUP)};Send(input,true);}}};
         std::vector<INPUT> begin{Pointer(points.front(),MOUSEEVENTF_MOVE),Pointer(points.front(),MOUSEEVENTF_LEFTDOWN)};Send(begin,false,&accepted);
-        for(size_t i=1;i<points.size();i++)for(int step=1;step<=10;step++){
+        for(size_t i=1;i<points.size();i++)for(int step=1;step<=pacing.dragSteps;step++){
+            Check();
             Presence(args);
-            current={points[i-1].x+(points[i].x-points[i-1].x)*step/10,points[i-1].y+(points[i].y-points[i-1].y)*step/10};
-            std::vector<INPUT> move{Pointer(current,MOUSEEVENTF_MOVE)};Send(move);Pause(15);}
+            current={points[i-1].x+(points[i].x-points[i-1].x)*step/pacing.dragSteps,points[i-1].y+(points[i].y-points[i-1].y)*step/pacing.dragSteps};
+            std::vector<INPUT> move{Pointer(current,MOUSEEVENTF_MOVE)};Send(move);Pause(pacing.dragStepDelayMs);}
     }else if(name==L"mouse_down"){
         DesktopIdentity(args);GuardNoMouseHeld();POINT point=DesktopPoint(args);
         std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,MOUSEEVENTF_LEFTDOWN)};Send(events);
@@ -892,7 +945,7 @@ static JsonObject DesktopAction(const JsonObject& args) {
         POINT point=DesktopPoint(args);
         std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,MOUSEEVENTF_LEFTUP)};Send(events);
     }else Fail("Unknown desktop input operation");
-    Pause(120);JsonObject result;result.Insert(L"applied",B(true));return result;
+    Pause(pacing.settleDelayMs);JsonObject result;result.Insert(L"applied",B(true));return result;
 }
 static JsonObject ListApps() {
     JsonArray apps;std::set<DWORD> seen;for(const auto& window:AppWindows())if(seen.insert(window.pid).second){auto value=Identity(window.path,BaseName(window.path),window.pid);value.Insert(L"running",B(true));apps.Append(value);if(apps.Size()>=80)break;}

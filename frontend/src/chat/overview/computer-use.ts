@@ -41,6 +41,10 @@ function openHideMenu(trigger: HTMLButtonElement, sessionId: string): void {
   menu.setAttribute('data-pip-obstacle', 'visibility-menu')
   trigger.setAttribute('aria-expanded', 'true')
   trigger.setAttribute('aria-controls', menu.id)
+  const hint = document.createElement('div')
+  hint.className = styles['menu-hint']
+  hint.textContent = tt('computer_use_pip_hide_hint')
+  menu.appendChild(hint)
   const buttons = (['task', 'all'] as const).map(scope => {
     const button = document.createElement('button')
     button.type = 'button'
@@ -102,7 +106,7 @@ export function renderComputerUseSection(): void {
   const active = pipTaskActive(state, sessionId) && !browserPanelHidesPip()
   const shown = pipTaskShown(state, sessionId)
   const error = computerUsePipError()
-  const key = JSON.stringify([sessionId, active, shown, error, tt('computer_use_pip_label')])
+  const key = JSON.stringify([sessionId, active, shown, error, tt('computer_use_pip_label'), tt('screen_guide_clear_label')])
   if (body.dataset.renderKey === key) return
   body.dataset.renderKey = key
   disposeMenu?.()
@@ -135,6 +139,21 @@ export function renderComputerUseSection(): void {
   }
   row.append(leading, label, action)
   body.appendChild(row)
+  const footer = document.createElement('div')
+  footer.className = styles.footer
+  const stopHint = document.createElement('span')
+  stopHint.className = styles.hint
+  stopHint.textContent = tt('computer_use_stop_task_hint')
+  const clearGuide = document.createElement('button')
+  clearGuide.type = 'button'
+  clearGuide.className = styles.action
+  clearGuide.dataset.computerUseAction = 'clear-screen-guide'
+  clearGuide.textContent = tt('screen_guide_clear_label')
+  clearGuide.addEventListener('click', () => {
+    void (window as any).settingsApi?.computerUse?.clearScreenGuide?.(sessionId)
+  })
+  footer.append(stopHint, clearGuide)
+  body.appendChild(footer)
   if (error) {
     const notice = document.createElement('div')
     notice.className = styles.error

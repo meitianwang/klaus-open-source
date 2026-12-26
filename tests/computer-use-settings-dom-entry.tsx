@@ -11,10 +11,17 @@ async function until(check: () => unknown) {
   while (!check()) { if (performance.now() > end) throw Error(`Timed out: ${document.body.innerText}`); await delay() }
 }
 const root = document.getElementById('fixture-root')!
-let stored = ['LM Studio', 'Shadowrocket'], reads = 0, metadata = 0, writes = 0, active = 0, peak = 0, failRead = false, failWrite = false
+let stored = ['LM Studio', 'Shadowrocket'], speed: 'slow' | 'medium' | 'fast' = 'fast', reads = 0, metadata = 0, writes = 0, active = 0, peak = 0, failRead = false, failWrite = false
 w.currentLang = 'zh'
 w.settingsApi = { computerUse: {
-  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return { allowedApps: [...stored] } },
+  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return { allowedApps: [...stored], pointerSpeed: speed } },
+  listApps: async () => ({ apps: [] }),
+  setPointerSpeed: async (next: 'slow' | 'medium' | 'fast') => {
+    writes++; await delay(60)
+    if (failWrite) throw Error('fixture-save-speed')
+    speed = next
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
+  },
   appDetails: async (app: string) => {
     metadata++; active++; peak = Math.max(peak, active); await delay(40); active--
     return { name: app }
@@ -23,13 +30,13 @@ w.settingsApi = { computerUse: {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     stored = stored.filter(row => row !== app)
-    return { ok: true, settings: { allowedApps: [...stored] } }
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
   },
   addAllowedApp: async (app: string) => {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     if (!stored.includes(app.trim())) stored.push(app.trim())
-    return { ok: true, settings: { allowedApps: [...stored] } }
+    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed } }
   },
 } }
 const rows = () => Array.from(root.querySelectorAll<HTMLElement>('[data-app]'))
@@ -42,6 +49,11 @@ function inputApp(value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
+async function openManualInput() {
+  const toggle = Array.from(document.querySelectorAll<HTMLButtonElement>('dialog button')).find(node => node.textContent?.includes('手动'))
+  toggle?.click()
+  await until(() => document.getElementById('computer-use-app-input'))
+}
 function mount() { mountSettingsTab(root, <ComputerUseSettingsTab />) }
 async function run() {
   mount()
@@ -49,6 +61,19 @@ async function run() {
   assert(!root.textContent?.includes('暂无'), 'loading does not flash the empty state')
   await until(() => rows().length === 2)
   assert(!root.querySelector('input,[role=switch]'), 'settings page contains no connector or other switches')
+  const speedButton = (value: string) => root.querySelector<HTMLButtonElement>(`[data-pointer-speed="${value}"]`)!
+  assert(speedButton('fast').getAttribute('aria-checked') === 'true', 'pointer speed defaults to fast')
+  speedButton('slow').click()
+  await until(() => speed === 'slow' && speedButton('slow').getAttribute('aria-checked') === 'true')
+  assert(true, 'pointer speed persists slow selection')
+  failWrite = true
+  speedButton('medium').click()
+  await until(() => speedButton('slow').getAttribute('aria-checked') === 'true' && Array.from(document.querySelectorAll('.toast-root[data-tone=danger]')).length > 0)
+  failWrite = false
+  speedButton('fast').click()
+  await until(() => speed === 'fast' && speedButton('fast').getAttribute('aria-checked') === 'true')
+  await until(() => !document.querySelector('.toast-root'))
+  writes = 0
   assert(root.querySelectorAll('[data-app] button').length === 2, 'rows offer only removal')
   assert(!root.querySelector('[title],[data-klaus-tip]'), 'list does not add hover tooltips')
   const rect = rows()[0]!.getBoundingClientRect()
@@ -85,7 +110,8 @@ async function run() {
   assert(true, 'failed initial reads can be retried')
   addButton().focus(); addButton().click()
   await until(() => document.querySelector('dialog[open]'))
-  assert(document.activeElement?.id === 'computer-use-app-input', 'add dialog focuses the labeled application field')
+  assert(document.activeElement?.getAttribute('type') === 'search', 'add dialog focuses the search field')
+  await openManualInput()
   assert(submitAdd().disabled, 'empty application input cannot be submitted')
   const beforeCancel = writes
   inputApp('Electron'); await delay()
@@ -94,6 +120,7 @@ async function run() {
   assert(writes === beforeCancel && stored.length === 0, 'cancelling add leaves saved applications unchanged')
   assert(document.activeElement === addButton(), 'cancelling add returns focus to its entry')
   addButton().click(); await until(() => document.querySelector('dialog[open]'))
+  await openManualInput()
   inputApp('Electron'); await delay(); failWrite = true
   const beforeAdd = writes
   submitAdd().click(); submitAdd().click()
@@ -106,6 +133,7 @@ async function run() {
   assert(stored[0] === 'Electron', 'submitting the add form persists the application before displaying it')
   assert(Array.from(document.querySelectorAll('.toast-root[data-tone=success]')).some(node => node.textContent?.includes('已添加')), 'successful add reports persistence')
   addButton().click(); await until(() => document.querySelector('dialog[open]'))
+  await openManualInput()
   inputApp('Electron'); await delay(); submitAdd().click()
   await until(() => !document.querySelector('dialog'))
   assert(rows().length === 1 && stored.length === 1, 'adding a saved application preserves a single entry')

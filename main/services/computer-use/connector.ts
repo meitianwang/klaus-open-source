@@ -6,6 +6,14 @@ import { actionLabel, stateText } from './format';
 import { COMPUTER_USE_TOOLS } from './tools';
 import type { CapturedAudio } from './audio';
 import { normalizeKeyChord } from './keys';
+import {
+  mapAppScreenshotPoint,
+  mapDesktopScreenshotPoint,
+  type ScreenGuideAnchor,
+  type ScreenGuideClearResult,
+  type ScreenGuideCoordinateSpace,
+  type ScreenGuideShowResult,
+} from './screen-guide';
 import { appIdentity, deadline, number, object, sameApp, string, type AppIdentity, type AppSnapshot, type Bounds,
   type ComputerUseBackend, type ComputerUseContext, type ComputerUseResult, type DesktopSnapshot, type Element,
   type NativeRequest, type Row } from './types';
@@ -26,6 +34,9 @@ interface Owner {
   /** Single-slot cache of the latest full-desktop observation geometry and identity. */
   desktop?: { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number };
     virtualBounds: Bounds; source: { width: number; height: number } };
+  /** Most recently captured app key and capture kind for anchoring read-only screen guides. */
+  lastAppKey?: string;
+  lastCaptureKind?: 'app' | 'desktop';
   /** Left-button drag held across calls; x and y are physical desktop pixels. */
   desktopDrag?: { dragging: boolean; x: number; y: number };
   /** Sticky after a failed drag cleanup: the desktop input surface stays closed. */
@@ -35,9 +46,18 @@ interface Owner {
   /** Verbatim refusal wording of a stopped turn; absent means the Escape stop wording. */
   stopMessage?: string;
 }
+export interface ScreenGuideConnectorBridge {
+  show(sessionId: string, args: Row, anchor: ScreenGuideAnchor): ScreenGuideShowResult;
+  clear(sessionId: string, args: Row): ScreenGuideClearResult;
+  clearSession(sessionId: string): void;
+}
 export interface ComputerUseDependencies {
   policy: ComputerUsePolicyService; backend: ComputerUseBackend;
   saveScreenshot(data: string, mimeType: string): string;
+  /** Read-only click-through screen guide service; undefined disables guide rendering. */
+  screenGuide?: ScreenGuideConnectorBridge;
+  /** Coordinate space of window captures for screen guide anchoring. */
+  screenGuideCoordinateSpace?: ScreenGuideCoordinateSpace;
   /** The full-desktop surface exists only where the native helper stitches displays; undefined elsewhere. */
   desktopAvailable?: boolean;
   /** Platform-specific wording a physical Escape stop delivers to the model. */
@@ -63,6 +83,7 @@ export interface ComputerUseDependencies {
 const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'select_text', 'scroll', 'drag', 'press_key', 'type_text', 'paste']);
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
   'desktop_type_text', 'desktop_press_key', 'desktop_paste']);
+const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
 const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on Windows';
 const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn before sending input';
 const DESKTOP_IDENTITY_REQUIRED = 'Desktop input needs a foreground application; focus one and call get_desktop_screenshot again';
@@ -194,8 +215,7 @@ export function validateAction(name: string, args: Row): Row {
 function coordinates(state: AppSnapshot, x: unknown, y: unknown): { x: number; y: number } {
   const px = number(x, 'screenshot x', 0, state.screenshot.width - Number.EPSILON * state.screenshot.width);
   const py = number(y, 'screenshot y', 0, state.screenshot.height - Number.EPSILON * state.screenshot.height);
-  const image = state.screenshot.bounds ?? state.bounds;
-  return { x: image.x + px / state.screenshot.width * image.width, y: image.y + py / state.screenshot.height * image.height };
+  return mapAppScreenshotPoint(state, px, py);
 }
 /**
  * Validates one stitched full-desktop observation. The encoded frame must agree with
@@ -268,8 +288,7 @@ function desktopActionValues(name: string, action: Row, cached: DesktopCache): R
   const map = (x: unknown, y: unknown) => {
     const px = number(x, 'desktop screenshot x', 0, cached.screenshot.width - Number.EPSILON * cached.screenshot.width);
     const py = number(y, 'desktop screenshot y', 0, cached.screenshot.height - Number.EPSILON * cached.screenshot.height);
-    return { x: cached.virtualBounds.x + px / cached.screenshot.width * cached.source.width,
-      y: cached.virtualBounds.y + py / cached.screenshot.height * cached.source.height };
+    return mapDesktopScreenshotPoint(cached, px, py);
   };
   const point = () => map(action.x, action.y);
   switch (name) {
@@ -351,6 +370,75 @@ export class ComputerUseConnector {
       // A physical Escape stop refuses the rest of this turn; the next turn starts clean.
       if (owner.escStopped === turnId) throw new Error(owner.stopMessage ?? this.escapeStopMessage());
       if (restricted) this.deps.policy.guardSession(context.sessionId);
+      if (guideTools.has(name)) {
+        const guide = this.deps.screenGuide;
+        if (!guide) throw new Error('Screen guide overlay is unavailable on this computer');
+        const settings = this.deps.policy.sessionSettings(context.sessionId);
+        if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
+        if (name === 'clear_screen_guide') {
+          const cleared = guide.clear(context.sessionId, args);
+          return {
+            content: [{ type: 'text', text: cleared.text }],
+            structuredContent: { clearedCount: cleared.clearedCount, remainingCount: cleared.remainingCount },
+          };
+        }
+        const sourceArg = args.source;
+        if (sourceArg !== undefined && sourceArg !== 'app' && sourceArg !== 'desktop') {
+          throw new Error('Invalid screen guide source: expected app or desktop');
+        }
+        const appArg = args.app === undefined ? undefined : string(args.app, 'app', 4096).trim();
+        const findAppSnapshot = (): AppSnapshot | undefined => {
+          const turnEntries = [...owner.states.entries()].filter(([, entry]) => entry.turnId === turnId);
+          if (!turnEntries.length) return undefined;
+          if (appArg) {
+            const needle = appArg.toLowerCase();
+            const bareBundle = needle.replace(/^bundle:/, '');
+            const matched = turnEntries.find(([, entry]) => {
+              const app = entry.snapshot.app;
+              return app.input.toLowerCase() === needle
+                || app.name.toLowerCase() === needle
+                || app.path.toLowerCase() === needle
+                || (typeof app.bundleId === 'string' && (app.bundleId.toLowerCase() === needle || app.bundleId.toLowerCase() === bareBundle));
+            });
+            return matched?.[1].snapshot;
+          }
+          if (owner.lastAppKey) {
+            const latest = owner.states.get(owner.lastAppKey);
+            if (latest && latest.turnId === turnId) return latest.snapshot;
+          }
+          return turnEntries[turnEntries.length - 1]![1].snapshot;
+        };
+        const currentDesktop = owner.desktop && owner.desktop.turnId === turnId ? owner.desktop : undefined;
+        const currentApp = findAppSnapshot();
+        const chosenSource: 'app' | 'desktop' = sourceArg
+          ?? (appArg ? 'app'
+            : (this.deps.desktopAvailable && currentDesktop && (!currentApp || owner.lastCaptureKind === 'desktop') ? 'desktop' : 'app'));
+        let anchor: ScreenGuideAnchor;
+        if (chosenSource === 'desktop') {
+          if (!this.deps.desktopAvailable) throw new Error(DESKTOP_PLATFORM_ERROR);
+          if (restricted) throw new Error('Friend tasks cannot show guides on the full desktop');
+          if (!currentDesktop) throw new Error('Call get_desktop_screenshot in this assistant turn before showing a desktop screen guide');
+          anchor = { kind: 'desktop', desktop: currentDesktop, coordinateSpace: 'physical' };
+        } else {
+          if (!currentApp) {
+            throw new Error(appArg
+              ? `Call get_app_state for ${appArg} in this assistant turn before showing a screen guide`
+              : (this.deps.desktopAvailable
+                ? 'Call get_app_state or get_desktop_screenshot in this assistant turn before showing a screen guide'
+                : 'Call get_app_state in this assistant turn before showing a screen guide'));
+          }
+          anchor = {
+            kind: 'app',
+            snapshot: currentApp,
+            coordinateSpace: this.deps.screenGuideCoordinateSpace ?? (this.deps.desktopAvailable ? 'physical' : 'logical'),
+          };
+        }
+        const shown = guide.show(context.sessionId, args, anchor);
+        return {
+          content: [{ type: 'text', text: shown.text }],
+          structuredContent: { ids: shown.ids, count: shown.count, expiresAtMs: shown.expiresAtMs, clipped: shown.clipped },
+        };
+      }
       if (name === 'get_computer_use_policy') {
         const description = await this.deps.policy.describeSessionPolicy(context.sessionId, controller.signal); current(); return text(description);
       }
@@ -442,6 +530,7 @@ export class ComputerUseConnector {
             current();
             owner.desktop = { turnId, app: state.app, screenshot: { width: state.screenshot.width, height: state.screenshot.height },
               virtualBounds: state.virtualBounds, source: { width: state.sourceWidth, height: state.sourceHeight } };
+            owner.lastCaptureKind = 'desktop';
             const focus = state.app ? `; input goes to ${state.app.name}` : '; no foreground application identity is available, so desktop input stays closed until an application window has focus';
             return { content: [{ type: 'text', text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.` },
               { type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType }],
@@ -471,6 +560,9 @@ export class ComputerUseConnector {
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
             if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
             const values = desktopActionValues(name, action, pinned);
+            if (name === 'desktop_click' || name === 'desktop_move' || name === 'desktop_drag') {
+              values.pointerSpeed = this.deps.policy.pointerSpeed();
+            }
             if (name === 'desktop_drag_handle') {
               const drag = owner.desktopDrag, dragging = drag?.dragging === true;
               if (action.op === 'start' && dragging) throw new Error('drag handle can only be started once');
@@ -566,6 +658,7 @@ export class ComputerUseConnector {
               }
             } else if (name === 'click' || (name === 'scroll' && !action.element_index)) values.point = coordinates(cached.snapshot, action.x, action.y);
             if (name === 'drag') { values.from = coordinates(cached.snapshot, action.from_x, action.from_y); values.to = coordinates(cached.snapshot, action.to_x, action.to_y); }
+            if (name === 'click' || name === 'drag') values.pointerSpeed = this.deps.policy.pointerSpeed();
             if (name === 'press_key' || name === 'type_text' || name === 'paste') values.focusedElement = cached.snapshot.elements.find(element => element.focused);
             enteredAction = true;
             const actionResult = await native('action', values);
@@ -584,7 +677,10 @@ export class ComputerUseConnector {
           for (const [key, entry] of owner.states) {
             if (sameApp(entry.snapshot.app, state.app)) owner.states.delete(key);
           }
-          owner.states.set(keyOf(state.app), { turnId, snapshot: { ...state, screenshot: { ...state.screenshot, data: '' } } });
+          const stateKey = keyOf(state.app);
+          owner.states.set(stateKey, { turnId, snapshot: { ...state, screenshot: { ...state.screenshot, data: '' } } });
+          owner.lastAppKey = stateKey;
+          owner.lastCaptureKind = 'app';
           if (owner.states.size > 16) owner.states.delete(owner.states.keys().next().value!);
           while ([...this.owners.values()].reduce((total, owner) => total + owner.states.size, 0) > 128) {
             const oldest = [...this.owners.values()].find(value => value.states.size && value !== owner) ?? owner;
@@ -642,6 +738,7 @@ export class ComputerUseConnector {
    * locked-use takeover pauses with its own text); the next turn starts clean.
    */
   stopTurn(sessionId: string, turnId: string, message?: string): void {
+    this.deps.screenGuide?.clearSession(sessionId);
     const owner = this.owners.get(sessionId);
     if (!owner || owner.closing || owner.escStopped === turnId) return;
     owner.escStopped = turnId;
@@ -654,6 +751,7 @@ export class ComputerUseConnector {
     return this.owners.get(sessionId)?.escStopped === turnId;
   }
   async closeSession(sessionId: string, deadlineMs = 5000): Promise<{ complete: boolean }> {
+    this.deps.screenGuide?.clearSession(sessionId);
     const owner = this.owners.get(sessionId); if (!owner) return { complete: true };
     owner.closing = true; owner.states.clear(); for (const controller of owner.controllers) controller.abort(new Error('Computer Use session closed'));
     const started = performance.now();

@@ -51,4 +51,22 @@
   cursor: pointer;
 }
 .menu-item:hover, .menu-item:focus { background: var(--bg-hover); box-shadow: none; }
+.menu-hint {
+  padding: 5px 10px 6px;
+  font-size: var(--text-small, 11.5px);
+  color: var(--fg-tertiary);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 3px;
+  white-space: nowrap;
+}
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 8px 6px;
+  font-size: var(--text-small, 11.5px);
+}
+.hint { color: var(--fg-tertiary); line-height: 1.35; }
 .error { padding: 4px 8px; font-size: var(--text-body-sm); color: var(--fg-tertiary); overflow-wrap: anywhere; }

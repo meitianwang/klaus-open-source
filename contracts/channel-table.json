@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 882,
+    "registeredInvoke": 884,
     "registeredPush": 102,
     "roles": 16
   },
@@ -818,10 +818,12 @@
         "settings:computer-history:update-observation",
         "settings:computer-use:add-allowed-app",
         "settings:computer-use:app-details",
+        "settings:computer-use:clear-screen-guide",
         "settings:computer-use:get",
         "settings:computer-use:list-apps",
         "settings:computer-use:remove-allowed-app",
         "settings:computer-use:set-enabled",
+        "settings:computer-use:set-pointer-speed",
         "settings:cron:delete",
         "settings:cron:keep-awake:get",
         "settings:cron:keep-awake:set",

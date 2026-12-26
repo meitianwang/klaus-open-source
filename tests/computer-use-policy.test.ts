@@ -49,6 +49,7 @@ h.test('existing committed settings vectors keep the same keys, projection and m
   for (const [index, operation] of input.mutations.entries()) {
     const f = fixture({}, false);
     const result = operation.op === 'setEnabled' ? await f.service.setEnabled({ enabled: operation.value })
+      : operation.op === 'setPointerSpeed' ? await f.service.setPointerSpeed({ pointerSpeed: operation.value })
       : await f.service.setAppPolicy({ restricted_to_apps: operation.payload.allowedApps, blocked_apps: operation.payload.deniedApps });
     strict.equal(result.ok, true); strict.deepEqual(result.settings, expected.mutations[index].settings);
     strict.deepEqual(f.stored(), expected.mutations[index].kv);
@@ -307,16 +308,40 @@ h.test('a failed password deletion keeps auto-unlock disarmed and reports the fa
   strict.equal(f.service.autoUnlockEnabled(), false);
 });
 h.test('saved approval settings channels are limited to the main renderer', async () => {
-  const f = fixture(), registry = new ChannelRegistry(); registerComputerUseSettingsHandlers(registry, f.service);
-  strict.equal(registry.size(), 6); const router = new IpcRouter({ registry, roles: RoleTable.load() });
+  const f = fixture(), registry = new ChannelRegistry();
+  let clearedSessions: Array<string | undefined> = [];
+  registerComputerUseSettingsHandlers(registry, f.service, undefined, undefined, sessionId => { clearedSessions.push(sessionId); return 2; });
+  strict.equal(registry.size(), 8); const router = new IpcRouter({ registry, roles: RoleTable.load() });
   strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:get', [])).ok, true);
+  const speedRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'slow' }]);
+  strict.equal(speedRes.ok, true);
+  strict.equal(f.service.pointerSpeed(), 'slow');
+  const clearRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:clear-screen-guide', [{ sessionId: 'sess-1' }]);
+  strict.equal(clearRes.ok, true);
+  strict.deepEqual(clearedSessions, ['sess-1']);
   for (const role of ['canvas', 'recorder', 'quick-input']) {
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-enabled', [{ enabled: false }])).ok, false);
+    strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'fast' }])).ok, false);
+    strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:clear-screen-guide', [])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:remove-allowed-app', [{ app: 'Notes' }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:app-details', [{ app: 'Notes' }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:list-apps', [])).ok, false);
   }
   strict.equal(f.service.get().enabled, true);
+  strict.equal(f.service.pointerSpeed(), 'slow');
+});
+h.test('pointer speed defaults to fast, rejects invalid values, and persists cleanly across reads', async () => {
+  const f = fixture();
+  strict.equal(f.service.pointerSpeed(), 'fast');
+  strict.equal(f.service.get().pointerSpeed, 'fast');
+  for (const speed of ['slow', 'medium', 'fast'] as const) {
+    const res = await f.service.setPointerSpeed({ pointerSpeed: speed });
+    strict.equal(res.ok, true);
+    strict.equal(res.settings.pointerSpeed, speed);
+    strict.equal(f.service.pointerSpeed(), speed);
+  }
+  await strict.rejects(Promise.resolve().then(() => f.service.setPointerSpeed({ pointerSpeed: 'turbo' })), /slow, medium, or fast/);
+  strict.match(await f.service.describePolicy(), /Pointer speed: fast/);
 });
 
 h.test('legacy saved apps waive questions without excluding other applications', async () => {

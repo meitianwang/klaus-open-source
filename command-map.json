@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 882,
+    "invokeDeclared": 884,
     "pushDeclared": 102
   },
   "rows": [
@@ -2773,6 +2773,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "settings:computer-use:clear-screen-guide",
+      "kind": "invoke"
+    },
+    {
       "channel": "settings:computer-use:get",
       "kind": "invoke"
     },
@@ -2786,6 +2790,10 @@
     },
     {
       "channel": "settings:computer-use:set-enabled",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:set-pointer-speed",
       "kind": "invoke"
     },
     {

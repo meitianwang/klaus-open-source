@@ -84,7 +84,7 @@ export function applyOverlayCaptureProtection(window: Pick<BrowserWindow, 'setCo
 }
 
 /** Shared post-construction behaviour: above other panels, on every workspace, click-through. */
-function configureBanner(window: BrowserWindow, log: (message: string) => void): void {
+export function configureClickThroughOverlay(window: BrowserWindow, log: (message: string) => void): void {
   // Above normal overlays so it survives other always-on-top panels; visible on
   // every workspace including full-screen ones so it is never hidden by the app
   // the operator is being pulled into.
@@ -93,8 +93,12 @@ function configureBanner(window: BrowserWindow, log: (message: string) => void):
   // Never eat a click: the person must be able to reach whatever is under it.
   window.setIgnoreMouseEvents(true);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  // Every newly created or rebuilt banner is protected before it can be shown.
+  // Every newly created or rebuilt overlay is protected before it can be shown.
   applyOverlayCaptureProtection(window, log);
+}
+
+function configureBanner(window: BrowserWindow, log: (message: string) => void): void {
+  configureClickThroughOverlay(window, log);
 }
 
 function resolveLanguage(value: string | undefined): ComputerUseOverlayLanguage {

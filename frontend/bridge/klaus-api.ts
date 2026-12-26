@@ -1378,6 +1378,10 @@ expose('klaus', {
       get: () => call('settings:computer-use:get'),
       setEnabled: (enabled: boolean) =>
         call('settings:computer-use:set-enabled', { enabled }),
+      setPointerSpeed: (pointerSpeed: 'slow' | 'medium' | 'fast') =>
+        call('settings:computer-use:set-pointer-speed', { pointerSpeed }),
+      clearScreenGuide: (sessionId?: string) =>
+        call('settings:computer-use:clear-screen-guide', sessionId ? { sessionId } : {}),
       // Saved app approvals are managed separately from the connector switch.
       addAllowedApp: (app: string) =>
         call('settings:computer-use:add-allowed-app', { app }),

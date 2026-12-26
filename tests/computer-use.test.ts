@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { Harness, waitFor } from './harness';
 import { ComputerUsePolicyService, type ComputerUsePolicyDependencies, type ComputerUseTaskScope } from '../main/services/computer-use/policy';
+import { ScreenGuideService } from '../main/services/computer-use/screen-guide';
 import { withSettingsDb } from '../main/services/settings';
 import { ComputerUseConnector, COMPUTER_USE_TOOLS, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES, desktopSnapshot, snapshot, validateAction, validateDesktopAction, type ComputerUseDependencies } from '../main/services/computer-use/connector';
 import { ComputerUseEscapeWatcher } from '../main/services/computer-use/escape-watch';
@@ -30,7 +31,7 @@ const state = (): AppSnapshot => ({ app, windowId: 55, bounds: { x: -200, y: 10,
   screenshot: { data: jpeg, mimeType: 'image/jpeg', width: 1, height: 1 } });
 function deferred<T = void>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
 const closing: Array<() => Promise<unknown>> = [];
-function fixture(override?: ComputerUseBackend['request'], hooks: Partial<Pick<ComputerUseDependencies, 'beginOperation' | 'approvedWindow' | 'guardInteraction' | 'saveScreenshot' | 'audio' | 'desktopAvailable' | 'escapeStopMessage' | 'onAutoUnlocked'>> = {}, policyOverrides: Partial<ComputerUsePolicyDependencies> = {}) {
+function fixture(override?: ComputerUseBackend['request'], hooks: Partial<Pick<ComputerUseDependencies, 'beginOperation' | 'approvedWindow' | 'guardInteraction' | 'saveScreenshot' | 'audio' | 'desktopAvailable' | 'escapeStopMessage' | 'onAutoUnlocked' | 'screenGuide' | 'screenGuideCoordinateSpace'>> = {}, policyOverrides: Partial<ComputerUsePolicyDependencies> = {}) {
   const requests: NativeRequest[] = [], approvals: unknown[] = [], currentState = state();
   const backend: ComputerUseBackend = { availability: () => ({ available: true }), close: async () => ({ complete: true }),
     request: async (request, signal) => {
@@ -53,11 +54,11 @@ function fixture(override?: ComputerUseBackend['request'], hooks: Partial<Pick<C
   return { connector, policy, requests, approvals, currentState, context, configRoot,
     read: (ctx = context()) => connector.call('get_app_state', { app: app.input }, ctx) };
 }
-h.test('twenty-four named tools preserve explicit read and write effect annotations', () => {
-  strict.equal(COMPUTER_USE_TOOLS.length, 24); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 24);
+h.test('twenty-six named tools preserve explicit read and write effect annotations', () => {
+  strict.equal(COMPUTER_USE_TOOLS.length, 26); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 26);
   for (const tool of COMPUTER_USE_TOOLS) {
     strict.equal(tool.inputSchema.additionalProperties, false);
-    strict.equal(tool.annotations.readOnlyHint, ['list_apps', 'get_app_state', 'get_computer_use_policy', 'get_desktop_screenshot'].includes(tool.name));
+    strict.equal(tool.annotations.readOnlyHint, ['list_apps', 'get_app_state', 'get_computer_use_policy', 'get_desktop_screenshot', 'show_screen_guide', 'clear_screen_guide'].includes(tool.name));
   }
 });
 h.test('app discovery retains the exact path, bundle identifier and running process for recovery', async () => {
@@ -1405,6 +1406,106 @@ h.test('pointer obstruction and cross-Space window diagnostics preserve no-input
   ]) {
     strict.ok(objc.includes(needle), `helper source carries ${needle}`);
   }
+});
+
+h.test('screen guide tools anchor to latest capture without approval prompts or native input and clear on stop', async () => {
+  let guardCalls = 0;
+  let now = 10_000;
+  const rendered: Array<{ count: number; ids: string[] }> = [];
+  const guide = new ScreenGuideService({
+    displays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, scaleFactor: 2 }],
+    now: () => now,
+    onChange: items => { rendered.push({ count: items.length, ids: items.map(item => item.id) }); },
+  });
+  const f = fixture(undefined, {
+    screenGuide: guide,
+    guardInteraction: async () => { guardCalls++; },
+  });
+  await strict.rejects(
+    f.connector.call('show_screen_guide', { annotations: [{ shape: 'circle', x: 1, y: 1 }] }, f.context('a', 'turn1')),
+    /Call get_app_state/,
+  );
+  await f.read(f.context('a', 'turn1'));
+  const approvalsAfterRead = f.approvals.length;
+  const requestsAfterRead = f.requests.length;
+  const guardsAfterRead = guardCalls;
+
+  const shown = await f.connector.call('show_screen_guide', {
+    annotations: [
+      { id: 'step1', shape: 'circle', x: 0.5, y: 0.5, step: 1, label: 'Click here' },
+      { id: 'step2', shape: 'arrow', x: 0.2, y: 0.2, to_x: 0.8, to_y: 0.8, color: 'warning' },
+    ],
+  }, f.context('a', 'turn1'));
+  strict.equal(f.approvals.length, approvalsAfterRead, 'show_screen_guide never triggers app approval prompts');
+  strict.equal(f.requests.length, requestsAfterRead, 'show_screen_guide never sends native OS input');
+  strict.equal(guardCalls, guardsAfterRead, 'show_screen_guide never enters interaction guard');
+  strict.deepEqual(shown.structuredContent?.ids, ['step1', 'step2']);
+  strict.equal(shown.structuredContent?.count, 2);
+  strict.equal(guide.list('a').length, 2);
+
+  await strict.rejects(
+    f.connector.call('show_screen_guide', { annotations: [{ shape: 'circle', x: 1, y: 1 }] }, f.context('a', 'turn2')),
+    /Call get_app_state/,
+  );
+
+  const clearedOne = await f.connector.call('clear_screen_guide', { id: 'step1' }, f.context('a', 'turn1'));
+  strict.equal(clearedOne.structuredContent?.clearedCount, 1);
+  strict.equal(clearedOne.structuredContent?.remainingCount, 1);
+  strict.deepEqual(guide.list('a').map(item => item.id), ['step2']);
+
+  f.connector.stopTurn('a', 'turn1');
+  strict.equal(guide.list('a').length, 0);
+  guide.destroy();
+});
+
+h.test('screen guide anchors to Windows desktop capture and forwards pointerSpeed to pointer actions', async () => {
+  const guide = new ScreenGuideService({
+    displays: () => [
+      { id: 1, bounds: { x: -100, y: 0, width: 200, height: 100 }, scaleFactor: 1.5 },
+      { id: 2, bounds: { x: 100, y: 0, width: 200, height: 100 }, scaleFactor: 1 },
+    ],
+    convertPoint: point => ({ x: point.x, y: point.y }),
+  });
+  const f = fixture(async request => {
+    if (request.method === 'desktopState') {
+      return {
+        app,
+        screenshot: { data: jpeg, mimeType: 'image/jpeg', width: 1, height: 1 },
+        virtualBounds: { x: -100, y: 0, width: 4, height: 2 },
+        displays: [{ bounds: { x: -100, y: 0, width: 4, height: 2 }, width: 4, height: 2 }],
+        sourceWidth: 4,
+        sourceHeight: 2,
+      };
+    }
+    if (request.method === 'resolve' || request.method === 'activate') return app;
+    if (request.method === 'state') return structuredClone(state());
+    return { applied: true };
+  }, { desktopAvailable: true, screenGuide: guide });
+
+  await f.policy.setPointerSpeed({ pointerSpeed: 'slow' });
+  await f.read(f.context('a', 'turn1'));
+  await f.connector.call('click', { app: app.input, x: 0.5, y: 0.5 }, f.context('a', 'turn1'));
+  await f.connector.call('drag', { app: app.input, from_x: 0.2, from_y: 0.2, to_x: 0.8, to_y: 0.8 }, f.context('a', 'turn1'));
+  const windowActions = f.requests.filter(request => request.method === 'action');
+  strict.equal(windowActions.length, 2);
+  strict.equal(windowActions[0]!.args.pointerSpeed, 'slow');
+  strict.equal(windowActions[1]!.args.pointerSpeed, 'slow');
+
+  await f.policy.setPointerSpeed({ pointerSpeed: 'medium' });
+  await f.connector.call('get_desktop_screenshot', {}, f.context('a', 'turn1'));
+  const deskGuide = await f.connector.call('show_screen_guide', {
+    annotations: [{ id: 'desk1', shape: 'rect', x: 0.25, y: 0.5, width: 1, height: 1, label: 'Desktop area' }],
+  }, f.context('a', 'turn1'));
+  strict.equal(deskGuide.structuredContent?.count, 1);
+  strict.equal(guide.list('a')[0]!.x, -99);
+
+  await f.connector.call('desktop_click', { x: 0.5, y: 0.5 }, f.context('a', 'turn1'));
+  await f.connector.call('desktop_move', { x: 0.5, y: 0.5 }, f.context('a', 'turn1'));
+  await f.connector.call('desktop_drag', { path: [{ x: 0.2, y: 0.2 }, { x: 0.8, y: 0.8 }] }, f.context('a', 'turn1'));
+  const deskActions = f.requests.filter(request => request.method === 'desktopAction');
+  strict.equal(deskActions.length, 3);
+  strict.deepEqual(deskActions.map(action => action.args.pointerSpeed), ['medium', 'medium', 'medium']);
+  guide.destroy();
 });
 
 void h.finish(join(temporary, 'result.json'), 'computer-use').then(async code => {

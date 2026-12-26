@@ -26,7 +26,7 @@ app.whenReady().then(async () => {
     result.narrowLayout = layout
     writeFileSync(join(output, 'narrow.png'), (await window.webContents.capturePage()).toPNG())
     await window.webContents.executeJavaScript(`document.getElementById('computer-use-add-app').click(); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
-    const addLayout = await window.webContents.executeJavaScript(`(() => { const dialog=document.querySelector('dialog'), input=document.getElementById('computer-use-app-input'); return { width:innerWidth, scroll:document.documentElement.scrollWidth, inputRight:input.getBoundingClientRect().right, dialogRight:dialog.getBoundingClientRect().right } })()`)
+    const addLayout = await window.webContents.executeJavaScript(`(() => { const dialog=document.querySelector('dialog'), input=dialog.querySelector('input[type=search], #computer-use-app-input'); return { width:innerWidth, scroll:document.documentElement.scrollWidth, inputRight:input.getBoundingClientRect().right, dialogRight:dialog.getBoundingClientRect().right } })()`)
     assert(addLayout.scroll <= addLayout.width && addLayout.dialogRight <= addLayout.width, 'narrow add dialog fits the viewport')
     assert(addLayout.inputRight <= addLayout.dialogRight, 'application field stays inside the dialog')
     result.addLayout = addLayout

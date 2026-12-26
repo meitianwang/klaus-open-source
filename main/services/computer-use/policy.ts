@@ -13,7 +13,11 @@ const ENABLED = 'computer_use.enabled';
 const ALLOWED = 'computer_use.allowed_apps';
 const DENIED = 'computer_use.denied_apps';
 const AUTO_UNLOCK = 'computer_use.auto_unlock';
+const POINTER_SPEED = 'computer_use.pointer_speed';
 export const DEFAULT_COMPUTER_USE_ALLOWED_APP = 'app:self';
+export type ComputerUsePointerSpeed = 'slow' | 'medium' | 'fast';
+export const DEFAULT_COMPUTER_USE_POINTER_SPEED: ComputerUsePointerSpeed = 'fast';
+const POINTER_SPEEDS = new Set<ComputerUsePointerSpeed>(['slow', 'medium', 'fast']);
 type ObjectValue = Record<string, unknown>;
 
 export interface ComputerUseSettings {
@@ -23,6 +27,8 @@ export interface ComputerUseSettings {
   deniedApps: string[];
   /** True while an admin-provisioned managed policy blocks Computer Use entirely. */
   managedDisabled: boolean;
+  /** Cursor movement and drag pacing preset for pointer actions. */
+  pointerSpeed: ComputerUsePointerSpeed;
 }
 export interface ComputerUseApp {
   input: string;
@@ -198,6 +204,17 @@ function readList(db: DatabaseSync, key: string): string[] {
   try { return list(JSON.parse(raw), key); }
   catch { throw new Error(`Computer Use policy ${key} is unreadable; app access is blocked until it is repaired`); }
 }
+export function parseComputerUsePointerSpeed(raw: unknown): ComputerUsePointerSpeed {
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase() as ComputerUsePointerSpeed;
+    if (POINTER_SPEEDS.has(normalized)) return normalized;
+  }
+  return DEFAULT_COMPUTER_USE_POINTER_SPEED;
+}
+function readPointerSpeed(db: DatabaseSync): ComputerUsePointerSpeed {
+  try { return parseComputerUsePointerSpeed(read(db, POINTER_SPEED)); }
+  catch { return DEFAULT_COMPUTER_USE_POINTER_SPEED; }
+}
 function write(db: DatabaseSync, key: string, value: string): void {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
 }
@@ -258,9 +275,13 @@ export class ComputerUsePolicyService {
     const managed = this.managed();
     const managedDisabled = this.managedBlocksEverything(managed);
     return { enabled: enabled !== '0' && !managedDisabled, availableOnThisPlatform: this.deps.availability().available,
-      allowedApps, deniedApps: readList(db, DENIED), managedDisabled };
+      allowedApps, deniedApps: readList(db, DENIED), managedDisabled, pointerSpeed: readPointerSpeed(db) };
   }
   get(): ComputerUseSettings { return withSettingsDb(this.deps.configRoot, db => this.settings(db)); }
+  pointerSpeed(): ComputerUsePointerSpeed {
+    if (this.closed) return DEFAULT_COMPUTER_USE_POINTER_SPEED;
+    return withSettingsDb(this.deps.configRoot, db => readPointerSpeed(db));
+  }
   taskScope(sessionId: string): ComputerUseTaskScope | undefined {
     const owner = this.owners.get(sessionId);
     const invalid = (error: unknown): never => {
@@ -293,7 +314,7 @@ export class ComputerUsePolicyService {
       const managedDisabled = this.managedBlocksEverything(this.managed());
       return { enabled: scope.active && scope.apps.length > 0 && !managedDisabled,
         availableOnThisPlatform: this.deps.availability().available, allowedApps: scope.apps,
-        deniedApps: readList(db, DENIED), managedDisabled };
+        deniedApps: readList(db, DENIED), managedDisabled, pointerSpeed: readPointerSpeed(db) };
     });
   }
   guardSession(sessionId: string): ComputerUseSettings { this.owner(sessionId); return this.availableSettings(sessionId); }
@@ -337,6 +358,27 @@ export class ComputerUsePolicyService {
       } catch (error) {
         return { ok: false, settings, error: `Computer Use preference was saved, but runtime synchronization failed: ${String(error)}` };
       } finally { this.mutationControllers.delete(controller); }
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  setPointerSpeed(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
+    const raw = record(payload).pointerSpeed;
+    if (typeof raw !== 'string' || !POINTER_SPEEDS.has(raw as ComputerUsePointerSpeed)) {
+      throw new Error('pointerSpeed must be slow, medium, or fast');
+    }
+    const speed = raw as ComputerUsePointerSpeed;
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        write(db, POINTER_SPEED, speed);
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
     });
     this.mutationQueue = task.catch(() => {});
     this.mutations.add(task);
@@ -449,6 +491,7 @@ export class ComputerUsePolicyService {
       return `${organization ? `${organization}\n` : ''}Blocked apps (never operated): ${settings.deniedApps.join(', ') || 'none'}\n` +
         `Always-allowed apps (skip the app question): ${settings.allowedApps.join(', ') || 'none'}\n` +
         `Other local apps may be used after approval. Saved app entries do not restrict access to other apps.\n` +
+        `Pointer speed: ${settings.pointerSpeed}\n` +
         `Lock-screen auto-unlock: ${unlock}`;
     });
   }

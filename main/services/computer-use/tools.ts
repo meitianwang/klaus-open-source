@@ -766,5 +766,155 @@ export const COMPUTER_USE_TOOLS = [
       "type": "object"
     },
     "name": "set_computer_use_policy"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Show temporary click-through visual guide annotations (circles, boxes, arrows, step badges, or short labels) on screen without moving the mouse, pressing keys, or taking focus. Coordinates must come from the latest get_app_state (window mode) or get_desktop_screenshot (Windows full-desktop mode) in this assistant turn.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "annotations": {
+          "description": "1 to 12 visual annotations to display in screenshot coordinates.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "color": {
+                "default": "accent",
+                "enum": [
+                  "accent",
+                  "warning",
+                  "success",
+                  "danger"
+                ],
+                "type": "string"
+              },
+              "height": {
+                "maximum": 4096,
+                "minimum": 1,
+                "type": "number"
+              },
+              "id": {
+                "maxLength": 64,
+                "type": "string"
+              },
+              "label": {
+                "maxLength": 80,
+                "type": "string"
+              },
+              "shape": {
+                "enum": [
+                  "circle",
+                  "rect",
+                  "arrow",
+                  "label"
+                ],
+                "type": "string"
+              },
+              "step": {
+                "maximum": 99,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "to_x": {
+                "maximum": 4096,
+                "minimum": 0,
+                "type": "number"
+              },
+              "to_y": {
+                "maximum": 4096,
+                "minimum": 0,
+                "type": "number"
+              },
+              "width": {
+                "maximum": 4096,
+                "minimum": 1,
+                "type": "number"
+              },
+              "x": {
+                "maximum": 4096,
+                "minimum": 0,
+                "type": "number"
+              },
+              "y": {
+                "maximum": 4096,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "shape",
+              "x",
+              "y"
+            ],
+            "type": "object"
+          },
+          "maxItems": 12,
+          "minItems": 1,
+          "type": "array"
+        },
+        "app": {
+          "description": "Target app selector matching the latest get_app_state when source is app.",
+          "type": "string"
+        },
+        "mode": {
+          "default": "replace",
+          "description": "replace clears prior annotations for this session first; append keeps them up to the max limit.",
+          "enum": [
+            "replace",
+            "append"
+          ],
+          "type": "string"
+        },
+        "source": {
+          "description": "Which latest capture in this turn the coordinates refer to. Defaults to app on macOS and the latest capture on Windows.",
+          "enum": [
+            "app",
+            "desktop"
+          ],
+          "type": "string"
+        },
+        "ttl_ms": {
+          "default": 8000,
+          "description": "Auto-clear delay in milliseconds (1000 to 30000).",
+          "maximum": 30000,
+          "minimum": 1000,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "annotations"
+      ],
+      "type": "object"
+    },
+    "name": "show_screen_guide"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Clear one screen guide annotation by id, or clear all annotations for the current session.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 64,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "clear_screen_guide"
   }
 ] as const;

@@ -1,8 +1,8 @@
 export const voiceChatEn = {
   kb_cmd_start_voice_chat: 'Start voice chat', kb_cmd_start_voice_chat_desc: 'Start a live voice call in the current chat',
   kb_cmd_toggle_voice_chat: 'Toggle voice chat', kb_cmd_toggle_voice_chat_desc: 'Start a new voice call or end the current one from any app',
-  voice_chat_start: 'Start voice chat', voice_chat_cancel: 'Cancel voice chat', voice_chat_stop: 'Stop voice chat', voice_chat_ending: 'Ending voice chat…',
-  voice_chat_mic_mute: 'Mute microphone', voice_chat_mic_unmute: 'Unmute microphone', voice_chat_speaker_mute: 'Mute speakers', voice_chat_speaker_unmute: 'Unmute speakers',
+  voice_chat_start: 'Start voice chat', voice_chat_cancel: 'Cancel voice chat', voice_chat_stop: 'End voice chat (press Esc to stop computer control)', voice_chat_ending: 'Ending voice chat…',
+  voice_chat_mic_mute: 'Mute microphone (task keeps running)', voice_chat_mic_unmute: 'Unmute microphone', voice_chat_speaker_mute: 'Mute speakers (task keeps running)', voice_chat_speaker_unmute: 'Unmute speakers',
   voice_chat_starting: 'Starting voice chat', voice_chat_listening: 'Listening', voice_chat_thinking: 'Thinking', voice_chat_speaking: 'Speaking', voice_chat_muted: 'Microphone muted',
   voice_chat_failed: 'Voice chat couldn’t start', voice_chat_retry_hint: 'Try again, or go back', voice_chat_retry: 'Try again', voice_chat_feedback: 'Send feedback', voice_chat_back: 'Back',
   voice_chat_mic_denied: 'Microphone permission denied', voice_chat_mic_hint: 'Allow microphone access in system settings to start a voice chat', voice_chat_system_settings: 'Open system settings',
@@ -16,8 +16,8 @@ export const voiceChatEn = {
 export const voiceChatZh: typeof voiceChatEn = {
   kb_cmd_start_voice_chat: '开始语音聊天', kb_cmd_start_voice_chat_desc: '在当前聊天中开启实时语音通话',
   kb_cmd_toggle_voice_chat: '切换语音聊天', kb_cmd_toggle_voice_chat_desc: '在任意应用中开启新语音通话，或结束当前通话',
-  voice_chat_start: '开始语音聊天', voice_chat_cancel: '取消语音聊天', voice_chat_stop: '停止语音聊天', voice_chat_ending: '正在结束语音聊天…',
-  voice_chat_mic_mute: '将麦克风静音', voice_chat_mic_unmute: '取消麦克风静音', voice_chat_speaker_mute: '将扬声器静音', voice_chat_speaker_unmute: '取消扬声器静音',
+  voice_chat_start: '开始语音聊天', voice_chat_cancel: '取消语音聊天', voice_chat_stop: '结束语音（操控仍需按 Esc）', voice_chat_ending: '正在结束语音聊天…',
+  voice_chat_mic_mute: '将麦克风静音（不中断任务）', voice_chat_mic_unmute: '取消麦克风静音', voice_chat_speaker_mute: '将扬声器静音（不中断任务）', voice_chat_speaker_unmute: '取消扬声器静音',
   voice_chat_starting: '正在启动语音聊天', voice_chat_listening: '正在聆听', voice_chat_thinking: '正在思考', voice_chat_speaking: '正在说话', voice_chat_muted: '麦克风已静音',
   voice_chat_failed: '无法启动语音聊天', voice_chat_retry_hint: '请重试，或返回', voice_chat_retry: '重试', voice_chat_feedback: '发送反馈', voice_chat_back: '返回',
   voice_chat_mic_denied: '麦克风权限被拒绝', voice_chat_mic_hint: '请在系统设置中允许访问麦克风，以启动语音聊天', voice_chat_system_settings: '打开系统设置',
