@@ -58,7 +58,7 @@ w.settingsApi = {
     }),
   },
 }
-const featureModels: Record<string, string> = { title: '', prediction: '', memory: '', voiceRefinement: '' }
+const featureModels: Record<string, string> = { title: '', prediction: '', memory: '', voiceRefinement: '', computerUseFast: '' }
 const featureModelWrites: Array<Record<string, string>> = []
 w.klaus = {
   powerSave: {

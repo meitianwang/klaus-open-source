@@ -16,6 +16,18 @@ import { ComputerUseTelemetry, COMPUTER_USE_TELEMETRY_EVENTS } from '../services
 import type { ComputerUseTaskScope } from '../services/computer-use/policy';
 import type { ComputerUseBackend } from '../services/computer-use/types';
 import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
+import { ComputerUseActionLedger, type ComputerUseUndoResult } from '../services/computer-use/action-ledger';
+import {
+  ComputerUseFastTrack,
+  type CustomModelCapabilityRow,
+  type FastTrackCompleteTextRequest,
+  type FastTrackCompleteTextResponse,
+} from '../services/computer-use/fast-track';
+import {
+  ComputerUseQuotaGuard,
+  type QuotaGuardNoticeEvent,
+  type QuotaGuardPromptEvent,
+} from '../services/computer-use/quota-guard';
 import { ComputerUseEscapeWatcher } from '../services/computer-use/escape-watch';
 import { fastCommandFeedback, matchFastCommand, type FastCommandResult } from '../services/computer-use/fast-commands';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
@@ -54,6 +66,25 @@ export interface ComputerUseRuntimeDependencies {
   computerUseRefusal?(sessionId: string): string | undefined;
   /** Fires whenever active control, guide visibility, or soft-pause state changes. */
   onControlStateChange?(): void;
+  /** Resolve the active session's model and vision capability for adaptive routing. */
+  activeModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
+  /** Read-only usage snapshot query across supported model sources. */
+  queryUsage?(sessionId: string, options: { source: string; force?: boolean }): Promise<Json>;
+  /** Configured custom model list for vision capability inspection. */
+  customModels?(): Promise<readonly CustomModelCapabilityRow[]> | readonly CustomModelCapabilityRow[];
+  /** Mute/unmute active voice call microphone when quota guard pauses control. */
+  muteVoiceMicrophone?(sessionId: string): Promise<boolean> | boolean;
+  unmuteVoiceMicrophone?(sessionId: string): Promise<boolean> | boolean;
+  /** Switch a session's active model when explicitly approved or via enabled fallback queue. */
+  switchSessionModel?(sessionId: string, modelRef: string): Promise<boolean> | boolean;
+  /** Push quota guard notices/prompts/resolutions to renderer windows. */
+  onQuotaGuardEvent?(event:
+    | { kind: 'notice'; notice: QuotaGuardNoticeEvent }
+    | { kind: 'prompt'; prompt: QuotaGuardPromptEvent }
+    | { kind: 'resolved'; promptId: string; decision: string; targetModel?: string }): void;
+  /** Host text completion hook for zero-engine-change fast-track AX screening. */
+  completeText?(request: FastTrackCompleteTextRequest): Promise<FastTrackCompleteTextResponse>;
+  cancelTextCompletion?(operationId: string): Promise<void> | void;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -82,6 +113,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   // The local usage ledger and the admin-provisioned enterprise policy are both
   // data on disk; neither contacts a network.
   const telemetry = new ComputerUseTelemetry(deps.configRoot, { log: message => deps.log('computer-use-telemetry', message) });
+  const actionLedger = new ComputerUseActionLedger(deps.configRoot, { log: message => deps.log('computer-use-ledger', message) });
+  const fastTrack = deps.completeText
+    ? new ComputerUseFastTrack({
+        configRoot: deps.configRoot,
+        completeText: deps.completeText,
+        cancelTextCompletion: deps.cancelTextCompletion,
+        log: message => deps.log('computer-use-fast-track', message),
+      })
+    : undefined;
   const managedPolicy = new ManagedComputerUsePolicyReader();
   let serverLaunchRecorded = false;
   const policy: ComputerUsePolicyService = new ComputerUsePolicyService({ configRoot: deps.configRoot, availability: () => backend.availability(),
@@ -121,6 +161,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     // input; only the Windows native helper implements it.
     desktopAvailable: process.platform === 'win32',
     escapeStopMessage: process.platform === 'win32' ? ESCAPE_STOP_MESSAGES.windows : ESCAPE_STOP_MESSAGES.macos,
+    currentModelCapabilities: deps.activeModelCapabilities,
+    onLedgerEntry: entry => { actionLedger.record(entry); },
     onAutoUnlocked: (sessionId, turnId) => {
       // The screen just went from locked to unlocked by automation: guard it with
       // the re-lock watch (higher priority than unlocked user-yield) and face
@@ -165,9 +207,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const activeGuides = screenGuide.list();
     return activeGuides[0]?.sessionId;
   };
-  const pauseActiveControl = (sessionId: string, turnId: string, source: 'mouse' | 'keyboard' | 'wheel' | 'command'): boolean => {
+  const pauseActiveControl = (
+    sessionId: string,
+    turnId: string,
+    source: 'mouse' | 'keyboard' | 'wheel' | 'command',
+    message?: string,
+  ): boolean => {
     if (lockedUseWatcher.watching || connector.turnStopped(sessionId, turnId)) return false;
-    const paused = connector.pauseTurn(sessionId, turnId, source);
+    const paused = connector.pauseTurn(sessionId, turnId, source, message);
     if (!paused) return false;
     void userYieldWatcher.stop();
     overlay.hide();
@@ -175,6 +222,85 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     yieldBar.show();
     deps.onControlStateChange?.();
     return true;
+  };
+  const quotaGuard = new ComputerUseQuotaGuard({
+    policy: () => policy.quotaGuardSnapshot(),
+    activeModel: sessionId => deps.activeModelCapabilities?.(sessionId),
+    queryUsage: (sessionId, options) => deps.queryUsage ? deps.queryUsage(sessionId, options) : Promise.resolve({}),
+    customModels: deps.customModels,
+    pauseControl: (sessionId, turnId, message) => {
+      const targetTurn = turnId ?? turns.get(sessionId) ?? connector.activeControlSummary(sessionId)?.turnId;
+      if (targetTurn) {
+        pauseActiveControl(sessionId, targetTurn, 'command', message);
+      }
+      actionLedger.record({
+        sessionId,
+        turnId: targetTurn ?? '',
+        toolName: 'quota_guard_pause',
+        actionKind: 'system',
+        targetSummary: message,
+        durationMs: 0,
+        status: 'paused',
+        undoHint: 'none',
+      });
+    },
+    resumeControl: sessionId => {
+      resumeActiveControl(sessionId);
+    },
+    stopControl: sessionId => {
+      stopActiveControl(sessionId);
+    },
+    muteMicrophone: deps.muteVoiceMicrophone,
+    unmuteMicrophone: deps.unmuteVoiceMicrophone,
+    switchSessionModel: deps.switchSessionModel,
+    onNotice: notice => {
+      deps.onQuotaGuardEvent?.({ kind: 'notice', notice });
+    },
+    onPrompt: prompt => {
+      deps.onQuotaGuardEvent?.({ kind: 'prompt', prompt });
+    },
+    onPromptResolved: (promptId, decision, targetModel) => {
+      deps.onQuotaGuardEvent?.({ kind: 'resolved', promptId, decision, ...(targetModel ? { targetModel } : {}) });
+    },
+    onAuditSwitch: entry => {
+      actionLedger.record({
+        sessionId: entry.sessionId,
+        turnId: entry.turnId ?? '',
+        toolName: 'quota_guard_switch',
+        actionKind: 'system',
+        targetSummary: `${entry.fromRef} -> ${entry.toRef} (${entry.automatic ? 'auto' : 'approved'})`,
+        durationMs: 0,
+        status: 'completed',
+        undoHint: 'none',
+      });
+    },
+    log: message => deps.log('computer-use-quota-guard', message),
+  });
+  const undoLedgerEntry = async (entryId: string): Promise<ComputerUseUndoResult> => {
+    const entry = actionLedger.find(entryId);
+    if (!entry) {
+      return { ok: false, kind: 'not_found', message: 'Ledger entry was not found.' };
+    }
+    if (entry.undoHint === 'clear_guide') {
+      const cleared = entry.sessionId ? screenGuide.clearSession(entry.sessionId) : screenGuide.clearAll();
+      return {
+        ok: true,
+        kind: 'clear_guide',
+        message: cleared > 0 ? 'Cleared active screen guide overlays.' : 'No active screen guides remained to clear.',
+      };
+    }
+    if (entry.undoHint === 'restore_focus') {
+      if (!entry.previousFocusApp) {
+        return { ok: false, kind: 'restore_focus', message: 'No previous application window was recorded.' };
+      }
+      const restored = await connector.restoreFocus(entry.sessionId, entry.previousFocusApp);
+      return { ok: restored.ok, kind: 'restore_focus', message: restored.message };
+    }
+    return {
+      ok: false,
+      kind: entry.undoHint,
+      message: 'This action cannot be undone automatically. Please undo text or click changes directly in the target app.',
+    };
   };
   const resumeActiveControl = (requestedSessionId?: string): { ok: boolean; resumed: boolean; sessionId?: string; feedback?: string } => {
     const targetSessionId = requestedSessionId ?? yieldBarOwner?.sessionId ?? overlayOwner;
@@ -429,6 +555,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         userYieldWatcher.ensure(context.sessionId, context.turnId);
       }
       overlayOwner = context.sessionId; overlayTurn = context.turnId; overlay.show();
+      quotaGuard.startSession(context.sessionId, context.turnId, true);
       deps.onControlStateChange?.();
     }
     const result = await connector.call(name, args, context);
@@ -484,6 +611,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     resumeTurn: resumeActiveControl,
     stopTurn: stopActiveControl,
     controlState: currentControlState,
+    quotaGuardRespond: payload => quotaGuard.respond(payload),
+    ledgerList: options => actionLedger.list(options),
+    ledgerUndo: undoLedgerEntry,
+    ledgerClear: () => actionLedger.clear(),
   });
   registerRecordingHandlers(registry, panel);
 
@@ -491,6 +622,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const owner = owners.get(id); if (!owner) return;
     if (owner.closing) return owner.closing;
     owner.retiring = true; turns.delete(id);
+    quotaGuard.stopSession(id);
     screenGuide.clearSession(id);
     escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
     const native = connector.closeSession(id), recorded = recording.stopSession(id), transport = mcp.releaseSession(id), audioRelease = audio.release(id);
@@ -515,7 +647,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
   return {
-    policy, recording,
+    policy, recording, actionLedger, quotaGuard, fastTrack,
     controlState: currentControlState,
     fastCommand: dispatchFastCommand,
     resumeTurn: resumeActiveControl,
@@ -559,6 +691,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           if (prior && prior !== turn) mcp.cancelTurn(id, prior); turns.set(id, turn);
         } else if (event.type === 'done' || event.type === 'interrupted' || (event.type === 'api_error' && event.terminal === true)) {
           if (turn) mcp.cancelTurn(id, turn); turns.delete(id);
+          quotaGuard.stopSession(id);
           screenGuide.clearSession(id);
           escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
         }
@@ -572,6 +705,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
+        quotaGuard.close();
         screenGuide.destroy();
         screenGuideOverlay.destroy();
         yieldBar.destroy();

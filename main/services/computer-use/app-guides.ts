@@ -6,6 +6,8 @@
 
 /** Wire tag around the injected guide, consumed by the model as a document section. */
 export const APP_GUIDANCE_WIRE_TAG = 'app_specific_instructions';
+/** Wire tag around user-authored Computer Use rules, injected once per session or revision. */
+export const USER_RULES_WIRE_TAG = 'user_computer_use_rules';
 
 const APP_GUIDES: ReadonlyMap<string, string> = new Map([
   ['com.apple.Music', `## Apple Music
@@ -78,4 +80,10 @@ export function appGuidanceFor(app: { bundleId?: string }): string | undefined {
 
 export function appGuidancePrefix(guide: string): string {
   return `<${APP_GUIDANCE_WIRE_TAG}>\n${guide}\n</${APP_GUIDANCE_WIRE_TAG}>\n`;
+}
+
+export function userRulesPrefix(rules: string): string {
+  const trimmed = rules.trim();
+  if (!trimmed) return '';
+  return `<${USER_RULES_WIRE_TAG}>\n${trimmed}\n</${USER_RULES_WIRE_TAG}>\n`;
 }

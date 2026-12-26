@@ -1,0 +1,136 @@
+.host {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 1200;
+  display: grid;
+  gap: 10px;
+  max-width: min(420px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.notice {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  font-size: var(--text-body-sm, 13px);
+}
+
+.prompt {
+  pointer-events: auto;
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+
+.promptTitle {
+  margin: 0;
+  font-size: var(--text-body, 14px);
+  font-weight: var(--weight-semibold, 600);
+}
+
+.promptBody {
+  margin: 0;
+  font-size: var(--text-body-sm, 13px);
+  line-height: 1.45;
+  color: var(--fg-secondary);
+}
+
+.micNotice {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  font-size: var(--text-small, 12px);
+  color: var(--fg);
+}
+
+.candidates {
+  display: grid;
+  gap: 6px;
+}
+
+.candidatesLabel {
+  font-size: var(--text-small, 12px);
+  color: var(--fg-secondary);
+}
+
+.candidateBtn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-small, 12px);
+  cursor: pointer;
+  text-align: left;
+}
+
+.candidateBtn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.candidateMeta {
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.btn {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 12px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-small, 12px);
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.btnPrimary {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+.btnDanger {
+  color: var(--danger, #e53935);
+  border-color: color-mix(in srgb, var(--danger, #e53935) 35%, var(--border));
+}
+
+.closeBtn {
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font: inherit;
+  font-size: var(--text-small, 12px);
+  cursor: pointer;
+  padding: 2px 6px;
+}

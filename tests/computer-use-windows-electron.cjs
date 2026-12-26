@@ -13,7 +13,7 @@ if (process.platform !== 'win32' || !root || !path.isAbsolute(root) || !path.bas
 app.setPath('userData', path.join(root, 'electron'));
 app.on('window-all-closed', () => {});
 const results = []; let window, backend, connector, latest, desktopLatest, approvals = 0;
-const input = process.execPath, nativeApp = path.join(root, 'Klaus CU Windows Native Fixture.exe');
+const input = 'Klaus Computer Use Windows Fixture', nativeApp = path.join(root, 'Klaus CU Windows Native Fixture.exe');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(probe, timeout = 7000) {
   const end = Date.now() + timeout;
@@ -87,7 +87,7 @@ line3</textarea><div id="cancel-drag" style="width:90px;height:25px;background:b
     return result;
   };
   const policy = new ComputerUsePolicyService({ configRoot: path.join(root, 'profile'), availability: () => backend.availability(), enabledChanged: async () => {} });
-  await policy.setAppPolicy({ restricted_to_apps: [input, nativeApp] });
+  await policy.setAppPolicy({ restricted_to_apps: [process.execPath, input, nativeApp] });
   connector = new ComputerUseConnector({ policy, backend,
     desktopAvailable: process.platform === 'win32',
     saveScreenshot: (data, mime) => storeBytes(Buffer.from(data, 'base64'), mime, path.join(root, 'profile')),
@@ -258,6 +258,24 @@ line3</textarea><div id="cancel-drag" style="width:90px;height:25px;background:b
       throw error;
     }
     // after the release the surface takes ordinary input again
+    const button = await desktopPoint('button'), before = await dom('count');
+    await desktopCall('desktop_click', { x: button.x, y: button.y });
+    await until(async () => await dom('count') === before + 1);
+  });
+  await test('mid-drag physical yield releases the real left mouse button immediately on Windows', async () => {
+    await read(); window.focus(); await until(() => window.isFocused()); await sleep(200);
+    await dom('getSelection().removeAllRanges()');
+    desktopLatest = await desktopCall('get_desktop_screenshot');
+    const downs = await dom('downs'), ups = await dom('ups');
+    const start = await desktopPoint('#cancel-drag');
+    await desktopCall('desktop_drag_handle', { op: 'start', x: start.x, y: start.y });
+    await until(async () => await dom('downs') === downs + 1);
+    assert.equal(await dom('ups'), ups, 'left mouse button must be held before yield');
+    const paused = connector.pauseTurn('windows-fixture', 'fixture-turn', 'mouse');
+    assert.equal(paused, true, 'pauseTurn must pause the active turn mid-drag');
+    await connector.waitForDragRelease('windows-fixture');
+    await until(async () => await dom('ups') === ups + 1);
+    connector.resumeTurn('windows-fixture');
     const button = await desktopPoint('button'), before = await dom('count');
     await desktopCall('desktop_click', { x: button.x, y: button.y });
     await until(async () => await dom('count') === before + 1);

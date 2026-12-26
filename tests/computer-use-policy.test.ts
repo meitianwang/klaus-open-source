@@ -51,6 +51,10 @@ h.test('existing committed settings vectors keep the same keys, projection and m
     const result = operation.op === 'setEnabled' ? await f.service.setEnabled({ enabled: operation.value })
       : operation.op === 'setPointerSpeed' ? await f.service.setPointerSpeed({ pointerSpeed: operation.value })
       : operation.op === 'setYieldOnInput' ? await f.service.setYieldOnInput({ yieldOnInput: operation.value })
+      : operation.op === 'setRouting' ? await f.service.setRouting(operation.payload)
+      : operation.op === 'setQuotaGuard' ? await f.service.setQuotaGuard(operation.payload)
+      : operation.op === 'setCustomRules' ? await f.service.setCustomRules(operation.payload)
+      : operation.op === 'resetCustomRules' ? await f.service.resetCustomRules()
       : await f.service.setAppPolicy({ restricted_to_apps: operation.payload.allowedApps, blocked_apps: operation.payload.deniedApps });
     strict.equal(result.ok, true); strict.deepEqual(result.settings, expected.mutations[index].settings);
     strict.deepEqual(f.stored(), expected.mutations[index].kv);
@@ -312,7 +316,7 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
   const f = fixture(), registry = new ChannelRegistry();
   let clearedSessions: Array<string | undefined> = [];
   registerComputerUseSettingsHandlers(registry, f.service, undefined, undefined, sessionId => { clearedSessions.push(sessionId); return 2; });
-  strict.equal(registry.size(), 13); const router = new IpcRouter({ registry, roles: RoleTable.load() });
+  strict.equal(registry.size(), 21); const router = new IpcRouter({ registry, roles: RoleTable.load() });
   strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:get', [])).ok, true);
   const speedRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'slow' }]);
   strict.equal(speedRes.ok, true);

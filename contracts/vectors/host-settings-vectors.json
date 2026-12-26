@@ -8,7 +8,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": false,
@@ -17,7 +26,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -26,7 +44,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -35,7 +62,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -44,7 +80,16 @@
         "deniedApps": ["Terminal"],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -53,7 +98,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "slow",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -62,7 +116,16 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": true
+        "yieldOnInput": true,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
       },
       {
         "enabled": true,
@@ -71,7 +134,34 @@
         "deniedApps": [],
         "managedDisabled": false,
         "pointerSpeed": "fast",
-        "yieldOnInput": false
+        "yieldOnInput": false,
+        "fastModel": "",
+        "fallbackQueueEnabled": false,
+        "fallbackQueue": [],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 50,
+        "sessionBudgetMinutes": 30,
+        "customRules": "",
+        "customRulesBytes": 0,
+        "customRulesRevision": 0
+      },
+      {
+        "enabled": true,
+        "availableOnThisPlatform": true,
+        "allowedApps": [],
+        "deniedApps": [],
+        "managedDisabled": false,
+        "pointerSpeed": "fast",
+        "yieldOnInput": true,
+        "fastModel": "antigravity:gemini-2.5-flash",
+        "fallbackQueueEnabled": true,
+        "fallbackQueue": ["codex:gpt-5", "subscription:claude-sonnet-4-5"],
+        "quotaGuardEnabled": true,
+        "quotaPausePercent": 70,
+        "sessionBudgetMinutes": 45,
+        "customRules": "Always confirm before submitting forms.",
+        "customRulesBytes": 39,
+        "customRulesRevision": 2
       }
     ],
     "mutations": [
@@ -83,7 +173,16 @@
           "deniedApps": [],
           "managedDisabled": false,
           "pointerSpeed": "fast",
-          "yieldOnInput": true
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
         },
         "kv": {
           "computer_use.enabled": "0"
@@ -97,7 +196,16 @@
           "deniedApps": [],
           "managedDisabled": false,
           "pointerSpeed": "fast",
-          "yieldOnInput": true
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
         },
         "kv": {
           "computer_use.enabled": "1"
@@ -111,7 +219,16 @@
           "deniedApps": ["Terminal"],
           "managedDisabled": false,
           "pointerSpeed": "fast",
-          "yieldOnInput": true
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
         },
         "kv": {
           "computer_use.allowed_apps": "[\"Notes\",\"Mail\"]",
@@ -126,7 +243,16 @@
           "deniedApps": [],
           "managedDisabled": false,
           "pointerSpeed": "medium",
-          "yieldOnInput": true
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
         },
         "kv": {
           "computer_use.pointer_speed": "medium"
@@ -140,10 +266,117 @@
           "deniedApps": [],
           "managedDisabled": false,
           "pointerSpeed": "fast",
-          "yieldOnInput": false
+          "yieldOnInput": false,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
         },
         "kv": {
           "computer_use.yield_on_input": "0"
+        }
+      },
+      {
+        "settings": {
+          "enabled": true,
+          "availableOnThisPlatform": true,
+          "allowedApps": [],
+          "deniedApps": [],
+          "managedDisabled": false,
+          "pointerSpeed": "fast",
+          "yieldOnInput": true,
+          "fastModel": "antigravity:gemini-2.5-flash",
+          "fallbackQueueEnabled": true,
+          "fallbackQueue": ["codex:gpt-5", "kimi:kimi-k2.5"],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
+        },
+        "kv": {
+          "feature_models.computer_use_fast": "antigravity:gemini-2.5-flash",
+          "computer_use.fallback_queue_enabled": "1",
+          "computer_use.fallback_queue": "[\"codex:gpt-5\",\"kimi:kimi-k2.5\"]"
+        }
+      },
+      {
+        "settings": {
+          "enabled": true,
+          "availableOnThisPlatform": true,
+          "allowedApps": [],
+          "deniedApps": [],
+          "managedDisabled": false,
+          "pointerSpeed": "fast",
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 30,
+          "sessionBudgetMinutes": 60,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 0
+        },
+        "kv": {
+          "computer_use.quota_guard_enabled": "1",
+          "computer_use.quota_pause_percent": "30",
+          "computer_use.session_budget_minutes": "60"
+        }
+      },
+      {
+        "settings": {
+          "enabled": true,
+          "availableOnThisPlatform": true,
+          "allowedApps": [],
+          "deniedApps": [],
+          "managedDisabled": false,
+          "pointerSpeed": "fast",
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "Stay inside the active tab.",
+          "customRulesBytes": 27,
+          "customRulesRevision": 1
+        },
+        "kv": {
+          "computer_use.custom_rules": "Stay inside the active tab.",
+          "computer_use.custom_rules_revision": "1"
+        }
+      },
+      {
+        "settings": {
+          "enabled": true,
+          "availableOnThisPlatform": true,
+          "allowedApps": [],
+          "deniedApps": [],
+          "managedDisabled": false,
+          "pointerSpeed": "fast",
+          "yieldOnInput": true,
+          "fastModel": "",
+          "fallbackQueueEnabled": false,
+          "fallbackQueue": [],
+          "quotaGuardEnabled": true,
+          "quotaPausePercent": 50,
+          "sessionBudgetMinutes": 30,
+          "customRules": "",
+          "customRulesBytes": 0,
+          "customRulesRevision": 1
+        },
+        "kv": {
+          "computer_use.custom_rules": "",
+          "computer_use.custom_rules_revision": "1"
         }
       }
     ]

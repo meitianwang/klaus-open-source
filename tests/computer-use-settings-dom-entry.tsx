@@ -12,21 +12,75 @@ async function until(check: () => unknown) {
 }
 const root = document.getElementById('fixture-root')!
 let stored = ['LM Studio', 'Shadowrocket'], speed: 'slow' | 'medium' | 'fast' = 'fast', yieldOnInput = true, reads = 0, metadata = 0, writes = 0, active = 0, peak = 0, failRead = false, failWrite = false
+let fallbackQueueEnabled = false, fallbackQueue: string[] = [], quotaGuardEnabled = true, quotaPausePercent: 0 | 30 | 50 | 70 = 50, sessionBudgetMinutes = 30, customRules = ''
+let ledgerEntries = [
+  { id: 'led-1', timestamp: '2026-12-27T01:00:00Z', sessionId: 's1', toolName: 'show_screen_guide', actionKind: 'guide', appName: 'Notes', targetSummary: 'guide:1', durationMs: 6, status: 'ok', undoHint: 'clear_guide' },
+  { id: 'led-2', timestamp: '2026-12-27T01:00:01Z', sessionId: 's1', toolName: 'type_text', actionKind: 'keyboard', appName: 'Notes', targetSummary: 'redacted_password_input', durationMs: 9, status: 'ok', undoHint: 'manual_only', redactedInput: true },
+]
+const snapshot = () => ({
+  allowedApps: [...stored],
+  pointerSpeed: speed,
+  yieldOnInput,
+  fallbackQueueEnabled,
+  fallbackQueue: [...fallbackQueue],
+  quotaGuardEnabled,
+  quotaPausePercent,
+  sessionBudgetMinutes,
+  customRules,
+  customRulesBytes: new TextEncoder().encode(customRules).length,
+})
 w.currentLang = 'zh'
 w.settingsApi = { computerUse: {
-  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } },
+  get: async () => { reads++; await delay(40); if (failRead) throw Error('fixture-load'); return snapshot() },
   listApps: async () => ({ apps: [] }),
   setPointerSpeed: async (next: 'slow' | 'medium' | 'fast') => {
     writes++; await delay(60)
     if (failWrite) throw Error('fixture-save-speed')
     speed = next
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
+    return { ok: true, settings: snapshot() }
   },
   setYieldOnInput: async (next: boolean) => {
     writes++; await delay(60)
     if (failWrite) throw Error('fixture-save-yield')
     yieldOnInput = next
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
+    return { ok: true, settings: snapshot() }
+  },
+  setRouting: async (patch: { fallbackQueueEnabled?: boolean; fallbackQueue?: string[] }) => {
+    writes++; await delay(40)
+    if (failWrite) throw Error('fixture-save-routing')
+    if (typeof patch.fallbackQueueEnabled === 'boolean') fallbackQueueEnabled = patch.fallbackQueueEnabled
+    if (Array.isArray(patch.fallbackQueue)) fallbackQueue = [...patch.fallbackQueue]
+    return { ok: true, settings: snapshot() }
+  },
+  setQuotaGuard: async (patch: { enabled?: boolean; pausePercent?: 0 | 30 | 50 | 70; sessionBudgetMinutes?: number }) => {
+    writes++; await delay(40)
+    if (failWrite) throw Error('fixture-save-quota')
+    if (typeof patch.enabled === 'boolean') quotaGuardEnabled = patch.enabled
+    if (patch.pausePercent !== undefined) quotaPausePercent = patch.pausePercent
+    if (patch.sessionBudgetMinutes !== undefined) sessionBudgetMinutes = patch.sessionBudgetMinutes
+    return { ok: true, settings: snapshot() }
+  },
+  setCustomRules: async (text: string) => {
+    writes++; await delay(40)
+    if (failWrite) throw Error('fixture-save-rules')
+    customRules = text
+    return { ok: true, settings: snapshot() }
+  },
+  resetCustomRules: async () => {
+    writes++; await delay(40)
+    customRules = ''
+    return { ok: true, settings: snapshot() }
+  },
+  listLedger: async () => ({ entries: [...ledgerEntries] }),
+  undoLedger: async (entryId: string) => {
+    writes++; await delay(20)
+    ledgerEntries = ledgerEntries.filter(entry => entry.id !== entryId)
+    return { ok: true, kind: 'clear_guide' }
+  },
+  clearLedger: async () => {
+    writes++; await delay(20)
+    ledgerEntries = []
+    return { ok: true, removedFiles: 1 }
   },
   appDetails: async (app: string) => {
     metadata++; active++; peak = Math.max(peak, active); await delay(40); active--
@@ -36,13 +90,13 @@ w.settingsApi = { computerUse: {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     stored = stored.filter(row => row !== app)
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
+    return { ok: true, settings: snapshot() }
   },
   addAllowedApp: async (app: string) => {
     writes++; await delay(100)
     if (failWrite) throw Error('fixture-save')
     if (!stored.includes(app.trim())) stored.push(app.trim())
-    return { ok: true, settings: { allowedApps: [...stored], pointerSpeed: speed, yieldOnInput } }
+    return { ok: true, settings: snapshot() }
   },
 } }
 const rows = () => Array.from(root.querySelectorAll<HTMLElement>('[data-app]'))
@@ -68,7 +122,31 @@ async function run() {
   await until(() => rows().length === 2)
   assert(!root.querySelector('input'), 'settings page contains no raw connector checkbox input')
   const switches = Array.from(root.querySelectorAll<HTMLButtonElement>('[role=switch]'))
-  assert(switches.length === 1 && switches[0]?.dataset.yieldOnInput === 'true', 'settings page exposes only the yield-on-input switch')
+  assert(switches.length === 3, 'settings page exposes yield-on-input, fallback-queue, and quota-guard switches')
+  const fallbackSwitch = () => root.querySelector<HTMLButtonElement>('#computer-use-fallback-queue-enabled')!
+  const quotaSwitch = () => root.querySelector<HTMLButtonElement>('#computer-use-quota-guard-enabled')!
+  assert(fallbackSwitch().getAttribute('aria-checked') === 'false', 'fallback queue defaults to off (explicit consent red line)')
+  assert(quotaSwitch().getAttribute('aria-checked') === 'true', 'quota guard defaults to on')
+  const threshold70 = root.querySelector<HTMLButtonElement>('[data-quota-threshold="70"]')!
+  threshold70.click()
+  await until(() => quotaPausePercent === 70 && threshold70.getAttribute('aria-checked') === 'true')
+  assert(true, 'quota pause threshold persists 70% selection')
+  const rulesArea = root.querySelector<HTMLTextAreaElement>('#computer-use-custom-rules-input')!
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(rulesArea, 'Ask before deleting.')
+  rulesArea.dispatchEvent(new Event('input', { bubbles: true }))
+  await until(() => !(root.querySelector<HTMLButtonElement>('#computer-use-save-rules')!.disabled))
+  root.querySelector<HTMLButtonElement>('#computer-use-save-rules')!.click()
+  await until(() => customRules === 'Ask before deleting.')
+  assert(true, 'custom rules save persists text')
+  root.querySelector<HTMLButtonElement>('#computer-use-reset-rules')!.click()
+  await until(() => customRules === '' && stored.length === 2)
+  assert(true, 'reset custom rules clears text while preserving saved apps')
+  await until(() => root.querySelector('[data-ledger-undo="led-1"]'))
+  assert(!root.querySelector('[data-ledger-undo="led-2"]'), 'manual-only ledger entry never exposes an undo button')
+  root.querySelector<HTMLButtonElement>('[data-ledger-undo="led-1"]')!.click()
+  await until(() => !root.querySelector('[data-ledger-entry="led-1"]'))
+  assert(true, 'light undo clears guide entry without sending keyboard shortcuts')
+  await until(() => !document.querySelector('.toast-root'))
   const yieldSwitch = () => root.querySelector<HTMLButtonElement>('#computer-use-yield-on-input')!
   assert(yieldSwitch().getAttribute('aria-checked') === 'true', 'yield-on-input switch defaults to on')
   yieldSwitch().click()

@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 889,
-    "pushDeclared": 102
+    "invokeDeclared": 897,
+    "pushDeclared": 103
   },
   "rows": [
     {
@@ -822,6 +822,22 @@
     },
     {
       "channel": "computer-use:fast-command",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:ledger:clear",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:ledger:list",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:ledger:undo",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:quota-guard:respond",
       "kind": "invoke"
     },
     {
@@ -2805,11 +2821,27 @@
       "kind": "invoke"
     },
     {
+      "channel": "settings:computer-use:reset-custom-rules",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:set-custom-rules",
+      "kind": "invoke"
+    },
+    {
       "channel": "settings:computer-use:set-enabled",
       "kind": "invoke"
     },
     {
       "channel": "settings:computer-use:set-pointer-speed",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:set-quota-guard",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:set-routing",
       "kind": "invoke"
     },
     {
@@ -3638,6 +3670,10 @@
     },
     {
       "channel": "computer-use-pip:state",
+      "kind": "push"
+    },
+    {
+      "channel": "computer-use:quota-guard:event",
       "kind": "push"
     },
     {

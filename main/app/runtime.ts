@@ -116,8 +116,10 @@ import {
   bindSessionWorkdir,
   pinSessionModel,
   readSessionModel,
+  setSessionModel,
   storedSessionSource,
 } from '../services/session-store';
+import { resolveModelVisionCapability, type CustomModelCapabilityRow } from '../services/computer-use/fast-track';
 import { EngineSettings } from '../services/engine-settings';
 import { resolveExplicitModelSelection } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
@@ -3491,8 +3493,103 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(async () => { if (!(await pip!.shutdown()).complete) throw new Error('Picture-in-Picture startup resources did not finish closing'); });
   const computerHelper = computerUseHelperPath(), recordingHelper = recordingHelperPath();
   let quickInputRef: QuickInputRuntime | undefined;
+  let cachedCustomModels: CustomModelCapabilityRow[] = [];
+  const refreshCustomModelCache = (): void => {
+    void engineSettings.listModels().then(rows => {
+      if (Array.isArray(rows)) cachedCustomModels = rows as unknown as CustomModelCapabilityRow[];
+    }).catch(() => {});
+  };
+  refreshCustomModelCache();
   computerUse = await createComputerUseRuntime(registry, { configRoot,
     onControlStateChange: () => { quickInputRef?.refreshCompanionState(); },
+    activeModelCapabilities: sessionId => {
+      try {
+        const pref = readSessionModel(sessionId, configRoot);
+        const mode = typeof pref.mode === 'string' ? pref.mode.trim() : '';
+        const sep = mode.indexOf(':');
+        const source = sep > 0 ? mode.slice(0, sep) : pref.source;
+        const modelId = sep > 0 ? mode.slice(sep + 1) : mode;
+        return resolveModelVisionCapability(source, modelId, cachedCustomModels);
+      } catch {
+        return undefined;
+      }
+    },
+    queryUsage: (sessionId, options) => usage.query(sessionId, options),
+    customModels: async () => {
+      try {
+        const rows = await engineSettings.listModels();
+        if (Array.isArray(rows)) {
+          cachedCustomModels = rows as unknown as CustomModelCapabilityRow[];
+          return cachedCustomModels;
+        }
+      } catch { /* fall back to cached custom models */ }
+      return cachedCustomModels;
+    },
+    muteVoiceMicrophone: async sessionId => {
+      if (chatVoiceOwnerId === undefined || !chatRealtime) return false;
+      if (chatVoiceTargetSessionId && chatVoiceTargetSessionId !== sessionId) return false;
+      const snap = chatRealtime.snapshot();
+      if (snap.phase !== 'active' && snap.phase !== 'connecting') return false;
+      try {
+        await chatRealtime.action(chatVoiceOwnerId, 'microphone', true);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    unmuteVoiceMicrophone: async sessionId => {
+      if (chatVoiceOwnerId === undefined || !chatRealtime) return false;
+      if (chatVoiceTargetSessionId && chatVoiceTargetSessionId !== sessionId) return false;
+      const snap = chatRealtime.snapshot();
+      if (snap.phase !== 'active' && snap.phase !== 'connecting') return false;
+      try {
+        await chatRealtime.action(chatVoiceOwnerId, 'microphone', false);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    switchSessionModel: async (sessionId, modelRef) => {
+      const sep = modelRef.indexOf(':');
+      if (sep < 1) return false;
+      const source = modelRef.slice(0, sep);
+      setSessionModel(sessionId, modelRef, source, configRoot);
+      state.markModelChanged(sessionId);
+      emit('app:preferences-changed', { key: 'composer.main_model', sessionId, mode: modelRef, source });
+      return true;
+    },
+    onQuotaGuardEvent: event => {
+      emit('computer-use:quota-guard:event', event as unknown as Json);
+    },
+    completeText: async req => {
+      const client = await sessions.client();
+      const response = await client.requestWithTimeout(
+        'engine/completeText',
+        {
+          operationId: req.operationId,
+          source: req.source,
+          modelId: req.modelId,
+          system: req.system,
+          prompt: req.prompt,
+          maxOutputTokens: req.maxOutputTokens,
+        } as unknown as Json,
+        req.timeoutMs,
+      );
+      const raw = response && typeof response === 'object' && !Array.isArray(response)
+        ? response as Record<string, unknown>
+        : {};
+      return {
+        source: typeof raw.source === 'string' ? raw.source : '',
+        modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
+        text: typeof raw.text === 'string' ? raw.text : '',
+      };
+    },
+    cancelTextCompletion: async operationId => {
+      try {
+        const client = await sessions.client();
+        await client.requestWithTimeout('engine/cancelTextCompletion', { operationId }, 1500);
+      } catch { /* best-effort cancel */ }
+    },
     // Only a phone-started turn is gated: a locally started session keeps working
     // the same way whether or not the screen happens to be locked.
     computerUseRefusal: sessionId => lockedScreenRefusal({

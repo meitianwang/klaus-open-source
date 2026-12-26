@@ -11,7 +11,17 @@
       },
       { "computer_use.pointer_speed": "slow" },
       { "computer_use.pointer_speed": "invalid-speed" },
-      { "computer_use.yield_on_input": "0" }
+      { "computer_use.yield_on_input": "0" },
+      {
+        "feature_models.computer_use_fast": "antigravity:gemini-2.5-flash",
+        "computer_use.fallback_queue_enabled": "1",
+        "computer_use.fallback_queue": "[\"codex:gpt-5\",\"subscription:claude-sonnet-4-5\"]",
+        "computer_use.quota_guard_enabled": "1",
+        "computer_use.quota_pause_percent": "70",
+        "computer_use.session_budget_minutes": "45",
+        "computer_use.custom_rules": "Always confirm before submitting forms.",
+        "computer_use.custom_rules_revision": "2"
+      }
     ],
     "mutations": [
       { "op": "setEnabled", "value": false },
@@ -24,7 +34,28 @@
         }
       },
       { "op": "setPointerSpeed", "value": "medium" },
-      { "op": "setYieldOnInput", "value": false }
+      { "op": "setYieldOnInput", "value": false },
+      {
+        "op": "setRouting",
+        "payload": {
+          "fastModel": "antigravity:gemini-2.5-flash",
+          "fallbackQueueEnabled": true,
+          "fallbackQueue": ["codex:gpt-5", "codex:gpt-5", "kimi:kimi-k2.5"]
+        }
+      },
+      {
+        "op": "setQuotaGuard",
+        "payload": {
+          "enabled": true,
+          "pausePercent": 30,
+          "sessionBudgetMinutes": 60
+        }
+      },
+      {
+        "op": "setCustomRules",
+        "payload": { "text": "Stay inside the active tab." }
+      },
+      { "op": "resetCustomRules" }
     ],
     "mutationSeed": {}
   },

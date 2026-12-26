@@ -6,8 +6,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { withSettingsDb } from '../settings';
 import { currentDesktopEdition, loadedDesktopEditions } from '../desktop-edition';
 import type { DesktopEdition } from '../../../shared/desktop-edition';
+import { IpcHandlerError } from '../../ipc/registry';
+import { qualifiedModelReference } from '../model-features';
 import { MANAGED_COMPUTER_USE_UNREADABLE, type ManagedPolicySnapshot } from './managed-policy';
 import { COMPUTER_USE_TELEMETRY_EVENTS, type ComputerUseTelemetrySink } from './telemetry';
+import type { QuotaGuardPolicySnapshot } from './quota-guard';
 
 const ENABLED = 'computer_use.enabled';
 const ALLOWED = 'computer_use.allowed_apps';
@@ -15,10 +18,25 @@ const DENIED = 'computer_use.denied_apps';
 const AUTO_UNLOCK = 'computer_use.auto_unlock';
 const POINTER_SPEED = 'computer_use.pointer_speed';
 const YIELD_ON_INPUT = 'computer_use.yield_on_input';
+const FAST_MODEL = 'feature_models.computer_use_fast';
+const FALLBACK_QUEUE_ENABLED = 'computer_use.fallback_queue_enabled';
+const FALLBACK_QUEUE = 'computer_use.fallback_queue';
+const QUOTA_GUARD_ENABLED = 'computer_use.quota_guard_enabled';
+const QUOTA_PAUSE_PERCENT = 'computer_use.quota_pause_percent';
+const SESSION_BUDGET_MINUTES = 'computer_use.session_budget_minutes';
+const CUSTOM_RULES = 'computer_use.custom_rules';
+const CUSTOM_RULES_REVISION = 'computer_use.custom_rules_revision';
+
 export const DEFAULT_COMPUTER_USE_ALLOWED_APP = 'app:self';
 export type ComputerUsePointerSpeed = 'slow' | 'medium' | 'fast';
 export const DEFAULT_COMPUTER_USE_POINTER_SPEED: ComputerUsePointerSpeed = 'fast';
+export type ComputerUseQuotaPausePercent = 0 | 30 | 50 | 70;
+export const DEFAULT_COMPUTER_USE_QUOTA_PAUSE_PERCENT: ComputerUseQuotaPausePercent = 50;
+export const DEFAULT_COMPUTER_USE_SESSION_BUDGET_MINUTES = 30;
+export const COMPUTER_USE_FALLBACK_QUEUE_MAX = 5;
+export const COMPUTER_USE_CUSTOM_RULES_MAX_BYTES = 32 * 1024;
 const POINTER_SPEEDS = new Set<ComputerUsePointerSpeed>(['slow', 'medium', 'fast']);
+const QUOTA_PAUSE_PERCENTS = new Set<ComputerUseQuotaPausePercent>([0, 30, 50, 70]);
 type ObjectValue = Record<string, unknown>;
 
 export interface ComputerUseSettings {
@@ -32,6 +50,24 @@ export interface ComputerUseSettings {
   pointerSpeed: ComputerUsePointerSpeed;
   /** Pause unlocked screen control when physical keyboard or mouse input is detected. */
   yieldOnInput: boolean;
+  /** Optional source-qualified fast-track model (`source:modelId`), or `''` for main model. */
+  fastModel: string;
+  /** Explicit opt-in for automatic cross-model fallback when the active source hits quota limits. */
+  fallbackQueueEnabled: boolean;
+  /** Ordered list of user-approved fallback models (`source:modelId`, max 5). */
+  fallbackQueue: string[];
+  /** Enable periodic quota monitoring and protection prompts during Computer Use. */
+  quotaGuardEnabled: boolean;
+  /** First-crossing pause threshold (`0` disables auto-pause, keeping notices only). */
+  quotaPausePercent: ComputerUseQuotaPausePercent;
+  /** Local elapsed-minutes budget used for API sources that do not expose live quota windows. */
+  sessionBudgetMinutes: number;
+  /** User-authored Computer Use custom rules injected once per session or revision. */
+  customRules: string;
+  /** UTF-8 byte length of `customRules` (capped at 32 KiB). */
+  customRulesBytes: number;
+  /** Monotonic revision incremented on every custom rules update or reset. */
+  customRulesRevision: number;
 }
 export interface ComputerUseApp {
   input: string;
@@ -222,6 +258,91 @@ function readYieldOnInput(db: DatabaseSync): boolean {
   try { return read(db, YIELD_ON_INPUT) !== '0'; }
   catch { return true; }
 }
+function readFastModel(db: DatabaseSync): string {
+  try {
+    const raw = (read(db, FAST_MODEL) ?? '').trim();
+    if (!raw || raw === 'off' || raw === 'unset') return '';
+    const ref = qualifiedModelReference(raw);
+    return ref ? `${ref.source}:${ref.modelId}` : '';
+  } catch {
+    return '';
+  }
+}
+function readFallbackQueueEnabled(db: DatabaseSync): boolean {
+  try { return read(db, FALLBACK_QUEUE_ENABLED) === '1'; }
+  catch { return false; }
+}
+function readFallbackQueue(db: DatabaseSync): string[] {
+  try {
+    const raw = read(db, FALLBACK_QUEUE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const ref = qualifiedModelReference(item.trim());
+      if (!ref) continue;
+      const canonical = `${ref.source}:${ref.modelId}`;
+      if (!out.includes(canonical)) out.push(canonical);
+      if (out.length >= COMPUTER_USE_FALLBACK_QUEUE_MAX) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function readQuotaGuardEnabled(db: DatabaseSync): boolean {
+  try { return read(db, QUOTA_GUARD_ENABLED) !== '0'; }
+  catch { return true; }
+}
+function readQuotaPausePercent(db: DatabaseSync): ComputerUseQuotaPausePercent {
+  try {
+    const parsed = Number(read(db, QUOTA_PAUSE_PERCENT));
+    if (Number.isInteger(parsed) && QUOTA_PAUSE_PERCENTS.has(parsed as ComputerUseQuotaPausePercent)) {
+      return parsed as ComputerUseQuotaPausePercent;
+    }
+  } catch { /* fall through */ }
+  return DEFAULT_COMPUTER_USE_QUOTA_PAUSE_PERCENT;
+}
+function readSessionBudgetMinutes(db: DatabaseSync): number {
+  try {
+    const parsed = Number(read(db, SESSION_BUDGET_MINUTES));
+    if (Number.isInteger(parsed) && parsed >= 5 && parsed <= 240) return parsed;
+  } catch { /* fall through */ }
+  return DEFAULT_COMPUTER_USE_SESSION_BUDGET_MINUTES;
+}
+function readCustomRules(db: DatabaseSync): string {
+  try {
+    const raw = read(db, CUSTOM_RULES) ?? '';
+    return Buffer.byteLength(raw, 'utf8') <= COMPUTER_USE_CUSTOM_RULES_MAX_BYTES ? raw : '';
+  } catch {
+    return '';
+  }
+}
+function readCustomRulesRevision(db: DatabaseSync): number {
+  try {
+    const parsed = Number(read(db, CUSTOM_RULES_REVISION));
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+function validateFallbackQueue(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error('fallbackQueue must be an array of source:model references');
+  if (value.length > COMPUTER_USE_FALLBACK_QUEUE_MAX) {
+    throw new Error(`fallbackQueue accepts at most ${COMPUTER_USE_FALLBACK_QUEUE_MAX} models`);
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') throw new Error('Each fallbackQueue entry must be a source:model string');
+    const ref = qualifiedModelReference(item.trim());
+    if (!ref) throw new Error(`Invalid fallback model reference: ${item}`);
+    const canonical = `${ref.source}:${ref.modelId}`;
+    if (!result.includes(canonical)) result.push(canonical);
+  }
+  return result;
+}
 function write(db: DatabaseSync, key: string, value: string): void {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
 }
@@ -281,9 +402,25 @@ export class ComputerUsePolicyService {
     const allowedApps = readList(db, ALLOWED);
     const managed = this.managed();
     const managedDisabled = this.managedBlocksEverything(managed);
-    return { enabled: enabled !== '0' && !managedDisabled, availableOnThisPlatform: this.deps.availability().available,
-      allowedApps, deniedApps: readList(db, DENIED), managedDisabled, pointerSpeed: readPointerSpeed(db),
-      yieldOnInput: readYieldOnInput(db) };
+    const customRules = readCustomRules(db);
+    return {
+      enabled: enabled !== '0' && !managedDisabled,
+      availableOnThisPlatform: this.deps.availability().available,
+      allowedApps,
+      deniedApps: readList(db, DENIED),
+      managedDisabled,
+      pointerSpeed: readPointerSpeed(db),
+      yieldOnInput: readYieldOnInput(db),
+      fastModel: readFastModel(db),
+      fallbackQueueEnabled: readFallbackQueueEnabled(db),
+      fallbackQueue: readFallbackQueue(db),
+      quotaGuardEnabled: readQuotaGuardEnabled(db),
+      quotaPausePercent: readQuotaPausePercent(db),
+      sessionBudgetMinutes: readSessionBudgetMinutes(db),
+      customRules,
+      customRulesBytes: Buffer.byteLength(customRules, 'utf8'),
+      customRulesRevision: readCustomRulesRevision(db),
+    };
   }
   get(): ComputerUseSettings { return withSettingsDb(this.deps.configRoot, db => this.settings(db)); }
   pointerSpeed(): ComputerUsePointerSpeed {
@@ -293,6 +430,31 @@ export class ComputerUsePolicyService {
   yieldOnInputEnabled(): boolean {
     if (this.closed) return true;
     return withSettingsDb(this.deps.configRoot, db => readYieldOnInput(db));
+  }
+  customRulesSnapshot(): { text: string; bytes: number; revision: number } {
+    if (this.closed) return { text: '', bytes: 0, revision: 0 };
+    return withSettingsDb(this.deps.configRoot, db => {
+      const text = readCustomRules(db);
+      return { text, bytes: Buffer.byteLength(text, 'utf8'), revision: readCustomRulesRevision(db) };
+    });
+  }
+  quotaGuardSnapshot(): QuotaGuardPolicySnapshot {
+    if (this.closed) {
+      return {
+        quotaGuardEnabled: true,
+        quotaPausePercent: DEFAULT_COMPUTER_USE_QUOTA_PAUSE_PERCENT,
+        sessionBudgetMinutes: DEFAULT_COMPUTER_USE_SESSION_BUDGET_MINUTES,
+        fallbackQueueEnabled: false,
+        fallbackQueue: [],
+      };
+    }
+    return withSettingsDb(this.deps.configRoot, db => ({
+      quotaGuardEnabled: readQuotaGuardEnabled(db),
+      quotaPausePercent: readQuotaPausePercent(db),
+      sessionBudgetMinutes: readSessionBudgetMinutes(db),
+      fallbackQueueEnabled: readFallbackQueueEnabled(db),
+      fallbackQueue: readFallbackQueue(db),
+    }));
   }
   taskScope(sessionId: string): ComputerUseTaskScope | undefined {
     const owner = this.owners.get(sessionId);
@@ -324,10 +486,25 @@ export class ComputerUsePolicyService {
     if (!scope) return this.get();
     return withSettingsDb(this.deps.configRoot, db => {
       const managedDisabled = this.managedBlocksEverything(this.managed());
-      return { enabled: scope.active && scope.apps.length > 0 && !managedDisabled,
-        availableOnThisPlatform: this.deps.availability().available, allowedApps: scope.apps,
-        deniedApps: readList(db, DENIED), managedDisabled, pointerSpeed: readPointerSpeed(db),
-        yieldOnInput: readYieldOnInput(db) };
+      const customRules = readCustomRules(db);
+      return {
+        enabled: scope.active && scope.apps.length > 0 && !managedDisabled,
+        availableOnThisPlatform: this.deps.availability().available,
+        allowedApps: scope.apps,
+        deniedApps: readList(db, DENIED),
+        managedDisabled,
+        pointerSpeed: readPointerSpeed(db),
+        yieldOnInput: readYieldOnInput(db),
+        fastModel: readFastModel(db),
+        fallbackQueueEnabled: readFallbackQueueEnabled(db),
+        fallbackQueue: readFallbackQueue(db),
+        quotaGuardEnabled: readQuotaGuardEnabled(db),
+        quotaPausePercent: readQuotaPausePercent(db),
+        sessionBudgetMinutes: readSessionBudgetMinutes(db),
+        customRules,
+        customRulesBytes: Buffer.byteLength(customRules, 'utf8'),
+        customRulesRevision: readCustomRulesRevision(db),
+      };
     });
   }
   guardSession(sessionId: string): ComputerUseSettings { this.owner(sessionId); return this.availableSettings(sessionId); }
@@ -407,6 +584,132 @@ export class ComputerUsePolicyService {
       if (this.closed) throw new Error('Computer Use policy service is closed');
       const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
         write(db, YIELD_ON_INPUT, enabled ? '1' : '0');
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  setRouting(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
+    const value = record(payload);
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    let nextFastModel: string | undefined;
+    if (value.fastModel !== undefined) {
+      if (typeof value.fastModel !== 'string') throw new Error('fastModel must be a string');
+      const trimmed = value.fastModel.trim();
+      if (!trimmed || trimmed === 'off' || trimmed === 'unset') {
+        nextFastModel = '';
+      } else {
+        const ref = qualifiedModelReference(trimmed);
+        if (!ref) throw new Error(`Invalid fast-track model reference: ${trimmed}`);
+        nextFastModel = `${ref.source}:${ref.modelId}`;
+      }
+    }
+    let nextQueueEnabled: boolean | undefined;
+    if (value.fallbackQueueEnabled !== undefined) {
+      if (typeof value.fallbackQueueEnabled !== 'boolean') throw new Error('fallbackQueueEnabled must be a boolean');
+      nextQueueEnabled = value.fallbackQueueEnabled;
+    }
+    let nextQueue: string[] | undefined;
+    if (value.fallbackQueue !== undefined) {
+      nextQueue = validateFallbackQueue(value.fallbackQueue);
+    }
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        if (nextFastModel !== undefined) write(db, FAST_MODEL, nextFastModel);
+        if (nextQueueEnabled !== undefined) write(db, FALLBACK_QUEUE_ENABLED, nextQueueEnabled ? '1' : '0');
+        if (nextQueue !== undefined) write(db, FALLBACK_QUEUE, JSON.stringify(nextQueue));
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  setQuotaGuard(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
+    const value = record(payload);
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    let nextEnabled: boolean | undefined;
+    if (value.enabled !== undefined) {
+      if (typeof value.enabled !== 'boolean') throw new Error('enabled must be a boolean');
+      nextEnabled = value.enabled;
+    }
+    let nextPausePercent: ComputerUseQuotaPausePercent | undefined;
+    if (value.pausePercent !== undefined) {
+      const parsed = Number(value.pausePercent);
+      if (!Number.isInteger(parsed) || !QUOTA_PAUSE_PERCENTS.has(parsed as ComputerUseQuotaPausePercent)) {
+        throw new Error('pausePercent must be 0, 30, 50, or 70');
+      }
+      nextPausePercent = parsed as ComputerUseQuotaPausePercent;
+    }
+    let nextBudgetMinutes: number | undefined;
+    if (value.sessionBudgetMinutes !== undefined) {
+      const parsed = Number(value.sessionBudgetMinutes);
+      if (!Number.isInteger(parsed) || parsed < 5 || parsed > 240) {
+        throw new Error('sessionBudgetMinutes must be an integer between 5 and 240');
+      }
+      nextBudgetMinutes = parsed;
+    }
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        if (nextEnabled !== undefined) write(db, QUOTA_GUARD_ENABLED, nextEnabled ? '1' : '0');
+        if (nextPausePercent !== undefined) write(db, QUOTA_PAUSE_PERCENT, String(nextPausePercent));
+        if (nextBudgetMinutes !== undefined) write(db, SESSION_BUDGET_MINUTES, String(nextBudgetMinutes));
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  setCustomRules(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
+    const value = record(payload);
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (typeof value.text !== 'string') throw new Error('text must be a string');
+    const bytes = Buffer.byteLength(value.text, 'utf8');
+    if (bytes > COMPUTER_USE_CUSTOM_RULES_MAX_BYTES) {
+      throw new IpcHandlerError(
+        'CUSTOM_RULES_TOO_LARGE',
+        `Custom Computer Use rules exceed the ${COMPUTER_USE_CUSTOM_RULES_MAX_BYTES}-byte limit (${bytes} bytes)`,
+      );
+    }
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const text = value.text;
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        const nextRevision = readCustomRulesRevision(db) + 1;
+        write(db, CUSTOM_RULES, text);
+        write(db, CUSTOM_RULES_REVISION, String(nextRevision));
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  resetCustomRules(): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        const nextRevision = readCustomRulesRevision(db) + 1;
+        write(db, CUSTOM_RULES, '');
+        write(db, CUSTOM_RULES_REVISION, String(nextRevision));
         return this.settings(db);
       }));
       return { ok: true, settings };

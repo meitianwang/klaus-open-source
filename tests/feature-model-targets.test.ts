@@ -22,6 +22,7 @@ const SLOT_KEYS = {
   prediction: 'feature_models.prediction',
   memory: 'feature_models.memory',
   voice_refinement: 'feature_models.voice_refinement',
+  computer_use_fast: 'feature_models.computer_use_fast',
 } as const;
 
 /** The vectors pin target identity, not the human message wording. */
@@ -59,6 +60,7 @@ export function registerFeatureModelTargetTests(h: Harness, freshRoot: () => str
     assertDeepEqual(strippedTargets(published), row.targets, 'feature targets cross the facade as identities or explicit nulls');
     const wire = object(published);
     assert(!('voiceRefinement' in wire) && !('voice_refinement' in wire), 'the speech refinement pick never enters the session init');
+    assert(!('computerUseFast' in wire) && !('computer_use_fast' in wire), 'the computer-use fast-track pick never enters the session init');
     for (const [slot, value] of Object.entries(row.stored)) assertEqual(kvGet(SLOT_KEYS[slot as keyof typeof SLOT_KEYS], root), value, 'the stored choice never silently drifts');
     assertDeepEqual(buildSessionInit({ rendererId: 'thread', cwd: root, configRoot: root }).ok, true, 'sync init remains available');
     const inference = configuredInference(built.init, {}, {});
@@ -69,16 +71,16 @@ export function registerFeatureModelTargetTests(h: Harness, freshRoot: () => str
 
   h.test('Feature model writes patch one slot, reject invalid identities and keep the saved picks', () => {
     const root = freshRoot(), features = new ModelFeatureSettings(root);
-    assertDeepEqual(object(features.getFeatureModels()).settings, { title: '', prediction: '', memory: '', voiceRefinement: '' }, 'every slot defaults to follow-the-chat-model');
+    assertDeepEqual(object(features.getFeatureModels()).settings, { title: '', prediction: '', memory: '', voiceRefinement: '', computerUseFast: '' }, 'every slot defaults to follow-the-chat-model');
     assertEqual(object(features.setFeatureModels({ title: 'codex:gpt-5' })).ok, true, 'a qualified identity saves');
     assertEqual(object(features.setFeatureModels({ memory: 'qoder:keep' })).ok, true, 'a patch touches only its slot');
-    assertDeepEqual(object(features.getFeatureModels()).settings, { title: 'codex:gpt-5', prediction: '', memory: 'qoder:keep', voiceRefinement: '' }, 'untouched slots are preserved');
-    for (const patch of [{ title: 'opus' }, { title: 'unknown:opus' }, { prediction: 'custom:' }, { prediction: 'custom: model' }, { memory: 'custom:model\ninside' }, { memory: 'custom:' + 'x'.repeat(1025) }, { title: 'cursor:auto' }, { title: 'cursor:default@max' }, { title: 42 }, { voiceRefinement: 'cursor:high' }] as Array<Record<string, Json>>) {
+    assertDeepEqual(object(features.getFeatureModels()).settings, { title: 'codex:gpt-5', prediction: '', memory: 'qoder:keep', voiceRefinement: '', computerUseFast: '' }, 'untouched slots are preserved');
+    for (const patch of [{ title: 'opus' }, { title: 'unknown:opus' }, { prediction: 'custom:' }, { prediction: 'custom: model' }, { memory: 'custom:model\ninside' }, { memory: 'custom:' + 'x'.repeat(1025) }, { title: 'cursor:auto' }, { title: 'cursor:default@max' }, { title: 42 }, { voiceRefinement: 'cursor:high' }, { computerUseFast: 'cursor:auto' }] as Array<Record<string, Json>>) {
       const rejected = object(features.setFeatureModels(patch));
       assertEqual(rejected.ok, false, 'invalid identity is rejected');
       assertEqual(rejected.error, 'feature_model_invalid', 'invalid identity is diagnosable');
     }
-    assertDeepEqual(object(features.getFeatureModels()).settings, { title: 'codex:gpt-5', prediction: '', memory: 'qoder:keep', voiceRefinement: '' }, 'failed validation preserves every saved choice');
+    assertDeepEqual(object(features.getFeatureModels()).settings, { title: 'codex:gpt-5', prediction: '', memory: 'qoder:keep', voiceRefinement: '', computerUseFast: '' }, 'failed validation preserves every saved choice');
     assertEqual(object(object(features.setFeatureModels({ title: '  off ' })).settings).title, '', 'retired sentinel words normalize to unset');
     assertDeepEqual(features.getFeatureTargets().title, null, 'a cleared slot publishes null');
     kvSet('feature_models.prediction', 'opus', root);
@@ -107,8 +109,10 @@ export function registerFeatureModelTargetTests(h: Harness, freshRoot: () => str
     assertDeepEqual(changed, ['feature_models'], 'an unchanged engine-bound value does not republish');
     assertEqual(object(await invoke('settings:feature-models:set', { voiceRefinement: 'qoder:asr-polish' })).ok, true, 'the speech refinement pick saves');
     assertDeepEqual(changed, ['feature_models'], 'a voice-only change never republishes inference');
+    assertEqual(object(await invoke('settings:feature-models:set', { computerUseFast: 'antigravity:gemini-2.5-flash' })).ok, true, 'the computer-use fast pick saves');
+    assertDeepEqual(changed, ['feature_models'], 'a host-owned computer-use fast pick never republishes inference');
     const reply = await invoke('settings:feature-models:get');
-    assertDeepEqual(object(reply).settings, { title: 'codex:gpt-5', prediction: '', memory: '', voiceRefinement: 'qoder:asr-polish' }, 'the read returns all four normalized slots');
+    assertDeepEqual(object(reply).settings, { title: 'codex:gpt-5', prediction: '', memory: '', voiceRefinement: 'qoder:asr-polish', computerUseFast: 'antigravity:gemini-2.5-flash' }, 'the read returns all five normalized slots');
     assertEqual(object(await invoke('settings:feature-models:set', { title: '', prediction: 'custom:small' })).ok, true, 'one patch can clear and set slots together');
     assertDeepEqual(changed, ['feature_models', 'feature_models'], 'the engine-bound change in the patch republishes once');
   });

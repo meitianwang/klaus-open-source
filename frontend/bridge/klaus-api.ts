@@ -1382,6 +1382,14 @@ expose('klaus', {
         call('settings:computer-use:set-pointer-speed', { pointerSpeed }),
       setYieldOnInput: (yieldOnInput: boolean) =>
         call('settings:computer-use:set-yield-on-input', { yieldOnInput }),
+      setRouting: (payload: { fastModel?: string; fallbackQueueEnabled?: boolean; fallbackQueue?: string[] }) =>
+        call('settings:computer-use:set-routing', payload),
+      setQuotaGuard: (payload: { enabled?: boolean; pausePercent?: 0 | 30 | 50 | 70; sessionBudgetMinutes?: number }) =>
+        call('settings:computer-use:set-quota-guard', payload),
+      setCustomRules: (text: string) =>
+        call('settings:computer-use:set-custom-rules', { text }),
+      resetCustomRules: () =>
+        call('settings:computer-use:reset-custom-rules'),
       clearScreenGuide: (sessionId?: string) =>
         call('settings:computer-use:clear-screen-guide', sessionId ? { sessionId } : {}),
       fastCommand: (text: string, sessionId?: string) =>
@@ -1392,6 +1400,14 @@ expose('klaus', {
         call('computer-use:stop-turn', sessionId ? { sessionId } : {}),
       controlState: (sessionId?: string) =>
         call('computer-use:control-state', sessionId ? { sessionId } : {}),
+      quotaGuardRespond: (payload: { promptId: string; decision: 'continue' | 'continue_with_mic' | 'switch_model' | 'stop'; targetModel?: string }) =>
+        call('computer-use:quota-guard:respond', payload),
+      ledgerList: (options?: { sessionId?: string; limit?: number }) =>
+        call('computer-use:ledger:list', options ?? {}),
+      ledgerUndo: (entryId: string) =>
+        call('computer-use:ledger:undo', { entryId }),
+      ledgerClear: () =>
+        call('computer-use:ledger:clear'),
       // Saved app approvals are managed separately from the connector switch.
       addAllowedApp: (app: string) =>
         call('settings:computer-use:add-allowed-app', { app }),
@@ -2207,6 +2223,8 @@ expose('klaus', {
     // demonstration intent is still in context.
     recordEnded: (cb: (payload: { recordingId: string; sessionId: string; generation: number; mode: 'stop' | 'discard' | 'error'; eventsPath?: string; error?: string }) => void | Promise<void>): Unsubscribe =>
       subscribe('computer-use:record:ended', (payload: any) => cb(payload)),
+    computerUseQuotaGuardEvent: (cb: (payload: any) => void | Promise<void>): Unsubscribe =>
+      subscribe('computer-use:quota-guard:event', (payload: any) => cb(payload)),
     // 全局快速输入窗提交：主窗收到后新建会话并直接发送该段文本。
     quickInputSubmit: (cb: (payload: { text: string; submissionId?: string }) => void | Promise<void>): Unsubscribe =>
       subscribe('quick-input:submit', (payload: { text: string; submissionId?: string }) => cb(payload)),

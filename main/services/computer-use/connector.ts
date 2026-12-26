@@ -1,7 +1,14 @@
 import { savedImageMarkdown } from '../media';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { ComputerUsePolicyService, computerUseSafetyForbidden, type ComputerUseOperation } from './policy';
-import { appGuidanceFor, appGuidancePrefix } from './app-guides';
+import { appGuidanceFor, appGuidancePrefix, userRulesPrefix } from './app-guides';
+import {
+  classifyToolAction,
+  isSensitiveTargetElement,
+  summarizeTextInput,
+  type ComputerUseLedgerInput,
+} from './action-ledger';
 import { actionLabel, stateText } from './format';
 import {
   buildFrameFingerprint,
@@ -35,6 +42,12 @@ interface Owner {
   audioApproval?: Promise<void>;
   /** Bundle identifiers whose first-visit guidance this session already received. */
   guidesSent: Set<string>;
+  /** Custom rules revision last injected into this session's observation text. */
+  customRulesRevisionSent?: number;
+  /** Most recent focused app selector observed in this session (for restore_focus undo). */
+  lastFocusedAppSelector?: string;
+  /** In-flight drag release cleanup promise, awaited on close or test verification. */
+  dragRelease?: Promise<void>;
   /** A newer capture supersedes an unanswered prompt, even within the same turn. */
   desktopApproval?: AbortController;
   /** Single-slot cache of the latest full-desktop observation geometry and identity. */
@@ -100,6 +113,14 @@ export interface ComputerUseDependencies {
    * the user has not allowed locked-screen control. Undefined means allowed.
    */
   refusal?(sessionId: string): string | undefined;
+  /**
+   * Active session model capability lookup. When `supportsVision === false`,
+   * screenshot image blocks are omitted and replaced with an accessibility/text
+   * fallback notice so non-vision models never fail on image payloads.
+   */
+  currentModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
+  /** Privacy-minimized local action ledger sink. */
+  onLedgerEntry?(entry: ComputerUseLedgerInput): void;
 }
 const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'select_text', 'scroll', 'drag', 'press_key', 'type_text', 'paste']);
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
@@ -121,6 +142,10 @@ export const LOCK_PAUSE_MESSAGES = {
 } as const;
 /** Model-readable soft-pause wording when unlocked physical user input takes over. */
 export const YIELD_PAUSE_MESSAGE = 'Computer Use paused because the user took control of the mouse or keyboard. Wait for the user to resume or send new instructions; do not call further Computer Use input tools while paused.';
+/** Tag prepended when the active session model does not accept image inputs. */
+export const VISION_UNAVAILABLE_FALLBACK_TAG = '[vision_unavailable_fallback]';
+export const VISION_UNAVAILABLE_FALLBACK_NOTICE =
+  `${VISION_UNAVAILABLE_FALLBACK_TAG} The active model does not accept image inputs, so the screenshot was omitted. Continue using the accessibility element list and read-only screen guides, or ask the user to switch to a vision-capable model for image-only views.\n`;
 const text = (value: string): ComputerUseResult => ({ content: [{ type: 'text', text: value }] });
 const keyOf = (app: AppIdentity) => `${app.path}\0${app.pid ?? 0}`;
 function bounds(value: unknown): Bounds {
@@ -390,6 +415,68 @@ export class ComputerUseConnector {
         sequence: ++owner.sequence, method, args: { ...values, ...(restricted ? { friendTaskRestricted: true } : {}) } }, signal);
       current(); signal.throwIfAborted(); return result;
     };
+    const startedAt = performance.now();
+    const modelCaps = this.deps.currentModelCapabilities?.(context.sessionId);
+    const ledgerMeta: {
+      appSelector?: string;
+      targetSummary?: string;
+      redactedInput?: boolean;
+      frameSkipped?: boolean;
+      previousFocusApp?: string;
+      sensitiveElement?: boolean;
+    } = {
+      ...(typeof args.app === 'string' && args.app.trim() ? { appSelector: args.app.trim() } : {}),
+    };
+    const emitLedger = (status: 'completed' | 'error' | 'cancelled' | 'paused'): void => {
+      if (!this.deps.onLedgerEntry) return;
+      const hasPreviousFocus = Boolean(ledgerMeta.previousFocusApp);
+      const classified = classifyToolAction(name, hasPreviousFocus);
+      let targetSummary = ledgerMeta.targetSummary;
+      let redactedInput = ledgerMeta.redactedInput === true;
+      if (
+        name === 'type_text' || name === 'set_value' || name === 'paste'
+        || name === 'desktop_type_text' || name === 'desktop_paste'
+      ) {
+        const rawText = typeof args.text === 'string'
+          ? args.text
+          : typeof args.value === 'string'
+            ? args.value
+            : undefined;
+        const summarized = summarizeTextInput(rawText, ledgerMeta.sensitiveElement === true);
+        targetSummary = summarized.summary;
+        redactedInput = summarized.redactedInput;
+      } else if (!targetSummary && typeof args.key === 'string') {
+        targetSummary = `key:${args.key}`;
+      } else if (!targetSummary && typeof args.element_index === 'string') {
+        targetSummary = `element:#${args.element_index}`;
+      } else if (!targetSummary && name === 'show_screen_guide') {
+        const items = Array.isArray(args.items) ? args.items.length : 1;
+        targetSummary = `guide(${items})`;
+      }
+      this.deps.onLedgerEntry({
+        sessionId: context.sessionId,
+        turnId: typeof context.turnId === 'string' ? context.turnId : '',
+        toolName: name,
+        actionKind: classified.actionKind,
+        ...(ledgerMeta.appSelector ? { appSelector: ledgerMeta.appSelector } : {}),
+        ...(targetSummary ? { targetSummary } : {}),
+        ...(redactedInput ? { redactedInput: true } : {}),
+        ...(modelCaps?.source ? { modelSource: modelCaps.source } : {}),
+        ...(modelCaps?.modelId ? { modelId: modelCaps.modelId } : {}),
+        track: 'strong',
+        ...(typeof ledgerMeta.frameSkipped === 'boolean' ? { frameSkipped: ledgerMeta.frameSkipped } : {}),
+        durationMs: Math.round(performance.now() - startedAt),
+        status,
+        undoHint: classified.undoHint,
+        ...(hasPreviousFocus && ledgerMeta.previousFocusApp ? { previousFocusApp: ledgerMeta.previousFocusApp } : {}),
+      });
+    };
+    const customRulesPrefixForOwner = (): string => {
+      const rules = this.deps.policy.customRulesSnapshot();
+      if (owner.customRulesRevisionSent === rules.revision) return '';
+      owner.customRulesRevisionSent = rules.revision;
+      return userRulesPrefix(rules.text);
+    };
     const task = Promise.resolve().then(async () => {
       current();
       const turnId = string(context.turnId, 'turnId');
@@ -578,15 +665,28 @@ export class ComputerUseConnector {
               forceScreenshot: args.force_screenshot === true,
             });
             owner.desktopFrameGate = gate.nextState;
+            const visionFallback = modelCaps?.supportsVision === false;
+            const omitImage = gate.skipImage || visionFallback;
+            ledgerMeta.frameSkipped = gate.skipImage;
+            if (state.app) {
+              const nextSelector = state.app.bundleId ? `bundle:${state.app.bundleId}` : state.app.name;
+              if (owner.lastFocusedAppSelector && owner.lastFocusedAppSelector !== nextSelector) {
+                ledgerMeta.previousFocusApp = owner.lastFocusedAppSelector;
+              }
+              owner.lastFocusedAppSelector = nextSelector;
+              ledgerMeta.appSelector = nextSelector;
+            }
             const focus = state.app ? `; input goes to ${state.app.name}` : '; no foreground application identity is available, so desktop input stays closed until an application window has focus';
-            const omittedNote = gate.skipImage
+            const omittedNote = !visionFallback && gate.skipImage
               ? '\nThe visible desktop matches the previous screenshot in this turn, so the duplicate image was omitted to save context. Call get_desktop_screenshot with force_screenshot: true to inspect the full image.'
               : '';
+            const rulesPrefix = customRulesPrefixForOwner();
+            const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
             const content: Array<Row> = [{
               type: 'text',
-              text: `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${omittedNote}`,
+              text: `${rulesPrefix}${visionPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${omittedNote}`,
             }];
-            if (!gate.skipImage) {
+            if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
             }
             return {
@@ -595,7 +695,9 @@ export class ComputerUseConnector {
                 path,
                 mimeType: state.screenshot.mimeType,
                 saved: true,
-                ...(gate.skipImage ? { imageOmitted: true, unchanged: true, diffRatio: gate.diffRatio } : {}),
+                ...(omitImage ? { imageOmitted: true } : {}),
+                ...(visionFallback ? { visionFallback: true } : {}),
+                ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
               },
               _meta: {
                 klaus: {
@@ -604,6 +706,7 @@ export class ComputerUseConnector {
                     screenshotMode: 'desktop',
                     displayCount: state.displays.length,
                     mapping,
+                    ...(visionFallback ? { visionFallback: true } : {}),
                     frameGate: {
                       skipped: gate.skipImage,
                       reason: gate.reason,
@@ -734,6 +837,8 @@ export class ComputerUseConnector {
               const element = cached.snapshot.elements.find(element => element.index === action.element_index);
               if (!element) throw new Error(`Unknown element_index: ${action.element_index}`);
               values.element = element;
+              if (isSensitiveTargetElement(element)) ledgerMeta.sensitiveElement = true;
+              ledgerMeta.targetSummary = element.name || element.title || element.label || `element:#${element.index}`;
               if (name === 'perform_secondary_action') {
                 const selected = element.actions.find(item => item.raw === action.action || item.description === action.action || actionLabel(item) === action.action);
                 if (!selected) throw new Error('The element does not expose that secondary action'); values.action = selected.raw;
@@ -741,7 +846,11 @@ export class ComputerUseConnector {
             } else if (name === 'click' || (name === 'scroll' && !action.element_index)) values.point = coordinates(cached.snapshot, action.x, action.y);
             if (name === 'drag') { values.from = coordinates(cached.snapshot, action.from_x, action.from_y); values.to = coordinates(cached.snapshot, action.to_x, action.to_y); }
             if (name === 'click' || name === 'drag') values.pointerSpeed = this.deps.policy.pointerSpeed();
-            if (name === 'press_key' || name === 'type_text' || name === 'paste') values.focusedElement = cached.snapshot.elements.find(element => element.focused);
+            if (name === 'press_key' || name === 'type_text' || name === 'paste') {
+              const focused = cached.snapshot.elements.find(element => element.focused);
+              values.focusedElement = focused;
+              if (isSensitiveTargetElement(focused)) ledgerMeta.sensitiveElement = true;
+            }
             enteredAction = true;
             const actionResult = await native('action', values);
             if (object(actionResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
@@ -789,16 +898,28 @@ export class ComputerUseConnector {
           });
           owner.appFrameGates.set(stateKey, gate.nextState);
           if (owner.appFrameGates.size > 16) owner.appFrameGates.delete(owner.appFrameGates.keys().next().value!);
-          const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: gate.skipImage })}`;
+          const visionFallback = modelCaps?.supportsVision === false;
+          const omitImage = gate.skipImage || visionFallback;
+          ledgerMeta.frameSkipped = gate.skipImage;
+          const nextSelector = state.app.bundleId ? `bundle:${state.app.bundleId}` : state.app.name;
+          if (owner.lastFocusedAppSelector && owner.lastFocusedAppSelector !== nextSelector) {
+            ledgerMeta.previousFocusApp = owner.lastFocusedAppSelector;
+          }
+          owner.lastFocusedAppSelector = nextSelector;
+          ledgerMeta.appSelector = nextSelector;
+          const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: omitImage })}`;
           // First-visit app guidance rides along with the observation text, once
           // per app per session, so the know-how arrives with the first look.
           const guidance = state.app.bundleId !== undefined && !owner.guidesSent.has(state.app.bundleId) ? appGuidanceFor(state.app) : undefined;
           if (guidance !== undefined) owner.guidesSent.add(state.app.bundleId!);
+          const rulesPrefix = customRulesPrefixForOwner();
+          const guidancePrefix = guidance === undefined ? '' : appGuidancePrefix(guidance);
+          const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
           const content: Array<Row> = [{
             type: 'text',
-            text: guidance === undefined ? observationText : appGuidancePrefix(guidance) + observationText,
+            text: `${rulesPrefix}${guidancePrefix}${visionPrefix}${observationText}`,
           }];
-          if (!gate.skipImage) {
+          if (!omitImage) {
             content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
           }
           return {
@@ -807,7 +928,9 @@ export class ComputerUseConnector {
               path,
               mimeType: state.screenshot.mimeType,
               saved: true,
-              ...(gate.skipImage ? { imageOmitted: true, unchanged: true, diffRatio: gate.diffRatio } : {}),
+              ...(omitImage ? { imageOmitted: true } : {}),
+              ...(visionFallback ? { visionFallback: true } : {}),
+              ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
             },
             _meta: {
               klaus: {
@@ -817,6 +940,7 @@ export class ComputerUseConnector {
                   screenshotMode: 'alwaysInclude',
                   elementCount: state.elements.length,
                   mapping,
+                  ...(visionFallback ? { visionFallback: true } : {}),
                   frameGate: {
                     skipped: gate.skipImage,
                     reason: gate.reason,
@@ -844,21 +968,75 @@ export class ComputerUseConnector {
         }
         throw error;
       } finally { this.deps.policy.release(lease); }
+    }).then(result => {
+      emitLedger('completed');
+      return result;
+    }, error => {
+      const status = owner.yieldPaused
+        ? 'paused'
+        : controller.signal.aborted || context.signal.aborted
+          ? 'cancelled'
+          : 'error';
+      emitLedger(status);
+      throw error;
     }).finally(() => {
       context.signal.removeEventListener('abort', abort); owner.controllers.delete(controller); owner.pending.delete(task); this.pending.delete(task);
     });
     owner.pending.add(task); this.pending.add(task); return task;
   }
   /** Best-effort release of a held desktop drag; a failed cleanup closes the desktop input surface. */
-  private async releaseDesktopDrag(owner: Owner, budgetMs = 5000): Promise<void> {
+  private releaseDesktopDrag(owner: Owner, budgetMs = 5000): Promise<void> {
     const drag = owner.desktopDrag;
-    if (!drag?.dragging) return;
+    if (!drag?.dragging) return owner.dragRelease ?? Promise.resolve();
     owner.desktopDrag = { dragging: false, x: drag.x, y: drag.y };
     const budget = Number.isFinite(budgetMs) ? Math.max(500, Math.min(5000, budgetMs)) : 5000;
+    const release = (async () => {
+      try {
+        await this.deps.backend.request({ resourceId: owner.resourceId, operationId: randomUUID(), generation: owner.generation,
+          sequence: ++owner.sequence, method: 'desktopAction', args: { name: 'mouse_up', x: drag.x, y: drag.y } }, AbortSignal.timeout(budget));
+      } catch { owner.desktopClosed = true; }
+    })();
+    owner.dragRelease = release;
+    void release.finally(() => { if (owner.dragRelease === release) owner.dragRelease = undefined; });
+    return release;
+  }
+  /** Wait for any in-flight drag release triggered by yield/stop to complete. */
+  async waitForDragRelease(sessionId: string): Promise<void> {
+    const pending = this.owners.get(sessionId)?.dragRelease;
+    if (pending) await pending;
+  }
+  /** Light undo helper: restore focus to a previously observed app only if policy still permits it. */
+  async restoreFocus(sessionId: string, appSelector: string): Promise<{ ok: boolean; message: string }> {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing || this.closing) {
+      return { ok: false, message: 'The Computer Use session is no longer active.' };
+    }
+    const input = appSelector.replace(/^(bundle:|path:|name:)/, '').trim();
+    if (!input) return { ok: false, message: 'Previous application target is unavailable.' };
     try {
-      await this.deps.backend.request({ resourceId: owner.resourceId, operationId: randomUUID(), generation: owner.generation,
-        sequence: ++owner.sequence, method: 'desktopAction', args: { name: 'mouse_up', x: drag.x, y: drag.y } }, AbortSignal.timeout(budget));
-    } catch { owner.desktopClosed = true; }
+      this.deps.policy.guardSession(sessionId);
+      this.deps.policy.guardInput(sessionId, input);
+      const resolved = appIdentity(await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'resolve',
+        args: { input },
+      }, AbortSignal.timeout(3000)));
+      this.deps.policy.guardResolvedApp(sessionId, resolved);
+      await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'activate',
+        args: { app: resolved, inputAction: false },
+      }, AbortSignal.timeout(3000));
+      return { ok: true, message: `Restored focus to ${resolved.name}.` };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
   }
   /** Wording surfaced to the model when the user pressed the physical Escape key. */
   private escapeStopMessage(): string { return this.deps.escapeStopMessage ?? ESCAPE_STOP_MESSAGES.macos; }
@@ -884,15 +1062,16 @@ export class ComputerUseConnector {
     return this.owners.get(sessionId)?.escStopped === turnId;
   }
   /**
-   * Soft-pause collaborative screen control when the user touches mouse/keyboard
-   * or issues a local pause command. Aborts any in-flight native input cleanly
-   * (preserving mouse-up release) and keeps the session resumable.
+   * Soft-pause collaborative screen control when the user touches mouse/keyboard,
+   * issues a local pause command, or hits a quota-protection threshold. Aborts
+   * any in-flight native input cleanly (preserving mouse-up release) and keeps
+   * the session resumable.
    */
-  pauseTurn(sessionId: string, turnId: string, source: UserYieldPauseSource = 'mouse'): boolean {
+  pauseTurn(sessionId: string, turnId: string, source: UserYieldPauseSource = 'mouse', message = YIELD_PAUSE_MESSAGE): boolean {
     const owner = this.owners.get(sessionId);
     if (!owner || owner.closing || owner.escStopped === turnId) return false;
-    owner.yieldPaused = { turnId, source, pausedAtMs: Date.now(), message: YIELD_PAUSE_MESSAGE };
-    const pause = new Error(YIELD_PAUSE_MESSAGE);
+    owner.yieldPaused = { turnId, source, pausedAtMs: Date.now(), message };
+    const pause = new Error(message);
     for (const controller of owner.controllers) controller.abort(pause);
     if (owner.desktopDrag?.dragging) void this.releaseDesktopDrag(owner);
     return true;

@@ -1,0 +1,103 @@
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
+
+const PRIVATE_DIR_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * Create a local storage directory with owner-only permissions (`0o700`) on POSIX
+ * platforms and tighten any existing directory that is group/world accessible.
+ */
+export function ensurePrivateDirectory(directory: string): void {
+  if (process.platform === 'win32') {
+    mkdirSync(directory, { recursive: true });
+    return;
+  }
+  mkdirSync(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
+  const stats = lstatSync(directory);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error('Private storage root must be a real directory');
+  }
+  if ((stats.mode & 0o077) !== 0) {
+    chmodSync(directory, PRIVATE_DIR_MODE);
+  }
+}
+
+/**
+ * Tighten an existing private file to `0o600` on POSIX platforms and refuse
+ * symbolic links so local logs and ledgers cannot be redirected.
+ */
+export function ensurePrivateFileMode(filePath: string): void {
+  if (process.platform === 'win32') return;
+  let stats;
+  try {
+    stats = lstatSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error('Private storage file must be a regular file');
+  }
+  if ((stats.mode & 0o077) !== 0) {
+    chmodSync(filePath, PRIVATE_FILE_MODE);
+  }
+}
+
+/**
+ * Append one UTF-8 line to a bounded local JSONL file with owner-only (`0o600`)
+ * permissions on POSIX platforms and single-generation `.previous` rotation.
+ */
+export function appendPrivateJsonLine(
+  directory: string,
+  filePath: string,
+  line: string,
+  maxBytes: number,
+): void {
+  ensurePrivateDirectory(directory);
+  let size = 0;
+  try {
+    const existing = process.platform === 'win32' ? statSync(filePath) : lstatSync(filePath);
+    if (process.platform !== 'win32' && (existing.isSymbolicLink() || !existing.isFile())) {
+      throw new Error('Private ledger file must be a regular file');
+    }
+    size = existing.size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  }
+
+  if (size >= maxBytes) {
+    const previousPath = `${filePath}.previous`;
+    try {
+      renameSync(filePath, previousPath);
+      ensurePrivateFileMode(previousPath);
+    } catch {
+      // Rotation is best-effort; continue appending so events are not silently lost.
+    }
+  }
+
+  if (process.platform === 'win32') {
+    appendFileSync(filePath, line, 'utf8');
+    return;
+  }
+
+  const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | noFollow;
+  const fd = openSync(filePath, flags, PRIVATE_FILE_MODE);
+  try {
+    writeSync(fd, line, undefined, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  ensurePrivateFileMode(filePath);
+}

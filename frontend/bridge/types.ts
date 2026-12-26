@@ -75,8 +75,8 @@ export interface GlobalModelTierOptions {
 export interface GlobalModelTierReply { ok: true; mapping: GlobalModelTierMapping }
 
 /** Auxiliary task models: an empty string follows the chat's main model. */
-export interface FeatureModelSettings { title: string; prediction: string; memory: string; voiceRefinement: string }
-export interface FeatureModelPatch { title?: string; prediction?: string; memory?: string; voiceRefinement?: string }
+export interface FeatureModelSettings { title: string; prediction: string; memory: string; voiceRefinement: string; computerUseFast: string }
+export interface FeatureModelPatch { title?: string; prediction?: string; memory?: string; voiceRefinement?: string; computerUseFast?: string }
 export interface FeatureModelsReply { ok: boolean; settings: FeatureModelSettings; error?: string }
 
 export interface BrowserUseOpenRequest {

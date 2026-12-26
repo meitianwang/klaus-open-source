@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { getMainModelPaletteBridge } from '../composer/model-select'
 import { openWorkspaceFilePath } from '../workspace-panel'
 import { mountBrowserSecretFillDialogs } from '../panels/browser-secret-fill'
+import { mountComputerUseQuotaGuard } from '../panels/computer-use-quota-guard'
 import { CommandMenu, type CommandMenuDeps } from './command-menu'
 import type { CommandMenuLocation, CommandMenuMode } from './model'
 import {
@@ -96,6 +97,7 @@ function Host() {
 
 export function mountCommandMenu(): void {
   mountBrowserSecretFillDialogs()
+  mountComputerUseQuotaGuard()
   const host = document.getElementById('command-menu-host')
   if (!host) return
   createRoot(host).render(<Host />)

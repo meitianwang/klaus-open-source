@@ -29,6 +29,10 @@ h.test('the ledger appends aligned events as JSON lines with timestamps', () => 
     terminalStatus: 'completed', errorPresent: false, sessionId: 's1', turnId: 't1', app: 'Notes' });
   const lines = ledgerLines(dir);
   strict.equal(lines.length, 2);
+  if (process.platform !== 'win32') {
+    strict.equal(statSync(dir).mode & 0o077, 0, 'telemetry root directory is owner-only (0o700)');
+    strict.equal(statSync(join(dir, COMPUTER_USE_TELEMETRY_FILE)).mode & 0o077, 0, 'telemetry ledger file is owner-only (0o600)');
+  }
   strict.equal(lines[0]!.event, 'computer_use_server_launched');
   strict.equal(lines[0]!.transport, 'http');
   strict.equal(typeof lines[0]!.at, 'string');

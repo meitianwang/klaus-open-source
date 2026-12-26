@@ -1392,6 +1392,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "args": "{ sessionId?: string } — current collaborative control and screen guide status",
         "confirm": false,
         "currentSession": false
+      },
+      {
+        "action": "ledgerList",
+        "channel": "computer-use:ledger:list",
+        "args": "{ sessionId?: string, limit?: number } — recent privacy-minimized Computer Use action ledger entries",
+        "confirm": false,
+        "currentSession": false
       }
     ],
     "writes": [
@@ -1417,6 +1424,34 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "currentSession": false
       },
       {
+        "action": "setRouting",
+        "channel": "settings:computer-use:set-routing",
+        "args": "{ fastModel?: string, fallbackQueueEnabled?: boolean, fallbackQueue?: string[] } — fast-track model and explicit cross-model fallback queue",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "setQuotaGuard",
+        "channel": "settings:computer-use:set-quota-guard",
+        "args": "{ enabled?: boolean, pausePercent?: 0 | 30 | 50 | 70, sessionBudgetMinutes?: number } — quota protection thresholds during Computer Use",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "setCustomRules",
+        "channel": "settings:computer-use:set-custom-rules",
+        "args": "{ text: string } — save user-authored Computer Use rules (max 32 KiB UTF-8)",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "resetCustomRules",
+        "channel": "settings:computer-use:reset-custom-rules",
+        "args": "no arguments — clears custom Computer Use rules without affecting saved app approvals",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
         "action": "clearScreenGuide",
         "channel": "settings:computer-use:clear-screen-guide",
         "args": "{ sessionId?: string } — clears active read-only screen guide overlays",
@@ -1435,6 +1470,27 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "channel": "computer-use:stop-turn",
         "args": "{ sessionId?: string } — stops the active screen control turn and clears guides",
         "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "quotaGuardRespond",
+        "channel": "computer-use:quota-guard:respond",
+        "args": "{ promptId: string, decision: 'continue' | 'continue_with_mic' | 'switch_model' | 'stop', targetModel?: string } — resolves an active quota-protection confirmation prompt",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "ledgerUndo",
+        "channel": "computer-use:ledger:undo",
+        "args": "{ entryId: string } — runs light undo (clear screen guide or restore previous focus) for a ledger entry",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "ledgerClear",
+        "channel": "computer-use:ledger:clear",
+        "args": "no arguments — removes local Computer Use action ledger files",
+        "confirm": true,
         "currentSession": false
       },
       {
@@ -3590,7 +3646,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "get",
         "channel": "settings:feature-models:get",
-        "args": "no arguments — answers { ok, settings: { title, prediction, memory, voiceRefinement } }; each value is '' (follow the calling chat's main model, the default) or an explicit 'source:modelId' pick",
+        "args": "no arguments — answers { ok, settings: { title, prediction, memory, voiceRefinement, computerUseFast } }; each value is '' (follow the calling chat's main model, the default) or an explicit 'source:modelId' pick",
         "confirm": false,
         "currentSession": false
       }
@@ -3599,7 +3655,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "set",
         "channel": "settings:feature-models:set",
-        "args": "{ title?: string, prediction?: string, memory?: string, voiceRefinement?: string } — a partial patch; each supplied value is '' (follow the chat's main model) or 'source:modelId' where source is one of subscription|custom|codex|cursor|qoder|qwenwork|workbuddy|antigravity|trae|kiro|kimi|bailian|minimax|zhipu|ark and modelId names a model of that source. An invalid reference rejects the whole patch with feature_model_invalid. Changes to title/prediction/memory republish running sessions and apply from the next call; voiceRefinement applies at the next dictation refinement without a republish.",
+        "args": "{ title?: string, prediction?: string, memory?: string, voiceRefinement?: string, computerUseFast?: string } — a partial patch; each supplied value is '' (follow the chat's main model) or 'source:modelId' where source is one of subscription|custom|codex|cursor|qoder|qwenwork|workbuddy|antigravity|trae|kiro|kimi|bailian|minimax|zhipu|ark and modelId names a model of that source. An invalid reference rejects the whole patch with feature_model_invalid. Changes to title/prediction/memory republish running sessions and apply from the next call; voiceRefinement and computerUseFast are host-owned and apply at call time without a republish.",
         "confirm": false,
         "currentSession": false
       }

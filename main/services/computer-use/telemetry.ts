@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { appendPrivateJsonLine } from './private-file';
 
 /** Local usage ledger file; JSON lines, bounded, never uploaded anywhere. */
 export const COMPUTER_USE_TELEMETRY_FILE = 'computer-use-telemetry.jsonl';
@@ -26,7 +26,8 @@ export interface ComputerUseTelemetryOptions {
 
 /**
  * A local-only usage ledger for Computer Use. Events are appended as JSON lines
- * under the config root so diagnostics stay on this machine; the ledger never
+ * under the config root with owner-only (`0o700`/`0o600`) permissions on POSIX
+ * platforms so diagnostics stay private on this machine; the ledger never
  * contacts a network and never throws into a tool path. When the file exceeds
  * its byte cap it rotates to a single `.previous` generation, bounding disk use.
  */
@@ -37,15 +38,14 @@ export class ComputerUseTelemetry implements ComputerUseTelemetrySink {
   record(fields: Record<string, unknown>): void {
     if (this.failed || process.env[COMPUTER_USE_TELEMETRY_DISABLED_ENV] === '1') return;
     try {
-      mkdirSync(this.root, { recursive: true });
       const path = join(this.root, COMPUTER_USE_TELEMETRY_FILE);
       const maxBytes = this.options.maxBytes ?? COMPUTER_USE_TELEMETRY_MAX_BYTES;
-      let size = 0;
-      try { size = statSync(path).size; } catch { /* A missing ledger simply starts empty. */ }
-      if (size >= maxBytes) {
-        try { renameSync(path, `${path}.previous`); } catch { /* Rotation is best-effort. */ }
-      }
-      appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), ...fields })}\n`);
+      appendPrivateJsonLine(
+        this.root,
+        path,
+        `${JSON.stringify({ at: new Date().toISOString(), ...fields })}\n`,
+        maxBytes,
+      );
     } catch (error) {
       // A broken ledger must never break Computer Use; report once and stay silent.
       this.failed = true;

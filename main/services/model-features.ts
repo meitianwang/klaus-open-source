@@ -18,7 +18,7 @@ export type AdvisorTarget = null | ({ type: 'source'; source: string; modelId: s
 /** Stored model references normalize the retired sentinel words to "unset". */
 function normalizedModelValue(value: string): string { return ['off', 'unset'].includes(value.trim()) ? '' : value.trim(); }
 /** One shared identity rule for every source-qualified model pick. */
-function qualifiedModelReference(model: string): { source: string; modelId: string } | undefined {
+export function qualifiedModelReference(model: string): { source: string; modelId: string } | undefined {
   const separator = model.indexOf(':');
   if (separator < 1) return;
   const source = model.slice(0, separator), rawModelId = model.slice(separator + 1);
@@ -85,23 +85,33 @@ function orchestratorTarget(db: DatabaseSync): AdvisorTarget {
 }
 // Auxiliary feature models: one optional source-qualified pick per background
 // capability (title generation, message predictions, memory and dream upkeep,
-// speech refinement). An empty slot follows the session's main model. The
-// engine resolves credentials for a configured target and degrades an
-// unavailable one back to the main model instead of failing the maintenance
-// path; the speech refinement slot is host-owned and read at call time.
-export const FEATURE_MODEL_SLOTS = ['title', 'prediction', 'memory', 'voice_refinement'] as const;
+// speech refinement, Computer Use fast screening). An empty slot follows the
+// session's main model. The engine resolves credentials for a configured target
+// and degrades an unavailable one back to the main model instead of failing the
+// maintenance path; host-owned slots (speech refinement and Computer Use fast
+// screening) are read at call time and never enter the engine session init.
+export const FEATURE_MODEL_SLOTS = ['title', 'prediction', 'memory', 'voice_refinement', 'computer_use_fast'] as const;
 export type FeatureModelSlot = typeof FEATURE_MODEL_SLOTS[number];
-/** Bridge field names for the four slots; only the first three cross the facade. */
-export const FEATURE_MODEL_FIELDS = { title: 'title', prediction: 'prediction', memory: 'memory', voiceRefinement: 'voice_refinement' } as const;
+/** Bridge field names for the auxiliary slots; only the first three cross the facade. */
+export const FEATURE_MODEL_FIELDS = {
+  title: 'title',
+  prediction: 'prediction',
+  memory: 'memory',
+  voiceRefinement: 'voice_refinement',
+  computerUseFast: 'computer_use_fast',
+} as const;
 export type FeatureModelField = keyof typeof FEATURE_MODEL_FIELDS;
 export type FeatureModelView = Record<FeatureModelField, string>;
 export type FeatureTargets = { title: AdvisorTarget; prediction: AdvisorTarget; memory: AdvisorTarget };
 function featureKey(slot: FeatureModelSlot): string { return `feature_models.${slot}`; }
 function featureModels(db: DatabaseSync): FeatureModelView {
-  return { title: normalizedModelValue(get(db, featureKey('title')) ?? ''),
+  return {
+    title: normalizedModelValue(get(db, featureKey('title')) ?? ''),
     prediction: normalizedModelValue(get(db, featureKey('prediction')) ?? ''),
     memory: normalizedModelValue(get(db, featureKey('memory')) ?? ''),
-    voiceRefinement: normalizedModelValue(get(db, featureKey('voice_refinement')) ?? '') };
+    voiceRefinement: normalizedModelValue(get(db, featureKey('voice_refinement')) ?? ''),
+    computerUseFast: normalizedModelValue(get(db, featureKey('computer_use_fast')) ?? ''),
+  };
 }
 function featureTarget(db: DatabaseSync, slot: FeatureModelSlot): AdvisorTarget {
   const value = normalizedModelValue(get(db, featureKey(slot)) ?? '');
