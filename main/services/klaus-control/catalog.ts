@@ -3265,7 +3265,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "currentSession": false
       }
     ],
-    "manualHeading": "设备与访问管理",
+    "manualHeading": "设备管理、通知、多形态与账号",
     "panel": [
       "settings",
       "mobile"
