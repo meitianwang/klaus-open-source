@@ -58,10 +58,14 @@
       ]
     },
     {
-      "name": "shared paragraph stays text",
+      "name": "prose followed by standalone created-thread without blank line",
       "source": "Created.\n::created-thread{threadId=\"thread-b\"}",
       "types": [
-        "paragraph"
+        "paragraph",
+        "createdThread"
+      ],
+      "paragraphs": [
+        "Created."
       ]
     },
     {
@@ -277,6 +281,77 @@
       "paragraphs": [
         "::klaus-inline-vis{} explanation"
       ]
+    },
+    {
+      "name": "consecutive created-thread directives without blank lines",
+      "source": "::created-thread{threadId=\"thread-1\"}\n::created-thread{threadId=\"thread-2\" hostId=\"host-win-1\"}\n::created-thread{hostId=\"host-win-2\" threadId=\"thread-3\"}",
+      "types": [
+        "createdThread",
+        "createdThread",
+        "createdThread"
+      ]
+    },
+    {
+      "name": "consecutive visualization directives without blank lines",
+      "source": "::klaus-inline-vis{path=\"/tmp/chart-one.html\"}\n::klaus-inline-vis{path=\"/tmp/chart-two.html\" mode=\"wide\"}",
+      "types": [
+        "visualization",
+        "visualization"
+      ]
+    },
+    {
+      "name": "prose followed by standalone visualization without blank line",
+      "source": "Overview:\n::klaus-inline-vis{path=\"/tmp/overview.html\"}",
+      "types": [
+        "paragraph",
+        "visualization"
+      ],
+      "paragraphs": [
+        "Overview:"
+      ]
+    },
+    {
+      "name": "directive between prose lines without blank lines",
+      "source": "Before\n::created-thread{threadId=\"thread-b\"}\nAfter",
+      "types": [
+        "paragraph",
+        "createdThread",
+        "paragraph"
+      ],
+      "paragraphs": [
+        "Before",
+        "After"
+      ]
+    },
+    {
+      "name": "fenced code block protects consecutive directives",
+      "source": "```\n::created-thread{threadId=\"thread-1\"}\n::created-thread{threadId=\"thread-2\"}\n::klaus-inline-vis{path=\"/tmp/chart-one.html\"}\n```",
+      "types": [
+        "code"
+      ]
+    },
+    {
+      "name": "inline glued directive stays prose",
+      "source": "Done. ::created-thread{threadId=\"thread-b\"}",
+      "types": [
+        "paragraph"
+      ],
+      "paragraphs": [
+        "Done. ::created-thread{threadId=\"thread-b\"}"
+      ]
+    },
+    {
+      "name": "invalid attribute directive stays prose beside valid directive",
+      "source": "Summary\n::created-thread{threadId=\"thread-a\"}\n::created-thread{threadId=\"thread-b\" unknown=\"x\"}",
+      "types": [
+        "paragraph",
+        "createdThread",
+        "paragraph"
+      ],
+      "paragraphs": [
+        "Summary",
+        "::created-thread{threadId=\"thread-b\" unknown=\"x\"}"
+      ]
     }
   ],
   "fileLinks": [
@@ -327,6 +402,16 @@
     {
       "source": "file:///repo/report%3A12",
       "path": "/repo/report:12"
+    },
+    {
+      "source": "/workspace/app.swift#L12-L20",
+      "path": "/workspace/app.swift",
+      "line": 12
+    },
+    {
+      "source": "/workspace/app.swift:12:3-14:9",
+      "path": "/workspace/app.swift",
+      "line": 12
     }
   ],
   "relativeImages": [
@@ -374,6 +459,51 @@
         "paragraph",
         "image"
       ]
+    }
+  ],
+  "fileCitations": [
+    {
+      "name": "caption with hash line anchor",
+      "source": "See :klaus-file-cite[Draft]{path=\"/abs/notes.md#L12\"} for details.",
+      "citations": [
+        { "label": "Draft:12", "path": "/abs/notes.md", "line": 12 }
+      ]
+    },
+    {
+      "name": "unmatched parenthesis and space in path",
+      "source": "Open :klaus-file-cite[Report]{path=\"/abs/My Project/dir)/a.md:42:5\"}",
+      "citations": [
+        { "label": "Report:42", "path": "/abs/My Project/dir)/a.md", "line": 42 }
+      ]
+    },
+    {
+      "name": "omitted caption falls back to cited path",
+      "source": "Check :klaus-file-cite{path=\"/abs/README.md\"}",
+      "citations": [
+        { "label": "/abs/README.md", "path": "/abs/README.md" }
+      ]
+    },
+    {
+      "name": "hash range keeps start line",
+      "source": "Range :klaus-file-cite[Snippet]{path=\"./src/app.ts#L10C2-L20C8\"}",
+      "citations": [
+        { "label": "Snippet:10", "path": "./src/app.ts", "line": 10 }
+      ]
+    },
+    {
+      "name": "inline code span leaves directive literal",
+      "source": "Syntax `:klaus-file-cite[Draft]{path=\"/abs/notes.md#L12\"}` stays code.",
+      "citations": []
+    },
+    {
+      "name": "non-local URL degrades to literal text",
+      "source": "Ignore :klaus-file-cite[Site]{path=\"https://example.com/a.md\"}",
+      "citations": []
+    },
+    {
+      "name": "missing path degrades to literal text",
+      "source": "Ignore :klaus-file-cite[Empty]{path=\"\"} and :klaus-file-cite[NoPath]{foo=\"bar\"}",
+      "citations": []
     }
   ]
 }

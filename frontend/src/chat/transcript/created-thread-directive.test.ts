@@ -74,6 +74,7 @@ describe('the ::created-thread directive contract', () => {
  */
 function textContentOf(fragment: string): string {
   return fragment
+    .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]*>/g, '')
     .replaceAll('&quot;', '"')
     .replaceAll('&#39;', "'")
@@ -82,9 +83,17 @@ function textContentOf(fragment: string): string {
     .replaceAll('&amp;', '&')
 }
 
-describe('the renderer only ever sees a standalone directive as a paragraph', () => {
+function parseDirectiveParagraph(paragraph: string) {
+  const lines = paragraph.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+  if (lines.length === 0) return null
+  const directives = lines.map(line => parseCreatedThreadDirective(line))
+  if (directives.some(directive => directive === null)) return null
+  return directives.map(directive => directive!)
+}
+
+describe('the renderer only ever sees standalone directives as a directive paragraph', () => {
   // These vectors assert the markdown structure the card pass relies on. It
-  // replaces `<p>` elements whose ENTIRE decoded text is a directive, so a
+  // replaces `<p>` elements whose lines are all valid directives, so a
   // directive inside a fence or an inline code span can never become a card:
   // marked puts those inside `<pre><code>` / `<code>`, and the pass queries `p`
   // only. Rendering here is DOM-free (marked emits a string), so no jsdom needed.
@@ -93,17 +102,20 @@ describe('the renderer only ever sees a standalone directive as a paragraph', ()
       ;(globalThis as Record<string, unknown>).window = { addEventListener: () => {}, currentLang: 'en', currentSessionId: 'probe' }
       const { renderMarkdownHtml } = await import('../markdown')
       const html = renderMarkdownHtml(String(vector.source))
-      const directiveLine = String(vector.source).split('\n').map(line => line.trim()).find(line => line.startsWith('::created-thread'))
       const paragraphs = [...html.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(match => textContentOf(match[1]).trim())
       const codes = [...html.matchAll(/<code[^>]*>([\s\S]*?)<\/code>/g)].map(match => textContentOf(match[1]).trim())
+      const parsed = paragraphs.flatMap(paragraph => parseDirectiveParagraph(paragraph) ?? [])
 
       if (vector.expectOwnParagraph === true) {
-        // The exact line the renderer's query would match, character for character.
-        expect(paragraphs).toContain(directiveLine)
-        expect(parseCreatedThreadDirective(paragraphs.find(p => p.startsWith('::created-thread'))!)).not.toBe(null)
+        const expected = vector.expectedDirectives as Array<{ threadId: string; hostId?: string }> | undefined
+        if (expected) {
+          expect(parsed.map(d => ({ threadId: d.threadId, ...(d.hostId ? { hostId: d.hostId } : {}) }))).toEqual(expected)
+        } else {
+          expect(parsed.length).toBeGreaterThan(0)
+        }
       } else {
-        // No paragraph is the directive on its own, so the pass leaves the text alone.
-        for (const paragraph of paragraphs) expect(parseCreatedThreadDirective(paragraph)).toBe(null)
+        // No paragraph is composed of standalone directives, so the pass leaves the text alone.
+        expect(parsed).toEqual([])
       }
       if (vector.expectInsideCode === true) {
         expect(codes.some(code => code.includes('::created-thread'))).toBe(true)

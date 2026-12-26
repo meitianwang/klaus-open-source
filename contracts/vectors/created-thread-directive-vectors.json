@@ -113,6 +113,27 @@
       "name": "a directive sharing a paragraph with prose is not its own paragraph",
       "source": "Done. ::created-thread{threadId=\"thread-b\"} is ready.\n",
       "expectOwnParagraph": false
+    },
+    {
+      "name": "consecutive directives separated by single newlines all parse from one paragraph",
+      "source": "Dispatched subtasks:\n\n::created-thread{threadId=\"thread-a\"}\n::created-thread{threadId=\"thread-b\" hostId=\"host-win-1\"}\n::created-thread{hostId=\"host-win-2\" threadId=\"thread-c\"}\n",
+      "expectOwnParagraph": true,
+      "expectedDirectives": [
+        { "threadId": "thread-a" },
+        { "threadId": "thread-b", "hostId": "host-win-1" },
+        { "threadId": "thread-c", "hostId": "host-win-2" }
+      ]
+    },
+    {
+      "name": "consecutive directives inside a fenced block stay code",
+      "source": "```\n::created-thread{threadId=\"thread-a\"}\n::created-thread{threadId=\"thread-b\" hostId=\"host-win-1\"}\n```\n",
+      "expectOwnParagraph": false,
+      "expectInsideCode": true
+    },
+    {
+      "name": "a directive with an unknown attribute never becomes a thread card",
+      "source": "::created-thread{threadId=\"thread-b\" kind=\"web\"}\n",
+      "expectOwnParagraph": false
     }
   ]
 }
