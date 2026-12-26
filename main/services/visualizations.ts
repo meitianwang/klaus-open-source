@@ -44,6 +44,6 @@ export function sessionVisualizationsDir(configRoot: string, sessionId: string):
 /** Create the directory on demand; the agent may also create it itself. */
 export function ensureSessionVisualizationsDir(configRoot: string, sessionId: string): string {
   const dir = sessionVisualizationsDir(configRoot, sessionId);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }

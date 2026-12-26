@@ -592,7 +592,7 @@ export class WorkspaceStore {
         }
         return path;
       }
-      await mkdir(path, { recursive: true }); return path;
+      await mkdir(path, { recursive: true, mode: 0o700 }); return path;
     });
   }
   withDirectoryOperation<T>(roots: () => Promise<string[]>, operation: () => T | Promise<T>): Promise<T> {

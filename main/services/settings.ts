@@ -4,7 +4,7 @@
 // operation owns a short connection; product mutations use an explicit transaction.
 
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { configRootFrom } from './config-root';
@@ -30,13 +30,44 @@ export type SettingsFailure =
   | { code: 'SETTINGS_DB_WRITE_FAILED'; message: string }
   | { code: 'BAD_REQUEST'; message: string };
 
+function preparePrivateSqliteFile(path: string): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+    closeSync(fd);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
+function tightenRegularFileMode(path: string): void {
+  if (process.platform === 'win32') return;
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile()) return;
+    if ((stat.mode & 0o077) !== 0) chmodSync(path, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+function tightenSqliteFiles(path: string, created: boolean): void {
+  if (process.platform === 'win32') return;
+  if (created) tightenRegularFileMode(path);
+  for (const suffix of ['-wal', '-shm', '-journal']) tightenRegularFileMode(path + suffix);
+}
+
 /**
  * Configure bounded contention with the engine's independent database connections.
  * The application-instance guard separately prevents concurrent old and new clients.
  */
 function open(configRoot: string): DatabaseSync {
   const path = settingsDbPath(configRoot);
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const created = preparePrivateSqliteFile(path);
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 3000');
@@ -47,6 +78,7 @@ function open(configRoot: string): DatabaseSync {
         db.prepare('DELETE FROM settings WHERE key = ?').run(retiredSearchKey);
       }
     }
+    tightenSqliteFiles(path, created);
     return db;
   } catch (error) {
     db.close();

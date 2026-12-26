@@ -172,10 +172,10 @@ export class ResumeLedger {
     }
     try {
       if (ids.length === 0) { await rm(this.filePath, { force: true }); return; }
-      await mkdir(dirname(this.filePath), { recursive: true });
+      await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
       const temporary = `${this.filePath}.tmp`;
       const payload = JSON.stringify({ version: SCHEMA_VERSION, sessionIds: ids } satisfies ResumeLedgerSnapshot);
-      await writeFile(temporary, payload, 'utf8');
+      await writeFile(temporary, payload, { encoding: 'utf8', mode: 0o600 });
       await rename(temporary, this.filePath);
     } catch (error) {
       this.log(`resume-ledger write failed: ${error instanceof Error ? error.message : String(error)}`);

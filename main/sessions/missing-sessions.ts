@@ -238,7 +238,7 @@ function inspectHeaderCache(dirPath: string): HeaderCacheInspection {
       if (!mutated) return;
       const tempPath = join(dirPath, `.session-header-index-reconcile-${randomUUID()}.tmp`);
       try {
-        writeFileSync(tempPath, JSON.stringify({ version: 1, files: nextFiles }), 'utf8');
+        writeFileSync(tempPath, JSON.stringify({ version: 1, files: nextFiles }), { encoding: 'utf8', mode: 0o600 });
         renameSync(tempPath, cachePath);
       } catch {
         try { unlinkSync(tempPath); } catch { /* ignore */ }
