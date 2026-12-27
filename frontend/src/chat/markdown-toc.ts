@@ -470,6 +470,7 @@ export interface CodeMirrorTocBinding {
 export function attachCodeMirrorToc(options: {
   parent: HTMLElement
   mountEditor(mainEl: HTMLElement): EditorView
+  onNavigate?(): void
   translate?(key: string): string
 }): CodeMirrorTocBinding {
   const owner = options.parent.ownerDocument || document
@@ -491,6 +492,7 @@ export function attachCodeMirrorToc(options: {
   }
 
   const scrollToHeading = (item: MarkdownHeadingItem) => {
+    options.onNavigate?.()
     const docLength = view.state.doc.length
     const lineStart = Math.max(0, Math.min(item.from, docLength))
     const caretPos = Math.max(0, Math.min(item.textFrom, docLength))

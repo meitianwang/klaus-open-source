@@ -1,5 +1,6 @@
 import { attachPanelQuoteToolbar, openShadowRoots, panelDomSelection } from './panel-quote-toolbar'
 import { writeClipboardText } from '../clipboard'
+import { diffLines } from 'diff'
 import { CodeView, type CodeViewFileItem, type CodeViewOptions } from '@pierre/diffs'
 import { Editor, type EditState, type EditorOptions } from '@pierre/diffs/edit'
 import styles from './workspace-source-editor.module.css'
@@ -22,12 +23,86 @@ export interface SourceEditorOptions {
 }
 
 type CodePoint = { line: number; character: number }
+
 export function sourceQuoteRange(value: string, start: CodePoint, end: CodePoint) {
   if (start.line > end.line || (start.line === end.line && start.character > end.character)) [start, end] = [end, start]
   const lines = value.split('\n')
   const offset = ({ line, character }: CodePoint) => lines.slice(0, line).reduce((total, row) => total + row.length + 1, character)
   return { text: value.slice(offset(start), offset(end)), startLine: start.line + 1,
     endLine: end.character === 0 && end.line > start.line ? end.line : end.line + 1 }
+}
+
+/** Map a 1-based reading line across external content updates without jumping to EOF. */
+export function mapSourceLineOnUpdate(oldContent: string, newContent: string, lineNumber: number): number {
+  const oldLines = oldContent.split('\n')
+  const newLines = newContent.split('\n')
+  if (!newLines.length) return 1
+  const target = Math.max(1, Math.min(oldLines.length, Math.floor(lineNumber)))
+  if (oldContent === newContent) return target
+  const targetText = (oldLines[target - 1] ?? '').trim()
+  if (oldContent.length <= 1_000_000 && newContent.length <= 1_000_000) {
+    const chunks = diffLines(oldContent, newContent, { timeout: 50 })
+    if (chunks) {
+      let oldCursor = 1
+      let newCursor = 1
+      let i = 0
+      while (i < chunks.length) {
+        const chunk = chunks[i]!
+        const count = chunk.count ?? chunk.value.split('\n').length - (chunk.value.endsWith('\n') ? 1 : 0)
+        if (!chunk.added && !chunk.removed) {
+          if (target < oldCursor + count) return Math.max(1, Math.min(newLines.length, newCursor + (target - oldCursor)))
+          oldCursor += count
+          newCursor += count
+          i++
+          continue
+        }
+        let removedCount = 0
+        let addedCount = 0
+        while (i < chunks.length && (chunks[i]!.added || chunks[i]!.removed)) {
+          const part = chunks[i]!
+          const partCount = part.count ?? part.value.split('\n').length - (part.value.endsWith('\n') ? 1 : 0)
+          if (part.removed) removedCount += partCount
+          if (part.added) addedCount += partCount
+          i++
+        }
+        if (target < oldCursor + removedCount) {
+          if (targetText.length >= 4 && addedCount > 0) {
+            for (let ln = newCursor; ln < Math.min(newLines.length + 1, newCursor + addedCount); ln++) {
+              if ((newLines[ln - 1] ?? '').trim() === targetText) return ln
+            }
+          }
+          const ratio = removedCount > 1 ? (target - oldCursor) / (removedCount - 1) : 0
+          const offset = addedCount > 0 ? Math.round(ratio * Math.max(0, addedCount - 1)) : 0
+          return Math.max(1, Math.min(newLines.length, newCursor + offset))
+        }
+        oldCursor += removedCount
+        newCursor += addedCount
+      }
+      return Math.max(1, Math.min(newLines.length, newCursor))
+    }
+  }
+  const ratio = oldLines.length > 1 ? (target - 1) / (oldLines.length - 1) : 0
+  return Math.max(1, Math.min(newLines.length, Math.round(ratio * (newLines.length - 1)) + 1))
+}
+
+/** Clamp and remap editor selections across an external content refresh. */
+export function mapSourceSelectionsOnUpdate<T extends { start: CodePoint; end: CodePoint }>(
+  oldContent: string,
+  newContent: string,
+  selections: readonly T[],
+): T[] {
+  const newLines = newContent.split('\n')
+  const mapPoint = (point: CodePoint): CodePoint => {
+    const mappedLine = mapSourceLineOnUpdate(oldContent, newContent, point.line + 1) - 1
+    const clampedLine = Math.max(0, Math.min(newLines.length - 1, mappedLine))
+    const lineLen = (newLines[clampedLine] ?? '').length
+    return { line: clampedLine, character: Math.max(0, Math.min(lineLen, point.character)) }
+  }
+  return selections.map(sel => ({
+    ...sel,
+    start: mapPoint(sel.start),
+    end: mapPoint(sel.end),
+  }))
 }
 
 /** A virtualized code viewer and an editor share one syntax-highlighted surface. */
@@ -45,11 +120,67 @@ export function createSourceEditor(options: SourceEditorOptions) {
   let editor: Editor<'file', undefined, undefined> | undefined
   let attached = false
   let applyingExternalChange = false
+  let externalRestoreToken = 0
   let pendingLine: number | undefined
   let pendingCharacter = 0
   let state = options.initialState?.state
   let restoring = !!state && options.initialState?.content !== content
   const retainedContent = restoring ? options.initialState!.content : content
+  const captureVisibleLineAnchor = (): { lineNumber: number; offset: number } | undefined => {
+    const hostRect = host.getBoundingClientRect()
+    if (!hostRect.height) return undefined
+    let best: { lineNumber: number; offset: number; top: number } | undefined
+    for (const root of [host, ...openShadowRoots(host)]) {
+      for (const el of root.querySelectorAll<HTMLElement>('[data-line]')) {
+        const lineNumber = Number(el.getAttribute('data-line'))
+        if (!Number.isFinite(lineNumber) || lineNumber < 1) continue
+        const rect = el.getBoundingClientRect()
+        if (rect.bottom <= hostRect.top + 4) continue
+        if (!best || rect.top < best.top) {
+          best = { lineNumber, offset: Math.round(rect.top - hostRect.top), top: rect.top }
+        }
+      }
+    }
+    return best ? { lineNumber: best.lineNumber, offset: best.offset } : undefined
+  }
+  const restoreAfterExternalUpdate = (
+    prevContent: string,
+    prevScrollTop: number,
+    prevViewState: ReturnType<Editor<'file', undefined, undefined>['getViewState']> | undefined,
+    visibleLine: { lineNumber: number; offset: number } | undefined,
+  ) => {
+    const token = ++externalRestoreToken
+    const mappedSelections = prevViewState?.selections?.length
+      ? mapSourceSelectionsOnUpdate(prevContent, content, prevViewState.selections)
+      : undefined
+    const mappedLine = visibleLine ? mapSourceLineOnUpdate(prevContent, content, visibleLine.lineNumber) : undefined
+    const useMappedLine = Boolean(visibleLine && mappedLine && mappedLine !== visibleLine.lineNumber && prevScrollTop > 1)
+    const apply = () => {
+      if (disposed || token !== externalRestoreToken) return
+      if (!readOnly && attached && editor?.getEditState() && mappedSelections?.length) {
+        try {
+          editor.setViewState({
+            selections: mappedSelections,
+            view: { scrollLeft: prevViewState?.view?.scrollLeft ?? 0, scrollTop: prevScrollTop },
+          })
+        } catch {
+          // Editor may still be re-attaching; the next pass will retry.
+        }
+      }
+      if (useMappedLine && mappedLine && visibleLine) {
+        viewer.scrollTo({ type: 'line', id, lineNumber: mappedLine, align: 'start', offset: visibleLine.offset, behavior: 'instant' })
+      } else {
+        viewer.scrollTo({ type: 'position', position: prevScrollTop, behavior: 'instant' })
+      }
+    }
+    apply()
+    queueMicrotask(apply)
+    requestAnimationFrame(() => {
+      apply()
+      requestAnimationFrame(apply)
+    })
+  }
+  const cancelExternalRestore = () => { externalRestoreToken++ }
   const captureState = (): EditState<'file', undefined> | undefined => {
     const captured = editor?.getEditState() ?? state
     if (captured && editor) captured.editor = editor.getViewState()
@@ -87,9 +218,12 @@ export function createSourceEditor(options: SourceEditorOptions) {
           if (!restoring) return
           queueMicrotask(() => {
             if (disposed) return
+            const prevScrollTop = options.initialState?.scrollTop ?? viewer.getScrollTop()
+            const prevViewState = editor?.getEditState() ? editor.getViewState() : undefined
             applyingExternalChange = true
             try { version++; viewer.updateItem(item()) }
             finally { applyingExternalChange = false; restoring = false }
+            restoreAfterExternalUpdate(retainedContent, prevScrollTop, prevViewState, undefined)
           })
         },
       } as EditorOptions<typeof type, undefined, undefined>, key)
@@ -146,6 +280,9 @@ export function createSourceEditor(options: SourceEditorOptions) {
     }
   }
   host.addEventListener('keydown', onKeyDown, true)
+  host.addEventListener('wheel', cancelExternalRestore, { passive: true })
+  host.addEventListener('touchstart', cancelExternalRestore, { passive: true })
+  host.addEventListener('mousedown', cancelExternalRestore, true)
   const quoteSource = (value: string, startLine?: number, endLine?: number) => {
     const kind = options.quoteKind || 'code'
     const rows = kind === 'markdown' && startLine ? value.split('\n').slice(0, startLine).reverse() : []
@@ -189,21 +326,34 @@ export function createSourceEditor(options: SourceEditorOptions) {
     getContent: () => editor?.getText() ?? content,
     updateContent(next: string) {
       if (disposed || next === content) return
+      const prevContent = content
+      const prevScrollTop = viewer.getScrollTop()
+      const prevViewState = attached && editor?.getEditState() ? editor.getViewState() : undefined
+      const visibleLine = prevScrollTop > 1 ? captureVisibleLineAnchor() : undefined
       content = next
       applyingExternalChange = true
       try { version++; viewer.updateItem(item()) } finally { applyingExternalChange = false }
+      restoreAfterExternalUpdate(prevContent, prevScrollTop, prevViewState, visibleLine)
     },
     setReadOnly(next: boolean) {
       if (next === readOnly || disposed) return
+      const prevScrollTop = viewer.getScrollTop()
       state = captureState()
       readOnly = next
       version++
       viewer.updateItem(item())
+      if (prevScrollTop > 1) {
+        const token = ++externalRestoreToken
+        requestAnimationFrame(() => {
+          if (!disposed && token === externalRestoreToken) viewer.scrollTo({ type: 'position', position: prevScrollTop, behavior: 'instant' })
+        })
+      }
     },
     snapshot(): SourceEditorSnapshot {
       return { content: editor?.getText() ?? content, state: captureState(), scrollTop: viewer.getScrollTop() }
     },
     goToLine(line: number, column = 1) {
+      cancelExternalRestore()
       const lines = content.split('\n')
       const target = Math.max(1, Math.min(Math.floor(line), lines.length))
       pendingCharacter = Math.max(0, Math.min(column - 1, lines[target - 1]!.length))
@@ -219,6 +369,7 @@ export function createSourceEditor(options: SourceEditorOptions) {
     focus() { if (!readOnly) editor?.focus({ preventScroll: true }) },
     revealMatch(from: number, to: number) {
       if (disposed) return
+      cancelExternalRestore()
       const text = editor?.getText() ?? content
       const point = (offset: number) => {
         const before = text.slice(0, Math.max(0, Math.min(text.length, offset)))
@@ -232,10 +383,14 @@ export function createSourceEditor(options: SourceEditorOptions) {
     destroy() {
       if (disposed) return
       disposed = true
+      cancelExternalRestore()
       quote()
       themeObserver.disconnect()
       for (const observer of surfaceObservers.values()) observer.disconnect()
       host.removeEventListener('keydown', onKeyDown, true)
+      host.removeEventListener('wheel', cancelExternalRestore)
+      host.removeEventListener('touchstart', cancelExternalRestore)
+      host.removeEventListener('mousedown', cancelExternalRestore, true)
       viewer.cleanUp()
       host.remove()
     },

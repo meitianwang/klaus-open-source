@@ -655,3 +655,56 @@ test('switching back to a previously loaded clean tab while offline renders its 
   expect(notice?.hidden).toBe(false)
   expect(notice?.dataset.noticeKind).toBe('refresh-error')
 })
+
+test('abandoned or failed line citation opens do not leave a stale pending line jump for later refreshes', async () => {
+  const { EditorView } = await import('@codemirror/view')
+  context.currentSessionId = 'stale-pending-line'
+  const docPath = '/outside/scripts/pending-line.md'
+  const docContent = Array.from({ length: 30 }, (_, i) => `Line ${i + 1} content`).join('\n')
+  let failRead = true
+  let readCount = 0
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    if (failRead) return { ok: false, error: 'temporary read failure' }
+    return { ok: true, content: docContent, mtimeMs: 100 + readCount, readonly: false, truncated: false, binary: false }
+  }
+
+  // First open with :10 fails; the pending line must be cleared.
+  panel.openWorkspaceFilePath(docPath, { line: 10 })
+  await waitUntil(() => readCount === 1)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(fileBody.querySelector('.cm-editor')).toBeNull()
+
+  // Subsequent plain load must NOT ambush the user with the stale :10 jump.
+  failRead = false
+  await panel.loadWorkspaceFile(docPath, { force: true })
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const view = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(1)
+
+  // Now simulate an interrupted :12 open (hide view while async read is still in flight).
+  let releaseRead!: () => void
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    await new Promise<void>(resolve => { releaseRead = resolve })
+    return { ok: true, content: docContent, mtimeMs: 300, readonly: false, truncated: false, binary: false }
+  }
+  panel.openWorkspaceFilePath(docPath, { line: 12 })
+  await waitUntil(() => typeof releaseRead === 'function')
+  panel.hideWorkspaceMainView()
+  releaseRead()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  // Reopen the Files view cleanly without a line citation: caret must stay at line 1, not jump to line 12.
+  readArtifact = async (id, _file) => {
+    reads.push(id)
+    readCount++
+    return { ok: true, content: docContent, mtimeMs: 400, readonly: false, truncated: false, binary: false }
+  }
+  panel.showWorkspaceMainView({ openPanel: true, forceReload: true })
+  await waitUntil(() => Boolean(fileBody.querySelector('.cm-editor')))
+  const reopenedView = EditorView.findFromDOM(fileBody.querySelector('.cm-editor') as HTMLElement)!
+  expect(reopenedView.state.doc.lineAt(reopenedView.state.selection.main.head).number).toBe(1)
+})

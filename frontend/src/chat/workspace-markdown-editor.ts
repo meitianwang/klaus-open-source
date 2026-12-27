@@ -1,5 +1,5 @@
 import { attachPanelQuoteToolbar } from './panel-quote-toolbar'
-import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction, type Extension } from '@codemirror/state'
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction, type Extension, type Text } from '@codemirror/state'
 import { Decoration, EditorView, WidgetType, drawSelection, dropCursor, keymap, type DecorationSet } from '@codemirror/view'
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
@@ -18,11 +18,25 @@ import { matchStandaloneBlockMath, scanMarkdownMathSpans } from './markdown-math
 import { attachCodeMirrorToc, extractMarkdownHeadings, resolveMarkdownHeadingAnchor, type CodeMirrorTocBinding } from './markdown-toc'
 import styles from './workspace-markdown-editor.module.css'
 
+export interface MarkdownReadingAnchor {
+  pos: number
+  lineNumber: number
+  totalLines: number
+  offsetInBlock: number
+  scrollLeft: number
+  lineText: string
+  inTable: boolean
+  sectionHeading: string
+  sectionLineRatio: number
+  docLineRatio: number
+}
+
 export interface MarkdownEditorSnapshot {
   state: EditorState
   scrollTop: number
   scrollLeft: number
   scrollSnapshot?: StateEffect<unknown>
+  readingAnchor?: MarkdownReadingAnchor | null
 }
 
 export interface MarkdownEditorOptions {
@@ -124,6 +138,256 @@ export function markdownLineSeparator(content: string): string {
   // In a mixed file, CR remains part of the preceding line's text so that
   // untouched separators keep their original bytes rather than being unified.
   return '\n'
+}
+
+const HEADING_LINE_RE = /^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*$/
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})/
+const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/
+
+interface MarkdownSectionSpan {
+  heading: string
+  depth: number
+  startLine: number
+  endLine: number
+}
+
+function normalizeAnchorText(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
+function textBigramSimilarity(a: string, b: string): number {
+  const na = normalizeAnchorText(a)
+  const nb = normalizeAnchorText(b)
+  if (!na || !nb) return 0
+  if (na === nb) return 1
+  if (na.length < 2 || nb.length < 2) return na === nb ? 1 : 0
+  const grams = new Map<string, number>()
+  for (let i = 0; i < na.length - 1; i++) {
+    const g = na.slice(i, i + 2)
+    grams.set(g, (grams.get(g) ?? 0) + 1)
+  }
+  let shared = 0
+  for (let i = 0; i < nb.length - 1; i++) {
+    const g = nb.slice(i, i + 2)
+    const count = grams.get(g) ?? 0
+    if (count > 0) {
+      shared++
+      grams.set(g, count - 1)
+    }
+  }
+  return (2 * shared) / ((na.length - 1) + (nb.length - 1))
+}
+
+function isPipeTableRow(text: string): boolean {
+  const trimmed = text.trim()
+  return trimmed.includes('|') && trimmed.length >= 3
+}
+
+function findTableSpanAtLine(doc: Text, lineNumber: number): { startLine: number; endLine: number; headerText: string } | null {
+  const clamped = Math.max(1, Math.min(doc.lines, lineNumber))
+  if (!isPipeTableRow(doc.line(clamped).text)) return null
+  let start = clamped
+  while (start > 1 && isPipeTableRow(doc.line(start - 1).text)) start--
+  let end = clamped
+  while (end < doc.lines && isPipeTableRow(doc.line(end + 1).text)) end++
+  if (end - start < 1 || !TABLE_SEPARATOR_RE.test(doc.line(start + 1).text)) return null
+  return { startLine: start, endLine: end, headerText: doc.line(start).text.trim() }
+}
+
+function scanMarkdownSections(doc: Text): MarkdownSectionSpan[] {
+  const raw: Array<{ heading: string; depth: number; startLine: number }> = []
+  let fenceChar = ''
+  let fenceLen = 0
+  for (let i = 1; i <= doc.lines; i++) {
+    const text = doc.line(i).text
+    const fence = FENCE_LINE_RE.exec(text)
+    if (fence) {
+      const marker = fence[1]!
+      if (!fenceChar) { fenceChar = marker[0]!; fenceLen = marker.length }
+      else if (marker[0] === fenceChar && marker.length >= fenceLen) { fenceChar = ''; fenceLen = 0 }
+      continue
+    }
+    if (fenceChar) continue
+    const match = HEADING_LINE_RE.exec(text)
+    if (match) raw.push({ heading: match[2]!.trim(), depth: match[1]!.length, startLine: i })
+  }
+  return raw.map((item, idx) => {
+    let endLine = doc.lines
+    for (let j = idx + 1; j < raw.length; j++) {
+      if (raw[j]!.depth <= item.depth) { endLine = raw[j]!.startLine - 1; break }
+    }
+    return { ...item, endLine: Math.max(item.startLine, endLine) }
+  })
+}
+
+function findTablesInLineRange(doc: Text, startLine: number, endLine: number): Array<{ from: number; startLine: number; endLine: number; headerText: string }> {
+  const tables: Array<{ from: number; startLine: number; endLine: number; headerText: string }> = []
+  let fenceChar = ''
+  let fenceLen = 0
+  for (let i = startLine; i <= endLine; i++) {
+    const text = doc.line(i).text
+    const fence = FENCE_LINE_RE.exec(text)
+    if (fence) {
+      const marker = fence[1]!
+      if (!fenceChar) { fenceChar = marker[0]!; fenceLen = marker.length }
+      else if (marker[0] === fenceChar && marker.length >= fenceLen) { fenceChar = ''; fenceLen = 0 }
+      continue
+    }
+    if (fenceChar) continue
+    if (i < endLine && isPipeTableRow(text) && TABLE_SEPARATOR_RE.test(doc.line(i + 1).text)) {
+      let tableEnd = i + 1
+      while (tableEnd < endLine && isPipeTableRow(doc.line(tableEnd + 1).text)) tableEnd++
+      tables.push({ from: doc.line(i).from, startLine: i, endLine: tableEnd, headerText: text.trim() })
+      i = tableEnd
+    }
+  }
+  return tables
+}
+
+/** Build a semantic reading anchor from a document position and viewport offset. */
+export function buildMarkdownReadingAnchor(doc: Text, pos: number, offsetInBlock: number, scrollLeft = 0): MarkdownReadingAnchor {
+  const clampedPos = Math.max(0, Math.min(doc.length, pos))
+  const rawLine = doc.lineAt(clampedPos)
+  const table = findTableSpanAtLine(doc, rawLine.number)
+  const anchorLine = table ? doc.line(table.startLine) : rawLine
+  const sections = scanMarkdownSections(doc)
+  let enclosing: MarkdownSectionSpan | undefined
+  for (const section of sections) {
+    if (section.startLine <= anchorLine.number) enclosing = section
+    else break
+  }
+  const sectionSpan = enclosing ? Math.max(1, enclosing.endLine - enclosing.startLine) : Math.max(1, doc.lines - 1)
+  const sectionLineRatio = enclosing
+    ? Math.max(0, Math.min(1, (anchorLine.number - enclosing.startLine) / sectionSpan))
+    : (doc.lines > 1 ? (anchorLine.number - 1) / (doc.lines - 1) : 0)
+  return {
+    pos: anchorLine.from,
+    lineNumber: anchorLine.number,
+    totalLines: doc.lines,
+    offsetInBlock,
+    scrollLeft,
+    lineText: table ? table.headerText : anchorLine.text.trim(),
+    inTable: Boolean(table),
+    sectionHeading: enclosing?.heading ?? '',
+    sectionLineRatio,
+    docLineRatio: doc.lines > 1 ? (anchorLine.number - 1) / (doc.lines - 1) : 0,
+  }
+}
+
+/** Resolve the closest matching reading position in a document updated externally. */
+export function resolveMarkdownReadingAnchor(
+  oldDoc: Text,
+  newDoc: Text,
+  changes: ChangeSet,
+  anchor: MarkdownReadingAnchor,
+): { pos: number; offsetInBlock: number } {
+  const oldPos = Math.max(0, Math.min(oldDoc.length, anchor.pos))
+  const oldLine = oldDoc.lineAt(oldPos)
+  const oldTable = anchor.inTable ? findTableSpanAtLine(oldDoc, oldLine.number) : null
+  const spanFrom = oldTable ? oldDoc.line(oldTable.startLine).from : oldLine.from
+  const spanTo = oldTable ? oldDoc.line(oldTable.endLine).to : oldLine.to
+  let touched = false
+  changes.iterChangedRanges((fromA, toA) => {
+    if (touched) return
+    if (spanFrom === spanTo) {
+      if (fromA <= spanFrom && toA >= spanFrom && toA > fromA) touched = true
+    } else if (fromA < spanTo && toA > spanFrom) {
+      touched = true
+    }
+  })
+  if (!touched) {
+    return { pos: Math.max(0, Math.min(newDoc.length, changes.mapPos(oldPos, 1))), offsetInBlock: anchor.offsetInBlock }
+  }
+
+  const newSections = scanMarkdownSections(newDoc)
+  const normalizedAnchor = normalizeAnchorText(anchor.lineText)
+
+  // Tier 1: Match the enclosing section heading in the updated document.
+  if (anchor.sectionHeading && newSections.length > 0) {
+    let bestSection: MarkdownSectionSpan | null = null
+    let bestScore = 0
+    for (const section of newSections) {
+      const sim = textBigramSimilarity(anchor.sectionHeading, section.heading)
+      if (sim < 0.45) continue
+      const ratioPenalty = Math.abs(((section.startLine - 1) / Math.max(1, newDoc.lines - 1)) - anchor.docLineRatio) * 0.08
+      const score = sim - ratioPenalty
+      if (score > bestScore) {
+        bestScore = score
+        bestSection = section
+      }
+    }
+    if (bestSection) {
+      if (anchor.inTable) {
+        const tables = findTablesInLineRange(newDoc, bestSection.startLine, bestSection.endLine)
+        if (tables.length > 0) {
+          let bestTable = tables[0]!
+          let bestTableScore = -1
+          for (const table of tables) {
+            const score = textBigramSimilarity(anchor.lineText, table.headerText)
+            if (score > bestTableScore) { bestTableScore = score; bestTable = table }
+          }
+          return { pos: bestTable.from, offsetInBlock: anchor.offsetInBlock }
+        }
+      }
+      if (normalizedAnchor.length >= 4) {
+        let bestLine = -1
+        let bestLineScore = 0
+        for (let i = bestSection.startLine; i <= bestSection.endLine; i++) {
+          const text = newDoc.line(i).text.trim()
+          if (!text) continue
+          const norm = normalizeAnchorText(text)
+          if (norm === normalizedAnchor) {
+            return { pos: newDoc.line(i).from, offsetInBlock: anchor.offsetInBlock }
+          }
+          const sim = textBigramSimilarity(anchor.lineText, text)
+          if (sim >= 0.5 && sim > bestLineScore) { bestLineScore = sim; bestLine = i }
+        }
+        if (bestLine > 0) return { pos: newDoc.line(bestLine).from, offsetInBlock: 0 }
+      }
+      const sectionLines = Math.max(0, bestSection.endLine - bestSection.startLine)
+      const targetLine = Math.max(bestSection.startLine, Math.min(bestSection.endLine, bestSection.startLine + Math.round(anchor.sectionLineRatio * sectionLines)))
+      return { pos: newDoc.line(targetLine).from, offsetInBlock: 0 }
+    }
+  }
+
+  // Tier 2: Document-wide line match when no section heading matches.
+  if (normalizedAnchor.length >= 4) {
+    let bestLine = -1
+    let bestScore = 0
+    for (let i = 1; i <= newDoc.lines; i++) {
+      const text = newDoc.line(i).text.trim()
+      if (!text) continue
+      const ratioPenalty = Math.abs(((i - 1) / Math.max(1, newDoc.lines - 1)) - anchor.docLineRatio) * 0.1
+      const sim = normalizeAnchorText(text) === normalizedAnchor ? 1 : textBigramSimilarity(anchor.lineText, text)
+      if (sim >= 0.55 && sim - ratioPenalty > bestScore) {
+        bestScore = sim - ratioPenalty
+        bestLine = i
+      }
+    }
+    if (bestLine > 0) return { pos: newDoc.line(bestLine).from, offsetInBlock: 0 }
+  }
+
+  // Tier 3: Fall back to proportional document progress so the viewport does not snap to top or EOF.
+  const fallbackLine = Math.max(1, Math.min(newDoc.lines, Math.round(anchor.docLineRatio * Math.max(0, newDoc.lines - 1)) + 1))
+  return { pos: newDoc.line(fallbackLine).from, offsetInBlock: 0 }
+}
+
+/** Estimate rendered block widget height so CodeMirror's virtual height map stays close to real layout. */
+export function estimateMarkdownWidgetHeight(spec: Pick<MarkdownPresentation, 'kind' | 'block' | 'value'>): number {
+  if (spec.kind === 'image' || spec.kind === 'diagram') return 240
+  if (spec.kind === 'rule') return 24
+  if (spec.kind === 'math') return spec.block ? 64 : -1
+  if (spec.kind === 'table') {
+    const rows = (spec.value ?? '').split('\n').map(line => line.trim()).filter(line => line && !TABLE_SEPARATOR_RE.test(line))
+    if (!rows.length) return 120
+    let total = 24
+    for (const row of rows) {
+      const textLen = row.replace(/\|/g, '').trim().length
+      total += Math.max(40, Math.ceil(Math.max(1, textLen) / 28) * 24 + 16)
+    }
+    return Math.max(96, Math.min(2400, total))
+  }
+  return spec.block ? 100 : -1
 }
 
 function rangeOf(node: MarkdownNode): SourceRange {
@@ -398,7 +662,7 @@ class TaskWidget extends WidgetType {
 class RichWidget extends WidgetType {
   constructor(readonly spec: MarkdownPresentation, readonly context: MarkdownPresentationContext) { super() }
   eq(other: RichWidget) { return JSON.stringify(other.spec) === JSON.stringify(this.spec) && other.context === this.context }
-  get estimatedHeight() { return this.spec.kind === 'image' || this.spec.kind === 'diagram' ? 240 : this.spec.block ? 100 : -1 }
+  get estimatedHeight() { return estimateMarkdownWidgetHeight(this.spec) }
   toDOM(view: EditorView) {
     const root = document.createElement(this.spec.block ? 'div' : 'span')
     root.className = styles.widget + ' ' + (styles[this.spec.kind] ?? '')
@@ -626,9 +890,19 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
   let pointerDownInText = false
   let allowFocusScroll = false
   let preservingFocusScroll = false
+  let restoringExternalScroll = false
+  let anchorSettleToken = 0
+  let anchorSettleTimer: ReturnType<typeof setTimeout> | null = null
+  let focusSettleTimer: ReturnType<typeof setTimeout> | null = null
   let steadyScrollTop = options.initialState?.scrollTop ?? 0
   let steadyScrollLeft = options.initialState?.scrollLeft ?? 0
+  const cancelAnchorSettle = () => {
+    anchorSettleToken++
+    restoringExternalScroll = false
+    if (anchorSettleTimer) { clearTimeout(anchorSettleTimer); anchorSettleTimer = null }
+  }
   const allowProgrammaticScroll = () => {
+    cancelAnchorSettle()
     allowFocusScroll = true
     requestAnimationFrame(() => { allowFocusScroll = false })
   }
@@ -666,13 +940,21 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
         }
         view.dispatch({ effects: focusEffect.of(true) })
         if (shouldPreserveScroll) {
-          requestAnimationFrame(() => {
-            if (destroyed) return
+          const restoreFocusScroll = () => {
+            if (destroyed || !preservingFocusScroll) return
             if (!allowFocusScroll && Math.abs(view.scrollDOM.scrollTop - targetTop) > 1) {
               view.scrollDOM.scrollTop = targetTop
               view.scrollDOM.scrollLeft = targetLeft
             }
-            preservingFocusScroll = false
+          }
+          requestAnimationFrame(() => {
+            restoreFocusScroll()
+            if (focusSettleTimer) clearTimeout(focusSettleTimer)
+            focusSettleTimer = setTimeout(() => {
+              focusSettleTimer = null
+              restoreFocusScroll()
+              preservingFocusScroll = false
+            }, 24)
           })
         }
       },
@@ -717,17 +999,29 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
   let scrollTo = options.initialState && (options.initialState.scrollTop > 1 || options.initialState.scrollLeft > 1)
     ? options.initialState.scrollSnapshot
     : undefined
+  let initialResolvedAnchor: { pos: number; offsetInBlock: number; scrollLeft: number } | null = null
   state = state ? state.update({ effects: StateEffect.reconfigure.of(extensions) }).state : EditorState.create({ doc: options.content, extensions })
   if (state.sliceDoc() !== options.content) {
+    const oldDoc = state.doc
     const changes = markdownExternalChanges(state, options.content)
-    scrollTo = scrollTo?.map(changes)
     state = state.update({ changes, annotations: [externalContent.of(true), Transaction.addToHistory.of(false)] }).state
+    if (options.initialState?.readingAnchor) {
+      const resolved = resolveMarkdownReadingAnchor(oldDoc, state.doc, changes, options.initialState.readingAnchor)
+      initialResolvedAnchor = { ...resolved, scrollLeft: options.initialState.readingAnchor.scrollLeft }
+      scrollTo = undefined
+    } else {
+      scrollTo = scrollTo?.map(changes)
+    }
   }
   tocBinding = options.toc === false
     ? null
     : attachCodeMirrorToc({
       parent: options.parent,
       mountEditor: mainEl => new EditorView({ state, parent: mainEl, ...(scrollTo ? { scrollTo } : {}) }),
+      onNavigate: () => {
+        programmaticNavigation = true
+        allowProgrammaticScroll()
+      },
     })
   const view = tocBinding ? tocBinding.view : new EditorView({ state, parent: options.parent, ...(scrollTo ? { scrollTo } : {}) })
   const quote = attachPanelQuoteToolbar(view.dom, {
@@ -754,17 +1048,100 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
   view.contentDOM.focus = (focusOptions?: FocusOptions) => {
     rawContentFocus({ ...focusOptions, preventScroll: focusOptions?.preventScroll ?? !allowFocusScroll })
   }
+  const captureReadingAnchor = (): MarkdownReadingAnchor | null => {
+    const scrollTop = view.scrollDOM.scrollTop
+    const scrollLeft = view.scrollDOM.scrollLeft
+    if (scrollTop <= 1) return null
+    const probeY = Math.max(0, scrollTop + 24)
+    const block = view.lineBlockAtHeight(probeY)
+    const line = view.state.doc.lineAt(Math.max(0, Math.min(view.state.doc.length, block.from)))
+    const table = findTableSpanAtLine(view.state.doc, line.number)
+    const anchorPos = table ? view.state.doc.line(table.startLine).from : block.from
+    const anchorBlock = anchorPos === block.from ? block : view.lineBlockAt(anchorPos)
+    return buildMarkdownReadingAnchor(view.state.doc, anchorPos, scrollTop - anchorBlock.top, scrollLeft)
+  }
+  const restoreReadingAnchor = (targetPos: number, offsetInBlock: number, scrollLeft: number) => {
+    const token = ++anchorSettleToken
+    restoringExternalScroll = true
+    let pass = 0
+    const align = () => {
+      if (destroyed || token !== anchorSettleToken) return
+      view.requestMeasure({
+        read: () => {
+          const clampedPos = Math.max(0, Math.min(view.state.doc.length, targetPos))
+          const block = view.lineBlockAt(clampedPos)
+          const maxScroll = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight)
+          const clampedOffset = offsetInBlock > 0
+            ? Math.min(offsetInBlock, Math.max(0, block.height - 24))
+            : offsetInBlock
+          const desiredTop = Math.max(0, Math.min(maxScroll, block.top + clampedOffset))
+          return { desiredTop, currentTop: view.scrollDOM.scrollTop }
+        },
+        write: ({ desiredTop, currentTop }) => {
+          if (destroyed || token !== anchorSettleToken) return
+          if (Math.abs(currentTop - desiredTop) > 1) {
+            view.scrollDOM.scrollTop = desiredTop
+          }
+          if (Math.abs(view.scrollDOM.scrollLeft - scrollLeft) > 1) {
+            view.scrollDOM.scrollLeft = scrollLeft
+          }
+          steadyScrollTop = view.scrollDOM.scrollTop
+          steadyScrollLeft = view.scrollDOM.scrollLeft
+          tocBinding?.syncScroll()
+          pass++
+          if (pass < 3) {
+            requestAnimationFrame(() => {
+              if (destroyed || token !== anchorSettleToken) return
+              view.requestMeasure({
+                read: () => {
+                  const clampedPos = Math.max(0, Math.min(view.state.doc.length, targetPos))
+                  const block = view.lineBlockAt(clampedPos)
+                  const maxScroll = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight)
+                  const clampedOffset = offsetInBlock > 0
+                    ? Math.min(offsetInBlock, Math.max(0, block.height - 24))
+                    : offsetInBlock
+                  return Math.max(0, Math.min(maxScroll, block.top + clampedOffset))
+                },
+                write: nextDesiredTop => {
+                  if (destroyed || token !== anchorSettleToken) return
+                  if (Math.abs(view.scrollDOM.scrollTop - nextDesiredTop) > 2) {
+                    align()
+                  } else {
+                    restoringExternalScroll = false
+                    steadyScrollTop = view.scrollDOM.scrollTop
+                    steadyScrollLeft = view.scrollDOM.scrollLeft
+                    tocBinding?.syncScroll()
+                  }
+                },
+              })
+            })
+          } else {
+            restoringExternalScroll = false
+          }
+        },
+      })
+    }
+    align()
+  }
   const onScrollSteady = () => {
-    if (preservingFocusScroll) return
+    if (preservingFocusScroll || restoringExternalScroll) return
     steadyScrollTop = view.scrollDOM.scrollTop
     steadyScrollLeft = view.scrollDOM.scrollLeft
   }
+  const onUserScrollIntent = () => {
+    cancelAnchorSettle()
+    if (preservingFocusScroll) {
+      preservingFocusScroll = false
+      if (focusSettleTimer) { clearTimeout(focusSettleTimer); focusSettleTimer = null }
+    }
+  }
   const onPointerDownCapture = (event: MouseEvent | TouchEvent) => {
+    cancelAnchorSettle()
     steadyScrollTop = view.scrollDOM.scrollTop
     steadyScrollLeft = view.scrollDOM.scrollLeft
     const target = event.target instanceof Element ? event.target : null
     const inRenderedWidget = Boolean(context.renderedOnly && target?.closest('[data-markdown-widget]'))
-    pointerDownInText = !inRenderedWidget
+    pointerDownInText = Boolean(target && view.contentDOM.contains(target) && !inRenderedWidget)
     requestAnimationFrame(() => { pointerDownInText = false })
   }
   const onFocusInCapture = (event: FocusEvent) => {
@@ -785,6 +1162,8 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
     }
   }
   view.scrollDOM.addEventListener('scroll', onScrollSteady, { passive: true })
+  view.scrollDOM.addEventListener('wheel', onUserScrollIntent, { passive: true })
+  view.scrollDOM.addEventListener('touchstart', onUserScrollIntent, { passive: true })
   view.dom.addEventListener('mousedown', onPointerDownCapture, true)
   view.dom.addEventListener('touchstart', onPointerDownCapture, { capture: true, passive: true })
   view.dom.addEventListener('focusin', onFocusInCapture, true)
@@ -799,7 +1178,9 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
   view.dom.classList.add(styles.editor)
   tocBinding?.updateFromDoc(view.state.sliceDoc(), presentation.readTree(view.state))
   let programmaticNavigation = false
-  if (options.initialState) {
+  if (initialResolvedAnchor) {
+    restoreReadingAnchor(initialResolvedAnchor.pos, initialResolvedAnchor.offsetInBlock, initialResolvedAnchor.scrollLeft)
+  } else if (options.initialState) {
     const { scrollTop, scrollLeft } = options.initialState
     view.requestMeasure({
       read: () => null,
@@ -818,9 +1199,28 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
     getContent: () => view.state.sliceDoc(),
     updateContent(content) {
       if (destroyed || content === view.state.sliceDoc()) return
+      const anchor = captureReadingAnchor()
+      const oldDoc = view.state.doc
       const separator = markdownLineSeparator(content)
       if (view.state.facet(EditorState.lineSeparator) !== separator) view.dispatch({ effects: lineSeparatorCompartment.reconfigure(EditorState.lineSeparator.of(separator)) })
-      view.dispatch({ changes: markdownExternalChanges(view.state, content), annotations: [externalContent.of(true), Transaction.addToHistory.of(false)] })
+      const changes = markdownExternalChanges(view.state, content)
+      view.dispatch({ changes, annotations: [externalContent.of(true), Transaction.addToHistory.of(false)] })
+      if (anchor) {
+        const resolved = resolveMarkdownReadingAnchor(oldDoc, view.state.doc, changes, anchor)
+        restoreReadingAnchor(resolved.pos, resolved.offsetInBlock, anchor.scrollLeft)
+      } else {
+        const token = ++anchorSettleToken
+        view.requestMeasure({
+          read: () => view.scrollDOM.scrollTop,
+          write: top => {
+            if (destroyed || token !== anchorSettleToken) return
+            if (top > 1) view.scrollDOM.scrollTop = 0
+            steadyScrollTop = view.scrollDOM.scrollTop
+            steadyScrollLeft = view.scrollDOM.scrollLeft
+            tocBinding?.syncScroll()
+          },
+        })
+      }
     },
     setReadOnly(value) {
       if (destroyed || value === readOnly) return
@@ -832,6 +1232,7 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
       scrollTop: view.scrollDOM.scrollTop,
       scrollLeft: view.scrollDOM.scrollLeft,
       scrollSnapshot: view.scrollDOM.scrollTop > 1 || view.scrollDOM.scrollLeft > 1 ? view.scrollSnapshot() : undefined,
+      readingAnchor: captureReadingAnchor(),
     }),
     goToLine(line, column = 1) {
       if (destroyed) return
@@ -864,9 +1265,13 @@ export function createMarkdownEditor(options: MarkdownEditorOptions): MarkdownEd
     destroy() {
       if (!destroyed) {
         destroyed = true
-      quote()
+        cancelAnchorSettle()
+        if (focusSettleTimer) { clearTimeout(focusSettleTimer); focusSettleTimer = null }
+        quote()
         window.removeEventListener('klaus:lang-change', refreshSearchLanguage)
         view.scrollDOM.removeEventListener('scroll', onScrollSteady)
+        view.scrollDOM.removeEventListener('wheel', onUserScrollIntent)
+        view.scrollDOM.removeEventListener('touchstart', onUserScrollIntent)
         view.dom.removeEventListener('mousedown', onPointerDownCapture, true)
         view.dom.removeEventListener('touchstart', onPointerDownCapture, true)
         view.dom.removeEventListener('focusin', onFocusInCapture, true)

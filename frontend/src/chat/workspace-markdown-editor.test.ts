@@ -2,7 +2,17 @@
 import { describe, expect, test } from 'bun:test'
 import { EditorState, Transaction } from '@codemirror/state'
 import { history, undo, undoDepth } from '@codemirror/commands'
-import { markdownExternalChanges, markdownLineSeparator, markdownQuoteLocation, markdownTaskChange, planMarkdownPresentation, safeMarkdownHref } from './workspace-markdown-editor'
+import {
+  buildMarkdownReadingAnchor,
+  estimateMarkdownWidgetHeight,
+  markdownExternalChanges,
+  markdownLineSeparator,
+  markdownQuoteLocation,
+  markdownTaskChange,
+  planMarkdownPresentation,
+  resolveMarkdownReadingAnchor,
+  safeMarkdownHref,
+} from './workspace-markdown-editor'
 
 describe('live Markdown presentation', () => {
   test('escaped punctuation is rendered without exposing its source marker', () => {
@@ -218,4 +228,126 @@ test('quotes the nearest heading and excludes the untouched next line', () => {
   const doc = EditorState.create({ doc: source }).doc
   expect(markdownQuoteLocation(doc, source.indexOf('selected'), source.indexOf('next')))
     .toEqual({ startLine: 3, endLine: 3, section: 'Details' })
+})
+
+describe('reading anchor preservation across external updates', () => {
+  test('maps untouched lines and keeps exact offsetInBlock when content changes above', () => {
+    const original = [
+      '# Draft',
+      '',
+      '## Section 1',
+      'Line A',
+      'Line B',
+      '',
+      '## Section 2',
+      '| Col 1 | Col 2 |',
+      '| --- | --- |',
+      '| Alpha | Beta |',
+      '| Gamma | Delta |',
+    ].join('\n')
+    const updated = [
+      '# Draft',
+      '',
+      '## Section 1',
+      'Inserted intro 1',
+      'Inserted intro 2',
+      'Inserted intro 3',
+      'Line A',
+      'Line B',
+      '',
+      '## Section 2',
+      '| Col 1 | Col 2 |',
+      '| --- | --- |',
+      '| Alpha | Beta |',
+      '| Gamma | Delta |',
+    ].join('\n')
+    const state = EditorState.create({ doc: original })
+    const tablePos = original.indexOf('| Col 1 |')
+    const anchor = buildMarkdownReadingAnchor(state.doc, tablePos, 144, 0)
+    const changes = markdownExternalChanges(state, updated)
+    const nextState = state.update({ changes }).state
+    const resolved = resolveMarkdownReadingAnchor(state.doc, nextState.doc, changes, anchor)
+    expect(nextState.doc.lineAt(resolved.pos).text).toBe('| Col 1 | Col 2 |')
+    expect(resolved.offsetInBlock).toBe(144)
+  })
+
+  test('stays anchored on the matching section table even when a full rewrite covers the anchor', () => {
+    const original = [
+      '# Script',
+      '## Part 1',
+      'Old opening paragraph one.',
+      'Old opening paragraph two.',
+      '### 2. Comparison Table (2026-12-09)',
+      '| Previous | New |',
+      '| --- | --- |',
+      '| Old row 1 | New detail 1 |',
+      '| Old row 2 | New detail 2 |',
+      '### 3. Checklist',
+      'Item 1',
+      'Item 2',
+    ].join('\n')
+    const rewritten = [
+      '# Script',
+      '## Part 1',
+      'Completely rewritten opening paragraph A.',
+      'Completely rewritten opening paragraph B.',
+      'Completely rewritten opening paragraph C.',
+      'Completely rewritten opening paragraph D.',
+      '### 2. Comparison Table (2026-12-09 Revised)',
+      '| Previous Episode | Revised Incremental Points |',
+      '| --- | --- |',
+      '| Revised row 1 | Expanded detail 1 |',
+      '| Revised row 2 | Expanded detail 2 |',
+      '| Revised row 3 | Expanded detail 3 |',
+      '### 3. Checklist',
+      'Item 1',
+      'Item 2',
+    ].join('\n')
+    const state = EditorState.create({ doc: original })
+    const anchor = buildMarkdownReadingAnchor(state.doc, original.indexOf('| Old row 1 |'), 180, 0)
+    expect(anchor.inTable).toBe(true)
+    const changes = markdownExternalChanges(state, rewritten)
+    const nextState = state.update({ changes }).state
+    const resolved = resolveMarkdownReadingAnchor(state.doc, nextState.doc, changes, anchor)
+    expect(nextState.doc.lineAt(resolved.pos).text).toBe('| Previous Episode | Revised Incremental Points |')
+    expect(resolved.offsetInBlock).toBe(180)
+  })
+
+  test('stays proportionally inside a rewritten section instead of snapping to the diff start or EOF', () => {
+    const original = [
+      '# Guide',
+      '## Body',
+      ...Array.from({ length: 20 }, (_, i) => `Old paragraph ${i + 1}`),
+      '## Appendix',
+      'Tail 1',
+      'Tail 2',
+    ].join('\n')
+    const rewritten = [
+      '# Guide',
+      '## Body',
+      ...Array.from({ length: 40 }, (_, i) => `Fresh draft entry number ${i + 1} with unrelated wording`),
+      '## Appendix',
+      'Tail 1',
+      'Tail 2',
+    ].join('\n')
+    const state = EditorState.create({ doc: original })
+    const anchor = buildMarkdownReadingAnchor(state.doc, original.indexOf('Old paragraph 11'), 12, 0)
+    const changes = markdownExternalChanges(state, rewritten)
+    const nextState = state.update({ changes }).state
+    const resolved = resolveMarkdownReadingAnchor(state.doc, nextState.doc, changes, anchor)
+    const resolvedLine = nextState.doc.lineAt(resolved.pos).number
+    expect(resolvedLine).toBeGreaterThanOrEqual(18)
+    expect(resolvedLine).toBeLessThanOrEqual(28)
+  })
+
+  test('estimates tall GFM table widget heights proportionally to row content', () => {
+    const tallTable = [
+      '| Column A | Column B |',
+      '| --- | --- |',
+      ...Array.from({ length: 6 }, (_, i) => `| Row ${i + 1} summary text | Detailed multi-sentence comparison text that wraps across several narrow column lines in the right panel |`),
+    ].join('\n')
+    const estimate = estimateMarkdownWidgetHeight({ kind: 'table', block: true, value: tallTable })
+    expect(estimate).toBeGreaterThan(400)
+    expect(estimate).toBeLessThanOrEqual(2400)
+  })
 })
