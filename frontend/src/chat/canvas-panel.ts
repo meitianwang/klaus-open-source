@@ -84,7 +84,11 @@ export function scheduleCanvasBoundsSync() {
   if (boundsRaf) return
   boundsRaf = requestAnimationFrame(async () => {
     boundsRaf = 0
-    if (!visible() || suspendedForOverlay) return
+    if (!visible()) {
+      if (!suspendedForOverlay && (lastBounds !== null || opening !== null)) await hideCanvasPanel()
+      return
+    }
+    if (suspendedForOverlay) return
     // Layout can become usable after activation's two frames. Create the view
     // in that case; a bounds ACK alone is never proof of a presented view.
     if (lastBounds === null) { await showRuntime(); return }
@@ -110,14 +114,21 @@ async function showRuntime({ reload = false } = {}) {
   const epoch = presentationEpoch
   if (opening?.epoch === epoch) return opening.promise
   const promise = (async () => {
+    let requested = false
     const result = await enqueueHost(() => {
       if (!current(epoch) || !visible() || suspendedForOverlay) return Promise.resolve({ ok: false })
+      requested = true
       trace('show-request')
       return api()?.panelShow(path, title, next, reload) ?? Promise.resolve({ ok: false })
     }).catch((error: unknown) => ({
       ok: false, error: error instanceof Error ? error.message : String(error),
     }))
-    if (!current(epoch) || !visible() || suspendedForOverlay) return false
+    if (!current(epoch) || !visible() || suspendedForOverlay) {
+      if (requested && result?.ok && epoch === presentationEpoch && !suspendedForOverlay) {
+        void enqueueHost(() => api()?.panelHide() ?? Promise.resolve()).catch(() => {})
+      }
+      return false
+    }
     if (!result?.ok) {
       overlaySnapshot.clear()
       trace('show-failed')

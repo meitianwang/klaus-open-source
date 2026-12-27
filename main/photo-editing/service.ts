@@ -890,10 +890,18 @@ export class PhotoEditingService {
     }, 0);
   }
 
+  private hideEditorsOnWindow(winId: number, exceptId?: string): void {
+    for (const entry of this.editors.values()) {
+      if (exceptId && entry.id === exceptId) continue;
+      if (!entry.window.isDestroyed() && entry.window.webContents.id === winId) {
+        entry.view.setVisible(false);
+      }
+    }
+  }
+
   private hideWindow(winId: number): Data {
     this.revisionByWindow.set(winId, (this.revisionByWindow.get(winId) ?? 0) + 1);
-    const activeId = this.activeByWindow.get(winId);
-    if (activeId) this.editors.get(activeId)?.view.setVisible(false);
+    this.hideEditorsOnWindow(winId);
     return { ok: true };
   }
 
@@ -902,6 +910,7 @@ export class PhotoEditingService {
     this.revisionByWindow.set(winId, revision);
     const activeId = this.activeByWindow.get(winId);
     const active = activeId ? this.editors.get(activeId) : undefined;
+    this.hideEditorsOnWindow(winId, active?.id);
     if (active && canCaptureNativeViewSnapshot(active.view)) {
       const snapshotDataUrl = await captureNativeViewSnapshot(active.view);
       if (this.revisionByWindow.get(winId) === revision && this.activeByWindow.get(winId) === activeId) {

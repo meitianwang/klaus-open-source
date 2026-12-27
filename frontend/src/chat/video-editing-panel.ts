@@ -53,10 +53,18 @@ export function createVideoEditingPanel(env: VideoEditingPanelEnvironment) {
     const token = epoch, id = activeId, session = activeSession
     if (opening?.epoch === token) return opening.promise
     const promise = (async () => {
-      const result: Reply = await enqueue(() => current(token) && visible()
-        ? env.api()?.panelShow(id, session, bounds) ?? Promise.resolve({ ok: false })
-        : Promise.resolve({ ok: false })).catch(error => ({ ok: false, error: error instanceof Error ? error.message : String(error) }))
-      if (!current(token) || !visible()) return false
+      let requested = false
+      const result: Reply = await enqueue(() => {
+        if (!current(token) || !visible()) return Promise.resolve({ ok: false })
+        requested = true
+        return env.api()?.panelShow(id, session, bounds) ?? Promise.resolve({ ok: false })
+      }).catch(error => ({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+      if (!current(token) || !visible()) {
+        if (requested && result?.ok && token === epoch && overlays === 0) {
+          void enqueue(() => env.api()?.panelHide() ?? Promise.resolve()).catch(() => {})
+        }
+        return false
+      }
       if (!result?.ok) {
         snapshot.clear()
         if (parked.get(session)?.id === id) parked.delete(session)
@@ -121,7 +129,10 @@ export function createVideoEditingPanel(env: VideoEditingPanelEnvironment) {
   }
 
   async function syncBounds(): Promise<void> {
-    if (!visible()) return
+    if (!visible()) {
+      if (overlays === 0 && (lastBounds !== null || opening !== null)) await hide()
+      return
+    }
     if (!lastBounds) { await show(); return }
     const next = env.bounds(), token = epoch
     if (!next || same(next, lastBounds)) return
