@@ -459,6 +459,7 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
                 { value: 'antigravity:gemini-4-neon-low', thinkingLevel: 'low', available: true },
                 { value: 'antigravity:gemini-4-neon-medium', thinkingLevel: 'medium', available: true },
                 { value: 'antigravity:gemini-4-neon-high', thinkingLevel: 'high', available: true, isDefault: true },
+                { value: 'antigravity:gemini-4-neon-xhigh', thinkingLevel: 'xhigh', available: true },
               ],
             },
             {
@@ -519,7 +520,7 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
     }
 
     try {
-      // 1. Antigravity Gemini Neon exposes dynamic [Default, Low, Medium, High] levels.
+      // 1. Antigravity Gemini Neon exposes real 4 levels [Default, Low, Medium, High, Extra high] and selects xhigh cleanly.
       await act(async () => {
         root.render(
           <BotWorkerModelPicker
@@ -527,16 +528,19 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
             mode="worker"
             compact
             compactHintInPopover
-            draft={{ source: 'antigravity', modelId: 'gemini-4-neon-high' }}
-            thinkingLevel="high"
+            draft={{ source: 'antigravity', modelId: 'gemini-4-neon-xhigh' }}
+            thinkingLevel="xhigh"
             onChange={next => draftChanges.push(next)}
             onThinkingLevelChange={next => thinkingChanges.push(next)}
           />,
         )
       })
+      const agModelTrigger = host.querySelector('#worker-ag-model-trigger') as HTMLButtonElement | null
+      expect(agModelTrigger?.textContent?.trim()).toBe('Gemini Neon')
       const agThinkingTrigger = host.querySelector('#worker-ag-thinking-trigger') as HTMLButtonElement | null
       expect(agThinkingTrigger).not.toBeNull()
       expect(agThinkingTrigger?.disabled).toBe(false)
+      expect(agThinkingTrigger?.textContent?.trim()).toBe(botsZh.bots_thinking_level_xhigh)
       await act(async () => {
         agThinkingTrigger!.click()
       })
@@ -548,6 +552,7 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
         botsZh.bots_thinking_level_low,
         botsZh.bots_thinking_level_medium,
         botsZh.bots_thinking_level_high,
+        botsZh.bots_thinking_level_xhigh,
       ])
       // Close menu.
       await act(async () => { agThinkingTrigger!.click() })
