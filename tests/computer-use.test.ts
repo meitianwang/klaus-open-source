@@ -61,7 +61,7 @@ function fixture(override?: ComputerUseBackend['request'], hooks: Partial<Pick<C
     read: (ctx = context()) => connector.call('get_app_state', { app: app.input }, ctx) };
 }
 h.test('twenty-six named tools preserve explicit read and write effect annotations', () => {
-  strict.equal(COMPUTER_USE_TOOLS.length, 26); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 26);
+  strict.equal(COMPUTER_USE_TOOLS.length, 27); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 27);
   for (const tool of COMPUTER_USE_TOOLS) {
     strict.equal(tool.inputSchema.additionalProperties, false);
     strict.equal(tool.annotations.readOnlyHint, ['list_apps', 'get_app_state', 'get_computer_use_policy', 'get_desktop_screenshot', 'show_screen_guide', 'clear_screen_guide'].includes(tool.name));

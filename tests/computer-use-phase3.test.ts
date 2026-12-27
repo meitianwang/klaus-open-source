@@ -924,6 +924,237 @@ h.test('private-file create-only policy preserves pre-existing directory and leg
   strict.ok(lines[1]!.includes('New Button'));
 });
 
+h.test('Batch B: batch_actions executes multi-step AX form fill in one call with shared batchId, redaction, and single post-observation', async () => {
+  const root = freshRoot('klaus-cu-batch-ax-');
+  const calls: NativeRequest[] = [];
+  const policy = new ComputerUsePolicyService({
+    configRoot: root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  await policy.setAppPolicy({ always_allowed_apps: ['Notes'] });
+  const ledger = new ComputerUseActionLedger(root);
+  const elements = [
+    { index: '1', path: '0/0', depth: 1, role: 'AXTextField', name: 'Username', settable: true, focused: false, actions: [{ raw: 'AXPress', description: 'press' }] },
+    { index: '2', path: '0/1', depth: 1, role: 'AXSecureTextField', name: 'Password', settable: true, focused: true, isPassword: true, actions: [{ raw: 'AXPress', description: 'press' }] },
+    { index: '3', path: '0/2', depth: 1, role: 'AXButton', name: 'Submit', settable: false, focused: false, actions: [{ raw: 'AXPress', description: 'press' }] },
+  ];
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: fakeBackend(calls, { elements }),
+    saveScreenshot: () => join(root, 'shot.jpg'),
+    onLedgerEntry: entry => { ledger.record(entry); },
+  });
+  connector.attachSession('s-batch-ax');
+  const ctx = {
+    sessionId: 's-batch-ax',
+    turnId: 't-batch-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' }),
+  };
+
+  await connector.call('get_app_state', { app: 'Notes' }, ctx);
+  const stateCallsBefore = calls.filter(c => c.method === 'state').length;
+
+  const res = await connector.call('batch_actions', {
+    mode: 'ax',
+    app: 'Notes',
+    observe_after: true,
+    steps: [
+      { action: 'click', element_index: '1' },
+      { action: 'type_text', text: 'alice-user' },
+      { action: 'click', element_index: '2' },
+      { action: 'type_text', text: 'SuperSecretPass!99' },
+      { action: 'click', element_index: '3' },
+    ],
+  }, ctx);
+
+  const sc = res.structuredContent as {
+    batchId: string;
+    completedCount: number;
+    totalCount: number;
+    stopReason: string;
+    executed: Array<{ index: number; action: string; status: string; summary?: string; redactedInput?: boolean }>;
+  };
+  strict.equal(sc.completedCount, 5);
+  strict.equal(sc.totalCount, 5);
+  strict.equal(sc.stopReason, 'completed', 'submit button as the final step completes cleanly');
+  strict.equal(sc.executed.length, 5);
+  const actionCalls = calls.filter(c => c.method === 'action');
+  strict.equal(actionCalls.length, 5);
+  strict.equal(calls.filter(c => c.method === 'state').length, stateCallsBefore + 1, 'exactly one post-batch state observation');
+
+  // Verify zero plaintext leakage in response text, structuredContent, and on-disk ledger.
+  const fullText = String(res.content[0]?.text ?? '');
+  strict.equal(fullText.includes('SuperSecretPass!99'), false);
+  strict.equal(fullText.includes('alice-user'), false);
+  const rawLedger = readFileSync(ledger.filePath, 'utf8');
+  strict.equal(rawLedger.includes('SuperSecretPass!99'), false);
+  strict.equal(rawLedger.includes('alice-user'), false);
+  const batchEntries = ledger.list({ sessionId: 's-batch-ax' }).filter(e => e.batchId === sc.batchId);
+  strict.equal(batchEntries.length, 5);
+  strict.deepEqual(batchEntries.map(e => e.batchStepIndex).sort((a, b) => (a ?? 0) - (b ?? 0)), [0, 1, 2, 3, 4]);
+  strict.equal(batchEntries.some(e => e.redactedInput === true), true, 'sensitive field typing marked redactedInput=true');
+
+  await connector.close();
+});
+
+h.test('Batch B: batch_actions enforces allowlist, mode isolation, 16-step cap, and early-stops on focus change, risky boundary, and physical yield', async () => {
+  const root = freshRoot('klaus-cu-batch-guard-');
+  const calls: NativeRequest[] = [];
+  let triggerFocusChangeOnStep = -1;
+  let triggerYieldOnStep = -1;
+  let actionCount = 0;
+
+  const policy = new ComputerUsePolicyService({
+    configRoot: root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  await policy.setAppPolicy({ always_allowed_apps: ['Notes'] });
+
+  let connectorRef: ComputerUseConnector | undefined;
+  const baseBackend = fakeBackend(calls);
+  const customBackend: ComputerUseBackend = {
+    availability: () => ({ available: true }),
+    close: async () => ({ complete: true }),
+    request: async (req, signal) => {
+      if (req.method === 'action' || req.method === 'desktopAction') {
+        calls.push(req);
+        const idx = actionCount++;
+        if (idx === triggerYieldOnStep) {
+          connectorRef?.pauseTurn('s-guard', 't-g4', 'mouse');
+        }
+        if (idx === triggerFocusChangeOnStep) {
+          return { ok: true, focusChanged: true };
+        }
+        return { ok: true };
+      }
+      return baseBackend.request(req, signal);
+    },
+  };
+
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: customBackend,
+    desktopAvailable: true,
+    saveScreenshot: () => join(root, 'shot.jpg'),
+  });
+  connectorRef = connector;
+  connector.attachSession('s-guard');
+  const ctx = (turnId: string) => ({
+    sessionId: 's-guard',
+    turnId,
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' }),
+  });
+
+  await connector.call('get_app_state', { app: 'Notes' }, ctx('t-g1'));
+
+  // 1. Disallowed action (drag), mode mismatch, >16 steps, wait >1000ms all reject with 0 native actions.
+  await strict.rejects(
+    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'drag', from_x: 0, from_y: 0, to_x: 1, to_y: 1 }] }, ctx('t-g1')),
+    /Disallowed batch_actions step/,
+  );
+  await strict.rejects(
+    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'desktop_click', x: 1, y: 1 }] }, ctx('t-g1')),
+    /Disallowed batch_actions step/,
+  );
+  await strict.rejects(
+    connector.call('batch_actions', {
+      mode: 'ax',
+      app: 'Notes',
+      steps: Array.from({ length: 17 }, () => ({ action: 'wait', duration_ms: 10 })),
+    }, ctx('t-g1')),
+    /between 1 and 16/,
+  );
+  await strict.rejects(
+    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'wait', duration_ms: 1500 }] }, ctx('t-g1')),
+    /duration_ms/,
+  );
+  strict.equal(actionCount, 0, 'invalid batches must never execute native input');
+
+  // 2. Risky key boundary (Enter followed by type_text) stops immediately after Enter.
+  const riskyRes = await connector.call('batch_actions', {
+    mode: 'ax',
+    app: 'Notes',
+    observe_after: false,
+    steps: [
+      { action: 'click', x: 1, y: 1 },
+      { action: 'press_key', key: 'Return' },
+      { action: 'type_text', text: 'must-not-run' },
+    ],
+  }, ctx('t-g1'));
+  const riskySc = riskyRes.structuredContent as { completedCount: number; stoppedAtIndex?: number; stopReason: string };
+  strict.equal(riskySc.completedCount, 2);
+  strict.equal(riskySc.stoppedAtIndex, 1);
+  strict.equal(riskySc.stopReason, 'risky_boundary');
+  strict.equal(actionCount, 2, 'typing after Return must not execute');
+
+  // 3. Focus change mid-batch stops immediately before remaining steps.
+  actionCount = 0;
+  triggerFocusChangeOnStep = 0;
+  const focusRes = await connector.call('batch_actions', {
+    mode: 'ax',
+    app: 'Notes',
+    observe_after: false,
+    steps: [
+      { action: 'click', x: 1, y: 1 },
+      { action: 'type_text', text: 'blocked-by-focus-change' },
+      { action: 'click', x: 1, y: 1 },
+    ],
+  }, ctx('t-g1'));
+  const focusSc = focusRes.structuredContent as { completedCount: number; stoppedAtIndex?: number; stopReason: string };
+  strict.equal(focusSc.completedCount, 1);
+  strict.equal(focusSc.stoppedAtIndex, 0);
+  strict.equal(focusSc.stopReason, 'focus_changed');
+  strict.equal(actionCount, 1);
+  triggerFocusChangeOnStep = -1;
+
+  // 4. Desktop mode batch with wait step succeeds in 1 call.
+  await connector.call('get_desktop_screenshot', {}, ctx('t-g3'));
+  actionCount = 0;
+  const deskRes = await connector.call('batch_actions', {
+    mode: 'desktop',
+    observe_after: true,
+    steps: [
+      { action: 'desktop_click', x: 1, y: 1 },
+      { action: 'wait', duration_ms: 10 },
+      { action: 'desktop_type_text', text: 'hello-desktop' },
+    ],
+  }, ctx('t-g3'));
+  const deskSc = deskRes.structuredContent as { completedCount: number; totalCount: number; stopReason: string };
+  strict.equal(deskSc.completedCount, 3);
+  strict.equal(deskSc.totalCount, 3);
+  strict.equal(deskSc.stopReason, 'completed');
+  strict.equal(actionCount, 2);
+
+  // 5. Physical yield mid-batch (during wait between steps) stops immediately before step 2 and skips post-observation.
+  await connector.call('get_app_state', { app: 'Notes' }, ctx('t-g4'));
+  actionCount = 0;
+  triggerYieldOnStep = -1;
+  const yieldTimer = setTimeout(() => { connector.pauseTurn('s-guard', 't-g4', 'mouse'); }, 20);
+  const yieldRes = await connector.call('batch_actions', {
+    mode: 'ax',
+    app: 'Notes',
+    observe_after: true,
+    steps: [
+      { action: 'click', x: 1, y: 1 },
+      { action: 'wait', duration_ms: 250 },
+      { action: 'type_text', text: 'must-not-run-after-yield' },
+    ],
+  }, ctx('t-g4'));
+  clearTimeout(yieldTimer);
+  const yieldSc = yieldRes.structuredContent as { completedCount: number; stoppedAtIndex?: number; stopReason: string; saved?: boolean };
+  strict.equal(yieldSc.completedCount, 1);
+  strict.equal(yieldSc.stoppedAtIndex, 1);
+  strict.equal(yieldSc.stopReason, 'yield_paused');
+  strict.equal(yieldSc.saved, undefined, 'post-observation skipped when paused by user takeover');
+  strict.equal(actionCount, 1);
+
+  await connector.close();
+});
+
 void h.finish(join(__dirname, 'computer-use-phase3-results.json'), 'computer-use-phase3').then(code => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
   process.exitCode = code;

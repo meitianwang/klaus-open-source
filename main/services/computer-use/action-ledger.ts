@@ -31,6 +31,8 @@ export interface ComputerUseLedgerEntry {
   status: ComputerUseActionStatus;
   undoHint: ComputerUseUndoHint;
   previousFocusApp?: string;
+  batchId?: string;
+  batchStepIndex?: number;
 }
 
 export type ComputerUseLedgerInput = Omit<ComputerUseLedgerEntry, 'id' | 'at'> & {
@@ -126,6 +128,9 @@ export function classifyToolAction(toolName: string, hasPreviousFocusApp = false
   ) {
     return { actionKind: 'pointer', undoHint: 'manual_only' };
   }
+  if (toolName === 'batch_actions') {
+    return { actionKind: 'pointer', undoHint: 'manual_only' };
+  }
   if (toolName === 'quota_guard_switch' || toolName === 'quota_guard_pause' || toolName === 'fast_command') {
     return { actionKind: 'system', undoHint: 'none' };
   }
@@ -197,6 +202,10 @@ export class ComputerUseActionLedger {
       status: input.status,
       undoHint: input.undoHint,
       ...(input.actionKind === 'app' && previousFocusApp ? { previousFocusApp } : {}),
+      ...(typeof input.batchId === 'string' && input.batchId.trim() ? { batchId: input.batchId.trim() } : {}),
+      ...(typeof input.batchStepIndex === 'number' && Number.isInteger(input.batchStepIndex) && input.batchStepIndex >= 0
+        ? { batchStepIndex: input.batchStepIndex }
+        : {}),
     };
     try {
       const maxBytes = this.options.maxBytes ?? COMPUTER_USE_ACTION_LEDGER_MAX_BYTES;

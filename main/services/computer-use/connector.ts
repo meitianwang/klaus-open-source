@@ -129,6 +129,126 @@ const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'selec
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
   'desktop_type_text', 'desktop_press_key', 'desktop_paste']);
 const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
+export const BATCH_ACTIONS_MAX_STEPS = 16;
+export const BATCH_WAIT_MAX_MS = 1000;
+const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait']);
+const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait']);
+const RISKY_SUBMIT_KEYS = new Set(['return', 'enter', 'kp_enter', 'numpadenter', 'space']);
+const RISKY_SUBMIT_LABEL_PATTERN = /^(submit|confirm|send|save|delete|remove|pay|buy|ok|yes|apply|continue|next|提交|确认|发送|保存|删除|支付|确定)$/i;
+
+type BatchStopReason =
+  | 'completed'
+  | 'focus_changed'
+  | 'risky_boundary'
+  | 'yield_paused'
+  | 'esc_stopped'
+  | 'refusal'
+  | 'cancelled'
+  | 'error';
+
+interface ValidatedBatchStep {
+  index: number;
+  action: string;
+  raw: Row;
+  validated?: Row;
+  waitMs?: number;
+}
+
+interface BatchStepSummary {
+  index: number;
+  action: string;
+  status: 'completed' | 'stopped' | 'error';
+  summary?: string;
+  redactedInput?: boolean;
+  durationMs: number;
+  stopReason?: BatchStopReason;
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isRiskyKeyStep(action: string, validated: Row): boolean {
+  if (action !== 'press_key' && action !== 'desktop_press_key') return false;
+  const rawKey = typeof validated.key === 'string' ? validated.key.trim().toLowerCase() : '';
+  if (!rawKey) return false;
+  const parts = rawKey.split('+').map(part => part.trim()).filter(Boolean);
+  const baseKey = parts[parts.length - 1] ?? '';
+  return RISKY_SUBMIT_KEYS.has(baseKey);
+}
+
+function isRiskySubmitElement(element?: Element): boolean {
+  if (!element) return false;
+  const label = (element.name || element.title || element.label || '').trim();
+  if (!label) return false;
+  return RISKY_SUBMIT_LABEL_PATTERN.test(label);
+}
+
+function validateBatchSteps(mode: 'ax' | 'desktop', stepsValue: unknown): ValidatedBatchStep[] {
+  if (!Array.isArray(stepsValue) || stepsValue.length < 1 || stepsValue.length > BATCH_ACTIONS_MAX_STEPS) {
+    throw new Error(`batch_actions requires between 1 and ${BATCH_ACTIONS_MAX_STEPS} steps`);
+  }
+  const allowlist = mode === 'ax' ? BATCH_AX_ACTIONS : BATCH_DESKTOP_ACTIONS;
+  return stepsValue.map((item, index) => {
+    const row = object(item, `batch_actions.steps[${index}]`);
+    const action = string(row.action, `batch_actions.steps[${index}].action`, 64).trim();
+    if (!allowlist.has(action)) {
+      throw new Error(`Disallowed batch_actions step "${action}" for mode "${mode}" at index ${index}`);
+    }
+    if (action === 'wait') {
+      const waitMs = number(row.duration_ms, `batch_actions.steps[${index}].duration_ms`, 1, BATCH_WAIT_MAX_MS, true);
+      return { index, action, raw: row, waitMs };
+    }
+    const stepArgs: Row = {};
+    for (const [k, v] of Object.entries(row)) {
+      if (k !== 'action') stepArgs[k] = v;
+    }
+    const validated = mode === 'ax' ? validateAction(action, stepArgs) : validateDesktopAction(action, stepArgs);
+    return { index, action, raw: row, validated };
+  });
+}
+
+function summarizeBatchStepPayload(
+  action: string,
+  raw: Row,
+  sensitive: boolean,
+  elementLabel?: string,
+): { summary: string; redactedInput: boolean } {
+  if (action === 'wait') {
+    return { summary: `wait(${String(raw.duration_ms ?? 0)}ms)`, redactedInput: false };
+  }
+  if (
+    action === 'type_text' || action === 'set_value' || action === 'paste'
+    || action === 'desktop_type_text' || action === 'desktop_paste'
+  ) {
+    const textValue = typeof raw.text === 'string' ? raw.text : typeof raw.value === 'string' ? raw.value : undefined;
+    return summarizeTextInput(textValue, sensitive);
+  }
+  if (action === 'press_key' || action === 'desktop_press_key') {
+    return { summary: `key:${String(raw.key ?? '')}`, redactedInput: false };
+  }
+  if (elementLabel) {
+    return { summary: elementLabel, redactedInput: false };
+  }
+  if (typeof raw.element_index === 'string') {
+    return { summary: `element:#${raw.element_index}`, redactedInput: false };
+  }
+  if (typeof raw.x === 'number' && typeof raw.y === 'number') {
+    return { summary: `(${Math.round(raw.x)},${Math.round(raw.y)})`, redactedInput: false };
+  }
+  return { summary: action, redactedInput: false };
+}
 const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on Windows';
 const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn before sending input';
 const DESKTOP_IDENTITY_REQUIRED = 'Desktop input needs a foreground application; focus one and call get_desktop_screenshot again';
@@ -481,11 +601,12 @@ export class ComputerUseConnector {
       frameSkipped?: boolean;
       previousFocusApp?: string;
       sensitiveElement?: boolean;
+      skipParentLedger?: boolean;
     } = {
       ...(typeof args.app === 'string' && args.app.trim() ? { appSelector: args.app.trim() } : {}),
     };
     const emitLedger = (status: 'completed' | 'error' | 'cancelled' | 'paused'): void => {
-      if (!this.deps.onLedgerEntry) return;
+      if (!this.deps.onLedgerEntry || ledgerMeta.skipParentLedger) return;
       const hasPreviousFocus = Boolean(ledgerMeta.previousFocusApp);
       const classified = classifyToolAction(name, hasPreviousFocus);
       let targetSummary = ledgerMeta.targetSummary;
@@ -869,6 +990,653 @@ export class ComputerUseConnector {
           }
           throw error;
         } finally { this.deps.policy.release(lease); }
+      }
+      if (name === 'batch_actions') {
+        const mode = args.mode;
+        if (mode !== 'ax' && mode !== 'desktop') {
+          throw new Error('Invalid batch_actions mode: expected ax or desktop');
+        }
+        if (args.stop_on_focus_change !== undefined && typeof args.stop_on_focus_change !== 'boolean') {
+          throw new Error('Invalid batch_actions stop_on_focus_change');
+        }
+        if (args.observe_after !== undefined && typeof args.observe_after !== 'boolean') {
+          throw new Error('Invalid batch_actions observe_after');
+        }
+        const stopOnFocusChange = args.stop_on_focus_change !== false;
+        const observeAfter = args.observe_after !== false;
+        const imageDetail = parseImageDetail(args.image_detail);
+        const steps = validateBatchSteps(mode, args.steps);
+        const batchId = `batch-${randomUUID()}`;
+        const emitStepLedger = (
+          stepAction: string,
+          stepIndex: number,
+          stepStatus: 'completed' | 'error' | 'cancelled' | 'paused',
+          stepDurationMs: number,
+          summary: string,
+          redactedInput: boolean,
+          appSelector?: string,
+        ): void => {
+          if (!this.deps.onLedgerEntry) return;
+          const classified = classifyToolAction(stepAction === 'wait' ? 'fast_command' : stepAction, false);
+          this.deps.onLedgerEntry({
+            sessionId: context.sessionId,
+            turnId,
+            toolName: stepAction,
+            actionKind: classified.actionKind,
+            ...(appSelector ? { appSelector } : {}),
+            targetSummary: summary,
+            ...(redactedInput ? { redactedInput: true } : {}),
+            ...(modelCaps?.source ? { modelSource: modelCaps.source } : {}),
+            ...(modelCaps?.modelId ? { modelId: modelCaps.modelId } : {}),
+            track: 'strong',
+            durationMs: Math.round(stepDurationMs),
+            status: stepStatus,
+            undoHint: classified.undoHint,
+            batchId,
+            batchStepIndex: stepIndex,
+          });
+        };
+        const formatBatchHeader = (
+          completedCount: number,
+          totalCount: number,
+          stopReason: BatchStopReason,
+          stoppedAtIndex: number | undefined,
+          executed: BatchStepSummary[],
+          extraNotice?: string,
+        ): string => {
+          const lines = [
+            `Batch ${batchId} (${mode}): ${completedCount}/${totalCount} steps executed (stop_reason=${stopReason}${stoppedAtIndex !== undefined ? `, stopped_at=${stoppedAtIndex}` : ''}).`,
+          ];
+          if (extraNotice) lines.push(extraNotice);
+          for (const step of executed) {
+            lines.push(`  [${step.index}] ${step.action} -> ${step.status}${step.summary ? ` (${step.summary})` : ''}${step.stopReason ? ` [${step.stopReason}]` : ''}`);
+          }
+          return lines.join('\n');
+        };
+        const checkMidBatchInterrupt = (): { stopReason: BatchStopReason; notice: string } | undefined => {
+          if (owner.escStopped === turnId) {
+            return { stopReason: 'esc_stopped', notice: owner.stopMessage ?? this.escapeStopMessage() };
+          }
+          if (owner.yieldPaused?.turnId === turnId) {
+            return { stopReason: 'yield_paused', notice: owner.yieldPaused.message };
+          }
+          const refusal = this.deps.refusal?.(context.sessionId);
+          if (refusal) {
+            return { stopReason: 'refusal', notice: refusal };
+          }
+          if (owner.closing || controller.signal.aborted || context.signal.aborted) {
+            return { stopReason: 'cancelled', notice: 'Batch cancelled.' };
+          }
+          return undefined;
+        };
+
+        if (mode === 'desktop') {
+          if (args.app !== undefined) throw new Error('batch_actions in desktop mode does not accept app');
+          if (!this.deps.desktopAvailable) throw new Error(DESKTOP_PLATFORM_ERROR);
+          if (restricted) throw new Error('Friend tasks cannot operate on the full desktop');
+          const pinned = owner.desktop;
+          if (!pinned || pinned.turnId !== turnId) throw new Error(DESKTOP_TURN_GATE);
+          if (!pinned.app) throw new Error(DESKTOP_IDENTITY_REQUIRED);
+          const targetApp = pinned.app;
+          const appSelector = targetApp.bundleId ? `bundle:${targetApp.bundleId}` : targetApp.name;
+          const lease = await this.deps.policy.approve(targetApp, { ...context, toolName: name, signal: controller.signal });
+          const executed: BatchStepSummary[] = [];
+          let stopReason: BatchStopReason = 'completed';
+          let stoppedAtIndex: number | undefined;
+          let extraNotice: string | undefined;
+          let enteredAny = false;
+          try {
+            const check = () => { current(); this.deps.policy.assertCurrent(lease); };
+            const previous = this.tail;
+            const operation = previous.catch(() => {}).then(async (): Promise<ComputerUseResult> => {
+              check();
+              await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+              if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+              if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+
+              for (let i = 0; i < steps.length; i++) {
+                const step = steps[i]!;
+                const interrupt = checkMidBatchInterrupt();
+                if (interrupt) {
+                  if (!enteredAny) throw new Error(interrupt.notice);
+                  stopReason = interrupt.stopReason;
+                  stoppedAtIndex = i;
+                  extraNotice = interrupt.notice;
+                  break;
+                }
+                try {
+                  this.deps.policy.assertCurrent(lease);
+                  await this.deps.guardInteraction?.(context.sessionId, lease.signal);
+                } catch (guardErr) {
+                  if (!enteredAny) throw guardErr;
+                  stopReason = lease.signal.aborted ? 'cancelled' : 'error';
+                  stoppedAtIndex = i;
+                  extraNotice = guardErr instanceof Error ? guardErr.message : String(guardErr);
+                  break;
+                }
+
+                const stepStarted = performance.now();
+                const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
+                if (step.action === 'wait') {
+                  try {
+                    await abortableSleep(step.waitMs!, lease.signal);
+                  } catch {
+                    const afterInterrupt = checkMidBatchInterrupt();
+                    stopReason = afterInterrupt?.stopReason ?? 'cancelled';
+                    stoppedAtIndex = i;
+                    extraNotice = afterInterrupt?.notice ?? 'Wait step interrupted.';
+                    executed.push({
+                      index: i,
+                      action: step.action,
+                      status: 'stopped',
+                      summary: summarized.summary,
+                      durationMs: Math.round(performance.now() - stepStarted),
+                      stopReason,
+                    });
+                    emitStepLedger(step.action, i, stopReason === 'yield_paused' ? 'paused' : 'cancelled', performance.now() - stepStarted, summarized.summary, false, appSelector);
+                    ledgerMeta.skipParentLedger = true;
+                    break;
+                  }
+                  const dur = Math.round(performance.now() - stepStarted);
+                  executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                  emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  continue;
+                }
+
+                const values = desktopActionValues(step.action, step.validated!, pinned);
+                if (step.action === 'desktop_click' || step.action === 'desktop_move') {
+                  values.pointerSpeed = this.deps.policy.pointerSpeed();
+                }
+                enteredAny = true;
+                try {
+                  const res = await invoke('desktopAction', values, lease.signal);
+                  const dur = Math.round(performance.now() - stepStarted);
+                  executed.push({
+                    index: i,
+                    action: step.action,
+                    status: 'completed',
+                    summary: summarized.summary,
+                    ...(summarized.redactedInput ? { redactedInput: true } : {}),
+                    durationMs: dur,
+                  });
+                  emitStepLedger(step.action, i, 'completed', dur, summarized.summary, summarized.redactedInput, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+
+                  const afterInterrupt = checkMidBatchInterrupt();
+                  if (afterInterrupt && i < steps.length - 1) {
+                    stopReason = afterInterrupt.stopReason;
+                    stoppedAtIndex = i;
+                    extraNotice = afterInterrupt.notice;
+                    break;
+                  }
+                  if (stopOnFocusChange && res && typeof res === 'object') {
+                    const row = res as Row;
+                    const reportedApp = row.app && typeof row.app === 'object' ? appIdentity(row.app) : undefined;
+                    const changed = row.focusChanged === true || row.windowChanged === true
+                      || (reportedApp !== undefined && !sameApp(reportedApp, targetApp));
+                    if (changed && i < steps.length - 1) {
+                      stopReason = 'focus_changed';
+                      stoppedAtIndex = i;
+                      extraNotice = 'Foreground focus changed mid-batch; remaining steps were skipped.';
+                      break;
+                    }
+                  }
+                  if (isRiskyKeyStep(step.action, step.validated!) && i < steps.length - 1) {
+                    stopReason = 'risky_boundary';
+                    stoppedAtIndex = i;
+                    extraNotice = `Stopped after risky submit/dialog key (${String(step.validated!.key)}) before subsequent steps.`;
+                    break;
+                  }
+                } catch (stepErr) {
+                  const dur = Math.round(performance.now() - stepStarted);
+                  const afterInterrupt = checkMidBatchInterrupt();
+                  if (afterInterrupt) {
+                    stopReason = afterInterrupt.stopReason;
+                    stoppedAtIndex = i;
+                    extraNotice = afterInterrupt.notice;
+                    executed.push({ index: i, action: step.action, status: 'stopped', summary: summarized.summary, durationMs: dur, stopReason });
+                    emitStepLedger(step.action, i, stopReason === 'yield_paused' ? 'paused' : 'cancelled', dur, summarized.summary, summarized.redactedInput, appSelector);
+                    ledgerMeta.skipParentLedger = true;
+                    break;
+                  }
+                  stopReason = 'error';
+                  stoppedAtIndex = i;
+                  extraNotice = stepErr instanceof Error ? stepErr.message : String(stepErr);
+                  executed.push({ index: i, action: step.action, status: 'error', summary: summarized.summary, durationMs: dur, stopReason });
+                  emitStepLedger(step.action, i, 'error', dur, summarized.summary, summarized.redactedInput, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  owner.desktop = undefined;
+                  break;
+                }
+              }
+
+              const completedCount = executed.filter(s => s.status === 'completed').length;
+              const header = formatBatchHeader(completedCount, steps.length, stopReason, stoppedAtIndex, executed, extraNotice);
+              const canObserve = observeAfter
+                && stopReason !== 'esc_stopped'
+                && stopReason !== 'yield_paused'
+                && stopReason !== 'cancelled'
+                && stopReason !== 'refusal'
+                && !owner.desktopClosed;
+              if (!canObserve) {
+                return {
+                  content: [{ type: 'text', text: header }],
+                  structuredContent: {
+                    batchId,
+                    mode,
+                    completedCount,
+                    totalCount: steps.length,
+                    ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}),
+                    stopReason,
+                    executed,
+                  },
+                };
+              }
+
+              const postState = desktopSnapshot(await invoke('desktopState', imageDetail !== 'standard' ? { imageDetail } : {}, lease.signal));
+              const sameFocus = postState.app !== null && sameApp(postState.app, targetApp);
+              const image = postState.screenshot.bounds ?? postState.virtualBounds;
+              const mapping = {
+                screenshotPixelWidth: postState.screenshot.width,
+                screenshotPixelHeight: postState.screenshot.height,
+                screenshotScreenX: image.x,
+                screenshotScreenY: image.y,
+                screenshotScreenWidth: image.width,
+                screenshotScreenHeight: image.height,
+              };
+              const observation = {
+                imageDetail,
+                scaleX: image.width / postState.screenshot.width,
+                scaleY: image.height / postState.screenshot.height,
+              };
+              const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+              if (sameFocus) {
+                owner.desktop = {
+                  turnId,
+                  app: postState.app,
+                  screenshot: {
+                    width: postState.screenshot.width,
+                    height: postState.screenshot.height,
+                    ...(postState.screenshot.bounds ? { bounds: postState.screenshot.bounds } : {}),
+                  },
+                  virtualBounds: postState.virtualBounds,
+                  source: { width: postState.sourceWidth, height: postState.sourceHeight },
+                };
+                owner.lastCaptureKind = 'desktop';
+              } else {
+                owner.desktop = undefined;
+              }
+              const fingerprint = buildFrameFingerprint({
+                jpegBase64: postState.screenshot.data,
+                width: postState.screenshot.width,
+                height: postState.screenshot.height,
+                bounds: image,
+                lumaGrid: postState.screenshot.lumaGrid,
+              });
+              const gate = evaluateFrameGate({
+                previous: owner.desktopFrameGate,
+                current: fingerprint,
+                turnId,
+                forceScreenshot: imageDetail === 'original',
+              });
+              owner.desktopFrameGate = gate.nextState;
+              const visionFallback = modelCaps?.supportsVision === false;
+              const omitImage = gate.skipImage || visionFallback;
+              const focusNote = sameFocus ? '' : '\nForeground application changed after batch; call get_desktop_screenshot before further desktop input.';
+              const textBody = `${header}${focusNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
+              return {
+                content: omitImage
+                  ? [{ type: 'text', text: textBody }]
+                  : [{ type: 'text', text: textBody }, { type: 'image', data: postState.screenshot.data, mimeType: postState.screenshot.mimeType }],
+                structuredContent: {
+                  batchId,
+                  mode,
+                  completedCount,
+                  totalCount: steps.length,
+                  ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}),
+                  stopReason,
+                  executed,
+                  focusChangedAfterBatch: !sameFocus,
+                  path: shotPath,
+                  mimeType: postState.screenshot.mimeType,
+                  saved: true,
+                  ...(omitImage ? { imageOmitted: true } : {}),
+                },
+                _meta: {
+                  klaus: {
+                    computerUse: {
+                      app: postState.app,
+                      screenshotMode: 'desktop',
+                      displayCount: postState.displays.length,
+                      mapping,
+                      observation,
+                      batch: { batchId, completedCount, totalCount: steps.length, stopReason, ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}) },
+                      frameGate: {
+                        skipped: gate.skipImage,
+                        reason: gate.reason,
+                        diffRatio: gate.diffRatio,
+                        consecutiveSkipped: gate.consecutiveSkipped,
+                      },
+                    },
+                  },
+                },
+              };
+            });
+            this.tail = operation.catch(() => {});
+            return await operation;
+          } finally {
+            this.deps.policy.release(lease);
+          }
+        }
+
+        // mode === 'ax'
+        const input = string(args.app, 'app').trim();
+        this.deps.policy.guardInput(context.sessionId, input);
+        const epoch = this.deps.beginOperation?.(context.sessionId);
+        const resolved = appIdentity(await invoke('resolve', { input }));
+        const lease = await this.deps.policy.approve(resolved, { ...context, toolName: name, signal: controller.signal });
+        const executed: BatchStepSummary[] = [];
+        let stopReason: BatchStopReason = 'completed';
+        let stoppedAtIndex: number | undefined;
+        let extraNotice: string | undefined;
+        let enteredAny = false;
+        try {
+          const check = () => { current(); this.deps.policy.assertCurrent(lease); };
+          const native = async (method: NativeRequest['method'], values: Row) => { check(); const result = await invoke(method, values, lease.signal); check(); return result; };
+          const previous = this.tail;
+          const operation = previous.catch(() => {}).then(async (): Promise<ComputerUseResult> => {
+            check();
+            await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+            const exact = owner.states.get(keyOf(resolved));
+            const cached = exact?.turnId === turnId ? exact : [...owner.states.values()].find(
+              entry => entry.turnId === turnId && sameApp(entry.snapshot.app, resolved),
+            );
+            if (!cached || cached.turnId !== turnId) {
+              throw new Error(`Call get_app_state for ${input} in this assistant turn before sending input`);
+            }
+            const activateResult = await native('activate', {
+              app: resolved,
+              inputAction: true,
+              windowId: cached.snapshot.windowId,
+            });
+            if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
+            const active = appIdentity(activateResult);
+            if (!sameApp(resolved, active)) throw new Error('Computer Use activated application identity changed');
+            const appSelector = active.bundleId ? `bundle:${active.bundleId}` : active.name;
+
+            for (let i = 0; i < steps.length; i++) {
+              const step = steps[i]!;
+              const interrupt = checkMidBatchInterrupt();
+              if (interrupt) {
+                if (!enteredAny) throw new Error(interrupt.notice);
+                stopReason = interrupt.stopReason;
+                stoppedAtIndex = i;
+                extraNotice = interrupt.notice;
+                break;
+              }
+              try {
+                this.deps.policy.assertCurrent(lease);
+                await this.deps.guardInteraction?.(context.sessionId, lease.signal);
+              } catch (guardErr) {
+                if (!enteredAny) throw guardErr;
+                stopReason = lease.signal.aborted ? 'cancelled' : 'error';
+                stoppedAtIndex = i;
+                extraNotice = guardErr instanceof Error ? guardErr.message : String(guardErr);
+                break;
+              }
+
+              const stepStarted = performance.now();
+              if (step.action === 'wait') {
+                const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
+                try {
+                  await abortableSleep(step.waitMs!, lease.signal);
+                } catch {
+                  const afterInterrupt = checkMidBatchInterrupt();
+                  stopReason = afterInterrupt?.stopReason ?? 'cancelled';
+                  stoppedAtIndex = i;
+                  extraNotice = afterInterrupt?.notice ?? 'Wait step interrupted.';
+                  executed.push({
+                    index: i,
+                    action: step.action,
+                    status: 'stopped',
+                    summary: summarized.summary,
+                    durationMs: Math.round(performance.now() - stepStarted),
+                    stopReason,
+                  });
+                  emitStepLedger(step.action, i, stopReason === 'yield_paused' ? 'paused' : 'cancelled', performance.now() - stepStarted, summarized.summary, false, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  break;
+                }
+                const dur = Math.round(performance.now() - stepStarted);
+                executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                ledgerMeta.skipParentLedger = true;
+                continue;
+              }
+
+              const stepAction = step.validated!;
+              const values: Row = {
+                ...stepAction,
+                app: active,
+                windowId: cached.snapshot.windowId,
+                windowBounds: cached.snapshot.bounds,
+              };
+              let sensitive = false;
+              let elementLabel: string | undefined;
+              let clickedElement: Element | undefined;
+              if (stepAction.element_index) {
+                const element = cached.snapshot.elements.find(el => el.index === stepAction.element_index);
+                if (!element) {
+                  if (!enteredAny) throw new Error(`Unknown element_index: ${String(stepAction.element_index)}`);
+                  stopReason = 'error';
+                  stoppedAtIndex = i;
+                  extraNotice = `Unknown element_index: ${String(stepAction.element_index)}`;
+                  executed.push({ index: i, action: step.action, status: 'error', summary: `element:#${String(stepAction.element_index)}`, durationMs: 0, stopReason });
+                  emitStepLedger(step.action, i, 'error', 0, `element:#${String(stepAction.element_index)}`, false, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  break;
+                }
+                values.element = element;
+                clickedElement = element;
+                sensitive = isSensitiveTargetElement(element);
+                elementLabel = element.name || element.title || element.label || `element:#${element.index}`;
+              } else if (step.action === 'click' || (step.action === 'scroll' && !stepAction.element_index)) {
+                values.point = coordinates(cached.snapshot, stepAction.x, stepAction.y);
+              }
+              if (step.action === 'click') values.pointerSpeed = this.deps.policy.pointerSpeed();
+              if (step.action === 'press_key' || step.action === 'type_text' || step.action === 'paste') {
+                const focused = cached.snapshot.elements.find(el => el.focused);
+                values.focusedElement = focused;
+                if (isSensitiveTargetElement(focused)) sensitive = true;
+              }
+              const summarized = summarizeBatchStepPayload(step.action, step.raw, sensitive, elementLabel);
+              enteredAny = true;
+              try {
+                const actionResult = await invoke('action', values, lease.signal);
+                const dur = Math.round(performance.now() - stepStarted);
+                const resultObj = actionResult && typeof actionResult === 'object' ? (actionResult as Row) : {};
+                if (resultObj.autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
+                executed.push({
+                  index: i,
+                  action: step.action,
+                  status: 'completed',
+                  summary: summarized.summary,
+                  ...(summarized.redactedInput ? { redactedInput: true } : {}),
+                  durationMs: dur,
+                });
+                emitStepLedger(step.action, i, 'completed', dur, summarized.summary, summarized.redactedInput, appSelector);
+                ledgerMeta.skipParentLedger = true;
+
+                const afterInterrupt = checkMidBatchInterrupt();
+                if (afterInterrupt && i < steps.length - 1) {
+                  stopReason = afterInterrupt.stopReason;
+                  stoppedAtIndex = i;
+                  extraNotice = afterInterrupt.notice;
+                  break;
+                }
+                if (stopOnFocusChange) {
+                  const reportedApp = resultObj.activeApp && typeof resultObj.activeApp === 'object'
+                    ? appIdentity(resultObj.activeApp)
+                    : resultObj.app && typeof resultObj.app === 'object'
+                      ? appIdentity(resultObj.app)
+                      : undefined;
+                  const windowChanged = resultObj.windowChanged === true
+                    || (typeof resultObj.windowId === 'number' && resultObj.windowId !== cached.snapshot.windowId);
+                  const focusChanged = resultObj.focusChanged === true
+                    || windowChanged
+                    || (reportedApp !== undefined && !sameApp(reportedApp, active));
+                  if (focusChanged && i < steps.length - 1) {
+                    stopReason = 'focus_changed';
+                    stoppedAtIndex = i;
+                    extraNotice = 'Window or foreground focus changed mid-batch; remaining steps were skipped.';
+                    break;
+                  }
+                }
+                const riskyBoundary = isRiskyKeyStep(step.action, stepAction)
+                  || (step.action === 'click' && isRiskySubmitElement(clickedElement));
+                if (riskyBoundary && i < steps.length - 1) {
+                  stopReason = 'risky_boundary';
+                  stoppedAtIndex = i;
+                  extraNotice = `Stopped after risky submit/dialog boundary (${summarized.summary}) before subsequent steps.`;
+                  break;
+                }
+              } catch (stepErr) {
+                const dur = Math.round(performance.now() - stepStarted);
+                const afterInterrupt = checkMidBatchInterrupt();
+                if (afterInterrupt) {
+                  stopReason = afterInterrupt.stopReason;
+                  stoppedAtIndex = i;
+                  extraNotice = afterInterrupt.notice;
+                  executed.push({ index: i, action: step.action, status: 'stopped', summary: summarized.summary, durationMs: dur, stopReason });
+                  emitStepLedger(step.action, i, stopReason === 'yield_paused' ? 'paused' : 'cancelled', dur, summarized.summary, summarized.redactedInput, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  break;
+                }
+                stopReason = 'error';
+                stoppedAtIndex = i;
+                extraNotice = stepErr instanceof Error ? stepErr.message : String(stepErr);
+                executed.push({ index: i, action: step.action, status: 'error', summary: summarized.summary, durationMs: dur, stopReason });
+                emitStepLedger(step.action, i, 'error', dur, summarized.summary, summarized.redactedInput, appSelector);
+                ledgerMeta.skipParentLedger = true;
+                for (const [k, entry] of owner.states) {
+                  if (entry.turnId === turnId && (k === keyOf(resolved) || sameApp(entry.snapshot.app, resolved))) owner.states.delete(k);
+                }
+                break;
+              }
+            }
+
+            const completedCount = executed.filter(s => s.status === 'completed').length;
+            const header = formatBatchHeader(completedCount, steps.length, stopReason, stoppedAtIndex, executed, extraNotice);
+            const canObserve = observeAfter
+              && stopReason !== 'esc_stopped'
+              && stopReason !== 'yield_paused'
+              && stopReason !== 'cancelled'
+              && stopReason !== 'refusal';
+            if (!canObserve) {
+              return {
+                content: [{ type: 'text', text: header }],
+                structuredContent: {
+                  batchId,
+                  mode,
+                  completedCount,
+                  totalCount: steps.length,
+                  ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}),
+                  stopReason,
+                  executed,
+                },
+              };
+            }
+
+            const postState = snapshot(await native('state', {
+              app: active,
+              ...(imageDetail !== 'standard' ? { imageDetail } : {}),
+            }), active);
+            const image = postState.screenshot.bounds ?? postState.bounds;
+            const mapping = {
+              screenshotPixelWidth: postState.screenshot.width,
+              screenshotPixelHeight: postState.screenshot.height,
+              screenshotScreenX: image.x,
+              screenshotScreenY: image.y,
+              screenshotScreenWidth: image.width,
+              screenshotScreenHeight: image.height,
+            };
+            const observation = {
+              imageDetail,
+              scaleX: image.width / postState.screenshot.width,
+              scaleY: image.height / postState.screenshot.height,
+            };
+            await this.deps.approvedWindow?.(context.sessionId, epoch, { app: postState.app, windowId: postState.windowId, mapping }, lease.signal); check();
+            const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+            check();
+            for (const [k, entry] of owner.states) {
+              if (sameApp(entry.snapshot.app, postState.app)) owner.states.delete(k);
+            }
+            const stateKey = keyOf(postState.app);
+            owner.states.set(stateKey, { turnId, snapshot: { ...postState, screenshot: { ...postState.screenshot, data: '' } } });
+            owner.lastAppKey = stateKey;
+            owner.lastCaptureKind = 'app';
+            const fingerprint = buildFrameFingerprint({
+              jpegBase64: postState.screenshot.data,
+              width: postState.screenshot.width,
+              height: postState.screenshot.height,
+              bounds: image,
+              windowId: postState.windowId,
+              lumaGrid: postState.screenshot.lumaGrid,
+            });
+            const gate = evaluateFrameGate({
+              previous: owner.appFrameGates.get(stateKey),
+              current: fingerprint,
+              turnId,
+              forceScreenshot: imageDetail === 'original',
+            });
+            owner.appFrameGates.set(stateKey, gate.nextState);
+            const visionFallback = modelCaps?.supportsVision === false;
+            const omitImage = gate.skipImage || visionFallback;
+            const observationText = `${header}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}\n${stateText(postState, cached.snapshot, { imageOmitted: omitImage })}`;
+            return {
+              content: omitImage
+                ? [{ type: 'text', text: observationText }]
+                : [{ type: 'text', text: observationText }, { type: 'image', data: postState.screenshot.data, mimeType: postState.screenshot.mimeType }],
+              structuredContent: {
+                batchId,
+                mode,
+                completedCount,
+                totalCount: steps.length,
+                ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}),
+                stopReason,
+                executed,
+                path: shotPath,
+                mimeType: postState.screenshot.mimeType,
+                saved: true,
+                ...(omitImage ? { imageOmitted: true } : {}),
+              },
+              _meta: {
+                klaus: {
+                  computerUse: {
+                    app: postState.app,
+                    windowId: postState.windowId,
+                    screenshotMode: 'alwaysInclude',
+                    elementCount: postState.elements.length,
+                    mapping,
+                    observation,
+                    batch: { batchId, completedCount, totalCount: steps.length, stopReason, ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}) },
+                    frameGate: {
+                      skipped: gate.skipImage,
+                      reason: gate.reason,
+                      diffRatio: gate.diffRatio,
+                      consecutiveSkipped: gate.consecutiveSkipped,
+                    },
+                  },
+                },
+              },
+            };
+          });
+          this.tail = operation.catch(() => {});
+          return await operation;
+        } finally {
+          this.deps.policy.release(lease);
+        }
       }
       if (name === 'list_apps') {
         if (restricted) {

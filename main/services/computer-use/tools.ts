@@ -977,6 +977,96 @@ export const COMPUTER_USE_TOOLS = [
   {
     "annotations": {
       "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Execute a short bounded sequence (1 to 16 steps) of deterministic low-risk UI actions in one tool call against the latest observation, then optionally capture one post-action observation. Stops early on focus/window change, risky submit/dialog key boundaries followed by further steps, Escape, physical user takeover, or cancellation, returning the redacted prefix of executed steps and stop reason.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "description": "Target application selector (required when mode is ax; omitted when mode is desktop)",
+          "type": "string"
+        },
+        "image_detail": {
+          "description": "Optional resolution preset for the post-batch observation when observe_after is true: standard (1280px), fast (1024px), or original (2560px)",
+          "enum": [
+            "standard",
+            "fast",
+            "original"
+          ],
+          "type": "string"
+        },
+        "mode": {
+          "description": "Execution surface: ax for app-scoped actions (macOS/Windows) or desktop for full-desktop actions (Windows)",
+          "enum": [
+            "ax",
+            "desktop"
+          ],
+          "type": "string"
+        },
+        "observe_after": {
+          "default": true,
+          "description": "Capture one observation after the batch finishes or stops early (default true)",
+          "type": "boolean"
+        },
+        "steps": {
+          "description": "Ordered list of 1 to 16 allowlisted steps. ax allows click, type_text, set_value, select_text, press_key, paste, scroll, wait. desktop allows desktop_click, desktop_move, desktop_scroll, desktop_type_text, desktop_press_key, desktop_paste, wait.",
+          "items": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "click",
+                  "type_text",
+                  "set_value",
+                  "select_text",
+                  "press_key",
+                  "paste",
+                  "scroll",
+                  "desktop_click",
+                  "desktop_move",
+                  "desktop_scroll",
+                  "desktop_type_text",
+                  "desktop_press_key",
+                  "desktop_paste",
+                  "wait"
+                ],
+                "type": "string"
+              },
+              "duration_ms": {
+                "description": "Wait duration in milliseconds for wait steps (1 to 1000)",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "stop_on_focus_change": {
+          "default": true,
+          "description": "Stop immediately if foreground app or window focus changes mid-batch (default true)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "name": "batch_actions"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true
