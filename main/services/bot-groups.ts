@@ -1056,6 +1056,22 @@ export class BotGroupsService {
     return out;
   }
 
+  /** Assistant reply text from every turn in the group that owns `sessionId`. */
+  replyTextsForMemberSession(sessionId: string | null | undefined): string[] {
+    const groupId = this.groupForMemberSession(sessionId);
+    if (!groupId) return [];
+    const texts: string[] = [];
+    for (const message of this.readMessages(groupId)) {
+      const live = this.overlayLiveActiveTurns(message);
+      for (const turn of live.turns) {
+        if (typeof turn.text === 'string' && turn.text.trim()) {
+          texts.push(turn.text);
+        }
+      }
+    }
+    return texts;
+  }
+
   deliverWorkerOutcomeToGroup(args: {
     groupId: string;
     botId: string;

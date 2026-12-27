@@ -41,6 +41,8 @@ import { localScratchDirPath } from './session-init';
 import { sessionVisualizationsDir } from './visualizations';
 import { readInlineVisPage } from './inline-vis-read';
 import { containRemote, type SshFileService, type SshWorkdir } from './ssh-files';
+import { goalOwnedRoot } from '../sessions/goal-objectives';
+import { expandTildePath, isSensitivePreviewPath } from './published-file-paths';
 
 export function remotePreviewSessionDir(configRoot: string, sessionId: string): string {
   const slug = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
@@ -122,6 +124,14 @@ export interface FileDeps {
    * writable, and it is one exact path, never a directory.
    */
   producedBySession?: (path: string, sessionId: string) => boolean;
+  /** Whether an assistant reply in this conversation explicitly cited this exact path for read-only preview. */
+  citedBySession?: (path: string, sessionId: string) => boolean;
+  /** Host-verified associated sessions (e.g. a Bot's dispatched Workers) whose files may be previewed read-only. */
+  associatedPreviewSessions?: (sessionId: string) => readonly string[] | Promise<readonly string[]>;
+  /** Verify an associated session is still active/readable before inheriting read-only preview access from it. */
+  prepareAssociatedSession?: (sessionId: string) => Promise<boolean>;
+  /** Lazily hydrate stored conversation history / group replies on a cold read-only preview miss. */
+  hydratePreviewSession?: (sessionId: string) => Promise<void>;
   /** Admit one canonical file selected in the trusted file viewer for preview reads. */
   authorizePreviewPath?: (path: string, sessionId: string) => void;
   log?: (message: string) => void;
@@ -275,8 +285,90 @@ export class FileService {
   private checkedPooledMedia(sessionId: string, path: string): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
     return this.checkedLocalReadonlyMediaRoot(sessionId, path, join(this.deps.workspaces.configRoot, 'media'));
   }
-  private async checked(payload: JsonObject, preview = false): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string }> {
-    const sessionId = string(payload.sessionId), path = string(payload.filePath);
+  private async checkExtendedReadonlyPreview(
+    sessionId: string,
+    root: string,
+    resolvedPath: string,
+    realPath: string,
+    configRoot: string,
+  ): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string; readonlyOnly: true } | null> {
+    if (isSensitivePreviewPath(resolvedPath, realPath)) return null;
+
+    const tryAuthorize = async (): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string; readonlyOnly: true } | null> => {
+      if (this.deps.associatedPreviewSessions) {
+        const associatedIds = await this.deps.associatedPreviewSessions(sessionId);
+        for (const associatedId of associatedIds) {
+          if (!associatedId || associatedId === sessionId || isDraftWorkspaceScopeId(associatedId)) continue;
+          const candidateRoots: string[] = [];
+          const associatedRoot = this.deps.workspaces.resolveSessionDirectory(associatedId);
+          if (associatedRoot && !associatedRoot.startsWith('ssh://')) candidateRoots.push(associatedRoot);
+          candidateRoots.push(
+            ...this.deps.workspaces.extraRoots(associatedId),
+            goalOwnedRoot(configRoot, associatedId),
+            sessionVisualizationsDir(configRoot, associatedId),
+          );
+          let matchedRoot: string | undefined;
+          for (const candidate of candidateRoots) {
+            if (!candidate || !pathInside(resolvedPath, candidate)) continue;
+            try {
+              if (pathInside(realPath, await realpath(candidate))) {
+                matchedRoot = candidate;
+                break;
+              }
+            } catch {
+              // Missing optional roots grant no access.
+            }
+          }
+          if (
+            !matchedRoot
+            && this.deps.producedBySession?.(resolvedPath, associatedId)
+            && this.deps.producedBySession?.(realPath, associatedId)
+          ) {
+            matchedRoot = dirname(realPath);
+          }
+          if (!matchedRoot) continue;
+          if (this.deps.prepareAssociatedSession && !await this.deps.prepareAssociatedSession(associatedId)) continue;
+          return { root, scopeRoot: matchedRoot, path: resolvedPath, realPath, sessionId, readonlyOnly: true };
+        }
+      }
+
+      if (
+        !isSensitivePreviewPath(resolvedPath, realPath, configRoot)
+        && this.deps.citedBySession?.(resolvedPath, sessionId)
+        && this.deps.citedBySession?.(realPath, sessionId)
+      ) {
+        return { root, scopeRoot: dirname(realPath), path: resolvedPath, realPath, sessionId, readonlyOnly: true };
+      }
+
+      return null;
+    };
+
+    const immediate = await tryAuthorize();
+    if (immediate) return immediate;
+
+    if (this.deps.hydratePreviewSession) {
+      await this.deps.hydratePreviewSession(sessionId);
+      if (
+        !isSensitivePreviewPath(resolvedPath, realPath, configRoot)
+        && this.deps.producedBySession?.(resolvedPath, sessionId)
+        && this.deps.producedBySession?.(realPath, sessionId)
+      ) {
+        return { root, scopeRoot: dirname(realPath), path: resolvedPath, realPath, sessionId, readonlyOnly: true };
+      }
+      return tryAuthorize();
+    }
+
+    return null;
+  }
+
+  private async checked(
+    payload: JsonObject,
+    preview = false,
+    readonlyPreview = false,
+  ): Promise<{ root: string; scopeRoot: string; path: string; realPath: string; sessionId: string; readonlyOnly?: boolean }> {
+    const sessionId = string(payload.sessionId);
+    const rawPath = string(payload.filePath);
+    const path = preview && readonlyPreview ? expandTildePath(rawPath, this.deps.homeDir) : rawPath;
     if (!sessionId) throw new FileRefusal(preview ? 'invalid path' : 'invalid sessionId');
     if ((this.deps.platform ?? process.platform) === 'win32' && isSpecialWindowsPath(path)) throw new FileRefusal('invalid path');
     if (!path || path.includes('\0') || !isAbsolute(path)) throw new FileRefusal('invalid path');
@@ -329,25 +421,39 @@ export class FileService {
       allowed.push(dirname(resolve(path)));
       recordedOnly = true;
     }
-    if (!allowed.length && !sharedMedia) throw new FileRefusal(scopeError);
+    const canTryExtendedReadonly = Boolean(
+      preview && readonlyPreview && (this.deps.associatedPreviewSessions || this.deps.citedBySession || this.deps.hydratePreviewSession),
+    );
+    if (!allowed.length && !sharedMedia && !canTryExtendedReadonly) throw new FileRefusal(scopeError);
     let realPath: string;
     try { realPath = await realpath(path); } catch (error) {
-      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new FileRefusal('file not found');
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        if (!allowed.length && !sharedMedia && !this.deps.citedBySession?.(resolve(path), sessionId)) {
+          throw new FileRefusal(scopeError);
+        }
+        throw new FileRefusal('file not found');
+      }
       throw error;
     }
     if (recordedOnly && !this.deps.producedBySession?.(realPath, sessionId)) throw new FileRefusal(scopeError);
     if (sharedMedia) {
-      if (!await sharedMedia(realPath, sessionId)) throw new FileRefusal(scopeError);
-      // These file types use a single-file capability, so no HTML directory
-      // capability is derived from this fallback root.
-      return { root, scopeRoot: dirname(realPath), path: resolve(path), realPath, sessionId };
+      if (await sharedMedia(realPath, sessionId)) {
+        // These file types use a single-file capability, so no HTML directory
+        // capability is derived from this fallback root.
+        return { root, scopeRoot: dirname(realPath), path: resolve(path), realPath, sessionId };
+      }
+      if (!canTryExtendedReadonly) throw new FileRefusal(scopeError);
     }
     let scopeRoot: string | undefined;
     for (const candidate of allowed) {
       try { if (pathInside(realPath, await realpath(candidate))) { scopeRoot = candidate; break; } } catch { /* Missing optional roots grant no access. */ }
     }
-    if (!scopeRoot) throw new FileRefusal(scopeError);
-    return { root, scopeRoot, path: resolve(path), realPath, sessionId };
+    if (scopeRoot) return { root, scopeRoot, path: resolve(path), realPath, sessionId };
+    if (canTryExtendedReadonly) {
+      const extended = await this.checkExtendedReadonlyPreview(sessionId, root, resolve(path), realPath, configRoot);
+      if (extended) return extended;
+    }
+    throw new FileRefusal(scopeError);
   }
   private changed(sessionId: string, events: Json[]): void {
     this.mentionSnapshots.delete(sessionId);
@@ -1009,12 +1115,13 @@ export class FileService {
     return this.run(payload, async (): Promise<Json> => {
       const remote = this.remoteOf(payload);
       if (remote) return this.remoteRead(remote, payload);
-      const checked = await this.checked(payload, true), info = await stat(checked.realPath);
+      const checked = await this.checked(payload, true, true), info = await stat(checked.realPath);
       if (!info.isFile()) return { error: 'not a file' };
+      const readonlyOnly = checked.readonlyOnly === true;
       const family = isPdfPreviewExtension(checked.path) ? 'pdf' : officePreviewFamily(checked.path);
       if (family) {
         this.watchPreviewFile(checked.sessionId, checked.realPath, checked.path);
-        const officeWritable = family !== 'pdf' && isInPlaceWritableOfficeExtension(checked.path);
+        const officeWritable = !readonlyOnly && family !== 'pdf' && isInPlaceWritableOfficeExtension(checked.path);
         const saveAsExt = family === 'pdf' ? 'pdf' : defaultOfficeSaveAsExtension(checked.path, family);
         const base = {
           filePath: checked.path, fileName: basename(checked.path), size: info.size, mtimeMs: info.mtimeMs,
@@ -1035,19 +1142,19 @@ export class FileService {
         return {
           filePath: checked.path, fileName: basename(checked.path), size: info.size, mtimeMs: info.mtimeMs,
           truncated: sizeTruncated || csvParsed.truncated,
-          readonly: sizeTruncated,
+          readonly: readonlyOnly || sizeTruncated,
           content: csvParsed.text,
           binary: false,
           encoding: 'utf8',
           office: csvParsed.office as unknown as JsonObject,
-          officeWritable: !sizeTruncated && !csvParsed.truncated,
+          officeWritable: !readonlyOnly && !sizeTruncated && !csvParsed.truncated,
           saveAsExt: extOfPath(checked.path),
         };
       }
       const preview = decodeWorkspacePreview(rawBytes);
       this.watchPreviewFile(checked.sessionId, checked.realPath, checked.path);
       return { filePath: checked.path, fileName: basename(checked.path), size: info.size, mtimeMs: info.mtimeMs, truncated: info.size > PREVIEW_LIMIT,
-        readonly: info.size > PREVIEW_LIMIT, ...preview };
+        readonly: readonlyOnly || info.size > PREVIEW_LIMIT, ...preview };
     });
   }
   /** Documents the panel has open outside the watched session root still need
@@ -1230,7 +1337,7 @@ export class FileService {
       const sessionId = string(payload.sessionId), filePath = string(payload.filePath);
       const remote = await this.isLocalReadonlyRemoteBypass(sessionId, filePath) ? null : this.remoteOf(payload);
       if (remote) return this.remoteArtifactUrl(remote, payload);
-      const checked = await this.checked(payload, true);
+      const checked = await this.checked(payload, true, true);
       const info = await stat(checked.realPath);
       if (!info.isFile()) return { error: 'not a file' };
       if (isPdfPreviewExtension(checked.path)) {
@@ -1307,7 +1414,7 @@ export class FileService {
       if (!await this.isLocalReadonlyRemoteBypass(sessionId, filePath) && this.remoteOf({ sessionId, filePath })) {
         return { error: 'This file lives on another computer.' };
       }
-      const checked = await this.checked({ sessionId, filePath }, true);
+      const checked = await this.checked({ sessionId, filePath }, true, true);
       if (!(await stat(checked.realPath)).isFile()) return { error: 'not a file' };
       return { ok: true, filePath: checked.realPath };
     });
@@ -1448,7 +1555,7 @@ export class FileService {
   saveArtifactCopy(payload: JsonObject, senderId: number): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
       if (!this.deps.saveCopyDialog) return { error: 'save dialog unavailable' };
-      const checked = await this.checked(payload, true);
+      const checked = await this.checked(payload, true, true);
       const info = await stat(checked.realPath);
       if (!info.isFile()) return { error: 'not a file' };
       if (info.size > PREVIEW_LIMIT) return { error: 'file too large to copy' };
@@ -1467,7 +1574,7 @@ export class FileService {
   openArtifactWindow(payload: JsonObject): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
       if (!string(payload.sessionId) || !string(payload.filePath)) return { error: 'invalid args' };
-      const checked = await this.checked(payload, true), uploads = join(this.deps.workspaces.configRoot, 'uploads');
+      const checked = await this.checked(payload, true, true), uploads = join(this.deps.workspaces.configRoot, 'uploads');
       const inWorkspace = pathInside(checked.path, checked.root), inUploads = pathInside(checked.path, uploads);
       // Scope and symlink containment were validated above. Only uploads need
       // a display-named copy; other admitted files preview in their own location.
@@ -1488,7 +1595,9 @@ export class FileService {
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
         await copyFile(checked.realPath, path);
       }
-      try { this.deps.authorizePreviewPath?.(await realpath(path), checked.sessionId); } catch { /* The viewer rechecks access. */ }
+      if (!checked.readonlyOnly) {
+        try { this.deps.authorizePreviewPath?.(await realpath(path), checked.sessionId); } catch { /* The viewer rechecks access. */ }
+      }
       await this.deps.openPreviewWindow({ kind: 'artifact', filePath: path, sessionId: checked.sessionId, displayName });
       return inUploads && !inWorkspace ? { ok: true, path } : { ok: true };
     });

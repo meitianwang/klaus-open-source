@@ -2399,6 +2399,38 @@ export class BotsService {
   }
 
   /**
+   * Local sessions whose files a Bot coordinator conversation (home chat, bound
+   * channel chat, or Bot group member session) may preview read-only: its own
+   * dispatched local Workers, Bot-owned scheduled runs, and — when viewing a
+   * group or bound channel session — the participating Bots' home sessions.
+   */
+  associatedPreviewSessions(sessionId: string | null | undefined): string[] {
+    if (!sessionId || this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId) || this.isFollowupCheckSession(sessionId)) return [];
+    const out = this.associatedMediaSessions(sessionId);
+    const seen = new Set<string>([sessionId, ...out]);
+    const directBot = this.coordinatorBotForSession(sessionId);
+    const groupBotIds = this.groups.memberBotIdsForSession(sessionId);
+    const targetBotIds = [...new Set([
+      ...(directBot ? [directBot.id] : []),
+      ...groupBotIds,
+    ])];
+    for (const botId of targetBotIds) {
+      const bot = this.get(botId);
+      const homeSessionId = bot?.homeSessionId;
+      if (homeSessionId && !seen.has(homeSessionId) && !this.isInternalThread(homeSessionId)) {
+        seen.add(homeSessionId);
+        out.push(homeSessionId);
+      }
+    }
+    return out;
+  }
+
+  /** Persisted and live assistant reply texts in the Bot group room for `sessionId`. */
+  groupReplyTextsForSession(sessionId: string | null | undefined): string[] {
+    return this.groups.replyTextsForMemberSession(sessionId);
+  }
+
+  /**
    * Coordinator conversations that inherit read-only media scope from
    * `workerSessionId`, so deleting or rebinding that Worker revokes cached
    * media capabilities minted under its coordinator chats too.

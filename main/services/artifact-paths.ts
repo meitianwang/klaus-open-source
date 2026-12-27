@@ -3,6 +3,8 @@ import type { Json } from '../ipc/contract';
 import { object } from './service-types';
 import { isSpecialWindowsPath } from './windows-file-target';
 import { publishedMediaPaths } from './published-media-paths';
+import { publishedFilePaths } from './published-file-paths';
+import { FILE_CITE_PREFIX } from '../../contracts/file-citation';
 import { shellToolInputPaths, toolArtifactPaths, toolInputFilePaths } from './tool-artifact-paths';
 
 function resolveCanonicalPath(reported: string, canonicalize: (path: string) => string): string {
@@ -59,6 +61,10 @@ export interface ArtifactPathOptions {
   limits?: { sessions: number; pathsPerSession: number };
   /** Host-owned output directory; assistant embeds publish exact image files only. */
   publishedImageRoot?: string;
+  /** Host configuration root blocked from assistant-cited read-only preview grants. */
+  configRoot?: string;
+  /** Optional home directory override for deterministic isolated unit tests. */
+  homeDir?: string;
   /**
    * Resolve a recorded path to its canonical form, so a lookup made with the
    * real path still matches a record made with the reported one (/tmp/x vs
@@ -70,9 +76,13 @@ export interface ArtifactPathOptions {
 export class SessionArtifactPaths {
   private readonly bySession = new Map<string, Set<string>>();
   private readonly order: string[] = [];
+  private readonly citedBySession = new Map<string, Set<string>>();
+  private readonly citedOrder: string[] = [];
   private readonly limits: { sessions: number; pathsPerSession: number };
   private readonly canonicalize: (path: string) => string;
   private readonly publishedImageRoot?: string;
+  private readonly configRoot?: string;
+  private readonly homeDir?: string;
   private readonly messageText = new Map<string, { sessionId: string; messageId: string; text: string | null }>();
   private readonly toolArgs = new Map<string, { sessionId: string; toolName: string; args: unknown; text: string | null; lastDelta: string | null }>();
 
@@ -80,6 +90,22 @@ export class SessionArtifactPaths {
     this.limits = options.limits ?? { sessions: 64, pathsPerSession: 2000 };
     this.canonicalize = options.canonicalize ?? (path => path);
     this.publishedImageRoot = options.publishedImageRoot;
+    this.configRoot = options.configRoot;
+    this.homeDir = options.homeDir;
+  }
+
+  private citedBucket(sessionId: string): Set<string> {
+    let paths = this.citedBySession.get(sessionId);
+    if (!paths) {
+      paths = new Set();
+      this.citedBySession.set(sessionId, paths);
+      this.citedOrder.push(sessionId);
+      while (this.citedOrder.length > this.limits.sessions) {
+        const oldest = this.citedOrder.shift();
+        if (oldest !== undefined) this.citedBySession.delete(oldest);
+      }
+    }
+    return paths;
   }
 
   private bucket(sessionId: string): Set<string> {
@@ -133,8 +159,26 @@ export class SessionArtifactPaths {
     this.recordMany(sessionId, publishedMediaPaths(text, this.publishedImageRoot, sessionId));
   }
 
+  /**
+   * Record read-only file citations explicitly linked in host-observed assistant replies.
+   *
+   * Kept separate from `bySession` so assistant-cited files can be previewed read-only
+   * without widening `workspace:write` or other mutating file channels.
+   */
+  recordPublishedFiles(sessionId: string, text: unknown, cwd?: string): void {
+    if (!sessionId || typeof text !== 'string' || (!text.includes('](') && !text.includes(FILE_CITE_PREFIX))) return;
+    const grants = publishedFilePaths(text, { configRoot: this.configRoot, cwd, homeDir: this.homeDir });
+    if (!grants.length) return;
+    const paths = this.citedBucket(sessionId);
+    for (const grant of grants) {
+      this.admit(paths, grant.reported, false);
+      if (grant.canonical && grant.canonical !== grant.reported) {
+        this.admit(paths, grant.canonical, false);
+      }
+    }
+  }
+
   observeMessage(sessionId: string, row: Record<string, Json>, streamId = ''): void {
-    if (!this.publishedImageRoot) return;
     const key = JSON.stringify([sessionId, streamId]);
     if (row.type === 'text_delta' && typeof row.text === 'string') {
       const messageId = typeof row.messageId === 'string' ? row.messageId : '';
@@ -146,12 +190,20 @@ export class SessionArtifactPaths {
       this.messageText.delete(key);
       this.messageText.set(key, { sessionId, messageId, text: text.length > 1024 * 1024 ? null : text });
       while (this.messageText.size > this.limits.sessions) this.messageText.delete(this.messageText.keys().next().value!);
-      // Admission precedes forwarding the delta which completes the image embed.
-      if (text.length <= 1024 * 1024 && row.text.includes(')')) this.recordPublishedMedia(sessionId, text);
+      // Admission precedes forwarding the delta which completes the embed or file link.
+      if (text.length <= 1024 * 1024) {
+        if (row.text.includes(')')) {
+          this.recordPublishedMedia(sessionId, text);
+          this.recordPublishedFiles(sessionId, text);
+        } else if (row.text.includes('}')) {
+          this.recordPublishedFiles(sessionId, text);
+        }
+      }
     } else if (row.type === 'message_complete') {
       const previous = this.messageText.get(key);
       if (previous && (!row.messageId || row.messageId === previous.messageId)) {
         this.recordPublishedMedia(sessionId, previous.text);
+        this.recordPublishedFiles(sessionId, previous.text);
         this.messageText.delete(key);
       }
     } else if (row.type === 'done' || row.type === 'interrupted') {
@@ -223,6 +275,12 @@ export class SessionArtifactPaths {
     return this.bySession.get(sessionId)?.has(resolve(path)) ?? false;
   }
 
+  /** Whether an assistant reply in this conversation explicitly cited this exact path for read-only preview. */
+  hasCited(sessionId: string, path: string): boolean {
+    if (!sessionId || !path || !isAbsolute(path)) return false;
+    return this.citedBySession.get(sessionId)?.has(resolve(path)) ?? false;
+  }
+
   /** A copy of the exact file capabilities recorded for one conversation. */
   paths(sessionId: string): string[] {
     return [...(this.bySession.get(sessionId) ?? [])];
@@ -230,17 +288,22 @@ export class SessionArtifactPaths {
 
   forget(sessionId: string): void {
     this.bySession.delete(sessionId);
+    this.citedBySession.delete(sessionId);
     for (const [key, value] of this.messageText) if (value.sessionId === sessionId) this.messageText.delete(key);
     for (const [key, value] of this.toolArgs) if (value.sessionId === sessionId) this.toolArgs.delete(key);
     const index = this.order.indexOf(sessionId);
     if (index >= 0) this.order.splice(index, 1);
+    const citedIndex = this.citedOrder.indexOf(sessionId);
+    if (citedIndex >= 0) this.citedOrder.splice(citedIndex, 1);
   }
 
   clear(): void {
     this.bySession.clear();
+    this.citedBySession.clear();
     this.messageText.clear();
     this.toolArgs.clear();
     this.order.length = 0;
+    this.citedOrder.length = 0;
   }
 }
 
@@ -328,6 +391,7 @@ export function recordArtifactPathsFromHistory(ledger: SessionArtifactPaths, ses
           .map(block => object(block)).filter(block => block?.type === 'text')
           .map(block => typeof block?.text === 'string' ? block.text : '').join('');
       ledger.recordPublishedMedia(sessionId, text);
+      ledger.recordPublishedFiles(sessionId, text);
     }
     for (const block of Array.isArray(messageRow.contentBlocks) ? messageRow.contentBlocks : []) {
       const record = object(block);
