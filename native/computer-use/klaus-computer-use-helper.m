@@ -840,9 +840,83 @@ static void Walk(AXUIElementRef element, NSString *path, NSUInteger depth, NSMut
     }
 }
 
-// Lossy quality for observation frames: keeps repeated per-turn payloads small
-// while UI text stays legible. Attachment captures stay lossless.
-static const double ObservationJpegQuality = 0.8;
+// Lossy quality and long-edge budgets for observation frames: keeps repeated
+// per-turn payloads compact while UI text stays legible. Attachment captures
+// stay lossless at full resolution unless an explicit detail tier is requested.
+static const double ObservationJpegQuality = 0.7;
+static const double FastObservationJpegQuality = 0.65;
+static const double OriginalObservationJpegQuality = 0.8;
+static const double DefaultObservationMaxDimension = 1280.0;
+static const double FastObservationMaxDimension = 1024.0;
+static const double OriginalObservationMaxDimension = 2560.0;
+
+typedef struct {
+    double maxDimension;
+    double jpegQuality;
+    BOOL hasCrop;
+    CGRect cropFraction;
+} CaptureOptions;
+
+static CaptureOptions CaptureOptionsFromArgs(NSDictionary *args, BOOL jpeg) {
+    CaptureOptions opts;
+    opts.maxDimension = jpeg ? DefaultObservationMaxDimension : OriginalObservationMaxDimension;
+    opts.jpegQuality = ObservationJpegQuality;
+    opts.hasCrop = NO;
+    opts.cropFraction = CGRectMake(0, 0, 1, 1);
+    if (![args isKindOfClass:NSDictionary.class]) return opts;
+    NSString *detail = [args[@"imageDetail"] isKindOfClass:NSString.class] ? args[@"imageDetail"] : nil;
+    if ([detail isEqualToString:@"fast"]) {
+        opts.maxDimension = FastObservationMaxDimension;
+        opts.jpegQuality = FastObservationJpegQuality;
+    } else if ([detail isEqualToString:@"original"]) {
+        opts.maxDimension = OriginalObservationMaxDimension;
+        opts.jpegQuality = OriginalObservationJpegQuality;
+    } else if ([detail isEqualToString:@"standard"]) {
+        opts.maxDimension = DefaultObservationMaxDimension;
+        opts.jpegQuality = ObservationJpegQuality;
+    }
+    if ([args[@"maxDimension"] isKindOfClass:NSNumber.class]) {
+        double v = [args[@"maxDimension"] doubleValue];
+        if (isfinite(v) && v >= 64.0 && v <= 4096.0) opts.maxDimension = v;
+    }
+    if ([args[@"jpegQuality"] isKindOfClass:NSNumber.class]) {
+        double q = [args[@"jpegQuality"] doubleValue];
+        if (isfinite(q) && q >= 0.2 && q <= 1.0) opts.jpegQuality = q;
+    }
+    if ([args[@"cropFraction"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *crop = args[@"cropFraction"];
+        double x = Numeric(crop[@"x"], 0.0, 1.0);
+        double y = Numeric(crop[@"y"], 0.0, 1.0);
+        double w = Numeric(crop[@"width"], 0.001, 1.0);
+        double h = Numeric(crop[@"height"], 0.001, 1.0);
+        if (x + w > 1.0005 || y + h > 1.0005) Fail(@"Crop region extends outside the captured window");
+        opts.hasCrop = YES;
+        opts.cropFraction = CGRectMake(x, y, fmin(w, 1.0 - x), fmin(h, 1.0 - y));
+    }
+    return opts;
+}
+
+static CGImageRef ScaleCGImageToMaxDimension(CGImageRef source, double maxDimension) {
+    if (!source) return NULL;
+    size_t srcW = CGImageGetWidth(source);
+    size_t srcH = CGImageGetHeight(source);
+    if (srcW == 0 || srcH == 0) return NULL;
+    double longEdge = (double)(srcW > srcH ? srcW : srcH);
+    if (longEdge <= maxDimension) return CGImageRetain(source);
+    double scale = maxDimension / longEdge;
+    size_t dstW = (size_t)fmax(1.0, floor((double)srcW * scale));
+    size_t dstH = (size_t)fmax(1.0, floor((double)srcH * scale));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, dstW, dstH, 8, dstW * 4, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH), source);
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return scaled;
+}
 
 static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
     if (!pixels) return nil;
@@ -888,6 +962,11 @@ static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
 @property(nonatomic) NSData *image;
 @property(nonatomic) NSData *lumaGrid;
 @property(nonatomic) BOOL jpeg;
+@property(nonatomic) double jpegQuality;
+@property(nonatomic) double maxDimension;
+@property(nonatomic) BOOL hasCrop;
+@property(nonatomic) CGRect cropFraction;
+@property(nonatomic) CGRect appliedCropFraction;
 @property(nonatomic) NSError *error;
 @property(nonatomic) BOOL done;
 @property(nonatomic) BOOL stopped;
@@ -904,14 +983,42 @@ static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
     self.lumaGrid = ComputeLumaGridBGRA(pixels);
     CIImage *image = [CIImage imageWithCVPixelBuffer:pixels]; CGImageRef cg = [[CIContext contextWithOptions:nil] createCGImage:image fromRect:image.extent];
     if (!cg) return;
-    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:cg]; CGImageRelease(cg);
+    CGImageRef finalCg = NULL;
+    if (self.hasCrop) {
+        size_t fullW = CGImageGetWidth(cg);
+        size_t fullH = CGImageGetHeight(cg);
+        size_t cx = (size_t)fmin((double)(fullW > 0 ? fullW - 1 : 0), floor(self.cropFraction.origin.x * (double)fullW));
+        size_t cy = (size_t)fmin((double)(fullH > 0 ? fullH - 1 : 0), floor(self.cropFraction.origin.y * (double)fullH));
+        size_t cw = (size_t)fmax(1.0, round(self.cropFraction.size.width * (double)fullW));
+        size_t ch = (size_t)fmax(1.0, round(self.cropFraction.size.height * (double)fullH));
+        if (cx + cw > fullW) cw = fullW - cx;
+        if (cy + ch > fullH) ch = fullH - cy;
+        self.appliedCropFraction = CGRectMake(
+            (double)cx / (double)fullW,
+            (double)cy / (double)fullH,
+            (double)cw / (double)fullW,
+            (double)ch / (double)fullH
+        );
+        CGImageRef cropped = CGImageCreateWithImageInRect(cg, CGRectMake((CGFloat)cx, (CGFloat)cy, (CGFloat)cw, (CGFloat)ch));
+        CGImageRelease(cg);
+        if (!cropped) return;
+        finalCg = ScaleCGImageToMaxDimension(cropped, self.maxDimension);
+        CGImageRelease(cropped);
+    } else {
+        finalCg = cg;
+    }
+    if (!finalCg) return;
+    self.width = CGImageGetWidth(finalCg);
+    self.height = CGImageGetHeight(finalCg);
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:finalCg]; CGImageRelease(finalCg);
+    double quality = self.jpegQuality > 0 ? self.jpegQuality : ObservationJpegQuality;
     self.image = self.jpeg
-        ? [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(ObservationJpegQuality)}]
+        ? [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}]
         : [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     self.done = YES;
 }
 @end
-static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL jpeg) {
+static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL jpeg, CaptureOptions options) {
     Permissions(YES); __block BOOL found = NO; __block SCShareableContent *content = nil; __block NSError *failure = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
@@ -921,14 +1028,24 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     CGRect frame = target ? target.frame : CGRectZero;
     if (!target || CGRectIsEmpty(frame) || !WithinFrameTolerance(frame, bounds, 8, 8, 16, 16)) Fail(@"Approved capture window changed");
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
-    double scale = fmin(2, 2560 / fmax(frame.size.width, frame.size.height));
+    // When cropping, capture the source at native/original resolution so the
+    // cropped region preserves fine text detail up to options.maxDimension.
+    double captureLimit = options.hasCrop ? fmax(OriginalObservationMaxDimension, options.maxDimension) : options.maxDimension;
+    double scale = fmin(2, captureLimit / fmax(frame.size.width, frame.size.height));
     SCStreamConfiguration *configuration = [SCStreamConfiguration new];
     configuration.width = (NSUInteger)fmax(1, floor(frame.size.width * scale)); configuration.height = (NSUInteger)fmax(1, floor(frame.size.height * scale));
     configuration.pixelFormat = kCVPixelFormatType_32BGRA; configuration.showsCursor = NO; configuration.queueDepth = 3;
     configuration.minimumFrameInterval = CMTimeMake(1, 30); configuration.capturesAudio = NO;
     if (@available(macOS 14.0, *)) { configuration.ignoreShadowsSingleWindow = YES; configuration.shouldBeOpaque = YES; }
     if (@available(macOS 14.2, *)) configuration.includeChildWindows = NO;
-    Screenshot *capture = [Screenshot new]; capture.jpeg = jpeg; capture.width = configuration.width; capture.height = configuration.height;
+    Screenshot *capture = [Screenshot new];
+    capture.jpeg = jpeg;
+    capture.jpegQuality = options.jpegQuality;
+    capture.maxDimension = options.maxDimension;
+    capture.hasCrop = options.hasCrop;
+    capture.cropFraction = options.cropFraction;
+    capture.width = configuration.width;
+    capture.height = configuration.height;
     capture.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:capture];
     NSError *outputError = nil;
     if (![capture.stream addStreamOutput:capture type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_main_queue() error:&outputError]) Fail(@"ScreenCaptureKit output could not be attached");
@@ -947,7 +1064,17 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     if (capture.lumaGrid.length == 32 * 18) {
         result[@"lumaGrid"] = [capture.lumaGrid base64EncodedStringWithOptions:0];
     }
-    if (!CGRectEqualToRect(frame, bounds) && CGRectContainsRect(CGRectInset(bounds, -0.5, -0.5), frame)) {
+    if (options.hasCrop) {
+        CGRect f = capture.appliedCropFraction;
+        CGRect cropInScreen = CGRectMake(
+            frame.origin.x + f.origin.x * frame.size.width,
+            frame.origin.y + f.origin.y * frame.size.height,
+            f.size.width * frame.size.width,
+            f.size.height * frame.size.height
+        );
+        CGRect clamped = CGRectIntersection(bounds, cropInScreen);
+        if (!CGRectIsEmpty(clamped)) result[@"bounds"] = Rectangle(clamped);
+    } else if (!CGRectEqualToRect(frame, bounds) && CGRectContainsRect(CGRectInset(bounds, -0.5, -0.5), frame)) {
         CGRect crop = CGRectIntersection(bounds, frame);
         if (!CGRectIsEmpty(crop)) result[@"bounds"] = Rectangle(crop);
     }
@@ -994,7 +1121,7 @@ static NSDictionary *State(NSDictionary *args) {
                 if (IsElement(menubar)) Walk((__bridge AXUIElementRef)menubar, @"menubar", 0, nodes, &budget, &truncated);
                 BOOL busy = NO; for (NSDictionary *node in nodes) if ([node[@"busy"] boolValue]) { busy = YES; break; }
                 if (busy && CFAbsoluteTimeGetCurrent() < retryUntil) { Pause(0.1); continue; }
-                NSDictionary *image = Capture(running.processIdentifier, [window[@"windowId"] unsignedIntValue], ReadRectangle(window[@"bounds"]), YES);
+                NSDictionary *image = Capture(running.processIdentifier, [window[@"windowId"] unsignedIntValue], ReadRectangle(window[@"bounds"]), YES, CaptureOptionsFromArgs(args, YES));
                 VerifiedApplication(Dict(args[@"app"])); id after; NSDictionary *fresh = Window(app, running.processIdentifier, &after, NO);
                 if (![fresh[@"windowId"] isEqual:window[@"windowId"]] || !SameRectangle(ReadRectangle(fresh[@"bounds"]), ReadRectangle(window[@"bounds"]))) Fail(@"Approved window moved during capture; request fresh state");
                 NSMutableArray *confirmed = [NSMutableArray array]; NSUInteger confirmedBudget = 0; BOOL confirmedTruncated = NO;
@@ -1518,7 +1645,7 @@ static NSDictionary *Appshot(NSDictionary *args) {
             }
         } else context[@"accessibilityUnavailableReason"] = @"The selected window does not expose an accessibility tree";
         // Attachment captures keep the lossless PNG contract their consumers validate.
-        NSDictionary *image = Capture(process, identifier, bounds, NO);
+        NSDictionary *image = Capture(process, identifier, bounds, NO, CaptureOptionsFromArgs(args, NO));
         VerifiedApplication(identity);
         NSArray *fresh = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
         if (!SelectWindow(fresh, process, identifier, bounds)) {

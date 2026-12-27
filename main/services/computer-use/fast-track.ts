@@ -2,9 +2,123 @@ import { randomUUID } from 'node:crypto';
 import { readFeatureModelReference } from '../model-features';
 import { MODEL_SOURCES } from '../session-store';
 
-export const FAST_TRACK_DEFAULT_TIMEOUT_MS = 3500;
+export const FAST_TRACK_DEFAULT_TIMEOUT_MS = 3000;
+export const FAST_TRACK_MAX_TIMEOUT_MS = 3000;
 const FAST_TRACK_MAX_OUTPUT_TOKENS = 256;
 const FAST_TRACK_MAX_ELEMENTS_CHARS = 8000;
+
+export interface SameSourceCatalogModel {
+  source: string;
+  modelId: string;
+  supportsVision?: boolean;
+  capabilities?: { vision?: boolean };
+}
+
+export interface SameSourceVisionFastResolution {
+  source: string;
+  modelId: string;
+  sameSource: boolean;
+  reason: 'explicit_override' | 'same_source_fast_tier' | 'dynamic_vision_fast_tier' | 'current_model_fallback';
+}
+
+/**
+ * Default same-source vision-capable fast-tier priority lists for the 12
+ * managed/subscription sources. Runtime resolution always checks the local
+ * catalog's vision capability before selecting a candidate and falls back to
+ * the session's active model rather than switching across sources.
+ */
+export const SAME_SOURCE_VISION_FAST_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
+  codex: ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-luna'],
+  subscription: ['haiku'],
+  antigravity: ['gemini-flash', 'flash'],
+  cursor: ['flash', 'haiku', 'mini', 'terra'],
+  qoder: ['fast', 'efficient', 'qfmodel'],
+  qwenwork: ['flash', 'qwen3.8-flash', 'deepseek-flash', 'minimax-m3.1-flash'],
+  workbuddy: ['fast-model', 'hy4flash', 'deepseek-v4.1-flash'],
+  kimi: ['k3.2-flash', 'kimi-for-coding-highspeed'],
+  zhipu: ['glm-5.3-flash', 'glm-4.5-air', 'glm-5-turbo'],
+  minimax: ['MiniMax-M3.1-Flash', 'DeepSeek-Flash', 'MiniMax-M2.7-highspeed'],
+  ark: ['doubao-seed-2.0-mini', '2.1-lite', 'glm-5.3-flash', 'deepseek-v4.1-flash'],
+  bailian: ['qwen3.8-flash', 'qwen3.6-flash', 'deepseek-v4.1-flash'],
+};
+
+const DYNAMIC_FAST_TIER_PATTERN = /(?:flash|haiku|mini|lite|fast|turbo|terra|luna|highspeed)/i;
+
+function catalogModelHasVision(model: SameSourceCatalogModel): boolean {
+  if (typeof model.capabilities?.vision === 'boolean') return model.capabilities.vision;
+  if (typeof model.supportsVision === 'boolean') return model.supportsVision;
+  return false;
+}
+
+function matchesCandidateToken(modelId: string, candidate: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  const token = candidate.trim().toLowerCase();
+  if (!id || !token) return false;
+  if (id === token) return true;
+  if (token === 'gemini-flash') {
+    return id.includes('gemini') && id.includes('flash');
+  }
+  return id.includes(token);
+}
+
+/**
+ * Resolve the fastest vision-capable model within the caller's own active
+ * subscription/API source without silently switching across sources.
+ */
+export function resolveSameSourceVisionFastTier(options: {
+  source: string;
+  currentModelId: string;
+  availableModels?: readonly SameSourceCatalogModel[];
+  configuredOverride?: { source: string; modelId: string } | null;
+  allowCrossSourceOverride?: boolean;
+}): SameSourceVisionFastResolution {
+  const source = options.source.trim();
+  const currentModelId = options.currentModelId.trim();
+  const override = options.configuredOverride;
+  if (override && override.source.trim() && override.modelId.trim()) {
+    const sameSource = override.source.trim() === source;
+    if (sameSource || options.allowCrossSourceOverride === true) {
+      return {
+        source: override.source.trim(),
+        modelId: override.modelId.trim(),
+        sameSource,
+        reason: 'explicit_override',
+      };
+    }
+  }
+
+  const sameSourceVisionModels = (options.availableModels ?? []).filter(
+    model => model.source.trim() === source && catalogModelHasVision(model) && model.modelId.trim().length > 0,
+  );
+
+  const prioritized = SAME_SOURCE_VISION_FAST_CANDIDATES[source];
+  if (prioritized && sameSourceVisionModels.length > 0) {
+    for (const candidate of prioritized) {
+      const exact = sameSourceVisionModels.find(m => m.modelId.trim().toLowerCase() === candidate.toLowerCase());
+      if (exact) {
+        return { source, modelId: exact.modelId.trim(), sameSource: true, reason: 'same_source_fast_tier' };
+      }
+      const fuzzy = sameSourceVisionModels.find(m => matchesCandidateToken(m.modelId, candidate));
+      if (fuzzy) {
+        return { source, modelId: fuzzy.modelId.trim(), sameSource: true, reason: 'same_source_fast_tier' };
+      }
+    }
+  } else if (sameSourceVisionModels.length > 0) {
+    // Sources without a built-in priority list (trae, kiro, custom) dynamically
+    // select a vision-verified fast-tier model within the same source.
+    const dynamicFast = sameSourceVisionModels.find(m => DYNAMIC_FAST_TIER_PATTERN.test(m.modelId));
+    if (dynamicFast) {
+      return { source, modelId: dynamicFast.modelId.trim(), sameSource: true, reason: 'dynamic_vision_fast_tier' };
+    }
+  }
+
+  return {
+    source,
+    modelId: currentModelId,
+    sameSource: true,
+    reason: 'current_model_fallback',
+  };
+}
 
 export interface ModelVisionCapability {
   source: string;
@@ -191,6 +305,21 @@ export class ComputerUseFastTrack {
     return readFeatureModelReference('computer_use_fast', this.deps.configRoot);
   }
 
+  resolveSameSourceVisionTarget(options: {
+    source: string;
+    currentModelId: string;
+    availableModels?: readonly SameSourceCatalogModel[];
+    allowCrossSourceOverride?: boolean;
+  }): SameSourceVisionFastResolution {
+    return resolveSameSourceVisionFastTier({
+      source: options.source,
+      currentModelId: options.currentModelId,
+      availableModels: options.availableModels,
+      configuredOverride: this.configuredTarget(),
+      allowCrossSourceOverride: options.allowCrossSourceOverride,
+    });
+  }
+
   async screenAccessibilityTargets(request: AccessibilityScreeningRequest): Promise<AccessibilityScreeningResult> {
     const started = Date.now();
     const target = this.configuredTarget();
@@ -204,7 +333,7 @@ export class ComputerUseFastTrack {
     const operationId = `cu-fast-${randomUUID()}`;
     const timeoutMs = Math.max(
       250,
-      Math.min(15_000, Math.floor(request.timeoutMs ?? this.deps.defaultTimeoutMs ?? FAST_TRACK_DEFAULT_TIMEOUT_MS)),
+      Math.min(FAST_TRACK_MAX_TIMEOUT_MS, Math.floor(request.timeoutMs ?? this.deps.defaultTimeoutMs ?? FAST_TRACK_DEFAULT_TIMEOUT_MS)),
     );
     const clippedElements = request.elementsSummary.slice(0, FAST_TRACK_MAX_ELEMENTS_CHARS);
     const prompt = [

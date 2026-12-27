@@ -22,7 +22,9 @@ import {
 } from '../main/services/computer-use/action-ledger';
 import {
   ComputerUseFastTrack,
+  SAME_SOURCE_VISION_FAST_CANDIDATES,
   resolveModelVisionCapability,
+  resolveSameSourceVisionFastTier,
 } from '../main/services/computer-use/fast-track';
 import {
   ComputerUseQuotaGuard,
@@ -577,7 +579,7 @@ h.test('mid-drag physical yield immediately releases held left mouse button with
   await connector.close();
 });
 
-h.test('get_app_state invokes fastTrack.screenAccessibilityTargets through the production connector and degrades cleanly on timeout', async () => {
+h.test('get_app_state skips blocking fastTrack on vision models and invokes it for text-only fallback or explicit screen_targets with timeout degradation', async () => {
   const root = freshRoot();
   const calls: NativeRequest[] = [];
   const policy = new ComputerUsePolicyService({
@@ -607,6 +609,7 @@ h.test('get_app_state invokes fastTrack.screenAccessibilityTargets through the p
     },
   });
 
+  let supportsVision = true;
   const connector = new ComputerUseConnector({
     policy,
     backend: fakeBackend(calls, {
@@ -624,25 +627,33 @@ h.test('get_app_state invokes fastTrack.screenAccessibilityTargets through the p
       ],
     }),
     saveScreenshot: () => join(root, 'shot.jpg'),
+    currentModelCapabilities: () => ({ source: 'codex', modelId: 'gpt-6.2-sol', supportsVision }),
     fastTrack,
   });
   connector.attachSession('s-ft');
   const ctx = {
     sessionId: 's-ft',
-    turnId: 't-ft-1',
+    turnId: 't-ft-0',
     signal: new AbortController().signal,
     elicit: async () => ({ action: 'accept' }),
   };
 
-  const first = await connector.call('get_app_state', { app: 'Notes' }, ctx);
-  strict.equal(completeCalls, 1, 'production get_app_state entry invokes fastTrack completeText');
+  // Vision-capable model: get_app_state does NOT synchronously block on fastTrack.
+  const visionRes = await connector.call('get_app_state', { app: 'Notes' }, ctx);
+  strict.equal(completeCalls, 0, 'vision-capable get_app_state must not synchronously block on fastTrack');
+  strict.equal(String(visionRes.content[0]?.text ?? '').includes('[fast_track_screening'), false);
+
+  // Explicit opt-in screen_targets=true invokes fastTrack.
+  const first = await connector.call('get_app_state', { app: 'Notes', screen_targets: true }, { ...ctx, turnId: 't-ft-1' });
+  strict.equal(completeCalls, 1, 'opt-in screen_targets invokes fastTrack completeText');
   const firstText = String(first.content[0]?.text ?? '');
   strict.ok(firstText.includes('[fast_track_screening candidates=1 guidance=Click Primary Action button]'));
   const firstMeta = (first._meta as { klaus?: { computerUse?: { fastTrack?: { used?: boolean; candidateIndices?: string[] } } } })?.klaus?.computerUse?.fastTrack;
   strict.equal(firstMeta?.used, true);
   strict.deepEqual(firstMeta?.candidateIndices, ['1']);
 
-  // Timeout degrades seamlessly without failing get_app_state.
+  // Text-only fallback (supportsVision=false) invokes fastTrack and degrades cleanly on timeout.
+  supportsVision = false;
   shouldTimeout = true;
   const second = await connector.call('get_app_state', { app: 'Notes' }, { ...ctx, turnId: 't-ft-2' });
   strict.equal(completeCalls, 2);
@@ -653,6 +664,149 @@ h.test('get_app_state invokes fastTrack.screenAccessibilityTargets through the p
   strict.equal(secondMeta?.reason, 'timeout');
 
   await connector.close();
+});
+
+h.test('A1: image_detail and crop_region preserve exact mapping and zero coordinate drift', async () => {
+  const root = freshRoot();
+  const calls: NativeRequest[] = [];
+  const policy = new ComputerUsePolicyService({
+    configRoot: root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  await policy.setAppPolicy({ always_allowed_apps: ['Notes'] });
+
+  const baseBackend = fakeBackend(calls);
+  const cropAwareBackend: ComputerUseBackend = {
+    availability: () => ({ available: true }),
+    close: async () => ({ complete: true }),
+    request: async (req, signal) => {
+      const res = await baseBackend.request(req, signal) as Record<string, unknown>;
+      if (req.method === 'state' && req.args.cropFraction) {
+        const cf = req.args.cropFraction as { x: number; y: number; width: number; height: number };
+        const winBounds = res.bounds as { x: number; y: number; width: number; height: number };
+        const shot = res.screenshot as Record<string, unknown>;
+        shot.bounds = {
+          x: winBounds.x + cf.x * winBounds.width,
+          y: winBounds.y + cf.y * winBounds.height,
+          width: cf.width * winBounds.width,
+          height: cf.height * winBounds.height,
+        };
+      }
+      return res;
+    },
+  };
+
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: cropAwareBackend,
+    saveScreenshot: () => join(root, 'shot.jpg'),
+  });
+  connector.attachSession('s-crop');
+  const ctx = (turnId: string) => ({
+    sessionId: 's-crop',
+    turnId,
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' }),
+  });
+
+  // crop_region without a prior screenshot is rejected.
+  await strict.rejects(
+    connector.call('get_app_state', { app: 'Notes', crop_region: { x: 0, y: 0, width: 2, height: 2 } }, ctx('t-c0')),
+    /crop_region requires a previous screenshot/,
+  );
+
+  // Full capture first (fake screenshot is 2x2 covering bounds 0,0,800,600).
+  const initial = await connector.call('get_app_state', { app: 'Notes', image_detail: 'fast' }, ctx('t-c1'));
+  const stateCall1 = calls.find(c => c.method === 'state');
+  strict.equal(stateCall1?.args.imageDetail, 'fast');
+  const obs1 = (initial._meta as { klaus?: { computerUse?: { observation?: Record<string, unknown> } } })?.klaus?.computerUse?.observation;
+  strict.equal(obs1?.imageDetail, 'fast');
+  strict.equal(typeof obs1?.scaleX, 'number');
+  strict.equal(typeof obs1?.scaleY, 'number');
+
+  // Crop bottom-right quadrant of 2x2 screenshot: x=1, y=1, width=1, height=1 -> source x=400..800, y=300..600.
+  const cropped = await connector.call('get_app_state', {
+    app: 'Notes',
+    image_detail: 'original',
+    crop_region: { x: 1, y: 1, width: 1, height: 1 },
+  }, ctx('t-c2'));
+  const cu2 = (cropped._meta as { klaus?: { computerUse?: { mapping?: Record<string, unknown>; observation?: Record<string, unknown> } } })?.klaus?.computerUse;
+  strict.equal(cu2?.observation?.imageDetail, 'original');
+  strict.deepEqual(cu2?.observation?.cropOffset, { x: 400, y: 300 });
+  strict.equal(cu2?.mapping?.screenshotScreenX, 400);
+  strict.equal(cu2?.mapping?.screenshotScreenY, 300);
+  strict.equal(cu2?.mapping?.screenshotScreenWidth, 400);
+  strict.equal(cu2?.mapping?.screenshotScreenHeight, 300);
+
+  // Clicking center (1, 1) of the 2x2 cropped screenshot must land on (600, 450) in window space.
+  await connector.call('click', { app: 'Notes', x: 1, y: 1 }, ctx('t-c2'));
+  const clickCall = calls.find(c => c.method === 'action' && c.args.name === 'click');
+  const point = clickCall?.args.point as { x: number; y: number } | undefined;
+  strict.ok(point && Math.abs(point.x - 600) < 0.01 && Math.abs(point.y - 450) < 0.01, `expected (600,450), got ${JSON.stringify(point)}`);
+
+  await connector.close();
+});
+
+h.test('A2: resolveSameSourceVisionFastTier covers all 12 mapped sources, enforces vision capability, and never silently switches sources', () => {
+  const expectedMappedSources = [
+    'codex', 'subscription', 'antigravity', 'cursor', 'qoder', 'qwenwork',
+    'workbuddy', 'kimi', 'zhipu', 'minimax', 'ark', 'bailian',
+  ];
+  strict.deepEqual(Object.keys(SAME_SOURCE_VISION_FAST_CANDIDATES).sort(), [...expectedMappedSources].sort());
+
+  // Codex picks gpt-6.1-terra over gpt-6-luna when both support vision.
+  const codexPick = resolveSameSourceVisionFastTier({
+    source: 'codex',
+    currentModelId: 'gpt-6.2-sol',
+    availableModels: [
+      { source: 'codex', modelId: 'gpt-6.2-sol', capabilities: { vision: true } },
+      { source: 'codex', modelId: 'gpt-6-luna', capabilities: { vision: true } },
+      { source: 'codex', modelId: 'gpt-6.1-terra', capabilities: { vision: true } },
+      { source: 'antigravity', modelId: 'gemini-2.5-flash', capabilities: { vision: true } },
+    ],
+  });
+  strict.equal(codexPick.source, 'codex');
+  strict.equal(codexPick.modelId, 'gpt-6.1-terra');
+  strict.equal(codexPick.sameSource, true);
+  strict.equal(codexPick.reason, 'same_source_fast_tier');
+
+  // Text-only fast candidate is skipped in favor of next vision-capable same-source candidate.
+  const skipTextOnly = resolveSameSourceVisionFastTier({
+    source: 'bailian',
+    currentModelId: 'qwen3.8-max',
+    availableModels: [
+      { source: 'bailian', modelId: 'qwen3.8-flash', capabilities: { vision: false } },
+      { source: 'bailian', modelId: 'qwen3.6-flash', capabilities: { vision: true } },
+    ],
+  });
+  strict.equal(skipTextOnly.source, 'bailian');
+  strict.equal(skipTextOnly.modelId, 'qwen3.6-flash');
+
+  // Unmapped source (custom) uses dynamic same-source vision filter and ignores cross-source models.
+  const customPick = resolveSameSourceVisionFastTier({
+    source: 'custom',
+    currentModelId: 'my-heavy-vlm',
+    availableModels: [
+      { source: 'codex', modelId: 'gpt-6.1-terra', capabilities: { vision: true } },
+      { source: 'custom', modelId: 'my-mini-vision', supportsVision: true },
+    ],
+  });
+  strict.equal(customPick.source, 'custom');
+  strict.equal(customPick.modelId, 'my-mini-vision');
+  strict.equal(customPick.reason, 'dynamic_vision_fast_tier');
+
+  // Cross-source configured override is refused unless explicitly allowed; falls back to current model.
+  const noSilentCrossSource = resolveSameSourceVisionFastTier({
+    source: 'subscription',
+    currentModelId: 'claude-opus-5-5',
+    availableModels: [],
+    configuredOverride: { source: 'antigravity', modelId: 'gemini-2.5-flash' },
+  });
+  strict.equal(noSilentCrossSource.source, 'subscription');
+  strict.equal(noSilentCrossSource.modelId, 'claude-opus-5-5');
+  strict.equal(noSilentCrossSource.sameSource, true);
+  strict.equal(noSilentCrossSource.reason, 'current_model_fallback');
 });
 
 h.test('quota guard read-only same-source alternate account probe allows same-source continuity but enforces confirmation when no alternate has quota', async () => {

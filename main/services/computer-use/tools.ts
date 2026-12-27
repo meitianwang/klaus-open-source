@@ -38,6 +38,44 @@ export const COMPUTER_USE_TOOLS = [
         "force_screenshot": {
           "description": "Always include the screenshot image even if the visible frame matches the previous observation in this turn",
           "type": "boolean"
+        },
+        "image_detail": {
+          "description": "Observation resolution preset: standard (default 1280px), fast (1024px), or original (up to 2560px for dense small text)",
+          "enum": [
+            "standard",
+            "fast",
+            "original"
+          ],
+          "type": "string"
+        },
+        "crop_region": {
+          "additionalProperties": false,
+          "description": "Optional zoomed crop rectangle in pixel coordinates of the previous observation screenshot for reading small text; coordinates returned in subsequent actions map cleanly to this crop",
+          "properties": {
+            "height": {
+              "type": "number"
+            },
+            "width": {
+              "type": "number"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "type": "object"
+        },
+        "screen_targets": {
+          "description": "Optional opt-in accessibility target screening via the configured fast model; automatically enabled only for text-only fallback models",
+          "type": "boolean"
         }
       },
       "required": [
@@ -420,6 +458,40 @@ export const COMPUTER_USE_TOOLS = [
         "force_screenshot": {
           "description": "Always include the screenshot image even if the visible frame matches the previous desktop capture in this turn",
           "type": "boolean"
+        },
+        "image_detail": {
+          "description": "Observation resolution preset: standard (default 1280px), fast (1024px), or original (up to 2560px for dense small text)",
+          "enum": [
+            "standard",
+            "fast",
+            "original"
+          ],
+          "type": "string"
+        },
+        "crop_region": {
+          "additionalProperties": false,
+          "description": "Optional zoomed crop rectangle in pixel coordinates of the previous desktop screenshot for inspecting dense UI; subsequent desktop actions map cleanly to this crop",
+          "properties": {
+            "height": {
+              "type": "number"
+            },
+            "width": {
+              "type": "number"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "type": "object"
         }
       },
       "type": "object"

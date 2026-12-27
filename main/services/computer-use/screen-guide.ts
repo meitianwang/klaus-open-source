@@ -32,7 +32,7 @@ export interface ScreenGuideDisplay {
 }
 
 export interface ScreenGuideDesktopCache {
-  screenshot: { width: number; height: number };
+  screenshot: { width: number; height: number; bounds?: Bounds };
   virtualBounds: Bounds;
   source: { width: number; height: number };
 }
@@ -91,9 +91,12 @@ export function mapAppScreenshotPoint(snapshot: AppSnapshot, x: number, y: numbe
 
 /** Map a validated screenshot point onto the virtual desktop coordinate space. */
 export function mapDesktopScreenshotPoint(desktop: ScreenGuideDesktopCache, x: number, y: number): { x: number; y: number } {
+  const image = desktop.screenshot.bounds ?? desktop.virtualBounds;
+  const spanWidth = desktop.screenshot.bounds ? image.width : desktop.source.width;
+  const spanHeight = desktop.screenshot.bounds ? image.height : desktop.source.height;
   return {
-    x: desktop.virtualBounds.x + (x / desktop.screenshot.width) * desktop.source.width,
-    y: desktop.virtualBounds.y + (y / desktop.screenshot.height) * desktop.source.height,
+    x: image.x + (x / desktop.screenshot.width) * spanWidth,
+    y: image.y + (y / desktop.screenshot.height) * spanHeight,
   };
 }
 

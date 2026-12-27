@@ -583,21 +583,23 @@ async function run() {
   assert.equal(dragReleaseMouseUps, 1, 'mid-drag physical takeover must dispatch desktopAction mouse_up immediately');
   connector.resumeTurn('bench-session');
 
-  // Strong vision + production get_app_state fast-track screening wiring check.
+  // Strong vision model: get_app_state must NOT synchronously block on fastTrack.
   activeModelSpec = { source: 'codex', modelId: 'gpt-5', supportsVision: true };
   const ftStart = performance.now();
   const strongRes = await connector.call('get_app_state', { app: 'Notes', force_screenshot: true }, ctx('turn-strong'));
   const fastTrackViaConnectorMs = Number((performance.now() - ftStart).toFixed(2));
   const strongHasImage = strongRes.content.some(b => b.type === 'image');
-  const fastTrackTriggeredOnStrong = fastTrackConnectorHits === 1;
+  const fastTrackBlockedVision = fastTrackConnectorHits > 0;
   assert.equal(strongHasImage, true);
-  assert.equal(fastTrackTriggeredOnStrong, true, 'production get_app_state entry must invoke fastTrack.screenAccessibilityTargets');
-  assert.ok(String(strongRes.content[0].text).includes('[fast_track_screening'));
+  assert.equal(fastTrackBlockedVision, false, 'vision-capable get_app_state must not synchronously block on fastTrack');
 
-  // Pure text / no-vision model -> AX fallback + [vision_unavailable_fallback] + 0 image blocks.
+  // Pure text / no-vision model -> AX fallback + [vision_unavailable_fallback] + fastTrack screening + 0 image blocks.
   activeModelSpec = resolveModelVisionCapability('custom', 'deepseek-reasoner', [{ id: 'c1', model: 'deepseek-reasoner', supportsVision: false }]);
   assert.equal(activeModelSpec.supportsVision, false);
   const noVisionAppRes = await connector.call('get_app_state', { app: 'Notes', force_screenshot: true }, ctx('turn-novis-1'));
+  const fastTrackTriggeredOnStrong = fastTrackConnectorHits === 1;
+  assert.equal(fastTrackTriggeredOnStrong, true, 'text-only fallback get_app_state must invoke fastTrack.screenAccessibilityTargets');
+  assert.ok(String(noVisionAppRes.content[0].text).includes('[fast_track_screening'));
   const noVisionDeskRes = await connector.call('get_desktop_screenshot', { force_screenshot: true }, ctx('turn-novis-2'));
   const noVisionImageBlocks = [...noVisionAppRes.content, ...noVisionDeskRes.content].filter(b => b.type === 'image').length;
   assert.equal(noVisionImageBlocks, 0);

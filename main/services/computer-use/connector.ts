@@ -29,8 +29,8 @@ import {
   type ScreenGuideShowResult,
 } from './screen-guide';
 import { appIdentity, deadline, number, object, sameApp, string, type AppIdentity, type AppSnapshot, type Bounds,
-  type ComputerUseBackend, type ComputerUseContext, type ComputerUseResult, type DesktopSnapshot, type Element,
-  type NativeRequest, type Row } from './types';
+  type ComputerUseBackend, type ComputerUseContext, type ComputerUseImageDetail, type ComputerUseResult, type CropRegion,
+  type DesktopSnapshot, type Element, type NativeRequest, type Row } from './types';
 export { COMPUTER_USE_TOOLS } from './tools';
 
 interface Owner {
@@ -274,6 +274,47 @@ function coordinates(state: AppSnapshot, x: unknown, y: unknown): { x: number; y
  * the declared geometry exactly, like the windowed capture, because the screenshot
  * size drives the model-to-physical coordinate mapping for every desktop input.
  */
+function parseImageDetail(value: unknown): ComputerUseImageDetail {
+  if (value === undefined) return 'standard';
+  if (value === 'standard' || value === 'fast' || value === 'original') return value;
+  throw new Error('Invalid Computer Use image_detail');
+}
+
+function parseCropRegion(value: unknown): CropRegion | undefined {
+  if (value === undefined) return undefined;
+  const row = object(value, 'crop_region');
+  return {
+    x: number(row.x, 'crop_region.x', 0, 4096),
+    y: number(row.y, 'crop_region.y', 0, 4096),
+    width: number(row.width, 'crop_region.width', 1, 4096),
+    height: number(row.height, 'crop_region.height', 1, 4096),
+  };
+}
+
+function cropFractionFromPrevious(
+  crop: CropRegion,
+  prevScreenshot: { width: number; height: number; bounds?: Bounds },
+  fullBounds: Bounds,
+): { x: number; y: number; width: number; height: number } {
+  const prevImage = prevScreenshot.bounds ?? fullBounds;
+  if (crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0
+    || crop.x + crop.width > prevScreenshot.width + 0.5
+    || crop.y + crop.height > prevScreenshot.height + 0.5) {
+    throw new Error('Invalid Computer Use crop_region: rectangle must fit inside the previous screenshot');
+  }
+  const clampedW = Math.min(crop.width, prevScreenshot.width - crop.x);
+  const clampedH = Math.min(crop.height, prevScreenshot.height - crop.y);
+  const srcX = prevImage.x + (crop.x / prevScreenshot.width) * prevImage.width;
+  const srcY = prevImage.y + (crop.y / prevScreenshot.height) * prevImage.height;
+  const srcW = (clampedW / prevScreenshot.width) * prevImage.width;
+  const srcH = (clampedH / prevScreenshot.height) * prevImage.height;
+  const fx = Math.max(0, Math.min(1, (srcX - fullBounds.x) / fullBounds.width));
+  const fy = Math.max(0, Math.min(1, (srcY - fullBounds.y) / fullBounds.height));
+  const fw = Math.max(0.001, Math.min(1 - fx, srcW / fullBounds.width));
+  const fh = Math.max(0.001, Math.min(1 - fy, srcH / fullBounds.height));
+  return { x: fx, y: fy, width: fw, height: fh };
+}
+
 export function desktopSnapshot(value: unknown): DesktopSnapshot {
   const row = object(value, 'desktop state');
   const app = row.app == null ? null : appIdentity(row.app);
@@ -284,6 +325,12 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
   if (screenshot.mimeType !== 'image/jpeg' || width * height > 8_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
     || frame === undefined || frame.width !== width || frame.height !== height) throw new Error('Computer Use desktop screenshot is invalid');
   const virtualBounds = bounds(row.virtualBounds);
+  const imageBounds = screenshot.bounds == null ? undefined : bounds(screenshot.bounds);
+  if (imageBounds && (imageBounds.x < virtualBounds.x - 1 || imageBounds.y < virtualBounds.y - 1
+    || imageBounds.x + imageBounds.width > virtualBounds.x + virtualBounds.width + 1
+    || imageBounds.y + imageBounds.height > virtualBounds.y + virtualBounds.height + 1)) {
+    throw new Error('Computer Use desktop screenshot bounds extend outside the virtual desktop');
+  }
   const sourceWidth = number(row.sourceWidth, 'source width', 1, 100_000, true), sourceHeight = number(row.sourceHeight, 'source height', 1, 100_000, true);
   if (sourceWidth * sourceHeight > 32_000_000) throw new Error('Computer Use desktop geometry exceeds its limit');
   if (!Array.isArray(row.displays) || !row.displays.length || row.displays.length > 16) throw new Error('Computer Use desktop display list is invalid');
@@ -292,9 +339,16 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     return { bounds: bounds(display.bounds), width: number(display.width, 'display width', 1, 100_000, true), height: number(display.height, 'display height', 1, 100_000, true) };
   });
   const lumaGrid = typeof screenshot.lumaGrid === 'string' && parseLumaGrid(screenshot.lumaGrid) ? screenshot.lumaGrid : undefined;
-  return { app, screenshot: { data, mimeType: 'image/jpeg', width, height, ...(lumaGrid ? { lumaGrid } : {}) }, virtualBounds, displays, sourceWidth, sourceHeight };
+  return {
+    app,
+    screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) },
+    virtualBounds,
+    displays,
+    sourceWidth,
+    sourceHeight,
+  };
 }
-type DesktopCache = { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number };
+type DesktopCache = { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number; bounds?: Bounds };
   virtualBounds: Bounds; source: { width: number; height: number } };
 export function validateDesktopAction(name: string, args: Row): Row {
   const point = (source: Row, labelX = 'x', labelY = 'y') => ({ x: number(source.x, labelX, 0, 4096), y: number(source.y, labelY, 0, 4096) });
@@ -619,6 +673,17 @@ export class ComputerUseConnector {
           if (args.force_screenshot !== undefined && typeof args.force_screenshot !== 'boolean') {
             throw new Error('Invalid Computer Use force_screenshot');
           }
+          const imageDetail = parseImageDetail(args.image_detail);
+          const cropRegion = parseCropRegion(args.crop_region);
+          let cropFraction: { x: number; y: number; width: number; height: number } | undefined;
+          if (cropRegion) {
+            if (!owner.desktop) throw new Error('crop_region requires a previous desktop screenshot in this session');
+            cropFraction = cropFractionFromPrevious(cropRegion, owner.desktop.screenshot, owner.desktop.virtualBounds);
+          }
+          const desktopArgs: Row = {
+            ...(imageDetail !== 'standard' ? { imageDetail } : {}),
+            ...(cropFraction ? { cropFraction } : {}),
+          };
           // Only the native capture needs exclusive access. Approval concerns the
           // identity in this exact frame and must not hold up other sessions.
           const capture = this.tail.then(async () => {
@@ -626,7 +691,7 @@ export class ComputerUseConnector {
             await this.deps.guardInteraction?.(context.sessionId, controller.signal); current();
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
             this.deps.policy.guardSession(context.sessionId);
-            const state = desktopSnapshot(await invoke('desktopState', {}));
+            const state = desktopSnapshot(await invoke('desktopState', desktopArgs));
             current();
             owner.desktopApproval?.abort(new Error(DESKTOP_TURN_GATE));
             owner.desktopApproval = controller;
@@ -644,28 +709,52 @@ export class ComputerUseConnector {
               this.deps.policy.assertCurrent(lease);
             } else this.deps.policy.guardSession(context.sessionId);
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
-            const mapping = { screenshotPixelWidth: state.screenshot.width, screenshotPixelHeight: state.screenshot.height,
-              screenshotScreenX: state.virtualBounds.x, screenshotScreenY: state.virtualBounds.y,
-              screenshotScreenWidth: state.virtualBounds.width, screenshotScreenHeight: state.virtualBounds.height };
+            const image = state.screenshot.bounds ?? state.virtualBounds;
+            const cropOffset = state.screenshot.bounds
+              ? { x: image.x - state.virtualBounds.x, y: image.y - state.virtualBounds.y }
+              : undefined;
+            const mapping = {
+              screenshotPixelWidth: state.screenshot.width,
+              screenshotPixelHeight: state.screenshot.height,
+              screenshotScreenX: image.x,
+              screenshotScreenY: image.y,
+              screenshotScreenWidth: image.width,
+              screenshotScreenHeight: image.height,
+            };
+            const observation = {
+              imageDetail,
+              scaleX: image.width / state.screenshot.width,
+              scaleY: image.height / state.screenshot.height,
+              ...(cropOffset ? { cropOffset } : {}),
+            };
             // Only geometry and identity are needed for the next input. Retaining
             // base64 frames here would multiply image memory by sessions.
             const path = this.deps.saveScreenshot(state.screenshot.data, state.screenshot.mimeType);
             current();
-            owner.desktop = { turnId, app: state.app, screenshot: { width: state.screenshot.width, height: state.screenshot.height },
-              virtualBounds: state.virtualBounds, source: { width: state.sourceWidth, height: state.sourceHeight } };
+            owner.desktop = {
+              turnId,
+              app: state.app,
+              screenshot: {
+                width: state.screenshot.width,
+                height: state.screenshot.height,
+                ...(state.screenshot.bounds ? { bounds: state.screenshot.bounds } : {}),
+              },
+              virtualBounds: state.virtualBounds,
+              source: { width: state.sourceWidth, height: state.sourceHeight },
+            };
             owner.lastCaptureKind = 'desktop';
             const fingerprint = buildFrameFingerprint({
               jpegBase64: state.screenshot.data,
               width: state.screenshot.width,
               height: state.screenshot.height,
-              bounds: state.virtualBounds,
+              bounds: image,
               lumaGrid: state.screenshot.lumaGrid,
             });
             const gate = evaluateFrameGate({
               previous: owner.desktopFrameGate,
               current: fingerprint,
               turnId,
-              forceScreenshot: args.force_screenshot === true,
+              forceScreenshot: args.force_screenshot === true || Boolean(cropRegion) || imageDetail === 'original',
             });
             owner.desktopFrameGate = gate.nextState;
             const visionFallback = modelCaps?.supportsVision === false;
@@ -709,6 +798,7 @@ export class ComputerUseConnector {
                     screenshotMode: 'desktop',
                     displayCount: state.displays.length,
                     mapping,
+                    observation,
                     ...(visionFallback ? { visionFallback: true } : {}),
                     frameGate: {
                       skipped: gate.skipImage,
@@ -859,10 +949,41 @@ export class ComputerUseConnector {
             if (object(actionResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
             actionCompleted = true;
           }
-          const state = snapshot(await native('state', { app: active }), active);
+          const imageDetail = name === 'get_app_state' ? parseImageDetail(args.image_detail) : 'standard';
+          const cropRegion = name === 'get_app_state' ? parseCropRegion(args.crop_region) : undefined;
+          if (name === 'get_app_state' && args.screen_targets !== undefined && typeof args.screen_targets !== 'boolean') {
+            throw new Error('Invalid Computer Use screen_targets');
+          }
+          let cropFraction: { x: number; y: number; width: number; height: number } | undefined;
+          if (cropRegion) {
+            const priorForCrop = cached ?? exact ?? [...owner.states.values()].find(entry => sameApp(entry.snapshot.app, resolved));
+            if (!priorForCrop) throw new Error('crop_region requires a previous screenshot observation for this app in this session');
+            cropFraction = cropFractionFromPrevious(cropRegion, priorForCrop.snapshot.screenshot, priorForCrop.snapshot.bounds);
+          }
+          const stateArgs: Row = {
+            app: active,
+            ...(imageDetail !== 'standard' ? { imageDetail } : {}),
+            ...(cropFraction ? { cropFraction } : {}),
+          };
+          const state = snapshot(await native('state', stateArgs), active);
           const image = state.screenshot.bounds ?? state.bounds;
-          const mapping = { screenshotPixelWidth: state.screenshot.width, screenshotPixelHeight: state.screenshot.height,
-            screenshotScreenX: image.x, screenshotScreenY: image.y, screenshotScreenWidth: image.width, screenshotScreenHeight: image.height };
+          const cropOffset = cropRegion
+            ? { x: image.x - state.bounds.x, y: image.y - state.bounds.y }
+            : undefined;
+          const mapping = {
+            screenshotPixelWidth: state.screenshot.width,
+            screenshotPixelHeight: state.screenshot.height,
+            screenshotScreenX: image.x,
+            screenshotScreenY: image.y,
+            screenshotScreenWidth: image.width,
+            screenshotScreenHeight: image.height,
+          };
+          const observation = {
+            imageDetail,
+            scaleX: image.width / state.screenshot.width,
+            scaleY: image.height / state.screenshot.height,
+            ...(cropOffset ? { cropOffset } : {}),
+          };
           await this.deps.approvedWindow?.(context.sessionId, epoch, { app: state.app, windowId: state.windowId, mapping }, lease.signal); check();
           // Only dimensions and the element tree are needed for the next action.
           // Retaining base64 captures here would multiply image memory by sessions.
@@ -896,7 +1017,7 @@ export class ComputerUseConnector {
             previous: owner.appFrameGates.get(stateKey),
             current: fingerprint,
             turnId,
-            forceScreenshot: args.force_screenshot === true,
+            forceScreenshot: args.force_screenshot === true || Boolean(cropRegion) || imageDetail === 'original',
             disableDiff: args.disable_diff === true,
           });
           owner.appFrameGates.set(stateKey, gate.nextState);
@@ -920,13 +1041,17 @@ export class ComputerUseConnector {
           const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
           let fastTrackResult: AccessibilityScreeningResult | undefined;
           let fastTrackPrefix = '';
-          if (
+          // Vision-capable main models inspect the screenshot directly without
+          // synchronously blocking on fastTrack text screening; keep screening
+          // active for text-only fallback models or explicit opt-in requests.
+          const shouldRunFastTrack =
             name === 'get_app_state'
-            && this.deps.fastTrack?.configuredTarget()
+            && (visionFallback || args.screen_targets === true)
+            && Boolean(this.deps.fastTrack?.configuredTarget())
             && state.elements.length > 0
             && !owner.closing
-            && !lease.signal.aborted
-          ) {
+            && !lease.signal.aborted;
+          if (shouldRunFastTrack && this.deps.fastTrack) {
             const elementsSummary = state.elements
               .slice(0, 120)
               .map(el => `[${el.index}] ${el.role} ${el.name || el.title || el.label || ''}`.trim())
@@ -986,6 +1111,7 @@ export class ComputerUseConnector {
                   screenshotMode: 'alwaysInclude',
                   elementCount: state.elements.length,
                   mapping,
+                  observation,
                   ...(visionFallback ? { visionFallback: true } : {}),
                   ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
                   frameGate: {

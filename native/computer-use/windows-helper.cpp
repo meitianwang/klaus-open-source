@@ -49,9 +49,24 @@ using namespace winrt::Windows::Graphics::DirectX;
 using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 using Clock = std::chrono::steady_clock;
 
-// Lossy quality for observation frames: keeps repeated per-turn payloads small
-// while UI text stays legible.
-constexpr float ObservationJpegQuality = 0.8f;
+// Lossy quality and long-edge budgets for observation frames: keeps repeated
+// per-turn payloads compact while UI text stays legible.
+constexpr float ObservationJpegQuality = 0.7f;
+constexpr float FastObservationJpegQuality = 0.65f;
+constexpr float OriginalObservationJpegQuality = 0.8f;
+constexpr double DefaultObservationMaxDimension = 1280.0;
+constexpr double FastObservationMaxDimension = 1024.0;
+constexpr double OriginalObservationMaxDimension = 2560.0;
+
+struct CaptureOptions {
+    double maxDimension = DefaultObservationMaxDimension;
+    float jpegQuality = ObservationJpegQuality;
+    bool hasCrop = false;
+    double cropX = 0.0;
+    double cropY = 0.0;
+    double cropW = 1.0;
+    double cropH = 1.0;
+};
 
 // This process performs one OS operation. No COM object or desktop state is
 // shared with another request, the Electron UI thread, or a session owner.
@@ -372,22 +387,86 @@ static std::string ComputeLumaGridBGRA(const FrameBytes& frame) {
     }
     return Base64(grid, static_cast<DWORD>(sizeof(grid)));
 }
-// Scales to the observation long-edge budget and encodes one lossy JPEG frame.
-static JsonObject ScaleAndEncode(const FrameBytes& frame) {
+static CaptureOptions CaptureOptionsFromArgs(const JsonObject& args) {
+    CaptureOptions opts;
+    if (args.HasKey(L"imageDetail") && args.GetNamedValue(L"imageDetail").ValueType() == JsonValueType::String) {
+        auto detail = Text(args, L"imageDetail");
+        if (detail == L"fast") {
+            opts.maxDimension = FastObservationMaxDimension;
+            opts.jpegQuality = FastObservationJpegQuality;
+        } else if (detail == L"original") {
+            opts.maxDimension = OriginalObservationMaxDimension;
+            opts.jpegQuality = OriginalObservationJpegQuality;
+        } else if (detail == L"standard") {
+            opts.maxDimension = DefaultObservationMaxDimension;
+            opts.jpegQuality = ObservationJpegQuality;
+        }
+    }
+    if (args.HasKey(L"maxDimension") && args.GetNamedValue(L"maxDimension").ValueType() == JsonValueType::Number) {
+        opts.maxDimension = Number(args, L"maxDimension", 64.0, 4096.0);
+    }
+    if (args.HasKey(L"jpegQuality") && args.GetNamedValue(L"jpegQuality").ValueType() == JsonValueType::Number) {
+        opts.jpegQuality = static_cast<float>(Number(args, L"jpegQuality", 0.2, 1.0));
+    }
+    if (args.HasKey(L"cropFraction") && args.GetNamedValue(L"cropFraction").ValueType() == JsonValueType::Object) {
+        auto crop = args.GetNamedObject(L"cropFraction");
+        double x = Number(crop, L"x", 0.0, 1.0);
+        double y = Number(crop, L"y", 0.0, 1.0);
+        double w = Number(crop, L"width", 0.001, 1.0);
+        double h = Number(crop, L"height", 0.001, 1.0);
+        if (x + w > 1.0005 || y + h > 1.0005) Fail("Crop region extends outside the captured surface");
+        opts.hasCrop = true;
+        opts.cropX = x;
+        opts.cropY = y;
+        opts.cropW = std::min(w, 1.0 - x);
+        opts.cropH = std::min(h, 1.0 - y);
+    }
+    return opts;
+}
+// Scales (and optionally crops) to the observation long-edge budget and encodes one lossy JPEG frame.
+static JsonObject ScaleAndEncode(const FrameBytes& frame, const CaptureOptions& options, RECT* appliedCropPixels = nullptr) {
     auto lumaGrid = ComputeLumaGridBGRA(frame);
     auto factory=create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);com_ptr<IWICBitmap> bitmap;
     Require(factory->CreateBitmapFromMemory(frame.width,frame.height,GUID_WICPixelFormat32bppBGRA,static_cast<UINT>(static_cast<size_t>(frame.width)*4),static_cast<UINT>(static_cast<size_t>(frame.width)*frame.height*4),const_cast<BYTE*>(frame.pixels.data()),bitmap.put()),"Window bitmap encoding failed");
-    double scale=std::min(1.0,2560.0/std::max(frame.width,frame.height));UINT width=static_cast<UINT>(std::max(1L,std::lround(frame.width*scale))),height=static_cast<UINT>(std::max(1L,std::lround(frame.height*scale)));
-    com_ptr<IWICBitmapSource> source=bitmap.as<IWICBitmapSource>();com_ptr<IWICBitmapScaler> scaler;
-    if(scale<1){Require(factory->CreateBitmapScaler(scaler.put()),"Window image scaler is unavailable");Require(scaler->Initialize(bitmap.get(),width,height,WICBitmapInterpolationModeFant),"Window image scaling failed");source=scaler.as<IWICBitmapSource>();}
+    com_ptr<IWICBitmapSource> source=bitmap.as<IWICBitmapSource>();
+    UINT srcW = frame.width, srcH = frame.height;
+    com_ptr<IWICBitmapClipper> clipper;
+    if (options.hasCrop) {
+        UINT cx = static_cast<UINT>(std::min(static_cast<double>(frame.width > 0 ? frame.width - 1 : 0), std::floor(options.cropX * frame.width)));
+        UINT cy = static_cast<UINT>(std::min(static_cast<double>(frame.height > 0 ? frame.height - 1 : 0), std::floor(options.cropY * frame.height)));
+        UINT cw = static_cast<UINT>(std::max(1.0, std::round(options.cropW * frame.width)));
+        UINT ch = static_cast<UINT>(std::max(1.0, std::round(options.cropH * frame.height)));
+        if (cx + cw > frame.width) cw = frame.width - cx;
+        if (cy + ch > frame.height) ch = frame.height - cy;
+        WICRect clipRect{ static_cast<INT>(cx), static_cast<INT>(cy), static_cast<INT>(cw), static_cast<INT>(ch) };
+        Require(factory->CreateBitmapClipper(clipper.put()), "Window image clipper is unavailable");
+        Require(clipper->Initialize(bitmap.get(), &clipRect), "Window image clipping failed");
+        source = clipper.as<IWICBitmapSource>();
+        srcW = cw;
+        srcH = ch;
+        if (appliedCropPixels) {
+            appliedCropPixels->left = static_cast<LONG>(cx);
+            appliedCropPixels->top = static_cast<LONG>(cy);
+            appliedCropPixels->right = static_cast<LONG>(cx + cw);
+            appliedCropPixels->bottom = static_cast<LONG>(cy + ch);
+        }
+    } else if (appliedCropPixels) {
+        appliedCropPixels->left = 0;
+        appliedCropPixels->top = 0;
+        appliedCropPixels->right = static_cast<LONG>(frame.width);
+        appliedCropPixels->bottom = static_cast<LONG>(frame.height);
+    }
+    double scale=std::min(1.0,options.maxDimension/std::max(srcW,srcH));UINT width=static_cast<UINT>(std::max(1L,std::lround(srcW*scale))),height=static_cast<UINT>(std::max(1L,std::lround(srcH*scale)));
+    com_ptr<IWICBitmapScaler> scaler;
+    if(scale<1){Require(factory->CreateBitmapScaler(scaler.put()),"Window image scaler is unavailable");Require(scaler->Initialize(source.get(),width,height,WICBitmapInterpolationModeFant),"Window image scaling failed");source=scaler.as<IWICBitmapSource>();}
     com_ptr<IStream> stream;Require(CreateStreamOnHGlobal(nullptr,TRUE,stream.put()),"Window image buffer failed");com_ptr<IWICBitmapEncoder> encoder;
     Require(factory->CreateEncoder(GUID_ContainerFormatJpeg,nullptr,encoder.put()),"JPEG encoder is unavailable");Require(encoder->Initialize(stream.get(),WICBitmapEncoderNoCache),"JPEG initialization failed");
-    com_ptr<IWICBitmapFrameEncode> image;com_ptr<IPropertyBag2> options;
-    Require(encoder->CreateNewFrame(image.put(),options.put()),"JPEG frame creation failed");
+    com_ptr<IWICBitmapFrameEncode> image;com_ptr<IPropertyBag2> optionsBag;
+    Require(encoder->CreateNewFrame(image.put(),optionsBag.put()),"JPEG frame creation failed");
     PROPBAG2 qualityKey{};qualityKey.pstrName=const_cast<LPWSTR>(L"ImageQuality");
-    VARIANT quality;VariantInit(&quality);quality.vt=VT_R4;quality.fltVal=ObservationJpegQuality;
-    Require(options->Write(1,&qualityKey,&quality),"JPEG quality option failed");
-    Require(image->Initialize(options.get()),"JPEG frame initialization failed");
+    VARIANT quality;VariantInit(&quality);quality.vt=VT_R4;quality.fltVal=options.jpegQuality;
+    Require(optionsBag->Write(1,&qualityKey,&quality),"JPEG quality option failed");
+    Require(image->Initialize(optionsBag.get()),"JPEG frame initialization failed");
     Require(image->SetSize(width,height),"JPEG dimensions failed");auto format=GUID_WICPixelFormat24bppBGR;Require(image->SetPixelFormat(&format),"JPEG format failed");
     Require(image->WriteSource(source.get(),nullptr),"JPEG frame encoding failed");Require(image->Commit(),"JPEG frame commit failed");Require(encoder->Commit(),"JPEG commit failed");
     STATSTG stat{};Require(stream->Stat(&stat,STATFLAG_NONAME),"JPEG size is unavailable");if(!stat.cbSize.QuadPart||stat.cbSize.QuadPart>15*1024*1024)Fail("Window capture exceeds its byte limit");
@@ -397,7 +476,7 @@ static JsonObject ScaleAndEncode(const FrameBytes& frame) {
     if (!lumaGrid.empty()) result.Insert(L"lumaGrid", S(to_hstring(lumaGrid)));
     return result;
 }
-static JsonObject Capture(HWND window,const RECT& bounds) {
+static JsonObject Capture(HWND window,const RECT& bounds,const CaptureOptions& options) {
     Desktop();if(!GraphicsCaptureSession::IsSupported())Fail("Windows Graphics Capture is unavailable");
     auto interop=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();GraphicsCaptureItem item{nullptr};
     Require(interop->CreateForWindow(window,guid_of<GraphicsCaptureItem>(),put_abi(item)),"Approved window capture is unavailable");
@@ -409,14 +488,15 @@ static JsonObject Capture(HWND window,const RECT& bounds) {
     auto pixels=AcquireFrame(devices,item,[&](winrt::Windows::Graphics::SizeInt32 content){
         if(!SameBounds(bounds,WindowBounds(window))||content.Width<1||content.Height<1||content.Width>size.Width||content.Height>size.Height||size.Width-content.Width>1||size.Height-content.Height>1)
             throw std::runtime_error("Approved window resized during capture: expected "+std::to_string(size.Width)+"x"+std::to_string(size.Height)+", received "+std::to_string(content.Width)+"x"+std::to_string(content.Height));});
-    auto image=ScaleAndEncode(pixels);
-    image.Insert(L"bounds",Rectangle({bounds.left,bounds.top,bounds.left+static_cast<LONG>(pixels.width),bounds.top+static_cast<LONG>(pixels.height)}));return image;
+    RECT appliedCrop{};
+    auto image=ScaleAndEncode(pixels,options,&appliedCrop);
+    image.Insert(L"bounds",Rectangle({bounds.left+appliedCrop.left,bounds.top+appliedCrop.top,bounds.left+appliedCrop.right,bounds.top+appliedCrop.bottom}));return image;
 }
 static JsonObject State(const JsonObject& args) {
     Desktop();auto identity=args.GetNamedObject(L"app");DWORD pid=VerifyApp(identity);HWND window=WindowFor(pid);RECT bounds=WindowBounds(window);
     auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);com_ptr<IUIAutomationElement> root;Require(automation->ElementFromHandle(window,root.put()),"Approved accessibility root is unavailable");
     com_ptr<IUIAutomationTreeWalker> walker;Require(automation->get_ControlViewWalker(walker.put()),"Accessibility walker is unavailable");
-    JsonArray rows;size_t budget=0,visited=0;Walk(walker.get(),root.get(),L"w0",0,0,rows,budget,visited);auto image=Capture(window,bounds);
+    JsonArray rows;size_t budget=0,visited=0;Walk(walker.get(),root.get(),L"w0",0,0,rows,budget,visited);auto image=Capture(window,bounds,CaptureOptionsFromArgs(args));
     VerifyApp(identity);if(window!=WindowFor(pid)||!SameBounds(bounds,WindowBounds(window)))Fail("Approved window moved during capture; request fresh state");
     JsonObject value;value.Insert(L"app",Identity(ProcessPath(pid),Text(identity,L"input"),pid));value.Insert(L"windowId",N(static_cast<double>(reinterpret_cast<UINT_PTR>(window))));
     value.Insert(L"bounds",Rectangle(bounds));value.Insert(L"elements",rows);value.Insert(L"screenshot",image);return value;
@@ -1023,8 +1103,9 @@ static std::vector<DesktopMonitor> VisibleMonitors() {
         return TRUE;},reinterpret_cast<LPARAM>(&monitors))||monitors.empty())Fail("Desktop display enumeration failed");
     Check();return monitors;
 }
-static JsonObject DesktopState() {
+static JsonObject DesktopState(const JsonObject& args) {
     Desktop();if(!GraphicsCaptureSession::IsSupported())Fail("Windows Graphics Capture is unavailable");
+    auto options = CaptureOptionsFromArgs(args);
     auto monitors=VisibleMonitors();auto virtualBounds=VirtualScreenRect();
     UINT canvasWidth=static_cast<UINT>(virtualBounds.right-virtualBounds.left),canvasHeight=static_cast<UINT>(virtualBounds.bottom-virtualBounds.top);
     if(static_cast<int64_t>(canvasWidth)*canvasHeight>32000000)Fail("The desktop display geometry exceeds the capture limit");
@@ -1054,7 +1135,17 @@ static JsonObject DesktopState() {
     JsonObject value;std::wstring path=pid&&pid!=GetCurrentProcessId()?ProcessPath(pid):std::wstring{};
     if(!path.empty())value.Insert(L"app",Identity(path,BaseName(path),pid));
     else value.Insert(L"app",JsonValue::CreateNullValue());
-    value.Insert(L"screenshot",ScaleAndEncode(stitched));value.Insert(L"virtualBounds",Rectangle(virtualBounds));
+    RECT appliedCrop{};
+    auto encoded = ScaleAndEncode(stitched, options, &appliedCrop);
+    if (options.hasCrop) {
+        encoded.Insert(L"bounds", Rectangle({
+            virtualBounds.left + appliedCrop.left,
+            virtualBounds.top + appliedCrop.top,
+            virtualBounds.left + appliedCrop.right,
+            virtualBounds.top + appliedCrop.bottom
+        }));
+    }
+    value.Insert(L"screenshot", encoded);value.Insert(L"virtualBounds",Rectangle(virtualBounds));
     value.Insert(L"displays",displays);value.Insert(L"sourceWidth",N(canvasWidth));value.Insert(L"sourceHeight",N(canvasHeight));
     return value;
 }
@@ -1145,7 +1236,7 @@ int main() {
         if((method==L"action"||method==L"desktopAction")&&Text(args,L"name")==L"press_key"&&args.HasKey(L"duration"))operationDeadline=std::max(operationDeadline,13+Number(args,L"duration",0,30));
         if(method==L"capabilities"){InteractiveSession();auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);result.Insert(L"version",N(1));result.Insert(L"supported",B(automation&&GraphicsCaptureSession::IsSupported()));}
         else if(method==L"resolve")result=Resolve(Text(args,L"input"));else if(method==L"activate")result=Activate(args);else if(method==L"state")result=State(args);
-        else if(method==L"action")result=Action(args);else if(method==L"desktopState")result=DesktopState();else if(method==L"desktopAction")result=DesktopAction(args);else if(method==L"listApps")result=ListApps();else Fail("Unknown Computer Use native method");
+        else if(method==L"action")result=Action(args);else if(method==L"desktopState")result=DesktopState(args);else if(method==L"desktopAction")result=DesktopAction(args);else if(method==L"listApps")result=ListApps();else Fail("Unknown Computer Use native method");
         Check();response.Insert(L"ok",B(true));response.Insert(L"result",result);
     }catch(const std::exception& error){response.Insert(L"ok",B(false));response.Insert(L"error",S(to_hstring(error.what())));}
     catch(const hresult_error& error){response.Insert(L"ok",B(false));response.Insert(L"error",S(L"Computer Use OS call failed (HRESULT "+std::to_wstring(static_cast<uint32_t>(error.code().value))+L")"));}
