@@ -309,4 +309,33 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
       winAny().currentLang = origLang
     }
   })
+
+  it('does not show rate_waiting when linked item is closed or usageLimitResetAt has elapsed', async () => {
+    const { resolveBotCardStatusBadge } = await import('./store')
+    const now = 2_000_000
+
+    expect(resolveBotCardStatusBadge({
+      trackedWorker: { status: 'waiting', usageLimitResetAt: now + 60_000 },
+      linkedItem: { status: 'canceled', needsYouReason: null },
+      nowMs: now,
+    }).kind).toBe('stopped')
+
+    expect(resolveBotCardStatusBadge({
+      trackedWorker: { status: 'waiting', usageLimitResetAt: now + 60_000 },
+      linkedItem: { status: 'done', needsYouReason: null },
+      nowMs: now,
+    }).kind).toBe('done')
+
+    expect(resolveBotCardStatusBadge({
+      trackedWorker: { status: 'waiting', usageLimitResetAt: now - 1_000 },
+      linkedItem: null,
+      nowMs: now,
+    }).kind).toBe('stopped')
+
+    expect(resolveBotCardStatusBadge({
+      trackedWorker: { status: 'waiting', usageLimitResetAt: now + 60_000 },
+      linkedItem: null,
+      nowMs: now,
+    }).kind).toBe('rate_waiting')
+  })
 })

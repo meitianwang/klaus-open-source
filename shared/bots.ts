@@ -434,6 +434,7 @@ export interface BotTrackedWorkerSummary {
   status: BotTrackedWorkerStatus;
   pendingQuestion: string | null;
   lastSummary: string | null;
+  usageLimitResetAt?: number | null;
   remoteOffline?: boolean;
   updatedAt: number;
 }
