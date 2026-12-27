@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import path from 'node:path';
 import { currentDesktopEdition } from '../desktop-edition';
 
 /** Admin-provisioned enterprise policy file name, deployed beside the product's system data. */
@@ -27,8 +27,8 @@ export type ManagedPolicySnapshot =
  */
 export function managedComputerUsePolicyPath(platform: NodeJS.Platform = process.platform,
   productName: string = currentDesktopEdition().productName, programData?: string): string | undefined {
-  if (platform === 'darwin') return posix.join('/Library/Application Support', productName, MANAGED_COMPUTER_USE_FILE);
-  if (platform === 'win32') return join(programData ?? process.env.ProgramData ?? 'C:\\ProgramData', productName, MANAGED_COMPUTER_USE_FILE);
+  if (platform === 'darwin') return path.posix.join('/Library/Application Support', productName, MANAGED_COMPUTER_USE_FILE);
+  if (platform === 'win32') return path.win32.join(programData ?? process.env.ProgramData ?? 'C:\\ProgramData', productName, MANAGED_COMPUTER_USE_FILE);
   return undefined;
 }
 

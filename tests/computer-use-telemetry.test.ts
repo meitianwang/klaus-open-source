@@ -95,7 +95,8 @@ h.test('governance vectors pin the managed policy data surface', () => {
   strict.equal(governanceVector.messages.managedUnreadable, MANAGED_COMPUTER_USE_UNREADABLE);
   strict.equal(governanceVector.managedPolicy.failClosed, true);
   strict.equal(managedComputerUsePolicyPath('darwin', 'ExampleProduct'), `/Library/Application Support/ExampleProduct/${MANAGED_COMPUTER_USE_FILE}`);
-  strict.equal(managedComputerUsePolicyPath('win32', 'ExampleProduct', 'C:\\ProgramData'), join('C:\\ProgramData', 'ExampleProduct', MANAGED_COMPUTER_USE_FILE));
+  strict.equal(managedComputerUsePolicyPath('win32', 'ExampleProduct', 'C:\\ProgramData'), `C:\\ProgramData\\ExampleProduct\\${MANAGED_COMPUTER_USE_FILE}`);
+  strict.equal(managedComputerUsePolicyPath('win32', 'ExampleProduct', 'D:/CustomProgramData/'), `D:\\CustomProgramData\\ExampleProduct\\${MANAGED_COMPUTER_USE_FILE}`);
   strict.equal(managedComputerUsePolicyPath('linux', 'ExampleProduct'), undefined);
 });
 
