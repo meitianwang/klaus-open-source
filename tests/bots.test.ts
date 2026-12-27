@@ -7186,7 +7186,7 @@ test('Bot model and thinkingLevel persist, override home session init, sync live
       sessions: {
         async newSession(options) {
           createdOptions.push(options as Record<string, any>);
-          return { id: `home-${++seq}`, title: options.title };
+          return { id: `home-${++seq}`, title: options.title ?? '' };
         },
         async rename() {
           return null;
