@@ -417,10 +417,11 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
   const statusBadge = resolveBotCardStatusBadge({
     waiting,
     working,
+    hasSessionRecord: Boolean(item || known),
     linkedItem,
     trackedWorker,
   })
-  const statusLabel = t(statusBadge.labelKey)
+  const statusLabel = statusBadge.labelKey ? t(statusBadge.labelKey) : ''
   const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
     ? styles.statusWaiting
     : statusBadge.kind === 'working'
@@ -434,7 +435,9 @@ function GroupDispatchedThreadCard({ threadId, botId }: { threadId: string; botI
       <div className={styles.taskMain}>
         <div className={styles.taskTitleLine}>
           <span className={styles.taskTitle}>{title}</span>
-          <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
+          {statusBadge.kind !== 'unknown' && (
+            <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
+          )}
         </div>
         <div className={styles.taskSubline}>
           {hostLabel && (

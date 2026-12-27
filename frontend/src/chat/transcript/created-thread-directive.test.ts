@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import vectors from '../../../../contracts/vectors/created-thread-directive-vectors.json'
-import { parseCreatedThreadDirective, CREATED_THREAD_HOST_ID_ATTRIBUTE, CREATED_THREAD_ID_ATTRIBUTE, CREATED_THREAD_PREFIX } from '../../../../contracts/created-thread-directive'
+import {
+  extractAuthoritativeThreadRef,
+  parseCreatedThreadDirective,
+  reconcileCreatedThreadDirectiveIds,
+  CREATED_THREAD_HOST_ID_ATTRIBUTE,
+  CREATED_THREAD_ID_ATTRIBUTE,
+  CREATED_THREAD_PREFIX,
+} from '../../../../contracts/created-thread-directive'
 
 type JsonObject = Record<string, unknown>
 const cases = (key: 'accepts' | 'rejects' | 'markdownStructure'): JsonObject[] => vectors[key] as JsonObject[]
@@ -122,4 +129,145 @@ describe('the renderer only ever sees standalone directives as a directive parag
       }
     })
   }
+})
+
+describe('same-turn authoritative ::created-thread UUID reconciliation', () => {
+  const realId = 'c3f1c9aa-548a-462b-8872-9be4afbc9c9f'
+  const typo2Chars = 'c3f1c9aa-548a-462b-8872-9be4afbc9d8f'
+  const unrelatedId = '11111111-2222-4333-8444-555555555555'
+
+  test('extractAuthoritativeThreadRef handles create_thread, send_message_to_thread, fork_thread, indirect wrappers, and rejects errors', () => {
+    expect(extractAuthoritativeThreadRef('create_thread', JSON.stringify({ ok: true, threadId: realId, hostId: 'local' }))).toEqual({
+      threadId: realId,
+      toolName: 'create_thread',
+    })
+    expect(extractAuthoritativeThreadRef(
+      'threads__create_thread',
+      { content: JSON.stringify({ ok: true, threadId: realId, hostId: 'remote-mac' }) },
+    )).toEqual({
+      threadId: realId,
+      hostId: 'remote-mac',
+      toolName: 'create_thread',
+    })
+    expect(extractAuthoritativeThreadRef(
+      'call_mcp_tool',
+      JSON.stringify({ ok: true, threadId: realId }),
+      { name: 'send_message_to_thread', arguments: { hostId: 'win-box', threadId: realId } },
+    )).toEqual({
+      threadId: realId,
+      hostId: 'win-box',
+      toolName: 'send_message_to_thread',
+    })
+    expect(extractAuthoritativeThreadRef('fork_thread', { threadId: realId })).toEqual({
+      threadId: realId,
+      toolName: 'fork_thread',
+    })
+    expect(extractAuthoritativeThreadRef('create_thread', { isError: true, threadId: realId })).toBe(null)
+    expect(extractAuthoritativeThreadRef('send_message_to_thread', { ok: true, threadId: realId, delivered: 'removed' })).toBe(null)
+    expect(extractAuthoritativeThreadRef('read', { threadId: realId })).toBe(null)
+  })
+
+  test('corrects a 2-character UUID typo and fills missing remote hostId', () => {
+    const input = `Dispatched the worker.\n\n::created-thread{threadId="${typo2Chars}"}`
+    const reconciled = reconcileCreatedThreadDirectiveIds(input, [
+      { threadId: realId, hostId: 'remote-box', toolName: 'create_thread' },
+    ])
+    expect(reconciled).toBe(`Dispatched the worker.\n\n::created-thread{threadId="${realId}" hostId="remote-box"}`)
+  })
+
+  test('fills missing remote hostId on exact match and repairs truncated/placeholder IDs when a single thread was created', () => {
+    expect(reconcileCreatedThreadDirectiveIds(
+      `::created-thread{threadId="${realId}"}`,
+      [{ threadId: realId, hostId: 'remote-box', toolName: 'create_thread' }],
+    )).toBe(`::created-thread{threadId="${realId}" hostId="remote-box"}`)
+
+    expect(reconcileCreatedThreadDirectiveIds(
+      '::created-thread{threadId="c3f1c9aa-548a"}',
+      [{ threadId: realId, toolName: 'create_thread' }],
+    )).toBe(`::created-thread{threadId="${realId}"}`)
+
+    expect(reconcileCreatedThreadDirectiveIds(
+      '::created-thread{threadId="<threadId>"}',
+      [{ threadId: realId, toolName: 'create_thread' }],
+    )).toBe(`::created-thread{threadId="${realId}"}`)
+  })
+
+  test('never rewrites unrelated valid thread references, ambiguous ties, or fenced code blocks', () => {
+    const unrelated = `See earlier chat:\n\n::created-thread{threadId="${unrelatedId}"}`
+    expect(reconcileCreatedThreadDirectiveIds(unrelated, [
+      { threadId: realId, toolName: 'create_thread' },
+    ])).toBe(unrelated)
+
+    // Equidistant candidates must stay untouched rather than guessing.
+    const ambiguous = '::created-thread{threadId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0"}'
+    expect(reconcileCreatedThreadDirectiveIds(ambiguous, [
+      { threadId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1', toolName: 'create_thread' },
+      { threadId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2', toolName: 'create_thread' },
+    ])).toBe(ambiguous)
+
+    // Fenced code blocks are untouched while standalone lines outside fences are fixed.
+    const mixed = [
+      '```text',
+      `::created-thread{threadId="${typo2Chars}"}`,
+      '```',
+      '',
+      `::created-thread{threadId="${typo2Chars}"}`,
+    ].join('\n')
+    expect(reconcileCreatedThreadDirectiveIds(mixed, [
+      { threadId: realId, toolName: 'create_thread' },
+    ])).toBe([
+      '```text',
+      `::created-thread{threadId="${typo2Chars}"}`,
+      '```',
+      '',
+      `::created-thread{threadId="${realId}"}`,
+    ].join('\n'))
+  })
+
+  test('unitsFromMessages reconciles same-turn typos without touching unrelated turns', async () => {
+    const { unitsFromMessages } = await import('./TranscriptView')
+    const units = unitsFromMessages([
+      {
+        role: 'user',
+        turnId: 'turn-1',
+        text: 'Start a worker',
+      },
+      {
+        role: 'assistant',
+        turnId: 'turn-1',
+        contentBlocks: [
+          {
+            type: 'tool_use',
+            id: 'call-1',
+            name: 'create_thread',
+            input: { prompt: 'work' },
+            __result: {
+              content: JSON.stringify({ ok: true, threadId: realId, hostId: 'local' }),
+            },
+          },
+          {
+            type: 'text',
+            text: `Done!\n\n::created-thread{threadId="${typo2Chars}"}`,
+          },
+        ],
+      },
+      {
+        role: 'user',
+        turnId: 'turn-2',
+        text: 'Link old thread',
+      },
+      {
+        role: 'assistant',
+        turnId: 'turn-2',
+        text: `::created-thread{threadId="${unrelatedId}"}`,
+      },
+    ])
+    const assistantTexts = units
+      .filter(unit => unit.type === 'text' && unit.msg?.role === 'assistant')
+      .map(unit => unit.segment?.text)
+    expect(assistantTexts).toEqual([
+      `Done!\n\n::created-thread{threadId="${realId}"}`,
+      `::created-thread{threadId="${unrelatedId}"}`,
+    ])
+  })
 })

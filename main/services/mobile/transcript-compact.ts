@@ -1,4 +1,10 @@
 import { DELEGATION_TAG_OPEN, encodeDelegationEnvelope, extractToolResultDelegations, findEmbeddedDelegationEnvelopes, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage } from '../../../contracts/thread-delegation.js';
+import {
+  CREATED_THREAD_PREFIX,
+  extractAuthoritativeThreadRef,
+  reconcileCreatedThreadDirectiveIds,
+  type AuthoritativeThreadRef,
+} from '../../../contracts/created-thread-directive.js';
 import type { Json } from '../../ipc/contract';
 import { object, string, type JsonObject } from '../service-types';
 
@@ -521,12 +527,94 @@ export function compactMobileMessage(rawMessage: Json): Json {
   return changed ? next : rawMessage;
 }
 
+function collectAuthoritativeRefsFromMessage(rawMessage: Json): AuthoritativeThreadRef[] {
+  const message = object(rawMessage);
+  if (!message || message.role !== 'assistant') return [];
+  const refs: AuthoritativeThreadRef[] = [];
+  if (Array.isArray(message.contentBlocks)) {
+    for (const rawBlock of message.contentBlocks) {
+      const block = object(rawBlock);
+      const type = string(block.type);
+      if (type !== 'tool_use' && type !== 'server_tool_use') continue;
+      const ref = extractAuthoritativeThreadRef(block.name, block.__result, block.input ?? block.parameters);
+      if (ref) refs.push(ref);
+    }
+  }
+  if (Array.isArray(message.toolCalls)) {
+    for (const rawCall of message.toolCalls) {
+      const call = object(rawCall);
+      const ref = extractAuthoritativeThreadRef(call.name, call.result ?? call.__result, call.input ?? call.arguments);
+      if (ref) refs.push(ref);
+    }
+  }
+  return refs;
+}
+
+function reconcileMessageCreatedThreads(rawMessage: Json, refs: readonly AuthoritativeThreadRef[]): Json {
+  if (refs.length === 0) return rawMessage;
+  const message = object(rawMessage);
+  if (!message || message.role !== 'assistant') return rawMessage;
+  let changed = false;
+  const next: JsonObject = { ...message };
+
+  if (typeof message.text === 'string' && message.text.includes(CREATED_THREAD_PREFIX)) {
+    const reconciled = reconcileCreatedThreadDirectiveIds(message.text, refs);
+    if (reconciled !== message.text) {
+      next.text = reconciled;
+      changed = true;
+    }
+  }
+  if (Array.isArray(message.contentBlocks)) {
+    let blocksChanged = false;
+    const blocks = message.contentBlocks.map(rawBlock => {
+      const block = object(rawBlock);
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.includes(CREATED_THREAD_PREFIX)) {
+        const reconciled = reconcileCreatedThreadDirectiveIds(block.text, refs);
+        if (reconciled !== block.text) {
+          blocksChanged = true;
+          return { ...block, text: reconciled };
+        }
+      }
+      return rawBlock;
+    });
+    if (blocksChanged) {
+      next.contentBlocks = blocks;
+      changed = true;
+    }
+  }
+  return changed ? next : rawMessage;
+}
+
 export function compactMobileHistory(history: JsonObject): JsonObject {
   const rawMessages = Array.isArray(history.messages) ? history.messages : [];
-  const messages: Json[] = [];
+  const refsByTurn = new Map<string, AuthoritativeThreadRef[]>();
+  const turnKeys: string[] = [];
+  let implicitTurn = 0;
+
+  // Collect authoritative thread references before compaction strips tool results.
   for (const raw of rawMessages) {
+    const msg = object(raw);
+    const explicitTurn = typeof msg.turnId === 'string' && msg.turnId.trim() ? msg.turnId.trim() : '';
+    if (!explicitTurn && msg.role === 'user' && !isBotWorkerWakeupMessage(msg.text, msg.localRender)) {
+      implicitTurn += 1;
+    }
+    const turnKey = explicitTurn ? `turn:${explicitTurn}` : `implicit:${implicitTurn}`;
+    turnKeys.push(turnKey);
+    const refs = collectAuthoritativeRefsFromMessage(raw);
+    if (refs.length > 0) {
+      const existing = refsByTurn.get(turnKey);
+      if (existing) existing.push(...refs);
+      else refsByTurn.set(turnKey, refs);
+    }
+  }
+
+  const messages: Json[] = [];
+  for (let i = 0; i < rawMessages.length; i++) {
+    const raw = rawMessages[i]!;
     const compacted = compactMobileMessage(raw);
-    if (compacted !== null) messages.push(compacted);
+    if (compacted === null) continue;
+    const refs = refsByTurn.get(turnKeys[i]!) ?? [];
+    messages.push(reconcileMessageCreatedThreads(compacted, refs));
   }
   const { activeItems: _activeItems, coveredMessageIds: _coveredIds, coveredToolResults: _coveredResults, mode: _mode, ...rest } = history;
   const turnErrors = object(history.turnErrors);
@@ -635,16 +723,279 @@ export function compactMobileEngineEvent(event: JsonObject): JsonObject | null {
   return event;
 }
 
+const MAX_DIRECTIVE_LINE_BUFFER_CHARS = 700;
+
+function couldBeDirectiveLinePrefix(line: string): boolean {
+  if (line.length > MAX_DIRECTIVE_LINE_BUFFER_CHARS) return false;
+  const trimmed = line.replace(/^[ \t]+/, '');
+  if (trimmed.length === 0) return true;
+  if (CREATED_THREAD_PREFIX.startsWith(trimmed)) return true;
+  if (!trimmed.startsWith(`${CREATED_THREAD_PREFIX}{`)) return false;
+  const closeIdx = trimmed.indexOf('}');
+  if (closeIdx === -1) return true;
+  return /^[ \t]*$/.test(trimmed.slice(closeIdx + 1));
+}
+
+function updateFenceState(
+  activeFence: { char: '`' | '~'; len: number } | null,
+  completedLine: string,
+): { char: '`' | '~'; len: number } | null {
+  const match = /^ {0,3}(`{3,}|~{3,})/.exec(completedLine);
+  if (!match) return activeFence;
+  const marker = match[1]!;
+  const ch = marker[0] as '`' | '~';
+  if (!activeFence) return { char: ch, len: marker.length };
+  if (activeFence.char === ch && marker.length >= activeFence.len && /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(completedLine)) {
+    return null;
+  }
+  return activeFence;
+}
+
+interface PendingDeltaLine {
+  atLineStart: boolean;
+  lineSoFar: string;
+  buffer: string;
+  textKey: 'text' | 'delta' | 'content';
+  templateEvent: JsonObject | null;
+  activeFence: { char: '`' | '~'; len: number } | null;
+}
+
+interface LiveSessionDirectiveState {
+  turnId: string | null;
+  toolInputs: Map<string, unknown>;
+  refs: AuthoritativeThreadRef[];
+  streams: Map<string, PendingDeltaLine>;
+}
+
+/**
+ * Stateful per-session reconciler for live engine event streams.
+ *
+ * Collects authoritative `(threadId, hostId)` pairs from same-turn `tool_end`
+ * events before compaction strips tool results, and reconciles standalone
+ * `::created-thread{...}` directive lines across arbitrary `text_delta` chunk
+ * boundaries without delaying ordinary prose.
+ */
+export class LiveCreatedThreadReconciler {
+  private readonly sessions = new Map<string, LiveSessionDirectiveState>();
+
+  private stateFor(sessionKey: string): LiveSessionDirectiveState {
+    let state = this.sessions.get(sessionKey);
+    if (!state) {
+      state = { turnId: null, toolInputs: new Map(), refs: [], streams: new Map() };
+      this.sessions.set(sessionKey, state);
+      if (this.sessions.size > 256) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest !== undefined) this.sessions.delete(oldest);
+      }
+    }
+    return state;
+  }
+
+  private flushStream(state: LiveSessionDirectiveState, msgKey: string): JsonObject | null {
+    const stream = state.streams.get(msgKey);
+    if (!stream || !stream.buffer || !stream.templateEvent) return null;
+    const raw = stream.buffer;
+    const reconciled = !stream.activeFence && state.refs.length > 0
+      ? reconcileCreatedThreadDirectiveIds(raw, state.refs)
+      : raw;
+    const emitted: JsonObject = { ...stream.templateEvent, [stream.textKey]: reconciled };
+    stream.buffer = '';
+    stream.templateEvent = null;
+    return emitted;
+  }
+
+  private flushSessionStreams(state: LiveSessionDirectiveState): JsonObject[] {
+    const out: JsonObject[] = [];
+    for (const msgKey of state.streams.keys()) {
+      const flushed = this.flushStream(state, msgKey);
+      if (flushed) out.push(flushed);
+    }
+    return out;
+  }
+
+  observe(event: JsonObject): JsonObject[] {
+    const type = string(event.type);
+    const sessionKey = string(event.sessionId) || '__default__';
+    const turnId = typeof event.turnId === 'string' && event.turnId.trim() ? event.turnId.trim() : null;
+    const existing = this.sessions.get(sessionKey);
+
+    const turnOpening = (type === 'stream_mode' && event.mode === 'requesting')
+      || (type === 'session_runtime_status' && event.source !== 'session' && event.status === 'active');
+    if (existing && (turnOpening || (turnId && existing.turnId && turnId !== existing.turnId))) {
+      const flushed = this.flushSessionStreams(existing);
+      this.sessions.delete(sessionKey);
+      if (turnId) this.stateFor(sessionKey).turnId = turnId;
+      return [...flushed, event];
+    }
+
+    if (type === 'tool_start') {
+      const state = this.stateFor(sessionKey);
+      if (turnId && !state.turnId) state.turnId = turnId;
+      const flushed = this.flushSessionStreams(state);
+      const toolCallId = string(event.toolCallId);
+      if (toolCallId) {
+        state.toolInputs.set(toolCallId, event.args ?? event.input);
+        if (state.toolInputs.size > 64) {
+          const oldest = state.toolInputs.keys().next().value;
+          if (oldest !== undefined) state.toolInputs.delete(oldest);
+        }
+      }
+      return [...flushed, event];
+    }
+
+    if (type === 'tool_end') {
+      const state = this.stateFor(sessionKey);
+      if (turnId && !state.turnId) state.turnId = turnId;
+      const toolCallId = string(event.toolCallId);
+      const rawInput = toolCallId ? state.toolInputs.get(toolCallId) : undefined;
+      if (toolCallId) state.toolInputs.delete(toolCallId);
+      const ref = extractAuthoritativeThreadRef(
+        event.toolName,
+        event.isError === true ? { isError: true } : event.content,
+        rawInput,
+      );
+      if (ref) state.refs.push(ref);
+      return [event];
+    }
+
+    if (type === 'text_delta') {
+      const state = existing;
+      if (!state || state.refs.length === 0) return [event];
+      if (turnId && !state.turnId) state.turnId = turnId;
+      const textKey: 'text' | 'delta' | 'content' | null = typeof event.text === 'string'
+        ? 'text'
+        : typeof event.delta === 'string'
+          ? 'delta'
+          : typeof event.content === 'string'
+            ? 'content'
+            : null;
+      if (!textKey) return [event];
+      const chunk = event[textKey] as string;
+      if (!chunk) return [event];
+
+      const msgKey = string(event.messageId) || `phase:${string(event.phase) || 'default'}`;
+      let stream = state.streams.get(msgKey);
+      if (!stream) {
+        stream = { atLineStart: true, lineSoFar: '', buffer: '', textKey, templateEvent: null, activeFence: null };
+        state.streams.set(msgKey, stream);
+      }
+
+      let emitText = '';
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nlIdx = chunk.indexOf('\n', offset);
+        const hasNewline = nlIdx !== -1;
+        const segment = hasNewline ? chunk.slice(offset, nlIdx) : chunk.slice(offset);
+        offset = hasNewline ? nlIdx + 1 : chunk.length;
+
+        if (stream.buffer || stream.atLineStart) {
+          const combined = stream.buffer + segment;
+          if (hasNewline) {
+            const rawLine = combined;
+            const cr = rawLine.endsWith('\r') ? '\r' : '';
+            const body = cr ? rawLine.slice(0, -1) : rawLine;
+            const fullLineForFence = stream.lineSoFar + body;
+            const outLine = !stream.activeFence && body.includes(CREATED_THREAD_PREFIX)
+              ? reconcileCreatedThreadDirectiveIds(body, state.refs)
+              : body;
+            emitText += outLine + cr + '\n';
+            stream.activeFence = updateFenceState(stream.activeFence, fullLineForFence);
+            stream.buffer = '';
+            stream.templateEvent = null;
+            stream.lineSoFar = '';
+            stream.atLineStart = true;
+          } else if (!stream.activeFence && couldBeDirectiveLinePrefix(combined)) {
+            stream.buffer = combined;
+            stream.textKey = textKey;
+            stream.templateEvent = event;
+            stream.atLineStart = false;
+          } else {
+            emitText += combined;
+            stream.lineSoFar += combined;
+            stream.buffer = '';
+            stream.templateEvent = null;
+            stream.atLineStart = false;
+          }
+        } else {
+          if (hasNewline) {
+            const cr = segment.endsWith('\r') ? '\r' : '';
+            const body = cr ? segment.slice(0, -1) : segment;
+            emitText += segment + '\n';
+            stream.activeFence = updateFenceState(stream.activeFence, stream.lineSoFar + body);
+            stream.lineSoFar = '';
+            stream.atLineStart = true;
+          } else {
+            emitText += segment;
+            stream.lineSoFar += segment;
+          }
+        }
+      }
+
+      if (!emitText) return [];
+      return [{ ...event, [textKey]: emitText }];
+    }
+
+    if (type === 'message_complete') {
+      if (!existing) return [event];
+      const msgKey = string(event.messageId) || `phase:${string(event.phase) || 'default'}`;
+      const flushed = this.flushStream(existing, msgKey);
+      existing.streams.delete(msgKey);
+      let nextEvent = event;
+      if (existing.refs.length > 0 && typeof event.text === 'string' && event.text.includes(CREATED_THREAD_PREFIX)) {
+        const reconciled = reconcileCreatedThreadDirectiveIds(event.text, existing.refs);
+        if (reconciled !== event.text) nextEvent = { ...event, text: reconciled };
+      }
+      return flushed ? [flushed, nextEvent] : [nextEvent];
+    }
+
+    const settled = type === 'done' || type === 'interrupted' || (type === 'api_error' && event.terminal === true);
+    if (settled) {
+      if (!existing) return [event];
+      const flushed = this.flushSessionStreams(existing);
+      this.sessions.delete(sessionKey);
+      return [...flushed, event];
+    }
+
+    return [event];
+  }
+
+  flushAll(): JsonObject[] {
+    const out: JsonObject[] = [];
+    for (const state of this.sessions.values()) {
+      out.push(...this.flushSessionStreams(state));
+    }
+    this.sessions.clear();
+    return out;
+  }
+
+  clear(sessionId?: string): void {
+    if (sessionId) this.sessions.delete(sessionId);
+    else this.sessions.clear();
+  }
+}
+
 export function compactMobileEngineFrames(frames: JsonObject[]): JsonObject[] {
   const result: JsonObject[] = [];
+  const reconciler = new LiveCreatedThreadReconciler();
+  let lastEngineFrameTemplate: JsonObject | null = null;
   for (const frame of frames) {
     if (frame.type !== 'engine_event') {
       result.push(frame);
       continue;
     }
-    const compacted = compactMobileEngineEvent(object(frame.event));
+    lastEngineFrameTemplate = frame;
+    const rawEvent = object(frame.event);
+    for (const resolvedEvent of reconciler.observe(rawEvent)) {
+      const compacted = compactMobileEngineEvent(resolvedEvent);
+      if (compacted) {
+        result.push({ ...frame, event: compacted });
+      }
+    }
+  }
+  for (const trailingEvent of reconciler.flushAll()) {
+    const compacted = compactMobileEngineEvent(trailingEvent);
     if (compacted) {
-      result.push({ ...frame, event: compacted });
+      result.push({ ...(lastEngineFrameTemplate ?? { type: 'engine_event' }), event: compacted });
     }
   }
   return result;

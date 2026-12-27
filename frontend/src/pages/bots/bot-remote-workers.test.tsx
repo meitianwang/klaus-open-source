@@ -304,6 +304,21 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
       expect(enHtml).toContain('Completed')
       expect(enHtml).toContain('Failed')
       expect(enHtml).toContain('Stopped')
+
+      // Missing session/worker/item must not fabricate a "Completed" / "已完成" badge.
+      expect(resolveBotCardStatusBadge({})).toEqual({ kind: 'unknown', labelKey: '' })
+      expect(resolveBotCardStatusBadge({ hasSessionRecord: false })).toEqual({ kind: 'unknown', labelKey: '' })
+      expect(resolveBotCardStatusBadge({ hasSessionRecord: true })).toEqual({ kind: 'done', labelKey: 'bots_card_status_done' })
+
+      winAny().currentLang = 'zh'
+      const unknownZhHtml = renderBotCreatedThreadListHtml(['missing-session-404'])
+      expect(unknownZhHtml).toContain('data-bot-dispatched-thread-id="missing-session-404"')
+      expect(unknownZhHtml).not.toContain('已完成')
+
+      winAny().currentLang = 'en'
+      const unknownEnHtml = renderBotCreatedThreadListHtml(['missing-session-404'])
+      expect(unknownEnHtml).toContain('data-bot-dispatched-thread-id="missing-session-404"')
+      expect(unknownEnHtml).not.toContain('Completed')
     } finally {
       winAny().klaus.bots.activity = origActivity
       winAny().currentLang = origLang

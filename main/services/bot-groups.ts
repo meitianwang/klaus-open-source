@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import {
+  extractAuthoritativeThreadRef,
+  reconcileCreatedThreadDirectiveIds,
+  type AuthoritativeThreadRef,
+} from '../../contracts/created-thread-directive';
 import { presetRuntimePolicy, type RuntimePolicy } from '../../contracts/runtime-settings';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
@@ -193,6 +198,8 @@ interface ActiveMemberTurnExecution {
   chunksByMessageId: Map<string, string>;
   orderedMessageIds: string[];
   activities: BotGroupTurnActivity[];
+  toolInputsByCallId: Map<string, unknown>;
+  authoritativeThreads: AuthoritativeThreadRef[];
   timer?: NodeJS.Timeout;
   resolve: (outcome: { status: 'done' | 'stopped' | 'error'; error: string | null }) => void;
   promise: Promise<{ status: 'done' | 'stopped' | 'error'; error: string | null }>;
@@ -1949,6 +1956,8 @@ export class BotGroupsService {
       chunksByMessageId: new Map(),
       orderedMessageIds: [],
       activities: [],
+      toolInputsByCallId: new Map(),
+      authoritativeThreads: [],
       resolve: resolveTurn,
       promise,
     };
@@ -2132,6 +2141,7 @@ export class BotGroupsService {
         const toolCallId = string(ev?.toolCallId) || randomUUID();
         const toolName = string(ev?.toolName) || 'tool';
         const rawArgs = object(ev?.args) ?? object(ev?.input) ?? {};
+        active.toolInputsByCallId.set(toolCallId, rawArgs);
         const label = describeGroupToolActivity(toolName, rawArgs, this.deps.isChineseLocale());
         const existingIdx = active.activities.findIndex(a => a.id === toolCallId);
         const item: BotGroupTurnActivity = {
@@ -2154,6 +2164,14 @@ export class BotGroupsService {
         }
         const toolCallId = string(ev?.toolCallId);
         const toolName = string(ev?.toolName);
+        const rawInput = toolCallId ? active.toolInputsByCallId.get(toolCallId) : undefined;
+        if (toolCallId) active.toolInputsByCallId.delete(toolCallId);
+        const authRef = extractAuthoritativeThreadRef(
+          toolName,
+          ev?.isError === true ? { isError: true } : ev?.content,
+          rawInput,
+        );
+        if (authRef) active.authoritativeThreads.push(authRef);
         const status: 'done' | 'error' = ev?.isError === true ? 'error' : 'done';
         const match = (toolCallId ? active.activities.find(a => a.id === toolCallId) : undefined)
           ?? [...active.activities].reverse().find(a => a.status === 'running' && (!toolName || a.toolName === toolName));
@@ -2205,10 +2223,13 @@ export class BotGroupsService {
       .map(id => active.chunksByMessageId.get(id) ?? '')
       .filter(Boolean)
       .join('\n\n');
-    const createdThreadIds = extractCreatedThreadIds(joined);
-    const displayText = (finalClean ? isPassGroupReply(joined) : isStreamingPassPrefix(joined))
+    const reconciledJoined = active.authoritativeThreads.length > 0
+      ? reconcileCreatedThreadDirectiveIds(joined, active.authoritativeThreads)
+      : joined;
+    const createdThreadIds = extractCreatedThreadIds(reconciledJoined);
+    const displayText = (finalClean ? isPassGroupReply(reconciledJoined) : isStreamingPassPrefix(reconciledJoined))
       ? ''
-      : cleanReplyDisplayText(joined);
+      : cleanReplyDisplayText(reconciledJoined);
     const activities = active.activities.map(a =>
       finalClean && a.status === 'running'
         ? { ...a, status: 'done' as const, finishedAt: this.now() }
