@@ -36,7 +36,7 @@ import { mapChatEvents, projectEngineEvent, type ChatEvent } from '../main/ipc/p
 import { notificationToEvent, type ClientEvent } from '../main/engine/protocol';
 import type { Json } from '../main/ipc/contract';
 import { projectSessionHistory } from '../main/sessions/history';
-import { compactMobileEngineEvent, compactMobileToolResult } from '../main/services/mobile/transcript-compact';
+import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory, compactMobileToolResult, LiveCreatedThreadReconciler } from '../main/services/mobile/transcript-compact';
 
 const h = new Harness();
 
@@ -1254,6 +1254,90 @@ h.test('engine notifications suppress silent internal recovery telemetry and rou
       `actionable stream notice retained: ${message}`,
     );
   }
+});
+
+h.test('compactMobileHistory and LiveCreatedThreadReconciler reconcile same-turn mistyped ::created-thread UUIDs without mutating unrelated refs', () => {
+  const realId = 'c3f1c9aa-548a-462b-8872-9be4afbc9c9f';
+  const typoId = 'c3f1c9aa-548a-462b-8872-9be4afbc9d8f';
+  const unrelatedId = '11111111-2222-4333-8444-555555555555';
+
+  const compacted = compactMobileHistory({
+    messages: [
+      { id: 'u1', role: 'user', turnId: 't1', text: 'Dispatch worker', timestamp: 1 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        turnId: 't1',
+        text: `Started worker.\n\n::created-thread{threadId="${typoId}"}`,
+        contentBlocks: [
+          {
+            type: 'tool_use',
+            id: 'tc-1',
+            name: 'create_thread',
+            input: { prompt: 'do work' },
+            __result: {
+              content: JSON.stringify({ ok: true, threadId: realId, hostId: 'remote-mac' }),
+            },
+          },
+          {
+            type: 'text',
+            text: `Started worker.\n\n::created-thread{threadId="${typoId}"}`,
+          },
+        ],
+        timestamp: 2,
+      },
+      { id: 'u2', role: 'user', turnId: 't2', text: 'Reference earlier chat', timestamp: 3 },
+      {
+        id: 'a2',
+        role: 'assistant',
+        turnId: 't2',
+        text: `::created-thread{threadId="${unrelatedId}"}`,
+        timestamp: 4,
+      },
+    ],
+    turnStatuses: {},
+    turnDurations: {},
+  });
+  const messages = compacted.messages as Array<Record<string, Json>>;
+  const assistant1 = messages[1]!;
+  assertEqual(assistant1.text, `Started worker.\n\n::created-thread{threadId="${realId}" hostId="remote-mac"}`, 'history text reconciled');
+  const blocks = assistant1.contentBlocks as Array<Record<string, Json>>;
+  const textBlock = blocks.find(b => b.type === 'text')!;
+  assertEqual(textBlock.text, `Started worker.\n\n::created-thread{threadId="${realId}" hostId="remote-mac"}`, 'history text block reconciled');
+  assertEqual(messages[3]!.text, `::created-thread{threadId="${unrelatedId}"}`, 'unrelated turn untouched');
+
+  // Streaming chunked text_delta frames reconcile across arbitrary splits without delaying ordinary prose.
+  const frames = compactMobileEngineFrames([
+    { type: 'engine_event', event: { type: 'tool_start', sessionId: 's1', turnId: 't1', toolCallId: 'c1', toolName: 'create_thread', args: { target: { hostId: 'remote-win' } } } },
+    { type: 'engine_event', event: { type: 'tool_end', sessionId: 's1', turnId: 't1', toolCallId: 'c1', toolName: 'create_thread', isError: false, content: JSON.stringify({ ok: true, threadId: realId }) } },
+    { type: 'engine_event', event: { type: 'text_delta', sessionId: 's1', turnId: 't1', messageId: 'm1', text: 'All set.\n::created-' } },
+    { type: 'engine_event', event: { type: 'text_delta', sessionId: 's1', turnId: 't1', messageId: 'm1', text: `thread{threadId="${typoId}"}` } },
+    { type: 'engine_event', event: { type: 'message_complete', sessionId: 's1', turnId: 't1', messageId: 'm1', text: `All set.\n::created-thread{threadId="${typoId}"}` } },
+    { type: 'engine_event', event: { type: 'done', sessionId: 's1', turnId: 't1' } },
+  ]);
+  const deltas = frames
+    .map(f => f.event as Record<string, Json>)
+    .filter(ev => ev.type === 'text_delta')
+    .map(ev => String(ev.text ?? ''))
+    .join('');
+  assertEqual(deltas, `All set.\n::created-thread{threadId="${realId}" hostId="remote-win"}`, 'chunked stream deltas reconciled');
+  const complete = frames.map(f => f.event as Record<string, Json>).find(ev => ev.type === 'message_complete')!;
+  assertEqual(complete.text, `All set.\n::created-thread{threadId="${realId}" hostId="remote-win"}`, 'message_complete reconciled');
+
+  // Unrelated prose emits immediately with zero buffering, and fenced blocks stay untouched.
+  const live = new LiveCreatedThreadReconciler();
+  live.observe({ type: 'tool_end', sessionId: 's2', turnId: 't1', toolCallId: 'c1', toolName: 'create_thread', isError: false, content: JSON.stringify({ ok: true, threadId: realId }) });
+  const proseOut = live.observe({ type: 'text_delta', sessionId: 's2', turnId: 't1', messageId: 'm1', text: 'Hello world' });
+  assertEqual(proseOut.length, 1, 'ordinary prose emits immediately');
+  assertEqual(proseOut[0]!.text, 'Hello world', 'ordinary prose unchanged');
+  const fenceOut = live.observe({
+    type: 'text_delta',
+    sessionId: 's2',
+    turnId: 't1',
+    messageId: 'm1',
+    text: `\n\`\`\`\n::created-thread{threadId="${typoId}"}\n\`\`\`\n`,
+  });
+  assertEqual(fenceOut[0]!.text, `\n\`\`\`\n::created-thread{threadId="${typoId}"}\n\`\`\`\n`, 'fenced directive untouched in live stream');
 });
 
 // Drain the queue, then report.

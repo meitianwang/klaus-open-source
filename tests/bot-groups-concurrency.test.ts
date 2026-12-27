@@ -438,3 +438,83 @@ test('BotGroupsService preserves quotes across reloads, excludes quotes from @Bo
   });
 });
 
+test('BotGroupsService reconciles mistyped ::created-thread UUIDs against same-turn create_thread tool results', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const realId = 'c3f1c9aa-548a-462b-8872-9be4afbc9c9f';
+    const typoId = 'c3f1c9aa-548a-462b-8872-9be4afbc9d8f';
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() { return { id: `home-reconcile-${++seq}` }; },
+        async rename() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() { return { ok: true, route: 'turn', archived: false, overridesApplied: false }; },
+      },
+    });
+    const { bot: botA } = await bots.create({ name: 'Worker Lead', tone: 'cobalt', glyph: 'code' });
+    const { bot: botB } = await bots.create({ name: 'Reviewer', tone: 'reef', glyph: 'radar' });
+
+    let groups!: BotGroupsService;
+    groups = new BotGroupsService({
+      configRoot,
+      listBots: () => bots.list().bots,
+      getBot: id => bots.get(id),
+      registerCoordinatorSession: (sessionId, botId) => bots.registerCoordinatorSession(sessionId, botId),
+      async newSession() { return { id: `grp-reconcile-${++seq}` }; },
+      async send(sessionId) {
+        setTimeout(() => {
+          groups.observeChatEvents([
+            {
+              type: 'tool_start',
+              sessionId,
+              toolCallId: 'tc-create-1',
+              toolName: 'create_thread',
+              args: { prompt: 'Run fix' },
+            },
+            {
+              type: 'tool_end',
+              sessionId,
+              toolCallId: 'tc-create-1',
+              toolName: 'create_thread',
+              isError: false,
+              content: JSON.stringify({ ok: true, threadId: realId, hostId: 'local' }),
+            },
+            {
+              type: 'text_delta',
+              sessionId,
+              messageId: 'm-1',
+              text: `Dispatched fix.\n\n::created-thread{threadId="${typoId}"}`,
+            },
+            { type: 'done', sessionId },
+          ]);
+        }, 5);
+        return { ok: true };
+      },
+      async interrupt() { return { ok: true }; },
+      async retireSession() { return { ok: true }; },
+      isChineseLocale: () => false,
+      isViewingGroup: () => true,
+      emitGroupEvent: () => {},
+    });
+
+    const { group } = await groups.create({
+      name: 'Reconcile Room',
+      botIds: [botA.id, botB.id],
+      replyMode: { kind: 'bot', botId: botA.id },
+    });
+    await groups.sendMessage({ groupId: group.id, text: 'Please dispatch a worker' });
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    const room = groups.getRoom({ id: group.id });
+    const turn = room.messages[0]?.turns[0];
+    assert.ok(turn, 'group turn recorded');
+    assert.equal(turn.status, 'done');
+    assert.deepEqual(turn.createdThreadIds, [realId]);
+
+    await groups.close();
+    await bots.close();
+  });
+});
+

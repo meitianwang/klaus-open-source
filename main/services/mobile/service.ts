@@ -39,7 +39,7 @@ import { FOLLOW_UP_MODE_KEY, followUpMode, followUpPayload, uploadFollowUpMedia,
 import { COMPOSER_PREDICTIONS_ACCEPTED_KEY, COMPOSER_PREDICTIONS_ENABLED_KEY, type ComposerPredictions } from '../composer-predictions';
 import type { DraftPolishInput, DraftPolishService, DraftPolishTokenHint } from '../draft-polish';
 import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
-import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory } from './transcript-compact';
+import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory, LiveCreatedThreadReconciler } from './transcript-compact';
 
 export interface MobileThreadContext {
   accountId: string; localHostId: string; signal: AbortSignal; owner: MobileEngineOwner; assertCurrent(): void;
@@ -134,6 +134,7 @@ export class MobileBridgeService {
   private readonly settings: MobileSettingsStore;
   private readonly mutations = new SerialMutations();
   private readonly taskStreams: MobileTaskStreams;
+  private readonly liveDirectiveReconciler = new LiveCreatedThreadReconciler();
   private readonly hydration = new MobileHydrationQueue();
   private run?: Run;
   private closed = false;
@@ -579,14 +580,14 @@ export class MobileBridgeService {
     await Promise.all(peers); await listener;
     await new Promise<void>(resolve => run.ws.close(() => resolve()));
     while (run.jobs.size) await Promise.allSettled([...run.jobs]);
-    run.recent.clear(); await run.deliveries.close(); this.taskStreams.reset();
+    run.recent.clear(); await run.deliveries.close(); this.taskStreams.reset(); this.liveDirectiveReconciler.clear();
   }
   private track(run: Run, promise: Promise<unknown>): void { run.jobs.add(promise); void promise.catch(() => {}).finally(() => run.jobs.delete(promise)); }
   private owner(): MobileEngineOwner {
     const owner = this.deps.engineOwner(); if (!owner) throw new MobileError(503, 'engine_unavailable', 'Desktop engine is unavailable');
     if (!sameOwner(this.observedOwner, owner)) {
       if (this.observedOwner) {
-        this.taskStreams.reset(); this.run?.catalog?.invalidate();
+        this.taskStreams.reset(); this.liveDirectiveReconciler.clear(); this.run?.catalog?.invalidate();
         if (this.run) void this.deps.composerPredictions?.detachOwner(this.run.livePredictionOwnerId).catch(() => {});
         for (const peer of this.run?.peers ?? []) {
           void this.deps.composerPredictions?.detachOwner(peer.predictionOwnerId).catch(() => {});
@@ -3488,16 +3489,19 @@ export class MobileBridgeService {
       }
     }
     const run = this.run; if (!run) return;
-    const compactedEvent = compactMobileEngineEvent(event);
-    if (compactedEvent) {
+    const resolvedEvents = this.liveDirectiveReconciler.observe(event);
+    for (const resolvedEvent of resolvedEvents) {
+      const resolvedType = string(resolvedEvent.type);
+      const compactedEvent = compactMobileEngineEvent(resolvedEvent);
+      if (!compactedEvent) continue;
       let broadcastEvent = compactedEvent;
-      if (id && (type === 'done' || (type === 'api_error' && event.terminal === true) || type === 'auth_required')) {
-        const noticeKind: MobilePushKind = type === 'done' ? 'done' : 'failed';
-        const turnId = nonempty(event.turnId);
+      if (id && (resolvedType === 'done' || (resolvedType === 'api_error' && resolvedEvent.terminal === true) || resolvedType === 'auth_required')) {
+        const noticeKind: MobilePushKind = resolvedType === 'done' ? 'done' : 'failed';
+        const turnId = nonempty(resolvedEvent.turnId);
         const eventId = turnId ? `${noticeKind}:${id}:${turnId}` : undefined;
-        const suppressNotification = (type !== 'auth_required' && event.suppressNotification === true)
+        const suppressNotification = (resolvedType !== 'auth_required' && resolvedEvent.suppressNotification === true)
           || (eventId !== undefined && this.suppressedNotices.has(eventId))
-          || this.shouldSuppressPushNotice(id, noticeKind, { authFailed: type === 'auth_required', ...(turnId ? { turnId } : {}) });
+          || this.shouldSuppressPushNotice(id, noticeKind, { authFailed: resolvedType === 'auth_required', ...(turnId ? { turnId } : {}) });
         if (suppressNotification) {
           broadcastEvent = { ...compactedEvent, suppressNotification: true };
         }

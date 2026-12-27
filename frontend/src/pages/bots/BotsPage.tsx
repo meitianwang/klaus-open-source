@@ -611,13 +611,17 @@ export function BotInlineDispatchedCard({
   const ownerBot = findBotByHomeSessionId(botSessionId) ?? findBotById(snap.activeBotId)
   const item = snap.dispatchedSessions.find(row => row.id === sessionKey)
     ?? (!parsed.isRemote ? snap.dispatchedSessions.find(row => row.id === threadId) : undefined)
+  const known = (typeof window !== 'undefined'
+    ? ((window as any).getKnownSessionInfo?.(sessionKey) ?? (!parsed.isRemote ? (window as any).getKnownSessionInfo?.(threadId) : null))
+    : null) || null
   const linkedItem = findLinkedItemForDispatchedSession(sessionKey, snap)
     ?? (!parsed.isRemote ? findLinkedItemForDispatchedSession(threadId, snap) : null)
   const trackedWorker = findTrackedWorkerForDispatchedSession(sessionKey, snap)
     ?? (!parsed.isRemote ? findTrackedWorkerForDispatchedSession(threadId, snap) : null)
   const statusBadge = resolveBotCardStatusBadge({
     waiting: Boolean(item?.waiting),
-    working: Boolean(item?.working),
+    working: Boolean(item?.working ?? known?.isWorking),
+    hasSessionRecord: Boolean(item || known),
     linkedItem,
     trackedWorker,
   })
@@ -625,9 +629,9 @@ export function BotInlineDispatchedCard({
   const resolvedHostId = parsed.isRemote ? parsed.hostId : (item?.hostId && isRemoteWorkerHostId(item.hostId) ? item.hostId : null)
   const hostLabel = resolvedHostId ? (item?.hostName || resolvedHostId) : null
 
-  const title = item?.title || t('bots_card_enter_session')
+  const title = item?.title || (typeof known?.title === 'string' && known.title.trim() ? known.title.trim() : '') || t('bots_card_enter_session')
   const projectLabel = item?.projectName || t('bots_card_regular_chat')
-  const statusLabel = t(statusBadge.labelKey)
+  const statusLabel = statusBadge.labelKey ? t(statusBadge.labelKey) : ''
   const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
     ? styles.statusWaiting
     : statusBadge.kind === 'working'
@@ -641,7 +645,9 @@ export function BotInlineDispatchedCard({
       <div className={styles.taskMain}>
         <div className={styles.taskTitleLine}>
           <span className={styles.taskTitle}>{title}</span>
-          <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
+          {statusBadge.kind !== 'unknown' && (
+            <span className={`${styles.statusBadge} ${statusCls}`}>{statusLabel}</span>
+          )}
         </div>
         <div className={styles.taskSubline}>
           {hostLabel && (
@@ -726,11 +732,12 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
     const statusBadge = resolveBotCardStatusBadge({
       waiting,
       working,
+      hasSessionRecord: Boolean(item || known),
       linkedItem,
       trackedWorker,
     })
     const isRateWaiting = statusBadge.kind === 'rate_waiting'
-    const statusLabel = tGlobal(statusBadge.labelKey)
+    const statusLabel = statusBadge.labelKey ? tGlobal(statusBadge.labelKey) : ''
     const statusCls = statusBadge.kind === 'waiting' || statusBadge.kind === 'rate_waiting'
       ? styles.statusWaiting
       : statusBadge.kind === 'working'
@@ -743,11 +750,14 @@ export function renderBotCreatedThreadListHtml(entries: readonly (string | { thr
     const hostPrefixHtml = hostLabel
       ? `<span>${escapeBotCardHtml(hostLabel)}${item?.remoteOffline ? ` (${escapeBotCardHtml(tGlobal('bots_remote_host_offline'))})` : ''} · </span>`
       : ''
+    const statusBadgeHtml = statusBadge.kind !== 'unknown'
+      ? `<span class="${styles.statusBadge} ${statusCls}">${escapeBotCardHtml(statusLabel)}</span>`
+      : ''
     return `<div class="${styles.inlineTaskCard}" data-bot-dispatched-thread-id="${escapeBotCardHtml(sessionKey)}">`
       + `<div class="${styles.taskMain}">`
       + `<div class="${styles.taskTitleLine}">`
       + `<span class="${styles.taskTitle}">${escapeBotCardHtml(title)}</span>`
-      + `<span class="${styles.statusBadge} ${statusCls}">${escapeBotCardHtml(statusLabel)}</span>`
+      + statusBadgeHtml
       + `</div>`
       + `<div class="${styles.taskSubline}">`
       + hostPrefixHtml

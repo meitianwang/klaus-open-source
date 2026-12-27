@@ -1113,10 +1113,12 @@ export type BotCardStatusBadgeKind =
   | 'failed'
   | 'stopped'
   | 'done'
+  | 'unknown'
 
 export function resolveBotCardStatusBadge(input: {
   waiting?: boolean
   working?: boolean
+  hasSessionRecord?: boolean
   linkedItem?: Pick<BotItem, 'status' | 'needsYouReason'> | null
   trackedWorker?: Pick<BotTrackedWorkerSummary, 'status' | 'usageLimitResetAt'> | null
   nowMs?: number
@@ -1150,6 +1152,9 @@ export function resolveBotCardStatusBadge(input: {
   }
   if (input.trackedWorker?.status === 'stopped' || input.linkedItem?.status === 'canceled' || workerRateLimitExpired) {
     return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
+  }
+  if (!input.trackedWorker && !input.linkedItem && input.hasSessionRecord !== true) {
+    return { kind: 'unknown', labelKey: '' }
   }
   return { kind: 'done', labelKey: 'bots_card_status_done' }
 }

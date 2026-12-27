@@ -52,7 +52,12 @@ import { isCyberPolicyRefusal, isInternalTurnInterruption, isSafetyPolicyRefusal
 import { useAsyncMarkdownHtml } from '../markdown-async'
 import { StreamingHtml } from '../../components/StreamingHtml'
 import { renderMarkdownHtml, stripMarkdownImagesForPaths, collectMarkdownImagePaths, collectReportedPaths, resolveRelativeImagePaths, collectImageSourceAliases } from '../markdown'
-import { parseCreatedThreadDirective } from '../../../../contracts/created-thread-directive'
+import {
+  extractAuthoritativeThreadRef,
+  parseCreatedThreadDirective,
+  reconcileCreatedThreadDirectiveIds,
+  type AuthoritativeThreadRef,
+} from '../../../../contracts/created-thread-directive'
 import { InlineVisualizationHtml, stripInlineVisLines } from './inline-visualization'
 import type { InlineVisFragment } from '../../../../contracts/inline-visualization'
 import { parseDelegationEnvelope, findEmbeddedDelegationEnvelopes, extractToolResultDelegations, encodeDelegationEnvelope, delegationDisplayAttachments, initialDelegationMetadata, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, stripTrailingHostSystemReminders, type DelegationEnvelope } from '../../../../contracts/thread-delegation'
@@ -1781,11 +1786,40 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
   const units: Unit[] = []
   const reportSources = new Map<string, string>()
   const completedGoals = new Set<string>()
+  const authoritativeThreadsByTurn = new Map<string, AuthoritativeThreadRef[]>()
+  const unitTurnKeys = new WeakMap<Unit, string>()
+  let implicitTurn = 0
   let seenUserInput = false
   const msgTurnId = (msg: any) => (typeof msg.turnId === 'string' && msg.turnId) ? msg.turnId : undefined
+  visible.forEach(msg => {
+    const tid = msgTurnId(msg)
+    if (!tid && msg.role === 'user' && !isBotWorkerWakeupMessage(msg.text, msg.localRender)) {
+      implicitTurn += 1
+    }
+    const turnKey = tid ? `turn:${tid}` : `implicit:${implicitTurn}`
+    if (msg.role === 'assistant' && Array.isArray(msg.contentBlocks)) {
+      for (const block of msg.contentBlocks) {
+        if (!block || (block.type !== 'tool_use' && block.type !== 'server_tool_use')) continue
+        const ref = extractAuthoritativeThreadRef(block.name, block.__result, block.input ?? block.parameters)
+        if (!ref) continue
+        const list = authoritativeThreadsByTurn.get(turnKey)
+        if (list) list.push(ref)
+        else authoritativeThreadsByTurn.set(turnKey, [ref])
+      }
+    }
+  })
+  implicitTurn = 0
   visible.forEach((msg, index) => {
     const base = (msg.role === 'user' ? clientMessageId(msg) : undefined) || msg.uuid || `i-${index}`
     const tid = msgTurnId(msg)
+    if (!tid && msg.role === 'user' && !isBotWorkerWakeupMessage(msg.text, msg.localRender)) {
+      implicitTurn += 1
+    }
+    const turnKey = tid ? `turn:${tid}` : `implicit:${implicitTurn}`
+    const pushUnit = (unit: Unit) => {
+      unitTurnKeys.set(unit, turnKey)
+      units.push(unit)
+    }
     if (msg.kind === 'approval-review') { const review = approvalReview(msg.approvalReview); if (review) units.push({ type: 'approval-review', key: `review:${review.reviewId}`, msg, approvalReview: review, turnId: review.turnId }); return }
     if (msg.kind === 'agent-event' && msg.agentEvent) { units.push({ type: 'agent-event', key: base, msg, agentEvent: msg.agentEvent, turnId: tid }); return }
     // Received agent communication is model context, not a conversation message.
@@ -1873,7 +1907,7 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
         }
         const occurrence = segment.messageId ? occurrences.get(segment.messageId) || 0 : 0
         if (segment.messageId) occurrences.set(segment.messageId, occurrence + 1)
-        units.push({
+        pushUnit({
           type: segment.kind, key: segment.messageId ? `message:${segment.messageId}${occurrence ? `:segment:${occurrence}` : ''}` : `${base}-s${si}`, segment,
           msg,
           ...(segment.kind === 'ask-user' ? { block: segment.block } : {}),
@@ -1902,12 +1936,26 @@ export function unitsFromMessages(visible: any[], legacyCreator?: string): Unit[
       })
       return
     }
-    units.push({
+    pushUnit({
       type: 'text', key: base, msg, segment: { kind: 'text', text: msg.text || '',
         ...(msg.phase === 'commentary' || msg.phase === 'partial_answer' || msg.phase === 'final_answer' ? { phase: msg.phase } : {}) },
       ts: msg.timestamp, turnId: tid, isFinalReply: (msg.isFinalReply === true || msg.phase === 'final_answer'),
     })
   })
+  // Reconcile mistyped `::created-thread` directive IDs against authoritative
+  // same-turn thread tool results before rendering navigation cards.
+  if (authoritativeThreadsByTurn.size > 0) {
+    for (const unit of units) {
+      if (unit.type !== 'text' || unit.msg?.role !== 'assistant' || !unit.segment?.text) continue
+      const key = unitTurnKeys.get(unit)
+      const refs = key ? authoritativeThreadsByTurn.get(key) : undefined
+      if (!refs?.length) continue
+      const reconciled = reconcileCreatedThreadDirectiveIds(unit.segment.text, refs)
+      if (reconciled !== unit.segment.text) {
+        unit.segment = { ...unit.segment, text: reconciled }
+      }
+    }
+  }
   // The source is a host-owned relationship even if the summary omitted its navigation card.
   for (let i = units.length - 1; reportSources.size && i >= 0; i--) {
     const answer = units[i]
@@ -5139,7 +5187,7 @@ function LiveDelegationView({ delegation, sessionId }: { delegation: DelegationE
   )
 }
 
-export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAliases, isLastText, endResourceTurn }: {
+export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAliases, isLastText, endResourceTurn, authoritativeThreads }: {
   unit: Extract<LiveUnit, { type: 'live-text' }>
   sessionId: string
   unitProps: UnitProps
@@ -5147,10 +5195,15 @@ export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAlia
   mediaAliases?: ReadonlyMap<string, string>
   isLastText: boolean
   endResourceTurn?: { turnId: string; status: string } | null
+  authoritativeThreads?: readonly AuthoritativeThreadRef[]
 }) {
+  // Reconcile same-turn `::created-thread` directives before rendering cards or images.
+  const reconciledText = authoritativeThreads?.length
+    ? reconcileCreatedThreadDirectiveIds(unit.text, authoritativeThreads)
+    : unit.text
   // Resolve tool-generated media before rendering the last live answer.
-  const resolved = isLastText && mediaPaths.size > 0 ? resolveRelativeImagePaths(unit.text, mediaPaths, mediaAliases) : unit.text
-  const source = isLastText || mediaPaths.size === 0 ? resolved : stripMarkdownImagesForPaths(unit.text, mediaPaths)
+  const resolved = isLastText && mediaPaths.size > 0 ? resolveRelativeImagePaths(reconciledText, mediaPaths, mediaAliases) : reconciledText
+  const source = isLastText || mediaPaths.size === 0 ? resolved : stripMarkdownImagesForPaths(reconciledText, mediaPaths)
   const cwd = unit.cwd
   const { projected, present } = useTurnEndResources(sessionId, isLastText && !unit.streaming && !unitProps.readOnly ? endResourceTurn : null, source, unit.cwd ?? null)
   const display = useMemo(() => stripEndResourceLinkLines(source, endResourceFilePaths(present), cwd), [source, present, cwd])
@@ -5180,7 +5233,7 @@ export function LiveTextView({ unit, sessionId, unitProps, mediaPaths, mediaAlia
   return unit.friendFollowUp ? <FriendFollowUp text={source} streaming={unit.streaming}>{bubble}</FriendFollowUp> : bubble
 }
 
-const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitProps, mediaPaths, mediaAliases, figurePaths, isLastText, endResourceTurn, turnInterrupted, expandedToolIds, onToggleTool }: {
+const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitProps, mediaPaths, mediaAliases, figurePaths, isLastText, endResourceTurn, authoritativeThreads, turnInterrupted, expandedToolIds, onToggleTool }: {
   unit: LiveUnit
   tools: Record<string, ToolCardState>
   sessionId: string
@@ -5193,6 +5246,7 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
   figurePaths: ReadonlySet<string>
   isLastText: boolean
   endResourceTurn?: { turnId: string; status: string } | null
+  authoritativeThreads?: readonly AuthoritativeThreadRef[]
   // The live Turn ended because the user stopped it; subagent rows must settle.
   turnInterrupted: boolean
   expandedToolIds: ReadonlySet<string>
@@ -5268,7 +5322,8 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
     )
   }
   if (unit.type === 'live-text') return <LiveTextView unit={unit} sessionId={sessionId} unitProps={unitProps}
-    mediaPaths={mediaPaths} mediaAliases={mediaAliases} isLastText={isLastText} endResourceTurn={endResourceTurn} />
+    mediaPaths={mediaPaths} mediaAliases={mediaAliases} isLastText={isLastText} endResourceTurn={endResourceTurn}
+    authoritativeThreads={authoritativeThreads} />
   if (unit.type === 'live-turn-status') {
     return <TurnTerminalStatus startedAt={unit.startedAt} finishedAt={unit.finishedAt} />
   }
@@ -5360,12 +5415,19 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
     return true
   }
   if (next.unit.type === 'live-text') {
+    const prevRefs = prev.authoritativeThreads
+    const nextRefs = next.authoritativeThreads
+    const refsEqual = prevRefs === nextRefs
+      || ((prevRefs?.length ?? 0) === (nextRefs?.length ?? 0)
+        && (prevRefs ?? []).every((ref, idx) =>
+          ref.threadId === nextRefs?.[idx]?.threadId && ref.hostId === nextRefs?.[idx]?.hostId))
     return (
       prev.isLastText === next.isLastText &&
       prev.mediaPaths === next.mediaPaths &&
       prev.mediaAliases === next.mediaAliases &&
       prev.endResourceTurn?.turnId === next.endResourceTurn?.turnId &&
-      prev.endResourceTurn?.status === next.endResourceTurn?.status
+      prev.endResourceTurn?.status === next.endResourceTurn?.status &&
+      refsEqual
     )
   }
   return true
@@ -5693,6 +5755,7 @@ type LiveActivityRenderProps = {
    *  block), which the folded tool cards must not render a second time. */
   figurePaths: ReadonlySet<string>
   endResourceTurn?: { turnId: string; status: string } | null
+  authoritativeThreads?: readonly AuthoritativeThreadRef[]
   lastLiveText: Extract<LiveUnit, { type: 'live-text' }> | null
   turnInterrupted: boolean
   turnKey: string
@@ -5710,7 +5773,7 @@ function LiveActivityNodeView({ node, ...props }: LiveActivityRenderProps & { no
   if (node.kind === 'work-divider') return <TurnWorkDivider startedAtMs={node.startedAtMs} completedAtMs={node.completedAtMs} />
   if (node.kind === 'unit') return <LiveUnitView unit={node.unit} tools={props.tools} sessionId={props.sessionId} unitProps={props.unitProps}
     mediaPaths={props.mediaPaths} mediaAliases={props.mediaAliases} figurePaths={props.figurePaths} isLastText={isFinalLiveText(node.unit, props.lastLiveText)}
-    endResourceTurn={props.endResourceTurn} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} />
+    endResourceTurn={props.endResourceTurn} authoritativeThreads={props.authoritativeThreads} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} />
   const foldKey = node.kind === 'activity' ? `activity:${props.turnKey}:${node.key}` : `turn:${props.turnKey}`
   const nodeInterrupted = node.kind === 'turn' && !!(node.interrupted || props.turnInterrupted && !node.running)
   const open = node.kind === 'activity' ? activityCollapseState(node.mode, props.collapseOverrides[foldKey]).open
@@ -5727,7 +5790,7 @@ function LiveActivityNodeView({ node, ...props }: LiveActivityRenderProps & { no
   return <ActivityDisclosure enabled={node.mode === 'summary'} open={open} onToggle={() => props.onToggleFold(foldKey, open)} label={label}
     renderChildren={() => node.units.map(unit => <LiveUnitView unit={unit} tools={props.tools} sessionId={props.sessionId} unitProps={props.unitProps}
       mediaPaths={props.mediaPaths} mediaAliases={props.mediaAliases} figurePaths={props.figurePaths} isLastText={isFinalLiveText(unit, props.lastLiveText)}
-      endResourceTurn={props.endResourceTurn} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} key={unit.key} />)} />
+      endResourceTurn={props.endResourceTurn} authoritativeThreads={props.authoritativeThreads} turnInterrupted={props.turnInterrupted} expandedToolIds={props.expandedToolIds} onToggleTool={props.onToggleTool} key={unit.key} />)} />
 }
 
 // Keep the section parent stable before final text, during folding, and after
@@ -6244,11 +6307,16 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
     // tools produced them, so a turn that made three covers reads as a sequence.
     const produced: string[] = []
     let images: Set<string> | null = null
+    const authoritativeThreads: AuthoritativeThreadRef[] = []
     const liveToolSamples: Array<{ toolName: string; args?: unknown; isError?: boolean; outputText?: string; media?: ReadonlyArray<{ path?: string; sourcePath?: string }> }> = []
     for (const unit of units) if (unit.type === 'live-tools') {
       for (const id of unit.order) {
         const card = tools[id]
         if (!card) continue
+        if (card.status !== 'error' && card.content) {
+          const authRef = extractAuthoritativeThreadRef(card.toolName, card.content, card.args)
+          if (authRef) authoritativeThreads.push(authRef)
+        }
         if (card.media?.length || card.toolName) {
           liveToolSamples.push({
             toolName: card.toolName,
@@ -6287,7 +6355,7 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
     const figurePaths: ReadonlySet<string> = embedded.size === 0 && turnMedia.length === 0
       ? EMPTY_PATHS
       : new Set<string>([...embedded, ...turnMedia])
-    return { turnKey: owner, lastLiveText: final, endResourceTurn, mediaPaths: imagePaths, mediaAliases, durationMs: turnDurations[owner],
+    return { turnKey: owner, lastLiveText: final, endResourceTurn, authoritativeThreads: authoritativeThreads.length ? authoritativeThreads : undefined, mediaPaths: imagePaths, mediaAliases, durationMs: turnDurations[owner],
       turnMedia,
       // 已在别处呈现的图不在工具卡里再出一遍；没被汇报的图回到卡片，那是它唯一的呈现面。
       figurePaths,
