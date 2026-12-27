@@ -895,6 +895,9 @@ static CaptureOptions CaptureOptionsFromArgs(NSDictionary *args, BOOL jpeg) {
         if (x + w > 1.0005 || y + h > 1.0005) Fail(@"Crop region extends outside the captured window");
         opts.hasCrop = YES;
         opts.cropFraction = CGRectMake(x, y, fmin(w, 1.0 - x), fmin(h, 1.0 - y));
+        // Cropped observations always stay bounded to <= 1280 px; full-frame
+        // `imageDetail: "original"` remains the 2560 px escape hatch.
+        opts.maxDimension = fmin(opts.maxDimension, DefaultObservationMaxDimension);
     }
     return opts;
 }
@@ -1288,9 +1291,15 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     CGRect frame = target ? target.frame : CGRectZero;
     if (!target || CGRectIsEmpty(frame) || !WithinFrameTolerance(frame, bounds, 8, 8, 16, 16)) Fail(@"Approved capture window changed");
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
-    // When cropping, capture the source at native/original resolution so the
-    // cropped region preserves fine text detail up to options.maxDimension.
-    double captureLimit = options.hasCrop ? fmax(OriginalObservationMaxDimension, options.maxDimension) : options.maxDimension;
+    // Cap cropped observations at <= 1280 px (`DefaultObservationMaxDimension`)
+    // while capturing just enough native source resolution for small regions;
+    // full-frame `imageDetail: "original"` keeps the 2560 px escape hatch.
+    double outputLimit = options.hasCrop
+        ? fmin(options.maxDimension, DefaultObservationMaxDimension)
+        : options.maxDimension;
+    double captureLimit = options.hasCrop
+        ? fmin(OriginalObservationMaxDimension, outputLimit / fmax(0.001, fmax(options.cropFraction.size.width, options.cropFraction.size.height)))
+        : outputLimit;
     double scale = fmin(2, captureLimit / fmax(frame.size.width, frame.size.height));
     SCStreamConfiguration *configuration = [SCStreamConfiguration new];
     configuration.width = (NSUInteger)fmax(1, floor(frame.size.width * scale)); configuration.height = (NSUInteger)fmax(1, floor(frame.size.height * scale));
@@ -1301,7 +1310,7 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     Screenshot *capture = [Screenshot new];
     capture.jpeg = jpeg;
     capture.jpegQuality = options.jpegQuality;
-    capture.maxDimension = options.maxDimension;
+    capture.maxDimension = outputLimit;
     capture.hasCrop = options.hasCrop;
     capture.cropFraction = options.cropFraction;
     capture.width = configuration.width;
