@@ -25,6 +25,7 @@ import {
 } from '../services/computer-use/fast-track';
 import {
   ComputerUseQuotaGuard,
+  hasSameSourceAlternateAccountInSnapshot,
   type QuotaGuardNoticeEvent,
   type QuotaGuardPromptEvent,
 } from '../services/computer-use/quota-guard';
@@ -68,6 +69,8 @@ export interface ComputerUseRuntimeDependencies {
   onControlStateChange?(): void;
   /** Resolve the active session's model and vision capability for adaptive routing. */
   activeModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
+  /** Optional override for read-only same-source alternate account availability checks. */
+  hasSameSourceAlternateAccount?(source: string, rawUsage?: Json): Promise<boolean> | boolean;
   /** Read-only usage snapshot query across supported model sources. */
   queryUsage?(sessionId: string, options: { source: string; force?: boolean }): Promise<Json>;
   /** Configured custom model list for vision capability inspection. */
@@ -162,6 +165,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     desktopAvailable: process.platform === 'win32',
     escapeStopMessage: process.platform === 'win32' ? ESCAPE_STOP_MESSAGES.windows : ESCAPE_STOP_MESSAGES.macos,
     currentModelCapabilities: deps.activeModelCapabilities,
+    fastTrack,
     onLedgerEntry: entry => { actionLedger.record(entry); },
     onAutoUnlocked: (sessionId, turnId) => {
       // The screen just went from locked to unlocked by automation: guard it with
@@ -228,6 +232,23 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     activeModel: sessionId => deps.activeModelCapabilities?.(sessionId),
     queryUsage: (sessionId, options) => deps.queryUsage ? deps.queryUsage(sessionId, options) : Promise.resolve({}),
     customModels: deps.customModels,
+    hasSameSourceAlternateAccount: async (source, rawUsage) => {
+      if (deps.hasSameSourceAlternateAccount) {
+        return deps.hasSameSourceAlternateAccount(source, rawUsage);
+      }
+      if (rawUsage !== undefined) {
+        return hasSameSourceAlternateAccountInSnapshot(rawUsage);
+      }
+      if (!deps.queryUsage) return false;
+      const activeSession = resolveActiveControlSession();
+      if (!activeSession) return false;
+      try {
+        const snapshot = await deps.queryUsage(activeSession, { source });
+        return hasSameSourceAlternateAccountInSnapshot(snapshot);
+      } catch {
+        return false;
+      }
+    },
     pauseControl: (sessionId, turnId, message) => {
       const targetTurn = turnId ?? turns.get(sessionId) ?? connector.activeControlSummary(sessionId)?.turnId;
       if (targetTurn) {

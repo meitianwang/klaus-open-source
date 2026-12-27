@@ -10,6 +10,7 @@ import {
   type ComputerUseLedgerInput,
 } from './action-ledger';
 import { actionLabel, stateText } from './format';
+import type { AccessibilityScreeningResult, ComputerUseFastTrack } from './fast-track';
 import {
   buildFrameFingerprint,
   evaluateFrameGate,
@@ -121,6 +122,8 @@ export interface ComputerUseDependencies {
   currentModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
   /** Privacy-minimized local action ledger sink. */
   onLedgerEntry?(entry: ComputerUseLedgerInput): void;
+  /** Optional fast-track text/AX screening helper (`feature_models.computer_use_fast`). */
+  fastTrack?: Pick<ComputerUseFastTrack, 'configuredTarget' | 'screenAccessibilityTargets'>;
 }
 const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'select_text', 'scroll', 'drag', 'press_key', 'type_text', 'paste']);
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
@@ -915,13 +918,55 @@ export class ComputerUseConnector {
           const rulesPrefix = customRulesPrefixForOwner();
           const guidancePrefix = guidance === undefined ? '' : appGuidancePrefix(guidance);
           const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
+          let fastTrackResult: AccessibilityScreeningResult | undefined;
+          let fastTrackPrefix = '';
+          if (
+            name === 'get_app_state'
+            && this.deps.fastTrack?.configuredTarget()
+            && state.elements.length > 0
+            && !owner.closing
+            && !lease.signal.aborted
+          ) {
+            const elementsSummary = state.elements
+              .slice(0, 120)
+              .map(el => `[${el.index}] ${el.role} ${el.name || el.title || el.label || ''}`.trim())
+              .join('\n');
+            fastTrackResult = await this.deps.fastTrack.screenAccessibilityTargets({
+              appName: state.app.name,
+              instruction: visionFallback
+                ? 'Identify the primary actionable accessibility elements for text-only screen control or visual guidance.'
+                : 'Identify the primary actionable accessibility controls in this window.',
+              elementsSummary,
+              signal: lease.signal,
+            });
+            if (fastTrackResult.usedFastTrack && ((fastTrackResult.candidateIndices?.length ?? 0) > 0 || fastTrackResult.guidanceText)) {
+              const parts: string[] = [];
+              if (fastTrackResult.candidateIndices?.length) {
+                parts.push(`candidates=${fastTrackResult.candidateIndices.join(',')}`);
+              }
+              if (fastTrackResult.guidanceText) {
+                parts.push(`guidance=${fastTrackResult.guidanceText}`);
+              }
+              fastTrackPrefix = `[fast_track_screening ${parts.join(' ')}]\n`;
+            }
+          }
           const content: Array<Row> = [{
             type: 'text',
-            text: `${rulesPrefix}${guidancePrefix}${visionPrefix}${observationText}`,
+            text: `${rulesPrefix}${guidancePrefix}${visionPrefix}${fastTrackPrefix}${observationText}`,
           }];
           if (!omitImage) {
             content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
           }
+          const fastTrackMeta = fastTrackResult
+            ? {
+                used: fastTrackResult.usedFastTrack,
+                reason: fastTrackResult.reason,
+                durationMs: fastTrackResult.durationMs,
+                ...(fastTrackResult.source ? { source: fastTrackResult.source } : {}),
+                ...(fastTrackResult.modelId ? { modelId: fastTrackResult.modelId } : {}),
+                ...(fastTrackResult.candidateIndices ? { candidateIndices: fastTrackResult.candidateIndices } : {}),
+              }
+            : undefined;
           return {
             content,
             structuredContent: {
@@ -931,6 +976,7 @@ export class ComputerUseConnector {
               ...(omitImage ? { imageOmitted: true } : {}),
               ...(visionFallback ? { visionFallback: true } : {}),
               ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
+              ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
             },
             _meta: {
               klaus: {
@@ -941,6 +987,7 @@ export class ComputerUseConnector {
                   elementCount: state.elements.length,
                   mapping,
                   ...(visionFallback ? { visionFallback: true } : {}),
+                  ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
                   frameGate: {
                     skipped: gate.skipImage,
                     reason: gate.reason,

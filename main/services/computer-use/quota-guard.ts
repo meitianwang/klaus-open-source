@@ -31,7 +31,7 @@ export interface QuotaGuardNoticeEvent {
   estimated: boolean;
   windowLabel?: string;
   resetsAt?: string;
-  kind: 'threshold' | 'post_ack' | 'auto_switched';
+  kind: 'threshold' | 'post_ack' | 'auto_switched' | 'same_source_alternate';
   switchedTo?: string;
   autoDismissMs: number;
 }
@@ -66,7 +66,7 @@ export interface QuotaGuardDependencies {
   activeModel(sessionId: string): { source: string; modelId: string; supportsVision?: boolean } | undefined;
   queryUsage(sessionId: string, options: { source: string; force?: boolean }): Promise<Json>;
   customModels?(): Promise<readonly CustomModelCapabilityRow[]> | readonly CustomModelCapabilityRow[];
-  hasSameSourceAlternateAccount?(source: string): Promise<boolean> | boolean;
+  hasSameSourceAlternateAccount?(source: string, rawUsage?: Json): Promise<boolean> | boolean;
   pauseControl(sessionId: string, turnId: string | undefined, message: string): Promise<void> | void;
   resumeControl?(sessionId: string, turnId: string | undefined): Promise<void> | void;
   stopControl?(sessionId: string, turnId: string | undefined, message?: string): Promise<void> | void;
@@ -187,6 +187,31 @@ export function extractTightestQuota(rawSnapshot: unknown): ExtractedQuota {
   }
 
   return best;
+}
+
+/**
+ * Inspect a read-only `UsageService.query` snapshot for a multi-account source
+ * (such as Claude subscription or Antigravity) and report whether any
+ * non-current account in the same source still has remaining quota (< 100%).
+ * Never triggers logins, token refreshes, or global account switches.
+ */
+export function hasSameSourceAlternateAccountInSnapshot(rawSnapshot: unknown): boolean {
+  const root = asObject(rawSnapshot);
+  const snapshot = Object.hasOwn(root, 'snapshot') ? asObject(root.snapshot) : root;
+  const provider = asObject(snapshot.provider);
+  const accounts = Array.isArray(provider.accounts) ? provider.accounts : [];
+  if (accounts.length <= 1) return false;
+  for (let i = 0; i < accounts.length; i++) {
+    const row = asObject(accounts[i]);
+    const isCurrent = typeof row.isCurrent === 'boolean' ? row.isCurrent : i === 0;
+    if (isCurrent) continue;
+    if (row.state !== 'ok') continue;
+    const quota = extractTightestQuota({ provider: row });
+    if (quota.quotaAvailable && quota.usedPercent !== undefined && quota.usedPercent < 100) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function defaultModelForSource(source: string, provider: Record<string, unknown>): string | undefined {
@@ -353,8 +378,26 @@ export class ComputerUseQuotaGuard {
       if (exhausted) {
         // Same-source alternate account keeps the exact same model running
         // without triggering a cross-model confirmation dialog.
-        const sameSourceAlt = await Promise.resolve(this.deps.hasSameSourceAlternateAccount?.(active.source) ?? false);
-        if (sameSourceAlt) return;
+        const sameSourceAlt = await Promise.resolve(
+          this.deps.hasSameSourceAlternateAccount
+            ? this.deps.hasSameSourceAlternateAccount(active.source, raw)
+            : hasSameSourceAlternateAccountInSnapshot(raw),
+        );
+        if (sameSourceAlt) {
+          this.deps.onNotice?.({
+            sessionId,
+            source: active.source,
+            ...(active.modelId ? { modelId: active.modelId } : {}),
+            usedPercent,
+            thresholdPercent: 100,
+            estimated,
+            ...(windowLabel ? { windowLabel } : {}),
+            ...(resetsAt ? { resetsAt } : {}),
+            kind: 'same_source_alternate',
+            autoDismissMs: 15_000,
+          });
+          return;
+        }
       }
 
       const shouldPause = exhausted || (pausePercent > 0 && usedPercent >= pausePercent && !acknowledged);

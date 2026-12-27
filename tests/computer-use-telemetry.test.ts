@@ -1,5 +1,5 @@
 import strict from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness } from './harness';
@@ -23,15 +23,15 @@ h.test('governance vectors pin the local usage ledger surface', () => {
 });
 
 h.test('the ledger appends aligned events as JSON lines with timestamps', () => {
-  const dir = root(); const telemetry = new ComputerUseTelemetry(dir);
+  const dir = join(root(), 'fresh-telemetry-dir'); const telemetry = new ComputerUseTelemetry(dir);
   telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.serverLaunched, transport: 'http' });
   telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.toolCalled, toolName: 'click', durationMs: 12,
     terminalStatus: 'completed', errorPresent: false, sessionId: 's1', turnId: 't1', app: 'Notes' });
   const lines = ledgerLines(dir);
   strict.equal(lines.length, 2);
   if (process.platform !== 'win32') {
-    strict.equal(statSync(dir).mode & 0o077, 0, 'telemetry root directory is owner-only (0o700)');
-    strict.equal(statSync(join(dir, COMPUTER_USE_TELEMETRY_FILE)).mode & 0o077, 0, 'telemetry ledger file is owner-only (0o600)');
+    strict.equal(statSync(dir).mode & 0o077, 0, 'newly created telemetry root directory is owner-only (0o700)');
+    strict.equal(statSync(join(dir, COMPUTER_USE_TELEMETRY_FILE)).mode & 0o077, 0, 'newly created telemetry ledger file is owner-only (0o600)');
   }
   strict.equal(lines[0]!.event, 'computer_use_server_launched');
   strict.equal(lines[0]!.transport, 'http');
@@ -39,6 +39,20 @@ h.test('the ledger appends aligned events as JSON lines with timestamps', () => 
   strict.ok(new Date(String(lines[0]!.at)).getTime() > 0);
   strict.deepEqual(lines[1]!, { ...lines[1]!, event: 'computer_use_tool_called', toolName: 'click', durationMs: 12,
     terminalStatus: 'completed', errorPresent: false, sessionId: 's1', turnId: 't1', app: 'Notes' });
+});
+
+h.test('telemetry preserves pre-existing directory and legacy ledger file permissions and contents', () => {
+  if (process.platform === 'win32') return;
+  const dir = root();
+  chmodSync(dir, 0o755);
+  const filePath = join(dir, COMPUTER_USE_TELEMETRY_FILE);
+  writeFileSync(filePath, `${JSON.stringify({ at: '2026-12-20T00:00:00.000Z', event: 'computer_use_server_launched', transport: 'http' })}\n`, { mode: 0o644 });
+  chmodSync(filePath, 0o644);
+  const telemetry = new ComputerUseTelemetry(dir);
+  telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.toolCalled, toolName: 'click' });
+  strict.equal(statSync(dir).mode & 0o777, 0o755, 'pre-existing directory permission bits remain untouched');
+  strict.equal(statSync(filePath).mode & 0o777, 0o644, 'pre-existing legacy telemetry file permission bits remain untouched');
+  strict.equal(ledgerLines(dir).length, 2);
 });
 
 h.test('the disable environment variable skips every ledger write', () => {

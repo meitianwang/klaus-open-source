@@ -1,5 +1,5 @@
 import strict from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness } from './harness';
@@ -27,6 +27,7 @@ import {
 import {
   ComputerUseQuotaGuard,
   extractTightestQuota,
+  hasSameSourceAlternateAccountInSnapshot,
   type QuotaGuardNoticeEvent,
   type QuotaGuardPromptEvent,
 } from '../main/services/computer-use/quota-guard';
@@ -390,10 +391,10 @@ h.test('quota guard falls back to local session budget estimate for API-only sou
   guard.close();
 });
 
-h.test('action ledger enforces 0o700/0o600 permissions, redacts passwords/text/images, tracks previousFocusApp, and clears cleanly', async () => {
+h.test('action ledger enforces create-only 0o700/0o600 permissions, redacts passwords/text/images, tracks previousFocusApp, and clears cleanly', async () => {
   const root = freshRoot();
-  if (process.platform !== 'win32') chmodSync(root, 0o755);
-  const ledger = new ComputerUseActionLedger(root);
+  const freshLedgerDir = join(root, 'new-ledger-root');
+  const ledger = new ComputerUseActionLedger(freshLedgerDir);
   const calls: NativeRequest[] = [];
   const policy = new ComputerUsePolicyService({
     configRoot: root,
@@ -446,8 +447,8 @@ h.test('action ledger enforces 0o700/0o600 permissions, redacts passwords/text/i
   await connector.call('get_app_state', { app: 'Safari' }, ctx);
 
   if (process.platform !== 'win32') {
-    strict.equal(statSync(root).mode & 0o077, 0, 'action ledger directory tightened to 0o700');
-    strict.equal(statSync(join(root, COMPUTER_USE_ACTION_LEDGER_FILE)).mode & 0o077, 0, 'action ledger file created with 0o600');
+    strict.equal(statSync(freshLedgerDir).mode & 0o077, 0, 'newly created action ledger directory uses 0o700');
+    strict.equal(statSync(join(freshLedgerDir, COMPUTER_USE_ACTION_LEDGER_FILE)).mode & 0o077, 0, 'newly created action ledger file uses 0o600');
   }
 
   const rawDisk = readFileSync(ledger.filePath, 'utf8');
@@ -574,6 +575,199 @@ h.test('mid-drag physical yield immediately releases held left mouse button with
   const mouseUps = calls.filter(c => c.method === 'desktopAction' && c.args.name === 'mouse_up');
   strict.equal(mouseUps.length, 1, 'physical takeover mid-drag sends desktopAction mouse_up to release left button');
   await connector.close();
+});
+
+h.test('get_app_state invokes fastTrack.screenAccessibilityTargets through the production connector and degrades cleanly on timeout', async () => {
+  const root = freshRoot();
+  const calls: NativeRequest[] = [];
+  const policy = new ComputerUsePolicyService({
+    configRoot: root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  await policy.setAppPolicy({ always_allowed_apps: ['Notes'] });
+
+  kvSet('feature_models.computer_use_fast', 'antigravity:gemini-2.5-flash', root);
+  let completeCalls = 0;
+  let shouldTimeout = false;
+  const fastTrack = new ComputerUseFastTrack({
+    configRoot: root,
+    defaultTimeoutMs: 250,
+    completeText: async req => {
+      completeCalls++;
+      if (shouldTimeout) {
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      strict.ok(req.prompt.includes('Primary Action'));
+      return {
+        source: req.source,
+        modelId: req.modelId,
+        text: '{"candidateIndices":["1"],"guidanceText":"Click Primary Action button"}',
+      };
+    },
+  });
+
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: fakeBackend(calls, {
+      elements: [
+        {
+          index: '1',
+          path: '0/0',
+          depth: 1,
+          role: 'AXButton',
+          name: 'Primary Action',
+          settable: false,
+          focused: false,
+          actions: [{ raw: 'AXPress', description: 'press' }],
+        },
+      ],
+    }),
+    saveScreenshot: () => join(root, 'shot.jpg'),
+    fastTrack,
+  });
+  connector.attachSession('s-ft');
+  const ctx = {
+    sessionId: 's-ft',
+    turnId: 't-ft-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' }),
+  };
+
+  const first = await connector.call('get_app_state', { app: 'Notes' }, ctx);
+  strict.equal(completeCalls, 1, 'production get_app_state entry invokes fastTrack completeText');
+  const firstText = String(first.content[0]?.text ?? '');
+  strict.ok(firstText.includes('[fast_track_screening candidates=1 guidance=Click Primary Action button]'));
+  const firstMeta = (first._meta as { klaus?: { computerUse?: { fastTrack?: { used?: boolean; candidateIndices?: string[] } } } })?.klaus?.computerUse?.fastTrack;
+  strict.equal(firstMeta?.used, true);
+  strict.deepEqual(firstMeta?.candidateIndices, ['1']);
+
+  // Timeout degrades seamlessly without failing get_app_state.
+  shouldTimeout = true;
+  const second = await connector.call('get_app_state', { app: 'Notes' }, { ...ctx, turnId: 't-ft-2' });
+  strict.equal(completeCalls, 2);
+  const secondText = String(second.content[0]?.text ?? '');
+  strict.equal(secondText.includes('[fast_track_screening'), false);
+  const secondMeta = (second._meta as { klaus?: { computerUse?: { fastTrack?: { used?: boolean; reason?: string } } } })?.klaus?.computerUse?.fastTrack;
+  strict.equal(secondMeta?.used, false);
+  strict.equal(secondMeta?.reason, 'timeout');
+
+  await connector.close();
+});
+
+h.test('quota guard read-only same-source alternate account probe allows same-source continuity but enforces confirmation when no alternate has quota', async () => {
+  // Pure read-only snapshot helper assertions.
+  strict.equal(
+    hasSameSourceAlternateAccountInSnapshot({
+      snapshot: {
+        provider: {
+          state: 'ok',
+          accounts: [
+            { id: 'acct-1', isCurrent: true, state: 'ok', windows: [{ id: 'five_hour', usedPercent: 100 }] },
+            { id: 'acct-2', isCurrent: false, state: 'ok', windows: [{ id: 'five_hour', usedPercent: 20 }] },
+          ],
+        },
+      },
+    }),
+    true,
+  );
+  strict.equal(
+    hasSameSourceAlternateAccountInSnapshot({
+      snapshot: {
+        provider: {
+          state: 'ok',
+          accounts: [
+            { id: 'acct-1', isCurrent: true, state: 'ok', windows: [{ id: 'five_hour', usedPercent: 100 }] },
+            { id: 'acct-2', isCurrent: false, state: 'ok', windows: [{ id: 'five_hour', usedPercent: 100 }] },
+          ],
+        },
+      },
+    }),
+    false,
+  );
+
+  // Branch 1: same-source alternate account has remaining quota -> light notice, NO pause, NO cross-model prompt/switch.
+  let alternateUsed = 25;
+  let paused = 0;
+  let switched: string[] = [];
+  const notices: QuotaGuardNoticeEvent[] = [];
+  const prompts: QuotaGuardPromptEvent[] = [];
+  const guard = new ComputerUseQuotaGuard({
+    intervalMs: 60_000,
+    policy: () => ({
+      quotaGuardEnabled: true,
+      quotaPausePercent: 50,
+      sessionBudgetMinutes: 30,
+      fallbackQueueEnabled: false,
+      fallbackQueue: [],
+    }),
+    activeModel: () => ({ source: 'subscription', modelId: 'claude-sonnet-4-5', supportsVision: true }),
+    queryUsage: async () => ({
+      snapshot: {
+        provider: {
+          state: 'ok',
+          windows: [{ id: 'five_hour', usedPercent: 100, resetsAt: '2026-12-27T18:00:00Z' }],
+          accounts: [
+            { id: 'acct-1', isCurrent: true, state: 'ok', windows: [{ id: 'five_hour', usedPercent: 100 }] },
+            { id: 'acct-2', isCurrent: false, state: 'ok', windows: [{ id: 'five_hour', usedPercent: alternateUsed }] },
+          ],
+        },
+      },
+      sources: {
+        codex: { loggedIn: true, provider: { state: 'ok', windows: [{ id: '5h', usedPercent: 10 }] } },
+      },
+    }) as unknown as Json,
+    hasSameSourceAlternateAccount: (_source, raw) => hasSameSourceAlternateAccountInSnapshot(raw),
+    pauseControl: () => { paused++; },
+    switchSessionModel: (_sid, ref) => { switched.push(ref); return true; },
+    onNotice: n => notices.push(n),
+    onPrompt: p => prompts.push(p),
+  });
+
+  guard.startSession('s-alt', 't-alt', true);
+  await new Promise(resolve => setImmediate(resolve));
+  await guard.checkSession('s-alt');
+  strict.equal(paused, 0, 'same-source alternate with remaining quota avoids pausing for cross-model confirmation');
+  strict.equal(prompts.length, 0);
+  strict.equal(switched.length, 0);
+  strict.equal(notices.some(n => n.kind === 'same_source_alternate'), true);
+
+  // Branch 2: same-source alternate is also 100% exhausted -> MUST pause and prompt (zero silent cross-model switch).
+  alternateUsed = 100;
+  await guard.checkSession('s-alt');
+  strict.equal(paused, 1, 'exhausted same-source pool pauses control and requests confirmation');
+  strict.equal(prompts.length, 1);
+  strict.equal(prompts[0]!.exhausted, true);
+  strict.equal(switched.length, 0, 'never switches across models silently when fallback queue is disabled');
+  guard.close();
+});
+
+h.test('private-file create-only policy preserves pre-existing directory and legacy file permissions without altering content', () => {
+  if (process.platform === 'win32') return;
+  const existingDir = freshRoot('klaus-cu-legacy-');
+  chmodSync(existingDir, 0o755);
+  const ledger = new ComputerUseActionLedger(existingDir);
+  const legacyLine = `${JSON.stringify({ id: 'legacy-1', at: '2026-12-20T00:00:00.000Z', sessionId: 's0', actionKind: 'pointer', toolName: 'click', targetSummary: 'Legacy Button', durationMs: 5, status: 'completed', undoHint: 'manual_only' })}\n`;
+  writeFileSync(ledger.filePath, legacyLine, { mode: 0o644 });
+  chmodSync(ledger.filePath, 0o644);
+
+  ledger.record({
+    sessionId: 's1',
+    turnId: 't1',
+    actionKind: 'pointer',
+    toolName: 'click',
+    targetSummary: 'New Button',
+    durationMs: 7,
+    status: 'completed',
+    undoHint: 'manual_only',
+  });
+
+  strict.equal(statSync(existingDir).mode & 0o777, 0o755, 'pre-existing directory permission bits remain untouched');
+  strict.equal(statSync(ledger.filePath).mode & 0o777, 0o644, 'pre-existing legacy file permission bits remain untouched');
+  const lines = readFileSync(ledger.filePath, 'utf8').trim().split('\n');
+  strict.equal(lines.length, 2, 'existing legacy line is preserved and new line appended');
+  strict.ok(lines[0]!.includes('legacy-1'));
+  strict.ok(lines[1]!.includes('New Button'));
 });
 
 void h.finish(join(__dirname, 'computer-use-phase3-results.json'), 'computer-use-phase3').then(code => {
