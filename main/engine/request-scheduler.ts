@@ -239,6 +239,7 @@ const coalescibleReads = new Set([
   'session/queueSnapshot', 'thread/queue/list', 'session/setupLifecycle', 'session/subagentLifecycle',
   'session/backgroundProcesses', 'session/taskList', 'session/taskIdentity', 'config/read',
   'model/selection/resolve', 'session/goal', 'session/readGoalObjective', 'session/collaborationMode', 'session/plans',
+  'session/realtimeCapabilities',
 ]);
 // The picker's catalog reads: concurrent refreshes (main composer, side
 // composer, send preflight) ask the same source with identical parameters, so
