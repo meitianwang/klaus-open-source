@@ -1067,6 +1067,10 @@ export class BotsService {
           }
         }
       }
+      const expiredWaiting = this.workerLifecycle.reconcileExpiredWaitingWorkers(bot.id, isChinese);
+      if (expiredWaiting.length > 0) {
+        totalReconciled += expiredWaiting.length;
+      }
       this.reconcileBotItems(bot.id);
       if (!bot.paused) {
         const detail = this.get(bot.id);
@@ -2256,6 +2260,60 @@ export class BotsService {
     this.liveContext.forgetSession(sessionId);
   }
 
+  onSessionDeleted(sessionId: string): void {
+    this.handleLocalSessionLifecycleChange(sessionId, 'deleted');
+  }
+
+  onSessionArchived(sessionId: string): void {
+    this.handleLocalSessionLifecycleChange(sessionId, 'archived');
+  }
+
+  private handleLocalSessionLifecycleChange(sessionId: string, reason: 'deleted' | 'archived'): void {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanId) return;
+    const isChinese = this.isChineseLocale();
+    const settledWorker = this.workerLifecycle.reconcileLocalSessionLifecycle(cleanId, reason, isChinese);
+    if (reason === 'deleted') {
+      this.workerOwnerBySession.delete(cleanId);
+    }
+
+    const note = reason === 'deleted'
+      ? (isChinese ? '关联会话已删除' : 'Conversation was deleted')
+      : (isChinese ? '关联会话已归档' : 'Conversation was archived');
+    let changed = Boolean(settledWorker);
+
+    for (const bot of this.readAllRecordsRaw()) {
+      const items = this.listItems(bot.id);
+      for (const item of items) {
+        if (!tracksWorkerStatus(item)) continue;
+        if (!item.linkedSessionIds.includes(cleanId)) continue;
+        const shouldSettleItem = item.status === 'working'
+          || item.status === 'waiting'
+          || (reason === 'deleted' && item.status === 'needs_you');
+        if (!shouldSettleItem) continue;
+        const anotherActive = item.linkedSessionIds.some(
+          sid => sid !== cleanId && this.isLinkedSessionActiveOrWaiting(sid),
+        );
+        if (anotherActive) continue;
+        this.upsertItem({
+          botId: bot.id,
+          id: item.id,
+          status: 'canceled',
+          question: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+          note,
+          noteRole: 'system',
+        });
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.notifyChanged();
+    }
+  }
+
   automationBotForSession(sessionId: string | null | undefined): BotDetail | null {
     if (!sessionId) return null;
     if (this.isLookAroundSession(sessionId) || this.isTidyUpSession(sessionId) || this.isFollowupCheckSession(sessionId)) return null;
@@ -3368,6 +3426,14 @@ export class BotsService {
       }
     }
 
+    if (
+      (nextStatus === 'done' || nextStatus === 'canceled')
+      && (tracksWorkerStatus(updatedItem) || (existing && tracksWorkerStatus(existing)))
+      && updatedItem.linkedSessionIds.length > 0
+    ) {
+      this.settleUnclaimedWorkersForClosedItem(bot.id, updatedItem.linkedSessionIds, nextStatus, nextList);
+    }
+
     this.notifyChanged();
     return { item: updatedItem, items: this.listItems(bot.id) };
   }
@@ -3380,11 +3446,40 @@ export class BotsService {
       : (typeof payload.itemId === 'string' ? payload.itemId.trim() : '');
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
-    const next = this.listItems(bot.id).filter(item => item.id !== itemId);
+    const existingList = this.listItems(bot.id);
+    const deleted = existingList.find(item => item.id === itemId);
+    const next = existingList.filter(item => item.id !== itemId);
     this.saveItems(bot.id, next);
+    if (deleted && tracksWorkerStatus(deleted) && deleted.linkedSessionIds.length > 0) {
+      this.settleUnclaimedWorkersForClosedItem(bot.id, deleted.linkedSessionIds, 'canceled', next);
+    }
     if (itemId) this.notificationDeduplicator.resetItem(bot.id, itemId);
     this.notifyChanged();
     return { items: next };
+  }
+
+  private settleUnclaimedWorkersForClosedItem(
+    botId: string,
+    linkedSessionIds: readonly string[],
+    itemStatus: 'done' | 'canceled',
+    remainingItems: readonly BotItem[],
+  ): void {
+    const stillOpenSessions = new Set<string>();
+    for (const item of remainingItems) {
+      if (!tracksWorkerStatus(item)) continue;
+      if (item.status !== 'working' && item.status !== 'waiting' && item.status !== 'needs_you') continue;
+      for (const sid of item.linkedSessionIds) {
+        const key = parseWorkerSessionKey(sid).sessionKey;
+        if (key) stillOpenSessions.add(key);
+      }
+    }
+    const candidates = linkedSessionIds.filter(sid => {
+      const key = parseWorkerSessionKey(sid).sessionKey;
+      return Boolean(key) && !stillOpenSessions.has(key);
+    });
+    if (candidates.length === 0) return;
+    const isWorking = (sid: string): boolean => !parseWorkerSessionKey(sid).isRemote && Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    this.workerLifecycle.settleWorkersForClosedItem(botId, candidates, itemStatus, isWorking);
   }
 
   recordDispatchedThread(
@@ -4667,22 +4762,56 @@ export class BotsService {
   reconcileBotItems(botId: string): BotItem[] {
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
+    const isWorking = (sid: string): boolean => !parseWorkerSessionKey(sid).isRemote && Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    const isChinese = this.isChineseLocale();
+    this.workerLifecycle.reconcileExpiredWaitingWorkers(bot.id, isChinese);
     const items = this.listItems(bot.id);
-    const hasWorkingLinked = items.some(
-      item => item.status === 'working' && (item.linkedSessionIds.length > 0 || item.linkedAutomationIds.length > 0),
+
+    // Self-heal persisted rate-limited workers whose linked execution items are already closed.
+    const openLinkedSessions = new Set<string>();
+    const closedStatusBySession = new Map<string, { status: 'done' | 'canceled'; updatedAt: number }>();
+    for (const item of items) {
+      if (!tracksWorkerStatus(item) || item.linkedSessionIds.length === 0) continue;
+      if (item.status === 'working' || item.status === 'waiting' || item.status === 'needs_you') {
+        for (const sid of item.linkedSessionIds) {
+          const key = parseWorkerSessionKey(sid).sessionKey;
+          if (key) openLinkedSessions.add(key);
+        }
+      } else if (item.status === 'done' || item.status === 'canceled') {
+        for (const sid of item.linkedSessionIds) {
+          const key = parseWorkerSessionKey(sid).sessionKey;
+          if (!key) continue;
+          const prev = closedStatusBySession.get(key);
+          if (!prev || item.updatedAt >= prev.updatedAt) {
+            closedStatusBySession.set(key, { status: item.status, updatedAt: item.updatedAt });
+          }
+        }
+      }
+    }
+    for (const worker of this.workerLifecycle.listWorkers(bot.id)) {
+      if (worker.status !== 'waiting') continue;
+      const key = workerSessionKey(worker.threadId, worker.hostId);
+      if (openLinkedSessions.has(key)) continue;
+      const closed = closedStatusBySession.get(key);
+      if (closed) {
+        this.workerLifecycle.settleWorkersForClosedItem(bot.id, [key], closed.status, isWorking);
+      }
+    }
+
+    const hasWorkingOrWaitingLinked = items.some(
+      item => (item.status === 'working' || item.status === 'waiting')
+        && (item.linkedSessionIds.length > 0 || item.linkedAutomationIds.length > 0),
     );
     const hasNeedsYouAutomation = items.some(
       item => item.status === 'needs_you' && item.linkedAutomationIds.length > 0,
     );
-    if (!hasWorkingLinked && !hasNeedsYouAutomation) {
+    if (!hasWorkingOrWaitingLinked && !hasNeedsYouAutomation) {
       return items;
     }
 
-    const isWorking = (sid: string): boolean => !parseWorkerSessionKey(sid).isRemote && Boolean(this.deps.sessions.isSessionWorking?.(sid));
     const coordinatorWorking = this.isCoordinatorWorkingForBot(bot);
     const cronStatus = this.deps.cronRuntime?.status() ?? {};
     const runningAutomations = new Set(Array.isArray(cronStatus.running) ? cronStatus.running.map(String) : []);
-    const isChinese = this.isChineseLocale();
     let changed = false;
 
     for (const item of items) {
@@ -4725,7 +4854,7 @@ export class BotsService {
         continue;
       }
 
-      if (item.status !== 'working') continue;
+      if (item.status !== 'working' && item.status !== 'waiting') continue;
       if (item.linkedAutomationIds.some(aid => runningAutomations.has(aid))) continue;
       if (item.linkedSessionIds.length === 0) continue;
       if (item.linkedSessionIds.some(sid => isWorking(sid))) continue;
@@ -5727,7 +5856,7 @@ export class BotsService {
     const bot = this.get(botId);
     if (!bot) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
 
-    const items = this.reconcileBotItems(bot.id);
+    let items = this.reconcileBotItems(bot.id);
     const allBots = this.list().bots;
 
     const automations: BotAutomationSummary[] = [];
@@ -5828,6 +5957,8 @@ export class BotsService {
     }
 
     const channelSessions: BotChannelSessionSummary[] = [];
+    const liveLocalSessionIds = new Set<string>();
+    let hasAuthoritativeLocalSessionList = false;
     if (this.deps.sessions.listSessions) {
       const rawSessions = await this.deps.sessions.listSessions({ includeArchived: false }).catch(() => null);
       const rows = Array.isArray(object(rawSessions)?.sessions)
@@ -5835,7 +5966,10 @@ export class BotsService {
         : (Array.isArray(rawSessions) ? rawSessions : []);
       for (const rawRow of rows) {
         const row = object(rawRow);
-        if (!row || row.threadSource !== 'channel') continue;
+        if (!row) continue;
+        const rowId = string(row.id);
+        if (rowId) liveLocalSessionIds.add(rowId);
+        if (row.threadSource !== 'channel') continue;
         const chMeta = object(row.channel) ?? {};
         const channelId = string(chMeta.channelId);
         const belongs = row.initiatedByBotId === bot.id
@@ -5843,7 +5977,7 @@ export class BotsService {
           || (channelId && bot.boundChannels.includes(channelId));
         if (!belongs) continue;
         channelSessions.push({
-          id: string(row.id),
+          id: rowId,
           title: string(row.title) || channelId,
           channelId,
           channelName: channelNameById.get(channelId) ?? (channelId || 'Channel'),
@@ -5851,6 +5985,20 @@ export class BotsService {
         });
       }
       channelSessions.sort((a, b) => b.updatedAt - a.updatedAt);
+      hasAuthoritativeLocalSessionList = Boolean(bot.homeSessionId && liveLocalSessionIds.has(bot.homeSessionId));
+    }
+
+    const isLocalWorking = (sid: string): boolean => Boolean(this.deps.sessions.isSessionWorking?.(sid));
+    if (hasAuthoritativeLocalSessionList) {
+      const reconciledAbsent = this.workerLifecycle.reconcileAbsentLocalWorkers(
+        bot.id,
+        liveLocalSessionIds,
+        isLocalWorking,
+        this.isChineseLocale(),
+      );
+      if (reconciledAbsent.length > 0) {
+        items = this.reconcileBotItems(bot.id);
+      }
     }
 
     const enrichedItems = items.map(item => {
@@ -5871,7 +6019,14 @@ export class BotsService {
       return item;
     });
 
-    const trackedWorkers: BotTrackedWorkerSummary[] = this.workerLifecycle.listWorkers(bot.id).map(w => ({
+    const nowMs = (this.deps.now ?? Date.now)();
+    const visibleWorkers = this.workerLifecycle.listWorkers(bot.id).filter(w => {
+      if (!hasAuthoritativeLocalSessionList || isRemoteWorkerHostId(w.hostId)) return true;
+      if (liveLocalSessionIds.has(w.threadId) || isLocalWorking(w.threadId)) return true;
+      return nowMs - w.createdAt < 15_000;
+    });
+
+    const trackedWorkers: BotTrackedWorkerSummary[] = visibleWorkers.map(w => ({
       id: workerSessionKey(w.threadId, w.hostId),
       threadId: w.threadId,
       hostId: w.hostId,
@@ -5884,6 +6039,9 @@ export class BotsService {
       status: w.status,
       pendingQuestion: w.pendingQuestion,
       lastSummary: w.lastSummary,
+      ...(w.status === 'waiting' && typeof w.usageLimitResetAt === 'number' && Number.isFinite(w.usageLimitResetAt) && w.usageLimitResetAt > 0
+        ? { usageLimitResetAt: w.usageLimitResetAt }
+        : {}),
       ...(w.lastActivity ? { lastActivity: w.lastActivity } : {}),
       ...(w.remoteOffline ? { remoteOffline: true } : {}),
       updatedAt: w.updatedAt,

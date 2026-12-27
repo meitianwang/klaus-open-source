@@ -141,6 +141,19 @@ const MAX_TRACKED_TURN_OWNERSHIP_KEYS = 512;
 const RECENT_WORKER_WAKEUP_GRACE_MS = 30_000;
 const MAX_WORKER_SUMMARY_CHARS = 1_200;
 const MAX_WAKEUP_DETAIL_CHARS = 8_000;
+const USAGE_LIMIT_FALLBACK_TTL_MS = 6 * 60 * 60 * 1000;
+const LOCAL_WORKER_CATALOG_GRACE_MS = 15_000;
+
+export function isWaitingWorkerExpired(
+  worker: Pick<TrackedBotWorker, 'status' | 'usageLimitResetAt' | 'updatedAt'>,
+  now: number,
+): boolean {
+  if (worker.status !== 'waiting') return false;
+  if (typeof worker.usageLimitResetAt === 'number' && Number.isFinite(worker.usageLimitResetAt) && worker.usageLimitResetAt > 0) {
+    return worker.usageLimitResetAt <= now;
+  }
+  return now - worker.updatedAt >= USAGE_LIMIT_FALLBACK_TTL_MS;
+}
 
 const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   'Dispatch a dedicated Worker conversation for repository work (feature implementation, bug fixes, codebase investigation or Q&A, code review, verification), media production, or multi-step tasks so this Bot coordinator conversation stays fast and responsive. '
@@ -1306,6 +1319,177 @@ export class BotWorkerLifecycleStore {
       const workerKey = workerKeyOf(worker);
       this.recentStartedTurnAliasesByThread.delete(workerKey);
       this.streamingByWorker.delete(workerKey);
+      reconciled.push({ ...worker });
+    }
+    if (reconciled.length > 0) {
+      this.persist(botId);
+    }
+    return reconciled;
+  }
+
+  private clearTransientWorkerState(botId: string, workerKey: string, dropActiveBinding = false): void {
+    this.recentStartedTurnAliasesByThread.delete(workerKey);
+    this.streamingByWorker.delete(workerKey);
+    this.lastWakeupAtByThread.delete(workerKey);
+    const held = this.heldWakeupsByBot.get(botId);
+    if (held && held.some(item => heldWakeupKeyOf(item) === workerKey)) {
+      this.heldWakeupsByBot.set(botId, held.filter(item => heldWakeupKeyOf(item) !== workerKey));
+    }
+    if (dropActiveBinding) {
+      const origins = this.activeWorkerByBotOrigin.get(botId);
+      if (origins) {
+        for (const [originKey, boundKey] of [...origins.entries()]) {
+          if (boundKey === workerKey) origins.delete(originKey);
+        }
+      }
+    }
+  }
+
+  reconcileExpiredWaitingWorkers(botId: string, isChinese: boolean): TrackedBotWorker[] {
+    this.ensureLoaded(botId);
+    const workers = this.workersByBot.get(botId) ?? [];
+    const reconciled: TrackedBotWorker[] = [];
+    const now = this.now();
+    for (const worker of workers) {
+      if (!isWaitingWorkerExpired(worker, now)) continue;
+      worker.status = 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = isChinese ? '模型额度限流等待已结束，可手动继续' : 'Rate-limit wait window elapsed; ready to continue';
+      worker.updatedAt = now;
+      this.clearTransientWorkerState(botId, workerKeyOf(worker));
+      reconciled.push({ ...worker });
+    }
+    if (reconciled.length > 0) {
+      this.persist(botId);
+    }
+    return reconciled;
+  }
+
+  settleWorkersForClosedItem(
+    botId: string,
+    linkedSessionIds: readonly string[],
+    itemStatus: 'done' | 'canceled',
+    isSessionWorking: (sessionId: string) => boolean,
+  ): TrackedBotWorker[] {
+    this.ensureLoaded(botId);
+    const settled: TrackedBotWorker[] = [];
+    const now = this.now();
+    for (const rawSid of linkedSessionIds) {
+      const key = parseWorkerSessionKey(rawSid).sessionKey;
+      if (!key) continue;
+      const worker = this.workerByThreadId.get(key);
+      if (!worker || worker.botId !== botId) continue;
+      const canSettle = worker.status === 'waiting'
+        || (!isRemoteWorkerHostId(worker.hostId)
+          && (worker.status === 'working' || worker.status === 'needs_input')
+          && !isSessionWorking(worker.threadId));
+      if (!canSettle) continue;
+      worker.status = itemStatus === 'done' ? 'done' : 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.updatedAt = now;
+      this.clearTransientWorkerState(botId, workerKeyOf(worker));
+      settled.push({ ...worker });
+    }
+    if (settled.length > 0) {
+      this.persist(botId);
+    }
+    return settled;
+  }
+
+  reconcileLocalSessionLifecycle(
+    threadId: string,
+    reason: 'deleted' | 'archived',
+    isChinese: boolean,
+  ): { botId: string; worker: TrackedBotWorker; wasActive: boolean } | null {
+    const key = parseWorkerSessionKey(threadId, LOCAL_WORKER_HOST_ID).sessionKey;
+    if (!key) return null;
+    const worker = this.workerByThreadId.get(key);
+    if (!worker || isRemoteWorkerHostId(worker.hostId)) return null;
+    const botId = worker.botId;
+    const wasActive = worker.status === 'working'
+      || worker.status === 'needs_input'
+      || worker.status === 'waiting'
+      || worker.awaitingBotWakeup;
+
+    if (reason === 'deleted') {
+      this.clearTransientWorkerState(botId, key, true);
+      const list = this.workersByBot.get(botId) ?? [];
+      this.workersByBot.set(botId, list.filter(entry => workerKeyOf(entry) !== key));
+      this.workerByThreadId.delete(key);
+      this.persist(botId);
+      return {
+        botId,
+        worker: { ...worker, status: 'stopped', awaitingBotWakeup: false, usageLimitResetAt: null },
+        wasActive,
+      };
+    }
+
+    if (!wasActive) {
+      const origins = this.activeWorkerByBotOrigin.get(botId);
+      let clearedBinding = false;
+      if (origins) {
+        for (const [originKey, boundKey] of [...origins.entries()]) {
+          if (boundKey === key) {
+            origins.delete(originKey);
+            clearedBinding = true;
+          }
+        }
+      }
+      if (clearedBinding) this.persist(botId);
+      return null;
+    }
+
+    const now = this.now();
+    worker.status = 'stopped';
+    worker.awaitingBotWakeup = false;
+    worker.wasAwaitingBotWakeupBeforeStop = false;
+    worker.pendingQuestion = null;
+    worker.pendingRequestIds = [];
+    worker.usageLimitResetAt = null;
+    worker.lastSummary = isChinese ? '关联会话已归档' : 'Conversation was archived';
+    worker.updatedAt = now;
+    this.clearTransientWorkerState(botId, key, true);
+    this.persist(botId);
+    return { botId, worker: { ...worker }, wasActive: true };
+  }
+
+  reconcileAbsentLocalWorkers(
+    botId: string,
+    liveLocalSessionIds: ReadonlySet<string>,
+    isSessionWorking: (sessionId: string) => boolean,
+    isChinese: boolean,
+    graceMs = LOCAL_WORKER_CATALOG_GRACE_MS,
+  ): TrackedBotWorker[] {
+    this.ensureLoaded(botId);
+    const workers = this.workersByBot.get(botId) ?? [];
+    const reconciled: TrackedBotWorker[] = [];
+    const now = this.now();
+    for (const worker of workers) {
+      if (isRemoteWorkerHostId(worker.hostId)) continue;
+      if (liveLocalSessionIds.has(worker.threadId)) continue;
+      if (isSessionWorking(worker.threadId)) continue;
+      if (now - worker.createdAt < graceMs) continue;
+      const isActive = worker.status === 'working'
+        || worker.status === 'needs_input'
+        || worker.status === 'waiting'
+        || worker.awaitingBotWakeup;
+      if (!isActive) continue;
+      worker.status = 'stopped';
+      worker.awaitingBotWakeup = false;
+      worker.wasAwaitingBotWakeupBeforeStop = false;
+      worker.pendingQuestion = null;
+      worker.pendingRequestIds = [];
+      worker.usageLimitResetAt = null;
+      worker.lastSummary = isChinese ? '关联会话已归档或不存在' : 'Conversation was archived or deleted';
+      worker.updatedAt = now;
+      this.clearTransientWorkerState(botId, workerKeyOf(worker), true);
       reconciled.push({ ...worker });
     }
     if (reconciled.length > 0) {

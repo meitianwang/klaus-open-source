@@ -1118,12 +1118,25 @@ export function resolveBotCardStatusBadge(input: {
   waiting?: boolean
   working?: boolean
   linkedItem?: Pick<BotItem, 'status' | 'needsYouReason'> | null
-  trackedWorker?: Pick<BotTrackedWorkerSummary, 'status'> | null
+  trackedWorker?: Pick<BotTrackedWorkerSummary, 'status' | 'usageLimitResetAt'> | null
+  nowMs?: number
 }): { kind: BotCardStatusBadgeKind; labelKey: string } {
+  const now = input.nowMs ?? Date.now()
   if (input.waiting || input.trackedWorker?.status === 'needs_input') {
     return { kind: 'waiting', labelKey: 'bots_card_status_waiting' }
   }
-  if (input.linkedItem?.status === 'waiting' || input.trackedWorker?.status === 'waiting') {
+  const itemIsClosed = input.linkedItem?.status === 'done' || input.linkedItem?.status === 'canceled'
+  const workerRateLimitExpired =
+    input.trackedWorker?.status === 'waiting'
+    && typeof input.trackedWorker.usageLimitResetAt === 'number'
+    && Number.isFinite(input.trackedWorker.usageLimitResetAt)
+    && input.trackedWorker.usageLimitResetAt > 0
+    && input.trackedWorker.usageLimitResetAt <= now
+  const workerRateWaiting =
+    input.trackedWorker?.status === 'waiting'
+    && !itemIsClosed
+    && !workerRateLimitExpired
+  if (input.linkedItem?.status === 'waiting' || workerRateWaiting) {
     return { kind: 'rate_waiting', labelKey: 'bots_item_status_waiting' }
   }
   if (input.working || input.trackedWorker?.status === 'working') {
@@ -1135,7 +1148,7 @@ export function resolveBotCardStatusBadge(input: {
   ) {
     return { kind: 'failed', labelKey: 'bots_card_status_failed' }
   }
-  if (input.trackedWorker?.status === 'stopped' || input.linkedItem?.status === 'canceled') {
+  if (input.trackedWorker?.status === 'stopped' || input.linkedItem?.status === 'canceled' || workerRateLimitExpired) {
     return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
   }
   return { kind: 'done', labelKey: 'bots_card_status_done' }

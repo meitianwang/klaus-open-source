@@ -1168,6 +1168,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const id = typeof row.id === 'string' ? row.id : '';
       if (id && row.archived === true && !storageArchived.has(id)) { storageArchived.add(id); setImmediate(scheduleWorktreeCleanup); }
       else if (id && row.archived === false) storageArchived.delete(id);
+      if (id && row.archived === true) bots?.onSessionArchived(id);
       if (id && row.archived === true && chatVoiceTargetSessionId === id) void stopChatVoiceSession(id).catch(error => log.write('voice-chat-archive', String(error)));
       if (id && typeof row.archived === 'boolean') {
         const previous = powerSuppressedConversations.has(id);
@@ -1216,6 +1217,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       notifications?.forget(id); petActivity?.forget(id);
       cronStore.clearBoundSession(id);
       bots?.unregisterAutomationSession(id);
+      bots?.onSessionDeleted(id);
       mobile?.forgetSession(id);
       dream?.forget(id); memorySnapshots?.forget(id);
       pip?.service.removeSession(id, true);

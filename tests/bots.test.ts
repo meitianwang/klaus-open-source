@@ -7263,3 +7263,130 @@ test('Bot model and thinkingLevel persist, override home session init, sync live
   });
 });
 
+test('stale rate-limited workers settle on item closure, reset expiry, session delete/archive, and activity catalog reconciliation', async () => {
+  await withTempEnv(async dir => {
+    let nowMs = 1_797_142_264_000;
+    const liveSessions = new Set<string>();
+    const bots = new BotsService({
+      configRoot: dir,
+      now: () => nowMs,
+      sessions: {
+        async newSession() {
+          liveSessions.add('bot-home-rl');
+          return { id: 'bot-home-rl' };
+        },
+        async rename() { return null; },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async listSessions() {
+          return [...liveSessions].map(id => ({ id, title: id }));
+        },
+        isSessionWorking() { return false; },
+      },
+    });
+
+    const { bot } = await bots.create({ name: 'Rate Limit Bot', role: 'Coordinator' });
+    const homeId = (await bots.ensureHomeSession(bot.id)).sessionId;
+    liveSessions.add(homeId);
+
+    // 1. Worker hits rate limit -> waiting with usageLimitResetAt exposed in activity.
+    const wCancel = 'worker-rl-cancel';
+    liveSessions.add(wCancel);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wCancel, title: 'Canceled task', prompt: 'Check node' });
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: wCancel,
+        turnId: 'turn-rl-1',
+        terminal: true,
+        kind: 'rate_limit',
+        resetAt: nowMs + 2 * 60 * 60 * 1000,
+        error: 'Rate limit exceeded. Resets in 2h0m0s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    const actWhileWaiting = await bots.activity({ id: bot.id });
+    const waitingSummary = actWhileWaiting.trackedWorkers?.find(w => w.threadId === wCancel);
+    assert.equal(waitingSummary?.status, 'waiting');
+    assert.equal(typeof waitingSummary?.usageLimitResetAt, 'number');
+    assert.ok((waitingSummary?.usageLimitResetAt ?? 0) > nowMs);
+
+    // Closing the linked item as canceled immediately settles the waiting worker.
+    const cancelItem = bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wCancel))!;
+    bots.upsertItem({ botId: bot.id, id: cancelItem.id, status: 'canceled', note: 'No longer needed', noteRole: 'bot' });
+    assert.equal(bots.workerLifecycle.ownerForWorker(wCancel)?.status, 'stopped');
+    assert.equal(bots.workerLifecycle.ownerForWorker(wCancel)?.usageLimitResetAt, null);
+
+    // 2. Worker hits rate limit and stays waiting until reset window elapses -> startup / activity reconciles it.
+    const wExpire = 'worker-rl-expire';
+    liveSessions.add(wExpire);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wExpire, title: 'Expiring task', prompt: 'Run test' });
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: wExpire,
+        turnId: 'turn-rl-2',
+        terminal: true,
+        kind: 'rate_limit',
+        resetAt: nowMs + 30 * 60 * 1000,
+        error: 'Rate limit exceeded. Resets in 30m0s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.workerLifecycle.ownerForWorker(wExpire)?.status, 'waiting');
+    nowMs += 35 * 60 * 1000;
+    const reconciledCount = bots.reconcileInterruptedWorkersOnStartup();
+    assert.ok(reconciledCount >= 1);
+    assert.equal(bots.workerLifecycle.ownerForWorker(wExpire)?.status, 'stopped');
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wExpire))?.status, 'canceled');
+
+    // 3. Archiving and deleting local sessions settle active/waiting workers and linked items cleanly.
+    const wArchive = 'worker-rl-archive';
+    const wDelete = 'worker-rl-delete';
+    liveSessions.add(wArchive);
+    liveSessions.add(wDelete);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wArchive, title: 'Archived task', prompt: 'Archive me' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wDelete, title: 'Deleted task', prompt: 'Delete me' });
+    bots.observeChatEvents([
+      { type: 'api_error', sessionId: wArchive, turnId: 'turn-rl-3', terminal: true, kind: 'rate_limit', resetAt: nowMs + 10 * 60 * 60 * 1000, error: 'Rate limit exceeded. Resets in 10h0m0s.' },
+      { type: 'api_error', sessionId: wDelete, turnId: 'turn-rl-4', terminal: true, kind: 'rate_limit', resetAt: nowMs + 10 * 60 * 60 * 1000, error: 'Rate limit exceeded. Resets in 10h0m0s.' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+
+    liveSessions.delete(wArchive);
+    bots.onSessionArchived(wArchive);
+    assert.equal(bots.workerLifecycle.ownerForWorker(wArchive)?.status, 'stopped');
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wArchive))?.status, 'canceled');
+
+    liveSessions.delete(wDelete);
+    bots.onSessionDeleted(wDelete);
+    assert.equal(bots.workerLifecycle.ownerForWorker(wDelete), undefined);
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wDelete))?.status, 'canceled');
+
+    // 4. Pre-existing ghost local worker missing from live session list is settled & hidden by activity(),
+    //    while a live local worker and a remote worker remain visible.
+    const wGhost = 'worker-rl-ghost';
+    const wLive = 'worker-rl-live';
+    liveSessions.add(wLive);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wGhost, title: 'Gone session', prompt: 'Ghost' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wLive, title: 'Live waiting', prompt: 'Live' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, hostId: 'host-win-1', hostName: 'Win-Box', threadId: 'remote-live-1', title: 'Remote waiting', prompt: 'Remote' });
+    bots.observeChatEvents([
+      { type: 'api_error', sessionId: wGhost, turnId: 'turn-rl-5', terminal: true, kind: 'rate_limit', resetAt: nowMs + 10 * 60 * 60 * 1000, error: 'Rate limit exceeded. Resets in 10h0m0s.' },
+      { type: 'api_error', sessionId: wLive, turnId: 'turn-rl-6', terminal: true, kind: 'rate_limit', resetAt: nowMs + 10 * 60 * 60 * 1000, error: 'Rate limit exceeded. Resets in 10h0m0s.' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    nowMs += 30_000;
+    const actAfterGhost = await bots.activity({ id: bot.id });
+    assert.equal(bots.workerLifecycle.ownerForWorker(wGhost)?.status, 'stopped');
+    assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === wGhost), false);
+    assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === wArchive), false);
+    assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === wLive && w.status === 'waiting'), true);
+    assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === 'remote-live-1' && w.hostId === 'host-win-1'), true);
+
+    await bots.close();
+  });
+});
+
+
