@@ -7445,6 +7445,7 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
               { key: 'gemini-4-neon-low', display_name: 'Gemini Neon (Low)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
               { key: 'gemini-4-neon-medium', display_name: 'Gemini Neon (Medium)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 2 } },
               { key: 'gemini-4-neon-high', display_name: 'Gemini Neon (High)', isDefault: true, inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+              { key: 'gemini-4-neon-xhigh', display_name: 'Gemini Neon (XHigh)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 100 } },
               { key: 'gemini-flash-fixed', display_name: 'Gemini Flash Fixed', inRecommendedSort: true, providerMetadata: { supportsThinking: false, modelProvider: 'MODEL_PROVIDER_GOOGLE' } },
             ],
           };
@@ -7519,8 +7520,10 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
     assert.equal(legacyBot?.workerThinkingLevel, null);
     await legacyReloaded.close();
 
-    // Restore workerThinkingLevel: 'medium' and get home session + projectId.
-    await bots.update({ id: bot.id, workerModel: 'antigravity:gemini-4-neon-high', workerThinkingLevel: 'medium' });
+    // Restore workerThinkingLevel: 'xhigh' and get home session + projectId.
+    const xhighUpdated = await bots.update({ id: bot.id, workerModel: 'antigravity:gemini-4-neon-high', workerThinkingLevel: 'xhigh' });
+    assert.equal(xhighUpdated.bot.workerModel, 'antigravity:gemini-4-neon-xhigh');
+    assert.equal(xhighUpdated.bot.workerThinkingLevel, 'xhigh');
     const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
     const projRes = await threadTools.execute(
       'list_projects',
@@ -7529,21 +7532,21 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
     ) as { contentItems: Array<{ text: string }> };
     const projectId = (JSON.parse(projRes.contentItems[0]!.text) as { projects: Array<{ projectId: string }> }).projects[0]!.projectId;
 
-    // 2. Priority: omitted args.thinking uses Bot's workerThinkingLevel ('medium') and resolves Antigravity variant.
+    // 2. Priority: omitted args.thinking uses Bot's workerThinkingLevel ('xhigh') and resolves Antigravity variant to gemini-4-neon-xhigh.
     const resFromBot = await threadTools.execute(
       'create_thread',
       {
-        title: 'Use bot worker thinking',
-        prompt: 'Run analysis.',
+        title: 'Use bot worker xhigh thinking',
+        prompt: 'Run deep analysis.',
         target: { type: 'project', projectId, environment: { type: 'local' } },
       },
       { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
     ) as { contentItems: Array<{ text: string }> };
     const workerFromBot = (JSON.parse(resFromBot.contentItems[0]!.text) as { threadId: string }).threadId;
-    assert.equal(readSessionModel(workerFromBot, configRoot).mode, 'antigravity:gemini-4-neon-medium');
-    assert.equal(readSessionThinkingLevel(workerFromBot, configRoot), 'medium');
+    assert.equal(readSessionModel(workerFromBot, configRoot).mode, 'antigravity:gemini-4-neon-xhigh');
+    assert.equal(readSessionThinkingLevel(workerFromBot, configRoot), 'xhigh');
 
-    // 3. Priority: explicit args.thinking ('low') overrides Bot's workerThinkingLevel ('medium') and resolves Antigravity variant to low!
+    // 3. Priority: explicit args.thinking ('low') overrides Bot's workerThinkingLevel ('xhigh') and resolves Antigravity variant to low!
     const resExplicit = await threadTools.execute(
       'create_thread',
       {
