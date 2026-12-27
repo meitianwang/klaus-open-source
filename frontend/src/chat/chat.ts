@@ -1069,9 +1069,11 @@ function handleWindowResizeLayout() {
   if (evaluation.collapsePanel && panel && !panel.classList.contains('collapsed')) {
     panel.classList.add('collapsed')
     syncArtifactsToggleVisibility()
+    window.klausOnArtifactsLayoutChange?.()
   } else if (evaluation.restorePanel && panel && panel.classList.contains('collapsed')) {
     panel.classList.remove('collapsed')
     syncArtifactsToggleVisibility()
+    window.klausOnArtifactsLayoutChange?.()
   }
   clampPanelWidthsToViewport()
 }
@@ -1150,12 +1152,14 @@ function bindPanelResizer(config: { handleId: string; panelId: string; cssProper
         if (!currentlyCollapsed) {
           panel.classList.add('collapsed')
           syncArtifactsToggleVisibility()
+          window.klausOnArtifactsLayoutChange?.()
         }
         return
       }
       if (currentlyCollapsed) {
         panel.classList.remove('collapsed')
         syncArtifactsToggleVisibility()
+        window.klausOnArtifactsLayoutChange?.()
       }
       setArtifactsPanelMaximizedFromDrag(step.fullWidth)
       if (!step.fullWidth) {
@@ -20607,6 +20611,7 @@ function openBotsOverlaySurface() {
   if (!sessionId || sessionId !== window.currentSessionId) {
     artifactsPanel?.classList.add('collapsed')
     syncArtifactsToggleVisibility()
+    window.klausOnArtifactsLayoutChange?.()
   }
   setSidebarCollapsedExplicit(false)
 }

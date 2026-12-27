@@ -13,7 +13,7 @@ import {
 } from '../../contracts/desktop-remote'
 import { DESKTOP_TRANSPORT_FEATURES, desktopRemotePolicy, desktopRemotePriority } from '../../contracts/desktop-remote-policy'
 import { DeviceSessionCatalog } from './device-session-catalog'
-import { browserPresentationApi } from './window-presentation'
+import { WINDOW_LOCAL_NATIVE_PANEL_CHANNELS, WINDOW_LOCAL_NATIVE_PANEL_PREFIXES, browserPresentationApi } from './window-presentation'
 import { deviceIdentity, mapDeviceIdentities, parseDeviceIdentity } from './remote-identity'
 import { matchingDeviceTarget } from '../src/chat/device-location-model'
 import { SpecDocumentModel } from '../src/chat/spec-document-model'
@@ -225,8 +225,10 @@ it('keeps the local registry isolated and retries unsupported calls after reconn
     expect(calls.map(row => row.channel)).toEqual([...localCalls, ...localCalls].map(([channel]) => channel))
     const browser = browserPresentationApi(call)
     const bounds = { x: 20, y: 32, width: 400, height: 300 }
-    const { windowLocalBrowserChannels } = readVector('desktop-remote-vectors.json').routing
+    const { windowLocalBrowserChannels, windowLocalNativePanelChannels } = readVector('desktop-remote-vectors.json').routing
     for (const channel of windowLocalBrowserChannels) expect(desktopRemoteChannelAllowed(channel)).toBe(false)
+    expect([...WINDOW_LOCAL_NATIVE_PANEL_CHANNELS].sort()).toEqual(windowLocalNativePanelChannels)
+    for (const channel of windowLocalNativePanelChannels) expect(desktopRemoteChannelAllowed(channel)).toBe(false)
     for (const sessionId of ['device:remote-host:sess-1', '']) {
       fakeWindow.currentSessionId = sessionId
       setDraftDevice(sessionId ? null : 'remote-host')
@@ -239,6 +241,21 @@ it('keeps the local registry isolated and retries unsupported calls after reconn
       const sent = calls.slice(start)
       expect(sent[0]).toEqual({ channel: 'browser-use:set-conversation', args: [{ conversationId: 'manual' }] })
       expect([...new Set(sent.map(row => row.channel))].sort()).toEqual(windowLocalBrowserChannels)
+
+      // Switching to a remote session flips currentDevice before native child
+      // views finish detaching; hide/close/bounds/open-result must stay local.
+      const nativeStart = calls.length
+      for (const prefix of WINDOW_LOCAL_NATIVE_PANEL_PREFIXES) {
+        await call(`${prefix}:panel-hide`)
+        await call(`${prefix}:panel-close`)
+        await call(`${prefix}:panel-set-bounds`, { bounds })
+        await call(`${prefix}:open-result`, { requestId: 'req-1', ok: false, error: 'background' })
+        expect(await call(`${prefix}:list`, { sessionId: 'sess-1' }).catch(error => error)).toBeInstanceOf(Error)
+        expect(await call(`${prefix}:panel-show`, { id: 'doc-1', sessionId: 'sess-1', bounds }).catch(error => error)).toBeInstanceOf(Error)
+      }
+      const nativeSent = calls.slice(nativeStart)
+      expect(nativeSent.every(row => row.channel !== 'remote-desktop:invoke')).toBe(true)
+      expect([...new Set(nativeSent.map(row => row.channel))].sort()).toEqual(windowLocalNativePanelChannels)
     }
     await call('workspaces:save', { id: 'device:remote-host:ws-1', name: 'Remote', roots: ['/r'] })
     expect(calls.at(-1)?.args[0]).toMatchObject({ hostId: 'remote-host', channel: 'workspaces:save', args: [{ id: 'ws-1' }] })

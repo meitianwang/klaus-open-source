@@ -217,3 +217,78 @@ test('overlay suspension mounts a still snapshot in the photo-editing host and c
   }
 })
 
+test('syncBounds hides a visible photo-editing view when the panel collapses and re-shows it on restore', async () => {
+  let panelOpen = true
+  const calls: string[] = []
+  const surface = createPhotoEditingPanel({
+    api: () => ({
+      panelShow: async () => { calls.push('show'); return { ok: true } },
+      panelSetBounds: async () => { calls.push('bounds'); return { ok: true } },
+      panelHide: async () => { calls.push('hide'); return { ok: true } },
+      panelClose: async () => { calls.push('close'); return { ok: true } },
+      openResult: async () => {},
+    }),
+    currentSession: () => 'chat-a',
+    visible: () => panelOpen,
+    bounds: () => (panelOpen ? { x: 560, y: 34, width: 880, height: 860 } : null),
+    layout: async () => {},
+    openMode: () => {},
+    openTab: async () => true,
+    toast: () => {},
+    text: key => key,
+    schedule: () => {},
+  })
+
+  expect(await surface.activate({ id: 'photo-1', title: 'Retouch', sessionId: 'chat-a' })).toBe(true)
+  expect(calls).toEqual(['show'])
+
+  // Drag-to-collapse or window-resize auto-collapse hides the DOM container directly.
+  panelOpen = false
+  await surface.syncBounds()
+  await surface.syncBounds()
+  expect(calls).toEqual(['show', 'hide'])
+  expect(surface.state().activeId).toBe('photo-1')
+  expect(surface.state().lastBounds).toBeNull()
+
+  // Restoring the panel re-presents the retained document cleanly.
+  panelOpen = true
+  await surface.syncBounds()
+  expect(calls).toEqual(['show', 'hide', 'show'])
+})
+
+test('in-flight panelShow immediately hides if the panel collapses before show resolves', async () => {
+  let panelOpen = true
+  const calls: string[] = []
+  let resolveShow!: (reply: { ok: boolean }) => void
+  let markShowStarted!: () => void
+  const showStarted = new Promise<void>(resolve => { markShowStarted = resolve })
+  const surface = createPhotoEditingPanel({
+    api: () => ({
+      panelShow: () => new Promise(resolve => { calls.push('show'); resolveShow = resolve; markShowStarted() }),
+      panelSetBounds: async () => { calls.push('bounds'); return { ok: true } },
+      panelHide: async () => { calls.push('hide'); return { ok: true } },
+      panelClose: async () => { calls.push('close'); return { ok: true } },
+      openResult: async () => {},
+    }),
+    currentSession: () => 'chat-a',
+    visible: () => panelOpen,
+    bounds: () => (panelOpen ? { x: 560, y: 34, width: 880, height: 860 } : null),
+    layout: async () => {},
+    openMode: () => {},
+    openTab: async () => true,
+    toast: () => {},
+    text: key => key,
+    schedule: () => {},
+  })
+
+  const showing = surface.activate({ id: 'photo-slow', title: 'Retouch', sessionId: 'chat-a' })
+  await showStarted
+  expect(calls).toEqual(['show'])
+
+  // Panel collapses while panelShow is still in flight in the host.
+  panelOpen = false
+  resolveShow({ ok: true })
+  expect(await showing).toBe(false)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(calls).toEqual(['show', 'hide'])
+})

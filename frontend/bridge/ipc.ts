@@ -5,6 +5,7 @@ import { DESKTOP_REMOTE_CHANNELS, type DesktopRouteKind } from '../../contracts/
 import { mapDeviceIdentities, parseDeviceIdentity, requestDevice } from './remote-identity'
 import { DeviceSessionCatalog, type CatalogChannel } from './device-session-catalog'
 import { transportErrorMessage } from './transport-errors'
+import { WINDOW_LOCAL_NATIVE_PANEL_CHANNELS } from './window-presentation'
 
 const host = () => (window as any).__KLAUS_DESKTOP__
 
@@ -661,6 +662,7 @@ const LOCAL_ONLY_CHANNEL_PREFIX = /^(?:settings:|klausAuth:|keymap:|klaus:hooks:
 const LOCAL_ONLY_CHANNELS = new Set([
   'worktree:list', 'worktree:configure', 'worktree:storage-delete',
   'browser-use:hide', 'browser-use:set-bounds', 'browser-use:set-conversation',
+  ...WINDOW_LOCAL_NATIVE_PANEL_CHANNELS,
 ])
 
 function unavailableAction(channel: string): Error {
@@ -730,7 +732,7 @@ export function call(channel: string, ...args: unknown[]): Promise<any> {
     ? clientRequestDevices.get(requestId)! : target.explicit ? target.hostId : localTerminal ? null : currentDevice()
   if (hostId && channel === 'chat:upload-path') return callLocal('remote-desktop:upload-path', { hostId, path: (args[0] as any)?.path })
   if (hostId && remoteChannels.has(channel)) return callOnDevice(hostId, channel, ...args)
-  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|digram:|model3d:|prototype:|video-editing:|ppt:|design:|photo-editing:|motion-graphics:|equity-research:|composer-predictions:|spec:|usage:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
+  if (hostId && (target.explicit || /^(?:session:|chat:|permission:|elicit:|question:|planning-input:|plan:|agents:|goal:|workspace:|worktree:|git:|diff:|artifacts:|terminal:|browser-use:|browser:|run-preview:|canvas:|digram:|model3d:|prototype:|video-editing:|ppt:|design:|photo-editing:|motion-graphics:|equity-research:|novel-studio:|composer-predictions:|spec:|usage:)/.test(channel) || AUTH_CHANNEL_PREFIX.test(channel))) {
     return Promise.reject(unavailableAction(channel))
   }
   return callLocal(channel, ...args)
