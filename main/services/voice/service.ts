@@ -23,13 +23,16 @@ export interface VoiceOptions extends VoiceModels {
   realtimeReserved?(): boolean;
   /** Timing metadata only; never includes audio, transcripts or credentials. */
   diagnostic?(event: Row): void;
+  /** Optional parallel pre-transcription fast-command hook fired after >= 300ms VAD silence. */
+  onPartialTranscript?(event: { text: string; utteranceId: string; sessionId?: string; silenceMs: number }): Promise<{ handled: boolean; action?: string; feedback?: string } | void>;
 }
 interface Task { owner: Owner; kind: 'permission' | 'foreground' | 'learning' | 'configuration' | 'partial'; id: string; abort: AbortController; done: Promise<unknown> }
 /** Rolling segment probes are small; they get a much shorter deadline than the full-audio pass and never hold one up. */
 const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 20_000;
+const PARTIAL_FAST_COMMAND_VAD_MS = 300;
 interface SegmentReceipt { text: string; source: string; preference: string; durationMs: number }
 interface Owner { id: number; generation: number; attached: boolean; tasks: Set<Task>; session?: Recognition; segments: Map<string, SegmentReceipt> }
-interface Recognition { chatSessionId?: string; sourcePreference: string; source: string; realtime: boolean; recovering?: boolean; audioBytes: number; id: string; owner: Owner; helper: SpeechBackend; abort: AbortController; seq: number; final: boolean; started: number; timer: NodeJS.Timeout; stopTimer?: NodeJS.Timeout; stopRequestedAt?: number; refinement?: RefinementRace; done: Promise<void>; events: Promise<void>; calls: Set<Promise<unknown>>; failure?: Promise<void>; stop?: Promise<Row> }
+interface Recognition { chatSessionId?: string; sourcePreference: string; source: string; realtime: boolean; recovering?: boolean; audioBytes: number; id: string; owner: Owner; helper: SpeechBackend; abort: AbortController; seq: number; final: boolean; started: number; timer: NodeJS.Timeout; stopTimer?: NodeJS.Timeout; partialPauseTimer?: NodeJS.Timeout; stopRequestedAt?: number; refinement?: RefinementRace; done: Promise<void>; events: Promise<void>; calls: Set<Promise<unknown>>; failure?: Promise<void>; stop?: Promise<Row> }
 function failure(error: unknown): Row { return { ok: false, error: error instanceof Error ? error.message : 'voice-failed' }; }
 function audioBytes(value: Json | undefined, maximum: number): Uint8Array | undefined {
   const raw = typeof value === 'string' ? value : object(value).__klausBinary;
@@ -198,7 +201,7 @@ export class VoiceService {
         while (recognition.calls.size) await Promise.allSettled([...recognition.calls]);
         await recognition.refinement?.done;
         await recognition.events.catch(() => {});
-        clearTimeout(recognition.timer); if (recognition.stopTimer) clearTimeout(recognition.stopTimer);
+        clearTimeout(recognition.timer); if (recognition.stopTimer) clearTimeout(recognition.stopTimer); if (recognition.partialPauseTimer) { clearTimeout(recognition.partialPauseTimer); recognition.partialPauseTimer = undefined; }
         this.sessions.delete(recognition); if (owner.session === recognition) owner.session = undefined; this.forget(owner);
       });
       void recognition.done.catch(() => {});
@@ -235,7 +238,23 @@ export class VoiceService {
       await this.deliver(session, { type: 'status', code: text(event.code) }); return;
     }
     if (event.type === 'partial') {
-      await this.deliver(session, { type: 'partial', text: truncate(text(event.text), 12000) }); return;
+      const partialText = truncate(text(event.text), 12000);
+      if (session.partialPauseTimer) { clearTimeout(session.partialPauseTimer); session.partialPauseTimer = undefined; }
+      if (this.options.onPartialTranscript && partialText.trim()) {
+        const utteranceId = session.id;
+        const chatSessionId = session.chatSessionId;
+        session.partialPauseTimer = setTimeout(() => {
+          session.partialPauseTimer = undefined;
+          if (session.final || session.abort.signal.aborted || this.closing) return;
+          void Promise.resolve(this.options.onPartialTranscript?.({
+            text: partialText,
+            utteranceId,
+            ...(chatSessionId ? { sessionId: chatSessionId } : {}),
+            silenceMs: PARTIAL_FAST_COMMAND_VAD_MS,
+          })).catch(() => {});
+        }, PARTIAL_FAST_COMMAND_VAD_MS);
+      }
+      await this.deliver(session, { type: 'partial', text: partialText }); return;
     }
     if (event.type === 'recognized') {
       const rawText = truncate(text(event.text).trim(), 12000);
@@ -263,7 +282,7 @@ export class VoiceService {
       && /refinement_timed_out|connection_failed|transport_failed|incomplete|voice-provider-failed/.test(text(event.code))) {
       session.refinement.failed(text(event.code)); return;
     }
-    session.final = true; session.refinement?.cancel(); clearTimeout(session.timer); if (session.stopTimer) clearTimeout(session.stopTimer);
+    session.final = true; session.refinement?.cancel(); clearTimeout(session.timer); if (session.stopTimer) clearTimeout(session.stopTimer); if (session.partialPauseTimer) { clearTimeout(session.partialPauseTimer); session.partialPauseTimer = undefined; }
     try {
       if (event.type === 'error') { await this.deliver(session, { type: 'error', code: text(event.code) || 'speech-failed', message: truncate(text(event.message), 500) }); return; }
       const rawText = truncate((text(event.rawText) || text(event.text)).trim(), 12000);
@@ -297,7 +316,7 @@ export class VoiceService {
   }
   private cancelSession(session: Recognition): void {
     session.abort.abort(new Error('voice-cancelled')); session.refinement?.cancel(); clearTimeout(session.timer);
-    if (session.stopTimer) clearTimeout(session.stopTimer); session.helper.close();
+    if (session.stopTimer) clearTimeout(session.stopTimer); if (session.partialPauseTimer) { clearTimeout(session.partialPauseTimer); session.partialPauseTimer = undefined; } session.helper.close();
   }
   private fail(session: Recognition, code: string): Promise<void> {
     session.failure ??= this.queueEvent(session, { type: 'error', code }, '')
@@ -402,7 +421,23 @@ export class VoiceService {
           // by count; recovery, cancellation and owner detach clear them.
           if (owner.segments.size >= 256) owner.segments.delete(owner.segments.keys().next().value!);
           owner.segments.set(id, { text: rawText, source, preference, durationMs: duration });
-          return { ok: true, text: rawText, partial: true };
+          const silenceMs = typeof payload.silenceMs === 'number' && Number.isFinite(payload.silenceMs)
+            ? payload.silenceMs
+            : (payload.vadPaused === true ? PARTIAL_FAST_COMMAND_VAD_MS : 0);
+          let fastCommand: { handled: boolean; action?: string; feedback?: string } | undefined;
+          if (this.options.onPartialTranscript && rawText.trim() && silenceMs >= PARTIAL_FAST_COMMAND_VAD_MS) {
+            try {
+              const utteranceId = typeof payload.utteranceId === 'string' && payload.utteranceId.trim() ? payload.utteranceId.trim() : id;
+              const fc = await this.options.onPartialTranscript({
+                text: rawText,
+                utteranceId,
+                ...(chatSessionId ? { sessionId: chatSessionId } : {}),
+                silenceMs,
+              });
+              if (fc && fc.handled) fastCommand = fc;
+            } catch { /* non-fatal parallel fast-command probe */ }
+          }
+          return { ok: true, text: rawText, partial: true, ...(fastCommand ? { fastCommand } : {}) };
         }
         const final = await polish(this.store, this.options, rawText, context, signal, chatSessionId);
         active(signal);

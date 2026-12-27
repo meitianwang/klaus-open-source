@@ -2706,6 +2706,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     cameraLeaseHeld: senderId => cameraLeaseHeld(webContents.fromId(senderId) ?? null),
     retainOnHide: id => chatVoiceOwnerId === id,
     realtimeReserved: () => chatVoiceRequestId !== undefined,
+    onPartialTranscript: async event => {
+      if (!computerUse) return undefined;
+      return await computerUse.fastCommand({
+        text: event.text,
+        ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+        utteranceId: event.utteranceId,
+        source: 'pretranscription',
+        silenceMs: event.silenceMs,
+      });
+    },
     deliver: (id, channel, payload) => {
       return delivery.deliver(id, channel, payload);
     },

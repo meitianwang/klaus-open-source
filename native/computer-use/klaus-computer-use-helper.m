@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <sys/select.h>
+#include <fcntl.h>
+#include <errno.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 
 // One request, one OS operation. The host owns approval, sessions and tree history.
@@ -957,6 +960,220 @@ static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
     return result;
 }
 
+static double LumaGridDiffRatio(NSData *a, NSData *b) {
+    if (!a || !b || a.length != 32 * 18 || b.length != 32 * 18) return 1.0;
+    const uint8_t *pa = (const uint8_t *)a.bytes;
+    const uint8_t *pb = (const uint8_t *)b.bytes;
+    NSUInteger changed = 0;
+    for (NSUInteger i = 0; i < 32 * 18; i++) {
+        int diff = (int)pa[i] - (int)pb[i];
+        if (diff < 0) diff = -diff;
+        if (diff >= 12) changed++;
+    }
+    return (double)changed / (double)(32 * 18);
+}
+
+static CIContext *SharedCIContext(void) {
+    static CIContext *ctx = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ctx = [CIContext contextWithOptions:nil]; });
+    return ctx;
+}
+
+static const double ResidentCaptureIdleTimeoutSec = 15.0;
+
+@interface ResidentCapturePool : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic) SCStream *stream;
+@property(nonatomic) dispatch_queue_t sampleQueue;
+@property(nonatomic) pid_t pid;
+@property(nonatomic) CGWindowID windowId;
+@property(nonatomic) CGRect bounds;
+@property(nonatomic) CGRect scFrame;
+@property(nonatomic) double maxDimension;
+@property(nonatomic) NSData *latestLumaGrid;
+@property(nonatomic) double latestFrameAtMs;
+@property(nonatomic) uint64_t frameSequence;
+@property(nonatomic) double lastUsedAt;
+@property(nonatomic) NSError *streamError;
+@property(nonatomic) BOOL active;
+@end
+
+@implementation ResidentCapturePool {
+    CVPixelBufferRef _latestPixels;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sampleQueue = dispatch_queue_create("com.klaus.computer-use.resident-capture", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+- (void)dealloc {
+    @synchronized(self) {
+        if (_latestPixels) { CVPixelBufferRelease(_latestPixels); _latestPixels = NULL; }
+    }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    @synchronized(self) {
+        self.streamError = error;
+        self.active = NO;
+    }
+}
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(buffer)) return;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer);
+    if (!pixels) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
+    if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+    NSData *luma = ComputeLumaGridBGRA(pixels);
+    double ts = NowMs();
+    @synchronized(self) {
+        if (!self.active) return;
+        CVPixelBufferRetain(pixels);
+        if (_latestPixels) CVPixelBufferRelease(_latestPixels);
+        _latestPixels = pixels;
+        self.latestLumaGrid = luma;
+        self.latestFrameAtMs = ts;
+        self.frameSequence += 1;
+    }
+}
+- (void)stopSynchronously {
+    SCStream *toStop = nil;
+    @synchronized(self) {
+        self.active = NO;
+        toStop = self.stream;
+        self.stream = nil;
+        if (_latestPixels) { CVPixelBufferRelease(_latestPixels); _latestPixels = NULL; }
+        self.latestLumaGrid = nil;
+        self.latestFrameAtMs = 0;
+        self.frameSequence = 0;
+        self.streamError = nil;
+        self.pid = 0;
+        self.windowId = kCGNullWindowID;
+        self.bounds = CGRectZero;
+        self.scFrame = CGRectZero;
+        self.maxDimension = 0;
+    }
+    if (!toStop) return;
+    __block BOOL stopped = NO;
+    [toStop stopCaptureWithCompletionHandler:^(NSError *error) {
+        (void)error;
+        dispatch_async(dispatch_get_main_queue(), ^{ stopped = YES; });
+    }];
+    double limit = CFAbsoluteTimeGetCurrent() + 0.35;
+    while (!stopped && CFAbsoluteTimeGetCurrent() < limit) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
+- (void)stopIfIdle {
+    BOOL shouldStop = NO;
+    @synchronized(self) {
+        if (self.active && self.lastUsedAt > 0 && (CFAbsoluteTimeGetCurrent() - self.lastUsedAt) >= ResidentCaptureIdleTimeoutSec) {
+            shouldStop = YES;
+        }
+    }
+    if (shouldStop) [self stopSynchronously];
+}
+- (NSData *)currentLumaGridWithTimestamp:(double *)outTimestampMs {
+    @synchronized(self) {
+        if (outTimestampMs) *outTimestampMs = self.latestFrameAtMs;
+        return self.latestLumaGrid;
+    }
+}
+- (CVPixelBufferRef)copyLatestFrameWithLuma:(NSData *__autoreleasing *)outLuma timestampMs:(double *)outTs {
+    @synchronized(self) {
+        if (!_latestPixels) return NULL;
+        if (outLuma) *outLuma = self.latestLumaGrid;
+        if (outTs) *outTs = self.latestFrameAtMs;
+        return CVPixelBufferRetain(_latestPixels);
+    }
+}
+- (BOOL)ensureStreamForPid:(pid_t)pid windowId:(CGWindowID)windowId bounds:(CGRect)bounds maxDimension:(double)maxDimension {
+    @synchronized(self) {
+        if (self.active && !self.streamError && self.pid == pid && self.windowId == windowId
+            && WithinFrameTolerance(self.bounds, bounds, 8, 8, 16, 16)
+            && fabs(self.maxDimension - maxDimension) < 1.0 && _latestPixels != NULL) {
+            self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+            return YES;
+        }
+    }
+    [self stopSynchronously];
+    __block BOOL found = NO;
+    __block SCShareableContent *content = nil;
+    __block NSError *failure = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
+    }];
+    WaitUntil(^BOOL { return found; }, 4);
+    if (failure || !content) return NO;
+    SCWindow *target = nil;
+    for (SCWindow *window in content.windows) {
+        if (window.windowID == windowId && window.owningApplication.processID == pid) { target = window; break; }
+    }
+    CGRect frame = target ? target.frame : CGRectZero;
+    if (!target || CGRectIsEmpty(frame) || !WithinFrameTolerance(frame, bounds, 8, 8, 16, 16)) {
+        Fail(@"Approved capture window changed");
+    }
+    // Single-window SCContentFilter excludes floating overlays and yield bars (0 self-capture leak).
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+    double scale = 1.0;
+    for (NSScreen *screen in NSScreen.screens) {
+        if (CGRectIntersectsRect(screen.frame, frame)) scale = fmax(scale, screen.backingScaleFactor);
+    }
+    double pixelWidth = fmax(1.0, frame.size.width * scale);
+    double pixelHeight = fmax(1.0, frame.size.height * scale);
+    double ratio = fmin(1.0, maxDimension / fmax(pixelWidth, pixelHeight));
+    SCStreamConfiguration *configuration = [SCStreamConfiguration new];
+    configuration.width = (size_t)fmax(1.0, llround(pixelWidth * ratio));
+    configuration.height = (size_t)fmax(1.0, llround(pixelHeight * ratio));
+    configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+    configuration.showsCursor = NO;
+    configuration.minimumFrameInterval = CMTimeMake(1, 30);
+    configuration.queueDepth = 2;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:self];
+    NSError *outputError = nil;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.sampleQueue error:&outputError]) {
+        return NO;
+    }
+    @synchronized(self) {
+        self.stream = stream;
+        self.pid = pid;
+        self.windowId = windowId;
+        self.bounds = bounds;
+        self.scFrame = frame;
+        self.maxDimension = maxDimension;
+        self.streamError = nil;
+        self.frameSequence = 0;
+        self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+        self.active = YES;
+    }
+    __block BOOL startFailed = NO;
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) {
+            @synchronized(self) { self.streamError = error; self.active = NO; }
+            startFailed = YES;
+        }
+    }];
+    WaitUntil(^BOOL {
+        @synchronized(self) { return self.frameSequence > 0 || self.streamError != nil || startFailed; }
+    }, 4);
+    @synchronized(self) {
+        if (self.frameSequence == 0 || self.streamError != nil || !self.active) {
+            return NO;
+        }
+        self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+    }
+    return YES;
+}
+@end
+
+static ResidentCapturePool *ResidentPool = nil;
+static NSData *LastPreActionLumaGrid = nil;
+static NSMutableSet<NSNumber *> *ManualAxAttemptedPids = nil;
+static BOOL RunningSessionLoop = NO;
+
 @interface Screenshot : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) SCStream *stream;
 @property(nonatomic) NSData *image;
@@ -1018,8 +1235,51 @@ static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
     self.done = YES;
 }
 @end
+static NSDictionary *EncodeResidentFrame(CVPixelBufferRef pixels, NSData *lumaGrid, CGRect scFrame, CGRect bounds, double jpegQuality) {
+    CIImage *image = [CIImage imageWithCVPixelBuffer:pixels];
+    CGImageRef cg = [SharedCIContext() createCGImage:image fromRect:image.extent];
+    if (!cg) Fail(@"Approved window capture failed");
+    NSUInteger width = CGImageGetWidth(cg);
+    NSUInteger height = CGImageGetHeight(cg);
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+    CGImageRelease(cg);
+    double quality = jpegQuality > 0 ? jpegQuality : ObservationJpegQuality;
+    NSData *encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
+    if (!encoded.length || encoded.length > 15 * 1024 * 1024) Fail(@"Approved window capture failed");
+    NSMutableDictionary *result = [@{
+        @"data": [encoded base64EncodedStringWithOptions:0],
+        @"mimeType": @"image/jpeg",
+        @"width": @(width),
+        @"height": @(height),
+    } mutableCopy];
+    if (lumaGrid.length == 32 * 18) {
+        result[@"lumaGrid"] = [lumaGrid base64EncodedStringWithOptions:0];
+    }
+    if (!CGRectEqualToRect(scFrame, bounds) && CGRectContainsRect(CGRectInset(bounds, -0.5, -0.5), scFrame)) {
+        CGRect crop = CGRectIntersection(bounds, scFrame);
+        if (!CGRectIsEmpty(crop)) result[@"bounds"] = Rectangle(crop);
+    }
+    return result;
+}
+
 static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL jpeg, CaptureOptions options) {
-    Permissions(YES); __block BOOL found = NO; __block SCShareableContent *content = nil; __block NSError *failure = nil;
+    Permissions(YES);
+    if (ResidentPool && jpeg && !options.hasCrop) {
+        if ([ResidentPool ensureStreamForPid:pid windowId:windowId bounds:bounds maxDimension:options.maxDimension]) {
+            NSData *luma = nil;
+            double ts = 0;
+            CVPixelBufferRef pixels = [ResidentPool copyLatestFrameWithLuma:&luma timestampMs:&ts];
+            if (pixels) {
+                @try {
+                    return EncodeResidentFrame(pixels, luma, ResidentPool.scFrame, bounds, options.jpegQuality);
+                } @finally {
+                    CVPixelBufferRelease(pixels);
+                }
+            }
+        }
+        [ResidentPool stopSynchronously];
+    }
+    __block BOOL found = NO; __block SCShareableContent *content = nil; __block NSError *failure = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
     }];
@@ -1085,28 +1345,51 @@ static NSDictionary *State(NSDictionary *args) {
     AXUIElementRef app = AXUIElementCreateApplication(running.processIdentifier);
     @try {
         // Web renderers expose their document only after accessibility is enabled.
-        // Unsupported attributes are harmless on native applications.
-        id manual = CopyAttribute(app, CFSTR("AXManualAccessibility"));
-        if (![manual isKindOfClass:NSNumber.class] || ![manual boolValue]) {
-            AXError status = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-            if ([NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"]) fprintf(stderr, "accessibility activation AXManualAccessibility: %d\n", (int)status);
-            if (status == kAXErrorSuccess) {
-                // Activation is debounced in some renderers. Set once, then
-                // observe readiness; another write would restart their timer.
-                double readyUntil = CFAbsoluteTimeGetCurrent() + 5;
-                for (;;) {
-                    id ready = CopyAttribute(app, CFSTR("AXManualAccessibility"));
-                    if ([ready isKindOfClass:NSNumber.class] && [ready boolValue]) break;
-                    if (CFAbsoluteTimeGetCurrent() >= readyUntil) break;
-                    Pause(0.1);
+        // Unsupported attributes are harmless on native applications. Cache attempted
+        // pids during a persistent session so non-acknowledging renderers do not
+        // re-spin on every observation.
+        NSNumber *pidKey = @(running.processIdentifier);
+        if (!ManualAxAttemptedPids) ManualAxAttemptedPids = [NSMutableSet set];
+        if (![ManualAxAttemptedPids containsObject:pidKey]) {
+            id manual = CopyAttribute(app, CFSTR("AXManualAccessibility"));
+            if (![manual isKindOfClass:NSNumber.class] || ![manual boolValue]) {
+                AXError status = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+                if ([NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"]) fprintf(stderr, "accessibility activation AXManualAccessibility: %d\n", (int)status);
+                if (status == kAXErrorSuccess) {
+                    double readyUntil = CFAbsoluteTimeGetCurrent() + 0.4;
+                    for (;;) {
+                        id ready = CopyAttribute(app, CFSTR("AXManualAccessibility"));
+                        if ([ready isKindOfClass:NSNumber.class] && [ready boolValue]) break;
+                        if (CFAbsoluteTimeGetCurrent() >= readyUntil) break;
+                        Pause(0.05);
+                    }
+                } else {
+                    AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
                 }
-            } else {
-                AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
             }
+            [ManualAxAttemptedPids addObject:pidKey];
         }
         double own = fmax(PostedAt, [args[@"lastOwnInputAt"] doubleValue]);
-        double settle = own > 0 ? 1 - (NowMs() - own) / 1000 : 0;
-        if (settle > 0) Pause(fmin(1, settle));
+        if (own > 0) {
+            double elapsedSec = (NowMs() - own) / 1000.0;
+            BOOL fastMode = !args[@"imageDetail"] || [args[@"imageDetail"] isEqualToString:@"fast"] || [args[@"pointerSpeed"] isEqualToString:@"fast"];
+            double minSettleSec = 0.03;
+            double maxSettleSec = fastMode ? 0.12 : 0.25;
+            if (elapsedSec < minSettleSec) Pause(minSettleSec - elapsedSec);
+            if (ResidentPool && ResidentPool.active && LastPreActionLumaGrid.length == 32 * 18) {
+                double capAt = CFAbsoluteTimeGetCurrent() + fmax(0.0, maxSettleSec - ((NowMs() - own) / 1000.0));
+                while (CFAbsoluteTimeGetCurrent() < capAt) {
+                    double frameTs = 0;
+                    NSData *nowLuma = [ResidentPool currentLumaGridWithTimestamp:&frameTs];
+                    if (frameTs > own && LumaGridDiffRatio(LastPreActionLumaGrid, nowLuma) >= 0.01) break;
+                    Pause(0.015);
+                }
+            } else {
+                double remaining = maxSettleSec - ((NowMs() - own) / 1000.0);
+                if (remaining > 0) Pause(fmin(maxSettleSec, remaining));
+            }
+            LastPreActionLumaGrid = nil;
+        }
         // Read the focused branch before enumerating the full window tree.
         id initialFocus = CopyAttribute(app, kAXFocusedUIElementAttribute);
         if ([NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"] && IsElement(initialFocus)) fprintf(stderr, "accessibility focused role: %s\n", Attribute((__bridge AXUIElementRef)initialFocus, kAXRoleAttribute).UTF8String);
@@ -1510,6 +1793,11 @@ static NSDictionary *Action(NSDictionary *args) {
             if (!IsElement(focused) || !CFEqual((__bridge CFTypeRef)observed, (__bridge CFTypeRef)focused)) Fail(@"Focused element changed; request fresh state before typing");
         }
         KlausPointerPacing pacing = PointerPacingForSpeed(args[@"pointerSpeed"]);
+        if (ResidentPool && ResidentPool.active) {
+            LastPreActionLumaGrid = [ResidentPool currentLumaGridWithTimestamp:NULL];
+        } else {
+            LastPreActionLumaGrid = nil;
+        }
         if ([name isEqualToString:@"click"]) {
             NSString *button = Text(args[@"mouse_button"]); NSUInteger count = (NSUInteger)Numeric(args[@"click_count"], 1, 5);
             NSArray *actions = nil;
@@ -1521,7 +1809,15 @@ static NSDictionary *Action(NSDictionary *args) {
             if ([actions containsObject:(__bridge NSString *)kAXPressAction]) {
                 Foreground(running); ActionStarted = YES; AXError error = AXUIElementPerformAction(element, kAXPressAction);
                 if (error != kAXErrorActionUnsupported && error != kAXErrorNotImplemented) PostedAt = NowMs();
-                if (error == kAXErrorSuccess) { Pause(pacing.settleDelay); return @{@"applied": @YES}; }
+                if (error == kAXErrorSuccess) {
+                    double settleCap = RunningSessionLoop ? fmin(pacing.settleDelay, 0.03) : pacing.settleDelay;
+                    if (settleCap > 0) Pause(settleCap);
+                    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+                    BOOL focusChanged = front && front.processIdentifier != running.processIdentifier;
+                    NSMutableDictionary *res = [@{@"applied": @YES} mutableCopy];
+                    if (focusChanged) res[@"focusChanged"] = @YES;
+                    return res;
+                }
                 if (error != kAXErrorActionUnsupported && error != kAXErrorNotImplemented) Fail(@"Accessibility press failed; action was not retried");
                 ActionStarted = NO;
             }
@@ -1587,7 +1883,27 @@ static NSDictionary *Action(NSDictionary *args) {
         else if ([name isEqualToString:@"type_text"]) Unicode(running, Text(args[@"text"]));
         else if ([name isEqualToString:@"paste"]) Paste(running, Text(args[@"text"]), Text(args[@"format"]));
         else Fail(@"Unknown native input operation");
-        Pause(pacing.settleDelay); return unlocked ? @{@"applied": @YES, @"autoUnlocked": @YES} : @{@"applied": @YES};
+        if (RunningSessionLoop && pacing.settleDelay <= 0.12) {
+            // Minimum 30ms delivery buffer, then early-return as soon as the resident frame changes.
+            Pause(0.03);
+            if (ResidentPool && ResidentPool.active && LastPreActionLumaGrid.length == 32 * 18) {
+                double capAt = CFAbsoluteTimeGetCurrent() + fmax(0.0, pacing.settleDelay - 0.03);
+                while (CFAbsoluteTimeGetCurrent() < capAt) {
+                    double frameTs = 0;
+                    NSData *nowLuma = [ResidentPool currentLumaGridWithTimestamp:&frameTs];
+                    if (frameTs > PostedAt && LumaGridDiffRatio(LastPreActionLumaGrid, nowLuma) >= 0.01) break;
+                    Pause(0.015);
+                }
+            }
+        } else {
+            Pause(pacing.settleDelay);
+        }
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        BOOL focusChanged = front && front.processIdentifier != running.processIdentifier;
+        NSMutableDictionary *res = [@{@"applied": @YES} mutableCopy];
+        if (unlocked) res[@"autoUnlocked"] = @YES;
+        if (focusChanged) res[@"focusChanged"] = @YES;
+        return res;
     } @finally { CFRelease(app); }
 }
 static NSDictionary *Appshot(NSDictionary *args) {
@@ -2387,6 +2703,130 @@ static NSDictionary *ListApps(void) {
     }
     return @{@"apps": [apps.allValues sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedCaseInsensitiveCompare:)]]]};
 }
+static BOOL WriteFramedJson(NSDictionary *payload) {
+    NSData *output = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!output || output.length > 24 * 1024 * 1024) return NO;
+    NSMutableData *framed = [NSMutableData dataWithCapacity:output.length + 1];
+    [framed appendData:output];
+    const unsigned char nl = '\n';
+    [framed appendBytes:&nl length:1];
+    const unsigned char *bytes = framed.bytes;
+    NSUInteger offset = 0;
+    while (offset < framed.length) {
+        ssize_t written = write(STDOUT_FILENO, bytes + offset, framed.length - offset);
+        if (written <= 0) return NO;
+        offset += (NSUInteger)written;
+    }
+    return YES;
+}
+
+static void RunSessionLoop(NSData *leftover) {
+    RunningSessionLoop = YES;
+    ResidentPool = [ResidentCapturePool new];
+    if (!ManualAxAttemptedPids) ManualAxAttemptedPids = [NSMutableSet set];
+    NSMutableData *pending = leftover.length ? [leftover mutableCopy] : [NSMutableData data];
+    const unsigned char newlineByte = '\n';
+    NSData *newline = [NSData dataWithBytes:&newlineByte length:1];
+    if (!WriteFramedJson(@{@"ok": @YES, @"event": @"sessionReady"})) {
+        [ResidentPool stopSynchronously];
+        return;
+    }
+    @try {
+        while (!Cancelled && getppid() == Parent) {
+            // Drain any already-buffered newline-delimited frames before blocking on stdin.
+            NSRange frame = [pending rangeOfData:newline options:0 range:NSMakeRange(0, pending.length)];
+            if (frame.location == NSNotFound) {
+                [ResidentPool stopIfIdle];
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(STDIN_FILENO, &rfds);
+                struct timeval tv;
+                tv.tv_sec = 0;
+                tv.tv_usec = 200000;
+                int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+                if (ready < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (ready == 0) continue;
+                unsigned char buf[8192];
+                ssize_t count = read(STDIN_FILENO, buf, sizeof(buf));
+                if (count <= 0) break;
+                [pending appendBytes:buf length:(NSUInteger)count];
+                if (pending.length > 512 * 1024) break;
+                continue;
+            }
+            @autoreleasepool {
+                NSData *line = [pending subdataWithRange:NSMakeRange(0, frame.location)];
+                [pending replaceBytesInRange:NSMakeRange(0, frame.location + 1) withBytes:NULL length:0];
+                if (!line.length) continue;
+                NSDictionary *request = nil;
+                @try { request = Dict([NSJSONSerialization JSONObjectWithData:line options:0 error:nil]); }
+                @catch (NSException *ignored) { (void)ignored; break; }
+                NSMutableDictionary *response = [NSMutableDictionary dictionary];
+                for (NSString *key in @[@"resourceId", @"operationId", @"generation", @"sequence"]) {
+                    if (request[key]) response[key] = request[key];
+                }
+                StartedAt = CFAbsoluteTimeGetCurrent();
+                OperationDeadline = 118;
+                PostedAt = 0;
+                ActionStarted = NO;
+                CooldownUntil = 0;
+                BOOL shouldExit = NO;
+                @try {
+                    NSString *method = Text(request[@"method"]);
+                    NSDictionary *args = request[@"args"] ? Dict(request[@"args"]) : @{};
+                    if ([method isEqualToString:@"shutdown"]) {
+                        [ResidentPool stopSynchronously];
+                        response[@"ok"] = @YES;
+                        response[@"result"] = @{@"stopped": @YES};
+                        shouldExit = YES;
+                    } else if ([method isEqualToString:@"invalidateCapture"]) {
+                        [ResidentPool stopSynchronously];
+                        LastPreActionLumaGrid = nil;
+                        response[@"ok"] = @YES;
+                        response[@"result"] = @{@"invalidated": @YES};
+                    } else {
+                        if (!Text(request[@"resourceId"]).length || !Text(request[@"operationId"]).length) Fail(@"Native request identity is missing");
+                        Numeric(request[@"generation"], 1, 9007199254740991);
+                        Numeric(request[@"sequence"], 1, 9007199254740991);
+                        if ([method isEqualToString:@"action"] && args[@"duration"]) {
+                            OperationDeadline = fmax(OperationDeadline, 13 + Numeric(args[@"duration"], 0, 30) * ([Text(args[@"name"]) isEqualToString:@"click"] ? Numeric(args[@"click_count"], 1, 5) : 1));
+                        }
+                        Check();
+                        id result = nil;
+                        if ([method isEqualToString:@"resolve"]) result = Resolve(Text(args[@"input"]));
+                        else if ([method isEqualToString:@"listApps"]) result = ListApps();
+                        else if ([method isEqualToString:@"activate"]) result = Activate(args);
+                        else if ([method isEqualToString:@"state"]) result = State(args);
+                        else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
+                        else if ([method isEqualToString:@"action"]) result = Action(args);
+                        else Fail(@"Unknown Computer Use native method");
+                        Check();
+                        response[@"ok"] = @YES;
+                        response[@"result"] = result ?: @{};
+                    }
+                } @catch (NSException *error) {
+                    response[@"ok"] = @NO;
+                    response[@"error"] = [error.name isEqualToString:@"ComputerUse"] ? error.reason : @"Computer Use native operation failed";
+                } @finally {
+                    if (InputSource) { CFRelease(InputSource); InputSource = NULL; }
+                }
+                response[@"postedAt"] = @(PostedAt);
+                response[@"actionStarted"] = @(ActionStarted);
+                if (CooldownUntil > 0) response[@"cooldownUntil"] = @(CooldownUntil);
+                if (!WriteFramedJson(response)) break;
+                if (shouldExit) break;
+            }
+        }
+    } @finally {
+        [ResidentPool stopSynchronously];
+        ResidentPool = nil;
+        RunningSessionLoop = NO;
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         Parent = getppid(); StartedAt = CFAbsoluteTimeGetCurrent(); signal(SIGTERM, Stop); signal(SIGINT, Stop); signal(SIGPIPE, SIG_IGN);
@@ -2412,7 +2852,8 @@ int main(void) {
             if ([method isEqualToString:@"promptLoginPassword"]) OperationDeadline = 180;
             if ([method isEqualToString:@"action"] && args[@"duration"]) OperationDeadline = fmax(OperationDeadline, 13 + Numeric(args[@"duration"], 0, 30) * ([Text(args[@"name"]) isEqualToString:@"click"] ? Numeric(args[@"click_count"], 1, 5) : 1));
             Check();
-            if ([method isEqualToString:@"capabilities"]) result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": @(CGPreflightScreenCaptureAccess()), @"input": @(CGPreflightPostEventAccess())}};
+            if ([method isEqualToString:@"capabilities"]) result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"persistentSession": @YES, @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": @(CGPreflightScreenCaptureAccess()), @"input": @(CGPreflightPostEventAccess())}};
+            else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
             else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": @([KlausSystemLockScreenPlatform() hasPassword])};
             else if ([method isEqualToString:@"promptLoginPassword"]) result = KlausPromptLoginPassword(KlausSystemLockScreenPlatform(), Text(request[@"operationId"]), ^{ Check(); });
             else if ([method isEqualToString:@"deleteLoginPassword"]) { Check(); [KlausSystemLockScreenPlatform() removePasswordOwnedBy:nil]; result = @{@"deleted": @YES}; }

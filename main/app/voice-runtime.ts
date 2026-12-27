@@ -223,6 +223,7 @@ export function createVoiceRuntime(window: BrowserWindow, registry: ChannelRegis
   cameraLeaseHeld?(senderId: number): boolean;
   retainOnHide?(senderId: number): boolean;
   realtimeReserved?(): boolean;
+  onPartialTranscript?: VoiceOptions['onPartialTranscript'];
   deliver(id: number, channel: string, payload: Json): Promise<void>;
   log(kind: string, message: string): void;
   fixture?: Pick<VoiceOptions, 'speechCommand' | 'micPermission'>;
@@ -233,6 +234,7 @@ export function createVoiceRuntime(window: BrowserWindow, registry: ChannelRegis
     helperPath: join(resourceRoot(), 'speech', `${process.platform}-${process.arch}`, 'klaus-speech-helper'),
     micPermission: (_id, signal) => microphonePermission(systemPreferences, signal),
     realtimeReserved: deps.realtimeReserved,
+    onPartialTranscript: deps.onPartialTranscript,
     ...deps.fixture, deliver: deps.deliver,
     diagnostic: event => deps.log('voice-timing', JSON.stringify(event)),
   }));

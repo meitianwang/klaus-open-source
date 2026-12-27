@@ -30,7 +30,13 @@ import {
   type QuotaGuardPromptEvent,
 } from '../services/computer-use/quota-guard';
 import { ComputerUseEscapeWatcher } from '../services/computer-use/escape-watch';
-import { fastCommandFeedback, matchFastCommand, type FastCommandResult } from '../services/computer-use/fast-commands';
+import {
+  FastCommandPretranscriptionDeduplicator,
+  fastCommandFeedback,
+  matchFastCommand,
+  matchPretranscriptionFastCommand,
+  type FastCommandResult,
+} from '../services/computer-use/fast-commands';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
 import { ScreenGuideService } from '../services/computer-use/screen-guide';
 import { ComputerUseUserYieldWatcher } from '../services/computer-use/user-yield-watch';
@@ -363,6 +369,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void escapeWatcher.stop();
     void userYieldWatcher.stop();
     void lockedUseWatcher.stop();
+    native.invalidateCapture();
+    restrictedNative.invalidateCapture();
     deps.onControlStateChange?.();
     const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0);
     return {
@@ -400,7 +408,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       ...(summary?.appName ? { appName: summary.appName } : {}),
     };
   };
-  const dispatchFastCommand = async (payload: { text: string; sessionId?: string }): Promise<FastCommandResult> => {
+  const pretranscriptionDedup = new FastCommandPretranscriptionDeduplicator();
+  const dispatchFastCommand = async (payload: {
+    text: string;
+    sessionId?: string;
+    utteranceId?: string;
+    source?: 'final' | 'pretranscription';
+    silenceMs?: number;
+  }): Promise<FastCommandResult> => {
     const targetSessionId = resolveActiveControlSession(payload.sessionId);
     const guideCount = (targetSessionId ? screenGuide.list(targetSessionId) : screenGuide.list()).length;
     const summary = targetSessionId ? connector.activeControlSummary(targetSessionId) : undefined;
@@ -411,14 +426,40 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     );
     const guidesVisible = guideCount > 0;
     if (!controlActive && !guidesVisible) return { handled: false, reason: 'inactive' };
-    const matched = matchFastCommand(payload.text, { controlActive, guidesVisible });
+    const isPretranscription = payload.source === 'pretranscription';
+    const matched = isPretranscription
+      ? matchPretranscriptionFastCommand(payload.text, { controlActive, guidesVisible, silenceMs: payload.silenceMs })
+      : matchFastCommand(payload.text, { controlActive, guidesVisible });
     if (!matched) return { handled: false, reason: 'no-match' };
     const lang = resolvedLanguage();
+    if (pretranscriptionDedup.isDuplicate({
+      utteranceId: payload.utteranceId,
+      sessionId: targetSessionId,
+      action: matched.kind,
+    })) {
+      return {
+        handled: true,
+        action: matched.kind,
+        reason: 'deduplicated',
+        feedback: fastCommandFeedback(matched.kind, lang),
+      };
+    }
+    const recordPretranscriptionIfNeeded = (handled: boolean): void => {
+      if (isPretranscription && handled) {
+        pretranscriptionDedup.record({
+          utteranceId: payload.utteranceId,
+          sessionId: targetSessionId,
+          action: matched.kind,
+        });
+      }
+    };
     switch (matched.kind) {
       case 'stop': {
         const stopped = stopActiveControl(targetSessionId);
+        const handled = stopped.stopped || controlActive || guidesVisible;
+        recordPretranscriptionIfNeeded(handled);
         return {
-          handled: stopped.stopped || controlActive || guidesVisible,
+          handled,
           action: 'stop',
           reason: 'executed',
           feedback: fastCommandFeedback('stop', lang),
@@ -435,6 +476,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         if (!paused) {
           return { handled: false, action: 'pause', reason: 'failed' };
         }
+        native.invalidateCapture();
+        restrictedNative.invalidateCapture();
+        recordPretranscriptionIfNeeded(true);
         return {
           handled: true,
           action: 'pause',
@@ -445,6 +489,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       case 'clear_guides': {
         if (targetSessionId) screenGuide.clearSession(targetSessionId);
         else screenGuide.clearAll();
+        recordPretranscriptionIfNeeded(true);
         return {
           handled: true,
           action: 'clear_guides',
@@ -467,6 +512,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             reason: scroll.reason === 'no-target' ? 'no-target' : 'failed',
           };
         }
+        recordPretranscriptionIfNeeded(true);
         return {
           handled: true,
           action: matched.kind,

@@ -13,7 +13,98 @@ export interface FastCommandMatch {
   normalized: string;
 }
 
-export type FastCommandReason = 'inactive' | 'no-match' | 'no-target' | 'executed' | 'failed';
+export type FastCommandReason = 'inactive' | 'no-match' | 'no-target' | 'executed' | 'deduplicated' | 'failed';
+
+export const PRETRANSCRIPTION_MIN_SILENCE_MS = 300;
+export const PRETRANSCRIPTION_DEDUP_COOLDOWN_MS = 800;
+
+const PRETRANSCRIPTION_EXACT: Readonly<Record<string, FastCommandMatch>> = {
+  '停': { kind: 'stop', normalized: '停' },
+  '停止': { kind: 'stop', normalized: '停止' },
+  'stop': { kind: 'stop', normalized: 'stop' },
+  '暂停': { kind: 'pause', normalized: '暂停' },
+  'pause': { kind: 'pause', normalized: 'pause' },
+  '清除标注': { kind: 'clear_guides', normalized: '清除标注' },
+  '清空标注': { kind: 'clear_guides', normalized: '清空标注' },
+  'clear guides': { kind: 'clear_guides', normalized: 'clear guides' },
+  '向上滚': { kind: 'scroll_up', pages: 0.8, normalized: '向上滚' },
+  'scroll up': { kind: 'scroll_up', pages: 0.8, normalized: 'scroll up' },
+  '向下滚': { kind: 'scroll_down', pages: 0.8, normalized: '向下滚' },
+  'scroll down': { kind: 'scroll_down', pages: 0.8, normalized: 'scroll down' },
+};
+
+/**
+ * Narrow exact-match gate for pre-transcribed interim speech during VAD pauses.
+ * Requires >= 300ms silence, active control/guide state, and an exact full-utterance
+ * match against the short allowlist (zero substring matching, zero questions/negations).
+ */
+export function matchPretranscriptionFastCommand(
+  rawText: string,
+  context: FastCommandContext & { silenceMs?: number },
+): FastCommandMatch | null {
+  if (!context.controlActive && !context.guidesVisible) return null;
+  const silenceMs = typeof context.silenceMs === 'number' && Number.isFinite(context.silenceMs) ? context.silenceMs : 0;
+  if (silenceMs < PRETRANSCRIPTION_MIN_SILENCE_MS) return null;
+  if (typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > 20) return null;
+  if (QUESTION_PATTERN.test(trimmed) || NEGATION_PATTERN.test(trimmed)) return null;
+  const normalized = stripPunctuation(trimmed.toLowerCase());
+  return PRETRANSCRIPTION_EXACT[normalized] ?? null;
+}
+
+/**
+ * Deduplicates pre-transcribed fast commands against their finalized transcript
+ * using utteranceId and an 800ms per-session/action cooldown window.
+ */
+export class FastCommandPretranscriptionDeduplicator {
+  private readonly byUtterance = new Map<string, { action: FastCommandKind; atMs: number }>();
+  private readonly byActionKey = new Map<string, number>();
+
+  constructor(private readonly cooldownMs = PRETRANSCRIPTION_DEDUP_COOLDOWN_MS) {}
+
+  private prune(nowMs: number): void {
+    const expiry = Math.max(this.cooldownMs * 8, 10_000);
+    for (const [id, entry] of this.byUtterance) {
+      if (nowMs - entry.atMs > expiry) this.byUtterance.delete(id);
+    }
+    for (const [key, atMs] of this.byActionKey) {
+      if (nowMs - atMs > this.cooldownMs) this.byActionKey.delete(key);
+    }
+    while (this.byUtterance.size > 64) {
+      this.byUtterance.delete(this.byUtterance.keys().next().value!);
+    }
+  }
+
+  record(entry: { utteranceId?: string; sessionId?: string; action: FastCommandKind; nowMs?: number }): void {
+    const nowMs = entry.nowMs ?? Date.now();
+    this.prune(nowMs);
+    const uid = entry.utteranceId?.trim();
+    if (uid) this.byUtterance.set(uid, { action: entry.action, atMs: nowMs });
+    this.byActionKey.set(`${entry.sessionId ?? '*'}::${entry.action}`, nowMs);
+  }
+
+  isDuplicate(query: { utteranceId?: string; sessionId?: string; action?: FastCommandKind; nowMs?: number }): boolean {
+    const nowMs = query.nowMs ?? Date.now();
+    this.prune(nowMs);
+    const uid = query.utteranceId?.trim();
+    if (uid) {
+      const seen = this.byUtterance.get(uid);
+      if (seen && (!query.action || seen.action === query.action)) return true;
+    }
+    if (query.action) {
+      const key = `${query.sessionId ?? '*'}::${query.action}`;
+      const at = this.byActionKey.get(key);
+      if (at !== undefined && nowMs - at <= this.cooldownMs) return true;
+    }
+    return false;
+  }
+
+  clear(): void {
+    this.byUtterance.clear();
+    this.byActionKey.clear();
+  }
+}
 
 export interface FastCommandResult {
   handled: boolean;

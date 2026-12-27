@@ -34,6 +34,13 @@ import {
   type QuotaGuardPromptEvent,
 } from '../main/services/computer-use/quota-guard';
 import { USER_RULES_WIRE_TAG } from '../main/services/computer-use/app-guides';
+import {
+  FastCommandPretranscriptionDeduplicator,
+  PRETRANSCRIPTION_DEDUP_COOLDOWN_MS,
+  PRETRANSCRIPTION_MIN_SILENCE_MS,
+  matchPretranscriptionFastCommand,
+} from '../main/services/computer-use/fast-commands';
+import { NativeComputerUse } from '../main/native/computer-use';
 import type { ComputerUseBackend, NativeRequest } from '../main/services/computer-use/types';
 import type { Json } from '../main/ipc/contract';
 
@@ -1153,6 +1160,163 @@ h.test('Batch B: batch_actions enforces allowlist, mode isolation, 16-step cap, 
   strict.equal(actionCount, 1);
 
   await connector.close();
+});
+
+h.test('Batch C1: NativeComputerUse reuses persistent session helper across requests and shuts down cleanly', async () => {
+  const root = freshRoot('klaus-cu-c1-');
+  const scriptPath = join(root, 'mock-persistent-helper.cjs');
+  writeFileSync(scriptPath, `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let loopMode = false;
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'capabilities') {
+    process.stdout.write(JSON.stringify({
+      resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence,
+      ok: true, result: { version: 1, supported: true, persistentSession: true, autoUnlock: false, audio: false },
+    }));
+    process.exit(0);
+  }
+  if (req.method === 'sessionLoop') {
+    loopMode = true;
+    process.stdout.write(JSON.stringify({ ok: true, event: 'sessionReady' }) + '\\n');
+    return;
+  }
+  if (loopMode) {
+    if (req.method === 'shutdown') {
+      process.stdout.write(JSON.stringify({
+        resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence,
+        ok: true, result: { stopped: true },
+      }) + '\\n');
+      process.exit(0);
+    }
+    if (req.method === 'invalidateCapture') {
+      process.stdout.write(JSON.stringify({
+        resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence,
+        ok: true, result: { invalidated: true },
+      }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence,
+      ok: true, result: { pid: process.pid, method: req.method, seq: req.sequence },
+    }) + '\\n');
+  }
+});
+`);
+
+  const native = new NativeComputerUse({
+    platform: 'darwin',
+    command: { executable: process.execPath, args: [scriptPath] },
+  });
+  await native.initialize();
+  strict.equal(native.availability().available, true);
+
+  const r1 = await native.request({ resourceId: 'r1', operationId: 'op1', generation: 1, sequence: 1, method: 'resolve', args: { input: 'Notes' } }, new AbortController().signal) as { pid: number; seq: number };
+  const r2 = await native.request({ resourceId: 'r1', operationId: 'op2', generation: 1, sequence: 2, method: 'listApps', args: {} }, new AbortController().signal) as { pid: number; seq: number };
+  strict.equal(r1.pid, r2.pid, 'sequential calls reuse the same persistent helper process');
+  strict.equal(r1.seq, 1);
+  strict.equal(r2.seq, 2);
+
+  native.invalidateCapture();
+  const closed = await native.close(3000);
+  strict.equal(closed.complete, true, 'persistent session shuts down cleanly on close()');
+});
+
+h.test('Batch C2: pretranscription fast commands enforce >=300ms VAD silence, narrow exact allowlist, and 800ms/utteranceId deduplication', () => {
+  const active = { controlActive: true, guidesVisible: false };
+  const inactive = { controlActive: false, guidesVisible: false };
+
+  // Below 300ms VAD silence or inactive session never triggers.
+  strict.equal(matchPretranscriptionFastCommand('停', { ...active, silenceMs: PRETRANSCRIPTION_MIN_SILENCE_MS - 1 }), null);
+  strict.equal(matchPretranscriptionFastCommand('停', { ...inactive, silenceMs: 500 }), null);
+
+  // Exact narrow allowlist matches at >= 300ms silence.
+  strict.equal(matchPretranscriptionFastCommand('停', { ...active, silenceMs: 300 })?.kind, 'stop');
+  strict.equal(matchPretranscriptionFastCommand('停止。', { ...active, silenceMs: 320 })?.kind, 'stop');
+  strict.equal(matchPretranscriptionFastCommand('STOP!', { ...active, silenceMs: 350 })?.kind, 'stop');
+  strict.equal(matchPretranscriptionFastCommand('暂停', { ...active, silenceMs: 300 })?.kind, 'pause');
+  strict.equal(matchPretranscriptionFastCommand('pause', { ...active, silenceMs: 300 })?.kind, 'pause');
+  strict.equal(matchPretranscriptionFastCommand('清除标注', { ...active, silenceMs: 300 })?.kind, 'clear_guides');
+  strict.equal(matchPretranscriptionFastCommand('清空标注', { ...active, silenceMs: 300 })?.kind, 'clear_guides');
+  strict.equal(matchPretranscriptionFastCommand('clear guides', { ...active, silenceMs: 300 })?.kind, 'clear_guides');
+  strict.equal(matchPretranscriptionFastCommand('向上滚', { ...active, silenceMs: 300 })?.kind, 'scroll_up');
+  strict.equal(matchPretranscriptionFastCommand('scroll up', { ...active, silenceMs: 300 })?.kind, 'scroll_up');
+  strict.equal(matchPretranscriptionFastCommand('向下滚', { ...active, silenceMs: 300 })?.kind, 'scroll_down');
+  strict.equal(matchPretranscriptionFastCommand('scroll down', { ...active, silenceMs: 300 })?.kind, 'scroll_down');
+
+  // Substrings, longer phrases, questions, and negations never false-trigger.
+  strict.equal(matchPretranscriptionFastCommand('停一下帮我看看', { ...active, silenceMs: 500 }), null);
+  strict.equal(matchPretranscriptionFastCommand('不要停', { ...active, silenceMs: 500 }), null);
+  strict.equal(matchPretranscriptionFastCommand('pause the video', { ...active, silenceMs: 500 }), null);
+  strict.equal(matchPretranscriptionFastCommand('暂停吗？', { ...active, silenceMs: 500 }), null);
+
+  // Deduplicator suppresses duplicate final transcript by utteranceId and 800ms cooldown.
+  const dedup = new FastCommandPretranscriptionDeduplicator(PRETRANSCRIPTION_DEDUP_COOLDOWN_MS);
+  dedup.record({ utteranceId: 'utt-1', sessionId: 's1', action: 'pause', nowMs: 1000 });
+  strict.equal(dedup.isDuplicate({ utteranceId: 'utt-1', sessionId: 's1', action: 'pause', nowMs: 1200 }), true);
+  strict.equal(dedup.isDuplicate({ sessionId: 's1', action: 'pause', nowMs: 1600 }), true, 'same session+action within 800ms cooldown is deduplicated');
+  strict.equal(dedup.isDuplicate({ sessionId: 's1', action: 'pause', nowMs: 1900 }), false, 'after 800ms cooldown a fresh utterance is allowed');
+  strict.equal(dedup.isDuplicate({ utteranceId: 'utt-1', sessionId: 's1', action: 'pause', nowMs: 1900 }), true, 'exact utteranceId remains deduplicated even after 800ms');
+});
+
+h.test('Batch C2: VoiceService partial transcription invokes onPartialTranscript in parallel when VAD silence >= 300ms', async () => {
+  const { VoiceService } = await import('../main/services/voice/service');
+  const root = freshRoot('klaus-cu-c2-voice-');
+  const fired: Array<{ text: string; utteranceId: string; sessionId?: string; silenceMs: number }> = [];
+  const service = new VoiceService({
+    configRoot: root,
+    micPermission: async () => ({ granted: true }),
+    deliver: async () => {},
+    listModels: async () => [],
+    readModelCredential: async () => null,
+    completeText: async () => '',
+    transcribeAudio: async () => '暂停',
+    transcriptionAvailable: async () => true,
+    onPartialTranscript: async event => {
+      fired.push(event);
+      return { handled: true, action: 'pause', feedback: '已暂停控制' };
+    },
+  });
+  service.attachOwner(1);
+  kvSet('voice.input.source', 'antigravity', root);
+
+  // Below 300ms silence -> does NOT trigger onPartialTranscript.
+  const quiet = await service.transcribe(1, {
+    source: 'antigravity',
+    partial: true,
+    silenceMs: 120,
+    durationMs: 400,
+    data: [1, 2, 3, 4],
+    mime: 'audio/wav',
+    chatSessionId: 's-voice-1',
+    utteranceId: 'utt-quiet',
+  });
+  strict.equal(quiet.ok, true);
+  strict.equal(fired.length, 0);
+
+  // >= 300ms silence -> invokes onPartialTranscript in parallel and returns fastCommand metadata.
+  const paused = await service.transcribe(1, {
+    source: 'antigravity',
+    partial: true,
+    silenceMs: 320,
+    durationMs: 400,
+    data: [1, 2, 3, 4],
+    mime: 'audio/wav',
+    chatSessionId: 's-voice-1',
+    utteranceId: 'utt-pause',
+  });
+  strict.equal(paused.ok, true);
+  strict.equal(fired.length, 1);
+  strict.equal(fired[0]!.text, '暂停');
+  strict.equal(fired[0]!.utteranceId, 'utt-pause');
+  strict.equal(fired[0]!.sessionId, 's-voice-1');
+  strict.equal(fired[0]!.silenceMs, 320);
+  strict.deepEqual(paused.fastCommand, { handled: true, action: 'pause', feedback: '已暂停控制' });
+
+  await service.shutdown(2000);
 });
 
 void h.finish(join(__dirname, 'computer-use-phase3-results.json'), 'computer-use-phase3').then(code => {

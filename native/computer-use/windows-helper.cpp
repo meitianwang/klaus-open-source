@@ -590,11 +590,100 @@ static void MovePointerSmooth(const std::function<void()>& verify, POINT target,
         Pause(pacing.moveStepDelayMs);
     }
 }
+static std::vector<uint8_t> SampleFastLumaGrid(const RECT* region) {
+    constexpr int W = 16;
+    constexpr int H = 9;
+    std::vector<uint8_t> grid;
+    RECT rect{};
+    if (region && region->right > region->left && region->bottom > region->top) {
+        rect = *region;
+    } else {
+        rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rect.right = rect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        rect.bottom = rect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
+    int srcW = rect.right - rect.left;
+    int srcH = rect.bottom - rect.top;
+    if (srcW < 2 || srcH < 2) return grid;
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return grid;
+    Cleanup releaseScreen{[&] { ReleaseDC(nullptr, screenDc); }};
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc) return grid;
+    Cleanup deleteMem{[&] { DeleteDC(memDc); }};
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = W;
+    bmi.bmiHeader.biHeight = -H;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return grid;
+    }
+    Cleanup deleteDib{[&] { DeleteObject(dib); }};
+    HGDIOBJ oldObj = SelectObject(memDc, dib);
+    Cleanup restoreObj{[&] { SelectObject(memDc, oldObj); }};
+    SetStretchBltMode(memDc, COLORONCOLOR);
+    if (!StretchBlt(memDc, 0, 0, W, H, screenDc, rect.left, rect.top, srcW, srcH, SRCCOPY)) return grid;
+    const auto* px = static_cast<const uint8_t*>(bits);
+    grid.resize(static_cast<size_t>(W * H));
+    for (int i = 0; i < W * H; i++) {
+        uint32_t b = px[i * 4];
+        uint32_t g = px[i * 4 + 1];
+        uint32_t r = px[i * 4 + 2];
+        grid[static_cast<size_t>(i)] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+    }
+    return grid;
+}
+
+static bool FastLumaChanged(const std::vector<uint8_t>& before, const std::vector<uint8_t>& after) {
+    if (before.empty() || before.size() != after.size()) return false;
+    size_t changed = 0;
+    for (size_t i = 0; i < before.size(); i++) {
+        int diff = static_cast<int>(before[i]) - static_cast<int>(after[i]);
+        if (diff < 0) diff = -diff;
+        if (diff >= 10) changed++;
+    }
+    return changed * 100 >= before.size() * 2;
+}
+
+static void SettleAfterAction(const RECT* region, const std::vector<uint8_t>& beforeGrid, HWND beforeForeground, const PointerPacing& pacing) {
+    if (pacing.settleDelayMs > 120 || beforeGrid.empty()) {
+        Pause(pacing.settleDelayMs);
+        return;
+    }
+    // Fast mode: guarantee 30ms minimum delivery buffer, then return early as soon
+    // as pixels or foreground focus change, capped at pacing.settleDelayMs (120ms).
+    constexpr int MinSettleMs = 30;
+    constexpr int PollStepMs = 15;
+    int elapsed = 0;
+    int firstWait = std::min(MinSettleMs, pacing.settleDelayMs);
+    if (firstWait > 0) {
+        Pause(firstWait);
+        elapsed += firstWait;
+    }
+    while (elapsed < pacing.settleDelayMs) {
+        Check();
+        if (beforeForeground && GetForegroundWindow() != beforeForeground) return;
+        auto current = SampleFastLumaGrid(region);
+        if (FastLumaChanged(beforeGrid, current)) return;
+        int step = std::min(PollStepMs, pacing.settleDelayMs - elapsed);
+        Pause(step);
+        elapsed += step;
+    }
+}
+
 static void MouseClicks(const std::function<void()>& verify,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
     DWORD down,up;MouseButtons(button,down,up);
     MovePointerSmooth(verify,point,pacing);
+    int betweenClicksMs = (pacing.settleDelayMs <= 120 && count == 1) ? 15 : 50;
     for(int i=0;i<count;i++){verify();UINT accepted=0;std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,down),Pointer(point,up)};
-        Cleanup cleanup{[&]{if(accepted==2){std::vector<INPUT> release{Pointer(point,up)};Send(release,true);}}};Send(events,false,&accepted);Pause(50);}
+        Cleanup cleanup{[&]{if(accepted==2){std::vector<INPUT> release{Pointer(point,up)};Send(release,true);}}};Send(events,false,&accepted);Pause(betweenClicksMs);}
 }
 static void Mouse(HWND window,DWORD pid,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
     GuardNoMouseHeld();PointerTarget(window,pid,point);MouseClicks([&]{PointerTarget(window,pid,point);},point,button,count,pacing);
@@ -779,6 +868,9 @@ static JsonObject Action(const JsonObject& args) {
     if(reinterpret_cast<UINT_PTR>(window)!=expected||!SameBounds(bounds,ReadBounds(args.GetNamedObject(L"windowBounds"))))Fail("Approved window changed; read fresh app state before sending input");
     auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);com_ptr<IUIAutomationElement> element;
     auto name=Text(args,L"name");
+    auto actionPacing = PointerPacingFromArgs(args);
+    HWND beforeFg = GetForegroundWindow();
+    auto beforeLuma = actionPacing.settleDelayMs <= 120 ? SampleFastLumaGrid(&bounds) : std::vector<uint8_t>{};
     if(args.HasKey(L"element"))element=Element(automation.get(),window,args.GetNamedObject(L"element"),name==L"set_value");
     if(name==L"click"){
         if(args.HasKey(L"key")||args.HasKey(L"duration"))Fail("Computer Use click key and duration are unavailable on Windows");
@@ -818,7 +910,15 @@ static JsonObject Action(const JsonObject& args) {
         std::vector<INPUT> begin{Pointer(from,MOUSEEVENTF_MOVE),Pointer(from,MOUSEEVENTF_LEFTDOWN)};Send(begin,false,&accepted);
         for(int i=1;i<=pacing.dragSteps;i++){Check();Presence(args);Foreground(window,pid);current={from.x+(to.x-from.x)*i/pacing.dragSteps,from.y+(to.y-from.y)*i/pacing.dragSteps};PointerTarget(window,pid,current);std::vector<INPUT> move{Pointer(current,MOUSEEVENTF_MOVE)};Send(move);Pause(pacing.dragStepDelayMs);}
     }else Fail("Unknown Computer Use input operation");
-    Pause(PointerPacingFromArgs(args).settleDelayMs);JsonObject result;result.Insert(L"applied",B(true));return result;
+    SettleAfterAction(&bounds, beforeLuma, beforeFg, actionPacing);
+    JsonObject result;result.Insert(L"applied",B(true));
+    HWND afterFg = GetForegroundWindow();
+    if (afterFg && afterFg != window) {
+        DWORD afterPid = 0;
+        GetWindowThreadProcessId(afterFg, &afterPid);
+        if (afterPid != pid) result.Insert(L"focusChanged", B(true));
+    }
+    return result;
 }
 // Long-lived escape watch: reports the physical Escape key as framed stdout
 // events until the host stops it. Input this helper posts itself carries the
@@ -1153,6 +1253,12 @@ static JsonObject DesktopAction(const JsonObject& args) {
     auto name=Text(args,L"name");
     if(name!=L"mouse_up")Presence(args);
     auto pacing=PointerPacingFromArgs(args);
+    HWND beforeFg = GetForegroundWindow();
+    DWORD beforeFgPid = 0;
+    if (beforeFg) GetWindowThreadProcessId(beforeFg, &beforeFgPid);
+    auto beforeLuma = (pacing.settleDelayMs <= 120 && name != L"mouse_up" && name != L"mouse_move")
+        ? SampleFastLumaGrid(nullptr)
+        : std::vector<uint8_t>{};
     if(name==L"click"){
         DesktopIdentity(args);GuardNoMouseHeld();POINT point=DesktopPoint(args);
         auto button=args.HasKey(L"mouse_button")?Text(args,L"mouse_button"):std::wstring(L"left");
@@ -1206,7 +1312,15 @@ static JsonObject DesktopAction(const JsonObject& args) {
         POINT point=DesktopPoint(args);
         std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,MOUSEEVENTF_LEFTUP)};Send(events);
     }else Fail("Unknown desktop input operation");
-    Pause(pacing.settleDelayMs);JsonObject result;result.Insert(L"applied",B(true));return result;
+    SettleAfterAction(nullptr, beforeLuma, beforeFg, pacing);
+    JsonObject result;result.Insert(L"applied",B(true));
+    if (beforeFgPid != 0 && name != L"mouse_up" && name != L"mouse_move") {
+        HWND afterFg = GetForegroundWindow();
+        DWORD afterFgPid = 0;
+        if (afterFg) GetWindowThreadProcessId(afterFg, &afterFgPid);
+        if (afterFgPid != 0 && afterFgPid != beforeFgPid) result.Insert(L"focusChanged", B(true));
+    }
+    return result;
 }
 static JsonObject ListApps() {
     JsonArray apps;std::set<DWORD> seen;for(const auto& window:AppWindows())if(seen.insert(window.pid).second){auto value=Identity(window.path,BaseName(window.path),window.pid);value.Insert(L"running",B(true));apps.Append(value);if(apps.Size()>=80)break;}

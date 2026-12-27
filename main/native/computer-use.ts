@@ -24,6 +24,17 @@ export class NativeComputerUse implements ComputerUseBackend {
   private cooldownUntil = 0;
   private passwordSupported = false;
   private audioSupported = false;
+  private persistentSessionSupported = false;
+  private persistent?: {
+    child: ChildProcessWithoutNullStreams;
+    ready: Promise<void>;
+    buffer: string;
+    stderrBytes: number;
+    exited: Promise<void>;
+    closed: boolean;
+    onLine?: (line: string) => void;
+    onClose?: (err: Error) => void;
+  };
   private passwordSequence = 0;
   private readonly passwordResource = randomUUID();
   constructor(private readonly options: { command?: ComputerUseHelperCommand; platform?: NodeJS.Platform; timeoutMs?: number; autoUnlockEnabled?(): boolean }) {}
@@ -96,6 +107,7 @@ export class NativeComputerUse implements ComputerUseBackend {
         if (response.version !== 1 || response.supported !== true) throw new Error('Computer Use helper protocol is unavailable');
         this.passwordSupported = platform === 'darwin' && response.autoUnlock === true;
         this.audioSupported = platform === 'darwin' && response.audio === true;
+        this.persistentSessionSupported = platform === 'darwin' && response.persistentSession === true;
         this.supported = true; this.error = '';
       } catch (error) { this.error = error instanceof Error ? error.message : 'Computer Use helper failed'; }
     })();
@@ -118,6 +130,212 @@ export class NativeComputerUse implements ComputerUseBackend {
     this.pending.add(task); void task.finally(() => this.pending.delete(task)).catch(() => {});
     this.pump(); return task;
   }
+  /** Stop any resident capture stream inside the persistent macOS helper (best-effort). */
+  invalidateCapture(): void {
+    const session = this.persistent;
+    if (!session || session.closed || this.active || session.child.stdin.destroyed || !session.child.stdin.writable) return;
+    try {
+      session.child.stdin.write(`${JSON.stringify({
+        resourceId: this.passwordResource,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: ++this.passwordSequence,
+        method: 'invalidateCapture',
+        args: {},
+      })}\n`);
+    } catch { /* ignore */ }
+  }
+  private killPersistent(session: NonNullable<NativeComputerUse['persistent']>, graceful = false): void {
+    if (this.persistent === session) this.persistent = undefined;
+    if (session.closed) return;
+    session.closed = true;
+    const child = session.child;
+    if (graceful && !child.stdin.destroyed && child.stdin.writable) {
+      try {
+        child.stdin.end(`${JSON.stringify({
+          resourceId: this.passwordResource,
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: ++this.passwordSequence,
+          method: 'shutdown',
+          args: {},
+        })}\n`);
+      } catch {
+        child.kill('SIGTERM');
+      }
+    } else {
+      child.kill('SIGTERM');
+    }
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 500);
+    void session.exited.finally(() => clearTimeout(timer));
+  }
+  private ensurePersistentSession(command: ComputerUseHelperCommand): NonNullable<NativeComputerUse['persistent']> {
+    if (this.persistent && !this.persistent.closed) return this.persistent;
+    const child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: command.env ?? process.env });
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    const ready = new Promise<void>((res, rej) => { resolveReady = res; rejectReady = rej; });
+    let resolveExited!: () => void;
+    const exited = new Promise<void>(res => { resolveExited = res; });
+    const session: NonNullable<NativeComputerUse['persistent']> = {
+      child,
+      ready,
+      buffer: '',
+      stderrBytes: 0,
+      exited,
+      closed: false,
+    };
+    let isReady = false;
+    const readyTimer = setTimeout(() => {
+      if (!isReady) {
+        const err = new Error('Computer Use persistent session timed out');
+        rejectReady(err);
+        this.killPersistent(session, false);
+      }
+    }, 5000);
+    const failSession = (err: Error): void => {
+      clearTimeout(readyTimer);
+      if (!isReady) rejectReady(err);
+      const handler = session.onClose;
+      session.onClose = undefined;
+      session.onLine = undefined;
+      if (this.persistent === session) this.persistent = undefined;
+      session.closed = true;
+      handler?.(err);
+    };
+    child.once('error', err => failSession(err instanceof Error ? err : new Error(String(err))));
+    child.stdin.on('error', err => failSession(err instanceof Error ? err : new Error(String(err))));
+    child.stderr.on('data', (chunk: Buffer) => {
+      session.stderrBytes += chunk.length;
+      if (session.stderrBytes > 256 * 1024) {
+        this.killPersistent(session, false);
+        failSession(new Error('Computer Use native diagnostic output exceeds its byte limit'));
+      }
+    });
+    child.stdout.on('data', (chunk: Buffer) => {
+      session.buffer += chunk.toString('utf8');
+      if (Buffer.byteLength(session.buffer) > 25 * 1024 * 1024) {
+        session.buffer = '';
+        this.killPersistent(session, false);
+        failSession(new Error('Computer Use native output exceeds its byte limit'));
+        return;
+      }
+      for (;;) {
+        const nl = session.buffer.indexOf('\n');
+        if (nl < 0) break;
+        const line = session.buffer.slice(0, nl);
+        session.buffer = session.buffer.slice(nl + 1);
+        if (!line) continue;
+        if (!isReady) {
+          try {
+            const ack = object(JSON.parse(line), 'persistent session ack');
+            if (ack.ok === true && ack.event === 'sessionReady') {
+              isReady = true;
+              clearTimeout(readyTimer);
+              resolveReady();
+              continue;
+            }
+          } catch { /* fall through */ }
+          this.killPersistent(session, false);
+          failSession(new Error('Computer Use persistent session handshake failed'));
+          return;
+        }
+        const cb = session.onLine;
+        if (cb) {
+          session.onLine = undefined;
+          cb(line);
+        }
+      }
+    });
+    child.once('close', () => {
+      clearTimeout(readyTimer);
+      resolveExited();
+      failSession(new Error('Computer Use helper exited before completing the operation'));
+    });
+    this.persistent = session;
+    try {
+      child.stdin.write(`${JSON.stringify({
+        resourceId: this.passwordResource,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: ++this.passwordSequence,
+        method: 'sessionLoop',
+        args: {},
+      })}\n`);
+    } catch (err) {
+      failSession(err instanceof Error ? err : new Error('Computer Use persistent session failed to start'));
+    }
+    return session;
+  }
+  private runOnPersistent(item: Queued, payload: string, command: ComputerUseHelperCommand): void {
+    let session: NonNullable<NativeComputerUse['persistent']>;
+    try { session = this.ensurePersistentSession(command); }
+    catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use helper failed to spawn')); this.pump(); return; }
+    let broken: Error | undefined;
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      item.signal.removeEventListener('abort', abort);
+      session.onLine = undefined;
+      session.onClose = undefined;
+      this.active = undefined;
+      fn();
+      this.pump();
+    };
+    const cancel = (reason: Error): void => {
+      broken ??= reason;
+      this.killPersistent(session, false);
+      finish(() => item.reject(broken!));
+    };
+    this.active = { child: session.child, cancel };
+    const abort = () => cancel(new Error('Computer Use native operation was cancelled'));
+    item.signal.addEventListener('abort', abort, { once: true });
+    const held = item.request.method === 'action' && typeof item.request.args.duration === 'number'
+      ? Math.max(0, Math.min(30, item.request.args.duration)) * 1000
+        * (item.request.args.name === 'click' && typeof item.request.args.click_count === 'number' ? Math.max(1, Math.min(5, item.request.args.click_count)) : 1) : 0;
+    const budget = Math.max(120_000, 15_000 + held);
+    const timer = setTimeout(() => cancel(new Error('Computer Use native operation timed out')),
+      Math.max(1, Math.min(185_000, this.options.timeoutMs ?? budget)));
+
+    if (item.signal.aborted || this.closing) { abort(); return; }
+
+    session.onClose = err => { finish(() => item.reject(broken ?? err)); };
+    session.onLine = line => {
+      try {
+        const response = object(JSON.parse(line), 'native response');
+        for (const key of ['resourceId', 'operationId', 'generation', 'sequence'] as const) {
+          if (response[key] !== item.request[key]) {
+            this.killPersistent(session, false);
+            throw new Error('Computer Use native response identity mismatch');
+          }
+        }
+        if (typeof response.postedAt === 'number' && Number.isFinite(response.postedAt) && response.postedAt > this.lastOwnInputAt
+          && response.postedAt <= Date.now() + 1000) this.lastOwnInputAt = response.postedAt;
+        if ((this.options.platform ?? process.platform) === 'darwin' && typeof response.cooldownUntil === 'number'
+          && Number.isFinite(response.cooldownUntil) && response.cooldownUntil > this.cooldownUntil
+          && response.cooldownUntil <= Date.now() + 2100) this.cooldownUntil = response.cooldownUntil;
+        if (broken) throw broken;
+        if (response.ok !== true) {
+          const error = new Error(typeof response.error === 'string' ? response.error.slice(0, 2048) : 'Computer Use native operation failed');
+          if (item.request.method === 'action' && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
+          throw error;
+        }
+        finish(() => item.resolve(response.result));
+      } catch (error) {
+        finish(() => item.reject(broken ?? (error instanceof Error ? error : new Error('Computer Use native result is invalid'))));
+      }
+    };
+
+    void session.ready.then(() => {
+      if (settled || broken || session.closed) return;
+      try { session.child.stdin.write(`${payload}\n`); }
+      catch (err) { cancel(err instanceof Error ? err : new Error('Computer Use helper write failed')); }
+    }, err => {
+      cancel(err instanceof Error ? err : new Error(String(err)));
+    });
+  }
   private pump(): void {
     if (this.active || this.closing) return;
     const item = this.queue.shift(); if (!item) return;
@@ -139,6 +357,13 @@ export class NativeComputerUse implements ComputerUseBackend {
       cooldownUntil: this.cooldownUntil, autoUnlock: input && this.options.autoUnlockEnabled?.() === true } }); }
     catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use settings could not be read')); this.pump(); return; }
     if (Buffer.byteLength(payload) > 256 * 1024) { item.reject(new Error('Computer Use native input exceeds its byte limit')); this.pump(); return; }
+    if (
+      this.persistentSessionSupported
+      && ['resolve', 'listApps', 'activate', 'state', 'appshot', 'action'].includes(item.request.method)
+    ) {
+      this.runOnPersistent(item, payload, command);
+      return;
+    }
     let child: ChildProcessWithoutNullStreams;
     try { child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: command.env ?? process.env }); }
     catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use helper failed to spawn')); this.pump(); return; }
@@ -209,7 +434,11 @@ export class NativeComputerUse implements ComputerUseBackend {
     this.closing = true; this.supported = false; this.controller.abort();
     for (const item of this.queue.splice(0)) { item.signal.removeEventListener('abort', item.abort); item.reject(new Error('Computer Use native backend is closed')); }
     this.active?.cancel(new Error('Computer Use native backend is closed'));
-    const complete = await deadline(Promise.allSettled([...this.pending]), deadlineMs);
-    return { complete: complete && !this.active && !this.pending.size };
+    const persistent = this.persistent;
+    if (persistent) this.killPersistent(persistent, true);
+    const waiters: Promise<unknown>[] = [...this.pending];
+    if (persistent) waiters.push(persistent.exited);
+    const complete = await deadline(Promise.allSettled(waiters), deadlineMs);
+    return { complete: complete && !this.active && !this.pending.size && !this.persistent };
   }
 }
